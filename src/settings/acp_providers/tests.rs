@@ -74,8 +74,8 @@ fn every_acp_provider_setting_waits_for_the_next_start_and_is_read_only_to_a_sid
         );
     }
     assert_eq!(
-        declaration(AcpProviderSetting::Permissions).sidekick,
-        APPROVAL_POSTURE_ACCESS
+        AcpProviderSetting::Permissions.descriptor().sidekick,
+        crate::protocol::settings::APPROVAL_POSTURE_ACCESS
     );
 }
 

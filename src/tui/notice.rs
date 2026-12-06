@@ -86,7 +86,6 @@ pub(super) struct ApplicationNotice {
     /// Conditions whose Notice the reader already saw and dismissed. This is
     /// cumulative so A, then B, cannot make A new again.
     dismissed: Vec<NoticeIdentity>,
-    settings_diagnostics: Vec<SettingsDiagnostic>,
     theme_diagnostics: Vec<ThemeDiagnostic>,
     /// How many times a draft's Attachment labels have been demoted, which
     /// tells each demotion's Notice apart from the last.
@@ -100,26 +99,22 @@ impl ApplicationNotice {
         self.showing.as_ref()
     }
 
-    /// What the latest effective-settings snapshot found wrong with the Config
-    /// Documents, each diagnostic whole, for a surface detailing the Setting
-    /// one of them names.
-    pub(super) fn settings_diagnostics(&self) -> &[SettingsDiagnostic] {
-        &self.settings_diagnostics
-    }
-
     /// Takes what a freshly received effective-settings snapshot found at
     /// startup. The same startup Notice stays dismissed.
-    pub(super) fn receive(&mut self, diagnostics: &[SettingsDiagnostic]) {
-        self.settings_diagnostics = diagnostics.to_vec();
-        self.refresh_diagnostics();
+    pub(super) fn receive(&mut self, settings_diagnostics: &[SettingsDiagnostic]) {
+        self.refresh_diagnostics(settings_diagnostics);
     }
 
     /// Replaces the result of the Client's latest scan of its own Theme
     /// directory. A repaired file disappears from the Notice, while a newly
     /// broken file can still speak after an earlier one was dismissed.
-    pub(super) fn receive_theme_diagnostics(&mut self, diagnostics: Vec<ThemeDiagnostic>) {
+    pub(super) fn receive_theme_diagnostics(
+        &mut self,
+        diagnostics: Vec<ThemeDiagnostic>,
+        settings_diagnostics: &[SettingsDiagnostic],
+    ) {
         self.theme_diagnostics = diagnostics;
-        self.refresh_diagnostics();
+        self.refresh_diagnostics(settings_diagnostics);
     }
 
     /// Reports a valid open Setting whose runtime value names no available
@@ -424,15 +419,20 @@ impl ApplicationNotice {
         })
     }
 
-    fn refresh_diagnostics(&mut self) {
+    fn refresh_diagnostics(&mut self, settings_diagnostics: &[SettingsDiagnostic]) {
         let mut diagnostics = Vec::new();
         let mut identities = Vec::new();
-        let (at_next_start, found): (Vec<_>, Vec<_>) = self
-            .settings_diagnostics
-            .iter()
-            .partition(|diagnostic| diagnostic.severity == SettingsDiagnosticSeverity::AtNextStart);
-        if !found.is_empty() && !self.dismissed.contains(&NoticeIdentity::StartupDiagnostics) {
-            diagnostics.extend(found.into_iter().map(NoticeDiagnostic::from));
+        let partitioned =
+            shaman_client_model::settings::partition_at_next_start(settings_diagnostics);
+        if !partitioned.immediate.is_empty()
+            && !self.dismissed.contains(&NoticeIdentity::StartupDiagnostics)
+        {
+            diagnostics.extend(
+                partitioned
+                    .immediate
+                    .into_iter()
+                    .map(NoticeDiagnostic::from),
+            );
             identities.push(NoticeIdentity::StartupDiagnostics);
         }
         for diagnostic in &self.theme_diagnostics {
@@ -452,7 +452,7 @@ impl ApplicationNotice {
         });
         let parts = NoticePart::for_diagnostics(&diagnostics, identities)
             .into_iter()
-            .chain(self.part_for_at_next_start(&at_next_start))
+            .chain(self.part_for_at_next_start(&partitioned.at_next_start))
             .chain(before.iter().filter(|part| part.is_runtime()).cloned())
             .collect::<Vec<_>>();
         if parts.is_empty() {

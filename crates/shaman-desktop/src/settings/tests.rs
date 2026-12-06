@@ -5,7 +5,9 @@ use shaman_client_runtime::{Ask, Replies, RuntimeEvent, RuntimeRequest};
 use shaman_protocol::{
     AppearanceMode, AutoSettle, CommandAutoExpand, EffectiveSettings, SettingMutation,
     SettingScope, SettingsSnapshot, SidebarRowDensity,
-    settings::{SCHEMA, SettingChoice, SettingDescriptor, SettingGroup, SettingValues},
+    settings::{
+        SCHEMA, SettingChoice, SettingDescriptor, SettingGroup, SettingValues, SidekickAccess,
+    },
 };
 
 use super::*;
@@ -140,6 +142,7 @@ static TEST_ONLY_SCHEMA: &[SettingDescriptor] = &[
         description: "A test-only toggle setting for the desktop app",
         group: SettingGroup::General,
         scope: SettingScope::DESKTOP,
+        sidekick: SidekickAccess::ReadAndChange,
         values: SettingValues::Fixed(&[
             SettingChoice {
                 value: "false",
@@ -161,6 +164,7 @@ static TEST_ONLY_SCHEMA: &[SettingDescriptor] = &[
         description: "A test-only three-choice setting",
         group: SettingGroup::Experimental,
         scope: SettingScope::EVERY_CLIENT,
+        sidekick: SidekickAccess::ReadAndChange,
         values: SettingValues::Fixed(&[
             SettingChoice {
                 value: "alpha_mode",
@@ -193,6 +197,7 @@ static TEST_ONLY_SCHEMA: &[SettingDescriptor] = &[
         description: "Unread by the desktop app",
         group: SettingGroup::General,
         scope: SettingScope::TUI,
+        sidekick: SidekickAccess::ReadAndChange,
         values: SettingValues::Fixed(&[
             SettingChoice {
                 value: "false",
@@ -214,6 +219,7 @@ static TEST_ONLY_SCHEMA: &[SettingDescriptor] = &[
         description: "Server scoped setting",
         group: SettingGroup::General,
         scope: SettingScope::Server,
+        sidekick: SidekickAccess::Hidden,
         values: SettingValues::Fixed(&[
             SettingChoice {
                 value: "false",
@@ -235,6 +241,7 @@ static TEST_ONLY_SCHEMA: &[SettingDescriptor] = &[
         description: "Also takes a number",
         group: SettingGroup::General,
         scope: SettingScope::EVERY_CLIENT,
+        sidekick: SidekickAccess::ReadAndChange,
         values: SettingValues::Open {
             named: &[SettingChoice {
                 value: "off",
@@ -1839,4 +1846,851 @@ fn debug_scenes_settings_medium_narrow_and_update_card_render_cleanly() {
     assert!(find(&rt, crate::update::card::CARD_KEY).is_some());
     assert!(find(&rt, "settings-update-review").is_some());
     assert!(find(&rt, &row_key("updates.mode")).is_some());
+
+    // `settings-diagnostics`: whole-file error banner, both per-key diagnostic tones, rail dots, and expanded disclosure.
+    pose(&mut rt, "settings-diagnostics");
+    assert!(find(&rt, SETTINGS_FILE_ERRORS_KEY).is_some());
+    assert!(find(&rt, &file_error_key(0)).is_some());
+    assert!(find(&rt, &row_diagnostic_key("updates.mode", 0)).is_some());
+    assert!(find(&rt, &row_diagnostic_key("sidebar.rowDensity", 0)).is_some());
+    assert!(find(&rt, &nav_dot_key(SettingGroup::General)).is_some());
+    assert!(find(&rt, &nav_dot_key(SettingGroup::Appearance)).is_some());
+    assert!(find(&rt, &row_disclosure_key("sidebar.rowDensity")).is_some());
+    assert!(find(&rt, &row_copy_key("sidebar.rowDensity")).is_some());
+}
+
+fn a11y_announcer(tree: &Value) -> &Value {
+    tree.get("children")
+        .and_then(Value::as_array)
+        .and_then(|children| {
+            children.iter().find(|child| {
+                child.get("role").and_then(Value::as_str) == Some("status")
+                    && child.get("key").is_none()
+            })
+        })
+        .expect("root accessibility tree always carries Rune's announcer status node")
+}
+
+/// The announcer's spoken words, stripping Rune's repeat-busting trailing zero-width space.
+fn announced_words(tree: &Value) -> Option<String> {
+    a11y_announcer(tree)
+        .get("name")
+        .and_then(Value::as_str)
+        .map(|s| s.trim_end_matches('\u{200B}').to_owned())
+}
+
+/// Platform-rooted home directory fixture shared by path-formatting tests.
+fn test_home_dir() -> std::path::PathBuf {
+    if cfg!(windows) {
+        std::path::PathBuf::from(r"C:\Users\alice")
+    } else {
+        std::path::PathBuf::from("/home/alice")
+    }
+}
+
+/// Platform-rooted Config Document path fixture so tests pass on macOS, Linux, and Windows alike.
+fn test_config_file(name: &str) -> std::path::PathBuf {
+    test_home_dir().join(".config").join("shaman").join(name)
+}
+
+/// Builds a whole-file Config Document `Error` diagnostic for `file`.
+fn whole_file_error_diagnostic(
+    file: &std::path::Path,
+    message: impl Into<String>,
+) -> shaman_protocol::SettingsDiagnostic {
+    shaman_protocol::SettingsDiagnostic {
+        severity: shaman_protocol::SettingsDiagnosticSeverity::Error,
+        file: file.to_path_buf(),
+        key: None,
+        message: message.into(),
+    }
+}
+
+/// Builds a `SettingsSnapshot` holding the provided diagnostics.
+fn snapshot_with_diagnostics(
+    diagnostics: Vec<shaman_protocol::SettingsDiagnostic>,
+) -> SettingsSnapshot {
+    SettingsSnapshot {
+        diagnostics,
+        ..Default::default()
+    }
+}
+
+#[test]
+fn whole_file_error_banner_stays_above_every_group_and_preserves_tab_order() {
+    use shaman_protocol::{SettingsDiagnostic, SettingsDiagnosticSeverity};
+
+    let (mut rt, _replies) = attached_window(Platform::Mac);
+    let config_file = test_config_file("shaman.jsonc");
+    let second_file = test_config_file("providers.jsonc");
+    let fallback_file = test_config_file("shaman.json");
+    let expected_label = local_workspace_paths(&rt.state).label(&config_file);
+    let second_label = local_workspace_paths(&rt.state).label(&second_file);
+
+    land(
+        &mut rt,
+        server(ManagedEvent::SettingsSnapshot(snapshot_with_diagnostics(
+            vec![
+                whole_file_error_diagnostic(
+                    &config_file,
+                    "ignored because it is not valid JSONC: expected value",
+                ),
+                whole_file_error_diagnostic(
+                    &second_file,
+                    "ignored because it is not valid JSONC: unexpected comma",
+                ),
+                // A shadowed-file Warning (key: None, Warning) must not show inside the whole-file error banner.
+                SettingsDiagnostic {
+                    severity: SettingsDiagnosticSeverity::Warning,
+                    file: fallback_file,
+                    key: None,
+                    message: "ignored because shaman.jsonc exists and wins".to_owned(),
+                },
+            ],
+        ))),
+    );
+
+    rt.update(|window, tx| window.open_settings(tx));
+    settled(&mut rt);
+
+    // Visible above General's scroll body with formatted messages and without shadowed warnings.
+    assert!(find(&rt, SETTINGS_FILE_ERRORS_KEY).is_some());
+    assert_eq!(
+        text_of(&rt, &file_error_key(0)),
+        format!("{expected_label}: ignored because it is not valid JSONC: expected value")
+    );
+    assert_eq!(
+        text_of(&rt, &file_error_key(1)),
+        format!("{second_label}: ignored because it is not valid JSONC: unexpected comma")
+    );
+    assert!(find(&rt, &file_error_key(2)).is_none());
+    let banner_before_scroll = rect(&rt, SETTINGS_FILE_ERRORS_KEY);
+    assert!(
+        rect(&rt, SETTINGS_LIST_KEY).y >= banner_before_scroll.bottom(),
+        "whole-file error banner stands above the group scroll body (#1015 §4.1)"
+    );
+
+    // Scrolling down to the last row in General never scrolls the banner out of view.
+    let last_general_key = group_rows(SCHEMA, SettingGroup::General)
+        .last()
+        .expect("General has rows")
+        .key;
+    scroll_list_to(&mut rt, &row_key(last_general_key));
+    assert!(
+        (rect(&rt, SETTINGS_FILE_ERRORS_KEY).y - banner_before_scroll.y).abs() < 0.5,
+        "banner stays pinned above the scroll body while scrolling rows"
+    );
+
+    // When the banner fits without overflow, it inserts no extra Tab stop between Category rail and Check now.
+    let shift = Mods {
+        shift: true,
+        ..BARE
+    };
+    send_key(&mut rt, Key::Tab, shift);
+    assert_eq!(focused(&rt).as_deref(), Some("settings-update-check"));
+    send_key(&mut rt, Key::Tab, shift);
+    assert_eq!(
+        focused(&rt).as_deref(),
+        Some(nav_key(SettingGroup::General).as_str()),
+        "Shift+Tab from Check now must land directly on Category rail when the banner fits"
+    );
+
+    // Visible across every group (Appearance, Providers including Registry & ManualForm subviews, Orchestration).
+    for group in [
+        SettingGroup::Appearance,
+        SettingGroup::Providers,
+        SettingGroup::Orchestration,
+    ] {
+        rt.update(move |window, tx| window.show_settings_group(group, false, tx));
+        settled(&mut rt);
+        assert!(
+            find(&rt, SETTINGS_FILE_ERRORS_KEY).is_some(),
+            "whole-file error banner must remain visible on {group:?}"
+        );
+        if group == SettingGroup::Providers {
+            let sheet = rect(&rt, SETTINGS_SHEET_KEY);
+            let foot = rect(&rt, SETTINGS_FOOT_KEY);
+            assert!(
+                foot.bottom() <= sheet.bottom() + 1.0,
+                "Providers footer ({}) must remain inside settings sheet ({}) with error banner shown",
+                foot.bottom(),
+                sheet.bottom()
+            );
+            rt.update(|window, _| {
+                window.settings.providers.subview = providers::ProvidersSubview::Registry;
+            });
+            rt.frame(0.0);
+            assert!(
+                find(&rt, SETTINGS_FILE_ERRORS_KEY).is_some(),
+                "whole-file error banner must remain visible in Providers Registry subview"
+            );
+            rt.update(|window, _| {
+                window.settings.providers.subview =
+                    providers::ProvidersSubview::ManualForm { editing: None };
+            });
+            rt.frame(0.0);
+            assert!(
+                find(&rt, SETTINGS_FILE_ERRORS_KEY).is_some(),
+                "whole-file error banner must remain visible in Providers ManualForm subview"
+            );
+            rt.update(|window, _| {
+                window.settings.providers.subview = providers::ProvidersSubview::Detail;
+            });
+            rt.frame(0.0);
+        }
+    }
+
+    // Clean snapshot removes the banner.
+    land(
+        &mut rt,
+        server(ManagedEvent::SettingsSnapshot(SettingsSnapshot::default())),
+    );
+    rt.frame(0.0);
+    assert!(find(&rt, SETTINGS_FILE_ERRORS_KEY).is_none());
+}
+
+#[test]
+fn whole_file_error_banner_announcements_handle_open_live_arrival_partial_repair_and_reconnect() {
+    let (mut rt, _replies) = attached_window(Platform::Mac);
+    let config_file = test_config_file("shaman.jsonc");
+    let second_file = test_config_file("providers.jsonc");
+
+    land(
+        &mut rt,
+        server(ManagedEvent::SettingsSnapshot(snapshot_with_diagnostics(
+            vec![
+                whole_file_error_diagnostic(
+                    &config_file,
+                    "ignored because it is not valid JSONC: expected value",
+                ),
+                whole_file_error_diagnostic(
+                    &second_file,
+                    "ignored because it is not valid JSONC: unexpected comma",
+                ),
+            ],
+        ))),
+    );
+
+    rt.update(|window, tx| window.open_settings(tx));
+    rt.frame(0.0);
+
+    // Visible alert banner carries `role("alert")` and `LiveRegion::Off` so announcements never duplicate or refire
+    // on repair/reconnect; pre-existing errors announce once politely through Rune's announcer.
+    let tree = rt.accessibility_json();
+    let banner = a11y_node(&tree, SETTINGS_FILE_ERRORS_KEY).expect("alert banner in a11y tree");
+    assert_eq!(banner["role"], "alert");
+    assert!(
+        banner["description"]
+            .as_str()
+            .is_some_and(|d| d.contains("not valid JSONC: expected value")),
+        "alert banner description must carry diagnostic details: {:?}",
+        banner["description"]
+    );
+    assert!(
+        !a11y_states(banner).contains(&"live-polite")
+            && !a11y_states(banner).contains(&"live-assertive"),
+        "visible alert banner must not double-announce via its own live region: {:?}",
+        a11y_states(banner)
+    );
+    let open_spoken = announced_words(&tree).unwrap_or_default();
+    assert!(
+        open_spoken.contains("not valid JSONC: expected value"),
+        "opening Settings with an existing whole-file error announces its details politely: {open_spoken:?}"
+    );
+    assert!(a11y_states(a11y_announcer(&tree)).contains(&"live-polite"));
+
+    // Fixing one of two pre-existing errors updates the banner without triggering a new announcement.
+    land(
+        &mut rt,
+        server(ManagedEvent::SettingsSnapshot(snapshot_with_diagnostics(
+            vec![whole_file_error_diagnostic(
+                &config_file,
+                "ignored because it is not valid JSONC: expected value",
+            )],
+        ))),
+    );
+    rt.frame(0.0);
+    assert!(find(&rt, &file_error_key(0)).is_some());
+    assert!(find(&rt, &file_error_key(1)).is_none());
+    let tree = rt.accessibility_json();
+    assert_eq!(
+        announced_words(&tree).as_deref(),
+        Some(open_spoken.as_str()),
+        "fixing one error must not trigger any new announcement"
+    );
+    assert!(a11y_states(a11y_announcer(&tree)).contains(&"live-polite"));
+
+    // Live arrival of a new whole-file error alongside pre-existing error A announces ONLY the newly arrived error
+    // assertively.
+    land(
+        &mut rt,
+        server(ManagedEvent::SettingsSnapshot(snapshot_with_diagnostics(
+            vec![
+                whole_file_error_diagnostic(
+                    &config_file,
+                    "ignored because it is not valid JSONC: expected value",
+                ),
+                whole_file_error_diagnostic(
+                    &second_file,
+                    "ignored because its top level is not an object",
+                ),
+            ],
+        ))),
+    );
+    rt.frame(0.0);
+    let tree = rt.accessibility_json();
+    let live_spoken = announced_words(&tree).unwrap_or_default();
+    assert!(
+        live_spoken.contains("top level is not an object")
+            && !live_spoken.contains("expected value"),
+        "live arrival announces only the newly arrived error assertively: {live_spoken:?}"
+    );
+    assert!(a11y_states(a11y_announcer(&tree)).contains(&"live-assertive"));
+
+    // Repairing the live error while only the pre-existing error remains emits no announcement.
+    let repaired_live = snapshot_with_diagnostics(vec![whole_file_error_diagnostic(
+        &config_file,
+        "ignored because it is not valid JSONC: expected value",
+    )]);
+    land(
+        &mut rt,
+        server(ManagedEvent::SettingsSnapshot(repaired_live.clone())),
+    );
+    rt.frame(0.0);
+    let tree = rt.accessibility_json();
+    assert_eq!(
+        announced_words(&tree).as_deref(),
+        Some(live_spoken.as_str()),
+        "repairing the live error must not re-announce the surviving pre-existing error"
+    );
+
+    // A reconnect that genuinely abbreviates the diagnostic's home path (`alice/...` -> `~/...`) while keeping the
+    // exact same structured diagnostic updates visible text without triggering any announcement.
+    let displayed_before_reconnect = text_of(&rt, &file_error_key(0));
+    assert!(
+        !displayed_before_reconnect.starts_with('~'),
+        "initial path should be unabbreviated before home arrives: {displayed_before_reconnect}"
+    );
+    let reconnected_health = shaman_protocol::Health::new(
+        shaman_protocol::ServerIdentity {
+            instance_id: uuid::Uuid::nil(),
+            pid: 2,
+            protocol_version: shaman_protocol::PROTOCOL_VERSION,
+            build_identity: "shaman-build-v1:test".to_owned(),
+        },
+        shaman_protocol::LifecycleState::Ready,
+    )
+    .with_onboarded(true)
+    .with_workspace_paths(shaman_protocol::WorkspacePaths {
+        home: Some(test_home_dir().to_string_lossy().into_owned()),
+        ..Default::default()
+    });
+    land(&mut rt, server(ManagedEvent::Connected(reconnected_health)));
+    land(
+        &mut rt,
+        server(ManagedEvent::SettingsSnapshot(repaired_live)),
+    );
+    rt.frame(0.0);
+    let displayed_after_reconnect = text_of(&rt, &file_error_key(0));
+    assert_ne!(
+        displayed_before_reconnect, displayed_after_reconnect,
+        "reconnect with matching home directory must actually change displayed path abbreviation"
+    );
+    assert!(
+        displayed_after_reconnect.starts_with('~'),
+        "abbreviated label should start with ~: {displayed_after_reconnect}"
+    );
+    assert_eq!(
+        announced_words(&rt.accessibility_json()).as_deref(),
+        Some(live_spoken.as_str()),
+        "path abbreviation change on reconnect must not trigger an assertive announcement"
+    );
+}
+
+#[test]
+fn whole_file_error_banner_overflow_stays_bounded_and_keyboard_scrollable_in_short_and_narrow_windows()
+ {
+    let (mut rt, _replies) = attached_window(Platform::Mac);
+    let config_file = test_config_file("shaman.jsonc");
+    let many_errors: Vec<_> = (0..8)
+        .map(|i| {
+            whole_file_error_diagnostic(
+                &config_file,
+                format!(
+                    "ignored error #{i}: unexpected token while parsing deeply nested configuration object"
+                ),
+            )
+        })
+        .collect();
+    land(
+        &mut rt,
+        server(ManagedEvent::SettingsSnapshot(snapshot_with_diagnostics(
+            many_errors,
+        ))),
+    );
+    rt.update(|window, tx| {
+        window.viewport = [960.0, 360.0];
+        window.open_settings(tx);
+    });
+    settled(&mut rt);
+
+    // 1. Short wide General (960 × 360) with 8 errors keeps positive row list height and makes the overflowing
+    // banner pane keyboard-focusable and scrollable via PageDown.
+    assert!(
+        rect(&rt, SETTINGS_LIST_KEY).h > 100.0,
+        "General list must keep positive room beneath a tall error banner: {:?}",
+        rect(&rt, SETTINGS_LIST_KEY)
+    );
+    let banner_box = rect(&rt, SETTINGS_FILE_ERRORS_SCROLL_KEY);
+    assert!(
+        rect(&rt, &file_error_key(7)).bottom() > banner_box.bottom() + 1.0,
+        "8th error should overflow the capped banner viewport before scrolling"
+    );
+    let shift = Mods {
+        shift: true,
+        ..BARE
+    };
+    send_key(&mut rt, Key::Tab, shift);
+    send_key(&mut rt, Key::Tab, shift);
+    assert_eq!(
+        focused(&rt).as_deref(),
+        Some(SETTINGS_FILE_ERRORS_SCROLL_KEY),
+        "overflowing alert banner scroll pane must join keyboard Tab order"
+    );
+    let tree = rt.accessibility_json();
+    let scroll_node = a11y_node(&tree, SETTINGS_FILE_ERRORS_SCROLL_KEY)
+        .expect("alert banner scroll region in a11y tree");
+    assert_eq!(scroll_node["role"], "region");
+    assert_eq!(scroll_node["name"], FILE_ERROR_HEADING);
+    for _ in 0..6 {
+        send_key(&mut rt, Key::PageDown, BARE);
+    }
+    let last_after = rect(&rt, &file_error_key(7));
+    assert!(
+        last_after.bottom() <= banner_box.bottom() + 1.0 && last_after.y >= banner_box.y - 1.0,
+        "keyboard PageDown on the focused alert scroll pane must bring overflowing error into view: {last_after:?} vs {banner_box:?}"
+    );
+
+    // 2. Short wide Providers (960 × 360) keeps a usable Providers list viewport (> 40 pt) beneath 8 errors.
+    rt.update(|window, tx| window.show_settings_group(SettingGroup::Providers, false, tx));
+    settled(&mut rt);
+    assert!(
+        rect(&rt, providers::LIST_KEY).h > 40.0,
+        "Providers list viewport must keep positive room beneath a tall error banner in a short window: {:?}",
+        rect(&rt, providers::LIST_KEY)
+    );
+
+    // 3. Very short narrow Providers (640 × 320, <= 330 pt high) keeps the banner visible even with a single long
+    // wrapped diagnostic, and bases keyboard reachability on actual laid-out overflow (not error count).
+    let long_single_error = whole_file_error_diagnostic(
+        &config_file,
+        "ignored because the deeply nested configuration object contains an unexpected trailing comma and malformed comment block across multiple lines of user settings that wraps far beyond the narrow banner viewport",
+    );
+    land(
+        &mut rt,
+        server(ManagedEvent::SettingsSnapshot(snapshot_with_diagnostics(
+            vec![long_single_error],
+        ))),
+    );
+    rt.update(|window, _| {
+        window.layout_width = 640.0;
+        window.viewport = [640.0, 320.0];
+    });
+    settled(&mut rt);
+    let narrow_banner_box = rect(&rt, SETTINGS_FILE_ERRORS_SCROLL_KEY);
+    assert!(
+        find(&rt, SETTINGS_FILE_ERRORS_KEY).is_some() && narrow_banner_box.h >= 40.0,
+        "Providers error banner must remain visible at 640 × 320: {narrow_banner_box:?}"
+    );
+    assert!(
+        rect(&rt, &file_error_key(0)).bottom() > narrow_banner_box.bottom() + 1.0,
+        "single long wrapped error must actually overflow the narrow 640 × 320 banner viewport"
+    );
+    let mut reached_narrow_banner = false;
+    for _ in 0..10 {
+        send_key(&mut rt, Key::Tab, BARE);
+        if focused(&rt).as_deref() == Some(SETTINGS_FILE_ERRORS_SCROLL_KEY) {
+            reached_narrow_banner = true;
+            break;
+        }
+    }
+    assert!(
+        reached_narrow_banner,
+        "single wrapped overflowing error must make the banner scroll pane keyboard-focusable"
+    );
+    for _ in 0..6 {
+        send_key(&mut rt, Key::PageDown, BARE);
+    }
+    let wrapped_after = rect(&rt, &file_error_key(0));
+    assert!(
+        wrapped_after.bottom() <= narrow_banner_box.bottom() + 1.0,
+        "keyboard PageDown must scroll the wrapped single error's tail into view: {wrapped_after:?} vs {narrow_banner_box:?}"
+    );
+}
+
+#[test]
+fn per_key_inline_diagnostics_show_distinct_tones_rail_dots_and_a11y_descriptions() {
+    use crate::testing::pose;
+
+    let mut rt = Opening::new().open().rt;
+    pose(&mut rt, "settings-diagnostics");
+
+    // Named scene poses the whole-file error banner and an expanded metadata disclosure alongside per-key strips.
+    assert!(find(&rt, SETTINGS_FILE_ERRORS_KEY).is_some());
+    assert!(text_of(&rt, &file_error_key(0)).contains("not valid JSONC"));
+    assert!(find(&rt, &row_disclosure_key("sidebar.rowDensity")).is_some());
+    assert!(find(&rt, &row_copy_key("sidebar.rowDensity")).is_some());
+
+    // Inline strips render on both affected General rows (including `updates.mode`).
+    let warn_key = row_diagnostic_key("updates.mode", 0);
+    let next_key = row_diagnostic_key("sidebar.rowDensity", 0);
+    let warn_el = element(&rt, &warn_key);
+    let next_el = element(&rt, &next_key);
+    let warn_text = text_of(&rt, &warn_key);
+    let next_text = text_of(&rt, &next_key);
+    assert!(
+        warn_text.starts_with("~") && warn_text.contains("ignored because its value is not one of"),
+        "expected home-shortened formatted warning diagnostic: {warn_text}"
+    );
+    assert!(
+        next_text.starts_with("~")
+            && next_text.contains("changed outside Shaman; takes effect at the next start"),
+        "expected home-shortened formatted AtNextStart diagnostic: {next_text}"
+    );
+    assert_ne!(
+        warn_el.fill, next_el.fill,
+        "Warning and AtNextStart inline strips must use distinct visual tones"
+    );
+
+    // Category rail shows diagnostic dots for General (Warning beats AtNextStart) and Appearance (AtNextStart),
+    // and none for Transcript.
+    let general_dot = element(&rt, &nav_dot_key(SettingGroup::General));
+    let appearance_dot = element(&rt, &nav_dot_key(SettingGroup::Appearance));
+    assert_ne!(
+        general_dot.fill, appearance_dot.fill,
+        "General (Warning) and Appearance (AtNextStart) rail dots must use distinct tones"
+    );
+    assert!(find(&rt, &nav_dot_key(SettingGroup::Transcript)).is_none());
+
+    // Narrow pill strip (< 760pt) also renders the diagnostic dots.
+    rt.update(|window, _| window.settings.preview_width = Some(660.0));
+    rt.frame(0.0);
+    assert!(find(&rt, &nav_dot_key(SettingGroup::General)).is_some());
+    assert!(find(&rt, &nav_dot_key(SettingGroup::Appearance)).is_some());
+
+    // Row accessible descriptions include active per-key diagnostic text.
+    let tree = rt.accessibility_json();
+    let updates_row = a11y_node(&tree, &row_key("updates.mode")).expect("updates.mode row");
+    assert!(
+        updates_row["description"]
+            .as_str()
+            .is_some_and(|d| d.contains("ignored because its value is not one of")),
+        "updates.mode a11y description must include active diagnostic: {:?}",
+        updates_row["description"]
+    );
+    let density_row = a11y_node(&tree, &row_key("sidebar.rowDensity")).expect("rowDensity row");
+    assert!(
+        density_row["description"]
+            .as_str()
+            .is_some_and(|d| d.contains("takes effect at the next start")),
+        "sidebar.rowDensity a11y description must include active diagnostic: {:?}",
+        density_row["description"]
+    );
+}
+
+/// Opens Settings on macOS with `sidebar.rowDensity` pinned in `shaman.jsonc` and returns the runtime, recorded OS
+/// clipboard sink, and formatted label for that Config Document.
+fn open_settings_with_pinned_row_density() -> (
+    Runtime<Window>,
+    Replies<Desktop>,
+    crate::os::Recorded,
+    String,
+) {
+    let open = Opening::new().open();
+    let mut rt = open.rt;
+    let recorded = open.recorded;
+    rt.update(|window, _| window.platform = Platform::Mac);
+    let replies = running(&mut rt);
+    land(&mut rt, answered());
+
+    let config_file = test_config_file("shaman.jsonc");
+    let expected_label = local_workspace_paths(&rt.state).label(&config_file);
+    let mut snap = SettingsSnapshot::default();
+    snap.settings.sidebar.row_density = SidebarRowDensity::Balanced;
+    snap.pinned
+        .insert("sidebar.rowDensity".to_owned(), config_file);
+    land(&mut rt, server(ManagedEvent::SettingsSnapshot(snap)));
+    settled(&mut rt);
+
+    rt.update(|window, tx| window.open_settings(tx));
+    rt.frame(0.0);
+    (rt, replies, recorded, expected_label)
+}
+
+#[test]
+fn metadata_disclosure_wording_optimistic_pin_a11y_and_close_clears_state() {
+    let (mut rt, _replies, _recorded, expected_label) = open_settings_with_pinned_row_density();
+
+    // Row 0 is `updates.mode`. Initially disclosures are collapsed.
+    assert_eq!(focused(&rt).as_deref(), Some("settings-row-updates.mode"));
+    assert!(find(&rt, &row_disclosure_key("updates.mode")).is_none());
+    let tree = rt.accessibility_json();
+    let updates_row = a11y_node(&tree, &row_key("updates.mode")).expect("updates.mode row");
+    assert!(!a11y_states(updates_row).contains(&"expanded"));
+    assert!(
+        updates_row["description"]
+            .as_str()
+            .is_some_and(|d| !d.contains("details expanded"))
+    );
+
+    // Pressing bare `i` expands `updates.mode`'s metadata disclosure (unpinned, Server scope, ReadOnly sidekicks).
+    send_char(&mut rt, 'i', BARE);
+    assert!(find(&rt, &row_disclosure_key("updates.mode")).is_some());
+    let updates_disc_text = text_of(&rt, &row_disclosure_key("updates.mode"));
+    assert!(
+        updates_disc_text.contains("updates.mode"),
+        "{updates_disc_text}"
+    );
+    assert!(
+        updates_disc_text.contains("Built-in default"),
+        "{updates_disc_text}"
+    );
+    assert!(
+        updates_disc_text.contains("Default: Auto"),
+        "{updates_disc_text}"
+    );
+    assert!(
+        updates_disc_text.contains("Applies: on the server"),
+        "{updates_disc_text}"
+    );
+    assert!(
+        updates_disc_text
+            .contains("Sidekicks: read only, since whether Shaman keeps itself up to date"),
+        "{updates_disc_text}"
+    );
+
+    // Optimistic first pin of an unpinned row shows `"Saving pin…"` until the Server's snapshot names its document.
+    send_key(&mut rt, Key::Right, BARE);
+    assert!(
+        text_of(&rt, &row_disclosure_key("updates.mode")).contains("Saving pin…"),
+        "optimistic first pin must not show incomplete 'Pinned' before document path lands"
+    );
+
+    // Row a11y description and expanded state reflect the open disclosure.
+    let tree = rt.accessibility_json();
+    let updates_row = a11y_node(&tree, &row_key("updates.mode")).expect("updates.mode row");
+    assert!(a11y_states(updates_row).contains(&"expanded"));
+    assert!(
+        updates_row["description"]
+            .as_str()
+            .is_some_and(|d| d.contains("details expanded")),
+        "expanded row description must include expanded state: {:?}",
+        updates_row["description"]
+    );
+
+    // Verify `sidebar.rowDensity`'s real accessibility node exposes its role, name, discoverable `i` shortcut, and
+    // collapsed state while keeping the pointer-only `i` icon hidden inside the leaf row (#1015 §8.2).
+    scroll_list_to(&mut rt, &row_key("sidebar.rowDensity"));
+    let tree = rt.accessibility_json();
+    let density_before =
+        a11y_node(&tree, &row_key("sidebar.rowDensity")).expect("sidebar.rowDensity in a11y tree");
+    assert_eq!(density_before["role"], "list-box-option");
+    assert_eq!(density_before["name"], "Sidebar row density");
+    assert_eq!(
+        density_before["shortcut"],
+        format_chord(Platform::Mac, DETAILS_TOGGLE_CHORD)
+    );
+    assert!(!a11y_states(density_before).contains(&"expanded"));
+    assert!(
+        a11y_node(&tree, &row_info_key("sidebar.rowDensity")).is_none(),
+        "pointer-only `i` icon stays hidden inside the leaf row"
+    );
+    let info_toggle = element(&rt, &row_info_key("sidebar.rowDensity"));
+    assert_eq!(info_toggle.role, "button");
+    assert_eq!(
+        info_toggle.label.as_deref(),
+        Some("Details for Sidebar row density")
+    );
+    press(&mut rt, &row_info_key("sidebar.rowDensity"));
+    let tree = rt.accessibility_json();
+    let density_after =
+        a11y_node(&tree, &row_key("sidebar.rowDensity")).expect("sidebar.rowDensity in a11y tree");
+    assert!(
+        a11y_states(density_after).contains(&"expanded"),
+        "pressing the info toggle exposes expanded state on the row's a11y node"
+    );
+    assert!(
+        find(&rt, &row_disclosure_key("updates.mode")).is_some(),
+        "first row disclosure stays open independently"
+    );
+    assert!(find(&rt, &row_disclosure_key("sidebar.rowDensity")).is_some());
+    let density_disc_text = text_of(&rt, &row_disclosure_key("sidebar.rowDensity"));
+    assert!(
+        density_disc_text.contains("sidebar.rowDensity"),
+        "{density_disc_text}"
+    );
+    assert!(
+        density_disc_text.contains(&format!("Pinned in {expected_label}")),
+        "{density_disc_text}"
+    );
+    assert!(
+        density_disc_text.contains("Default: Detailed"),
+        "{density_disc_text}"
+    );
+    assert!(
+        density_disc_text.contains("Applies: in the desktop app alone"),
+        "{density_disc_text}"
+    );
+    assert!(
+        density_disc_text.contains("Sidekicks: read and change"),
+        "{density_disc_text}"
+    );
+
+    // Check Switch default formatting ("On" / "Off") and Hidden sidekick phrasing on `serving.enabled` in Orchestration.
+    rt.update(|window, tx| window.show_settings_group(SettingGroup::Orchestration, false, tx));
+    rt.frame(0.0);
+    scroll_list_to(&mut rt, &row_key("serving.enabled"));
+    press(&mut rt, &row_info_key("serving.enabled"));
+    let serving_disc_text = text_of(&rt, &row_disclosure_key("serving.enabled"));
+    assert!(
+        serving_disc_text.contains("Default: Off"),
+        "{serving_disc_text}"
+    );
+    assert!(
+        serving_disc_text.contains("Sidekicks: hidden from them"),
+        "{serving_disc_text}"
+    );
+
+    // Closing and reopening Settings clears all expanded disclosures.
+    rt.update(|window, tx| window.close_settings(tx));
+    rt.frame(0.0);
+    rt.update(|window, tx| window.open_settings(tx));
+    rt.frame(0.0);
+    assert!(find(&rt, &row_disclosure_key("updates.mode")).is_none());
+    assert!(find(&rt, &row_disclosure_key("sidebar.rowDensity")).is_none());
+}
+
+#[test]
+fn metadata_disclosure_tab_order_copy_and_selection_preservation() {
+    let (mut rt, _replies, recorded, _expected_label) = open_settings_with_pinned_row_density();
+
+    // Expand both row 0 (`updates.mode`) via `i` and row 2 (`sidebar.rowDensity`) via pointer, leaving row 2 selected.
+    send_char(&mut rt, 'i', BARE);
+    scroll_list_to(&mut rt, &row_key("sidebar.rowDensity"));
+    press(&mut rt, &row_info_key("sidebar.rowDensity"));
+
+    // The full #1015 §8.2 Tab cycle (`Close` <-> rail <-> `Check now` <-> selected row <-> expanded `Copy` buttons)
+    // must hold in both forward and backward directions with macOS Keyboard Navigation (Full Keyboard Access) both
+    // OFF and ON — never letting row 0's `Copy` precede row 2 or skipping required stops.
+    let shift = Mods {
+        shift: true,
+        ..BARE
+    };
+    let density_idx = rt.state.settings.selected_row(SettingGroup::General);
+    for fka in [false, true] {
+        rt.set_full_keyboard_access(fka);
+        rt.frame(0.0);
+        assert_eq!(
+            focused(&rt).as_deref(),
+            Some("settings-row-sidebar.rowDensity"),
+            "fka={fka}: starts on selected row"
+        );
+        for expected in [
+            "settings-update-check",
+            "settings-nav-general",
+            SETTINGS_CLOSE_KEY,
+            "settings-copy-key-sidebar.rowDensity",
+            "settings-copy-key-updates.mode",
+            "settings-row-sidebar.rowDensity",
+        ] {
+            send_key(&mut rt, Key::Tab, shift);
+            assert_eq!(
+                focused(&rt).as_deref(),
+                Some(expected),
+                "fka={fka}: Shift+Tab stop mismatch"
+            );
+        }
+        for expected in [
+            "settings-copy-key-updates.mode",
+            "settings-copy-key-sidebar.rowDensity",
+            SETTINGS_CLOSE_KEY,
+            "settings-nav-general",
+            "settings-update-check",
+            "settings-row-sidebar.rowDensity",
+        ] {
+            send_key(&mut rt, Key::Tab, BARE);
+            assert_eq!(
+                focused(&rt).as_deref(),
+                Some(expected),
+                "fka={fka}: Tab stop mismatch"
+            );
+        }
+    }
+
+    // Activate `Copy` on `updates.mode` (row 0) via keyboard while `sidebar.rowDensity` (row 2) is selected: copies
+    // `updates.mode` without altering the remembered listbox selection (`Shift+Tab` returns to `sidebar.rowDensity`).
+    send_key(&mut rt, Key::Tab, BARE);
+    assert_eq!(
+        focused(&rt).as_deref(),
+        Some("settings-copy-key-updates.mode")
+    );
+    send_key(&mut rt, Key::Enter, BARE);
+    assert_eq!(*recorded.copied.borrow(), vec!["updates.mode".to_owned()]);
+    assert_eq!(
+        rt.state.settings.selected_row(SettingGroup::General),
+        density_idx,
+        "activating another row's Copy button must not alter the remembered listbox selection"
+    );
+    send_key(&mut rt, Key::Tab, shift);
+    assert_eq!(
+        focused(&rt).as_deref(),
+        Some("settings-row-sidebar.rowDensity"),
+        "returning to the listbox after copying another row's key lands on the still-selected row"
+    );
+
+    // Tab to `sidebar.rowDensity`'s `Copy` button; verify its a11y role & name, activate via Return, and check polite
+    // announcement.
+    send_key(&mut rt, Key::Tab, BARE);
+    send_key(&mut rt, Key::Tab, BARE);
+    assert_eq!(
+        focused(&rt).as_deref(),
+        Some("settings-copy-key-sidebar.rowDensity")
+    );
+    let tree = rt.accessibility_json();
+    let copy_node =
+        a11y_node(&tree, &row_copy_key("sidebar.rowDensity")).expect("Copy button in a11y tree");
+    assert_eq!(copy_node["role"], "button");
+    assert_eq!(copy_node["name"], "Copy sidebar.rowDensity");
+
+    send_key(&mut rt, Key::Enter, BARE);
+    assert_eq!(
+        *recorded.copied.borrow(),
+        vec!["updates.mode".to_owned(), "sidebar.rowDensity".to_owned()]
+    );
+    let tree = rt.accessibility_json();
+    assert_eq!(
+        announced_words(&tree).as_deref(),
+        Some("Copied sidebar.rowDensity")
+    );
+    assert!(a11y_states(a11y_announcer(&tree)).contains(&"live-polite"));
+
+    // Pointer-clicking `Copy` on `updates.mode` also copies its key without changing the selected row.
+    scroll_list_to(&mut rt, &row_copy_key("updates.mode"));
+    press(&mut rt, &row_copy_key("updates.mode"));
+    assert_eq!(
+        *recorded.copied.borrow(),
+        vec![
+            "updates.mode".to_owned(),
+            "sidebar.rowDensity".to_owned(),
+            "updates.mode".to_owned()
+        ]
+    );
+    assert_eq!(
+        rt.state.settings.selected_row(SettingGroup::General),
+        density_idx
+    );
+    assert_eq!(
+        announced_words(&rt.accessibility_json()).as_deref(),
+        Some("Copied updates.mode")
+    );
 }

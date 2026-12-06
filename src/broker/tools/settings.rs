@@ -54,9 +54,7 @@ use crate::{
         settings::{SCHEMA, SettingGroup},
     },
     server::operations::SettingChanged,
-    settings::{
-        self, AcpProviderEntry, ServerSide, SettingsMutationError, SidekickAccess, SidekickSetting,
-    },
+    settings::{self, AcpProviderEntry, SettingsMutationError, SidekickAccess, SidekickSetting},
 };
 
 /// What a Sidekick may and may not do with Settings, in the one sentence the
@@ -371,7 +369,7 @@ fn nearest_keys(key: &str) -> Vec<&'static str> {
     let reach = 2.max(wanted.chars().count() / 5);
     let mut near = SCHEMA
         .iter()
-        .filter(|descriptor| descriptor.sidekick() != SidekickAccess::Hidden)
+        .filter(|descriptor| descriptor.sidekick != SidekickAccess::Hidden)
         .filter_map(|descriptor| {
             let candidate = descriptor.key.to_lowercase();
             let last = candidate.rsplit('.').next().unwrap_or(&candidate);
@@ -623,6 +621,7 @@ mod tests {
     use crate::{
         protocol::{AppearanceMode, EffectiveSettings},
         server::operations::ServingNotAdopted,
+        settings::ServerSide,
     };
 
     fn arguments(arguments: Value) -> Map<String, Value> {
@@ -663,7 +662,7 @@ mod tests {
         let listed = listed_keys(&listing);
         for descriptor in SCHEMA {
             let description = named(descriptor.key, "nothing was described");
-            if descriptor.sidekick() == SidekickAccess::Hidden {
+            if descriptor.sidekick == SidekickAccess::Hidden {
                 assert!(!listed.contains(&descriptor.key), "{}", descriptor.key);
                 let Err(refusal) = description else {
                     panic!("{} is hidden, so it is refused", descriptor.key);
@@ -711,7 +710,7 @@ mod tests {
                     &descriptor.value(&EffectiveSettings::default()),
                     false,
                     descriptor.expected().as_str(),
-                    descriptor.sidekick() == SidekickAccess::ReadAndChange,
+                    descriptor.sidekick == SidekickAccess::ReadAndChange,
                 ),
                 "{} is described in the schema's own words",
                 descriptor.key
@@ -731,11 +730,11 @@ mod tests {
     fn every_setting_a_sidekick_may_change_is_pinned_by_what_it_accepts_and_no_other_is() {
         for descriptor in SCHEMA {
             let Ok(found) = named(descriptor.key, "nothing was changed") else {
-                assert_eq!(descriptor.sidekick(), SidekickAccess::Hidden);
+                assert_eq!(descriptor.sidekick, SidekickAccess::Hidden);
                 continue;
             };
             let default = descriptor.value(&EffectiveSettings::default());
-            match descriptor.sidekick() {
+            match descriptor.sidekick {
                 SidekickAccess::ReadAndChange => {
                     assert_eq!(pin(&found, None), Ok(descriptor.reset.clone()));
                     assert_eq!(

@@ -60,7 +60,10 @@ fn action(window: &Window, kit: &Kit) -> Option<El> {
                 .control_size(ControlSize::Small)
                 .on_press(Window::open_update_sheet)
                 .build(kit)
-                .key("settings-update-review"),
+                .key("settings-update-review")
+                .tab_index(crate::settings::MAIN_TAB_INDEX)
+                // Keep the sheet's header action in Tab order even when macOS Keyboard Navigation is off.
+                .on_key(|_: &mut Window, _, _| false),
         );
     }
     let (words, handler, key): (&'static str, fn(&mut Window), &str) =
@@ -93,7 +96,10 @@ fn action(window: &Window, kit: &Kit) -> Option<El> {
             })
             .on_press(handler)
             .build(kit)
-            .key(key),
+            .key(key)
+            .tab_index(crate::settings::MAIN_TAB_INDEX)
+            // Keep the sheet's header action in Tab order even when macOS Keyboard Navigation is off.
+            .on_key(|_: &mut Window, _, _| false),
     )
 }
 

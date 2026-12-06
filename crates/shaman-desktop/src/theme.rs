@@ -13,10 +13,10 @@
 
 use rune::{Color, oklch};
 use rune_kit::syntax::SyntaxTheme;
-use rune_kit::{Kit, MarkdownStyle};
+use rune_kit::{Kit, MarkdownStyle, StateColors};
 use shaman_client_model::status::StatusRole;
 use shaman_client_model::transcript::RunColour;
-use shaman_protocol::AppearanceMode;
+use shaman_protocol::{AppearanceMode, SettingsDiagnosticSeverity};
 
 /// A form of a theme: light or dark.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -285,6 +285,16 @@ pub(crate) fn role(kit: &Kit, role: StatusRole) -> Color {
         StatusRole::Warning => c.warning.icon,
         StatusRole::Error => c.danger.icon,
         StatusRole::Success => c.success.icon,
+    }
+}
+
+/// The palette tone for a Config Document diagnostic severity, shared by settings rail dots and inline row strips.
+pub(crate) fn diagnostic_tone(kit: &Kit, severity: SettingsDiagnosticSeverity) -> &StateColors {
+    let c = &kit.c;
+    match severity {
+        SettingsDiagnosticSeverity::Warning => &c.warning,
+        SettingsDiagnosticSeverity::AtNextStart => &c.info,
+        SettingsDiagnosticSeverity::Error => &c.danger,
     }
 }
 

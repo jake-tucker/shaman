@@ -400,18 +400,20 @@ fn a_settings_snapshot_is_the_whole_truth_and_hands_back_its_diagnostics() {
 
     let mut model = model();
     assert!(!model.settings_received());
+    assert!(model.settings_diagnostics().is_empty());
 
     let mut snapshot = SettingsSnapshot::default();
     snapshot.settings.transcript.groups = GroupPosture::Off;
     snapshot
         .pinned
         .insert("transcript.groups".to_owned(), root().join("settings.toml"));
-    snapshot.diagnostics.push(SettingsDiagnostic {
+    let expected_diagnostic = SettingsDiagnostic {
         severity: SettingsDiagnosticSeverity::Warning,
         file: root().join("settings.toml"),
         key: None,
         message: "unknown key".to_owned(),
-    });
+    };
+    snapshot.diagnostics.push(expected_diagnostic.clone());
 
     let (diagnostics, _) = model.take_settings(snapshot);
 
@@ -425,14 +427,26 @@ fn a_settings_snapshot_is_the_whole_truth_and_hands_back_its_diagnostics() {
         Some(root().join("settings.toml").as_path())
     );
     assert_eq!(model.pinned_document("appearance.mode"), None);
-    assert_eq!(diagnostics.len(), 1);
+    assert_eq!(diagnostics, vec![expected_diagnostic.clone()]);
+    assert_eq!(
+        model.settings_diagnostics(),
+        std::slice::from_ref(&expected_diagnostic)
+    );
+    // Reattaching (run ending and reconnecting before the fresh snapshot lands)
+    // retains the last known diagnostics until the Server pushes a replacement.
+    model.note_run_ended();
+    assert_eq!(
+        model.settings_diagnostics(),
+        std::slice::from_ref(&expected_diagnostic)
+    );
 
-    // The next snapshot replaces the last whole, pins and all.
+    // The next snapshot replaces the last whole, pins and diagnostics included.
     model.take_settings(SettingsSnapshot::default());
     assert_ne!(model.settings().transcript.groups, GroupPosture::Off);
     assert!(model.pinned_settings().is_empty());
     assert!(!model.is_pinned("transcript.groups"));
     assert_eq!(model.pinned_document("transcript.groups"), None);
+    assert!(model.settings_diagnostics().is_empty());
 }
 
 #[test]

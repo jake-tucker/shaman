@@ -1478,6 +1478,11 @@ pub(crate) const SCENES: &[Scene] = &[
     ("settings-narrow", |w| {
         pose_settings_view(w, Some(520.0));
     }),
+    // The settings view with a whole-file Config Document error banner, both per-key inline diagnostic tones
+    // (Warning and AtNextStart), rail diagnostic dots, and an expanded metadata disclosure.
+    ("settings-diagnostics", |w| {
+        pose_settings_diagnostics(w);
+    }),
     // The settings view's Providers group, `920×680 pt`: every kind of Provider listed, an ACP Registry install with an
     // update offered selected.
     ("settings-providers", |w| {
@@ -4211,6 +4216,82 @@ fn pose_settings_view(w: &mut Window, preview_width: Option<f32>) {
     }));
     w.settings.preview_width = preview_width;
     w.settings.pose_open();
+}
+
+/// The settings view open on `General` with a whole-file Config Document error banner, both per-key inline diagnostic
+/// tones (`Warning` on `updates.mode`, `AtNextStart` on `sidebar.rowDensity`, plus an `AtNextStart` diagnostic on
+/// `appearance.mode` for a second rail dot), and an expanded `i` metadata disclosure on `sidebar.rowDensity`.
+fn pose_settings_diagnostics(w: &mut Window) {
+    working(w, Platform::current());
+    let home = fixtures::workspace()
+        .parent()
+        .map(PathBuf::from)
+        .unwrap_or_else(fixtures::workspace);
+    let paths = shaman_protocol::WorkspacePaths {
+        home: Some(home.to_string_lossy().into_owned()),
+        ..shaman_protocol::WorkspacePaths::default()
+    };
+    let health = shaman_protocol::Health::new(
+        shaman_protocol::ServerIdentity {
+            instance_id: shaman_protocol::SessionId::new().as_uuid(),
+            pid: 1,
+            protocol_version: shaman_protocol::PROTOCOL_VERSION,
+            build_identity: "shaman-build-v1:test".to_owned(),
+        },
+        shaman_protocol::LifecycleState::Ready,
+    )
+    .with_onboarded(true)
+    .with_workspace_paths(paths);
+    let _ = w.model.apply(ClientEvent::Lifecycle {
+        event: Box::new(shaman_client_model::events::ManagedEvent::Connected(health)),
+        moment: std::time::Instant::now(),
+    });
+    let config_file = home.join(".config").join("shaman").join("shaman.jsonc");
+    let _ = w.model.apply(fixtures::settings_snapshot_event(|snapshot| {
+        snapshot.settings.sidebar.row_density = SidebarRowDensity::Balanced;
+        snapshot.pinned.insert(
+            shaman_protocol::settings::keys::SIDEBAR_ROW_DENSITY.to_owned(),
+            config_file.clone(),
+        );
+        snapshot
+            .diagnostics
+            .push(shaman_protocol::SettingsDiagnostic {
+                severity: shaman_protocol::SettingsDiagnosticSeverity::Error,
+                file: config_file.clone(),
+                key: None,
+                message: "ignored because it is not valid JSONC: unexpected token at line 14"
+                    .to_owned(),
+            });
+        snapshot
+            .diagnostics
+            .push(shaman_protocol::SettingsDiagnostic {
+                severity: shaman_protocol::SettingsDiagnosticSeverity::Warning,
+                file: config_file.clone(),
+                key: Some(shaman_protocol::settings::keys::UPDATES_MODE.to_owned()),
+                message:
+                    "ignored because its value is not one of \"auto\", \"check_only\", or \"off\""
+                        .to_owned(),
+            });
+        snapshot
+            .diagnostics
+            .push(shaman_protocol::SettingsDiagnostic {
+                severity: shaman_protocol::SettingsDiagnosticSeverity::AtNextStart,
+                file: config_file.clone(),
+                key: Some(shaman_protocol::settings::keys::SIDEBAR_ROW_DENSITY.to_owned()),
+                message: "changed outside Shaman; takes effect at the next start".to_owned(),
+            });
+        snapshot
+            .diagnostics
+            .push(shaman_protocol::SettingsDiagnostic {
+                severity: shaman_protocol::SettingsDiagnosticSeverity::AtNextStart,
+                file: config_file,
+                key: Some(shaman_protocol::settings::keys::APPEARANCE_MODE.to_owned()),
+                message: "changed outside Shaman; takes effect at the next start".to_owned(),
+            });
+    }));
+    w.settings.pose_open();
+    w.settings
+        .expand_info(shaman_protocol::settings::keys::SIDEBAR_ROW_DENSITY);
 }
 
 /// The settings view open on its Providers tab over a working Session, as though the fixtures' inventory had been

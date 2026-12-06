@@ -273,11 +273,9 @@ impl ModelNotices {
     /// Takes the configuration diagnostics from a freshly pushed
     /// effective-settings snapshot.
     pub(crate) fn receive_settings_diagnostics(&mut self, diagnostics: &[SettingsDiagnostic]) {
-        let (at_next_start, found): (Vec<_>, Vec<_>) = diagnostics
-            .iter()
-            .partition(|diagnostic| diagnostic.severity == SettingsDiagnosticSeverity::AtNextStart);
+        let partitioned = crate::settings::partition_at_next_start(diagnostics);
 
-        match summarize_startup_diagnostics(&found) {
+        match summarize_startup_diagnostics(&partitioned.immediate) {
             Some((severity, summary)) => {
                 self.raise(ModelNotice {
                     kind: NoticeKind::SettingsDiagnostics,
@@ -290,7 +288,7 @@ impl ModelNotices {
             None => self.withdraw_kind(&NoticeKind::SettingsDiagnostics),
         }
 
-        match summarize_at_next_start(&at_next_start) {
+        match summarize_at_next_start(&partitioned.at_next_start) {
             Some((keys, summary)) => {
                 self.raise(ModelNotice {
                     kind: NoticeKind::DocumentDiffers,

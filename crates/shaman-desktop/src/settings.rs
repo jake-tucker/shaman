@@ -12,7 +12,7 @@
 //! `Reset`, and rail pinned counts from `ClientModel`'s retained pinned Config Document map, and applies or resets
 //! changes through the same Server administration call the TUI's settings panel makes.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 
 use rune::{
     Cursor, El, Icon, Key as RuneKey, KeyEvent, LiveRegion, Orientation, ScrollSpec, TextStyle, Tx,
@@ -26,11 +26,15 @@ use shaman_client_model::{
     chord::{Chord, Key as ModelKey, Modifiers},
     client::ClientModel,
     commands::SemanticCommandId,
-    settings::{PANEL_GROUPS, group_descriptors, group_pinned_count, panel_group_index},
+    settings::{
+        PANEL_GROUPS, diagnostics_for_keys, format_diagnostic, group_badge_summary,
+        group_descriptors, panel_group_index, whole_file_errors,
+    },
 };
 use shaman_client_runtime::RuntimeRequest;
 use shaman_protocol::{
-    ClientKind, EffectiveSettings, SettingMutation,
+    ClientKind, EffectiveSettings, Outlook, SettingMutation, SettingsDiagnostic,
+    SettingsDiagnosticSeverity, WorkspacePaths,
     settings::{SCHEMA, SettingChoice, SettingDescriptor, SettingGroup, SettingValues},
 };
 
@@ -85,10 +89,34 @@ pub(crate) const SETTINGS_LIST_KEY: &str = "settings-list";
 pub(crate) const SETTINGS_ROWS_KEY: &str = "settings-rows";
 pub(crate) const SETTINGS_FOOT_KEY: &str = "settings-foot";
 pub(crate) const SETTINGS_BACK_KEY: &str = "settings-back";
+pub(crate) const SETTINGS_FILE_ERRORS_KEY: &str = "settings-file-errors";
+pub(crate) const SETTINGS_FILE_ERRORS_SCROLL_KEY: &str = "settings-file-errors-scroll";
+
+/// Positive `tab_index` shared by primary non-Providers controls (`Close`, category rail, alert banner scroll pane,
+/// Software update card action, and Setting rows) so expanded disclosure `Copy` buttons (default `tab_index(0)`)
+/// always follow the settings `listbox` stop rather than preceding a lower selected row.
+pub(crate) const MAIN_TAB_INDEX: i32 = 1;
+
+const ROW_KEY_PREFIX: &str = "settings-row-";
+const ROW_COPY_KEY_PREFIX: &str = "settings-copy-key-";
+
+/// Row-local chord toggling the focused Setting row's inline metadata disclosure. Like `SettingsReset` (`⌘D`/`Ctrl+D`)
+/// and `SettingsTabNext`/`SettingsTabPrevious` (`Ctrl+Tab`), it stays `window: None` in the command catalog so bare
+/// `i` never intercepts typing outside a focused Setting row, and is matched/formatted through `chords.rs`.
+const DETAILS_TOGGLE_CHORD: Chord = Chord::plain('i');
 
 /// Fixed heights of the sheet's header and the Providers footer, in points.
 pub(crate) const HEADER_HEIGHT: f32 = 52.0;
 pub(crate) const FOOTER_HEIGHT: f32 = 48.0;
+
+/// Reserved height bounds for the whole-file error banner above the Providers split pane.
+const PROVIDERS_FILE_ERROR_BANNER_BASE: f32 = 52.0;
+const PROVIDERS_FILE_ERROR_LINE_HEIGHT: f32 = 20.0;
+const PROVIDERS_FILE_ERROR_BANNER_MIN: f32 = 44.0;
+const PROVIDERS_FILE_ERROR_BANNER_MAX: f32 = 140.0;
+/// Minimum body height preserved for Providers beneath the whole-file error banner so the list viewport stays usable
+/// above its 80 pt actions footer even in a short window.
+const PROVIDERS_BODY_MIN_HEIGHT: f32 = 136.0;
 
 /// The Sidebar foot's gear icon, drawn with 1pt strokes matching Rune's built-in shell icons.
 pub(crate) static GEAR_ICON: Icon = Icon {
@@ -97,14 +125,38 @@ pub(crate) static GEAR_ICON: Icon = Icon {
     body: r#"<circle cx="8" cy="8" r="2.25" stroke="currentColor" stroke-width="1" fill="none"/><circle cx="8" cy="8" r="4.75" stroke="currentColor" stroke-width="1" fill="none"/><path d="M8 1.75v1.5M8 12.75v1.5M1.75 8h1.5M12.75 8h1.5M3.58 3.58l1.06 1.06M11.36 11.36l1.06 1.06M12.42 3.58l-1.06 1.06M4.64 11.36l-1.06 1.06" stroke="currentColor" stroke-width="1" stroke-linecap="round"/>"#,
 };
 
+/// Info circle icon (16pt view) for the per-row metadata disclosure toggle.
+static INFO_ICON: Icon = Icon {
+    name: "shaman-settings-info",
+    view: 16.0,
+    body: r#"<circle cx="8" cy="8" r="5.75" stroke="currentColor" stroke-width="1.2" fill="none"/><path d="M8 7.25v3.5" stroke="currentColor" stroke-width="1.25" stroke-linecap="round"/><circle cx="8" cy="5.1" r="0.7" fill="currentColor"/>"#,
+};
+
+/// Copy icon (16pt view) for copying a Setting's Config Document key.
+static COPY_ICON: Icon = Icon {
+    name: "shaman-settings-copy",
+    view: 16.0,
+    body: r#"<rect x="5.5" y="5.5" width="7.5" height="7.5" rx="1.5" stroke="currentColor" stroke-width="1.15" fill="none"/><path d="M10.5 5.5V4a1.5 1.5 0 0 0-1.5-1.5H4A1.5 1.5 0 0 0 2.5 4v5A1.5 1.5 0 0 0 4 10.5h1.5" stroke="currentColor" stroke-width="1.15" fill="none"/>"#,
+};
+
 /// Element key for a group's rail item or narrow pill.
 pub(crate) fn nav_key(group: SettingGroup) -> String {
     format!("settings-nav-{}", group.name())
 }
 
+/// Element key for a group's diagnostic indicator dot in the rail or narrow pill strip.
+pub(crate) fn nav_dot_key(group: SettingGroup) -> String {
+    format!("settings-nav-dot-{}", group.name())
+}
+
 /// Element key for a group's pinned count badge in the rail or narrow pill strip.
 pub(crate) fn nav_count_key(group: SettingGroup) -> String {
     format!("settings-nav-count-{}", group.name())
+}
+
+/// Element key for one formatted whole-file Config Document error line inside [`SETTINGS_FILE_ERRORS_KEY`].
+pub(crate) fn file_error_key(index: usize) -> String {
+    format!("settings-file-error-{index}")
 }
 
 /// Element key for a group heading in the settings content area.
@@ -114,7 +166,7 @@ pub(crate) fn group_key(group: SettingGroup) -> String {
 
 /// Element key for a Setting's row (its single accessible item).
 pub(crate) fn row_key(setting_key: &str) -> String {
-    format!("settings-row-{setting_key}")
+    format!("{ROW_KEY_PREFIX}{setting_key}")
 }
 
 /// Element key for the pinned indicator dot before a row's label.
@@ -125,6 +177,26 @@ pub(crate) fn row_dot_key(setting_key: &str) -> String {
 /// Element key for a row's label text.
 pub(crate) fn row_label_key(setting_key: &str) -> String {
     format!("settings-label-{setting_key}")
+}
+
+/// Element key for a row's `i` metadata disclosure toggle button.
+pub(crate) fn row_info_key(setting_key: &str) -> String {
+    format!("settings-info-{setting_key}")
+}
+
+/// Element key for a row's expanded inline metadata disclosure block.
+pub(crate) fn row_disclosure_key(setting_key: &str) -> String {
+    format!("settings-disclosure-{setting_key}")
+}
+
+/// Element key for the `Copy` button inside a row's expanded metadata disclosure.
+pub(crate) fn row_copy_key(setting_key: &str) -> String {
+    format!("{ROW_COPY_KEY_PREFIX}{setting_key}")
+}
+
+/// Element key for an inline per-key diagnostic strip inside a Setting row.
+pub(crate) fn row_diagnostic_key(setting_key: &str, index: usize) -> String {
+    format!("settings-diag-{setting_key}-{index}")
 }
 
 /// Element key for a row's description text.
@@ -297,6 +369,15 @@ pub(crate) struct SettingsView {
     pub(crate) providers: providers::ProvidersView,
     /// Per-group selected row index while the sheet stays open (reset to `0` on close/reopen).
     selected_by_group: [usize; PANEL_GROUPS.len()],
+    /// Setting keys whose inline `i` metadata disclosure is currently expanded (cleared when Settings closes).
+    expanded_info: HashSet<&'static str>,
+    /// Structured whole-file error list from the latest snapshot while Settings is open, used to detect live arrivals
+    /// independently of path-abbreviation changes on reconnect.
+    last_file_errors: Vec<SettingsDiagnostic>,
+    /// Laid-out viewport and wrapped content heights of the whole-file error banner scroll pane, used to gate
+    /// keyboard focusability on actual overflow rather than a line-count estimate.
+    file_error_viewport_h: f32,
+    file_error_content_h: f32,
     next_request_id: u64,
     pending: HashMap<&'static str, PendingEdit>,
     errors: HashMap<&'static str, &'static str>,
@@ -314,6 +395,10 @@ impl Default for SettingsView {
             group: SettingGroup::General,
             providers: providers::ProvidersView::default(),
             selected_by_group: [0; PANEL_GROUPS.len()],
+            expanded_info: HashSet::new(),
+            last_file_errors: Vec::new(),
+            file_error_viewport_h: 0.0,
+            file_error_content_h: 0.0,
             next_request_id: 1,
             pending: HashMap::new(),
             errors: HashMap::new(),
@@ -329,6 +414,17 @@ impl SettingsView {
         self.open
     }
 
+    /// Whether the inline metadata disclosure for `key` is currently expanded.
+    pub(crate) fn is_info_expanded(&self, key: &str) -> bool {
+        self.expanded_info.contains(key)
+    }
+
+    /// Expands the inline metadata disclosure for `key` (used by debug scenes and tests).
+    #[cfg(any(debug_assertions, test))]
+    pub(crate) fn expand_info(&mut self, key: &'static str) {
+        self.expanded_info.insert(key);
+    }
+
     /// The remembered selected row index for `group`.
     pub(crate) fn selected_row(&self, group: SettingGroup) -> usize {
         self.selected_by_group[panel_group_index(group)]
@@ -342,6 +438,16 @@ impl SettingsView {
     fn reset_navigation(&mut self) {
         self.group = SettingGroup::General;
         self.selected_by_group = [0; PANEL_GROUPS.len()];
+        self.expanded_info.clear();
+        self.last_file_errors.clear();
+        self.file_error_viewport_h = 0.0;
+        self.file_error_content_h = 0.0;
+    }
+
+    /// Whether the whole-file Config Document error banner's wrapped content currently overflows its scroll viewport.
+    fn file_error_banner_overflowing(&self) -> bool {
+        self.file_error_viewport_h > 0.0
+            && self.file_error_content_h > self.file_error_viewport_h + 1.0
     }
 
     /// Replaces the schema table the view lists from, for tests verifying schema-driven row and control selection.
@@ -577,13 +683,105 @@ fn accessible_value(
     }
 }
 
-/// Accessible description for a row: the Setting's own description, plus `", pinned"` where pinned.
-fn accessible_description(descriptor: &SettingDescriptor, pinned: bool) -> String {
+/// Accessible description for a row: the Setting's own description, plus `", pinned"` where pinned,
+/// `", details expanded"` when its inline metadata disclosure is open, and any active per-key diagnostics.
+fn accessible_description(
+    descriptor: &SettingDescriptor,
+    pinned: bool,
+    diagnostics: &[&str],
+    info_expanded: bool,
+) -> String {
+    let mut parts: Vec<&str> = Vec::with_capacity(3 + diagnostics.len());
+    parts.push(descriptor.description);
     if pinned {
-        format!("{}, pinned", descriptor.description)
-    } else {
-        descriptor.description.to_owned()
+        parts.push("pinned");
     }
+    if info_expanded {
+        parts.push("details expanded");
+    }
+    parts.extend_from_slice(diagnostics);
+    parts.join(", ")
+}
+
+/// Human-formatted built-in default value for a Setting's metadata disclosure.
+fn default_value_words(descriptor: &SettingDescriptor) -> String {
+    if let Some(choices) = fixed_choices(descriptor)
+        && let ControlKind::Switch { on_index, .. } = control_kind(choices)
+    {
+        return if default_choice_index(descriptor) == on_index {
+            "On".to_owned()
+        } else {
+            "Off".to_owned()
+        };
+    }
+    if let Some(choice) = descriptor.default_choice() {
+        return choice_words(choice);
+    }
+    descriptor
+        .default_spelling()
+        .map(|spelling| spelling.into_owned())
+        .unwrap_or_else(|| "None".to_owned())
+}
+
+/// Path facts for this machine's Server (which always owns Settings, regardless of active Outlook).
+fn local_workspace_paths(window: &Window) -> WorkspacePaths {
+    window
+        .model
+        .checkouts_and_paths()
+        .paths_for(&Outlook::Local)
+        .unwrap_or_default()
+}
+
+/// Heading shared by the whole-file Config Document error banner and its live-region announcements.
+const FILE_ERROR_HEADING: &str = "Config file could not be loaded";
+
+/// Formats whole-file Config Document errors in `diagnostics` using `paths`.
+fn format_whole_file_errors(
+    diagnostics: &[SettingsDiagnostic],
+    paths: &WorkspacePaths,
+) -> Vec<String> {
+    whole_file_errors(diagnostics)
+        .into_iter()
+        .map(|diagnostic| format_diagnostic(diagnostic, paths))
+        .collect()
+}
+
+/// Structured whole-file Config Document errors currently reported by the local Server.
+fn owned_whole_file_errors(window: &Window) -> Vec<SettingsDiagnostic> {
+    whole_file_errors(window.model.settings_diagnostics())
+        .into_iter()
+        .cloned()
+        .collect()
+}
+
+/// Entries in `current` not matched one-for-one by `baseline`, preserving `current`'s order.
+fn multiset_diff<'a>(
+    current: &[&'a SettingsDiagnostic],
+    baseline: &[SettingsDiagnostic],
+) -> Vec<&'a SettingsDiagnostic> {
+    let mut remaining: Vec<&SettingsDiagnostic> = baseline.iter().collect();
+    current
+        .iter()
+        .copied()
+        .filter(|entry| {
+            if let Some(pos) = remaining.iter().position(|old| *old == *entry) {
+                remaining.swap_remove(pos);
+                false
+            } else {
+                true
+            }
+        })
+        .collect()
+}
+
+/// Spoken announcement for one or more formatted whole-file Config Document errors.
+fn file_error_announcement<S: AsRef<str>>(errors: &[S]) -> String {
+    let joined = errors
+        .iter()
+        .map(AsRef::as_ref)
+        .collect::<Vec<_>>()
+        .join("; ");
+    format!("{FILE_ERROR_HEADING}. {joined}")
 }
 
 impl Window {
@@ -603,6 +801,12 @@ impl Window {
         self.sidebar.search.focused = false;
         self.settings.open = true;
         self.settings.reset_navigation();
+        self.settings.last_file_errors = owned_whole_file_errors(self);
+        if !self.settings.last_file_errors.is_empty() {
+            let paths = local_workspace_paths(self);
+            let formatted = format_whole_file_errors(&self.settings.last_file_errors, &paths);
+            tx.announce(file_error_announcement(&formatted), LiveRegion::Polite);
+        }
         self.settings.errors.clear();
         self.settings.providers.shut();
         self.synced_surface = None;
@@ -695,20 +899,56 @@ impl Window {
 
     /// Answers the settings view's semantic commands of its own: cycling groups (`SettingsTabNext` /
     /// `SettingsTabPrevious`, wrapping across all 7 `PANEL_GROUPS` and suppressed inside Providers subviews or removal
-    /// confirmation) and the Providers group's commands. Answers whether `command` did anything.
+    /// confirmation), toggling a row's inline metadata disclosure (`SettingsRowDetailsToggle`), copying a row's Config
+    /// Document key (`SettingsRowKeyCopy`), and the Providers group's commands. Answers whether `command` did anything.
     pub(crate) fn run_settings_command(&mut self, command: SemanticCommandId, tx: &mut Tx) -> bool {
-        let step = match command {
-            SemanticCommandId::SettingsTabPrevious => PANEL_GROUPS.len() - 1,
-            SemanticCommandId::SettingsTabNext => 1,
-            _ => return self.run_providers_command(command, tx),
-        };
-        if !self.settings.open || self.group_cycling_suppressed() {
+        match command {
+            SemanticCommandId::SettingsTabPrevious | SemanticCommandId::SettingsTabNext => {
+                if !self.settings.open || self.group_cycling_suppressed() {
+                    return false;
+                }
+                let step = match command {
+                    SemanticCommandId::SettingsTabPrevious => PANEL_GROUPS.len() - 1,
+                    SemanticCommandId::SettingsTabNext => 1,
+                    _ => unreachable!(),
+                };
+                let current = panel_group_index(self.settings.group);
+                let next = PANEL_GROUPS[(current + step) % PANEL_GROUPS.len()];
+                self.show_settings_group(next, true, tx);
+                true
+            }
+            SemanticCommandId::SettingsRowDetailsToggle | SemanticCommandId::SettingsRowKeyCopy => {
+                let Some(descriptor) = self.selected_setting_descriptor() else {
+                    return false;
+                };
+                self.run_settings_row_command(command, descriptor.key, tx)
+            }
+            _ => self.run_providers_command(command, tx),
+        }
+    }
+
+    /// Runs a row-scoped settings semantic command (`SettingsRowDetailsToggle` / `SettingsRowKeyCopy`) against an
+    /// explicit `key` without altering the remembered listbox selection.
+    pub(crate) fn run_settings_row_command(
+        &mut self,
+        command: SemanticCommandId,
+        key: &'static str,
+        tx: &mut Tx,
+    ) -> bool {
+        if !self.settings.open || self.settings.group == SettingGroup::Providers {
             return false;
         }
-        let current = panel_group_index(self.settings.group);
-        let next = PANEL_GROUPS[(current + step) % PANEL_GROUPS.len()];
-        self.show_settings_group(next, true, tx);
-        true
+        match command {
+            SemanticCommandId::SettingsRowDetailsToggle => {
+                self.toggle_setting_info(key);
+                true
+            }
+            SemanticCommandId::SettingsRowKeyCopy => {
+                self.copy_setting_key(key, tx);
+                true
+            }
+            _ => false,
+        }
     }
 
     /// Moves the active group's selection to `row_index`, focuses that row, and keeps it in view.
@@ -910,6 +1150,57 @@ impl Window {
             tx.announce(SAVE_FAILED_MESSAGE, LiveRegion::Assertive);
         }
     }
+
+    /// Reconciles live whole-file Config Document errors when a fresh Settings snapshot lands while the sheet is open,
+    /// comparing borrowed diagnostics before cloning and announcing only newly arrived structured errors assertively.
+    pub(crate) fn sync_live_file_errors(&mut self, tx: &mut Tx) {
+        if !self.settings.open {
+            return;
+        }
+        let current = whole_file_errors(self.model.settings_diagnostics());
+        if current.len() == self.settings.last_file_errors.len()
+            && current
+                .iter()
+                .zip(&self.settings.last_file_errors)
+                .all(|(a, b)| *a == b)
+        {
+            return;
+        }
+        let newly_arrived = multiset_diff(&current, &self.settings.last_file_errors);
+        if !newly_arrived.is_empty() {
+            let paths = local_workspace_paths(self);
+            let formatted: Vec<String> = newly_arrived
+                .into_iter()
+                .map(|diagnostic| format_diagnostic(diagnostic, &paths))
+                .collect();
+            tx.announce(file_error_announcement(&formatted), LiveRegion::Assertive);
+        }
+        self.settings.last_file_errors = current.into_iter().cloned().collect();
+        if self.settings.last_file_errors.is_empty() {
+            self.settings.file_error_viewport_h = 0.0;
+            self.settings.file_error_content_h = 0.0;
+        }
+    }
+
+    /// Toggles the inline `i` metadata disclosure for `key` independently of other rows.
+    pub(crate) fn toggle_setting_info(&mut self, key: &'static str) {
+        if !self.settings.expanded_info.remove(key) {
+            self.settings.expanded_info.insert(key);
+        }
+    }
+
+    /// Returns the currently selected Setting descriptor in the active non-Providers group, if any.
+    fn selected_setting_descriptor(&self) -> Option<&'static SettingDescriptor> {
+        let rows = group_rows(self.settings.schema, self.settings.group);
+        let selected = self.settings.selected_row(self.settings.group);
+        rows.get(selected).copied()
+    }
+
+    /// Copies a Setting's Config Document key via the desktop clipboard service and announces `"Copied <key>"` politely.
+    pub(crate) fn copy_setting_key(&mut self, key: &'static str, tx: &mut Tx) {
+        self.services.clipboard.copy(tx, key.to_owned());
+        tx.announce(format!("Copied {key}"), LiveRegion::Polite);
+    }
 }
 
 /// Sheet-level key preview: `Esc` and `⌘,` / `Ctrl+,` shut the sheet, `Ctrl+Tab` / `Ctrl+Shift+Tab` cycle groups
@@ -951,7 +1242,11 @@ fn sheet_key_preview(window: &mut Window, ev: &KeyEvent, tx: &mut Tx) -> bool {
         return true;
     }
     if ev.key == RuneKey::Enter && bare(ev.mods) {
-        if tx.focus_within(SETTINGS_RAIL_KEY) {
+        if tx.focus_within(SETTINGS_RAIL_KEY)
+            || tx
+                .focused()
+                .is_some_and(|key| key.starts_with(ROW_COPY_KEY_PREFIX))
+        {
             return false;
         }
         // Return does nothing on the close button or Fixed rows (spec E12).
@@ -1004,9 +1299,15 @@ fn rail_key(window: &mut Window, ev: &KeyEvent, tx: &mut Tx) -> bool {
     }
 }
 
-/// List-level key handler, active only while a Setting row inside the list holds focus (not while the close button or
-/// category rail holds focus).
+/// List-level key handler, active only while a Setting row inside the list holds focus (not while the close button,
+/// category rail, or an expanded disclosure `Copy` button holds focus).
 fn list_key(window: &mut Window, ev: &KeyEvent, tx: &mut Tx) -> bool {
+    if tx
+        .focused()
+        .is_some_and(|key| !key.starts_with(ROW_KEY_PREFIX))
+    {
+        return false;
+    }
     let selected = window.settings.selected_row(window.settings.group);
     if let Some(step) = list_step(window.platform, ev) {
         window.move_setting_row(step, tx);
@@ -1015,6 +1316,12 @@ fn list_key(window: &mut Window, ev: &KeyEvent, tx: &mut Tx) -> bool {
     if matches_chord(window.platform, ev, Chord::primary('d')) {
         if !tx.key_repeat() {
             window.reset_setting(selected);
+        }
+        return true;
+    }
+    if matches_chord(window.platform, ev, DETAILS_TOGGLE_CHORD) {
+        if !tx.key_repeat() {
+            let _ = window.run_settings_command(SemanticCommandId::SettingsRowDetailsToggle, tx);
         }
         return true;
     }
@@ -1078,7 +1385,7 @@ pub(crate) fn view(window: &Window, kit: &Kit, layer: &mut Vec<El>) {
     let sheet_height = available_height.min(SHEET_MAX_HEIGHT);
 
     let esc_hint = format_chord(window.platform, bare_chord(ModelKey::Esc));
-    let close_button = IconButton::new(kit.glyph.close)
+    let mut close_button = IconButton::new(kit.glyph.close)
         .variant(IconButtonVariant::Ghost)
         .control_size(ControlSize::Regular)
         .label("Close")
@@ -1087,7 +1394,12 @@ pub(crate) fn view(window: &Window, kit: &Kit, layer: &mut Vec<El>) {
         .size(22.0, 22.0)
         .help(tooltip_with_chord("Close", &esc_hint))
         .shortcut_hint(esc_hint)
-        .on_press_tx(Window::close_settings);
+        .on_press_tx(Window::close_settings)
+        // Keep the sheet's Close button in Tab order even when macOS Keyboard Navigation is off.
+        .on_key(|_: &mut Window, _, _| false);
+    if window.settings.group != SettingGroup::Providers {
+        close_button = close_button.tab_index(MAIN_TAB_INDEX);
+    }
 
     let in_subview = window.in_providers_subview();
     let header = if in_subview {
@@ -1105,9 +1417,28 @@ pub(crate) fn view(window: &Window, kit: &Kit, layer: &mut Vec<El>) {
         (inner_height - PILL_STRIP_HEIGHT).max(0.0)
     };
 
+    let local_paths = local_workspace_paths(window);
+    let file_errors = format_whole_file_errors(window.model.settings_diagnostics(), &local_paths);
+
     let content = if window.settings.group == SettingGroup::Providers {
+        let banner_reserve = if !file_errors.is_empty() {
+            let estimated = PROVIDERS_FILE_ERROR_BANNER_BASE
+                + file_errors.len() as f32 * PROVIDERS_FILE_ERROR_LINE_HEIGHT;
+            let desired = window.settings.file_error_content_h.max(estimated);
+            let max_banner = (content_height * 0.35).min(PROVIDERS_FILE_ERROR_BANNER_MAX);
+            // Prefer keeping `PROVIDERS_BODY_MIN_HEIGHT` above the footer (drawn by `providers::footer` in Detail
+            // and by `manual::body` inside the ManualForm subview), falling back to the 44 pt banner floor in very
+            // short viewports so active config errors never disappear.
+            let target_cap = (content_height - FOOTER_HEIGHT - PROVIDERS_BODY_MIN_HEIGHT)
+                .max(PROVIDERS_FILE_ERROR_BANNER_MIN)
+                .min(max_banner);
+            desired.min(target_cap)
+        } else {
+            0.0
+        };
+        let providers_height = (content_height - banner_reserve).max(0.0);
         let geometry = providers::Geometry {
-            body_height: (content_height - FOOTER_HEIGHT).max(0.0),
+            body_height: (providers_height - FOOTER_HEIGHT).max(0.0),
             narrow: sheet_width < providers::TWO_COLUMN_FLOOR,
         };
         let mut pane = col()
@@ -1115,14 +1446,30 @@ pub(crate) fn view(window: &Window, kit: &Kit, layer: &mut Vec<El>) {
             .shrink()
             .min_w(0.0)
             .h(content_height)
-            .min_h(0.0)
-            .child(providers::body(window, kit, geometry));
+            .min_h(0.0);
+        if !file_errors.is_empty() {
+            pane = pane.child(whole_file_error_banner_pane(
+                window,
+                &file_errors,
+                BannerPaneSizing::Fixed(banner_reserve),
+                false,
+                kit,
+            ));
+        }
+        pane = pane.child(providers::body(window, kit, geometry));
         if !in_subview {
             pane = pane.child(providers::footer(window, kit));
         }
         pane
     } else {
-        group_content(window, content_height, stacked, kit)
+        group_content(
+            window,
+            content_height,
+            stacked,
+            &file_errors,
+            &local_paths,
+            kit,
+        )
     };
 
     let body = if in_subview {
@@ -1209,14 +1556,19 @@ fn header(kit: &Kit, close_button: El) -> El {
         .child(close_button)
 }
 
-/// Count of pinned Settings in `group` for desktop, reconciled with optimistic in-flight edits.
-fn rail_pinned_count(window: &Window, group: SettingGroup) -> usize {
+/// Summary of pinned Settings and per-key diagnostics in `group` for desktop, reconciled with optimistic in-flight
+/// edits.
+fn rail_group_summary(
+    window: &Window,
+    group: SettingGroup,
+) -> shaman_client_model::settings::GroupBadgeSummary {
     let pinned_keys = window.settings.effective_pinned_keys(&window.model);
-    group_pinned_count(
+    group_badge_summary(
         window.settings.schema,
         group,
         ClientKind::Desktop,
         pinned_keys,
+        window.model.settings_diagnostics(),
     )
 }
 
@@ -1230,7 +1582,7 @@ fn category_nav_item(
 ) -> El {
     let c = &kit.c;
     let selected = group == window.settings.group;
-    let pinned_count = rail_pinned_count(window, group);
+    let summary = rail_group_summary(window, group);
     let label_font = match (horizontal, selected) {
         (false, true) => kit.ty.ui_medium,
         (false, false) => kit.ty.ui,
@@ -1244,6 +1596,21 @@ fn category_nav_item(
     });
     if !horizontal {
         label = label.truncate().grow(1.0).min_w(0.0);
+    }
+
+    let mut desc_parts = Vec::new();
+    if summary.pinned_count > 0 {
+        desc_parts.push(format!("{} pinned", summary.pinned_count));
+    }
+    if let Some(severity) = summary.diagnostic {
+        desc_parts.push(
+            match severity {
+                SettingsDiagnosticSeverity::Error => "has config error",
+                SettingsDiagnosticSeverity::Warning => "has warning",
+                SettingsDiagnosticSeverity::AtNextStart => "takes effect at next start",
+            }
+            .to_owned(),
+        );
     }
 
     let mut item = row()
@@ -1261,10 +1628,15 @@ fn category_nav_item(
         .on_press_tx(move |window: &mut Window, tx: &mut Tx| {
             window.show_settings_group(group, false, tx);
         })
+        // Keep the roving category rail/pill tab stop in Tab order even when macOS Keyboard Navigation is off.
+        .on_key(|_: &mut Window, _, _| false)
         .center_y()
         .cursor(Cursor::Pointer)
         .hover_fill(c.hover)
         .child(label);
+    if window.settings.group != SettingGroup::Providers {
+        item = item.tab_index(MAIN_TAB_INDEX);
+    }
 
     item = if horizontal {
         item.px(10.0).py(6.0).gap(5.0).radius(6.0)
@@ -1279,14 +1651,30 @@ fn category_nav_item(
     if selected {
         item = item.fill(c.layer_02);
     }
-    if pinned_count > 0 {
-        item = item.description(format!("{pinned_count} pinned")).child(
-            text(pinned_count.to_string())
-                .key(nav_count_key(group))
-                .font(kit.ty.small)
-                .color(c.text_faint)
-                .a11y_hidden(),
-        );
+    if !desc_parts.is_empty() {
+        item = item.description(desc_parts.join(", "));
+    }
+
+    if summary.diagnostic.is_some() || summary.pinned_count > 0 {
+        let mut badges = row().center_y().gap(5.0).a11y_hidden();
+        if let Some(severity) = summary.diagnostic {
+            let tone = crate::theme::diagnostic_tone(kit, severity);
+            badges = badges.child(
+                el().key(nav_dot_key(group))
+                    .size(6.0, 6.0)
+                    .radius(3.0)
+                    .fill(tone.icon),
+            );
+        }
+        if summary.pinned_count > 0 {
+            badges = badges.child(
+                text(summary.pinned_count.to_string())
+                    .key(nav_count_key(group))
+                    .font(kit.ty.small)
+                    .color(c.text_faint),
+            );
+        }
+        item = item.child(badges);
     }
     item
 }
@@ -1345,8 +1733,121 @@ fn horizontal_pill_strip(window: &Window, kit: &Kit) -> El {
     strip
 }
 
-/// Renders the scrollable content pane for any non-Providers group.
-fn group_content(window: &Window, content_height: f32, stacked: bool, kit: &Kit) -> El {
+/// Vertical sizing rule for the scrollable whole-file Config Document error banner pane above the active group body.
+enum BannerPaneSizing {
+    /// Fixed reserved height above the Providers split pane.
+    Fixed(f32),
+    /// Bounded max height above a scrollable non-Providers group pane.
+    Max(f32),
+}
+
+/// Bounded scrollable wrapper holding the whole-file Config Document error alert banner above the active group's
+/// scroll body (`#1015 §4.1`). Measures actual laid-out viewport and wrapped content heights via `on_layout_tx` so
+/// it joins keyboard Tab order only when its content actually overflows — preserving `#1015 §8.2` Tab order when it
+/// fits while guaranteeing keyboard scrolling for both many errors and single long wrapped messages.
+fn whole_file_error_banner_pane(
+    window: &Window,
+    errors: &[String],
+    sizing: BannerPaneSizing,
+    in_main_tab_order: bool,
+    kit: &Kit,
+) -> El {
+    let overflowing = window.settings.file_error_banner_overflowing();
+    let mut pane = col()
+        .key(SETTINGS_FILE_ERRORS_SCROLL_KEY)
+        .role("region")
+        .label(FILE_ERROR_HEADING)
+        .w_full()
+        .min_h(0.0)
+        .scroll(ScrollSpec {
+            stick_bottom: false,
+        })
+        .on_layout_tx(|window: &mut Window, [_, _, _, h], tx: &mut Tx| {
+            let was = window.settings.file_error_banner_overflowing();
+            window.settings.file_error_viewport_h = h;
+            if window.settings.file_error_banner_overflowing() == was {
+                tx.live_only();
+            }
+        });
+    pane = match sizing {
+        BannerPaneSizing::Fixed(height) => pane.h(height),
+        BannerPaneSizing::Max(max_height) => pane.shrink().max_h(max_height),
+    };
+    if overflowing {
+        pane = pane
+            .focusable(true)
+            // Owning its keyboard keeps an overflowing banner scroll pane reachable via Tab (and scrollable via
+            // Up/Down/PageUp/PageDown/Home/End/Space) even when macOS Keyboard Navigation is off.
+            .on_key(|_: &mut Window, _, _| false);
+        if in_main_tab_order {
+            pane = pane.tab_index(MAIN_TAB_INDEX);
+        }
+    }
+    let inner = col()
+        .w_full()
+        .px(12.0)
+        .pt(10.0)
+        .pb(4.0)
+        .on_layout_tx(|window: &mut Window, [_, _, _, h], tx: &mut Tx| {
+            let was = window.settings.file_error_banner_overflowing();
+            let prev = window.settings.file_error_content_h;
+            window.settings.file_error_content_h = h;
+            let resized_providers =
+                window.settings.group == SettingGroup::Providers && (prev - h).abs() > 0.5;
+            if !resized_providers && window.settings.file_error_banner_overflowing() == was {
+                tx.live_only();
+            }
+        })
+        .child(whole_file_error_banner(errors, kit));
+    pane.child(inner)
+}
+
+/// Error-toned alert banner listing every whole-file Config Document parse/load error while it persists.
+///
+/// Live announcements are driven exclusively through `tx.announce` (`LiveRegion::Polite` on open,
+/// `LiveRegion::Assertive` on newly arrived structured errors), so the visible `role("alert")` banner explicitly sets
+/// `LiveRegion::Off` to prevent duplicate announcements or re-announcements on partial repair / path re-abbreviation.
+fn whole_file_error_banner(errors: &[String], kit: &Kit) -> El {
+    let c = &kit.c;
+    let mut lines = col().grow(1.0).min_w(0.0).gap(2.0).child(
+        text(FILE_ERROR_HEADING)
+            .font(kit.ty.small_medium)
+            .color(c.danger.fg),
+    );
+    for (index, line) in errors.iter().enumerate() {
+        lines = lines.child(
+            text(line.clone())
+                .key(file_error_key(index))
+                .font(kit.ty.small)
+                .color(c.danger.fg)
+                .wrap_anywhere(),
+        );
+    }
+    row()
+        .key(SETTINGS_FILE_ERRORS_KEY)
+        .role("alert")
+        .label(FILE_ERROR_HEADING)
+        .description(errors.join("; "))
+        .live_region(LiveRegion::Off)
+        .w_full()
+        .px(12.0)
+        .py(9.0)
+        .gap(10.0)
+        .radius(8.0)
+        .fill(c.danger.bg)
+        .border(1.0, c.danger.border)
+        .child(lines)
+}
+
+/// Renders the scrollable content pane for any non-Providers group, headed by the whole-file error banner when active.
+fn group_content(
+    window: &Window,
+    content_height: f32,
+    stacked: bool,
+    file_errors: &[String],
+    paths: &WorkspacePaths,
+    kit: &Kit,
+) -> El {
     let c = &kit.c;
     let group = window.settings.group;
     let rows = group_rows(window.settings.schema, group);
@@ -1355,10 +1856,10 @@ fn group_content(window: &Window, content_height: f32, stacked: bool, kit: &Kit)
 
     let mut scroll = col()
         .key(SETTINGS_LIST_KEY)
+        .w_full()
         .grow(1.0)
         .shrink()
         .min_w(0.0)
-        .h(content_height)
         .min_h(0.0)
         .scroll(ScrollSpec {
             stick_bottom: false,
@@ -1395,10 +1896,30 @@ fn group_content(window: &Window, content_height: f32, stacked: bool, kit: &Kit)
         &rows,
         has_update_card,
         stacked,
+        paths,
         kit,
     ));
 
-    scroll
+    let mut pane = col()
+        .grow(1.0)
+        .shrink()
+        .min_w(0.0)
+        .h(content_height)
+        .min_h(0.0);
+    if !file_errors.is_empty() {
+        let banner_max_h = (content_height * 0.35).clamp(
+            PROVIDERS_FILE_ERROR_BANNER_MIN,
+            PROVIDERS_FILE_ERROR_BANNER_MAX,
+        );
+        pane = pane.child(whole_file_error_banner_pane(
+            window,
+            file_errors,
+            BannerPaneSizing::Max(banner_max_h),
+            true,
+            kit,
+        ));
+    }
+    pane.child(scroll)
 }
 
 /// Renders the active non-Providers group's rows inside a single roving `listbox` `focus_group`.
@@ -1408,6 +1929,7 @@ fn group_rows_view(
     rows: &[&'static SettingDescriptor],
     has_update_card: bool,
     stacked: bool,
+    paths: &WorkspacePaths,
     kit: &Kit,
 ) -> El {
     let total_rows = rows.len();
@@ -1437,7 +1959,7 @@ fn group_rows_view(
             selected: row_idx == selected,
             stacked,
         };
-        let row_el = setting_row(window, descriptor, placement, kit);
+        let row_el = setting_row(window, descriptor, placement, paths, kit);
         if has_update_card && row_idx == 0 {
             rows_col = rows_col.child(crate::update::card::mode_slot(row_el, kit));
         } else {
@@ -1458,11 +1980,14 @@ pub(crate) struct RowPlacement {
 }
 
 /// Draws one Setting row: a single accessible item whose inner controls are inert (not Tab stops) and hidden from the
-/// accessibility tree, wrapped in pointer targets so mouse interaction works directly.
+/// accessibility tree, wrapped in pointer targets so mouse interaction works directly. Inline per-key diagnostics
+/// render always visible beneath the control/error area, and the optional `i` inline metadata disclosure expands
+/// stacked inside the row with a Tab-reachable `Copy` button.
 pub(crate) fn setting_row(
     window: &Window,
     descriptor: &'static SettingDescriptor,
     placement: RowPlacement,
+    paths: &WorkspacePaths,
     kit: &Kit,
 ) -> El {
     let RowPlacement {
@@ -1480,8 +2005,18 @@ pub(crate) fn setting_row(
         .displayed_choice_index(descriptor, window.model.settings());
     let pinned = window.settings.row_is_pinned(descriptor.key, &window.model);
     let error = window.settings.errors.get(descriptor.key).copied();
+    let info_open = window.settings.is_info_expanded(descriptor.key);
+    let row_diagnostics: Vec<(SettingsDiagnosticSeverity, String)> =
+        diagnostics_for_keys(window.model.settings_diagnostics(), &[descriptor.key])
+            .into_iter()
+            .map(|diagnostic| (diagnostic.severity, format_diagnostic(diagnostic, paths)))
+            .collect();
+    let diag_texts: Vec<&str> = row_diagnostics
+        .iter()
+        .map(|(_, message)| message.as_str())
+        .collect();
     let value_words = accessible_value(kind, choices, current_index);
-    let description_words = accessible_description(descriptor, pinned);
+    let description_words = accessible_description(descriptor, pinned, &diag_texts, info_open);
 
     let mut label_line = row().center_y().gap(6.0);
     if pinned {
@@ -1492,12 +2027,37 @@ pub(crate) fn setting_row(
                 .fill(c.bg_accent),
         );
     }
-    label_line = label_line.child(
-        text(descriptor.label)
-            .key(row_label_key(descriptor.key))
-            .font(kit.ty.ui_medium)
-            .color(c.text_base),
-    );
+    let info_hint = format_chord(window.platform, DETAILS_TOGGLE_CHORD);
+    let mut info_button = el()
+        .key(row_info_key(descriptor.key))
+        .role("button")
+        .label(format!("Details for {}", descriptor.label))
+        .px(3.0)
+        .py(2.0)
+        .radius(4.0)
+        .cursor(Cursor::Pointer)
+        .hover_fill(c.hover)
+        .help(tooltip_with_chord("Show setting details", &info_hint))
+        .on_background_press_tx(move |window: &mut Window, tx: &mut Tx| {
+            window.focus_setting_row(row_idx, false, tx);
+            let _ = window.run_settings_command(SemanticCommandId::SettingsRowDetailsToggle, tx);
+        })
+        .child(rune::icon(&INFO_ICON, 13.0).color(if info_open {
+            c.text_base
+        } else {
+            c.text_faint
+        }));
+    if info_open {
+        info_button = info_button.fill(c.layer_02);
+    }
+    label_line = label_line
+        .child(
+            text(descriptor.label)
+                .key(row_label_key(descriptor.key))
+                .font(kit.ty.ui_medium)
+                .color(c.text_base),
+        )
+        .child(info_button);
 
     let text_block = col().gap(2.0).min_w(0.0).child(label_line).child(
         text(descriptor.description)
@@ -1647,8 +2207,11 @@ pub(crate) fn setting_row(
         .label(descriptor.label)
         .a11y_value(value_words)
         .description(description_words)
+        .shortcut_hint(info_hint)
+        .expanded(info_open)
         .position_in_set(row_idx + 1, total_rows)
         .focusable(true)
+        .tab_index(MAIN_TAB_INDEX)
         .focus_selected(is_selected)
         .on_focus_change(move |window: &mut Window, focused: bool, _| {
             if focused {
@@ -1686,7 +2249,138 @@ pub(crate) fn setting_row(
                 .a11y_hidden(),
         );
     }
+    for (diag_idx, (severity, message)) in row_diagnostics.into_iter().enumerate() {
+        item = item.child(diagnostic_strip(
+            descriptor.key,
+            diag_idx,
+            severity,
+            message,
+            kit,
+        ));
+    }
+    if info_open {
+        item = item.child(metadata_disclosure(window, descriptor, pinned, paths, kit));
+    }
     item
+}
+
+/// Inline per-key Config Document diagnostic strip inside a Setting row, with distinct visual tones for ignored-pin
+/// warnings (`Warning`) versus outside edits waiting for the next Server start (`AtNextStart`).
+fn diagnostic_strip(
+    setting_key: &str,
+    index: usize,
+    severity: SettingsDiagnosticSeverity,
+    message: String,
+    kit: &Kit,
+) -> El {
+    let tone = crate::theme::diagnostic_tone(kit, severity);
+    row()
+        .key(row_diagnostic_key(setting_key, index))
+        .w_full()
+        .px(10.0)
+        .py(6.0)
+        .radius(6.0)
+        .fill(tone.bg)
+        .border(1.0, tone.border)
+        .a11y_hidden()
+        .child(
+            text(message)
+                .font(kit.ty.small)
+                .color(tone.fg)
+                .grow(1.0)
+                .min_w(0.0)
+                .wrap_anywhere(),
+        )
+}
+
+/// Expanded inline stacked metadata disclosure inside a Setting row: monospace Config Document key + Tab-reachable
+/// `Copy` button, pinned-document / built-in default status, built-in default value, Applies phrasing, and Sidekicks
+/// phrasing.
+fn metadata_disclosure(
+    window: &Window,
+    descriptor: &'static SettingDescriptor,
+    pinned: bool,
+    paths: &WorkspacePaths,
+    kit: &Kit,
+) -> El {
+    let c = &kit.c;
+    let key = descriptor.key;
+    let pin_status = match window.model.pinned_document(key) {
+        Some(path) => format!("Pinned in {}", paths.label(path)),
+        None if pinned => "Saving pin…".to_owned(),
+        None => "Built-in default".to_owned(),
+    };
+    let default_value = default_value_words(descriptor);
+    let applies = format!("Applies: {}", descriptor.scope.applies_words());
+    let sidekicks = format!("Sidekicks: {}", descriptor.sidekick.words());
+
+    let copy_button = Button::new("Copy")
+        .variant(ButtonVariant::Ghost)
+        .control_size(ControlSize::Mini)
+        .label_with(move |font, ink| {
+            row()
+                .gap(4.0)
+                .center_y()
+                .child(rune::icon(&COPY_ICON, 11.0).color(ink))
+                .child(text("Copy").font(font).color(ink))
+        })
+        .on_press_tx(move |window: &mut Window, tx: &mut Tx| {
+            let _ = window.run_settings_row_command(SemanticCommandId::SettingsRowKeyCopy, key, tx);
+        })
+        .build(kit)
+        .key(row_copy_key(key))
+        .label(format!("Copy {key}"))
+        .help(format!("Copy {key}"))
+        .press_on_return()
+        // Owning its keyboard keeps expanded `Copy` buttons in Tab order even when macOS Keyboard Navigation
+        // (Full Keyboard Access) is turned off.
+        .on_key(|_: &mut Window, _, _| false);
+
+    col()
+        .key(row_disclosure_key(key))
+        .w_full()
+        .px(10.0)
+        .py(8.0)
+        .gap(4.0)
+        .radius(6.0)
+        .fill(c.bg_base)
+        .border(1.0, c.border_base)
+        .child(
+            row()
+                .w_full()
+                .center_y()
+                .justify_between()
+                .gap(8.0)
+                .child(
+                    text(key)
+                        .font(kit.ty.mono)
+                        .color(c.text_base)
+                        .grow(1.0)
+                        .min_w(0.0)
+                        .wrap()
+                        .selectable(true),
+                )
+                .child(copy_button),
+        )
+        .child(
+            text(pin_status)
+                .font(kit.ty.small)
+                .color(c.text_muted)
+                .wrap(),
+        )
+        .child(
+            text(format!("Default: {default_value}"))
+                .font(kit.ty.small)
+                .color(c.text_muted)
+                .wrap(),
+        )
+        .child(text(applies).font(kit.ty.small).color(c.text_muted).wrap())
+        .child(
+            text(sidekicks)
+                .font(kit.ty.small)
+                .color(c.text_muted)
+                .wrap(),
+        )
 }
 
 /// Builds the Sidebar foot's settings gear button, carrying its platform-formatted chord in its tooltip and shortcut

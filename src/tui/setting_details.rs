@@ -19,12 +19,13 @@ use ratatui::{
 };
 use unicode_width::UnicodeWidthStr;
 
+use shaman_client_model::settings::{diagnostics_for_keys, format_diagnostic};
+
 use crate::{
     protocol::{
-        ClientKind, EffectiveSettings, SettingScope, SettingsDiagnostic, WorkspacePaths,
+        EffectiveSettings, SettingsDiagnostic, WorkspacePaths,
         settings::{SettingChoiceSurface, SettingDescriptor, SettingValues},
     },
-    settings::{ServerSide, SidekickAccess},
     theme::Theme,
 };
 
@@ -255,20 +256,10 @@ impl<'a> DetailsPane<'a> {
             }));
         }
         leads.extend(
-            diagnostics
-                .iter()
-                .filter(|diagnostic| {
-                    diagnostic
-                        .key
-                        .as_deref()
-                        .is_some_and(|key| speaks_for.iter().any(|spoken| spoken == key))
-                })
+            diagnostics_for_keys(diagnostics, &speaks_for)
+                .into_iter()
                 .map(|diagnostic| Lead {
-                    text: Cow::Owned(format!(
-                        "{}: {}",
-                        paths.label(&diagnostic.file),
-                        diagnostic.message
-                    )),
+                    text: Cow::Owned(format_diagnostic(diagnostic, paths)),
                     tone: Tone::Warning,
                 }),
         );
@@ -596,11 +587,7 @@ impl SettingAccount {
             SettingValues::Fixed(_) => None,
             SettingValues::Open { accepts, .. } => Some(format!("or {accepts}")),
         };
-        let sidekicks = match descriptor.sidekick() {
-            SidekickAccess::ReadAndChange => Cow::Borrowed("read and change"),
-            SidekickAccess::ReadOnly { why } => Cow::Owned(format!("read only, since {why}")),
-            SidekickAccess::Hidden => Cow::Borrowed("hidden from them"),
-        };
+        let sidekicks = descriptor.sidekick.words();
         Self {
             descriptor,
             values,
@@ -643,17 +630,13 @@ impl SettingAccount {
 
     /// Where the Setting applies, and what a Sidekick may do with it.
     fn draw_reach<'a>(&'a self, drawn: &mut DrawnPane<'a>, width: u16, theme: &Theme) {
-        let applies = match self.descriptor.scope {
-            SettingScope::Client { only: None } => "in every client",
-            SettingScope::Client {
-                only: Some(ClientKind::Tui),
-            } => "in the TUI alone",
-            SettingScope::Client {
-                only: Some(ClientKind::Desktop),
-            } => "in the desktop app alone",
-            SettingScope::Server => "on the server",
-        };
-        draw_fact(drawn, APPLIES, applies, width, theme);
+        draw_fact(
+            drawn,
+            APPLIES,
+            self.descriptor.scope.applies_words(),
+            width,
+            theme,
+        );
         draw_fact(drawn, SIDEKICKS, &self.sidekicks, width, theme);
     }
 

@@ -2,11 +2,11 @@
 //!
 //! The schema is compile-time, and what every Client reads of it — each
 //! Setting's key, label, values and the change each sends, its scope and so
-//! which kind of Client it governs — is declared once in `shaman-protocol`'s
-//! [`settings`](crate::protocol::settings). What only the Server needs of a
-//! Setting is declared here beside it, by the mutation that resets it: how a
-//! pinned JSON value becomes a typed field of [`EffectiveSettings`], what a
-//! Sidekick may do with it, and what becomes of an outside edit. The loader
+//! which kind of Client it governs, and what a Sidekick may do with it — is
+//! declared once in `shaman-protocol`'s [`settings`](crate::protocol::settings).
+//! What only the Server needs of a Setting is declared here beside it, by the
+//! mutation that resets it: how a pinned JSON value becomes a typed field of
+//! [`EffectiveSettings`], and what becomes of an outside edit. The loader
 //! collapses an ordered stack of Config Documents (depth one today;
 //! project-level documents later are additive) into one [`SettingsSnapshot`]
 //! and never lets a configuration problem stop the server: a file that fails to
@@ -21,10 +21,10 @@
 //! Server needs of each of those Settings, as `server_declaration` does of the
 //! schema's.
 //!
-//! The Server also spells every value in force as a Config Document would,
-//! takes a value spelled so back as a typed pin, and has every Setting declare
-//! what a Sidekick may do with it, so the Broker's Settings Tools read all of
-//! it here and a new Setting reaches them by being declared.
+//! The Server also spells every value in force as a Config Document would and
+//! takes a value spelled so back as a typed pin, so the Broker's Settings Tools
+//! read the schema's Sidekick access alongside the Server's spelling here and a
+//! new Setting reaches them by being declared.
 //!
 //! The server is also the only writer. A typed mutation becomes a
 //! format-preserving CST edit of the winning Config Document, so a user's key
@@ -54,7 +54,7 @@ mod acp_providers;
 
 /// The table and the group every Setting keeps company with, as the TUI's
 /// rendering tests name them here.
-pub use crate::protocol::settings::{SCHEMA, SettingGroup};
+pub use crate::protocol::settings::{SCHEMA, SettingGroup, SidekickAccess};
 use crate::protocol::{
     AcpProviderPin, AgentSelection, ClaudePermissionMode, CodexApprovalPolicy, CodexSandboxMode,
     CopilotPermissions, DerivationErrand, EffectiveSettings, ModelId, ModelOptionChoiceId,
@@ -76,26 +76,6 @@ pub const FALLBACK_CONFIG_FILE: &str = "shaman.json";
 /// What a Config Document that does not exist yet is edited as.
 const EMPTY_DOCUMENT: &str = "{}\n";
 
-/// What a Sidekick may do with a Setting through the Broker (ADR 0043),
-/// which the Server declares of every Setting, so none reaches a Sidekick
-/// without its author having chosen how. A Sidekick reads and changes
-/// Settings as the settings panel does, save those through which one Agent
-/// could widen what another is allowed, do what no later change undoes, or
-/// open the machine to another.
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub enum SidekickAccess {
-    /// A Sidekick reads the Setting and changes it.
-    ReadAndChange,
-    /// A Sidekick reads the Setting but never changes it: one bounding what an
-    /// Agent may do, one whose effect no later change can undo, or one that
-    /// decides something only the user chooses. `why` says which, in words that
-    /// follow "since".
-    ReadOnly { why: &'static str },
-    /// A Sidekick is told nothing of the Setting, not even its value: one
-    /// governing Serving or a Pairing.
-    Hidden,
-}
-
 /// What becomes of a Setting's value when something other than this Server
 /// edits its Config Document while the Server runs (ADR 0067), which every
 /// Setting declares beside what a Sidekick may do with it. That something may be
@@ -112,20 +92,6 @@ pub enum OutsideEdit {
     /// holds: anything an Agent can write to the file, it gets at once.
     Followed,
 }
-
-/// What each Setting an Approval Posture is made of declares: a Provider's own
-/// values for which Tool uses ask (ADR 0026), which every Session on that
-/// Provider follows until the user overrides its posture.
-const APPROVAL_POSTURE_ACCESS: SidekickAccess = SidekickAccess::ReadOnly {
-    why: "it is part of an approval posture, which bounds what agents may do without asking \
-          the user",
-};
-
-/// What each Setting governing scheduled Compaction declares: with it, Shaman
-/// spends on the user's behalf without being asked in the moment (ADR 0073).
-const SCHEDULED_COMPACTION_ACCESS: SidekickAccess = SidekickAccess::ReadOnly {
-    why: "it lets Shaman spend on the user's behalf without asking, which is the user's to allow",
-};
 
 /// The namespaces reserved for the Settings governing Serving and Pairing:
 /// whether, where and to whom this Server opens itself to other machines'
@@ -159,13 +125,10 @@ enum Applied {
 }
 
 /// What the Server declares of a Setting beside what `shaman-protocol` does:
-/// what a Sidekick may do with it, what becomes of an outside edit of its
-/// Config Document, and how a value a Config Document pins becomes its typed
-/// field.
+/// what becomes of an outside edit of its Config Document, and how a value a
+/// Config Document pins becomes its typed field.
 #[derive(Clone, Copy)]
 struct ServerDeclaration {
-    /// What a Sidekick may do with this Setting.
-    sidekick: SidekickAccess,
     /// What becomes of an edit of its Config Document by anything but this
     /// Server.
     outside_edit: OutsideEdit,
@@ -192,7 +155,6 @@ struct ServerDeclaration {
 fn server_declaration(setting: &SettingDescriptor) -> ServerDeclaration {
     match setting.reset {
         SettingMutation::AppearanceTheme { .. } => ServerDeclaration {
-            sidekick: SidekickAccess::ReadAndChange,
             outside_edit: OutsideEdit::AtNextStart,
             apply: |settings, value| {
                 apply_value(value, |theme| {
@@ -201,7 +163,6 @@ fn server_declaration(setting: &SettingDescriptor) -> ServerDeclaration {
             },
         },
         SettingMutation::AppearanceMode { .. } => ServerDeclaration {
-            sidekick: SidekickAccess::ReadAndChange,
             outside_edit: OutsideEdit::AtNextStart,
             apply: |settings, value| {
                 apply_value(value, |mode| {
@@ -210,7 +171,6 @@ fn server_declaration(setting: &SettingDescriptor) -> ServerDeclaration {
             },
         },
         SettingMutation::AppearanceLandingPage { .. } => ServerDeclaration {
-            sidekick: SidekickAccess::ReadAndChange,
             outside_edit: OutsideEdit::AtNextStart,
             apply: |settings, value| {
                 apply_value(value, |landing_page| {
@@ -219,7 +179,6 @@ fn server_declaration(setting: &SettingDescriptor) -> ServerDeclaration {
             },
         },
         SettingMutation::AppearanceShowIcons { .. } => ServerDeclaration {
-            sidekick: SidekickAccess::ReadAndChange,
             outside_edit: OutsideEdit::AtNextStart,
             apply: |settings, value| {
                 apply_value(value, |show_icons| {
@@ -228,7 +187,6 @@ fn server_declaration(setting: &SettingDescriptor) -> ServerDeclaration {
             },
         },
         SettingMutation::TranscriptDefaultFoldPosture { .. } => ServerDeclaration {
-            sidekick: SidekickAccess::ReadAndChange,
             outside_edit: OutsideEdit::AtNextStart,
             apply: |settings, value| {
                 apply_value(value, |posture| {
@@ -237,7 +195,6 @@ fn server_declaration(setting: &SettingDescriptor) -> ServerDeclaration {
             },
         },
         SettingMutation::TranscriptGroups { .. } => ServerDeclaration {
-            sidekick: SidekickAccess::ReadAndChange,
             outside_edit: OutsideEdit::AtNextStart,
             apply: |settings, value| {
                 apply_value(value, |groups| {
@@ -246,7 +203,6 @@ fn server_declaration(setting: &SettingDescriptor) -> ServerDeclaration {
             },
         },
         SettingMutation::TranscriptReasoningVisibility { .. } => ServerDeclaration {
-            sidekick: SidekickAccess::ReadAndChange,
             outside_edit: OutsideEdit::AtNextStart,
             apply: |settings, value| {
                 apply_value(value, |visibility| {
@@ -255,7 +211,6 @@ fn server_declaration(setting: &SettingDescriptor) -> ServerDeclaration {
             },
         },
         SettingMutation::TranscriptToolCallVisibility { .. } => ServerDeclaration {
-            sidekick: SidekickAccess::ReadAndChange,
             outside_edit: OutsideEdit::AtNextStart,
             apply: |settings, value| {
                 apply_value(value, |visibility| {
@@ -264,7 +219,6 @@ fn server_declaration(setting: &SettingDescriptor) -> ServerDeclaration {
             },
         },
         SettingMutation::TranscriptCommandAutoExpand { .. } => ServerDeclaration {
-            sidekick: SidekickAccess::ReadAndChange,
             outside_edit: OutsideEdit::AtNextStart,
             apply: |settings, value| {
                 apply_value(value, |command_auto_expand| {
@@ -273,7 +227,6 @@ fn server_declaration(setting: &SettingDescriptor) -> ServerDeclaration {
             },
         },
         SettingMutation::TranscriptImagePreviews { .. } => ServerDeclaration {
-            sidekick: SidekickAccess::ReadAndChange,
             outside_edit: OutsideEdit::AtNextStart,
             apply: |settings, value| {
                 apply_value(value, |image_previews| {
@@ -282,7 +235,6 @@ fn server_declaration(setting: &SettingDescriptor) -> ServerDeclaration {
             },
         },
         SettingMutation::SessionContentWidth { .. } => ServerDeclaration {
-            sidekick: SidekickAccess::ReadAndChange,
             outside_edit: OutsideEdit::AtNextStart,
             apply: |settings, value| {
                 apply_value(value, |content_width| {
@@ -291,7 +243,6 @@ fn server_declaration(setting: &SettingDescriptor) -> ServerDeclaration {
             },
         },
         SettingMutation::DerivationErrand { .. } => ServerDeclaration {
-            sidekick: SidekickAccess::ReadAndChange,
             outside_edit: OutsideEdit::AtNextStart,
             apply: |settings, value| match derivation_errand_pinned(value) {
                 Some(errand) => {
@@ -302,7 +253,6 @@ fn server_declaration(setting: &SettingDescriptor) -> ServerDeclaration {
             },
         },
         SettingMutation::SidebarInitialVisibility { .. } => ServerDeclaration {
-            sidekick: SidekickAccess::ReadAndChange,
             outside_edit: OutsideEdit::AtNextStart,
             apply: |settings, value| {
                 apply_value(value, |visibility| {
@@ -311,7 +261,6 @@ fn server_declaration(setting: &SettingDescriptor) -> ServerDeclaration {
             },
         },
         SettingMutation::SidebarInitialWidth { .. } => ServerDeclaration {
-            sidekick: SidekickAccess::ReadAndChange,
             outside_edit: OutsideEdit::AtNextStart,
             apply: |settings, value| {
                 let Some(width) = side_column_width(value) else {
@@ -322,7 +271,6 @@ fn server_declaration(setting: &SettingDescriptor) -> ServerDeclaration {
             },
         },
         SettingMutation::SidebarInitialScope { .. } => ServerDeclaration {
-            sidekick: SidekickAccess::ReadAndChange,
             outside_edit: OutsideEdit::AtNextStart,
             apply: |settings, value| {
                 apply_value(value, |scope| {
@@ -331,7 +279,6 @@ fn server_declaration(setting: &SettingDescriptor) -> ServerDeclaration {
             },
         },
         SettingMutation::SidebarRowDensity { .. } => ServerDeclaration {
-            sidekick: SidekickAccess::ReadAndChange,
             outside_edit: OutsideEdit::AtNextStart,
             apply: |settings, value| {
                 apply_value(value, |density| {
@@ -340,7 +287,6 @@ fn server_declaration(setting: &SettingDescriptor) -> ServerDeclaration {
             },
         },
         SettingMutation::SidebarAutoSettle { .. } => ServerDeclaration {
-            sidekick: SidekickAccess::ReadAndChange,
             outside_edit: OutsideEdit::AtNextStart,
             apply: |settings, value| {
                 apply_value(value, |auto_settle| {
@@ -349,7 +295,6 @@ fn server_declaration(setting: &SettingDescriptor) -> ServerDeclaration {
             },
         },
         SettingMutation::AsideInitialVisibility { .. } => ServerDeclaration {
-            sidekick: SidekickAccess::ReadAndChange,
             outside_edit: OutsideEdit::AtNextStart,
             apply: |settings, value| {
                 apply_value(value, |visibility| {
@@ -358,7 +303,6 @@ fn server_declaration(setting: &SettingDescriptor) -> ServerDeclaration {
             },
         },
         SettingMutation::AsideInitialWidth { .. } => ServerDeclaration {
-            sidekick: SidekickAccess::ReadAndChange,
             outside_edit: OutsideEdit::AtNextStart,
             apply: |settings, value| {
                 let Some(width) = side_column_width(value) else {
@@ -369,12 +313,10 @@ fn server_declaration(setting: &SettingDescriptor) -> ServerDeclaration {
             },
         },
         SettingMutation::TextSelectionCopy { .. } => ServerDeclaration {
-            sidekick: SidekickAccess::ReadAndChange,
             outside_edit: OutsideEdit::AtNextStart,
             apply: |settings, value| apply_value(value, |copy| settings.text_selection.copy = copy),
         },
         SettingMutation::TextSelectionPlainText { .. } => ServerDeclaration {
-            sidekick: SidekickAccess::ReadAndChange,
             outside_edit: OutsideEdit::AtNextStart,
             apply: |settings, value| {
                 apply_value(value, |plain_text| {
@@ -383,7 +325,6 @@ fn server_declaration(setting: &SettingDescriptor) -> ServerDeclaration {
             },
         },
         SettingMutation::ComposerCollapsePastes { .. } => ServerDeclaration {
-            sidekick: SidekickAccess::ReadAndChange,
             outside_edit: OutsideEdit::AtNextStart,
             apply: |settings, value| {
                 apply_value(value, |collapse_pastes| {
@@ -392,7 +333,6 @@ fn server_declaration(setting: &SettingDescriptor) -> ServerDeclaration {
             },
         },
         SettingMutation::NotificationsEvents { .. } => ServerDeclaration {
-            sidekick: SidekickAccess::ReadAndChange,
             outside_edit: OutsideEdit::AtNextStart,
             apply: |settings, value| {
                 apply_value(value, |events| {
@@ -401,10 +341,6 @@ fn server_declaration(setting: &SettingDescriptor) -> ServerDeclaration {
             },
         },
         SettingMutation::WorktreeAutoReclaim { .. } => ServerDeclaration {
-            sidekick: SidekickAccess::ReadOnly {
-                why: "turning it on lets Shaman remove worktrees, ignored files and all, which no \
-                      later change can undo",
-            },
             outside_edit: OutsideEdit::AtNextStart,
             apply: |settings, value| {
                 apply_value(value, |auto_reclaim| {
@@ -413,7 +349,6 @@ fn server_declaration(setting: &SettingDescriptor) -> ServerDeclaration {
             },
         },
         SettingMutation::WorktreeAfterCreation { .. } => ServerDeclaration {
-            sidekick: SidekickAccess::ReadAndChange,
             outside_edit: OutsideEdit::AtNextStart,
             apply: |settings, value| {
                 apply_value(value, |after_creation| {
@@ -422,9 +357,6 @@ fn server_declaration(setting: &SettingDescriptor) -> ServerDeclaration {
             },
         },
         SettingMutation::WorkspaceRoots { .. } => ServerDeclaration {
-            sidekick: SidekickAccess::ReadOnly {
-                why: "the workspace roots bound where a sidekick may write",
-            },
             outside_edit: OutsideEdit::AtNextStart,
             apply: |settings, value| {
                 apply_list(
@@ -438,7 +370,6 @@ fn server_declaration(setting: &SettingDescriptor) -> ServerDeclaration {
             },
         },
         SettingMutation::ProviderCodexEnabled { .. } => ServerDeclaration {
-            sidekick: SidekickAccess::ReadAndChange,
             outside_edit: OutsideEdit::AtNextStart,
             apply: |settings, value| {
                 apply_value(value, |enabled| {
@@ -447,7 +378,6 @@ fn server_declaration(setting: &SettingDescriptor) -> ServerDeclaration {
             },
         },
         SettingMutation::ProviderCodexReasoningSummary { .. } => ServerDeclaration {
-            sidekick: SidekickAccess::ReadAndChange,
             outside_edit: OutsideEdit::AtNextStart,
             apply: |settings, value| {
                 apply_value(value, |detail| {
@@ -456,7 +386,6 @@ fn server_declaration(setting: &SettingDescriptor) -> ServerDeclaration {
             },
         },
         SettingMutation::ProviderCodexApprovalPolicy { .. } => ServerDeclaration {
-            sidekick: APPROVAL_POSTURE_ACCESS,
             outside_edit: OutsideEdit::AtNextStart,
             apply: |settings, value| {
                 apply_known_value(value, CodexApprovalPolicy::Unknown, |policy| {
@@ -465,7 +394,6 @@ fn server_declaration(setting: &SettingDescriptor) -> ServerDeclaration {
             },
         },
         SettingMutation::ProviderCodexSandboxMode { .. } => ServerDeclaration {
-            sidekick: APPROVAL_POSTURE_ACCESS,
             outside_edit: OutsideEdit::AtNextStart,
             apply: |settings, value| {
                 apply_known_value(value, CodexSandboxMode::Unknown, |mode| {
@@ -474,7 +402,6 @@ fn server_declaration(setting: &SettingDescriptor) -> ServerDeclaration {
             },
         },
         SettingMutation::ProviderCopilotEnabled { .. } => ServerDeclaration {
-            sidekick: SidekickAccess::ReadAndChange,
             outside_edit: OutsideEdit::AtNextStart,
             apply: |settings, value| {
                 apply_value(value, |enabled| {
@@ -483,7 +410,6 @@ fn server_declaration(setting: &SettingDescriptor) -> ServerDeclaration {
             },
         },
         SettingMutation::ProviderCopilotPermissions { .. } => ServerDeclaration {
-            sidekick: APPROVAL_POSTURE_ACCESS,
             outside_edit: OutsideEdit::AtNextStart,
             apply: |settings, value| {
                 apply_known_value(value, CopilotPermissions::Unknown, |permissions| {
@@ -492,7 +418,6 @@ fn server_declaration(setting: &SettingDescriptor) -> ServerDeclaration {
             },
         },
         SettingMutation::ProviderClaudeEnabled { .. } => ServerDeclaration {
-            sidekick: SidekickAccess::ReadAndChange,
             outside_edit: OutsideEdit::AtNextStart,
             apply: |settings, value| {
                 apply_value(value, |enabled| {
@@ -501,7 +426,6 @@ fn server_declaration(setting: &SettingDescriptor) -> ServerDeclaration {
             },
         },
         SettingMutation::ProviderClaudePermissionMode { .. } => ServerDeclaration {
-            sidekick: APPROVAL_POSTURE_ACCESS,
             outside_edit: OutsideEdit::AtNextStart,
             apply: |settings, value| {
                 apply_known_value(value, ClaudePermissionMode::Unknown, |mode| {
@@ -518,7 +442,6 @@ fn server_declaration(setting: &SettingDescriptor) -> ServerDeclaration {
             unreachable!("no Setting of the schema resets through an ACP provider's pin")
         }
         SettingMutation::ServingEnabled { .. } => ServerDeclaration {
-            sidekick: SidekickAccess::Hidden,
             outside_edit: OutsideEdit::AtNextStart,
             apply: |settings, value| {
                 apply_value(value, |enabled| {
@@ -527,7 +450,6 @@ fn server_declaration(setting: &SettingDescriptor) -> ServerDeclaration {
             },
         },
         SettingMutation::ServingListener { .. } => ServerDeclaration {
-            sidekick: SidekickAccess::Hidden,
             outside_edit: OutsideEdit::AtNextStart,
             apply: |settings, value| {
                 apply_value(value, |listener| {
@@ -536,7 +458,6 @@ fn server_declaration(setting: &SettingDescriptor) -> ServerDeclaration {
             },
         },
         SettingMutation::ServingPort { .. } => ServerDeclaration {
-            sidekick: SidekickAccess::Hidden,
             outside_edit: OutsideEdit::AtNextStart,
             apply: |settings, value| {
                 apply_value(value, |port| {
@@ -545,7 +466,6 @@ fn server_declaration(setting: &SettingDescriptor) -> ServerDeclaration {
             },
         },
         SettingMutation::ServingBindAddress { .. } => ServerDeclaration {
-            sidekick: SidekickAccess::Hidden,
             outside_edit: OutsideEdit::AtNextStart,
             apply: |settings, value| {
                 apply_value(value, |address| {
@@ -554,7 +474,6 @@ fn server_declaration(setting: &SettingDescriptor) -> ServerDeclaration {
             },
         },
         SettingMutation::ServingRelays { .. } => ServerDeclaration {
-            sidekick: SidekickAccess::Hidden,
             // A pin is an entry and nothing more: it opens nothing and widens nothing,
             // which is what rollouts rely on being live for.
             outside_edit: OutsideEdit::Followed,
@@ -581,7 +500,6 @@ fn server_declaration(setting: &SettingDescriptor) -> ServerDeclaration {
             },
         },
         SettingMutation::BrokerEnabled { .. } => ServerDeclaration {
-            sidekick: SidekickAccess::ReadAndChange,
             outside_edit: OutsideEdit::AtNextStart,
             apply: |settings, value| {
                 apply_value(value, |enabled| {
@@ -590,12 +508,6 @@ fn server_declaration(setting: &SettingDescriptor) -> ServerDeclaration {
             },
         },
         SettingMutation::BrokerCrossWorkspaceSubagents { .. } => ServerDeclaration {
-            // Turned on, it widens where every other Agent may spawn Subagents,
-            // which no Sidekick may do for them (ADR 0043).
-            sidekick: SidekickAccess::ReadOnly {
-                why: "it widens which workspaces and paired remotes ordinary agents may spawn \
-                      subagents in, which is the user's alone to allow",
-            },
             outside_edit: OutsideEdit::AtNextStart,
             apply: |settings, value| {
                 apply_value(value, |enabled| {
@@ -604,7 +516,6 @@ fn server_declaration(setting: &SettingDescriptor) -> ServerDeclaration {
             },
         },
         SettingMutation::BrokerMaxDepth { .. } => ServerDeclaration {
-            sidekick: SidekickAccess::ReadAndChange,
             outside_edit: OutsideEdit::AtNextStart,
             apply: |settings, value| {
                 let Some(depth) = broker_cap(value) else {
@@ -615,7 +526,6 @@ fn server_declaration(setting: &SettingDescriptor) -> ServerDeclaration {
             },
         },
         SettingMutation::BrokerMaxConcurrentSubagents { .. } => ServerDeclaration {
-            sidekick: SidekickAccess::ReadAndChange,
             outside_edit: OutsideEdit::AtNextStart,
             apply: |settings, value| {
                 let Some(count) = broker_cap(value) else {
@@ -626,10 +536,6 @@ fn server_declaration(setting: &SettingDescriptor) -> ServerDeclaration {
             },
         },
         SettingMutation::ProviderCopilotFusionTiers { .. } => ServerDeclaration {
-            sidekick: SidekickAccess::ReadOnly {
-                why: "a routing tier is the user's alone to choose, and turning this off takes \
-                      sessions off the one they chose",
-            },
             outside_edit: OutsideEdit::AtNextStart,
             apply: |settings, value| {
                 apply_value(value, |enabled| {
@@ -638,7 +544,6 @@ fn server_declaration(setting: &SettingDescriptor) -> ServerDeclaration {
             },
         },
         SettingMutation::CompactionScheduledEnabled { .. } => ServerDeclaration {
-            sidekick: SCHEDULED_COMPACTION_ACCESS,
             outside_edit: OutsideEdit::AtNextStart,
             apply: |settings, value| {
                 apply_value(value, |enabled| {
@@ -647,7 +552,6 @@ fn server_declaration(setting: &SettingDescriptor) -> ServerDeclaration {
             },
         },
         SettingMutation::CompactionScheduledMinimumPenalty { .. } => ServerDeclaration {
-            sidekick: SCHEDULED_COMPACTION_ACCESS,
             outside_edit: OutsideEdit::AtNextStart,
             apply: |settings, value| {
                 apply_value(value, |minimum_penalty| {
@@ -656,7 +560,6 @@ fn server_declaration(setting: &SettingDescriptor) -> ServerDeclaration {
             },
         },
         SettingMutation::CompactionScheduledSessions { .. } => ServerDeclaration {
-            sidekick: SCHEDULED_COMPACTION_ACCESS,
             outside_edit: OutsideEdit::AtNextStart,
             apply: |settings, value| {
                 apply_value(value, |sessions| {
@@ -667,10 +570,6 @@ fn server_declaration(setting: &SettingDescriptor) -> ServerDeclaration {
         // A change through `POST /v1/settings` is followed at once by the
         // updater; an outside edit waits for the next start (ADR-0099).
         SettingMutation::UpdatesMode { .. } => ServerDeclaration {
-            sidekick: SidekickAccess::ReadOnly {
-                why: "whether Shaman keeps itself up to date is the user's alone to choose, and an \
-                      agent turning it off would leave Shaman without fixes unseen",
-            },
             outside_edit: OutsideEdit::AtNextStart,
             apply: |settings, value| {
                 apply_value(value, |mode| {
@@ -683,12 +582,9 @@ fn server_declaration(setting: &SettingDescriptor) -> ServerDeclaration {
 
 /// The Server's side of a Setting, a Client Setting's as much as a Server
 /// Setting's: what the Server reads of it beside what every Client does, which
-/// is what a Sidekick may do with it, what becomes of an outside edit, and its
-/// values as a Config Document spells them.
+/// is what becomes of an outside edit and its values as a Config Document
+/// spells them.
 pub trait ServerSide {
-    /// What a Sidekick may do with this Setting.
-    fn sidekick(&self) -> SidekickAccess;
-
     /// What becomes of an edit of its Config Document by anything but this
     /// Server.
     fn outside_edit(&self) -> OutsideEdit;
@@ -715,10 +611,6 @@ pub trait ServerSide {
 }
 
 impl ServerSide for SettingDescriptor {
-    fn sidekick(&self) -> SidekickAccess {
-        server_declaration(self).sidekick
-    }
-
     fn outside_edit(&self) -> OutsideEdit {
         server_declaration(self).outside_edit
     }
@@ -797,13 +689,13 @@ impl SidekickSetting for &'static SettingDescriptor {
     }
 
     fn access(&self) -> SidekickAccess {
-        self.sidekick()
+        self.sidekick
     }
 
     /// The value in force, or `null` for a Setting hidden from every
     /// Sidekick.
     fn told(&self, settings: &EffectiveSettings) -> Value {
-        match self.sidekick() {
+        match self.sidekick {
             SidekickAccess::Hidden => Value::Null,
             SidekickAccess::ReadAndChange | SidekickAccess::ReadOnly { .. } => self.value(settings),
         }
@@ -2080,6 +1972,7 @@ mod tests {
             description: "How a session view opens",
             group: SettingGroup::General,
             scope: SettingScope::EVERY_CLIENT,
+            sidekick: SidekickAccess::ReadAndChange,
             values,
             reset: SettingMutation::TranscriptDefaultFoldPosture { value: None },
         }
@@ -2756,7 +2649,7 @@ mod tests {
     fn declaring(matches: impl Fn(SidekickAccess) -> bool) -> Vec<&'static str> {
         SCHEMA
             .iter()
-            .filter(|descriptor| matches(descriptor.sidekick()))
+            .filter(|descriptor| matches(descriptor.sidekick))
             .map(|descriptor| descriptor.key)
             .collect()
     }
@@ -2788,7 +2681,7 @@ mod tests {
             if descriptor.value(&defaults) != descriptor.value(&moved) {
                 followed.push(descriptor.key);
                 assert_eq!(
-                    descriptor.sidekick(),
+                    descriptor.sidekick,
                     SidekickAccess::Hidden,
                     "{} governs serving, so no sidekick reads or changes it",
                     descriptor.key
@@ -2955,7 +2848,7 @@ mod tests {
         for descriptor in SCHEMA {
             if is_reserved_for_serving_and_pairing(descriptor.key) {
                 assert_eq!(
-                    descriptor.sidekick(),
+                    descriptor.sidekick,
                     SidekickAccess::Hidden,
                     "{} is keyed where serving and pairing are",
                     descriptor.key
@@ -3010,8 +2903,8 @@ mod tests {
             if moves_a_posture {
                 moving.push(descriptor.key);
                 assert_eq!(
-                    descriptor.sidekick(),
-                    APPROVAL_POSTURE_ACCESS,
+                    descriptor.sidekick,
+                    crate::protocol::settings::APPROVAL_POSTURE_ACCESS,
                     "{} moves an approval posture, which no sidekick changes",
                     descriptor.key
                 );
@@ -3019,7 +2912,7 @@ mod tests {
         }
         assert_eq!(
             moving,
-            declaring(|access| access == APPROVAL_POSTURE_ACCESS)
+            declaring(|access| access == crate::protocol::settings::APPROVAL_POSTURE_ACCESS)
         );
     }
 
@@ -3062,7 +2955,7 @@ mod tests {
             SCHEMA.len() - 17
         );
         for descriptor in SCHEMA {
-            if let SidekickAccess::ReadOnly { why } = descriptor.sidekick() {
+            if let SidekickAccess::ReadOnly { why } = descriptor.sidekick {
                 assert!(
                     why.starts_with(char::is_lowercase) && !why.ends_with('.'),
                     "{}'s reason reads after \"since\": {why:?}",
@@ -3150,11 +3043,7 @@ mod tests {
         ] {
             let descriptor = setting(key);
             assert_eq!(descriptor.group, group, "{key}");
-            assert_eq!(
-                descriptor.sidekick(),
-                SidekickAccess::ReadAndChange,
-                "{key}"
-            );
+            assert_eq!(descriptor.sidekick, SidekickAccess::ReadAndChange, "{key}");
             assert_eq!(
                 descriptor
                     .values

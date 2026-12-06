@@ -2372,7 +2372,7 @@ impl TuiState {
                 self.learn_onboarded(onboarded);
             }
             ManagedEvent::SettingsSnapshot(_) => {
-                self.adopt_settings(applied.diagnostics.clone().unwrap_or_default());
+                self.adopt_settings();
                 self.offer_onboarding();
                 // An Enablement or a definition by hand may have moved a
                 // Provider between the groups it is listed in, or another
@@ -2521,7 +2521,7 @@ impl TuiState {
     /// truth about what every Setting is worth, which is what makes an edit's
     /// round trip — and not the keystroke that started it — move a settings
     /// row, and tells the reader of the problems the Server found in it.
-    fn adopt_settings(&mut self, diagnostics: Vec<SettingsDiagnostic>) {
+    fn adopt_settings(&mut self) {
         // The Settings the Sidebar draws under are the ones that act on
         // arrival rather than on the next view opened, because the frames it
         // governs may be on screen already — and so do the picker's.
@@ -2529,7 +2529,8 @@ impl TuiState {
         self.sidebar
             .adopt_settings(self.model.sidebar_mut(), &settings);
         self.aside.adopt_settings(self.model.settings());
-        self.application_notice.receive(&diagnostics);
+        self.application_notice
+            .receive(self.model.settings_diagnostics());
         self.refresh_onboarding(Heard::Settings);
     }
 
@@ -2542,7 +2543,7 @@ impl TuiState {
     }
 
     pub(super) fn settings_diagnostics(&self) -> &[SettingsDiagnostic] {
-        self.application_notice.settings_diagnostics()
+        self.model.settings_diagnostics()
     }
 
     pub(super) fn application_notice(&self) -> Option<&Notice> {
@@ -4995,7 +4996,7 @@ impl Application {
         self.theme_catalog = catalog;
         self.state
             .application_notice
-            .receive_theme_diagnostics(diagnostics);
+            .receive_theme_diagnostics(diagnostics, self.state.model.settings_diagnostics());
     }
 
     /// Re-resolves presentation from a fresh reading of the attached
@@ -5796,12 +5797,10 @@ impl Application {
                     return Ok(ApplicationTransition::Continue);
                 }
                 if let Some(settings) = settings {
-                    let diagnostics = self
+                    let _ = self
                         .state
-                        .apply_event(ClientEvent::SettingsReported(Box::new(settings)))
-                        .diagnostics
-                        .unwrap_or_default();
-                    self.state.adopt_settings(diagnostics);
+                        .apply_event(ClientEvent::SettingsReported(Box::new(settings)));
+                    self.state.adopt_settings();
                 }
                 self.state
                     .serve_overlay
@@ -10640,7 +10639,9 @@ impl Application {
             command @ (SemanticCommandId::CommandPaletteOpen
             | SemanticCommandId::SidebarScopeChoose
             | SemanticCommandId::ServerRestart
-            | SemanticCommandId::TranscriptFocus) => {
+            | SemanticCommandId::TranscriptFocus
+            | SemanticCommandId::SettingsRowDetailsToggle
+            | SemanticCommandId::SettingsRowKeyCopy) => {
                 self.refuse_if_unavailable(command);
                 Ok(ApplicationTransition::Continue)
             }

@@ -1,16 +1,16 @@
 //! What every Client reads of the Settings schema: each Setting's key, its
 //! label and description, the group whose tab presents it, its scope and so
-//! which Client it governs, the values it takes, each in plain words where its
-//! spelling is a Provider's own, the change each of them sends, and its
-//! built-in default. A Client lists and changes Settings from this
-//! alone, so the desktop app's settings view and the TUI's panel read one
-//! table, and a Setting reaches both by being declared here.
+//! which Client it governs, what a Sidekick may do with it, the values it
+//! takes, each in plain words where its spelling is a Provider's own, the
+//! change each of them sends, and its built-in default. A Client lists and
+//! changes Settings from this alone, so the desktop app's settings view and
+//! the TUI's panel read one table, and a Setting reaches both by being
+//! declared here.
 //!
 //! What only the Server needs of a Setting is declared beside it in the root
 //! package, by the mutation that resets it: how a Config Document's value of it
-//! is read, what a Sidekick may do with it, and what becomes of an outside edit
-//! of the document. Nothing here is sent over a wire: both sides are built with
-//! the same table.
+//! is read, and what becomes of an outside edit of the document. Nothing here
+//! is sent over a wire: both sides are built with the same table.
 
 use std::{
     borrow::Cow,
@@ -172,10 +172,58 @@ impl SettingGroup {
     }
 }
 
+/// What a Sidekick may do with a Setting through its Tools (ADR 0043),
+/// declared on every Setting so none reaches a Sidekick without its author
+/// having chosen how, and so Clients can present the same rule in their
+/// settings details. A Sidekick reads and changes Settings as the settings
+/// panel does, save those through which one Agent could widen what another is
+/// allowed, do what no later change undoes, or open the machine to another.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum SidekickAccess {
+    /// A Sidekick reads the Setting and changes it.
+    ReadAndChange,
+    /// A Sidekick reads the Setting but never changes it: one bounding what an
+    /// Agent may do, one whose effect no later change can undo, or one that
+    /// decides something only the user chooses. `why` says which, in words that
+    /// follow "since".
+    ReadOnly { why: &'static str },
+    /// A Sidekick is told nothing of the Setting, not even its value: one
+    /// governing Serving or a Pairing.
+    Hidden,
+}
+
+impl SidekickAccess {
+    /// Plain-English phrasing of what a Sidekick may do with a Setting, shared
+    /// by the TUI's details pane and the desktop app's per-row metadata
+    /// disclosure.
+    pub fn words(self) -> Cow<'static, str> {
+        match self {
+            Self::ReadAndChange => Cow::Borrowed("read and change"),
+            Self::ReadOnly { why } => Cow::Owned(format!("read only, since {why}")),
+            Self::Hidden => Cow::Borrowed("hidden from them"),
+        }
+    }
+}
+
+/// What each Setting an Approval Posture is made of declares: a Provider's own
+/// values for which Tool uses ask (ADR 0026), which every Session on that
+/// Provider follows until the user overrides its posture.
+pub const APPROVAL_POSTURE_ACCESS: SidekickAccess = SidekickAccess::ReadOnly {
+    why: "it is part of an approval posture, which bounds what agents may do without asking \
+          the user",
+};
+
+/// What each Setting governing scheduled Compaction declares: with it, Shaman
+/// spends on the user's behalf without being asked in the moment (ADR 0073).
+pub const SCHEDULED_COMPACTION_ACCESS: SidekickAccess = SidekickAccess::ReadOnly {
+    why: "it lets Shaman spend on the user's behalf without asking, which is the user's to allow",
+};
+
 /// What a Client reads of one Setting: what a Config Document calls it, how a
-/// person reads it, where it is presented and what it governs, what it may
-/// hold, and the change each of those values sends. The Server declares what
-/// else it needs of the Setting beside it, by its [`reset`](Self::reset).
+/// person reads it, where it is presented and what it governs, what a Sidekick
+/// may do with it, what it may hold, and the change each of those values sends.
+/// The Server declares what else it needs of the Setting beside it, by its
+/// [`reset`](Self::reset).
 ///
 /// A surface picks a control by the kind of value alone: a Fixed Setting whose
 /// choices are spelled `true` and `false` is a toggle, and nothing else marks
@@ -193,6 +241,8 @@ pub struct SettingDescriptor {
     /// which kind of Client: a Client lists and offers only the Settings
     /// [`SettingScope::offered_to`] it.
     pub scope: SettingScope,
+    /// What a Sidekick may do with this Setting through its Tools.
+    pub sidekick: SidekickAccess,
     /// What the Setting accepts, and whether the schema can name all of it.
     pub values: SettingValues,
     /// The mutation that takes this Setting's pin out of the Config Document,
@@ -1041,6 +1091,7 @@ pub const SCHEMA: &[SettingDescriptor] = &[
         description: "The theme every open view is painted in",
         group: SettingGroup::Appearance,
         scope: SettingScope::TUI,
+        sidekick: SidekickAccess::ReadAndChange,
         values: SettingValues::Open {
             named: &[SettingChoice {
                 value: "system",
@@ -1064,6 +1115,7 @@ pub const SCHEMA: &[SettingDescriptor] = &[
         description: "Whether themes follow the terminal in the TUI and the system in the desktop app, or use a dark or light variant",
         group: SettingGroup::Appearance,
         scope: SettingScope::EVERY_CLIENT,
+        sidekick: SidekickAccess::ReadAndChange,
         values: SettingValues::Fixed(&[
             SettingChoice {
                 value: "system",
@@ -1095,6 +1147,7 @@ pub const SCHEMA: &[SettingDescriptor] = &[
         description: "Minimal shows the composer alone; Fancy adds the Shaman logo",
         group: SettingGroup::Appearance,
         scope: SettingScope::TUI,
+        sidekick: SidekickAccess::ReadAndChange,
         values: SettingValues::Fixed(&[
             SettingChoice {
                 value: "Minimal",
@@ -1119,6 +1172,7 @@ pub const SCHEMA: &[SettingDescriptor] = &[
         description: "Show Nerd Font icons. Requires a Nerd Font in your terminal.",
         group: SettingGroup::Appearance,
         scope: SettingScope::TUI,
+        sidekick: SidekickAccess::ReadAndChange,
         values: SettingValues::Fixed(&[
             SettingChoice {
                 value: "false",
@@ -1139,6 +1193,7 @@ pub const SCHEMA: &[SettingDescriptor] = &[
         description: "How a session view opens: folded to its markers, or expanded in full",
         group: SettingGroup::Transcript,
         scope: SettingScope::EVERY_CLIENT,
+        sidekick: SidekickAccess::ReadAndChange,
         values: SettingValues::Fixed(&[
             SettingChoice {
                 value: "folded",
@@ -1163,6 +1218,7 @@ pub const SCHEMA: &[SettingDescriptor] = &[
         description: "How a session view opens its groups of work (commands, tool calls, and edits) and of reasoning: collapsed, expanded, or not grouped at all",
         group: SettingGroup::Transcript,
         scope: SettingScope::EVERY_CLIENT,
+        sidekick: SidekickAccess::ReadAndChange,
         values: SettingValues::Fixed(&[
             SettingChoice {
                 value: "collapsed",
@@ -1194,6 +1250,7 @@ pub const SCHEMA: &[SettingDescriptor] = &[
         description: "Whether a transcript hides reasoning or draws it",
         group: SettingGroup::Transcript,
         scope: SettingScope::EVERY_CLIENT,
+        sidekick: SidekickAccess::ReadAndChange,
         values: SettingValues::Fixed(&[
             SettingChoice {
                 value: "hidden",
@@ -1218,6 +1275,7 @@ pub const SCHEMA: &[SettingDescriptor] = &[
         description: "Whether a transcript draws tool calls or hides them",
         group: SettingGroup::Transcript,
         scope: SettingScope::EVERY_CLIENT,
+        sidekick: SidekickAccess::ReadAndChange,
         values: SettingValues::Fixed(&[
             SettingChoice {
                 value: "shown",
@@ -1242,6 +1300,7 @@ pub const SCHEMA: &[SettingDescriptor] = &[
         description: "When an Active command or tool call grows into its live output tail, if it is not hidden in a collapsed group",
         group: SettingGroup::Transcript,
         scope: SettingScope::EVERY_CLIENT,
+        sidekick: SidekickAccess::ReadAndChange,
         values: SettingValues::Open {
             named: &[SettingChoice {
                 // This is the named off choice. A SettingChoice shows the
@@ -1270,6 +1329,7 @@ pub const SCHEMA: &[SettingDescriptor] = &[
         description: "Whether the TUI draws an image attachment as a picture where its terminal can draw one",
         group: SettingGroup::Transcript,
         scope: SettingScope::TUI,
+        sidekick: SidekickAccess::ReadAndChange,
         values: SettingValues::Fixed(&[
             SettingChoice {
                 value: "true",
@@ -1290,6 +1350,7 @@ pub const SCHEMA: &[SettingDescriptor] = &[
         description: "Whether the session content column fills the terminal or has a maximum",
         group: SettingGroup::General,
         scope: SettingScope::TUI,
+        sidekick: SidekickAccess::ReadAndChange,
         values: SettingValues::Open {
             named: &[SettingChoice {
                 value: "fill",
@@ -1315,6 +1376,7 @@ pub const SCHEMA: &[SettingDescriptor] = &[
         description: "Which agent selection derives a session's title, a workspace's icon, and a new managed worktree's branch name, if any",
         group: SettingGroup::General,
         scope: SettingScope::Server,
+        sidekick: SidekickAccess::ReadAndChange,
         values: SettingValues::Open {
             named: &[
                 SettingChoice {
@@ -1369,6 +1431,7 @@ pub const SCHEMA: &[SettingDescriptor] = &[
         description: "Whether a client opens with the sidebar beside its main view",
         group: SettingGroup::General,
         scope: SettingScope::EVERY_CLIENT,
+        sidekick: SidekickAccess::ReadAndChange,
         values: SettingValues::Fixed(&[
             SettingChoice {
                 value: "shown",
@@ -1393,6 +1456,7 @@ pub const SCHEMA: &[SettingDescriptor] = &[
         description: "How many columns wide a TUI's sidebar opens",
         group: SettingGroup::General,
         scope: SettingScope::TUI,
+        sidekick: SidekickAccess::ReadAndChange,
         values: SettingValues::Open {
             named: &[],
             accepts: "an integer of at least 24",
@@ -1407,6 +1471,7 @@ pub const SCHEMA: &[SettingDescriptor] = &[
         description: "Which workspaces a client's sidebar lists when it opens",
         group: SettingGroup::General,
         scope: SettingScope::EVERY_CLIENT,
+        sidekick: SidekickAccess::ReadAndChange,
         values: SettingValues::Fixed(&[
             SettingChoice {
                 value: "all_workspaces",
@@ -1438,6 +1503,7 @@ pub const SCHEMA: &[SettingDescriptor] = &[
         description: "How many lines an active session's row takes: three, two or one",
         group: SettingGroup::General,
         scope: SettingScope::DESKTOP,
+        sidekick: SidekickAccess::ReadAndChange,
         values: SettingValues::Fixed(&[
             SettingChoice {
                 value: "detailed",
@@ -1469,6 +1535,7 @@ pub const SCHEMA: &[SettingDescriptor] = &[
         description: "Whether a session settles itself once it has been left alone long enough",
         group: SettingGroup::General,
         scope: SettingScope::EVERY_CLIENT,
+        sidekick: SidekickAccess::ReadAndChange,
         // One Setting rather than an enablement beside a threshold, per ADR
         // 0012: the pair would admit a threshold pinned beside the `off` that
         // makes it mean nothing, and the scalar cannot be read two ways.
@@ -1495,6 +1562,7 @@ pub const SCHEMA: &[SettingDescriptor] = &[
         description: "Whether a client opens a session with the aside beside its main view",
         group: SettingGroup::General,
         scope: SettingScope::EVERY_CLIENT,
+        sidekick: SidekickAccess::ReadAndChange,
         values: SettingValues::Fixed(&[
             SettingChoice {
                 value: "shown",
@@ -1519,6 +1587,7 @@ pub const SCHEMA: &[SettingDescriptor] = &[
         description: "How many columns wide a TUI's aside opens",
         group: SettingGroup::General,
         scope: SettingScope::TUI,
+        sidekick: SidekickAccess::ReadAndChange,
         values: SettingValues::Open {
             named: &[],
             accepts: "an integer of at least 24",
@@ -1537,6 +1606,7 @@ pub const SCHEMA: &[SettingDescriptor] = &[
         description: "Copy when a drag ends, or manually with Ctrl+C or right-click",
         group: SettingGroup::General,
         scope: SettingScope::TUI,
+        sidekick: SidekickAccess::ReadAndChange,
         values: SettingValues::Fixed(&[
             SettingChoice {
                 value: "release",
@@ -1561,6 +1631,7 @@ pub const SCHEMA: &[SettingDescriptor] = &[
         description: "What a text-only paste of several blocks holds: the words shown, or Markdown",
         group: SettingGroup::General,
         scope: SettingScope::EVERY_CLIENT,
+        sidekick: SidekickAccess::ReadAndChange,
         values: SettingValues::Fixed(&[
             SettingChoice {
                 value: "visible",
@@ -1585,6 +1656,7 @@ pub const SCHEMA: &[SettingDescriptor] = &[
         description: "Whether a large paste stands in the composer as a label such as [Paste 1: 12 lines] until the prompt is sent",
         group: SettingGroup::General,
         scope: SettingScope::EVERY_CLIENT,
+        sidekick: SidekickAccess::ReadAndChange,
         values: SettingValues::Fixed(&[
             SettingChoice {
                 value: "true",
@@ -1605,6 +1677,7 @@ pub const SCHEMA: &[SettingDescriptor] = &[
         description: "What raises a notification: a session needing you, failing or finishing; the first two alone; or none",
         group: SettingGroup::General,
         scope: SettingScope::DESKTOP,
+        sidekick: SidekickAccess::ReadAndChange,
         values: SettingValues::Fixed(&[
             SettingChoice {
                 value: "all",
@@ -1636,6 +1709,10 @@ pub const SCHEMA: &[SettingDescriptor] = &[
         description: "Reclaim unused managed worktrees automatically",
         group: SettingGroup::SourceControl,
         scope: SettingScope::Server,
+        sidekick: SidekickAccess::ReadOnly {
+            why: "turning it on lets Shaman remove worktrees, ignored files and all, which no \
+                  later change can undo",
+        },
         values: SettingValues::Open {
             named: &[SettingChoice {
                 value: "off",
@@ -1659,6 +1736,7 @@ pub const SCHEMA: &[SettingDescriptor] = &[
         description: "Return the landing to where it stood, or stay in the worktree created on submit",
         group: SettingGroup::SourceControl,
         scope: SettingScope::EVERY_CLIENT,
+        sidekick: SidekickAccess::ReadAndChange,
         values: SettingValues::Fixed(&[
             SettingChoice {
                 value: "return",
@@ -1683,6 +1761,9 @@ pub const SCHEMA: &[SettingDescriptor] = &[
         description: "The directories your work lives in, each an absolute path or one beginning with ~",
         group: SettingGroup::SourceControl,
         scope: SettingScope::Server,
+        sidekick: SidekickAccess::ReadOnly {
+            why: "the workspace roots bound where a sidekick may write",
+        },
         values: SettingValues::Open {
             named: &[],
             accepts: "a list of absolute paths or paths beginning with ~",
@@ -1700,6 +1781,7 @@ pub const SCHEMA: &[SettingDescriptor] = &[
         description: "Whether Shaman offers Codex, or leaves it entirely alone",
         group: SettingGroup::Providers,
         scope: SettingScope::Server,
+        sidekick: SidekickAccess::ReadAndChange,
         values: SettingValues::Fixed(&[
             SettingChoice {
                 value: "true",
@@ -1722,6 +1804,7 @@ pub const SCHEMA: &[SettingDescriptor] = &[
         description: "How much reasoning summary detail each turn asks Codex for",
         group: SettingGroup::Providers,
         scope: SettingScope::Server,
+        sidekick: SidekickAccess::ReadAndChange,
         values: SettingValues::Fixed(&[
             SettingChoice {
                 value: "auto",
@@ -1760,6 +1843,7 @@ pub const SCHEMA: &[SettingDescriptor] = &[
         description: "When Codex asks before running a tool",
         group: SettingGroup::Providers,
         scope: SettingScope::Server,
+        sidekick: APPROVAL_POSTURE_ACCESS,
         values: SettingValues::Fixed(&[
             SettingChoice {
                 value: "untrusted",
@@ -1800,6 +1884,7 @@ pub const SCHEMA: &[SettingDescriptor] = &[
         description: "What Codex may access without an approval",
         group: SettingGroup::Providers,
         scope: SettingScope::Server,
+        sidekick: APPROVAL_POSTURE_ACCESS,
         values: SettingValues::Fixed(&[
             SettingChoice {
                 value: "read-only",
@@ -1840,6 +1925,7 @@ pub const SCHEMA: &[SettingDescriptor] = &[
         description: "Whether Shaman offers Copilot, or leaves it entirely alone",
         group: SettingGroup::Providers,
         scope: SettingScope::Server,
+        sidekick: SidekickAccess::ReadAndChange,
         values: SettingValues::Fixed(&[
             SettingChoice {
                 value: "true",
@@ -1860,6 +1946,7 @@ pub const SCHEMA: &[SettingDescriptor] = &[
         description: "When Copilot asks before using a tool",
         group: SettingGroup::Providers,
         scope: SettingScope::Server,
+        sidekick: APPROVAL_POSTURE_ACCESS,
         values: SettingValues::Fixed(&[
             SettingChoice {
                 value: "ask",
@@ -1900,6 +1987,7 @@ pub const SCHEMA: &[SettingDescriptor] = &[
         description: "Whether Shaman offers Claude, or leaves it entirely alone",
         group: SettingGroup::Providers,
         scope: SettingScope::Server,
+        sidekick: SidekickAccess::ReadAndChange,
         values: SettingValues::Fixed(&[
             SettingChoice {
                 value: "true",
@@ -1920,6 +2008,7 @@ pub const SCHEMA: &[SettingDescriptor] = &[
         description: "When Claude asks before using a tool",
         group: SettingGroup::Providers,
         scope: SettingScope::Server,
+        sidekick: APPROVAL_POSTURE_ACCESS,
         values: SettingValues::Fixed(&[
             SettingChoice {
                 value: "default",
@@ -1982,6 +2071,7 @@ pub const SCHEMA: &[SettingDescriptor] = &[
         description: "Whether every provider session is offered the broker's tools",
         group: SettingGroup::Orchestration,
         scope: SettingScope::Server,
+        sidekick: SidekickAccess::ReadAndChange,
         values: SettingValues::Fixed(&[
             SettingChoice {
                 value: "true",
@@ -2002,6 +2092,12 @@ pub const SCHEMA: &[SettingDescriptor] = &[
         description: "Whether non-sidekick agents may spawn brokered subagents in other workspaces and on paired remotes",
         group: SettingGroup::Orchestration,
         scope: SettingScope::Server,
+        // Turned on, it widens where every other Agent may spawn Subagents,
+        // which no Sidekick may do for them (ADR 0043).
+        sidekick: SidekickAccess::ReadOnly {
+            why: "it widens which workspaces and paired remotes ordinary agents may spawn \
+                  subagents in, which is the user's alone to allow",
+        },
         values: SettingValues::Fixed(&[
             SettingChoice {
                 value: "true",
@@ -2026,6 +2122,7 @@ pub const SCHEMA: &[SettingDescriptor] = &[
         description: "How many sessions deep the broker may spawn subagents, the top-level session counting as one",
         group: SettingGroup::Orchestration,
         scope: SettingScope::Server,
+        sidekick: SidekickAccess::ReadAndChange,
         values: SettingValues::Open {
             named: &[],
             accepts: BROKER_CAP_ACCEPTS,
@@ -2040,6 +2137,7 @@ pub const SCHEMA: &[SettingDescriptor] = &[
         description: "How many brokered subagents may work at once beneath one top-level session",
         group: SettingGroup::Orchestration,
         scope: SettingScope::Server,
+        sidekick: SidekickAccess::ReadAndChange,
         values: SettingValues::Open {
             named: &[],
             accepts: BROKER_CAP_ACCEPTS,
@@ -2059,6 +2157,7 @@ pub const SCHEMA: &[SettingDescriptor] = &[
         description: "Whether this server accepts paired servers at all, on its listener or through the relays it serves through",
         group: SettingGroup::Orchestration,
         scope: SettingScope::Server,
+        sidekick: SidekickAccess::Hidden,
         values: SettingValues::Fixed(&[
             SettingChoice {
                 value: "false",
@@ -2079,6 +2178,7 @@ pub const SCHEMA: &[SettingDescriptor] = &[
         description: "Whether, while serving, this server listens for paired servers at the serving bind address and port, beside the relays it serves through",
         group: SettingGroup::Orchestration,
         scope: SettingScope::Server,
+        sidekick: SidekickAccess::Hidden,
         values: SettingValues::Fixed(&[
             SettingChoice {
                 value: "true",
@@ -2099,6 +2199,7 @@ pub const SCHEMA: &[SettingDescriptor] = &[
         description: "The TCP port the serving listener binds",
         group: SettingGroup::Orchestration,
         scope: SettingScope::Server,
+        sidekick: SidekickAccess::Hidden,
         values: SettingValues::Open {
             named: &[],
             accepts: "a port from 0 to 65535",
@@ -2113,6 +2214,7 @@ pub const SCHEMA: &[SettingDescriptor] = &[
         description: "Which local network address the serving listener binds",
         group: SettingGroup::Orchestration,
         scope: SettingScope::Server,
+        sidekick: SidekickAccess::Hidden,
         values: SettingValues::Open {
             named: &[
                 SettingChoice {
@@ -2156,6 +2258,7 @@ pub const SCHEMA: &[SettingDescriptor] = &[
         description: "The relays this server holds an entry for, each logged in to and served through only by its user's own choice on this machine; taken out of here, an entry stays until its user removes it",
         group: SettingGroup::Orchestration,
         scope: SettingScope::Server,
+        sidekick: SidekickAccess::Hidden,
         values: SettingValues::Open {
             named: &[],
             accepts: "a list of http:// or https:// addresses each naming a relay's host",
@@ -2194,6 +2297,10 @@ pub const SCHEMA: &[SettingDescriptor] = &[
         description: "Whether Copilot's Auto model offers Fusion's routing tiers. Turned off, a session on a routing tier runs on plain Auto from its next turn",
         group: SettingGroup::Experimental,
         scope: SettingScope::Server,
+        sidekick: SidekickAccess::ReadOnly {
+            why: "a routing tier is the user's alone to choose, and turning this off takes \
+                  sessions off the one they chose",
+        },
         values: SettingValues::Fixed(&[
             SettingChoice {
                 value: "false",
@@ -2218,6 +2325,7 @@ pub const SCHEMA: &[SettingDescriptor] = &[
         description: "Whether Shaman compacts an idle session of its own accord two minutes before its prompt cache lapses, so it goes cold small, where the lapse penalty reaches the Scheduled compaction minimum",
         group: SettingGroup::Experimental,
         scope: SettingScope::Server,
+        sidekick: SCHEDULED_COMPACTION_ACCESS,
         values: SettingValues::Fixed(&[
             SettingChoice {
                 value: "false",
@@ -2242,6 +2350,7 @@ pub const SCHEMA: &[SettingDescriptor] = &[
         description: "The least lapse penalty, in dollars, worth a scheduled compaction: a session forecast below it, or not forecast at all, goes cold as it is, and 0 compacts every session with any priced context",
         group: SettingGroup::Experimental,
         scope: SettingScope::Server,
+        sidekick: SCHEDULED_COMPACTION_ACCESS,
         values: SettingValues::Open {
             named: &[],
             accepts: PenaltyThreshold::ACCEPTS,
@@ -2261,6 +2370,7 @@ pub const SCHEMA: &[SettingDescriptor] = &[
         description: "Whether a scheduled compaction reaches only sessions that are not settled, or settled ones too",
         group: SettingGroup::Experimental,
         scope: SettingScope::Server,
+        sidekick: SCHEDULED_COMPACTION_ACCESS,
         values: SettingValues::Fixed(&[
             SettingChoice {
                 value: "active",
@@ -2285,6 +2395,10 @@ pub const SCHEMA: &[SettingDescriptor] = &[
         description: "Whether Shaman downloads and stages updates in the background, only checks for them, or does neither until asked",
         group: SettingGroup::General,
         scope: SettingScope::Server,
+        sidekick: SidekickAccess::ReadOnly {
+            why: "whether Shaman keeps itself up to date is the user's alone to choose, and an \
+                  agent turning it off would leave Shaman without fixes unseen",
+        },
         values: SettingValues::Fixed(&[
             SettingChoice {
                 value: "auto",
@@ -2381,6 +2495,8 @@ pub struct AcpProviderSettingDescriptor {
     /// a Provider's.
     pub group: SettingGroup,
     pub scope: SettingScope,
+    /// What a Sidekick may do with this Setting through its Tools.
+    pub sidekick: SidekickAccess,
 }
 
 /// Every Setting an ACP Provider takes, in the order a surface lists them:
@@ -2397,6 +2513,10 @@ pub const ACP_PROVIDER_SCHEMA: &[AcpProviderSettingDescriptor] = &[
                       installed or defined, off for one Shaman only found",
         group: SettingGroup::Providers,
         scope: SettingScope::Server,
+        sidekick: SidekickAccess::ReadOnly {
+            why: "it decides whether Shaman starts a provider's program, which is the \
+                  user's to choose",
+        },
     },
     AcpProviderSettingDescriptor {
         setting: AcpProviderSetting::DisplayName,
@@ -2405,6 +2525,10 @@ pub const ACP_PROVIDER_SCHEMA: &[AcpProviderSettingDescriptor] = &[
         description: "The name this provider is shown by, over the one it comes with",
         group: SettingGroup::Providers,
         scope: SettingScope::Server,
+        sidekick: SidekickAccess::ReadOnly {
+            why: "it is the name the user knows a provider by, which no agent may give \
+                  another",
+        },
     },
     AcpProviderSettingDescriptor {
         setting: AcpProviderSetting::Permissions,
@@ -2413,6 +2537,7 @@ pub const ACP_PROVIDER_SCHEMA: &[AcpProviderSettingDescriptor] = &[
         description: "What Shaman answers when this provider asks permission for a tool use",
         group: SettingGroup::Providers,
         scope: SettingScope::Server,
+        sidekick: APPROVAL_POSTURE_ACCESS,
     },
     AcpProviderSettingDescriptor {
         setting: AcpProviderSetting::Launch,
@@ -2422,6 +2547,9 @@ pub const ACP_PROVIDER_SCHEMA: &[AcpProviderSettingDescriptor] = &[
                       and variables laid over the server's environment",
         group: SettingGroup::Providers,
         scope: SettingScope::Server,
+        sidekick: SidekickAccess::ReadOnly {
+            why: "it names a program Shaman runs as the user",
+        },
     },
 ];
 
@@ -3253,6 +3381,62 @@ mod tests {
                 (SettingGroup::Orchestration, "Orchestration"),
                 (SettingGroup::Experimental, "Experimental"),
             ]
+        );
+    }
+
+    #[test]
+    fn sidekick_access_and_scope_applies_words_cover_all_variants_and_schemas() {
+        assert_eq!(SidekickAccess::ReadAndChange.words(), "read and change");
+        assert_eq!(
+            SidekickAccess::ReadOnly {
+                why: "the user chooses",
+            }
+            .words(),
+            "read only, since the user chooses"
+        );
+        assert_eq!(SidekickAccess::Hidden.words(), "hidden from them");
+
+        assert_eq!(
+            SettingScope::EVERY_CLIENT.applies_words(),
+            "in every client"
+        );
+        assert_eq!(SettingScope::TUI.applies_words(), "in the TUI alone");
+        assert_eq!(
+            SettingScope::DESKTOP.applies_words(),
+            "in the desktop app alone"
+        );
+        assert_eq!(SettingScope::Server.applies_words(), "on the server");
+
+        for descriptor in SCHEMA {
+            assert!(
+                !descriptor.sidekick.words().is_empty(),
+                "{}",
+                descriptor.key
+            );
+            assert!(
+                !descriptor.scope.applies_words().is_empty(),
+                "{}",
+                descriptor.key
+            );
+            if let SidekickAccess::ReadOnly { why } = descriptor.sidekick {
+                assert!(
+                    !why.is_empty(),
+                    "{} has empty read-only reason",
+                    descriptor.key
+                );
+            }
+        }
+        for descriptor in ACP_PROVIDER_SCHEMA {
+            assert!(
+                matches!(descriptor.sidekick, SidekickAccess::ReadOnly { why } if !why.is_empty()),
+                "ACP provider setting {} is read-only for sidekicks with a reason",
+                descriptor.name
+            );
+            assert_eq!(descriptor.scope.applies_words(), "on the server");
+        }
+        assert_eq!(
+            AcpProviderSetting::Permissions.descriptor().sidekick,
+            APPROVAL_POSTURE_ACCESS
         );
     }
 

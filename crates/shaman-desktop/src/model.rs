@@ -463,7 +463,7 @@ impl Window {
                 let had_settings = self.model.settings_received();
                 self.settings.complete_request(request_id);
                 let applied = self.apply(ClientEvent::SettingsReported(snapshot));
-                self.adopt_settings_effects(tx, had_settings, was);
+                self.adopt_settings_effects(tx, had_settings, was, true);
                 self.onboarding_settle_setting(request_id, None);
                 let mut asks = owed::owed(applied);
                 asks.extend(self.listing_asks());
@@ -773,6 +773,7 @@ impl Window {
         self.model
             .sidebar_mut()
             .take_catalog_event(&Outlook::Local, &event, true);
+        let settings_landed = matches!(event, ManagedEvent::SettingsSnapshot(_));
         let mut applied = match taking::model_event(RuntimeEvent::Lifecycle(event), Instant::now())
         {
             Ok(event) => self.apply(event),
@@ -785,7 +786,7 @@ impl Window {
         if let Some(handoff) = applied.update_handoff.take() {
             self.follow_update(tx, handoff);
         }
-        self.adopt_settings_effects(tx, had_settings, was);
+        self.adopt_settings_effects(tx, had_settings, was, settings_landed);
         let mut asks = owed::owed(applied);
         if let Some(changed) = remotes_changed {
             self.finish_remotes_changed(
@@ -812,6 +813,7 @@ impl Window {
         tx: &mut Tx,
         had_settings: bool,
         was_pinned: Option<Form>,
+        settings_landed: bool,
     ) {
         // The window opens under its Server's Settings as they first arrive.
         if !had_settings && self.model.settings_received() {
@@ -820,6 +822,9 @@ impl Window {
         if self.model.settings_received() {
             self.settings
                 .reconcile_settings(self.model.settings(), |key| self.model.is_pinned(key));
+            if settings_landed {
+                self.sync_live_file_errors(tx);
+            }
         }
         let pinned = self.pinned();
         if pinned != was_pinned {

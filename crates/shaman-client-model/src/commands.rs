@@ -582,6 +582,10 @@ pub enum SemanticCommandId {
     /// Steps the focused setting to its next value, stopping at the last.
     SettingsValueNext,
     SettingsReset,
+    /// Toggles the focused Setting row's inline metadata disclosure.
+    SettingsRowDetailsToggle,
+    /// Copies the focused Setting row's Config Document key to the clipboard.
+    SettingsRowKeyCopy,
     SettingsClose,
     SettingsNumericInsert(NumericDigit),
     SettingsNumericDeleteBackward,
@@ -1053,6 +1057,8 @@ impl SemanticCommandId {
             Self::SettingsValuePrevious => "settings.value.previous",
             Self::SettingsValueNext => "settings.value.next",
             Self::SettingsReset => "settings.reset",
+            Self::SettingsRowDetailsToggle => "settings.row.details.toggle",
+            Self::SettingsRowKeyCopy => "settings.row.key.copy",
             Self::SettingsClose => "settings.close",
             Self::SettingsNumericInsert(digit) => digit.command_id(),
             Self::SettingsNumericDeleteBackward => "settings.numeric.delete-backward",

@@ -592,7 +592,7 @@ fn toggle_commands_declare_both_titles_and_window_only_titles_override_on_deskto
 }
 
 #[test]
-fn the_six_tui_commands_and_four_desktop_commands_declare_their_client() {
+fn client_only_commands_declare_their_client() {
     let tui_slash: HashSet<_> = tui_slash_commands().map(|command| command.id).collect();
     let expected_tui_slash: HashSet<_> = [
         SemanticCommandId::ConnectOpen,
@@ -643,6 +643,8 @@ fn the_six_tui_commands_and_four_desktop_commands_declare_their_client() {
         SemanticCommandId::SidebarScopeChoose,
         SemanticCommandId::ServerRestart,
         SemanticCommandId::TranscriptFocus,
+        SemanticCommandId::SettingsRowDetailsToggle,
+        SemanticCommandId::SettingsRowKeyCopy,
     ]
     .into_iter()
     .collect();
@@ -656,6 +658,11 @@ fn the_six_tui_commands_and_four_desktop_commands_declare_their_client() {
         ),
         (SemanticCommandId::ServerRestart, "Restart server"),
         (SemanticCommandId::TranscriptFocus, "Focus transcript"),
+        (
+            SemanticCommandId::SettingsRowDetailsToggle,
+            "Toggle setting details",
+        ),
+        (SemanticCommandId::SettingsRowKeyCopy, "Copy setting key"),
         (SemanticCommandId::QueuedPromptsOpen, "Queued prompts"),
         (
             SemanticCommandId::SettingsValuePrevious,

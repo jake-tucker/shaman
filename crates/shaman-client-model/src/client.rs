@@ -114,6 +114,9 @@ pub struct ClientModel {
     /// The Config Document pinning each dotted key, retained whole from the
     /// latest snapshot so Clients can query pin status and document path.
     pinned_documents: BTreeMap<String, PathBuf>,
+    /// The Config Document diagnostics from the latest Settings snapshot,
+    /// retained whole so Clients read from one source of truth.
+    settings_diagnostics: Vec<SettingsDiagnostic>,
     /// Each Session view this Client holds, the open Session's and any it has
     /// held on to since, with the reader's disclosure of its Transcript.
     views: HashMap<SessionReference, SessionView>,
@@ -282,6 +285,7 @@ impl ClientModel {
             settings_received: false,
             pinned_settings: Vec::new(),
             pinned_documents: BTreeMap::new(),
+            settings_diagnostics: Vec::new(),
             views: HashMap::new(),
             transcript_plan: TranscriptPlanner::default(),
             sidebar: SidebarListing::new(current_workspace.clone()),
@@ -1437,6 +1441,11 @@ impl ClientModel {
         self.pinned_document(key).is_some()
     }
 
+    /// The Config Document diagnostics from the latest Settings snapshot.
+    pub fn settings_diagnostics(&self) -> &[SettingsDiagnostic] {
+        &self.settings_diagnostics
+    }
+
     /// Takes a freshly pushed effective-settings snapshot as the whole truth
     /// about what every Setting is worth, which is what makes an edit's round
     /// trip — and not the keystroke that started it — move what a Setting
@@ -1458,6 +1467,7 @@ impl ClientModel {
         self.settings_received = true;
         self.pinned_settings = snapshot.pinned.keys().cloned().collect();
         self.pinned_documents = snapshot.pinned;
+        self.settings_diagnostics = snapshot.diagnostics.clone();
         if self.settings.transcript.default_fold_posture != previous_fold_posture {
             let posture = self.settings.transcript.default_fold_posture;
             for view in self.views.values() {

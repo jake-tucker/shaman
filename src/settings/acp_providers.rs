@@ -30,7 +30,7 @@ use std::{borrow::Cow, collections::BTreeSet};
 
 use serde_json::Value;
 
-use super::{APPROVAL_POSTURE_ACCESS, OutsideEdit, SidekickAccess, SidekickSetting};
+use super::{OutsideEdit, SidekickAccess, SidekickSetting};
 use crate::protocol::{
     AcpEnv, AcpLaunch, AcpPermissions, AcpProviderPin, EffectiveSettings, NATIVE_PROVIDER_IDS,
     ProviderId, SettingMutation, SettingScope, SettingsDiagnostic, SettingsDiagnosticSeverity,
@@ -47,8 +47,6 @@ const OUTSIDE_EDIT: OutsideEdit = OutsideEdit::AtNextStart;
 
 /// What the Server declares of one of an ACP Provider's Settings.
 struct Declaration {
-    /// What a Sidekick may do with it.
-    sidekick: SidekickAccess,
     /// The pin a Config Document's `value` of it makes, or why it makes none,
     /// in words following "because", naming nothing of the value.
     read: fn(&Value) -> Result<AcpProviderPin, String>,
@@ -67,10 +65,6 @@ struct Declaration {
 fn declaration(setting: AcpProviderSetting) -> Declaration {
     match setting {
         AcpProviderSetting::Enabled => Declaration {
-            sidekick: SidekickAccess::ReadOnly {
-                why: "it decides whether Shaman starts a provider's program, which is the \
-                      user's to choose",
-            },
             read: |value| {
                 value
                     .as_bool()
@@ -81,10 +75,6 @@ fn declaration(setting: AcpProviderSetting) -> Declaration {
             expected: expected_boolean,
         },
         AcpProviderSetting::DisplayName => Declaration {
-            sidekick: SidekickAccess::ReadOnly {
-                why: "it is the name the user knows a provider by, which no agent may give \
-                      another",
-            },
             read: |value| match value {
                 Value::String(name) if !name.trim().is_empty() => {
                     Ok(AcpProviderPin::DisplayName(Some(name.clone())))
@@ -95,7 +85,6 @@ fn declaration(setting: AcpProviderSetting) -> Declaration {
             expected: expected_display_name,
         },
         AcpProviderSetting::Permissions => Declaration {
-            sidekick: APPROVAL_POSTURE_ACCESS,
             read: |value| match serde_json::from_value::<AcpPermissions>(value.clone()) {
                 Ok(permissions) if permissions != AcpPermissions::Unknown => {
                     Ok(AcpProviderPin::Permissions(Some(permissions)))
@@ -106,9 +95,6 @@ fn declaration(setting: AcpProviderSetting) -> Declaration {
             expected: expected_permissions,
         },
         AcpProviderSetting::Launch => Declaration {
-            sidekick: SidekickAccess::ReadOnly {
-                why: "it names a program Shaman runs as the user",
-            },
             read: |value| read_launch(value).map(|launch| AcpProviderPin::Launch(Some(launch))),
             // Its `env` is the user's alone, and may hold a secret: a Sidekick
             // is told the names of its variables and none of their values.
@@ -274,7 +260,7 @@ impl SidekickSetting for AcpProviderEntry {
     }
 
     fn access(&self) -> SidekickAccess {
-        declaration(self.setting).sidekick
+        self.descriptor().sidekick
     }
 
     /// The pin in force as a Sidekick is told it, and `null` where there is

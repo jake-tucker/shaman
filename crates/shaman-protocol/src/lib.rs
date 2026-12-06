@@ -1803,6 +1803,22 @@ impl SettingScope {
             Self::Server => true,
         }
     }
+
+    /// Plain-English phrasing of where a Setting of this scope applies, shared
+    /// by the TUI's details pane and the desktop app's per-row metadata
+    /// disclosure.
+    pub const fn applies_words(self) -> &'static str {
+        match self {
+            Self::Client { only: None } => "in every client",
+            Self::Client {
+                only: Some(ClientKind::Tui),
+            } => "in the TUI alone",
+            Self::Client {
+                only: Some(ClientKind::Desktop),
+            } => "in the desktop app alone",
+            Self::Server => "on the server",
+        }
+    }
 }
 
 /// Which lightness variant a Theme paints with. `System` follows the attached
