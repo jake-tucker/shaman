@@ -404,12 +404,14 @@ fn with_grouping_off_every_activity_is_a_unit_of_its_own() {
 }
 
 #[test]
-fn reasoning_is_its_own_run_and_absent_while_the_reader_hides_it() {
+fn reasoning_stays_ungrouped_breaks_work_groups_and_is_absent_while_hidden() {
     let snapshot = session(
         TurnStatus::Active,
         vec![
+            Entry::Command("cargo build", ActivityStatus::Completed),
             Entry::Reasoning("Planning"),
-            Entry::Command("cargo build", ActivityStatus::Active),
+            Entry::Reasoning("Checking"),
+            Entry::Command("cargo test", ActivityStatus::Active),
         ],
     );
     let mut view = View::opening_at(GroupPosture::Collapsed);
@@ -419,15 +421,20 @@ fn reasoning_is_its_own_run_and_absent_while_the_reader_hides_it() {
 
     assert_eq!(
         keys(&planner.units(0, &snapshot, &[], view.disclosure())),
-        vec![UnitKey::Group(ids[0]), UnitKey::Group(ids[1])],
-        "Reasoning never joins a work Group"
+        vec![
+            UnitKey::Group(ids[0]),
+            UnitKey::Activity(ids[1]),
+            UnitKey::Activity(ids[2]),
+            UnitKey::Group(ids[3]),
+        ],
+        "Reasoning never groups with itself or with work, and breaks work Groups around it"
     );
 
     view.settings.reasoning_visibility = ReasoningVisibility::Hidden;
     assert_eq!(
         keys(&planner.units(0, &snapshot, &[], view.disclosure())),
-        vec![UnitKey::Group(ids[1])],
-        "hidden Reasoning is absent from the plan"
+        vec![UnitKey::Group(ids[0])],
+        "hidden Reasoning is absent from the plan and does not break the work Group"
     );
 }
 

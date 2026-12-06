@@ -212,6 +212,7 @@ fn drawing_in(styles: &crate::theme::Styles) -> Drawing {
     Drawing {
         kit: styles.kit.clone(),
         markdown: styles.markdown.clone(),
+        reasoning_markdown: styles.reasoning_markdown.clone(),
         syntax: styles.syntax,
         ansi: styles.ansi,
         workspace: fixtures::workspace(),

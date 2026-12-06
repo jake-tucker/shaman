@@ -53,7 +53,7 @@ use rune::{
     icon, memo, rich, row, text,
 };
 use rune_kit::syntax::SyntaxTheme;
-use rune_kit::{Button, ButtonVariant, ControlSize, Kit, MarkdownStyle, Spinner};
+use rune_kit::{Button, ButtonVariant, ControlSize, Kit, Markdown, MarkdownStyle, Spinner};
 use shaman_client_model::commands::SemanticCommandId;
 use shaman_client_model::entrance::{
     ClientEvent, CommandContext, CommandSubject, ReaderAct, SemanticSessionCommand,
@@ -68,10 +68,11 @@ use shaman_client_model::subagent_place::{Separator, SpawnPlaces};
 use shaman_client_model::text_binding::{BindingKind, TextBindings};
 use shaman_client_model::transcript::{
     ChangedPath, CutShort, FoldStep, GroupableKind, KeysVersion, MemberSummary, OUTPUT_TRUNCATED,
-    Opening, OutputLine, PathChange, ReasoningRun, RowKey, RunStyle, SettledTally, ShownRead,
-    TranscriptUnit, TurnMarker, WorkTally, activity_kind, compaction_activity_line, earlier_lines,
-    move_activity_line, reasoning_header, reasoning_label, running_member, show_all_lines,
-    unknown_activity, watch_outcome_line,
+    Opening, OutputLine, PathChange, REASONING_PLACEHOLDER, REASONING_TRUNCATED, RowKey, RunStyle,
+    SettledTally, ShownRead, TranscriptUnit, TurnMarker, WorkTally, activity_kind,
+    compaction_activity_line, earlier_lines, move_activity_line, reasoning_header,
+    reasoning_heading, reasoning_label, running_member, show_all_lines, unknown_activity,
+    watch_outcome_line,
 };
 use shaman_client_model::view::{FoldDisclosure, PressedUnit, UnitPress};
 use shaman_client_model::working::{
@@ -183,6 +184,7 @@ pub(crate) fn subagent_intervention_key(unit: &str) -> String {
 struct Drawing {
     kit: Kit,
     markdown: MarkdownStyle,
+    reasoning_markdown: MarkdownStyle,
     /// The colours of a file read's code.
     syntax: SyntaxTheme,
     /// The 16 ANSI colours a command's output is painted in.
@@ -269,6 +271,7 @@ pub(crate) fn view(window: &Window, styles: &Styles, version: u64) -> El {
     let drawing = Rc::new(Drawing {
         kit: kit.clone(),
         markdown: styles.markdown.clone(),
+        reasoning_markdown: styles.reasoning_markdown.clone(),
         syntax: styles.syntax,
         ansi: styles.ansi,
         workspace: snapshot.session.execution_directory.path.clone(),
@@ -984,38 +987,7 @@ fn drawn_unit(
                     (selected != actual).then(|| format!("{selected} · {actual}"))
                 });
             let spoken = agent_message_spoken(message, &drawing.origin, window);
-            let focus_key = message_focus_key(key);
-            let stop_selected = selected == Some(focus_key.as_str());
-            // Workaround over Rune at rev `07bf8c5`: `rune_kit::Markdown` calls `El::link`, which
-            // sets `focus.enabled = true`, and Rune's `focus_group()` stops ascending at the first
-            // focusable ancestor (`takes_focus`). Keeping the outer `listitem` non-focusable and
-            // placing the full-bounds roving keyboard stop as a sibling before the Markdown body
-            // keeps both this stop and every Markdown link inside the Transcript's single
-            // `focus_group()`, so `tab_order()` crosses the Transcript in strictly one Tab stop in
-            // every direction while preserving full row bounds, `focus_fill`, and `position_in_set`
-            // on the focused node; direct `listitem` focus (and stepping into child links) waits on
-            // upstream Rune letting `Markdown` opt links out of Tab order or letting a `focus_group`
-            // absorb focusable descendants.
-            let focus_stop = focusable_row(
-                el().key(focus_key.clone())
-                    .role("group")
-                    .label(spoken.clone())
-                    .position_in_set(place.0, place.1)
-                    .radius(k.radius.md)
-                    .pin(Some(0.0), Some(0.0), Some(0.0), Some(0.0)),
-                &focus_key,
-                &drawing.session,
-                stop_selected,
-                k,
-            )
-            .no_focus_ring();
-            let mut body = unit_el
-                .role("listitem")
-                .label(spoken)
-                .radius(k.radius.md)
-                .focus_ring_for(focus_key, 3.0, 0.0, k.c.border_focus)
-                .gap(4.0)
-                .child(focus_stop);
+            let mut body = markdown_focus_listitem(key, spoken, drawing, selected, place).gap(4.0);
             if let Some(heading) = heading {
                 body = body.child(
                     text(heading)
@@ -1063,6 +1035,9 @@ fn drawn_unit(
             members,
             expanded,
         } => group(key, *kind, members, *expanded, drawing, is_selected),
+        TranscriptUnit::Activity(activity) if matches!(activity, Activity::Reasoning { .. }) => {
+            reasoning_row(key, activity, drawing, selected, place)
+        }
         TranscriptUnit::Activity(activity) => {
             let (body, spoken, expanded) = activity_row(key, activity, drawing, window);
             let mut item = unit_el
@@ -1203,8 +1178,7 @@ fn prompt_bubble(
     row().w_full().min_w(0.0).justify_end().child(bubble)
 }
 
-/// A Group, keyed `key`: its marker, and while it stands open what it opens onto: a work Group its members, each a
-/// unit the model plans after it, and a Reasoning Group its members' prose.
+/// A Group, keyed `key`: its marker, and while it stands open its members, each a unit the model plans after it.
 fn group(
     key: &str,
     kind: GroupableKind,
@@ -1214,11 +1188,9 @@ fn group(
     is_selected: bool,
 ) -> El {
     let k = &drawing.kit;
-    let c = &k.c;
     let group_id = members[0].id();
     let (lead, shown, spoken) = match kind {
         GroupableKind::Work => work_marker(members, drawing),
-        GroupableKind::Reasoning => reasoning_marker(members, k),
     };
     let marker_key = marker_key(key);
     let pressed = marker_key.clone();
@@ -1245,7 +1217,7 @@ fn group(
         })
         // A press opens or shuts it and leaves the keys in the composer.
         .preserve_focus_on_press(true);
-    let mut drawn = col()
+    let drawn = col()
         .key(key.to_owned())
         .role("listitem")
         .label(spoken)
@@ -1255,39 +1227,6 @@ fn group(
         .min_w(0.0)
         .gap(4.0)
         .child(head);
-    if expanded && kind == GroupableKind::Reasoning {
-        let mut prose = col()
-            .key(format!("{key}-prose"))
-            .w_full()
-            .min_w(0.0)
-            .gap(6.0)
-            .pl(26.0);
-        for member in members {
-            if let Activity::Reasoning { title, content, .. } = member {
-                if let Some(title) = title.as_deref().filter(|title| !title.trim().is_empty()) {
-                    prose = prose.child(
-                        text(title.to_owned())
-                            .font(k.ty.small_medium)
-                            .color(c.text_muted)
-                            .selectable(true)
-                            .wrap()
-                            .min_w(0.0),
-                    );
-                }
-                if !content.trim().is_empty() {
-                    prose = prose.child(
-                        text(content.trim().to_owned())
-                            .font(k.ty.small)
-                            .color(c.text_muted)
-                            .selectable(true)
-                            .wrap()
-                            .min_w(0.0),
-                    );
-                }
-            }
-        }
-        drawn = drawn.child(prose);
-    }
     focusable_row(drawn, key, &drawing.session, is_selected, k)
 }
 
@@ -1348,21 +1287,143 @@ pub(crate) fn mark(standing: WorkStanding, k: &Kit) -> (El, rune::Color) {
     (icon(glyph, 12.0).color(tint), tint)
 }
 
-/// A Reasoning Group's marker: where its run arrived, in the model's words ([`ReasoningRun`]), led by the Spinner while
-/// it thinks, otherwise the worst way a block settled short, or its kind's glyph.
-fn reasoning_marker(members: &[&Activity], k: &Kit) -> (El, El, String) {
-    let c = &k.c;
-    let run = ReasoningRun::of(members);
-    let lead = match (run.live, run.tally.worst()) {
-        (true, _) => mark(WorkStanding::Running, k).0,
-        (false, Some(worst)) => mark(WorkStanding::Short(worst), k).0,
-        (false, None) => crate::icons::glyph(shaman_icons::activity::REASONING, 12.0, c.icon_muted),
+/// Wraps a Markdown-bearing Transcript row (`Message` or inline `Reasoning`) in a `listitem` with
+/// a sibling roving focus stop so Tab crosses the Transcript in one stop even when the Markdown
+/// holds focusable links.
+// Workaround over Rune at rev `07bf8c5`: `rune_kit::Markdown` calls `El::link`, which sets
+// `focus.enabled = true`, and Rune's `focus_group()` stops ascending at the first focusable
+// ancestor (`takes_focus`). Keeping the outer `listitem` non-focusable and placing the full-bounds
+// roving keyboard stop as a sibling before the Markdown body keeps both this stop and every
+// Markdown link inside the Transcript's single `focus_group()`, so `tab_order()` crosses the
+// Transcript in strictly one Tab stop in every direction while preserving full row bounds,
+// `focus_fill`, and `position_in_set` on the focused node; direct `listitem` focus (and stepping
+// into child links) waits on upstream Rune letting `Markdown` opt links out of Tab order or
+// letting a `focus_group` absorb focusable descendants.
+fn markdown_focus_listitem(
+    key: &str,
+    spoken: String,
+    drawing: &Drawing,
+    selected: Option<&str>,
+    place: (usize, usize),
+) -> El {
+    let k = &drawing.kit;
+    let focus_key = message_focus_key(key);
+    let stop_selected = selected == Some(focus_key.as_str());
+    let focus_stop = focusable_row(
+        el().key(focus_key.clone())
+            .role("group")
+            .label(spoken.clone())
+            .position_in_set(place.0, place.1)
+            .radius(k.radius.md)
+            .pin(Some(0.0), Some(0.0), Some(0.0), Some(0.0)),
+        &focus_key,
+        &drawing.session,
+        stop_selected,
+        k,
+    )
+    .no_focus_ring();
+    col()
+        .key(key.to_owned())
+        .w_full()
+        .min_w(0.0)
+        .role("listitem")
+        .label(spoken)
+        .radius(k.radius.md)
+        .focus_ring_for(focus_key, 3.0, 0.0, k.c.border_focus)
+        .child(focus_stop)
+}
+
+/// One Reasoning block rendered inline as dimmed Markdown, led on the left by its Marker: the Spinner while Active,
+/// its cut-short glyph if Failed or Interrupted, or the Reasoning icon once Completed.
+fn reasoning_row(
+    key: &str,
+    activity: &Activity,
+    drawing: &Drawing,
+    selected: Option<&str>,
+    place: (usize, usize),
+) -> El {
+    let Activity::Reasoning {
+        status,
+        title,
+        content,
+        content_truncated,
+        ..
+    } = activity
+    else {
+        unreachable!("reasoning_row only draws Activity::Reasoning");
     };
-    let shown = text(run.shown())
-        .font(k.ty.small_medium)
-        .color(c.text_muted)
-        .truncate();
-    (lead, shown, run.spoken())
+    let k = &drawing.kit;
+    let c = &k.c;
+    let lead = match WorkStanding::of_status(*status) {
+        Some(WorkStanding::Running) => mark(WorkStanding::Running, k).0,
+        Some(WorkStanding::Short(way)) => mark(WorkStanding::Short(way), k).0,
+        None | Some(WorkStanding::Done) => {
+            crate::icons::glyph(shaman_icons::activity::REASONING, 13.0, c.icon_muted)
+        }
+    };
+    let heading = reasoning_heading(title.as_deref());
+    let has_content = !content.trim().is_empty();
+    let mut body = col().grow(1.0).min_w(0.0).gap(4.0);
+    if let Some(heading) = heading {
+        body = body.child(
+            text(heading.to_owned())
+                .key(format!("{key}-title"))
+                .font(k.ty.body_medium)
+                .color(c.text_muted)
+                .selectable(true)
+                .wrap()
+                .min_w(0.0),
+        );
+    }
+    if has_content {
+        body = body.child(
+            Markdown::new(content)
+                .style(drawing.reasoning_markdown.clone())
+                .selectable(true)
+                .streaming(*status == ActivityStatus::Active)
+                .on_link_tx(|window: &mut Window, url: &str, tx: &mut Tx| {
+                    window.services.links.open(tx, url);
+                })
+                .on_link_secondary(|window: &mut Window, url: &str, press, tx: &mut Tx| {
+                    window.offer_copy(press, Some(url.to_owned()), tx);
+                })
+                .build(k)
+                .selection_group(false)
+                .key(text_key(key))
+                .w_full()
+                .min_w(0.0),
+        );
+    } else if heading.is_none() && *status == ActivityStatus::Active && !*content_truncated {
+        body = body.child(
+            text(REASONING_PLACEHOLDER)
+                .key(text_key(key))
+                .font(k.ty.body)
+                .color(c.text_muted)
+                .selectable(true)
+                .wrap()
+                .min_w(0.0),
+        );
+    }
+    if *content_truncated {
+        body = body.child(
+            text(REASONING_TRUNCATED)
+                .key(format!("{key}-truncated"))
+                .font(k.ty.small)
+                .color(c.text_faint)
+                .selectable(true)
+                .wrap()
+                .min_w(0.0),
+        );
+    }
+    let spoken = reasoning_header(reasoning_label(*status), title.as_deref());
+    let content_row = row()
+        .w_full()
+        .min_w(0.0)
+        .px(6.0)
+        .gap(8.0)
+        .child(row().h(22.4).center_y().child(lead))
+        .child(body);
+    markdown_focus_listitem(key, spoken, drawing, selected, place).child(content_row)
 }
 
 /// One Activity, keyed by its unit: its line, the glyph of its kind in the colour of how it stands, then what it was,

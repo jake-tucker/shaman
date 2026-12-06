@@ -14,6 +14,14 @@ use shaman_protocol::{
 use super::{SettledTurn, TurnMarker, WorkKind, WorkTally, reasoning_heading};
 use crate::figures::compact_count;
 
+/// What an Active Reasoning block shows before the Provider sends a title or
+/// any prose.
+pub const REASONING_PLACEHOLDER: &str = "Thinking…";
+
+/// What a Reasoning block says after its prose where Shaman's cap cut what it
+/// stored short of what the Provider sent.
+pub const REASONING_TRUNCATED: &str = "[Reasoning truncated]";
+
 /// What a Reasoning block is called in each of its states. Shaman's own word
 /// for the concept is Reasoning, but the Transcript speaks the reader's: an
 /// Agent is thinking, and what it leaves behind is a thought. A block cut short
@@ -365,128 +373,6 @@ pub fn humanized_duration(duration_ms: u64) -> String {
     }
 }
 
-/// Where a run of Reasoning arrived, as a Reasoning Group's marker says it.
-/// A run of one says what the lone block it holds would. A longer run, while
-/// its latest block thinks, says that and the latest heading it knew, since a
-/// section not headed yet is the thinking the last heading announced; once it
-/// has settled, the heading its latest block led with, if any, how many steps
-/// it took, how many of them failed or were stopped, and what they spent in
-/// all.
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub struct ReasoningRun<'a> {
-    /// Whether its latest block is still thinking.
-    pub live: bool,
-    /// The state its latest block stands in.
-    pub status: ActivityStatus,
-    pub heading: Option<&'a str>,
-    /// How many blocks a settled run of more than one took.
-    pub steps: Option<usize>,
-    /// How its blocks settled short, where it counts them.
-    pub tally: SettledTally,
-    /// What its blocks spent thinking, summed, where they say.
-    pub spent_ms: Option<u64>,
-}
-
-impl<'a> ReasoningRun<'a> {
-    pub fn of(members: &[&'a Activity]) -> Self {
-        let blocks = members
-            .iter()
-            .filter_map(|member| match member {
-                Activity::Reasoning {
-                    status,
-                    title,
-                    duration_ms,
-                    ..
-                } => Some((*status, title.as_deref(), *duration_ms)),
-                _ => None,
-            })
-            .collect::<Vec<_>>();
-        let status = members
-            .last()
-            .and_then(|latest| match latest {
-                Activity::Reasoning { status, .. } => Some(*status),
-                _ => None,
-            })
-            .unwrap_or(ActivityStatus::Completed);
-        let live = status == ActivityStatus::Active;
-        if let [(_, title, duration_ms)] = blocks.as_slice() {
-            return Self {
-                live,
-                status,
-                heading: reasoning_heading(*title),
-                steps: None,
-                tally: SettledTally::default(),
-                spent_ms: *duration_ms,
-            };
-        }
-        let latest = || match members.last() {
-            Some(Activity::Reasoning { title, .. }) => reasoning_heading(title.as_deref()),
-            _ => None,
-        };
-        if live {
-            return Self {
-                live,
-                status,
-                heading: blocks
-                    .iter()
-                    .rev()
-                    .find_map(|(_, title, _)| reasoning_heading(*title)),
-                steps: None,
-                tally: SettledTally::default(),
-                spent_ms: None,
-            };
-        }
-        Self {
-            live,
-            status,
-            heading: latest(),
-            steps: Some(members.len()),
-            tally: SettledTally::of(members),
-            spent_ms: blocks
-                .iter()
-                .filter_map(|(_, _, duration_ms)| *duration_ms)
-                .reduce(u64::saturating_add),
-        }
-    }
-
-    /// What its marker leads with: the word for the state the run stands in,
-    /// and its heading.
-    pub fn header(&self) -> String {
-        reasoning_header(reasoning_label(self.status), self.heading)
-    }
-
-    /// What its marker counts after its header: its steps, then how many
-    /// settled short each way.
-    pub fn counts(&self) -> Vec<String> {
-        let mut counts = Vec::new();
-        counts.extend(self.steps_counted());
-        counts.extend(self.tally.counts().into_iter().map(|(_, count)| count));
-        counts
-    }
-
-    /// How many steps a settled run of more than one took: `3 steps`.
-    pub fn steps_counted(&self) -> Option<String> {
-        self.steps.map(|steps| format!("{steps} steps"))
-    }
-
-    /// Its marker, as shown: `Thought: Which test · 3 steps · 1 failed · 4s`.
-    pub fn shown(&self) -> String {
-        let mut said = vec![self.header()];
-        said.extend(self.counts());
-        said.extend(self.spent_ms.map(humanized_duration));
-        said.join(" · ")
-    }
-
-    /// Its marker, as a screen reader says it: `Thought: Which test, 3 steps,
-    /// 1 failed, 4 seconds`.
-    pub fn spoken(&self) -> String {
-        let mut said = vec![self.header()];
-        said.extend(self.counts());
-        said.extend(self.spent_ms.map(spoken_duration));
-        said.join(", ")
-    }
-}
-
 /// A duration as a screen reader says it, at the precision
 /// [`humanized_duration`] shows it to the eye, each unit in its word:
 /// `48 seconds`, `1 minute 12 seconds`.
@@ -592,64 +478,6 @@ mod tests {
             content_truncated: false,
             duration_ms,
         }
-    }
-
-    #[test]
-    fn a_settled_run_of_reasoning_says_where_it_arrived_its_steps_how_they_settled_and_its_time() {
-        let blocks = [
-            block(
-                ActivityStatus::Completed,
-                Some("Read the fold"),
-                Some(1_000),
-            ),
-            block(ActivityStatus::Failed, Some("Try the spring"), Some(2_000)),
-            block(ActivityStatus::Completed, Some("Which test"), Some(1_500)),
-        ];
-        let run = ReasoningRun::of(&blocks.iter().collect::<Vec<_>>());
-        assert_eq!(run.shown(), "Thought: Which test · 3 steps · 1 failed · 4s");
-        assert_eq!(
-            run.spoken(),
-            "Thought: Which test, 3 steps, 1 failed, 4 seconds"
-        );
-
-        // A latest block the Provider left unheaded leaves the settled run no heading.
-        let blocks = [
-            block(ActivityStatus::Completed, Some("Read the fold"), None),
-            block(ActivityStatus::Interrupted, None, None),
-        ];
-        let run = ReasoningRun::of(&blocks.iter().collect::<Vec<_>>());
-        assert_eq!(run.shown(), "Thinking interrupted · 2 steps · 1 stopped");
-    }
-
-    #[test]
-    fn a_live_run_says_the_latest_heading_it_knew_and_a_run_of_one_says_what_its_block_would() {
-        let blocks = [
-            block(
-                ActivityStatus::Completed,
-                Some("Read the fold"),
-                Some(1_000),
-            ),
-            block(ActivityStatus::Active, None, None),
-        ];
-        let run = ReasoningRun::of(&blocks.iter().collect::<Vec<_>>());
-        assert!(run.live);
-        assert_eq!(
-            run.shown(),
-            "Thinking: Read the fold",
-            "no steps or time while live"
-        );
-
-        let one = [block(
-            ActivityStatus::Completed,
-            Some("Read the fold"),
-            Some(2_000),
-        )];
-        let run = ReasoningRun::of(&one.iter().collect::<Vec<_>>());
-        assert_eq!(
-            run.shown(),
-            "Thought: Read the fold · 2s",
-            "no count of one"
-        );
     }
 
     #[test]

@@ -7,8 +7,8 @@ use shaman_protocol::{Activity, ActivityId, TurnStatus};
 use super::ClientModel;
 use crate::{
     transcript::{
-        FoldStep, GroupableKind, Grouping, RevealedActivity, TranscriptFolds, TranscriptUnit,
-        UnitKey, resolved_fold_step,
+        FoldStep, Grouping, RevealedActivity, TranscriptFolds, TranscriptUnit, UnitKey,
+        resolved_fold_step,
     },
     view::{PressedUnit, SessionView, Unfolding},
 };
@@ -143,11 +143,6 @@ fn revealed_unit_key(unit: &TranscriptUnit<'_>, activity_id: ActivityId) -> Opti
         {
             Some(unit.key())
         }
-        TranscriptUnit::Group {
-            kind: GroupableKind::Reasoning,
-            members,
-            ..
-        } if members.iter().any(|member| member.id() == activity_id) => Some(unit.key()),
         TranscriptUnit::TurnMember(inner) => revealed_unit_key(inner, activity_id),
         _ => None,
     }

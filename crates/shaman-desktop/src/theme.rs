@@ -75,6 +75,8 @@ pub(crate) struct Styles {
     pub(crate) syntax: SyntaxTheme,
     /// How a Message's Markdown is drawn, derived from the kit.
     pub(crate) markdown: MarkdownStyle,
+    /// How a Reasoning block's Markdown is drawn: the same typography, subdued to `text_muted`.
+    pub(crate) reasoning_markdown: MarkdownStyle,
     /// The 16 ANSI colours a Command's output names, derived from the kit.
     pub(crate) ansi: Ansi,
     /// Chart series, token-mix, and heatmap colours derived from the kit for the Metrics view.
@@ -88,10 +90,25 @@ pub(crate) fn styles(theme: Theme, form: Form) -> Styles {
     Styles {
         syntax: SyntaxTheme::from_kit(&kit),
         markdown: MarkdownStyle::from_kit(&kit),
+        reasoning_markdown: reasoning_markdown(&kit),
         ansi: Ansi::of(&kit),
         charts: ChartPalette::of(&kit),
         kit,
     }
+}
+
+/// Subdued Markdown style for inline Reasoning blocks: body typography with all text, links, and
+/// code drained to `text_muted` so Reasoning never competes with the answer it led to.
+fn reasoning_markdown(kit: &Kit) -> MarkdownStyle {
+    let muted = kit.c.text_muted;
+    MarkdownStyle::from_kit(kit)
+        .text(muted)
+        .muted(muted)
+        .link(muted)
+        .inline_code_text(muted)
+        .code_block_text(muted)
+        .plain_code_text(muted)
+        .syntax_highlight(false)
 }
 
 /// The form the window paints in: the one `pinned`, or, where none is (under "system", and before any Settings have

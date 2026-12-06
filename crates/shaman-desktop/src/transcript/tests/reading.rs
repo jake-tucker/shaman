@@ -363,7 +363,7 @@ fn thought(turn_id: TurnId, title: &str, status: ActivityStatus, duration_ms: u6
 }
 
 #[test]
-fn a_reasoning_group_opens_onto_its_prose_and_says_what_the_tui_says() {
+fn reasoning_renders_inline_as_dimmed_prose_without_folding_or_grouping() {
     let session = fixtures::session();
     let mut snapshot = fixtures::snapshot(&session, "Thinking");
     let (working, _) = fixtures::still_working(&mut snapshot);
@@ -371,47 +371,84 @@ fn a_reasoning_group_opens_onto_its_prose_and_says_what_the_tui_says() {
         &mut snapshot,
         thought(working, "Read the fold", ActivityStatus::Completed, 1_000),
     );
-    fixtures::act(
+    let truncated = fixtures::act(
         &mut snapshot,
-        thought(working, "Try the spring", ActivityStatus::Failed, 2_000),
+        Activity::Reasoning {
+            id: ActivityId::new(),
+            turn_id: working,
+            status: ActivityStatus::Failed,
+            title: Some("Try the spring".to_owned()),
+            content: "Weighing up **Try the spring**.".to_owned(),
+            content_truncated: true,
+            duration_ms: Some(2_000),
+        },
     );
-    fixtures::act(
+    let live_empty = fixtures::act(
         &mut snapshot,
-        thought(working, "Which test", ActivityStatus::Completed, 1_500),
+        Activity::Reasoning {
+            id: ActivityId::new(),
+            turn_id: working,
+            status: ActivityStatus::Active,
+            title: None,
+            content: String::new(),
+            content_truncated: false,
+            duration_ms: None,
+        },
     );
-    let (mut rt, _, _) = reading_under(&snapshot, |settings| {
+    let settled_truncated_only = fixtures::act(
+        &mut snapshot,
+        Activity::Reasoning {
+            id: ActivityId::new(),
+            turn_id: working,
+            status: ActivityStatus::Completed,
+            title: None,
+            content: String::new(),
+            content_truncated: true,
+            duration_ms: None,
+        },
+    );
+    let (rt, _, _) = reading_under(&snapshot, |settings| {
         settings.transcript.reasoning_visibility = ReasoningVisibility::Shown;
     });
-    let group = group_key(first);
 
-    let marker = element(&rt, &marker_key(&group));
-    assert_eq!(
-        marker.label.as_deref(),
-        Some("Thought: Which test, 3 steps, 1 failed, 4 seconds")
-    );
-    assert_eq!(
-        text_of(&rt, &text_key(&marker_key(&group))),
-        "Thought: Which test · 3 steps · 1 failed · 4s"
-    );
-    assert_eq!(marker.expanded, Some(false));
-    let prose = format!("{group}-prose");
-    assert!(!drawn(&rt, &prose));
-
-    press(&mut rt, &marker_key(&group));
-    assert_eq!(element(&rt, &marker_key(&group)).expanded, Some(true));
-    let said = text_of(&rt, &prose);
     assert!(
-        said.contains("Read the fold")
-            && said.contains("Weighing up Try the spring.")
-            && said.contains("Weighing up Which test."),
-        "each block's heading and prose: {said:?}"
+        !drawn(&rt, &group_key(first)),
+        "Reasoning blocks are never gathered into a Group"
+    );
+    let first_row = activity_key(first);
+    assert!(drawn(&rt, &first_row));
+    assert_eq!(text_of(&rt, &format!("{first_row}-title")), "Read the fold");
+    assert_eq!(
+        text_of(&rt, &text_key(&first_row)),
+        "Weighing up Read the fold."
     );
 
-    settle(&mut rt);
-    press(&mut rt, &marker_key(&group));
-    settle(&mut rt);
-    assert_eq!(element(&rt, &marker_key(&group)).expanded, Some(false));
-    assert!(!drawn(&rt, &prose));
+    let truncated_row = activity_key(truncated);
+    assert_eq!(
+        text_of(&rt, &format!("{truncated_row}-title")),
+        "Try the spring"
+    );
+    assert_eq!(
+        text_of(&rt, &text_key(&truncated_row)),
+        "Weighing up Try the spring."
+    );
+    assert_eq!(
+        text_of(&rt, &format!("{truncated_row}-truncated")),
+        "[Reasoning truncated]"
+    );
+
+    let live_row = activity_key(live_empty);
+    assert_eq!(text_of(&rt, &text_key(&live_row)), "Thinking…");
+
+    let settled_truncated_row = activity_key(settled_truncated_only);
+    assert!(
+        !drawn(&rt, &text_key(&settled_truncated_row)),
+        "a settled empty truncated block does not show the Thinking placeholder"
+    );
+    assert_eq!(
+        text_of(&rt, &format!("{settled_truncated_row}-truncated")),
+        "[Reasoning truncated]"
+    );
 }
 
 #[test]
@@ -428,7 +465,7 @@ fn the_transcript_reads_the_settings_both_clients_share() {
     // As Shaman ships: Groups collapsed, Reasoning hidden, Tool Calls shown, Folds folded.
     let (rt, _) = reading(&snapshot);
     assert!(drawn(&rt, &group_key(built)));
-    assert!(!drawn(&rt, &group_key(thinking)), "Reasoning is hidden");
+    assert!(!drawn(&rt, &activity_key(thinking)), "Reasoning is hidden");
     assert_eq!(
         element(&rt, &marker_key(&fold_key(worked)))
             .label
@@ -471,16 +508,14 @@ fn the_transcript_reads_the_settings_both_clients_share() {
         .unwrap();
     assert_eq!(view.fold_step(built, FoldStep::Folded), FoldStep::Expanded);
 
-    // Reasoning shown, Tool Calls hidden: the Reasoning Group stands, no Tool Call is drawn or counted.
+    // Reasoning shown, Tool Calls hidden: Reasoning renders inline, no Tool Call is drawn or counted.
     let (rt, _, _) = reading_under(&snapshot, |settings| {
         settings.transcript.reasoning_visibility = ReasoningVisibility::Shown;
         settings.transcript.tool_call_visibility = ToolCallVisibility::Hidden;
     });
     assert_eq!(
-        element(&rt, &marker_key(&group_key(thinking)))
-            .label
-            .as_deref(),
-        Some("Thought: Which test, 2 seconds")
+        element(&rt, &activity_key(thinking)).label.as_deref(),
+        Some("Thought: Which test")
     );
     assert_eq!(
         element(&rt, &marker_key(&fold_key(worked)))

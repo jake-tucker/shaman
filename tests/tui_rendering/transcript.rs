@@ -3620,7 +3620,7 @@ fn reasoning_activity_session(
 }
 
 #[test]
-fn folded_reasoning_is_one_line_naming_its_title_and_how_long_it_took() {
+fn reasoning_renders_inline_with_title_and_prose_without_folding() {
     let workspace = workspace_dir();
     let (snapshot, _) = reasoning_activity_session(
         workspace.path(),
@@ -3634,42 +3634,27 @@ fn folded_reasoning_is_one_line_naming_its_title_and_how_long_it_took() {
         .handle_event(ApplicationEvent::SessionAttached(snapshot))
         .expect("attach a session with a settled reasoning activity");
 
-    let folded_rows = rendered_application_rows_at(&application, 72, 24);
-    let folded = folded_rows.join("\n");
+    let rows = rendered_application_rows_at(&application, 72, 24);
+    let rendered = rows.join("\n");
     assert_eq!(
-        folded_rows[rendered_row(&folded_rows, "Thought: Inspecting the seam")].trim_end(),
-        "    ✓ Thought: Inspecting the seam · 1m 12s · +3 lines",
-        "a folded reasoning block is one line naming its title, its duration, \
-         and how much its fold hides"
+        rows[rendered_row(&rows, "Inspecting the seam")].trim_end(),
+        "    ✓ Inspecting the seam",
+        "a settled reasoning block leads with its marker and title, without duration or fold count"
     );
-    assert!(
-        !folded.contains("Reading the projection"),
-        "a folded reasoning block hides the summary itself: {folded}"
-    );
-
-    left_click_at(
-        &mut application,
-        rendered_row(&folded_rows, "Thought: Inspecting the seam") as u16,
-    )
-    .expect("expand the reasoning entry");
-    let expanded_rows = rendered_application_rows_at(&application, 72, 24);
-    let expanded = expanded_rows.join("\n");
-    for revealed in ["Reading the projection.", "Then the store."] {
+    for visible in ["Reading the projection.", "Then the store."] {
         assert!(
-            expanded.contains(revealed),
-            "expanding a reasoning block reveals everything stored: {expanded}"
+            rendered.contains(visible),
+            "reasoning renders its prose inline: {rendered}"
         );
     }
-    assert_eq!(
-        expanded_rows[rendered_row(&expanded_rows, "Thought: Inspecting the seam")].trim_end(),
-        "    ✓ Thought: Inspecting the seam · 1m 12s",
-        "an expanded reasoning block keeps the header that re-folds it, and drops \
-         the count of what it is no longer hiding"
+    assert!(
+        !rendered.contains("Thought:") && !rendered.contains("1m 12s"),
+        "inline reasoning omits the Thought prefix and duration: {rendered}"
     );
 }
 
 #[test]
-fn reasoning_still_running_heads_with_its_running_label_and_no_duration() {
+fn reasoning_still_running_leads_with_its_spinner_and_renders_inline() {
     let workspace = workspace_dir();
     let (snapshot, _) = reasoning_activity_session(
         workspace.path(),
@@ -3686,20 +3671,20 @@ fn reasoning_still_running_heads_with_its_running_label_and_no_duration() {
     let streaming_rows = rendered_application_rows_at(&application, 72, 24);
     let streaming = streaming_rows.join("\n");
 
-    let header = &streaming_rows[rendered_row(&streaming_rows, "Thinking: Inspecting the seam")];
+    let header = &streaming_rows[rendered_row(&streaming_rows, "Inspecting the seam")];
     assert_eq!(
         header.trim_end(),
-        "    ⠋ Thinking: Inspecting the seam · +1 lines",
-        "a reasoning block still running heads with its running label and no duration"
+        "    ⠋ Inspecting the seam",
+        "a reasoning block still running leads with its spinner and title"
     );
     assert!(
-        !streaming.contains("Reading the projection."),
-        "a reasoning block still running is folded like any other: {streaming}"
+        streaming.contains("Reading the projection."),
+        "a reasoning block still running renders its prose inline: {streaming}"
     );
 }
 
 #[test]
-fn untitled_reasoning_heads_with_the_label_alone() {
+fn untitled_reasoning_leads_with_its_marker_beside_the_prose() {
     let workspace = workspace_dir();
     let (snapshot, _) = reasoning_activity_session(
         workspace.path(),
@@ -3713,11 +3698,12 @@ fn untitled_reasoning_heads_with_the_label_alone() {
         .handle_event(ApplicationEvent::SessionAttached(snapshot))
         .expect("attach a session with an untitled reasoning activity");
 
-    let folded = rendered_application_rows_at(&application, 72, 24).join("\n");
+    let rows = rendered_application_rows_at(&application, 72, 24);
 
-    assert!(
-        folded.contains("Thought · 4s · +1 lines"),
-        "a reasoning block the provider never titled still heads its fold: {folded}"
+    assert_eq!(
+        rows[rendered_row(&rows, "Reading the projection.")].trim_end(),
+        "    ✓ Reading the projection.",
+        "an untitled reasoning block places its marker beside the first line of prose"
     );
 }
 
@@ -3823,7 +3809,7 @@ fn reasoning_stays_hidden_until_a_reader_asks_for_it_and_arrives_in_the_open_vie
     assert!(
         !rendered_application_rows_at(&application, 72, 24)
             .join("\n")
-            .contains("Thought"),
+            .contains("Inspecting the seam"),
         "the built-in default keeps thinking out of the transcript"
     );
 
@@ -3835,7 +3821,7 @@ fn reasoning_stays_hidden_until_a_reader_asks_for_it_and_arrives_in_the_open_vie
     assert!(
         rendered_application_rows_at(&application, 72, 24)
             .join("\n")
-            .contains("Thought: Inspecting the seam"),
+            .contains("✓ Inspecting the seam"),
         "asking for reasoning reaches the view the reader already has open — \
          unlike a default fold posture, which only decides where a view starts — \
          and brings back the block that arrived while it was hidden"
@@ -3845,7 +3831,7 @@ fn reasoning_stays_hidden_until_a_reader_asks_for_it_and_arrives_in_the_open_vie
     assert!(
         !rendered_application_rows_at(&application, 72, 24)
             .join("\n")
-            .contains("Thought"),
+            .contains("Inspecting the seam"),
         "unpinning the setting returns the transcript to its quiet default"
     );
 }
@@ -3888,8 +3874,8 @@ fn an_interrupted_reasoning_block_that_said_something_keeps_its_row() {
 
     let rows = rendered_application_rows_at(&application, 72, 24);
     assert_eq!(
-        rows[rendered_row(&rows, "Thinking interrupted")].trim_end(),
-        "    × Thinking interrupted · +1 lines",
+        rows[rendered_row(&rows, "Reading the projection.")].trim_end(),
+        "    × Reading the projection.",
         "a block that said something before it was cut off still stands for what it said"
     );
 }
@@ -3919,17 +3905,11 @@ fn a_reasoning_block_whose_content_the_cap_dropped_keeps_its_row() {
         .handle_event(ApplicationEvent::SessionAttached(snapshot))
         .expect("attach a session whose reasoning block lost its content to the cap");
 
-    let rendered = rendered_application_rows_at(&application, 72, 24).join("\n");
-    assert!(
-        rendered.contains("Thought · 276ms"),
-        "content the cap cut away still happened, so the block keeps its row: {rendered}"
-    );
-
-    press_leader_chord(&mut application, 'g');
-    let expanded = rendered_application_rows_at(&application, 72, 24).join("\n");
-    assert!(
-        expanded.contains("[Reasoning truncated]"),
-        "and the row opens onto the marker saying what was dropped: {expanded}"
+    let rows = rendered_application_rows_at(&application, 72, 24);
+    assert_eq!(
+        rows[rendered_row(&rows, "[Reasoning truncated]")].trim_end(),
+        "    ✓ [Reasoning truncated]",
+        "content the cap cut away still happened, so the block keeps its row"
     );
 }
 
@@ -3989,8 +3969,8 @@ fn a_reasoning_block_the_provider_only_titled_still_renders_its_row() {
 
     let rows = rendered_application_rows_at(&application, 72, 24);
     assert_eq!(
-        rows[rendered_row(&rows, "Thought: Inspecting the seam")].trim_end(),
-        "    ✓ Thought: Inspecting the seam · 4s",
+        rows[rendered_row(&rows, "Inspecting the seam")].trim_end(),
+        "    ✓ Inspecting the seam",
         "a title is something to say, so the block keeps its row"
     );
 }
@@ -4007,8 +3987,8 @@ fn a_reasoning_block_still_running_renders_before_the_provider_describes_it() {
 
     let rows = rendered_application_rows_at(&application, 72, 24);
     assert_eq!(
-        rows[rendered_row(&rows, "Thinking")].trim_end(),
-        "    ⠋ Thinking",
+        rows[rendered_row(&rows, "Thinking…")].trim_end(),
+        "    ⠋ Thinking…",
         "a block that has not settled is live progress, so it keeps its row"
     );
 }
@@ -6366,58 +6346,12 @@ impl ReasoningBlock {
         }
     }
 
-    /// A block that settled with prose the Provider never headed.
-    const fn untitled(content: &'static str, duration_ms: u64) -> Self {
-        Self {
-            status: ActivityStatus::Completed,
-            title: None,
-            content,
-            content_truncated: false,
-            duration_ms: Some(duration_ms),
-        }
-    }
-
-    /// A block stored before Shaman recorded Reasoning durations, so it has a
-    /// heading and prose but nothing to contribute to a summed duration.
-    const fn untimed(title: &'static str, content: &'static str) -> Self {
-        Self {
-            status: ActivityStatus::Completed,
-            title: Some(title),
-            content,
-            content_truncated: false,
-            duration_ms: None,
-        }
-    }
-
     /// A block still streaming its prose under a heading the Provider led the
     /// section with.
     const fn streaming(title: &'static str, content: &'static str) -> Self {
         Self {
             status: ActivityStatus::Active,
             title: Some(title),
-            content,
-            content_truncated: false,
-            duration_ms: None,
-        }
-    }
-
-    /// A block still streaming a section the Provider has not headed, which is
-    /// what a live row has to hold a title across.
-    const fn streaming_untitled(content: &'static str) -> Self {
-        Self {
-            status: ActivityStatus::Active,
-            title: None,
-            content,
-            content_truncated: false,
-            duration_ms: None,
-        }
-    }
-
-    /// A block a Turn cut short partway through its prose.
-    const fn interrupted(content: &'static str) -> Self {
-        Self {
-            status: ActivityStatus::Interrupted,
-            title: None,
             content,
             content_truncated: false,
             duration_ms: None,
@@ -6678,7 +6612,7 @@ fn every_entry_that_is_not_work_ends_a_work_run() {
                 "Weighed the options.",
                 4_000,
             )),
-            "Thought: Weighing options",
+            "✓ Weighing options",
         ),
         (
             RunEntry::Status("Agent Selection changed"),
@@ -7799,8 +7733,8 @@ fn the_off_groups_setting_forms_no_groups_and_leaves_the_toggle_nothing_to_do() 
     let ungrouped = rendered_application_rows_at(&application, 80, 18);
     let rendered = ungrouped.join("\n");
     for row in [
-        "✓ Thought: Reading",
-        "✓ Thought: Weighing",
+        "✓ Reading",
+        "✓ Weighing",
         "✓ command 1",
         "✓ command 2",
         "✓ tool_1 query=1",
@@ -8207,7 +8141,7 @@ fn shown_reasoning_ends_a_run_of_mixed_work() {
         .expect("attach a session whose work has reasoning in the middle of it");
 
     let rows = rendered_application_rows_at(&application, 80, 24);
-    let thought = rendered_row(&rows, "Thought: Weighing options");
+    let thought = rendered_row(&rows, "✓ Weighing options");
     assert!(
         rendered_row(&rows, "✓ 1 command · 1 edit") < thought
             && thought < rendered_row(&rows, "✓ 1 tool · 1 edit"),
@@ -8548,7 +8482,7 @@ fn hidden_tool_calls_neither_join_nor_break_the_runs_around_them_nor_leave_a_gap
                 RunEntry::Reasoning(weighing),
                 RunEntry::AgentMessage("Thought it through."),
             ],
-            "· 2 steps · 700ms",
+            "✓ Reading",
         ),
         (
             &[
@@ -8800,7 +8734,7 @@ fn hidden_reasoning_leaves_a_live_run_nothing_to_stream_into() {
 }
 
 #[test]
-fn a_run_of_settled_reasoning_blocks_collapses_to_one_thought_row() {
+fn adjacent_reasoning_blocks_render_inline_without_grouping() {
     let workspace = workspace_dir();
     let snapshot = command_run_snapshot(SessionId::new(), workspace.path(), &REASONING_RUN);
     let mut application = client_showing_reasoning(workspace.path());
@@ -8808,286 +8742,47 @@ fn a_run_of_settled_reasoning_blocks_collapses_to_one_thought_row() {
         .handle_event(ApplicationEvent::SessionAttached(snapshot))
         .expect("attach a Session with a run of settled Reasoning blocks");
 
-    let buffer = rendered_application_buffer(&application, 80, 18);
+    let buffer = rendered_application_buffer(&application, 80, 24);
     let rows = buffer_rows(&buffer);
     let rendered = rows.join("\n");
 
+    let first = rendered_row(&rows, "Inspecting the seam");
     assert_eq!(
-        rows[rendered_row(&rows, "Thought")].trim_end(),
-        "    ✓ Thought: Settling on the plan · 3 steps · 1m 12s",
-        "a run of three settled Reasoning blocks is one row headed by the latest \
-         member's title, counting its members and summing their durations: {rendered}"
-    );
-    assert_eq!(
-        rendered.matches("Thought").count(),
-        1,
-        "the run reads as one row, not one row per member: {rendered}"
-    );
-    for hidden in ["Inspecting the seam", "Weighing the options"] {
-        assert!(
-            !rendered.contains(hidden),
-            "a collapsed Group shows only the latest member's title, but {hidden:?} \
-             rendered: {rendered}"
-        );
-    }
-    for hidden in REASONING_RUN_PROSE {
-        assert!(
-            !rendered.contains(hidden),
-            "a collapsed Group hides its members' prose, but {hidden:?} rendered: {rendered}"
-        );
-    }
-    let affordance = text_cell(&buffer, "3 steps");
-    assert_eq!(
-        affordance.fg, PANDA.primary,
-        "the step count is the expand affordance, styled action-primary"
-    );
-}
-
-#[test]
-fn a_reasoning_group_marker_drops_the_description_when_its_latest_member_has_none() {
-    let workspace = workspace_dir();
-    let snapshot = command_run_snapshot(
-        SessionId::new(),
-        workspace.path(),
-        &[
-            RunEntry::Reasoning(ReasoningBlock::thought(
-                "Inspecting the seam",
-                "Read the projection.",
-                30_000,
-            )),
-            RunEntry::Reasoning(ReasoningBlock::untitled("Kept reading.", 2_000)),
-        ],
-    );
-    let mut application = client_showing_reasoning(workspace.path());
-    application
-        .handle_event(ApplicationEvent::SessionAttached(snapshot))
-        .expect("attach a session whose latest reasoning block was never titled");
-
-    let rows = rendered_application_rows_at(&application, 80, 18);
-
-    assert_eq!(
-        rows[rendered_row(&rows, "Thought")].trim_end(),
-        "    ✓ Thought · 2 steps · 32s",
-        "the marker says where the thinking ended up, so an untitled latest member \
-         leaves it with no description to give: {}",
-        rows.join("\n")
-    );
-}
-
-#[test]
-fn a_run_of_one_visible_reasoning_block_keeps_the_presentation_it_has_alone() {
-    let workspace = workspace_dir();
-    let snapshot = command_run_snapshot(
-        SessionId::new(),
-        workspace.path(),
-        &[RunEntry::Reasoning(ReasoningBlock::thought(
-            "Inspecting the seam",
-            "Read the projection.",
-            4_000,
-        ))],
-    );
-    let mut application = client_showing_reasoning(workspace.path());
-    application
-        .handle_event(ApplicationEvent::SessionAttached(snapshot))
-        .expect("attach a session with one settled reasoning block");
-
-    let rows = rendered_application_rows_at(&application, 80, 18);
-
-    assert_eq!(
-        rows[rendered_row(&rows, "Thought")].trim_end(),
-        "    ✓ Thought: Inspecting the seam · 4s · +1 lines",
-        "a lone block keeps its own header-and-fold row, counting the lines it hides \
-         rather than steps it does not have: {}",
-        rows.join("\n")
-    );
-}
-
-#[test]
-fn clicking_a_reasoning_group_opens_onto_every_members_prose_and_folds_back() {
-    let workspace = workspace_dir();
-    let snapshot = command_run_snapshot(SessionId::new(), workspace.path(), &REASONING_RUN);
-    let mut application = client_showing_reasoning(workspace.path());
-    application
-        .handle_event(ApplicationEvent::SessionAttached(snapshot))
-        .expect("attach a Session with a run of settled Reasoning blocks");
-
-    let collapsed = rendered_application_rows_at(&application, 80, 24);
-    left_click_at(&mut application, rendered_row(&collapsed, "Thought") as u16)
-        .expect("expand the Reasoning Group");
-
-    let buffer = rendered_application_buffer(&application, 80, 24);
-    let expanded_rows = buffer_rows(&buffer);
-    let expanded = expanded_rows.join("\n");
-    let header = rendered_row(&expanded_rows, "Thought");
-    assert_eq!(
-        expanded_rows[header..header + 9]
+        rows[first..first + 8]
             .iter()
             .map(|row| row.trim_end())
             .collect::<Vec<_>>(),
         [
-            "    ✓ Thought: Settling on the plan · 3 steps · 1m 12s",
-            "      Inspecting the seam",
+            "    ✓ Inspecting the seam",
             "      Read the projection.",
             "",
-            "      Weighing the options",
+            "    ✓ Weighing the options",
             "      Weighed the options.",
             "",
-            "      Settling on the plan",
+            "    ✓ Settling on the plan",
             "      Settled on the plan.",
         ],
-        "expanding opens straight onto every member's prose in the order it happened, \
-         each section under the title that heads it, below the header the Group \
-         re-collapses from: {expanded}"
+        "adjacent Reasoning blocks render inline in order with their own Markers: {rendered}"
     );
-    for heading in ["Inspecting the seam", "Weighing the options"] {
+    for heading in [
+        "Inspecting the seam",
+        "Weighing the options",
+        "Settling on the plan",
+    ] {
         let cell = text_cell(&buffer, heading);
         assert!(
             cell.modifier.contains(Modifier::BOLD),
-            "each member's title heads its own section in bold, but {heading:?} did not: \
-             {expanded}"
+            "each block's title renders bold, but {heading:?} did not: {rendered}"
         );
     }
-
-    left_click_at(
-        &mut application,
-        rendered_row(&expanded_rows, "Thought") as u16,
-    )
-    .expect("fold the Reasoning Group back");
-
-    let refolded = rendered_application_rows_at(&application, 80, 24);
-    assert_eq!(
-        refolded, collapsed,
-        "folding back returns the Transcript to the single marker it opened from"
-    );
-}
-
-#[test]
-fn clicking_an_expanded_reasoning_groups_prose_leaves_it_open() {
-    let workspace = workspace_dir();
-    let snapshot = command_run_snapshot(SessionId::new(), workspace.path(), &REASONING_RUN);
-    let mut application = client_showing_reasoning(workspace.path());
-    application
-        .handle_event(ApplicationEvent::SessionAttached(snapshot))
-        .expect("attach a session with a run of settled reasoning blocks");
-
-    let collapsed = rendered_application_rows_at(&application, 80, 24);
-    left_click_at(&mut application, rendered_row(&collapsed, "Thought") as u16)
-        .expect("expand the reasoning group");
-    let expanded = rendered_application_rows_at(&application, 80, 24);
-    left_click_at(
-        &mut application,
-        rendered_row(&expanded, "Read the projection.") as u16,
-    )
-    .expect("click the revealed prose");
-
-    assert_eq!(
-        rendered_application_rows_at(&application, 80, 24),
-        expanded,
-        "revealed prose is reading surface, not an affordance: only the header folds \
-         the group back"
-    );
-}
-
-#[test]
-fn a_reasoning_groups_marker_speaks_for_a_member_stopped_before_its_latest() {
-    let workspace = workspace_dir();
-    let snapshot = command_run_snapshot(
-        SessionId::new(),
-        workspace.path(),
-        &[
-            RunEntry::Reasoning(ReasoningBlock::thought("Reading", "Read the plan.", 300)),
-            RunEntry::Reasoning(ReasoningBlock::interrupted("Got halfway.")),
-            RunEntry::Reasoning(ReasoningBlock::thought("Settling", "Settled on it.", 400)),
-        ],
-    );
-    let mut application = client_showing_reasoning(workspace.path());
-    application
-        .handle_event(ApplicationEvent::SessionAttached(snapshot))
-        .expect("attach a Session whose Reasoning run holds a stopped block");
-
-    let buffer = rendered_application_buffer(&application, 80, 24);
-    let rows = buffer_rows(&buffer);
-    assert_eq!(
-        rows[rendered_row(&rows, "Thought")].trim_end(),
-        "    × Thought: Settling · 3 steps · 1 stopped · 700ms",
-        "the row still says where the run arrived, and counts the block cut short on the way"
-    );
-    assert_eq!(
-        text_cell(&buffer, "×").fg,
-        PANDA.warning,
-        "a stop wears the warning ×, however the latest member settled"
-    );
-}
-
-#[test]
-fn a_lone_reasoning_block_opens_and_closes_with_its_group() {
-    let workspace = workspace_dir();
-    let snapshot = command_run_snapshot(
-        SessionId::new(),
-        workspace.path(),
-        &[RunEntry::Reasoning(ReasoningBlock::thought(
-            "Reading",
-            "Read the plan.",
-            300,
-        ))],
-    );
-    let mut settings = settings_with_groups(GroupPosture::Expanded);
-    settings.transcript.reasoning_visibility = ReasoningVisibility::Shown;
-    let mut application = session_opened_under(
-        workspace.path(),
-        settings,
-        &["transcript.groups", "transcript.reasoningVisibility"],
-        snapshot,
-    );
-
-    let expanded = rendered_application_rows_at(&application, 80, 18).join("\n");
     assert!(
-        expanded.contains("✓ Thought: Reading · 300ms") && expanded.contains("Read the plan."),
-        "a group of one opens with the view's group posture, reading as the lone block: \
-         {expanded}"
-    );
-
-    press_leader_chord(&mut application, 'g');
-    let collapsed = rendered_application_rows_at(&application, 80, 18).join("\n");
-    assert!(
-        collapsed.contains("✓ Thought: Reading · 300ms · +1 lines")
-            && !collapsed.contains("Read the plan."),
-        "the groups toggle folds it back to the lone block's single row: {collapsed}"
+        !rendered.contains("Thought:") && !rendered.contains("3 steps"),
+        "Reasoning is never gathered into a Group: {rendered}"
     );
 }
 
 #[test]
-fn an_interrupted_reasoning_block_stays_in_its_run_and_the_group_reads_as_interrupted() {
-    let workspace = workspace_dir();
-    let snapshot = command_run_snapshot(
-        SessionId::new(),
-        workspace.path(),
-        &[
-            RunEntry::Reasoning(ReasoningBlock::thought("Reading", "Read the plan.", 300)),
-            RunEntry::Reasoning(ReasoningBlock::thought("Weighing", "Weighed it.", 400)),
-            RunEntry::Reasoning(ReasoningBlock::interrupted("Got halfway.")),
-        ],
-    );
-    let mut application = client_showing_reasoning(workspace.path());
-    application
-        .handle_event(ApplicationEvent::SessionAttached(snapshot))
-        .expect("attach a session whose reasoning run an interrupt cut short");
-
-    let rows = rendered_application_rows_at(&application, 80, 24);
-    let rendered = rows.join("\n");
-    assert_eq!(
-        rows[rendered_row(&rows, "Thinking interrupted")].trim_end(),
-        "    × Thinking interrupted · 3 steps · 1 stopped · 700ms",
-        "the interrupted block stays in its run, and the run reads as cut short: {rendered}"
-    );
-    assert!(
-        !rendered.contains("Thought"),
-        "no member stands outside the group: {rendered}"
-    );
-}
-
-#[test]
-fn an_empty_reasoning_block_neither_joins_a_reasoning_group_nor_counts_toward_it() {
+fn an_empty_settled_reasoning_block_leaves_no_row_between_adjacent_blocks() {
     let workspace = workspace_dir();
     let snapshot = command_run_snapshot(
         SessionId::new(),
@@ -9101,104 +8796,29 @@ fn an_empty_reasoning_block_neither_joins_a_reasoning_group_nor_counts_toward_it
     let mut application = client_showing_reasoning(workspace.path());
     application
         .handle_event(ApplicationEvent::SessionAttached(snapshot))
-        .expect("attach a Session whose Reasoning run is interleaved with an empty block");
+        .expect("attach a Session with an empty Reasoning block");
 
     let rows = rendered_application_rows_at(&application, 80, 18);
-
+    let first = rendered_row(&rows, "Reading");
     assert_eq!(
-        rows[rendered_row(&rows, "Thought")].trim_end(),
-        "    ✓ Thought: Settling · 2 steps · 700ms",
-        "an invisible block neither ends the run nor counts toward the step count or \
-         the duration the marker sums: {}",
-        rows.join("\n")
-    );
-}
-
-#[test]
-fn every_other_visible_entry_kind_ends_a_reasoning_run() {
-    let workspace = workspace_dir();
-    let breakers: [(RunEntry, &str); 7] = [
-        (
-            RunEntry::AgentMessage("A breaking message"),
-            "A breaking message",
-        ),
-        (
-            RunEntry::UserMessage("A breaking user message"),
-            "A breaking user message",
-        ),
-        (SUCCESSFUL_COMMAND, "✓ 1 command"),
-        (RunEntry::ToolCall(ActivityStatus::Completed), "✓ 1 tool"),
-        (RunEntry::FileChange, "✓ 1 edit"),
-        (
-            RunEntry::Status("Agent Selection changed"),
-            "Agent Selection changed",
-        ),
-        (RunEntry::Error("Provider failed"), "Error: Provider failed"),
-    ];
-    for (breaker, visible) in breakers {
-        let snapshot = command_run_snapshot(
-            SessionId::new(),
-            workspace.path(),
-            &[
-                RunEntry::Reasoning(ReasoningBlock::thought("Reading", "Read the plan.", 300)),
-                RunEntry::Reasoning(ReasoningBlock::thought("Weighing", "Weighed it.", 400)),
-                breaker,
-                RunEntry::Reasoning(ReasoningBlock::thought("Retrying", "Read it again.", 300)),
-                RunEntry::Reasoning(ReasoningBlock::thought("Settling", "Settled on it.", 400)),
-            ],
-        );
-        let mut application = client_showing_reasoning(workspace.path());
-        application
-            .handle_event(ApplicationEvent::SessionAttached(snapshot))
-            .expect("attach a Session with a broken Reasoning run");
-
-        let rows = rendered_application_rows_at(&application, 80, 24);
-        let rendered = rows.join("\n");
-        assert_eq!(
-            rendered.matches("· 2 steps · 700ms").count(),
-            2,
-            "{visible:?} splits the run into two Groups: {rendered}"
-        );
-        let breaker_row = rendered_row(&rows, visible);
-        assert!(
-            rendered_row(&rows, "Thought: Weighing") < breaker_row
-                && rows[breaker_row + 1..]
-                    .iter()
-                    .any(|row| row.contains("Thought: Settling")),
-            "presentation order is preserved: {rendered}"
-        );
-    }
-}
-
-#[test]
-fn a_reasoning_group_whose_members_were_never_timed_reports_no_duration() {
-    let workspace = workspace_dir();
-    let snapshot = command_run_snapshot(
-        SessionId::new(),
-        workspace.path(),
-        &[
-            RunEntry::Reasoning(ReasoningBlock::untimed("Reading", "Read the plan.")),
-            RunEntry::Reasoning(ReasoningBlock::untimed("Settling", "Settled on it.")),
+        rows[first..first + 5]
+            .iter()
+            .map(|row| row.trim_end())
+            .collect::<Vec<_>>(),
+        [
+            "    ✓ Reading",
+            "      Read the plan.",
+            "",
+            "    ✓ Settling",
+            "      Settled on it.",
         ],
-    );
-    let mut application = client_showing_reasoning(workspace.path());
-    application
-        .handle_event(ApplicationEvent::SessionAttached(snapshot))
-        .expect("attach a Session whose Reasoning blocks predate recorded durations");
-
-    let rows = rendered_application_rows_at(&application, 80, 18);
-
-    assert_eq!(
-        rows[rendered_row(&rows, "Thought")].trim_end(),
-        "    ✓ Thought: Settling · 2 steps",
-        "a run with no durations to sum states none, exactly as a lone block \
-         without one does: {}",
+        "an empty settled Reasoning block leaves no extra row: {}",
         rows.join("\n")
     );
 }
 
 #[test]
-fn an_expanded_reasoning_group_marks_the_member_whose_prose_the_cap_cut_short() {
+fn a_truncated_reasoning_block_ends_in_its_truncation_marker() {
     let workspace = workspace_dir();
     let snapshot = command_run_snapshot(
         SessionId::new(),
@@ -9213,149 +8833,27 @@ fn an_expanded_reasoning_group_marks_the_member_whose_prose_the_cap_cut_short() 
         .handle_event(ApplicationEvent::SessionAttached(snapshot))
         .expect("attach a Session whose first Reasoning block the cap cut short");
 
-    let collapsed = rendered_application_rows_at(&application, 80, 18);
-    left_click_at(&mut application, rendered_row(&collapsed, "Thought") as u16)
-        .expect("expand the Reasoning Group");
-
     let rows = rendered_application_rows_at(&application, 80, 18);
-    let header = rendered_row(&rows, "Thought");
+    let first = rendered_row(&rows, "Reading");
     assert_eq!(
-        rows[header..header + 6]
+        rows[first..first + 5]
             .iter()
             .map(|row| row.trim_end())
             .collect::<Vec<_>>(),
         [
-            "    ✓ Thought: Settling · 2 steps · 700ms",
-            "      Reading",
+            "    ✓ Reading",
             "      Read the plan.",
             "      [Reasoning truncated]",
             "",
-            "      Settling",
+            "    ✓ Settling",
         ],
-        "a member the cap cut short ends in the marker that says so, inside the \
-         Group as it does outside one: {}",
+        "a capped Reasoning block ends in its truncation marker: {}",
         rows.join("\n")
     );
 }
 
 #[test]
-fn a_streaming_reasoning_block_joins_the_group_as_its_live_thinking_row() {
-    let workspace = workspace_dir();
-    let snapshot = live_reasoning_run_snapshot(
-        SessionId::new(),
-        workspace.path(),
-        ReasoningBlock::streaming("Settling", "Settling on it."),
-    );
-    let mut application = client_showing_reasoning(workspace.path());
-    application
-        .handle_event(ApplicationEvent::SessionAttached(snapshot))
-        .expect("attach a Session still thinking after a settled run");
-
-    let rows = rendered_application_rows_at(&application, 80, 18);
-    let rendered = rows.join("\n");
-
-    assert_eq!(
-        rows[rendered_row(&rows, "Thinking")].trim_end(),
-        "    ⠋ Thinking: Settling",
-        "a block belongs to its Group from the moment it starts, so the run stands \
-         as one live row naming what it is thinking about: {rendered}"
-    );
-    assert!(
-        !rendered.contains("Thought"),
-        "the run has not settled, so no row in it speaks of thinking that finished: \
-         {rendered}"
-    );
-    for hidden in ["Read the plan.", "Weighed it.", "Settling on it."] {
-        assert!(
-            !rendered.contains(hidden),
-            "streaming Reasoning prose is hidden until the reader asks for it, but \
-             {hidden:?} rendered: {rendered}"
-        );
-    }
-}
-
-#[test]
-fn a_live_reasoning_row_holds_its_last_title_while_an_untitled_section_streams() {
-    let workspace = workspace_dir();
-    let snapshot = live_reasoning_run_snapshot(
-        SessionId::new(),
-        workspace.path(),
-        ReasoningBlock::streaming_untitled("Still going."),
-    );
-    let mut application = client_showing_reasoning(workspace.path());
-    application
-        .handle_event(ApplicationEvent::SessionAttached(snapshot))
-        .expect("attach a session whose streaming section the provider has not headed");
-
-    let rows = rendered_application_rows_at(&application, 80, 18);
-
-    assert_eq!(
-        rows[rendered_row(&rows, "Thinking")].trim_end(),
-        "    ⠋ Thinking: Weighing",
-        "a live row names the most recent topic it knows, so an unheaded section \
-         streams under the title before it rather than under none: {}",
-        rows.join("\n")
-    );
-}
-
-#[test]
-fn clicking_the_live_reasoning_row_reveals_the_streaming_prose_and_hides_it_again() {
-    let workspace = workspace_dir();
-    let snapshot = live_reasoning_run_snapshot(
-        SessionId::new(),
-        workspace.path(),
-        ReasoningBlock::streaming("Settling", "Settling on it."),
-    );
-    let mut application = client_showing_reasoning(workspace.path());
-    application
-        .handle_event(ApplicationEvent::SessionAttached(snapshot))
-        .expect("attach a Session still thinking after a settled run");
-
-    let collapsed = rendered_application_rows_at(&application, 80, 24);
-    left_click_at(
-        &mut application,
-        rendered_row(&collapsed, "Thinking") as u16,
-    )
-    .expect("open the live Reasoning row");
-
-    let expanded_rows = rendered_application_rows_at(&application, 80, 24);
-    let header = rendered_row(&expanded_rows, "Thinking");
-    assert_eq!(
-        expanded_rows[header..header + 9]
-            .iter()
-            .map(|row| row.trim_end())
-            .collect::<Vec<_>>(),
-        [
-            "    ⠋ Thinking: Settling",
-            "      Reading",
-            "      Read the plan.",
-            "",
-            "      Weighing",
-            "      Weighed it.",
-            "",
-            "      Settling",
-            "      Settling on it.",
-        ],
-        "a reader who asks watches the prose stream under the live row, sections and \
-         all: {}",
-        expanded_rows.join("\n")
-    );
-
-    left_click_at(
-        &mut application,
-        rendered_row(&expanded_rows, "Thinking") as u16,
-    )
-    .expect("hide the streaming prose again");
-
-    assert_eq!(
-        rendered_application_rows_at(&application, 80, 24),
-        collapsed,
-        "clicking the live row again returns it to the single line it opened from"
-    );
-}
-
-#[test]
-fn a_live_reasoning_group_settles_into_its_thought_row_without_moving() {
+fn a_live_reasoning_block_flips_its_marker_when_it_settles_or_fails() {
     let workspace = workspace_dir();
     let session_id = SessionId::new();
     let snapshot = live_reasoning_run_snapshot(
@@ -9370,12 +8868,17 @@ fn a_live_reasoning_group_settles_into_its_thought_row_without_moving() {
         .handle_event(ApplicationEvent::SessionAttached(snapshot))
         .expect("attach a Session still thinking after a settled run");
 
-    let before = rendered_application_rows_at(&application, 80, 18);
-    let row = rendered_row(&before, "Thinking");
+    let before = rendered_application_rows_at(&application, 80, 24);
+    let row = rendered_row(&before, "Settling");
     assert_eq!(
         before[row].trim_end(),
-        "    ⠋ Thinking: Settling",
-        "the run is live in place while its latest member streams: {}",
+        "    ⠋ Settling",
+        "a live block leads with its Spinner: {}",
+        before.join("\n")
+    );
+    assert!(
+        before.join("\n").contains("Settling on it."),
+        "live prose streams inline: {}",
         before.join("\n")
     );
 
@@ -9393,67 +8896,17 @@ fn a_live_reasoning_group_settles_into_its_thought_row_without_moving() {
         )))
         .expect("project the Reasoning block settling");
 
-    let after = rendered_application_rows_at(&application, 80, 18);
+    let after = rendered_application_rows_at(&application, 80, 24);
     assert_eq!(
         after[row].trim_end(),
-        "    ✓ Thought: Settling · 3 steps · 1s",
-        "the same row flips to its settled form where it stood, counting every member \
-         and summing what they each spent: {}",
-        after.join("\n")
-    );
-    assert!(
-        !after.join("\n").contains("Thinking"),
-        "the settled run left no live row behind: {}",
+        "    ✓ Settling",
+        "the same line flips its Marker from Spinner to check when settled: {}",
         after.join("\n")
     );
 }
 
 #[test]
-fn an_interrupted_streaming_block_stays_in_the_group_it_was_living_in() {
-    let workspace = workspace_dir();
-    let session_id = SessionId::new();
-    let snapshot = live_reasoning_run_snapshot(
-        session_id,
-        workspace.path(),
-        ReasoningBlock::streaming("Settling", "Settling on it."),
-    );
-    let streaming_id = snapshot.activities[2].id();
-    let next_revision = SessionRevision(snapshot.revision.0 + 1);
-    let mut application = client_showing_reasoning(workspace.path());
-    application
-        .handle_event(ApplicationEvent::SessionAttached(snapshot))
-        .expect("attach a Session still thinking after a settled run");
-    application
-        .handle_event(ApplicationEvent::Session(SessionEvent::Updated(
-            SessionUpdate {
-                session_id,
-                revision: next_revision,
-                changes: vec![SessionChange::ReasoningStatusChanged {
-                    activity_id: streaming_id,
-                    status: ActivityStatus::Failed,
-                    duration_ms: None,
-                }],
-            },
-        )))
-        .expect("project the Reasoning block being cut off");
-
-    let rows = rendered_application_rows_at(&application, 80, 18);
-    let rendered = rows.join("\n");
-
-    assert_eq!(
-        rows[rendered_row(&rows, "Thinking interrupted")].trim_end(),
-        "    × Thinking interrupted: Settling · 3 steps · 1 failed · 700ms",
-        "the block that was cut off stays in the Group it was living in, which now \
-         reads as interrupted where it stood: {rendered}"
-    );
-    assert!(
-        !rendered.contains("Thought"),
-        "no member leaves the Group: {rendered}"
-    );
-}
-
-#[test]
-fn interrupting_a_turn_keeps_the_live_reasoning_row_the_reader_had_opened() {
+fn interrupting_a_turn_keeps_inline_reasoning_visible_with_its_cut_short_marker() {
     let workspace = workspace_dir();
     let session_id = SessionId::new();
     let snapshot = live_reasoning_run_snapshot(
@@ -9469,12 +8922,6 @@ fn interrupting_a_turn_keeps_the_live_reasoning_row_the_reader_had_opened() {
         .handle_event(ApplicationEvent::SessionAttached(snapshot))
         .expect("attach a Session still thinking after a settled run");
 
-    let collapsed = rendered_application_rows_at(&application, 80, 40);
-    left_click_at(
-        &mut application,
-        rendered_row(&collapsed, "Thinking") as u16,
-    )
-    .expect("open the live Reasoning row to watch the prose stream");
     for _ in 0..2 {
         application
             .handle_terminal_event(InputEvent::Key(KeyEvent::new(
@@ -9505,24 +8952,21 @@ fn interrupting_a_turn_keeps_the_live_reasoning_row_the_reader_had_opened() {
         .expect("settle the cut-off block and the Turn it belonged to");
 
     let rendered = rendered_application_rows_at(&application, 80, 40).join("\n");
-
-    for kept in ["Read the plan.", "Weighed it."] {
+    for kept in [
+        "Read the plan.",
+        "Weighed it.",
+        "× Settling",
+        "Settling on it.",
+    ] {
         assert!(
             rendered.contains(kept),
-            "the reader opened the live row and the interrupt must not close over what \
-             they were reading, but {kept:?} went with it: {rendered}"
+            "interrupting a Turn keeps inline Reasoning visible in the opened Turn Fold, missing {kept:?}: {rendered}"
         );
     }
-    assert!(
-        rendered.contains("× Thinking interrupted: Settling")
-            && rendered.contains("Settling on it."),
-        "and the block the interrupt cut short stays in the open Group, heading it and \
-         showing the prose it got as far as: {rendered}"
-    );
 }
 
 #[test]
-fn a_turn_fold_reveals_its_reasoning_group_in_the_state_the_reader_left_it() {
+fn a_turn_fold_hides_inline_reasoning_when_shut_and_reveals_it_when_opened() {
     let workspace = workspace_dir();
     let mut snapshot = command_run_snapshot(
         SessionId::new(),
@@ -9544,43 +8988,21 @@ fn a_turn_fold_reveals_its_reasoning_group_in_the_state_the_reader_left_it() {
 
     let folded = rendered_application_rows_at(&application, 80, 24);
     assert!(
-        !folded.join("\n").contains("Thought"),
-        "the turn fold hides the reasoning group it stands for: {}",
+        !folded.join("\n").contains("Read the projection."),
+        "the turn fold hides inline reasoning while shut: {}",
         folded.join("\n")
     );
 
-    let toggle_turn = |application: &mut Application| {
-        let rows = rendered_application_rows_at(application, 80, 24);
-        left_click_at(application, rendered_row(&rows, "Worked") as u16)
-            .expect("toggle the turn fold");
-    };
-
-    toggle_turn(&mut application);
-    let opened = rendered_application_rows_at(&application, 80, 24);
-    assert!(
-        opened.join("\n").contains("3 steps")
-            && !opened.join("\n").contains("Read the projection."),
-        "expanding the turn reveals the group collapsed, so opening a turn spills no \
-         thinking prose: {}",
-        opened.join("\n")
-    );
-
-    left_click_at(&mut application, rendered_row(&opened, "Thought") as u16)
-        .expect("expand the reasoning group inside the opened turn");
-    let group_expanded = rendered_application_rows_at(&application, 80, 24);
-    assert!(
-        group_expanded.join("\n").contains("Read the projection."),
-        "the group opens onto its members' prose: {}",
-        group_expanded.join("\n")
-    );
-
-    toggle_turn(&mut application);
-    toggle_turn(&mut application);
-    assert_eq!(
-        rendered_application_rows_at(&application, 80, 24),
-        group_expanded,
-        "expanding a turn again reveals its group in whatever state the reader left it"
-    );
+    let rows = rendered_application_rows_at(&application, 80, 24);
+    left_click_at(&mut application, rendered_row(&rows, "Worked") as u16)
+        .expect("open the turn fold");
+    let opened = rendered_application_rows_at(&application, 80, 24).join("\n");
+    for revealed in REASONING_RUN_PROSE {
+        assert!(
+            opened.contains(revealed),
+            "opening the turn fold reveals inline reasoning prose: {opened}"
+        );
+    }
 }
 
 #[test]
@@ -12008,8 +11430,6 @@ fn markdown_selection_preserves_visible_reasoning_and_excludes_folded_body() {
             ],
         )))
         .unwrap();
-    let rows = rendered_application_rows_at(&application, 80, 32);
-    left_click_at(&mut application, rendered_row(&rows, "Thought") as u16).unwrap();
     let buffer = rendered_application_buffer(&application, 80, 32);
     let start = text_position(&buffer, "Plan");
     let end = text_position(&buffer, "this");
@@ -13194,18 +12614,12 @@ fn triple_click_copies_command_and_fold_words_without_affordances() {
         )))
         .unwrap();
     let buffer = rendered_application_buffer(&application, 60, 24);
-    let fold = text_position(&buffer, "Inspect the files");
+    let title = text_position(&buffer, "Inspect the files");
     clock.fetch_add(1_000, Ordering::Relaxed);
-    let copied = triple_click_at(&mut application, &clock, fold);
-    assert_eq!(
-        copied_text(&copied),
-        Some("Thought: Inspect the files · 20ms")
-    );
+    let copied = triple_click_at(&mut application, &clock, title);
+    assert_eq!(copied_text(&copied), Some("Inspect the files"));
     let selected = rendered_application_buffer(&application, 60, 24);
-    assert_eq!(
-        reversed_cells(&selected),
-        word_cells(text_position(&buffer, "Thought"), 33)
-    );
+    assert_eq!(reversed_cells(&selected), word_cells(title, 17));
 }
 
 #[test]

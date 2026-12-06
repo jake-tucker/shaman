@@ -120,6 +120,7 @@ fn unit_focus_key(unit: &TranscriptUnit<'_>, unit_key: &str) -> String {
         TranscriptUnit::Message(message, _) if message.role != MessageRole::User => {
             message_focus_key(unit_key)
         }
+        TranscriptUnit::Activity(Activity::Reasoning { .. }) => message_focus_key(unit_key),
         TranscriptUnit::TurnFold(_) => marker_key(unit_key),
         _ => unit_key.to_owned(),
     }

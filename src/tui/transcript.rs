@@ -121,8 +121,8 @@ const SUPERSEDED_LABEL: &str = "Passed over";
 
 pub(super) use shaman_client_model::transcript::humanized_duration;
 use shaman_client_model::transcript::{
-    CutShort, MemberSummary, ReasoningRun, SettledTally, WorkTally, reasoning_header,
-    reasoning_label, running_member, tool_call_label, transcript_path, unknown_activity,
+    CutShort, MemberSummary, REASONING_PLACEHOLDER, REASONING_TRUNCATED, SettledTally, WorkTally,
+    running_member, tool_call_label, transcript_path, unknown_activity,
 };
 pub(super) use shaman_client_model::view::FoldDisclosure;
 
@@ -158,7 +158,7 @@ impl CappedStream {
             Self::Message => "[Message truncated]",
             Self::CommandOutput | Self::ToolCallOutput => OUTPUT_TRUNCATED,
             Self::ToolCallInput => "[input truncated]",
-            Self::Reasoning => "[Reasoning truncated]",
+            Self::Reasoning => REASONING_TRUNCATED,
             Self::CompactionSummary => "[Summary truncated]",
             Self::ApprovalDetail => "[Approval detail truncated]",
         }
@@ -1403,7 +1403,6 @@ impl UnitRendering for TranscriptUnit<'_> {
                 *expanded,
                 theme,
                 width,
-                hyperlinks,
                 workspace,
             )),
             Self::GroupMember(activity) => {
@@ -2119,20 +2118,6 @@ fn group_member_fingerprint(kind: GroupableKind, member: &Activity) -> u64 {
             WorkKind::of(member).hash(&mut hasher);
             MemberSummary::of(member, Path::new("")).hash(&mut hasher);
         }
-        // A Reasoning Group's header leads with the latest member's title
-        // and sums every member's duration, its wording turns on whether
-        // that member is still thinking, and its expansion draws each
-        // member's whole prose, so all of what a member shows is header
-        // input.
-        GroupableKind::Reasoning => {
-            if let Some(reasoning) = ReasoningActivity::of(member) {
-                (reasoning.status as u8).hash(&mut hasher);
-                reasoning.title.hash(&mut hasher);
-                reasoning.content.len().hash(&mut hasher);
-                reasoning.content_truncated.hash(&mut hasher);
-                reasoning.duration_ms.hash(&mut hasher);
-            }
-        }
     }
     hasher.finish()
 }
@@ -2140,13 +2125,10 @@ fn group_member_fingerprint(kind: GroupableKind, member: &Activity) -> u64 {
 /// The line of a Group's header carrying a Spinner in its Marker cell, or
 /// `None` when the Group stands for no work in progress. A work Group
 /// spins while any member runs, since its header is the only row a
-/// collapsed Group draws; a Reasoning Group does whenever its latest
-/// member is still thinking. Either way the Marker leads the header's
-/// first line.
+/// collapsed Group draws; the Marker leads the header's first line.
 fn group_header_spinner_line(kind: GroupableKind, members: &[&Activity]) -> Option<usize> {
     let live = match kind {
         GroupableKind::Work => running_member(members).is_some(),
-        GroupableKind::Reasoning => ReasoningRun::of(members).live,
     };
     live.then_some(0)
 }
@@ -2670,16 +2652,12 @@ fn render_activity_with_model_names(
             width,
             workspace,
         )),
-        Activity::Reasoning { .. } => ReasoningActivity::of(activity).map(|reasoning| {
-            push_reasoning_activity(
-                projection.lines,
-                reasoning,
-                step != FoldStep::Expanded,
-                theme,
-                width,
-                hyperlinks,
-            )
-        }),
+        Activity::Reasoning { .. } => {
+            if let Some(reasoning) = ReasoningActivity::of(activity) {
+                push_reasoning_activity(projection.lines, reasoning, theme, width, hyperlinks);
+            }
+            None
+        }
         Activity::Subagent {
             status,
             name,
@@ -2802,14 +2780,10 @@ fn render_group(
     expanded: bool,
     theme: &Theme,
     width: u16,
-    hyperlinks: bool,
     workspace: &Path,
 ) -> UnitAnchor {
     match kind {
         GroupableKind::Work => render_work_group(lines, members, expanded, theme, width, workspace),
-        GroupableKind::Reasoning => {
-            render_reasoning_group(lines, members, expanded, theme, width, hyperlinks)
-        }
     }
 }
 
@@ -2927,129 +2901,6 @@ fn render_work_group(
             .collect::<Vec<_>>(),
     ));
     UnitAnchor::binary(1, !expanded)
-}
-
-/// Projects a Reasoning Group: the run's single row, and — when the reader
-/// opened it — every member's prose beneath it. The row exists in the same
-/// place through the whole run, reading as live thinking while its latest
-/// member streams and flipping to the settled account of it once that member
-/// lands, so a reader watching a Turn work never sees the line move.
-///
-/// Settled, the row leads with the latest member's title, because what a
-/// reader wants from a run of thinking is where it arrived rather than where it
-/// set out; a latest member the Provider never headed leaves the row with no
-/// description to give, and it gives none rather than reaching back for an
-/// earlier heading. It then counts its steps — the toggle affordance, the way a
-/// work Group's counts are — counts the members that failed or were stopped,
-/// and sums what its members spent. A latest member a Turn cut short reads as
-/// interrupted, exactly as it would alone. A Group of one is the exception: it
-/// keeps the header-and-fold row a lone block has instead of gaining a count
-/// of one.
-///
-/// Live, the row is the running Marker and the topic alone: steps still being
-/// taken are not a total to report, and thinking still going on has no duration
-/// to state. Its description does reach back, because a section the Provider
-/// has not headed yet is thinking that has not said where it is going — so the
-/// row holds the last topic it knew rather than falling silent mid-run.
-///
-/// Expanded, the same row heads the sections it opened onto, live or settled.
-fn render_reasoning_group(
-    lines: &mut Vec<StyledLine>,
-    members: &[&Activity],
-    expanded: bool,
-    theme: &Theme,
-    width: u16,
-    hyperlinks: bool,
-) -> UnitAnchor {
-    // A Group of one reads exactly as the lone block it holds: its header and
-    // its Fold's two steps, driven by the Group's disclosure instead.
-    if let [member] = members
-        && let Some(reasoning) = ReasoningActivity::of(member)
-    {
-        return push_reasoning_activity(lines, reasoning, !expanded, theme, width, hyperlinks);
-    }
-    // The words the row speaks are where the run arrived: still thinking
-    // while its latest member is, thought once that member lands, and
-    // interrupted when a Turn cut the latest member short — a block cut off
-    // stays in its run, and being cut off is where that run ended. Its Marker
-    // speaks for every member, so a block cut short earlier in the run still
-    // shows once the run settles.
-    let run = ReasoningRun::of(members);
-    let (marker, label, style) = match (run.live, cut_short_marker(run.tally, theme)) {
-        (false, Some((marker, style))) => (marker, reasoning_marker(run.status, theme).1, style),
-        _ => reasoning_marker(run.status, theme),
-    };
-    let header = reasoning_header(label, run.heading);
-    push_prefixed_lines(lines, &format!("  {marker}"), &header, style);
-    if !run.live {
-        let header_line = lines
-            .last_mut()
-            .expect("a reasoning group always projects a header line");
-        if let Some(steps) = run.steps_counted() {
-            header_line.spans.push(StyledSpan::text(" · ", style));
-            header_line
-                .spans
-                .push(StyledSpan::text(steps, theme.action.primary));
-        }
-        for (count, count_style) in styled_counts(run.tally, theme) {
-            header_line.spans.push(StyledSpan::text(" · ", style));
-            header_line.spans.push(StyledSpan::text(count, count_style));
-        }
-        if let Some(duration_ms) = run.spent_ms {
-            header_line.spans.push(StyledSpan::text(
-                format!(" · {}", humanized_duration(duration_ms)),
-                style,
-            ));
-        }
-    }
-    let header_source_lines = lines.len();
-    if !expanded {
-        return UnitAnchor::binary(header_source_lines, true);
-    }
-    let mut opened_a_section = false;
-    for member in members.iter().copied().filter_map(ReasoningActivity::of) {
-        let mut section = Vec::new();
-        push_reasoning_section(&mut section, member, theme, width, hyperlinks);
-        // A member that has started without saying anything or being headed
-        // projects nothing, and a section that is not there takes no blank row
-        // to stand apart from the one before it.
-        if section.is_empty() {
-            continue;
-        }
-        if opened_a_section {
-            lines.push(StyledLine::default());
-        }
-        lines.append(&mut section);
-        opened_a_section = true;
-    }
-    UnitAnchor::binary(header_source_lines, false)
-}
-
-/// Projects one section of an expanded Reasoning Group: the heading the
-/// Provider led that section with, in bold so a reader scans the sections by
-/// their titles, over the prose it heads. There is no per-member fold marker
-/// because there is no per-member Fold: a Reasoning Group opens onto
-/// everything its members hold in one step, so nothing here is holding
-/// anything back.
-fn push_reasoning_section(
-    lines: &mut Vec<StyledLine>,
-    reasoning: ReasoningActivity<'_>,
-    theme: &Theme,
-    width: u16,
-    hyperlinks: bool,
-) {
-    let style = theme.text.subdued;
-    if let Some(title) = reasoning_heading(reasoning.title) {
-        push_prefixed_lines(
-            lines,
-            OUTPUT_INDENT,
-            title,
-            style.add_modifier(Modifier::BOLD),
-        );
-    }
-    lines.append(&mut reasoning_body_lines(
-        &reasoning, theme, width, hyperlinks,
-    ));
 }
 
 /// Projects a Turn Fold's marker: the row a settled Turn stands as, drawn in
@@ -3645,15 +3496,9 @@ struct ReasoningActivity<'a> {
     title: Option<&'a str>,
     content: &'a str,
     content_truncated: bool,
-    duration_ms: Option<u64>,
 }
 
 impl<'a> ReasoningActivity<'a> {
-    /// The Reasoning an Activity holds, or `None` for an Activity of another
-    /// kind. Every member of a Reasoning Group is a Reasoning Activity,
-    /// because the sort of Group is what gathered it; reading that back out
-    /// as an Option keeps the guarantee a fact about the walk rather than a
-    /// panic waiting in a renderer.
     fn of(activity: &'a Activity) -> Option<Self> {
         match activity {
             Activity::Reasoning {
@@ -3661,48 +3506,37 @@ impl<'a> ReasoningActivity<'a> {
                 title,
                 content,
                 content_truncated,
-                duration_ms,
                 ..
             } => Some(Self {
                 status: *status,
                 title: title.as_deref(),
                 content,
                 content_truncated: *content_truncated,
-                duration_ms: *duration_ms,
             }),
             _ => None,
         }
     }
 }
 
-/// The Marker cell a Reasoning row leads with, the word for the state it
-/// stands in, and the style both are drawn in. A lone block's header reads its
-/// own status here and a Group's row the state of the run it speaks for, so
-/// the Marker keeps the one contract it is meant to have across both.
+/// The Marker cell a Reasoning block leads with, and the style it is drawn in.
 fn reasoning_marker(
     status: crate::protocol::ActivityStatus,
     theme: &Theme,
-) -> (&'static str, &'static str, Style) {
+) -> (&'static str, Style) {
     use crate::protocol::ActivityStatus;
 
     match status {
-        ActivityStatus::Active => (
-            spinner::MARKER,
-            reasoning_label(status),
-            theme.accent.primary,
-        ),
-        ActivityStatus::Completed => ("✓ ", reasoning_label(status), theme.text.subdued),
-        ActivityStatus::Failed | ActivityStatus::Interrupted => {
-            ("× ", reasoning_label(status), theme.feedback.error)
-        }
-        ActivityStatus::Unknown => ("? ", reasoning_label(status), theme.text.subdued),
+        ActivityStatus::Active => (spinner::MARKER, theme.accent.primary),
+        ActivityStatus::Completed => ("✓ ", theme.text.subdued),
+        ActivityStatus::Failed | ActivityStatus::Interrupted => ("× ", theme.feedback.error),
+        ActivityStatus::Unknown => ("? ", theme.text.subdued),
     }
 }
 
 /// The lines a Reasoning block's stored content projects: the summary the
 /// Provider wrote, with subdued Markdown prose and flat Code Blocks in the
 /// same subdued posture, followed by the truncation marker when the cap cut it
-/// short. A lone block's Fold and a Group's expansion both open onto exactly this.
+/// short.
 fn reasoning_body_lines(
     reasoning: &ReasoningActivity<'_>,
     theme: &Theme,
@@ -3714,23 +3548,6 @@ fn reasoning_body_lines(
         reasoning
             .content_truncated
             .then_some(CappedStream::Reasoning),
-        theme,
-        width,
-        hyperlinks,
-    )
-}
-
-/// How many lines [`reasoning_body_lines`] projects for the same block, for a
-/// Fold that hides them all and says only how many there are.
-fn reasoning_body_line_count(
-    reasoning: &ReasoningActivity<'_>,
-    theme: &Theme,
-    width: u16,
-    hyperlinks: bool,
-) -> usize {
-    subdued_prose_line_count(
-        reasoning.content,
-        reasoning.content_truncated,
         theme,
         width,
         hyperlinks,
@@ -3785,52 +3602,54 @@ fn subdued_prose_width(width: u16) -> u16 {
     width.saturating_sub(u16::try_from(OUTPUT_INDENT.width()).unwrap_or(u16::MAX))
 }
 
-/// Projects a Reasoning Activity. Folded — the posture a Transcript leans to —
-/// it is the single header line the reader skims past; expanded it opens into
-/// the summary the Provider wrote, rendered as the Markdown it is but drained of
-/// colour so Reasoning never competes with the answer it led to.
+/// Projects a Reasoning Activity inline as subdued prose led by its Marker on
+/// the first line, with its `title` (when present) as a subdued bold heading
+/// above the body, or `Thinking…` while Active before any title or prose
+/// arrives.
 fn push_reasoning_activity(
     lines: &mut Vec<StyledLine>,
     activity: ReasoningActivity<'_>,
-    folded: bool,
     theme: &Theme,
     width: u16,
     hyperlinks: bool,
-) -> UnitAnchor {
-    let (marker, label, style) = reasoning_marker(activity.status, theme);
-    let mut header = reasoning_header(label, activity.title);
-    if let Some(duration_ms) = activity.duration_ms {
-        header.push_str(" · ");
-        header.push_str(&humanized_duration(duration_ms));
+) {
+    let (marker, marker_style) = reasoning_marker(activity.status, theme);
+    let prefix = format!("  {marker}");
+    let mut body = reasoning_body_lines(&activity, theme, width, hyperlinks);
+    if let Some(title) = reasoning_heading(activity.title) {
+        let title_style = theme.text.subdued.add_modifier(Modifier::BOLD);
+        let sanitized = sanitize_content(title);
+        let mut title_lines = sanitized.lines();
+        if let Some(first) = title_lines.next() {
+            lines.push(StyledLine::from(vec![
+                StyledSpan::chrome(prefix, marker_style),
+                StyledSpan::text(first.to_owned(), title_style),
+            ]));
+            for rest in title_lines {
+                lines.push(StyledLine::from(vec![
+                    StyledSpan::chrome(OUTPUT_INDENT, theme.text.subdued),
+                    StyledSpan::text(rest.to_owned(), title_style),
+                ]));
+            }
+        }
+        lines.append(&mut body);
+        return;
     }
-    let header_start = lines.len();
-    push_prefixed_lines(lines, &format!("  {marker}"), &header, style);
-    let header_source_lines = lines.len() - header_start;
-    if !folded {
-        lines.append(&mut reasoning_body_lines(
-            &activity, theme, width, hyperlinks,
-        ));
-        return UnitAnchor::binary(header_source_lines, false);
+    if let Some(first_line) = body.iter_mut().find(|line| !line.spans.is_empty()) {
+        if first_line.spans[0].chrome && first_line.spans[0].content == OUTPUT_INDENT {
+            first_line.spans[0] = StyledSpan::chrome(prefix, marker_style);
+        } else {
+            first_line
+                .spans
+                .insert(0, StyledSpan::chrome(prefix, marker_style));
+        }
+        lines.append(&mut body);
+        return;
     }
-    // A Reasoning Fold hides the entry's whole body rather than the middle of
-    // it, so its fold marker rides the header instead of standing on a line of
-    // its own: the reader still learns how much is behind it, and the folded
-    // form stays the single line it is meant to be. That count is all the
-    // folded form reads of the body, so the body is counted rather than
-    // projected: Reasoning leans folded, and streams, so projecting it here
-    // would paint every delta in full only to discard it.
-    let hidden = reasoning_body_line_count(&activity, theme, width, hyperlinks);
-    if hidden > 0 {
-        let header_line = lines
-            .last_mut()
-            .expect("a reasoning activity always projects a header line");
-        header_line.spans.push(StyledSpan::chrome(" · ", style));
-        header_line.spans.push(StyledSpan::chrome(
-            fold_marker_text(hidden, "lines"),
-            theme.action.primary,
-        ));
-    }
-    UnitAnchor::binary(header_source_lines, hidden > 0)
+    lines.push(StyledLine::from(vec![
+        StyledSpan::chrome(prefix, marker_style),
+        StyledSpan::text(REASONING_PLACEHOLDER, theme.text.subdued),
+    ]));
 }
 
 /// How much of a Subagent's description its row shows, in cells. A spawn
@@ -5431,10 +5250,7 @@ mod tests {
             std::path::Path::new(""),
         );
 
-        assert_eq!(
-            projected_text(&lines[0]),
-            "  ✓ Thought: Inspecting the seam · 4s"
-        );
+        assert_eq!(projected_text(&lines[0]), "  ✓ Inspecting the seam");
         let marker = lines.last().expect("render the truncation marker");
         assert_eq!(projected_text(marker), "    [Reasoning truncated]");
         let body = lines[1..lines.len() - 1]
@@ -5448,7 +5264,7 @@ mod tests {
                 .spans
                 .iter()
                 .all(|span| span.style.fg == theme.text.subdued.fg),
-            "an expanded reasoning body reads as subdued prose: {:?}",
+            "an inline reasoning body reads as subdued prose: {:?}",
             lines[1]
         );
     }
@@ -7891,17 +7707,25 @@ mod tests {
             false,
             std::path::Path::new(""),
         );
-        let body = &reasoning_lines[1..];
-        assert!(body.iter().all(|line| line.width() <= 26));
-        assert_eq!(projected_text(&body[0]), "    ┌────────────┬───────┐");
-        assert!(body.iter().flat_map(|line| &line.spans).all(|span| {
-            span.style.fg == theme.text.subdued.fg
-                && (span.content != "Name" || span.style.add_modifier.contains(Modifier::BOLD))
-        }));
+        assert!(reasoning_lines.iter().all(|line| line.width() <= 26));
+        assert_eq!(
+            projected_text(&reasoning_lines[0]),
+            "  ✓ ┌────────────┬───────┐"
+        );
+        assert!(
+            reasoning_lines
+                .iter()
+                .flat_map(|line| &line.spans)
+                .all(|span| {
+                    span.style.fg == theme.text.subdued.fg
+                        && (span.content != "Name"
+                            || span.style.add_modifier.contains(Modifier::BOLD))
+                })
+        );
     }
 
     #[test]
-    fn a_reasoning_headers_marker_and_fold_affordance_are_chrome() {
+    fn a_reasoning_blocks_marker_and_indent_are_chrome() {
         let mut lines = Vec::new();
         render_activity(
             &mut ActivityProjection {
@@ -7915,33 +7739,11 @@ mod tests {
             false,
             std::path::Path::new(""),
         );
-        assert_eq!(
-            span_marks(&lines[0]),
-            [
-                (true, "  ✓ "),
-                (false, "Thought: Plan"),
-                (true, " · "),
-                (true, "+3 lines")
-            ]
-        );
-
-        let mut lines = Vec::new();
-        render_activity(
-            &mut ActivityProjection {
-                lines: &mut lines,
-                strips: &mut Vec::new(),
-            },
-            &reasoning(ActivityStatus::Completed, Some("Plan"), "First.\n\nSecond."),
-            FoldStep::Expanded,
-            &Theme::system(),
-            80,
-            false,
-            std::path::Path::new(""),
-        );
+        assert_eq!(span_marks(&lines[0]), [(true, "  ✓ "), (false, "Plan")]);
         assert_eq!(
             span_marks(&lines[1]),
             [(true, "    "), (false, "First.")],
-            "an opened block's prose sits behind a chrome indent"
+            "a Reasoning block's prose sits behind a chrome indent"
         );
     }
 
@@ -8240,10 +8042,8 @@ mod tests {
     }
 
     #[test]
-    fn an_opened_live_reasoning_group_holds_no_air_for_a_section_that_has_not_spoken() {
+    fn an_active_empty_reasoning_block_shows_the_thinking_placeholder_and_animates_its_marker() {
         let settled = reasoning(ActivityStatus::Completed, Some("Reading"), "Read the plan.");
-        let mut groups = TranscriptGroups::default();
-        groups.expand(settled.id());
         let snapshot = transcript_snapshot(vec![
             Entry::Activity(settled),
             Entry::Activity(reasoning(ActivityStatus::Active, None, "")),
@@ -8253,7 +8053,7 @@ mod tests {
             &cache,
             &snapshot,
             &TranscriptFolds::default(),
-            &groups,
+            &TranscriptGroups::default(),
             &TranscriptTurnFolds::default(),
             Grouping::Formed,
         );
@@ -8267,18 +8067,22 @@ mod tests {
         assert_eq!(
             rows,
             [
-                format!("  {}Thinking: Reading", super::spinner::MARKER),
-                "    Reading".to_owned(),
+                "  ✓ Reading".to_owned(),
                 "    Read the plan.".to_owned(),
+                String::new(),
+                format!("  {}Thinking…", super::spinner::MARKER),
             ],
-            "a section that has neither said anything nor been headed is nothing to \
-             read, so the expansion ends on the last one that spoke rather than on a \
-             blank row held for it"
+            "settled Reasoning renders inline and a live empty block shows the Thinking placeholder"
+        );
+        assert_eq!(whole.spinner_rows.len(), 1);
+        assert_eq!(
+            rendered_text(&whole.rows[whole.spinner_rows[0]]).trim_end(),
+            format!("  {}Thinking…", super::spinner::MARKER),
         );
     }
 
     #[test]
-    fn a_live_reasoning_groups_header_is_the_line_recorded_to_animate() {
+    fn a_live_titled_reasoning_block_records_its_marker_line_to_animate() {
         let snapshot = transcript_snapshot(vec![
             Entry::Activity(reasoning(
                 ActivityStatus::Completed,
@@ -8298,17 +8102,12 @@ mod tests {
         );
 
         let whole = view.window(0, view.row_count());
-        assert_eq!(
-            whole.spinner_rows.len(),
-            1,
-            "the Group speaks for the member still thinking, so its header is the one \
-             Marker on screen"
-        );
+        assert_eq!(whole.spinner_rows.len(), 1);
         let spinner_row = rendered_text(&whole.rows[whole.spinner_rows[0]]);
         assert_eq!(
             spinner_row.trim_end(),
-            format!("  {}Thinking: Settling", super::spinner::MARKER),
-            "the recorded line is the Group's live header"
+            format!("  {}Settling", super::spinner::MARKER),
+            "the recorded line is the live Reasoning block's title line"
         );
         let rendered = whole
             .rows
@@ -8548,58 +8347,6 @@ mod tests {
     const PROSE_WIDTHS: [u16; 8] = [0, 1, 4, 12, 24, 48, 80, 160];
 
     #[test]
-    fn a_folded_reasoning_row_counts_exactly_the_lines_its_fold_opens_onto() {
-        let theme = Theme::system();
-        for content in prose_corpus() {
-            for content_truncated in [false, true] {
-                for status in [ActivityStatus::Active, ActivityStatus::Completed] {
-                    let activity = Activity::Reasoning {
-                        id: ActivityId::new(),
-                        turn_id: TurnId::new(),
-                        status,
-                        title: Some("Weighing it".to_owned()),
-                        content: content.clone(),
-                        content_truncated,
-                        duration_ms: Some(1_500),
-                    };
-                    let style = if status == ActivityStatus::Active {
-                        theme.accent.primary
-                    } else {
-                        theme.text.subdued
-                    };
-                    for width in PROSE_WIDTHS {
-                        for hyperlinks in [false, true] {
-                            let (opened, _) =
-                                project_activity(&activity, FoldStep::Expanded, width, hyperlinks);
-                            let hidden = opened.len() - 1;
-                            let mut header = opened[0].clone();
-                            if hidden > 0 {
-                                header.spans.push(StyledSpan::chrome(" · ", style));
-                                header.spans.push(StyledSpan::chrome(
-                                    format!("+{hidden} lines"),
-                                    theme.action.primary,
-                                ));
-                            }
-                            let (folded, anchor) =
-                                project_activity(&activity, FoldStep::Folded, width, hyperlinks);
-                            assert_eq!(
-                                folded,
-                                [header],
-                                "{content:?} at {width} columns, hyperlinks {hyperlinks}"
-                            );
-                            assert_eq!(
-                                format!("{anchor:?}"),
-                                format!("{:?}", Some(UnitAnchor::binary(1, hidden > 0))),
-                                "{content:?} at {width} columns, hyperlinks {hyperlinks}"
-                            );
-                        }
-                    }
-                }
-            }
-        }
-    }
-
-    #[test]
     fn a_folded_compaction_row_counts_exactly_the_lines_its_fold_opens_onto() {
         let theme = Theme::system();
         let mut cases = vec![(None, None), (Some("   "), Some("  \n"))];
@@ -8692,11 +8439,6 @@ mod tests {
                 omitted_parts: 0,
                 pictures: Vec::new(),
             },
-            reasoning(
-                ActivityStatus::Active,
-                Some("Weighing it"),
-                &"A step of **reasoning**.\n\n".repeat(500),
-            ),
             Activity::Compaction {
                 id: ActivityId::new(),
                 turn_id: TurnId::new(),
@@ -8732,11 +8474,6 @@ mod tests {
     #[test]
     fn a_folded_prose_row_counts_its_lines_without_building_a_copy_document() {
         let activities = [
-            reasoning(
-                ActivityStatus::Completed,
-                Some("Weighing it"),
-                "A step of **reasoning**.\n\n| a | b |\n|---|---|\n| [x](https://e.com) | y |",
-            ),
             Activity::Compaction {
                 id: ActivityId::new(),
                 turn_id: TurnId::new(),

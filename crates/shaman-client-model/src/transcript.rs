@@ -1232,9 +1232,6 @@ pub enum GroupableKind {
     /// mix, every one of which belongs to its run's Group from the moment it
     /// starts, however it settles.
     Work,
-    /// Reasoning blocks, which join a run from the moment they start too but
-    /// never a work Group; a Group of one reads exactly as a lone block does.
-    Reasoning,
 }
 
 impl GroupableKind {
@@ -1245,23 +1242,22 @@ impl GroupableKind {
     /// a Group stands in one place for its whole run and the Transcript's
     /// shape holds still while a Turn works. Commands, Tool Calls and File
     /// Changes extend one another's run, so a stretch of work is one Group
-    /// however many kinds of Tool it took; Reasoning extends only its own. An
-    /// entry the reader sees nothing for never reaches here at all, because
-    /// the walk resolves it to no entry.
+    /// however many kinds of Tool it took; Reasoning never joins a Group and
+    /// ends any work run it follows when shown. An entry the reader sees
+    /// nothing for never reaches here at all, because the walk resolves it to
+    /// no entry.
     const fn joined_by(activity: &Activity) -> Option<Self> {
-        match activity {
-            Activity::Reasoning { .. } => Some(Self::Reasoning),
-            _ if WorkKind::of(activity).is_some() => Some(Self::Work),
-            _ => None,
+        if WorkKind::of(activity).is_some() {
+            Some(Self::Work)
+        } else {
+            None
         }
     }
 
     /// The units an expanded Group plans after its header. A work Group opens
     /// onto its members in the order they happened, each as its own unit, so
     /// a member's Fold, its cached lines, and its click target need no
-    /// Group-specific machinery. A sort whose expansion is the header's own
-    /// content plans nothing here and a Client draws it with the Group's
-    /// header instead.
+    /// Group-specific machinery.
     fn expansion_units(self, members: &[usize]) -> Vec<PlannedUnit> {
         match self {
             Self::Work => members
@@ -1269,10 +1265,6 @@ impl GroupableKind {
                 .copied()
                 .map(PlannedUnit::GroupMember)
                 .collect(),
-            // A Reasoning Group opens straight onto its members' prose with no
-            // per-member fold stage to keep state for, so the whole expansion
-            // is the Group unit's own content.
-            Self::Reasoning => Vec::new(),
         }
     }
 }
@@ -1764,8 +1756,8 @@ pub use opening::{
 pub use output::{OutputLine, OutputRun, RunColour, RunStyle, output_lines};
 pub use rows::{KeysVersion, RevealedActivity, RowKey, RowRevision, TranscriptRow, TranscriptRows};
 pub use words::{
-    CutShort, MemberSummary, ReasoningRun, SettledTally, activity_kind, compaction_activity_line,
-    humanized_duration, move_activity_line, reasoning_header, reasoning_label, running_member,
-    spoken_duration, tool_call_label, transcript_path, unknown_activity, watch_outcome_line,
-    work_counted,
+    CutShort, MemberSummary, REASONING_PLACEHOLDER, REASONING_TRUNCATED, SettledTally,
+    activity_kind, compaction_activity_line, humanized_duration, move_activity_line,
+    reasoning_header, reasoning_label, running_member, spoken_duration, tool_call_label,
+    transcript_path, unknown_activity, watch_outcome_line, work_counted,
 };
