@@ -78,6 +78,8 @@ pub(super) struct Drawing<'w> {
     /// The Session currently open in the main view (for clearing Done/Failed
     /// Standing on the open Session itself).
     open: Option<&'w SessionReference>,
+    /// The Session row the pointer currently rests on.
+    hovered: Option<&'w SessionReference>,
     ranges_past_one: bool,
     everywhere: bool,
 }
@@ -94,6 +96,7 @@ impl<'w> Drawing<'w> {
                 .then(|| window.active_sidebar_highlight())
                 .flatten(),
             open: window.model.open().route(),
+            hovered: window.sidebar.resting_on.as_ref(),
             ranges_past_one: !matches!(scope, SidebarListingScope::Workspace(_)),
             everywhere: *scope == SidebarListingScope::Everywhere,
         }
@@ -122,6 +125,7 @@ struct Said {
     /// How long ago the Session last moved.
     moved: words::Age,
     settled: bool,
+    hovered: bool,
 }
 
 impl Said {
@@ -188,6 +192,32 @@ impl Said {
             slot,
             moved: words::compact_age(session.updated_at(), drawing.now),
             settled: !active,
+            hovered: drawing
+                .hovered
+                .is_some_and(|hovered| hovered == session.reference()),
+        }
+    }
+
+    /// Whether this row should swap its right slot into a Settle or Unsettle button right now.
+    fn shows_hover_settlement(&self) -> bool {
+        if !self.hovered || self.unreadable || self.unreachable {
+            return false;
+        }
+        if self.settled {
+            return true;
+        }
+        matches!(
+            self.standing,
+            None | Some(SessionStanding::Done | SessionStanding::Failed)
+        )
+    }
+
+    /// The Title a reader or screen reader sees for this row.
+    fn display_title(&self) -> &str {
+        if self.title_pending {
+            INITIALISING_TITLE
+        } else {
+            &self.title
         }
     }
 
@@ -212,12 +242,7 @@ impl Said {
         } else {
             RowSays::Nothing
         };
-        let display_title = if self.title_pending {
-            INITIALISING_TITLE
-        } else {
-            &self.title
-        };
-        words::row_name(display_title, says)
+        words::row_name(self.display_title(), says)
     }
 }
 
@@ -319,8 +344,41 @@ fn checked_out(said: &Said, kit: &Kit) -> El {
     }
 }
 
-/// The right slot: the Standing's word in its colour, or how long ago the Session moved.
+/// The inline Settle or Unsettle button an eligible row shows in its right slot while the pointer rests on it.
+fn hover_settle_button(said: &Said, kit: &Kit) -> El {
+    let target_settled = !said.settled;
+    let action = if said.settled {
+        words::UNSETTLE
+    } else {
+        words::SETTLE
+    };
+    let session = said.reference.clone();
+    let button = row()
+        .key(format!("{}-settle", said.key))
+        .px(6.0)
+        .radius(kit.radius.sm)
+        .center_y()
+        .child(
+            text(action)
+                .font(kit.ty.small_medium)
+                .color(kit.c.text_muted),
+        );
+    kit.interactive(button)
+        .role("button")
+        .label(format!("{action} {}", said.display_title()))
+        .tab_index(-1)
+        .preserve_focus_on_press(true)
+        .on_press(move |window: &mut Window| {
+            window.settle_session(session.clone(), target_settled);
+        })
+}
+
+/// The right slot: while the pointer rests on an eligible row, the Settle or Unsettle button; otherwise the Standing's
+/// word in its colour, or how long ago the Session moved.
 fn slotted(said: &Said, kit: &Kit) -> El {
+    if said.shows_hover_settlement() {
+        return hover_settle_button(said, kit);
+    }
     text(said.slot.to_string())
         .key(format!("{}-slot", said.key))
         .font(kit.ty.small)
@@ -486,16 +544,13 @@ fn compact(drawing: &Drawing<'_>, said: &Said, kit: &Kit) -> El {
                 .color(kit.c.text_faint),
         );
     }
-    built = built.child(after.key(format!("{}-slot", said.key)).font(kit.ty.small));
-    let reference = said.reference.clone();
-    pressed(said, built, kit).on_hover_change(move |window: &mut Window, over: bool, _: &mut Tx| {
-        let resting = &mut window.sidebar.resting_on;
-        if over {
-            *resting = Some(reference.clone());
-        } else if resting.as_ref() == Some(&reference) {
-            *resting = None;
-        }
-    })
+    let slot = if said.shows_hover_settlement() {
+        hover_settle_button(said, kit)
+    } else {
+        after.key(format!("{}-slot", said.key)).font(kit.ty.small)
+    };
+    built = built.child(slot);
+    pressed(said, built, kit)
 }
 
 /// A settled row: one slim line, with no Rail, at every density. Under Everywhere, a Remote's settled row carries its
@@ -702,13 +757,26 @@ fn pressed(said: &Said, built: El, kit: &Kit) -> El {
     if said.keyboard_highlighted {
         built = built.border(1.0, kit.c.border_focus);
     }
+    let hover_ref = said.reference.clone();
+    let track_hover = move |window: &mut Window, over: bool, _: &mut Tx| {
+        let resting = &mut window.sidebar.resting_on;
+        if over {
+            *resting = Some(hover_ref.clone());
+        } else if resting.as_ref() == Some(&hover_ref) {
+            *resting = None;
+        }
+    };
     if said.unreadable {
         let menu = said.reference.clone();
-        return built.role("listitem").opacity(0.6).on_secondary_press(
-            move |window: &mut Window, press: PointerPress, _: &mut Tx| {
-                window.open_row_menu(menu.clone(), press);
-            },
-        );
+        return built
+            .role("listitem")
+            .opacity(0.6)
+            .on_hover_change(track_hover)
+            .on_secondary_press(
+                move |window: &mut Window, press: PointerPress, _: &mut Tx| {
+                    window.open_row_menu(menu.clone(), press);
+                },
+            );
     }
     let opens = said.reference.clone();
     let menu = said.reference.clone();
@@ -716,6 +784,7 @@ fn pressed(said: &Said, built: El, kit: &Kit) -> El {
         .interactive(built)
         .role("button")
         .focus_selected(said.keyboard_highlighted)
+        .on_hover_change(track_hover)
         .on_press_tx(move |window: &mut Window, tx| {
             window.panes.sidebar.end_peek();
             window.sidebar.search.focused = false;

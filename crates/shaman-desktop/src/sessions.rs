@@ -48,7 +48,8 @@ pub(crate) struct Sidebar {
     pub(crate) choosing_scope: bool,
     /// How many of the settled shelf's rows are on show.
     pub(crate) settled_on_show: usize,
-    /// The one-line row the pointer rests on, whose card stands beside it.
+    /// The Session row the pointer currently rests on, used for the hover Settle/Unsettle control and, at Compact
+    /// density, the card beside the row.
     pub(crate) resting_on: Option<SessionReference>,
     /// The readable row highlighted by keyboard navigation while the Sidebar holds focus.
     pub(crate) highlighted: Option<SessionReference>,

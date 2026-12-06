@@ -1724,3 +1724,275 @@ fn unreachable_remote_under_everywhere_suppresses_duplicate_listing_error() {
         "do not also draw a duplicate listing error above the rows while studio is unreachable"
     );
 }
+
+// ---- Hover Settle and Unsettle ----
+
+#[test]
+fn hovering_an_idle_active_row_swaps_its_right_slot_to_settle_without_opening_on_press() {
+    let (mut rt, mut replies) = running_posed("sidebar-detailed");
+    // Row 4 has no Standing (idle); row 0 is currently open.
+    let open_before = rt.state.model.open().route().cloned();
+    let idle = active(&rt)[4].clone();
+    let row_id = key_of(&idle);
+    let slot_id = format!("{row_id}-slot");
+    let settle_id = format!("{row_id}-settle");
+
+    let height_before = rect(&rt, &row_id).h;
+    assert_eq!(text_of(&rt, &slot_id), "2m");
+    assert!(find(&rt, &settle_id).is_none());
+
+    let (x, y) = rt.find(&row_id).expect("idle row");
+    rt.pointer_move(x, y);
+    settle(&mut rt);
+
+    assert!(
+        find(&rt, &slot_id).is_none(),
+        "right slot gives way to Settle"
+    );
+    let button = element(&rt, &settle_id);
+    assert_eq!(button.role, "button");
+    assert_eq!(
+        button.label.as_deref(),
+        Some(format!("{} {}", words::SETTLE, SIDEBAR_ACTIVE[4].0).as_str())
+    );
+    assert_eq!(text_of(&rt, &settle_id), words::SETTLE);
+    assert!(
+        (rect(&rt, &row_id).h - height_before).abs() < 0.5,
+        "swapping to Settle must not shift the row's height"
+    );
+
+    press(&mut rt, &settle_id);
+    settle(&mut rt);
+    assert_eq!(
+        rt.state.model.open().route().cloned(),
+        open_before,
+        "pressing Settle must not open the row's Session"
+    );
+    assert!(
+        asked(&mut replies).iter().any(|ask| matches!(
+            ask,
+            Ask::Model(ClientTransition::SettleSession { session, settled: true })
+                if *session == idle
+        )),
+        "pressing Settle asks the run to settle that Session"
+    );
+
+    // Moving the pointer off the row restores the right slot.
+    rt.pointer_move(x + 600.0, y + 300.0);
+    settle(&mut rt);
+    assert!(find(&rt, &settle_id).is_none());
+    assert_eq!(text_of(&rt, &slot_id), "2m");
+}
+
+#[test]
+fn hover_settle_appears_only_on_idle_standings_and_never_on_live_waiting_or_unreadable_rows() {
+    let mut rt = posed("sidebar-detailed");
+    let rows = active(&rt);
+    // [0] Working, [1] NeedsIntervention, [2] Failed, [3] Monitoring, [4] None, [5] Unreadable.
+    for (at, expects_settle, standing_name) in [
+        (0, false, "Working"),
+        (1, false, "NeedsIntervention"),
+        (2, true, "Failed"),
+        (3, false, "Monitoring"),
+        (4, true, "no Standing"),
+        (5, false, "unreadable"),
+    ] {
+        let row_id = key_of(&rows[at]);
+        let settle_id = format!("{row_id}-settle");
+        let slot_id = format!("{row_id}-slot");
+        let (x, y) = rt.find(&row_id).expect("row");
+        rt.pointer_move(x, y);
+        settle(&mut rt);
+        assert_eq!(
+            find(&rt, &settle_id).is_some(),
+            expects_settle,
+            "{standing_name} row hover Settle expectation"
+        );
+        assert_eq!(
+            find(&rt, &slot_id).is_none(),
+            expects_settle,
+            "{standing_name} row right slot swap expectation"
+        );
+    }
+
+    // Done Standing (idle, unviewed) also offers Settle on hover.
+    let done = crate::fixtures::session();
+    let done_ref = rt.state.model.in_outlook(done.id);
+    rt.update(move |window, _| {
+        let now = window.sidebar.clock.now();
+        let item = crate::fixtures::standing(
+            crate::fixtures::listed_at(&done, "Finished work", now),
+            shaman_protocol::SessionStanding::Done,
+            now,
+        );
+        crate::fixtures::listing(window, vec![item]);
+    });
+    settle(&mut rt);
+    let done_row = key_of(&done_ref);
+    let done_settle = format!("{done_row}-settle");
+    let done_slot = format!("{done_row}-slot");
+    assert_eq!(text_of(&rt, &done_slot), "Done");
+    let (x, y) = rt.find(&done_row).expect("done row");
+    rt.pointer_move(x, y);
+    settle(&mut rt);
+    assert!(find(&rt, &done_slot).is_none());
+    assert_eq!(text_of(&rt, &done_settle), words::SETTLE);
+}
+
+#[test]
+fn hovering_an_unreachable_remote_row_does_not_offer_settle() {
+    let mut rt = posed("sidebar-unreachable");
+    let remote_row = active(&rt)
+        .into_iter()
+        .find(|session| session.origin.remote_name().is_some())
+        .expect("an unreachable Remote's row");
+    let row_id = key_of(&remote_row);
+    let (x, y) = rt.find(&row_id).expect("remote row");
+    rt.pointer_move(x, y);
+    settle(&mut rt);
+    assert!(
+        find(&rt, &format!("{row_id}-settle")).is_none(),
+        "unreachable Remote row must not offer hover Settle"
+    );
+    assert!(find(&rt, &format!("{row_id}-slot")).is_some());
+}
+
+#[test]
+fn hovering_a_settled_shelf_row_swaps_its_age_to_unsettle_without_opening_on_press() {
+    let (mut rt, mut replies) = running_posed("sidebar-detailed");
+    let open_before = rt.state.model.open().route().cloned();
+    let settled_row = settled_rows(&rt)[0].clone();
+    let slot_id = format!("{settled_row}-slot");
+    let settle_id = format!("{settled_row}-settle");
+
+    let age_before = text_of(&rt, &slot_id);
+    let (x, y) = rt.find(&settled_row).expect("settled row");
+    rt.pointer_move(x, y);
+    settle(&mut rt);
+
+    assert!(find(&rt, &slot_id).is_none());
+    let button = element(&rt, &settle_id);
+    assert_eq!(button.role, "button");
+    assert_eq!(
+        button.label.as_deref(),
+        Some(format!("{} Settled work 1", words::UNSETTLE).as_str())
+    );
+    assert_eq!(text_of(&rt, &settle_id), words::UNSETTLE);
+
+    press(&mut rt, &settle_id);
+    settle(&mut rt);
+    assert_eq!(
+        rt.state.model.open().route().cloned(),
+        open_before,
+        "pressing Unsettle must not open the settled Session"
+    );
+    assert!(
+        asked(&mut replies).iter().any(|ask| matches!(
+            ask,
+            Ask::Model(ClientTransition::SettleSession { settled: false, .. })
+        )),
+        "pressing Unsettle asks the run to unsettle that Session"
+    );
+
+    rt.pointer_move(x + 600.0, y + 300.0);
+    settle(&mut rt);
+    assert!(find(&rt, &settle_id).is_none());
+    assert_eq!(text_of(&rt, &slot_id), age_before);
+}
+
+#[test]
+fn hover_settle_works_across_all_row_densities_and_keeps_the_compact_hover_card() {
+    for scene in ["sidebar-detailed", "sidebar-balanced", "sidebar-compact"] {
+        let mut rt = posed(scene);
+        let idle = active(&rt)[4].clone();
+        let row_id = key_of(&idle);
+        let settle_id = format!("{row_id}-settle");
+        let slot_id = format!("{row_id}-slot");
+
+        let (x, y) = rt.find(&row_id).expect("idle row");
+        rt.pointer_move(x, y);
+        settle(&mut rt);
+
+        assert!(
+            find(&rt, &slot_id).is_none(),
+            "{scene}: right slot gives way to Settle"
+        );
+        assert_eq!(
+            text_of(&rt, &settle_id),
+            words::SETTLE,
+            "{scene}: Settle button is shown"
+        );
+        assert_eq!(
+            find(&rt, "session-card").is_some(),
+            scene == "sidebar-compact",
+            "{scene}: Compact density keeps its hover card beside the row"
+        );
+    }
+}
+
+#[test]
+fn hover_settle_on_the_open_session_keeps_it_open_and_keeps_a_peeking_sidebar_open() {
+    let (mut rt, mut replies) = running_posed("sidebar-peek");
+    let idle = rt
+        .state
+        .model
+        .sidebar()
+        .active(rt.state.settlement())
+        .into_iter()
+        .find(|row| row.reading(None).standing().is_none())
+        .expect("an idle row in sidebar-peek")
+        .reference()
+        .clone();
+    let row_id = key_of(&idle);
+    let settle_id = format!("{row_id}-settle");
+    rt.update({
+        let idle = idle.clone();
+        move |window, _| {
+            window.open_session(idle);
+        }
+    });
+    settle(&mut rt);
+    let _ = asked(&mut replies);
+    assert!(rt.state.panes.sidebar.is_peeking());
+
+    let (x, y) = rt.find(&row_id).expect("open idle row in peeking Sidebar");
+    rt.pointer_move(x, y);
+    settle(&mut rt);
+    press(&mut rt, &settle_id);
+    settle(&mut rt);
+
+    assert_eq!(
+        rt.state.model.open().route(),
+        Some(&idle),
+        "asking to settle does not navigate away before the server answers"
+    );
+    assert!(
+        rt.state.panes.sidebar.is_peeking(),
+        "settling from a peeking Sidebar keeps it peeking"
+    );
+    assert!(asked(&mut replies).iter().any(|ask| matches!(
+        ask,
+        Ask::Model(ClientTransition::SettleSession { session, settled: true })
+            if *session == idle
+    )));
+}
+
+#[test]
+fn keyboard_highlight_alone_does_not_swap_the_right_slot_to_settle() {
+    let mut rt = posed("sidebar-detailed");
+    let idle = active(&rt)[4].clone();
+    let row_id = key_of(&idle);
+    rt.update({
+        let idle = idle.clone();
+        move |window, _| {
+            window.surface_entered_from_view(FocusedSurface::Sidebar);
+            window.sidebar.highlighted = Some(idle);
+        }
+    });
+    settle(&mut rt);
+    assert!(
+        find(&rt, &format!("{row_id}-settle")).is_none(),
+        "keyboard highlight must not swap the right slot to Settle"
+    );
+    assert_eq!(text_of(&rt, &format!("{row_id}-slot")), "2m");
+}
