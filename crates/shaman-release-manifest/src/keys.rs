@@ -16,7 +16,18 @@ use crate::hex;
 ///
 /// The wizard's last stage prints each entry to paste here. Every entry's `key_id` must be the one its public key
 /// derives; a test holds the table to that.
-pub static EMBEDDED_PUBLIC_KEYS: &[TrustedKey] = &[];
+pub static EMBEDDED_PUBLIC_KEYS: &[TrustedKey] = &[
+    // primary: key_id ae89d118f83e5d80
+    TrustedKey::from_hex(
+        "ae89d118f83e5d80",
+        "4b765cc5944dc55c63e0853174953182407760f0ff9b5b592362ce8b42bfdad5",
+    ),
+    // backup: key_id c080caa230c714b9
+    TrustedKey::from_hex(
+        "c080caa230c714b9",
+        "18c123f90ee8be01d0a1fa0d0f32207ac1b8fbbe9e5d09eef0ecb7d12982c55d",
+    ),
+];
 
 /// How long a `key_id` is: the first 16 lowercase hex characters, 8 bytes, of the SHA-256 of a raw public key.
 pub const KEY_ID_LEN: usize = 16;
