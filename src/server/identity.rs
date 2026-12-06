@@ -73,14 +73,22 @@ async fn rotate_identity(State(state): State<AppState>, headers: HeaderMap) -> R
     if !is_authenticated(&headers, &state.descriptor.token) {
         return StatusCode::UNAUTHORIZED.into_response();
     }
-    answered(&state, state.identity.rotate().await)
+    let result = state.identity.rotate().await;
+    if state.serving.redeemer().list_remotes().is_empty() {
+        let _ = state.wsl.on_all_remotes_forgotten().await;
+    }
+    answered(&state, result)
 }
 
 async fn reset_identity(State(state): State<AppState>, headers: HeaderMap) -> Response {
     if !is_authenticated(&headers, &state.descriptor.token) {
         return StatusCode::UNAUTHORIZED.into_response();
     }
-    answered(&state, state.identity.reset().await)
+    let result = state.identity.reset().await;
+    if state.serving.redeemer().list_remotes().is_empty() {
+        let _ = state.wsl.on_all_remotes_forgotten().await;
+    }
+    answered(&state, result)
 }
 
 async fn dismiss_software_notice(State(state): State<AppState>, request: Request) -> Response {

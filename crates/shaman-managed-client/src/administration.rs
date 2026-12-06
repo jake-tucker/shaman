@@ -160,11 +160,24 @@ impl Administration {
     }
 
     pub async fn probe_remote(&self, name: &str) -> Result<RemoteHealth> {
-        self.post_without_body(
-            &["pairing", "remotes", name, "health"],
-            "Remote probe command",
-        )
-        .await
+        self.probe_remote_with_wake(name, false).await
+    }
+
+    /// Probes the Remote `name`, passing `?wake=true` when `wake` is `true` so
+    /// explicit user retries (`"Try again"`) override the Windows WSL2
+    /// supervisor's background retry suppression (ADR-0104).
+    pub async fn probe_remote_with_wake(&self, name: &str, wake: bool) -> Result<RemoteHealth> {
+        let query = wake.then_some(crate::protocol::ProbeRemoteQuery { wake: true });
+        let response = self
+            .send_with_query(
+                reqwest::Method::POST,
+                &["pairing", "remotes", name, "health"],
+                query.as_ref(),
+                None::<&()>,
+            )
+            .await
+            .context("send Remote probe command")?;
+        decode_api_response(response, "Remote probe command").await
     }
 
     pub async fn remove_peer(&self, peer_id: &str) -> Result<()> {
@@ -776,6 +789,26 @@ fn local_url(base_url: &str, segments: &[&str]) -> Result<reqwest::Url> {
 #[cfg(test)]
 mod tests {
     use super::local_url;
+
+    #[test]
+    fn probe_remote_query_serializes_wake_flag() {
+        let query = crate::protocol::ProbeRemoteQuery { wake: true };
+        let url = reqwest::Client::new()
+            .post(
+                local_url(
+                    "http://127.0.0.1:7777",
+                    &["pairing", "remotes", "Ubuntu", "health"],
+                )
+                .unwrap(),
+            )
+            .query(&query)
+            .build()
+            .unwrap();
+        assert_eq!(
+            url.url().as_str(),
+            "http://127.0.0.1:7777/v1/pairing/remotes/Ubuntu/health?wake=true"
+        );
+    }
 
     #[test]
     fn a_remotes_freely_editable_name_is_one_path_segment() {

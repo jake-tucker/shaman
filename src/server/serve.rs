@@ -195,6 +195,7 @@ async fn enable_wsl_serving(State(state): State<AppState>, request: Request) -> 
         Ok(port) => port,
         Err(error) => return listener_failed(format!("could not enable WSL serving: {error:#}")),
     };
+    state.wsl.notify_watcher();
 
     let prepared = match turn_serving_on(&state).await {
         Ok(prepared) => prepared,

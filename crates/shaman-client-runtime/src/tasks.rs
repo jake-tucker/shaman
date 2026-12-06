@@ -27,9 +27,9 @@ use crate::{
     attach::{AttachOperationId, AttachOutcome, SessionAttach},
     spawn::{
         Arrival, SkillCatalogOperation, finish_listing, replace_listing, spawn_model_listing,
-        spawn_origin_catalog_forwarder, spawn_session_attach, spawn_session_listing,
-        spawn_session_subscription, spawn_skill_catalog_operation, spawn_workspace_listing,
-        spawn_workspace_resolution,
+        spawn_origin_catalog_forwarder, spawn_origin_catalog_retry_forwarder, spawn_session_attach,
+        spawn_session_listing, spawn_session_subscription, spawn_skill_catalog_operation,
+        spawn_workspace_listing, spawn_workspace_resolution,
     },
 };
 
@@ -267,7 +267,8 @@ impl SessionTasks {
     }
 
     /// Replaces one Remote's recovering subscription so a reader's explicit
-    /// retry does not wait for the current backoff delay.
+    /// retry carries wake intent (`?wake=true`) and does not wait for the
+    /// current backoff delay (ADR-0104).
     pub(crate) fn retry_catalog_origin(
         &mut self,
         client: &ManagedClient,
@@ -279,8 +280,9 @@ impl SessionTasks {
         }
         self.catalog_sequence = self.catalog_sequence.wrapping_add(1).max(1);
         let id = self.catalog_sequence;
-        let task = spawn_origin_catalog_forwarder(
-            client.outlook(outlook.clone()).subscribe_catalog(),
+        let task = spawn_origin_catalog_retry_forwarder(
+            client.administration(),
+            client.outlook(outlook.clone()),
             outlook.clone(),
             id,
             arrivals.clone(),

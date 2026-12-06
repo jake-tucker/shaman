@@ -38,20 +38,21 @@ use crate::protocol::{
     InsightsQuery, InterruptOutcome, IssueInviteRequest, LifecycleState, ListDirectoryRequest,
     ListenerState, MAX_USAGE_METRICS_BUCKETS, MAX_USAGE_METRICS_TOP_SESSIONS, MODEL_CATALOG_EVENT,
     Message, MessageId, MessageRole, MessageStatus, ModelCatalog, MoveSessionRequest,
-    ONBOARDED_EVENT, PROMPT_ADMISSION_HEADER, PROTOCOL_VERSION, Peer, RELAYS_EVENT,
-    RedeemInviteRequest, RelayListing, Remote, ResolveWorkspaceRequest, RuntimeDescriptor,
-    SERVER_SHUTDOWN_EVENT, SERVING_LISTENER_EVENT, SESSION_CATALOG_SNAPSHOT_EVENT,
-    SESSION_CATALOG_UPDATED_EVENT, SESSION_ERROR_CODE_HEADER, SESSION_READING_PATH,
-    SESSION_SNAPSHOT_EVENT, SESSION_UPDATED_EVENT, SETTINGS_SNAPSHOT_EVENT, SHORT_CODE_EVENT,
-    SKILL_CATALOG_UPDATED_EVENT, SUBAGENT_TREE_SNAPSHOT_EVENT, SUBAGENT_TREE_UPDATED_EVENT,
-    ServerIdentity, ServerShutdown, SessionCatalogRevision, SessionChange, SessionError,
-    SessionErrorCode, SessionId, SessionReadingQuery, SessionRevision, SessionTitleProposal,
-    SessionTitleProposalOffer, SessionUpdate, SetRemoteIconRequest, SetSessionIconRequest,
-    SetSessionTitleRequest, SetWorkspaceDescriptionRequest, SetWorkspaceIconRequest,
-    SettingMutation, SettingsSnapshot, SettleSessionRequest, ShortCodeStanding, ShutdownReason,
-    SkillCatalog, SkillCatalogRequest, SubagentTreeRevision, SubagentTreeUpdate, TurnId,
-    UpdateAgentSelectionRequest, UpdateApprovalPostureRequest, UsageMetricsQuery,
-    ViewSessionRequest, WORKSPACE_LISTING_EVENT, WorkspaceListing, WorkspaceListingRevision,
+    ONBOARDED_EVENT, PROMPT_ADMISSION_HEADER, PROTOCOL_VERSION, Peer, ProbeRemoteQuery,
+    RELAYS_EVENT, RedeemInviteRequest, RelayListing, Remote, RemoteHealth, RemoteStatus,
+    ResolveWorkspaceRequest, RuntimeDescriptor, SERVER_SHUTDOWN_EVENT, SERVING_LISTENER_EVENT,
+    SESSION_CATALOG_SNAPSHOT_EVENT, SESSION_CATALOG_UPDATED_EVENT, SESSION_ERROR_CODE_HEADER,
+    SESSION_READING_PATH, SESSION_SNAPSHOT_EVENT, SESSION_UPDATED_EVENT, SETTINGS_SNAPSHOT_EVENT,
+    SHORT_CODE_EVENT, SKILL_CATALOG_UPDATED_EVENT, SUBAGENT_TREE_SNAPSHOT_EVENT,
+    SUBAGENT_TREE_UPDATED_EVENT, ServerIdentity, ServerShutdown, SessionCatalogRevision,
+    SessionChange, SessionError, SessionErrorCode, SessionId, SessionReadingQuery, SessionRevision,
+    SessionTitleProposal, SessionTitleProposalOffer, SessionUpdate, SetRemoteIconRequest,
+    SetSessionIconRequest, SetSessionTitleRequest, SetWorkspaceDescriptionRequest,
+    SetWorkspaceIconRequest, SettingMutation, SettingsSnapshot, SettleSessionRequest,
+    ShortCodeStanding, ShutdownReason, SkillCatalog, SkillCatalogRequest, SubagentTreeRevision,
+    SubagentTreeUpdate, TurnId, UpdateAgentSelectionRequest, UpdateApprovalPostureRequest,
+    UsageMetricsQuery, ViewSessionRequest, WORKSPACE_LISTING_EVENT, WorkspaceListing,
+    WorkspaceListingRevision,
 };
 use crate::provider::{
     ContextBreakdownError, ProviderOrchestrator, ProviderRegistry, ProviderRuntime,
@@ -348,6 +349,13 @@ pub struct ServerTimings {
     /// transport: `AF_HYPERV` on Windows, `AF_VSOCK` on WSL2 Linux,
     /// unsupported elsewhere).
     pub wsl_transport: Option<SharedWslTransport>,
+    /// Injectable Windows `wsl.exe` / Job Object host seam (`None` uses the
+    /// platform host: `WindowsWslHost` on Windows, `UnsupportedWslHost`
+    /// elsewhere). Builder-injected in tests only — never read from env vars.
+    pub wsl_host: Option<SharedWslHost>,
+    /// Builder-configurable intervals for the Windows WSL2 supervisor and
+    /// zero-wake `VmId` watcher.
+    pub wsl_supervisor: crate::wsl::WslSupervisorTimings,
     /// How long each call to the platform credential store, or to the
     /// hardware, the Server's identity key is kept in may take before it
     /// counts as unavailable.
@@ -547,6 +555,8 @@ impl Default for ServerTimings {
             updates: crate::updater::UpdaterAccess::default(),
             build_identity: None,
             wsl_transport: None,
+            wsl_host: None,
+            wsl_supervisor: crate::wsl::WslSupervisorTimings::default(),
         }
     }
 }
@@ -565,6 +575,20 @@ impl std::fmt::Debug for SharedWslTransport {
     }
 }
 
+/// Wrapper around `Arc<dyn WslHost>` implementing `Debug` so
+/// [`ServerTimings`] retains `#[derive(Clone, Debug)]`.
+#[derive(Clone)]
+pub struct SharedWslHost(pub Arc<dyn crate::wsl::WslHost>);
+
+impl std::fmt::Debug for SharedWslHost {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter
+            .debug_struct("SharedWslHost")
+            .field("is_supported", &self.0.is_supported())
+            .finish()
+    }
+}
+
 impl ServerTimings {
     pub fn with_remote_withdrawal_timeout(mut self, timeout: Duration) -> Self {
         self.remote_withdrawal_timeout = timeout;
@@ -575,6 +599,23 @@ impl ServerTimings {
     /// Server's redeeming side (`WayDialer`) and Serving side (`ActiveServing`).
     pub fn with_wsl_transport(mut self, transport: Arc<dyn crate::pairing::WslTransport>) -> Self {
         self.wsl_transport = Some(SharedWslTransport(transport));
+        self
+    }
+
+    /// Injects a custom [`crate::wsl::WslHost`] into the Server's WSL2
+    /// supervisor (builder-injected for tests only).
+    pub fn with_wsl_host(mut self, host: Arc<dyn crate::wsl::WslHost>) -> Self {
+        self.wsl_host = Some(SharedWslHost(host));
+        self
+    }
+
+    /// Configures millisecond-scale timing intervals for the WSL2 supervisor
+    /// and zero-wake `VmId` watcher.
+    pub fn with_wsl_supervisor_timings(
+        mut self,
+        timings: crate::wsl::WslSupervisorTimings,
+    ) -> Self {
+        self.wsl_supervisor = timings;
         self
     }
 
@@ -1083,6 +1124,7 @@ pub struct RunningServer {
     session_events: SessionEventSink,
     shutdown: ShutdownController,
     serving: ServingController,
+    wsl: crate::wsl::WslSupervisor,
     workspace_discovery: watch::Receiver<bool>,
     /// What a Workspace listing has read behind its answer.
     workspace_reads: WorkspaceReads,
@@ -1235,18 +1277,28 @@ impl RunningServer {
     /// Enables host-only WSL serving in channel-local `data_dir` state,
     /// allocating and persisting a deterministic collision-free vsock port.
     pub async fn enable_wsl_serving(&self, scope: crate::serving::WslPortScope<'_>) -> Result<u32> {
-        self.serving.enable_wsl_serving(scope).await
+        let port = self.serving.enable_wsl_serving(scope).await?;
+        self.wsl.notify_watcher();
+        Ok(port)
     }
 
     /// Disables host-only WSL serving in channel-local `data_dir` state.
     pub async fn disable_wsl_serving(&self) -> Result<()> {
-        self.serving.disable_wsl_serving().await
+        self.serving.disable_wsl_serving().await?;
+        self.wsl.notify_watcher();
+        Ok(())
     }
 
     /// Updates this Server's active Windows WSL2 `VmId` and re-binds its
     /// `AF_HYPERV` listener when WSL serving is active.
     pub async fn rebind_wsl_vm_id(&self, vm_id: Option<crate::pairing::VmId>) -> Result<()> {
         self.serving.rebind_wsl_vm_id(vm_id).await
+    }
+
+    /// This Server's Windows WSL2 supervisor (lazy wake gate, keepalive
+    /// anchors, distro record store, and zero-wake `VmId` watcher).
+    pub fn wsl_supervisor(&self) -> &crate::wsl::WslSupervisor {
+        &self.wsl
     }
 
     /// How many outlines of its Session trees this Server has served — each
@@ -1720,6 +1772,8 @@ struct AppState {
     /// now: an outside edit of most Settings waits for the next start.
     settings: Arc<watch::Sender<SettingsSnapshot>>,
     serving: ServingController,
+    /// Windows WSL2 supervisor owning lazy wake gating, anchors, and watcher.
+    wsl: crate::wsl::WslSupervisor,
     /// The Relays this Server holds entries for, and its Logins at them.
     relays: crate::relays::RelayController,
     /// This Server's identity key, as it is administered.
@@ -2340,6 +2394,31 @@ async fn start(
     );
     // A Clone a Sidekick on a Peer asked for runs apart from its request,
     // until the stop begins, and the stop then waits for it to let go.
+    let wsl_host = timings
+        .wsl_host
+        .as_ref()
+        .map(|shared| shared.0.clone())
+        .unwrap_or_else(|| {
+            if timings.wsl_transport.is_some() {
+                // Tests injecting a virtual `WslTransport` without a `WslHost`
+                // must remain isolated from the host machine's real `wsl.exe`.
+                Arc::new(crate::wsl::UnsupportedWslHost)
+            } else {
+                crate::wsl::platform_wsl_host(config.channel())
+            }
+        });
+    let wsl = crate::wsl::WslSupervisor::new(
+        config.channel(),
+        config.data_dir(),
+        wsl_host,
+        Arc::new(serving.clone()),
+        timings.wsl_supervisor.clone(),
+    )?;
+    // Zero-wake VmId watcher: never wakes a stopped VM, only polls
+    // `wsl.exe --list --running --quiet` when WSL serving is enabled with no
+    // active anchor or when a configured WSL2 Remote is stopped.
+    wsl.spawn_watcher(provider_shutdown_rx.clone());
+
     let detached_clones = operations::DetachedClones::new(provider_shutdown_rx.clone());
     let orphan_checks = reclaim::OrphanChecks::new(reclaimer, provider_shutdown_rx.clone());
     let operations = SessionOperations::new(
@@ -2368,7 +2447,8 @@ async fn start(
             timings.remote_reach_timeout,
             timings.remote_reach_budget,
             timings.remote_worktree_timeout,
-        ),
+        )
+        .with_wsl_supervisor(wsl.clone()),
         settings_adoption,
         acp_installs,
         root_discovery.clone(),
@@ -2490,6 +2570,7 @@ async fn start(
         onboarded,
         settings,
         serving: serving.clone(),
+        wsl: wsl.clone(),
         relays: relays.clone(),
         identity: identity_admin.clone(),
         shutdown: shutdown.clone(),
@@ -2528,6 +2609,7 @@ async fn start(
         providers_for_shutdown.shutdown().await;
     });
     let serving_for_shutdown = serving.clone();
+    let wsl_for_shutdown = wsl.clone();
     let relays_for_shutdown = relays.clone();
     let providers_for_take_down = providers.clone();
     let connections = Arc::new(crate::serving::RevocableConnections::default());
@@ -2559,6 +2641,7 @@ async fn start(
         let graceful = {
             let task_shutdown = task_shutdown.clone();
             let serving = serving_for_shutdown.clone();
+            let wsl = wsl_for_shutdown.clone();
             let relays = relays_for_shutdown.clone();
             async move {
                 let served = axum::serve(listener, app)
@@ -2568,6 +2651,9 @@ async fn start(
                     .await
                     .context("serve local HTTP API");
                 relays.shutdown();
+                // Non-destructive WSL stop: drop only `wsl.exe` anchors and
+                // Job Object; never send `Manual stop` into WSL2 (ADR-0104).
+                wsl.shutdown().await;
                 serving.shutdown().await;
                 serving.redeemer().shutdown().await;
                 task_shutdown.stop_providers();
@@ -2611,6 +2697,7 @@ async fn start(
                 providers_for_take_down.take_down();
                 relays_for_shutdown.shutdown();
                 let stopped = async {
+                    wsl_for_shutdown.shutdown().await;
                     serving_for_shutdown.shutdown().await;
                     serving_for_shutdown.redeemer().shutdown().await;
                 };
@@ -2695,6 +2782,7 @@ async fn start(
         },
         shutdown,
         serving,
+        wsl,
         workspace_discovery: workspace_discovery_rx,
         workspace_reads: WorkspaceReads {
             discovery: root_discovery,
@@ -3346,13 +3434,55 @@ async fn probe_remote(
     State(state): State<AppState>,
     headers: HeaderMap,
     AxumPath(name): AxumPath<String>,
+    Query(query): Query<ProbeRemoteQuery>,
 ) -> Response {
     if !is_authenticated(&headers, &state.descriptor.token) {
         return StatusCode::UNAUTHORIZED.into_response();
     }
+    let demand = if query.wake {
+        crate::wsl::WakeDemand::ExplicitUser
+    } else {
+        crate::wsl::WakeDemand::Passive
+    };
+    if let Err(error) = state.wsl.ensure_remote_ready(&name, demand).await {
+        return match error.code {
+            SessionErrorCode::PairingAuthenticationFailed => Json(RemoteHealth {
+                protocol_version: None,
+                status: RemoteStatus::Revoked,
+                unreachable: None,
+                host: None,
+            })
+            .into_response(),
+            SessionErrorCode::PairingConnectionFailed => Json(RemoteHealth {
+                protocol_version: None,
+                status: RemoteStatus::Unavailable,
+                unreachable: error.unreachable,
+                host: None,
+            })
+            .into_response(),
+            _ => pairing_error_response(error),
+        };
+    }
     match state.serving.redeemer().probe_remote(&name).await {
         Ok(health) => Json(health).into_response(),
         Err(error) => pairing_error_response(error),
+    }
+}
+
+/// Classifies a proxied Client request beneath `/v1/remotes/{name}` as either
+/// passive background streaming/listing (suppressed after `wsl --shutdown` or
+/// `Manual stop`) or targeted user demand (Outlook switch, opening/prompting a
+/// Session, etc., which wakes `ExternallyStopped` distros, ADR-0104).
+fn proxy_wake_demand(method: &axum::http::Method, path: &str) -> crate::wsl::WakeDemand {
+    let is_sse_stream = path == "/v1/session-events"
+        || path == "/v1/events"
+        || (path.starts_with("/v1/sessions/")
+            && (path.ends_with("/events") || path.ends_with("/subagent-tree/events")));
+    let is_background_listing = *method == axum::http::Method::GET && path == "/v1/sessions";
+    if is_sse_stream || is_background_listing {
+        crate::wsl::WakeDemand::Passive
+    } else {
+        crate::wsl::WakeDemand::Targeted
     }
 }
 
@@ -3377,12 +3507,18 @@ async fn proxy_remote(
     else {
         return StatusCode::BAD_REQUEST.into_response();
     };
-    let Ok(uri) = format!("/{remote_path_and_query}").parse() else {
+    let Ok(uri): std::result::Result<axum::http::Uri, _> =
+        format!("/{remote_path_and_query}").parse()
+    else {
         return StatusCode::BAD_REQUEST.into_response();
     };
     // A Client's act on a Remote is the user's own, and names no author.
     if request.headers().contains_key(AUTHOR_HEADER) {
         return client_author_refusal();
+    }
+    let demand = proxy_wake_demand(request.method(), uri.path());
+    if let Err(error) = state.wsl.ensure_remote_ready(&name, demand).await {
+        return pairing_error_response(error);
     }
     *request.uri_mut() = uri;
     match crate::serving::proxy_remote(state.serving.redeemer(), &name, request, None).await {
@@ -3415,6 +3551,13 @@ async fn rename_remote(
             state.sessions.rename_remote(&name, &request.name);
         }) {
         Ok(()) => {
+            if let Err(error) = state.wsl.on_remote_renamed(&name, &request.name) {
+                tracing::warn!(
+                    old = %name,
+                    new = %request.name,
+                    "could not update WSL distro record after remote rename: {error:#}"
+                );
+            }
             state.operations.finish_rename_remote(&name, &request.name);
             StatusCode::NO_CONTENT.into_response()
         }
@@ -3466,8 +3609,22 @@ async fn remove_remote(
     if !is_authenticated(&headers, &state.descriptor.token) {
         return StatusCode::UNAUTHORIZED.into_response();
     }
+    // Non-destructive disconnect (ADR-0104): withdraw Peer record on WSL2 if
+    // currently reachable (without waking a stopped distro), delete Windows's
+    // Pairing record, then terminate only the `wsl.exe` anchor and delete
+    // Windows's channel-local WSL distro record while preserving the Linux
+    // binary, Sessions/DB, identity key, WSL listener state, and reverse
+    // `WSL2 -> Windows` Pairing.
     match state.serving.redeemer().remove_remote(&name).await {
-        Ok(removal) => Json(removal).into_response(),
+        Ok(removal) => {
+            if let Err(error) = state.wsl.on_remote_removed(&name).await {
+                tracing::warn!(
+                    remote = %name,
+                    "could not clear WSL distro record after remote removal: {error:#}"
+                );
+            }
+            Json(removal).into_response()
+        }
         Err(error) => pairing_error_response(error),
     }
 }

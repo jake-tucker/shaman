@@ -93,7 +93,7 @@ pub use workspace_paths::{MANAGED_WORKTREE_DIRECTORY, PathStyle, WorkspacePaths}
 /// The protocol version this build speaks: stated on every request a Peer
 /// makes of a Serving Server and on every answer that Server gives, and
 /// moved with every change to the wire (ADR-0078).
-pub const PROTOCOL_VERSION: u32 = 141;
+pub const PROTOCOL_VERSION: u32 = 142;
 
 /// The oldest protocol version this build still speaks with across a
 /// Pairing: a Peer or a Serving Server stating one at or above it is
@@ -3440,6 +3440,17 @@ pub struct RemoteHostInfo {
     pub shaman_version: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub channel: Option<String>,
+}
+
+/// Query parameters accepted by `POST /v1/pairing/remotes/{name}/health`.
+#[derive(Clone, Copy, Debug, Default, Deserialize, Eq, PartialEq, Serialize)]
+pub struct ProbeRemoteQuery {
+    /// When `true`, signals explicit user wake intent (such as clicking
+    /// `"Try again"` on `[unreachable]`) so a Windows Server's WSL2 supervisor
+    /// overrides `ExternallyStopped` / `ManuallyStopped` and re-checks
+    /// `Missing` (ADR-0104).
+    #[serde(default)]
+    pub wake: bool,
 }
 
 /// The result of probing a Remote. The protocol version is known only after an

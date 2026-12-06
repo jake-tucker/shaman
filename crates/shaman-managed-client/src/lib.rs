@@ -754,6 +754,12 @@ impl ManagedClient {
         self.administration().probe_remote(name).await
     }
 
+    pub async fn probe_remote_with_wake(&self, name: &str, wake: bool) -> Result<RemoteHealth> {
+        self.administration()
+            .probe_remote_with_wake(name, wake)
+            .await
+    }
+
     pub async fn remove_peer(&self, peer_id: &str) -> Result<()> {
         self.administration().remove_peer(peer_id).await
     }

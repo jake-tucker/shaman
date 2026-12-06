@@ -50,6 +50,7 @@ use crate::{
     },
     session_projection::agent_reading::{self, KnownRemote, ReadAt},
     sessions::Pairing,
+    wsl::{WakeDemand, WslSupervisor},
 };
 
 /// Where a Server's Session API lists its top-level Sessions.
@@ -89,6 +90,7 @@ impl Paired {
 #[derive(Clone)]
 pub(crate) struct RemoteReach {
     redeemer: Redeemer,
+    wsl: Option<WslSupervisor>,
     timeout: Duration,
     budget: usize,
     /// How long a Remote is given to answer an act that makes a new Managed
@@ -105,9 +107,38 @@ impl RemoteReach {
     ) -> Self {
         Self {
             redeemer,
+            wsl: None,
             timeout,
             budget,
             worktree_timeout,
+        }
+    }
+
+    /// Attaches the Server's Windows WSL2 supervisor so Remote reads enforce
+    /// the per-distro lazy wake gate (distinguishing `Everywhere` passive
+    /// reads from explicit `origin` targeted calls, ADR-0104).
+    pub(crate) fn with_wsl_supervisor(mut self, wsl: WslSupervisor) -> Self {
+        self.wsl = Some(wsl);
+        self
+    }
+
+    async fn ensure_wsl_ready(&self, name: &str, demand: WakeDemand) -> Result<(), OriginRefusal> {
+        let Some(wsl) = &self.wsl else {
+            return Ok(());
+        };
+        let silent = |silence| OriginRefusal::Silent(SilentRemote::new(name, silence));
+        match tokio::time::timeout(self.timeout, wsl.ensure_remote_ready(name, demand)).await {
+            Err(_) => Err(silent(Silence::TimedOut(self.timeout))),
+            Ok(Ok(())) => Ok(()),
+            Ok(Err(failure)) => Err(match failure.code {
+                SessionErrorCode::RemoteNotFound => OriginRefusal::UnknownRemote(name.to_owned()),
+                SessionErrorCode::PairingAuthenticationFailed => silent(Silence::Revoked),
+                SessionErrorCode::PairingServerBehind => silent(Silence::Behind),
+                _ if failure.unreachable.is_some() => {
+                    silent(Silence::UnreachableReason(failure.message))
+                }
+                _ => silent(Silence::Unreachable),
+            }),
         }
     }
 
@@ -218,6 +249,7 @@ impl RemoteReach {
         &self,
         name: &str,
     ) -> Result<Option<RemoteHostInfo>, OriginRefusal> {
+        self.ensure_wsl_ready(name, WakeDemand::Passive).await?;
         let silence =
             match tokio::time::timeout(self.timeout, self.redeemer.probe_remote(name)).await {
                 Err(_) => Silence::TimedOut(self.timeout),
@@ -246,6 +278,18 @@ impl RemoteReach {
         request: Request<Body>,
         author: Option<&Author>,
     ) -> Result<Exchanged, OriginRefusal> {
+        self.exchange_with_demand(name, request, author, WakeDemand::Targeted)
+            .await
+    }
+
+    async fn exchange_with_demand(
+        &self,
+        name: &str,
+        request: Request<Body>,
+        author: Option<&Author>,
+        demand: WakeDemand,
+    ) -> Result<Exchanged, OriginRefusal> {
+        self.ensure_wsl_ready(name, demand).await?;
         let exchange = async {
             let response =
                 crate::serving::proxy_remote(&self.redeemer, name, request, author).await?;
@@ -322,10 +366,33 @@ impl RemoteReach {
         name: &str,
         path_and_query: &str,
     ) -> Result<T, RemoteReadFailure> {
+        self.get_with_demand(name, path_and_query, WakeDemand::Targeted)
+            .await
+    }
+
+    /// Passive `GET` used by broad `Everywhere` listings so stopped WSL2
+    /// distros are never rebooted in the background (ADR-0104).
+    pub(super) async fn get_passive<T: DeserializeOwned>(
+        &self,
+        name: &str,
+        path_and_query: &str,
+    ) -> Result<T, RemoteReadFailure> {
+        self.get_with_demand(name, path_and_query, WakeDemand::Passive)
+            .await
+    }
+
+    async fn get_with_demand<T: DeserializeOwned>(
+        &self,
+        name: &str,
+        path_and_query: &str,
+        demand: WakeDemand,
+    ) -> Result<T, RemoteReadFailure> {
         let request = Request::get(path_and_query)
             .body(Body::empty())
             .expect("a Session API path makes a request");
-        let exchanged = self.exchange(name, request, None).await?;
+        let exchanged = self
+            .exchange_with_demand(name, request, None, demand)
+            .await?;
         let silent = |silence| RemoteReadFailure::from(SilentRemote::new(name, silence));
         if exchanged.status.is_success() {
             return serde_json::from_slice(&exchanged.body)
@@ -464,6 +531,7 @@ impl RemoteReach {
         path: &str,
         silence_limit: Duration,
     ) -> Result<RemoteEvents, OriginRefusal> {
+        self.ensure_wsl_ready(name, WakeDemand::Passive).await?;
         let request = Request::get(path)
             .body(Body::empty())
             .expect("a Session API path makes a request");
@@ -795,6 +863,7 @@ impl SilentRemote {
     pub(crate) fn may_have_acted(&self) -> bool {
         match self.silence {
             Silence::Unreachable
+            | Silence::UnreachableReason(_)
             | Silence::Revoked
             | Silence::Behind
             | Silence::Ahead
@@ -815,6 +884,9 @@ enum Silence {
     /// It could not be reached at any address it was paired at, so nothing
     /// asked of it reached it.
     Unreachable,
+    /// It could not be reached for a specific actionable reason (such as a
+    /// stopped or missing WSL2 distro), so nothing asked of it reached it.
+    UnreachableReason(String),
     /// It was asked, and stopped answering before its answer was whole.
     BrokeOff,
     /// It was reached, but said nothing within the reach timeout.
@@ -850,6 +922,9 @@ impl fmt::Display for SilentRemote {
                 "The remote `{name}` is not answering: Shaman could not reach it at any address it \
                  was paired at."
             ),
+            Silence::UnreachableReason(reason) => {
+                write!(formatter, "The remote `{name}` is not answering: {reason}.")
+            }
             Silence::BrokeOff => write!(
                 formatter,
                 "The remote `{name}` stopped answering once it had been asked."
@@ -1404,7 +1479,7 @@ impl SessionOperations {
             join_all(
                 remotes
                     .iter()
-                    .map(|remote| self.remotes.get(&remote.name, path)),
+                    .map(|remote| self.remotes.get_passive(&remote.name, path)),
             )
         );
         let mut gathered = Gathered {

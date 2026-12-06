@@ -268,6 +268,38 @@ pub(crate) fn spawn_origin_catalog_forwarder(
     })
 }
 
+/// Replaces one recovering Remote's catalog stream on explicit user retry
+/// (`"Try again"`), signalling explicit wake intent (`?wake=true`) before
+/// opening the SSE catalog stream so Windows cleanly separates user intent
+/// from automatic 5s background retries (ADR-0104).
+pub(crate) fn spawn_origin_catalog_retry_forwarder(
+    administration: Administration,
+    outlook_client: shaman_managed_client::OutlookClient,
+    origin: Outlook,
+    id: u64,
+    arrivals: UnboundedSender<Arrival>,
+) -> JoinHandle<()> {
+    tokio::spawn(async move {
+        if let Outlook::Remote(ref name) = origin {
+            let _ = administration.probe_remote_with_wake(name, true).await;
+        }
+        let mut subscription = outlook_client.subscribe_catalog();
+        while let Some(event) = subscription.next().await {
+            if arrivals
+                .send(Arrival::Catalog {
+                    origin: origin.clone(),
+                    id,
+                    event,
+                })
+                .is_err()
+            {
+                return;
+            }
+        }
+        let _ = arrivals.send(Arrival::CatalogEnded { origin, id });
+    })
+}
+
 pub(crate) fn spawn_workspace_resolution(
     outlook: Outlook,
     surface: WorkspaceResolutionSurface,
