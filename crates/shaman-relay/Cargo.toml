@@ -7,6 +7,7 @@ publish = false
 
 [dependencies]
 shaman-relay-protocol = { path = "../shaman-relay-protocol" }
+shaman-tls = { path = "../shaman-tls" }
 anyhow = "1.0.99"
 async-trait = "0.1"
 axum = { version = "0.8.4", features = ["ws"] }

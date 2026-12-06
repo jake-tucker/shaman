@@ -20,6 +20,7 @@ shaman-private-files = { path = "../shaman-private-files" }
 shaman-protocol = { path = "../shaman-protocol" }
 shaman-relay-protocol = { path = "../shaman-relay-protocol" }
 shaman-text = { path = "../shaman-text" }
+shaman-tls = { path = "../shaman-tls" }
 anyhow = "1.0.99"
 base64 = "0.22.1"
 blake3 = "1.8.2"

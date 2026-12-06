@@ -2,8 +2,9 @@
 //! reverse proxy in front of it to serve HTTPS for it. The Relay obtains no
 //! certificate of its own: it serves the certificate chain and private key in
 //! two PEM files, as a certificate authority, or a tool that renews
-//! certificates from one, writes them. TLS versions and cipher suites are
-//! rustls's defaults.
+//! certificates from one, writes them. TLS versions are rustls's defaults; key
+//! exchange prefers hybrid post-quantum `X25519MLKEM768` and only 256-bit AEAD
+//! cipher suites are accepted.
 //!
 //! A certificate is renewed by replacing the files, with no restart and on
 //! every platform alike: the Relay reads them again every so often
@@ -28,7 +29,6 @@ use std::{
 use anyhow::{Context, Result, anyhow};
 use axum::serve::Listener;
 use rustls::{
-    crypto::CryptoProvider,
     pki_types::{CertificateDer, PrivateKeyDer, pem::PemObject},
     server::{ClientHello, ResolvesServerCert},
     sign::CertifiedKey,
@@ -120,7 +120,7 @@ impl TlsFiles {
                     unreadable_pem(&error)
                 ),
             })?;
-        CertifiedKey::from_der(chain, key, &provider()).map_err(|error| match error {
+        CertifiedKey::from_der(chain, key, &shaman_tls::https_provider()).map_err(|error| match error {
             rustls::Error::InconsistentKeys(_) => anyhow!(
                 "the private key in {:?} is not the key of the first certificate in {:?}, which \
                  must be the Relay's own",
@@ -267,16 +267,13 @@ pub(crate) async fn keep_reloading(certificate: &Arc<Certificate>, interval: Dur
     }
 }
 
-fn provider() -> CryptoProvider {
-    rustls::crypto::ring::default_provider()
-}
-
-/// How a Relay serves `certificate`: as rustls does by default, to a Server
-/// opening a WebSocket, which it does over HTTP/1.1.
+/// How a relay serves `certificate`: speaking TLS 1.3 and TLS 1.2 with
+/// hybrid post-quantum `X25519MLKEM768` preferred and 256-bit AEAD cipher
+/// suites alone, to a server opening a WebSocket over HTTP/1.1.
 pub(crate) fn server_config(certificate: Arc<Certificate>) -> Arc<rustls::ServerConfig> {
-    let mut config = rustls::ServerConfig::builder_with_provider(Arc::new(provider()))
+    let mut config = rustls::ServerConfig::builder_with_provider(shaman_tls::https_provider())
         .with_safe_default_protocol_versions()
-        .expect("ring speaks every TLS version rustls deems safe")
+        .expect("shaman-tls speaks every TLS version rustls deems safe")
         .with_no_client_auth()
         .with_cert_resolver(certificate);
     config.alpn_protocols = vec![b"http/1.1".to_vec()];

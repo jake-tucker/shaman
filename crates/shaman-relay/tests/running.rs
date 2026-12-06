@@ -153,18 +153,21 @@ impl Minted {
         TlsFiles::new(chain, key)
     }
 
-    /// A TLS client that trusts this authority alone.
-    fn trusted_by(&self) -> TlsConnector {
+    /// A TLS client that trusts this authority alone, using `provider`.
+    fn trusted_by_with(&self, provider: Arc<rustls::crypto::CryptoProvider>) -> TlsConnector {
         let mut roots = rustls::RootCertStore::empty();
         roots.add(self.authority.clone()).unwrap();
-        let config = rustls::ClientConfig::builder_with_provider(Arc::new(
-            rustls::crypto::ring::default_provider(),
-        ))
-        .with_safe_default_protocol_versions()
-        .unwrap()
-        .with_root_certificates(roots)
-        .with_no_client_auth();
+        let config = rustls::ClientConfig::builder_with_provider(provider)
+            .with_safe_default_protocol_versions()
+            .unwrap()
+            .with_root_certificates(roots)
+            .with_no_client_auth();
         TlsConnector::from(Arc::new(config))
+    }
+
+    /// A TLS client that trusts this authority alone.
+    fn trusted_by(&self) -> TlsConnector {
+        self.trusted_by_with(Arc::new(rustls::crypto::ring::default_provider()))
     }
 }
 
@@ -1097,6 +1100,73 @@ async fn a_server_logs_in_over_the_relays_own_https_and_a_renewed_certificate_is
         },
         "the Login formed over HTTPS stands"
     );
+    relay.shutdown().await.unwrap();
+}
+
+#[tokio::test]
+async fn an_https_relay_negotiates_x25519_mlkem768_and_refuses_aes128_gcm() {
+    let directory = tempfile::tempdir().unwrap();
+    let certificates = tempfile::tempdir().unwrap();
+    let cert = Minted::new("PQ Relay test authority");
+    let files = cert.write(certificates.path());
+    let provider = Arc::new(ScriptedProvider::new());
+    let relay = shaman_relay::start(
+        RelayConfig::new(
+            (Ipv4Addr::LOCALHOST, 0).into(),
+            directory.path().join("relay.db"),
+            PUBLIC_ADDRESS,
+        )
+        .with_tls(files)
+        .with_connection_log(std::io::sink())
+        .with_admission(admitting(&provider)),
+        provider,
+    )
+    .await
+    .expect("start the Relay serving HTTPS");
+    let address = relay.address();
+
+    let server_name = rustls::pki_types::ServerName::try_from("127.0.0.1").unwrap();
+
+    // A Shaman TLS client negotiates X25519MLKEM768 and a 256-bit cipher suite.
+    let tcp = tokio::net::TcpStream::connect(address).await.unwrap();
+    let tls = cert
+        .trusted_by_with(shaman_tls::https_provider())
+        .connect(server_name.clone(), tcp)
+        .await
+        .expect("connect to the HTTPS Relay with shaman-tls");
+    assert_eq!(
+        tls.get_ref()
+            .1
+            .negotiated_key_exchange_group()
+            .unwrap()
+            .name(),
+        rustls::NamedGroup::X25519MLKEM768
+    );
+    assert_eq!(
+        tls.get_ref().1.negotiated_cipher_suite().unwrap().suite(),
+        rustls::CipherSuite::TLS13_AES_256_GCM_SHA384
+    );
+    drop(tls);
+
+    // An AES-128-GCM-only TLS 1.3 client is refused.
+    let mut aes128 = rustls::crypto::ring::default_provider();
+    aes128.cipher_suites = vec![rustls::crypto::ring::cipher_suite::TLS13_AES_128_GCM_SHA256];
+    let mut roots = rustls::RootCertStore::empty();
+    roots.add(cert.authority.clone()).unwrap();
+    let aes128_config = rustls::ClientConfig::builder_with_provider(Arc::new(aes128))
+        .with_protocol_versions(&[&rustls::version::TLS13])
+        .unwrap()
+        .with_root_certificates(roots)
+        .with_no_client_auth();
+    let tcp = tokio::net::TcpStream::connect(address).await.unwrap();
+    assert!(
+        TlsConnector::from(Arc::new(aes128_config))
+            .connect(server_name, tcp)
+            .await
+            .is_err(),
+        "the Relay must refuse AES-128-GCM-only TLS 1.3 clients"
+    );
+
     relay.shutdown().await.unwrap();
 }
 

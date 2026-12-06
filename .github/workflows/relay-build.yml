@@ -19,6 +19,7 @@ on:
       - crates/shaman-relay/**
       - crates/shaman-relay-address/**
       - crates/shaman-relay-protocol/**
+      - crates/shaman-tls/**
       - docs/relay/**
       - Cargo.lock
       - rust-toolchain.toml

@@ -1,0 +1,20 @@
+[package]
+name = "shaman-tls"
+# Never published.
+version = "0.1.0"
+edition = "2024"
+publish = false
+
+# Shaman's rustls CryptoProvider: ring with hybrid post-quantum X25519MLKEM768 key exchange (via pure-Rust, formally
+# verified libcrux-ml-kem) and 256-bit AEAD cipher suites alone. Shared by pairing, the relay, outbound HTTPS, and the
+# iOS thin client core, with no native C dependencies beyond ring.
+
+[dependencies]
+# Formally verified pure-Rust ML-KEM-768 (FIPS 203), with automatic SIMD dispatch and only ML-KEM-768 enabled.
+libcrux-ml-kem = { version = "0.0.12", default-features = false, features = ["mlkem768"] }
+ring = "0.17.14"
+rustls = { version = "0.23.43", default-features = false, features = ["ring", "std", "tls12"] }
+zeroize = "1.9.1"
+
+[dev-dependencies]
+rcgen = { version = "0.14.10", default-features = false, features = ["crypto", "ring"] }

@@ -557,7 +557,7 @@ mod tests {
     /// each end sees the other's certificate.
     #[tokio::test]
     async fn a_tls_handshake_completes_with_keys_held_behind_callbacks_on_both_ends() {
-        let provider = Arc::new(rustls::crypto::ring::default_provider());
+        let provider = crate::crypto_provider();
         let (client_signs, server_signs) =
             (CallbackSigner::elsewhere(), CallbackSigner::elsewhere());
         let (client_signed, server_signed) = (client_signs.signed(), server_signs.signed());
@@ -605,6 +605,33 @@ mod tests {
         assert_eq!(
             dialled.get_ref().1.peer_certificates().unwrap()[0].as_ref(),
             server_certificate.as_slice()
+        );
+        assert_eq!(
+            accepted
+                .get_ref()
+                .1
+                .negotiated_key_exchange_group()
+                .unwrap()
+                .name(),
+            rustls::NamedGroup::X25519MLKEM768
+        );
+        assert_eq!(
+            dialled
+                .get_ref()
+                .1
+                .negotiated_key_exchange_group()
+                .unwrap()
+                .name(),
+            rustls::NamedGroup::X25519MLKEM768
+        );
+        assert_eq!(
+            dialled
+                .get_ref()
+                .1
+                .negotiated_cipher_suite()
+                .unwrap()
+                .suite(),
+            rustls::CipherSuite::TLS13_AES_256_GCM_SHA384
         );
         assert_eq!(
             client_signed.load(Ordering::Acquire),

@@ -43,13 +43,14 @@ members = [
     "crates/shaman-relay-protocol",
     "crates/shaman-text",
     "crates/shaman-thin-client",
+    "crates/shaman-tls",
 ]
 # The Relay, the protocol it shares with the Server and the way a Relay's address is written beneath it, the protocol
 # every Client shares with the Server, the readers and commands every Client reads a Server with, the model both Clients
 # draw from and the runtime they run on, what finds, starts and keeps a machine's own Server, the redeeming side of a
 # Pairing and the schema of its wire, the text and private-file helpers they share, the Icon Catalog every Client draws
-# Icons from, the signed release manifest updates are verified by, the thin Client's core, and the Secure Enclave bridge
-# a Server on macOS keeps its identity key through are linted and tested beside Shaman itself.
+# Icons from, the signed release manifest updates are verified by, the thin Client's core, the shared TLS provider, and
+# the Secure Enclave bridge a Server on macOS keeps its identity key through are linted and tested beside Shaman itself.
 default-members = [
     ".",
     "crates/shaman-client",
@@ -68,6 +69,7 @@ default-members = [
     "crates/shaman-relay-protocol",
     "crates/shaman-text",
     "crates/shaman-thin-client",
+    "crates/shaman-tls",
 ]
 
 # Shaman's version, which the root package and the desktop app share, so one release names one number for both. The
@@ -100,6 +102,7 @@ shaman-relay-protocol = { path = "crates/shaman-relay-protocol" }
 # Verifies a release's signed manifest before an update is staged (ADR-0098), without the release tooling.
 shaman-release-manifest = { path = "crates/shaman-release-manifest", default-features = false }
 shaman-text = { path = "crates/shaman-text" }
+shaman-tls = { path = "crates/shaman-tls" }
 async-trait = "0.1"
 anyhow = "1.0.99"
 arboard = { version = "3.6.1", default-features = false, features = ["image-data", "wayland-data-control"] }

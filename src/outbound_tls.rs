@@ -2,19 +2,17 @@
 //! models.dev pricing), trusting what the operating system's trust store trusts so a
 //! corporate TLS-inspecting proxy trusted by the machine is trusted by Shaman too.
 
-use std::sync::Arc;
+use rustls::ClientConfig;
 
 /// A `rustls::ClientConfig` verified against the operating system's trust store and
 /// negotiating HTTP/1.1. A trust store that cannot be read trusts nothing, so every HTTPS
 /// endpoint is refused rather than the Server failing.
-pub(crate) fn platform_tls_config(target: &str) -> rustls::ClientConfig {
+pub(crate) fn platform_tls_config(target: &str) -> ClientConfig {
     use rustls_platform_verifier::BuilderVerifierExt as _;
 
-    let builder = rustls::ClientConfig::builder_with_provider(Arc::new(
-        rustls::crypto::ring::default_provider(),
-    ))
-    .with_safe_default_protocol_versions()
-    .expect("ring speaks every TLS version rustls deems safe");
+    let builder = ClientConfig::builder_with_provider(shaman_tls::https_provider())
+        .with_safe_default_protocol_versions()
+        .expect("shaman-tls speaks every TLS version rustls deems safe");
     let mut tls = match builder.clone().with_platform_verifier() {
         Ok(verified) => verified.with_no_client_auth(),
         Err(error) => {

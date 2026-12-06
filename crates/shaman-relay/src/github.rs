@@ -1376,11 +1376,9 @@ fn on_loopback(url: &Url) -> bool {
 fn http_client(proxied: bool) -> reqwest::Client {
     use rustls_platform_verifier::BuilderVerifierExt as _;
 
-    let builder = rustls::ClientConfig::builder_with_provider(Arc::new(
-        rustls::crypto::ring::default_provider(),
-    ))
-    .with_safe_default_protocol_versions()
-    .expect("ring speaks every TLS version rustls deems safe");
+    let builder = rustls::ClientConfig::builder_with_provider(shaman_tls::https_provider())
+        .with_safe_default_protocol_versions()
+        .expect("shaman-tls speaks every TLS version rustls deems safe");
     let mut tls = match builder.clone().with_platform_verifier() {
         Ok(verified) => verified.with_no_client_auth(),
         Err(error) => {

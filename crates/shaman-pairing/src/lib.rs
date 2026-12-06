@@ -991,7 +991,7 @@ pub fn remove_hop_by_hop_headers(headers: &mut HeaderMap) {
 }
 
 pub fn crypto_provider() -> Arc<rustls::crypto::CryptoProvider> {
-    Arc::new(rustls::crypto::ring::default_provider())
+    shaman_tls::tls13_provider()
 }
 
 /// How every Invite's text begins, before its version.
