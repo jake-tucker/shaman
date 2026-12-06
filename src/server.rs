@@ -1959,6 +1959,7 @@ async fn start(
         descriptor.base_url.clone(),
         descriptor.token.clone(),
     )?
+    .with_channel(config.channel())
     .with_handshake_timeout(timings.serving_handshake_timeout)
     .with_short_invite_timeouts(
         timings.short_invite_reading_timeout,

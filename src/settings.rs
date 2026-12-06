@@ -564,6 +564,22 @@ fn server_declaration(setting: &SettingDescriptor) -> ServerDeclaration {
                 })
             },
         },
+        SettingMutation::ServerDescription { .. } => ServerDeclaration {
+            sidekick: SidekickAccess::ReadAndChange,
+            outside_edit: OutsideEdit::Followed,
+            apply: |settings, value| match value.as_str() {
+                Some(raw) => {
+                    const MAX_SERVER_DESCRIPTION_CHARS: usize = 300;
+                    let normalized = crate::protocol::one_line_description(raw);
+                    if normalized.chars().count() > MAX_SERVER_DESCRIPTION_CHARS {
+                        return Applied::Refused;
+                    }
+                    settings.server.description = normalized;
+                    Applied::Whole
+                }
+                None => Applied::Refused,
+            },
+        },
         SettingMutation::BrokerEnabled { .. } => ServerDeclaration {
             sidekick: SidekickAccess::ReadAndChange,
             outside_edit: OutsideEdit::AtNextStart,
@@ -1371,6 +1387,7 @@ fn pin_for(mutation: &SettingMutation) -> (Cow<'static, str>, Option<Value>) {
         SettingMutation::ServingPort { value } => (SERVING_PORT, pinned(value)),
         SettingMutation::ServingBindAddress { value } => (SERVING_BIND_ADDRESS, pinned(value)),
         SettingMutation::ServingRelays { value } => (SERVING_RELAYS, pinned(value)),
+        SettingMutation::ServerDescription { value } => (SERVER_DESCRIPTION, pinned(value)),
         SettingMutation::BrokerEnabled { value } => (BROKER_ENABLED, pinned(value)),
         SettingMutation::BrokerCrossWorkspaceSubagents { value } => {
             (BROKER_CROSS_WORKSPACE_SUBAGENTS, pinned(value))
@@ -2262,6 +2279,7 @@ mod tests {
                 "a port from 0 to 65535".to_owned(),
                 "one of \"127.0.0.1\", \"::1\", \"0.0.0.0\", \"::\", or an IP address".to_owned(),
                 "a list of http:// or https:// addresses each naming a relay's host".to_owned(),
+                "a short one-line description (at most 300 characters), or an empty string to clear".to_owned(),
                 "one of false or true".to_owned(),
                 "one of false or true".to_owned(),
                 // An amount of money is described, since no word lists it.
@@ -2800,7 +2818,7 @@ mod tests {
             .filter(|descriptor| descriptor.outside_edit() == OutsideEdit::Followed)
             .map(|descriptor| descriptor.key)
             .collect::<Vec<_>>();
-        assert_eq!(followed, [SERVING_RELAYS]);
+        assert_eq!(followed, [SERVING_RELAYS, SERVER_DESCRIPTION]);
     }
 
     /// Every Setting's value can be carried from one view to another through
@@ -3286,7 +3304,7 @@ mod tests {
         holds_defaults(&in_force, "in a document pinning nothing");
         for descriptor in SCHEMA {
             let default = descriptor.built_in_default();
-            let pins = descriptor
+            let mut pins = descriptor
                 .values
                 .named()
                 .iter()
@@ -3294,6 +3312,12 @@ mod tests {
                 .chain(descriptor.chosen_at().map(admitted_pin))
                 .filter(|pin| *pin != default)
                 .collect::<Vec<_>>();
+            if pins.is_empty()
+                && let Some(pin) = descriptor.pin(&Value::String("a test description".to_owned()))
+                && pin != default
+            {
+                pins.push(pin);
+            }
             assert!(
                 !pins.is_empty(),
                 "{} offers no value but its default",

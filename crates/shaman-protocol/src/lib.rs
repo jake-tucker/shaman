@@ -93,7 +93,7 @@ pub use workspace_paths::{MANAGED_WORKTREE_DIRECTORY, PathStyle, WorkspacePaths}
 /// The protocol version this build speaks: stated on every request a Peer
 /// makes of a Serving Server and on every answer that Server gives, and
 /// moved with every change to the wire (ADR-0078).
-pub const PROTOCOL_VERSION: u32 = 137;
+pub const PROTOCOL_VERSION: u32 = 138;
 
 /// The oldest protocol version this build still speaks with across a
 /// Pairing: a Peer or a Serving Server stating one at or above it is
@@ -2670,6 +2670,16 @@ pub struct ServingSettings {
     pub relays: Vec<String>,
 }
 
+/// Settings describing this Server itself.
+#[derive(Clone, Debug, Default, Deserialize, Eq, PartialEq, Serialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
+pub struct ServerSettings {
+    /// A short one-line description of this machine, shared with Peers when
+    /// this Server answers as a Serving Server. Empty when unset.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub description: String,
+}
+
 /// How the Serving listener stands, as a Server tells its own Clients after
 /// every connect and again as it changes: where it listens, if anywhere, and
 /// why it does not where it was asked to. A Client offers this machine's own
@@ -3342,6 +3352,34 @@ pub struct RemoteRemoval {
     pub acknowledged: bool,
 }
 
+/// What a Serving Server reports about the machine and Shaman build it runs
+/// on, carried additively on health probes so Peers can tell Remotes apart by
+/// OS, architecture, hardware capacity, version, channel, and user-set
+/// description. Every field is optional so older Servers and future additions
+/// stay compatible across `PROTOCOL_FLOOR`.
+#[derive(Clone, Debug, Default, Deserialize, Eq, PartialEq, Serialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
+pub struct RemoteHostInfo {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub os: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub arch: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub os_version: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub hostname: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cpus: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub memory_gb: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub description: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub shaman_version: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub channel: Option<String>,
+}
+
 /// The result of probing a Remote. The protocol version is known only after an
 /// authenticated health response.
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
@@ -3353,6 +3391,9 @@ pub struct RemoteHealth {
     /// about it rather than wait.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub unreachable: Option<UnreachableReason>,
+    /// Machine and build metadata reported by the Remote when it answered.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub host: Option<RemoteHostInfo>,
 }
 
 /// Why a paired Remote cannot be reached, where its user can do something
@@ -3475,6 +3516,8 @@ pub struct EffectiveSettings {
     pub workspace: WorkspaceSettings,
     pub provider: ProviderSettings,
     pub serving: ServingSettings,
+    #[serde(default)]
+    pub server: ServerSettings,
     pub broker: BrokerSettings,
     pub compaction: CompactionSettings,
     pub updates: UpdateSettings,
@@ -3879,6 +3922,9 @@ pub enum SettingMutation {
     },
     ServingBindAddress {
         value: Option<IpAddr>,
+    },
+    ServerDescription {
+        value: Option<String>,
     },
     BrokerEnabled {
         value: Option<bool>,

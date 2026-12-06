@@ -2428,6 +2428,7 @@ fn model_names_follow_the_open_sessions_origin_for_messages_and_working() {
                 protocol_version: Some(shaman::protocol::PROTOCOL_VERSION),
                 status: RemoteStatus::Available,
                 unreachable: None,
+                host: None,
             }),
         })
         .expect("probe the remote");

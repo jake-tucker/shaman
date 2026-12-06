@@ -1046,9 +1046,34 @@ async fn list_remotes_names_each_remote_and_whether_it_answers_now() {
     let mut pair = paired("sidekick-remotes-answering", ServerTimings::default()).await;
     let own = pair.own.descriptor().clone();
     let (_sidekick, mut sidekick, _provider) = start_sidekick(&own, &mut pair.claude).await;
-    assert_eq!(
-        answered(&mut sidekick, "list_remotes", json!({})).await,
-        json!({ "remotes": [{ "name": REMOTE, "answers": true }] })
+    let listed = answered(&mut sidekick, "list_remotes", json!({})).await;
+    let remotes = listed["remotes"].as_array().expect("remotes array");
+    assert_eq!(remotes.len(), 1, "{listed}");
+    let entry = &remotes[0];
+    assert_eq!(entry["name"], REMOTE);
+    assert_eq!(entry["answers"], true);
+    assert_eq!(entry["os"], std::env::consts::OS);
+    let expected_arch = match std::env::consts::ARCH {
+        "aarch64" => "arm64",
+        other => other,
+    };
+    assert_eq!(entry["arch"], expected_arch);
+    assert!(entry["hostname"].as_str().is_some_and(|h| !h.is_empty()));
+    assert!(entry["cpus"].as_u64().is_some_and(|c| c > 0));
+    assert!(entry["memory_gb"].as_u64().is_some_and(|m| m > 0));
+    assert_eq!(entry["shaman_version"], env!("CARGO_PKG_VERSION"));
+    assert!(entry["channel"].as_str().is_some_and(|c| !c.is_empty()));
+    assert!(
+        entry.get("description").is_none(),
+        "unset description is omitted"
+    );
+    assert!(
+        entry.get("providers").is_none(),
+        "providers omitted by default"
+    );
+    assert!(
+        entry.get("workspaces").is_none(),
+        "workspaces omitted by default"
     );
 
     pair.remote.route.set_online(false).await;
@@ -1059,18 +1084,86 @@ async fn list_remotes_names_each_remote_and_whether_it_answers_now() {
     );
 
     pair.remote.route.set_online(true).await;
-    assert_eq!(
-        answered(&mut sidekick, "list_remotes", json!({})).await,
-        json!({ "remotes": [{ "name": REMOTE, "answers": true }] }),
-        "and answering again the moment it does"
-    );
+    let recovered = answered(&mut sidekick, "list_remotes", json!({})).await;
+    assert_eq!(recovered["remotes"][0]["name"], REMOTE);
+    assert_eq!(recovered["remotes"][0]["answers"], true);
+    assert_eq!(recovered["remotes"][0]["os"], std::env::consts::OS);
+    let refused = sidekick
+        .refusal("list_remotes", json!({ "origin": REMOTE }))
+        .await;
     assert!(
-        sidekick
-            .refusal("list_remotes", json!({ "origin": REMOTE }))
-            .await
-            .contains("list_remotes takes no arguments"),
-        "list_remotes takes nothing"
+        refused.contains("origin"),
+        "unknown argument is refused: {refused}"
     );
+
+    pair.shutdown().await;
+}
+
+#[tokio::test]
+async fn list_remotes_reports_server_description_and_opt_in_providers_and_workspaces() {
+    let mut pair = paired("sidekick-remotes-enriched", ServerTimings::default()).await;
+    let own = pair.own.descriptor().clone();
+    let (_sidekick, mut sidekick, _provider) = start_sidekick(&own, &mut pair.claude).await;
+
+    // Setting `server.description` on the Remote is immediately reflected on `list_remotes`.
+    crate::session_integration::broker::mutate_setting(
+        pair.remote.server.descriptor(),
+        shaman::protocol::SettingMutation::ServerDescription {
+            value: Some("  M4 Max   build box \n".to_owned()),
+        },
+    )
+    .await;
+
+    let listed = answered(&mut sidekick, "list_remotes", json!({})).await;
+    let entry = &listed["remotes"][0];
+    assert_eq!(entry["description"], "M4 Max build box");
+    assert!(entry.get("providers").is_none());
+    assert!(entry.get("workspaces").is_none());
+
+    // Opting into providers and workspaces returns the full payloads (minus redundant `origin`).
+    let enriched = answered(
+        &mut sidekick,
+        "list_remotes",
+        json!({
+            "include_providers": true,
+            "include_workspaces": true,
+        }),
+    )
+    .await;
+    let entry = &enriched["remotes"][0];
+    assert_eq!(entry["answers"], true);
+    assert_eq!(entry["description"], "M4 Max build box");
+    let expected_providers =
+        answered(&mut sidekick, "list_providers", json!({ "origin": REMOTE })).await;
+    assert_eq!(entry["providers"], expected_providers["providers"]);
+    let expected_workspaces = answered(
+        &mut sidekick,
+        "list_workspaces",
+        json!({ "origin": REMOTE }),
+    )
+    .await;
+    let expected_rows: Vec<Value> = expected_workspaces["workspaces"]
+        .as_array()
+        .expect("workspaces array")
+        .iter()
+        .cloned()
+        .map(|mut row| {
+            row.as_object_mut().expect("object").remove("origin");
+            row
+        })
+        .collect();
+    assert_eq!(entry["workspaces"], Value::Array(expected_rows));
+
+    // Clearing `server.description` omits `description` again.
+    crate::session_integration::broker::mutate_setting(
+        pair.remote.server.descriptor(),
+        shaman::protocol::SettingMutation::ServerDescription {
+            value: Some("   ".to_owned()),
+        },
+    )
+    .await;
+    let cleared = answered(&mut sidekick, "list_remotes", json!({})).await;
+    assert!(cleared["remotes"][0].get("description").is_none());
 
     pair.shutdown().await;
 }
@@ -2124,10 +2217,10 @@ async fn the_broker_a_sidekick_reaches_remotes_through_stays_on_its_own_machines
     );
     let mut sidekick = McpClient::handed(&handoff);
     sidekick.initialize().await;
-    assert_eq!(
-        answered(&mut sidekick, "list_remotes", json!({})).await,
-        json!({ "remotes": [{ "name": REMOTE, "answers": true }] })
-    );
+    let listed = answered(&mut sidekick, "list_remotes", json!({})).await;
+    assert_eq!(listed["remotes"].as_array().map(Vec::len), Some(1));
+    assert_eq!(listed["remotes"][0]["name"], REMOTE);
+    assert_eq!(listed["remotes"][0]["answers"], true);
 
     let initialize = json!({
         "jsonrpc": "2.0",

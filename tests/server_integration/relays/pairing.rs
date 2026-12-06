@@ -661,6 +661,7 @@ async fn a_remote_out_of_reach_for_want_of_a_login_reads_unreachable_saying_a_lo
             protocol_version: None,
             status: RemoteStatus::Unavailable,
             unreachable: needed.clone(),
+            host: None,
         }
     );
     let answer = RemoteApi::of(&paired.laptop)
@@ -761,6 +762,7 @@ async fn a_remote_whose_server_logs_in_under_another_account_reads_unreachable_s
             protocol_version: None,
             status: RemoteStatus::Unavailable,
             unreachable: differ.clone(),
+            host: None,
         }
     );
     let answer = RemoteApi::of(&paired.laptop)
@@ -1018,6 +1020,7 @@ async fn a_remote_its_relay_joins_nothing_more_for_reads_unreachable_naming_the_
             protocol_version: None,
             status: RemoteStatus::Unavailable,
             unreachable: capped.clone(),
+            host: None,
         }
     );
     assert_eq!(

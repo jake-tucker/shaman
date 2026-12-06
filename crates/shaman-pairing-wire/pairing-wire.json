@@ -1,5 +1,5 @@
 {
-  "protocol_version": 137,
+  "protocol_version": 138,
   "protocol_floor": 136,
   "headers": {
     "accept-encoding": {
@@ -6048,6 +6048,16 @@
           "type": "integer",
           "format": "uint32",
           "minimum": 0
+        },
+        "host": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/RemoteHostInfo"
+            },
+            {
+              "type": "null"
+            }
+          ]
         }
       },
       "required": [
@@ -7290,6 +7300,69 @@
         "provider",
         "username"
       ]
+    },
+    "RemoteHostInfo": {
+      "type": "object",
+      "properties": {
+        "os": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "arch": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "os_version": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "hostname": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "cpus": {
+          "type": [
+            "integer",
+            "null"
+          ],
+          "format": "uint32",
+          "minimum": 0
+        },
+        "memory_gb": {
+          "type": [
+            "integer",
+            "null"
+          ],
+          "format": "uint64",
+          "minimum": 0
+        },
+        "description": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "shaman_version": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "channel": {
+          "type": [
+            "string",
+            "null"
+          ]
+        }
+      }
     },
     "RemoteParent": {
       "type": "object",

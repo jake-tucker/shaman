@@ -471,11 +471,12 @@ impl BrokerTool {
                 },
                 "additionalProperties": false,
             }),
-            Self::ListProviders | Self::ListRemotes => json!({
+            Self::ListProviders => json!({
                 "type": "object",
                 "properties": {},
                 "additionalProperties": false,
             }),
+            Self::ListRemotes => origins::list_remotes_schema(),
             Self::SpawnSubagent => spawn_subagent_schema(profile),
             Self::ReadSubagent | Self::StopSubagent => json!({
                 "type": "object",

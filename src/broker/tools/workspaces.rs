@@ -452,7 +452,7 @@ struct WorkspaceListing {
 
 /// One row of a listing.
 #[derive(Debug, Serialize)]
-struct ListedWorkspace {
+pub(super) struct ListedWorkspace {
     workspace_id: WorkspaceId,
     /// The Remote that knows the Workspace, and nothing for one this Server
     /// knows.
@@ -490,16 +490,16 @@ struct DescribedWorkspace {
     description: Option<WorkspaceDescription>,
 }
 
-/// `workspace`, known at `origin`, as a row names it — in the syntax of
-/// `paths`, the paths of the Server that knows it.
+/// `workspace` as a row names it — in the syntax of `paths`, the paths of the
+/// Server that knows it — carrying `origin` where the listing spans Servers.
 fn listed_workspace(
-    origin: &Outlook,
+    origin: Option<String>,
     paths: &WorkspacePaths,
     workspace: Workspace,
     sidekick: bool,
 ) -> ListedWorkspace {
     ListedWorkspace {
-        origin: origins::row_origin(origin.clone()),
+        origin,
         sidekick,
         name: paths.workspace_name(&workspace),
         path: workspace.path.to_string_lossy().into_owned(),
@@ -597,6 +597,31 @@ fn unknown_workspace(named: &str) -> ToolRefusal {
 }
 
 impl BrokerTools {
+    /// Lists the Workspaces known by the Remote `name`, omitting the redundant
+    /// `origin` field on each row (used when nested under that Remote in
+    /// `list_remotes`).
+    pub(super) async fn listed_remote_workspaces(
+        &self,
+        name: &str,
+    ) -> Result<Vec<ListedWorkspace>, OriginRefusal> {
+        let gathered = self
+            .operations
+            .workspaces_in(&Origins::One(Outlook::Remote(name.to_owned())))
+            .await?;
+        let sidekick_paths = self.operations.remote_workspace_paths(name).await;
+        let mut workspaces = Vec::new();
+        for (_, listing) in gathered.answered {
+            let paths = listing.workspace_paths;
+            for workspace in listing.workspaces {
+                let sidekick = sidekick_paths
+                    .as_ref()
+                    .is_some_and(|there| there.is_sidekick_workspace(&workspace.path));
+                workspaces.push(listed_workspace(None, &paths, workspace, sidekick));
+            }
+        }
+        Ok(workspaces)
+    }
+
     /// Answers `list_workspaces`: every Workspace known at the Origins the
     /// call ranges over, this server's alone unless a Sidekick's call names
     /// others, as a row.
@@ -636,7 +661,12 @@ impl BrokerTools {
                         .as_ref()
                         .is_some_and(|there| there.is_sidekick_workspace(&workspace.path)),
                 };
-                workspaces.push(listed_workspace(&origin, &paths, workspace, sidekick));
+                workspaces.push(listed_workspace(
+                    origins::row_origin(origin.clone()),
+                    &paths,
+                    workspace,
+                    sidekick,
+                ));
             }
         }
         let listing = WorkspaceListing {
@@ -720,10 +750,13 @@ impl BrokerTools {
                 (cloned.workspace_paths, cloned.workspace)
             }
         };
-        Ok(
-            serde_json::to_value(listed_workspace(&origin, &paths, workspace, false))
-                .expect("a row of Workspaces always serializes"),
-        )
+        Ok(serde_json::to_value(listed_workspace(
+            origins::row_origin(origin),
+            &paths,
+            workspace,
+            false,
+        ))
+        .expect("a row of Workspaces always serializes"))
     }
 
     /// Answers `set_workspace_description` for a Workspace the Remote `name`
@@ -895,13 +928,8 @@ mod tests {
         });
         let here = WorkspacePaths::default();
         assert_eq!(
-            serde_json::to_value(listed_workspace(
-                &Outlook::Local,
-                &here,
-                atlas.clone(),
-                false
-            ))
-            .expect("a row serializes"),
+            serde_json::to_value(listed_workspace(None, &here, atlas.clone(), false))
+                .expect("a row serializes"),
             json!({
                 "workspace_id": atlas.id,
                 "name": "atlas",
@@ -924,7 +952,7 @@ mod tests {
             ..metadata
         };
         assert_eq!(
-            listed_workspace(&Outlook::Local, &here, unknown_main, false).name,
+            listed_workspace(None, &here, unknown_main, false).name,
             "atlas.git (main checkout unknown)"
         );
     }
@@ -938,7 +966,7 @@ mod tests {
         };
         let atlas = Workspace::directory(PathBuf::from(r"C:\Users\ada\atlas"));
         let row = serde_json::to_value(listed_workspace(
-            &Outlook::Remote("workstation".to_owned()),
+            Some("workstation".to_owned()),
             &windows,
             atlas,
             false,

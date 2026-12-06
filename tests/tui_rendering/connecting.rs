@@ -44,6 +44,7 @@ fn choosing_a_remote_names_it_beside_the_workspace_on_landing_and_in_the_session
                 protocol_version: Some(shaman::protocol::PROTOCOL_VERSION),
                 status: RemoteStatus::Available,
                 unreachable: None,
+                host: None,
             }),
         })
         .unwrap();
@@ -226,6 +227,7 @@ fn choosing_local_again_restores_the_local_outlook_and_workspace() {
                 protocol_version: Some(shaman::protocol::PROTOCOL_VERSION),
                 status: RemoteStatus::Available,
                 unreachable: None,
+                host: None,
             }),
         })
         .unwrap();
@@ -250,6 +252,7 @@ fn choosing_local_again_restores_the_local_outlook_and_workspace() {
                 protocol_version: Some(shaman::protocol::PROTOCOL_VERSION),
                 status: RemoteStatus::Available,
                 unreachable: None,
+                host: None,
             }),
         })
         .unwrap();
@@ -391,6 +394,7 @@ fn a_model_is_called_what_the_latest_catalog_calls_it_across_outlook_turns() {
                 protocol_version: Some(shaman::protocol::PROTOCOL_VERSION),
                 status: RemoteStatus::Available,
                 unreachable: None,
+                host: None,
             }),
         })
         .unwrap();
@@ -613,6 +617,7 @@ fn a_remote_session_row_carries_its_origin_into_its_attach() {
                 protocol_version: Some(shaman::protocol::PROTOCOL_VERSION),
                 status: RemoteStatus::Available,
                 unreachable: None,
+                host: None,
             }),
         })
         .unwrap();
@@ -694,6 +699,7 @@ fn a_remote_workspace_pick_is_validated_by_that_remote() {
                 protocol_version: Some(shaman::protocol::PROTOCOL_VERSION),
                 status: RemoteStatus::Available,
                 unreachable: None,
+                host: None,
             }),
         })
         .unwrap();
@@ -755,6 +761,7 @@ fn application_looking_at_studio() -> Application {
                 protocol_version: Some(shaman::protocol::PROTOCOL_VERSION),
                 status: RemoteStatus::Available,
                 unreachable: None,
+                host: None,
             }),
         })
         .unwrap();
@@ -799,6 +806,7 @@ pub(super) fn turn_to_studio(application: &mut Application) {
                 protocol_version: Some(shaman::protocol::PROTOCOL_VERSION),
                 status: RemoteStatus::Available,
                 unreachable: None,
+                host: None,
             }),
         })
         .unwrap();
@@ -846,6 +854,7 @@ fn paired_remote_picker_shows_each_pairing_status() {
                 protocol_version: Some(shaman::protocol::PROTOCOL_VERSION),
                 status: RemoteStatus::Available,
                 unreachable: None,
+                host: None,
             }),
         })
         .unwrap();
@@ -856,6 +865,7 @@ fn paired_remote_picker_shows_each_pairing_status() {
                 protocol_version: Some(27),
                 status: RemoteStatus::Behind,
                 unreachable: None,
+                host: None,
             }),
         })
         .unwrap();
@@ -866,6 +876,7 @@ fn paired_remote_picker_shows_each_pairing_status() {
                 protocol_version: Some(900),
                 status: RemoteStatus::Ahead,
                 unreachable: None,
+                host: None,
             }),
         })
         .unwrap();
@@ -876,6 +887,7 @@ fn paired_remote_picker_shows_each_pairing_status() {
                 protocol_version: None,
                 status: RemoteStatus::Revoked,
                 unreachable: None,
+                host: None,
             }),
         })
         .unwrap();
@@ -938,6 +950,7 @@ fn a_remote_its_relay_joins_nothing_more_for_names_the_cap_on_its_row_and_says_w
                         relay: "https://relay.company.example".to_owned(),
                         limit: 256,
                     }),
+                    host: None,
                 }),
             })
             .unwrap();
@@ -997,6 +1010,7 @@ fn a_remote_its_relay_joins_under_another_account_says_so_on_its_row_and_why_ben
                             username: "octocat".to_owned(),
                         },
                     }),
+                    host: None,
                 }),
             })
             .unwrap();
@@ -1090,6 +1104,7 @@ fn the_selected_remote_lists_its_relays_whole_saying_which_this_server_uses() {
                     protocol_version: Some(shaman::protocol::PROTOCOL_VERSION),
                     status: RemoteStatus::Available,
                     unreachable: None,
+                    host: None,
                 }),
             })
             .unwrap();
@@ -1262,6 +1277,7 @@ fn studio_picker() -> Application {
                 protocol_version: Some(shaman::protocol::PROTOCOL_VERSION),
                 status: RemoteStatus::Available,
                 unreachable: None,
+                host: None,
             }),
         })
         .unwrap();
@@ -2292,6 +2308,7 @@ fn an_open_connect_overlay_refreshes_when_remotes_change() {
                 protocol_version: Some(shaman::protocol::PROTOCOL_VERSION),
                 status: RemoteStatus::Available,
                 unreachable: None,
+                host: None,
             }),
         })
         .unwrap();
@@ -2401,6 +2418,7 @@ fn coalesced_remove_and_rename_onto_the_removed_name_keeps_the_surviving_remote_
                     protocol_version: Some(shaman::protocol::PROTOCOL_VERSION),
                     status: RemoteStatus::Available,
                     unreachable: None,
+                    host: None,
                 }),
             })
             .unwrap();
@@ -2462,6 +2480,7 @@ fn coalesced_remove_and_rename_onto_the_removed_name_keeps_the_surviving_remote_
                     protocol_version: Some(shaman::protocol::PROTOCOL_VERSION),
                     status: RemoteStatus::Available,
                     unreachable: None,
+                    host: None,
                 }),
             })
             .unwrap();

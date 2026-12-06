@@ -173,6 +173,7 @@ fn open_connect(application: &mut Application) {
                 protocol_version: Some(shaman::protocol::PROTOCOL_VERSION),
                 status: RemoteStatus::Available,
                 unreachable: None,
+                host: None,
             }),
         })
         .unwrap();

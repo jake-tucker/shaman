@@ -79,6 +79,7 @@ pub mod keys {
     pub const SERVING_PORT: &str = "serving.port";
     pub const SERVING_BIND_ADDRESS: &str = "serving.bindAddress";
     pub const SERVING_RELAYS: &str = "serving.relays";
+    pub const SERVER_DESCRIPTION: &str = "server.description";
     pub const BROKER_ENABLED: &str = "broker.enabled";
     pub const BROKER_CROSS_WORKSPACE_SUBAGENTS: &str = "broker.crossWorkspaceSubagents";
     pub const BROKER_MAX_DEPTH: &str = "broker.maxDepth";
@@ -972,6 +973,9 @@ fn in_force(mutation: &SettingMutation, settings: &EffectiveSettings) -> Setting
         },
         SettingMutation::ServingBindAddress { .. } => SettingMutation::ServingBindAddress {
             value: Some(settings.serving.bind_address),
+        },
+        SettingMutation::ServerDescription { .. } => SettingMutation::ServerDescription {
+            value: Some(settings.server.description.clone()),
         },
         SettingMutation::BrokerEnabled { .. } => SettingMutation::BrokerEnabled {
             value: Some(settings.broker.enabled),
@@ -2149,6 +2153,26 @@ pub const SCHEMA: &[SettingDescriptor] = &[
         },
         reset: SettingMutation::ServingRelays { value: None },
     },
+    SettingDescriptor {
+        key: SERVER_DESCRIPTION,
+        label: "Server description",
+        description: "A short one-line description of this machine shared with paired peers when this server answers",
+        group: SettingGroup::Orchestration,
+        scope: SettingScope::Server,
+        values: SettingValues::Open {
+            named: &[],
+            accepts: "a short one-line description (at most 300 characters), or an empty string to clear",
+            spell: |settings| {
+                if settings.server.description.is_empty() {
+                    "none".to_owned()
+                } else {
+                    settings.server.description.clone()
+                }
+            },
+            chosen_at: None,
+        },
+        reset: SettingMutation::ServerDescription { value: None },
+    },
     // The experimental Settings stand last, as the tab presenting them does.
     SettingDescriptor {
         key: PROVIDER_COPILOT_FUSION_TIERS,
@@ -2700,6 +2724,7 @@ mod tests {
                 keys::SERVING_PORT,
                 keys::SERVING_BIND_ADDRESS,
                 keys::SERVING_RELAYS,
+                keys::SERVER_DESCRIPTION,
             ]
         );
         assert_eq!(

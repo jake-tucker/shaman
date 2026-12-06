@@ -23,9 +23,12 @@
 use serde::Serialize;
 use serde_json::{Map, Value, json};
 
-use super::{BrokerTool, BrokerTools, ToolCall, ToolRefusal, takes_no_arguments};
+use super::{
+    BrokerTool, BrokerTools, ListedProvider, ToolCall, ToolRefusal, provider_listing, takes_only,
+    workspaces::ListedWorkspace,
+};
 use crate::{
-    protocol::{EVERYWHERE, Outlook, SessionId, names_everywhere},
+    protocol::{EVERYWHERE, Outlook, RemoteHostInfo, SessionId, names_everywhere},
     server::operations::{
         ActRefusal, OriginRefusal, Origins, Refusal, RemoteActRefusal, SilentRemote,
     },
@@ -35,13 +38,46 @@ pub(super) const LIST_REMOTES_DESCRIPTION: &str = "\
 List the remotes this Shaman server is paired with — the user's other \
 machines running Shaman, which you reach through this server — and whether \
 each answers now. Each is asked at once, as this call is \
-made, so the answer is never what a Remote last said. Takes no arguments. \
-Answers with JSON of the shape {\"remotes\": [remote, ...]}, in the order \
-they were paired: each has \"name\", the name to pass as \"origin\" to the \
-tools that take one, and \"answers\", true when \
-it answered; one that did not also has \"reason\", saying why in words you \
-can pass on. Nothing can be read from a Remote that does not answer until it \
-does. An empty list means this server is paired with no Remote.";
+made, so the answer is never what a remote last said. Takes two optional \
+boolean arguments, \"include_providers\" and \"include_workspaces\" (both \
+false by default), to also fetch and include each answering remote's full \
+provider catalog (as list_providers gives it) and/or workspace listing (as \
+list_workspaces gives it, omitting the redundant \"origin\" field on each \
+row). Answers with JSON of the shape {\"remotes\": [remote, ...]}, in the \
+order they were paired: each has \"name\", the name to pass as \"origin\" \
+to the tools that take one, and \"answers\", true when it answered; one \
+that did not also has \"reason\", saying why in words you can pass on. An \
+answering remote also includes machine and build details where reported \
+(omitted for older remotes or when unset): \"os\" (e.g. \"macos\", \
+\"linux\", \"windows\"), \"arch\" (e.g. \"arm64\", \"x86_64\"), \
+\"os_version\", \"hostname\", \"cpus\" (logical CPU count), \"memory_gb\" \
+(total RAM in GiB), \"description\" (user-set machine description), \
+\"shaman_version\", and \"channel\". When \"include_providers\" or \
+\"include_workspaces\" is true, an answering remote also carries \
+\"providers\" or \"workspaces\" — or \"providers_error\" / \
+\"workspaces_error\" if that follow-up failed while the remote itself \
+answered. Nothing can be read from a remote that does not answer until it \
+does. An empty list means this server is paired with no remote.";
+
+/// The JSON Schema of `list_remotes`' arguments.
+pub(super) fn list_remotes_schema() -> Value {
+    json!({
+        "type": "object",
+        "properties": {
+            "include_providers": {
+                "type": "boolean",
+                "description": "When true, fetch and include each answering remote's full \
+                    provider listing (models and options included). Defaults to false.",
+            },
+            "include_workspaces": {
+                "type": "boolean",
+                "description": "When true, fetch and include each answering remote's workspace \
+                    listing (omitting redundant `origin` on each row). Defaults to false.",
+            },
+        },
+        "additionalProperties": false,
+    })
+}
 
 /// The JSON Schema of `origin` for a Tool reaching one Server, saying what
 /// at that Server the Tool reaches.
@@ -257,6 +293,35 @@ pub(super) fn row_origin(origin: Outlook) -> Option<String> {
     }
 }
 
+/// What `list_remotes` was called with.
+#[derive(Debug, Default, Eq, PartialEq)]
+struct ListRemotesArguments {
+    include_providers: bool,
+    include_workspaces: bool,
+}
+
+impl ListRemotesArguments {
+    const TAKES: [&'static str; 2] = ["include_providers", "include_workspaces"];
+
+    fn read(arguments: &Map<String, Value>) -> Result<Self, ToolRefusal> {
+        takes_only(BrokerTool::ListRemotes, arguments, &Self::TAKES)?;
+        Ok(Self {
+            include_providers: optional_bool(arguments, "include_providers")?,
+            include_workspaces: optional_bool(arguments, "include_workspaces")?,
+        })
+    }
+}
+
+fn optional_bool(arguments: &Map<String, Value>, name: &str) -> Result<bool, ToolRefusal> {
+    match arguments.get(name) {
+        None | Some(Value::Null) => Ok(false),
+        Some(Value::Bool(flag)) => Ok(*flag),
+        Some(_) => Err(ToolRefusal::new(format!(
+            "list_remotes's `{name}` must be a boolean."
+        ))),
+    }
+}
+
 /// What `list_remotes` answers.
 #[derive(Debug, Serialize)]
 struct RemoteListing {
@@ -269,24 +334,85 @@ struct ListedRemote {
     answers: bool,
     #[serde(skip_serializing_if = "Option::is_none")]
     reason: Option<String>,
+    #[serde(flatten)]
+    host: Option<RemoteHostInfo>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    providers: Option<Vec<ListedProvider>>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    providers_error: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    workspaces: Option<Vec<ListedWorkspace>>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    workspaces_error: Option<String>,
 }
 
 impl BrokerTools {
-    /// Answers `list_remotes`: every Remote this server is paired with, and
-    /// whether each answers now.
+    /// Answers `list_remotes`: every Remote this server is paired with,
+    /// whether each answers now, its reported host metadata, and optionally
+    /// its full provider and/or workspace listings.
     pub(super) async fn list_remotes(&self, call: &ToolCall) -> Result<Value, ToolRefusal> {
-        takes_no_arguments(BrokerTool::ListRemotes, &call.arguments)?;
-        let remotes = self
-            .operations
-            .remote_answers()
-            .await
-            .into_iter()
-            .map(|(name, answer)| ListedRemote {
-                name,
-                answers: answer.is_ok(),
-                reason: answer.err().map(|silent| silent.to_string()),
-            })
-            .collect();
+        let arguments = ListRemotesArguments::read(&call.arguments)?;
+        let probed = self.operations.remote_answers().await;
+        let remotes =
+            futures_util::future::join_all(probed.into_iter().map(|(name, answer)| async move {
+                match answer {
+                    Err(silent) => ListedRemote {
+                        name,
+                        answers: false,
+                        reason: Some(silent.to_string()),
+                        host: None,
+                        providers: None,
+                        providers_error: None,
+                        workspaces: None,
+                        workspaces_error: None,
+                    },
+                    Ok(host) => {
+                        let providers_fut = async {
+                            if !arguments.include_providers {
+                                return (None, None);
+                            }
+                            match self.operations.remote_model_catalog(&name).await {
+                                Ok(catalog) => (Some(provider_listing(catalog).providers), None),
+                                Err(refusal) => (
+                                    None,
+                                    Some(
+                                        origin_refusal(refusal, "Its providers were not listed.")
+                                            .to_string(),
+                                    ),
+                                ),
+                            }
+                        };
+                        let workspaces_fut = async {
+                            if !arguments.include_workspaces {
+                                return (None, None);
+                            }
+                            match self.listed_remote_workspaces(&name).await {
+                                Ok(workspaces) => (Some(workspaces), None),
+                                Err(refusal) => (
+                                    None,
+                                    Some(
+                                        origin_refusal(refusal, "Its workspaces were not listed.")
+                                            .to_string(),
+                                    ),
+                                ),
+                            }
+                        };
+                        let ((providers, providers_error), (workspaces, workspaces_error)) =
+                            tokio::join!(providers_fut, workspaces_fut);
+                        ListedRemote {
+                            name,
+                            answers: true,
+                            reason: None,
+                            host,
+                            providers,
+                            providers_error,
+                            workspaces,
+                            workspaces_error,
+                        }
+                    }
+                }
+            }))
+            .await;
         Ok(serde_json::to_value(RemoteListing { remotes })
             .expect("a listing of Remotes always serializes"))
     }
@@ -360,5 +486,107 @@ mod tests {
         );
         assert!(LIST_REMOTES_DESCRIPTION.contains("\"answers\""));
         assert!(LIST_REMOTES_DESCRIPTION.contains("\"reason\""));
+        assert!(LIST_REMOTES_DESCRIPTION.contains("\"include_providers\""));
+        assert!(LIST_REMOTES_DESCRIPTION.contains("\"include_workspaces\""));
+    }
+
+    #[test]
+    fn list_remotes_arguments_default_to_false_and_reject_invalid_inputs() {
+        assert_eq!(
+            ListRemotesArguments::read(&arguments(json!({}))),
+            Ok(ListRemotesArguments {
+                include_providers: false,
+                include_workspaces: false,
+            })
+        );
+        assert_eq!(
+            ListRemotesArguments::read(&arguments(json!({
+                "include_providers": true,
+                "include_workspaces": true,
+            }))),
+            Ok(ListRemotesArguments {
+                include_providers: true,
+                include_workspaces: true,
+            })
+        );
+        assert_eq!(
+            ListRemotesArguments::read(&arguments(json!({
+                "include_providers": null,
+                "include_workspaces": false,
+            }))),
+            Ok(ListRemotesArguments {
+                include_providers: false,
+                include_workspaces: false,
+            })
+        );
+        let bad_type = ListRemotesArguments::read(&arguments(json!({
+            "include_providers": "yes",
+        })))
+        .expect_err("non-boolean refused");
+        assert!(
+            bad_type.to_string().contains("must be a boolean"),
+            "{bad_type}"
+        );
+        let unknown = ListRemotesArguments::read(&arguments(json!({
+            "origin": "workstation",
+        })))
+        .expect_err("unknown argument refused");
+        assert!(unknown.to_string().contains("origin"), "{unknown}");
+    }
+
+    #[test]
+    fn listed_remote_flattens_host_metadata_and_omits_absent_fields() {
+        let older = ListedRemote {
+            name: "older".to_owned(),
+            answers: true,
+            reason: None,
+            host: None,
+            providers: None,
+            providers_error: None,
+            workspaces: None,
+            workspaces_error: None,
+        };
+        assert_eq!(
+            serde_json::to_value(older).unwrap(),
+            json!({ "name": "older", "answers": true })
+        );
+
+        let enriched = ListedRemote {
+            name: "studio".to_owned(),
+            answers: true,
+            reason: None,
+            host: Some(RemoteHostInfo {
+                os: Some("macos".to_owned()),
+                arch: Some("arm64".to_owned()),
+                os_version: Some("macOS 15.3".to_owned()),
+                hostname: Some("studio.local".to_owned()),
+                cpus: Some(16),
+                memory_gb: Some(128),
+                description: Some("M4 Max build box".to_owned()),
+                shaman_version: Some("0.5.5".to_owned()),
+                channel: Some("release".to_owned()),
+            }),
+            providers: None,
+            providers_error: Some("timed out".to_owned()),
+            workspaces: None,
+            workspaces_error: None,
+        };
+        assert_eq!(
+            serde_json::to_value(enriched).unwrap(),
+            json!({
+                "name": "studio",
+                "answers": true,
+                "os": "macos",
+                "arch": "arm64",
+                "os_version": "macOS 15.3",
+                "hostname": "studio.local",
+                "cpus": 16,
+                "memory_gb": 128,
+                "description": "M4 Max build box",
+                "shaman_version": "0.5.5",
+                "channel": "release",
+                "providers_error": "timed out",
+            })
+        );
     }
 }

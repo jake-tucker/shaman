@@ -215,6 +215,12 @@ pub(crate) struct ServingController {
     pair_back: Arc<PairBack>,
     /// Whether a listener bound to a loopback address counts as a way to offer.
     offers_loopback: bool,
+    /// The Server's Channel (e.g. `"release"`, `"dev"`), reported to Peers on
+    /// health probes.
+    channel: Option<String>,
+    /// The user-set description of this machine (`server.description`),
+    /// reported to Peers on health probes when non-empty.
+    description: Arc<StdMutex<String>>,
     /// Tells the fingerprint of each Peer whose Pairing ended here — revoked
     /// by this Server's user, or withdrawn by the Peer — so what this Server
     /// holds for it is let go (ADR-0095).
@@ -841,6 +847,8 @@ impl ServingController {
             offered_relays,
             pair_back,
             offers_loopback: false,
+            channel: None,
+            description: Arc::new(StdMutex::new(String::new())),
             data_dir,
             gone_peers: broadcast::channel(GONE_PEERS_HELD).0,
         };
@@ -872,6 +880,33 @@ impl ServingController {
             "token".to_owned(),
         )
         .expect("read the Pairings' records")
+    }
+
+    /// Sets the Server's Channel, reported to Peers on health probes.
+    pub(crate) fn with_channel(mut self, channel: impl Into<String>) -> Self {
+        let channel = channel.into();
+        self.channel = (!channel.trim().is_empty()).then_some(channel);
+        self
+    }
+
+    /// Updates the user-set description of this machine (`server.description`),
+    /// reported to Peers on health probes when non-empty.
+    pub(crate) fn set_description(&self, description: String) {
+        *self
+            .description
+            .lock()
+            .expect("serving description lock is never poisoned") = description;
+    }
+
+    /// Machine and build metadata for this Serving Server, shared with
+    /// authenticated Peers on `GET /health`.
+    fn host_info(&self) -> crate::protocol::RemoteHostInfo {
+        let description = self
+            .description
+            .lock()
+            .expect("serving description lock is never poisoned")
+            .clone();
+        local_host_info(self.channel.as_deref(), &description)
     }
 
     /// Bounds how long a token issued for an offer to pair back lives, and how
@@ -2591,8 +2626,75 @@ async fn serving_health(
     }
     Json(PairingHealth {
         protocol_version: state.protocol.version,
+        host: Some(state.controller.host_info()),
     })
     .into_response()
+}
+
+/// Static machine facts read once per process for [`local_host_info`].
+struct StaticHostInfo {
+    os: String,
+    arch: String,
+    os_version: Option<String>,
+    hostname: Option<String>,
+    cpus: Option<u32>,
+    memory_gb: Option<u64>,
+}
+
+fn normalized_arch(arch: &str) -> String {
+    match arch {
+        "aarch64" => "arm64".to_owned(),
+        other => other.to_owned(),
+    }
+}
+
+fn bytes_to_rounded_gib(bytes: u64) -> Option<u64> {
+    const GIB: u64 = 1024 * 1024 * 1024;
+    let rounded = bytes.saturating_add(GIB / 2) / GIB;
+    (rounded > 0).then_some(rounded)
+}
+
+fn static_host_info() -> &'static StaticHostInfo {
+    static INFO: std::sync::OnceLock<StaticHostInfo> = std::sync::OnceLock::new();
+    INFO.get_or_init(|| {
+        let memory_gb = sysinfo::System::new_with_specifics(
+            sysinfo::RefreshKind::nothing()
+                .with_memory(sysinfo::MemoryRefreshKind::nothing().with_ram()),
+        )
+        .ok()
+        .and_then(|system| bytes_to_rounded_gib(system.total_memory()));
+        StaticHostInfo {
+            os: std::env::consts::OS.to_owned(),
+            arch: normalized_arch(std::env::consts::ARCH),
+            os_version: sysinfo::System::long_os_version()
+                .ok()
+                .map(|version| version.trim().to_owned())
+                .filter(|version| !version.is_empty()),
+            hostname: sysinfo::System::host_name()
+                .ok()
+                .map(|host| host.trim().to_owned())
+                .filter(|host| !host.is_empty()),
+            cpus: std::thread::available_parallelism()
+                .ok()
+                .and_then(|count| u32::try_from(count.get()).ok()),
+            memory_gb,
+        }
+    })
+}
+
+fn local_host_info(channel: Option<&str>, description: &str) -> crate::protocol::RemoteHostInfo {
+    let info = static_host_info();
+    crate::protocol::RemoteHostInfo {
+        os: Some(info.os.clone()),
+        arch: Some(info.arch.clone()),
+        os_version: info.os_version.clone(),
+        hostname: info.hostname.clone(),
+        cpus: info.cpus,
+        memory_gb: info.memory_gb,
+        description: (!description.is_empty()).then(|| description.to_owned()),
+        shaman_version: Some(env!("CARGO_PKG_VERSION").to_owned()),
+        channel: channel.map(str::to_owned),
+    }
 }
 
 async fn enroll_peer(

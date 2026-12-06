@@ -438,7 +438,7 @@ impl SessionOperations {
         // only where it then does not answer when asked after is it so held.
         let followed = match followed {
             Followed::Silent => match self.remotes.answers(remote).await {
-                Ok(()) => Followed::Faltered,
+                Ok(_) => Followed::Faltered,
                 Err(refusal) => refusal.into(),
             },
             followed => followed,

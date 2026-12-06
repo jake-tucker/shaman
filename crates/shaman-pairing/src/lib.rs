@@ -403,6 +403,8 @@ pub struct EnrollmentResponse {
 #[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 pub struct PairingHealth {
     pub protocol_version: u32,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub host: Option<shaman_protocol::RemoteHostInfo>,
 }
 
 /// What a Serving Server tells a Peer of the Relays it Serves through, a
@@ -1435,6 +1437,7 @@ mod tests {
     async fn a_small_answer_is_read_no_further_than_the_budget() {
         let health = serde_json::to_vec(&PairingHealth {
             protocol_version: 7,
+            host: None,
         })
         .expect("encode a health answer");
         assert!(

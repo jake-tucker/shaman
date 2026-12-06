@@ -1163,6 +1163,7 @@ mod tests {
                 "broker.crossWorkspaceSubagents",
                 "broker.maxDepth",
                 "broker.maxConcurrentSubagents",
+                "server.description",
             ],
             "the Serving Settings beside them are left out"
         );

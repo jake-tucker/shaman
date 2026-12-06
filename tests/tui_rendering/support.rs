@@ -1079,6 +1079,7 @@ pub fn application_looking_at_studio() -> Application {
                 protocol_version: Some(shaman::protocol::PROTOCOL_VERSION),
                 status: shaman::protocol::RemoteStatus::Available,
                 unreachable: None,
+                host: None,
             }),
         })
         .expect("probe the remote");

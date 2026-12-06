@@ -97,6 +97,8 @@ impl SettingsAdoption {
             .adopt_settings(&snapshot.settings, self.home.as_deref());
         let (pinned_relays, pinned_in) = crate::settings::relay_pins(snapshot);
         self.relays.adopt_pins(pinned_relays, pinned_in);
+        self.serving
+            .set_description(snapshot.settings.server.description.clone());
         let serving = self.serving.adopt(snapshot.settings.serving.clone()).await;
         self.snapshot.send_replace(snapshot.clone());
         serving

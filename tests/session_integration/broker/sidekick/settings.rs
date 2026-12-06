@@ -291,6 +291,7 @@ async fn list_settings_lists_every_setting_but_servings_by_key_and_value_in_forc
             "broker.crossWorkspaceSubagents",
             "broker.maxDepth",
             "broker.maxConcurrentSubagents",
+            "server.description",
         ],
         "and the Serving Settings in the same group are left out of it"
     );

@@ -520,7 +520,7 @@ A Client on a device that has no Server, a phone's app being the first, which th
 _Avoid_: Mobile client, standalone client, remote client, app (for the kind of Client; a phone's app is one thin Client)
 
 **Serving**:
-The state in which a Server accepts connections from other machines' Servers and from thin Clients, off unless its user turns it on as a Setting, and never extended to the machine's own Clients — they attach the way they always have. A Serving Server is reached by the ways its user turns on, each on its own: at addresses of its own, and through any Relay it holds a Login at and has chosen to Serve through. Holding a Login opens nothing by itself.
+The state in which a Server accepts connections from other machines' Servers and from thin Clients, off unless its user turns it on as a Setting, and never extended to the machine's own Clients — they attach the way they always have. A Serving Server is reached by the ways its user turns on, each on its own: at addresses of its own, and through any Relay it holds a Login at and has chosen to Serve through. Holding a Login opens nothing by itself. A Serving Server may also carry a user-set description of the machine as a Setting — never derived, unlike a Workspace's Description — shared with its Peers when it answers.
 _Avoid_: Hosting, remote mode, exposing
 
 **Invite**:

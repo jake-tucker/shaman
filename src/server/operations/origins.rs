@@ -44,9 +44,9 @@ use crate::{
     pairing::{PairingFailure, Redeemer},
     protocol::{
         ACT_HEADER, ActId, Author, Health, ModelCatalog, Outlook, ReadRequest, Remote,
-        RemoteStatus, SessionError, SessionErrorCode, SessionId, SessionListItem, SessionListing,
-        SessionReadingAnswer, SessionReadingQuery, SnapshotWithSummary, Workspace, WorkspaceId,
-        WorkspaceListing, WorkspacePaths, WorkspaceUnavailability,
+        RemoteHostInfo, RemoteStatus, SessionError, SessionErrorCode, SessionId, SessionListItem,
+        SessionListing, SessionReadingAnswer, SessionReadingQuery, SnapshotWithSummary, Workspace,
+        WorkspaceId, WorkspaceListing, WorkspacePaths, WorkspaceUnavailability,
     },
     session_projection::agent_reading::{self, KnownRemote, ReadAt},
     sessions::Pairing,
@@ -213,8 +213,11 @@ impl RemoteReach {
     }
 
     /// Whether the Remote `name` answers now, asked as a Client's probe of it
-    /// asks.
-    pub(super) async fn answers(&self, name: &str) -> Result<(), OriginRefusal> {
+    /// asks, along with the host metadata it reported where it did.
+    pub(super) async fn answers(
+        &self,
+        name: &str,
+    ) -> Result<Option<RemoteHostInfo>, OriginRefusal> {
         let silence =
             match tokio::time::timeout(self.timeout, self.redeemer.probe_remote(name)).await {
                 Err(_) => Silence::TimedOut(self.timeout),
@@ -223,7 +226,7 @@ impl RemoteReach {
                 }
                 Ok(Err(failure)) => Silence::Failed(failure.message),
                 Ok(Ok(health)) => match health.status {
-                    RemoteStatus::Available => return Ok(()),
+                    RemoteStatus::Available => return Ok(health.host),
                     RemoteStatus::Unavailable => Silence::Unreachable,
                     RemoteStatus::Revoked => Silence::Revoked,
                     RemoteStatus::Behind => Silence::Behind,
@@ -1089,7 +1092,9 @@ impl SessionOperations {
     /// and whether each answers now, saying why not of one that does not.
     /// Every Remote is asked at once, each given the reach timeout, and one
     /// unpaired while they were asked is not named at all.
-    pub(crate) async fn remote_answers(&self) -> Vec<(String, Result<(), SilentRemote>)> {
+    pub(crate) async fn remote_answers(
+        &self,
+    ) -> Vec<(String, Result<Option<RemoteHostInfo>, SilentRemote>)> {
         let remotes = self.remotes.paired();
         let answers = join_all(
             remotes
@@ -1102,7 +1107,7 @@ impl SessionOperations {
             .zip(answers)
             .filter_map(
                 |(remote, answer)| match self.remotes.still_paired(&remote).and(answer) {
-                    Ok(()) => Some((remote.name, Ok(()))),
+                    Ok(host) => Some((remote.name, Ok(host))),
                     Err(OriginRefusal::Silent(silent)) => Some((remote.name, Err(silent))),
                     Err(OriginRefusal::UnknownRemote(_)) => None,
                 },

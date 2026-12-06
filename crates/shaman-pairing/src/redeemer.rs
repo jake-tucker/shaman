@@ -547,6 +547,7 @@ impl Redeemer {
                     protocol_version: None,
                     status: RemoteStatus::Revoked,
                     unreachable: None,
+                    host: None,
                 })
             }
             // Unavailable as any Remote no way reaches is, saying why where
@@ -561,6 +562,7 @@ impl Redeemer {
                     protocol_version: None,
                     status: RemoteStatus::Unavailable,
                     unreachable: error.unreachable,
+                    host: None,
                 })
             }
             Err(error) => Err(error),
@@ -1519,6 +1521,7 @@ impl Redeemer {
                                 RemoteStatus::Behind
                             },
                             unreachable: None,
+                            host: health.host,
                         }),
                         None => WayAttempt::Rejected(PairingFailure::new(
                             SessionErrorCode::PairingConnectionFailed,
@@ -1536,6 +1539,7 @@ impl Redeemer {
                             protocol_version: stated,
                             status,
                             unreachable: None,
+                            host: None,
                         }),
                         None => WayAttempt::TryNext,
                     }
