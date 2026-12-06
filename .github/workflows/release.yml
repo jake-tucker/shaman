@@ -182,6 +182,9 @@ jobs:
     uses: ./.github/workflows/manifest.yml
     with:
       tag: ${{ needs.prepare.outputs.tag }}
+    # Reusable workflows only resolve the `release` environment's secrets when the caller passes `secrets: inherit`.
+    # Only `manifest.yml`'s `sign` job deploys to that environment, so no other job can read the signing keys.
+    secrets: inherit
     permissions:
       contents: write
       id-token: write

@@ -362,6 +362,7 @@ fn release_track_and_manifest_signing_follow_the_embedded_keys() {
         "needs: [prepare, build, desktop]",
         "uses: ./.github/workflows/manifest.yml",
         "tag: ${{ needs.prepare.outputs.tag }}",
+        "secrets: inherit",
         "contents: write",
         "id-token: write",
         "attestations: write",
