@@ -5,7 +5,8 @@
 //! own way, and does what a transition asks of a Server itself.
 
 use std::{
-    collections::{HashMap, HashSet},
+    collections::{BTreeMap, HashMap, HashSet},
+    path::{Path, PathBuf},
     time::{Duration, Instant},
 };
 
@@ -110,6 +111,9 @@ pub struct ClientModel {
     /// The dotted keys a Config Document pins, from the same snapshot, so a
     /// reader's own choice can be told from a built-in default.
     pinned_settings: Vec<String>,
+    /// The Config Document pinning each dotted key, retained whole from the
+    /// latest snapshot so Clients can query pin status and document path.
+    pinned_documents: BTreeMap<String, PathBuf>,
     /// Each Session view this Client holds, the open Session's and any it has
     /// held on to since, with the reader's disclosure of its Transcript.
     views: HashMap<SessionReference, SessionView>,
@@ -277,6 +281,7 @@ impl ClientModel {
             settings: EffectiveSettings::default(),
             settings_received: false,
             pinned_settings: Vec::new(),
+            pinned_documents: BTreeMap::new(),
             views: HashMap::new(),
             transcript_plan: TranscriptPlanner::default(),
             sidebar: SidebarListing::new(current_workspace.clone()),
@@ -1421,6 +1426,17 @@ impl ClientModel {
         &self.pinned_settings
     }
 
+    /// The Config Document pinning `key`, if any.
+    pub fn pinned_document(&self, key: &str) -> Option<&Path> {
+        self.pinned_documents.get(key).map(PathBuf::as_path)
+    }
+
+    /// Whether a Config Document pins `key` (including when pinned to its own
+    /// built-in default).
+    pub fn is_pinned(&self, key: &str) -> bool {
+        self.pinned_document(key).is_some()
+    }
+
     /// Takes a freshly pushed effective-settings snapshot as the whole truth
     /// about what every Setting is worth, which is what makes an edit's round
     /// trip — and not the keystroke that started it — move what a Setting
@@ -1440,7 +1456,8 @@ impl ClientModel {
         let previous_groups = self.settings.transcript.groups;
         self.settings = snapshot.settings;
         self.settings_received = true;
-        self.pinned_settings = snapshot.pinned.into_keys().collect();
+        self.pinned_settings = snapshot.pinned.keys().cloned().collect();
+        self.pinned_documents = snapshot.pinned;
         if self.settings.transcript.default_fold_posture != previous_fold_posture {
             let posture = self.settings.transcript.default_fold_posture;
             for view in self.views.values() {

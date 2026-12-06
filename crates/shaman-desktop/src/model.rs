@@ -818,7 +818,8 @@ impl Window {
             self.take_opening();
         }
         if self.model.settings_received() {
-            self.settings.reconcile_settings(self.model.settings());
+            self.settings
+                .reconcile_settings(self.model.settings(), |key| self.model.is_pinned(key));
         }
         let pinned = self.pinned();
         if pinned != was_pinned {

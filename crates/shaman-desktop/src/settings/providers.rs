@@ -37,12 +37,10 @@ use shaman_client_runtime::RuntimeRequest;
 use shaman_protocol::{
     AcpPermissions, EffectiveSettings, ProviderId, ProviderInventory, ProviderInventoryEntry,
     ProviderKind, ProviderSource, SettingMutation,
-    settings::{AcpProviderSetting, SettingDescriptor, SettingValues},
+    settings::{AcpProviderSetting, SettingDescriptor, SettingGroup, SettingValues},
 };
 
-use super::{
-    FOOTER_HEIGHT, HEADER_HEIGHT, SAVE_FAILED_MESSAGE, SETTINGS_FOOT_NOTE_KEY, choice_words,
-};
+use super::{FOOTER_HEIGHT, HEADER_HEIGHT, SAVE_FAILED_MESSAGE, choice_words};
 use crate::chords::{ListStep, list_step};
 use crate::composer::bare;
 use crate::icons;
@@ -59,15 +57,11 @@ pub(crate) mod removal;
 #[cfg(test)]
 mod tests;
 
-/// The sheet's size on the Providers tab, in points, capped by the window less its margins.
-pub(crate) const SHEET_WIDTH: f32 = 900.0;
-pub(crate) const SHEET_HEIGHT: f32 = 640.0;
-
 /// Sheet width below which the list stacks over the detail and each Approval Posture choice takes two lines.
-pub(crate) const TWO_COLUMN_FLOOR: f32 = 640.0;
+pub(crate) const TWO_COLUMN_FLOOR: f32 = 560.0;
 
 /// The list pane's width beside the detail.
-pub(crate) const LIST_PANE_WIDTH: f32 = 276.0;
+pub(crate) const LIST_PANE_WIDTH: f32 = 244.0;
 
 /// The height the pinned add actions take beneath the list: one above the other beside the detail, side by side
 /// where the list stacks over it.
@@ -116,6 +110,7 @@ pub(crate) const EDIT_KEY: &str = "settings-provider-edit";
 pub(crate) const REMOVE_KEY: &str = "settings-provider-remove";
 pub(crate) const ERROR_KEY: &str = "settings-provider-error";
 pub(crate) const REFRESH_FAILED_KEY: &str = "settings-providers-refresh-failed";
+pub(crate) const FOOT_NOTICE_KEY: &str = "settings-providers-foot-notice";
 pub(crate) const CHECK_UPDATES_KEY: &str = "settings-check-updates";
 pub(crate) const RECHECK_ALL_KEY: &str = "settings-recheck";
 pub(crate) const SUBVIEW_KEY: &str = "settings-providers-subview";
@@ -470,7 +465,7 @@ impl Window {
 
     /// Whether the Providers tab or onboarding is on show, so what the Server pushes about its Providers is read again.
     pub(crate) fn providers_shown(&self) -> bool {
-        (self.settings.is_open() && self.settings.tab == super::SettingsTab::Providers)
+        (self.settings.is_open() && self.settings.group == SettingGroup::Providers)
             || self.onboarding.is_open()
     }
 
@@ -2221,21 +2216,29 @@ fn lifecycle_actions(entry: &ProviderInventoryEntry, kit: &Kit) -> Option<El> {
     Some(actions)
 }
 
-/// The footer on the Providers tab: the note of what is changed in the TUI, or what the last check said, beside the
-/// checks it offers.
-pub(crate) fn footer(window: &Window, kit: &Kit, note: &'static str) -> El {
+/// The footer on the Providers tab: what the last check said (blank at rest) beside the checks it offers.
+pub(crate) fn footer(window: &Window, kit: &Kit) -> El {
     let c = &kit.c;
     let view = &window.settings.providers;
     let lead = match &view.foot_notice {
-        Some(FootNotice::Failure(failure)) => text(failure.clone())
-            .role("status")
-            .live_region(LiveRegion::Polite)
-            .color(c.danger.fg),
-        Some(FootNotice::Note(said)) => text(said.clone())
-            .role("status")
-            .live_region(LiveRegion::Polite)
-            .color(c.text_muted),
-        None => text(note).color(c.text_muted),
+        Some(notice) => {
+            let (message, color) = match notice {
+                FootNotice::Failure(failure) => (failure.clone(), c.danger.fg),
+                FootNotice::Note(said) => (said.clone(), c.text_muted),
+            };
+            text(message)
+                .key(FOOT_NOTICE_KEY)
+                .role("status")
+                .live_region(LiveRegion::Polite)
+                .font(kit.ty.small)
+                .color(color)
+                .wrap()
+                .max_lines(2)
+                .grow(1.0)
+                .shrink()
+                .min_w(0.0)
+        }
+        None => el().grow(1.0).min_w(0.0),
     };
     row()
         .key(super::SETTINGS_FOOT_KEY)
@@ -2245,15 +2248,7 @@ pub(crate) fn footer(window: &Window, kit: &Kit, note: &'static str) -> El {
         .gap(8.0)
         .center_y()
         .border_sides([1.0, 0.0, 0.0, 0.0], c.border_base)
-        .child(
-            lead.key(SETTINGS_FOOT_NOTE_KEY)
-                .font(kit.ty.small)
-                .wrap()
-                .max_lines(2)
-                .grow(1.0)
-                .shrink()
-                .min_w(0.0),
-        )
+        .child(lead)
         .child(
             Button::new(if view.checking_updates.is_some() {
                 CHECKING_FOR_UPDATES

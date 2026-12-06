@@ -1466,26 +1466,19 @@ pub(crate) const SCENES: &[Scene] = &[
     ("model-picker-unknown-posture", |w| {
         pose_model_picker_session(w, false, true);
     }),
-    // The settings view over the window with two rows differing from built-in defaults (dot and "Reset" shown).
+    // The settings view over the window with two pinned rows (dot, "Reset", and rail pinned count shown).
     ("settings", |w| {
-        working(w, Platform::current());
-        let _ = w.model.apply(fixtures::settings_event(|settings| {
-            settings.sidebar.row_density = SidebarRowDensity::Balanced;
-            settings.composer.collapse_pastes = false;
-        }));
-        w.settings.pose_open();
+        pose_settings_view(w, None);
     }),
-    // The settings view below 560 points wide: controls stacked beneath each row's label and description.
+    // The settings view at medium width (~660 pt): fixed 44 pt horizontal pill strip with side-by-side Setting rows.
+    ("settings-medium", |w| {
+        pose_settings_view(w, Some(660.0));
+    }),
+    // The settings view below 560 points wide: pill strip above controls stacked beneath each row's label and description.
     ("settings-narrow", |w| {
-        working(w, Platform::current());
-        let _ = w.model.apply(fixtures::settings_event(|settings| {
-            settings.sidebar.row_density = SidebarRowDensity::Balanced;
-            settings.composer.collapse_pastes = false;
-        }));
-        w.settings.narrow_preview = true;
-        w.settings.pose_open();
+        pose_settings_view(w, Some(520.0));
     }),
-    // The settings view's Providers tab, `900×640 pt`: every kind of Provider listed, an ACP Registry install with an
+    // The settings view's Providers group, `920×680 pt`: every kind of Provider listed, an ACP Registry install with an
     // update offered selected.
     ("settings-providers", |w| {
         pose_providers(w, "opencode");
@@ -1529,7 +1522,7 @@ pub(crate) const SCENES: &[Scene] = &[
     // lines.
     ("settings-providers-narrow", |w| {
         pose_providers(w, "codex");
-        w.settings.narrow_preview = true;
+        w.settings.preview_width = Some(520.0);
     }),
     // Removing a Provider defined by hand: the confirmation over the sheet, saying what runs in its place.
     ("settings-provider-removal", |w| {
@@ -1574,7 +1567,7 @@ pub(crate) const SCENES: &[Scene] = &[
             .providers
             .registry
             .pose_channel("kimi-code", shaman_protocol::AcpChannel::Npx);
-        w.settings.narrow_preview = true;
+        w.settings.preview_width = Some(520.0);
     }),
     // Adding an ACP Provider by hand: a draft whose command is a relative path refused beneath its field, one argument,
     // and two variables, the second revealed.
@@ -1617,7 +1610,7 @@ pub(crate) const SCENES: &[Scene] = &[
     // The manual form below the sheet's two-column floor: the ID over the display name.
     ("settings-manual-form-narrow", |w| {
         pose_manual_form(w, Some("goose"));
-        w.settings.narrow_preview = true;
+        w.settings.preview_width = Some(520.0);
     }),
     // Rename dialog open over the open Session, with character count and "Derive a title" offered.
     ("rename-dialog", |w| {
@@ -4198,6 +4191,26 @@ pub(crate) fn scene(name: &str) -> fn(&mut Window) {
         .find(|(scene, _)| *scene == name)
         .map(|(_, set)| *set)
         .unwrap_or_else(|| panic!("no scene named {name:?}"))
+}
+
+/// The settings view open on `General` over a working Session with two pinned rows (dot, "Reset", and rail pinned
+/// count shown), optionally constrained to `preview_width` to picture medium or narrow responsive bands.
+fn pose_settings_view(w: &mut Window, preview_width: Option<f32>) {
+    working(w, Platform::current());
+    let _ = w.model.apply(fixtures::settings_snapshot_event(|snapshot| {
+        snapshot.settings.sidebar.row_density = SidebarRowDensity::Balanced;
+        snapshot.settings.composer.collapse_pastes = false;
+        snapshot.pinned.insert(
+            "sidebar.rowDensity".to_owned(),
+            std::path::PathBuf::from("~/.config/shaman/config.toml"),
+        );
+        snapshot.pinned.insert(
+            "composer.collapsePastes".to_owned(),
+            std::path::PathBuf::from("~/.config/shaman/config.toml"),
+        );
+    }));
+    w.settings.preview_width = preview_width;
+    w.settings.pose_open();
 }
 
 /// The settings view open on its Providers tab over a working Session, as though the fixtures' inventory had been

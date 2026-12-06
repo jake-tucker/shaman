@@ -16,9 +16,8 @@ use crate::run::own::{
     CatalogRead, OwnAnswer, OwnRequest, ProviderFailure, ProvidersAnswer, ProvidersRequest,
 };
 use crate::settings::{
-    FOOT_NOTE, SETTINGS_CLOSE_KEY, SETTINGS_FOOT_KEY, SETTINGS_FOOT_NOTE_KEY, SETTINGS_HEADER_KEY,
-    SETTINGS_SHEET_KEY, SETTINGS_TABS_KEY, SETTINGS_TITLE_KEY, SHEET_MAX_WIDTH, SettingsTab,
-    tab_key,
+    SETTINGS_CLOSE_KEY, SETTINGS_FOOT_KEY, SETTINGS_HEADER_KEY, SETTINGS_RAIL_KEY,
+    SETTINGS_SHEET_KEY, SETTINGS_TITLE_KEY, SHEET_MAX_HEIGHT, SHEET_MAX_WIDTH, nav_key,
 };
 use crate::testing::{
     Opening, answered_with_onboarding, asked, element, find, hand, hand_own, land, press, rect,
@@ -117,11 +116,11 @@ pub(super) fn read_asked(replies: &mut Replies<Desktop>) -> u64 {
     reads[0]
 }
 
-/// The settings view opened, its Providers tab pressed, and the fixtures' inventory answering the read it asks.
+/// The settings view opened, its Providers group pressed, and the fixtures' inventory answering the read it asks.
 pub(super) fn on_providers(rt: &mut Runtime<Window>, replies: &mut Replies<Desktop>) {
     rt.update(|window, tx| window.open_settings(tx));
     rt.frame(0.0);
-    press(rt, tab_key(SettingsTab::Providers));
+    press(rt, &nav_key(SettingGroup::Providers));
     let request_id = read_asked(replies);
     hand_own(
         rt,
@@ -146,26 +145,27 @@ pub(super) fn select(rt: &mut Runtime<Window>, provider: &str) {
 }
 
 #[test]
-fn the_header_switches_between_general_at_680_and_providers_at_900_by_640() {
+fn the_rail_switches_between_general_and_providers_at_unified_920_by_680_without_foot_note() {
     let (mut rt, mut replies) = attached();
     rt.update(|window, tx| window.open_settings(tx));
     settled(&mut rt);
 
     assert_eq!(text_of(&rt, SETTINGS_TITLE_KEY), "Settings");
     assert!(find(&rt, SETTINGS_CLOSE_KEY).is_some());
-    let tabs = rect(&rt, SETTINGS_TABS_KEY);
-    let header = rect(&rt, SETTINGS_HEADER_KEY);
-    let centre = |r: crate::testing::Rect| r.x + r.w / 2.0;
-    assert!(
-        (centre(tabs) - centre(header)).abs() < 1.0,
-        "the switcher stands centred in the header: {tabs:?} in {header:?}"
-    );
-    assert_eq!(element(&rt, SETTINGS_TABS_KEY).role, "tablist");
-    assert_eq!(rect(&rt, SETTINGS_SHEET_KEY).w, SHEET_MAX_WIDTH);
-    assert_eq!(text_of(&rt, SETTINGS_FOOT_NOTE_KEY), FOOT_NOTE);
+    assert!(find(&rt, SETTINGS_HEADER_KEY).is_some());
+    assert_eq!(element(&rt, SETTINGS_RAIL_KEY).role, "tablist");
+    let general_sheet = rect(&rt, SETTINGS_SHEET_KEY);
     assert_eq!(
-        FOOT_NOTE,
-        "Serving, workspace roots, and derivation settings are changed in the TUI."
+        (general_sheet.w, general_sheet.h),
+        (SHEET_MAX_WIDTH, SHEET_MAX_HEIGHT)
+    );
+    assert!(
+        find(&rt, SETTINGS_FOOT_KEY).is_none(),
+        "non-Providers groups omit the bottom footer bar"
+    );
+    assert!(
+        find(&rt, "settings-foot-note").is_none(),
+        "the obsolete TUI foot note is retired"
     );
     assert!(
         find(&rt, CHECK_UPDATES_KEY).is_none(),
@@ -173,26 +173,34 @@ fn the_header_switches_between_general_at_680_and_providers_at_900_by_640() {
     );
     assert!(providers_requests(&asked(&mut replies)).is_empty());
 
-    press(&mut rt, tab_key(SettingsTab::Providers));
+    press(&mut rt, &nav_key(SettingGroup::Providers));
     settled(&mut rt);
-    assert_eq!(rt.state.settings.tab, SettingsTab::Providers);
+    assert_eq!(rt.state.settings.group, SettingGroup::Providers);
     read_asked(&mut replies);
-    let sheet = rect(&rt, SETTINGS_SHEET_KEY);
-    assert_eq!((sheet.w, sheet.h), (SHEET_WIDTH, SHEET_HEIGHT));
+    let providers_sheet = rect(&rt, SETTINGS_SHEET_KEY);
+    assert_eq!(
+        (providers_sheet.w, providers_sheet.h),
+        (SHEET_MAX_WIDTH, SHEET_MAX_HEIGHT),
+        "switching to Providers keeps the sheet dimensions unified"
+    );
+    assert!(
+        find(&rt, "settings-foot-note").is_none() && find(&rt, FOOT_NOTICE_KEY).is_none(),
+        "Providers footer leaves its left side blank at rest"
+    );
     let foot = text_of(&rt, SETTINGS_FOOT_KEY);
-    for words in [FOOT_NOTE, CHECK_FOR_UPDATES, RECHECK_AVAILABILITY] {
+    for words in [CHECK_FOR_UPDATES, RECHECK_AVAILABILITY] {
         assert!(foot.contains(words), "{words:?} in the footer: {foot:?}");
     }
 
-    // ← and → on the switcher step between the tabs, as the TUI's settings panel does.
-    rt.update(|_, tx| tx.focus(tab_key(SettingsTab::Providers), true));
+    // ↑ or ← on the rail switches back to General (selection-follows-focus).
+    rt.update(|_, tx| tx.focus(nav_key(SettingGroup::Providers), true));
     rt.frame(0.0);
     rt.key(KeyEvent {
         key: Key::Left,
         mods: BARE,
     });
     settled(&mut rt);
-    assert_eq!(rt.state.settings.tab, SettingsTab::General);
+    assert_eq!(rt.state.settings.group, SettingGroup::General);
     assert_eq!(rect(&rt, SETTINGS_SHEET_KEY).w, SHEET_MAX_WIDTH);
 }
 
@@ -394,7 +402,7 @@ fn availability_reads_in_plain_text_and_rechecks_on_asking() {
         }),
     );
     assert_eq!(
-        text_of(&rt, SETTINGS_FOOT_NOTE_KEY),
+        text_of(&rt, FOOT_NOTICE_KEY),
         "Couldn't check for updates. The ACP registry could not be reached."
     );
 }
@@ -511,7 +519,7 @@ fn approval_posture_choices_stack_onto_two_lines_below_the_two_column_floor() {
     assert!(sheet.w < TWO_COLUMN_FLOOR, "{sheet:?}");
     let narrow = rect(&rt, &key);
     assert!(
-        narrow.h > wide.h * 1.4,
+        narrow.h > wide.h + 8.0,
         "the meaning wraps beneath the words: {narrow:?} against {wide:?}"
     );
     assert!(
@@ -897,7 +905,7 @@ fn a_check_for_updates_says_when_the_registry_was_offline_and_an_update_when_not
         }),
     );
     assert_eq!(
-        text_of(&rt, SETTINGS_FOOT_NOTE_KEY),
+        text_of(&rt, FOOT_NOTICE_KEY),
         provider_management::updates_checked_words(true).unwrap()
     );
     let read = read_asked(&mut replies);

@@ -1353,7 +1353,7 @@ impl RootsStep {
                                         will clone new repos here.";
 
     const NOTE: &'static str = "None is fine: add roots whenever you like in /settings, \
-                                under Source Control.";
+                                under Source control.";
 
     /// The keys this step teaches before the ones every step shares.
     const KEYS: [&'static str; 2] = ["Ctrl+D Remove", "↑↓ Move"];

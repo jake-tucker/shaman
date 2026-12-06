@@ -140,24 +140,23 @@ fn present(rt: &Runtime<Window>, key: &str) -> bool {
     find(rt, key).is_some()
 }
 
-/// The choices of the settings card's `updates.mode` control, in order.
-fn mode_choices(rt: &Runtime<Window>) -> Vec<rune::ElementInfo> {
-    crate::testing::within(rt, super::card::MODE_KEY)
-        .into_iter()
-        .filter(|element| element.role == "radio")
+/// The choices of the settings card's `updates.mode` Setting row, in order.
+fn mode_choices(rt: &Runtime<Window>) -> Vec<(String, String)> {
+    (0..3)
+        .map(|i| {
+            let key = crate::settings::row_segment_key("updates.mode", i);
+            (key.clone(), text_of(rt, &key))
+        })
         .collect()
 }
 
-/// Presses the settings card's `updates.mode` choice saying `words`.
+/// Presses the settings card's `updates.mode` segment saying `words`.
 fn press_choice(rt: &mut Runtime<Window>, words: &str) {
-    let choice = mode_choices(rt)
+    let (key, _) = mode_choices(rt)
         .into_iter()
-        .find(|choice| choice.label.as_deref() == Some(words))
+        .find(|(_, text)| text == words)
         .unwrap_or_else(|| panic!("no choice says {words:?}"));
-    let [x, y, w, h] = choice.rect;
-    rt.pointer_down(x + w / 2.0, y + h / 2.0);
-    rt.pointer_up(x + w / 2.0, y + h / 2.0);
-    rt.frame(0.0);
+    press(rt, &key);
 }
 
 #[test]
@@ -702,13 +701,25 @@ fn the_settings_card_heads_general_and_pins_updates_mode_without_a_second_row() 
         format!("v{TARGET} ready to install")
     );
     assert!(text_of(&window.rt, "settings-update-facts").contains("/Applications/Shaman.app"));
+    // `updates.mode` renders ONCE through the shared Setting row component as row 0 of General.
+    let mode_row_key = crate::settings::row_key("updates.mode");
+    assert_eq!(
+        window
+            .rt
+            .elements()
+            .into_iter()
+            .filter(|e| !e.exiting && e.key.as_deref() == Some(mode_row_key.as_str()))
+            .count(),
+        1,
+        "updates.mode renders exactly once via the shared Setting row component"
+    );
     assert!(
-        !present(&window.rt, &crate::settings::row_key("updates.mode")),
-        "the generic rows never list updates.mode"
+        !present(&window.rt, "settings-update-mode"),
+        "retired bespoke updates.mode container must not appear"
     );
     let choices: Vec<_> = mode_choices(&window.rt)
         .into_iter()
-        .map(|choice| choice.label.unwrap_or_default())
+        .map(|(_, words)| words)
         .collect();
     assert_eq!(choices, ["Auto", "Check only", "Off"]);
 
@@ -727,10 +738,104 @@ fn the_settings_card_heads_general_and_pins_updates_mode_without_a_second_row() 
             value: Some(shaman_protocol::UpdateMode::CheckOnly)
         }]
     );
+    // Pinning `updates.mode` shows the shared row's pinned dot and Reset control.
+    assert!(present(
+        &window.rt,
+        &crate::settings::row_dot_key("updates.mode")
+    ));
+    assert!(present(
+        &window.rt,
+        &crate::settings::row_reset_key("updates.mode")
+    ));
+
+    // Pressing Reset takes the pin out.
+    press(
+        &mut window.rt,
+        &crate::settings::row_reset_key("updates.mode"),
+    );
+    let resets: Vec<_> = asked(&mut window.replies)
+        .into_iter()
+        .filter_map(|ask| match ask {
+            Ask::Runtime(RuntimeRequest::MutateSetting { mutation, .. }) => Some(*mutation),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(
+        resets,
+        vec![shaman_protocol::SettingMutation::UpdatesMode { value: None }]
+    );
 
     press(&mut window.rt, "settings-update-review");
     assert!(!window.rt.state.settings.is_open());
     assert_eq!(window.rt.state.update.surface, Surface::Sheet);
+}
+
+#[test]
+fn the_settings_card_shows_inline_eligibility_failure_and_refusal_copy_and_scopes_review_to_newer_releases()
+ {
+    use shaman_protocol::update::UpdateEligibility;
+
+    let mut window = attached();
+    window.rt.update(|window, tx| window.open_settings(tx));
+    window.rt.frame(0.0);
+
+    // Dev build eligibility: shows inline DEV_BUILD copy, no "Review v…" button.
+    let mut dev = snapshot(UpdateState::Idle {
+        last_checked_at: None,
+    });
+    dev.eligibility = UpdateEligibility::DevBuild;
+    window.stands(dev);
+    assert!(
+        present(&window.rt, super::card::NEVER_KEY),
+        "DEV_BUILD inline copy renders"
+    );
+    assert!(
+        !present(&window.rt, "settings-update-review"),
+        "Review button never renders without a newer release"
+    );
+
+    // Non-lasting location eligibility: shows inline NON_LASTING copy.
+    let mut non_lasting = snapshot(UpdateState::Idle {
+        last_checked_at: None,
+    });
+    non_lasting.eligibility = UpdateEligibility::NonLastingPath;
+    window.stands(non_lasting);
+    assert!(
+        present(&window.rt, super::card::NEVER_KEY),
+        "NON_LASTING inline copy renders"
+    );
+    assert!(!present(&window.rt, "settings-update-review"));
+
+    // Failed check with no newer release: shows inline failure copy and Retry check, no Review button.
+    window.stands(snapshot(failed_check()));
+    assert_eq!(
+        text_of(&window.rt, super::card::FAILURE_KEY),
+        "GitHub Releases could not be reached."
+    );
+    assert!(present(&window.rt, "settings-update-retry"));
+    assert!(!present(&window.rt, "settings-update-review"));
+
+    // Refusal from a check attempt renders inline in the card summary.
+    window.update_asks();
+    press(&mut window.rt, "settings-update-retry");
+    assert_eq!(window.update_asks(), vec![UpdateAsk::Check]);
+    window.answer(UpdateAnswer::Refused {
+        ask: UpdateAsk::Check,
+        message: "Updates are turned off.".to_owned(),
+    });
+    assert_eq!(
+        text_of(&window.rt, super::card::REFUSAL_KEY),
+        "Updates are turned off."
+    );
+
+    // Newer release available: "Review v<target>" appears and inline failure/never copy stay absent.
+    window.stands(snapshot(ready()));
+    assert_eq!(
+        text_of(&window.rt, "settings-update-review"),
+        format!("Review v{TARGET}")
+    );
+    assert!(!present(&window.rt, super::card::FAILURE_KEY));
+    assert!(!present(&window.rt, super::card::NEVER_KEY));
 }
 
 #[test]

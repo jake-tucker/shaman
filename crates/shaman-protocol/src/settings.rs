@@ -152,6 +152,20 @@ impl SettingGroup {
         }
     }
 
+    /// Sentence-cased group label presented to the user in the settings panel's
+    /// tabs, category rail, and group headings.
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::Appearance => "Appearance",
+            Self::General => "General",
+            Self::Transcript => "Transcript",
+            Self::Providers => "Providers",
+            Self::SourceControl => "Source control",
+            Self::Orchestration => "Orchestration",
+            Self::Experimental => "Experimental",
+        }
+    }
+
     /// The group `name` names, if any.
     pub fn named(name: &str) -> Option<Self> {
         Self::ALL.into_iter().find(|group| group.name() == name)
@@ -3219,6 +3233,26 @@ mod tests {
                 .default_choice()
                 .map(SettingChoice::words),
             Some("all")
+        );
+    }
+
+    #[test]
+    fn every_setting_group_has_a_sentence_cased_label() {
+        let labels: Vec<(SettingGroup, &str)> = SettingGroup::ALL
+            .into_iter()
+            .map(|group| (group, group.label()))
+            .collect();
+        assert_eq!(
+            labels,
+            vec![
+                (SettingGroup::Appearance, "Appearance"),
+                (SettingGroup::General, "General"),
+                (SettingGroup::Transcript, "Transcript"),
+                (SettingGroup::Providers, "Providers"),
+                (SettingGroup::SourceControl, "Source control"),
+                (SettingGroup::Orchestration, "Orchestration"),
+                (SettingGroup::Experimental, "Experimental"),
+            ]
         );
     }
 

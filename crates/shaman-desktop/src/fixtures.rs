@@ -625,6 +625,16 @@ pub(crate) fn settings_event(edit: impl FnOnce(&mut EffectiveSettings)) -> Clien
     }
 }
 
+/// Settings snapshot (effective values, pinned Config Document map, diagnostics) as a Server pushes it.
+pub(crate) fn settings_snapshot_event(edit: impl FnOnce(&mut SettingsSnapshot)) -> ClientEvent {
+    let mut snapshot = SettingsSnapshot::default();
+    edit(&mut snapshot);
+    ClientEvent::Lifecycle {
+        event: Box::new(ManagedEvent::SettingsSnapshot(snapshot)),
+        moment: std::time::Instant::now(),
+    }
+}
+
 /// The listing the window's model holds is `sessions`, as their Server answered the window's ask for them.
 pub(crate) fn listing(window: &mut Window, sessions: Vec<SessionListItem>) {
     let sidebar = window.model.sidebar_mut();

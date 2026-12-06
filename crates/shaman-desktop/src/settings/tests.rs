@@ -207,7 +207,7 @@ static TEST_ONLY_SCHEMA: &[SettingDescriptor] = &[
         ]),
         reset: SettingMutation::AppearanceShowIcons { value: None },
     },
-    // Test-only Server Setting -> must be absent.
+    // Test-only Server Setting -> included in General as a Fixed Server Setting.
     SettingDescriptor {
         key: "test.serverOnly",
         label: "Server only",
@@ -228,7 +228,7 @@ static TEST_ONLY_SCHEMA: &[SettingDescriptor] = &[
         ]),
         reset: SettingMutation::ServingEnabled { value: None },
     },
-    // Test-only Open (numeric-taking) Client Setting -> must be absent.
+    // Test-only Open (numeric-taking) Client Setting -> must be absent until Open controls land.
     SettingDescriptor {
         key: "test.openNumeric",
         label: "Numeric setting",
@@ -260,104 +260,159 @@ fn schema_driven_filtering_shows_test_only_settings_with_right_controls_and_omit
     });
     rt.frame(0.0);
 
-    // The two desktop-offered Fixed test Settings appear with their right controls.
+    // On General: the desktop-offered Fixed toggle and Fixed Server toggle both appear.
     assert!(find(&rt, &row_key("test.desktopToggle")).is_some());
     assert!(find(&rt, &row_switch_key("test.desktopToggle")).is_some());
     assert!(find(&rt, &row_segment_key("test.desktopToggle", 0)).is_none());
 
-    assert!(find(&rt, &row_key("test.desktopModes")).is_some());
-    assert!(find(&rt, &row_switch_key("test.desktopModes")).is_none());
-    assert!(find(&rt, &row_segment_key("test.desktopModes", 0)).is_some());
-    assert!(find(&rt, &row_segment_key("test.desktopModes", 1)).is_some());
-    assert!(find(&rt, &row_segment_key("test.desktopModes", 2)).is_some());
+    assert!(find(&rt, &row_key("test.serverOnly")).is_some());
+    assert!(find(&rt, &row_switch_key("test.serverOnly")).is_some());
 
-    // Group headings appear in schema order for non-empty groups only.
-    assert_eq!(text_of(&rt, &group_key(SettingGroup::General)), "General");
-    assert_eq!(
-        text_of(&rt, &group_key(SettingGroup::Experimental)),
-        "Experimental"
-    );
-    assert!(find(&rt, &group_key(SettingGroup::Appearance)).is_none());
-
-    // Unread (TUI-only), Server, and Open/numeric Settings are absent.
+    // Unread (TUI-only) and Open/numeric Settings are absent.
     assert!(find(&rt, &row_key("test.tuiOnly")).is_none());
-    assert!(find(&rt, &row_key("test.serverOnly")).is_none());
     assert!(find(&rt, &row_key("test.openNumeric")).is_none());
 
     // Accessibility values reflect words derived from Config Document spelling.
-    // (`test.desktopToggle` borrows `ComposerCollapsePastes`, whose built-in default is `true`.)
     let tree = rt.accessibility_json();
     let toggle = a11y_node(&tree, &row_key("test.desktopToggle")).expect("toggle a11y node");
     assert_eq!(toggle["role"], "switch");
     assert_eq!(toggle["name"], "Desktop toggle");
     assert_eq!(toggle["value"], "On");
 
-    let modes = a11y_node(&tree, &row_key("test.desktopModes")).expect("modes a11y node");
+    // Switch to Experimental group via the category rail to see the 3-choice test setting.
+    press(&mut rt, &nav_key(SettingGroup::Experimental));
+    assert_eq!(
+        text_of(&rt, &group_key(SettingGroup::Experimental)),
+        "Experimental"
+    );
+    assert!(find(&rt, &row_key("test.desktopModes")).is_some());
+    assert!(find(&rt, &row_switch_key("test.desktopModes")).is_none());
+    assert!(find(&rt, &row_segment_key("test.desktopModes", 0)).is_some());
+    assert!(find(&rt, &row_segment_key("test.desktopModes", 1)).is_some());
+    assert!(find(&rt, &row_segment_key("test.desktopModes", 2)).is_some());
+
+    let exp_tree = rt.accessibility_json();
+    let modes = a11y_node(&exp_tree, &row_key("test.desktopModes")).expect("modes a11y node");
     assert_eq!(modes["role"], "list-box-option");
     assert_eq!(modes["name"], "Desktop modes");
     assert_eq!(modes["value"], "Alpha mode, 1 of 3");
 }
 
-// ---- Criterion 2: Real schema filtering, group order, and foot note ----
+// ---- Criterion 2: All 7 groups, all Fixed Server Settings, no TUI-only Settings, no foot note ----
 
 #[test]
-fn real_schema_lists_desktop_fixed_client_settings_under_four_groups_with_foot_note() {
-    let (mut rt, _replies) = attached_window(Platform::Mac);
+fn real_schema_lists_all_seven_groups_and_all_desktop_fixed_client_and_server_settings() {
+    let (mut rt, mut replies) = attached_window(Platform::Mac);
     rt.update(|window, tx| window.open_settings(tx));
     rt.frame(0.0);
+    let _ = asked(&mut replies);
 
-    let groups = grouped_rows(SCHEMA);
-    let group_titles: Vec<String> = groups.iter().map(|(g, _)| group_heading(*g)).collect();
+    // All 7 groups appear in the category rail in PANEL_GROUPS order with sentence-cased labels.
+    let rail_labels: Vec<String> = PANEL_GROUPS
+        .iter()
+        .map(|&group| text_of(&rt, &nav_key(group)))
+        .collect();
     assert_eq!(
-        group_titles,
-        vec!["Appearance", "General", "Transcript", "Source control"]
+        rail_labels,
+        vec![
+            "General",
+            "Providers",
+            "Appearance",
+            "Transcript",
+            "Source control",
+            "Orchestration",
+            "Experimental",
+        ]
     );
-    for (group, _) in &groups {
-        assert_eq!(text_of(&rt, &group_key(*group)), group_heading(*group));
-    }
-    assert!(find(&rt, &group_key(SettingGroup::Providers)).is_none());
-    // Orchestration holds Server Settings alone, so no Client Setting brings it here.
-    assert!(find(&rt, &group_key(SettingGroup::Orchestration)).is_none());
-    assert!(find(&rt, &group_key(SettingGroup::Experimental)).is_none());
 
-    let listed = listed_rows(SCHEMA);
-    assert_eq!(listed.len(), 13);
-    for descriptor in &listed {
+    // Every non-Providers group lists its Fixed Client & Server Settings and omits the bottom footer bar.
+    let mut all_seen = std::collections::BTreeSet::new();
+    for &group in &PANEL_GROUPS {
+        if group == SettingGroup::Providers {
+            continue;
+        }
+        press(&mut rt, &nav_key(group));
+        assert_eq!(text_of(&rt, &group_key(group)), group.label());
         assert!(
-            find(&rt, &row_key(descriptor.key)).is_some(),
-            "missing listed row {}",
-            descriptor.key
+            find(&rt, SETTINGS_FOOT_KEY).is_none(),
+            "non-Providers group {group:?} must omit the footer bar"
         );
+        let expected = group_rows(SCHEMA, group);
+        assert!(
+            !expected.is_empty(),
+            "every non-Providers group has at least one Fixed Setting: {group:?}"
+        );
+        for descriptor in &expected {
+            assert!(
+                find(&rt, &row_key(descriptor.key)).is_some(),
+                "missing row {} in {group:?}",
+                descriptor.key
+            );
+            assert!(
+                all_seen.insert(descriptor.key),
+                "setting {} appeared in more than one group",
+                descriptor.key
+            );
+        }
     }
 
-    // Server Settings, TUI Settings, and Client Settings that also take a number are absent.
-    for absent in [
-        "transcript.commandAutoExpand",
-        "sidebar.autoSettle",
-        "appearance.theme",
-        "appearance.showIcons",
-        "appearance.landingPage",
-        "sidebar.initialWidth",
-        "aside.initialWidth",
-        "session.contentWidth",
-        "transcript.imagePreviews",
-        "textSelection.copy",
-        "derivation.errand",
+    // Total non-Providers Fixed Settings offered to Desktop: 21 (13 Client + updates.mode + 7 Fixed Server).
+    assert_eq!(all_seen.len(), 21);
+
+    // All 7 previously missing Fixed Server Settings are present across Orchestration and Experimental.
+    for server_fixed in [
+        "broker.enabled",
+        "broker.crossWorkspaceSubagents",
         "serving.enabled",
-        "provider.codex.enabled",
-        "worktree.autoReclaim",
-        "workspace.roots",
+        "serving.listener",
+        "provider.copilot.fusionTiers",
+        "compaction.scheduled.enabled",
+        "compaction.scheduled.sessions",
     ] {
         assert!(
-            find(&rt, &row_key(absent)).is_none(),
-            "unexpected row {absent} in desktop settings view"
+            all_seen.contains(server_fixed),
+            "missing Fixed Server Setting {server_fixed}"
         );
     }
 
-    // Foot note wording is exact.
-    assert_eq!(text_of(&rt, SETTINGS_FOOT_KEY), FOOT_NOTE);
+    // Mutate Fixed Server Settings in Orchestration and Experimental to verify end-to-end wiring.
+    press(&mut rt, &nav_key(SettingGroup::Orchestration));
+    press(&mut rt, &row_switch_key("broker.enabled"));
+    let orch_edits = setting_mutations(&mut replies);
+    assert_eq!(orch_edits.len(), 1);
+    assert_eq!(
+        orch_edits[0].1,
+        SettingMutation::BrokerEnabled { value: Some(false) }
+    );
+
+    press(&mut rt, &nav_key(SettingGroup::Experimental));
+    press(&mut rt, &row_switch_key("compaction.scheduled.enabled"));
+    let exp_edits = setting_mutations(&mut replies);
+    assert_eq!(exp_edits.len(), 1);
+    assert_eq!(
+        exp_edits[0].1,
+        SettingMutation::CompactionScheduledEnabled { value: Some(true) }
+    );
+
+    // All 8 TUI-only Settings stay excluded across every group.
+    for tui_only in [
+        "appearance.theme",
+        "appearance.landingPage",
+        "appearance.showIcons",
+        "transcript.imagePreviews",
+        "session.contentWidth",
+        "sidebar.initialWidth",
+        "aside.initialWidth",
+        "textSelection.copy",
+    ] {
+        assert!(
+            !all_seen.contains(tui_only),
+            "TUI-only setting {tui_only} must not appear in desktop settings"
+        );
+    }
 
     // Config Document spelling -> words (e.g. `all_workspaces` -> "All workspaces").
+    press(&mut rt, &nav_key(SettingGroup::General));
     let control_text = text_of(&rt, &row_control_key("sidebar.initialScope"));
     assert!(
         control_text.contains("All workspaces"),
@@ -393,23 +448,26 @@ fn sheet_geometry_margin_responsive_stacking_and_modality() {
     rt.frame(0.0);
     let _ = asked(&mut replies);
 
-    // Open at default 1280x800: sheet is 680pt wide, >= 24pt from all edges, controls BESIDE text.
+    // Open at default 1280x800: sheet is 920x680pt, >= 24pt from all edges, vertical rail 196pt, controls BESIDE text.
     rt.update(|window, tx| window.open_settings(tx));
     rt.frame(0.0);
 
     let win = rect(&rt, "window");
     let sheet = rect(&rt, SETTINGS_SHEET_KEY);
-    assert_eq!(sheet.w, SHEET_MAX_WIDTH);
+    assert_eq!((sheet.w, sheet.h), (SHEET_MAX_WIDTH, SHEET_MAX_HEIGHT));
     assert!(sheet.x >= SHEET_MARGIN);
     assert!(sheet.y >= SHEET_MARGIN);
     assert!(win.w - sheet.right() >= SHEET_MARGIN);
     assert!(win.h - sheet.bottom() >= SHEET_MARGIN);
 
-    let label = rect(&rt, &row_label_key("appearance.mode"));
-    let control = rect(&rt, &row_control_key("appearance.mode"));
+    let rail = rect(&rt, SETTINGS_RAIL_KEY);
+    assert_eq!(rail.w, RAIL_WIDTH);
+
+    let label = rect(&rt, &row_label_key("updates.mode"));
+    let control = rect(&rt, &row_control_key("updates.mode"));
     assert!(
         control.x > label.right(),
-        "at 680pt wide, control ({control:?}) sits beside label ({label:?})"
+        "at 920pt wide, control ({control:?}) sits beside label ({label:?})"
     );
 
     // Modality: global chord ⌘B does NOT toggle Sidebar behind the sheet, typing does NOT enter composer,
@@ -444,7 +502,7 @@ fn sheet_geometry_margin_responsive_stacking_and_modality() {
         "pressing the scrim outside the sheet shuts it"
     );
 
-    // Narrow window (600x700): sheet width is 600 - 48 = 552 < 560 -> controls sit BENEATH label/description,
+    // Narrow window (600x700): sheet width is 600 - 48 = 552 < 560 -> fixed 44pt pill strip + stacked controls,
     // still keeping >= 24pt margin from every edge.
     rt.set_viewport((600.0, 700.0), 2.0);
     rt.frame(0.0);
@@ -458,39 +516,41 @@ fn sheet_geometry_margin_responsive_stacking_and_modality() {
     assert!(narrow_sheet.y >= SHEET_MARGIN);
     assert!(narrow_win.w - narrow_sheet.right() >= SHEET_MARGIN);
     assert!(narrow_win.h - narrow_sheet.bottom() >= SHEET_MARGIN);
+    assert_eq!(rect(&rt, SETTINGS_RAIL_KEY).h, PILL_STRIP_HEIGHT);
 
-    let narrow_desc = rect(&rt, &row_description_key("appearance.mode"));
-    let narrow_control = rect(&rt, &row_control_key("appearance.mode"));
+    let narrow_desc = rect(&rt, &row_description_key("updates.mode"));
+    let narrow_control = rect(&rt, &row_control_key("updates.mode"));
     assert!(
         narrow_control.y >= narrow_desc.bottom() - 0.5,
         "below 560pt wide, control ({narrow_control:?}) stands beneath description ({narrow_desc:?})"
     );
 }
 
-// ---- Criterion 5: Dot and "Reset" only when value differs from default ----
+// ---- Criterion 5: Pinned dot, "Reset", and rail pinned counts from ClientModel's pinned map ----
 
 #[test]
-fn only_modified_rows_show_dot_and_reset_and_reset_takes_pin_out() {
+fn pinned_rows_including_pinned_to_default_show_dot_reset_and_rail_count_and_reset_takes_pin_out() {
     let (mut rt, mut replies) = attached_window(Platform::Mac);
     rt.update(|window, tx| window.open_settings(tx));
     rt.frame(0.0);
     let _ = asked(&mut replies);
 
-    // At built-in defaults, no row has a dot or "Reset".
-    for descriptor in listed_rows(SCHEMA) {
+    // At built-in defaults (nothing pinned), no General row has a dot or "Reset", and rail shows no pinned count.
+    for descriptor in group_rows(SCHEMA, SettingGroup::General) {
         assert!(
             find(&rt, &row_dot_key(descriptor.key)).is_none(),
-            "{} should not show dot at default",
+            "{} should not show dot when unpinned",
             descriptor.key
         );
         assert!(
             find(&rt, &row_reset_key(descriptor.key)).is_none(),
-            "{} should not show Reset at default",
+            "{} should not show Reset when unpinned",
             descriptor.key
         );
     }
+    assert!(find(&rt, &nav_count_key(SettingGroup::General)).is_none());
 
-    // A Setting pinned to its own built-in default value is NOT marked.
+    // A Setting pinned to its own built-in default value IS marked as pinned, resettable, and counted in the rail.
     let mut pinned_to_default = SettingsSnapshot::default();
     pinned_to_default.pinned.insert(
         "sidebar.rowDensity".to_owned(),
@@ -500,18 +560,33 @@ fn only_modified_rows_show_dot_and_reset_and_reset_takes_pin_out() {
         &mut rt,
         server(ManagedEvent::SettingsSnapshot(pinned_to_default)),
     );
+    assert!(find(&rt, &row_dot_key("sidebar.rowDensity")).is_some());
+    assert!(find(&rt, &row_reset_key("sidebar.rowDensity")).is_some());
+    assert_eq!(text_of(&rt, &nav_count_key(SettingGroup::General)), "1");
+
+    // Pressing Reset on a Setting pinned to its own default sends its reset mutation and optimistically clears dot/count.
+    scroll_list_to(&mut rt, &row_key("sidebar.rowDensity"));
+    press(&mut rt, &row_reset_key("sidebar.rowDensity"));
+    let default_resets = setting_mutations(&mut replies);
+    assert_eq!(default_resets.len(), 1);
+    assert_eq!(
+        default_resets[0].1,
+        SettingMutation::SidebarRowDensity { value: None }
+    );
     assert!(find(&rt, &row_dot_key("sidebar.rowDensity")).is_none());
     assert!(find(&rt, &row_reset_key("sidebar.rowDensity")).is_none());
+    assert!(find(&rt, &nav_count_key(SettingGroup::General)).is_none());
+    // Reconcile the cleared snapshot from the Server.
+    land(
+        &mut rt,
+        handed(RuntimeEvent::SettingMutated {
+            request_id: default_resets[0].0,
+            snapshot: Box::new(SettingsSnapshot::default()),
+        }),
+    );
 
     // Change sidebar.rowDensity to Balanced via pointer press on segment 1.
-    let seg_r = rect(&rt, &row_segment_key("sidebar.rowDensity", 1));
-    let list_r = rect(&rt, SETTINGS_LIST_KEY);
-    let sheet_r = rect(&rt, SETTINGS_SHEET_KEY);
-    let row_r = rect(&rt, &row_key("sidebar.rowDensity"));
-    assert!(
-        seg_r.w > 1.0 && seg_r.h > 1.0 && seg_r.y >= list_r.y && seg_r.bottom() <= list_r.bottom(),
-        "seg={seg_r:?} row={row_r:?} list={list_r:?} sheet={sheet_r:?}"
-    );
+    scroll_list_to(&mut rt, &row_key("sidebar.rowDensity"));
     press(&mut rt, &row_segment_key("sidebar.rowDensity", 1));
     let mutations = setting_mutations(&mut replies);
     assert_eq!(mutations.len(), 1);
@@ -522,12 +597,12 @@ fn only_modified_rows_show_dot_and_reset_and_reset_takes_pin_out() {
         }
     );
 
-    // Only sidebar.rowDensity shows dot and "Reset".
+    // Only sidebar.rowDensity shows dot and "Reset", and General's rail count is 1.
     assert!(find(&rt, &row_dot_key("sidebar.rowDensity")).is_some());
     assert!(find(&rt, &row_reset_key("sidebar.rowDensity")).is_some());
     assert_eq!(text_of(&rt, &row_reset_key("sidebar.rowDensity")), "Reset");
-    assert!(find(&rt, &row_dot_key("appearance.mode")).is_none());
-    assert!(find(&rt, &row_reset_key("appearance.mode")).is_none());
+    assert_eq!(text_of(&rt, &nav_count_key(SettingGroup::General)), "1");
+    assert!(find(&rt, &row_dot_key("updates.mode")).is_none());
 
     let rd_rs = rect(&rt, &row_reset_key("sidebar.rowDensity"));
     let rd_s0 = rect(&rt, &row_segment_key("sidebar.rowDensity", 0));
@@ -546,9 +621,8 @@ fn only_modified_rows_show_dot_and_reset_and_reset_takes_pin_out() {
     assert!(find(&rt, &row_dot_key("sidebar.rowDensity")).is_none());
     assert!(find(&rt, &row_reset_key("sidebar.rowDensity")).is_none());
 
-    // Clicking a switch row (`composer.collapsePastes`, default true) toggles it off, marks it modified,
-    // and clicking its Reset takes the pin out. The "Software update" card heads General, so the row is scrolled to
-    // first.
+    // Clicking a switch row (`composer.collapsePastes`, default true) toggles it off, marks it pinned,
+    // and clicking its Reset takes the pin out.
     scroll_list_to(&mut rt, &row_key("composer.collapsePastes"));
     press(&mut rt, &row_switch_key("composer.collapsePastes"));
     let switch_edits = setting_mutations(&mut replies);
@@ -576,7 +650,7 @@ fn only_modified_rows_show_dot_and_reset_and_reset_takes_pin_out() {
     assert!(find(&rt, &row_reset_key("composer.collapsePastes")).is_none());
 }
 
-// ---- Criterion 6: Three Tab stops and every keyboard interaction ----
+// ---- Criterion 6: Tab order, updates.mode row 0 keyboard navigation, and every key on Mac and Windows ----
 
 #[test]
 fn tab_stops_and_every_key_on_mac_and_windows() {
@@ -584,25 +658,20 @@ fn tab_stops_and_every_key_on_mac_and_windows() {
         let (mut rt, mut replies) = attached_window(platform);
         let _ = asked(&mut replies);
 
-        // Open via ⌘, / Ctrl+,
+        // Open via ⌘, / Ctrl+, -> lands on row 0 of General (`updates.mode`).
         send_char(&mut rt, ',', primary_mods(platform));
         assert!(rt.state.settings.is_open(), "{platform:?} opens on chord");
+        assert_eq!(rt.state.settings.group, SettingGroup::General);
         assert_eq!(
             focused(&rt).as_deref(),
-            Some(row_key("appearance.mode").as_str())
+            Some(row_key("updates.mode").as_str())
         );
 
-        // Three Tab stops inside the modal — the settings list, the tab switcher (one stop for both tabs) and the close
-        // button — and on General the "Software update" card's two before the list: its "Check now" and the
-        // `updates.mode` control (one stop for its choices).
+        // Sheet DOM / Tab order on General: Close -> Category rail (1 stop) -> Check now -> Rows listbox (1 stop).
         let shift = Mods {
             shift: true,
             ..BARE
         };
-        // Rune's segmented control keys its segments by place: "Auto" is the first.
-        let mode = "segment0".to_owned();
-        send_key(&mut rt, Key::Tab, BARE);
-        assert_eq!(focused(&rt).as_deref(), Some(tab_key(SettingsTab::General)));
         send_key(&mut rt, Key::Tab, BARE);
         assert_eq!(focused(&rt).as_deref(), Some(SETTINGS_CLOSE_KEY));
         // Return on the close button does nothing.
@@ -612,42 +681,44 @@ fn tab_stops_and_every_key_on_mac_and_windows() {
             "Return on close button must do nothing"
         );
         send_key(&mut rt, Key::Tab, BARE);
-        assert_eq!(focused(&rt).as_deref(), Some("settings-update-check"));
+        assert_eq!(
+            focused(&rt).as_deref(),
+            Some(nav_key(SettingGroup::General).as_str())
+        );
         send_key(&mut rt, Key::Tab, BARE);
-        assert_eq!(focused(&rt).as_deref(), Some(mode.as_str()));
+        assert_eq!(focused(&rt).as_deref(), Some("settings-update-check"));
         send_key(&mut rt, Key::Tab, BARE);
         assert_eq!(
             focused(&rt).as_deref(),
-            Some(row_key("appearance.mode").as_str())
+            Some(row_key("updates.mode").as_str())
         );
-        // Shift+Tab cycles back through the card, the close button and the switcher to the list.
-        send_key(&mut rt, Key::Tab, shift);
-        assert_eq!(focused(&rt).as_deref(), Some(mode.as_str()));
+        // Shift+Tab cycles back cleanly: Check now -> Category rail -> Close -> rows listbox.
         send_key(&mut rt, Key::Tab, shift);
         assert_eq!(focused(&rt).as_deref(), Some("settings-update-check"));
+        send_key(&mut rt, Key::Tab, shift);
+        assert_eq!(
+            focused(&rt).as_deref(),
+            Some(nav_key(SettingGroup::General).as_str())
+        );
         send_key(&mut rt, Key::Tab, shift);
         assert_eq!(focused(&rt).as_deref(), Some(SETTINGS_CLOSE_KEY));
         send_key(&mut rt, Key::Tab, shift);
-        assert_eq!(focused(&rt).as_deref(), Some(tab_key(SettingsTab::General)));
-        send_key(&mut rt, Key::Tab, shift);
         assert_eq!(
             focused(&rt).as_deref(),
-            Some(row_key("appearance.mode").as_str())
+            Some(row_key("updates.mode").as_str())
         );
 
-        // ← at the first value (System) stops and sends nothing.
+        // Keyboard navigation directly on `updates.mode` (row 0): ← stops at Auto, → steps Auto -> Check only -> Off.
         send_key(&mut rt, Key::Left, BARE);
         assert!(setting_mutations(&mut replies).is_empty());
-
-        // → steps System -> Dark -> Light, and stops at Light (no wrap).
         send_key(&mut rt, Key::Right, BARE);
         assert_eq!(
             setting_mutations(&mut replies)
                 .into_iter()
                 .map(|(_, m)| m)
                 .collect::<Vec<_>>(),
-            vec![SettingMutation::AppearanceMode {
-                value: Some(AppearanceMode::Dark)
+            vec![SettingMutation::UpdatesMode {
+                value: Some(shaman_protocol::UpdateMode::CheckOnly)
             }]
         );
         send_key(&mut rt, Key::Right, BARE);
@@ -656,8 +727,8 @@ fn tab_stops_and_every_key_on_mac_and_windows() {
                 .into_iter()
                 .map(|(_, m)| m)
                 .collect::<Vec<_>>(),
-            vec![SettingMutation::AppearanceMode {
-                value: Some(AppearanceMode::Light)
+            vec![SettingMutation::UpdatesMode {
+                value: Some(shaman_protocol::UpdateMode::Off)
             }]
         );
         send_key(&mut rt, Key::Right, BARE);
@@ -665,25 +736,33 @@ fn tab_stops_and_every_key_on_mac_and_windows() {
             setting_mutations(&mut replies).is_empty(),
             "→ must stop at last choice"
         );
-
-        // Space goes round (wraps Light -> System).
+        // Space wraps Off -> Auto.
         send_char(&mut rt, ' ', BARE);
         assert_eq!(
             setting_mutations(&mut replies)
                 .into_iter()
                 .map(|(_, m)| m)
                 .collect::<Vec<_>>(),
-            vec![SettingMutation::AppearanceMode {
-                value: Some(AppearanceMode::System)
+            vec![SettingMutation::UpdatesMode {
+                value: Some(shaman_protocol::UpdateMode::Auto)
             }]
         );
+        // ⌘D / Ctrl+D resets `updates.mode`.
+        send_char(&mut rt, 'd', primary_mods(platform));
+        assert_eq!(
+            setting_mutations(&mut replies)
+                .into_iter()
+                .map(|(_, m)| m)
+                .collect::<Vec<_>>(),
+            vec![SettingMutation::UpdatesMode { value: None }]
+        );
 
-        // Return on a row does nothing.
+        // Return on a Fixed row does nothing.
         send_key(&mut rt, Key::Enter, BARE);
         assert!(setting_mutations(&mut replies).is_empty());
         assert!(rt.state.settings.is_open());
 
-        // ↓ moves down to row 1 (sidebar.initialVisibility); ↑ moves back up.
+        // ↓ moves down from row 0 (updates.mode) to row 1 (sidebar.initialVisibility); ↑ moves back up.
         send_key(&mut rt, Key::Down, BARE);
         assert_eq!(
             focused(&rt).as_deref(),
@@ -692,7 +771,7 @@ fn tab_stops_and_every_key_on_mac_and_windows() {
         send_key(&mut rt, Key::Up, BARE);
         assert_eq!(
             focused(&rt).as_deref(),
-            Some(row_key("appearance.mode").as_str())
+            Some(row_key("updates.mode").as_str())
         );
 
         // On macOS, ⌃N and ⌃P also move rows.
@@ -705,15 +784,15 @@ fn tab_stops_and_every_key_on_mac_and_windows() {
             send_char(&mut rt, 'p', Mods { ctrl: true, ..BARE });
             assert_eq!(
                 focused(&rt).as_deref(),
-                Some(row_key("appearance.mode").as_str())
+                Some(row_key("updates.mode").as_str())
             );
         }
 
         // Move to a switch row whose choices are ordered ["true", "false"] (`composer.collapsePastes`, starts true/On).
-        let collapse_idx = listed_rows(SCHEMA)
+        let collapse_idx = group_rows(SCHEMA, SettingGroup::General)
             .iter()
             .position(|d| d.key == "composer.collapsePastes")
-            .expect("composer.collapsePastes is listed");
+            .expect("composer.collapsePastes is listed in General");
         for _ in 0..collapse_idx {
             send_key(&mut rt, Key::Down, BARE);
         }
@@ -721,7 +800,7 @@ fn tab_stops_and_every_key_on_mac_and_windows() {
             focused(&rt).as_deref(),
             Some(row_key("composer.collapsePastes").as_str())
         );
-        // Already On: → stops at On; ← turns Off; ← again stops at Off; Space toggles back On.
+        // Already On: → stops at On; ← turns Off; ← again stops at Off.
         send_key(&mut rt, Key::Right, BARE);
         assert!(setting_mutations(&mut replies).is_empty());
         send_key(&mut rt, Key::Left, BARE);
@@ -948,83 +1027,101 @@ fn failed_save_springs_control_back_and_shows_exact_error_text() {
 fn accessibility_tree_exposes_each_row_as_one_item_with_role_label_value_description_and_step_actions()
  {
     let (mut rt, mut replies) = attached_window(Platform::Mac);
-    land(
-        &mut rt,
-        settings_as(|s| {
-            s.sidebar.row_density = SidebarRowDensity::Balanced;
-            s.composer.collapse_pastes = false;
-        }),
+    let mut snapshot = SettingsSnapshot::default();
+    snapshot.settings.sidebar.row_density = SidebarRowDensity::Balanced;
+    snapshot.settings.composer.collapse_pastes = false;
+    snapshot.pinned.insert(
+        "sidebar.rowDensity".to_owned(),
+        std::path::PathBuf::from("settings.toml"),
     );
+    snapshot.pinned.insert(
+        "composer.collapsePastes".to_owned(),
+        std::path::PathBuf::from("settings.toml"),
+    );
+    // Also pin `updates.mode` to its own built-in default to verify ", pinned" is driven by pinned map.
+    snapshot.pinned.insert(
+        "updates.mode".to_owned(),
+        std::path::PathBuf::from("settings.toml"),
+    );
+    land(&mut rt, server(ManagedEvent::SettingsSnapshot(snapshot)));
     rt.update(|window, tx| window.open_settings(tx));
     rt.frame(0.0);
     let _ = asked(&mut replies);
 
-    let tree = rt.accessibility_json();
     let effective = rt.state.model.settings().clone();
 
-    for descriptor in listed_rows(SCHEMA) {
-        let choices = fixed_choices(descriptor).expect("listed setting is fixed");
-        let kind = control_kind(choices);
-        let key = row_key(descriptor.key);
-        let node =
-            a11y_node(&tree, &key).unwrap_or_else(|| panic!("missing a11y node for row {key}"));
+    for &group in &PANEL_GROUPS {
+        if group == SettingGroup::Providers {
+            continue;
+        }
+        press(&mut rt, &nav_key(group));
+        let tree = rt.accessibility_json();
+        for descriptor in group_rows(SCHEMA, group) {
+            let choices = fixed_choices(descriptor).expect("listed setting is fixed");
+            let kind = control_kind(choices);
+            let key = row_key(descriptor.key);
+            let node =
+                a11y_node(&tree, &key).unwrap_or_else(|| panic!("missing a11y node for row {key}"));
 
-        // Role matches kind of value.
-        let expected_role = match kind {
-            ControlKind::Switch { .. } => "switch",
-            ControlKind::Segments => "list-box-option",
-        };
-        assert_eq!(node["role"], expected_role, "role for {}", descriptor.key);
+            // Role matches kind of value.
+            let expected_role = match kind {
+                ControlKind::Switch { .. } => "switch",
+                ControlKind::Segments => "list-box-option",
+            };
+            assert_eq!(node["role"], expected_role, "role for {}", descriptor.key);
 
-        // Name is the Setting's label.
-        assert_eq!(
-            node["name"], descriptor.label,
-            "name for {}",
-            descriptor.key
-        );
+            // Name is the Setting's label.
+            assert_eq!(
+                node["name"], descriptor.label,
+                "name for {}",
+                descriptor.key
+            );
 
-        // Value is in words ("Detailed, 1 of 3" or "On"/"Off").
-        let current_idx = effective_choice_index(descriptor, &effective);
-        let expected_value = accessible_value(kind, choices, current_idx);
-        assert_eq!(
-            node["value"], expected_value,
-            "value for {}",
-            descriptor.key
-        );
+            // Value is in words ("Detailed, 1 of 3" or "On"/"Off").
+            let current_idx = effective_choice_index(descriptor, &effective);
+            let expected_value = accessible_value(kind, choices, current_idx);
+            assert_eq!(
+                node["value"], expected_value,
+                "value for {}",
+                descriptor.key
+            );
 
-        // Description is the Setting's own, plus "changed from default" where the dot is drawn.
-        let modified = !descriptor.holds_default(&effective);
-        let desc = node["description"].as_str().unwrap_or("");
-        assert!(
-            desc.contains(descriptor.description),
-            "description for {} should contain setting description: {desc:?}",
-            descriptor.key
-        );
-        assert_eq!(
-            desc.contains("changed from default"),
-            modified,
-            "changed from default mismatch for {}: {desc:?}",
-            descriptor.key
-        );
+            // Description is the Setting's own, plus ", pinned" where pinned in ClientModel.
+            let pinned = rt.state.model.is_pinned(descriptor.key);
+            let desc = node["description"].as_str().unwrap_or("");
+            assert!(
+                desc.contains(descriptor.description),
+                "description for {} should contain setting description: {desc:?}",
+                descriptor.key
+            );
+            assert_eq!(
+                desc.contains(", pinned"),
+                pinned,
+                "pinned description mismatch for {}: {desc:?}",
+                descriptor.key
+            );
 
-        // Increment and decrement actions are exposed for ← and →.
-        let actions = a11y_actions(node);
-        assert!(
-            actions.contains(&"increment") && actions.contains(&"decrement"),
-            "row {} should expose increment & decrement, got {actions:?}",
-            descriptor.key
-        );
+            // Increment and decrement actions are exposed for ← and →.
+            let actions = a11y_actions(node);
+            assert!(
+                actions.contains(&"increment") && actions.contains(&"decrement"),
+                "row {} should expose increment & decrement, got {actions:?}",
+                descriptor.key
+            );
 
-        // Controls drawn inside the row are hidden from the accessibility tree (no children).
-        assert!(
-            node.get("children").is_none(),
-            "row {} must be one leaf item with hidden inner controls, got {:?}",
-            descriptor.key,
-            node.get("children")
-        );
+            // Controls drawn inside the row are hidden from the accessibility tree (no children).
+            assert!(
+                node.get("children").is_none(),
+                "row {} must be one leaf item with hidden inner controls, got {:?}",
+                descriptor.key,
+                node.get("children")
+            );
+        }
     }
 
-    // Specific value checks from the acceptance criteria.
+    // Return to General for specific value & Increment/Decrement checks.
+    press(&mut rt, &nav_key(SettingGroup::General));
+    let tree = rt.accessibility_json();
     let density = a11y_node(&tree, &row_key("sidebar.rowDensity")).unwrap();
     assert_eq!(density["value"], "Balanced, 2 of 3");
     let collapse_pastes = a11y_node(&tree, &row_key("composer.collapsePastes")).unwrap();
@@ -1162,7 +1259,8 @@ fn mac_menu_opens_settings_dims_while_open_and_appearance_mode_applies_at_once()
         "all macOS app menu items should dim while settings sheet is open"
     );
 
-    // Changing `appearance.mode` to Dark applies at once once the Server answers.
+    // Switch to Appearance and change `appearance.mode` to Dark -> applies at once once the Server answers.
+    press(&mut rt, &nav_key(SettingGroup::Appearance));
     press(&mut rt, &row_segment_key("appearance.mode", 1));
     let mutations = setting_mutations(&mut replies);
     assert_eq!(mutations.len(), 1);
@@ -1240,17 +1338,18 @@ fn changing_fold_settings_from_sheet_refolds_open_transcript_behind_sheet_and_pa
     assert_eq!(element(&rt, &group_marker).expanded, Some(false));
     assert!(find(&rt, &activity_el).is_none());
 
-    // Open the settings sheet, arrow down to `transcript.groups`, and step it to Expanded.
-    let select_row = |rt: &mut Runtime<Window>, target_key: &str| {
-        let rows = listed_rows(SCHEMA);
+    // Open the settings sheet, switch to the target group, and arrow to the row.
+    let select_row = |rt: &mut Runtime<Window>, group: SettingGroup, target_key: &str| {
+        press(rt, &nav_key(group));
+        let rows = group_rows(SCHEMA, group);
         let target = rows
             .iter()
             .position(|descriptor| descriptor.key == target_key)
             .expect("setting listed in desktop settings view");
-        while rt.state.settings.selected < target {
+        while rt.state.settings.selected_row(group) < target {
             send_key(rt, Key::Down, BARE);
         }
-        while rt.state.settings.selected > target {
+        while rt.state.settings.selected_row(group) > target {
             send_key(rt, Key::Up, BARE);
         }
         settled(rt);
@@ -1258,7 +1357,7 @@ fn changing_fold_settings_from_sheet_refolds_open_transcript_behind_sheet_and_pa
 
     rt.update(|window, tx| window.open_settings(tx));
     rt.frame(0.0);
-    select_row(&mut rt, "transcript.groups");
+    select_row(&mut rt, SettingGroup::Transcript, "transcript.groups");
     send_key(&mut rt, Key::Right, BARE);
     let mutations = setting_mutations(&mut replies);
     assert_eq!(mutations.len(), 1);
@@ -1295,7 +1394,11 @@ fn changing_fold_settings_from_sheet_refolds_open_transcript_behind_sheet_and_pa
     );
 
     // Now move to `transcript.defaultFoldPosture` and step it to Expanded.
-    select_row(&mut rt, "transcript.defaultFoldPosture");
+    select_row(
+        &mut rt,
+        SettingGroup::Transcript,
+        "transcript.defaultFoldPosture",
+    );
     send_key(&mut rt, Key::Right, BARE);
     let mutations = setting_mutations(&mut replies);
     assert_eq!(mutations.len(), 1);
@@ -1351,7 +1454,7 @@ fn changing_fold_settings_from_sheet_refolds_open_transcript_behind_sheet_and_pa
                 .fold_activity(built);
         }
     });
-    select_row(&mut rt, "appearance.mode");
+    select_row(&mut rt, SettingGroup::Appearance, "appearance.mode");
     send_key(&mut rt, Key::Right, BARE);
     let mutations = setting_mutations(&mut replies);
     assert_eq!(mutations.len(), 1);
@@ -1374,4 +1477,366 @@ fn changing_fold_settings_from_sheet_refolds_open_transcript_behind_sheet_and_pa
         FoldStep::Folded,
         "changing appearance.mode leaves manual folds intact"
     );
+}
+
+#[test]
+fn monotonic_responsive_breakpoints_across_960_820_700_600_and_520_widths_and_rail_hidden_in_providers_subviews()
+ {
+    let (mut rt, mut replies) = attached_window(Platform::Mac);
+    rt.update(|window, tx| window.open_settings(tx));
+    rt.frame(0.0);
+
+    // Viewport widths that produce exact sheet widths after 2 * SHEET_MARGIN (48 pt):
+    // 960 (capped to 920), 820, 700, 600, 520.
+    let cases = [
+        (1008.0_f32, 920.0_f32, true, false), // Wide: rail + side-by-side + two-column
+        (868.0_f32, 820.0_f32, true, false),  // Wide: rail + side-by-side + two-column
+        (748.0_f32, 700.0_f32, false, false), // Medium: 44pt pill strip + side-by-side + two-column
+        (648.0_f32, 600.0_f32, false, false), // Medium: 44pt pill strip + side-by-side + two-column
+        (568.0_f32, 520.0_f32, false, true),  // Compact: 44pt pill strip + stacked + stacked
+    ];
+
+    for (viewport_w, expected_sheet_w, expect_rail, expect_stacked) in cases {
+        rt.set_viewport((viewport_w, 800.0), 2.0);
+        rt.frame(0.0);
+        rt.frame(0.0);
+
+        let sheet = rect(&rt, SETTINGS_SHEET_KEY);
+        assert!(
+            (sheet.w - expected_sheet_w).abs() < 0.5,
+            "viewport {viewport_w}: expected sheet width {expected_sheet_w}, got {}",
+            sheet.w
+        );
+
+        let rail = rect(&rt, SETTINGS_RAIL_KEY);
+        let tree = rt.accessibility_json();
+        let rail_a11y = a11y_node(&tree, SETTINGS_RAIL_KEY).expect("rail a11y node");
+        assert_eq!(rail_a11y["role"], "tab-list");
+        if expect_rail {
+            assert_eq!(
+                rail.w, RAIL_WIDTH,
+                "wide sheet {expected_sheet_w} uses 196pt rail"
+            );
+            assert_eq!(rail_a11y["orientation"], "vertical");
+        } else {
+            assert_eq!(
+                rail.h, PILL_STRIP_HEIGHT,
+                "medium/compact sheet {expected_sheet_w} uses fixed 44pt pill strip"
+            );
+            assert_eq!(rail_a11y["orientation"], "horizontal");
+        }
+
+        let label = rect(&rt, &row_label_key("updates.mode"));
+        let desc = rect(&rt, &row_description_key("updates.mode"));
+        let control = rect(&rt, &row_control_key("updates.mode"));
+        if expect_stacked {
+            assert!(
+                control.y >= desc.bottom() - 0.5,
+                "sheet {expected_sheet_w} stacks Setting controls beneath description"
+            );
+        } else {
+            assert!(
+                control.x > label.right(),
+                "sheet {expected_sheet_w} keeps Setting controls side-by-side"
+            );
+        }
+
+        // Switch to Providers and verify matching monotonic two-column (244pt list) vs stacked transition.
+        press(&mut rt, &nav_key(SettingGroup::Providers));
+        settled(&mut rt);
+        let _ = asked(&mut replies);
+        let list_pane = rect(&rt, providers::LIST_PANE_KEY);
+        let detail = rect(&rt, providers::DETAIL_KEY);
+        if expect_stacked {
+            assert!(
+                detail.y >= list_pane.bottom() - 0.5,
+                "sheet {expected_sheet_w} stacks Providers detail beneath list"
+            );
+        } else {
+            assert_eq!(
+                list_pane.w,
+                providers::LIST_PANE_WIDTH,
+                "sheet {expected_sheet_w} uses 244pt Providers list pane"
+            );
+            assert!(
+                detail.x >= list_pane.right() - 0.5,
+                "sheet {expected_sheet_w} lays Providers detail beside list"
+            );
+        }
+
+        // Return to General for next width check.
+        press(&mut rt, &nav_key(SettingGroup::General));
+        settled(&mut rt);
+    }
+
+    // Rail and pill strip hide while Providers subviews (Registry / ManualForm) are open.
+    rt.set_viewport((1280.0, 800.0), 2.0);
+    rt.frame(0.0);
+    rt.frame(0.0);
+    press(&mut rt, &nav_key(SettingGroup::Providers));
+    settled(&mut rt);
+    assert!(find(&rt, SETTINGS_RAIL_KEY).is_some());
+
+    rt.update(|window, _| {
+        window.settings.providers.subview = providers::ProvidersSubview::Registry;
+    });
+    rt.frame(0.0);
+    assert!(
+        find(&rt, SETTINGS_RAIL_KEY).is_none(),
+        "vertical rail hides during Registry subview"
+    );
+
+    rt.set_viewport((700.0, 800.0), 2.0);
+    rt.frame(0.0);
+    rt.frame(0.0);
+    assert!(
+        find(&rt, SETTINGS_RAIL_KEY).is_none(),
+        "horizontal pill strip hides during Registry subview"
+    );
+
+    rt.update(|window, _| {
+        window.settings.providers.pose_manual_form(None);
+    });
+    rt.frame(0.0);
+    assert!(
+        find(&rt, SETTINGS_RAIL_KEY).is_none(),
+        "pill strip hides during ManualForm subview"
+    );
+}
+
+#[test]
+fn category_rail_supports_selection_follows_focus_arrows_home_end_enter_ctrl_tab_and_row_memory() {
+    let (mut rt, mut replies) = attached_window(Platform::Mac);
+    rt.update(|window, tx| window.open_settings(tx));
+    rt.frame(0.0);
+    let _ = asked(&mut replies);
+
+    // Move to row 2 of General (`sidebar.initialScope`) so we can verify per-group row memory.
+    send_key(&mut rt, Key::Down, BARE);
+    send_key(&mut rt, Key::Down, BARE);
+    assert_eq!(
+        focused(&rt).as_deref(),
+        Some(row_key("sidebar.initialScope").as_str())
+    );
+    assert_eq!(rt.state.settings.selected_row(SettingGroup::General), 2);
+
+    // Focus the category rail and step via arrows with selection-follows-focus.
+    rt.update(|_, tx| tx.focus(nav_key(SettingGroup::General), true));
+    rt.frame(0.0);
+    assert_eq!(
+        focused(&rt).as_deref(),
+        Some(nav_key(SettingGroup::General).as_str())
+    );
+
+    // ↓ steps General -> Providers while keeping focus on the rail item.
+    send_key(&mut rt, Key::Down, BARE);
+    assert_eq!(rt.state.settings.group, SettingGroup::Providers);
+    assert_eq!(
+        focused(&rt).as_deref(),
+        Some(nav_key(SettingGroup::Providers).as_str())
+    );
+    let _ = asked(&mut replies);
+
+    // → also steps in vertical rail (Providers -> Appearance).
+    send_key(&mut rt, Key::Right, BARE);
+    assert_eq!(rt.state.settings.group, SettingGroup::Appearance);
+    assert_eq!(
+        focused(&rt).as_deref(),
+        Some(nav_key(SettingGroup::Appearance).as_str())
+    );
+
+    // End clamps to Experimental; ↓ wraps Experimental -> General; ↑ wraps General -> Experimental.
+    send_key(&mut rt, Key::End, BARE);
+    assert_eq!(rt.state.settings.group, SettingGroup::Experimental);
+    send_key(&mut rt, Key::Down, BARE);
+    assert_eq!(rt.state.settings.group, SettingGroup::General);
+    send_key(&mut rt, Key::Up, BARE);
+    assert_eq!(rt.state.settings.group, SettingGroup::Experimental);
+    // Home clamps to General.
+    send_key(&mut rt, Key::Home, BARE);
+    assert_eq!(rt.state.settings.group, SettingGroup::General);
+
+    // Enter on the rail steps into General's remembered row (row 2 = `sidebar.initialScope`).
+    send_key(&mut rt, Key::Enter, BARE);
+    assert_eq!(
+        focused(&rt).as_deref(),
+        Some(row_key("sidebar.initialScope").as_str())
+    );
+
+    // Ctrl+Tab cycles across PANEL_GROUPS and focuses each group's remembered row.
+    let ctrl = Mods { ctrl: true, ..BARE };
+    let ctrl_shift = Mods {
+        ctrl: true,
+        shift: true,
+        ..BARE
+    };
+    send_key(&mut rt, Key::Tab, ctrl); // General -> Providers
+    assert_eq!(rt.state.settings.group, SettingGroup::Providers);
+    send_key(&mut rt, Key::Tab, ctrl); // Providers -> Appearance
+    assert_eq!(rt.state.settings.group, SettingGroup::Appearance);
+    assert_eq!(
+        focused(&rt).as_deref(),
+        Some(row_key("appearance.mode").as_str())
+    );
+    send_key(&mut rt, Key::Tab, ctrl); // Appearance -> Transcript
+    assert_eq!(rt.state.settings.group, SettingGroup::Transcript);
+    send_key(&mut rt, Key::Down, BARE); // Remember row 1 (`transcript.groups`) on Transcript
+    assert_eq!(
+        focused(&rt).as_deref(),
+        Some(row_key("transcript.groups").as_str())
+    );
+
+    // Ctrl+Shift+Tab cycles backward: Transcript -> Appearance -> Providers -> General (restores row 2!).
+    send_key(&mut rt, Key::Tab, ctrl_shift);
+    assert_eq!(rt.state.settings.group, SettingGroup::Appearance);
+    send_key(&mut rt, Key::Tab, ctrl_shift);
+    assert_eq!(rt.state.settings.group, SettingGroup::Providers);
+    send_key(&mut rt, Key::Tab, ctrl_shift);
+    assert_eq!(rt.state.settings.group, SettingGroup::General);
+    assert_eq!(
+        focused(&rt).as_deref(),
+        Some(row_key("sidebar.initialScope").as_str())
+    );
+
+    // Clicking Transcript restores its remembered row (`transcript.groups`).
+    press(&mut rt, &nav_key(SettingGroup::Transcript));
+    assert_eq!(
+        focused(&rt).as_deref(),
+        Some(row_key("transcript.groups").as_str())
+    );
+
+    // Ctrl+Tab is suppressed inside Providers subviews and removal confirmation dialog.
+    press(&mut rt, &nav_key(SettingGroup::Providers));
+    rt.update(|window, _| {
+        window.settings.providers.subview = providers::ProvidersSubview::Registry;
+    });
+    rt.frame(0.0);
+    send_key(&mut rt, Key::Tab, ctrl);
+    assert_eq!(
+        rt.state.settings.group,
+        SettingGroup::Providers,
+        "Ctrl+Tab must be suppressed in Registry subview"
+    );
+    rt.update(|window, _| {
+        window.settings.providers.subview = providers::ProvidersSubview::Detail;
+        window.settings.providers.removal = Some(providers::RemovalDialog {
+            provider: shaman_protocol::ProviderId::new("goose"),
+            name: "Goose".to_owned(),
+            removal: shaman_client_model::provider_management::Removal {
+                kind: shaman_client_model::provider_management::RemovalKind::Remove,
+                reverts_to: None,
+            },
+            removing: None,
+            failure: None,
+        });
+    });
+    rt.frame(0.0);
+    send_key(&mut rt, Key::Tab, ctrl_shift);
+    assert_eq!(
+        rt.state.settings.group,
+        SettingGroup::Providers,
+        "Ctrl+Shift+Tab must be suppressed while removal confirmation is open"
+    );
+    rt.update(|window, _| window.settings.providers.removal = None);
+    rt.frame(0.0);
+
+    // Closing and reopening resets group to General and row memory to row 0 (`updates.mode`).
+    send_key(&mut rt, Key::Escape, BARE);
+    assert!(!rt.state.settings.is_open());
+    rt.update(|window, tx| window.open_settings(tx));
+    rt.frame(0.0);
+    assert_eq!(rt.state.settings.group, SettingGroup::General);
+    assert_eq!(
+        focused(&rt).as_deref(),
+        Some(row_key("updates.mode").as_str())
+    );
+    assert_eq!(rt.state.settings.selected_row(SettingGroup::General), 0);
+    assert_eq!(rt.state.settings.selected_row(SettingGroup::Transcript), 0);
+}
+
+#[test]
+fn pickers_stack_above_settings_in_overlay_layer_and_settings_chord_respects_open_picker() {
+    let (mut rt, _replies) = attached_window(Platform::Mac);
+    rt.update(|window, tx| window.open_settings(tx));
+    rt.frame(0.0);
+    assert!(rt.state.settings.is_open());
+
+    // Open a picker while Settings remains open (as Setting-mode ModelPicker / DirectoryBrowser do).
+    rt.update(|window, _| {
+        let _ = window.model.directory_browser_mut().open(
+            shaman_protocol::Outlook::Local,
+            crate::fixtures::workspace(),
+            shaman_client_model::directory_browser::DirectoryBrowserProvenance::FromListEditor,
+        );
+    });
+    rt.frame(0.0);
+    assert!(rt.state.settings.is_open());
+    assert!(rt.state.has_picker_open());
+
+    // Verify picker dialog renders AFTER settings-layer in DOM order (stacking visually above Settings).
+    let keys: Vec<String> = rt
+        .elements()
+        .into_iter()
+        .filter(|e| !e.exiting)
+        .filter_map(|e| e.key)
+        .collect();
+    let settings_pos = keys
+        .iter()
+        .position(|k| k == SETTINGS_LAYER_KEY)
+        .expect("settings-layer rendered");
+    let picker_pos = keys
+        .iter()
+        .position(|k| k == "directory-browser-footer")
+        .expect("directory browser dialog rendered");
+    assert!(
+        picker_pos > settings_pos,
+        "picker ({picker_pos}) must stack above settings-layer ({settings_pos})"
+    );
+
+    // ⌘, while a picker is stacked over Settings must not close Settings out from beneath the picker.
+    send_char(&mut rt, ',', primary_mods(Platform::Mac));
+    assert!(
+        rt.state.settings.is_open(),
+        "Settings must remain open beneath an open picker"
+    );
+}
+
+#[test]
+fn debug_scenes_settings_medium_narrow_and_update_card_render_cleanly() {
+    use crate::testing::pose;
+
+    let mut rt = Opening::new().open().rt;
+
+    // `settings`: wide rail + side-by-side rows + 2 pinned General rows counted in rail.
+    pose(&mut rt, "settings");
+    assert_eq!(rect(&rt, SETTINGS_SHEET_KEY).w, SHEET_MAX_WIDTH);
+    assert_eq!(rect(&rt, SETTINGS_RAIL_KEY).w, RAIL_WIDTH);
+    assert_eq!(text_of(&rt, &nav_count_key(SettingGroup::General)), "2");
+    assert!(find(&rt, &row_dot_key("sidebar.rowDensity")).is_some());
+    assert!(find(&rt, &row_reset_key("sidebar.rowDensity")).is_some());
+    assert!(find(&rt, SETTINGS_FOOT_KEY).is_none());
+
+    // `settings-medium`: ~660pt sheet + fixed 44pt pill strip + side-by-side rows.
+    pose(&mut rt, "settings-medium");
+    assert_eq!(rect(&rt, SETTINGS_SHEET_KEY).w, 660.0);
+    assert_eq!(rect(&rt, SETTINGS_RAIL_KEY).h, PILL_STRIP_HEIGHT);
+    assert!(
+        rect(&rt, &row_control_key("updates.mode")).x
+            > rect(&rt, &row_label_key("updates.mode")).right()
+    );
+
+    // `settings-narrow`: < 560pt sheet + fixed 44pt pill strip + stacked rows.
+    pose(&mut rt, "settings-narrow");
+    assert_eq!(rect(&rt, SETTINGS_SHEET_KEY).w, 520.0);
+    assert_eq!(rect(&rt, SETTINGS_RAIL_KEY).h, PILL_STRIP_HEIGHT);
+    assert!(
+        rect(&rt, &row_control_key("updates.mode")).y
+            >= rect(&rt, &row_description_key("updates.mode")).bottom() - 0.5
+    );
+
+    // `settings-update-card`: unified card with Review button and `updates.mode` as row 0.
+    pose(&mut rt, "settings-update-card");
+    assert!(find(&rt, crate::update::card::CARD_KEY).is_some());
+    assert!(find(&rt, "settings-update-review").is_some());
+    assert!(find(&rt, &row_key("updates.mode")).is_some());
 }

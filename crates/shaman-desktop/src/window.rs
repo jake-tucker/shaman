@@ -734,9 +734,9 @@ pub(crate) fn view(window: &Window, cx: &mut Cx<Window>) -> El {
             );
             crate::palette::view(window, kit, &mut layer);
             diff_sheet::view(window, &styles, &mut layer);
-            crate::pickers::view(window, kit, &mut layer);
             crate::dialogs::view(window, kit, &mut layer);
             crate::settings::view(window, kit, &mut layer);
+            crate::pickers::view(window, kit, &mut layer);
             crate::pictures::viewer::view(window, kit, cx.is_reduced_motion(), &mut layer);
             crate::update::band::popover(window, kit, &mut layer);
             crate::update::sheet_view(window, kit, &mut layer);

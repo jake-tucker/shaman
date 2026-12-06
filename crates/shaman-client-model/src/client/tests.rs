@@ -418,12 +418,21 @@ fn a_settings_snapshot_is_the_whole_truth_and_hands_back_its_diagnostics() {
     assert!(model.settings_received());
     assert_eq!(model.settings().transcript.groups, GroupPosture::Off);
     assert_eq!(model.pinned_settings(), ["transcript.groups"]);
+    assert!(model.is_pinned("transcript.groups"));
+    assert!(!model.is_pinned("appearance.mode"));
+    assert_eq!(
+        model.pinned_document("transcript.groups"),
+        Some(root().join("settings.toml").as_path())
+    );
+    assert_eq!(model.pinned_document("appearance.mode"), None);
     assert_eq!(diagnostics.len(), 1);
 
     // The next snapshot replaces the last whole, pins and all.
     model.take_settings(SettingsSnapshot::default());
     assert_ne!(model.settings().transcript.groups, GroupPosture::Off);
     assert!(model.pinned_settings().is_empty());
+    assert!(!model.is_pinned("transcript.groups"));
+    assert_eq!(model.pinned_document("transcript.groups"), None);
 }
 
 #[test]

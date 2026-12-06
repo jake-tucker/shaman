@@ -540,9 +540,9 @@ fn the_tab_bar_names_the_active_tab_and_left_and_right_switch_between_them_with_
     press(&mut application, KeyCode::Right, KeyModifiers::NONE);
     let source_control = rendered_application_buffer(&application, 80, 15);
     assert_eq!(
-        styling(&source_control, "Source Control"),
+        styling(&source_control, "Source control"),
         active,
-        "Source Control follows transcript"
+        "Source control follows transcript"
     );
 
     press(&mut application, KeyCode::Right, KeyModifiers::NONE);
@@ -550,7 +550,7 @@ fn the_tab_bar_names_the_active_tab_and_left_and_right_switch_between_them_with_
     assert_eq!(
         styling(&orchestration, "Orchestration"),
         active,
-        "Orchestration follows Source Control"
+        "Orchestration follows Source control"
     );
 
     press(&mut application, KeyCode::Right, KeyModifiers::NONE);
@@ -593,7 +593,7 @@ fn the_panel_lists_no_desktop_setting_and_every_setting_governing_the_tui_alone(
         "General",
         "Appearance",
         "Transcript",
-        "Source Control",
+        "Source control",
         "Orchestration",
         "Experimental",
     ] {
@@ -771,7 +771,7 @@ fn source_control_tab_presents_the_server_reclaim_setting_between_providers_and_
     let workspace = workspace_dir();
     let mut application = client_showing(workspace.path(), EffectiveSettings::default(), &[]);
     open_panel(&mut application);
-    click_tab(&mut application, "Source Control");
+    click_tab(&mut application, "Source control");
 
     let reclaim_row = shown(&application, "Reclaim managed worktrees");
     assert_eq!(
@@ -805,7 +805,7 @@ fn source_control_tab_offers_whether_the_landing_returns_from_a_worktree_it_crea
     let workspace = workspace_dir();
     let mut application = client_showing(workspace.path(), EffectiveSettings::default(), &[]);
     open_panel(&mut application);
-    click_tab(&mut application, "Source Control");
+    click_tab(&mut application, "Source control");
 
     let rows = rendered_application_rows(&application);
     assert!(
@@ -862,7 +862,7 @@ fn with_workspace_roots(roots: &[&str]) -> EffectiveSettings {
 /// and Enter pressed to open their list editor.
 fn open_workspace_roots_editor(application: &mut Application) {
     open_panel(application);
-    click_tab(application, "Source Control");
+    click_tab(application, "Source control");
     focus_setting(application, "workspace.roots");
     assert_eq!(
         press(application, KeyCode::Enter, KeyModifiers::NONE),
@@ -886,7 +886,7 @@ fn the_source_control_tab_presents_the_workspace_roots_beneath_reclaim_naming_no
     let workspace = workspace_dir();
     let mut application = client_showing(workspace.path(), EffectiveSettings::default(), &[]);
     open_panel(&mut application);
-    click_tab(&mut application, "Source Control");
+    click_tab(&mut application, "Source control");
 
     let rows = rendered_application_rows(&application);
     assert!(
@@ -5262,7 +5262,7 @@ fn the_pane_lists_a_list_settings_entries_one_to_a_row() {
         &["workspace.roots"],
     );
     open_panel(&mut application);
-    click_tab(&mut application, "Source Control");
+    click_tab(&mut application, "Source control");
     focus_setting(&mut application, "workspace.roots");
 
     let details = pane(&application);
@@ -5300,7 +5300,7 @@ fn the_pane_says_where_a_setting_applies_and_why_a_sidekick_may_only_read_it() {
     let workspace = workspace_dir();
     let mut application = client_showing(workspace.path(), EffectiveSettings::default(), &[]);
     open_panel(&mut application);
-    click_tab(&mut application, "Source Control");
+    click_tab(&mut application, "Source control");
     focus_setting(&mut application, "worktree.autoReclaim");
 
     let text = pane_text(&application);
@@ -6060,7 +6060,7 @@ fn a_fact_or_a_value_copies_with_its_label_whether_or_not_it_wraps() {
     settings.text_selection.copy = shaman::protocol::TextSelectionCopy::Release;
     let mut application = client_showing(workspace.path(), settings, &["workspace.roots"]);
     open_panel(&mut application);
-    click_tab(&mut application, "Source Control");
+    click_tab(&mut application, "Source control");
     focus_setting(&mut application, "worktree.autoReclaim");
 
     assert_eq!(

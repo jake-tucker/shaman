@@ -92,6 +92,7 @@ pub mod questionnaire;
 pub mod remotes;
 pub mod rename_dialog;
 pub mod session;
+pub mod settings;
 pub mod sidebar;
 pub mod status;
 pub mod subagent_picker;

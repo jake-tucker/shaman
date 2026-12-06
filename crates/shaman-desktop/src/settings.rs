@@ -1,33 +1,36 @@
-//! The desktop app's settings view: a modal sheet over a scrim with two tabs a segmented switcher in its header
-//! chooses between (spec #919, Slice G). **General** lists every Client Setting the app reads that takes fixed named
-//! values, under the schema's group headings in schema order (spec E12, seam 2), in a sheet `680 pt` wide.
-//! **Providers** widens the sheet to `900×640 pt` and manages every Provider its Server hosts ([`providers`]).
+//! The desktop app's settings view: a unified `920×680 pt` modal sheet over a scrim across all seven Setting groups
+//! (`General`, `Providers`, `Appearance`, `Transcript`, `Source control`, `Orchestration`, `Experimental`), navigated
+//! by a `196 pt` left vertical category rail that collapses monotonically at `760 pt` into a fixed `44 pt`
+//! horizontally scrollable single-row pill strip and stacks Setting rows / `Providers` master-detail below `560 pt`.
 //!
-//! The General tab is headed by the "Software update" card (`update::card`), which presents the Server Setting
-//! `updates.mode` alone. Beneath it, the tab names no Setting in this module's code: it picks rows purely by
-//! [`lists_setting`] over a `&'static [SettingDescriptor]` table (defaulting to [`SCHEMA`]), chooses each row's control
-//! purely by [`control_kind`] (a switch for a two-choice `true`/`false` Setting, a segmented control otherwise),
-//! formats values in words derived from their Config Document spelling, and applies or resets each change through the
-//! same Server administration call the TUI's settings panel makes. The card and the Providers tab change their
-//! Settings through that call too.
+//! `General` is headed by the "Software update" card (`update::card`), split visually so the summary and action button
+//! stand above the list while `updates.mode` renders through the shared Setting row component as row `0` of `General`
+//! (and is excluded from `General`'s generic rows so it never duplicates).
 //!
-//! The settings view is usable at any time once attached, every value in it being its Server's.
+//! Every non-Providers group picks rows purely by [`lists_setting`] over a `&'static [SettingDescriptor]` table
+//! (defaulting to [`SCHEMA`]), chooses each row's control purely by [`control_kind`], drives pinned indicators,
+//! `Reset`, and rail pinned counts from `ClientModel`'s retained pinned Config Document map, and applies or resets
+//! changes through the same Server administration call the TUI's settings panel makes.
 
 use std::collections::HashMap;
 
 use rune::{
-    Cursor, El, Icon, Key as RuneKey, KeyEvent, LiveRegion, ScrollSpec, TextStyle, Tx, col, el,
-    row, text,
+    Cursor, El, Icon, Key as RuneKey, KeyEvent, LiveRegion, Orientation, ScrollSpec, TextStyle, Tx,
+    col, el, row, text,
 };
 use rune_kit::{
     Button, ButtonVariant, ControlSize, IconButton, IconButtonVariant, Kit, SegmentedMetrics,
     Switch,
 };
-use shaman_client_model::chord::{Chord, Key as ModelKey};
-use shaman_client_model::commands::SemanticCommandId;
+use shaman_client_model::{
+    chord::{Chord, Key as ModelKey, Modifiers},
+    client::ClientModel,
+    commands::SemanticCommandId,
+    settings::{PANEL_GROUPS, group_descriptors, group_pinned_count, panel_group_index},
+};
 use shaman_client_runtime::RuntimeRequest;
 use shaman_protocol::{
-    ClientKind, EffectiveSettings, SettingScope,
+    ClientKind, EffectiveSettings, SettingMutation,
     settings::{SCHEMA, SettingChoice, SettingDescriptor, SettingGroup, SettingValues},
 };
 
@@ -44,21 +47,27 @@ pub(crate) mod providers;
 #[cfg(test)]
 mod tests;
 
-/// Maximum width of the settings modal sheet, in points (spec E12).
-pub(crate) const SHEET_MAX_WIDTH: f32 = 680.0;
+/// Unified maximum width of the settings modal sheet across all seven groups, in points.
+pub(crate) const SHEET_MAX_WIDTH: f32 = 920.0;
 
-/// Minimum clearance between the settings modal sheet and any window edge, in points (spec E12).
+/// Unified maximum height of the settings modal sheet across all seven groups, in points.
+pub(crate) const SHEET_MAX_HEIGHT: f32 = 680.0;
+
+/// Minimum clearance between the settings modal sheet and any window edge, in points.
 pub(crate) const SHEET_MARGIN: f32 = 24.0;
 
-/// Sheet width below which each row stacks its control beneath its label and description (spec E12).
+/// Width of the left vertical category rail on wide sheets (`>= 760 pt`), in points.
+pub(crate) const RAIL_WIDTH: f32 = 196.0;
+
+/// Sheet width below which the left category rail collapses into a fixed `44 pt` horizontal pill strip.
+pub(crate) const RAIL_BREAKPOINT: f32 = 760.0;
+
+/// Fixed height of the horizontally scrollable single-row pill strip below `760 pt`, in points.
+pub(crate) const PILL_STRIP_HEIGHT: f32 = 44.0;
+
+/// Sheet width below which each Setting row stacks its control beneath its label and description (and `Providers`
+/// stacks its master-detail panes).
 pub(crate) const STACK_THRESHOLD: f32 = 560.0;
-
-/// Maximum height of the settings modal sheet, in points, capped further by the window's own height minus margins.
-const SHEET_MAX_HEIGHT: f32 = 680.0;
-
-/// Foot note shown at the bottom of the settings view: what it does not change (spec #919, G1).
-pub(crate) const FOOT_NOTE: &str =
-    "Serving, workspace roots, and derivation settings are changed in the TUI.";
 
 /// Row error shown when saving or resetting a Setting fails (spec E12).
 pub(crate) const SAVE_FAILED_MESSAGE: &str = "Couldn't save. Shaman's server isn't answering.";
@@ -71,51 +80,15 @@ pub(crate) const SETTINGS_SHEET_KEY: &str = "settings-sheet";
 pub(crate) const SETTINGS_HEADER_KEY: &str = "settings-header";
 pub(crate) const SETTINGS_TITLE_KEY: &str = "settings-title";
 pub(crate) const SETTINGS_CLOSE_KEY: &str = "settings-close";
+pub(crate) const SETTINGS_RAIL_KEY: &str = "settings-rail";
 pub(crate) const SETTINGS_LIST_KEY: &str = "settings-list";
 pub(crate) const SETTINGS_ROWS_KEY: &str = "settings-rows";
 pub(crate) const SETTINGS_FOOT_KEY: &str = "settings-foot";
-pub(crate) const SETTINGS_TABS_KEY: &str = "settings-tabs";
 pub(crate) const SETTINGS_BACK_KEY: &str = "settings-back";
-pub(crate) const SETTINGS_FOOT_NOTE_KEY: &str = "settings-foot-note";
 
-/// The sheet's header height on both tabs, and its footer's on the Providers tab: fixed, so the Providers tab's body
-/// between them has a height of its own to bound its scroll viewports by.
+/// Fixed heights of the sheet's header and the Providers footer, in points.
 pub(crate) const HEADER_HEIGHT: f32 = 52.0;
 pub(crate) const FOOTER_HEIGHT: f32 = 48.0;
-
-/// The width of the header's tab switcher.
-const TABS_WIDTH: f32 = 210.0;
-
-/// The tabs of the settings view, in the order its switcher shows them.
-#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
-pub(crate) enum SettingsTab {
-    #[default]
-    General,
-    Providers,
-}
-
-impl SettingsTab {
-    pub(crate) const ALL: [Self; 2] = [Self::General, Self::Providers];
-
-    pub(crate) const fn label(self) -> &'static str {
-        match self {
-            Self::General => "General",
-            Self::Providers => "Providers",
-        }
-    }
-
-    fn index(self) -> usize {
-        Self::ALL.iter().position(|tab| *tab == self).unwrap_or(0)
-    }
-}
-
-/// Element key for a tab's segment in the header's switcher.
-pub(crate) fn tab_key(tab: SettingsTab) -> &'static str {
-    match tab {
-        SettingsTab::General => "settings-tab-general",
-        SettingsTab::Providers => "settings-tab-providers",
-    }
-}
 
 /// The Sidebar foot's gear icon, drawn with 1pt strokes matching Rune's built-in shell icons.
 pub(crate) static GEAR_ICON: Icon = Icon {
@@ -124,7 +97,17 @@ pub(crate) static GEAR_ICON: Icon = Icon {
     body: r#"<circle cx="8" cy="8" r="2.25" stroke="currentColor" stroke-width="1" fill="none"/><circle cx="8" cy="8" r="4.75" stroke="currentColor" stroke-width="1" fill="none"/><path d="M8 1.75v1.5M8 12.75v1.5M1.75 8h1.5M12.75 8h1.5M3.58 3.58l1.06 1.06M11.36 11.36l1.06 1.06M12.42 3.58l-1.06 1.06M4.64 11.36l-1.06 1.06" stroke="currentColor" stroke-width="1" stroke-linecap="round"/>"#,
 };
 
-/// Element key for a group heading in the settings list.
+/// Element key for a group's rail item or narrow pill.
+pub(crate) fn nav_key(group: SettingGroup) -> String {
+    format!("settings-nav-{}", group.name())
+}
+
+/// Element key for a group's pinned count badge in the rail or narrow pill strip.
+pub(crate) fn nav_count_key(group: SettingGroup) -> String {
+    format!("settings-nav-count-{}", group.name())
+}
+
+/// Element key for a group heading in the settings content area.
 pub(crate) fn group_key(group: SettingGroup) -> String {
     format!("settings-group-{}", group.name())
 }
@@ -134,7 +117,7 @@ pub(crate) fn row_key(setting_key: &str) -> String {
     format!("settings-row-{setting_key}")
 }
 
-/// Element key for the modified-from-default dot before a row's label.
+/// Element key for the pinned indicator dot before a row's label.
 pub(crate) fn row_dot_key(setting_key: &str) -> String {
     format!("settings-dot-{setting_key}")
 }
@@ -164,7 +147,7 @@ pub(crate) fn row_segment_key(setting_key: &str, choice_index: usize) -> String 
     format!("settings-segment-{setting_key}-{choice_index}")
 }
 
-/// Element key for a modified row's "Reset" pointer press target.
+/// Element key for a pinned row's "Reset" pointer press target.
 pub(crate) fn row_reset_key(setting_key: &str) -> String {
     format!("settings-reset-{setting_key}")
 }
@@ -174,7 +157,7 @@ pub(crate) fn row_error_key(setting_key: &str) -> String {
     format!("settings-error-{setting_key}")
 }
 
-/// The kind of control a listed Setting takes, derived solely from its choices.
+/// The kind of control a listed Fixed Setting takes, derived solely from its choices.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum ControlKind {
     /// A boolean toggle: exactly two choices spelled `"true"` and `"false"` (in either order).
@@ -183,11 +166,10 @@ pub(crate) enum ControlKind {
     Segments,
 }
 
-/// Whether `descriptor` is listed in the desktop app's minimal settings view: a Client Setting governing the desktop
-/// app whose accepted values are a non-empty fixed set of named choices.
+/// Whether `descriptor` is listed as a Fixed Setting in the desktop app's settings view: any Client or Server Setting
+/// offered to `ClientKind::Desktop` whose accepted values are a non-empty fixed set of named choices.
 pub(crate) fn lists_setting(descriptor: &SettingDescriptor) -> bool {
-    matches!(descriptor.scope, SettingScope::Client { .. })
-        && descriptor.scope.offered_to(ClientKind::Desktop)
+    descriptor.scope.offered_to(ClientKind::Desktop)
         && matches!(descriptor.values, SettingValues::Fixed(choices) if !choices.is_empty())
 }
 
@@ -242,47 +224,66 @@ pub(crate) fn choice_words(choice: &SettingChoice) -> String {
     }
 }
 
-/// The heading for `group` in plain sentence-cased words (`"Appearance"`, `"General"`, `"Transcript"`,
-/// `"Source control"`, etc.).
-pub(crate) fn group_heading(group: SettingGroup) -> String {
-    words_from_spelling(group.name())
-}
-
-/// Every listed row of `schema`, grouped under non-empty groups in `SettingGroup::ALL` order, with rows inside each
-/// group kept in `schema`'s order and tagged with their flat index `0..N`.
-pub(crate) fn grouped_rows(
+/// Returns the `updates.mode` descriptor when `schema` declares it in `SettingGroup::General`.
+fn software_update_mode_in(
     schema: &'static [SettingDescriptor],
-) -> Vec<(SettingGroup, Vec<(usize, &'static SettingDescriptor)>)> {
-    let mut groups = Vec::new();
-    let mut flat_index = 0usize;
-    for group in SettingGroup::ALL {
-        let mut entries = Vec::new();
-        for descriptor in schema {
-            if descriptor.group == group && lists_setting(descriptor) {
-                entries.push((flat_index, descriptor));
-                flat_index += 1;
-            }
-        }
-        if !entries.is_empty() {
-            groups.push((group, entries));
-        }
-    }
-    groups
+) -> Option<&'static SettingDescriptor> {
+    let mode_key = crate::update::card::mode_descriptor().key;
+    schema
+        .iter()
+        .find(|d| d.group == SettingGroup::General && d.key == mode_key && lists_setting(d))
 }
 
-/// Every listed row of `schema` in flat top-to-bottom display order (matching [`grouped_rows`]).
-pub(crate) fn listed_rows(schema: &'static [SettingDescriptor]) -> Vec<&'static SettingDescriptor> {
-    grouped_rows(schema)
+/// Every listed row of `schema` belonging to `group` in top-to-bottom display order.
+///
+/// On `General`, `updates.mode` stands as row `0` (rendered visually inside the bottom half of the Software update
+/// card) and is excluded from the generic rows beneath it so it never duplicates. `Providers` is rendered by
+/// [`providers`] rather than as a flat list of rows.
+pub(crate) fn group_rows(
+    schema: &'static [SettingDescriptor],
+    group: SettingGroup,
+) -> Vec<&'static SettingDescriptor> {
+    if group == SettingGroup::Providers {
+        return Vec::new();
+    }
+    let mode_key = crate::update::card::mode_descriptor().key;
+    if group == SettingGroup::General {
+        let mut rows = Vec::new();
+        if let Some(mode) = software_update_mode_in(schema) {
+            rows.push(mode);
+        }
+        rows.extend(
+            group_descriptors(
+                schema,
+                SettingGroup::General,
+                ClientKind::Desktop,
+                &[mode_key],
+            )
+            .into_iter()
+            .filter(|d| lists_setting(d)),
+        );
+        return rows;
+    }
+    group_descriptors(schema, group, ClientKind::Desktop, &[])
         .into_iter()
-        .flat_map(|(_, entries)| entries.into_iter().map(|(_, descriptor)| descriptor))
+        .filter(|d| lists_setting(d))
         .collect()
 }
 
+/// What an optimistic in-flight Setting mutation is asking the Server to do.
+#[derive(Clone, Debug, PartialEq)]
+pub(crate) enum PendingIntent {
+    /// Pin the Setting to a Fixed choice or Open value.
+    Pin(SettingMutation),
+    /// Remove the Setting's pin so its built-in default resumes.
+    Reset,
+}
+
 /// An optimistic in-flight Setting mutation awaiting the Server's answer.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-struct PendingEdit {
-    request_id: u64,
-    choice_index: usize,
+#[derive(Clone, Debug, PartialEq)]
+pub(crate) struct PendingEdit {
+    pub(crate) request_id: u64,
+    pub(crate) intent: PendingIntent,
 }
 
 /// State held on [`Window`] for the desktop app's settings view.
@@ -290,17 +291,19 @@ struct PendingEdit {
 pub(crate) struct SettingsView {
     open: bool,
     schema: &'static [SettingDescriptor],
-    /// The tab on show.
-    pub(crate) tab: SettingsTab,
-    /// What the Providers tab holds.
+    /// The Setting group on show.
+    pub(crate) group: SettingGroup,
+    /// What the Providers group holds.
     pub(crate) providers: providers::ProvidersView,
-    pub(crate) selected: usize,
+    /// Per-group selected row index while the sheet stays open (reset to `0` on close/reopen).
+    selected_by_group: [usize; PANEL_GROUPS.len()],
     next_request_id: u64,
     pending: HashMap<&'static str, PendingEdit>,
     errors: HashMap<&'static str, &'static str>,
-    /// Debug/test scene override forcing the narrow (`< 560` pt) stacked layout at default snapshot size.
+    /// Debug/test scene override forcing a specific sheet width (e.g. `660.0` medium, `520.0` narrow) at default
+    /// snapshot size.
     #[cfg(any(debug_assertions, test))]
-    pub(crate) narrow_preview: bool,
+    pub(crate) preview_width: Option<f32>,
 }
 
 impl Default for SettingsView {
@@ -308,14 +311,14 @@ impl Default for SettingsView {
         Self {
             open: false,
             schema: SCHEMA,
-            tab: SettingsTab::General,
+            group: SettingGroup::General,
             providers: providers::ProvidersView::default(),
-            selected: 0,
+            selected_by_group: [0; PANEL_GROUPS.len()],
             next_request_id: 1,
             pending: HashMap::new(),
             errors: HashMap::new(),
             #[cfg(any(debug_assertions, test))]
-            narrow_preview: false,
+            preview_width: None,
         }
     }
 }
@@ -326,11 +329,26 @@ impl SettingsView {
         self.open
     }
 
+    /// The remembered selected row index for `group`.
+    pub(crate) fn selected_row(&self, group: SettingGroup) -> usize {
+        self.selected_by_group[panel_group_index(group)]
+    }
+
+    /// Updates the remembered selected row index for `group`.
+    pub(crate) fn set_selected_row(&mut self, group: SettingGroup, index: usize) {
+        self.selected_by_group[panel_group_index(group)] = index;
+    }
+
+    fn reset_navigation(&mut self) {
+        self.group = SettingGroup::General;
+        self.selected_by_group = [0; PANEL_GROUPS.len()];
+    }
+
     /// Replaces the schema table the view lists from, for tests verifying schema-driven row and control selection.
     #[cfg(test)]
     pub(crate) fn set_schema(&mut self, schema: &'static [SettingDescriptor]) {
         self.schema = schema;
-        self.selected = 0;
+        self.reset_navigation();
         self.pending.clear();
         self.errors.clear();
     }
@@ -339,12 +357,11 @@ impl SettingsView {
     #[cfg(any(debug_assertions, test))]
     pub(crate) fn pose_open(&mut self) {
         self.open = true;
-        self.tab = SettingsTab::General;
-        self.selected = 0;
+        self.reset_navigation();
         self.errors.clear();
     }
 
-    /// Opens the settings sheet on its Providers tab for a debug scene, as though `inventory` had been read.
+    /// Opens the settings sheet on its Providers group for a debug scene, as though `inventory` had been read.
     #[cfg(any(debug_assertions, test))]
     pub(crate) fn pose_providers(
         &mut self,
@@ -352,13 +369,14 @@ impl SettingsView {
         selected: Option<&str>,
     ) {
         self.pose_open();
-        self.tab = SettingsTab::Providers;
+        self.group = SettingGroup::Providers;
         self.providers.pose(inventory, selected);
     }
 
     /// Closes the settings sheet without touching focus (used when a notification press dismisses all overlays).
     pub(crate) fn close(&mut self) {
         self.open = false;
+        self.reset_navigation();
         self.errors.clear();
         self.providers.shut();
     }
@@ -374,19 +392,33 @@ impl SettingsView {
     /// Server).
     pub(crate) fn close_and_clear(&mut self) {
         self.open = false;
+        self.reset_navigation();
         self.pending.clear();
         self.errors.clear();
         self.providers.clear_transient();
     }
 
-    /// Drops any optimistic pending edit whose target choice now matches the authoritative `settings` snapshot.
-    pub(crate) fn reconcile_settings(&mut self, settings: &EffectiveSettings) {
+    /// Drops any optimistic pending edit whose target value and pin status now match the authoritative `settings`
+    /// snapshot and `is_pinned` predicate.
+    pub(crate) fn reconcile_settings(
+        &mut self,
+        settings: &EffectiveSettings,
+        is_pinned: impl Fn(&str) -> bool,
+    ) {
         let schema = self.schema;
         self.pending.retain(|key, pending| {
             let Some(descriptor) = schema.iter().find(|d| d.key == *key) else {
                 return false;
             };
-            effective_choice_index(descriptor, settings) != Some(pending.choice_index)
+            let settled = match &pending.intent {
+                PendingIntent::Pin(target) => {
+                    descriptor.in_force(settings) == *target && is_pinned(descriptor.key)
+                }
+                PendingIntent::Reset => {
+                    descriptor.holds_default(settings) && !is_pinned(descriptor.key)
+                }
+            };
+            !settled
         });
     }
 
@@ -427,36 +459,74 @@ impl SettingsView {
         id
     }
 
-    /// The choice index currently displayed for `descriptor` (optimistic pending value, else authoritative snapshot).
+    /// The displayed mutation representing the value in force for `descriptor` (optimistic pending edit, else
+    /// authoritative snapshot).
+    pub(crate) fn displayed_mutation(
+        &self,
+        descriptor: &SettingDescriptor,
+        settings: &EffectiveSettings,
+    ) -> SettingMutation {
+        match self.pending.get(descriptor.key).map(|p| &p.intent) {
+            Some(PendingIntent::Pin(mutation)) => mutation.clone(),
+            Some(PendingIntent::Reset) => descriptor.built_in_default(),
+            None => descriptor.in_force(settings),
+        }
+    }
+
+    /// Whether `descriptor`'s currently displayed value differs from its built-in default.
+    pub(crate) fn row_differs_from_default(
+        &self,
+        descriptor: &SettingDescriptor,
+        settings: &EffectiveSettings,
+    ) -> bool {
+        self.displayed_mutation(descriptor, settings) != descriptor.built_in_default()
+    }
+
+    /// The named choice index currently displayed for `descriptor` (optimistic pending value, else authoritative
+    /// snapshot).
     pub(crate) fn displayed_choice_index(
         &self,
         descriptor: &SettingDescriptor,
         settings: &EffectiveSettings,
     ) -> Option<usize> {
+        let named = descriptor.values.named();
         if let Some(pending) = self.pending.get(descriptor.key) {
-            return Some(pending.choice_index);
+            return match &pending.intent {
+                PendingIntent::Pin(target) => {
+                    named.iter().position(|choice| choice.mutation() == *target)
+                }
+                PendingIntent::Reset => descriptor
+                    .default_choice()
+                    .and_then(|default| named.iter().position(|c| c.value == default.value)),
+            };
         }
         effective_choice_index(descriptor, settings)
     }
 
-    /// Why the Server refused the last change to the Setting keyed `key`, where it did.
-    pub(crate) fn error_of(&self, key: &str) -> Option<&'static str> {
-        self.errors.get(key).copied()
+    /// Whether `key` is currently pinned in a Config Document, reconciled with any optimistic in-flight edit
+    /// (including when pinned to its own built-in default).
+    pub(crate) fn row_is_pinned(&self, key: &str, model: &ClientModel) -> bool {
+        match self.pending.get(key).map(|p| &p.intent) {
+            Some(PendingIntent::Pin(_)) => true,
+            Some(PendingIntent::Reset) => false,
+            None => model.is_pinned(key),
+        }
     }
 
-    /// Whether `descriptor`'s currently displayed value differs from its built-in default.
-    fn row_differs_from_default(
-        &self,
-        descriptor: &SettingDescriptor,
-        settings: &EffectiveSettings,
-    ) -> bool {
-        if let Some(pending) = self.pending.get(descriptor.key)
-            && let Some(choices) = fixed_choices(descriptor)
-            && let Some(choice) = choices.get(pending.choice_index)
-        {
-            return choice.mutation() != descriptor.built_in_default();
+    /// Every Setting key currently pinned in `model`, reconciled with any optimistic in-flight edits.
+    fn effective_pinned_keys<'a>(&'a self, model: &'a ClientModel) -> Vec<&'a str> {
+        let mut keys: Vec<&'a str> = model
+            .pinned_settings()
+            .iter()
+            .map(String::as_str)
+            .filter(|key| self.row_is_pinned(key, model))
+            .collect();
+        for (&key, pending) in &self.pending {
+            if matches!(pending.intent, PendingIntent::Pin(_)) {
+                keys.push(key);
+            }
         }
-        !descriptor.holds_default(settings)
+        keys
     }
 }
 
@@ -464,21 +534,19 @@ fn effective_choice_index(
     descriptor: &SettingDescriptor,
     settings: &EffectiveSettings,
 ) -> Option<usize> {
-    let choices = fixed_choices(descriptor)?;
+    let named = descriptor.values.named();
     let current = descriptor.effective(settings)?;
-    choices
+    named
         .iter()
         .position(|choice| choice.value == current.value)
 }
 
 fn default_choice_index(descriptor: &SettingDescriptor) -> usize {
-    let Some(choices) = fixed_choices(descriptor) else {
-        return 0;
-    };
+    let named = descriptor.values.named();
     descriptor
         .default_choice()
         .and_then(|default| {
-            choices
+            named
                 .iter()
                 .position(|choice| choice.value == default.value)
         })
@@ -509,11 +577,10 @@ fn accessible_value(
     }
 }
 
-/// Accessible description for a row: the Setting's own description, plus `"changed from default"` where the dot is
-/// drawn.
-fn accessible_description(descriptor: &SettingDescriptor, modified: bool) -> String {
-    if modified {
-        format!("{}, changed from default", descriptor.description)
+/// Accessible description for a row: the Setting's own description, plus `", pinned"` where pinned.
+fn accessible_description(descriptor: &SettingDescriptor, pinned: bool) -> String {
+    if pinned {
+        format!("{}, pinned", descriptor.description)
     } else {
         descriptor.description.to_owned()
     }
@@ -535,90 +602,137 @@ impl Window {
         self.composer.focused = false;
         self.sidebar.search.focused = false;
         self.settings.open = true;
-        self.settings.tab = SettingsTab::General;
-        self.settings.selected = 0;
+        self.settings.reset_navigation();
         self.settings.errors.clear();
         self.settings.providers.shut();
         self.synced_surface = None;
-        let focus_target = listed_rows(self.settings.schema)
+        let focus_target = group_rows(self.settings.schema, SettingGroup::General)
             .first()
             .map(|descriptor| row_key(descriptor.key))
             .unwrap_or_else(|| SETTINGS_CLOSE_KEY.to_owned());
         tx.focus_when_shown(focus_target, false);
     }
 
-    /// Shuts the settings view and returns keyboard focus to the main view's foot.
+    /// Shuts the settings view, resets per-group row memory, and returns keyboard focus to the main view's foot.
     pub(crate) fn close_settings(&mut self, tx: &mut Tx) {
         if !self.settings.open {
             return;
         }
         self.settings.open = false;
+        self.settings.reset_navigation();
         self.settings.errors.clear();
         self.settings.providers.shut();
         self.focus_main_foot(tx);
     }
 
-    /// Shows `tab`, reading the Providers afresh as their tab shows, and moves the keys to its list.
-    pub(crate) fn show_settings_tab(&mut self, tab: SettingsTab, tx: &mut Tx) {
-        if !self.settings.open {
+    /// Whether a Providers subview (`Registry` or `ManualForm`) is currently open, hiding the category rail and
+    /// suppressing group cycling.
+    fn in_providers_subview(&self) -> bool {
+        self.settings.group == SettingGroup::Providers
+            && self.settings.providers.subview != providers::ProvidersSubview::Detail
+    }
+
+    /// Whether group cycling (`Ctrl+Tab` / `Ctrl+Shift+Tab`) is suppressed by a Providers subview or removal dialog.
+    fn group_cycling_suppressed(&self) -> bool {
+        self.in_providers_subview()
+            || (self.settings.group == SettingGroup::Providers
+                && self.settings.providers.removal.is_some())
+    }
+
+    /// Switches the displayed group from a rail/pill focus change without moving focus out of the rail.
+    fn select_settings_group_from_rail(&mut self, group: SettingGroup) {
+        if !self.settings.open || self.group_cycling_suppressed() {
             return;
         }
-        let was = self.settings.tab;
-        self.settings.tab = tab;
+        let was = self.settings.group;
+        self.settings.group = group;
         self.settings.providers.leave_subview();
-        match tab {
-            SettingsTab::General => {
-                let target = listed_rows(self.settings.schema)
-                    .get(self.settings.selected)
-                    .map(|descriptor| row_key(descriptor.key))
-                    .unwrap_or_else(|| SETTINGS_CLOSE_KEY.to_owned());
-                if was != tab {
-                    tx.focus_when_shown(target, false);
-                }
-            }
-            SettingsTab::Providers => {
-                if was != tab {
-                    self.read_providers();
-                    self.focus_providers_list(tx);
-                }
-            }
+        if was != SettingGroup::Providers && group == SettingGroup::Providers {
+            self.read_providers();
         }
     }
 
-    /// Answers the settings view's semantic commands of its own: the tab before or after the one on show, wrapping,
-    /// and the Providers tab's. Answers whether `command` did anything.
+    /// Moves keyboard focus to `group` inside the category rail/pill strip (selection-follows-focus).
+    fn focus_rail_group(&mut self, group: SettingGroup, tx: &mut Tx) {
+        self.select_settings_group_from_rail(group);
+        let key = nav_key(group);
+        tx.focus(key.clone(), true);
+        tx.scroll_into_view_in(SETTINGS_RAIL_KEY, key);
+    }
+
+    /// Moves keyboard focus into the currently shown group's content pane (its remembered row, or the Providers list).
+    fn focus_active_group_content(&mut self, show_ring: bool, tx: &mut Tx) {
+        if self.settings.group == SettingGroup::Providers {
+            self.focus_providers_list(tx);
+            return;
+        }
+        let rows = group_rows(self.settings.schema, self.settings.group);
+        let idx = self.settings.selected_row(self.settings.group);
+        let target = rows
+            .get(idx)
+            .or_else(|| rows.first())
+            .map(|descriptor| row_key(descriptor.key))
+            .unwrap_or_else(|| SETTINGS_CLOSE_KEY.to_owned());
+        tx.focus_when_shown(target.clone(), show_ring);
+        tx.scroll_into_view_in(SETTINGS_LIST_KEY, target);
+    }
+
+    /// Shows `group`, scrolls its rail/pill item into view, reads Providers afresh when entering `Providers`, and
+    /// moves focus into the newly shown group's remembered row (or Providers list).
+    pub(crate) fn show_settings_group(
+        &mut self,
+        group: SettingGroup,
+        show_ring: bool,
+        tx: &mut Tx,
+    ) {
+        if !self.settings.open || self.group_cycling_suppressed() {
+            return;
+        }
+        self.select_settings_group_from_rail(group);
+        tx.scroll_into_view_in(SETTINGS_RAIL_KEY, nav_key(group));
+        self.focus_active_group_content(show_ring, tx);
+    }
+
+    /// Answers the settings view's semantic commands of its own: cycling groups (`SettingsTabNext` /
+    /// `SettingsTabPrevious`, wrapping across all 7 `PANEL_GROUPS` and suppressed inside Providers subviews or removal
+    /// confirmation) and the Providers group's commands. Answers whether `command` did anything.
     pub(crate) fn run_settings_command(&mut self, command: SemanticCommandId, tx: &mut Tx) -> bool {
         let step = match command {
-            SemanticCommandId::SettingsTabPrevious => SettingsTab::ALL.len() - 1,
+            SemanticCommandId::SettingsTabPrevious => PANEL_GROUPS.len() - 1,
             SemanticCommandId::SettingsTabNext => 1,
             _ => return self.run_providers_command(command, tx),
         };
-        let next = SettingsTab::ALL[(self.settings.tab.index() + step) % SettingsTab::ALL.len()];
-        self.show_settings_tab(next, tx);
-        tx.focus_when_shown(tab_key(next), true);
+        if !self.settings.open || self.group_cycling_suppressed() {
+            return false;
+        }
+        let current = panel_group_index(self.settings.group);
+        let next = PANEL_GROUPS[(current + step) % PANEL_GROUPS.len()];
+        self.show_settings_group(next, true, tx);
         true
     }
 
-    /// Moves the settings list selection to `row_index`, focuses that row, and keeps it in view.
+    /// Moves the active group's selection to `row_index`, focuses that row, and keeps it in view.
     fn focus_setting_row(&mut self, row_index: usize, show_ring: bool, tx: &mut Tx) {
-        let rows = listed_rows(self.settings.schema);
+        let group = self.settings.group;
+        let rows = group_rows(self.settings.schema, group);
         if rows.is_empty() {
             return;
         }
         let clamped = row_index.min(rows.len() - 1);
-        self.settings.selected = clamped;
+        self.settings.set_selected_row(group, clamped);
         let key = row_key(rows[clamped].key);
         tx.focus(key.clone(), show_ring);
         tx.scroll_into_view_in(SETTINGS_LIST_KEY, key);
     }
 
-    /// Steps the highlighted row by `step` (`↑`/`↓`, or `⌃P`/`⌃N` on macOS), clamping at either end.
+    /// Steps the highlighted row in the active group by `step` (`↑`/`↓`, or `⌃P`/`⌃N` on macOS), clamping at ends.
     fn move_setting_row(&mut self, step: ListStep, tx: &mut Tx) {
-        let rows = listed_rows(self.settings.schema);
+        let group = self.settings.group;
+        let rows = group_rows(self.settings.schema, group);
         if rows.is_empty() {
             return;
         }
-        let current = self.settings.selected.min(rows.len() - 1);
+        let current = self.settings.selected_row(group).min(rows.len() - 1);
         let next = match step {
             ListStep::Previous => current.saturating_sub(1),
             ListStep::Next => (current + 1).min(rows.len() - 1),
@@ -626,13 +740,36 @@ impl Window {
         self.focus_setting_row(next, true, tx);
     }
 
-    /// Picks `choice_index` for the Setting at `row_index`, updating optimistically and asking the Server to pin it.
+    /// Picks `choice_index` for the Setting at `row_index` in the active group, updating optimistically and asking the
+    /// Server to pin it.
     fn apply_setting_choice(&mut self, row_index: usize, choice_index: usize) {
-        let rows = listed_rows(self.settings.schema);
+        let rows = group_rows(self.settings.schema, self.settings.group);
         let Some(&descriptor) = rows.get(row_index) else {
             return;
         };
         self.apply_descriptor_choice(descriptor, choice_index);
+    }
+
+    /// Optimistically applies an arbitrary `mutation` (Fixed choice or Open value) for `descriptor` and sends it to
+    /// the Server.
+    pub(crate) fn apply_descriptor_mutation(
+        &mut self,
+        descriptor: &'static SettingDescriptor,
+        mutation: SettingMutation,
+    ) {
+        let request_id = self.settings.take_request_id();
+        self.settings.errors.remove(descriptor.key);
+        self.settings.pending.insert(
+            descriptor.key,
+            PendingEdit {
+                request_id,
+                intent: PendingIntent::Pin(mutation.clone()),
+            },
+        );
+        self.reply(vec![Ask::Runtime(RuntimeRequest::MutateSetting {
+            request_id,
+            mutation: Box::new(mutation),
+        })]);
     }
 
     /// Picks `choice_index` for `descriptor`, updating optimistically and asking the Server to pin it.
@@ -655,28 +792,16 @@ impl Window {
         {
             return;
         }
-        let request_id = self.settings.take_request_id();
-        self.settings.errors.remove(descriptor.key);
-        self.settings.pending.insert(
-            descriptor.key,
-            PendingEdit {
-                request_id,
-                choice_index,
-            },
-        );
-        self.reply(vec![Ask::Runtime(RuntimeRequest::MutateSetting {
-            request_id,
-            mutation: Box::new(choice.mutation()),
-        })]);
+        self.apply_descriptor_mutation(descriptor, choice.mutation());
     }
 
-    /// Steps the value of the Setting at `row_index` by `delta` (`←` / `→` or screen-reader Decrement / Increment),
-    /// stopping at either end without wrapping.
+    /// Steps the value of the Setting at `row_index` in the active group by `delta` (`←` / `→` or screen-reader
+    /// Decrement / Increment), stopping at either end without wrapping.
     pub(crate) fn step_setting_value(&mut self, row_index: usize, delta: i32) {
         if delta == 0 {
             return;
         }
-        let rows = listed_rows(self.settings.schema);
+        let rows = group_rows(self.settings.schema, self.settings.group);
         let Some(&descriptor) = rows.get(row_index) else {
             return;
         };
@@ -721,10 +846,10 @@ impl Window {
         self.apply_setting_choice(row_index, target);
     }
 
-    /// Advances the Setting at `row_index` to its next value round (wrapping past the last), as `Space` and clicking a
-    /// switch do.
+    /// Advances the Setting at `row_index` in the active group to its next value round (wrapping past the last), as
+    /// `Space` and clicking a switch do.
     fn cycle_setting_value(&mut self, row_index: usize) {
-        let rows = listed_rows(self.settings.schema);
+        let rows = group_rows(self.settings.schema, self.settings.group);
         let Some(&descriptor) = rows.get(row_index) else {
             return;
         };
@@ -752,10 +877,10 @@ impl Window {
         self.apply_setting_choice(row_index, target);
     }
 
-    /// Removes the pin on the Setting at `row_index` (`⌘D` / `Ctrl+D` or `"Reset"`), sending `descriptor.reset` to the
-    /// Server so its built-in default resumes.
+    /// Removes the pin on the Setting at `row_index` in the active group (`⌘D` / `Ctrl+D` or `"Reset"`), sending
+    /// `descriptor.reset` to the Server so its built-in default resumes.
     fn reset_setting(&mut self, row_index: usize) {
-        let rows = listed_rows(self.settings.schema);
+        let rows = group_rows(self.settings.schema, self.settings.group);
         let Some(&descriptor) = rows.get(row_index) else {
             return;
         };
@@ -764,14 +889,13 @@ impl Window {
 
     /// Removes the pin on `descriptor`, sending its reset to the Server so its built-in default resumes.
     pub(crate) fn reset_descriptor(&mut self, descriptor: &'static SettingDescriptor) {
-        let default_index = default_choice_index(descriptor);
         let request_id = self.settings.take_request_id();
         self.settings.errors.remove(descriptor.key);
         self.settings.pending.insert(
             descriptor.key,
             PendingEdit {
                 request_id,
-                choice_index: default_index,
+                intent: PendingIntent::Reset,
             },
         );
         self.reply(vec![Ask::Runtime(RuntimeRequest::MutateSetting {
@@ -788,8 +912,9 @@ impl Window {
     }
 }
 
-/// Sheet-level key preview: `Esc` and `⌘,` / `Ctrl+,` shut the sheet, `Return` does nothing, and `Tab` / `Shift+Tab`
-/// pass through to Rune's modal focus trap (keeping the list and close button as the only two Tab stops).
+/// Sheet-level key preview: `Esc` and `⌘,` / `Ctrl+,` shut the sheet, `Ctrl+Tab` / `Ctrl+Shift+Tab` cycle groups
+/// across `PANEL_GROUPS` (suppressed in Providers subviews and removal confirmation), `Return` enters content from the
+/// category rail and otherwise does nothing, and bare `Tab` / `Shift+Tab` pass through to Rune's modal focus trap.
 fn sheet_key_preview(window: &mut Window, ev: &KeyEvent, tx: &mut Tx) -> bool {
     if ev.key == RuneKey::Escape && bare(ev.mods) {
         if !tx.key_repeat()
@@ -805,23 +930,91 @@ fn sheet_key_preview(window: &mut Window, ev: &KeyEvent, tx: &mut Tx) -> bool {
         }
         return true;
     }
+    if matches_chord(
+        window.platform,
+        ev,
+        Chord::new(ModelKey::Tab, Modifiers::CONTROL | Modifiers::SHIFT),
+    ) {
+        if !tx.key_repeat() {
+            let _ = window.run_settings_command(SemanticCommandId::SettingsTabPrevious, tx);
+        }
+        return true;
+    }
+    if matches_chord(
+        window.platform,
+        ev,
+        Chord::new(ModelKey::Tab, Modifiers::CONTROL),
+    ) {
+        if !tx.key_repeat() {
+            let _ = window.run_settings_command(SemanticCommandId::SettingsTabNext, tx);
+        }
+        return true;
+    }
     if ev.key == RuneKey::Enter && bare(ev.mods) {
-        // Return does nothing in the settings view (spec E12).
+        if tx.focus_within(SETTINGS_RAIL_KEY) {
+            return false;
+        }
+        // Return does nothing on the close button or Fixed rows (spec E12).
         return true;
     }
     false
 }
 
-/// List-level key handler, active only while a Setting row inside the list holds focus (not while the close button
-/// holds focus).
+/// Category rail / pill strip key handler: arrows (`↑`/`↓`, `⌃P`/`⌃N` on macOS, `←`/`→`) wrap across `PANEL_GROUPS`
+/// with selection-follows-focus; `Home`/`End` clamp to first/last; `Enter` steps into the active group's content pane.
+fn rail_key(window: &mut Window, ev: &KeyEvent, tx: &mut Tx) -> bool {
+    if ev.key == RuneKey::Enter && bare(ev.mods) {
+        if !tx.key_repeat() {
+            window.focus_active_group_content(true, tx);
+        }
+        return true;
+    }
+    let current = panel_group_index(window.settings.group);
+    if let Some(step) = list_step(window.platform, ev) {
+        let next = match step {
+            ListStep::Previous => (current + PANEL_GROUPS.len() - 1) % PANEL_GROUPS.len(),
+            ListStep::Next => (current + 1) % PANEL_GROUPS.len(),
+        };
+        window.focus_rail_group(PANEL_GROUPS[next], tx);
+        return true;
+    }
+    if !bare(ev.mods) {
+        return false;
+    }
+    match ev.key {
+        RuneKey::Left => {
+            let next = (current + PANEL_GROUPS.len() - 1) % PANEL_GROUPS.len();
+            window.focus_rail_group(PANEL_GROUPS[next], tx);
+            true
+        }
+        RuneKey::Right => {
+            let next = (current + 1) % PANEL_GROUPS.len();
+            window.focus_rail_group(PANEL_GROUPS[next], tx);
+            true
+        }
+        RuneKey::Home => {
+            window.focus_rail_group(PANEL_GROUPS[0], tx);
+            true
+        }
+        RuneKey::End => {
+            window.focus_rail_group(PANEL_GROUPS[PANEL_GROUPS.len() - 1], tx);
+            true
+        }
+        _ => false,
+    }
+}
+
+/// List-level key handler, active only while a Setting row inside the list holds focus (not while the close button or
+/// category rail holds focus).
 fn list_key(window: &mut Window, ev: &KeyEvent, tx: &mut Tx) -> bool {
+    let selected = window.settings.selected_row(window.settings.group);
     if let Some(step) = list_step(window.platform, ev) {
         window.move_setting_row(step, tx);
         return true;
     }
     if matches_chord(window.platform, ev, Chord::primary('d')) {
         if !tx.key_repeat() {
-            window.reset_setting(window.settings.selected);
+            window.reset_setting(selected);
         }
         return true;
     }
@@ -830,16 +1023,16 @@ fn list_key(window: &mut Window, ev: &KeyEvent, tx: &mut Tx) -> bool {
     }
     match &ev.key {
         RuneKey::Left => {
-            window.step_setting_value(window.settings.selected, -1);
+            window.step_setting_value(selected, -1);
             true
         }
         RuneKey::Right => {
-            window.step_setting_value(window.settings.selected, 1);
+            window.step_setting_value(selected, 1);
             true
         }
         RuneKey::Text(text) if text == " " => {
             if !tx.key_repeat() {
-                window.cycle_setting_value(window.settings.selected);
+                window.cycle_setting_value(selected);
             }
             true
         }
@@ -856,7 +1049,7 @@ fn list_key(window: &mut Window, ev: &KeyEvent, tx: &mut Tx) -> bool {
             true
         }
         RuneKey::End => {
-            let count = listed_rows(window.settings.schema).len();
+            let count = group_rows(window.settings.schema, window.settings.group).len();
             if count > 0 {
                 window.focus_setting_row(count - 1, true, tx);
             }
@@ -875,18 +1068,14 @@ pub(crate) fn view(window: &Window, kit: &Kit, layer: &mut Vec<El>) {
     let c = &kit.c;
     let available_width = (window.layout_width - 2.0 * SHEET_MARGIN).max(0.0);
     let available_height = (window.viewport[1] - 2.0 * SHEET_MARGIN).max(0.0);
-    let widest = match window.settings.tab {
-        SettingsTab::General => SHEET_MAX_WIDTH,
-        SettingsTab::Providers => providers::SHEET_WIDTH,
-    };
     #[cfg(any(debug_assertions, test))]
-    let sheet_width = if window.settings.narrow_preview {
-        (STACK_THRESHOLD - 40.0).min(available_width)
-    } else {
-        available_width.min(widest)
+    let sheet_width = match window.settings.preview_width {
+        Some(width) => width.min(available_width),
+        None => available_width.min(SHEET_MAX_WIDTH),
     };
     #[cfg(not(any(debug_assertions, test)))]
-    let sheet_width = available_width.min(widest);
+    let sheet_width = available_width.min(SHEET_MAX_WIDTH);
+    let sheet_height = available_height.min(SHEET_MAX_HEIGHT);
 
     let esc_hint = format_chord(window.platform, bare_chord(ModelKey::Esc));
     let close_button = IconButton::new(kit.glyph.close)
@@ -900,12 +1089,58 @@ pub(crate) fn view(window: &Window, kit: &Kit, layer: &mut Vec<El>) {
         .shortcut_hint(esc_hint)
         .on_press_tx(Window::close_settings);
 
-    let in_subview = window.settings.tab == SettingsTab::Providers
-        && window.settings.providers.subview != providers::ProvidersSubview::Detail;
+    let in_subview = window.in_providers_subview();
     let header = if in_subview {
         providers::breadcrumb(window, kit, close_button)
     } else {
-        header(window, kit, close_button)
+        header(kit, close_button)
+    };
+
+    let wide = sheet_width >= RAIL_BREAKPOINT;
+    let stacked = sheet_width < STACK_THRESHOLD;
+    let inner_height = (sheet_height - HEADER_HEIGHT - 2.0).max(0.0);
+    let content_height = if in_subview || wide {
+        inner_height
+    } else {
+        (inner_height - PILL_STRIP_HEIGHT).max(0.0)
+    };
+
+    let content = if window.settings.group == SettingGroup::Providers {
+        let geometry = providers::Geometry {
+            body_height: (content_height - FOOTER_HEIGHT).max(0.0),
+            narrow: sheet_width < providers::TWO_COLUMN_FLOOR,
+        };
+        let mut pane = col()
+            .grow(1.0)
+            .shrink()
+            .min_w(0.0)
+            .h(content_height)
+            .min_h(0.0)
+            .child(providers::body(window, kit, geometry));
+        if !in_subview {
+            pane = pane.child(providers::footer(window, kit));
+        }
+        pane
+    } else {
+        group_content(window, content_height, stacked, kit)
+    };
+
+    let body = if in_subview {
+        content
+    } else if wide {
+        row()
+            .w_full()
+            .h(inner_height)
+            .min_h(0.0)
+            .child(vertical_category_rail(window, kit))
+            .child(content)
+    } else {
+        col()
+            .w_full()
+            .h(inner_height)
+            .min_h(0.0)
+            .child(horizontal_pill_strip(window, kit))
+            .child(content)
     };
 
     let panel = col()
@@ -914,70 +1149,14 @@ pub(crate) fn view(window: &Window, kit: &Kit, layer: &mut Vec<El>) {
         .label("Settings")
         .w_full()
         .max_w(sheet_width)
+        .h(sheet_height)
         .min_h(0.0)
         .radius(12.0)
         .clip_rounded(12.0)
         .fill(c.layer_01)
         .border(1.0, c.border_base)
-        .child(header);
-    let panel = match window.settings.tab {
-        SettingsTab::General => {
-            let stacked = sheet_width < STACK_THRESHOLD;
-            panel
-                .max_h(available_height.min(SHEET_MAX_HEIGHT))
-                .shrink()
-                .child(
-                    col()
-                        .key(SETTINGS_LIST_KEY)
-                        .w_full()
-                        .shrink()
-                        .min_h(0.0)
-                        .scroll(ScrollSpec {
-                            stick_bottom: false,
-                        })
-                        // The software update heads the tab, above the rows, which never list `updates.mode`.
-                        .child(
-                            col()
-                                .w_full()
-                                .px(12.0)
-                                .pt(8.0)
-                                .child(crate::update::card::view(window, stacked, kit)),
-                        )
-                        .child(general_rows(window, stacked, kit)),
-                )
-                .child(
-                    row()
-                        .key(SETTINGS_FOOT_KEY)
-                        .w_full()
-                        .px(20.0)
-                        .py(12.0)
-                        .border_sides([1.0, 0.0, 0.0, 0.0], c.border_base)
-                        .child(
-                            text(FOOT_NOTE)
-                                .key(SETTINGS_FOOT_NOTE_KEY)
-                                .font(kit.ty.small)
-                                .color(c.text_muted)
-                                .wrap(),
-                        ),
-                )
-        }
-        SettingsTab::Providers => {
-            // A fixed height, so the body between the fixed header and footer bounds its own scroll viewports.
-            let sheet_height = available_height.min(providers::SHEET_HEIGHT);
-            let geometry = providers::Geometry {
-                body_height: (sheet_height - HEADER_HEIGHT - FOOTER_HEIGHT - 2.0).max(0.0),
-                narrow: sheet_width < providers::TWO_COLUMN_FLOOR,
-            };
-            let panel = panel
-                .h(sheet_height)
-                .child(providers::body(window, kit, geometry));
-            if in_subview {
-                panel
-            } else {
-                panel.child(providers::footer(window, kit, FOOT_NOTE))
-            }
-        }
-    };
+        .child(header)
+        .child(body);
 
     let panel = kit
         .elevate(panel, &kit.elevation.overlay)
@@ -1006,8 +1185,8 @@ pub(crate) fn view(window: &Window, kit: &Kit, layer: &mut Vec<El>) {
     providers::removal::view(window, kit, layer);
 }
 
-/// The sheet's header: its title, the tab switcher centred, and "Close".
-fn header(window: &Window, kit: &Kit, close_button: El) -> El {
+/// The sheet's header: `"Settings"` on the left and the `Close` button on the right.
+fn header(kit: &Kit, close_button: El) -> El {
     let c = &kit.c;
     let title_font = TextStyle { ..kit.ty.ui_medium }.lh(18.0);
     row()
@@ -1016,187 +1195,296 @@ fn header(window: &Window, kit: &Kit, close_button: El) -> El {
         .h(HEADER_HEIGHT)
         .px(20.0)
         .center_y()
+        .justify_between()
         .gap(12.0)
         .border_sides([0.0, 0.0, 1.0, 0.0], c.border_base)
         .child(
-            row().grow(1.0).shrink().min_w(0.0).child(
-                text("Settings")
-                    .key(SETTINGS_TITLE_KEY)
-                    .font(title_font)
-                    .color(c.text_base)
-                    .truncate()
-                    .min_w(0.0),
-            ),
+            text("Settings")
+                .key(SETTINGS_TITLE_KEY)
+                .font(title_font)
+                .color(c.text_base)
+                .truncate()
+                .min_w(0.0),
         )
-        .child(tab_switcher(window, kit))
-        .child(
-            row()
-                .grow(1.0)
-                .shrink()
-                .min_w(0.0)
-                .justify_end()
-                .child(close_button),
-        )
+        .child(close_button)
 }
 
-/// The header's segmented switcher between the tabs: one Tab stop, `←`/`→` stepping between them.
-fn tab_switcher(window: &Window, kit: &Kit) -> El {
+/// Count of pinned Settings in `group` for desktop, reconciled with optimistic in-flight edits.
+fn rail_pinned_count(window: &Window, group: SettingGroup) -> usize {
+    let pinned_keys = window.settings.effective_pinned_keys(&window.model);
+    group_pinned_count(
+        window.settings.schema,
+        group,
+        ClientKind::Desktop,
+        pinned_keys,
+    )
+}
+
+/// Shared tab item for both the wide vertical category rail and the medium/compact horizontal pill strip.
+fn category_nav_item(
+    window: &Window,
+    idx: usize,
+    group: SettingGroup,
+    horizontal: bool,
+    kit: &Kit,
+) -> El {
     let c = &kit.c;
-    let m = kit
-        .metrics
-        .segmented
-        .unwrap_or_else(|| SegmentedMetrics::kit(kit));
-    let inner_h = m.height - 2.0 * m.inset;
-    let inner_r = (m.radius - m.inset).max(0.0);
-    let font = TextStyle {
-        line_height: 13.0,
-        ..kit.ty.ui_medium
+    let selected = group == window.settings.group;
+    let pinned_count = rail_pinned_count(window, group);
+    let label_font = match (horizontal, selected) {
+        (false, true) => kit.ty.ui_medium,
+        (false, false) => kit.ty.ui,
+        (true, true) => kit.ty.small_medium,
+        (true, false) => kit.ty.small,
     };
-    let active = window.settings.tab;
-    let mut track = row()
-        .key(SETTINGS_TABS_KEY)
+    let mut label = text(group.label()).font(label_font).color(if selected {
+        c.text_base
+    } else {
+        c.text_muted
+    });
+    if !horizontal {
+        label = label.truncate().grow(1.0).min_w(0.0);
+    }
+
+    let mut item = row()
+        .key(nav_key(group))
+        .role("tab")
+        .label(group.label())
+        .position_in_set(idx + 1, PANEL_GROUPS.len())
+        .focusable(true)
+        .focus_selected(selected)
+        .on_focus_change(move |window: &mut Window, focused: bool, _| {
+            if focused {
+                window.select_settings_group_from_rail(group);
+            }
+        })
+        .on_press_tx(move |window: &mut Window, tx: &mut Tx| {
+            window.show_settings_group(group, false, tx);
+        })
+        .center_y()
+        .cursor(Cursor::Pointer)
+        .hover_fill(c.hover)
+        .child(label);
+
+    item = if horizontal {
+        item.px(10.0).py(6.0).gap(5.0).radius(6.0)
+    } else {
+        item.w_full()
+            .px(10.0)
+            .py(8.0)
+            .radius(7.0)
+            .justify_between()
+            .gap(6.0)
+    };
+    if selected {
+        item = item.fill(c.layer_02);
+    }
+    if pinned_count > 0 {
+        item = item.description(format!("{pinned_count} pinned")).child(
+            text(pinned_count.to_string())
+                .key(nav_count_key(group))
+                .font(kit.ty.small)
+                .color(c.text_faint)
+                .a11y_hidden(),
+        );
+    }
+    item
+}
+
+/// Left vertical category rail (`196 pt` wide) shown at sheet widths `>= 760 pt`.
+fn vertical_category_rail(window: &Window, kit: &Kit) -> El {
+    let c = &kit.c;
+    let mut rail = col()
+        .key(SETTINGS_RAIL_KEY)
         .role("tablist")
         .label("Settings")
+        .orientation(Orientation::Vertical)
         .focus_group()
-        .on_key(tabs_key)
-        .equal_columns(SettingsTab::ALL.len())
-        .w(TABS_WIDTH)
-        .h(m.height)
-        .center_y()
-        .radius(m.radius)
+        .on_key(rail_key)
+        .w(RAIL_WIDTH)
+        .h_full()
+        .min_h(0.0)
+        .px(10.0)
+        .py(12.0)
+        .gap(2.0)
         .fill(c.bg_base)
-        .padding(m.inset)
-        .gap(m.gap)
-        .border(1.0, c.border_base)
-        .child(
-            el().key("settings-tab-indicator")
-                .grid_cell(active.index())
-                .h(inner_h)
-                .radius(inner_r)
-                .fill(c.layer_02)
-                .border(0.5, c.border_strong)
-                .token_motion(kit.motion.control),
-        );
-    for tab in SettingsTab::ALL {
-        let on = tab == active;
-        let segment = row()
-            .key(tab_key(tab))
-            .role("tab")
-            .label(tab.label())
-            .position_in_set(tab.index() + 1, SettingsTab::ALL.len())
-            .focusable(true)
-            .focus_selected(on)
-            .grid_cell(tab.index())
-            .grow(1.0)
-            .h(inner_h)
-            .px(10.0)
-            .center()
-            .radius(inner_r)
-            .cursor(Cursor::Pointer)
-            .on_press_tx(move |window: &mut Window, tx: &mut Tx| {
-                window.show_settings_tab(tab, tx);
-            })
-            .child(
-                text(tab.label())
-                    .font(font)
-                    .color(if on { c.text_base } else { c.text_muted }),
-            );
-        track = track.child(if on {
-            segment
-        } else {
-            kit.interactive(segment)
+        .border_sides([0.0, 1.0, 0.0, 0.0], c.border_base)
+        .scroll(ScrollSpec {
+            stick_bottom: false,
         });
+
+    for (idx, group) in PANEL_GROUPS.into_iter().enumerate() {
+        rail = rail.child(category_nav_item(window, idx, group, false, kit));
     }
-    track
+    rail
 }
 
-/// The switcher's keys: `←` and `→` show the tab before or after, wrapping, as the TUI's settings panel does.
-fn tabs_key(window: &mut Window, ev: &KeyEvent, tx: &mut Tx) -> bool {
-    if !bare(ev.mods) {
-        return false;
-    }
-    let command = match ev.key {
-        RuneKey::Left => SemanticCommandId::SettingsTabPrevious,
-        RuneKey::Right => SemanticCommandId::SettingsTabNext,
-        _ => return false,
-    };
-    window.run_settings_command(command, tx)
-}
-
-/// The General tab's rows under their group headings.
-fn general_rows(window: &Window, stacked: bool, kit: &Kit) -> El {
+/// Fixed `44 pt` horizontally scrollable single-row pill strip shown at sheet widths `< 760 pt`.
+fn horizontal_pill_strip(window: &Window, kit: &Kit) -> El {
     let c = &kit.c;
-    let groups = grouped_rows(window.settings.schema);
-    let total_rows: usize = groups.iter().map(|(_, entries)| entries.len()).sum();
+    let mut strip = row()
+        .key(SETTINGS_RAIL_KEY)
+        .role("tablist")
+        .label("Settings")
+        .orientation(Orientation::Horizontal)
+        .focus_group()
+        .on_key(rail_key)
+        .w_full()
+        .h(PILL_STRIP_HEIGHT)
+        .min_w(0.0)
+        .px(12.0)
+        .gap(4.0)
+        .center_y()
+        .fill(c.bg_base)
+        .border_sides([0.0, 0.0, 1.0, 0.0], c.border_base)
+        .scroll_x();
+
+    for (idx, group) in PANEL_GROUPS.into_iter().enumerate() {
+        strip = strip.child(category_nav_item(window, idx, group, true, kit));
+    }
+    strip
+}
+
+/// Renders the scrollable content pane for any non-Providers group.
+fn group_content(window: &Window, content_height: f32, stacked: bool, kit: &Kit) -> El {
+    let c = &kit.c;
+    let group = window.settings.group;
+    let rows = group_rows(window.settings.schema, group);
+    let has_update_card =
+        group == SettingGroup::General && software_update_mode_in(window.settings.schema).is_some();
+
+    let mut scroll = col()
+        .key(SETTINGS_LIST_KEY)
+        .grow(1.0)
+        .shrink()
+        .min_w(0.0)
+        .h(content_height)
+        .min_h(0.0)
+        .scroll(ScrollSpec {
+            stick_bottom: false,
+        })
+        .child(
+            text(group.label())
+                .key(group_key(group))
+                .role("heading")
+                .level(2)
+                .font(TextStyle {
+                    size: 16.0,
+                    line_height: 22.0,
+                    ..kit.ty.ui_medium
+                })
+                .color(c.text_base)
+                .px(20.0)
+                .pt(14.0)
+                .pb(4.0),
+        );
+
+    if has_update_card {
+        scroll = scroll.child(
+            col()
+                .w_full()
+                .px(12.0)
+                .pt(4.0)
+                .child(crate::update::card::summary_view(window, kit)),
+        );
+    }
+
+    scroll = scroll.child(group_rows_view(
+        window,
+        group,
+        &rows,
+        has_update_card,
+        stacked,
+        kit,
+    ));
+
+    scroll
+}
+
+/// Renders the active non-Providers group's rows inside a single roving `listbox` `focus_group`.
+fn group_rows_view(
+    window: &Window,
+    group: SettingGroup,
+    rows: &[&'static SettingDescriptor],
+    has_update_card: bool,
+    stacked: bool,
+    kit: &Kit,
+) -> El {
+    let total_rows = rows.len();
     let selected = if total_rows == 0 {
         0
     } else {
-        window.settings.selected.min(total_rows - 1)
+        window.settings.selected_row(group).min(total_rows - 1)
     };
 
     let mut rows_col = col()
         .key(SETTINGS_ROWS_KEY)
         .role("listbox")
-        .label("Settings")
+        .label(group.label())
         .focus_group()
         .w_full()
         .px(12.0)
-        .py(8.0)
+        .pt(if has_update_card { 0.0 } else { 8.0 })
+        .pb(12.0)
         .gap(2.0)
         .on_key(list_key);
 
-    for (group_idx, (group, entries)) in groups.into_iter().enumerate() {
-        let heading = text(group_heading(group))
-            .key(group_key(group))
-            .role("heading")
-            .level(2)
-            .font(kit.ty.small)
-            .color(c.text_muted)
-            .px(8.0)
-            .pt(if group_idx == 0 { 4.0 } else { 14.0 })
-            .pb(4.0);
-        rows_col = rows_col.child(heading);
-        for (row_idx, descriptor) in entries {
-            rows_col = rows_col.child(setting_row(
-                window,
-                descriptor,
-                row_idx,
-                total_rows,
-                row_idx == selected,
-                stacked,
-                kit,
-            ));
+    for (row_idx, &descriptor) in rows.iter().enumerate() {
+        let placement = RowPlacement {
+            group,
+            index: row_idx,
+            total: total_rows,
+            selected: row_idx == selected,
+            stacked,
+        };
+        let row_el = setting_row(window, descriptor, placement, kit);
+        if has_update_card && row_idx == 0 {
+            rows_col = rows_col.child(crate::update::card::mode_slot(row_el, kit));
+        } else {
+            rows_col = rows_col.child(row_el);
         }
     }
     rows_col
 }
 
+/// Position and layout context for a Setting row inside its group's `listbox`.
+#[derive(Clone, Copy)]
+pub(crate) struct RowPlacement {
+    pub(crate) group: SettingGroup,
+    pub(crate) index: usize,
+    pub(crate) total: usize,
+    pub(crate) selected: bool,
+    pub(crate) stacked: bool,
+}
+
 /// Draws one Setting row: a single accessible item whose inner controls are inert (not Tab stops) and hidden from the
 /// accessibility tree, wrapped in pointer targets so mouse interaction works directly.
-fn setting_row(
+pub(crate) fn setting_row(
     window: &Window,
     descriptor: &'static SettingDescriptor,
-    row_idx: usize,
-    total_rows: usize,
-    is_selected: bool,
-    stacked: bool,
+    placement: RowPlacement,
     kit: &Kit,
 ) -> El {
+    let RowPlacement {
+        group,
+        index: row_idx,
+        total: total_rows,
+        selected: is_selected,
+        stacked,
+    } = placement;
     let c = &kit.c;
     let choices = fixed_choices(descriptor).expect("listed settings have fixed choices");
     let kind = control_kind(choices);
     let current_index = window
         .settings
         .displayed_choice_index(descriptor, window.model.settings());
-    let modified = window
-        .settings
-        .row_differs_from_default(descriptor, window.model.settings());
+    let pinned = window.settings.row_is_pinned(descriptor.key, &window.model);
     let error = window.settings.errors.get(descriptor.key).copied();
     let value_words = accessible_value(kind, choices, current_index);
-    let description_words = accessible_description(descriptor, modified);
+    let description_words = accessible_description(descriptor, pinned);
 
     let mut label_line = row().center_y().gap(6.0);
-    if modified {
+    if pinned {
         label_line = label_line.child(
             el().key(row_dot_key(descriptor.key))
                 .size(6.0, 6.0)
@@ -1313,7 +1601,7 @@ fn setting_row(
         .center_y()
         .gap(8.0)
         .instant_changes();
-    if modified {
+    if pinned {
         let reset = el()
             .key(row_reset_key(descriptor.key))
             .cursor(Cursor::Pointer)
@@ -1364,7 +1652,7 @@ fn setting_row(
         .focus_selected(is_selected)
         .on_focus_change(move |window: &mut Window, focused: bool, _| {
             if focused {
-                window.settings.selected = row_idx;
+                window.settings.set_selected_row(group, row_idx);
             }
         })
         .on_step(move |window: &mut Window, delta: i32, _| {

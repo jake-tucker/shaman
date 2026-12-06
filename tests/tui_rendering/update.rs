@@ -1011,7 +1011,7 @@ fn settings_heads_general_with_the_software_update_above_updates_mode() {
         "Appearance",
         "Transcript",
         "Providers",
-        "Source Control",
+        "Source control",
         "Experimental",
     ] {
         assert!(joined.contains(tab), "{tab} in:\n{joined}");

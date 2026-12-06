@@ -378,23 +378,31 @@ fn every_way_out_of_the_form_drops_it_with_its_secrets() {
         });
     };
 
+    // Group cycling is suppressed inside the manual form so unsaved drafts and secrets are not accidentally dropped.
     open_with_a_secret(&mut rt);
     rt.update(|window, tx| {
-        assert!(window.run_settings_command(SemanticCommandId::SettingsTabPrevious, tx));
+        assert!(!window.run_settings_command(SemanticCommandId::SettingsTabPrevious, tx));
     });
     settled(&mut rt);
-    assert_eq!(rt.state.settings.tab, crate::settings::SettingsTab::General);
+    assert_eq!(
+        rt.state.settings.group,
+        shaman_protocol::settings::SettingGroup::Providers
+    );
     assert!(
-        rt.state.settings.providers.manual.is_none(),
-        "a tab switch drops it"
+        rt.state.settings.providers.manual.is_some(),
+        "suppressed group cycling keeps the form open"
     );
 
-    press(
-        &mut rt,
-        crate::settings::tab_key(crate::settings::SettingsTab::Providers),
-    );
+    // Leaving via the breadcrumb drops the form and its secrets.
+    rt.update(|window, tx| {
+        assert!(window.run_settings_command(SemanticCommandId::SettingsProviderLeave, tx));
+    });
     settled(&mut rt);
-    let _ = asked(&mut replies);
+    assert!(
+        rt.state.settings.providers.manual.is_none(),
+        "leaving the subview drops it"
+    );
+
     open_with_a_secret(&mut rt);
     rt.update(|window, tx| window.close_settings(tx));
     settled(&mut rt);

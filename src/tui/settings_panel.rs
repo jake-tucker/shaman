@@ -62,6 +62,7 @@ use shaman_client_model::provider_management::{
     read_failed_words, refusal_sentence, removal, shadowed_words, source_words, update_words,
     updates_check_failed_words, updates_checked_words,
 };
+use shaman_client_model::settings::{PANEL_GROUPS, group_descriptors, panel_group_index};
 
 use crate::protocol::{
     ClientKind, EffectiveSettings, ManualAcpProvider, ModelCatalog, ProviderCatalogStatus,
@@ -119,29 +120,33 @@ impl SettingsTab {
     /// Every tab, in the order the tab bar draws them and Left and Right walk
     /// them. The default is where an opening panel lands.
     pub(super) const ALL: &'static [Self] = &[
-        Self::General,
-        Self::Providers,
-        Self::Appearance,
-        Self::Transcript,
-        Self::SourceControl,
-        Self::Orchestration,
-        Self::Experimental,
+        Self::from_group(PANEL_GROUPS[0]),
+        Self::from_group(PANEL_GROUPS[1]),
+        Self::from_group(PANEL_GROUPS[2]),
+        Self::from_group(PANEL_GROUPS[3]),
+        Self::from_group(PANEL_GROUPS[4]),
+        Self::from_group(PANEL_GROUPS[5]),
+        Self::from_group(PANEL_GROUPS[6]),
     ];
 
-    pub(super) fn title(self) -> &'static str {
-        match self {
-            Self::General => "General",
-            Self::Appearance => "Appearance",
-            Self::Transcript => "Transcript",
-            Self::Providers => "Providers",
-            Self::SourceControl => "Source Control",
-            Self::Orchestration => "Orchestration",
-            Self::Experimental => "Experimental",
+    const fn from_group(group: SettingGroup) -> Self {
+        match group {
+            SettingGroup::General => Self::General,
+            SettingGroup::Appearance => Self::Appearance,
+            SettingGroup::Transcript => Self::Transcript,
+            SettingGroup::Providers => Self::Providers,
+            SettingGroup::SourceControl => Self::SourceControl,
+            SettingGroup::Orchestration => Self::Orchestration,
+            SettingGroup::Experimental => Self::Experimental,
         }
     }
 
+    pub(super) fn title(self) -> &'static str {
+        self.group().label()
+    }
+
     /// The group of Settings this tab is the surface for.
-    fn group(self) -> SettingGroup {
+    const fn group(self) -> SettingGroup {
         match self {
             Self::General => SettingGroup::General,
             Self::Appearance => SettingGroup::Appearance,
@@ -156,10 +161,7 @@ impl SettingsTab {
     /// Where this tab sits in the bar, which is also where the panel keeps the
     /// row the reader left focused on it.
     fn position(self) -> usize {
-        Self::ALL
-            .iter()
-            .position(|tab| *tab == self)
-            .expect("every tab is one of ALL")
+        panel_group_index(self.group())
     }
 }
 
@@ -2206,16 +2208,15 @@ impl SettingsPanel {
             | SettingsTab::SourceControl
             | SettingsTab::Orchestration
             | SettingsTab::Experimental => {
-                let offered = SCHEMA.iter().filter(|descriptor| {
-                    descriptor.group == tab.group() && descriptor.scope.offered_to(ClientKind::Tui)
-                });
+                let offered = group_descriptors(SCHEMA, tab.group(), ClientKind::Tui, &[]);
                 if tab != SettingsTab::General {
-                    return offered.map(PanelEntry::Setting).collect();
+                    return offered.into_iter().map(PanelEntry::Setting).collect();
                 }
                 // General is headed by how the software update stands, with
                 // `updates.mode` directly beneath it and the rest after.
-                let (updates, rest): (Vec<_>, Vec<_>) =
-                    offered.partition(|descriptor| descriptor.key == keys::UPDATES_MODE);
+                let (updates, rest): (Vec<_>, Vec<_>) = offered
+                    .into_iter()
+                    .partition(|descriptor| descriptor.key == keys::UPDATES_MODE);
                 std::iter::once(PanelEntry::SoftwareUpdate)
                     .chain(updates.into_iter().map(PanelEntry::Setting))
                     .chain(rest.into_iter().map(PanelEntry::Setting))
