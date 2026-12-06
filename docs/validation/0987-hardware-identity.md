@@ -41,8 +41,8 @@ On physical Apple silicon, with the Developer ID-signed and notarized bare `sham
 
 | # | Check | How | Result |
 | --- | --- | --- | --- |
-| 1 | **CI**: the `macos-15` runner has a Secure Enclave | The `Test the Secure Enclave` step: `secure_enclave_is_available` passes and the live Secure Enclave tests run. If it fails as unavailable, the hosted runners have none, and that step needs another runner | not yet performed |
-| 2 | **CI**: the binary links nothing outside the OS | The `Check the macOS binary's linkage` step passes: no `LC_RPATH`, `minos 11.0`, and every dylib under `/usr/lib/` or `/System/Library/` | not yet performed |
+| 1 | **CI**: the `macos-15` runner has a Secure Enclave | The `Test the Secure Enclave` step: `secure_enclave_is_available` passes and the live Secure Enclave tests run. If it fails as unavailable, the hosted runners have none, and that step needs another runner | passed 2026-12-06 on `macos-15` (commit `37d82d55`, run `47659610931`): `secure_enclave_is_available` and all 7 live `secure_enclave` tests passed |
+| 2 | **CI**: the binary links nothing outside the OS | The `Check the macOS binary's linkage` step passes: no `LC_RPATH`, `minos 11.0`, and every dylib under `/usr/lib/` or `/System/Library/` | passed 2026-12-06 on `macos-15` (commit `37d82d55`, run `47659610931`) |
 | 3 | The bare binary and the app share one key, with no prompt | Serve from bare `shaman` first, then stop it and serve from `Shaman.app/Contents/Helpers/shaman`, then from a freshly signed upgrade of each at the same path: each signs with the key whose blob is in the login keychain, with no keychain prompt | not yet performed |
 | 4 | The developer smoke test passes | With the login keychain unlocked: `cargo nextest run --lib --run-ignored only -E 'test(the_login_keychain_keeps_a_hardware)'` passes and leaves no `ai.shaman.server-identity` item in Keychain Access | not yet performed |
 | 5 | A locked keychain over SSH is to be unlocked, not fallen back from | Reboot, do not log in at the screen, and reach the Mac over SSH: `/serve` and `shaman serve invite` say to run `security unlock-keychain`, and the TUI offers no owner-only file. After `security unlock-keychain`, serving starts with the existing key | not yet performed |
@@ -57,7 +57,7 @@ On a physical TPM 2.0, or a VM with a vTPM, under a real `systemd --user`.
 
 | # | Check | How | Result |
 | --- | --- | --- | --- |
-| 1 | **CI**: the backend passes against `swtpm` on both architectures | The `Test Linux TPM (swtpm)` step passes on `ubuntu-24.04` and `ubuntu-24.04-arm`, the live rotate and reset test included | not yet performed |
+| 1 | **CI**: the backend passes against `swtpm` on both architectures | The `Test Linux TPM (swtpm)` step passes on `ubuntu-24.04` and `ubuntu-24.04-arm`, the live rotate and reset test included | passed 2026-12-06 on `ubuntu-24.04` and `ubuntu-24.04-arm` (commit `37d82d55`, run `47659610931`): all 7 `swtpm` tests passed on both |
 | 2 | A user outside `tss` is told to join it | As a user `/dev/tpmrm0` refuses (`EACCES`): `/serve` leads with `sudo usermod -aG tss "$USER"`, mentions a udev rule where the device is `0600 root:root`, and offers a software fallback beside it | not yet performed |
 | 3 | A `tss` member keeps the key in the TPM with no keyring | After joining `tss` and logging in again over SSH, with no D-Bus session and no Secret Service: the first use makes a `linux_tpm` key and serving starts, with no keyring prompt | not yet performed |
 | 4 | The developer smoke test passes | `cargo nextest run --lib --run-ignored only -E 'test(dev_tpmrm0)'` passes on the machine's real `/dev/tpmrm0`, and says which storage key it used | not yet performed |
