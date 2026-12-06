@@ -1487,6 +1487,10 @@ pub(crate) const SCENES: &[Scene] = &[
     ("settings-source-control", |w| {
         pose_settings_source_control(w);
     }),
+    // The settings view on Experimental showing `compaction.scheduled.minimumPenalty` with its live `$X.YY` preview.
+    ("settings-experimental", |w| {
+        pose_settings_experimental(w);
+    }),
     // The settings view's Providers group, `920×680 pt`: every kind of Provider listed, an ACP Registry install with an
     // update offered selected.
     ("settings-providers", |w| {
@@ -4324,6 +4328,27 @@ fn pose_settings_diagnostics(w: &mut Window) {
     w.settings.pose_open();
     w.settings
         .expand_info(shaman_protocol::settings::keys::SIDEBAR_ROW_DENSITY);
+}
+
+/// The settings view open on `Experimental` showing `compaction.scheduled.minimumPenalty` with its live `$X.YY`
+/// preview beside the inline monospace cents input.
+fn pose_settings_experimental(w: &mut Window) {
+    working(w, Platform::current());
+    let _ = w.model.apply(fixtures::settings_snapshot_event(|snapshot| {
+        snapshot.settings.compaction.scheduled.enabled = true;
+        snapshot.settings.compaction.scheduled.minimum_penalty =
+            shaman_protocol::PenaltyThreshold::from_cents(250).expect("250 cents is valid");
+        snapshot.pinned.insert(
+            shaman_protocol::settings::keys::COMPACTION_SCHEDULED_ENABLED.to_owned(),
+            std::path::PathBuf::from("~/.config/shaman/shaman.jsonc"),
+        );
+        snapshot.pinned.insert(
+            shaman_protocol::settings::keys::COMPACTION_SCHEDULED_MINIMUM_PENALTY.to_owned(),
+            std::path::PathBuf::from("~/.config/shaman/shaman.jsonc"),
+        );
+    }));
+    w.settings.pose_open();
+    w.settings.group = shaman_protocol::settings::SettingGroup::Experimental;
 }
 
 /// The settings view open on its Providers tab over a working Session, as though the fixtures' inventory had been

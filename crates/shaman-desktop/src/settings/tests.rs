@@ -1,12 +1,15 @@
+use std::net::{IpAddr, Ipv4Addr};
+
 use rune::{Key, KeyEvent, Mods, Runtime, accesskit::Action};
 use serde_json::Value;
 use shaman_client_model::events::ManagedEvent;
 use shaman_client_runtime::{Ask, Replies, RuntimeEvent, RuntimeRequest};
 use shaman_protocol::{
-    AppearanceMode, AutoSettle, CommandAutoExpand, EffectiveSettings, SettingMutation,
-    SettingScope, SettingsSnapshot, SidebarRowDensity,
+    AppearanceMode, AutoReclaim, AutoSettle, CommandAutoExpand, EffectiveSettings,
+    PenaltyThreshold, SettingMutation, SettingScope, SettingsSnapshot, SidebarRowDensity,
     settings::{
-        SCHEMA, SettingChoice, SettingDescriptor, SettingGroup, SettingValues, SidekickAccess,
+        NumericSettingChoice, SCHEMA, SettingChoice, SettingChoiceSurface, SettingDescriptor,
+        SettingGroup, SettingValues, SidekickAccess,
     },
 };
 
@@ -234,40 +237,76 @@ static TEST_ONLY_SCHEMA: &[SettingDescriptor] = &[
         ]),
         reset: SettingMutation::ServingEnabled { value: None },
     },
-    // Test-only Open (numeric-taking) Client Setting -> must be absent until Open controls land.
+    // Test-only Open (AgentSelection) Setting -> stays absent until AgentSelection picker lands (#1021).
     SettingDescriptor {
-        key: "test.openNumeric",
-        label: "Numeric setting",
-        description: "Also takes a number",
+        key: "test.openAgentSelection",
+        label: "Agent selection setting",
+        description: "Takes an agent selection",
         group: SettingGroup::General,
-        scope: SettingScope::EVERY_CLIENT,
+        scope: SettingScope::Server,
         sidekick: SidekickAccess::ReadAndChange,
         values: SettingValues::Open {
-            named: &[SettingChoice {
-                value: "off",
-                plain: None,
-                build_mutation: || SettingMutation::SidebarAutoSettle {
-                    value: Some(AutoSettle::Off),
+            named: &[],
+            accepts: "an agent selection",
+            spell: |_| "none".to_owned(),
+            chosen_at: Some(SettingChoiceSurface::AgentSelection {
+                current: |_| None,
+                pin: |value| SettingMutation::DerivationErrand {
+                    value: Some(shaman_protocol::DerivationErrand::Pinned(value)),
                 },
-            }],
-            accepts: "a number",
-            spell: |_| "off".to_owned(),
-            chosen_at: None,
+            }),
         },
-        reset: SettingMutation::SidebarAutoSettle { value: None },
+        reset: SettingMutation::DerivationErrand { value: None },
+    },
+    // Test-only synthetic pure Numeric Setting with a custom unit preview (borrowing ServingPort).
+    SettingDescriptor {
+        key: "test.novelNumeric",
+        label: "Novel threshold",
+        description: "A synthetic pure numeric setting with unit preview",
+        group: SettingGroup::General,
+        scope: SettingScope::Server,
+        sidekick: SidekickAccess::ReadAndChange,
+        values: SettingValues::Open {
+            named: &[],
+            accepts: "an integer from 10 to 999",
+            spell: |settings| format!("{} widgets", settings.serving.port),
+            chosen_at: Some(SettingChoiceSurface::Numeric(NumericSettingChoice::new(
+                "Widgets",
+                |settings| u64::from(settings.serving.port),
+                |input| {
+                    input
+                        .parse::<u64>()
+                        .ok()
+                        .filter(|&n| (10..=999).contains(&n))
+                        .ok_or("enter 10 to 999 widgets")
+                },
+                |n| format!("{n} widgets"),
+                |n| SettingMutation::ServingPort {
+                    value: Some(n as u16),
+                },
+            ))),
+        },
+        reset: SettingMutation::ServingPort { value: None },
     },
 ];
 
 #[test]
 fn schema_driven_filtering_shows_test_only_settings_with_right_controls_and_omits_unread() {
-    let (mut rt, _replies) = attached_window(Platform::Mac);
+    let (mut rt, mut replies) = attached_window(Platform::Mac);
+    land(
+        &mut rt,
+        settings_as(|s| {
+            s.serving.port = 42;
+        }),
+    );
     rt.update(|window, tx| {
         window.settings.set_schema(TEST_ONLY_SCHEMA);
         window.open_settings(tx);
     });
     rt.frame(0.0);
+    let _ = asked(&mut replies);
 
-    // On General: the desktop-offered Fixed toggle and Fixed Server toggle both appear.
+    // On General: the desktop-offered Fixed toggle, Fixed Server toggle, and synthetic pure Numeric all appear.
     assert!(find(&rt, &row_key("test.desktopToggle")).is_some());
     assert!(find(&rt, &row_switch_key("test.desktopToggle")).is_some());
     assert!(find(&rt, &row_segment_key("test.desktopToggle", 0)).is_none());
@@ -275,16 +314,53 @@ fn schema_driven_filtering_shows_test_only_settings_with_right_controls_and_omit
     assert!(find(&rt, &row_key("test.serverOnly")).is_some());
     assert!(find(&rt, &row_switch_key("test.serverOnly")).is_some());
 
-    // Unread (TUI-only) and Open/numeric Settings are absent.
-    assert!(find(&rt, &row_key("test.tuiOnly")).is_none());
-    assert!(find(&rt, &row_key("test.openNumeric")).is_none());
+    assert!(find(&rt, &row_key("test.novelNumeric")).is_some());
+    assert!(find(&rt, &row_numeric_input_key("test.novelNumeric")).is_some());
+    assert_eq!(
+        text_of(&rt, &row_numeric_preview_key("test.novelNumeric")),
+        "42 widgets"
+    );
 
-    // Accessibility values reflect words derived from Config Document spelling.
+    // Unread (TUI-only) and not-yet-implemented AgentSelection Settings stay absent.
+    assert!(find(&rt, &row_key("test.tuiOnly")).is_none());
+    assert!(find(&rt, &row_key("test.openAgentSelection")).is_none());
+
+    // Synthetic pure Numeric validates, previews live, and commits with zero per-Setting UI code.
+    press(&mut rt, &row_numeric_input_key("test.novelNumeric"));
+    send_key(&mut rt, Key::Backspace, BARE);
+    send_key(&mut rt, Key::Backspace, BARE);
+    send_text(&mut rt, "5");
+    send_key(&mut rt, Key::Enter, BARE);
+    assert_eq!(
+        text_of(&rt, &row_error_key("test.novelNumeric")),
+        "enter 10 to 999 widgets"
+    );
+    assert!(setting_mutations(&mut replies).is_empty());
+
+    send_text(&mut rt, "0");
+    assert_eq!(
+        text_of(&rt, &row_numeric_preview_key("test.novelNumeric")),
+        "50 widgets"
+    );
+    send_key(&mut rt, Key::Enter, BARE);
+    assert!(find(&rt, &row_error_key("test.novelNumeric")).is_none());
+    assert_eq!(
+        setting_mutations(&mut replies)
+            .into_iter()
+            .map(|(_, m)| m)
+            .collect::<Vec<_>>(),
+        vec![SettingMutation::ServingPort { value: Some(50) }]
+    );
+
+    // Accessibility values reflect words derived from Config Document spelling and numeric spelling.
     let tree = rt.accessibility_json();
     let toggle = a11y_node(&tree, &row_key("test.desktopToggle")).expect("toggle a11y node");
     assert_eq!(toggle["role"], "switch");
     assert_eq!(toggle["name"], "Desktop toggle");
     assert_eq!(toggle["value"], "On");
+    let novel = a11y_node(&tree, &row_key("test.novelNumeric")).expect("novel numeric a11y node");
+    assert_eq!(novel["role"], "list-box-option");
+    assert_eq!(novel["value"], "50 widgets");
 
     // Switch to Experimental group via the category rail to see the 3-choice test setting.
     press(&mut rt, &nav_key(SettingGroup::Experimental));
@@ -363,24 +439,34 @@ fn real_schema_lists_all_seven_groups_and_all_desktop_fixed_client_and_server_se
         }
     }
 
-    // Total non-Providers Settings offered to Desktop: 23 (13 Client + updates.mode + 7 Fixed Server + 2 TextList).
-    assert_eq!(all_seen.len(), 23);
+    // Total non-Providers listed Settings offered to Desktop: 31 (21 Fixed + 4 pure Numeric + 3 hybrid Numeric +
+    // serving.bindAddress + 2 TextList).
+    assert_eq!(all_seen.len(), 31);
 
-    // All 7 previously missing Fixed Server Settings plus both TextList Open Settings are present.
-    for server_setting in [
+    // All 7 Fixed Server Settings plus the 4 pure Numeric, 3 hybrid Numeric, serving.bindAddress, and 2 TextList
+    // Open Settings are present.
+    for expected_key in [
         "broker.enabled",
         "broker.crossWorkspaceSubagents",
+        "broker.maxDepth",
+        "broker.maxConcurrentSubagents",
         "serving.enabled",
         "serving.listener",
+        "serving.port",
+        "serving.bindAddress",
         "serving.relays",
         "workspace.roots",
         "provider.copilot.fusionTiers",
         "compaction.scheduled.enabled",
+        "compaction.scheduled.minimumPenalty",
         "compaction.scheduled.sessions",
+        "transcript.commandAutoExpand",
+        "sidebar.autoSettle",
+        "worktree.autoReclaim",
     ] {
         assert!(
-            all_seen.contains(server_setting),
-            "missing Server Setting {server_setting}"
+            all_seen.contains(expected_key),
+            "missing Desktop Setting {expected_key}"
         );
     }
 
@@ -1065,15 +1151,84 @@ fn accessibility_tree_exposes_each_row_as_one_item_with_role_label_value_descrip
         }
         press(&mut rt, &nav_key(group));
         let tree = rt.accessibility_json();
-        for descriptor in group_rows(SCHEMA, group) {
+        for (row_idx, descriptor) in group_rows(SCHEMA, group).into_iter().enumerate() {
+            let control = row_control(descriptor).expect("listed setting has desktop control");
             let key = row_key(descriptor.key);
             let node =
                 a11y_node(&tree, &key).unwrap_or_else(|| panic!("missing a11y node for row {key}"));
+
+            // Role matches kind of value.
+            let expected_role = match control {
+                RowControl::Switch { .. } => "switch",
+                RowControl::Segments { .. }
+                | RowControl::PureNumeric { .. }
+                | RowControl::HybridNumeric { .. }
+                | RowControl::TextList { .. }
+                | RowControl::OpenNamed { .. } => "list-box-option",
+            };
+            assert_eq!(node["role"], expected_role, "role for {}", descriptor.key);
 
             // Name is the Setting's label.
             assert_eq!(
                 node["name"], descriptor.label,
                 "name for {}",
+                descriptor.key
+            );
+
+            // Value matches schema words / formatted numeric value / TextList summary.
+            let current_idx = effective_choice_index(descriptor, &effective);
+            let expected_value = match control {
+                RowControl::Switch { on_index, .. } => {
+                    if current_idx == Some(on_index) {
+                        "On".to_owned()
+                    } else {
+                        "Off".to_owned()
+                    }
+                }
+                RowControl::Segments { choices } => current_idx
+                    .and_then(|idx| {
+                        choices.get(idx).map(|c| {
+                            format!("{}, {} of {}", choice_words(c), idx + 1, choices.len())
+                        })
+                    })
+                    .unwrap_or_default(),
+                RowControl::PureNumeric { numeric } => {
+                    let seed = numeric.seed(&effective);
+                    numeric
+                        .parse(&seed)
+                        .map(|n| numeric.spell(n))
+                        .unwrap_or(seed)
+                }
+                RowControl::HybridNumeric { named, numeric } => {
+                    if let Some(idx) = current_idx {
+                        choice_words(&named[idx])
+                    } else {
+                        let seed = numeric.seed(&effective);
+                        numeric
+                            .parse(&seed)
+                            .map(|n| numeric.spell(n))
+                            .unwrap_or(seed)
+                    }
+                }
+                RowControl::TextList { choice } => {
+                    text_list_accessible_value(choice, choice.seed(&effective).len())
+                }
+                RowControl::OpenNamed { named, spell } => {
+                    if let Some(idx) = current_idx {
+                        format!(
+                            "{}, {} of {}",
+                            choice_words(&named[idx]),
+                            idx + 1,
+                            named.len()
+                        )
+                    } else {
+                        format!("{}, from config", spell(&effective))
+                    }
+                }
+            };
+            assert_eq!(
+                node["value"], expected_value,
+                "value for {}",
                 descriptor.key
             );
 
@@ -1092,54 +1247,35 @@ fn accessibility_tree_exposes_each_row_as_one_item_with_role_label_value_descrip
                 descriptor.key
             );
 
-            if let Some(choice) = text_list_choice(descriptor) {
-                assert_eq!(
-                    node["role"], "list-box-option",
-                    "role for {}",
-                    descriptor.key
-                );
-                let expected_value =
-                    text_list_accessible_value(choice, choice.seed(&effective).len());
-                assert_eq!(
-                    node["value"], expected_value,
-                    "value for {}",
-                    descriptor.key
-                );
-                let actions = a11y_actions(node);
+            // Increment and decrement actions are exposed for rows supporting ← and → (not pure Numeric or TextList).
+            let actions = a11y_actions(node);
+            if matches!(
+                control,
+                RowControl::PureNumeric { .. } | RowControl::TextList { .. }
+            ) {
                 assert!(
                     !actions.contains(&"increment") && !actions.contains(&"decrement"),
-                    "TextList row {} must not expose increment/decrement, got {actions:?}",
+                    "row {} should not expose increment/decrement, got {actions:?}",
                     descriptor.key
                 );
             } else {
-                let choices = fixed_choices(descriptor).expect("listed setting is fixed");
-                let kind = control_kind(choices);
-
-                // Role matches kind of value.
-                let expected_role = match kind {
-                    ControlKind::Switch { .. } => "switch",
-                    ControlKind::Segments => "list-box-option",
-                };
-                assert_eq!(node["role"], expected_role, "role for {}", descriptor.key);
-
-                // Value is in words ("Detailed, 1 of 3" or "On"/"Off").
-                let current_idx = effective_choice_index(descriptor, &effective);
-                let expected_value = accessible_value(kind, choices, current_idx);
-                assert_eq!(
-                    node["value"], expected_value,
-                    "value for {}",
-                    descriptor.key
-                );
-
-                // Increment and decrement actions are exposed for ← and →.
-                let actions = a11y_actions(node);
                 assert!(
                     actions.contains(&"increment") && actions.contains(&"decrement"),
                     "row {} should expose increment & decrement, got {actions:?}",
                     descriptor.key
                 );
+            }
 
-                // Controls drawn inside the row are hidden from the accessibility tree (no children).
+            // Fixed, OpenNamed, and unselected Open rows keep inner controls hidden from the accessibility tree.
+            let is_selected = row_idx == rt.state.settings.selected_row(group);
+            let exposes_inner = is_selected
+                && (matches!(control, RowControl::TextList { .. })
+                    || rt
+                        .state
+                        .settings
+                        .row_has_active_numeric_input(descriptor, &effective)
+                        .is_some());
+            if !exposes_inner {
                 assert!(
                     node.get("children").is_none(),
                     "row {} must be one leaf item with hidden inner controls, got {:?}",
@@ -3161,12 +3297,18 @@ fn text_list_keyboard_gating_removal_focus_shift_input_isolation_two_step_escape
     let roots_key = shaman_protocol::settings::keys::WORKSPACE_ROOTS;
     let relays_key = shaman_protocol::settings::keys::SERVING_RELAYS;
 
-    // 1. Switch to Source control (row 0 = worktree.afterCreation selected; row 1 = workspace.roots unselected).
+    // 1. Switch to Source control (row 0 = worktree.autoReclaim selected; workspace.roots unselected).
     press(&mut rt, &nav_key(SettingGroup::SourceControl));
+    let sc_rows = group_rows(SCHEMA, SettingGroup::SourceControl);
+    let roots_idx = sc_rows
+        .iter()
+        .position(|d| d.key == roots_key)
+        .expect("workspace.roots in SourceControl");
     assert_eq!(
         focused(&rt).as_deref(),
-        Some("settings-row-worktree.afterCreation")
+        Some(row_key(sc_rows[0].key).as_str())
     );
+    assert_ne!(roots_idx, 0);
 
     // Tab through the entire sheet while workspace.roots is unselected: none of its inner controls take focus.
     let mut visited = Vec::new();
@@ -3187,8 +3329,8 @@ fn text_list_keyboard_gating_removal_focus_shift_input_isolation_two_step_escape
         "clicking an unselected TextList add input must select the row and focus the input"
     );
 
-    // Return to row 0 and Arrow Down onto `workspace.roots` (now selected).
-    rt.update(|w, tx| w.focus_setting_row(0, true, tx));
+    // Return to the row before `workspace.roots` and Arrow Down onto `workspace.roots` (now selected).
+    rt.update(move |w, tx| w.focus_setting_row(roots_idx - 1, true, tx));
     rt.frame(0.0);
     send_key(&mut rt, Key::Down, BARE);
     assert_eq!(focused(&rt).as_deref(), Some(row_key(roots_key).as_str()));
@@ -3429,4 +3571,662 @@ fn synthetic_novel_text_list_descriptors_render_and_edit_with_zero_special_casin
         focused(&rt).as_deref(),
         Some(row_list_browse_key("test.dirList").as_str())
     );
+}
+
+// ---- #1019: Pure Numeric, Hybrid Numeric, serving.bindAddress custom badge, & Open-row ergonomics ----
+
+#[test]
+fn pure_numeric_settings_live_preview_enter_blur_invalid_escape_reset_and_failed_save() {
+    let (mut rt, mut replies) = attached_window(Platform::Mac);
+    rt.update(|window, tx| window.open_settings(tx));
+    rt.frame(0.0);
+    let _ = asked(&mut replies);
+
+    // 1. Experimental: `compaction.scheduled.minimumPenalty` shows integer cents beside live `$X.YY` preview.
+    press(&mut rt, &nav_key(SettingGroup::Experimental));
+    let penalty_key = "compaction.scheduled.minimumPenalty";
+    let penalty_input = row_numeric_input_key(penalty_key);
+    let penalty_preview = row_numeric_preview_key(penalty_key);
+    assert_eq!(
+        text_of(&rt, &penalty_preview),
+        "$0.50",
+        "built-in default 50 cents previews as $0.50"
+    );
+
+    // On a focused Pure Numeric row, ← / → / Space are no-ops; Enter focuses the inline input with text selected.
+    let penalty_idx = group_rows(SCHEMA, SettingGroup::Experimental)
+        .iter()
+        .position(|d| d.key == penalty_key)
+        .expect("minimumPenalty in Experimental");
+    rt.update(|window, tx| window.focus_setting_row(penalty_idx, true, tx));
+    rt.frame(0.0);
+    send_key(&mut rt, Key::Left, BARE);
+    send_key(&mut rt, Key::Right, BARE);
+    send_char(&mut rt, ' ', BARE);
+    assert_eq!(focused(&rt).as_deref(), Some(row_key(penalty_key).as_str()));
+    assert!(
+        setting_mutations(&mut replies).is_empty(),
+        "←/→/Space on a Pure Numeric row must be no-ops"
+    );
+
+    send_key(&mut rt, Key::Enter, BARE);
+    assert_eq!(focused(&rt).as_deref(), Some(penalty_input.as_str()));
+    assert_eq!(
+        rt.state
+            .settings
+            .numeric_draft(penalty_key)
+            .expect("draft active")
+            .selected(),
+        "50"
+    );
+
+    // Free typing replaces selected text and updates live preview without committing until Enter or blur.
+    send_text(&mut rt, "250");
+    assert_eq!(text_of(&rt, &penalty_preview), "$2.50");
+    assert!(
+        setting_mutations(&mut replies).is_empty(),
+        "typing alone must not mutate before Enter or blur"
+    );
+
+    // Enter commits valid changed value immediately and updates optimistic a11y value.
+    send_key(&mut rt, Key::Enter, BARE);
+    let mutations = setting_mutations(&mut replies);
+    assert_eq!(mutations.len(), 1);
+    assert_eq!(
+        mutations[0].1,
+        SettingMutation::CompactionScheduledMinimumPenalty {
+            value: Some(PenaltyThreshold::from_cents(250).unwrap()),
+        }
+    );
+    let tree = rt.accessibility_json();
+    assert_eq!(
+        a11y_node(&tree, &row_key(penalty_key)).unwrap()["value"],
+        "$2.50"
+    );
+    let input_node = a11y_node(&tree, &penalty_input).expect("selected numeric input in a11y tree");
+    assert_eq!(input_node["name"], "Minimum in cents");
+
+    // Pressing Enter again with no change sends no duplicate mutation.
+    send_key(&mut rt, Key::Enter, BARE);
+    assert!(setting_mutations(&mut replies).is_empty());
+
+    // Confirm server snapshot so `compaction.scheduled.minimumPenalty` is pinned at 250 cents.
+    let mut snap = SettingsSnapshot::default();
+    snap.settings.compaction.scheduled.minimum_penalty = PenaltyThreshold::from_cents(250).unwrap();
+    snap.pinned.insert(
+        penalty_key.to_owned(),
+        std::path::PathBuf::from("shaman.jsonc"),
+    );
+    land(
+        &mut rt,
+        handed(RuntimeEvent::SettingMutated {
+            request_id: mutations[0].0,
+            snapshot: Box::new(snap),
+        }),
+    );
+
+    // Typing invalid text allows free typing (no error yet, preview disappears), then Enter keeps the draft visible
+    // with the schema's inline validation error announced assertively.
+    send_text(&mut rt, "x");
+    assert!(find(&rt, &penalty_preview).is_none());
+    assert!(find(&rt, &row_error_key(penalty_key)).is_none());
+    send_key(&mut rt, Key::Enter, BARE);
+    assert!(setting_mutations(&mut replies).is_empty());
+    assert_eq!(
+        text_of(&rt, &row_error_key(penalty_key)),
+        "a whole number of cents"
+    );
+    assert_eq!(
+        rt.state
+            .settings
+            .numeric_draft(penalty_key)
+            .expect("invalid draft preserved")
+            .text,
+        "250x"
+    );
+    let tree = rt.accessibility_json();
+    assert_eq!(
+        announced_words(&tree).as_deref(),
+        Some("a whole number of cents")
+    );
+    assert!(a11y_states(a11y_announcer(&tree)).contains(&"live-assertive"));
+
+    // First Escape reverts the invalid draft & clears error, returning focus to the parent row; sheet stays open.
+    send_key(&mut rt, Key::Escape, BARE);
+    assert!(rt.state.settings.is_open());
+    assert_eq!(focused(&rt).as_deref(), Some(row_key(penalty_key).as_str()));
+    assert!(rt.state.settings.numeric_draft(penalty_key).is_none());
+    assert!(find(&rt, &row_error_key(penalty_key)).is_none());
+    assert_eq!(text_of(&rt, &penalty_preview), "$2.50");
+
+    // Blur (Tab out) commits a valid changed value immediately.
+    send_key(&mut rt, Key::Enter, BARE);
+    send_text(&mut rt, "500");
+    send_key(&mut rt, Key::Tab, BARE);
+    let blur_mutations = setting_mutations(&mut replies);
+    assert_eq!(blur_mutations.len(), 1);
+    assert_eq!(
+        blur_mutations[0].1,
+        SettingMutation::CompactionScheduledMinimumPenalty {
+            value: Some(PenaltyThreshold::from_cents(500).unwrap()),
+        }
+    );
+
+    // Server save failure springs the numeric input back and announces SAVE_FAILED_MESSAGE assertively.
+    land(
+        &mut rt,
+        handed(RuntimeEvent::SettingMutationFailed {
+            request_id: blur_mutations[0].0,
+            error: "offline".to_owned(),
+        }),
+    );
+    assert_eq!(
+        text_of(&rt, &row_error_key(penalty_key)),
+        SAVE_FAILED_MESSAGE
+    );
+    assert_eq!(text_of(&rt, &penalty_preview), "$2.50");
+
+    // Invalid draft + Reset (⌘D on the row or clicking Reset) clears draft & error and sends descriptor.reset.
+    rt.update(|window, tx| window.focus_setting_row(penalty_idx, true, tx));
+    rt.frame(0.0);
+    send_key(&mut rt, Key::Enter, BARE);
+    send_text(&mut rt, "bad");
+    send_key(&mut rt, Key::Tab, BARE);
+    assert_eq!(
+        text_of(&rt, &row_error_key(penalty_key)),
+        "a whole number of cents"
+    );
+    press(&mut rt, &row_reset_key(penalty_key));
+    assert!(rt.state.settings.numeric_draft(penalty_key).is_none());
+    assert!(find(&rt, &row_error_key(penalty_key)).is_none());
+    assert_eq!(text_of(&rt, &penalty_preview), "$0.50");
+    assert_eq!(
+        setting_mutations(&mut replies)
+            .into_iter()
+            .map(|(_, m)| m)
+            .collect::<Vec<_>>(),
+        vec![SettingMutation::CompactionScheduledMinimumPenalty { value: None }]
+    );
+
+    // 2. Orchestration: the other three pure numeric rows render inline inputs without redundant previews.
+    press(&mut rt, &nav_key(SettingGroup::Orchestration));
+    for (key, expected_label) in [
+        ("broker.maxDepth", "Sessions deep"),
+        ("broker.maxConcurrentSubagents", "Subagents at once"),
+        ("serving.port", "Serving port"),
+    ] {
+        assert!(find(&rt, &row_numeric_input_key(key)).is_some(), "{key}");
+        assert!(
+            find(&rt, &row_numeric_preview_key(key)).is_none(),
+            "integer-only {key} must omit redundant preview"
+        );
+        let idx = group_rows(SCHEMA, SettingGroup::Orchestration)
+            .iter()
+            .position(|d| d.key == key)
+            .unwrap();
+        rt.update(|window, tx| window.focus_setting_row(idx, true, tx));
+        rt.frame(0.0);
+        let tree = rt.accessibility_json();
+        let node = a11y_node(&tree, &row_numeric_input_key(key))
+            .unwrap_or_else(|| panic!("selected input for {key} in a11y tree"));
+        assert_eq!(node["name"], expected_label);
+    }
+
+    // Invalid port on blur keeps draft visible and reports schema bounds error.
+    let port_idx = group_rows(SCHEMA, SettingGroup::Orchestration)
+        .iter()
+        .position(|d| d.key == "serving.port")
+        .unwrap();
+    rt.update(|window, tx| window.focus_setting_row(port_idx, true, tx));
+    rt.frame(0.0);
+    send_key(&mut rt, Key::Enter, BARE);
+    send_text(&mut rt, "70000");
+    send_key(&mut rt, Key::Tab, BARE);
+    assert_eq!(
+        text_of(&rt, &row_error_key("serving.port")),
+        "a port from 0 to 65535"
+    );
+    assert!(setting_mutations(&mut replies).is_empty());
+}
+
+#[test]
+fn hybrid_numeric_settings_commit_seed_and_focus_selected_on_click_arrow_and_space() {
+    let (mut rt, mut replies) = attached_window(Platform::Mac);
+    rt.update(|window, tx| window.open_settings(tx));
+    rt.frame(0.0);
+    let _ = asked(&mut replies);
+
+    // 1. Transcript: `transcript.commandAutoExpand` reads "Off" from schema PlainWords and starts with input hidden.
+    press(&mut rt, &nav_key(SettingGroup::Transcript));
+    let expand_key = "transcript.commandAutoExpand";
+    assert_eq!(text_of(&rt, &row_segment_key(expand_key, 0)), "Off");
+    assert!(find(&rt, &row_numeric_input_key(expand_key)).is_none());
+    assert_eq!(
+        a11y_node(&rt.accessibility_json(), &row_key(expand_key)).unwrap()["value"],
+        "Off"
+    );
+
+    // Clicking the numeric segment immediately commits the schema seed (500ms) and focuses the input with text selected.
+    press(&mut rt, &row_segment_key(expand_key, 1));
+    assert_eq!(
+        setting_mutations(&mut replies)
+            .into_iter()
+            .map(|(_, m)| m)
+            .collect::<Vec<_>>(),
+        vec![SettingMutation::TranscriptCommandAutoExpand {
+            value: Some(CommandAutoExpand::AfterMillis(
+                CommandAutoExpand::DEFAULT_MILLIS
+            )),
+        }]
+    );
+    assert_eq!(
+        focused(&rt).as_deref(),
+        Some(row_numeric_input_key(expand_key).as_str())
+    );
+    assert_eq!(
+        rt.state
+            .settings
+            .numeric_draft(expand_key)
+            .expect("hybrid draft seeded")
+            .selected(),
+        CommandAutoExpand::DEFAULT_MILLIS.to_string()
+    );
+    assert_eq!(
+        text_of(&rt, &row_numeric_preview_key(expand_key)),
+        format!("{}ms", CommandAutoExpand::DEFAULT_MILLIS)
+    );
+    assert_eq!(
+        a11y_node(&rt.accessibility_json(), &row_key(expand_key)).unwrap()["value"],
+        format!("{}ms", CommandAutoExpand::DEFAULT_MILLIS)
+    );
+
+    // Typing replaces the selected seed immediately and Enter commits the custom delay.
+    send_text(&mut rt, "250");
+    assert_eq!(text_of(&rt, &row_numeric_preview_key(expand_key)), "250ms");
+    send_key(&mut rt, Key::Enter, BARE);
+    assert_eq!(
+        setting_mutations(&mut replies)
+            .into_iter()
+            .map(|(_, m)| m)
+            .collect::<Vec<_>>(),
+        vec![SettingMutation::TranscriptCommandAutoExpand {
+            value: Some(CommandAutoExpand::AfterMillis(250)),
+        }]
+    );
+
+    // Clicking the already-active numeric segment while its input is focused preserves `draft.focused`, selects all
+    // text, and sends no duplicate mutation so typing + Enter commits cleanly without losing focus.
+    press(&mut rt, &row_segment_key(expand_key, 1));
+    assert!(setting_mutations(&mut replies).is_empty());
+    let focused_draft = rt
+        .state
+        .settings
+        .numeric_draft(expand_key)
+        .expect("draft remains active after clicking active numeric segment");
+    assert!(
+        focused_draft.focused,
+        "clicking the active numeric segment while focused must preserve TextEdit.focused"
+    );
+    assert_eq!(focused_draft.selected(), "250");
+    send_text(&mut rt, "300");
+    send_key(&mut rt, Key::Enter, BARE);
+    assert_eq!(
+        setting_mutations(&mut replies)
+            .into_iter()
+            .map(|(_, m)| m)
+            .collect::<Vec<_>>(),
+        vec![SettingMutation::TranscriptCommandAutoExpand {
+            value: Some(CommandAutoExpand::AfterMillis(300)),
+        }]
+    );
+    assert!(
+        rt.state
+            .settings
+            .numeric_draft(expand_key)
+            .is_some_and(|draft| draft.focused && draft.text == "300")
+    );
+
+    // Clicking "Off" while focused in an invalid draft discards the draft cleanly without firing a blur error.
+    send_text(&mut rt, "bad");
+    press(&mut rt, &row_segment_key(expand_key, 0));
+    assert!(find(&rt, &row_numeric_input_key(expand_key)).is_none());
+    assert!(find(&rt, &row_error_key(expand_key)).is_none());
+    assert_eq!(
+        setting_mutations(&mut replies)
+            .into_iter()
+            .map(|(_, m)| m)
+            .collect::<Vec<_>>(),
+        vec![SettingMutation::TranscriptCommandAutoExpand {
+            value: Some(CommandAutoExpand::Off),
+        }]
+    );
+
+    // 2. Source control: `worktree.autoReclaim` reads "Off" for its named segment and defaults to 14 days.
+    // Stepping ← to Off and then → onto numeric commits seed (14 days) & focuses with text selected.
+    press(&mut rt, &nav_key(SettingGroup::SourceControl));
+    let reclaim_key = "worktree.autoReclaim";
+    assert_eq!(text_of(&rt, &row_segment_key(reclaim_key, 0)), "Off");
+    assert_eq!(
+        text_of(&rt, &row_numeric_preview_key(reclaim_key)),
+        "14 days"
+    );
+    let reclaim_idx = group_rows(SCHEMA, SettingGroup::SourceControl)
+        .iter()
+        .position(|d| d.key == reclaim_key)
+        .unwrap();
+    rt.update(|window, tx| window.focus_setting_row(reclaim_idx, true, tx));
+    rt.frame(0.0);
+    send_key(&mut rt, Key::Left, BARE);
+    assert!(find(&rt, &row_numeric_input_key(reclaim_key)).is_none());
+    assert_eq!(
+        setting_mutations(&mut replies)
+            .into_iter()
+            .map(|(_, m)| m)
+            .collect::<Vec<_>>(),
+        vec![SettingMutation::WorktreeAutoReclaim {
+            value: Some(AutoReclaim::Off),
+        }]
+    );
+    let mut reclaim_off_snap = SettingsSnapshot::default();
+    reclaim_off_snap.settings.worktree.auto_reclaim = AutoReclaim::Off;
+    reclaim_off_snap.pinned.insert(
+        reclaim_key.to_owned(),
+        std::path::PathBuf::from("shaman.jsonc"),
+    );
+    land(
+        &mut rt,
+        server(ManagedEvent::SettingsSnapshot(reclaim_off_snap)),
+    );
+    send_key(&mut rt, Key::Right, BARE);
+    assert_eq!(
+        setting_mutations(&mut replies)
+            .into_iter()
+            .map(|(_, m)| m)
+            .collect::<Vec<_>>(),
+        vec![SettingMutation::WorktreeAutoReclaim {
+            value: Some(AutoReclaim::AfterDays(14)),
+        }]
+    );
+    assert_eq!(
+        focused(&rt).as_deref(),
+        Some(row_numeric_input_key(reclaim_key).as_str())
+    );
+    assert_eq!(
+        rt.state
+            .settings
+            .numeric_draft(reclaim_key)
+            .expect("reclaim draft")
+            .selected(),
+        "14"
+    );
+    assert_eq!(
+        text_of(&rt, &row_numeric_preview_key(reclaim_key)),
+        "14 days"
+    );
+
+    // 3. General: `sidebar.autoSettle` defaults to numeric (3 days), shows "Off" segment, and Space wraps Off -> seed.
+    press(&mut rt, &nav_key(SettingGroup::General));
+    let settle_key = "sidebar.autoSettle";
+    scroll_list_to(&mut rt, &row_key(settle_key));
+    assert_eq!(text_of(&rt, &row_segment_key(settle_key, 0)), "Off");
+    assert!(find(&rt, &row_numeric_input_key(settle_key)).is_some());
+    assert_eq!(text_of(&rt, &row_numeric_preview_key(settle_key)), "3 days");
+    assert_eq!(
+        a11y_node(&rt.accessibility_json(), &row_key(settle_key)).unwrap()["value"],
+        "3 days"
+    );
+
+    // Enter on an already-numeric Hybrid row focuses the inline input with text selected; first Escape returns to row.
+    let settle_idx = group_rows(SCHEMA, SettingGroup::General)
+        .iter()
+        .position(|d| d.key == settle_key)
+        .unwrap();
+    rt.update(|window, tx| window.focus_setting_row(settle_idx, true, tx));
+    rt.frame(0.0);
+    send_key(&mut rt, Key::Enter, BARE);
+    assert_eq!(
+        focused(&rt).as_deref(),
+        Some(row_numeric_input_key(settle_key).as_str())
+    );
+    assert_eq!(
+        rt.state
+            .settings
+            .numeric_draft(settle_key)
+            .expect("enter on already-numeric hybrid row seeds draft")
+            .selected(),
+        "3"
+    );
+    send_key(&mut rt, Key::Escape, BARE);
+    assert_eq!(focused(&rt).as_deref(), Some(row_key(settle_key).as_str()));
+
+    // Space wraps from numeric -> Off, then Space again commits seed (3 days) & focuses selected.
+    send_char(&mut rt, ' ', BARE);
+    assert!(find(&rt, &row_numeric_input_key(settle_key)).is_none());
+    assert_eq!(
+        setting_mutations(&mut replies)
+            .into_iter()
+            .map(|(_, m)| m)
+            .collect::<Vec<_>>(),
+        vec![SettingMutation::SidebarAutoSettle {
+            value: Some(AutoSettle::Off),
+        }]
+    );
+    // Confirm Off snapshot so numeric.seed() produces 3.
+    let mut off_snap = SettingsSnapshot::default();
+    off_snap.settings.sidebar.auto_settle = AutoSettle::Off;
+    off_snap.pinned.insert(
+        settle_key.to_owned(),
+        std::path::PathBuf::from("shaman.jsonc"),
+    );
+    land(&mut rt, server(ManagedEvent::SettingsSnapshot(off_snap)));
+    send_char(&mut rt, ' ', BARE);
+    assert_eq!(
+        setting_mutations(&mut replies)
+            .into_iter()
+            .map(|(_, m)| m)
+            .collect::<Vec<_>>(),
+        vec![SettingMutation::SidebarAutoSettle {
+            value: Some(AutoSettle::Idle(3)),
+        }]
+    );
+    assert_eq!(
+        focused(&rt).as_deref(),
+        Some(row_numeric_input_key(settle_key).as_str())
+    );
+    assert_eq!(
+        rt.state
+            .settings
+            .numeric_draft(settle_key)
+            .expect("settle draft")
+            .selected(),
+        "3"
+    );
+}
+
+#[test]
+fn serving_bind_address_custom_config_badge_replacement_and_reset() {
+    let (mut rt, mut replies) = attached_window(Platform::Mac);
+    let custom_ip = IpAddr::V4(Ipv4Addr::new(192, 168, 1, 5));
+    let mut snapshot = SettingsSnapshot::default();
+    snapshot.settings.serving.bind_address = custom_ip;
+    snapshot.pinned.insert(
+        "serving.bindAddress".to_owned(),
+        std::path::PathBuf::from("shaman.jsonc"),
+    );
+    land(&mut rt, server(ManagedEvent::SettingsSnapshot(snapshot)));
+    rt.update(|window, tx| window.open_settings(tx));
+    rt.frame(0.0);
+    let _ = asked(&mut replies);
+
+    press(&mut rt, &nav_key(SettingGroup::Orchestration));
+    let bind_key = "serving.bindAddress";
+    scroll_list_to(&mut rt, &row_key(bind_key));
+
+    // All four named IP choices render as segments.
+    for (idx, expected) in ["127.0.0.1", "::1", "0.0.0.0", "::"]
+        .into_iter()
+        .enumerate()
+    {
+        assert_eq!(text_of(&rt, &row_segment_key(bind_key, idx)), expected);
+    }
+
+    // No segment is selected (no indicator inside the row's control container), and the read-only custom badge is shown.
+    assert!(
+        rt.elements()
+            .into_iter()
+            .filter(|e| !e.exiting && e.key.as_deref() == Some("indicator"))
+            .all(|e| !e.path.contains(bind_key)),
+        "no segment indicator should be rendered while a custom IP is pinned"
+    );
+    assert_eq!(
+        text_of(&rt, &row_custom_badge_key(bind_key)),
+        "192.168.1.5 · from config"
+    );
+    let tree = rt.accessibility_json();
+    let bind_node = a11y_node(&tree, &row_key(bind_key)).expect("bindAddress a11y node");
+    assert_eq!(bind_node["value"], "192.168.1.5, from config");
+    assert!(
+        bind_node.get("children").is_none(),
+        "serving.bindAddress keeps inner controls hidden from a11y tree"
+    );
+
+    // Selecting any named choice replaces the custom IP and removes the badge optimistically.
+    press(&mut rt, &row_segment_key(bind_key, 2));
+    assert!(find(&rt, &row_custom_badge_key(bind_key)).is_none());
+    assert_eq!(
+        setting_mutations(&mut replies)
+            .into_iter()
+            .map(|(_, m)| m)
+            .collect::<Vec<_>>(),
+        vec![SettingMutation::ServingBindAddress {
+            value: Some(IpAddr::V4(Ipv4Addr::UNSPECIFIED)),
+        }]
+    );
+    assert_eq!(
+        a11y_node(&rt.accessibility_json(), &row_key(bind_key)).unwrap()["value"],
+        "0.0.0.0, 3 of 4"
+    );
+
+    // Reset restores the built-in default (::) and keeps the custom badge absent.
+    press(&mut rt, &row_reset_key(bind_key));
+    assert!(find(&rt, &row_custom_badge_key(bind_key)).is_none());
+    assert_eq!(
+        setting_mutations(&mut replies)
+            .into_iter()
+            .map(|(_, m)| m)
+            .collect::<Vec<_>>(),
+        vec![SettingMutation::ServingBindAddress { value: None }]
+    );
+    assert_eq!(
+        a11y_node(&rt.accessibility_json(), &row_key(bind_key)).unwrap()["value"],
+        "::, 4 of 4"
+    );
+}
+
+#[test]
+fn open_numeric_tab_gating_key_isolation_and_two_step_escape() {
+    let (mut rt, mut replies) = attached_window(Platform::Mac);
+    rt.update(|window, tx| window.open_settings(tx));
+    rt.frame(0.0);
+    let _ = asked(&mut replies);
+
+    // Switch to Orchestration: row 0 (`broker.enabled`, Fixed) is selected while `broker.maxDepth`,
+    // `broker.maxConcurrentSubagents`, and `serving.port` are unselected Open numeric rows.
+    press(&mut rt, &nav_key(SettingGroup::Orchestration));
+    assert_eq!(focused(&rt).as_deref(), Some("settings-row-broker.enabled"));
+
+    // Full Tab cycle with FKA both off and on must NEVER visit dormant inputs of unselected Open rows.
+    for fka in [false, true] {
+        rt.set_full_keyboard_access(fka);
+        rt.frame(0.0);
+        for expected in [
+            SETTINGS_CLOSE_KEY,
+            "settings-nav-orchestration",
+            "settings-row-broker.enabled",
+        ] {
+            send_key(&mut rt, Key::Tab, BARE);
+            assert_eq!(
+                focused(&rt).as_deref(),
+                Some(expected),
+                "fka={fka}: unselected Open inputs must stay out of Tab order"
+            );
+        }
+    }
+
+    // Pointer-clicking an unselected Open row's numeric input selects its row first and enters Tab order.
+    let depth_key = "broker.maxDepth";
+    let depth_input = row_numeric_input_key(depth_key);
+    let depth_idx = group_rows(SCHEMA, SettingGroup::Orchestration)
+        .iter()
+        .position(|d| d.key == depth_key)
+        .unwrap();
+    press(&mut rt, &depth_input);
+    assert_eq!(focused(&rt).as_deref(), Some(depth_input.as_str()));
+    assert_eq!(
+        rt.state.settings.selected_row(SettingGroup::Orchestration),
+        depth_idx
+    );
+
+    // Focused numeric input isolates typing, arrows, Space, Home, End, bare `i`, and ⌘D from list/disclosure shortcuts.
+    send_key(&mut rt, Key::Down, BARE);
+    send_key(&mut rt, Key::Up, BARE);
+    send_key(&mut rt, Key::Left, BARE);
+    send_key(&mut rt, Key::Right, BARE);
+    send_key(&mut rt, Key::Home, BARE);
+    send_key(&mut rt, Key::End, BARE);
+    send_char(&mut rt, ' ', BARE);
+    send_char(&mut rt, 'i', BARE);
+    send_char(&mut rt, 'd', primary_mods(Platform::Mac));
+    assert_eq!(focused(&rt).as_deref(), Some(depth_input.as_str()));
+    assert_eq!(
+        rt.state.settings.selected_row(SettingGroup::Orchestration),
+        depth_idx,
+        "arrows/Home/End inside numeric input must not move row selection"
+    );
+    assert!(
+        !rt.state.settings.is_info_expanded(depth_key),
+        "bare `i` inside numeric input must not toggle row metadata disclosure"
+    );
+    assert!(
+        setting_mutations(&mut replies).is_empty(),
+        "⌘D inside numeric input must not reset the setting"
+    );
+
+    // Tab exits the focused numeric input without trapping focus (skipping sibling unselected Open rows).
+    let shift = Mods {
+        shift: true,
+        ..BARE
+    };
+    send_key(&mut rt, Key::Tab, shift);
+    assert_eq!(focused(&rt).as_deref(), Some(row_key(depth_key).as_str()));
+    send_key(&mut rt, Key::Tab, BARE);
+    assert_eq!(focused(&rt).as_deref(), Some(depth_input.as_str()));
+    send_key(&mut rt, Key::Tab, BARE);
+    assert_eq!(focused(&rt).as_deref(), Some(SETTINGS_CLOSE_KEY));
+
+    // 2-step Escape: first Escape reverts/clears draft & returns focus to parent row; second Escape closes Settings.
+    rt.update(|window, tx| window.focus_setting_row(depth_idx, true, tx));
+    rt.frame(0.0);
+    send_key(&mut rt, Key::Enter, BARE);
+    send_text(&mut rt, "99");
+    send_key(&mut rt, Key::Escape, BARE);
+    assert!(rt.state.settings.is_open());
+    assert_eq!(focused(&rt).as_deref(), Some(row_key(depth_key).as_str()));
+    assert!(rt.state.settings.numeric_draft(depth_key).is_none());
+    assert!(setting_mutations(&mut replies).is_empty());
+
+    send_key(&mut rt, Key::Escape, BARE);
+    assert!(!rt.state.settings.is_open());
+}
+
+#[test]
+fn debug_scene_settings_experimental_renders_minimum_penalty_with_live_dollar_preview() {
+    let mut rt = Opening::new().open().rt;
+    crate::testing::pose(&mut rt, "settings-experimental");
+    assert!(rt.state.settings.is_open());
+    assert_eq!(rt.state.settings.group, SettingGroup::Experimental);
+    let penalty_key = "compaction.scheduled.minimumPenalty";
+    assert!(find(&rt, &row_numeric_input_key(penalty_key)).is_some());
+    assert_eq!(text_of(&rt, &row_numeric_preview_key(penalty_key)), "$2.50");
+    assert!(find(&rt, &row_reset_key(penalty_key)).is_some());
 }

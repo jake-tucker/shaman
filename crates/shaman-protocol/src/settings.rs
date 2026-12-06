@@ -356,12 +356,22 @@ impl NumericSettingChoice {
         (self.seed)(settings).to_string()
     }
 
+    pub fn parse(&self, input: &str) -> Result<u64, &'static str> {
+        (self.validate)(input)
+    }
+
     pub fn accept(self, input: &str) -> Result<SettingMutation, &'static str> {
-        (self.validate)(input).map(self.pin)
+        self.parse(input).map(self.pin)
     }
 
     pub fn spell(self, value: u64) -> String {
         (self.spell)(value)
+    }
+
+    pub fn preview(&self, input: &str) -> Option<String> {
+        let value = self.parse(input).ok()?;
+        let spelled = self.spell(value);
+        (spelled != value.to_string()).then_some(spelled)
     }
 }
 
@@ -1307,7 +1317,10 @@ pub const SCHEMA: &[SettingDescriptor] = &[
                 // Config Document spelling, which is the boolean `false` the
                 // Setting accepts rather than a second string spelling.
                 value: "false",
-                plain: None,
+                plain: Some(PlainWords {
+                    words: "Off",
+                    meaning: "Leaves running commands and tool calls folded until you expand them",
+                }),
                 build_mutation: || SettingMutation::TranscriptCommandAutoExpand {
                     value: Some(CommandAutoExpand::Off),
                 },
@@ -3438,6 +3451,90 @@ mod tests {
             AcpProviderSetting::Permissions.descriptor().sidekick,
             APPROVAL_POSTURE_ACCESS
         );
+    }
+
+    #[test]
+    fn command_auto_expand_false_choice_declares_off_plain_words() {
+        let descriptor = setting(keys::TRANSCRIPT_COMMAND_AUTO_EXPAND);
+        let choice = descriptor
+            .values
+            .named()
+            .iter()
+            .find(|choice| choice.value == "false")
+            .expect("transcript.commandAutoExpand names false");
+        assert_eq!(choice.words(), "Off");
+        assert!(
+            choice.meaning().is_some_and(|meaning| !meaning.is_empty()),
+            "transcript.commandAutoExpand false choice should declare non-empty plain meaning"
+        );
+    }
+
+    #[test]
+    fn numeric_setting_choice_parse_and_preview_match_schema_validators_and_spellings() {
+        let penalty = match setting(keys::COMPACTION_SCHEDULED_MINIMUM_PENALTY).chosen_at() {
+            Some(SettingChoiceSurface::Numeric(choice)) => choice,
+            _ => panic!("compaction.scheduled.minimumPenalty is Numeric"),
+        };
+        assert_eq!(penalty.parse("0"), Ok(0));
+        assert_eq!(penalty.parse("100"), Ok(100));
+        assert_eq!(penalty.parse("250"), Ok(250));
+        assert_eq!(penalty.parse("abc"), Err("a whole number of cents"));
+        assert_eq!(penalty.parse(""), Err("a whole number of cents"));
+        assert_eq!(penalty.parse("100000001"), Err("maximum: 100000000 cents"));
+        assert_eq!(penalty.preview("0").as_deref(), Some("$0.00"));
+        assert_eq!(penalty.preview("100").as_deref(), Some("$1.00"));
+        assert_eq!(penalty.preview("250").as_deref(), Some("$2.50"));
+        assert_eq!(penalty.preview("abc"), None);
+        assert_eq!(penalty.preview("100000001"), None);
+
+        let settle = match setting(keys::SIDEBAR_AUTO_SETTLE).chosen_at() {
+            Some(SettingChoiceSurface::Numeric(choice)) => choice,
+            _ => panic!("sidebar.autoSettle is Numeric"),
+        };
+        assert_eq!(settle.parse("1"), Ok(1));
+        assert_eq!(settle.parse("0"), Err("minimum: 1"));
+        assert_eq!(settle.preview("1").as_deref(), Some("1 day"));
+        assert_eq!(settle.preview("3").as_deref(), Some("3 days"));
+        assert_eq!(settle.preview("0"), None);
+
+        let expand = match setting(keys::TRANSCRIPT_COMMAND_AUTO_EXPAND).chosen_at() {
+            Some(SettingChoiceSurface::Numeric(choice)) => choice,
+            _ => panic!("transcript.commandAutoExpand is Numeric"),
+        };
+        assert_eq!(expand.parse("0"), Ok(0));
+        assert_eq!(expand.parse("250"), Ok(250));
+        assert_eq!(expand.parse("-5"), Err("a whole number"));
+        assert_eq!(expand.preview("250").as_deref(), Some("250ms"));
+        assert_eq!(expand.preview("-5"), None);
+
+        let reclaim = match setting(keys::WORKTREE_AUTO_RECLAIM).chosen_at() {
+            Some(SettingChoiceSurface::Numeric(choice)) => choice,
+            _ => panic!("worktree.autoReclaim is Numeric"),
+        };
+        assert_eq!(reclaim.parse("14"), Ok(14));
+        assert_eq!(reclaim.parse("0"), Err("minimum: 1"));
+        assert_eq!(reclaim.preview("1").as_deref(), Some("1 day"));
+        assert_eq!(reclaim.preview("14").as_deref(), Some("14 days"));
+
+        // Pure integer spellings that match `n.to_string()` return `None` from `preview`.
+        for key in [
+            keys::SERVING_PORT,
+            keys::BROKER_MAX_DEPTH,
+            keys::BROKER_MAX_CONCURRENT_SUBAGENTS,
+        ] {
+            let numeric = match setting(key).chosen_at() {
+                Some(SettingChoiceSurface::Numeric(choice)) => choice,
+                _ => panic!("{key} is Numeric"),
+            };
+            assert_eq!(numeric.parse("42"), Ok(42), "{key}");
+            assert_eq!(numeric.preview("42"), None, "{key}");
+            assert_eq!(numeric.preview("not-a-number"), None, "{key}");
+        }
+        let port = match setting(keys::SERVING_PORT).chosen_at() {
+            Some(SettingChoiceSurface::Numeric(choice)) => choice,
+            _ => panic!("serving.port is Numeric"),
+        };
+        assert_eq!(port.parse("65536"), Err("a port from 0 to 65535"));
     }
 
     fn setting(key: &str) -> &'static SettingDescriptor {
