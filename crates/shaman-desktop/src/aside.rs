@@ -5,7 +5,7 @@
 //! Session's own entry, the Provisional Session's until the Server answers and then the Session's, under one key
 //! ([`OWN_ENTRY`]), until its per-tree subscription delivers the full tree. Once the tree arrives, the Section lists
 //! the top-level Session first, then every Subagent depth-first — a Sidekick's as any Session's — highlighting the
-//! open Session and offering a direct Stop control on every working stoppable entry. An entry living on another Server
+//! open Session and offering Stop in a secondary-press menu on every working stoppable entry. An entry living on another Server
 //! or working in another Workspace than its spawner names where on a line of its own, `[Remote · ]Workspace`, and the
 //! top-level entry names its own Workspace wherever any Subagent of the tree works elsewhere. One on a Server this
 //! Client holds no Pairing with says so and opens nothing; one whose Remote does not answer is dimmed and inert.
@@ -21,7 +21,7 @@ use std::time::{Duration, Instant};
 use rune::{
     El, Key, KeyEvent, PointerPress, PopupItem, PopupMenu, ScrollSpec, Tx, col, el, row, text,
 };
-use rune_kit::{Button, ButtonVariant, ControlSize, Kit, Loader};
+use rune_kit::{Kit, Loader};
 use shaman_client_model::changes::{ChangedFile, ChangesReading, FileChangeMark};
 use shaman_client_model::header::INITIALISING_TITLE;
 use shaman_client_model::keys::{FocusedSurface, KeySurface};
@@ -38,7 +38,7 @@ use shaman_protocol::{
     Waiting,
 };
 
-use crate::chords::{list_step, tooltip_with_chord};
+use crate::chords::list_step;
 use crate::composer::bare;
 use crate::diff_sheet;
 use crate::icons;
@@ -85,10 +85,8 @@ pub(crate) fn detail_key(reference: &SessionReference) -> String {
     format!("{}-detail", entry_key(reference))
 }
 
-/// The key of the Stop button on a working entry in the Subagents Section.
-pub(crate) fn stop_key(reference: &SessionReference) -> String {
-    format!("aside-stop-{}", reference.session_id)
-}
+/// Secondary-press menu item on a working stoppable entry in the Subagents Section.
+pub(crate) const STOP_SUBAGENT: (&str, &str) = ("stop-subagent", STOP_LABEL);
 
 /// The key of the `"Needs intervention"` marker on an entry in the Subagents Section.
 pub(crate) fn intervention_key(reference: &SessionReference) -> String {
@@ -956,12 +954,12 @@ fn top_level_row(
 
 /// A Subagent's entry in the Subagents Section, indented by depth: its Marker
 /// and Title, then its name and confirmed Model with its outcome, time or
-/// `"Needs intervention"`, and a sibling Stop button while working and
-/// stoppable. Where it lives on another Server or works in another Workspace
-/// than its spawner, a third line between the two names where, subdued. One on
-/// a Server this Client holds no Pairing with says so in its Model's place and
-/// opens nothing; one whose Remote does not answer is dimmed, says so, and
-/// says nothing of its work.
+/// `"Needs intervention"`, and a secondary-press menu offering Stop while
+/// working and stoppable. Where it lives on another Server or works in another
+/// Workspace than its spawner, a third line between the two names where,
+/// subdued. One on a Server this Client holds no Pairing with says so in its
+/// Model's place and opens nothing; one whose Remote does not answer is dimmed,
+/// says so, and says nothing of its work.
 #[allow(clippy::too_many_arguments)]
 fn subagent_row(
     window: &Window,
@@ -1079,8 +1077,7 @@ fn subagent_row(
             not_paired.as_deref()
         },
     );
-    let stop_target =
-        offers_stop.then(|| (reference.clone(), subagent.name.clone(), stop_disabled));
+    let stop_target = offers_stop.then(|| (reference.clone(), stop_disabled));
     let row_el = selectable_row(
         key,
         label,
@@ -1166,9 +1163,8 @@ fn session_detail_line(
 }
 
 /// Wraps one entry's content with depth indentation, open-Session fill,
-/// keyboard focus border, optional click-to-open, and optional sibling Stop
-/// button (placed beside the clickable main area so clicking Stop never opens
-/// the entry).
+/// keyboard focus border, optional click-to-open, and optional secondary-press
+/// Stop menu.
 #[allow(clippy::too_many_arguments)]
 fn selectable_row(
     key: String,
@@ -1178,13 +1174,13 @@ fn selectable_row(
     is_focused: bool,
     can_open: bool,
     open_target: Option<SessionReference>,
-    stop_target: Option<(SessionReference, String, bool)>,
+    stop_target: Option<(SessionReference, bool)>,
     content: El,
     kit: &Kit,
 ) -> El {
     let c = &kit.c;
     let mut inner = row()
-        .grow(1.0)
+        .w_full()
         .min_w(0.0)
         .pl(8.0 + depth as f32 * 16.0)
         .pr(8.0)
@@ -1198,7 +1194,7 @@ fn selectable_row(
         inner = inner.border(1.0, c.border_focus);
     }
 
-    let main_el = if let Some(target) = open_target
+    let mut main_el = if let Some(target) = open_target
         && can_open
     {
         kit.interactive(inner)
@@ -1215,26 +1211,22 @@ fn selectable_row(
         inner.key(key).role("listitem").label(label).opacity(0.7)
     };
 
-    let mut container = row().w_full().min_w(0.0).gap(4.0).center_y().child(main_el);
-
-    if let Some((target, name, disabled)) = stop_target {
-        let stop_btn_key = stop_key(&target);
-        let btn = Button::new(format!("{STOP_LABEL} {name}"))
-            .variant(ButtonVariant::GhostMuted)
-            .control_size(ControlSize::Mini)
-            .disabled(disabled)
-            .label_with(|font, ink| text(STOP_LABEL).font(font).color(ink))
-            .on_press(move |window: &mut Window| {
-                window.stop_subagent(target.clone());
-            })
-            .build(kit)
-            .key(stop_btn_key)
-            .help(tooltip_with_chord(STOP_LABEL, "X"))
-            .preserve_focus_on_press(true);
-        container = container.child(btn);
+    if let Some((stop_ref, disabled)) = stop_target {
+        main_el = main_el.on_secondary_press(
+            move |_window: &mut Window, press: PointerPress, tx: &mut Tx| {
+                let stop_ref = stop_ref.clone();
+                let menu = PopupMenu::new()
+                    .item(PopupItem::new(STOP_SUBAGENT.0, STOP_SUBAGENT.1).enabled(!disabled));
+                tx.popup_menu(menu, press, move |window: &mut Window, picked, _tx| {
+                    if !disabled && picked == Some(STOP_SUBAGENT.0) {
+                        window.stop_subagent(stop_ref.clone());
+                    }
+                });
+            },
+        );
     }
 
-    container
+    main_el
 }
 
 fn right_slot(

@@ -494,8 +494,27 @@ fn queued_cards_subagent_stops_row_menu_settle_and_slash_commands_are_disabled_o
     assert!(is_disabled(&rt, &card_edit_key(queued_id)));
     assert!(is_disabled(&rt, &card_cancel_key(queued_id)));
 
-    // Subagent entry Stop in the Aside is disabled where it stands.
-    assert!(is_disabled(&rt, &crate::aside::stop_key(&child_ref)));
+    // Subagent entry Stop in the Aside secondary-press menu is disabled where it stands.
+    let (sx, sy) = rt
+        .find(&crate::aside::entry_key(&child_ref))
+        .expect("Aside child entry");
+    rt.secondary_down(sx, sy);
+    rt.secondary_up(sx, sy);
+    rt.frame(0.0);
+    let aside_stop_enabled = rt
+        .popup_menu()
+        .expect("Aside secondary-press menu")
+        .entries()
+        .iter()
+        .find_map(|entry| match entry {
+            rune::PopupEntry::Item(item) if item.id() == crate::aside::STOP_SUBAGENT.0 => {
+                Some(item.is_enabled())
+            }
+            _ => None,
+        });
+    assert_eq!(aside_stop_enabled, Some(false));
+    rt.resolve_popup(None).unwrap();
+    rt.frame(0.0);
 
     // Subagent Picker row Stop is disabled where it stands.
     rt.update(|w, _| {

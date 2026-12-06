@@ -114,7 +114,7 @@ mod aside {
     use shaman_protocol::{Outlook, SessionReference};
 
     use super::*;
-    use crate::aside::{detail_key, entry_key, place_key, stop_key};
+    use crate::aside::{STOP_SUBAGENT, detail_key, entry_key, place_key};
     use crate::testing::{element, find, text_of, within};
 
     fn texts_within(rt: &Runtime<Window>, key: &str) -> Vec<String> {
@@ -202,7 +202,11 @@ mod aside {
         );
         let row = element(&rt, &entry_key(&u));
         assert_ne!(row.role, "button", "it opens nothing");
-        assert!(find(&rt, &stop_key(&u)).is_none(), "nor stops");
+        let (ux, uy) = rt.find(&entry_key(&u)).unwrap();
+        rt.secondary_down(ux, uy);
+        rt.secondary_up(ux, uy);
+        rt.frame(0.0);
+        assert!(rt.popup_menu().is_none(), "nor stops");
         assert_eq!(text_of(&rt, &format!("{}-remote", place_key(&u))), "attic");
         assert_eq!(
             text_of(&rt, &format!("{}-workspace", place_key(&u))),
@@ -229,9 +233,27 @@ mod aside {
         let row = element(&rt, &entry_key(&n));
         assert_ne!(row.role, "button");
         assert!(row.opacity < 1.0, "dimmed");
-        assert!(find(&rt, &stop_key(&n)).is_none());
-        // R, working and reachable on studio, stops.
-        assert!(find(&rt, &stop_key(&tree.r_ref())).is_some());
+        let (nx, ny) = rt.find(&entry_key(&n)).unwrap();
+        rt.secondary_down(nx, ny);
+        rt.secondary_up(nx, ny);
+        rt.frame(0.0);
+        assert!(rt.popup_menu().is_none());
+        // R, working and reachable on studio, stops via its secondary-press menu.
+        let (rx, ry) = rt.find(&entry_key(&tree.r_ref())).unwrap();
+        rt.secondary_down(rx, ry);
+        rt.secondary_up(rx, ry);
+        rt.frame(0.0);
+        let r_stop = rt.popup_menu().and_then(|menu| {
+            menu.entries().iter().find_map(|entry| match entry {
+                rune::PopupEntry::Item(item) if item.id() == STOP_SUBAGENT.0 => {
+                    Some(item.is_enabled())
+                }
+                _ => None,
+            })
+        });
+        assert_eq!(r_stop, Some(true));
+        rt.resolve_popup(None).unwrap();
+        rt.frame(0.0);
 
         press(&mut rt, &entry_key(&n));
         assert_eq!(rt.state.model.open().route(), Some(&tree.p_ref()));

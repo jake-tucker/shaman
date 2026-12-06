@@ -40,6 +40,31 @@ fn send_key(rt: &mut Runtime<Window>, key: Key, mods: Mods) {
     rt.frame(0.0);
 }
 
+fn secondary_press(rt: &mut Runtime<Window>, key: &str) {
+    let (x, y) = rt
+        .find(key)
+        .unwrap_or_else(|| panic!("nothing to secondary-press keyed {key:?}"));
+    rt.secondary_down(x, y);
+    rt.secondary_up(x, y);
+    rt.frame(0.0);
+}
+
+fn popup_items(rt: &Runtime<Window>) -> Vec<(String, bool)> {
+    rt.popup_menu()
+        .map(|menu| {
+            menu.entries()
+                .iter()
+                .filter_map(|entry| match entry {
+                    rune::PopupEntry::Item(item) => {
+                        Some((item.title().to_owned(), item.is_enabled()))
+                    }
+                    _ => None,
+                })
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
 fn hand_attached(rt: &mut Runtime<Window>, reference: SessionReference, snapshot: SessionSnapshot) {
     hand(
         rt,
@@ -410,8 +435,14 @@ fn stopping_working_subagent_from_aside_bar_and_picker_never_asks_and_transcript
     let (mut rt, mut replies) =
         attach_window(listed, top_snap, Some((f.top_ref.clone(), f.tree.clone())));
 
-    // 1. Stop from Aside entry button: immediate InterruptSession, never asks first.
-    press(&mut rt, &aside::stop_key(&f.scout_ref));
+    // 1. Stop from Aside entry secondary-press menu: immediate InterruptSession, never asks first.
+    secondary_press(&mut rt, &aside::entry_key(&f.scout_ref));
+    assert_eq!(
+        popup_items(&rt),
+        vec![(aside::STOP_SUBAGENT.1.to_owned(), true)]
+    );
+    rt.resolve_popup(Some(aside::STOP_SUBAGENT.0)).unwrap();
+    rt.frame(0.0);
     assert_eq!(interrupts(&mut replies), vec![f.scout_ref.clone()]);
 
     // 2. Stop from Subagent Picker (both button and keyboard X): immediate InterruptSession.
@@ -484,8 +515,10 @@ fn stopping_working_subagent_from_aside_bar_and_picker_never_asks_and_transcript
     rt.frame(0.0);
     assert!(find(&rt, SUBAGENT_BAR_STOP_KEY).is_none());
     assert!(find(&rt, SUBAGENT_BAR_SUBAGENTS_KEY).is_none());
-    assert!(find(&rt, &aside::stop_key(&f.scout_ref)).is_none());
-    assert!(find(&rt, &aside::stop_key(&f.tracer_ref)).is_none());
+    secondary_press(&mut rt, &aside::entry_key(&f.scout_ref));
+    assert!(rt.popup_menu().is_none());
+    secondary_press(&mut rt, &aside::entry_key(&f.tracer_ref));
+    assert!(rt.popup_menu().is_none());
 }
 
 #[test]
