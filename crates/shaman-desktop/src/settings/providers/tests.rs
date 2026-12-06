@@ -141,8 +141,9 @@ pub(super) fn on_providers(rt: &mut Runtime<Window>, replies: &mut Replies<Deskt
 }
 
 /// Presses what is keyed `key` in the detail, scrolled into view first.
-pub(super) fn press_in_detail(rt: &mut Runtime<Window>, key: &'static str) {
-    rt.update(move |_, tx| tx.scroll_into_view_in(DETAIL_KEY, key));
+pub(super) fn press_in_detail(rt: &mut Runtime<Window>, key: &str) {
+    let owned = key.to_owned();
+    rt.update(move |_, tx| tx.scroll_into_view_in(DETAIL_KEY, owned));
     settled(rt);
     press(rt, key);
 }
@@ -1490,6 +1491,24 @@ fn other_provider_settings_use_shared_setting_row_without_fixed_only_filter() {
         )
         .is_some()
     );
+    // Provider detail is always narrower than `STACK_THRESHOLD`, so `other_settings` stack controls beneath the
+    // full-width description rather than squeezing the description into a narrow column.
+    let rs_desc = rect(
+        &rt,
+        &crate::settings::row_description_key(keys::PROVIDER_CODEX_REASONING_SUMMARY),
+    );
+    let rs_ctrl = rect(
+        &rt,
+        &crate::settings::row_control_key(keys::PROVIDER_CODEX_REASONING_SUMMARY),
+    );
+    assert!(
+        rs_ctrl.y >= rs_desc.bottom() - 0.5,
+        "provider detail other_settings control {rs_ctrl:?} should stack beneath description {rs_desc:?}"
+    );
+    assert!(
+        rs_desc.w > 200.0,
+        "provider detail description should span detail width instead of wrapping into a narrow column: {rs_desc:?}"
+    );
     assert!(
         text_of(
             &rt,
@@ -1826,5 +1845,363 @@ fn providers_diagnostics_and_loading_scenes_render_expected_states() {
     assert!(
         loading_avail.contains("Checking availability…") && !loading_avail.contains("Off"),
         "{loading_avail:?}"
+    );
+}
+
+#[test]
+fn other_provider_settings_render_synthetic_numeric_text_list_and_agent_selection_open_settings() {
+    use rune::{Key, KeyEvent, Mods};
+    use shaman_protocol::{
+        AgentSelection, ApprovalPosture, ClaudePermissionMode, DerivationErrand, ModelAvailability,
+        ModelCatalog, ModelDescriptor, ModelDetails, ModelId, PenaltyThreshold,
+        ProviderCatalogStatus, ProviderId, ProviderKind, ProviderModelCatalog, SettingScope,
+        SettingsDiagnostic, SettingsDiagnosticSeverity,
+        settings::{
+            NumericSettingChoice, PlainWords, SettingChoice, SettingChoiceSurface,
+            SettingDescriptor, SettingValues, SidekickAccess, TextListSettingChoice,
+        },
+    };
+
+    fn seed_numeric(s: &EffectiveSettings) -> u64 {
+        s.compaction.scheduled.minimum_penalty.cents()
+    }
+    fn validate_numeric(input: &str) -> Result<u64, &'static str> {
+        let parsed: u64 = input.trim().parse().map_err(|_| "Enter whole cents")?;
+        if (10..=10_000).contains(&parsed) {
+            Ok(parsed)
+        } else {
+            Err("Enter between 10 and 10000 cents")
+        }
+    }
+    fn spell_numeric_val(v: u64) -> String {
+        format!("${}.{:02}", v / 100, v % 100)
+    }
+    fn spell_numeric_effective(s: &EffectiveSettings) -> String {
+        spell_numeric_val(s.compaction.scheduled.minimum_penalty.cents())
+    }
+    fn pin_numeric(v: u64) -> SettingMutation {
+        SettingMutation::CompactionScheduledMinimumPenalty {
+            value: Some(PenaltyThreshold::from_cents(v).expect("valid synthetic penalty")),
+        }
+    }
+
+    fn admits_tag(entry: &str) -> bool {
+        let trimmed = entry.trim();
+        !trimmed.is_empty() && !trimmed.contains(' ')
+    }
+    fn seed_tags(s: &EffectiveSettings) -> Vec<String> {
+        s.serving.relays.clone()
+    }
+    fn spell_tags(s: &EffectiveSettings) -> String {
+        if s.serving.relays.is_empty() {
+            "none".to_owned()
+        } else {
+            s.serving.relays.join(", ")
+        }
+    }
+    fn pin_tags(entries: Vec<String>) -> SettingMutation {
+        SettingMutation::ServingRelays {
+            value: Some(entries),
+        }
+    }
+
+    fn spell_helper(s: &EffectiveSettings) -> String {
+        match &s.derivation.errand {
+            DerivationErrand::FollowSession => "auto".to_owned(),
+            DerivationErrand::Off => "off".to_owned(),
+            DerivationErrand::Pinned(sel) => {
+                format!("{}/{}", sel.provider.as_str(), sel.model.as_str())
+            }
+        }
+    }
+    fn current_helper(s: &EffectiveSettings) -> Option<AgentSelection> {
+        match &s.derivation.errand {
+            DerivationErrand::Pinned(sel) => Some(sel.clone()),
+            _ => None,
+        }
+    }
+    fn pin_helper(sel: AgentSelection) -> SettingMutation {
+        SettingMutation::DerivationErrand {
+            value: Some(DerivationErrand::Pinned(sel)),
+        }
+    }
+    fn helper_auto() -> SettingMutation {
+        SettingMutation::DerivationErrand {
+            value: Some(DerivationErrand::FollowSession),
+        }
+    }
+    fn helper_off() -> SettingMutation {
+        SettingMutation::DerivationErrand {
+            value: Some(DerivationErrand::Off),
+        }
+    }
+
+    static HELPER_NAMED: &[SettingChoice] = &[
+        SettingChoice {
+            value: "auto",
+            plain: None,
+            build_mutation: helper_auto,
+        },
+        SettingChoice {
+            value: "off",
+            plain: Some(PlainWords {
+                words: "Disabled",
+                meaning: "Never run helper",
+            }),
+            build_mutation: helper_off,
+        },
+    ];
+    static EMPTY_NAMED: &[SettingChoice] = &[];
+    static SYNTHETIC_PROVIDER_OPEN_SCHEMA: &[SettingDescriptor] = &[
+        SettingDescriptor {
+            key: "provider.codex.testNumeric",
+            label: "Synthetic numeric budget",
+            description: "Synthetic pure numeric provider setting with live dollar preview",
+            group: SettingGroup::Providers,
+            scope: SettingScope::Server,
+            sidekick: SidekickAccess::ReadAndChange,
+            values: SettingValues::Open {
+                named: EMPTY_NAMED,
+                accepts: "cents",
+                spell: spell_numeric_effective,
+                chosen_at: Some(SettingChoiceSurface::Numeric(NumericSettingChoice::new(
+                    "cents",
+                    seed_numeric,
+                    validate_numeric,
+                    spell_numeric_val,
+                    pin_numeric,
+                ))),
+            },
+            reset: SettingMutation::CompactionScheduledMinimumPenalty { value: None },
+        },
+        SettingDescriptor {
+            key: "provider.codex.testTextList",
+            label: "Synthetic relay tags",
+            description: "Synthetic plain TextList provider setting",
+            group: SettingGroup::Providers,
+            scope: SettingScope::Server,
+            sidekick: SidekickAccess::ReadAndChange,
+            values: SettingValues::Open {
+                named: EMPTY_NAMED,
+                accepts: "tag strings",
+                spell: spell_tags,
+                chosen_at: Some(SettingChoiceSurface::TextList(TextListSettingChoice::new(
+                    "tag",
+                    "Add a tag",
+                    "a tag without spaces",
+                    admits_tag,
+                    seed_tags,
+                    pin_tags,
+                ))),
+            },
+            reset: SettingMutation::ServingRelays { value: None },
+        },
+        SettingDescriptor {
+            key: "provider.codex.testAgentSelection",
+            label: "Synthetic helper model",
+            description: "Synthetic AgentSelection provider setting",
+            group: SettingGroup::Providers,
+            scope: SettingScope::Server,
+            sidekick: SidekickAccess::ReadAndChange,
+            values: SettingValues::Open {
+                named: HELPER_NAMED,
+                accepts: "an agent selection",
+                spell: spell_helper,
+                chosen_at: Some(SettingChoiceSurface::AgentSelection {
+                    current: current_helper,
+                    pin: pin_helper,
+                }),
+            },
+            reset: SettingMutation::DerivationErrand { value: None },
+        },
+    ];
+
+    let catalog = ModelCatalog {
+        providers: vec![ProviderModelCatalog {
+            provider: ProviderId::new("claude"),
+            display_name: "Claude".to_owned(),
+            models: vec![ModelDescriptor {
+                id: ModelId::new("claude-haiku-4-5"),
+                provider: ProviderId::new("claude"),
+                display_name: "Haiku 4.5".to_owned(),
+                description: "Fast model".to_owned(),
+                is_default: true,
+                availability: ModelAvailability::Available,
+                options: Vec::new(),
+                details: ModelDetails::default(),
+            }],
+            status: ProviderCatalogStatus::Fresh,
+            approval_posture: Some(ApprovalPosture::Claude {
+                permission_mode: ClaudePermissionMode::Default,
+            }),
+            kind: Some(ProviderKind::Native),
+            capabilities: None,
+        }],
+    };
+
+    let num_key = "provider.codex.testNumeric";
+    let list_key = "provider.codex.testTextList";
+    let agent_key = "provider.codex.testAgentSelection";
+    let config_file = absolute_root().join("shaman.jsonc");
+
+    let (mut rt, mut replies) = attached();
+    rt.update(move |window, _| {
+        window
+            .model
+            .model_picker_mut()
+            .adopt_catalog(shaman_protocol::Outlook::Local, catalog);
+        window.settings.set_schema(SYNTHETIC_PROVIDER_OPEN_SCHEMA);
+    });
+    land(
+        &mut rt,
+        settings_snapshot_as(move |snapshot| {
+            fixtures::provider_settings_snapshot(snapshot);
+            snapshot.settings.compaction.scheduled.minimum_penalty =
+                PenaltyThreshold::from_cents(250).expect("250 cents");
+            snapshot.settings.serving.relays = vec!["alpha".to_owned()];
+            for key in [num_key, list_key, agent_key] {
+                snapshot.pinned.insert(key.to_owned(), config_file.clone());
+            }
+            snapshot.diagnostics.push(SettingsDiagnostic {
+                severity: SettingsDiagnosticSeverity::Warning,
+                file: config_file.clone(),
+                key: Some(num_key.to_owned()),
+                message: "numeric diagnostic on provider".to_owned(),
+            });
+            snapshot.diagnostics.push(SettingsDiagnostic {
+                severity: SettingsDiagnosticSeverity::AtNextStart,
+                file: config_file.clone(),
+                key: Some(list_key.to_owned()),
+                message: "list diagnostic on provider".to_owned(),
+            });
+            snapshot.diagnostics.push(SettingsDiagnostic {
+                severity: SettingsDiagnosticSeverity::Warning,
+                file: config_file,
+                key: Some(agent_key.to_owned()),
+                message: "agent diagnostic on provider".to_owned(),
+            });
+        }),
+    );
+    settled(&mut rt);
+    let _ = asked(&mut replies);
+
+    on_providers(&mut rt, &mut replies);
+    select(&mut rt, "codex");
+
+    // 1. Synthetic Numeric Open Setting renders with live preview, diagnostic, disclosure, and commits edits.
+    assert!(find(&rt, &setting_row_key(num_key)).is_some());
+    assert_eq!(
+        text_of(&rt, &crate::settings::row_numeric_preview_key(num_key)),
+        "$2.50"
+    );
+    assert!(
+        text_of(&rt, &row_diagnostic_key(num_key, 0)).contains("numeric diagnostic on provider")
+    );
+    press_in_detail(&mut rt, &crate::settings::row_info_key(num_key));
+    settled(&mut rt);
+    assert!(text_of(&rt, &row_disclosure_key(num_key)).contains(num_key));
+
+    rt.update(move |w, tx| {
+        let input_key = crate::settings::row_numeric_input_key(num_key);
+        let edit = w.settings.numeric_draft_mut(num_key, "250");
+        crate::pickers::sync_edit(edit, "425");
+        edit.focused = true;
+        tx.focus(input_key, true);
+    });
+    settled(&mut rt);
+    assert_eq!(
+        text_of(&rt, &crate::settings::row_numeric_preview_key(num_key)),
+        "$4.25"
+    );
+    rt.key(KeyEvent {
+        key: Key::Enter,
+        mods: Mods::default(),
+    });
+    settled(&mut rt);
+    let num_edits = mutations(&asked(&mut replies));
+    assert_eq!(num_edits.len(), 1);
+    assert_eq!(
+        num_edits[0].1,
+        SettingMutation::CompactionScheduledMinimumPenalty {
+            value: Some(PenaltyThreshold::from_cents(425).unwrap()),
+        }
+    );
+
+    // 2. Synthetic TextList Open Setting renders entries, add bar, diagnostic, disclosure, commits add, and 2-step Esc.
+    assert!(find(&rt, &setting_row_key(list_key)).is_some());
+    assert!(text_of(&rt, &crate::settings::row_list_entry_key(list_key, 0)).contains("alpha"));
+    assert!(text_of(&rt, &row_diagnostic_key(list_key, 0)).contains("list diagnostic on provider"));
+    press_in_detail(&mut rt, &crate::settings::row_info_key(list_key));
+    settled(&mut rt);
+    assert!(text_of(&rt, &row_disclosure_key(list_key)).contains(list_key));
+
+    rt.update(move |w, tx| {
+        let input_key = crate::settings::row_list_input_key(list_key);
+        let edit = w.settings.list_input_mut(list_key);
+        crate::pickers::sync_edit(edit, "beta");
+        edit.focused = true;
+        tx.focus(input_key, true);
+    });
+    settled(&mut rt);
+    rt.key(KeyEvent {
+        key: Key::Enter,
+        mods: Mods::default(),
+    });
+    settled(&mut rt);
+    let list_edits = mutations(&asked(&mut replies));
+    assert_eq!(list_edits.len(), 1);
+    assert_eq!(
+        list_edits[0].1,
+        SettingMutation::ServingRelays {
+            value: Some(vec!["alpha".to_owned(), "beta".to_owned()]),
+        }
+    );
+    // 2-step Escape inside provider detail TextList input returns focus to the parent row without closing Settings.
+    rt.key(KeyEvent {
+        key: Key::Escape,
+        mods: Mods::default(),
+    });
+    settled(&mut rt);
+    assert!(rt.state.settings.open);
+    assert_eq!(
+        focused(&rt).as_deref(),
+        Some(setting_row_key(list_key).as_str())
+    );
+
+    // 3. Synthetic AgentSelection Open Setting opens Setting-mode ModelPicker, commits Use, and restores focus.
+    assert!(find(&rt, &setting_row_key(agent_key)).is_some());
+    assert!(
+        text_of(&rt, &row_diagnostic_key(agent_key, 0)).contains("agent diagnostic on provider")
+    );
+    press_in_detail(&mut rt, &crate::settings::row_info_key(agent_key));
+    settled(&mut rt);
+    assert!(text_of(&rt, &row_disclosure_key(agent_key)).contains(agent_key));
+
+    press_in_detail(&mut rt, &row_segment_key(agent_key, 2));
+    settled(&mut rt);
+    assert!(rt.state.model.model_picker().is_open());
+    assert!(find(&rt, "model-picker-posture").is_none());
+    let _ = asked(&mut replies);
+
+    press(&mut rt, "model-picker-model-claude-claude-haiku-4-5");
+    press(&mut rt, "model-picker-use");
+    settled(&mut rt);
+
+    let agent_edits = mutations(&asked(&mut replies));
+    assert_eq!(agent_edits.len(), 1);
+    assert_eq!(
+        agent_edits[0].1,
+        SettingMutation::DerivationErrand {
+            value: Some(DerivationErrand::Pinned(AgentSelection {
+                provider: ProviderId::new("claude"),
+                model: ModelId::new("claude-haiku-4-5"),
+                options: Vec::new(),
+            })),
+        }
+    );
+    assert!(text_of(&rt, &crate::settings::row_agent_strip_key(agent_key)).contains("Haiku 4.5"));
+    assert_eq!(
+        focused(&rt).as_deref(),
+        Some(setting_row_key(agent_key).as_str())
     );
 }

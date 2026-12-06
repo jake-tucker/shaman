@@ -610,7 +610,7 @@ impl PendingIntent {
 struct TextListTarget {
     descriptor: &'static SettingDescriptor,
     choice: TextListSettingChoice,
-    row_index: usize,
+    context: RowContext,
 }
 
 /// Identifies one `AgentSelection` Setting row and its schema callbacks across row rendering, mutations, and an
@@ -678,6 +678,10 @@ pub(crate) struct SettingsView {
     /// snapshot size.
     #[cfg(any(debug_assertions, test))]
     pub(crate) preview_width: Option<f32>,
+    /// Debug/test scene override starting the active group list scrolled to its foot so lower rows (`serving.port`,
+    /// `serving.bindAddress`, `serving.relays`) stand unclipped in static snapshots.
+    #[cfg(any(debug_assertions, test))]
+    pub(crate) preview_scroll_bottom: bool,
 }
 
 impl Default for SettingsView {
@@ -702,11 +706,29 @@ impl Default for SettingsView {
             errors: HashMap::new(),
             #[cfg(any(debug_assertions, test))]
             preview_width: None,
+            #[cfg(any(debug_assertions, test))]
+            preview_scroll_bottom: false,
         }
     }
 }
 
 impl SettingsView {
+    /// Remembers `row_index` for `group` when `context` belongs to a non-Providers group list.
+    fn select_row_for_context(&mut self, context: RowContext) {
+        if let RowContext::Group { group, index, .. } = context {
+            self.set_selected_row(group, index);
+        }
+    }
+
+    /// Scroll viewport key hosting Setting rows in the currently active group.
+    fn active_scroll_container_key(&self) -> &'static str {
+        if self.group == SettingGroup::Providers {
+            providers::DETAIL_KEY
+        } else {
+            SETTINGS_LIST_KEY
+        }
+    }
+
     /// Whether the settings sheet is currently open.
     pub(crate) fn is_open(&self) -> bool {
         self.open
@@ -1634,9 +1656,7 @@ impl Window {
         numeric: NumericSettingChoice,
         tx: &mut Tx,
     ) {
-        if let RowContext::Group { group, index, .. } = context {
-            self.settings.set_selected_row(group, index);
-        }
+        self.settings.select_row_for_context(context);
         if self
             .settings
             .displayed_hybrid_segment(descriptor, self.model.settings())
@@ -2012,9 +2032,7 @@ impl Window {
             target.choice,
             self.model.settings(),
         );
-        if let RowContext::Group { group, index, .. } = target.context {
-            self.settings.set_selected_row(group, index);
-        }
+        self.settings.select_row_for_context(target.context);
         self.settings.agent_picker_target = Some(target);
         self.open_setting_model_picker(current.as_ref());
     }
@@ -2046,11 +2064,7 @@ impl Window {
         }
         let key = row_key(target.descriptor.key);
         tx.focus_when_shown(key.clone(), true);
-        let scroll_key = match target.context {
-            RowContext::Group { .. } => SETTINGS_LIST_KEY,
-            RowContext::ProviderDetail { .. } => providers::DETAIL_KEY,
-        };
-        tx.scroll_into_view_in(scroll_key, key);
+        tx.scroll_into_view_in(target.context.scroll_container_key(), key);
     }
 
     /// Restores keyboard focus to the originating `AgentSelection` Setting row (scrolled into view) when Setting-mode
@@ -2061,11 +2075,7 @@ impl Window {
         };
         let key = row_key(target.descriptor.key);
         tx.focus_when_shown(key.clone(), true);
-        let scroll_key = match target.context {
-            RowContext::Group { .. } => SETTINGS_LIST_KEY,
-            RowContext::ProviderDetail { .. } => providers::DETAIL_KEY,
-        };
-        tx.scroll_into_view_in(scroll_key, key);
+        tx.scroll_into_view_in(target.context.scroll_container_key(), key);
     }
 
     /// Selects a `TextList` row and focuses its inline add `TextEdit`, scrolling it into view.
@@ -2093,8 +2103,7 @@ impl Window {
         after: AfterListAdd,
         tx: &mut Tx,
     ) -> bool {
-        self.settings
-            .set_selected_row(target.descriptor.group, target.row_index);
+        self.settings.select_row_for_context(target.context);
         let existing = self.settings.displayed_entries(
             target.descriptor,
             target.choice,
@@ -2157,8 +2166,7 @@ impl Window {
         let keyboard = tx
             .focused()
             .is_some_and(|focused| focused == row_list_remove_key(key, index));
-        self.settings
-            .set_selected_row(target.descriptor.group, target.row_index);
+        self.settings.select_row_for_context(target.context);
         let mut entries = self.settings.displayed_entries(
             target.descriptor,
             target.choice,
@@ -2182,7 +2190,7 @@ impl Window {
                     row_list_remove_key(key, remaining - 1)
                 };
                 tx.focus_when_shown(next_focus.clone(), keyboard);
-                tx.scroll_into_view_in(SETTINGS_LIST_KEY, next_focus);
+                tx.scroll_into_view_in(target.context.scroll_container_key(), next_focus);
             }
             Err(refused) => {
                 self.settings.errors.insert(key, refused.reason.clone());
@@ -2196,8 +2204,7 @@ impl Window {
         if !target.choice.names_directories() {
             return;
         }
-        self.settings
-            .set_selected_row(target.descriptor.group, target.row_index);
+        self.settings.select_row_for_context(target.context);
         self.settings.list_browser_target = Some(target);
         self.open_directory_browser(DirectoryBrowserProvenance::FromListEditor);
     }
@@ -2212,7 +2219,7 @@ impl Window {
         self.commit_text_list_addition(target, &spelled, AfterListAdd::KeepDraft, tx);
         let browse_key = row_list_browse_key(target.descriptor.key);
         tx.focus_when_shown(browse_key.clone(), true);
-        tx.scroll_into_view_in(SETTINGS_LIST_KEY, browse_key);
+        tx.scroll_into_view_in(target.context.scroll_container_key(), browse_key);
     }
 
     /// Restores focus to the `Browse…` button (scrolled into view) when the Directory Browser (`FromListEditor`) is
@@ -2223,7 +2230,7 @@ impl Window {
         };
         let browse_key = row_list_browse_key(target.descriptor.key);
         tx.focus_when_shown(browse_key.clone(), true);
-        tx.scroll_into_view_in(SETTINGS_LIST_KEY, browse_key);
+        tx.scroll_into_view_in(target.context.scroll_container_key(), browse_key);
     }
 
     /// First step of 2-step `Escape` inside a `TextList` add `TextEdit`: clears any uncommitted draft and inline error
@@ -2233,7 +2240,7 @@ impl Window {
         self.settings.errors.remove(setting_key);
         let parent_key = row_key(setting_key);
         tx.focus(parent_key.clone(), true);
-        tx.scroll_into_view_in(SETTINGS_LIST_KEY, parent_key);
+        tx.scroll_into_view_in(self.settings.active_scroll_container_key(), parent_key);
     }
 
     /// Handles a failed Setting save from the Server: springs the control back and announces the error.
@@ -3006,6 +3013,11 @@ fn group_content(
     let has_update_card =
         group == SettingGroup::General && software_update_mode_in(window.settings.schema).is_some();
 
+    #[cfg(any(debug_assertions, test))]
+    let stick_bottom = window.settings.preview_scroll_bottom;
+    #[cfg(not(any(debug_assertions, test)))]
+    let stick_bottom = false;
+
     let mut scroll = col()
         .key(SETTINGS_LIST_KEY)
         .w_full()
@@ -3013,9 +3025,7 @@ fn group_content(
         .shrink()
         .min_w(0.0)
         .min_h(0.0)
-        .scroll(ScrollSpec {
-            stick_bottom: false,
-        })
+        .scroll(ScrollSpec { stick_bottom })
         .child(
             text(group.label())
                 .key(group_key(group))
@@ -3137,6 +3147,15 @@ pub(crate) enum RowContext {
         index: usize,
         total: usize,
     },
+}
+
+impl RowContext {
+    fn scroll_container_key(self) -> &'static str {
+        match self {
+            Self::Group { .. } => SETTINGS_LIST_KEY,
+            Self::ProviderDetail { .. } => providers::DETAIL_KEY,
+        }
+    }
 }
 
 /// Position and layout context for a Setting row.
@@ -3952,7 +3971,7 @@ pub(crate) fn setting_row(
             TextListTarget {
                 descriptor,
                 choice,
-                row_index: row_idx,
+                context,
             },
             placement,
             &entries,

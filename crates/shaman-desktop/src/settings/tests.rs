@@ -2036,11 +2036,11 @@ fn debug_scenes_settings_medium_narrow_and_update_card_render_cleanly() {
     assert!(find(&rt, SETTINGS_FILE_ERRORS_KEY).is_some());
     assert!(find(&rt, &file_error_key(0)).is_some());
     assert!(find(&rt, &row_diagnostic_key("updates.mode", 0)).is_some());
-    assert!(find(&rt, &row_diagnostic_key("sidebar.rowDensity", 0)).is_some());
+    assert!(find(&rt, &row_diagnostic_key("sidebar.initialVisibility", 0)).is_some());
     assert!(find(&rt, &nav_dot_key(SettingGroup::General)).is_some());
     assert!(find(&rt, &nav_dot_key(SettingGroup::Appearance)).is_some());
-    assert!(find(&rt, &row_disclosure_key("sidebar.rowDensity")).is_some());
-    assert!(find(&rt, &row_copy_key("sidebar.rowDensity")).is_some());
+    assert!(find(&rt, &row_disclosure_key("sidebar.initialVisibility")).is_some());
+    assert!(find(&rt, &row_copy_key("sidebar.initialVisibility")).is_some());
 }
 
 fn a11y_announcer(tree: &Value) -> &Value {
@@ -2520,14 +2520,20 @@ fn per_key_inline_diagnostics_show_distinct_tones_rail_dots_and_a11y_description
     pose(&mut rt, "settings-diagnostics");
 
     // Named scene poses the whole-file error banner and an expanded metadata disclosure alongside per-key strips.
+    let list_r = rect(&rt, SETTINGS_LIST_KEY);
     assert!(find(&rt, SETTINGS_FILE_ERRORS_KEY).is_some());
     assert!(text_of(&rt, &file_error_key(0)).contains("not valid JSONC"));
-    assert!(find(&rt, &row_disclosure_key("sidebar.rowDensity")).is_some());
-    assert!(find(&rt, &row_copy_key("sidebar.rowDensity")).is_some());
+    assert!(find(&rt, &row_disclosure_key("sidebar.initialVisibility")).is_some());
+    assert!(find(&rt, &row_copy_key("sidebar.initialVisibility")).is_some());
+    let disc_r = rect(&rt, &row_disclosure_key("sidebar.initialVisibility"));
+    assert!(
+        disc_r.y >= list_r.y - 0.5 && disc_r.bottom() <= list_r.bottom() + 0.5,
+        "expanded disclosure {disc_r:?} must fit unclipped inside settings-list {list_r:?}"
+    );
 
     // Inline strips render on both affected General rows (including `updates.mode`).
     let warn_key = row_diagnostic_key("updates.mode", 0);
-    let next_key = row_diagnostic_key("sidebar.rowDensity", 0);
+    let next_key = row_diagnostic_key("sidebar.initialVisibility", 0);
     let warn_el = element(&rt, &warn_key);
     let next_el = element(&rt, &next_key);
     let warn_text = text_of(&rt, &warn_key);
@@ -2572,13 +2578,14 @@ fn per_key_inline_diagnostics_show_distinct_tones_rail_dots_and_a11y_description
         "updates.mode a11y description must include active diagnostic: {:?}",
         updates_row["description"]
     );
-    let density_row = a11y_node(&tree, &row_key("sidebar.rowDensity")).expect("rowDensity row");
+    let vis_row = a11y_node(&tree, &row_key("sidebar.initialVisibility"))
+        .expect("sidebar.initialVisibility row");
     assert!(
-        density_row["description"]
+        vis_row["description"]
             .as_str()
             .is_some_and(|d| d.contains("takes effect at the next start")),
-        "sidebar.rowDensity a11y description must include active diagnostic: {:?}",
-        density_row["description"]
+        "sidebar.initialVisibility a11y description must include active diagnostic: {:?}",
+        vis_row["description"]
     );
 }
 
@@ -4900,4 +4907,478 @@ fn synthetic_novel_agent_selection_descriptor_renders_and_edits_with_zero_specia
         a11y_node(&rt.accessibility_json(), &row_key(key)).unwrap()["value"],
         "Disabled"
     );
+}
+
+// ---- #1022: Combined Orchestration scene, 40-setting completeness, and Open+diagnostics+info responsive sweep ----
+
+#[test]
+fn debug_scene_settings_orchestration_renders_numeric_bind_address_and_relays() {
+    let mut rt = Opening::new().open().rt;
+    crate::testing::pose(&mut rt, "settings-orchestration");
+    settled(&mut rt);
+
+    assert_eq!(rt.state.settings.group, SettingGroup::Orchestration);
+    assert_eq!(
+        text_of(&rt, &group_key(SettingGroup::Orchestration)),
+        "Orchestration"
+    );
+
+    let list_r = rect(&rt, SETTINGS_LIST_KEY);
+
+    // Pure numeric Settings (`broker.maxDepth`, `serving.port`), `serving.bindAddress` custom badge, and plain
+    // `TextList` (`serving.relays`, including its entry and add input) all sit unclipped inside the initial viewport.
+    let depth_key = shaman_protocol::settings::keys::BROKER_MAX_DEPTH;
+    let port_key = shaman_protocol::settings::keys::SERVING_PORT;
+    let bind_key = shaman_protocol::settings::keys::SERVING_BIND_ADDRESS;
+    let relays_key = shaman_protocol::settings::keys::SERVING_RELAYS;
+
+    assert_eq!(
+        a11y_node(&rt.accessibility_json(), &row_key(depth_key)).unwrap()["value"],
+        "6"
+    );
+    assert!(find(&rt, &row_numeric_input_key(depth_key)).is_some());
+    assert!(find(&rt, &row_dot_key(depth_key)).is_some());
+    assert!(find(&rt, &row_reset_key(depth_key)).is_some());
+
+    assert!(find(&rt, &row_numeric_input_key(port_key)).is_some());
+    assert_eq!(
+        a11y_node(&rt.accessibility_json(), &row_key(port_key)).unwrap()["value"],
+        "8443"
+    );
+
+    assert_eq!(
+        text_of(&rt, &row_custom_badge_key(bind_key)),
+        "192.168.1.5 · from config"
+    );
+
+    assert!(text_of(&rt, &row_list_entry_key(relays_key, 0)).contains("https://relay.shaman.test"));
+    assert!(find(&rt, &row_list_input_key(relays_key)).is_some());
+    assert!(find(&rt, &row_list_browse_key(relays_key)).is_none());
+
+    for (name, key) in [
+        ("broker.maxDepth", row_key(depth_key)),
+        ("serving.port", row_key(port_key)),
+        ("serving.bindAddress", row_key(bind_key)),
+        ("serving.relays", row_key(relays_key)),
+        ("serving.relays entry", row_list_entry_key(relays_key, 0)),
+        ("serving.relays input", row_list_input_key(relays_key)),
+    ] {
+        let r = rect(&rt, &key);
+        assert!(
+            r.y >= list_r.y - 0.5 && r.bottom() <= list_r.bottom() + 0.5,
+            "{name} ({r:?}) must fit unclipped inside settings-list ({list_r:?})"
+        );
+    }
+}
+
+#[test]
+fn all_forty_in_scope_schema_settings_render_across_all_seven_groups_with_no_duplicates_or_tui_only()
+ {
+    use shaman_protocol::{ClientKind, ProviderId, settings::keys};
+
+    let expected_in_scope: std::collections::BTreeSet<&'static str> = SCHEMA
+        .iter()
+        .filter(|d| d.scope.offered_to(ClientKind::Desktop))
+        .map(|d| d.key)
+        .collect();
+    let expected_tui_only: std::collections::BTreeSet<&'static str> = SCHEMA
+        .iter()
+        .filter(|d| !d.scope.offered_to(ClientKind::Desktop))
+        .map(|d| d.key)
+        .collect();
+    assert_eq!(expected_in_scope.len(), 40);
+    assert_eq!(expected_tui_only.len(), 8);
+
+    let (mut rt, mut replies) = attached_window(Platform::Mac);
+    rt.update(|window, tx| {
+        window
+            .settings
+            .providers
+            .pose(fixtures::provider_inventory(), Some("codex"));
+        window.open_settings(tx);
+    });
+    rt.frame(0.0);
+    let _ = asked(&mut replies);
+
+    let mut seen_across_groups: std::collections::BTreeSet<&'static str> =
+        std::collections::BTreeSet::new();
+    let mut updates_mode_total_rows = 0usize;
+
+    for &group in &PANEL_GROUPS {
+        press(&mut rt, &nav_key(group));
+        settled(&mut rt);
+
+        if group == SettingGroup::Providers {
+            for provider_name in ["codex", "copilot", "claude"] {
+                let provider_id = ProviderId::new(provider_name);
+                press(&mut rt, &providers::row_key(&provider_id));
+                settled(&mut rt);
+
+                // Verify enablement Setting renders via subdued key + info button.
+                let enable_key_text = text_of(&rt, &providers::enable_key_el(&provider_id));
+                let enable_descriptor = SCHEMA
+                    .iter()
+                    .find(|d| d.key == enable_key_text)
+                    .unwrap_or_else(|| {
+                        panic!("enablement key {enable_key_text:?} not found in SCHEMA")
+                    });
+                assert!(
+                    find(&rt, &row_info_key(enable_descriptor.key)).is_some(),
+                    "missing info toggle for {}",
+                    enable_descriptor.key
+                );
+                assert!(
+                    seen_across_groups.insert(enable_descriptor.key),
+                    "duplicate setting {}",
+                    enable_descriptor.key
+                );
+
+                // Verify posture Settings and non-posture `other_settings` for this provider.
+                let prefix = format!("provider.{provider_name}.");
+                let other_provider_settings =
+                    shaman_client_model::provider_management::other_provider_settings_in(
+                        SCHEMA,
+                        &provider_id,
+                    );
+                for descriptor in SCHEMA.iter().filter(|d| {
+                    d.group == SettingGroup::Providers
+                        && d.scope.offered_to(ClientKind::Desktop)
+                        && d.key.starts_with(&prefix)
+                        && d.key != enable_descriptor.key
+                }) {
+                    assert!(
+                        find(&rt, &row_info_key(descriptor.key)).is_some(),
+                        "missing provider setting {} in {provider_name}",
+                        descriptor.key
+                    );
+                    if other_provider_settings
+                        .iter()
+                        .any(|other| other.key == descriptor.key)
+                    {
+                        assert!(
+                            find(&rt, &row_key(descriptor.key)).is_some(),
+                            "non-posture provider setting {} must render through setting_row",
+                            descriptor.key
+                        );
+                    }
+                    assert!(
+                        seen_across_groups.insert(descriptor.key),
+                        "duplicate setting {}",
+                        descriptor.key
+                    );
+                }
+
+                // Zero TUI-only keys appear anywhere in Providers.
+                for tui_key in &expected_tui_only {
+                    assert!(
+                        find(&rt, &row_key(tui_key)).is_none()
+                            && find(&rt, &row_info_key(tui_key)).is_none(),
+                        "TUI-only setting {tui_key} must not appear in Providers ({provider_name})"
+                    );
+                }
+            }
+            continue;
+        }
+
+        // Non-Providers group: inspect every rendered `settings-row-*` in the element tree.
+        let rendered_row_keys: Vec<String> = rt
+            .elements()
+            .into_iter()
+            .filter(|e| !e.exiting)
+            .filter_map(|e| e.key)
+            .filter(|k| k.starts_with(ROW_KEY_PREFIX))
+            .collect();
+        let expected_rows = group_rows(SCHEMA, group);
+        assert_eq!(
+            rendered_row_keys.len(),
+            expected_rows.len(),
+            "group {group:?} rendered duplicate or unexpected rows: {rendered_row_keys:?}"
+        );
+        if group == SettingGroup::General {
+            assert_eq!(
+                rendered_row_keys.first().map(String::as_str),
+                Some(row_key(keys::UPDATES_MODE).as_str()),
+                "updates.mode must be row 0 of General"
+            );
+        }
+        let updates_count_here = rendered_row_keys
+            .iter()
+            .filter(|k| k.as_str() == row_key(keys::UPDATES_MODE))
+            .count();
+        updates_mode_total_rows += updates_count_here;
+
+        for descriptor in expected_rows {
+            assert!(
+                find(&rt, &row_key(descriptor.key)).is_some(),
+                "missing row {} in {group:?}",
+                descriptor.key
+            );
+            assert!(
+                find(&rt, &row_info_key(descriptor.key)).is_some(),
+                "missing info toggle for {} in {group:?}",
+                descriptor.key
+            );
+            assert!(
+                seen_across_groups.insert(descriptor.key),
+                "duplicate setting {} across groups",
+                descriptor.key
+            );
+        }
+
+        for tui_key in &expected_tui_only {
+            assert!(
+                find(&rt, &row_key(tui_key)).is_none()
+                    && find(&rt, &row_info_key(tui_key)).is_none(),
+                "TUI-only setting {tui_key} must not appear in {group:?}"
+            );
+        }
+    }
+
+    assert_eq!(
+        updates_mode_total_rows, 1,
+        "updates.mode must render exactly once across all 7 groups"
+    );
+    assert_eq!(
+        seen_across_groups, expected_in_scope,
+        "rendered desktop settings must match all 40 in-scope SCHEMA settings"
+    );
+}
+
+#[test]
+fn open_control_families_compose_with_inline_diagnostics_and_info_disclosures_across_responsive_widths()
+ {
+    use shaman_protocol::{
+        AgentSelection, AutoReclaim, DerivationErrand, ModelId, PenaltyThreshold, ProviderId,
+        SettingsDiagnostic, SettingsDiagnosticSeverity, settings::keys,
+    };
+
+    let (mut rt, mut replies) = attached_window(Platform::Mac);
+    let config_file = test_config_file("shaman.jsonc");
+    let custom_ip = IpAddr::V4(Ipv4Addr::new(192, 168, 1, 5));
+
+    let open_cases: &[(SettingGroup, &'static str, SettingsDiagnosticSeverity, &str)] = &[
+        (
+            SettingGroup::General,
+            keys::DERIVATION_ERRAND,
+            SettingsDiagnosticSeverity::Warning,
+            "ignored unknown derivation errand option",
+        ),
+        (
+            SettingGroup::SourceControl,
+            keys::WORKTREE_AUTO_RECLAIM,
+            SettingsDiagnosticSeverity::AtNextStart,
+            "changed outside Shaman; takes effect at the next start",
+        ),
+        (
+            SettingGroup::SourceControl,
+            keys::WORKSPACE_ROOTS,
+            SettingsDiagnosticSeverity::Warning,
+            "ignored duplicate workspace root entry",
+        ),
+        (
+            SettingGroup::Orchestration,
+            keys::BROKER_MAX_DEPTH,
+            SettingsDiagnosticSeverity::AtNextStart,
+            "changed outside Shaman; takes effect at the next start",
+        ),
+        (
+            SettingGroup::Orchestration,
+            keys::SERVING_BIND_ADDRESS,
+            SettingsDiagnosticSeverity::Warning,
+            "ignored invalid fallback address",
+        ),
+        (
+            SettingGroup::Orchestration,
+            keys::SERVING_RELAYS,
+            SettingsDiagnosticSeverity::AtNextStart,
+            "changed outside Shaman; takes effect at the next start",
+        ),
+        (
+            SettingGroup::Experimental,
+            keys::COMPACTION_SCHEDULED_MINIMUM_PENALTY,
+            SettingsDiagnosticSeverity::Warning,
+            "ignored negative penalty override",
+        ),
+    ];
+
+    let mut snapshot = SettingsSnapshot::default();
+    snapshot.settings.derivation.errand = DerivationErrand::Pinned(AgentSelection {
+        provider: ProviderId::new("claude"),
+        model: ModelId::new("claude-haiku-4-5"),
+        options: Vec::new(),
+    });
+    snapshot.settings.worktree.auto_reclaim = AutoReclaim::AfterDays(14);
+    snapshot.settings.workspace.roots = vec!["~/Projects".to_owned()];
+    snapshot.settings.broker.max_depth = 6;
+    snapshot.settings.serving.bind_address = custom_ip;
+    snapshot.settings.serving.relays = vec!["https://relay.shaman.test".to_owned()];
+    snapshot.settings.compaction.scheduled.minimum_penalty =
+        PenaltyThreshold::from_cents(250).expect("250 cents is valid");
+
+    for &(_, key, severity, message) in open_cases {
+        snapshot.pinned.insert(key.to_owned(), config_file.clone());
+        snapshot.diagnostics.push(SettingsDiagnostic {
+            severity,
+            file: config_file.clone(),
+            key: Some(key.to_owned()),
+            message: message.to_owned(),
+        });
+    }
+
+    rt.update(|w, _| {
+        w.model
+            .model_picker_mut()
+            .adopt_catalog(Outlook::Local, agent_selection_test_catalog());
+    });
+    land(&mut rt, server(ManagedEvent::SettingsSnapshot(snapshot)));
+    rt.update(|w, tx| {
+        w.open_settings(tx);
+        for &(_, key, _, _) in open_cases {
+            w.settings.expand_info(key);
+        }
+    });
+    rt.frame(0.0);
+    let _ = asked(&mut replies);
+
+    // Viewport widths corresponding to sheet widths 960 (capped to 920), 820, 700, 600, 520 pt.
+    let widths = [
+        (1008.0_f32, 920.0_f32, false),
+        (868.0_f32, 820.0_f32, false),
+        (748.0_f32, 700.0_f32, false),
+        (648.0_f32, 600.0_f32, false),
+        (568.0_f32, 520.0_f32, true),
+    ];
+
+    for (viewport_w, expected_sheet_w, expect_stacked) in widths {
+        rt.set_viewport((viewport_w, 800.0), 2.0);
+        rt.frame(0.0);
+        rt.frame(0.0);
+
+        let sheet = rect(&rt, SETTINGS_SHEET_KEY);
+        assert!(
+            (sheet.w - expected_sheet_w).abs() < 0.5,
+            "viewport {viewport_w}: expected sheet width {expected_sheet_w}, got {}",
+            sheet.w
+        );
+
+        for &(group, key, _, message) in open_cases {
+            if rt.state.settings.group != group {
+                rt.update(move |w, tx| w.show_settings_group(group, false, tx));
+                settled(&mut rt);
+            }
+            scroll_list_to(&mut rt, &row_key(key));
+
+            let row_r = rect(&rt, &row_key(key));
+            let ctrl_r = rect(&rt, &row_control_key(key));
+            let diag_r = rect(&rt, &row_diagnostic_key(key, 0));
+            let disc_r = rect(&rt, &row_disclosure_key(key));
+            let copy_r = rect(&rt, &row_copy_key(key));
+
+            // Positive dimensions on every composed piece.
+            assert!(
+                ctrl_r.w > 0.0 && ctrl_r.h > 0.0,
+                "{key} @ {expected_sheet_w}pt: empty control rect {ctrl_r:?}"
+            );
+            assert!(
+                diag_r.w > 0.0 && diag_r.h > 0.0,
+                "{key} @ {expected_sheet_w}pt: empty diagnostic rect {diag_r:?}"
+            );
+            assert!(
+                disc_r.w > 0.0 && disc_r.h > 0.0,
+                "{key} @ {expected_sheet_w}pt: empty disclosure rect {disc_r:?}"
+            );
+            assert!(
+                copy_r.w > 0.0 && copy_r.h > 0.0,
+                "{key} @ {expected_sheet_w}pt: empty copy button rect {copy_r:?}"
+            );
+
+            // Control-family-specific sub-elements remain visible alongside diagnostics and disclosure.
+            match key {
+                keys::DERIVATION_ERRAND => {
+                    let strip_r = rect(&rt, &row_agent_strip_key(key));
+                    assert!(
+                        diag_r.y >= strip_r.bottom() - 0.5,
+                        "{key} @ {expected_sheet_w}pt: diagnostic overlaps agent strip ({strip_r:?} vs {diag_r:?})"
+                    );
+                }
+                keys::WORKTREE_AUTO_RECLAIM | keys::BROKER_MAX_DEPTH => {
+                    assert!(find(&rt, &row_numeric_input_key(key)).is_some());
+                }
+                keys::COMPACTION_SCHEDULED_MINIMUM_PENALTY => {
+                    assert!(find(&rt, &row_numeric_input_key(key)).is_some());
+                    assert_eq!(text_of(&rt, &row_numeric_preview_key(key)), "$2.50");
+                }
+                keys::SERVING_BIND_ADDRESS => {
+                    assert_eq!(
+                        text_of(&rt, &row_custom_badge_key(key)),
+                        "192.168.1.5 · from config"
+                    );
+                }
+                keys::WORKSPACE_ROOTS => {
+                    assert!(find(&rt, &row_list_entry_key(key, 0)).is_some());
+                    assert!(find(&rt, &row_list_browse_key(key)).is_some());
+                }
+                keys::SERVING_RELAYS => {
+                    assert!(find(&rt, &row_list_entry_key(key, 0)).is_some());
+                    assert!(find(&rt, &row_list_browse_key(key)).is_none());
+                }
+                _ => {}
+            }
+
+            // Strict vertical composition order: control -> diagnostic -> disclosure, zero overlap.
+            assert!(
+                diag_r.y >= ctrl_r.bottom() - 0.5,
+                "{key} @ {expected_sheet_w}pt: diagnostic {diag_r:?} overlaps control {ctrl_r:?}"
+            );
+            assert!(
+                disc_r.y >= diag_r.bottom() - 0.5,
+                "{key} @ {expected_sheet_w}pt: disclosure {disc_r:?} overlaps diagnostic {diag_r:?}"
+            );
+
+            // Horizontal containment within the row bounds (no overflow at narrow widths).
+            for (name, r) in [
+                ("control", ctrl_r),
+                ("diagnostic", diag_r),
+                ("disclosure", disc_r),
+                ("copy", copy_r),
+            ] {
+                assert!(
+                    r.x >= row_r.x - 0.5 && r.right() <= row_r.right() + 0.5,
+                    "{key} @ {expected_sheet_w}pt: {name} {r:?} overflows row {row_r:?}"
+                );
+            }
+
+            // Stacked layout check for non-TextList Open rows at 520pt.
+            if key != keys::WORKSPACE_ROOTS && key != keys::SERVING_RELAYS {
+                let label_r = rect(&rt, &row_label_key(key));
+                let desc_r = rect(&rt, &row_description_key(key));
+                if expect_stacked {
+                    assert!(
+                        ctrl_r.y >= desc_r.bottom() - 0.5,
+                        "{key} @ {expected_sheet_w}pt: control {ctrl_r:?} should stack beneath description {desc_r:?}"
+                    );
+                } else {
+                    assert!(
+                        ctrl_r.x >= label_r.right() - 0.5,
+                        "{key} @ {expected_sheet_w}pt: control {ctrl_r:?} should sit beside label {label_r:?}"
+                    );
+                }
+            }
+
+            // Text & a11y composition remain intact at every width.
+            assert!(text_of(&rt, &row_diagnostic_key(key, 0)).contains(message));
+            assert!(text_of(&rt, &row_disclosure_key(key)).contains(key));
+            let tree = rt.accessibility_json();
+            let node = a11y_node(&tree, &row_key(key)).expect("open row a11y node");
+            assert!(
+                a11y_states(node).contains(&"expanded"),
+                "{key} @ {expected_sheet_w}pt: a11y node missing expanded state"
+            );
+            let desc = node["description"].as_str().unwrap_or("");
+            assert!(
+                desc.contains(message) && desc.contains("details expanded"),
+                "{key} @ {expected_sheet_w}pt: a11y description missing diagnostic/expanded: {desc:?}"
+            );
+        }
+    }
 }

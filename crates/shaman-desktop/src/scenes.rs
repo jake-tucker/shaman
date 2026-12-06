@@ -1487,6 +1487,11 @@ pub(crate) const SCENES: &[Scene] = &[
     ("settings-source-control", |w| {
         pose_settings_source_control(w);
     }),
+    // The settings view's Orchestration group showing pure Numeric Settings (`broker.maxDepth`, `serving.port`),
+    // `serving.bindAddress` with a custom `from config` badge, and plain `TextList` (`serving.relays`).
+    ("settings-orchestration", |w| {
+        pose_settings_orchestration(w);
+    }),
     // The settings view on Experimental showing `compaction.scheduled.minimumPenalty` with its live `$X.YY` preview.
     ("settings-experimental", |w| {
         pose_settings_experimental(w);
@@ -4265,8 +4270,9 @@ fn pose_settings_source_control(w: &mut Window) {
 }
 
 /// The settings view open on `General` with a whole-file Config Document error banner, both per-key inline diagnostic
-/// tones (`Warning` on `updates.mode`, `AtNextStart` on `sidebar.rowDensity`, plus an `AtNextStart` diagnostic on
-/// `appearance.mode` for a second rail dot), and an expanded `i` metadata disclosure on `sidebar.rowDensity`.
+/// tones (`Warning` on `updates.mode`, `AtNextStart` on `sidebar.initialVisibility`, plus an `AtNextStart` diagnostic
+/// on `appearance.mode` for a second rail dot), and an expanded `i` metadata disclosure on `sidebar.initialVisibility`
+/// positioned so every line (key, `Copy`, `"Pinned in …"`, default, Applies, Sidekicks) fits unclipped in the frame.
 fn pose_settings_diagnostics(w: &mut Window) {
     working(w, Platform::current());
     let home = fixtures::workspace()
@@ -4294,9 +4300,9 @@ fn pose_settings_diagnostics(w: &mut Window) {
     });
     let config_file = home.join(".config").join("shaman").join("shaman.jsonc");
     let _ = w.model.apply(fixtures::settings_snapshot_event(|snapshot| {
-        snapshot.settings.sidebar.row_density = SidebarRowDensity::Balanced;
+        snapshot.settings.sidebar.initial_visibility = SidebarVisibility::Hidden;
         snapshot.pinned.insert(
-            shaman_protocol::settings::keys::SIDEBAR_ROW_DENSITY.to_owned(),
+            shaman_protocol::settings::keys::SIDEBAR_INITIAL_VISIBILITY.to_owned(),
             config_file.clone(),
         );
         snapshot
@@ -4323,7 +4329,7 @@ fn pose_settings_diagnostics(w: &mut Window) {
             .push(shaman_protocol::SettingsDiagnostic {
                 severity: shaman_protocol::SettingsDiagnosticSeverity::AtNextStart,
                 file: config_file.clone(),
-                key: Some(shaman_protocol::settings::keys::SIDEBAR_ROW_DENSITY.to_owned()),
+                key: Some(shaman_protocol::settings::keys::SIDEBAR_INITIAL_VISIBILITY.to_owned()),
                 message: "changed outside Shaman; takes effect at the next start".to_owned(),
             });
         snapshot
@@ -4337,7 +4343,32 @@ fn pose_settings_diagnostics(w: &mut Window) {
     }));
     w.settings.pose_open();
     w.settings
-        .expand_info(shaman_protocol::settings::keys::SIDEBAR_ROW_DENSITY);
+        .expand_info(shaman_protocol::settings::keys::SIDEBAR_INITIAL_VISIBILITY);
+}
+
+/// The settings view open on `Orchestration` showing pure Numeric Settings (`broker.maxDepth`, `serving.port`),
+/// `serving.bindAddress` with a custom `from config` badge, and plain `TextList` (`serving.relays`) together.
+fn pose_settings_orchestration(w: &mut Window) {
+    working(w, Platform::current());
+    let config_file = std::path::PathBuf::from("~/.config/shaman/shaman.jsonc");
+    let _ = w.model.apply(fixtures::settings_snapshot_event(|snapshot| {
+        snapshot.settings.broker.max_depth = 6;
+        snapshot.settings.serving.port = 8443;
+        snapshot.settings.serving.bind_address =
+            std::net::IpAddr::V4(std::net::Ipv4Addr::new(192, 168, 1, 5));
+        snapshot.settings.serving.relays = vec!["https://relay.shaman.test".to_owned()];
+        for key in [
+            shaman_protocol::settings::keys::BROKER_MAX_DEPTH,
+            shaman_protocol::settings::keys::SERVING_PORT,
+            shaman_protocol::settings::keys::SERVING_BIND_ADDRESS,
+            shaman_protocol::settings::keys::SERVING_RELAYS,
+        ] {
+            snapshot.pinned.insert(key.to_owned(), config_file.clone());
+        }
+    }));
+    w.settings.pose_open();
+    w.settings.group = shaman_protocol::settings::SettingGroup::Orchestration;
+    w.settings.preview_scroll_bottom = true;
 }
 
 /// The settings view open on `Experimental` showing `compaction.scheduled.minimumPenalty` with its live `$X.YY`

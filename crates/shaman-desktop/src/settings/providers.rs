@@ -1831,7 +1831,11 @@ fn detail_content(window: &Window, kit: &Kit, narrow: bool) -> El {
                 descriptor,
                 RowPlacement {
                     context: RowContext::ProviderDetail { index, total },
-                    stacked: narrow,
+                    // The Providers detail pane stands beside the category rail (196 pt) and the providers list
+                    // (244 pt), capping its width at ~480 pt (always below `STACK_THRESHOLD`), so stack each row's
+                    // controls beneath its label and description rather than squeezing the description beside a
+                    // multi-segment control.
+                    stacked: true,
                 },
                 &paths,
                 kit,
