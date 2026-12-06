@@ -4978,7 +4978,12 @@ fn all_forty_in_scope_schema_settings_render_across_all_seven_groups_with_no_dup
 
     let expected_in_scope: std::collections::BTreeSet<&'static str> = SCHEMA
         .iter()
-        .filter(|d| d.scope.offered_to(ClientKind::Desktop))
+        .filter(|d| lists_setting(d))
+        .map(|d| d.key)
+        .collect();
+    let expected_unlisted: std::collections::BTreeSet<&'static str> = SCHEMA
+        .iter()
+        .filter(|d| d.scope.offered_to(ClientKind::Desktop) && !lists_setting(d))
         .map(|d| d.key)
         .collect();
     let expected_tui_only: std::collections::BTreeSet<&'static str> = SCHEMA
@@ -4987,6 +4992,10 @@ fn all_forty_in_scope_schema_settings_render_across_all_seven_groups_with_no_dup
         .map(|d| d.key)
         .collect();
     assert_eq!(expected_in_scope.len(), 40);
+    assert_eq!(
+        expected_unlisted,
+        std::collections::BTreeSet::from([keys::SERVER_DESCRIPTION])
+    );
     assert_eq!(expected_tui_only.len(), 8);
 
     let (mut rt, mut replies) = attached_window(Platform::Mac);

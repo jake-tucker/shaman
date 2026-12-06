@@ -484,7 +484,6 @@ fn server_declaration(setting: &SettingDescriptor) -> ServerDeclaration {
             },
         },
         SettingMutation::ServerDescription { .. } => ServerDeclaration {
-            sidekick: SidekickAccess::ReadAndChange,
             outside_edit: OutsideEdit::Followed,
             apply: |settings, value| match value.as_str() {
                 Some(raw) => {

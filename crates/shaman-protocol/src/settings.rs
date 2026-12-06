@@ -2289,6 +2289,7 @@ pub const SCHEMA: &[SettingDescriptor] = &[
         description: "A short one-line description of this machine shared with paired peers when this server answers",
         group: SettingGroup::Orchestration,
         scope: SettingScope::Server,
+        sidekick: SidekickAccess::ReadAndChange,
         values: SettingValues::Open {
             named: &[],
             accepts: "a short one-line description (at most 300 characters), or an empty string to clear",
