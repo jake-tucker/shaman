@@ -63,6 +63,8 @@ mod unreachable_remote;
 mod updates;
 #[path = "server_integration/usage_metrics.rs"]
 mod usage_metrics;
+#[path = "server_integration/wsl_transport.rs"]
+mod wsl_transport;
 
 use crate::support::connect_proxy;
 use crate::support::failing_provider as failing_provider_support;

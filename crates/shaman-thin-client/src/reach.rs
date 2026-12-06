@@ -400,7 +400,7 @@ pub(crate) fn only_local(ways: &[Way], dialled_relay: impl Fn(&str) -> bool) -> 
     let mut dialled = ways.iter().filter(|way| match way {
         Way::Direct(_) => true,
         Way::Relay(relay) => dialled_relay(relay),
-        Way::Unknown => false,
+        Way::Wsl { .. } | Way::Unknown => false,
     });
     let mut any = false;
     let all = dialled.all(|way| {

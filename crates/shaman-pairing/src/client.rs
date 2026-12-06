@@ -58,7 +58,7 @@ use super::{
     BoxError, ByteStream, CONNECTION_WINDOW, EnrollmentRequest, EnrollmentResponse, GivenRelays,
     GivenUpUnlessKept, IdentityMaterial, Keepalive, Liveness, MULTIPLEXED, OFFERED_RELAYS_PATH,
     PairingFailure, Preface, RelayRefusal, SERVING_IDENTITY_NAME, STREAM_WINDOW, STREAMS_AT_ONCE,
-    Wanted, crypto_provider, internal_pairing_failure, no_longer_wanted,
+    Wanted, WslTransport, crypto_provider, internal_pairing_failure, no_longer_wanted,
     public_key_from_certificate, relay_refusal, small_answer,
 };
 use crate::protocol::{SessionError, SessionErrorCode, Way};
@@ -238,6 +238,18 @@ pub async fn open_connection(
             };
             Ok(Box::new(socket.into_inner()))
         }
+        Way::Wsl { port } => {
+            if !dialer.wsl.can_dial() {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::Unsupported,
+                    "WSL ways cannot be dialled on this machine",
+                ));
+            }
+            dialer
+                .wsl
+                .dial(dialer.wsl.current_vm_id(), *port, wanted)
+                .await
+        }
         Way::Relay(relay) => match dialer.relays.get() {
             Some(relays) => {
                 relays
@@ -414,14 +426,17 @@ impl PairingHttpClient {
     /// Ways `asked` has seen fail are not dialled again, and each that fails
     /// now is noted there. `None` once every way has failed.
     pub async fn carrier(&self, ways: &[Way], asked: &mut Asked) -> Option<(Way, Carrier)> {
-        let untried = |kind: fn(&Way) -> bool| {
+        let untried = |kind: &dyn Fn(&Way) -> bool| {
             ways.iter()
                 .filter(|way| kind(way) && !asked.failed.contains(way))
                 .cloned()
                 .collect::<Vec<_>>()
         };
-        let direct = untried(|way| matches!(way, Way::Direct(_)));
-        let relayed = untried(|way| matches!(way, Way::Relay(_)));
+        let direct = untried(&|way| {
+            matches!(way, Way::Direct(_))
+                || (matches!(way, Way::Wsl { .. }) && self.dialer.dials(way))
+        });
+        let relayed = untried(&|way| matches!(way, Way::Relay(_)));
         for way in &direct {
             if let Some(standing) = self.over(way).standing() {
                 return Some((way.clone(), standing));
@@ -1051,6 +1066,8 @@ impl WayConnector {
 pub struct WayDialer {
     pub proxies: DirectProxies,
     pub relays: GivenRelays,
+    /// Host-only Hyper-V / vsock transport used for `Way::Wsl` connections.
+    pub wsl: Arc<dyn WslTransport>,
     pub server: Arc<[u8]>,
     /// How long the Pairing's TLS handshake over a connection a way gave may
     /// take before the way is given up, so a Serving Server — or a Relay
@@ -1067,13 +1084,15 @@ pub struct WayDialer {
 }
 
 impl WayDialer {
-    /// Whether a Remote's `way` is dialled: a direct way always, and a Relay
-    /// way only at a Relay this Server's user has chosen by adding or pinning
-    /// it. A Relay way at any other — one the Remote told of, say — is listed
-    /// with the Remote, and nothing is asked of that Relay.
+    /// Whether a Remote's `way` is dialled: a direct way always, a WSL way
+    /// only on Windows or inside WSL2 Linux, and a Relay way only at a Relay
+    /// this Server's user has chosen by adding or pinning it. A Relay way at
+    /// any other — one the Remote told of, say — is listed with the Remote,
+    /// and nothing is asked of that Relay.
     pub fn dials(&self, way: &Way) -> bool {
         match way {
             Way::Direct(_) => true,
+            Way::Wsl { .. } => self.wsl.can_dial(),
             Way::Relay(relay) => self.relays.get().is_some_and(|relays| relays.chosen(relay)),
             Way::Unknown => false,
         }
@@ -1387,6 +1406,7 @@ mod tests {
         let dialer = WayDialer {
             proxies: DirectProxies::given("", ""),
             relays: given,
+            wsl: Arc::new(crate::UnsupportedWslTransport),
             server: identity.public_key().into(),
             handshake_timeout: tokio::time::Duration::from_secs(60),
             direct_head_start: tokio::time::Duration::from_millis(250),
@@ -1483,6 +1503,7 @@ mod tests {
         WayDialer {
             proxies: DirectProxies::given("", ""),
             relays: given,
+            wsl: Arc::new(crate::UnsupportedWslTransport),
             server: identity.public_key().into(),
             handshake_timeout,
             direct_head_start: tokio::time::Duration::from_millis(250),
@@ -1906,6 +1927,7 @@ mod tests {
         let dialer = WayDialer {
             proxies: DirectProxies::given("", ""),
             relays: GivenRelays::default(),
+            wsl: Arc::new(crate::UnsupportedWslTransport),
             server: identity.public_key().into(),
             handshake_timeout: tokio::time::Duration::from_secs(5),
             direct_head_start: tokio::time::Duration::from_millis(250),
@@ -2183,6 +2205,7 @@ mod tests {
                     "",
                 ),
                 relays: GivenRelays::default(),
+                wsl: Arc::new(crate::UnsupportedWslTransport),
                 server: Arc::from(Vec::new()),
                 handshake_timeout: tokio::time::Duration::from_secs(10),
                 direct_head_start: tokio::time::Duration::from_millis(250),
@@ -2217,5 +2240,93 @@ mod tests {
                 .is_empty(),
             "nothing reached the proxy"
         );
+    }
+
+    #[test]
+    fn way_dialer_dials_wsl_only_when_transport_supports_it() {
+        let identity = IdentityMaterial::fresh();
+        let wsl_way = Way::Wsl { port: 0x5348_0001 };
+
+        let unsupported = WayDialer {
+            proxies: DirectProxies::given("", ""),
+            relays: GivenRelays::default(),
+            wsl: Arc::new(crate::UnsupportedWslTransport),
+            server: identity.public_key().into(),
+            handshake_timeout: tokio::time::Duration::from_secs(5),
+            direct_head_start: tokio::time::Duration::from_millis(250),
+            direct_retry_interval: tokio::time::Duration::from_secs(5),
+            keepalive: TEST_KEEPALIVE,
+        };
+        assert!(!unsupported.dials(&wsl_way));
+
+        let bus = crate::wsl::testing::VirtualWslBus::new(crate::VmId(uuid::Uuid::new_v4()));
+        let supported = WayDialer {
+            wsl: bus.windows_transport(),
+            ..unsupported
+        };
+        assert!(supported.dials(&wsl_way));
+    }
+
+    /// `Way::Wsl` is classified as a local direct way and tried ahead of
+    /// Relays, even when listed after a Relay way.
+    #[tokio::test]
+    async fn wsl_way_is_tried_ahead_of_relays() {
+        let identity = IdentityMaterial::fresh();
+        let bus = crate::wsl::testing::VirtualWslBus::new(crate::VmId(uuid::Uuid::new_v4()));
+        let wsl_port = 0x5348_0099;
+        let wsl_listener = bus.wsl_transport().bind(None, wsl_port).unwrap();
+        let tls = standing_in(&identity);
+        let server_task = tokio::spawn(async move {
+            let stream = wsl_listener.accept().await.unwrap();
+            let tls_stream = tls.accept(stream).await.unwrap();
+            let service = hyper::service::service_fn(|_req| async {
+                Ok::<_, std::convert::Infallible>(hyper::Response::new(http_body_util::Full::new(
+                    Bytes::from_static(b"ok"),
+                )))
+            });
+            let _ = hyper::server::conn::http2::Builder::new(TokioExecutor::new())
+                .serve_connection(TokioIo::new(tls_stream), service)
+                .await;
+        });
+
+        let relays = Arc::new(CountingRelays::default());
+        let given = GivenRelays::default();
+        let _ = given.set(relays.clone());
+        let dialer = WayDialer {
+            proxies: DirectProxies::given("", ""),
+            relays: given,
+            wsl: bus.windows_transport(),
+            server: identity.public_key().into(),
+            handshake_timeout: tokio::time::Duration::from_secs(5),
+            // Large head start ensures the Relay is never asked if WSL answers promptly.
+            direct_head_start: tokio::time::Duration::from_secs(5),
+            direct_retry_interval: tokio::time::Duration::from_secs(5),
+            keepalive: TEST_KEEPALIVE,
+        };
+        let client = paired_http_client(identity.public_key(), &identity, None, dialer).unwrap();
+        let ways = [
+            Way::Relay("https://relay.invalid".to_owned()),
+            Way::Wsl { port: wsl_port },
+        ];
+        let (answered_way, ()) = first_answer(
+            &client,
+            &ways,
+            || {
+                Request::get("/health")
+                    .body(RequestBody::default())
+                    .unwrap()
+            },
+            answered_if_successful,
+        )
+        .await
+        .ok()
+        .expect("WSL way answered");
+        assert_eq!(answered_way, Way::Wsl { port: wsl_port });
+        assert_eq!(
+            relays.asked.load(Ordering::Acquire),
+            0,
+            "Relay must not be dialled when Way::Wsl answers within direct head start"
+        );
+        server_task.abort();
     }
 }

@@ -527,6 +527,31 @@ impl IdentityKey {
         (backend, probed)
     }
 
+    /// Whether a hardware probe outcome means software fallback is eligible,
+    /// matching [`Fallback::of`].
+    pub(crate) fn probe_fallback_eligible(probed: &HardwareProbe) -> bool {
+        matches!(
+            probed,
+            HardwareProbe::Unavailable(_)
+                | HardwareProbe::FixableBlock(HardwareCause::LinuxTpmPermissionDenied)
+        )
+    }
+
+    /// Probes the strongest software tier that could keep a new key on this
+    /// machine (`System` if the platform credential store answers, otherwise
+    /// `File`). Done off the async workers.
+    pub(crate) async fn probe_strongest_software_tier(&self) -> SoftwareFallbackTier {
+        self.off_workers("probe software identity store", |kept| {
+            if kept.store_answers() {
+                SoftwareFallbackTier::System
+            } else {
+                SoftwareFallbackTier::File
+            }
+        })
+        .await
+        .unwrap_or(SoftwareFallbackTier::File)
+    }
+
     /// The one store `SHAMAN_IDENTITY_STORE` names a new key be kept in,
     /// where it names one.
     pub(crate) fn chosen_store(&self) -> Option<IdentityStoreChoice> {

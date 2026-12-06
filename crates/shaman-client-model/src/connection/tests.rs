@@ -452,3 +452,47 @@ fn the_three_actionable_reasons_match_the_tuis_exact_sentences_and_login_command
         None
     );
 }
+
+#[test]
+fn wsl_unreachable_reasons_render_brief_and_actionable_wording() {
+    use super::{unreachable_reason_actionable_in_full, unreachable_reason_brief};
+
+    let cases = [
+        (
+            UnreachableReason::WslDistroMissing {
+                distro: "Ubuntu".to_owned(),
+            },
+            "Ubuntu",
+        ),
+        (
+            UnreachableReason::WslServerStopped {
+                distro: "Ubuntu".to_owned(),
+            },
+            "Ubuntu",
+        ),
+        (
+            UnreachableReason::WslDistroStopped {
+                distro: "Debian".to_owned(),
+            },
+            "Debian",
+        ),
+        (
+            UnreachableReason::WslUnavailable {
+                detail: "wsl.exe missing".to_owned(),
+            },
+            "wsl.exe missing",
+        ),
+    ];
+    for (reason, expected_substring) in cases {
+        assert!(
+            unreachable_reason_brief(&reason).contains(expected_substring),
+            "brief wording for {reason:?} should mention {expected_substring}"
+        );
+        let full = unreachable_reason_actionable_in_full(&reason)
+            .expect("WSL reasons carry actionable full wording");
+        assert!(
+            full.contains(expected_substring),
+            "full wording for {reason:?} should mention {expected_substring}"
+        );
+    }
+}

@@ -750,8 +750,12 @@ fn relay_login_needed(error: &anyhow::Error) -> Option<String> {
     {
         crate::protocol::UnreachableReason::RelayLoginNeeded { relay } => Some(relay.clone()),
         crate::protocol::UnreachableReason::RelayCapReached { .. }
-        | crate::protocol::UnreachableReason::RelayDifferentAccounts { .. } => None,
-        crate::protocol::UnreachableReason::Unknown => None,
+        | crate::protocol::UnreachableReason::RelayDifferentAccounts { .. }
+        | crate::protocol::UnreachableReason::WslDistroMissing { .. }
+        | crate::protocol::UnreachableReason::WslServerStopped { .. }
+        | crate::protocol::UnreachableReason::WslDistroStopped { .. }
+        | crate::protocol::UnreachableReason::WslUnavailable { .. }
+        | crate::protocol::UnreachableReason::Unknown => None,
     }
 }
 
@@ -934,11 +938,17 @@ fn spawn_serving_preparation(
 ) {
     tokio::spawn(async move {
         let result = match commands.prepare_serving().await {
-            Ok(preparation) => PairingResult::Prepared {
-                request,
-                settings: preparation.settings.map(Box::new),
-                candidates: preparation.addresses,
-            },
+            Ok(preparation) => {
+                let mut candidates = preparation.addresses;
+                if let Some(wsl_way) = preparation.wsl_way {
+                    candidates.push(wsl_way);
+                }
+                PairingResult::Prepared {
+                    request,
+                    settings: preparation.settings.map(Box::new),
+                    candidates,
+                }
+            }
             Err(error) => PairingResult::PreparationFailed {
                 request,
                 identity_problem: identity_problem(&error),

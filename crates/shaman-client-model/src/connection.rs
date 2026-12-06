@@ -388,6 +388,10 @@ impl Connection {
             UnreachableReason::RelayLoginNeeded { relay } => Some(relay.as_str()),
             UnreachableReason::RelayCapReached { .. }
             | UnreachableReason::RelayDifferentAccounts { .. }
+            | UnreachableReason::WslDistroMissing { .. }
+            | UnreachableReason::WslServerStopped { .. }
+            | UnreachableReason::WslDistroStopped { .. }
+            | UnreachableReason::WslUnavailable { .. }
             | UnreachableReason::Unknown => None,
         }
     }
@@ -446,6 +450,16 @@ pub fn unreachable_reason_brief(reason: &UnreachableReason) -> String {
             format!("Accounts differ at {relay}")
         }
         UnreachableReason::RelayLoginNeeded { relay } => format!("login needed at {relay}"),
+        UnreachableReason::WslDistroMissing { distro } => {
+            format!("WSL distro {distro} is missing")
+        }
+        UnreachableReason::WslServerStopped { distro } => {
+            format!("Shaman in {distro} is stopped")
+        }
+        UnreachableReason::WslDistroStopped { distro } => {
+            format!("WSL distro {distro} is stopped")
+        }
+        UnreachableReason::WslUnavailable { detail } => format!("WSL unavailable: {detail}"),
         UnreachableReason::Unknown => "Unreachable".to_owned(),
     }
 }
@@ -479,6 +493,19 @@ pub fn unreachable_reason_actionable_in_full(reason: &UnreachableReason) -> Opti
             "Login needed at the relay at {relay}: it joins this server to nothing until this \
              server logs in there, so log in to try again"
         )),
+        UnreachableReason::WslDistroMissing { distro } => Some(format!(
+            "WSL distro {distro} is no longer registered on this machine; remove this remote, or \
+             set it up again if you recreated the distro"
+        )),
+        UnreachableReason::WslServerStopped { distro } => Some(format!(
+            "Shaman inside WSL distro {distro} was stopped manually; try again to start it"
+        )),
+        UnreachableReason::WslDistroStopped { distro } => Some(format!(
+            "WSL distro {distro} is stopped; try again to wake it"
+        )),
+        UnreachableReason::WslUnavailable { detail } => {
+            Some(format!("WSL is unavailable on this machine: {detail}"))
+        }
         UnreachableReason::Unknown => None,
     }
 }

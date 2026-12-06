@@ -36,16 +36,16 @@ use super::{
     FORWARDED_PEER_HEADER, GivenRelays, Identity, IdentityMaterial, Keepalive, OFFERED_RELAYS_PATH,
     OfferedRelays, PAIRING_ANSWER_BUDGET, PAIRING_WITHDRAWAL_PATH, PEER_API_PREFIX, PairingFailure,
     PairingHealth, PairingProtocol, ParsedInvite, RelayWays, STREAMS_AT_ONCE, ToldOffer,
-    author_header, canonical_relay,
+    WslTransport, author_header, canonical_relay,
     client::{
         Answer, AnswerBody, CheckedConnection, DirectProxies, NoAnswer, PairingHttpClient,
         PinnedTls, RequestBody, StrongClient, Unanswered, WayAttempt, WayDialer, dial_enrollment,
         first_answer,
     },
     compression::{self, Gunzipped},
-    fingerprint, internal_pairing_failure, machine_hostname, parse_invite, passed_on, read_records,
-    remove_hop_by_hop_headers, small_answer, stated_version, undelivered_or_lost,
-    validate_remote_name, write_private_json,
+    fingerprint, internal_pairing_failure, machine_hostname, parse_invite, passed_on,
+    platform_wsl_transport, read_records, remove_hop_by_hop_headers, small_answer, stated_version,
+    undelivered_or_lost, validate_remote_name, write_private_json,
 };
 use crate::protocol::{
     AUTHOR_HEADER, Author, MAX_TOLD_RELAY_LEN, MAX_TOLD_RELAYS, RedeemInviteRequest, Remote,
@@ -136,6 +136,7 @@ pub trait RedeemerHooks: Send + Sync {
         &self,
         redeemer: &Redeemer,
         server_key: &[u8],
+        ways: &[Way],
     ) -> std::result::Result<StoredMadeOffer, PairingFailure>;
 
     /// The Pairing with `remote` stands by redeeming its Invite as this
@@ -245,6 +246,8 @@ pub struct Redeemer {
     asks_gzip: bool,
     /// The Relays a Relay way of a Remote is reached through, once given.
     relays: GivenRelays,
+    /// Host-only Hyper-V / vsock transport used for `Way::Wsl` connections.
+    wsl_transport: Arc<dyn WslTransport>,
     /// How what Remotes tell of the Relays they Serve through is stored.
     told: Arc<ToldStore>,
     /// What the offer to pair back attaches by, where anything does.
@@ -280,6 +283,7 @@ impl Redeemer {
             direct_proxies: DirectProxies::from_environment(),
             asks_gzip: true,
             relays: GivenRelays::default(),
+            wsl_transport: platform_wsl_transport(),
             told: Arc::new(ToldStore::every(timings.told_relays_store_interval)),
             hooks: Arc::default(),
         })
@@ -297,6 +301,12 @@ impl Redeemer {
     /// through.
     pub fn with_direct_proxies(mut self, proxies: DirectProxies) -> Self {
         self.direct_proxies = proxies;
+        self
+    }
+
+    /// Sets the [`WslTransport`] used to dial `Way::Wsl` connections.
+    pub fn with_wsl_transport(mut self, transport: Arc<dyn WslTransport>) -> Self {
+        self.wsl_transport = transport;
         self
     }
 
@@ -399,7 +409,7 @@ impl Redeemer {
         }
         let offer = request
             .pair_back
-            .then(|| self.new_offer(&invite.server_key))
+            .then(|| self.new_offer(&invite.server_key, &ways))
             .transpose()?;
         // Taken before the key is, so a key given up from here on ends this
         // redemption rather than leaving a record made under it.
@@ -1089,6 +1099,7 @@ impl Redeemer {
         WayDialer {
             proxies: self.direct_proxies.clone(),
             relays: self.relays.clone(),
+            wsl: self.wsl_transport.clone(),
             server: server_key.into(),
             handshake_timeout: self.timings.handshake_timeout,
             direct_head_start: self.timings.direct_head_start,
@@ -1815,12 +1826,16 @@ impl Redeemer {
 
     /// A new offer to the Serving Server whose key is `server_key`, as the
     /// hooks make one: none can be where nothing is attached.
-    fn new_offer(&self, server_key: &[u8]) -> std::result::Result<StoredMadeOffer, PairingFailure> {
+    fn new_offer(
+        &self,
+        server_key: &[u8],
+        ways: &[Way],
+    ) -> std::result::Result<StoredMadeOffer, PairingFailure> {
         let mut offered = Err(PairingFailure::new(
             SessionErrorCode::PairBackNotOfferable,
             "This machine does not offer to be reached",
         ));
-        self.hooked(|hooks| offered = hooks.offer(self, server_key));
+        self.hooked(|hooks| offered = hooks.offer(self, server_key, ways));
         offered
     }
 
@@ -2109,7 +2124,7 @@ pub fn kept_up(ways: &[Way], relays: &[String]) -> Vec<Way> {
     let told = relays.iter().cloned().map(Way::Relay).collect::<Vec<_>>();
     let mut kept = ways
         .iter()
-        .filter(|way| matches!(way, Way::Direct(_)) || told.contains(way))
+        .filter(|way| matches!(way, Way::Direct(_) | Way::Wsl { .. }) || told.contains(way))
         .cloned()
         .collect::<Vec<_>>();
     kept.extend(told.into_iter().filter(|way| !ways.contains(way)));
@@ -2617,6 +2632,7 @@ mod tests {
             &self,
             _redeemer: &Redeemer,
             _server_key: &[u8],
+            _ways: &[Way],
         ) -> std::result::Result<StoredMadeOffer, PairingFailure> {
             unreachable!("no offer is asked to be made")
         }
@@ -2895,10 +2911,12 @@ mod tests {
     #[test]
     fn a_remote_keeps_its_direct_ways_and_its_relay_ways_keep_up_with_those_told() {
         let direct = Way::Direct(SocketAddr::from(([192, 0, 2, 1], 7000)));
+        let wsl = Way::Wsl { port: 0x5348_0042 };
         let relay = |address: &str| Way::Relay(address.to_owned());
         let ways = vec![
             relay("https://dropped.example.com"),
             direct.clone(),
+            wsl.clone(),
             relay("https://kept.example.com"),
         ];
         assert_eq!(
@@ -2911,12 +2929,17 @@ mod tests {
             ),
             [
                 direct.clone(),
+                wsl.clone(),
                 relay("https://kept.example.com"),
                 relay("https://new.example.com")
             ],
             "a Relay way still told stays where it was, and one told newly comes after"
         );
-        assert_eq!(kept_up(&ways, &[]), [direct], "the direct ways stay");
+        assert_eq!(
+            kept_up(&ways, &[]),
+            [direct, wsl],
+            "the direct and WSL ways stay"
+        );
     }
 
     #[test]

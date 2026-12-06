@@ -105,6 +105,7 @@ async fn no_administration_command_asks_what_a_peer_may_ask() {
         "offer_invite" => administration.offer_invite(OfferInviteRequest {
             addresses: true,
             relays: InviteRelays::Every,
+            wsl: None,
         }).await,
         "new_short_code" => administration.new_short_code().await,
         "fetch_short_invite" => administration.fetch_short_invite(FetchShortInviteRequest {

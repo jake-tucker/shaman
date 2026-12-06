@@ -724,7 +724,7 @@ fn render_connect_overlay(frame: &mut Frame<'_>, state: &TuiState, main: Rect, t
         for way in &preview.ways {
             let standing = match way {
                 Way::Relay(address) => Some(standing(address)),
-                Way::Direct(_) => None,
+                Way::Direct(_) | Way::Wsl { .. } => None,
                 Way::Unknown => None,
             };
             body.extend(way_lines(

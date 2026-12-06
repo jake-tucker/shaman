@@ -541,6 +541,7 @@ mod tests {
             shaman_identity_store_override: None,
             hardware_probe: None,
             release_build: true,
+            strongest_software_tier: None,
         }
     }
 

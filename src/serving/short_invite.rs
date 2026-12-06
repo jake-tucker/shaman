@@ -575,7 +575,7 @@ impl ShortCodes {
             .iter()
             .filter_map(|way| match way {
                 Way::Relay(relay) => Some(relay.clone()),
-                Way::Direct(_) => None,
+                Way::Direct(_) | Way::Wsl { .. } => None,
                 Way::Unknown => None,
             })
             .collect::<Vec<_>>();

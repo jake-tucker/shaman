@@ -6069,6 +6069,7 @@ dependencies = [
  "http-body-util",
  "hyper",
  "hyper-util",
+ "libc",
  "rcgen",
  "reqwest",
  "ring",
@@ -6092,6 +6093,7 @@ dependencies = [
  "tower-service",
  "tracing",
  "uuid",
+ "windows-sys 0.61.2",
  "x509-parser",
 ]
 

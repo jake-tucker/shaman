@@ -206,6 +206,12 @@ pub struct IdentityStatus {
     pub hardware_probe: Option<HardwareProbeStatus>,
     #[serde(default)]
     pub release_build: bool,
+    /// The strongest software tier that could keep a new key on this machine,
+    /// populated only when `probe` is requested, no key exists yet, this is a
+    /// release build, and hardware is fallback-eligible. Local administration
+    /// only — outside the held Pairing wire.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub strongest_software_tier: Option<SoftwareFallbackTier>,
 }
 
 /// What `GET /v1/server/identity` is asked.

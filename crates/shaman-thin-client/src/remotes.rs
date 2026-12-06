@@ -781,6 +781,7 @@ impl shaman_pairing::RedeemerHooks for Endings {
         &self,
         _redeemer: &Redeemer,
         _server_key: &[u8],
+        _ways: &[shaman_protocol::Way],
     ) -> Result<shaman_pairing::StoredMadeOffer, shaman_pairing::PairingFailure> {
         // As a redeemer with no hooks attached answers.
         Err(shaman_pairing::PairingFailure::new(

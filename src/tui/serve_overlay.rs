@@ -284,6 +284,12 @@ struct Choice {
     /// The machine's own addresses, as found when the picker opened, listed
     /// while the Serving listener listens.
     addresses: Vec<Way>,
+    /// The host-only WSL way, where WSL serving is listening.
+    wsl: Option<Way>,
+    /// Explicit user toggle for the WSL way (`None` follows the default rule:
+    /// pre-selected only when WSL serving is the only enabled way, opt-in
+    /// when LAN or Relay ways are also enabled).
+    wsl_choice: Option<bool>,
     left_out: HashSet<Way>,
     /// The way the keys are on, once they have moved.
     focus: Option<Way>,
@@ -338,7 +344,7 @@ impl Choice {
             ListenerState::Open { address } => Some(address.port()),
             ListenerState::Off | ListenerState::Failed { .. } => None,
         };
-        let addresses = listening
+        let addresses: Vec<CandidateWay> = listening
             .into_iter()
             .flat_map(|port| {
                 self.addresses.iter().filter_map(move |way| match way {
@@ -347,8 +353,7 @@ impl Choice {
                         address.set_port(port);
                         Some(Way::Direct(address))
                     }
-                    Way::Relay(_) => None,
-                    Way::Unknown => None,
+                    Way::Relay(_) | Way::Wsl { .. } | Way::Unknown => None,
                 })
             })
             .map(|way| CandidateWay {
@@ -357,19 +362,37 @@ impl Choice {
                 withheld: None,
                 action: WayAction::ToggleOffered,
                 notes: Vec::new(),
-            });
-        let relays = ways.relays.held_relays().iter().map(|relay| {
-            let way = Way::Relay(relay.address.clone());
-            let withheld = RelayWithheld::of(relay);
-            CandidateWay {
-                chosen: withheld.is_none() && !self.left_out.contains(&way),
-                withheld,
-                action: WayAction::of(withheld, ways.relays.under_way(&relay.address).is_some()),
-                notes: self.notes_on(&relay.address, withheld, ways.relays),
-                way,
-            }
+            })
+            .collect();
+        let relays: Vec<CandidateWay> = ways
+            .relays
+            .held_relays()
+            .iter()
+            .map(|relay| {
+                let way = Way::Relay(relay.address.clone());
+                let withheld = RelayWithheld::of(relay);
+                CandidateWay {
+                    chosen: withheld.is_none() && !self.left_out.contains(&way),
+                    withheld,
+                    action: WayAction::of(
+                        withheld,
+                        ways.relays.under_way(&relay.address).is_some(),
+                    ),
+                    notes: self.notes_on(&relay.address, withheld, ways.relays),
+                    way,
+                }
+            })
+            .collect();
+        let has_other_offerable =
+            !addresses.is_empty() || relays.iter().any(|relay| relay.withheld.is_none());
+        let wsl = self.wsl.as_ref().map(|way| CandidateWay {
+            chosen: self.wsl_choice.unwrap_or(!has_other_offerable),
+            way: way.clone(),
+            withheld: None,
+            action: WayAction::ToggleOffered,
+            notes: Vec::new(),
         });
-        addresses.chain(relays).collect()
+        addresses.into_iter().chain(wsl).chain(relays).collect()
     }
 
     /// What the row of the Relay at `address` says beneath it, withheld as
@@ -624,14 +647,23 @@ impl ServeOverlay {
     /// Offers the machine's `addresses` the preparation `request` found —
     /// listed at the port the Serving listener listens on, whichever they
     /// were found at — where it is the one awaited.
-    pub(super) fn load_candidates(&mut self, request: ServeRequest, mut addresses: Vec<Way>) {
+    pub(super) fn load_candidates(&mut self, request: ServeRequest, mut candidates: Vec<Way>) {
         if !self.awaits_preparation(request) {
             return;
         }
-        addresses.sort_unstable();
-        addresses.dedup();
+        candidates.sort_unstable();
+        candidates.dedup();
+        let mut addresses = Vec::new();
+        let mut wsl = None;
+        for way in candidates {
+            match way {
+                Way::Wsl { .. } => wsl = Some(way),
+                other => addresses.push(other),
+            }
+        }
         self.state = ServeOverlayState::Choosing(Choice {
             addresses,
+            wsl,
             ..Choice::default()
         });
         self.window.open();
@@ -913,7 +945,9 @@ impl ServeOverlay {
         if candidate.withheld.is_some() {
             return;
         }
-        if !choice.left_out.remove(&candidate.way) {
+        if matches!(candidate.way, Way::Wsl { .. }) {
+            choice.wsl_choice = Some(!candidate.chosen);
+        } else if !choice.left_out.remove(&candidate.way) {
             choice.left_out.insert(candidate.way.clone());
         }
         choice.error = None;
@@ -1417,5 +1451,57 @@ mod tests {
     fn a_statement_is_not_shown_where_there_is_none_or_it_cannot_fit() {
         assert!(!laid_out(6, 1, 0).shows_statement(&entries(&[1]), &(0..1), 0));
         assert!(!laid_out(2, 1, 2).shows_statement(&entries(&[1]), &(0..1), 0));
+    }
+
+    #[test]
+    fn wsl_way_is_preselected_only_when_it_is_the_only_way_and_opt_in_otherwise() {
+        let lan_addr: std::net::SocketAddr = "192.168.1.20:7777".parse().unwrap();
+        let wsl_way = Way::Wsl { port: 0x5348_0042 };
+        let relays = RelayOverlay::default();
+
+        // When LAN is open alongside WSL, WSL is opt-in (unchecked by default) and toggleable.
+        let mut overlay = ServeOverlay::default();
+        let req = overlay.open();
+        overlay.load_candidates(req, vec![Way::Direct(lan_addr), wsl_way.clone()]);
+        let open_listener = ListenerState::Open { address: lan_addr };
+        let ways_with_lan = ServeWays::of(&open_listener, &relays);
+        let candidates = overlay.candidates(ways_with_lan);
+        assert_eq!(candidates.len(), 2);
+        assert_eq!(candidates[0].way, Way::Direct(lan_addr));
+        assert!(candidates[0].chosen);
+        assert_eq!(candidates[1].way, wsl_way);
+        assert!(
+            !candidates[1].chosen,
+            "Way::Wsl must be unchecked by default when LAN is also enabled"
+        );
+
+        // Selecting the WSL row and toggling opts it in.
+        overlay.select_next(ways_with_lan);
+        overlay.toggle_selected(ways_with_lan);
+        let toggled = overlay.candidates(ways_with_lan);
+        assert!(toggled[1].chosen, "Space toggles Way::Wsl on");
+        let (_, issued) = overlay
+            .issue_request(ways_with_lan)
+            .expect("issues invite with both LAN and toggled-on WSL");
+        assert_eq!(issued.ways, vec![Way::Direct(lan_addr), wsl_way.clone()]);
+
+        // When WSL is the only enabled way (LAN listener off, no relays), it is pre-selected.
+        let mut wsl_only = ServeOverlay::default();
+        let req = wsl_only.open();
+        wsl_only.load_candidates(req, vec![wsl_way.clone()]);
+        let off_listener = ListenerState::Off;
+        let ways_wsl_only = ServeWays::of(&off_listener, &relays);
+        assert_eq!(wsl_only.nothing_to_offer(ways_wsl_only), None);
+        let only_candidates = wsl_only.candidates(ways_wsl_only);
+        assert_eq!(only_candidates.len(), 1);
+        assert_eq!(only_candidates[0].way, wsl_way);
+        assert!(
+            only_candidates[0].chosen,
+            "Way::Wsl must be automatically selected when it is the only enabled way"
+        );
+        let (_, issued_only) = wsl_only
+            .issue_request(ways_wsl_only)
+            .expect("issues WSL-only invite");
+        assert_eq!(issued_only.ways, vec![wsl_way]);
     }
 }

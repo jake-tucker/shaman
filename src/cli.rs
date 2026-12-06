@@ -145,6 +145,9 @@ pub struct InviteArguments {
     /// where the Server cannot offer one.
     #[arg(long, value_name = "ADDRESS")]
     relay: Vec<String>,
+    /// Offers the host-only WSL way (Hyper-V / vsock) when WSL serving is enabled.
+    #[arg(long)]
+    wsl: bool,
     /// Prints the Invite, its ways and its short code as JSON on standard output.
     #[arg(long)]
     json: bool,
@@ -159,7 +162,7 @@ impl InviteArguments {
     /// What the Server is asked for, or why nothing could come of asking, which
     /// says more than clap's own word on arguments that conflict would.
     fn request(&self) -> std::result::Result<OfferInviteRequest, &'static str> {
-        if self.no_addresses && self.no_relays {
+        if self.no_addresses && self.no_relays && !self.wsl {
             return Err("--no-addresses and --no-relays together leave an invite no way to offer");
         }
         if self.no_relays && !self.relay.is_empty() {
@@ -174,6 +177,7 @@ impl InviteArguments {
             } else {
                 InviteRelays::Only(self.relay.clone())
             },
+            wsl: self.wsl.then_some(true),
         })
     }
 }
@@ -292,6 +296,12 @@ fn way_left_out_said(way: &WayLeftOut) -> String {
         }
         WayLeftOut::AddressesUnknown { reason } => {
             format!("This machine's addresses could not be found: {reason}")
+        }
+        WayLeftOut::WslOff => "WSL serving is off, so this offers no WSL way".to_owned(),
+        WayLeftOut::WslNotListening { reason } => {
+            format!(
+                "The WSL serving listener is not listening, so this offers no WSL way: {reason}"
+            )
         }
     }
 }
@@ -788,6 +798,10 @@ fn printed_way(way: &Way) -> PrintedWay {
         Way::Relay(address) => PrintedWay {
             kind: "relay",
             address: address.clone(),
+        },
+        Way::Wsl { port } => PrintedWay {
+            kind: "wsl",
+            address: port.to_string(),
         },
         Way::Unknown => PrintedWay {
             kind: "unknown",
@@ -1440,9 +1454,41 @@ mod tests {
             no_addresses: true,
             no_relays: true,
             relay: Vec::new(),
+            wsl: false,
             json: false,
             qr: false,
         };
         assert!(arguments.request().unwrap_err().contains("no way to offer"));
+    }
+
+    #[test]
+    fn serve_invite_wsl_flag_requests_wsl_way_even_without_addresses_or_relays() {
+        let wsl_only = InviteArguments {
+            no_addresses: true,
+            no_relays: true,
+            relay: Vec::new(),
+            wsl: true,
+            json: false,
+            qr: false,
+        };
+        let req = wsl_only.request().expect("--wsl alone is valid");
+        assert!(!req.addresses);
+        assert_eq!(req.relays, InviteRelays::None);
+        assert_eq!(req.wsl, Some(true));
+
+        let default = InviteArguments {
+            no_addresses: false,
+            no_relays: false,
+            relay: Vec::new(),
+            wsl: false,
+            json: false,
+            qr: false,
+        };
+        let default_req = default.request().unwrap();
+        assert_eq!(default_req.wsl, None);
+
+        let printed = printed_way(&Way::Wsl { port: 0x5348_0001 });
+        assert_eq!(printed.kind, "wsl");
+        assert_eq!(printed.address, 0x5348_0001u32.to_string());
     }
 }

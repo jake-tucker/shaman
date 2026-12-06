@@ -1973,8 +1973,12 @@ impl TuiState {
         match self.unreachable_reason(outlook)? {
             UnreachableReason::RelayLoginNeeded { relay } => Some(relay),
             UnreachableReason::RelayCapReached { .. }
-            | UnreachableReason::RelayDifferentAccounts { .. } => None,
-            UnreachableReason::Unknown => None,
+            | UnreachableReason::RelayDifferentAccounts { .. }
+            | UnreachableReason::WslDistroMissing { .. }
+            | UnreachableReason::WslServerStopped { .. }
+            | UnreachableReason::WslDistroStopped { .. }
+            | UnreachableReason::WslUnavailable { .. }
+            | UnreachableReason::Unknown => None,
         }
     }
 

@@ -96,6 +96,10 @@ use operations::{
 
 pub use crate::clock::{ManualClock, ServerClock};
 pub use crate::pairing::{DirectProxies, PairingProtocol};
+pub use crate::serving::wsl::{
+    WINDOWS_HOST_PORT_END, WINDOWS_HOST_PORT_START, WSL_DISTRO_PORT_END, WSL_DISTRO_PORT_START,
+    WslPortScope, WslServingState,
+};
 pub use cutoff::{CUT_OFF_EXIT_STATUS, CUTOFF_MARGIN, ProcessCutoff};
 pub use signals::ShutdownSignals;
 
@@ -340,6 +344,10 @@ pub struct ServerTimings {
     /// Which proxy, if any, each direct way of a Remote is dialled through:
     /// those the environment names, unless a test gives its own.
     pub direct_proxies: DirectProxies,
+    /// Injectable Hyper-V / vsock transport seam (`None` uses the platform
+    /// transport: `AF_HYPERV` on Windows, `AF_VSOCK` on WSL2 Linux,
+    /// unsupported elsewhere).
+    pub wsl_transport: Option<SharedWslTransport>,
     /// How long each call to the platform credential store, or to the
     /// hardware, the Server's identity key is kept in may take before it
     /// counts as unavailable.
@@ -538,13 +546,35 @@ impl Default for ServerTimings {
             acp_registry: crate::provider::AcpRegistryAccess::default(),
             updates: crate::updater::UpdaterAccess::default(),
             build_identity: None,
+            wsl_transport: None,
         }
+    }
+}
+
+/// Wrapper around `Arc<dyn WslTransport>` implementing `Debug` so
+/// [`ServerTimings`] retains `#[derive(Clone, Debug)]`.
+#[derive(Clone)]
+pub struct SharedWslTransport(pub Arc<dyn crate::pairing::WslTransport>);
+
+impl std::fmt::Debug for SharedWslTransport {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter
+            .debug_struct("SharedWslTransport")
+            .field("can_dial", &self.0.can_dial())
+            .finish()
     }
 }
 
 impl ServerTimings {
     pub fn with_remote_withdrawal_timeout(mut self, timeout: Duration) -> Self {
         self.remote_withdrawal_timeout = timeout;
+        self
+    }
+
+    /// Injects a custom [`crate::pairing::WslTransport`] into both the
+    /// Server's redeeming side (`WayDialer`) and Serving side (`ActiveServing`).
+    pub fn with_wsl_transport(mut self, transport: Arc<dyn crate::pairing::WslTransport>) -> Self {
+        self.wsl_transport = Some(SharedWslTransport(transport));
         self
     }
 
@@ -1195,6 +1225,28 @@ impl RunningServer {
     /// could not be bound.
     pub fn serving_address(&self) -> Option<std::net::SocketAddr> {
         self.serving.address()
+    }
+
+    /// The open `Way::Wsl` this Server is listening on, if WSL serving is active.
+    pub fn wsl_way(&self) -> Option<crate::protocol::Way> {
+        self.serving.wsl_way()
+    }
+
+    /// Enables host-only WSL serving in channel-local `data_dir` state,
+    /// allocating and persisting a deterministic collision-free vsock port.
+    pub async fn enable_wsl_serving(&self, scope: crate::serving::WslPortScope<'_>) -> Result<u32> {
+        self.serving.enable_wsl_serving(scope).await
+    }
+
+    /// Disables host-only WSL serving in channel-local `data_dir` state.
+    pub async fn disable_wsl_serving(&self) -> Result<()> {
+        self.serving.disable_wsl_serving().await
+    }
+
+    /// Updates this Server's active Windows WSL2 `VmId` and re-binds its
+    /// `AF_HYPERV` listener when WSL serving is active.
+    pub async fn rebind_wsl_vm_id(&self, vm_id: Option<crate::pairing::VmId>) -> Result<()> {
+        self.serving.rebind_wsl_vm_id(vm_id).await
     }
 
     /// How many outlines of its Session trees this Server has served — each
@@ -1933,10 +1985,14 @@ async fn start(
         interval: timings.pairing_keepalive_interval,
         timeout: timings.pairing_keepalive_timeout,
     };
-    let serving = ServingController::new(
+    let wsl_transport = timings
+        .wsl_transport
+        .as_ref()
+        .map(|shared| shared.0.clone());
+    let mut serving = ServingController::new(
         identity,
         |identity| {
-            Ok(crate::pairing::Redeemer::new(
+            let mut redeemer = crate::pairing::Redeemer::new(
                 config.data_dir(),
                 timings.pairing_protocol,
                 identity,
@@ -1953,7 +2009,11 @@ async fn start(
                 timings.remote_requests_at_once,
                 crate::serving::AWAITED_BODY_BYTES,
             )
-            .with_direct_proxies(timings.direct_proxies.clone()))
+            .with_direct_proxies(timings.direct_proxies.clone());
+            if let Some(transport) = wsl_transport.clone() {
+                redeemer = redeemer.with_wsl_transport(transport);
+            }
+            Ok(redeemer)
         },
         timings.invite_ttl,
         descriptor.base_url.clone(),
@@ -1971,6 +2031,9 @@ async fn start(
     )
     .offering_loopback(timings.pair_back_offers_loopback)
     .with_keepalive(keepalive);
+    if let Some(transport) = wsl_transport {
+        serving = serving.with_wsl_transport(transport);
+    }
     let relays = crate::relays::RelayController::new(
         config.data_dir(),
         crate::paths::workspace_paths_from_home(config.home_dir().as_deref()),

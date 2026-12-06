@@ -329,16 +329,28 @@ impl IdentityAdmin {
             None
         };
         let inspected = inner.identity.inspect()?;
+        let strongest_software_tier = match &asked {
+            Some((_, raw_probed))
+                if matches!(inspected.backing, IdentityBacking::None)
+                    && inner.run.release_build
+                    && IdentityKey::probe_fallback_eligible(raw_probed) =>
+            {
+                Some(inner.identity.probe_strongest_software_tier().await.into())
+            }
+            _ => None,
+        };
         // Unasked, what was last found for a software-backed key is told,
         // which the hardware was asked of without changing anything.
-        let hardware_probe = asked.or_else(|| match &inspected.backing {
-            IdentityBacking::Software { fingerprint, .. } => inner
-                .hardware_found()
-                .as_ref()
-                .filter(|found| found.fingerprint == *fingerprint)
-                .map(|found| found.probe.clone()),
-            IdentityBacking::None | IdentityBacking::Hardware { .. } => None,
-        });
+        let hardware_probe = asked
+            .map(|(status, _)| status)
+            .or_else(|| match &inspected.backing {
+                IdentityBacking::Software { fingerprint, .. } => inner
+                    .hardware_found()
+                    .as_ref()
+                    .filter(|found| found.fingerprint == *fingerprint)
+                    .map(|found| found.probe.clone()),
+                IdentityBacking::None | IdentityBacking::Hardware { .. } => None,
+            });
         Ok(IdentityStatus {
             backing: self.backing(&inspected.backing, &inspected.policy),
             allow_software: inspected.policy.allow_software.map(Into::into),
@@ -352,6 +364,7 @@ impl IdentityAdmin {
                 .map(|chosen| chosen.to_string()),
             hardware_probe,
             release_build: inner.run.release_build,
+            strongest_software_tier,
         })
     }
 
@@ -562,7 +575,7 @@ impl IdentityAdmin {
 
     /// Asks the hardware whether it could keep a key now, and notes what it
     /// answered for the software-backed key kept now, where one is.
-    async fn probe(&self) -> HardwareProbeStatus {
+    async fn probe(&self) -> (HardwareProbeStatus, HardwareProbe) {
         let (backend, probed) = self.0.identity.probe_hardware().await;
         let probe = probe_status(backend, &probed);
         if let Ok(IdentityBacking::Software { fingerprint, .. }) =
@@ -573,7 +586,7 @@ impl IdentityAdmin {
                 probe: probe.clone(),
             });
         }
-        probe
+        (probe, probed)
     }
 
     /// `problem`, as this Server's own Clients are told it, on a route no
@@ -1515,5 +1528,68 @@ mod tests {
                 ..
             }
         ));
+    }
+
+    #[tokio::test]
+    async fn strongest_software_tier_is_populated_only_on_fallback_eligible_release_probe() {
+        // Case 1: release build, no key yet, hardware unavailable, credential store answers -> System.
+        let fixture = Fixture::new();
+        fixture
+            .hardware
+            .set_probe(HardwareProbe::Unavailable(HardwareCause::NoBackend));
+        let admin = fixture.admin(true, true);
+        // probe == false -> None
+        let unprobed = admin.status(false).await.unwrap();
+        assert_eq!(unprobed.strongest_software_tier, None);
+        // probe == true -> System
+        let probed = admin.status(true).await.unwrap();
+        assert_eq!(
+            probed.strongest_software_tier,
+            Some(protocol::SoftwareFallbackTier::System)
+        );
+
+        // Case 2: debug / non-release build -> None even with probe == true.
+        let debug_admin = fixture.admin(true, false);
+        assert_eq!(
+            debug_admin
+                .status(true)
+                .await
+                .unwrap()
+                .strongest_software_tier,
+            None
+        );
+
+        // Case 3: hardware available -> None.
+        fixture.hardware.set_probe(HardwareProbe::Available);
+        assert_eq!(
+            admin.status(true).await.unwrap().strongest_software_tier,
+            None
+        );
+
+        // Case 4: macOS locked keychain (UnlockFirst, not FallbackEligible) -> None.
+        fixture.hardware.set_probe(HardwareProbe::FixableBlock(
+            HardwareCause::MacosKeychainLocked,
+        ));
+        assert_eq!(
+            admin.status(true).await.unwrap().strongest_software_tier,
+            None
+        );
+
+        // Case 5: Linux TPM EACCES (FallbackEligible) with unanswered credential store -> File.
+        fixture.hardware.set_probe(HardwareProbe::FixableBlock(
+            HardwareCause::LinuxTpmPermissionDenied,
+        ));
+        fixture.store.set_available(false);
+        assert_eq!(
+            admin.status(true).await.unwrap().strongest_software_tier,
+            Some(protocol::SoftwareFallbackTier::File)
+        );
+
+        // Case 6: already has a key (backing != None) -> None.
+        fixture.key_in_file().await;
+        assert_eq!(
+            admin.status(true).await.unwrap().strongest_software_tier,
+            None
+        );
     }
 }

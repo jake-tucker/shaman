@@ -533,7 +533,8 @@ impl ThinClient {
             Arc::new(GivenIdentity(identity.clone())),
             timings.redeemer,
         )
-        .map_err(OpenError::from)?;
+        .map_err(OpenError::from)?
+        .with_wsl_transport(Arc::new(shaman_pairing::UnsupportedWslTransport));
         let (device, _) = watch::channel(ThisDevice::of(&record, protocol));
         let relays = Relays::open(
             records.directory(),

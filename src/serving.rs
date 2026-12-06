@@ -74,11 +74,11 @@ use crate::{
         MAX_PEER_NAME_CHARS, MULTIPLEXED, OFFERED_RELAYS_PATH, OfferedRelays,
         PAIRING_ANSWER_BUDGET, PAIRING_PROTOCOL_HEADER, PAIRING_WITHDRAWAL_PATH, PEER_API_PREFIX,
         PairingFailure, PairingHealth, PairingProtocol, ParsedInvite, Preface, Redeemer, RelayWays,
-        STREAM_WINDOW, STREAMS_IN_ALL, Wanted, author_header, compression, crypto_provider,
-        decode_token, fingerprint, internal_pairing_failure, machine_hostname, new_token,
-        parse_invite, passed_on, public_key_from_certificate, read_records, relay_refusal,
-        remove_hop_by_hop_headers, shown_peer_name, undelivered_or_lost,
-        ways_are_unique_and_nonempty, write_private_json,
+        STREAM_WINDOW, STREAMS_IN_ALL, VmId, Wanted, WslListener, WslTransport, author_header,
+        compression, crypto_provider, decode_token, fingerprint, internal_pairing_failure,
+        machine_hostname, new_token, parse_invite, passed_on, platform_wsl_transport,
+        public_key_from_certificate, read_records, relay_refusal, remove_hop_by_hop_headers,
+        shown_peer_name, undelivered_or_lost, ways_are_unique_and_nonempty, write_private_json,
     },
     protocol::{
         ACT_HEADER, AUTHOR_HEADER, ActId, Author, DeliveredInvite, FetchShortInviteRequest,
@@ -104,9 +104,11 @@ mod identity_store;
 mod p256_der;
 mod pair_back;
 mod short_invite;
+pub(crate) mod wsl;
 
 use pair_back::{OFFER_PATH, PairBack, StoredHeldOffer, take_offer_word};
 use short_invite::{Attempt, Dead, Opening, Parties, RefusedAtOnce, ShortCodes};
+pub(crate) use wsl::{WslListenerState, WslPortScope, WslServingState};
 
 use crate::shown_text::{fingerprint_prefixes, folded, short_fingerprint, shown};
 #[cfg(test)]
@@ -173,6 +175,14 @@ pub(crate) struct ServingController {
     unstarted: Arc<StdMutex<Option<ServingSettings>>>,
     /// How the listener stands, as the Server tells its Clients.
     listening: watch::Sender<ListenerState>,
+    /// How the host-only WSL (AF_HYPERV / AF_VSOCK) listener stands.
+    wsl_listening: watch::Sender<WslListenerState>,
+    /// Channel-local persisted WSL serving enablement and vsock port.
+    wsl_state: Arc<StdMutex<WslServingState>>,
+    /// Hyper-V / vsock transport seam (injectable in cross-platform tests).
+    wsl_transport: Arc<dyn WslTransport>,
+    /// Public keys of Peers that have connected over `ArrivedFrom::Wsl`.
+    wsl_peers: Arc<StdMutex<HashSet<Vec<u8>>>>,
     /// Whether the Server is Serving — accepting paired Servers at all, by
     /// whichever ways it is reached — and so whether it waits at the Relays
     /// it Serves through, and the stretch of Serving it is in.
@@ -369,11 +379,65 @@ struct ActiveServing {
     /// The listener, while the listener Setting has it on and it could be
     /// opened where the Settings ask.
     listener: Option<ServingListener>,
+    /// The host-only WSL (AF_HYPERV / AF_VSOCK) listener, while channel-local
+    /// WSL serving is enabled and bound.
+    wsl_listener: Option<WslServingListener>,
     /// Where the listener hands each connection dialled to it: into the
     /// acceptor, whichever listener is open.
     dialled: mpsc::Sender<Dialled>,
     task: JoinHandle<()>,
     connections: Arc<RevocableConnections>,
+}
+
+/// The host-only WSL Serving listener (AF_HYPERV on Windows, AF_VSOCK inside
+/// WSL2): feeds incoming byte streams into the same `ActiveServing` acceptor
+/// as the TCP listener and Relays, and closes all connections it took when
+/// stopped or re-bound to a new `VmId`.
+struct WslServingListener {
+    port: u32,
+    vm_id: Option<VmId>,
+    task: JoinHandle<()>,
+    waiting: Arc<StdMutex<Vec<Dialled>>>,
+    connections: Arc<ConnectionRevocation>,
+}
+
+impl WslServingListener {
+    fn open(
+        listener: Box<dyn WslListener>,
+        dialled: mpsc::Sender<Dialled>,
+        wsl_listening: watch::Sender<WslListenerState>,
+    ) -> Self {
+        let port = listener.port();
+        let vm_id = listener.vm_id();
+        let connections = Arc::new(ConnectionRevocation::default());
+        let waiting = Arc::default();
+        let listened = listen_wsl(listener, dialled, Arc::clone(&waiting), connections.clone());
+        let task = tokio::spawn(async move {
+            let _ = std::panic::AssertUnwindSafe(listened).catch_unwind().await;
+            tracing::error!(port, "WSL Serving listener stopped on its own");
+            wsl_listening.send_if_modified(|state| {
+                let listened_here = *state == WslListenerState::Open { port, vm_id };
+                if listened_here {
+                    *state = WslListenerState::Failed {
+                        port,
+                        reason: "it stopped on its own".to_owned(),
+                    };
+                }
+                listened_here
+            });
+        });
+        Self {
+            port,
+            vm_id,
+            task,
+            waiting,
+            connections,
+        }
+    }
+
+    fn listens_as(&self, port: u32, vm_id: Option<VmId>) -> bool {
+        self.port == port && self.vm_id == vm_id && !self.task.is_finished()
+    }
 }
 
 /// The Serving listener: the task taking each connection dialled to it into
@@ -570,6 +634,10 @@ struct StoredPeer {
     /// here, so a Peer holds one at most and it goes with the Pairing.
     #[serde(skip_serializing_if = "Option::is_none")]
     offer: Option<StoredHeldOffer>,
+    /// Whether this Peer enrolled or connected over `ArrivedFrom::Wsl`, so
+    /// `Offer to pair back` automatically includes `Way::Wsl` for it.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    arrived_via_wsl: bool,
 }
 
 impl StoredPeer {
@@ -647,7 +715,12 @@ impl IdentityPause {
         *controller.unstarted() = None;
         controller.stop_carrying();
         controller.discard_invites();
-        stop_active(&mut self.active, &controller.listening).await;
+        stop_active(
+            &mut self.active,
+            &controller.listening,
+            &controller.wsl_listening,
+        )
+        .await;
         let revoked = std::mem::take(
             &mut *controller
                 .revocations
@@ -729,6 +802,7 @@ struct ServingState {
 #[derive(Clone, Debug)]
 struct ServingConnectionInfo {
     peer_key: Option<Vec<u8>>,
+    arrived_via_wsl: bool,
 }
 
 impl ServingController {
@@ -793,6 +867,16 @@ impl ServingController {
         let defaults = crate::server::ServerTimings::default();
         let invites = Arc::new(StdMutex::new(InviteLedger::default()));
         let listening = watch::Sender::new(ListenerState::Off);
+        let wsl_listening = watch::Sender::new(WslListenerState::Off);
+        let wsl_state = Arc::new(StdMutex::new(wsl::read_wsl_serving_state(&data_dir)?));
+        let wsl_transport = platform_wsl_transport();
+        let wsl_peers = Arc::new(StdMutex::new(
+            peers
+                .iter()
+                .filter(|peer| peer.arrived_via_wsl)
+                .map(|peer| peer.public_key.clone())
+                .collect::<HashSet<_>>(),
+        ));
         let serving = watch::channel(ServingStretch::default()).0;
         let offered_relays = Arc::new(watch::channel(Vec::new()).0);
         let peers = PeerRecords {
@@ -807,6 +891,8 @@ impl ServingController {
             peers: peers.clone(),
             identity: identity.clone(),
             listening: listening.clone(),
+            wsl_listening: wsl_listening.clone(),
+            wsl_peers: wsl_peers.clone(),
             serving: serving.clone(),
             offered_relays: offered_relays.clone(),
             relays: relays.clone(),
@@ -823,6 +909,10 @@ impl ServingController {
             active: Arc::new(Mutex::new(None)),
             unstarted: Arc::default(),
             listening,
+            wsl_listening,
+            wsl_state,
+            wsl_transport,
+            wsl_peers,
             serving,
             carried: Arc::default(),
             invite_ttl,
@@ -943,12 +1033,120 @@ impl ServingController {
             peers: self.peers.clone(),
             identity: self.identity.clone(),
             listening: self.listening.clone(),
+            wsl_listening: self.wsl_listening.clone(),
+            wsl_peers: self.wsl_peers.clone(),
             serving: self.serving.clone(),
             offered_relays: self.offered_relays.clone(),
             relays: self.relays.clone(),
             loopback: self.offers_loopback,
             protocol: self.protocol,
         }
+    }
+
+    /// Injects a [`WslTransport`] for the Serving side's host-only WSL listener.
+    pub(crate) fn with_wsl_transport(mut self, transport: Arc<dyn WslTransport>) -> Self {
+        self.wsl_transport = transport;
+        self
+    }
+
+    /// Channel-local WSL serving state persisted in `data_dir/wsl-serving.json`.
+    pub(crate) fn wsl_serving_state(&self) -> WslServingState {
+        self.wsl_state
+            .lock()
+            .expect("WSL serving state lock is not poisoned")
+            .clone()
+    }
+
+    /// Whether host-only WSL serving is enabled in channel-local state.
+    pub(crate) fn wsl_serving_enabled(&self) -> bool {
+        self.wsl_serving_state().enabled
+    }
+
+    /// How the host-only WSL listener stands, moving on as that changes.
+    pub(crate) fn wsl_listener(&self) -> watch::Receiver<WslListenerState> {
+        self.wsl_listening.subscribe()
+    }
+
+    /// The open `Way::Wsl` this Server can offer right now, if any.
+    pub(crate) fn wsl_way(&self) -> Option<Way> {
+        self.wsl_listening.borrow().open_way()
+    }
+
+    /// Enables host-only WSL serving in channel-local `data_dir` state,
+    /// allocating and persisting a deterministic collision-free vsock port if
+    /// none is assigned yet (leaving `serving.listener` and `serving.relays`
+    /// untouched). Starts the WSL listener immediately when Serving is active.
+    pub(crate) async fn enable_wsl_serving(&self, scope: WslPortScope<'_>) -> Result<u32> {
+        let current = self.wsl_serving_state();
+        let port = match current.port {
+            Some(existing) if scope.contains(existing) => existing,
+            _ => {
+                let used = wsl::known_wsl_remote_ports(&self.redeemer);
+                let vm_id = self.wsl_transport.current_vm_id();
+                wsl::allocate_wsl_port(scope, &used, |candidate| {
+                    match self.wsl_transport.bind(vm_id, candidate) {
+                        Ok(listener) => {
+                            drop(listener);
+                            Ok(())
+                        }
+                        // On Windows when no WSL2 VM is running yet (`vm_id == None`),
+                        // live AF_HYPERV bind requires a VmId; skip the live probe and
+                        // still avoid collisions against known local WSL Remotes.
+                        Err(error)
+                            if vm_id.is_none()
+                                && error.kind() == std::io::ErrorKind::InvalidInput =>
+                        {
+                            Ok(())
+                        }
+                        Err(error) => Err(error),
+                    }
+                })
+                .context("allocate WSL vsock port")?
+            }
+        };
+        let next = WslServingState {
+            enabled: true,
+            port: Some(port),
+        };
+        wsl::write_wsl_serving_state(&self.data_dir, &next)?;
+        *self
+            .wsl_state
+            .lock()
+            .expect("WSL serving state lock is not poisoned") = next;
+        let mut active = self.active.lock().await;
+        if let Some(running) = active.as_mut() {
+            self.adopt_wsl_listener(running).await?;
+        }
+        Ok(port)
+    }
+
+    /// Disables host-only WSL serving in channel-local `data_dir` state while
+    /// preserving the allocated port for future re-enabling.
+    #[allow(dead_code)]
+    pub(crate) async fn disable_wsl_serving(&self) -> Result<()> {
+        let mut next = self.wsl_serving_state();
+        next.enabled = false;
+        wsl::write_wsl_serving_state(&self.data_dir, &next)?;
+        *self
+            .wsl_state
+            .lock()
+            .expect("WSL serving state lock is not poisoned") = next;
+        let mut active = self.active.lock().await;
+        if let Some(running) = active.as_mut() {
+            self.adopt_wsl_listener(running).await?;
+        }
+        Ok(())
+    }
+
+    /// Updates the Windows host's active WSL2 `VmId` and re-binds the
+    /// `AF_HYPERV` listener when WSL serving is active (ADR-0103).
+    pub(crate) async fn rebind_wsl_vm_id(&self, vm_id: Option<VmId>) -> Result<()> {
+        self.wsl_transport.set_vm_id(vm_id);
+        let mut active = self.active.lock().await;
+        if let Some(running) = active.as_mut() {
+            self.adopt_wsl_listener(running).await?;
+        }
+        Ok(())
     }
 
     /// The redeeming side this Serves beside.
@@ -1029,10 +1227,11 @@ impl ServingController {
             }
         }
         let listening = self.listening.borrow().clone();
+        let wsl_listening = self.wsl_listening.borrow().clone();
         let ways = request
             .ways
             .iter()
-            .map(|way| self.offered(way, &listening))
+            .map(|way| self.offered(way, &listening, &wsl_listening))
             .collect::<std::result::Result<Vec<_>, _>>()?;
         if !ways_are_unique_and_nonempty(&ways) {
             return Err(PairingFailure::new(
@@ -1189,6 +1388,7 @@ impl ServingController {
         &self,
         way: &Way,
         listening: &ListenerState,
+        wsl_listening: &WslListenerState,
     ) -> std::result::Result<Way, PairingFailure> {
         match way {
             Way::Direct(address) => match listening {
@@ -1208,6 +1408,36 @@ impl ServingController {
                          none of this Server's own addresses, {address} among them; offer the \
                          Relays it Serves through"
                     ),
+                )),
+            },
+            Way::Wsl { port } => match wsl_listening {
+                WslListenerState::Open {
+                    port: open_port, ..
+                } if *open_port == *port => Ok(Way::Wsl { port: *port }),
+                WslListenerState::Open {
+                    port: open_port, ..
+                } => Err(PairingFailure::new(
+                    SessionErrorCode::InvalidInviteWays,
+                    format!(
+                        "the WSL serving listener is listening on vsock port {open_port}, not \
+                         {port}"
+                    ),
+                )),
+                WslListenerState::WaitingForVmId { .. } => Err(PairingFailure::new(
+                    SessionErrorCode::InvalidInviteWays,
+                    "the WSL serving listener is waiting for a running WSL2 VM, so an Invite \
+                     cannot offer a WSL way yet",
+                )),
+                WslListenerState::Failed { reason, .. } => Err(PairingFailure::new(
+                    SessionErrorCode::InvalidInviteWays,
+                    format!(
+                        "the WSL serving listener is not listening ({reason}), so an Invite \
+                         cannot offer a WSL way"
+                    ),
+                )),
+                WslListenerState::Off => Err(PairingFailure::new(
+                    SessionErrorCode::InvalidInviteWays,
+                    "WSL serving is off, so an Invite cannot offer a WSL way",
                 )),
             },
             Way::Relay(relay) => self
@@ -1366,7 +1596,7 @@ impl ServingController {
             *self.unstarted() = None;
             self.stop_carrying();
             self.discard_invites();
-            stop_active(active, &self.listening).await;
+            stop_active(active, &self.listening, &self.wsl_listening).await;
             return Ok(());
         }
         if active.is_none() {
@@ -1389,7 +1619,10 @@ impl ServingController {
         }
         let running = active.as_mut().expect("Serving was started above");
         running.settings = settings;
-        self.adopt_listener(running).await
+        let listener_result = self.adopt_listener(running).await;
+        let wsl_result = self.adopt_wsl_listener(running).await;
+        listener_result?;
+        wsl_result
     }
 
     /// The Serving Settings Serving could not start under, where it could
@@ -1441,6 +1674,7 @@ impl ServingController {
         Ok(ActiveServing {
             settings,
             listener: None,
+            wsl_listener: None,
             dialled,
             task,
             connections,
@@ -1515,11 +1749,81 @@ impl ServingController {
         Ok(())
     }
 
+    /// Reconciles `running`'s host-only WSL listener to channel-local
+    /// `wsl-serving.json` state and the current Windows `VmId`.
+    async fn adopt_wsl_listener(&self, running: &mut ActiveServing) -> Result<()> {
+        let state = self.wsl_serving_state();
+        let Some(port) = state.enabled.then_some(state.port).flatten() else {
+            stop_wsl_listening(&mut running.wsl_listener).await;
+            tell_wsl(&self.wsl_listening, WslListenerState::Off);
+            return Ok(());
+        };
+        let vm_id = self.wsl_transport.current_vm_id();
+        if running
+            .wsl_listener
+            .as_ref()
+            .is_some_and(|listening| listening.listens_as(port, vm_id))
+        {
+            return Ok(());
+        }
+        // Release any previous listener (e.g. from a stale VmId or stopped task)
+        // before attempting to bind the new one.
+        let port_changed = running
+            .wsl_listener
+            .as_ref()
+            .is_some_and(|listening| listening.port != port);
+        stop_wsl_listening(&mut running.wsl_listener).await;
+        if port_changed {
+            self.discard_invites();
+        }
+        match self.wsl_transport.bind(vm_id, port) {
+            Ok(listener) => {
+                let bound_vm_id = listener.vm_id();
+                running.wsl_listener = Some(WslServingListener::open(
+                    listener,
+                    running.dialled.clone(),
+                    self.wsl_listening.clone(),
+                ));
+                tell_wsl(
+                    &self.wsl_listening,
+                    WslListenerState::Open {
+                        port,
+                        vm_id: bound_vm_id,
+                    },
+                );
+                tracing::info!(port, vm_id = ?bound_vm_id, "WSL Serving listener ready");
+                Ok(())
+            }
+            // On Windows when no WSL2 VM is running yet, AF_HYPERV requires an
+            // explicit VmId (never wildcard). Wait cleanly for VmId arrival.
+            Err(error) if vm_id.is_none() && error.kind() == std::io::ErrorKind::InvalidInput => {
+                tell_wsl(
+                    &self.wsl_listening,
+                    WslListenerState::WaitingForVmId { port },
+                );
+                tracing::debug!(port, "WSL Serving listener waiting for active WSL2 VmId");
+                Ok(())
+            }
+            Err(error) => {
+                let reason = format!("{error:#}");
+                tell_wsl(
+                    &self.wsl_listening,
+                    WslListenerState::Failed {
+                        port,
+                        reason: reason.clone(),
+                    },
+                );
+                Err(anyhow::Error::new(error)
+                    .context(format!("bind WSL Serving listener on vsock port {port}")))
+            }
+        }
+    }
+
     pub(crate) async fn shutdown(&self) {
         let mut active = self.active.lock().await;
         *self.unstarted() = None;
         self.stop_carrying();
-        stop_active(&mut active, &self.listening).await;
+        stop_active(&mut active, &self.listening, &self.wsl_listening).await;
     }
 
     /// Whether the Server is Serving, and the stretch of Serving it is in,
@@ -1753,6 +2057,7 @@ impl ServingController {
         &self,
         request: EnrollmentRequest,
         public_key: Vec<u8>,
+        arrived_via_wsl: bool,
     ) -> std::result::Result<(), PairingFailure> {
         if !self.protocol.speaks_with(request.protocol_version) {
             return Err(Behind::Peer.pairing_refused());
@@ -1826,19 +2131,27 @@ impl ServingController {
                 behind: false,
             };
             if let Some(existing) = peers.iter_mut().find(|peer| peer.id == id) {
-                existing.public_key = public_key;
+                existing.public_key = public_key.clone();
                 existing.name = name;
                 existing.offer = offer;
+                existing.arrived_via_wsl = arrived_via_wsl;
             } else {
                 peers.push(StoredPeer {
                     id: id.clone(),
-                    public_key,
+                    public_key: public_key.clone(),
                     name,
                     offer,
+                    arrived_via_wsl,
                 });
             }
             Ok(paired)
         })?;
+        if arrived_via_wsl {
+            self.wsl_peers
+                .lock()
+                .expect("WSL peers lock is not poisoned")
+                .insert(public_key);
+        }
         // It enrolled speaking with this Server, so it is behind no longer.
         self.peers.note_behind(&id, false);
         // A key's revocation stands until it is revoked, so the connections
@@ -2014,15 +2327,51 @@ fn bind_listener(requested: SocketAddr) -> Result<TcpListener> {
 /// Stops Serving: the listener, the acceptor, and every connection either
 /// took, whichever way it came, telling the Server's Clients the listener is
 /// off.
-async fn stop_active(active: &mut Option<ActiveServing>, listening: &watch::Sender<ListenerState>) {
+async fn stop_active(
+    active: &mut Option<ActiveServing>,
+    listening: &watch::Sender<ListenerState>,
+    wsl_listening: &watch::Sender<WslListenerState>,
+) {
     if let Some(mut running) = active.take() {
         stop_listening(&mut running.listener).await;
+        stop_wsl_listening(&mut running.wsl_listener).await;
         running.task.abort();
         let _ = running.task.await;
         running.connections.revoke_all();
         tracing::info!("Serving stopped");
     }
     tell(listening, ListenerState::Off);
+    tell_wsl(wsl_listening, WslListenerState::Off);
+}
+
+/// Closes `listener`, where it is open, releasing its Hyper-V / vsock port and
+/// revoking every connection accepted through it.
+async fn stop_wsl_listening(listener: &mut Option<WslServingListener>) {
+    if let Some(listening) = listener.take() {
+        listening.task.abort();
+        let _ = listening.task.await;
+        let waiting = std::mem::take(
+            &mut *listening
+                .waiting
+                .lock()
+                .expect("waiting WSL connection lock is not poisoned"),
+        );
+        for dialled in waiting {
+            drop(dialled.take());
+        }
+        listening.connections.revoke();
+        tracing::info!(port = listening.port, "WSL Serving listener stopped");
+    }
+}
+
+fn tell_wsl(wsl_listening: &watch::Sender<WslListenerState>, state: WslListenerState) {
+    wsl_listening.send_if_modified(|told| {
+        let news = *told != state;
+        if news {
+            *told = state;
+        }
+        news
+    });
 }
 
 /// Closes `listener`, where it is open, its port released before this
@@ -2077,6 +2426,7 @@ async fn serve(
         handshakes: tokio::task::JoinSet::new(),
         revocations: controller.revocations.clone(),
         awaiting_revocation: controller.awaiting_revocation.clone(),
+        wsl_peers: controller.wsl_peers.clone(),
         connections,
     };
     let protocol = controller.protocol;
@@ -2708,7 +3058,10 @@ async fn enroll_peer(
             "Invite redemption requires proof of the connector's key",
         ));
     };
-    match state.controller.enroll(request, public_key) {
+    match state
+        .controller
+        .enroll(request, public_key, connection.arrived_via_wsl)
+    {
         Ok(()) => Json(EnrollmentResponse {
             hostname: state.hostname,
             protocol_version: state.protocol.version,
@@ -2813,6 +3166,8 @@ struct Arrival {
 enum ArrivedFrom {
     /// Dialled to the Serving listener from this network address.
     Direct(SocketAddr),
+    /// Accepted on the host-only WSL (AF_HYPERV / AF_VSOCK) listener.
+    Wsl { port: u32 },
     /// Carried by the Relay at this address, written the one way, which the log
     /// does not name (ADR-0008). A short Invite's exchange is heard on these
     /// alone, so never on a connection dialled to the listener.
@@ -2823,6 +3178,7 @@ impl std::fmt::Display for ArrivedFrom {
     fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
             Self::Direct(address) => address.fmt(formatter),
+            Self::Wsl { port } => write!(formatter, "WSL vsock {port}"),
             Self::Relay(_) => formatter.write_str("a Relay"),
         }
     }
@@ -2904,6 +3260,48 @@ async fn listen(
     }
 }
 
+/// Hands each connection accepted on `listener` (AF_HYPERV / AF_VSOCK) on to
+/// the Serving acceptor through `dialled`.
+async fn listen_wsl(
+    listener: Box<dyn WslListener>,
+    dialled: mpsc::Sender<Dialled>,
+    waiting: Arc<StdMutex<Vec<Dialled>>>,
+    closes_with: Arc<ConnectionRevocation>,
+) {
+    let port = listener.port();
+    loop {
+        match listener.accept().await {
+            Ok(stream) => {
+                let arrival = Dialled::new(Arrival {
+                    stream,
+                    from: ArrivedFrom::Wsl { port },
+                    closes_with: Some(closes_with.clone()),
+                });
+                {
+                    let mut waiting = waiting
+                        .lock()
+                        .expect("waiting WSL connection lock is not poisoned");
+                    waiting.retain(Dialled::waiting);
+                    waiting.push(arrival.clone());
+                }
+                if dialled.send(arrival).await.is_err() {
+                    return;
+                }
+            }
+            Err(error) => {
+                tracing::warn!(
+                    port,
+                    "WSL Serving listener could not accept a connection: {error}"
+                );
+                if error.kind() == std::io::ErrorKind::ConnectionAborted {
+                    return;
+                }
+                tokio::task::yield_now().await;
+            }
+        }
+    }
+}
+
 /// The pinned-key TLS the Serving side runs over the connections it accepts.
 #[derive(Clone)]
 struct ServingTls {
@@ -2916,7 +3314,7 @@ struct ServingTls {
 impl ServingTls {
     fn over(&self, from: &ArrivedFrom) -> &TlsAcceptor {
         match from {
-            ArrivedFrom::Direct(_) => &self.listener,
+            ArrivedFrom::Direct(_) | ArrivedFrom::Wsl { .. } => &self.listener,
             ArrivedFrom::Relay(_) => &self.carried,
         }
     }
@@ -2971,6 +3369,7 @@ struct PairingAcceptor {
     handshakes: tokio::task::JoinSet<Option<HandshakeEnded>>,
     revocations: Arc<RwLock<HashMap<String, Arc<ConnectionRevocation>>>>,
     awaiting_revocation: AwaitingRevocation,
+    wsl_peers: Arc<StdMutex<HashSet<Vec<u8>>>>,
     connections: Arc<RevocableConnections>,
 }
 
@@ -3038,7 +3437,7 @@ impl PairingAcceptor {
                         // of its handshake's time: one dialled to the listener
                         // has only ever had TLS to speak.
                         let stream = match &arrival.from {
-                            ArrivedFrom::Direct(_) => arrival.stream,
+                            ArrivedFrom::Direct(_) | ArrivedFrom::Wsl { .. } => arrival.stream,
                             ArrivedFrom::Relay(way) => match short_invite::opening(arrival.stream, by).await {
                                 Opening::Tls(stream) => stream,
                                 Opening::Exchange(stream) => {
@@ -3103,6 +3502,13 @@ impl PairingAcceptor {
             .peer_certificates()
             .and_then(|certificates| certificates.first())
             .and_then(|certificate| public_key_from_certificate(certificate).ok());
+        let arrived_via_wsl = matches!(from, ArrivedFrom::Wsl { .. });
+        if arrived_via_wsl && let Some(key) = &peer_key {
+            self.wsl_peers
+                .lock()
+                .expect("WSL peers lock is not poisoned")
+                .insert(key.clone());
+        }
         if let Some(peer_id) = peer_key.as_deref().map(fingerprint) {
             self.answer_to_peer(peer_id, &connection_revocation);
         }
@@ -3112,7 +3518,10 @@ impl PairingAcceptor {
                 from,
                 connection_revocation,
             },
-            ServingConnectionInfo { peer_key },
+            ServingConnectionInfo {
+                peer_key,
+                arrived_via_wsl,
+            },
         )
     }
 }
@@ -3134,7 +3543,7 @@ impl RevocableTlsStream {
     fn multiplexed(&self) -> Option<bool> {
         let multiplexed = self.stream.get_ref().1.alpn_protocol() == Some(MULTIPLEXED);
         match self.from {
-            ArrivedFrom::Direct(_) => Some(multiplexed),
+            ArrivedFrom::Direct(_) | ArrivedFrom::Wsl { .. } => Some(multiplexed),
             ArrivedFrom::Relay(_) => multiplexed.then_some(true),
         }
     }
@@ -4435,6 +4844,7 @@ mod tests {
             public_key: public_key.clone(),
             name: "laptop".to_owned(),
             offer: None,
+            arrived_via_wsl: false,
         });
         let state = ServingState {
             controller,
@@ -4453,6 +4863,7 @@ mod tests {
                 State(state.clone()),
                 ConnectInfo(ServingConnectionInfo {
                     peer_key: Some(public_key.clone()),
+                    arrived_via_wsl: false,
                 }),
                 AxumPath(path.to_owned()),
                 request.body(Body::empty()).expect("a Peer's request"),
@@ -4573,6 +4984,7 @@ mod tests {
                 public_key: key.clone(),
                 name: String::new(),
                 offer: None,
+                arrived_via_wsl: false,
             });
             let refused = controller
                 .peer_speaks(&fingerprint(key), &older)
@@ -4609,6 +5021,7 @@ mod tests {
                     offer: None,
                 },
                 keys[2].clone(),
+                false,
             )
             .unwrap_or_else(|failure| panic!("{}", failure.message));
 
@@ -4643,6 +5056,7 @@ mod tests {
             public_key: public_key.clone(),
             name: "laptop".to_owned(),
             offer: None,
+            arrived_via_wsl: false,
         });
         let state = ServingState {
             controller: controller.clone(),
@@ -4673,6 +5087,7 @@ mod tests {
                 State(state.clone()),
                 ConnectInfo(ServingConnectionInfo {
                     peer_key: Some(public_key.clone()),
+                    arrived_via_wsl: false,
                 }),
                 AxumPath(path.to_owned()),
                 request,
@@ -4716,6 +5131,7 @@ mod tests {
             public_key: public_key.clone(),
             name: "laptop".to_owned(),
             offer: None,
+            arrived_via_wsl: false,
         });
         let state = ServingState {
             controller,
@@ -4735,6 +5151,7 @@ mod tests {
             State(state),
             ConnectInfo(ServingConnectionInfo {
                 peer_key: Some(public_key),
+                arrived_via_wsl: false,
             }),
             AxumPath(path.to_owned()),
             request,
@@ -4771,6 +5188,7 @@ mod tests {
             public_key: public_key.clone(),
             name: "laptop".to_owned(),
             offer: None,
+            arrived_via_wsl: false,
         });
         let state = ServingState {
             controller,
@@ -4788,6 +5206,7 @@ mod tests {
                 State(state.clone()),
                 ConnectInfo(ServingConnectionInfo {
                     peer_key: Some(public_key.clone()),
+                    arrived_via_wsl: false,
                 }),
                 AxumPath(path.to_owned()),
                 request,

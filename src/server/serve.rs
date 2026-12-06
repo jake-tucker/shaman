@@ -121,11 +121,13 @@ async fn prepare_serving(State(state): State<AppState>, headers: HeaderMap) -> R
         );
     }
     let settings = state.settings.borrow().settings.serving.clone();
+    let wsl_way = state.serving.wsl_way();
     match state.serving.own_addresses(&settings) {
         Ok(addresses) => Json(ServingPreparation {
             change: prepared.change,
             settings: prepared.settings,
             addresses,
+            wsl_way,
         })
         .into_response(),
         Err(error) => listener_failed(format!("could not find this machine's addresses: {error}")),
@@ -292,20 +294,23 @@ async fn offer_invite(State(state): State<AppState>, request: Request) -> Respon
         Ok(chosen) => chosen,
         Err(response) => return response,
     };
-    if chosen.ways.is_empty() {
+    let wsl_enabled = state.serving.wsl_serving_enabled();
+    let wsl_can_save_empty = wsl_enabled && request.wsl != Some(false);
+    if chosen.ways.is_empty() && !wsl_can_save_empty {
         let settings = state.settings.borrow().settings.serving.clone();
         let addresses = request
             .addresses
             .then(|| addresses_cannot_be_offered(&state, &settings));
         if let None | Some(Some(_)) = addresses {
-            return answer(InviteOfferAnswer::NothingToOffer {
-                serving: None,
-                why: addresses
-                    .flatten()
-                    .into_iter()
-                    .chain(chosen.left_out)
-                    .collect(),
-            });
+            let mut why: Vec<WayLeftOut> = addresses
+                .flatten()
+                .into_iter()
+                .chain(chosen.left_out)
+                .collect();
+            if request.wsl == Some(true) && !wsl_enabled {
+                why.push(WayLeftOut::WslOff);
+            }
+            return answer(InviteOfferAnswer::NothingToOffer { serving: None, why });
         }
     }
     let prepared = match turn_serving_on(&state).await {
@@ -314,6 +319,7 @@ async fn offer_invite(State(state): State<AppState>, request: Request) -> Respon
     };
     let settings = state.settings.borrow().settings.serving.clone();
     let listener = state.serving.listener().borrow().clone();
+    let wsl_listener = state.serving.wsl_listener().borrow().clone();
     let mut left_out = Vec::new();
     let mut ways = Vec::new();
     if request.addresses {
@@ -322,7 +328,42 @@ async fn offer_invite(State(state): State<AppState>, request: Request) -> Respon
             Err(why) => left_out.push(why),
         }
     }
-    left_out.extend(chosen.left_out);
+    // Include `Way::Wsl` when explicitly asked (`--wsl`), or automatically
+    // when WSL serving is the only enabled way; otherwise keep it opt-in so
+    // external Invites stay clean when LAN or Relay ways are available.
+    let no_other_ways = ways.is_empty() && chosen.ways.is_empty();
+    let include_wsl = match request.wsl {
+        Some(true) => true,
+        Some(false) => false,
+        None => no_other_ways && wsl_enabled,
+    };
+    if include_wsl {
+        match wsl_listener {
+            crate::serving::WslListenerState::Open { port, .. } => {
+                ways.push(Way::Wsl { port });
+                // When WSL serving is the only enabled way and the user did
+                // not ask for addresses/relays specifically, don't report
+                // ListenerOff / NoRelayHeld as failures if WSL succeeds.
+                if request.wsl.is_none() && no_other_ways {
+                    left_out.clear();
+                }
+            }
+            crate::serving::WslListenerState::WaitingForVmId { .. } => {
+                left_out.push(WayLeftOut::WslNotListening {
+                    reason: "waiting for a running WSL2 VM".to_owned(),
+                });
+            }
+            crate::serving::WslListenerState::Failed { reason, .. } => {
+                left_out.push(WayLeftOut::WslNotListening { reason });
+            }
+            crate::serving::WslListenerState::Off => {
+                left_out.push(WayLeftOut::WslOff);
+            }
+        }
+    }
+    if !(request.wsl.is_none() && no_other_ways && !ways.is_empty()) {
+        left_out.extend(chosen.left_out);
+    }
     ways.extend(chosen.ways);
     let nothing_to_ask = ways.is_empty();
     answer(

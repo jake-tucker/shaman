@@ -17,7 +17,11 @@ pub(super) fn offer(reason: Option<&UnreachableReason>) -> &'static str {
         Some(UnreachableReason::RelayLoginNeeded { .. }) => LOG_IN_TO_TRY_AGAIN,
         Some(
             UnreachableReason::RelayCapReached { .. }
-            | UnreachableReason::RelayDifferentAccounts { .. },
+            | UnreachableReason::RelayDifferentAccounts { .. }
+            | UnreachableReason::WslDistroMissing { .. }
+            | UnreachableReason::WslServerStopped { .. }
+            | UnreachableReason::WslDistroStopped { .. }
+            | UnreachableReason::WslUnavailable { .. },
         )
         | None => "Try again",
         Some(UnreachableReason::Unknown) => "Try again",

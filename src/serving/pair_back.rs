@@ -42,8 +42,8 @@ use uuid::Uuid;
 use super::{
     GivenRelays, IdentityKey, InviteLedger, IssuedToken, MAX_PEER_NAME_CHARS, PEERS_FILE,
     PairingFailure, PeerRecords, ServingConnectionInfo, ServingController, ServingState,
-    ServingStretch, StoredPeer, TokenState, Way, failure_response, invite_text, new_token,
-    parse_invite,
+    ServingStretch, StoredPeer, TokenState, Way, WslListenerState, failure_response, invite_text,
+    new_token, parse_invite,
 };
 use crate::{
     pairing::{
@@ -68,7 +68,7 @@ const MOST_DIRECT_WAYS: usize = 16;
 /// The most ways an Invite sent for an offer may offer, and be dialled: as many
 /// as a Server sends. Past it the Invite is refused undialled, since each way
 /// is one more address another machine could have this one dial in turn.
-const MOST_WAYS_DIALLED: usize = MOST_DIRECT_WAYS + crate::protocol::MAX_TOLD_RELAYS;
+const MOST_WAYS_DIALLED: usize = MOST_DIRECT_WAYS + 1 + crate::protocol::MAX_TOLD_RELAYS;
 
 /// An offer as the Server it was made to holds it, on the Peer that made it.
 /// Nothing in it came from that Peer but its id: a reader knows it by the name
@@ -163,6 +163,8 @@ pub(super) struct Offering {
     pub(super) peers: PeerRecords,
     pub(super) identity: IdentityKey,
     pub(super) listening: watch::Sender<ListenerState>,
+    pub(super) wsl_listening: watch::Sender<WslListenerState>,
+    pub(super) wsl_peers: Arc<StdMutex<HashSet<Vec<u8>>>>,
     pub(super) serving: watch::Sender<ServingStretch>,
     pub(super) offered_relays: Arc<watch::Sender<Vec<String>>>,
     pub(super) relays: GivenRelays,
@@ -170,6 +172,26 @@ pub(super) struct Offering {
     /// offer.
     pub(super) loopback: bool,
     pub(super) protocol: PairingProtocol,
+}
+
+impl Offering {
+    /// Whether `peer_key` is known to be a WSL Peer because it arrived over
+    /// `ArrivedFrom::Wsl` (recorded either in-memory on connection or on its
+    /// persisted `StoredPeer` record).
+    fn arrived_from_wsl(&self, peer_key: &[u8]) -> bool {
+        if self
+            .wsl_peers
+            .lock()
+            .expect("WSL peers lock is not poisoned")
+            .contains(peer_key)
+        {
+            return true;
+        }
+        self.peers
+            .read()
+            .iter()
+            .any(|peer| peer.arrived_via_wsl && peer.public_key.as_slice() == peer_key)
+    }
 }
 
 /// What settles one key's offers, as it stands.
@@ -353,8 +375,9 @@ impl RedeemerHooks for PairBack {
         &self,
         redeemer: &Redeemer,
         server_key: &[u8],
+        ways: &[Way],
     ) -> std::result::Result<StoredMadeOffer, PairingFailure> {
-        self.new_offer(redeemer, server_key)
+        self.new_offer(redeemer, server_key, ways)
     }
 
     fn redeemed(&self, redeemer: &Redeemer, remote: &Remote) {
@@ -472,6 +495,7 @@ impl PairBack {
         &self,
         _redeemer: &Redeemer,
         server_key: &[u8],
+        ways: &[Way],
     ) -> std::result::Result<StoredMadeOffer, PairingFailure> {
         if self.offering.peers.enrolled(server_key).is_some() {
             return Err(PairingFailure::new(
@@ -479,7 +503,8 @@ impl PairBack {
                 "That machine can already reach this one, so there is nothing to offer it",
             ));
         }
-        self.offerable_ways().map_err(|why| {
+        let for_wsl_peer = self.is_wsl_peer(server_key, ways);
+        self.offerable_ways(for_wsl_peer).map_err(|why| {
             PairingFailure::new(
                 SessionErrorCode::PairBackNotOfferable,
                 match why {
@@ -501,12 +526,18 @@ impl PairBack {
         })
     }
 
-    /// Every way this Server can offer now, as `/serve` would have them ticked:
-    /// its listener's address where it is bound to one another machine could
-    /// reach, or its machine's addresses at its port, and each Relay it Serves
-    /// through with a Login not known to need renewing. Turning any of those on
-    /// is not done here.
-    fn offerable_ways(&self) -> std::result::Result<Vec<Way>, CannotOffer> {
+    /// Whether the target Peer is a WSL Peer, identified either by `Way::Wsl`
+    /// in its ways or by having arrived over `ArrivedFrom::Wsl`.
+    fn is_wsl_peer(&self, peer_key: &[u8], ways: &[Way]) -> bool {
+        ways.iter().any(|way| matches!(way, Way::Wsl { .. }))
+            || self.offering.arrived_from_wsl(peer_key)
+    }
+
+    /// Every way this Server can offer now: its listener's addresses, its
+    /// host-only WSL way (when `for_wsl_peer` is true or WSL serving is the
+    /// only enabled way), and each Relay it Serves through with a Login not
+    /// known to need renewing. Turning any of those on is not done here.
+    fn offerable_ways(&self, for_wsl_peer: bool) -> std::result::Result<Vec<Way>, CannotOffer> {
         let offering = &self.offering;
         if !offering.serving.borrow().serving {
             return Err(CannotOffer::ServingOff);
@@ -517,16 +548,26 @@ impl PairBack {
             }
             ListenerState::Off | ListenerState::Failed { .. } => Vec::new(),
         };
-        if let Some(relays) = offering.relays.get() {
-            ways.extend(
+        let relays: Vec<Way> = offering
+            .relays
+            .get()
+            .map(|relays| {
                 offering
                     .offered_relays
                     .borrow()
                     .iter()
                     .filter_map(|relay| relays.served_through(relay))
-                    .map(Way::Relay),
-            );
+                    .map(Way::Relay)
+                    .collect()
+            })
+            .unwrap_or_default();
+        let wsl_only = ways.is_empty() && relays.is_empty();
+        if (for_wsl_peer || wsl_only)
+            && let Some(wsl_way) = offering.wsl_listening.borrow().open_way()
+        {
+            ways.push(wsl_way);
         }
+        ways.extend(relays);
         if ways.is_empty() {
             return Err(CannotOffer::NoWay);
         }
@@ -634,11 +675,13 @@ impl PairBack {
     ) {
         let mut owed = None;
         let mut listening = self.offering.listening.subscribe();
+        let mut wsl_listening = self.offering.wsl_listening.subscribe();
         let mut relays = self.offering.offered_relays.subscribe();
         let mut serving = self.offering.serving.subscribe();
         loop {
             let telling = told.borrow_and_update().clone();
             listening.borrow_and_update();
+            wsl_listening.borrow_and_update();
             relays.borrow_and_update();
             serving.borrow_and_update();
             owed = self.take_owed(&key).or(owed);
@@ -667,6 +710,7 @@ impl PairBack {
             let ways_changed = tokio::select! {
                 _ = told.changed() => false,
                 _ = listening.changed() => true,
+                _ = wsl_listening.changed() => true,
                 _ = relays.changed() => true,
                 _ = serving.changed() => true,
                 () = tokio::time::sleep_until(until) => false,
@@ -746,7 +790,8 @@ impl PairBack {
         if let Some(at) = self.next_try(id) {
             return Settled::NotYet(at);
         }
-        let ways = match self.offerable_ways() {
+        let for_wsl_peer = self.is_wsl_peer(key, &told.remote.remote.ways);
+        let ways = match self.offerable_ways(for_wsl_peer) {
             Ok(ways) => ways,
             Err(why) => {
                 self.note_held_up(redeemer, id, why.into());

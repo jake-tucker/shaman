@@ -59,6 +59,7 @@ mod redeemer;
 pub mod relay;
 pub mod signer;
 mod speaking;
+pub mod wsl;
 
 pub use client::DirectProxies;
 #[cfg(any(target_os = "android", target_os = "fuchsia", target_os = "linux"))]
@@ -72,6 +73,10 @@ pub use redeemer::{
     RedeemerTimings, Redemption, StoredMadeOffer, StoredRemote, WayStanding,
 };
 pub use speaking::{Behind, PairingProtocol, stated_version};
+pub use wsl::{
+    UnsupportedWslTransport, VmId, WslAccept, WslDial, WslListener, WslTransport, is_wsl_from,
+    platform_wsl_transport,
+};
 
 /// Any error a body or a connector gives, as `http` and `hyper` box one.
 pub type BoxError = Box<dyn std::error::Error + Send + Sync>;
@@ -1093,6 +1098,7 @@ pub fn well_formed(way: &Way) -> bool {
     match way {
         Way::Direct(_) => true,
         Way::Relay(relay) => canonical_relay(relay),
+        Way::Wsl { port } => *port != 0,
         Way::Unknown => false,
     }
 }

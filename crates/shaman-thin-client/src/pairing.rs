@@ -468,7 +468,10 @@ fn held_as(inner: &Inner, invite: &ParsedInvite) -> Option<String> {
 }
 
 /// Whether a phone dials `way`: every way but an IPv6 link-local one, which
-/// names no interface a phone can choose.
+/// names no interface a phone can choose, or a WSL vsock / unknown way.
 fn dialled(way: &Way) -> bool {
-    !matches!(way, Way::Direct(SocketAddr::V6(address)) if address.ip().is_unicast_link_local())
+    !matches!(
+        way,
+        Way::Direct(SocketAddr::V6(address)) if address.ip().is_unicast_link_local()
+    ) && !matches!(way, Way::Wsl { .. } | Way::Unknown)
 }

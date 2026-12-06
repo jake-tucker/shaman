@@ -93,7 +93,7 @@ pub use workspace_paths::{MANAGED_WORKTREE_DIRECTORY, PathStyle, WorkspacePaths}
 /// The protocol version this build speaks: stated on every request a Peer
 /// makes of a Serving Server and on every answer that Server gives, and
 /// moved with every change to the wire (ADR-0078).
-pub const PROTOCOL_VERSION: u32 = 139;
+pub const PROTOCOL_VERSION: u32 = 140;
 
 /// The oldest protocol version this build still speaks with across a
 /// Pairing: a Peer or a Serving Server stating one at or above it is
@@ -2926,6 +2926,10 @@ pub enum Way {
     /// Invite carries and the Pairing pins, where both are logged in under
     /// one Account (ADR-0045, ADR-0046).
     Relay(String),
+    /// Over a host-only Hyper-V / vsock socket between a Windows host and a
+    /// WSL2 Linux distro on this machine, carrying ordinary pinned-key mutual
+    /// TLS 1.3 with zero LAN exposure (ADR-0103).
+    Wsl { port: u32 },
     /// A kind this build does not know, from a side newer than it.
     #[serde(other)]
     Unknown,
@@ -2935,11 +2939,12 @@ reads_unknown_kinds!(Way);
 
 impl std::fmt::Display for Way {
     /// How a way reads wherever one is shown: a direct way as its address,
-    /// and a Relay way as the Relay's.
+    /// a WSL way as its vsock port, and a Relay way as the Relay's.
     fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
             Self::Direct(address) => address.fmt(formatter),
             Self::Relay(address) => write!(formatter, "Relay {address}"),
+            Self::Wsl { port } => write!(formatter, "WSL vsock {port}"),
             Self::Unknown => formatter.write_str("a way this build does not know"),
         }
     }
@@ -3082,6 +3087,11 @@ pub struct ServingPreparation {
     /// This machine's own addresses another machine could reach its listener
     /// at, as an Invite may offer them. A listener bound to loopback has none.
     pub addresses: Vec<Way>,
+    /// The host-only WSL way this Server is listening on, where WSL serving
+    /// is open (opt-in when LAN or Relay ways are also offered; pre-selected
+    /// when it is the only enabled way).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub wsl_way: Option<Way>,
 }
 
 /// An Invite asked for by the kinds of way it is to offer, for the Server to say
@@ -3093,6 +3103,12 @@ pub struct OfferInviteRequest {
     /// Whether it offers this machine's own addresses.
     pub addresses: bool,
     pub relays: InviteRelays,
+    /// Whether it offers the host-only WSL way: `Some(true)` explicitly asks
+    /// for it (`--wsl`), `Some(false)` excludes it, and `None` leaves it to
+    /// the default rule (included automatically only when WSL serving is the
+    /// only enabled way).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub wsl: Option<bool>,
 }
 
 /// Which Relays an Invite asked for by kind is to offer.
@@ -3147,6 +3163,10 @@ pub enum WayLeftOut {
     NoAddress,
     /// This machine's addresses could not be found, for `reason`.
     AddressesUnknown { reason: String },
+    /// WSL serving is off, so an Invite cannot offer a WSL way.
+    WslOff,
+    /// WSL serving is enabled but not listening, for `reason`.
+    WslNotListening { reason: String },
 }
 
 /// An Invite issued by the Server's say of which ways to offer, and what its
@@ -3444,6 +3464,17 @@ pub enum UnreachableReason {
     /// what its user can do; trying again alone cannot help, though the
     /// Remote is tried again all the same, since another way may answer.
     RelayLoginNeeded { relay: String },
+    /// The paired WSL2 distro `distro` is no longer registered on this Windows
+    /// host; never woken in the background (ADR-0104).
+    WslDistroMissing { distro: String },
+    /// The Shaman Server inside WSL2 distro `distro` stopped by a manual stop;
+    /// woken only on the user's explicit request (ADR-0104).
+    WslServerStopped { distro: String },
+    /// The WSL2 distro `distro` was stopped externally (e.g. `wsl --shutdown`
+    /// or `wsl --terminate`); woken on explicit user demand (ADR-0104).
+    WslDistroStopped { distro: String },
+    /// WSL itself is unavailable on this Windows host, as `detail` says.
+    WslUnavailable { detail: String },
     /// A kind this build does not know, from a side newer than it.
     #[serde(other)]
     Unknown,
@@ -9474,4 +9505,74 @@ pub struct WorkspaceIconChanged {
 pub struct WorkspaceDescriptionChanged {
     pub workspace_id: WorkspaceId,
     pub description: Option<WorkspaceDescription>,
+}
+
+#[cfg(test)]
+mod wsl_wire_tests {
+    use super::*;
+
+    #[test]
+    fn way_wsl_roundtrips_and_displays_human_readably() {
+        let way = Way::Wsl { port: 0x5348_0042 };
+        let json = serde_json::to_value(&way).expect("Way::Wsl encodes");
+        assert_eq!(
+            json,
+            serde_json::json!({ "wsl": { "port": 0x5348_0042u32 } })
+        );
+        let decoded: Way = serde_json::from_value(json).expect("Way::Wsl decodes");
+        assert_eq!(decoded, way);
+        assert_eq!(way.to_string(), format!("WSL vsock {}", 0x5348_0042u32));
+
+        let future: Way =
+            serde_json::from_value(serde_json::json!({ "future_transport": { "id": 7 } }))
+                .expect("unknown Way variant reads as Unknown");
+        assert_eq!(future, Way::Unknown);
+    }
+
+    #[test]
+    fn unreachable_reason_wsl_variants_roundtrip_and_tolerate_unknown() {
+        let cases = [
+            (
+                UnreachableReason::WslDistroMissing {
+                    distro: "Ubuntu".to_owned(),
+                },
+                serde_json::json!({ "reason": "wsl_distro_missing", "distro": "Ubuntu" }),
+            ),
+            (
+                UnreachableReason::WslServerStopped {
+                    distro: "Ubuntu".to_owned(),
+                },
+                serde_json::json!({ "reason": "wsl_server_stopped", "distro": "Ubuntu" }),
+            ),
+            (
+                UnreachableReason::WslDistroStopped {
+                    distro: "Debian".to_owned(),
+                },
+                serde_json::json!({ "reason": "wsl_distro_stopped", "distro": "Debian" }),
+            ),
+            (
+                UnreachableReason::WslUnavailable {
+                    detail: "WSL is not installed".to_owned(),
+                },
+                serde_json::json!({
+                    "reason": "wsl_unavailable",
+                    "detail": "WSL is not installed",
+                }),
+            ),
+        ];
+        for (variant, expected_json) in cases {
+            let encoded = serde_json::to_value(&variant).expect("UnreachableReason encodes");
+            assert_eq!(encoded, expected_json);
+            let decoded: UnreachableReason =
+                serde_json::from_value(encoded).expect("UnreachableReason decodes");
+            assert_eq!(decoded, variant);
+        }
+
+        let future: UnreachableReason = serde_json::from_value(serde_json::json!({
+            "reason": "wsl_future_condition",
+            "extra": true,
+        }))
+        .expect("unknown UnreachableReason reads as Unknown");
+        assert_eq!(future, UnreachableReason::Unknown);
+    }
 }

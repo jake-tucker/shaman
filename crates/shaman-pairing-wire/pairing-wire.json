@@ -1,5 +1,5 @@
 {
-  "protocol_version": 139,
+  "protocol_version": 140,
   "protocol_floor": 136,
   "headers": {
     "accept-encoding": {
@@ -13346,6 +13346,70 @@
         {
           "type": "object",
           "properties": {
+            "distro": {
+              "type": "string"
+            },
+            "reason": {
+              "type": "string",
+              "const": "wsl_distro_missing"
+            }
+          },
+          "required": [
+            "reason",
+            "distro"
+          ]
+        },
+        {
+          "type": "object",
+          "properties": {
+            "distro": {
+              "type": "string"
+            },
+            "reason": {
+              "type": "string",
+              "const": "wsl_server_stopped"
+            }
+          },
+          "required": [
+            "reason",
+            "distro"
+          ]
+        },
+        {
+          "type": "object",
+          "properties": {
+            "distro": {
+              "type": "string"
+            },
+            "reason": {
+              "type": "string",
+              "const": "wsl_distro_stopped"
+            }
+          },
+          "required": [
+            "reason",
+            "distro"
+          ]
+        },
+        {
+          "type": "object",
+          "properties": {
+            "detail": {
+              "type": "string"
+            },
+            "reason": {
+              "type": "string",
+              "const": "wsl_unavailable"
+            }
+          },
+          "required": [
+            "reason",
+            "detail"
+          ]
+        },
+        {
+          "type": "object",
+          "properties": {
             "reason": {
               "type": "string",
               "const": "unknown"
@@ -14093,6 +14157,28 @@
           },
           "required": [
             "relay"
+          ],
+          "additionalProperties": false
+        },
+        {
+          "type": "object",
+          "properties": {
+            "wsl": {
+              "type": "object",
+              "properties": {
+                "port": {
+                  "type": "integer",
+                  "format": "uint32",
+                  "minimum": 0
+                }
+              },
+              "required": [
+                "port"
+              ]
+            }
+          },
+          "required": [
+            "wsl"
           ],
           "additionalProperties": false
         },

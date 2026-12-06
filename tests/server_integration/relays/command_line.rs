@@ -1630,7 +1630,11 @@ async fn the_server_says_why_an_invite_cannot_be_issued_in_no_clients_words() {
     ] {
         server.client.mutate_setting(mutation).await.unwrap();
     }
-    let offer = |addresses, relays| OfferInviteRequest { addresses, relays };
+    let offer = |addresses, relays| OfferInviteRequest {
+        addresses,
+        relays,
+        wsl: None,
+    };
 
     let nothing = server
         .client
