@@ -200,6 +200,9 @@ for ver in 0.1.0 0.2.0 0.3.0; do
         --app "$bin_dir/shaman-desktop" \
         --shaman "$bin_dir/shaman" \
         --out "$FIXTURES/$tag" > /dev/null
+      # Remove .dmg fixtures so macOS tests prove install.sh uses the .zip archive exclusively.
+      rm -f "$FIXTURES/$tag/shaman-desktop-$tag-$HOST_TARGET.dmg" \
+        "$FIXTURES/$tag/shaman-desktop-$tag-$HOST_TARGET.dmg.sha256"
     fi
   fi
 done
@@ -607,8 +610,90 @@ else
   fail_test "re-run at same tag answering yes should install desktop app"
 fi
 
+# 1j. Upgrade tip: printed only when upgrading an existing install with no SHAMAN_VERSION pinned and no desktop addition.
+c=$(new_case upgrade-tip-fresh)
+out=$(
+  HOME="$c/home" \
+  PATH="$c/bin:$PATH" \
+  SHAMAN_RELEASES_URL="$RELEASES_URL" \
+  SHAMAN_INSTALL_DIR="$c/bin" \
+  SHAMAN_APPLICATIONS_DIR="$c/apps" \
+  XDG_DATA_HOME="$c/xdg" \
+  SHAMAN_DESKTOP=0 \
+  run_no_tty
+)
+assert_not_contains "$out" "Tip: next time you can also run 'shaman update'." "fresh install does not print upgrade tip"
+
+c=$(new_case upgrade-tip-bare)
+HOME="$c/home" \
+  PATH="$c/bin:$PATH" \
+  SHAMAN_RELEASES_URL="$RELEASES_URL" \
+  SHAMAN_INSTALL_DIR="$c/bin" \
+  SHAMAN_APPLICATIONS_DIR="$c/apps" \
+  XDG_DATA_HOME="$c/xdg" \
+  SHAMAN_VERSION=v0.1.0 \
+  SHAMAN_DESKTOP=0 \
+  run_no_tty > /dev/null
+out=$(
+  HOME="$c/home" \
+  PATH="$c/bin:$PATH" \
+  SHAMAN_RELEASES_URL="$RELEASES_URL" \
+  SHAMAN_INSTALL_DIR="$c/bin" \
+  SHAMAN_APPLICATIONS_DIR="$c/apps" \
+  XDG_DATA_HOME="$c/xdg" \
+  SHAMAN_DESKTOP=0 \
+  run_no_tty
+)
+assert_contains "$out" "Tip: next time you can also run 'shaman update'." "unpinned bare upgrade prints upgrade tip"
+
+c=$(new_case upgrade-tip-pinned)
+HOME="$c/home" \
+  PATH="$c/bin:$PATH" \
+  SHAMAN_RELEASES_URL="$RELEASES_URL" \
+  SHAMAN_INSTALL_DIR="$c/bin" \
+  SHAMAN_APPLICATIONS_DIR="$c/apps" \
+  XDG_DATA_HOME="$c/xdg" \
+  SHAMAN_VERSION=v0.1.0 \
+  SHAMAN_DESKTOP=0 \
+  run_no_tty > /dev/null
+out=$(
+  HOME="$c/home" \
+  PATH="$c/bin:$PATH" \
+  SHAMAN_RELEASES_URL="$RELEASES_URL" \
+  SHAMAN_INSTALL_DIR="$c/bin" \
+  SHAMAN_APPLICATIONS_DIR="$c/apps" \
+  XDG_DATA_HOME="$c/xdg" \
+  SHAMAN_VERSION=v0.2.0 \
+  SHAMAN_DESKTOP=0 \
+  run_no_tty
+)
+assert_not_contains "$out" "Tip: next time you can also run 'shaman update'." "pinned SHAMAN_VERSION upgrade does not print upgrade tip"
+
+c=$(new_case upgrade-tip-add-desktop)
+HOME="$c/home" \
+  PATH="$c/bin:$PATH" \
+  SHAMAN_RELEASES_URL="$RELEASES_URL" \
+  SHAMAN_INSTALL_DIR="$c/bin" \
+  SHAMAN_APPLICATIONS_DIR="$c/apps" \
+  XDG_DATA_HOME="$c/xdg" \
+  SHAMAN_VERSION=v0.1.0 \
+  SHAMAN_DESKTOP=0 \
+  run_no_tty > /dev/null
+out=$(
+  HOME="$c/home" \
+  PATH="$c/bin:$PATH" \
+  SHAMAN_RELEASES_URL="$RELEASES_URL" \
+  SHAMAN_INSTALL_DIR="$c/bin" \
+  SHAMAN_APPLICATIONS_DIR="$c/apps" \
+  XDG_DATA_HOME="$c/xdg" \
+  SHAMAN_DESKTOP=1 \
+  run_no_tty
+)
+assert_not_contains "$out" "Tip: next time you can also run 'shaman update'." "adding desktop app does not print upgrade tip"
+pass "upgrade tip prints only for unpinned upgrades without desktop addition"
+
 # ---------------------------------------------------------------------------
-# 2. macOS-native tests (real diskutil/hdiutil, ditto, bundle placement, symlink, upgrade, running app)
+# 2. macOS-native tests (real ditto .zip extraction, bundle placement, symlink, upgrade, running app)
 # ---------------------------------------------------------------------------
 
 if [ "$HOST_OS" = Darwin ]; then
@@ -659,6 +744,7 @@ if [ "$HOST_OS" = Darwin ]; then
     run_with_tty "n"
   )
   assert_not_contains "$out" "Install the desktop app as well?" "macOS upgrade asks nothing about desktop app"
+  assert_contains "$out" "Tip: next time you can also run 'shaman update'." "macOS unpinned desktop upgrade prints upgrade tip"
   [ ! -d "$c/apps/Shaman.app" ] || fail_test "macOS upgrade must not move ~/Applications/Shaman.app to /Applications"
   assert_eq "shaman 0.2.0" "$("$c/bin/shaman" --version)" "macOS in-place upgrade updates bundled shaman"
   assert_eq "shaman-desktop 0.2.0" "$("$c/home/Applications/Shaman.app/Contents/MacOS/shaman-desktop")" "macOS in-place upgrade updates app"
@@ -777,6 +863,7 @@ EOF
   assert_contains "$out" "Shaman is running." "macOS running prompt shown"
   assert_not_contains "$out" "Install the desktop app as well?" "macOS running upgrade does not ask desktop question"
   assert_contains "$out" "Open Shaman again" "macOS running upgrade tells user to open Shaman again"
+  assert_not_contains "$out" "Tip: next time you can also run 'shaman update'." "macOS pinned running upgrade does not print upgrade tip"
   assert_eq "shaman 0.2.0" "$("$c/bin/shaman" --version)" "macOS running upgrade updates shaman to v0.2.0"
   assert_eq "shaman-desktop 0.2.0" "$("$c/apps/Shaman.app/Contents/MacOS/shaman-desktop")" "macOS running upgrade updates app to v0.2.0"
   [ ! -f "$SERVER_FILE" ] || fail_test "macOS running upgrade must stop Server"
@@ -788,31 +875,43 @@ EOF
   assert_eq "$expected_events" "$events" "macOS quits app via osascript BEFORE stopping Server"
   pass "macOS upgrade under running window + Server quits app first, stops Server, upgrades, and says to open again"
 
-  # 2g. Older macOS without `diskutil image` falls back cleanly to `hdiutil`.
-  if diskutil image attach --help > /dev/null 2>&1; then
-    c=$(new_case macos-hdiutil-fallback)
-    mkdir -p "$c/stubs"
-    cat > "$c/stubs/diskutil" <<'EOF'
+  # 2g. macOS .zip flow uses ditto -x -k --noqtn (never hdiutil/diskutil) and touches Shaman.app.
+  c=$(new_case macos-zip-flow)
+  mkdir -p "$c/stubs"
+  DITTO_LOG="$c/ditto.log"
+  TOUCH_LOG="$c/touch.log"
+  cat > "$c/stubs/hdiutil" <<'EOF'
 #!/usr/bin/env bash
-if [ "${1:-}" = image ]; then
-  printf 'diskutil: did not recognize verb "image"; type "diskutil" for a list\n' >&2
-  exit 1
-fi
-exec /usr/sbin/diskutil "$@"
+printf 'unexpected hdiutil invocation\n' >&2
+exit 1
 EOF
-    chmod 755 "$c/stubs/diskutil"
-    HOME="$c/home" \
-      PATH="$c/stubs:$c/bin:$PATH" \
-      SHAMAN_RELEASES_URL="$RELEASES_URL" \
-      SHAMAN_INSTALL_DIR="$c/bin" \
-      SHAMAN_APPLICATIONS_DIR="$c/apps" \
-      SHAMAN_VERSION=v0.1.0 \
-      SHAMAN_DESKTOP=1 \
-      run_no_tty > /dev/null
-    [ -d "$c/apps/Shaman.app" ] || fail_test "macOS hdiutil fallback should install Shaman.app"
-    assert_eq "shaman 0.1.0" "$("$c/bin/shaman" --version)" "macOS hdiutil fallback symlinks bundled shaman"
-    pass "macOS falls back to hdiutil when diskutil lacks the image verb"
-  fi
+  cat > "$c/stubs/diskutil" <<'EOF'
+#!/usr/bin/env bash
+printf 'unexpected diskutil invocation\n' >&2
+exit 1
+EOF
+  cat > "$c/stubs/ditto" <<EOF
+#!/usr/bin/env bash
+printf '%s\n' "\$*" >> "$DITTO_LOG"
+exec /usr/bin/ditto "\$@"
+EOF
+  cat > "$c/stubs/touch" <<EOF
+#!/usr/bin/env bash
+printf '%s\n' "\$*" >> "$TOUCH_LOG"
+exec /usr/bin/touch "\$@"
+EOF
+  chmod 755 "$c/stubs/hdiutil" "$c/stubs/diskutil" "$c/stubs/ditto" "$c/stubs/touch"
+  HOME="$c/home" \
+    PATH="$c/stubs:$c/bin:$PATH" \
+    SHAMAN_RELEASES_URL="$RELEASES_URL" \
+    SHAMAN_INSTALL_DIR="$c/bin" \
+    SHAMAN_APPLICATIONS_DIR="$c/apps" \
+    SHAMAN_VERSION=v0.1.0 \
+    SHAMAN_DESKTOP=1 \
+    run_no_tty > /dev/null
+  assert_contains "$(cat "$DITTO_LOG")" "-x -k --noqtn" "macOS unpacks .zip with ditto -x -k --noqtn"
+  assert_contains "$(cat "$TOUCH_LOG")" "$c/apps/Shaman.app" "macOS touches Shaman.app to refresh Launch Services"
+  pass "macOS unpacks .zip with ditto -x -k --noqtn without hdiutil/diskutil and touches Shaman.app"
 fi
 
 # ---------------------------------------------------------------------------
@@ -907,6 +1006,7 @@ out=$(
   run_with_tty "n"
 )
 assert_not_contains "$out" "Install the desktop app as well?" "Linux upgrade asks nothing about desktop app"
+assert_contains "$out" "Tip: next time you can also run 'shaman update'." "Linux unpinned desktop upgrade prints upgrade tip"
 assert_eq "shaman 0.2.0" "$("$c/bin/shaman" --version)" "Linux upgrade updates shaman"
 assert_eq "shaman-desktop 0.2.0" "$("$c/bin/shaman-desktop")" "Linux upgrade updates shaman-desktop"
 

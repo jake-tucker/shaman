@@ -121,6 +121,7 @@ function Install-Shaman {
     }
 
     $desktopInstalled = Test-Path $desktopDest
+    $existingInstall = (Test-Path $dest) -or $desktopInstalled
     $installed = $null
     if (Test-Path $dest) {
         $installed = try { (& $dest --version) -split ' ' | Select-Object -Last 1 } catch { $null }
@@ -257,6 +258,21 @@ function Install-Shaman {
             }
         }
 
+        if (Test-Path -LiteralPath $installDir) {
+            # Best-effort sweep of leftover backup files from earlier in-app updates.
+            foreach ($pattern in @('.shaman*.old.*', '.app-icon-256.old.*')) {
+                Get-ChildItem -LiteralPath $installDir -Filter $pattern -File -Force -ErrorAction SilentlyContinue |
+                    ForEach-Object {
+                        try {
+                            Remove-Item -LiteralPath $_.FullName -Force -ErrorAction SilentlyContinue
+                        }
+                        catch {
+                            Write-Verbose "Could not remove $($_.FullName): $_"
+                        }
+                    }
+            }
+        }
+
         New-Item -ItemType Directory -Path $installDir -Force | Out-Null
         if ($wantDesktop) {
             $pkgDir = Join-Path $tmp "shaman-desktop-$tag-$target"
@@ -302,6 +318,9 @@ function Install-Shaman {
     }
     if ($appRunning) {
         Write-Host 'Shaman was closed for the upgrade. Open Shaman again when you are ready.'
+    }
+    if ($existingInstall -and -not $env:SHAMAN_VERSION -and (-not $wantDesktop -or $desktopInstalled)) {
+        Write-Host "Tip: next time you can also run 'shaman update'."
     }
     Add-ToPath
 }

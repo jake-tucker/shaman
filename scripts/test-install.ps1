@@ -446,15 +446,17 @@ try {
 
     # 7. Upgrade when desktop app is already installed asks nothing and upgrades to latest (v0.2.0).
     $asked = New-Object System.Collections.ArrayList
-    Invoke-Case -Box $box -Vars @{} -Prompt {
+    $desktopUpgradeOut = Invoke-Case -Box $box -Vars @{} -Prompt {
         param($q)
         [void]$asked.Add($q)
         return 'n'
-    }
+    } 6>&1
+    $desktopUpgradeText = ($desktopUpgradeOut | ForEach-Object { [string]$_ }) -join "`n"
     Test-Condition ($asked.Count -eq 0) 'upgrade of installed desktop app must ask nothing'
+    Test-Condition ($desktopUpgradeText -like "*Tip: next time you can also run 'shaman update'.*") "unpinned desktop upgrade must print upgrade tip, got: $desktopUpgradeText"
     Test-Condition ((& $box.Shaman --version) -eq 'shaman 0.2.0') 'upgrade updates shaman.exe to v0.2.0'
     Test-Condition ((& $box.Desktop) -eq 'shaman-desktop 0.2.0') 'upgrade updates shaman-desktop.exe to v0.2.0'
-    Write-Pass 'upgrade with desktop app installed asks nothing and upgrades all files'
+    Write-Pass 'upgrade with desktop app installed asks nothing, upgrades all files, and prints upgrade tip'
 
     # 8. Missing desktop asset guard: v0.3.0 has bare shaman.exe only -> stops and upgrades nothing.
     $threw = $false
@@ -509,6 +511,7 @@ try {
     } -Prompt { return 'y' } 6>&1
     $upgradeText = ($upgradeOut | ForEach-Object { [string]$_ }) -join "`n"
     Test-Condition ($upgradeText -like '*Open Shaman again*') "expected reopen message, got: $upgradeText"
+    Test-Condition (-not ($upgradeText -like "*Tip: next time you can also run 'shaman update'.*")) "pinned SHAMAN_VERSION upgrade must not print upgrade tip, got: $upgradeText"
     Test-Condition $appProc.HasExited 'accepting must close running shaman-desktop.exe'
     Test-Condition (-not (Test-Path $serverFile)) 'accepting must stop running Server'
     Test-Condition ((& $box.Shaman --version) -eq 'shaman 0.2.0') 'running upgrade updates shaman.exe to v0.2.0'
@@ -518,6 +521,46 @@ try {
         Test-Condition ($events -eq 'server-stop:app-already-gone') "expected app exited before server stop, got: $events"
     }
     Write-Pass 'running window + Server upgrade quits app before stopping Server, upgrades, and says to open again'
+
+    # 10. Upgrade tip edge cases: fresh install and desktop addition omit tip; unpinned bare upgrade prints tip.
+    $tipLine = "Tip: next time you can also run 'shaman update'."
+    $box = Get-Sandbox 'upgrade-tip-fresh'
+    $freshOut = Invoke-Case -Box $box -Vars @{ SHAMAN_DESKTOP = '0' } -Prompt { return 'n' } 6>&1
+    $freshText = ($freshOut | ForEach-Object { [string]$_ }) -join "`n"
+    Test-Condition (-not ($freshText -like "*$tipLine*")) "fresh install must not print upgrade tip, got: $freshText"
+
+    $box = Get-Sandbox 'upgrade-tip-bare'
+    Invoke-Case -Box $box -Vars @{ SHAMAN_VERSION = 'v0.1.0'; SHAMAN_DESKTOP = '0' } -Prompt { return 'n' }
+    $bareUpgradeOut = Invoke-Case -Box $box -Vars @{ SHAMAN_DESKTOP = '0' } -Prompt { return 'n' } 6>&1
+    $bareUpgradeText = ($bareUpgradeOut | ForEach-Object { [string]$_ }) -join "`n"
+    Test-Condition ($bareUpgradeText -like "*$tipLine*") "unpinned bare upgrade must print upgrade tip, got: $bareUpgradeText"
+
+    $box = Get-Sandbox 'upgrade-tip-add-desktop'
+    Invoke-Case -Box $box -Vars @{ SHAMAN_VERSION = 'v0.1.0'; SHAMAN_DESKTOP = '0' } -Prompt { return 'n' }
+    $addDesktopOut = Invoke-Case -Box $box -Vars @{ SHAMAN_DESKTOP = '1' } -Prompt { return 'n' } 6>&1
+    $addDesktopText = ($addDesktopOut | ForEach-Object { [string]$_ }) -join "`n"
+    Test-Condition (-not ($addDesktopText -like "*$tipLine*")) "adding desktop app must not print upgrade tip, got: $addDesktopText"
+    Write-Pass 'upgrade tip prints only for unpinned upgrades without desktop addition'
+
+    # 11. Best-effort sweep of leftover .shaman*.old.* and .app-icon-256.old.* files in install dir.
+    $box = Get-Sandbox 'old-sweep'
+    Invoke-Case -Box $box -Vars @{ SHAMAN_VERSION = 'v0.1.0'; SHAMAN_DESKTOP = '1' } -Prompt { return 'n' }
+    $oldShaman = Join-Path $box.Bin '.shaman.old.abc123'
+    $oldDesktop = Join-Path $box.Bin '.shaman-desktop.old.abc123'
+    $oldIcon = Join-Path $box.Bin '.app-icon-256.old.abc123'
+    $keepFile = Join-Path $box.Bin 'keep-me.txt'
+    Set-Content -Path $oldShaman -Value 'old' -Encoding Ascii
+    Set-Content -Path $oldDesktop -Value 'old' -Encoding Ascii
+    Set-Content -Path $oldIcon -Value 'old' -Encoding Ascii
+    Set-Content -Path $keepFile -Value 'keep' -Encoding Ascii
+
+    Invoke-Case -Box $box -Vars @{} -Prompt { return 'n' }
+    Test-Condition (-not (Test-Path $oldShaman)) 'sweep must remove leftover .shaman.old.*'
+    Test-Condition (-not (Test-Path $oldDesktop)) 'sweep must remove leftover .shaman-desktop.old.*'
+    Test-Condition (-not (Test-Path $oldIcon)) 'sweep must remove leftover .app-icon-256.old.*'
+    Test-Condition (Test-Path $keepFile) 'sweep must not remove unrelated files'
+    Test-Condition ((& $box.Shaman --version) -eq 'shaman 0.2.0') 'upgrade succeeds alongside .old.* sweep'
+    Write-Pass 'install.ps1 sweeps leftover .shaman*.old.* and .app-icon-256.old.* files'
 
     Write-Host "`nSummary: $($script:passed) passed, $($script:failed) failed"
 }
