@@ -26,9 +26,7 @@ _INSTALL_MOUNT=
 
 cleanup() {
   if [ -n "$_INSTALL_MOUNT" ]; then
-    hdiutil detach "$_INSTALL_MOUNT" -quiet 2> /dev/null \
-      || hdiutil detach -force "$_INSTALL_MOUNT" -quiet 2> /dev/null \
-      || true
+    detach_macos_dmg "$_INSTALL_MOUNT"
     _INSTALL_MOUNT=
   fi
   if [ -n "$_INSTALL_TMP" ] && [ -d "$_INSTALL_TMP" ]; then
@@ -113,6 +111,35 @@ sha256() {
     sha256sum "$1" | awk '{ print $1 }'
   else
     shasum -a 256 "$1" | awk '{ print $1 }'
+  fi
+}
+
+# macOS 26 deprecated `hdiutil attach` and `detach` in favor of `diskutil image attach` and `diskutil eject`.
+# Older macOS releases lack the `diskutil image` verb and still need `hdiutil`.
+has_diskutil_image() {
+  command -v diskutil > /dev/null 2>&1 && diskutil image attach --help > /dev/null 2>&1
+}
+
+attach_macos_dmg() {
+  local dmg=$1 mount_point=$2
+  if has_diskutil_image; then
+    diskutil image attach --mountOptions nobrowse --readOnly --mountPoint "$mount_point" "$dmg" > /dev/null
+  else
+    hdiutil attach -nobrowse -readonly -mountpoint "$mount_point" "$dmg" > /dev/null
+  fi
+}
+
+detach_macos_dmg() {
+  local mount_point=$1
+  if has_diskutil_image; then
+    diskutil eject "$mount_point" > /dev/null 2>&1 \
+      || diskutil eject force "$mount_point" > /dev/null 2>&1 \
+      || { command -v hdiutil > /dev/null 2>&1 && hdiutil detach -force "$mount_point" -quiet > /dev/null 2>&1; } \
+      || true
+  else
+    hdiutil detach "$mount_point" -quiet 2> /dev/null \
+      || hdiutil detach -force "$mount_point" -quiet 2> /dev/null \
+      || true
   fi
 }
 
@@ -414,7 +441,9 @@ main() {
   fi
 
   if [ "$want_desktop" = true ] && [ "$os" = Darwin ]; then
-    need hdiutil
+    if ! has_diskutil_image; then
+      need hdiutil
+    fi
     need ditto
     if [ "$desktop_installed" = false ]; then
       if [ -d "$system_apps" ] && [ -w "$system_apps" ]; then
@@ -496,7 +525,7 @@ main() {
   if [ "$want_desktop" = true ] && [ "$os" = Darwin ]; then
     mount_point="$tmp/mnt"
     mkdir -p "$mount_point"
-    hdiutil attach -nobrowse -readonly -mountpoint "$mount_point" "$tmp/$file" > /dev/null \
+    attach_macos_dmg "$tmp/$file" "$mount_point" \
       || fail "Could not mount $file."
     _INSTALL_MOUNT=$mount_point
     [ -d "$mount_point/Shaman.app" ] || fail "$file does not contain Shaman.app."
@@ -555,9 +584,7 @@ main() {
       mv "$staged_app" "$app_bundle"
     fi
 
-    hdiutil detach "$mount_point" -quiet 2> /dev/null \
-      || hdiutil detach -force "$mount_point" -quiet 2> /dev/null \
-      || true
+    detach_macos_dmg "$mount_point"
     _INSTALL_MOUNT=
 
     mkdir -p "$install_dir"

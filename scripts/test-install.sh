@@ -608,20 +608,24 @@ else
 fi
 
 # ---------------------------------------------------------------------------
-# 2. macOS-native tests (real hdiutil, ditto, bundle placement, symlink, upgrade, running app)
+# 2. macOS-native tests (real diskutil/hdiutil, ditto, bundle placement, symlink, upgrade, running app)
 # ---------------------------------------------------------------------------
 
 if [ "$HOST_OS" = Darwin ]; then
   # 2a. Writable /Applications -> installs there, symlink points into bundle.
   c=$(new_case macos-writable-apps)
-  HOME="$c/home" \
+  out=$(
+    HOME="$c/home" \
     PATH="$c/bin:$PATH" \
     SHAMAN_RELEASES_URL="$RELEASES_URL" \
     SHAMAN_INSTALL_DIR="$c/bin" \
     SHAMAN_APPLICATIONS_DIR="$c/apps" \
     SHAMAN_VERSION=v0.1.0 \
     SHAMAN_DESKTOP=1 \
-    run_no_tty > /dev/null
+    run_no_tty
+  )
+  assert_not_contains "$out" "hdiutil: WARNING" "macOS desktop install emits no hdiutil deprecation warning"
+  assert_not_contains "$out" "is deprecated" "macOS desktop install emits no deprecation warning"
   [ -d "$c/apps/Shaman.app" ] || fail_test "macOS writable /Applications should hold Shaman.app"
   [ ! -d "$c/home/Applications/Shaman.app" ] || fail_test "macOS should not also write ~/Applications"
   [ -L "$c/bin/shaman" ] || fail_test "macOS shaman must be a symlink"
@@ -783,6 +787,32 @@ EOF
   expected_events=$(printf 'osascript-quit:%s\nserver-stop:app-already-gone' "$c/apps/Shaman.app")
   assert_eq "$expected_events" "$events" "macOS quits app via osascript BEFORE stopping Server"
   pass "macOS upgrade under running window + Server quits app first, stops Server, upgrades, and says to open again"
+
+  # 2g. Older macOS without `diskutil image` falls back cleanly to `hdiutil`.
+  if diskutil image attach --help > /dev/null 2>&1; then
+    c=$(new_case macos-hdiutil-fallback)
+    mkdir -p "$c/stubs"
+    cat > "$c/stubs/diskutil" <<'EOF'
+#!/usr/bin/env bash
+if [ "${1:-}" = image ]; then
+  printf 'diskutil: did not recognize verb "image"; type "diskutil" for a list\n' >&2
+  exit 1
+fi
+exec /usr/sbin/diskutil "$@"
+EOF
+    chmod 755 "$c/stubs/diskutil"
+    HOME="$c/home" \
+      PATH="$c/stubs:$c/bin:$PATH" \
+      SHAMAN_RELEASES_URL="$RELEASES_URL" \
+      SHAMAN_INSTALL_DIR="$c/bin" \
+      SHAMAN_APPLICATIONS_DIR="$c/apps" \
+      SHAMAN_VERSION=v0.1.0 \
+      SHAMAN_DESKTOP=1 \
+      run_no_tty > /dev/null
+    [ -d "$c/apps/Shaman.app" ] || fail_test "macOS hdiutil fallback should install Shaman.app"
+    assert_eq "shaman 0.1.0" "$("$c/bin/shaman" --version)" "macOS hdiutil fallback symlinks bundled shaman"
+    pass "macOS falls back to hdiutil when diskutil lacks the image verb"
+  fi
 fi
 
 # ---------------------------------------------------------------------------
