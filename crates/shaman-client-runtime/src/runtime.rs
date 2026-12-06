@@ -1389,10 +1389,9 @@ impl<C: Client> Runtime<C> {
                 }
             }
             RuntimeRequest::RetryCatalogOrigin(request) => {
-                let outlook = request.outlook().clone();
+                let commands = self.commands_for(request.outlook().clone());
                 self.tasks
-                    .retry_catalog_origin(&self.managed, outlook, &self.arrivals);
-                self.list_sessions(request);
+                    .retry_catalog_origin(&self.managed, commands, request, &self.arrivals);
             }
             RuntimeRequest::TurnOutlook { catalog_origins } => {
                 self.tasks.leave_session();

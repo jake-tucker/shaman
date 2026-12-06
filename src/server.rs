@@ -3290,11 +3290,17 @@ async fn mutate_setting(State(state): State<AppState>, request: Request) -> Resp
         Ok(mutation) => mutation,
         Err(response) => return response,
     };
+    let is_serving_change = matches!(mutation, SettingMutation::ServingEnabled { .. });
     match state.operations.change_setting(mutation).await {
         Ok(SettingChanged {
             snapshot,
             serving: None,
-        }) => Json(snapshot).into_response(),
+        }) => {
+            if is_serving_change {
+                state.wsl.notify_watcher();
+            }
+            Json(snapshot).into_response()
+        }
         Ok(SettingChanged {
             serving: Some(not_adopted),
             ..

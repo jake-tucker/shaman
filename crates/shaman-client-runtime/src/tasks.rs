@@ -28,8 +28,8 @@ use crate::{
     spawn::{
         Arrival, SkillCatalogOperation, finish_listing, replace_listing, spawn_model_listing,
         spawn_origin_catalog_forwarder, spawn_origin_catalog_retry_forwarder, spawn_session_attach,
-        spawn_session_listing, spawn_session_subscription, spawn_skill_catalog_operation,
-        spawn_workspace_listing, spawn_workspace_resolution,
+        spawn_session_listing, spawn_session_listing_after, spawn_session_subscription,
+        spawn_skill_catalog_operation, spawn_workspace_listing, spawn_workspace_resolution,
     },
 };
 
@@ -266,28 +266,45 @@ impl SessionTasks {
         }
     }
 
-    /// Replaces one Remote's recovering subscription so a reader's explicit
-    /// retry carries wake intent (`?wake=true`) and does not wait for the
-    /// current backoff delay (ADR-0104).
+    /// Replaces one Remote's recovering subscription and refreshes its Session
+    /// listing so a reader's explicit retry completes its `?wake=true` probe
+    /// strictly before either the SSE reconnect or the passive `list_sessions`
+    /// request is sent (ADR-0104).
     pub(crate) fn retry_catalog_origin(
         &mut self,
         client: &ManagedClient,
-        outlook: Outlook,
+        commands: SessionCommands,
+        request: SessionListRequest,
         arrivals: &UnboundedSender<Arrival>,
     ) {
+        let outlook = request.outlook().clone();
         if let Some((_, task)) = self.catalog_origins.remove(&outlook) {
             task.abort();
         }
         self.catalog_sequence = self.catalog_sequence.wrapping_add(1).max(1);
         let id = self.catalog_sequence;
+        let (wake_done_tx, wake_done_rx) = tokio::sync::oneshot::channel();
         let task = spawn_origin_catalog_retry_forwarder(
             client.administration(),
             client.outlook(outlook.clone()),
             outlook.clone(),
             id,
+            wake_done_tx,
             arrivals.clone(),
         );
         self.catalog_origins.insert(outlook, (id, task));
+
+        let key = (request.surface(), request.outlook().clone());
+        if let Some((_, superseded)) = self.listing_sessions.remove(&key) {
+            superseded.abort();
+        }
+        let listing = spawn_session_listing_after(
+            commands,
+            request.clone(),
+            Some(wake_done_rx),
+            arrivals.clone(),
+        );
+        self.listing_sessions.insert(key, (request, listing));
     }
 
     pub(crate) fn resolve_workspace(
@@ -681,5 +698,186 @@ mod tests {
         // The matching id drops the entry so nothing finished lingers.
         tasks.finish_catalog_origin(&studio, 1);
         assert!(!tasks.catalog_origins.contains_key(&studio));
+    }
+
+    #[tokio::test]
+    async fn retry_catalog_origin_completes_wake_probe_before_listing_sessions_or_sse() {
+        use std::sync::{Arc, Mutex};
+        use tokio::{
+            io::{AsyncReadExt, AsyncWriteExt},
+            net::TcpListener,
+            sync::mpsc,
+            time::{Duration, timeout},
+        };
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let events = Arc::new(Mutex::new(Vec::<String>::new()));
+        let recorded = events.clone();
+
+        let build_id = shaman_managed_client::build_identity::for_current_executable().unwrap();
+        let health_build_id = build_id.clone();
+
+        // Minimal loopback HTTP/1.1 mock recording request order and delaying
+        // the `?wake=true` probe response to expose any concurrent race with
+        // passive `GET /v1/sessions` or SSE reconnect.
+        let server_task = tokio::spawn(async move {
+            loop {
+                let Ok((mut stream, _)) = listener.accept().await else {
+                    break;
+                };
+                let recorded = recorded.clone();
+                let health_build_id = health_build_id.clone();
+                tokio::spawn(async move {
+                    let mut buf = vec![0u8; 4096];
+                    let n = stream.read(&mut buf).await.unwrap_or(0);
+                    let request_line = String::from_utf8_lossy(&buf[..n])
+                        .lines()
+                        .next()
+                        .unwrap_or_default()
+                        .to_owned();
+                    let target = request_line
+                        .split_whitespace()
+                        .take(2)
+                        .collect::<Vec<_>>()
+                        .join(" ");
+
+                    if target == "GET /health" {
+                        let health = shaman_protocol::Health::new(
+                            shaman_protocol::ServerIdentity {
+                                protocol_version: shaman_protocol::PROTOCOL_VERSION,
+                                instance_id: uuid::Uuid::nil(),
+                                pid: std::process::id(),
+                                build_identity: health_build_id,
+                            },
+                            shaman_protocol::LifecycleState::Ready,
+                        );
+                        let body = serde_json::to_string(&health).unwrap();
+                        let resp = format!(
+                            "HTTP/1.1 200 OK\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{body}",
+                            body.len()
+                        );
+                        let _ = stream.write_all(resp.as_bytes()).await;
+                        return;
+                    }
+                    if target == "GET /v1/events" || target.starts_with("GET /v1/session-events") {
+                        // Keep local lifecycle & catalog streams open quietly.
+                        let resp = "HTTP/1.1 200 OK\r\ncontent-type: text/event-stream\r\n\r\n";
+                        let _ = stream.write_all(resp.as_bytes()).await;
+                        tokio::time::sleep(Duration::from_secs(30)).await;
+                        return;
+                    }
+
+                    recorded.lock().unwrap().push(format!("start:{target}"));
+                    if target == "POST /v1/pairing/remotes/ubuntu/health?wake=true" {
+                        // Delay the wake answer so a racing `list_sessions` would arrive first.
+                        tokio::time::sleep(Duration::from_millis(40)).await;
+                        let body = serde_json::to_string(&shaman_protocol::RemoteHealth {
+                            protocol_version: Some(shaman_protocol::PROTOCOL_VERSION),
+                            status: shaman_protocol::RemoteStatus::Available,
+                            unreachable: None,
+                            host: None,
+                        })
+                        .unwrap();
+                        recorded.lock().unwrap().push(format!("end:{target}"));
+                        let resp = format!(
+                            "HTTP/1.1 200 OK\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{body}",
+                            body.len()
+                        );
+                        let _ = stream.write_all(resp.as_bytes()).await;
+                        return;
+                    }
+                    if target == "GET /v1/remotes/ubuntu/v1/sessions" {
+                        let body =
+                            serde_json::to_string(&shaman_protocol::SessionListing(Vec::new()))
+                                .unwrap();
+                        let resp = format!(
+                            "HTTP/1.1 200 OK\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{body}",
+                            body.len()
+                        );
+                        let _ = stream.write_all(resp.as_bytes()).await;
+                        return;
+                    }
+                    if target.starts_with("GET /v1/remotes/ubuntu/v1/session-events") {
+                        let resp = "HTTP/1.1 200 OK\r\ncontent-type: text/event-stream\r\n\r\n";
+                        let _ = stream.write_all(resp.as_bytes()).await;
+                        tokio::time::sleep(Duration::from_secs(30)).await;
+                    }
+                });
+            }
+        });
+
+        let state_dir = tempfile::tempdir().unwrap();
+        let channel = "retry-order-test";
+        let channel_dir = state_dir.path().join(channel);
+        std::fs::create_dir_all(&channel_dir).unwrap();
+        let descriptor = shaman_protocol::RuntimeDescriptor {
+            base_url: format!("http://{addr}"),
+            token: "test-token".to_owned(),
+            identity: shaman_protocol::ServerIdentity {
+                protocol_version: shaman_protocol::PROTOCOL_VERSION,
+                instance_id: uuid::Uuid::nil(),
+                pid: std::process::id(),
+                build_identity: build_id,
+            },
+        };
+        std::fs::write(
+            channel_dir.join("runtime.json"),
+            serde_json::to_vec(&descriptor).unwrap(),
+        )
+        .unwrap();
+
+        let client = ManagedClient::connect(
+            shaman_managed_client::ManagedClientConfig::new(state_dir.path(), channel)
+                .unwrap()
+                .with_startup_timeout(Duration::from_millis(500)),
+        )
+        .await
+        .unwrap();
+
+        let ubuntu = Outlook::Remote("ubuntu".to_owned());
+        let mut sidebar = shaman_client_model::sidebar::SidebarListing::new(
+            shaman_protocol::Workspace::directory(state_dir.path().to_path_buf()),
+        );
+        let request = sidebar.retry_origin(ubuntu.clone());
+        let commands = client.session_commands_for(ubuntu);
+        let (arrivals_tx, mut arrivals_rx) = mpsc::unbounded_channel();
+
+        let mut tasks = SessionTasks::default();
+        tasks.retry_catalog_origin(&client, commands, request, &arrivals_tx);
+
+        // Wait until the session listing answer arrives.
+        timeout(Duration::from_secs(5), async {
+            while let Some(arrival) = arrivals_rx.recv().await {
+                if matches!(arrival, Arrival::Picker(_)) {
+                    break;
+                }
+            }
+        })
+        .await
+        .expect("session listing completes after wake");
+
+        let log = events.lock().unwrap().clone();
+        assert!(
+            log.len() >= 3,
+            "expected wake start, wake end, and listing/SSE, got {log:?}"
+        );
+        assert_eq!(
+            log[0],
+            "start:POST /v1/pairing/remotes/ubuntu/health?wake=true"
+        );
+        assert_eq!(
+            log[1],
+            "end:POST /v1/pairing/remotes/ubuntu/health?wake=true"
+        );
+        assert!(
+            log[2..]
+                .iter()
+                .any(|entry| entry == "start:GET /v1/remotes/ubuntu/v1/sessions"),
+            "passive list_sessions must arrive only after ?wake=true completes: {log:?}"
+        );
+
+        drop(tasks);
+        server_task.abort();
     }
 }

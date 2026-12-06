@@ -54,6 +54,19 @@ pub enum WslWakeState {
     Missing,
 }
 
+impl WslWakeState {
+    /// Whether an anchor is currently running or being started for this distro.
+    pub const fn is_active(self) -> bool {
+        matches!(self, Self::Running | Self::Starting)
+    }
+
+    /// Whether this stopped state requires the zero-wake watcher to detect
+    /// manual WSL restarts over `AF_HYPERV`.
+    pub const fn needs_watcher(self) -> bool {
+        matches!(self, Self::ManuallyStopped | Self::ExternallyStopped)
+    }
+}
+
 /// How strongly a caller is asking [`WslSupervisor`] to wake a configured WSL2
 /// distro (ADR-0104).
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -162,7 +175,7 @@ pub trait WslServingBridge: Send + Sync {
 #[async_trait::async_trait]
 impl WslServingBridge for crate::serving::ServingController {
     fn wsl_serving_enabled(&self) -> bool {
-        self.wsl_serving_enabled()
+        self.is_serving() && self.wsl_serving_enabled()
     }
 
     fn current_vm_id(&self) -> Option<VmId> {
@@ -241,6 +254,24 @@ impl DistroEntry {
             in_flight: None,
             binary_missing: None,
         }
+    }
+
+    /// Transitions this entry to [`WslWakeState::Starting`], bumping its
+    /// generation and installing a coalescing `in_flight` watch channel.
+    fn begin_start(
+        &mut self,
+        previous_state: WslWakeState,
+    ) -> (
+        u64,
+        WslWakeState,
+        watch::Sender<Option<WakeOutcome>>,
+        watch::Receiver<Option<WakeOutcome>>,
+    ) {
+        let (tx, rx) = watch::channel(None);
+        self.generation = self.generation.wrapping_add(1);
+        self.state = WslWakeState::Starting;
+        self.in_flight = Some(rx.clone());
+        (self.generation, previous_state, tx, rx)
     }
 }
 
@@ -489,9 +520,7 @@ impl WslSupervisor {
                 entry.generation = entry.generation.wrapping_add(1);
                 entry.anchor.take()
             });
-            let has_other_active = entries
-                .values()
-                .any(|entry| matches!(entry.state, WslWakeState::Running | WslWakeState::Starting));
+            let has_other_active = entries.values().any(|entry| entry.state.is_active());
             (anchor, has_other_active)
         };
         if let Some(anchor) = anchor {
@@ -600,25 +629,22 @@ impl WslSupervisor {
                         Action::Wait(rx)
                     } else {
                         // Defensive fallback; `Starting` always holds `in_flight`.
-                        let (tx, rx) = watch::channel(None);
-                        entry.generation = entry.generation.wrapping_add(1);
-                        entry.in_flight = Some(rx.clone());
+                        let (generation, previous_state, tx, rx) =
+                            entry.begin_start(WslWakeState::Dormant);
                         Action::Start {
-                            generation: entry.generation,
-                            previous_state: WslWakeState::Dormant,
+                            generation,
+                            previous_state,
                             tx,
                             rx,
                         }
                     }
                 }
                 WslWakeState::Dormant => {
-                    let (tx, rx) = watch::channel(None);
-                    entry.generation = entry.generation.wrapping_add(1);
-                    entry.state = WslWakeState::Starting;
-                    entry.in_flight = Some(rx.clone());
+                    let (generation, previous_state, tx, rx) =
+                        entry.begin_start(WslWakeState::Dormant);
                     Action::Start {
-                        generation: entry.generation,
-                        previous_state: WslWakeState::Dormant,
+                        generation,
+                        previous_state,
                         tx,
                         rx,
                     }
@@ -631,13 +657,11 @@ impl WslSupervisor {
                         format!("WSL2 distro `{}` is stopped", record.distro),
                     )),
                     WakeDemand::Targeted | WakeDemand::ExplicitUser => {
-                        let (tx, rx) = watch::channel(None);
-                        entry.generation = entry.generation.wrapping_add(1);
-                        entry.state = WslWakeState::Starting;
-                        entry.in_flight = Some(rx.clone());
+                        let (generation, previous_state, tx, rx) =
+                            entry.begin_start(WslWakeState::ExternallyStopped);
                         Action::Start {
-                            generation: entry.generation,
-                            previous_state: WslWakeState::ExternallyStopped,
+                            generation,
+                            previous_state,
                             tx,
                             rx,
                         }
@@ -656,13 +680,11 @@ impl WslSupervisor {
                         ))
                     }
                     WakeDemand::ExplicitUser => {
-                        let (tx, rx) = watch::channel(None);
-                        entry.generation = entry.generation.wrapping_add(1);
-                        entry.state = WslWakeState::Starting;
-                        entry.in_flight = Some(rx.clone());
+                        let (generation, previous_state, tx, rx) =
+                            entry.begin_start(WslWakeState::ManuallyStopped);
                         Action::Start {
-                            generation: entry.generation,
-                            previous_state: WslWakeState::ManuallyStopped,
+                            generation,
+                            previous_state,
                             tx,
                             rx,
                         }
@@ -678,13 +700,11 @@ impl WslSupervisor {
                         ))
                     }
                     WakeDemand::ExplicitUser => {
-                        let (tx, rx) = watch::channel(None);
-                        entry.generation = entry.generation.wrapping_add(1);
-                        entry.state = WslWakeState::Starting;
-                        entry.in_flight = Some(rx.clone());
+                        let (generation, previous_state, tx, rx) =
+                            entry.begin_start(WslWakeState::Missing);
                         Action::Start {
-                            generation: entry.generation,
-                            previous_state: WslWakeState::Missing,
+                            generation,
+                            previous_state,
                             tx,
                             rx,
                         }
@@ -1100,31 +1120,41 @@ impl WslSupervisor {
                     ));
                 }
 
-                // Check whether the recorded Linux executable exists inside the
-                // distro so recreated distros surface BinaryMissing cleanly.
-                let check = self
+                // Only probe `test -x <recorded_shaman_path>` when a zero-wake
+                // check confirms the distro is still running, so an abrupt stop
+                // (`wsl --shutdown` / `wsl --terminate` mid-wake) never reboots
+                // the stopped VM or falsely records `BinaryMissing`.
+                let distro_still_running = self
                     .inner
                     .host
-                    .run_command(WslCommand::exec(
-                        &record.distro,
-                        "test",
-                        ["-x", &record.linux_executable],
-                    ))
-                    .await;
-                if let Ok(output) = check
-                    && !output.success()
-                {
-                    let message = format!(
-                        "Shaman binary `{}` was not found inside WSL2 distro `{}`. Remove the remote and set up `{}` again.",
-                        record.linux_executable, record.distro, record.distro
-                    );
-                    self.finish_wake_failure(
-                        &record.distro,
-                        generation,
-                        WslWakeState::ExternallyStopped,
-                        Some(message.clone()),
-                    );
-                    return Err(WakeError::connection_failed(message));
+                    .list_running_distros()
+                    .await
+                    .is_ok_and(|running| running.iter().any(|name| name == &record.distro));
+                if distro_still_running {
+                    let check = self
+                        .inner
+                        .host
+                        .run_command(WslCommand::exec(
+                            &record.distro,
+                            "test",
+                            ["-x", &record.linux_executable],
+                        ))
+                        .await;
+                    if let Ok(output) = check
+                        && output.exit_code == Some(1)
+                    {
+                        let message = format!(
+                            "Shaman binary `{}` was not found inside WSL2 distro `{}`. Remove the remote and set up `{}` again.",
+                            record.linux_executable, record.distro, record.distro
+                        );
+                        self.finish_wake_failure(
+                            &record.distro,
+                            generation,
+                            WslWakeState::ExternallyStopped,
+                            Some(message.clone()),
+                        );
+                        return Err(WakeError::connection_failed(message));
+                    }
                 }
 
                 self.finish_wake_failure(
@@ -1278,9 +1308,7 @@ impl WslSupervisor {
                     Ok(WslAnchorExit::TerminatedBySupervisor) => false,
                     Ok(WslAnchorExit::Abrupt { .. }) | Err(_) => {
                         entry.state = WslWakeState::ExternallyStopped;
-                        !entries.values().any(|other| {
-                            matches!(other.state, WslWakeState::Running | WslWakeState::Starting)
-                        })
+                        !entries.values().any(|other| other.state.is_active())
                     }
                 }
             };
@@ -1297,7 +1325,7 @@ impl WslSupervisor {
             .lock()
             .expect("WSL supervisor lock is not poisoned")
             .values()
-            .any(|entry| matches!(entry.state, WslWakeState::Running | WslWakeState::Starting))
+            .any(|entry| entry.state.is_active())
     }
 
     fn watcher_should_poll(&self) -> bool {
@@ -1307,15 +1335,8 @@ impl WslSupervisor {
                 .entries
                 .lock()
                 .expect("WSL supervisor lock is not poisoned");
-            let active = entries
-                .values()
-                .any(|entry| matches!(entry.state, WslWakeState::Running | WslWakeState::Starting));
-            let stopped = entries.values().any(|entry| {
-                matches!(
-                    entry.state,
-                    WslWakeState::ManuallyStopped | WslWakeState::ExternallyStopped
-                )
-            });
+            let active = entries.values().any(|entry| entry.state.is_active());
+            let stopped = entries.values().any(|entry| entry.state.needs_watcher());
             (active, stopped)
         };
         let needs_vm_id_watch = self.inner.bridge.wsl_serving_enabled() && !has_active_anchor;
@@ -1399,12 +1420,9 @@ impl WslSupervisor {
                 .into_iter()
                 .filter(|record| {
                     running.iter().any(|name| name == &record.distro)
-                        && entries.get(&record.distro).is_some_and(|entry| {
-                            matches!(
-                                entry.state,
-                                WslWakeState::ManuallyStopped | WslWakeState::ExternallyStopped
-                            )
-                        })
+                        && entries
+                            .get(&record.distro)
+                            .is_some_and(|entry| entry.state.needs_watcher())
                 })
                 .collect()
         };
@@ -1416,7 +1434,10 @@ impl WslSupervisor {
             )
             .await;
             if let Ok(Ok(health)) = probed
-                && health.status == RemoteStatus::Available
+                && matches!(
+                    health.status,
+                    RemoteStatus::Available | RemoteStatus::Behind | RemoteStatus::Ahead
+                )
             {
                 self.reattach_manually_started_distro(&record).await;
             }
@@ -1424,7 +1445,7 @@ impl WslSupervisor {
     }
 
     async fn reattach_manually_started_distro(&self, record: &WslDistroRecord) {
-        let generation = {
+        let (generation, previous_state, tx) = {
             let mut entries = self
                 .inner
                 .entries
@@ -1433,18 +1454,15 @@ impl WslSupervisor {
             let Some(entry) = entries.get_mut(&record.distro) else {
                 return;
             };
-            if !matches!(
-                entry.state,
-                WslWakeState::ManuallyStopped | WslWakeState::ExternallyStopped
-            ) {
+            if !entry.state.needs_watcher() {
                 return;
             }
-            entry.generation = entry.generation.wrapping_add(1);
-            entry.state = WslWakeState::Starting;
-            entry.generation
+            let previous_state = entry.state;
+            let (generation, previous_state, tx, _rx) = entry.begin_start(previous_state);
+            (generation, previous_state, tx)
         };
 
-        match self
+        let outcome = match self
             .inner
             .host
             .spawn_anchor(
@@ -1458,19 +1476,40 @@ impl WslSupervisor {
                 if self.install_anchor(&record.distro, generation, handle) {
                     self.mark_running(&record.distro, generation);
                     self.spawn_anchor_exit_monitor(record.distro.clone(), generation, exited);
+                    Ok(())
+                } else {
+                    Err(WakeError::connection_failed(format!(
+                        "WSL2 re-attach for `{}` was superseded",
+                        record.distro
+                    )))
                 }
             }
             Err(_) => {
-                // Re-attach failed; leave stopped so the next tick or user
-                // action can retry cleanly.
-                self.finish_wake_failure(
-                    &record.distro,
-                    generation,
-                    WslWakeState::ExternallyStopped,
-                    None,
-                );
+                // Restore `previous_state` so a failed re-attach never
+                // downgrades `ManuallyStopped` to `ExternallyStopped` (which
+                // would allow `Targeted` calls to override `Manual stop`).
+                self.finish_wake_failure(&record.distro, generation, previous_state, None);
+                let reason = match previous_state {
+                    WslWakeState::ManuallyStopped => WakeError::unreachable(
+                        UnreachableReason::WslServerStopped {
+                            distro: record.distro.clone(),
+                        },
+                        format!(
+                            "Shaman server inside WSL2 distro `{}` was manually stopped",
+                            record.distro
+                        ),
+                    ),
+                    _ => WakeError::unreachable(
+                        UnreachableReason::WslDistroStopped {
+                            distro: record.distro.clone(),
+                        },
+                        format!("WSL2 distro `{}` is stopped", record.distro),
+                    ),
+                };
+                Err(reason)
             }
-        }
+        };
+        let _ = tx.send(Some(outcome));
     }
 }
 
@@ -1556,6 +1595,7 @@ pub mod testing {
         list_distros_calls: usize,
         list_running_calls: usize,
         query_vm_id_calls: usize,
+        run_command_calls: usize,
         release_all_calls: usize,
         on_spawn: Option<OnSpawnCallback>,
         on_command: Option<OnCommandCallback>,
@@ -1587,6 +1627,7 @@ pub mod testing {
                     list_distros_calls: 0,
                     list_running_calls: 0,
                     query_vm_id_calls: 0,
+                    run_command_calls: 0,
                     release_all_calls: 0,
                     on_spawn: None,
                     on_command: None,
@@ -1721,6 +1762,14 @@ pub mod testing {
             self.state.lock().unwrap().query_vm_id_calls
         }
 
+        pub fn run_command_calls(&self) -> usize {
+            self.state.lock().unwrap().run_command_calls
+        }
+
+        pub fn clear_on_spawn(&self) {
+            self.state.lock().unwrap().on_spawn = None;
+        }
+
         pub fn release_all_calls(&self) -> usize {
             self.state.lock().unwrap().release_all_calls
         }
@@ -1779,7 +1828,8 @@ pub mod testing {
 
         async fn run_command(&self, command: WslCommand) -> Result<WslCommandOutput, WslHostError> {
             let (callback, missing) = {
-                let state = self.state.lock().unwrap();
+                let mut state = self.state.lock().unwrap();
+                state.run_command_calls += 1;
                 let missing = if command.program == "test"
                     && command.args.len() == 2
                     && command.args[0] == "-x"
@@ -2524,6 +2574,167 @@ mod tests {
                 .unwrap()
                 .by_distro("Ubuntu-24.04")
                 .is_some()
+        );
+    }
+
+    #[tokio::test]
+    async fn early_abrupt_exit_during_starting_never_reboots_or_misclassifies_binary_missing() {
+        let dir = tempfile::tempdir().unwrap();
+        let vm1 = VmId(Uuid::new_v4());
+        let host = FakeWslHost::ready(vm1, vec![ubuntu_info(WslDistroRunState::Stopped)]);
+        let bridge = FakeServingBridge::new();
+        // Keep remote Unavailable so wake stays in `Starting` awaiting readiness.
+        bridge.set_remote_status("Ubuntu-24.04", RemoteStatus::Unavailable);
+
+        let supervisor = WslSupervisor::new(
+            "release",
+            dir.path(),
+            Arc::new(host.clone()),
+            Arc::new(bridge.clone()),
+            fast_timings(),
+        )
+        .unwrap();
+        supervisor
+            .register_distro(ubuntu_record(), WslWakeState::Dormant)
+            .unwrap();
+
+        let sup = supervisor.clone();
+        let wake = tokio::spawn(async move {
+            sup.ensure_remote_ready("Ubuntu-24.04", WakeDemand::ExplicitUser)
+                .await
+        });
+
+        // Wait until the anchor has spawned and VmId has been bound while still in `Starting`.
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while bridge.current_vm_id() != Some(vm1) {
+            assert!(Instant::now() < deadline, "timed out waiting for VmId bind");
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        assert_eq!(
+            supervisor.wake_state("Ubuntu-24.04"),
+            Some(WslWakeState::Starting)
+        );
+
+        // Simulate `wsl --shutdown` mid-Starting: stops distro and exits anchor abruptly.
+        host.simulate_wsl_shutdown(None);
+
+        let err = wake.await.unwrap().unwrap_err();
+        assert_eq!(
+            err.unreachable,
+            Some(UnreachableReason::WslDistroStopped {
+                distro: "Ubuntu-24.04".to_owned()
+            }),
+            "abrupt stop during Starting must map to WslDistroStopped"
+        );
+        assert_eq!(
+            host.run_command_calls(),
+            0,
+            "handle_early_anchor_exit must never invoke wsl.exe -d <distro> on a stopped distro"
+        );
+        assert!(
+            supervisor.binary_missing("Ubuntu-24.04").is_none(),
+            "abrupt stop during Starting must not be misclassified as BinaryMissing"
+        );
+        assert_eq!(
+            bridge.current_vm_id(),
+            None,
+            "cached VmId must be cleared on abrupt exit during Starting"
+        );
+        assert_eq!(
+            supervisor.wake_state("Ubuntu-24.04"),
+            Some(WslWakeState::ExternallyStopped)
+        );
+    }
+
+    #[tokio::test]
+    async fn watcher_reattach_handles_behind_ahead_coalesces_callers_and_preserves_manually_stopped_on_failure()
+     {
+        let dir = tempfile::tempdir().unwrap();
+        let vm1 = VmId(Uuid::new_v4());
+        let host = FakeWslHost::ready(vm1, vec![ubuntu_info(WslDistroRunState::Running)]);
+        host.set_running_distros(vec!["Ubuntu-24.04".to_owned()]);
+        let bridge = FakeServingBridge::new();
+        // Remote answers `Behind` (protocol version older, still reachable).
+        bridge.set_remote_status("Ubuntu-24.04", RemoteStatus::Behind);
+
+        let supervisor = WslSupervisor::new(
+            "release",
+            dir.path(),
+            Arc::new(host.clone()),
+            Arc::new(bridge.clone()),
+            fast_timings(),
+        )
+        .unwrap();
+        supervisor
+            .register_distro(ubuntu_record(), WslWakeState::ManuallyStopped)
+            .unwrap();
+
+        // Gate the watcher's spawn_anchor so we can race a concurrent caller against it.
+        let gate = Arc::new(Notify::new());
+        host.set_spawn_gate(Some(gate.clone()));
+
+        let watcher_sup = supervisor.clone();
+        let watcher_tick = tokio::spawn(async move { watcher_sup.run_watcher_tick().await });
+        wait_for_state(&supervisor, "Ubuntu-24.04", WslWakeState::Starting).await;
+
+        let caller_sup = supervisor.clone();
+        let concurrent_caller = tokio::spawn(async move {
+            caller_sup
+                .ensure_remote_ready("Ubuntu-24.04", WakeDemand::ExplicitUser)
+                .await
+        });
+        tokio::time::sleep(Duration::from_millis(20)).await;
+        gate.notify_waiters();
+
+        watcher_tick.await.unwrap();
+        expect_ok(
+            concurrent_caller.await.unwrap(),
+            "caller coalesced onto watcher re-attach succeeds",
+        );
+        assert_eq!(
+            supervisor.wake_state("Ubuntu-24.04"),
+            Some(WslWakeState::Running)
+        );
+        assert_eq!(
+            host.spawn_count(),
+            1,
+            "concurrent caller must coalesce onto watcher re-attach with a single anchor spawn"
+        );
+
+        // Also verify `Ahead` triggers re-attach and that a spawn failure preserves `ManuallyStopped`.
+        host.set_spawn_gate(None);
+        host.simulate_manual_stop("Ubuntu-24.04");
+        wait_for_state(&supervisor, "Ubuntu-24.04", WslWakeState::ManuallyStopped).await;
+
+        bridge.set_remote_status("Ubuntu-24.04", RemoteStatus::Ahead);
+        host.set_on_spawn(Arc::new(|_, _, _| {
+            Err(WslHostError::CommandFailed(
+                "transient spawn error".to_owned(),
+            ))
+        }));
+        supervisor.run_watcher_tick().await;
+        assert_eq!(
+            supervisor.wake_state("Ubuntu-24.04"),
+            Some(WslWakeState::ManuallyStopped),
+            "failed watcher re-attach must preserve ManuallyStopped and never downgrade to ExternallyStopped"
+        );
+        let err = supervisor
+            .ensure_remote_ready("Ubuntu-24.04", WakeDemand::Targeted)
+            .await
+            .unwrap_err();
+        assert_eq!(
+            err.unreachable,
+            Some(UnreachableReason::WslServerStopped {
+                distro: "Ubuntu-24.04".to_owned()
+            })
+        );
+
+        // Once spawn succeeds again, `Ahead` re-attaches cleanly to Running.
+        host.clear_on_spawn();
+        supervisor.run_watcher_tick().await;
+        assert_eq!(
+            supervisor.wake_state("Ubuntu-24.04"),
+            Some(WslWakeState::Running)
         );
     }
 }

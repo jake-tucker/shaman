@@ -1390,3 +1390,84 @@ async fn real_wsl_keep_survives_replacement_and_releases_anchor_on_manual_stop()
 
     supervisor.shutdown().await;
 }
+
+/// Verifies the zero-wake `VmId` watcher honors global `serving.enabled`:
+/// turning Serving off stops watcher polling for Windows's host listener even
+/// though `wsl-serving.json` remains `enabled: true`, and turning Serving back
+/// on resumes polling immediately.
+#[tokio::test]
+async fn watcher_stops_polling_when_global_serving_is_off() {
+    let vm1 = VmId(Uuid::new_v4());
+    let bus = VirtualWslBus::new(vm1);
+    let wsl_distro = SimulatedWslDistro::new("wsl-sup-serving-off-distro", bus.clone());
+    let host = PairedWslHost::new(bus.clone(), wsl_distro.clone());
+    let win_dirs = ServerDirs::new("wsl-sup-serving-off-win");
+
+    let win_server = server::spawn_with_timings(
+        win_dirs.config(),
+        fast_server_timings(bus.windows_transport(), Some(Arc::new(host.clone()))),
+    )
+    .await
+    .expect("spawn Windows Server");
+    let win_client = win_dirs.connect_client().await;
+
+    // Enable host-only WSL serving (`wsl-serving.json` enabled + `serving.enabled = true`).
+    win_client
+        .mutate_setting(SettingMutation::ServingListener { value: Some(false) })
+        .await
+        .expect("keep Windows TCP listener off");
+    win_client
+        .mutate_setting(SettingMutation::ServingEnabled { value: Some(true) })
+        .await
+        .expect("turn global Serving on");
+    let _port = win_server
+        .enable_wsl_serving(WslPortScope::WindowsHost {
+            channel: "wsl-sup-serving-off-win",
+        })
+        .await
+        .expect("enable Windows host-only WSL serving");
+
+    // Watcher polls while global Serving is ON and no anchor is active.
+    let polls_initial = host.list_running_count();
+    timeout(PROGRESS_DEADLINE, async {
+        while host.list_running_count() < polls_initial + 2 {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("watcher polls when global Serving and WSL serving are both on");
+
+    // Turn global Serving OFF while `wsl-serving.json` remains `enabled: true`.
+    win_client
+        .mutate_setting(SettingMutation::ServingEnabled { value: Some(false) })
+        .await
+        .expect("turn global Serving off");
+    // Allow any in-flight tick to settle, then assert polling stops.
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    let polls_when_off = host.list_running_count();
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    assert_eq!(
+        host.list_running_count(),
+        polls_when_off,
+        "watcher must stop polling once global serving.enabled is turned off"
+    );
+
+    // Turning global Serving back ON wakes the watcher immediately.
+    win_client
+        .mutate_setting(SettingMutation::ServingEnabled { value: Some(true) })
+        .await
+        .expect("turn global Serving back on");
+    timeout(PROGRESS_DEADLINE, async {
+        while host.list_running_count() <= polls_when_off {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("watcher resumes polling once global Serving is turned back on");
+
+    drop(win_client);
+    win_server
+        .shutdown()
+        .await
+        .expect("shut down Windows Server");
+}

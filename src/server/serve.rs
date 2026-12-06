@@ -111,6 +111,7 @@ async fn prepare_serving(State(state): State<AppState>, headers: HeaderMap) -> R
         Ok(prepared) => prepared,
         Err(response) => return response,
     };
+    state.wsl.notify_watcher();
     if let Some(not_adopted) = prepared.not_adopted {
         return serving_not_adopted_response(&state, not_adopted);
     }
@@ -201,6 +202,7 @@ async fn enable_wsl_serving(State(state): State<AppState>, request: Request) -> 
         Ok(prepared) => prepared,
         Err(response) => return response,
     };
+    state.wsl.notify_watcher();
     if let Some(not_adopted) = prepared.not_adopted {
         return serving_not_adopted_response(&state, not_adopted);
     }
@@ -423,6 +425,7 @@ async fn offer_invite(State(state): State<AppState>, request: Request) -> Respon
         Ok(prepared) => prepared,
         Err(response) => return response,
     };
+    state.wsl.notify_watcher();
     let settings = state.settings.borrow().settings.serving.clone();
     let listener = state.serving.listener().borrow().clone();
     let wsl_listener = state.serving.wsl_listener().borrow().clone();

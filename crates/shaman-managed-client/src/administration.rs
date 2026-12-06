@@ -793,7 +793,10 @@ mod tests {
     #[test]
     fn probe_remote_query_serializes_wake_flag() {
         let query = crate::protocol::ProbeRemoteQuery { wake: true };
-        let url = reqwest::Client::new()
+        let url = reqwest::Client::builder()
+            .no_proxy()
+            .build()
+            .unwrap()
             .post(
                 local_url(
                     "http://127.0.0.1:7777",

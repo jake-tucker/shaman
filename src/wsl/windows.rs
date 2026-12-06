@@ -24,7 +24,7 @@ use windows_sys::Win32::System::{
     JobObjects::{
         AssignProcessToJobObject, CreateJobObjectW, JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE,
         JOBOBJECT_EXTENDED_LIMIT_INFORMATION, JobObjectExtendedLimitInformation,
-        SetInformationJobObject, TerminateJobObject,
+        SetInformationJobObject,
     },
     Threading::{CREATE_NO_WINDOW, CREATE_SUSPENDED},
 };
@@ -106,9 +106,7 @@ impl KillOnCloseJob {
         }
         let status = unsafe { NtResumeProcess(process_handle) };
         if status < 0 {
-            unsafe {
-                TerminateJobObject(self.handle.as_raw_handle(), 1);
-            }
+            let _ = child.start_kill();
             return Err(io::Error::other(format!(
                 "could not resume WSL anchor process: NTSTATUS {status:#x}"
             )));

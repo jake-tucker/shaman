@@ -270,19 +270,22 @@ pub(crate) fn spawn_origin_catalog_forwarder(
 
 /// Replaces one recovering Remote's catalog stream on explicit user retry
 /// (`"Try again"`), signalling explicit wake intent (`?wake=true`) before
-/// opening the SSE catalog stream so Windows cleanly separates user intent
-/// from automatic 5s background retries (ADR-0104).
+/// opening the SSE catalog stream and before notifying `wake_done` so any
+/// paired `list_sessions` (`Passive`) never races ahead of `?wake=true`
+/// (ADR-0104).
 pub(crate) fn spawn_origin_catalog_retry_forwarder(
     administration: Administration,
     outlook_client: shaman_managed_client::OutlookClient,
     origin: Outlook,
     id: u64,
+    wake_done: tokio::sync::oneshot::Sender<()>,
     arrivals: UnboundedSender<Arrival>,
 ) -> JoinHandle<()> {
     tokio::spawn(async move {
         if let Outlook::Remote(ref name) = origin {
             let _ = administration.probe_remote_with_wake(name, true).await;
         }
+        let _ = wake_done.send(());
         let mut subscription = outlook_client.subscribe_catalog();
         while let Some(event) = subscription.next().await {
             if arrivals
@@ -804,7 +807,22 @@ pub(crate) fn spawn_session_listing(
     request: SessionListRequest,
     arrivals: UnboundedSender<Arrival>,
 ) -> JoinHandle<()> {
+    spawn_session_listing_after(commands, request, None, arrivals)
+}
+
+/// Like [`spawn_session_listing`], waiting on `after` (such as an explicit
+/// `?wake=true` retry probe) before issuing `GET /v1/sessions` so a passive
+/// listing never races ahead of explicit wake intent.
+pub(crate) fn spawn_session_listing_after(
+    commands: SessionCommands,
+    request: SessionListRequest,
+    after: Option<tokio::sync::oneshot::Receiver<()>>,
+    arrivals: UnboundedSender<Arrival>,
+) -> JoinHandle<()> {
     tokio::spawn(async move {
+        if let Some(after) = after {
+            let _ = after.await;
+        }
         let result = match commands
             .list_workspace_sessions(request.scope().workspace_filter())
             .await
