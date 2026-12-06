@@ -1,7 +1,8 @@
 # Shaman
 
-<img width="1471" height="970" alt="Screenshot 2026-12-04 at 12 52 50 am" src="https://github.com/user-attachments/assets/9e69f5d7-0c1a-48cc-9e86-84255b4bc911" />
-<img width="1462" height="862" alt="Screenshot 2026-12-04 at 12 56 12 am" src="https://github.com/user-attachments/assets/8274745f-8162-4d46-9347-ef073074e6ec" />
+| Desktop | TUI |
+| :---: | :---: |
+| ![Shaman desktop](https://github.com/user-attachments/assets/9e69f5d7-0c1a-48cc-9e86-84255b4bc911) | ![Shaman TUI](https://github.com/user-attachments/assets/8274745f-8162-4d46-9347-ef073074e6ec) |
 
 Shaman is an agent orchestrator, drawing inspiration from tools like OpenCode and T3 Code.
 
