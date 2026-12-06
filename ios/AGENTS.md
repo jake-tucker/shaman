@@ -17,7 +17,8 @@ app's shape. Everything here is built from a terminal on a Mac with Xcode 27.2; 
 | `build/` | Where the commands below put what `xcodebuild` makes; ignored by git |
 
 iOS 27.1, iPhone only, Swift 6 language mode, English only. Every iPhone turns, to either side and not upside down, and
-no device is told from another. The bundle identifier is `com.jaketucker.shaman`.
+no device is told from another. The bundle identifier is `com.jaketucker.shaman`, and the app icon is compiled directly
+from `../assets/icon/AppIcon.icon`, shared with the macOS desktop app.
 
 ## The rule that comes first
 

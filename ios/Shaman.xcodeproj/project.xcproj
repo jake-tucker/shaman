@@ -27,6 +27,7 @@
       ],
     },
     { "kind": "folder", "path": "Shaman", "target-membership": [ "Shaman" ] },
+    { "path": "../assets/icon/AppIcon.icon", "target-membership": [ "Shaman/resources" ] },
     { "kind": "folder", "path": "ShamanUITests", "target-membership": [ "ShamanUITests" ] },
     { "kind": "folder", "path": "ShamanTests", "target-membership": [ "ShamanTests" ] },
   ],
@@ -49,6 +50,7 @@
         },
       ],
       "build-settings": {
+        "ASSETCATALOG_COMPILER_APPICON_NAME": "AppIcon",
         "GENERATE_INFOPLIST_FILE": "YES",
         "INFOPLIST_KEY_CFBundleDisplayName": "Shaman",
         "INFOPLIST_KEY_LSApplicationCategoryType": "public.app-category.developer-tools",

@@ -6,10 +6,11 @@
 # Usage: scripts/app-icon.sh
 #
 # The sources:
-#   AppIcon.icon/   the macOS source, an Icon Composer file: `icon.json` (the fill and the layer) and `Assets/mark.svg`.
-#                   Its fill is written in sRGB (`extended-srgb:`, as Icon Composer writes a colour picked in sRGB), so
-#                   a Mac shows the same teal as the picture below; numbers in a `display-p3:` colour are read as P3
-#                   and shown more saturated.
+#   AppIcon.icon/   the Apple source, an Icon Composer file: `icon.json` (the fill and the layer) and `Assets/mark.svg`.
+#                   Shared with the iOS app, whose Xcode project compiles it directly; this script compiles the macOS
+#                   forms below. Its fill is written in sRGB (`extended-srgb:`, as Icon Composer writes a colour picked
+#                   in sRGB), so Apple platforms show the same teal as the picture below; numbers in a `display-p3:`
+#                   colour are read as P3 and shown more saturated.
 #   app-icon.svg    the whole picture for Windows and Linux: the mark on a flat teal rounded square.
 #
 # What it writes, and where each goes:

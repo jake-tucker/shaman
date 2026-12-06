@@ -10,6 +10,7 @@ on:
   pull_request:
     paths:
       - "ios/**"
+      - "assets/icon/AppIcon.icon/**"
       - "crates/shaman-thin-client/**"
       - "scripts/build-ios-core.sh"
       - "scripts/ios-simulator.sh"
