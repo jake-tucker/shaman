@@ -246,7 +246,7 @@ def _recorded_pid(descriptor: Path) -> Optional[int]:
     return pid if isinstance(pid, int) and not isinstance(pid, bool) and pid > 0 else None
 
 
-PROFILE_FOLDER = "5E6C858F-0E22-4760-9AFD-DB0B3BEBF9A9"
+PROFILE_FOLDER = "5E6C858F-0E22-4760-9AFE-EA3317B67173"
 LOCAL_APP_DATA_FOLDER = "F1B32785-6FBA-4FCF-9D55-7B8E7F157091"
 
 if sys.platform == "win32":

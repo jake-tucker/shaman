@@ -47,6 +47,7 @@ impl DesktopApp {
 pub(crate) struct DesktopWaits {
     pub(crate) self_exit: Duration,
     pub(crate) after_asking: Duration,
+    #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
     pub(crate) quit_script: Duration,
 }
 

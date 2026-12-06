@@ -1008,20 +1008,20 @@ async fn stop_and_hold(
 /// Points the link at `link` to the `shaman` the app at `bundle` carries, where it is a link into that bundle that no
 /// longer leads anywhere; a link that leads somewhere, or none at all, is left as it is.
 fn repair_dangling_link(link: &Path, bundle: &Path) {
-    let Ok(metadata) = std::fs::symlink_metadata(link) else {
-        return;
-    };
-    if !metadata.file_type().is_symlink() || std::fs::metadata(link).is_ok() {
-        return;
-    }
-    let Ok(target) = std::fs::read_link(link) else {
-        return;
-    };
-    if !target.starts_with(bundle) {
-        return;
-    }
     #[cfg(unix)]
     {
+        let Ok(metadata) = std::fs::symlink_metadata(link) else {
+            return;
+        };
+        if !metadata.file_type().is_symlink() || std::fs::metadata(link).is_ok() {
+            return;
+        }
+        let Ok(target) = std::fs::read_link(link) else {
+            return;
+        };
+        if !target.starts_with(bundle) {
+            return;
+        }
         let repaired = link.with_file_name(format!(".shaman.link.{}", std::process::id()));
         let _ = std::fs::remove_file(&repaired);
         let done = std::os::unix::fs::symlink(bundle.join("Contents/Helpers/shaman"), &repaired)
@@ -1033,6 +1033,10 @@ fn repair_dangling_link(link: &Path, bundle: &Path) {
                 tracing::info!("could not repair the link at {}: {error}", link.display());
             }
         }
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = (link, bundle);
     }
 }
 
