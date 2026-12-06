@@ -75,7 +75,7 @@ pub(crate) use completion::{ComposerCompletion, ComposerPills, PillKind, SkillCa
 pub(crate) use queue::QueueView;
 
 /// What the composer says while it is empty.
-pub(crate) const PLACEHOLDER: &str = "Write a prompt";
+pub(crate) const PLACEHOLDER: &str = "Type a prompt, run a /command, use a $skill";
 
 /// What the composer's button says: what Return does, sending, steering the Turn at work or queueing for it where its
 /// Provider takes no steer, or stopping what works.
