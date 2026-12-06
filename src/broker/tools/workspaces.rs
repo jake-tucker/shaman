@@ -92,7 +92,7 @@ macro_rules! list_workspaces_description {
     ) => {
         concat!(
             "List the Workspaces this Shaman server knows — the Repositories and \
-             directories the user works in — so you ",
+             directories the user works in (which users often call \"projects\") — so you ",
             $purpose,
             ", as compact rows: first those the user's Sessions work in, most \
              recently worked in first, then those Shaman knows though no Session \

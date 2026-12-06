@@ -185,8 +185,8 @@ fn delegation_note(
              as a new message that wakes you if your turn has ended, so once you are only waiting \
              on Subagents, end your turn rather than calling {wait_subagents}. Your own tools for \
              spawning Subagents remain available, and Shaman never re-routes them. Call \
-             {list_workspaces} to learn where the user's other work lives: the Workspaces they \
-             work in on this machine, each with what it is for."
+             {list_workspaces} to learn where the user's other work lives: the Workspaces on this \
+             machine (often called \"projects\"), each with what it is for."
         ),
         NativeSubagents::Unreported => format!(
             "Shaman, the app hosting this session, offers you Tools of its own through its Broker: \
@@ -197,7 +197,8 @@ fn delegation_note(
              chosen. A Subagent's settling reaches you as a new message that wakes you if your turn \
              has ended, so once you are only waiting on Subagents, end your turn rather than \
              calling {wait_subagents}. Call {list_workspaces} to learn where the user's other work \
-             lives: the Workspaces they work in on this machine, each with what it is for."
+             lives: the Workspaces on this machine (often called \"projects\"), each with what it \
+             is for."
         ),
     }
 }
@@ -597,21 +598,24 @@ mod tests {
     #[test]
     fn every_agent_is_told_in_one_sentence_what_list_workspaces_is_for() {
         for role in [BrokerProfile::CONFINED, BrokerProfile::SIDEKICK] {
-            let note = note_for(
-                role,
-                &MemoryIndex::default(),
-                &[],
-                OwnSession::Moves,
-                NativeSubagents::Reported,
-                claude_named,
-            );
-            assert!(
-                note.contains(
-                    " Call mcp__shaman__list_workspaces to learn where the user's other work lives: \
-                     the Workspaces they work in on this machine, each with what it is for."
-                ),
-                "{role:?} is told what list_workspaces is for: {note}"
-            );
+            for native_subagents in [NativeSubagents::Reported, NativeSubagents::Unreported] {
+                let note = note_for(
+                    role,
+                    &MemoryIndex::default(),
+                    &[],
+                    OwnSession::Moves,
+                    native_subagents,
+                    claude_named,
+                );
+                assert!(
+                    note.contains(
+                        " Call mcp__shaman__list_workspaces to learn where the user's other work \
+                         lives: the Workspaces on this machine (often called \"projects\"), each \
+                         with what it is for."
+                    ),
+                    "{role:?} ({native_subagents:?}) is told what list_workspaces is for: {note}"
+                );
+            }
         }
     }
 

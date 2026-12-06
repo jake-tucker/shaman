@@ -77,7 +77,7 @@ watches or its own subagents wake it into, until nothing of it still runs, so \
 once you have nothing left to do but wait on one, end your turn. Call \
 wait_subagents only when you must have a subagent's result before your turn ends. \
 Call list_workspaces to learn where the user's other work lives: the workspaces \
-they work in, each with what it is for. Call move_session to change where a \
+they work in (often called \"projects\"), each with what it is for. Call move_session to change where a \
 session works; its description says which sessions and directories you reach.";
 
 type Transport = StreamableHttpService<BrokerServer, NeverSessionManager>;

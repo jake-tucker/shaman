@@ -3055,6 +3055,7 @@ mod tests {
         }
         assert!(
             agents.contains("Takes no arguments")
+                && agents.contains("\"projects\"")
                 && agents.contains("the Sidekick Workspace, is among them"),
             "{agents}"
         );
