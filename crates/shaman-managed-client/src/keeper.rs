@@ -54,6 +54,20 @@ const MAX_LAUNCH_BACKOFF: Duration = Duration::from_secs(60);
 /// How many consecutive looks must find the election free before a launch.
 const FREE_LOOKS_BEFORE_LAUNCH: u32 = 2;
 
+/// Dedicated exit status returned by `shaman __wsl-keep` when the Channel's
+/// `last_stop` records a `Manual stop` (ADR-0104), allowing the Windows
+/// supervisor to distinguish an intentional `Manual stop` (`ManuallyStopped`)
+/// from an abrupt VM/distro termination (`ExternallyStopped`).
+pub const WSL_KEEP_MANUAL_STOP_EXIT_CODE: u8 = 42;
+
+/// Why [`keep_wsl_server`] ended cleanly.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum WslKeepOutcome {
+    /// A `Manual stop` was recorded in `last_stop`, so the keepalive anchor
+    /// releases `wsl.exe` and lets WSL2 idle out naturally.
+    ManuallyStopped,
+}
+
 /// How a Keeper paces itself; injectable so a test need not wait out the default.
 #[derive(Clone, Copy, Debug)]
 pub struct KeeperTimings {
@@ -109,6 +123,9 @@ impl Look {
 enum Finding {
     /// Nothing to do.
     Nothing,
+    /// A Manual stop was recorded since the stop this Keeper followed, and no
+    /// Server holds the election anymore.
+    ManuallyStopped(Uuid),
     /// The Server crashed. Launch one following this stop.
     Crashed(LastStop),
 }
@@ -152,9 +169,9 @@ impl Keeping {
             }
             return Finding::Nothing;
         }
-        if followed.superseded_by(now).is_some() {
+        if let Some(stopped) = followed.superseded_by(now) {
             self.free_looks = 0;
-            return Finding::Nothing;
+            return Finding::ManuallyStopped(stopped);
         }
         self.free_looks += 1;
         if self.free_looks < FREE_LOOKS_BEFORE_LAUNCH {
@@ -219,6 +236,87 @@ pub async fn keep_server(
             tracing::warn!("could not launch the channel's server: {error:#}");
         }
         next_launch = now + backoff.next();
+    }
+}
+
+/// Keeps `config`'s Channel's Server running as a WSL2 keepalive anchor
+/// (`shaman __wsl-keep`, ADR-0104):
+///
+/// - Adopts an already-running detached Linux Server seamlessly, or launches
+///   one via `config.server_executable` (the stable recorded path on disk).
+/// - Survives `shaman update` (`ShutdownReason::Replacement`, ADR-0100) and
+///   `Restart` without racing `server.lock`.
+/// - Restarts a crashed Server after two consecutive free looks by exec'ing
+///   `config.server_executable`.
+/// - Exits cleanly with [`WslKeepOutcome::ManuallyStopped`] when `last_stop`
+///   records a `Manual stop`, releasing the `wsl.exe` anchor so WSL2 can idle
+///   out naturally.
+pub async fn keep_wsl_server(
+    config: &ManagedClientConfig,
+    timings: KeeperTimings,
+) -> Result<WslKeepOutcome> {
+    let baseline = launcher::StopBaseline::read(config);
+    let mut startup = tokio::time::Instant::now() + config.startup_timeout;
+    match launcher::ensure_server(config, &mut startup, baseline, &|_| {}).await {
+        Ok(registration) => tracing::info!(
+            instance_id = %registration.health.instance_id,
+            "anchoring the WSL2 channel's server"
+        ),
+        Err(error)
+            if error
+                .chain()
+                .any(|cause| cause.is::<launcher::StoppedDuringLaunch>()) =>
+        {
+            tracing::info!("the WSL2 channel's server was stopped manually during startup");
+            return Ok(WslKeepOutcome::ManuallyStopped);
+        }
+        Err(error) => {
+            if baseline.stopped_since(config).is_some() {
+                tracing::info!("the WSL2 channel's server was stopped manually during startup");
+                return Ok(WslKeepOutcome::ManuallyStopped);
+            }
+            tracing::warn!("the WSL2 channel's server did not start: {error:#}");
+        }
+    }
+
+    let mut keeping = Keeping::new(baseline.followed());
+    let mut backoff = RecoveryBackoff::new(timings.look_interval, timings.max_launch_backoff);
+    let mut next_launch = Instant::now();
+    let mut held_since: Option<Instant> = None;
+    loop {
+        tokio::time::sleep(timings.look_interval).await;
+        let look = Look::take(config);
+        let now = Instant::now();
+        if look.held == Some(true) {
+            let since = *held_since.get_or_insert(now);
+            if now.duration_since(since) >= timings.max_launch_backoff {
+                backoff.reset();
+            }
+        } else {
+            held_since = None;
+        }
+        match keeping.look(look) {
+            Finding::Nothing => continue,
+            Finding::ManuallyStopped(instance_id) => {
+                tracing::info!(
+                    %instance_id,
+                    "the WSL2 channel's server was stopped manually; releasing keepalive anchor"
+                );
+                return Ok(WslKeepOutcome::ManuallyStopped);
+            }
+            Finding::Crashed(followed) => {
+                if now < next_launch {
+                    continue;
+                }
+                tracing::warn!(
+                    "the WSL2 channel's server is gone with no manual stop recorded: launching one"
+                );
+                if let Err(error) = launcher::spawn_detached(config, Some(followed), &[]) {
+                    tracing::warn!("could not launch the WSL2 channel's server: {error:#}");
+                }
+                next_launch = now + backoff.next();
+            }
+        }
     }
 }
 
@@ -300,7 +398,10 @@ mod tests {
         let mut keeping = Keeping::new(Some(none()));
         assert_eq!(keeping.look(held(none(), STOPPED)), Finding::Nothing);
         for _ in 0..5 {
-            assert_eq!(keeping.look(free(stop(STOPPED))), Finding::Nothing);
+            assert_eq!(
+                keeping.look(free(stop(STOPPED))),
+                Finding::ManuallyStopped(STOPPED)
+            );
         }
     }
 
@@ -318,7 +419,10 @@ mod tests {
         };
         assert_eq!(keeping.look(descriptor_removed), Finding::Nothing);
         for _ in 0..5 {
-            assert_eq!(keeping.look(free(stop(STOPPED))), Finding::Nothing);
+            assert_eq!(
+                keeping.look(free(stop(STOPPED))),
+                Finding::ManuallyStopped(STOPPED)
+            );
         }
     }
 
@@ -327,7 +431,10 @@ mod tests {
     #[test]
     fn a_server_started_after_a_stop_is_kept_like_any_other() {
         let mut keeping = Keeping::new(Some(none()));
-        assert_eq!(keeping.look(free(stop(STOPPED))), Finding::Nothing);
+        assert_eq!(
+            keeping.look(free(stop(STOPPED))),
+            Finding::ManuallyStopped(STOPPED)
+        );
         assert_eq!(keeping.look(held(stop(STOPPED), LATER)), Finding::Nothing);
 
         assert_eq!(keeping.look(free(stop(STOPPED))), Finding::Nothing);
@@ -338,7 +445,10 @@ mod tests {
 
         assert_eq!(keeping.look(held(stop(STOPPED), LATER)), Finding::Nothing);
         for _ in 0..5 {
-            assert_eq!(keeping.look(free(stop(LATER))), Finding::Nothing);
+            assert_eq!(
+                keeping.look(free(stop(LATER))),
+                Finding::ManuallyStopped(LATER)
+            );
         }
     }
 

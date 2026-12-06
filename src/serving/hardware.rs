@@ -232,7 +232,7 @@ impl HardwareCause {
     pub(crate) fn remediation(&self) -> &'static str {
         match self {
             Self::NoBackend => "Keep this server's identity in software instead.",
-            Self::NoHardware(_) => NO_HARDWARE_HINT,
+            Self::NoHardware(_) => no_hardware_hint(),
             Self::TpmBusy => "Try again shortly.",
             Self::LinuxTpmPermissionDenied => {
                 "Run `sudo usermod -aG tss \"$USER\"` to add this user to the tss group, log in \
@@ -269,11 +269,38 @@ const NO_HARDWARE_HINT: &str = "A Mac with Apple silicon has a Secure Enclave; a
 #[cfg(windows)]
 const NO_HARDWARE_HINT: &str = "Turn on TPM 2.0 in the firmware settings, or give this virtual \
                                 machine one, and try again.";
-#[cfg(target_os = "linux")]
-const NO_HARDWARE_HINT: &str = "Turn on TPM 2.0 in the firmware settings, or give this virtual \
-                                machine or container a TPM at /dev/tpmrm0, and try again.";
+#[cfg(any(target_os = "linux", test))]
+const LINUX_NO_HARDWARE_HINT: &str = "Turn on TPM 2.0 in the firmware settings, or give this \
+                                      virtual machine or container a TPM at /dev/tpmrm0, and try \
+                                      again.";
+#[cfg(any(target_os = "linux", test))]
+const WSL2_NO_HARDWARE_HINT: &str = "WSL2 does not expose a TPM to Linux distros. Keep this \
+                                     server's identity in software instead.";
 #[cfg(not(any(target_os = "macos", windows, target_os = "linux")))]
 const NO_HARDWARE_HINT: &str = "Shaman keeps keys in hardware only on macOS, Windows and Linux.";
+
+/// The Linux `NoHardware` remediation hint for `in_wsl`: explains that WSL2
+/// does not expose a TPM to Linux distros when running inside WSL2, and keeps
+/// the firmware / `/dev/tpmrm0` guidance on native Linux.
+#[cfg(any(target_os = "linux", test))]
+pub(crate) fn linux_no_hardware_hint(in_wsl: bool) -> &'static str {
+    if in_wsl {
+        WSL2_NO_HARDWARE_HINT
+    } else {
+        LINUX_NO_HARDWARE_HINT
+    }
+}
+
+fn no_hardware_hint() -> &'static str {
+    #[cfg(target_os = "linux")]
+    {
+        linux_no_hardware_hint(crate::pairing::running_in_wsl())
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        NO_HARDWARE_HINT
+    }
+}
 
 /// This platform's hardware, as its user knows it.
 pub(crate) fn platform_hardware() -> &'static str {
@@ -1038,6 +1065,20 @@ mod tests {
                 .remediation()
                 .contains("security unlock-keychain")
         );
+        let native_hint = linux_no_hardware_hint(false);
+        assert!(native_hint.contains("firmware settings"), "{native_hint}");
+        assert!(native_hint.contains("/dev/tpmrm0"), "{native_hint}");
+        assert!(!native_hint.contains("WSL2"), "{native_hint}");
+        assert_lowercase_domain_terms(native_hint);
+
+        let wsl_hint = linux_no_hardware_hint(true);
+        assert!(
+            wsl_hint.contains("WSL2 does not expose a TPM to Linux distros"),
+            "{wsl_hint}"
+        );
+        assert!(!wsl_hint.contains("firmware settings"), "{wsl_hint}");
+        assert!(wsl_hint.ends_with('.'), "{wsl_hint}");
+        assert_lowercase_domain_terms(wsl_hint);
         for reason in [
             PermanentLossReason::MacosChipRefusal,
             PermanentLossReason::LinuxTpmIntegrity,

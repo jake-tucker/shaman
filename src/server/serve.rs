@@ -18,9 +18,10 @@ use super::{
 use crate::{
     pairing::relay::relay_address,
     protocol::{
-        InviteOfferAnswer, InviteRelays, IssueInviteRequest, ListenerState, OfferInviteRequest,
-        OfferedInvite, Relay, RelayState, ServingChange, ServingPreparation, ServingSettings,
-        ServingStanding, SessionErrorCode, SettingMutation, SettingsSnapshot, Way, WayLeftOut,
+        EnableWslServingRequest, EnableWslServingResponse, InviteOfferAnswer, InviteRelays,
+        IssueInviteRequest, ListenerState, OfferInviteRequest, OfferedInvite, Relay, RelayState,
+        ServingChange, ServingPreparation, ServingSettings, ServingStanding, SessionErrorCode,
+        SettingMutation, SettingsSnapshot, Way, WayLeftOut,
     },
     relay_said::RelayWithheld,
     relays::failure_status,
@@ -30,6 +31,7 @@ pub(super) fn routes() -> crate::route_table::Routes<AppState> {
     crate::route_table::Routes::new()
         .get("/v1/pairing/serving", serving_standing)
         .post("/v1/pairing/serving", prepare_serving)
+        .post("/v1/pairing/serving/wsl", enable_wsl_serving)
         .post("/v1/pairing/invites/offered", offer_invite)
 }
 
@@ -65,7 +67,11 @@ async fn turn_serving_on(state: &AppState) -> Result<Prepared, Response> {
         *state.serving.listener().borrow(),
         ListenerState::Failed { .. }
     );
-    if enabled && !failed {
+    let wsl_failed = matches!(
+        *state.serving.wsl_listener().borrow(),
+        crate::serving::WslListenerState::Failed { .. }
+    );
+    if enabled && !failed && !wsl_failed && state.serving.is_serving() {
         return Ok(Prepared {
             change: None,
             settings: None,
@@ -132,6 +138,101 @@ async fn prepare_serving(State(state): State<AppState>, headers: HeaderMap) -> R
         .into_response(),
         Err(error) => listener_failed(format!("could not find this machine's addresses: {error}")),
     }
+}
+
+/// Enables host-only WSL serving in channel-local `data_dir` state and turns
+/// Serving on where it is off (ADR-0103). When `request.host_only` is set and
+/// Serving was off, disables `serving.listener` before turning `serving.enabled`
+/// on so no TCP/LAN socket is ever opened, leaving `serving.relays` untouched.
+async fn enable_wsl_serving(State(state): State<AppState>, request: Request) -> Response {
+    let request = match decode_session_command::<EnableWslServingRequest>(
+        &state,
+        request,
+        "WSL serving enable",
+    )
+    .await
+    {
+        Ok(request) => request,
+        Err(response) => return response,
+    };
+    let env_distro = std::env::var("WSL_DISTRO_NAME")
+        .ok()
+        .map(|value| value.trim().to_owned())
+        .filter(|value| !value.is_empty());
+    let requested_distro = request
+        .distro
+        .as_deref()
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+        .map(str::to_owned);
+    let scope = if let Some(distro) = requested_distro.as_deref() {
+        crate::serving::WslPortScope::WslDistro {
+            distro,
+            channel: &state.channel,
+        }
+    } else if cfg!(windows) {
+        crate::serving::WslPortScope::WindowsHost {
+            channel: &state.channel,
+        }
+    } else if let Some(distro) = env_distro.as_deref() {
+        crate::serving::WslPortScope::WslDistro {
+            distro,
+            channel: &state.channel,
+        }
+    } else {
+        return session_error_response(
+            StatusCode::BAD_REQUEST,
+            SessionErrorCode::InvalidCommand,
+            "WSL distro name is required to allocate a WSL2 vsock port".to_owned(),
+        );
+    };
+
+    let current_serving = state.settings.borrow().settings.serving.clone();
+    // Pin `serving.listener = false` BEFORE turning `serving.enabled = true`
+    // so a fresh WSL2 setup never transiently binds a LAN TCP port.
+    if request.host_only
+        && !current_serving.enabled
+        && current_serving.listener
+        && let Err(error) = state
+            .operations
+            .change_setting(SettingMutation::ServingListener { value: Some(false) })
+            .await
+    {
+        return settings_mutation_response(&error);
+    }
+
+    let port = match state.serving.enable_wsl_serving(scope).await {
+        Ok(port) => port,
+        Err(error) => return listener_failed(format!("could not enable WSL serving: {error:#}")),
+    };
+
+    let prepared = match turn_serving_on(&state).await {
+        Ok(prepared) => prepared,
+        Err(response) => return response,
+    };
+    if let Some(not_adopted) = prepared.not_adopted {
+        return super::error_response(
+            StatusCode::CONFLICT,
+            crate::protocol::SessionError {
+                code: SessionErrorCode::ServingListenerFailed,
+                message: not_adopted.detail(),
+                unreachable: None,
+                identity_problem: not_adopted
+                    .identity_problem()
+                    .map(|problem| state.identity.for_own_clients(Box::new(problem))),
+            },
+        );
+    }
+    if let crate::serving::WslListenerState::Failed { reason, .. } =
+        state.serving.wsl_listener().borrow().clone()
+    {
+        return listener_failed(reason);
+    }
+    Json(EnableWslServingResponse {
+        port,
+        wsl_way: state.serving.wsl_way(),
+    })
+    .into_response()
 }
 
 fn listener_failed(detail: String) -> Response {

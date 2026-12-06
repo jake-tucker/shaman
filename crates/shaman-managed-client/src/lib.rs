@@ -54,7 +54,9 @@ pub mod update_leftovers;
 
 pub use administration::Administration;
 pub use handover::{LaunchedServer, ReplacementStop, ask_replacement_stop, launch_server};
-pub use keeper::{KeeperTimings, keep_server};
+pub use keeper::{
+    KeeperTimings, WSL_KEEP_MANUAL_STOP_EXIT_CODE, WslKeepOutcome, keep_server, keep_wsl_server,
+};
 #[doc(hidden)]
 pub use launcher::launch_detached;
 pub use launcher::{ConnectStage, RestartStage, StartupError, StartupFailure, StoppedDuringLaunch};
@@ -690,6 +692,15 @@ impl ManagedClient {
     /// where it was off, or asked for again where it could not start.
     pub async fn prepare_serving(&self) -> Result<crate::protocol::ServingPreparation> {
         self.administration().prepare_serving().await
+    }
+
+    /// Enables host-only WSL serving on the Client's own Server without
+    /// enabling LAN or Relays.
+    pub async fn enable_wsl_serving(
+        &self,
+        request: crate::protocol::EnableWslServingRequest,
+    ) -> Result<crate::protocol::EnableWslServingResponse> {
+        self.administration().enable_wsl_serving(request).await
     }
 
     /// Whether the Client's own Server is Serving, changing nothing.

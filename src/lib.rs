@@ -41,6 +41,7 @@ mod terminal;
 mod theme;
 pub mod tui;
 pub mod updater;
+pub mod wsl_helpers;
 
 pub use runtime::{IdentityStoreChoice, LastStop, RuntimeConfig};
 pub use shaman_managed_client::{self as managed_client, build_identity};

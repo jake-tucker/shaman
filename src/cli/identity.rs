@@ -504,7 +504,7 @@ pub(super) fn say_identity_problem(problem: &IdentityKeyProblem, err: &mut dyn W
 
 /// Says why a command failed where the Server's refusal says why in kind
 /// that its identity key could not be got, answering whether it did.
-pub(super) fn said_identity_refusal(error: &anyhow::Error, err: &mut dyn Write) -> bool {
+pub(crate) fn said_identity_refusal(error: &anyhow::Error, err: &mut dyn Write) -> bool {
     let Some(problem) = error
         .downcast_ref::<SessionError>()
         .and_then(|refusal| refusal.identity_problem.as_deref())

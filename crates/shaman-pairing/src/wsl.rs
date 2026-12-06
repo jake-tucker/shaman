@@ -146,6 +146,19 @@ pub fn is_wsl() -> bool {
     )
 }
 
+/// Whether this process is running inside WSL on Linux (`false` on every other
+/// operating system).
+pub fn running_in_wsl() -> bool {
+    #[cfg(target_os = "linux")]
+    {
+        is_wsl()
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        false
+    }
+}
+
 /// Future returned by [`WslListener::accept`].
 pub type WslAccept<'a> = Pin<Box<dyn Future<Output = io::Result<Box<dyn ByteStream>>> + Send + 'a>>;
 

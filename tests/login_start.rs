@@ -1158,3 +1158,58 @@ async fn a_stop_ends_a_crash_loop() {
         "the stop did not end the crash loop"
     );
 }
+
+/// Inside WSL2, `shaman server install` refuses with actionable guidance
+/// pointing to Windows-side login start + WSL integration without creating a
+/// systemd unit, while `shaman server uninstall` still removes any pre-existing
+/// unit.
+#[cfg(target_os = "linux")]
+#[tokio::test]
+async fn wsl2_refuses_server_install_and_still_allows_uninstall() {
+    let machine = Machine::new();
+    let channel = "wsl2-login-start";
+    let unit_path = machine
+        .config_home()
+        .join("systemd/user")
+        .join(format!("shaman-server-{channel}.service"));
+
+    let mut install_cmd = machine.server_cli(channel, &["install"]);
+    install_cmd.env("WSL_DISTRO_NAME", "Ubuntu-24.04");
+    let install_out = timeout(PROGRESS_DEADLINE * 2, install_cmd.output())
+        .await
+        .expect("install settles")
+        .expect("run install");
+    assert!(
+        !install_out.status.success(),
+        "shaman server install must refuse inside WSL2"
+    );
+    let stderr = String::from_utf8_lossy(&install_out.stderr);
+    assert!(stderr.contains("WSL2"), "{stderr}");
+    assert!(stderr.contains("systemd --user"), "{stderr}");
+    assert!(stderr.contains("Windows login"), "{stderr}");
+    assert!(stderr.contains("shaman server install"), "{stderr}");
+    assert!(
+        !unit_path.exists(),
+        "refused WSL2 install must not write a systemd unit"
+    );
+
+    // Pre-create a unit file as if an older build had registered one; uninstall
+    // must still succeed inside WSL2 and remove it.
+    std::fs::create_dir_all(unit_path.parent().unwrap()).expect("create systemd user dir");
+    std::fs::write(&unit_path, "[Unit]\nDescription=old\n").expect("write pre-existing unit");
+    let mut uninstall_cmd = machine.server_cli(channel, &["uninstall"]);
+    uninstall_cmd.env("WSL_DISTRO_NAME", "Ubuntu-24.04");
+    let uninstall_out = timeout(PROGRESS_DEADLINE * 2, uninstall_cmd.output())
+        .await
+        .expect("uninstall settles")
+        .expect("run uninstall");
+    assert!(
+        uninstall_out.status.success(),
+        "shaman server uninstall must still work inside WSL2: {}",
+        String::from_utf8_lossy(&uninstall_out.stderr)
+    );
+    assert!(
+        !unit_path.exists(),
+        "uninstall inside WSL2 must remove the pre-existing unit"
+    );
+}

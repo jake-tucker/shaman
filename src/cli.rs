@@ -14,6 +14,7 @@ mod update;
 use std::io::{IsTerminal as _, Write};
 
 mod identity;
+pub(crate) use identity::said_identity_refusal;
 pub use identity::{IdentityCommand, SoftwareTier, identity, identity_line};
 
 use anyhow::Result;

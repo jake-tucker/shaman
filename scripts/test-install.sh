@@ -181,7 +181,8 @@ for ver in 0.1.0 0.2.0 0.3.0; do
   make_fake_shaman "$bin_dir/shaman" "$ver"
   make_fake_app "$bin_dir/shaman-desktop" "$ver"
 
-  build_bare_archive "$tag" "$LINUX_TARGET" "$bin_dir/shaman" "$FIXTURES/$tag"
+  build_bare_archive "$tag" "x86_64-unknown-linux-gnu" "$bin_dir/shaman" "$FIXTURES/$tag"
+  build_bare_archive "$tag" "aarch64-unknown-linux-gnu" "$bin_dir/shaman" "$FIXTURES/$tag"
   if [ "$HOST_OS" = Darwin ]; then
     build_bare_archive "$tag" "$HOST_TARGET" "$bin_dir/shaman" "$FIXTURES/$tag"
   fi
@@ -392,6 +393,36 @@ EOF
 printf 'ldd (Ubuntu GLIBC 2.39) 2.39\n'
 EOF
   chmod 755 "$stub_dir/uname" "$stub_dir/ldd"
+}
+
+# Creates uname/getconf/ldd stubs for testing Linux arch and libc preflight on any host.
+make_linux_preflight_stubs() {
+  local stub_dir=$1 arch=$2 getconf_out=$3 ldd_out=$4
+  mkdir -p "$stub_dir"
+  cat > "$stub_dir/uname" <<EOF
+#!/usr/bin/env bash
+case "\${1:-}" in
+  -s) printf 'Linux\n' ;;
+  -m) printf '%s\n' '$arch' ;;
+  *) printf 'Linux\n' ;;
+esac
+EOF
+  if [ "$getconf_out" = "__FAIL__" ]; then
+    cat > "$stub_dir/getconf" <<'EOF'
+#!/usr/bin/env bash
+exit 1
+EOF
+  else
+    cat > "$stub_dir/getconf" <<EOF
+#!/usr/bin/env bash
+printf '%s\n' '$getconf_out'
+EOF
+  fi
+  cat > "$stub_dir/ldd" <<EOF
+#!/usr/bin/env bash
+printf '%b\n' '$ldd_out'
+EOF
+  chmod 755 "$stub_dir/uname" "$stub_dir/getconf" "$stub_dir/ldd"
 }
 
 is_desktop_installed_for_case() {
@@ -1075,6 +1106,101 @@ if [ "$HOST_OS" = Linux ]; then
   assert_eq "server-stop:app-already-gone" "$(cat "$EVENT_LOG")" "Linux quits app BEFORE stopping Server"
   pass "Linux upgrade under running window + Server quits app first, stops Server, upgrades, and says to open again"
 fi
+
+# ---------------------------------------------------------------------------
+# 4. Linux arch, glibc floor, and musl/Alpine preflight tests (before download)
+# ---------------------------------------------------------------------------
+
+assert_preflight_refuses() {
+  local name=$1 arch=$2 getconf_out=$3 ldd_out=$4 expected_a=$5 expected_b=$6
+  local c stub_dir curl_marker out
+  c=$(new_case "preflight-$name")
+  stub_dir="$c/stubs"
+  curl_marker="$c/curl-was-called"
+  make_linux_preflight_stubs "$stub_dir" "$arch" "$getconf_out" "$ldd_out"
+  cat > "$stub_dir/curl" <<EOF
+#!/usr/bin/env bash
+touch '$curl_marker'
+exit 99
+EOF
+  chmod 755 "$stub_dir/curl"
+
+  if out=$(
+    HOME="$c/home" \
+    PATH="$stub_dir:$c/bin:$PATH" \
+    SHAMAN_RELEASES_URL="http://127.0.0.1:1/never-called" \
+    SHAMAN_INSTALL_DIR="$c/bin" \
+    XDG_DATA_HOME="$c/xdg" \
+    SHAMAN_VERSION=v0.1.0 \
+    SHAMAN_DESKTOP=0 \
+    run_no_tty
+  ); then
+    fail_test "preflight ($name) must fail"
+  else
+    assert_contains "$out" "$expected_a" "preflight ($name) names $expected_a"
+    assert_contains "$out" "$expected_b" "preflight ($name) names $expected_b"
+    if [ -e "$curl_marker" ]; then
+      fail_test "preflight ($name) must refuse BEFORE calling curl"
+    else
+      pass "preflight ($name) refuses before downloading"
+    fi
+  fi
+}
+
+# 4a. x86_64 glibc < 2.34 (getconf and ldd fallback)
+assert_preflight_refuses "x86_64-glibc-2.31" "x86_64" "glibc 2.31" "ldd (Ubuntu GLIBC 2.31-0ubuntu9.16) 2.31" "glibc 2.31" "glibc >= 2.34"
+assert_preflight_refuses "x86_64-glibc-2.33-ldd" "x86_64" "__FAIL__" "ldd (GNU libc) 2.33" "glibc 2.33" "Ubuntu 22.04+"
+
+# 4b. aarch64 glibc < 2.39 (including 2.35 which passes x86_64 but fails aarch64!)
+assert_preflight_refuses "aarch64-glibc-2.35" "aarch64" "glibc 2.35" "ldd (Ubuntu GLIBC 2.35-0ubuntu3.8) 2.35" "glibc 2.35" "glibc >= 2.39"
+assert_preflight_refuses "aarch64-glibc-2.38-ldd" "aarch64" "__FAIL__" "ldd (GNU libc) 2.38" "glibc 2.38" "Ubuntu 24.04+"
+
+# 4c. musl / Alpine on x86_64 and aarch64
+assert_preflight_refuses "musl-alpine-x86_64" "x86_64" "__FAIL__" 'musl libc (x86_64)\nVersion 1.2.5' "musl 1.2.5" "glibc >= 2.34"
+assert_preflight_refuses "musl-alpine-aarch64" "aarch64" "__FAIL__" 'musl libc (aarch64)\nVersion 1.2.5' "musl 1.2.5" "glibc >= 2.39"
+
+# 4d. Unsupported Linux architecture
+assert_preflight_refuses "unsupported-arch" "armv7l" "glibc 2.39" "ldd (GNU libc) 2.39" "armv7l Linux is not supported" "glibc >= 2.34"
+
+# 4e. Exact floors are accepted (x86_64 glibc 2.34 via getconf, x86_64 glibc 2.35 via ldd fallback, aarch64 glibc 2.39)
+c=$(new_case preflight-x86_64-2.34-ok)
+make_linux_preflight_stubs "$c/stubs" "x86_64" "glibc 2.34" "ldd (GNU libc) 2.34"
+HOME="$c/home" \
+  PATH="$c/stubs:$c/bin:$PATH" \
+  SHAMAN_RELEASES_URL="$RELEASES_URL" \
+  SHAMAN_INSTALL_DIR="$c/bin" \
+  XDG_DATA_HOME="$c/xdg" \
+  SHAMAN_VERSION=v0.1.0 \
+  SHAMAN_DESKTOP=0 \
+  run_no_tty > /dev/null
+assert_eq "shaman 0.1.0" "$("$c/bin/shaman" --version)" "x86_64 glibc 2.34 floor installs cleanly"
+pass "preflight accepts x86_64 glibc 2.34 floor"
+
+c=$(new_case preflight-x86_64-2.35-ldd-ok)
+make_linux_preflight_stubs "$c/stubs" "x86_64" "__FAIL__" "ldd (Ubuntu GLIBC 2.35-0ubuntu3.8) 2.35"
+HOME="$c/home" \
+  PATH="$c/stubs:$c/bin:$PATH" \
+  SHAMAN_RELEASES_URL="$RELEASES_URL" \
+  SHAMAN_INSTALL_DIR="$c/bin" \
+  XDG_DATA_HOME="$c/xdg" \
+  SHAMAN_VERSION=v0.1.0 \
+  SHAMAN_DESKTOP=0 \
+  run_no_tty > /dev/null
+assert_eq "shaman 0.1.0" "$("$c/bin/shaman" --version)" "x86_64 glibc 2.35 via ldd fallback installs cleanly"
+pass "preflight accepts x86_64 glibc 2.35 via ldd fallback when getconf is unavailable"
+
+c=$(new_case preflight-aarch64-2.39-ok)
+make_linux_preflight_stubs "$c/stubs" "aarch64" "glibc 2.39" "ldd (Ubuntu GLIBC 2.39-0ubuntu8.3) 2.39"
+HOME="$c/home" \
+  PATH="$c/stubs:$c/bin:$PATH" \
+  SHAMAN_RELEASES_URL="$RELEASES_URL" \
+  SHAMAN_INSTALL_DIR="$c/bin" \
+  XDG_DATA_HOME="$c/xdg" \
+  SHAMAN_VERSION=v0.1.0 \
+  SHAMAN_DESKTOP=0 \
+  run_no_tty > /dev/null
+assert_eq "shaman 0.1.0" "$("$c/bin/shaman" --version)" "aarch64 glibc 2.39 floor installs cleanly"
+pass "preflight accepts aarch64 glibc 2.39 floor"
 
 printf '\nSummary: %d passed, %d failed\n' "$PASS" "$FAIL"
 [ "$FAIL" -eq 0 ]

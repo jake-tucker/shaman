@@ -1541,11 +1541,19 @@ mod tests {
         // probe == false -> None
         let unprobed = admin.status(false).await.unwrap();
         assert_eq!(unprobed.strongest_software_tier, None);
-        // probe == true -> System
+        // probe == true -> System, without creating or mutating server-identity-policy.json.
         let probed = admin.status(true).await.unwrap();
         assert_eq!(
             probed.strongest_software_tier,
             Some(protocol::SoftwareFallbackTier::System)
+        );
+        assert!(
+            !fixture.path().join("server-identity-policy.json").exists(),
+            "probing strongest_software_tier must not write server-identity-policy.json"
+        );
+        assert!(
+            !fixture.path().join("server-identity.json").exists(),
+            "probing strongest_software_tier must not create an identity key"
         );
 
         // Case 2: debug / non-release build -> None even with probe == true.

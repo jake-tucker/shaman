@@ -63,3 +63,6 @@ mod transcript_perf;
 
 #[path = "tui_rendering/main.rs"]
 mod tui_rendering;
+
+#[path = "wsl_helpers.rs"]
+mod wsl_helpers;

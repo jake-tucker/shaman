@@ -13,6 +13,7 @@ use shaman::{
     },
     server::{self, ServerConfig},
     tui,
+    wsl_helpers::{self, WslKeepArguments},
 };
 
 // Keep the marker in allocated storage so stripping debug information preserves
@@ -117,6 +118,18 @@ enum CliCommand {
     /// its endpoint and token in its environment.
     #[command(name = shaman::broker_stdio::COMMAND, hide = true)]
     BrokerStdio,
+    /// Prints build, protocol, and ADR-0099 update-eligibility metadata as JSON without starting a Server.
+    #[command(name = wsl_helpers::BUILD_INFO_COMMAND, hide = true)]
+    BuildInfo,
+    /// Long-lived WSL2 keepalive anchor launched under hidden `wsl.exe` on Windows (ADR-0104).
+    #[command(name = wsl_helpers::WSL_KEEP_COMMAND, hide = true)]
+    WslKeep(WslKeepArguments),
+    /// Stdin-only internal helper enabling host-only WSL serving and issuing a WSL-only Invite (ADR-0008).
+    #[command(name = wsl_helpers::WSL_ENABLE_SERVING_COMMAND, hide = true)]
+    WslEnableServing,
+    /// Stdin-only internal helper redeeming a Windows WSL-only Invite for pair-back (ADR-0008).
+    #[command(name = wsl_helpers::WSL_REDEEM_COMMAND, hide = true)]
+    WslRedeem,
 }
 
 #[derive(Debug, Subcommand)]
@@ -175,6 +188,16 @@ async fn main() -> Result<ExitCode> {
     let finished: Result<()> = match parse_cli().command {
         // These alone say how they exit.
         Some(CliCommand::BrokerStdio) => return Ok(shaman::broker_stdio::run().await),
+        Some(CliCommand::BuildInfo) => return Ok(wsl_helpers::run_build_info()),
+        Some(CliCommand::WslKeep(arguments)) => {
+            return Ok(wsl_helpers::run_wsl_keep(default_client_config()?, arguments).await);
+        }
+        Some(CliCommand::WslEnableServing) => {
+            return Ok(wsl_helpers::run_wsl_enable_serving(default_client_config()?).await);
+        }
+        Some(CliCommand::WslRedeem) => {
+            return Ok(wsl_helpers::run_wsl_redeem(default_client_config()?).await);
+        }
         Some(CliCommand::ApplyUpdate { handoff }) => {
             return Ok(shaman::updater::run_from_handoff(&handoff).await);
         }

@@ -3094,6 +3094,32 @@ pub struct ServingPreparation {
     pub wsl_way: Option<Way>,
 }
 
+/// Request to enable host-only WSL serving on the local Server (loopback
+/// administration only — refused to Peers and outside the held Pairing wire).
+#[derive(Clone, Debug, Default, Deserialize, Eq, PartialEq, Serialize)]
+pub struct EnableWslServingRequest {
+    /// WSL distro name when enabling on Linux inside WSL2 (allocates a stable
+    /// vsock port in `0x5348_0000..=0x5348_FFFF`). Omitted on Windows
+    /// (allocates in `0x5349_0000..=0x5349_FFFF`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub distro: Option<String>,
+    /// When `true` (WSL2 distro one-click setup), ensures `serving.listener` is
+    /// disabled (`false`) before turning `serving.enabled` on when Serving was
+    /// off, keeping LAN and Relays untouched.
+    #[serde(default)]
+    pub host_only: bool,
+}
+
+/// Answer to `POST /v1/pairing/serving/wsl`.
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+pub struct EnableWslServingResponse {
+    /// The stable 32-bit vsock port allocated or reused for this Server.
+    pub port: u32,
+    /// The open `Way::Wsl` if the WSL listener is currently listening.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub wsl_way: Option<Way>,
+}
+
 /// An Invite asked for by the kinds of way it is to offer, for the Server to say
 /// which ways those are: what its user would have ticked in `/serve`, unless
 /// told otherwise.

@@ -38,6 +38,20 @@ pub(crate) use fetch::FetchError;
 use fetch::{Latest, ReleaseHttp};
 pub(crate) use install::{Platform, apply_guidance, installed_shaman};
 pub use store::ApplyHandoff;
+
+/// The compile-time Release Track stamped into this build (`SHAMAN_RELEASE_TRACK`),
+/// or `None` for non-release / dev builds.
+pub(crate) fn release_track() -> Option<&'static str> {
+    access::RELEASE_TRACK
+}
+
+/// Classifies this executable's update eligibility using ADR-0099's classifier
+/// without starting a Server or touching `<data_dir>/updates/`.
+pub(crate) fn classify_this_install(release_channel: bool) -> InstallTarget {
+    let access = UpdaterAccess::for_this_build();
+    let official = access.source_for(release_channel).is_some();
+    install::this_install(official)
+}
 pub(crate) use store::{GivenNotice, StagedRelease, StoredState, UpdateStore};
 pub use unpack::smoke_check;
 

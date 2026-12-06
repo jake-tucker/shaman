@@ -66,19 +66,101 @@ confirm() {
   ask_yes_no "$1"
 }
 
+# Enforces glibc >= min_major.min_minor on Linux and refuses musl/Alpine and
+# unsupported C libraries before downloading anything.
+check_linux_libc() {
+  local arch=$1 min_major=$2 min_minor=$3 min_distros=$4
+  local ldd_out ldd_first musl_ver getconf_out glibc_ver major minor
+
+  ldd_out=$(ldd --version 2>&1 || true)
+  ldd_first=$(printf '%s\n' "$ldd_out" | awk 'NR == 1 { line = $0 } END { print line }')
+
+  if printf '%s\n' "$ldd_out" | grep -qi musl; then
+    musl_ver=$(printf '%s\n' "$ldd_out" | awk '
+      ver == "" && tolower($0) ~ /version/ {
+        for (i = 1; i <= NF; i++) {
+          if ($i ~ /^[0-9]+\.[0-9]+/) {
+            ver = $i
+            break
+          }
+        }
+      }
+      END { if (ver != "") print ver }
+    ')
+    if [ -n "$musl_ver" ]; then
+      fail "musl Linux (detected musl $musl_ver, e.g. Alpine) is not supported. Shaman requires glibc >= $min_major.$min_minor on $arch ($min_distros)."
+    fi
+    fail "musl Linux (e.g. Alpine) is not supported. Shaman requires glibc >= $min_major.$min_minor on $arch ($min_distros)."
+  fi
+
+  glibc_ver=
+  if command -v getconf > /dev/null 2>&1; then
+    getconf_out=$(getconf GNU_LIBC_VERSION 2> /dev/null || true)
+    glibc_ver=$(printf '%s\n' "$getconf_out" | awk '
+      ver == "" && tolower($0) ~ /glibc/ {
+        for (i = 1; i <= NF; i++) {
+          tok = $i
+          sub(/[^0-9.].*$/, "", tok)
+          if (tok ~ /^[0-9]+\.[0-9]+(\.[0-9]+)?$/) {
+            ver = tok
+            break
+          }
+        }
+      }
+      END { if (ver != "") print ver }
+    ')
+  fi
+
+  if [ -z "$glibc_ver" ] && printf '%s\n' "$ldd_first" | grep -qiE 'glibc|gnu libc'; then
+    glibc_ver=$(printf '%s\n' "$ldd_first" | awk '
+      {
+        for (i = 1; i <= NF; i++) {
+          tok = $i
+          sub(/[^0-9.].*$/, "", tok)
+          if (tok ~ /^[0-9]+\.[0-9]+(\.[0-9]+)?$/) {
+            ver = tok
+          }
+        }
+      }
+      END { if (ver != "") print ver }
+    ')
+  fi
+
+  if [ -z "$glibc_ver" ]; then
+    if [ -n "$ldd_first" ]; then
+      fail "Unsupported Linux C library (detected: $ldd_first). Shaman requires glibc >= $min_major.$min_minor on $arch ($min_distros)."
+    fi
+    fail "Could not detect the Linux glibc version (neither getconf GNU_LIBC_VERSION nor ldd --version reported glibc). Shaman requires glibc >= $min_major.$min_minor on $arch ($min_distros)."
+  fi
+
+  major=${glibc_ver%%.*}
+  minor=${glibc_ver#*.}
+  minor=${minor%%.*}
+  if ! [[ "$major" =~ ^[0-9]+$ ]] || ! [[ "$minor" =~ ^[0-9]+$ ]]; then
+    fail "Could not parse the detected glibc version '$glibc_ver'. Shaman requires glibc >= $min_major.$min_minor on $arch ($min_distros)."
+  fi
+
+  if [ "$major" -lt "$min_major" ] || { [ "$major" -eq "$min_major" ] && [ "$minor" -lt "$min_minor" ]; }; then
+    fail "glibc $glibc_ver on $arch Linux is too old; Shaman requires glibc >= $min_major.$min_minor on $arch ($min_distros)."
+  fi
+}
+
 detect_target() {
   local os arch supported
-  supported='Shaman is built for x86_64 and aarch64 Linux (glibc) and for Apple silicon macOS.'
+  supported='Shaman is built for x86_64 (glibc >= 2.34) and aarch64 (glibc >= 2.39) Linux and for Apple silicon macOS.'
   os=$(uname -s)
   arch=$(uname -m)
   case "$os" in
     Linux)
-      if ldd --version 2>&1 | grep -qi musl; then
-        fail "musl Linux is not supported. $supported"
-      fi
       case "$arch" in
-        x86_64 | amd64) say x86_64-unknown-linux-gnu ;;
-        aarch64 | arm64) say aarch64-unknown-linux-gnu ;;
+        x86_64 | amd64)
+          check_linux_libc x86_64 2 34 'e.g. Ubuntu 22.04+, Debian 12+, Fedora 35+'
+          say x86_64-unknown-linux-gnu
+          ;;
+        aarch64 | arm64)
+          check_linux_libc aarch64 2 39 'e.g. Ubuntu 24.04+, Debian 13+, Fedora 40+'
+          say aarch64-unknown-linux-gnu
+          ;;
         *) fail "$arch Linux is not supported. $supported" ;;
       esac
       ;;

@@ -152,9 +152,40 @@ impl LoginStart {
     }
 }
 
+/// Why `shaman server install` refuses to register a systemd user unit inside
+/// WSL2 (ADR-0104).
+const WSL2_LOGIN_START_REFUSAL: &str = "cannot register a login start inside WSL2: WSL2 \
+    systemd --user units neither start at Windows login nor prevent WSL2 from shutting down an \
+    idle distro. Run `shaman server install` on Windows and connect this distro through Windows \
+    WSL integration instead.";
+
+/// Refuses registering a Linux `systemd --user` Login start inside WSL2, while
+/// leaving native Linux, macOS, and Windows unaffected.
+fn refuse_wsl_login_start(platform: Platform, in_wsl: bool) -> Result<()> {
+    if platform == Platform::Systemd && in_wsl {
+        anyhow::bail!("{WSL2_LOGIN_START_REFUSAL}");
+    }
+    Ok(())
+}
+
 /// `shaman server install`: registers the Login start of `config`'s Channel, and
 /// answers what to tell the user.
 pub fn install(config: &ManagedClientConfig, stand_in: ServiceManagerStandIn) -> Result<String> {
+    install_for(
+        config,
+        stand_in,
+        Platform::current(),
+        crate::pairing::running_in_wsl(),
+    )
+}
+
+fn install_for(
+    config: &ManagedClientConfig,
+    stand_in: ServiceManagerStandIn,
+    platform: Platform,
+    in_wsl: bool,
+) -> Result<String> {
+    refuse_wsl_login_start(platform, in_wsl)?;
     let login_start = LoginStart::for_this_user(config.channel(), stand_in.clone())?;
     let current = std::env::current_exe().context("find current Shaman executable")?;
     let path_variable = std::env::var_os("PATH");
@@ -278,5 +309,31 @@ mod test_support {
                 "PATH=/a b/bin:/usr/bin".to_owned(),
             ],
         }
+    }
+
+    #[test]
+    fn wsl2_refuses_systemd_login_start_with_actionable_guidance_and_leaves_native_linux_alone() {
+        let error = refuse_wsl_login_start(Platform::Systemd, true)
+            .expect_err("WSL2 must refuse systemd login start");
+        let message = error.to_string();
+        assert!(message.contains("WSL2"), "{message}");
+        assert!(message.contains("systemd --user"), "{message}");
+        assert!(message.contains("Windows login"), "{message}");
+        assert!(message.contains("idle"), "{message}");
+        assert!(message.contains("shaman server install"), "{message}");
+        crate::serving::assert_lowercase_domain_terms(&message);
+
+        assert!(
+            refuse_wsl_login_start(Platform::Systemd, false).is_ok(),
+            "native Linux must remain unaffected"
+        );
+        assert!(
+            refuse_wsl_login_start(Platform::Launchd, true).is_ok(),
+            "macOS must remain unaffected"
+        );
+        assert!(
+            refuse_wsl_login_start(Platform::TaskScheduler, true).is_ok(),
+            "Windows must remain unaffected"
+        );
     }
 }

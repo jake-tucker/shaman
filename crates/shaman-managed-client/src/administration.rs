@@ -80,6 +80,20 @@ impl Administration {
             .await
     }
 
+    /// Enables host-only WSL serving in channel-local `data_dir` state and
+    /// turns Serving on where it is off (loopback administration only).
+    pub async fn enable_wsl_serving(
+        &self,
+        request: crate::protocol::EnableWslServingRequest,
+    ) -> Result<crate::protocol::EnableWslServingResponse> {
+        self.post(
+            &["pairing", "serving", "wsl"],
+            &request,
+            "WSL serving enable command",
+        )
+        .await
+    }
+
     pub async fn serving_standing(&self) -> Result<crate::protocol::ServingStanding> {
         self.get(&["pairing", "serving"], "Serving standing").await
     }

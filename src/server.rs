@@ -1696,6 +1696,7 @@ impl OnboardedStore {
 
 #[derive(Clone)]
 struct AppState {
+    channel: Arc<str>,
     preparations: crate::source_control::PreparationStore,
     orphan_checks: reclaim::OrphanChecks,
     source_control: crate::source_control::SourceControlService,
@@ -2469,6 +2470,7 @@ async fn start(
     );
     updates.spawn();
     let state = AppState {
+        channel: Arc::<str>::from(config.channel()),
         preparations,
         orphan_checks,
         source_control,
