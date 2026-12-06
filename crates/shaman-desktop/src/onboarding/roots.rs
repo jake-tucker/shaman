@@ -9,7 +9,9 @@ use std::path::PathBuf;
 
 use rune::{El, Key as RuneKey, KeyEvent, Tx, col, row, text, text_input};
 use rune_kit::{Button, ButtonVariant, ControlSize, IconButton, IconButtonVariant, Kit};
-use shaman_client_model::directory_browser::DirectoryBrowserProvenance;
+use shaman_client_model::{
+    directory_browser::DirectoryBrowserProvenance, settings::validate_text_list_entry,
+};
 use shaman_client_runtime::RuntimeRequest;
 use shaman_protocol::{SettingMutation, settings::WORKSPACE_ROOTS_LIST};
 
@@ -187,25 +189,22 @@ impl Window {
         if self.onboarding.roots_saving.is_some() {
             return;
         }
-        let trimmed = self.onboarding.roots_input.text.trim().to_owned();
-        if trimmed.is_empty() {
-            self.onboarding.roots_input_error =
-                Some("Enter a folder path or choose one with Browse…".to_owned());
-            return;
+        match validate_text_list_entry(
+            WORKSPACE_ROOTS_LIST,
+            &self.onboarding.roots_draft,
+            &self.onboarding.roots_input.text,
+        ) {
+            Ok(entry) => {
+                self.onboarding.roots_draft.push(entry);
+                self.onboarding.roots_follows = false;
+                self.onboarding.roots_input = rune::TextEdit::new("");
+                self.onboarding.roots_input_error = None;
+                self.onboarding.roots_error = None;
+            }
+            Err(error) => {
+                self.onboarding.roots_input_error = Some(error);
+            }
         }
-        if let Err(refused) = WORKSPACE_ROOTS_LIST.accept(vec![trimmed.clone()]) {
-            self.onboarding.roots_input_error = Some(refused.reason);
-            return;
-        }
-        if self.onboarding.roots_draft.iter().any(|r| r == &trimmed) {
-            self.onboarding.roots_input_error = Some(format!("{trimmed} is already listed."));
-            return;
-        }
-        self.onboarding.roots_draft.push(trimmed);
-        self.onboarding.roots_follows = false;
-        self.onboarding.roots_input = rune::TextEdit::new("");
-        self.onboarding.roots_input_error = None;
-        self.onboarding.roots_error = None;
     }
 
     pub(crate) fn onboarding_remove_root(&mut self, index: usize) {
@@ -231,12 +230,18 @@ impl Window {
     /// Receives a directory chosen in the Directory Browser while on Step 3.
     pub(crate) fn onboarding_choose_root_directory(&mut self, path: PathBuf) {
         let spelled = path.to_string_lossy().into_owned();
-        if !self.onboarding.roots_draft.iter().any(|r| r == &spelled) {
-            self.onboarding.roots_draft.push(spelled);
-            self.onboarding.roots_follows = false;
+        match validate_text_list_entry(WORKSPACE_ROOTS_LIST, &self.onboarding.roots_draft, &spelled)
+        {
+            Ok(entry) => {
+                self.onboarding.roots_draft.push(entry);
+                self.onboarding.roots_follows = false;
+                self.onboarding.roots_input_error = None;
+                self.onboarding.roots_error = None;
+            }
+            Err(error) => {
+                self.onboarding.roots_input_error = Some(error);
+            }
         }
-        self.onboarding.roots_input_error = None;
-        self.onboarding.roots_error = None;
     }
 
     pub(crate) fn onboarding_confirm_roots(&mut self) {

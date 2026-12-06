@@ -114,7 +114,7 @@ pub(super) struct DialogFrame<'a> {
     pub(super) max_height: f32,
     pub(super) height: Option<f32>,
     pub(super) dismiss_disabled: bool,
-    pub(super) dismiss: fn(&mut Window),
+    pub(super) dismiss: fn(&mut Window, &mut Tx),
     pub(super) key_preview: Option<fn(&mut Window, &KeyEvent, &mut Tx) -> bool>,
     pub(super) body: Vec<El>,
     pub(super) footer: Option<El>,
@@ -166,7 +166,7 @@ pub(super) fn dialog(frame: DialogFrame<'_>, kit: &Kit, layer: &mut Vec<El>) {
         close_button
             .help(tooltip_with_chord("Close", &esc_hint))
             .shortcut_hint(esc_hint)
-            .on_press(frame.dismiss)
+            .on_press_tx(frame.dismiss)
     };
 
     let header = row()
@@ -209,7 +209,9 @@ pub(super) fn dialog(frame: DialogFrame<'_>, kit: &Kit, layer: &mut Vec<El>) {
     let panel = if frame.dismiss_disabled {
         panel.modal_trap()
     } else {
-        panel.modal(true, frame.dismiss).modal_click_outside(true)
+        panel
+            .modal_tx(true, frame.dismiss)
+            .modal_click_outside(true)
     };
     let panel = match frame.key_preview {
         Some(hook) => panel.on_key_preview(hook),
@@ -387,6 +389,29 @@ impl Window {
         }
     }
 
+    /// Closes the Directory Browser model state and clears any pending Settings `FromListEditor` target.
+    fn close_directory_browser(&mut self) {
+        self.model.directory_browser_mut().close();
+        self.settings.clear_list_browser_target();
+    }
+
+    /// Fallback root on the local Server when no Landing browse root is known: the local Server's home directory, or
+    /// the current Landing directory when already turned toward `Outlook::Local` (never leaking a Remote path onto
+    /// `Outlook::Local`).
+    fn local_directory_browser_home(&self) -> PathBuf {
+        self.model
+            .checkouts_and_paths()
+            .paths_for(&Outlook::Local)
+            .and_then(|paths| paths.home.as_ref().map(PathBuf::from))
+            .unwrap_or_else(|| {
+                if *self.model.outlook() == Outlook::Local {
+                    self.directory_browser_start()
+                } else {
+                    PathBuf::new()
+                }
+            })
+    }
+
     /// Closes every picker dialog and cancels any picker-bound workspace resolutions without altering composer focus,
     /// returning the runtime asks that owe cancellation.
     pub(crate) fn close_all_pickers(&mut self) -> Vec<Ask> {
@@ -399,7 +424,7 @@ impl Window {
         self.model.model_picker_mut().close();
         self.model.workspace_picker_mut().close();
         self.model.worktree_picker_mut().close();
-        self.model.directory_browser_mut().close();
+        self.close_directory_browser();
         let mut asks = Vec::new();
         for surface in [
             WorkspaceResolutionSurface::WorktreeList,
@@ -436,7 +461,7 @@ impl Window {
         self.pickers.workspace_menu = None;
         self.model.model_picker_mut().close();
         self.model.worktree_picker_mut().close();
-        self.model.directory_browser_mut().close();
+        self.close_directory_browser();
         let mut asks = Vec::new();
         for surface in [
             WorkspaceResolutionSurface::WorktreeList,
@@ -462,10 +487,12 @@ impl Window {
     }
 
     /// Opens the Directory Browser rooted at the Landing's (or, during a Move, the open Session's) directory on the
-    /// Outlook's Server, or at the local home directory when opened from Onboarding.
+    /// Outlook's Server, at the local Landing's browse root when opened from a Settings `TextList` (`FromListEditor`),
+    /// or at the local home directory when opened from Onboarding.
     pub(crate) fn open_directory_browser(&mut self, provenance: DirectoryBrowserProvenance) {
         let for_onboarding = provenance == DirectoryBrowserProvenance::FromOnboarding;
-        if !for_onboarding && self.refuse_if_unreachable() {
+        let for_list_editor = provenance == DirectoryBrowserProvenance::FromListEditor;
+        if !for_onboarding && !for_list_editor && self.refuse_if_unreachable() {
             return;
         }
         self.leave_aside();
@@ -500,17 +527,23 @@ impl Window {
                 self.model.workspace_picker_mut().close();
             }
         }
-        let outlook = if for_onboarding {
+        let outlook = if for_onboarding || for_list_editor {
             Outlook::Local
         } else {
             self.model.outlook().clone()
         };
         let start = if for_onboarding {
-            self.model
-                .checkouts_and_paths()
-                .paths_for(&Outlook::Local)
-                .and_then(|paths| paths.home.as_ref().map(PathBuf::from))
-                .unwrap_or_else(|| self.directory_browser_start())
+            self.local_directory_browser_home()
+        } else if for_list_editor {
+            let root = self
+                .model
+                .landing()
+                .browse_root(self.model.outlook(), &Outlook::Local);
+            if root.as_os_str().is_empty() {
+                self.local_directory_browser_home()
+            } else {
+                root
+            }
         } else if moving {
             self.open_session_directory()
                 .unwrap_or_else(|| self.directory_browser_start())
@@ -561,7 +594,7 @@ impl Window {
         self.pickers.workspace_menu = None;
         self.model.model_picker_mut().close();
         self.model.workspace_picker_mut().close();
-        self.model.directory_browser_mut().close();
+        self.close_directory_browser();
         self.model
             .worktree_picker_mut()
             .open(DestinationPurpose::Landing);
@@ -780,7 +813,7 @@ impl Window {
         self.pickers.workspace_menu = None;
         self.model.model_picker_mut().close();
         self.model.workspace_picker_mut().close();
-        self.model.directory_browser_mut().close();
+        self.close_directory_browser();
         let mut asks = Vec::new();
         if let Some(ask) = self.dialogs.close_all() {
             asks.push(ask);
@@ -862,7 +895,7 @@ impl Window {
             self.model.workspace_picker_mut().close();
         }
         if moving(self.model.directory_browser().purpose()) {
-            self.model.directory_browser_mut().close();
+            self.close_directory_browser();
         }
         asks
     }

@@ -1950,7 +1950,7 @@ fn posture_section(window: &Window, entry: &ProviderInventoryEntry, narrow: bool
                 ));
                 if let Some(error) = window.settings.errors.get(descriptor.key) {
                     section = section.child(
-                        text(*error)
+                        text(error.clone())
                             .font(kit.ty.small)
                             .color(c.danger.fg)
                             .wrap()
@@ -2174,7 +2174,12 @@ fn segmented_setting(window: &Window, descriptor: &'static SettingDescriptor, ki
         )
         .child(buttons);
     if let Some(error) = window.settings.errors.get(descriptor.key) {
-        block = block.child(text(*error).font(kit.ty.small).color(c.danger.fg).wrap());
+        block = block.child(
+            text(error.clone())
+                .font(kit.ty.small)
+                .color(c.danger.fg)
+                .wrap(),
+        );
     }
     block
 }

@@ -12,11 +12,14 @@
 //! `Reset`, and rail pinned counts from `ClientModel`'s retained pinned Config Document map, and applies or resets
 //! changes through the same Server administration call the TUI's settings panel makes.
 
-use std::collections::{HashMap, HashSet};
+use std::{
+    collections::{HashMap, HashSet},
+    path::PathBuf,
+};
 
 use rune::{
-    Cursor, El, Icon, Key as RuneKey, KeyEvent, LiveRegion, Orientation, ScrollSpec, TextStyle, Tx,
-    col, el, row, text,
+    Cursor, El, Icon, Key as RuneKey, KeyEvent, LiveRegion, Orientation, ScrollSpec, TextEdit,
+    TextStyle, Tx, col, el, row, text, text_input,
 };
 use rune_kit::{
     Button, ButtonVariant, ControlSize, IconButton, IconButtonVariant, Kit, SegmentedMetrics,
@@ -26,16 +29,20 @@ use shaman_client_model::{
     chord::{Chord, Key as ModelKey, Modifiers},
     client::ClientModel,
     commands::SemanticCommandId,
+    directory_browser::DirectoryBrowserProvenance,
     settings::{
         PANEL_GROUPS, diagnostics_for_keys, format_diagnostic, group_badge_summary,
-        group_descriptors, panel_group_index, whole_file_errors,
+        group_descriptors, panel_group_index, validate_text_list_entry, whole_file_errors,
     },
 };
 use shaman_client_runtime::RuntimeRequest;
 use shaman_protocol::{
     ClientKind, EffectiveSettings, Outlook, SettingMutation, SettingsDiagnostic,
     SettingsDiagnosticSeverity, WorkspacePaths,
-    settings::{SCHEMA, SettingChoice, SettingDescriptor, SettingGroup, SettingValues},
+    settings::{
+        SCHEMA, SettingChoice, SettingChoiceSurface, SettingDescriptor, SettingGroup,
+        SettingValues, TextListSettingChoice,
+    },
 };
 
 use crate::chords::{
@@ -43,6 +50,8 @@ use crate::chords::{
     pressed, tooltip_with_chord,
 };
 use crate::composer::bare;
+use crate::icons;
+use crate::pickers::sync_edit;
 use crate::run::Ask;
 use crate::whole_window::ServerStanding;
 use crate::window::Window;
@@ -97,8 +106,17 @@ pub(crate) const SETTINGS_FILE_ERRORS_SCROLL_KEY: &str = "settings-file-errors-s
 /// always follow the settings `listbox` stop rather than preceding a lower selected row.
 pub(crate) const MAIN_TAB_INDEX: i32 = 1;
 
+/// Positive `tab_index` for inner controls of the currently selected Open Setting row (entry `×` buttons,
+/// `TextList` add input, `Add`, `Browse…`) so they immediately follow the selected row (`MAIN_TAB_INDEX`) and
+/// precede any expanded disclosure `Copy` buttons (default `tab_index(0)`).
+const ROW_INNER_TAB_INDEX: i32 = MAIN_TAB_INDEX + 1;
+
 const ROW_KEY_PREFIX: &str = "settings-row-";
 const ROW_COPY_KEY_PREFIX: &str = "settings-copy-key-";
+const ROW_LIST_INPUT_KEY_PREFIX: &str = "settings-list-input-";
+const ROW_LIST_REMOVE_KEY_PREFIX: &str = "settings-list-remove-";
+const ROW_LIST_ADD_KEY_PREFIX: &str = "settings-list-add-";
+const ROW_LIST_BROWSE_KEY_PREFIX: &str = "settings-list-browse-";
 
 /// Row-local chord toggling the focused Setting row's inline metadata disclosure. Like `SettingsReset` (`⌘D`/`Ctrl+D`)
 /// and `SettingsTabNext`/`SettingsTabPrevious` (`Ctrl+Tab`), it stays `window: None` in the command catalog so bare
@@ -224,9 +242,34 @@ pub(crate) fn row_reset_key(setting_key: &str) -> String {
     format!("settings-reset-{setting_key}")
 }
 
-/// Element key for a row's save-failure error line.
+/// Element key for a row's save-failure or validation error line.
 pub(crate) fn row_error_key(setting_key: &str) -> String {
     format!("settings-error-{setting_key}")
+}
+
+/// Element key for one entry row inside a `TextList` Setting row.
+pub(crate) fn row_list_entry_key(setting_key: &str, index: usize) -> String {
+    format!("settings-list-entry-{setting_key}-{index}")
+}
+
+/// Element key for the remove (`×`) button on one entry inside a `TextList` Setting row.
+pub(crate) fn row_list_remove_key(setting_key: &str, index: usize) -> String {
+    format!("{ROW_LIST_REMOVE_KEY_PREFIX}{setting_key}-{index}")
+}
+
+/// Element key for the inline add `TextEdit` inside a `TextList` Setting row.
+pub(crate) fn row_list_input_key(setting_key: &str) -> String {
+    format!("{ROW_LIST_INPUT_KEY_PREFIX}{setting_key}")
+}
+
+/// Element key for the `Add` button inside a `TextList` Setting row.
+pub(crate) fn row_list_add_key(setting_key: &str) -> String {
+    format!("{ROW_LIST_ADD_KEY_PREFIX}{setting_key}")
+}
+
+/// Element key for the `Browse…` button inside a directory-naming `TextList` Setting row.
+pub(crate) fn row_list_browse_key(setting_key: &str) -> String {
+    format!("{ROW_LIST_BROWSE_KEY_PREFIX}{setting_key}")
 }
 
 /// The kind of control a listed Fixed Setting takes, derived solely from its choices.
@@ -238,17 +281,26 @@ pub(crate) enum ControlKind {
     Segments,
 }
 
-/// Whether `descriptor` is listed as a Fixed Setting in the desktop app's settings view: any Client or Server Setting
-/// offered to `ClientKind::Desktop` whose accepted values are a non-empty fixed set of named choices.
+/// Whether `descriptor` is listed in the desktop app's settings view: any Client or Server Setting
+/// offered to `ClientKind::Desktop` whose accepted values desktop renders (a non-empty Fixed set of
+/// named choices, or a `TextList` Open Setting).
 pub(crate) fn lists_setting(descriptor: &SettingDescriptor) -> bool {
     descriptor.scope.offered_to(ClientKind::Desktop)
-        && matches!(descriptor.values, SettingValues::Fixed(choices) if !choices.is_empty())
+        && (fixed_choices(descriptor).is_some() || text_list_choice(descriptor).is_some())
 }
 
 /// The fixed choices of `descriptor`, where it is a Fixed Setting.
 fn fixed_choices(descriptor: &SettingDescriptor) -> Option<&'static [SettingChoice]> {
     match descriptor.values {
         SettingValues::Fixed(choices) if !choices.is_empty() => Some(choices),
+        _ => None,
+    }
+}
+
+/// The `TextList` choice descriptor of `descriptor`, where it is a `TextList` Open Setting.
+pub(crate) fn text_list_choice(descriptor: &SettingDescriptor) -> Option<TextListSettingChoice> {
+    match descriptor.chosen_at() {
+        Some(SettingChoiceSurface::TextList(choice)) => Some(choice),
         _ => None,
     }
 }
@@ -284,6 +336,20 @@ pub(crate) fn words_from_spelling(spelling: &str) -> String {
             out.push(ch);
         }
     }
+    out
+}
+
+/// Capitalizes the first character of `text` without altering punctuation or dashes.
+fn sentence_case(text: &str) -> String {
+    let mut chars = text.chars();
+    let Some(first) = chars.next() else {
+        return String::new();
+    };
+    let mut out = String::with_capacity(text.len());
+    for upper in first.to_uppercase() {
+        out.push(upper);
+    }
+    out.push_str(chars.as_str());
     out
 }
 
@@ -347,8 +413,33 @@ pub(crate) fn group_rows(
 pub(crate) enum PendingIntent {
     /// Pin the Setting to a Fixed choice or Open value.
     Pin(SettingMutation),
+    /// Pin a `TextList` Open Setting to `entries` via `mutation`.
+    PinTextList {
+        mutation: SettingMutation,
+        entries: Vec<String>,
+    },
     /// Remove the Setting's pin so its built-in default resumes.
     Reset,
+}
+
+/// Identifies one `TextList` Setting row and its schema choice descriptor across row rendering, mutations, and an
+/// open `FromListEditor` Directory Browser.
+#[derive(Clone, Copy)]
+struct TextListTarget {
+    descriptor: &'static SettingDescriptor,
+    choice: TextListSettingChoice,
+    row_index: usize,
+}
+
+/// What to do with a `TextList` row's add input after a candidate entry commits.
+#[derive(Clone, Copy)]
+enum AfterListAdd {
+    /// Leave the add input untouched (used when an entry arrives from the Directory Browser).
+    KeepDraft,
+    /// Clear the add input after pressing the `Add` button.
+    ClearInput,
+    /// Clear the add input while keeping focus inside it so the reader can keep typing entries on `Enter`.
+    ClearInputKeepFocus,
 }
 
 /// An optimistic in-flight Setting mutation awaiting the Server's answer.
@@ -371,6 +462,12 @@ pub(crate) struct SettingsView {
     selected_by_group: [usize; PANEL_GROUPS.len()],
     /// Setting keys whose inline `i` metadata disclosure is currently expanded (cleared when Settings closes).
     expanded_info: HashSet<&'static str>,
+    /// Draft text inputs for inline `TextList` add bars, keyed by Setting key.
+    list_inputs: HashMap<&'static str, TextEdit>,
+    /// Shared empty `TextEdit` returned when a `TextList` row has no active draft entry yet.
+    empty_list_input: TextEdit,
+    /// Active `TextList` target while Directory Browser is open with `DirectoryBrowserProvenance::FromListEditor`.
+    list_browser_target: Option<TextListTarget>,
     /// Structured whole-file error list from the latest snapshot while Settings is open, used to detect live arrivals
     /// independently of path-abbreviation changes on reconnect.
     last_file_errors: Vec<SettingsDiagnostic>,
@@ -380,7 +477,7 @@ pub(crate) struct SettingsView {
     file_error_content_h: f32,
     next_request_id: u64,
     pending: HashMap<&'static str, PendingEdit>,
-    errors: HashMap<&'static str, &'static str>,
+    errors: HashMap<&'static str, String>,
     /// Debug/test scene override forcing a specific sheet width (e.g. `660.0` medium, `520.0` narrow) at default
     /// snapshot size.
     #[cfg(any(debug_assertions, test))]
@@ -396,6 +493,9 @@ impl Default for SettingsView {
             providers: providers::ProvidersView::default(),
             selected_by_group: [0; PANEL_GROUPS.len()],
             expanded_info: HashSet::new(),
+            list_inputs: HashMap::new(),
+            empty_list_input: TextEdit::new(""),
+            list_browser_target: None,
             last_file_errors: Vec::new(),
             file_error_viewport_h: 0.0,
             file_error_content_h: 0.0,
@@ -439,9 +539,47 @@ impl SettingsView {
         self.group = SettingGroup::General;
         self.selected_by_group = [0; PANEL_GROUPS.len()];
         self.expanded_info.clear();
+        self.list_inputs.clear();
+        self.list_browser_target = None;
         self.last_file_errors.clear();
         self.file_error_viewport_h = 0.0;
         self.file_error_content_h = 0.0;
+    }
+
+    /// The `TextList` add-bar `TextEdit` for `key`, or a shared empty editor when untouched.
+    pub(crate) fn list_input(&self, key: &str) -> &TextEdit {
+        self.list_inputs.get(key).unwrap_or(&self.empty_list_input)
+    }
+
+    /// Mutable access to the `TextList` add-bar `TextEdit` for `key`, creating one on demand.
+    pub(crate) fn list_input_mut(&mut self, key: &'static str) -> &mut TextEdit {
+        self.list_inputs
+            .entry(key)
+            .or_insert_with(|| TextEdit::new(""))
+    }
+
+    /// Heading for the Directory Browser when opened from a `TextList` Setting row's `Browse…` button.
+    pub(crate) fn list_browser_title(&self) -> Option<&'static str> {
+        self.list_browser_target.map(|target| target.choice.label())
+    }
+
+    /// Clears the active `FromListEditor` Directory Browser target (e.g. when closing all pickers).
+    pub(crate) fn clear_list_browser_target(&mut self) {
+        self.list_browser_target = None;
+    }
+
+    /// The entries currently displayed for a `TextList` Setting (optimistic pending edit, else authoritative snapshot).
+    pub(crate) fn displayed_entries(
+        &self,
+        descriptor: &SettingDescriptor,
+        choice: TextListSettingChoice,
+        settings: &EffectiveSettings,
+    ) -> Vec<String> {
+        match self.pending.get(descriptor.key).map(|p| &p.intent) {
+            Some(PendingIntent::PinTextList { entries, .. }) => entries.clone(),
+            Some(PendingIntent::Reset) => choice.seed(&EffectiveSettings::default()),
+            Some(PendingIntent::Pin(_)) | None => choice.seed(settings),
+        }
     }
 
     /// Whether the whole-file Config Document error banner's wrapped content currently overflows its scroll viewport.
@@ -464,6 +602,7 @@ impl SettingsView {
     pub(crate) fn pose_open(&mut self) {
         self.open = true;
         self.reset_navigation();
+        self.pending.clear();
         self.errors.clear();
     }
 
@@ -491,6 +630,7 @@ impl SettingsView {
     pub(crate) fn clear_transient(&mut self) {
         self.pending.clear();
         self.errors.clear();
+        self.list_browser_target = None;
         self.providers.clear_transient();
     }
 
@@ -517,9 +657,10 @@ impl SettingsView {
                 return false;
             };
             let settled = match &pending.intent {
-                PendingIntent::Pin(target) => {
-                    descriptor.in_force(settings) == *target && is_pinned(descriptor.key)
-                }
+                PendingIntent::Pin(target)
+                | PendingIntent::PinTextList {
+                    mutation: target, ..
+                } => descriptor.in_force(settings) == *target && is_pinned(descriptor.key),
                 PendingIntent::Reset => {
                     descriptor.holds_default(settings) && !is_pinned(descriptor.key)
                 }
@@ -555,7 +696,7 @@ impl SettingsView {
             return false;
         };
         self.pending.remove(key);
-        self.errors.insert(key, SAVE_FAILED_MESSAGE);
+        self.errors.insert(key, SAVE_FAILED_MESSAGE.to_owned());
         true
     }
 
@@ -573,7 +714,9 @@ impl SettingsView {
         settings: &EffectiveSettings,
     ) -> SettingMutation {
         match self.pending.get(descriptor.key).map(|p| &p.intent) {
-            Some(PendingIntent::Pin(mutation)) => mutation.clone(),
+            Some(PendingIntent::Pin(mutation) | PendingIntent::PinTextList { mutation, .. }) => {
+                mutation.clone()
+            }
             Some(PendingIntent::Reset) => descriptor.built_in_default(),
             None => descriptor.in_force(settings),
         }
@@ -598,9 +741,10 @@ impl SettingsView {
         let named = descriptor.values.named();
         if let Some(pending) = self.pending.get(descriptor.key) {
             return match &pending.intent {
-                PendingIntent::Pin(target) => {
-                    named.iter().position(|choice| choice.mutation() == *target)
-                }
+                PendingIntent::Pin(target)
+                | PendingIntent::PinTextList {
+                    mutation: target, ..
+                } => named.iter().position(|choice| choice.mutation() == *target),
                 PendingIntent::Reset => descriptor
                     .default_choice()
                     .and_then(|default| named.iter().position(|c| c.value == default.value)),
@@ -613,7 +757,7 @@ impl SettingsView {
     /// (including when pinned to its own built-in default).
     pub(crate) fn row_is_pinned(&self, key: &str, model: &ClientModel) -> bool {
         match self.pending.get(key).map(|p| &p.intent) {
-            Some(PendingIntent::Pin(_)) => true,
+            Some(PendingIntent::Pin(_) | PendingIntent::PinTextList { .. }) => true,
             Some(PendingIntent::Reset) => false,
             None => model.is_pinned(key),
         }
@@ -628,7 +772,10 @@ impl SettingsView {
             .filter(|key| self.row_is_pinned(key, model))
             .collect();
         for (&key, pending) in &self.pending {
-            if matches!(pending.intent, PendingIntent::Pin(_)) {
+            if matches!(
+                pending.intent,
+                PendingIntent::Pin(_) | PendingIntent::PinTextList { .. }
+            ) {
                 keys.push(key);
             }
         }
@@ -683,6 +830,18 @@ fn accessible_value(
     }
 }
 
+/// Accessible value string for a `TextList` row: `"None"`, `"1 folder"`/`"<n> folders"` for directory lists, or
+/// `"1 entry"`/`"<n> entries"` otherwise.
+pub(crate) fn text_list_accessible_value(choice: TextListSettingChoice, count: usize) -> String {
+    match (count, choice.names_directories()) {
+        (0, _) => "None".to_owned(),
+        (1, true) => "1 folder".to_owned(),
+        (n, true) => format!("{n} folders"),
+        (1, false) => "1 entry".to_owned(),
+        (n, false) => format!("{n} entries"),
+    }
+}
+
 /// Accessible description for a row: the Setting's own description, plus `", pinned"` where pinned,
 /// `", details expanded"` when its inline metadata disclosure is open, and any active per-key diagnostics.
 fn accessible_description(
@@ -712,6 +871,14 @@ fn default_value_words(descriptor: &SettingDescriptor) -> String {
             "On".to_owned()
         } else {
             "Off".to_owned()
+        };
+    }
+    if let Some(choice) = text_list_choice(descriptor) {
+        let defaults = choice.seed(&EffectiveSettings::default());
+        return if defaults.is_empty() {
+            "None".to_owned()
+        } else {
+            defaults.join(", ")
         };
     }
     if let Some(choice) = descriptor.default_choice() {
@@ -1131,6 +1298,7 @@ impl Window {
     pub(crate) fn reset_descriptor(&mut self, descriptor: &'static SettingDescriptor) {
         let request_id = self.settings.take_request_id();
         self.settings.errors.remove(descriptor.key);
+        self.settings.list_inputs.remove(descriptor.key);
         self.settings.pending.insert(
             descriptor.key,
             PendingEdit {
@@ -1142,6 +1310,210 @@ impl Window {
             request_id,
             mutation: Box::new(descriptor.reset.clone()),
         })]);
+    }
+
+    /// Optimistically applies a `TextList` mutation for `descriptor` and sends it to the Server.
+    fn apply_text_list_mutation(
+        &mut self,
+        descriptor: &'static SettingDescriptor,
+        entries: Vec<String>,
+        mutation: SettingMutation,
+    ) {
+        let request_id = self.settings.take_request_id();
+        self.settings.errors.remove(descriptor.key);
+        self.settings.pending.insert(
+            descriptor.key,
+            PendingEdit {
+                request_id,
+                intent: PendingIntent::PinTextList {
+                    mutation: mutation.clone(),
+                    entries,
+                },
+            },
+        );
+        self.reply(vec![Ask::Runtime(RuntimeRequest::MutateSetting {
+            request_id,
+            mutation: Box::new(mutation),
+        })]);
+    }
+
+    /// Activates the focused Setting row (`Enter`): for `TextList` rows, focuses the inline add `TextEdit`.
+    fn activate_setting_row(&mut self, row_index: usize, tx: &mut Tx) {
+        let rows = group_rows(self.settings.schema, self.settings.group);
+        let Some(&descriptor) = rows.get(row_index) else {
+            return;
+        };
+        if text_list_choice(descriptor).is_some() {
+            self.focus_text_list_input(row_index, descriptor.key, true, tx);
+        }
+    }
+
+    /// Selects a `TextList` row and focuses its inline add `TextEdit`, scrolling it into view.
+    fn focus_text_list_input(
+        &mut self,
+        row_index: usize,
+        key: &'static str,
+        show_ring: bool,
+        tx: &mut Tx,
+    ) {
+        self.settings
+            .set_selected_row(self.settings.group, row_index);
+        self.settings.list_input_mut(key).focused = true;
+        let input_key = row_list_input_key(key);
+        tx.focus_when_shown(input_key.clone(), show_ring);
+        tx.scroll_into_view_in(SETTINGS_LIST_KEY, input_key);
+    }
+
+    /// Validates `candidate` against `target.choice` and immediately commits it to `target.descriptor`, announcing
+    /// additions politely and inline validation or duplicate refusals assertively.
+    fn commit_text_list_addition(
+        &mut self,
+        target: TextListTarget,
+        candidate: &str,
+        after: AfterListAdd,
+        tx: &mut Tx,
+    ) -> bool {
+        self.settings
+            .set_selected_row(target.descriptor.group, target.row_index);
+        let existing = self.settings.displayed_entries(
+            target.descriptor,
+            target.choice,
+            self.model.settings(),
+        );
+        let entry = match validate_text_list_entry(target.choice, &existing, candidate) {
+            Ok(entry) => entry,
+            Err(error) => {
+                self.settings
+                    .errors
+                    .insert(target.descriptor.key, error.clone());
+                tx.announce(error, LiveRegion::Assertive);
+                return false;
+            }
+        };
+        let mut next_entries = existing;
+        next_entries.push(entry.clone());
+        match target.choice.accept(next_entries.clone()) {
+            Ok(mutation) => {
+                self.apply_text_list_mutation(target.descriptor, next_entries, mutation);
+                match after {
+                    AfterListAdd::KeepDraft => {}
+                    AfterListAdd::ClearInput => {
+                        self.settings.list_inputs.remove(target.descriptor.key);
+                    }
+                    AfterListAdd::ClearInputKeepFocus => {
+                        let edit = self.settings.list_input_mut(target.descriptor.key);
+                        edit.focused = true;
+                        sync_edit(edit, "");
+                    }
+                }
+                tx.announce(format!("Added {entry}"), LiveRegion::Polite);
+                true
+            }
+            Err(refused) => {
+                self.settings
+                    .errors
+                    .insert(target.descriptor.key, refused.reason.clone());
+                tx.announce(refused.reason, LiveRegion::Assertive);
+                false
+            }
+        }
+    }
+
+    /// Adds the current add-bar input to a `TextList` Setting row.
+    fn add_text_list_entry_from_input(
+        &mut self,
+        target: TextListTarget,
+        after: AfterListAdd,
+        tx: &mut Tx,
+    ) {
+        let candidate = self.settings.list_input(target.descriptor.key).text.clone();
+        self.commit_text_list_addition(target, &candidate, after, tx);
+    }
+
+    /// Removes the entry at `index` from a `TextList` Setting row, immediately committing the updated list, announcing
+    /// the removal politely, and moving focus to the next `×`, else previous `×`, else the add input when empty.
+    fn remove_text_list_entry(&mut self, target: TextListTarget, index: usize, tx: &mut Tx) {
+        let key = target.descriptor.key;
+        let keyboard = tx
+            .focused()
+            .is_some_and(|focused| focused == row_list_remove_key(key, index));
+        self.settings
+            .set_selected_row(target.descriptor.group, target.row_index);
+        let mut entries = self.settings.displayed_entries(
+            target.descriptor,
+            target.choice,
+            self.model.settings(),
+        );
+        if index >= entries.len() {
+            return;
+        }
+        let removed = entries.remove(index);
+        match target.choice.accept(entries.clone()) {
+            Ok(mutation) => {
+                let remaining = entries.len();
+                self.apply_text_list_mutation(target.descriptor, entries, mutation);
+                tx.announce(format!("Removed {removed}"), LiveRegion::Polite);
+                let next_focus = if remaining == 0 {
+                    self.settings.list_input_mut(key).focused = true;
+                    row_list_input_key(key)
+                } else if index < remaining {
+                    row_list_remove_key(key, index)
+                } else {
+                    row_list_remove_key(key, remaining - 1)
+                };
+                tx.focus_when_shown(next_focus.clone(), keyboard);
+                tx.scroll_into_view_in(SETTINGS_LIST_KEY, next_focus);
+            }
+            Err(refused) => {
+                self.settings.errors.insert(key, refused.reason.clone());
+                tx.announce(refused.reason, LiveRegion::Assertive);
+            }
+        }
+    }
+
+    /// Opens the Directory Browser (`FromListEditor`) stacked above Settings for a directory-naming `TextList` Setting.
+    fn open_text_list_browser(&mut self, target: TextListTarget) {
+        if !target.choice.names_directories() {
+            return;
+        }
+        self.settings
+            .set_selected_row(target.descriptor.group, target.row_index);
+        self.settings.list_browser_target = Some(target);
+        self.open_directory_browser(DirectoryBrowserProvenance::FromListEditor);
+    }
+
+    /// Receives a directory chosen in the Directory Browser (`FromListEditor`), validates and commits it (or refuses
+    /// duplicates inline), and restores focus to the row's `Browse…` button without closing Settings.
+    pub(crate) fn settings_choose_list_directory(&mut self, path: PathBuf, tx: &mut Tx) {
+        let Some(target) = self.settings.list_browser_target.take() else {
+            return;
+        };
+        let spelled = path.to_string_lossy().into_owned();
+        self.commit_text_list_addition(target, &spelled, AfterListAdd::KeepDraft, tx);
+        let browse_key = row_list_browse_key(target.descriptor.key);
+        tx.focus_when_shown(browse_key.clone(), true);
+        tx.scroll_into_view_in(SETTINGS_LIST_KEY, browse_key);
+    }
+
+    /// Restores focus to the `Browse…` button (scrolled into view) when the Directory Browser (`FromListEditor`) is
+    /// cancelled with `Escape` or `Cancel`, leaving Settings open and making no mutation.
+    pub(crate) fn settings_cancel_list_directory(&mut self, tx: &mut Tx) {
+        let Some(target) = self.settings.list_browser_target.take() else {
+            return;
+        };
+        let browse_key = row_list_browse_key(target.descriptor.key);
+        tx.focus_when_shown(browse_key.clone(), true);
+        tx.scroll_into_view_in(SETTINGS_LIST_KEY, browse_key);
+    }
+
+    /// First step of 2-step `Escape` inside a `TextList` add `TextEdit`: clears any uncommitted draft and inline error
+    /// and returns keyboard focus to the parent Setting row without closing Settings.
+    fn escape_text_list_input(&mut self, setting_key: &str, tx: &mut Tx) {
+        self.settings.list_inputs.remove(setting_key);
+        self.settings.errors.remove(setting_key);
+        let parent_key = row_key(setting_key);
+        tx.focus(parent_key.clone(), true);
+        tx.scroll_into_view_in(SETTINGS_LIST_KEY, parent_key);
     }
 
     /// Handles a failed Setting save from the Server: springs the control back and announces the error.
@@ -1203,15 +1575,23 @@ impl Window {
     }
 }
 
-/// Sheet-level key preview: `Esc` and `⌘,` / `Ctrl+,` shut the sheet, `Ctrl+Tab` / `Ctrl+Shift+Tab` cycle groups
-/// across `PANEL_GROUPS` (suppressed in Providers subviews and removal confirmation), `Return` enters content from the
-/// category rail and otherwise does nothing, and bare `Tab` / `Shift+Tab` pass through to Rune's modal focus trap.
+/// Sheet-level key preview: `Esc` runs 2-step escape out of an active `TextList` add input (returning focus to its
+/// parent row) or leaves a Providers subview / shuts the sheet; `⌘,` / `Ctrl+,` shuts the sheet; `Ctrl+Tab` /
+/// `Ctrl+Shift+Tab` cycle groups across `PANEL_GROUPS` (suppressed in Providers subviews and removal confirmation);
+/// `Return` enters content from the category rail, activates inner controls / `TextList` rows, and otherwise does
+/// nothing; bare `Tab` / `Shift+Tab` pass through to Rune's modal focus trap.
 fn sheet_key_preview(window: &mut Window, ev: &KeyEvent, tx: &mut Tx) -> bool {
     if ev.key == RuneKey::Escape && bare(ev.mods) {
-        if !tx.key_repeat()
-            && !window.run_settings_command(SemanticCommandId::SettingsProviderLeave, tx)
-        {
-            window.close_settings(tx);
+        if !tx.key_repeat() {
+            if let Some(setting_key) = tx
+                .focused()
+                .and_then(|key| key.strip_prefix(ROW_LIST_INPUT_KEY_PREFIX))
+                .map(str::to_owned)
+            {
+                window.escape_text_list_input(&setting_key, tx);
+            } else if !window.run_settings_command(SemanticCommandId::SettingsProviderLeave, tx) {
+                window.close_settings(tx);
+            }
         }
         return true;
     }
@@ -1242,11 +1622,20 @@ fn sheet_key_preview(window: &mut Window, ev: &KeyEvent, tx: &mut Tx) -> bool {
         return true;
     }
     if ev.key == RuneKey::Enter && bare(ev.mods) {
-        if tx.focus_within(SETTINGS_RAIL_KEY)
-            || tx
-                .focused()
-                .is_some_and(|key| key.starts_with(ROW_COPY_KEY_PREFIX))
-        {
+        let focused = tx.focused();
+        let allow_return = tx.focus_within(SETTINGS_RAIL_KEY)
+            || focused.is_some_and(|key| {
+                key.starts_with(ROW_COPY_KEY_PREFIX)
+                    || key.starts_with(ROW_LIST_INPUT_KEY_PREFIX)
+                    || key.starts_with(ROW_LIST_REMOVE_KEY_PREFIX)
+                    || key.starts_with(ROW_LIST_ADD_KEY_PREFIX)
+                    || key.starts_with(ROW_LIST_BROWSE_KEY_PREFIX)
+                    || (key.starts_with(ROW_KEY_PREFIX)
+                        && window
+                            .selected_setting_descriptor()
+                            .is_some_and(|d| text_list_choice(d).is_some()))
+            });
+        if allow_return {
             return false;
         }
         // Return does nothing on the close button or Fixed rows (spec E12).
@@ -1343,6 +1732,12 @@ fn list_key(window: &mut Window, ev: &KeyEvent, tx: &mut Tx) -> bool {
             }
             true
         }
+        RuneKey::Enter => {
+            if !tx.key_repeat() {
+                window.activate_setting_row(selected, tx);
+            }
+            true
+        }
         RuneKey::PageUp => {
             tx.scroll_page(SETTINGS_LIST_KEY, -1);
             true
@@ -1364,6 +1759,24 @@ fn list_key(window: &mut Window, ev: &KeyEvent, tx: &mut Tx) -> bool {
         }
         _ => false,
     }
+}
+
+/// Key handler for a `TextList` add-bar `TextEdit`: bare `Enter` validates and commits the candidate entry; all
+/// typing, arrows, `Home`/`End`, `Space`, bare `i`, and `⌘D`/`Ctrl+D` stay inside the field (2-step `Escape` is
+/// handled in [`sheet_key_preview`]).
+fn text_list_input_key(
+    window: &mut Window,
+    target: TextListTarget,
+    ev: &KeyEvent,
+    tx: &mut Tx,
+) -> bool {
+    if ev.key == RuneKey::Enter && bare(ev.mods) {
+        if !tx.key_repeat() {
+            window.add_text_list_entry_from_input(target, AfterListAdd::ClearInputKeepFocus, tx);
+        }
+        return true;
+    }
+    false
 }
 
 /// Draws the settings modal sheet over a scrim into `layer` when open, and over it the confirmation a Provider's
@@ -1979,10 +2392,210 @@ pub(crate) struct RowPlacement {
     pub(crate) stacked: bool,
 }
 
-/// Draws one Setting row: a single accessible item whose inner controls are inert (not Tab stops) and hidden from the
-/// accessibility tree, wrapped in pointer targets so mouse interaction works directly. Inline per-key diagnostics
-/// render always visible beneath the control/error area, and the optional `i` inline metadata disclosure expands
-/// stacked inside the row with a Tab-reachable `Copy` button.
+/// Inert pointer target rendering a pinned Setting row's `Reset` ghost button (keyboard reset uses `⌘D` / `Ctrl+D` on
+/// the focused row).
+fn reset_button(setting_key: &'static str, row_idx: usize, kit: &Kit) -> El {
+    el().key(row_reset_key(setting_key))
+        .cursor(Cursor::Pointer)
+        .on_background_press_tx(move |window: &mut Window, tx: &mut Tx| {
+            window.focus_setting_row(row_idx, false, tx);
+            window.reset_setting(row_idx);
+        })
+        .child(
+            Button::new("Reset")
+                .variant(ButtonVariant::Ghost)
+                .control_size(ControlSize::Small)
+                .build(kit)
+                .inert(),
+        )
+}
+
+/// Gates an inner button of an Open Setting row (`×`, `Add`, `Browse…`) so it participates in Tab order (even when
+/// macOS Keyboard Navigation is off) and activates on `Return` only while its parent row is selected, staying out of
+/// the Tab cycle otherwise while remaining pointer-clickable.
+fn row_inner_button(button: El, is_selected: bool) -> El {
+    if is_selected {
+        button
+            .tab_index(ROW_INNER_TAB_INDEX)
+            .press_on_return()
+            .on_key(|_: &mut Window, _, _| false)
+    } else {
+        button.focusable(false)
+    }
+}
+
+/// Draws the inline entry rows and add bar for a `TextList` Open Setting directly under its row header, matching
+/// desktop Onboarding's Workspace roots visual grammar.
+///
+/// Inner controls (`×`, add input, `Add`, `Browse…`) are focusable Tab stops (`ROW_INNER_TAB_INDEX`) only when
+/// `placement.selected` is true; unselected rows keep them out of the Tab cycle and hidden from the accessibility tree
+/// while still allowing pointer clicks to select the row and act directly.
+fn text_list_controls(
+    window: &Window,
+    target: TextListTarget,
+    placement: RowPlacement,
+    entries: &[String],
+    has_error: bool,
+    kit: &Kit,
+) -> El {
+    let c = &kit.c;
+    let key = target.descriptor.key;
+    let is_selected = placement.selected;
+    let names_directories = target.choice.names_directories();
+    let mut wrap = col().key(row_control_key(key)).w_full().gap(6.0);
+
+    for (entry_idx, entry) in entries.iter().enumerate() {
+        let remove_btn = row_inner_button(
+            IconButton::new(kit.glyph.close)
+                .variant(IconButtonVariant::Ghost)
+                .control_size(ControlSize::Small)
+                .label(format!("Remove {entry}"))
+                .on_press_tx(move |window: &mut Window, tx: &mut Tx| {
+                    window.remove_text_list_entry(target, entry_idx, tx);
+                })
+                .build(kit)
+                .key(row_list_remove_key(key, entry_idx)),
+            is_selected,
+        );
+
+        let mut entry_row = row()
+            .key(row_list_entry_key(key, entry_idx))
+            .w_full()
+            .px(10.0)
+            .py(6.0)
+            .gap(8.0)
+            .center_y()
+            .radius(8.0)
+            .fill(c.bg_base)
+            .border(1.0, c.border_base);
+        if names_directories {
+            entry_row = entry_row
+                .child(icons::glyph(shaman_icons::FOLDER, 14.0, c.icon_muted).a11y_hidden());
+        }
+        entry_row = entry_row
+            .child(
+                text(entry.clone())
+                    .font(kit.ty.mono)
+                    .color(c.text_base)
+                    .grow(1.0)
+                    .min_w(0.0)
+                    .truncate(),
+            )
+            .child(remove_btn);
+        wrap = wrap.child(entry_row);
+    }
+
+    let placeholder = sentence_case(target.choice.placeholder());
+    let mut input_field = text_input(window.settings.list_input(key), kit.ty.mono)
+        .key(row_list_input_key(key))
+        .label(target.choice.label())
+        .placeholder(placeholder, c.text_faint)
+        .color(c.text_base)
+        .w_full()
+        .min_w(0.0)
+        .on_edit(move |w: &mut Window| w.settings.list_input_mut(key))
+        .on_input_change(move |w: &mut Window, _| {
+            w.settings.errors.remove(key);
+        })
+        .on_input_key(move |w: &mut Window, ev: &KeyEvent, tx: &mut Tx| {
+            text_list_input_key(w, target, ev, tx)
+        });
+    input_field = if is_selected {
+        input_field.tab_index(ROW_INNER_TAB_INDEX).on_focus_change(
+            move |w: &mut Window, focused: bool, _| {
+                if focused {
+                    w.settings
+                        .set_selected_row(placement.group, placement.index);
+                }
+            },
+        )
+    } else {
+        input_field.inert()
+    };
+
+    let input_border = if has_error {
+        c.danger.border
+    } else {
+        c.border_base
+    };
+    let mut input_box = row()
+        .grow(1.0)
+        .min_w(0.0)
+        .px(10.0)
+        .py(6.0)
+        .radius(8.0)
+        .fill(c.bg_base)
+        .border(1.0, input_border)
+        .child(input_field);
+    if !is_selected {
+        input_box = input_box.cursor(Cursor::Text).on_background_press_tx(
+            move |w: &mut Window, tx: &mut Tx| {
+                w.focus_text_list_input(placement.index, key, false, tx);
+            },
+        );
+    }
+
+    let add_btn = row_inner_button(
+        Button::new("Add")
+            .variant(ButtonVariant::Outline)
+            .control_size(ControlSize::Small)
+            .on_press_tx(move |w: &mut Window, tx: &mut Tx| {
+                w.add_text_list_entry_from_input(target, AfterListAdd::ClearInput, tx);
+            })
+            .build(kit)
+            .key(row_list_add_key(key)),
+        is_selected,
+    );
+
+    let browse_btn = names_directories.then(|| {
+        row_inner_button(
+            Button::new("Browse…")
+                .variant(ButtonVariant::Ghost)
+                .control_size(ControlSize::Small)
+                .on_press(move |w: &mut Window| {
+                    w.open_text_list_browser(target);
+                })
+                .build(kit)
+                .key(row_list_browse_key(key)),
+            is_selected,
+        )
+    });
+
+    let add_bar = if placement.stacked {
+        let mut actions = row().gap(6.0).center_y().child(add_btn);
+        if let Some(browse) = browse_btn {
+            actions = actions.child(browse);
+        }
+        col()
+            .w_full()
+            .gap(6.0)
+            .child(input_box.w_full())
+            .child(actions)
+    } else {
+        let mut bar = row()
+            .w_full()
+            .gap(8.0)
+            .center_y()
+            .child(input_box)
+            .child(add_btn);
+        if let Some(browse) = browse_btn {
+            bar = bar.child(browse);
+        }
+        bar
+    };
+
+    wrap = wrap.child(add_bar);
+    if !is_selected {
+        wrap = wrap.a11y_hidden();
+    }
+    wrap
+}
+
+/// Draws one Setting row: a single accessible item for Fixed rows (whose inner Switch/Segments/Reset stay inert and
+/// hidden from the accessibility tree) or an inline editable row for `TextList` Open Settings (whose inner controls
+/// join the Tab cycle only while the row is selected). Inline per-key diagnostics render always visible beneath the
+/// control/error area, and the optional `i` inline metadata disclosure expands stacked inside the row with a
+/// Tab-reachable `Copy` button.
 pub(crate) fn setting_row(
     window: &Window,
     descriptor: &'static SettingDescriptor,
@@ -1998,13 +2611,12 @@ pub(crate) fn setting_row(
         stacked,
     } = placement;
     let c = &kit.c;
-    let choices = fixed_choices(descriptor).expect("listed settings have fixed choices");
-    let kind = control_kind(choices);
-    let current_index = window
-        .settings
-        .displayed_choice_index(descriptor, window.model.settings());
     let pinned = window.settings.row_is_pinned(descriptor.key, &window.model);
-    let error = window.settings.errors.get(descriptor.key).copied();
+    let error = window
+        .settings
+        .errors
+        .get(descriptor.key)
+        .map(String::as_str);
     let info_open = window.settings.is_info_expanded(descriptor.key);
     let row_diagnostics: Vec<(SettingsDiagnosticSeverity, String)> =
         diagnostics_for_keys(window.model.settings_diagnostics(), &[descriptor.key])
@@ -2015,7 +2627,6 @@ pub(crate) fn setting_row(
         .iter()
         .map(|(_, message)| message.as_str())
         .collect();
-    let value_words = accessible_value(kind, choices, current_index);
     let description_words = accessible_description(descriptor, pinned, &diag_texts, info_open);
 
     let mut label_line = row().center_y().gap(6.0);
@@ -2067,145 +2678,9 @@ pub(crate) fn setting_row(
             .wrap(),
     );
 
-    let control = match kind {
-        ControlKind::Switch { on_index, .. } => {
-            let is_on = current_index == Some(on_index);
-            el().key(row_switch_key(descriptor.key))
-                .cursor(Cursor::Pointer)
-                .on_background_press_tx(move |window: &mut Window, tx: &mut Tx| {
-                    window.focus_setting_row(row_idx, false, tx);
-                    window.cycle_setting_value(row_idx);
-                })
-                .child(Switch::new(is_on).build(kit).inert())
-        }
-        ControlKind::Segments => {
-            // Workaround over Rune at rev `07bf8c5`: `rune_kit::SegmentedControl` hard-codes `.focus_group()` and
-            // `.focusable(true)` segments with `.on_press_tx(...)` and fixed `"segment{i}"` keys. Nesting it inside a
-            // settings row would add inner Tab stops (and making it `.inert()` disables per-segment pointer presses),
-            // whereas E12 requires the row list to be a single Tab stop and inner controls to stay hidden from the
-            // accessibility tree. Building the same track and spring indicator directly over `SegmentedMetrics` and
-            // `.on_background_press_tx(...)` goes away once `SegmentedControl` supports non-focusable pointer-only
-            // segments with caller-scoped keys.
-            let m = kit
-                .metrics
-                .segmented
-                .unwrap_or_else(|| SegmentedMetrics::kit(kit));
-            let inner_h = m.height - 2.0 * m.inset;
-            let inner_r = (m.radius - m.inset).max(0.0);
-            let font = TextStyle {
-                line_height: 13.0,
-                ..kit.ty.ui
-            };
-            let mut seg_row = row()
-                .equal_columns(choices.len())
-                .h(m.height)
-                .center_y()
-                .radius(m.radius)
-                .fill(c.layer_01)
-                .padding(m.inset)
-                .gap(m.gap)
-                .box_shadow(rune::Shadow {
-                    spread: 0.5,
-                    color: c.border_base,
-                    ..Default::default()
-                });
-            if let Some(sel) = current_index {
-                seg_row = seg_row.child(
-                    el().key("indicator")
-                        .grid_cell(sel)
-                        .h(inner_h)
-                        .radius(inner_r)
-                        .fill(c.bg_base)
-                        .box_shadow(rune::Shadow {
-                            spread: 0.5,
-                            color: c.border_strong,
-                            ..Default::default()
-                        })
-                        .token_motion(kit.motion.control),
-                );
-            }
-            for (choice_idx, choice) in choices.iter().enumerate() {
-                let on = current_index == Some(choice_idx);
-                let ink = if on { c.text_base } else { c.text_muted };
-                let label = text(choice_words(choice)).font(font).color(ink).truncate();
-                let mut seg = row()
-                    .key(row_segment_key(descriptor.key, choice_idx))
-                    .grid_cell(choice_idx)
-                    .grow(1.0)
-                    .shrink()
-                    .h(inner_h)
-                    .px(m.padding_x)
-                    .center()
-                    .radius(inner_r)
-                    .cursor(Cursor::Pointer)
-                    .on_background_press_tx(move |window: &mut Window, tx: &mut Tx| {
-                        window.focus_setting_row(row_idx, false, tx);
-                        window.apply_setting_choice(row_idx, choice_idx);
-                    })
-                    .child(if !on {
-                        label.group_color(c.text_base)
-                    } else {
-                        label
-                    });
-                if !on {
-                    seg = kit.interactive(seg);
-                }
-                seg_row = seg_row.child(seg);
-            }
-            seg_row
-        }
-    };
-
-    let mut controls = row()
-        .key(row_control_key(descriptor.key))
-        .center_y()
-        .gap(8.0)
-        .instant_changes();
-    if pinned {
-        let reset = el()
-            .key(row_reset_key(descriptor.key))
-            .cursor(Cursor::Pointer)
-            .on_background_press_tx(move |window: &mut Window, tx: &mut Tx| {
-                window.focus_setting_row(row_idx, false, tx);
-                window.reset_setting(row_idx);
-            })
-            .child(
-                Button::new("Reset")
-                    .variant(ButtonVariant::Ghost)
-                    .control_size(ControlSize::Small)
-                    .build(kit)
-                    .inert(),
-            );
-        if stacked {
-            controls = controls.child(control).child(reset);
-        } else {
-            controls = controls.child(reset).child(control);
-        }
-    } else {
-        controls = controls.child(control);
-    }
-
-    let content = if stacked {
-        col()
-            .w_full()
-            .gap(8.0)
-            .a11y_hidden()
-            .child(text_block.w_full())
-            .child(controls)
-    } else {
-        row()
-            .w_full()
-            .center_y()
-            .gap(16.0)
-            .a11y_hidden()
-            .child(text_block.grow(1.0).shrink())
-            .child(controls)
-    };
-
     let mut item = col()
         .key(row_key(descriptor.key))
         .label(descriptor.label)
-        .a11y_value(value_words)
         .description(description_words)
         .shortcut_hint(info_hint)
         .expanded(info_open)
@@ -2218,30 +2693,207 @@ pub(crate) fn setting_row(
                 window.settings.set_selected_row(group, row_idx);
             }
         })
-        .on_step(move |window: &mut Window, delta: i32, _| {
-            window.step_setting_value(row_idx, delta);
-        })
         .w_full()
         .px(10.0)
         .py(10.0)
         .gap(6.0)
         .radius(8.0)
-        .hover_fill(c.hover)
-        .child(content);
+        .hover_fill(c.hover);
 
-    item = match kind {
-        ControlKind::Switch { on_index, .. } => {
-            item.role("switch").checked(current_index == Some(on_index))
+    if let Some(choice) = text_list_choice(descriptor) {
+        let entries =
+            window
+                .settings
+                .displayed_entries(descriptor, choice, window.model.settings());
+        let value_words = text_list_accessible_value(choice, entries.len());
+        let header_row = if pinned {
+            let reset = reset_button(descriptor.key, row_idx, kit);
+            if stacked {
+                col()
+                    .w_full()
+                    .gap(6.0)
+                    .a11y_hidden()
+                    .child(text_block.w_full())
+                    .child(row().child(reset))
+            } else {
+                row()
+                    .w_full()
+                    .center_y()
+                    .gap(16.0)
+                    .a11y_hidden()
+                    .child(text_block.grow(1.0).shrink())
+                    .child(reset)
+            }
+        } else {
+            col().w_full().a11y_hidden().child(text_block.w_full())
+        };
+        let list_body = text_list_controls(
+            window,
+            TextListTarget {
+                descriptor,
+                choice,
+                row_index: row_idx,
+            },
+            placement,
+            &entries,
+            error.is_some(),
+            kit,
+        );
+        item = item
+            .role("option")
+            .a11y_value(value_words)
+            .child(header_row)
+            .child(list_body);
+    } else {
+        let choices = fixed_choices(descriptor).expect("listed settings have fixed choices");
+        let kind = control_kind(choices);
+        let current_index = window
+            .settings
+            .displayed_choice_index(descriptor, window.model.settings());
+        let value_words = accessible_value(kind, choices, current_index);
+
+        let control = match kind {
+            ControlKind::Switch { on_index, .. } => {
+                let is_on = current_index == Some(on_index);
+                el().key(row_switch_key(descriptor.key))
+                    .cursor(Cursor::Pointer)
+                    .on_background_press_tx(move |window: &mut Window, tx: &mut Tx| {
+                        window.focus_setting_row(row_idx, false, tx);
+                        window.cycle_setting_value(row_idx);
+                    })
+                    .child(Switch::new(is_on).build(kit).inert())
+            }
+            ControlKind::Segments => {
+                // Workaround over Rune at rev `07bf8c5`: `rune_kit::SegmentedControl` hard-codes `.focus_group()` and
+                // `.focusable(true)` segments with `.on_press_tx(...)` and fixed `"segment{i}"` keys. Nesting it inside a
+                // settings row would add inner Tab stops (and making it `.inert()` disables per-segment pointer presses),
+                // whereas E12 requires the row list to be a single Tab stop and inner controls to stay hidden from the
+                // accessibility tree. Building the same track and spring indicator directly over `SegmentedMetrics` and
+                // `.on_background_press_tx(...)` goes away once `SegmentedControl` supports non-focusable pointer-only
+                // segments with caller-scoped keys.
+                let m = kit
+                    .metrics
+                    .segmented
+                    .unwrap_or_else(|| SegmentedMetrics::kit(kit));
+                let inner_h = m.height - 2.0 * m.inset;
+                let inner_r = (m.radius - m.inset).max(0.0);
+                let font = TextStyle {
+                    line_height: 13.0,
+                    ..kit.ty.ui
+                };
+                let mut seg_row = row()
+                    .equal_columns(choices.len())
+                    .h(m.height)
+                    .center_y()
+                    .radius(m.radius)
+                    .fill(c.layer_01)
+                    .padding(m.inset)
+                    .gap(m.gap)
+                    .box_shadow(rune::Shadow {
+                        spread: 0.5,
+                        color: c.border_base,
+                        ..Default::default()
+                    });
+                if let Some(sel) = current_index {
+                    seg_row = seg_row.child(
+                        el().key("indicator")
+                            .grid_cell(sel)
+                            .h(inner_h)
+                            .radius(inner_r)
+                            .fill(c.bg_base)
+                            .box_shadow(rune::Shadow {
+                                spread: 0.5,
+                                color: c.border_strong,
+                                ..Default::default()
+                            })
+                            .token_motion(kit.motion.control),
+                    );
+                }
+                for (choice_idx, choice) in choices.iter().enumerate() {
+                    let on = current_index == Some(choice_idx);
+                    let ink = if on { c.text_base } else { c.text_muted };
+                    let label = text(choice_words(choice)).font(font).color(ink).truncate();
+                    let mut seg = row()
+                        .key(row_segment_key(descriptor.key, choice_idx))
+                        .grid_cell(choice_idx)
+                        .grow(1.0)
+                        .shrink()
+                        .h(inner_h)
+                        .px(m.padding_x)
+                        .center()
+                        .radius(inner_r)
+                        .cursor(Cursor::Pointer)
+                        .on_background_press_tx(move |window: &mut Window, tx: &mut Tx| {
+                            window.focus_setting_row(row_idx, false, tx);
+                            window.apply_setting_choice(row_idx, choice_idx);
+                        })
+                        .child(if !on {
+                            label.group_color(c.text_base)
+                        } else {
+                            label
+                        });
+                    if !on {
+                        seg = kit.interactive(seg);
+                    }
+                    seg_row = seg_row.child(seg);
+                }
+                seg_row
+            }
+        };
+
+        let mut controls = row()
+            .key(row_control_key(descriptor.key))
+            .center_y()
+            .gap(8.0)
+            .instant_changes();
+        if pinned {
+            let reset = reset_button(descriptor.key, row_idx, kit);
+            if stacked {
+                controls = controls.child(control).child(reset);
+            } else {
+                controls = controls.child(reset).child(control);
+            }
+        } else {
+            controls = controls.child(control);
         }
-        ControlKind::Segments => item.role("option"),
-    };
+
+        let content = if stacked {
+            col()
+                .w_full()
+                .gap(8.0)
+                .a11y_hidden()
+                .child(text_block.w_full())
+                .child(controls)
+        } else {
+            row()
+                .w_full()
+                .center_y()
+                .gap(16.0)
+                .a11y_hidden()
+                .child(text_block.grow(1.0).shrink())
+                .child(controls)
+        };
+
+        item = item
+            .a11y_value(value_words)
+            .on_step(move |window: &mut Window, delta: i32, _| {
+                window.step_setting_value(row_idx, delta);
+            })
+            .child(content);
+        item = match kind {
+            ControlKind::Switch { on_index, .. } => {
+                item.role("switch").checked(current_index == Some(on_index))
+            }
+            ControlKind::Segments => item.role("option"),
+        };
+    }
 
     if is_selected {
         item = item.fill(c.layer_02);
     }
     if let Some(error_text) = error {
         item = item.child(
-            text(error_text)
+            text(error_text.to_owned())
                 .key(row_error_key(descriptor.key))
                 .font(kit.ty.small)
                 .color(c.danger.fg)

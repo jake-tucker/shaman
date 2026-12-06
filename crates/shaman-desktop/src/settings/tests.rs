@@ -363,22 +363,24 @@ fn real_schema_lists_all_seven_groups_and_all_desktop_fixed_client_and_server_se
         }
     }
 
-    // Total non-Providers Fixed Settings offered to Desktop: 21 (13 Client + updates.mode + 7 Fixed Server).
-    assert_eq!(all_seen.len(), 21);
+    // Total non-Providers Settings offered to Desktop: 23 (13 Client + updates.mode + 7 Fixed Server + 2 TextList).
+    assert_eq!(all_seen.len(), 23);
 
-    // All 7 previously missing Fixed Server Settings are present across Orchestration and Experimental.
-    for server_fixed in [
+    // All 7 previously missing Fixed Server Settings plus both TextList Open Settings are present.
+    for server_setting in [
         "broker.enabled",
         "broker.crossWorkspaceSubagents",
         "serving.enabled",
         "serving.listener",
+        "serving.relays",
+        "workspace.roots",
         "provider.copilot.fusionTiers",
         "compaction.scheduled.enabled",
         "compaction.scheduled.sessions",
     ] {
         assert!(
-            all_seen.contains(server_fixed),
-            "missing Fixed Server Setting {server_fixed}"
+            all_seen.contains(server_setting),
+            "missing Server Setting {server_setting}"
         );
     }
 
@@ -1064,32 +1066,14 @@ fn accessibility_tree_exposes_each_row_as_one_item_with_role_label_value_descrip
         press(&mut rt, &nav_key(group));
         let tree = rt.accessibility_json();
         for descriptor in group_rows(SCHEMA, group) {
-            let choices = fixed_choices(descriptor).expect("listed setting is fixed");
-            let kind = control_kind(choices);
             let key = row_key(descriptor.key);
             let node =
                 a11y_node(&tree, &key).unwrap_or_else(|| panic!("missing a11y node for row {key}"));
-
-            // Role matches kind of value.
-            let expected_role = match kind {
-                ControlKind::Switch { .. } => "switch",
-                ControlKind::Segments => "list-box-option",
-            };
-            assert_eq!(node["role"], expected_role, "role for {}", descriptor.key);
 
             // Name is the Setting's label.
             assert_eq!(
                 node["name"], descriptor.label,
                 "name for {}",
-                descriptor.key
-            );
-
-            // Value is in words ("Detailed, 1 of 3" or "On"/"Off").
-            let current_idx = effective_choice_index(descriptor, &effective);
-            let expected_value = accessible_value(kind, choices, current_idx);
-            assert_eq!(
-                node["value"], expected_value,
-                "value for {}",
                 descriptor.key
             );
 
@@ -1108,21 +1092,61 @@ fn accessibility_tree_exposes_each_row_as_one_item_with_role_label_value_descrip
                 descriptor.key
             );
 
-            // Increment and decrement actions are exposed for ← and →.
-            let actions = a11y_actions(node);
-            assert!(
-                actions.contains(&"increment") && actions.contains(&"decrement"),
-                "row {} should expose increment & decrement, got {actions:?}",
-                descriptor.key
-            );
+            if let Some(choice) = text_list_choice(descriptor) {
+                assert_eq!(
+                    node["role"], "list-box-option",
+                    "role for {}",
+                    descriptor.key
+                );
+                let expected_value =
+                    text_list_accessible_value(choice, choice.seed(&effective).len());
+                assert_eq!(
+                    node["value"], expected_value,
+                    "value for {}",
+                    descriptor.key
+                );
+                let actions = a11y_actions(node);
+                assert!(
+                    !actions.contains(&"increment") && !actions.contains(&"decrement"),
+                    "TextList row {} must not expose increment/decrement, got {actions:?}",
+                    descriptor.key
+                );
+            } else {
+                let choices = fixed_choices(descriptor).expect("listed setting is fixed");
+                let kind = control_kind(choices);
 
-            // Controls drawn inside the row are hidden from the accessibility tree (no children).
-            assert!(
-                node.get("children").is_none(),
-                "row {} must be one leaf item with hidden inner controls, got {:?}",
-                descriptor.key,
-                node.get("children")
-            );
+                // Role matches kind of value.
+                let expected_role = match kind {
+                    ControlKind::Switch { .. } => "switch",
+                    ControlKind::Segments => "list-box-option",
+                };
+                assert_eq!(node["role"], expected_role, "role for {}", descriptor.key);
+
+                // Value is in words ("Detailed, 1 of 3" or "On"/"Off").
+                let current_idx = effective_choice_index(descriptor, &effective);
+                let expected_value = accessible_value(kind, choices, current_idx);
+                assert_eq!(
+                    node["value"], expected_value,
+                    "value for {}",
+                    descriptor.key
+                );
+
+                // Increment and decrement actions are exposed for ← and →.
+                let actions = a11y_actions(node);
+                assert!(
+                    actions.contains(&"increment") && actions.contains(&"decrement"),
+                    "row {} should expose increment & decrement, got {actions:?}",
+                    descriptor.key
+                );
+
+                // Controls drawn inside the row are hidden from the accessibility tree (no children).
+                assert!(
+                    node.get("children").is_none(),
+                    "row {} must be one leaf item with hidden inner controls, got {:?}",
+                    descriptor.key,
+                    node.get("children")
+                );
+            }
         }
     }
 
@@ -2692,5 +2716,717 @@ fn metadata_disclosure_tab_order_copy_and_selection_preservation() {
     assert_eq!(
         announced_words(&rt.accessibility_json()).as_deref(),
         Some("Copied updates.mode")
+    );
+}
+
+// ---- #1020: TextList Open Settings and Directory Browser (FromListEditor) integration ----
+
+#[test]
+fn text_list_workspace_roots_and_serving_relays_add_remove_validate_announce_and_reset() {
+    let (mut rt, mut replies) = attached_window(Platform::Mac);
+    rt.update(|window, tx| window.open_settings(tx));
+    rt.frame(0.0);
+    let _ = asked(&mut replies);
+
+    // 1. Source control: `workspace.roots` shows inline add bar + `Browse…`.
+    press(&mut rt, &nav_key(SettingGroup::SourceControl));
+    let roots_key = shaman_protocol::settings::keys::WORKSPACE_ROOTS;
+    assert!(find(&rt, &row_key(roots_key)).is_some());
+    assert!(find(&rt, &row_list_input_key(roots_key)).is_some());
+    assert!(find(&rt, &row_list_add_key(roots_key)).is_some());
+    assert!(find(&rt, &row_list_browse_key(roots_key)).is_some());
+    assert!(find(&rt, &row_list_entry_key(roots_key, 0)).is_none());
+
+    // Select `workspace.roots` and press Enter to focus the add input.
+    let roots_idx = group_rows(SCHEMA, SettingGroup::SourceControl)
+        .iter()
+        .position(|d| d.key == roots_key)
+        .expect("workspace.roots in Source control");
+    rt.update(move |w, tx| w.focus_setting_row(roots_idx, true, tx));
+    rt.frame(0.0);
+    send_key(&mut rt, Key::Enter, BARE);
+    assert_eq!(
+        focused(&rt).as_deref(),
+        Some(row_list_input_key(roots_key).as_str())
+    );
+
+    // Invalid relative path is refused inline with an assertive announcement and no mutation.
+    send_text(&mut rt, "relative/path");
+    send_key(&mut rt, Key::Enter, BARE);
+    assert!(setting_mutations(&mut replies).is_empty());
+    let err_text = text_of(&rt, &row_error_key(roots_key));
+    assert!(
+        err_text.contains("relative/path"),
+        "expected inline refusal for relative path, got {err_text:?}"
+    );
+    let tree = rt.accessibility_json();
+    assert_eq!(announced_words(&tree).as_deref(), Some(err_text.as_str()));
+    assert!(a11y_states(a11y_announcer(&tree)).contains(&"live-assertive"));
+
+    // Editing clears the stale validation error.
+    send_key(&mut rt, Key::Backspace, BARE);
+    assert!(find(&rt, &row_error_key(roots_key)).is_none());
+
+    // Valid tilde path commits immediately via Enter, clears input, renders monospace row, and announces politely.
+    rt.update(|w, _| {
+        sync_edit(w.settings.list_input_mut(roots_key), "  ~/Projects  ");
+    });
+    rt.frame(0.0);
+    send_key(&mut rt, Key::Enter, BARE);
+    let edits = setting_mutations(&mut replies);
+    assert_eq!(edits.len(), 1);
+    let (req_1, mut_1) = edits[0].clone();
+    assert_eq!(
+        mut_1,
+        SettingMutation::WorkspaceRoots {
+            value: Some(vec!["~/Projects".to_owned()]),
+        }
+    );
+    assert_eq!(rt.state.settings.list_input(roots_key).text, "");
+    assert!(
+        text_of(&rt, &row_list_entry_key(roots_key, 0)).contains("~/Projects"),
+        "entry 0 should show ~/Projects: {:?}",
+        text_of(&rt, &row_list_entry_key(roots_key, 0))
+    );
+    assert!(find(&rt, &row_list_remove_key(roots_key, 0)).is_some());
+    assert!(find(&rt, &row_dot_key(roots_key)).is_some());
+    assert!(find(&rt, &row_reset_key(roots_key)).is_some());
+    let tree = rt.accessibility_json();
+    assert_eq!(announced_words(&tree).as_deref(), Some("Added ~/Projects"));
+    assert!(a11y_states(a11y_announcer(&tree)).contains(&"live-polite"));
+
+    // Land the server confirmation for req_1.
+    let mut snap = SettingsSnapshot::default();
+    snap.settings.workspace.roots = vec!["~/Projects".to_owned()];
+    snap.pinned.insert(
+        roots_key.to_owned(),
+        std::path::PathBuf::from("shaman.jsonc"),
+    );
+    land(
+        &mut rt,
+        handed(RuntimeEvent::SettingMutated {
+            request_id: req_1,
+            snapshot: Box::new(snap),
+        }),
+    );
+
+    // Duplicate entry is refused inline (assertive) with zero mutation.
+    rt.update(|w, _| {
+        sync_edit(w.settings.list_input_mut(roots_key), "~/Projects");
+    });
+    rt.frame(0.0);
+    press(&mut rt, &row_list_add_key(roots_key));
+    assert!(setting_mutations(&mut replies).is_empty());
+    assert_eq!(
+        text_of(&rt, &row_error_key(roots_key)),
+        "~/Projects is already listed."
+    );
+    let tree = rt.accessibility_json();
+    assert_eq!(
+        announced_words(&tree).as_deref(),
+        Some("~/Projects is already listed.")
+    );
+    assert!(a11y_states(a11y_announcer(&tree)).contains(&"live-assertive"));
+
+    // Add a platform-rooted absolute path via `Add` button, then simulate a save failure to verify rollback.
+    let abs_dir = if cfg!(windows) {
+        r"C:\Projects\beta"
+    } else {
+        "/home/user/beta"
+    };
+    rt.update(|w, _| {
+        sync_edit(w.settings.list_input_mut(roots_key), abs_dir);
+    });
+    rt.frame(0.0);
+    press(&mut rt, &row_list_add_key(roots_key));
+    let edits = setting_mutations(&mut replies);
+    assert_eq!(edits.len(), 1);
+    let (fail_req, fail_mut) = edits[0].clone();
+    assert_eq!(
+        fail_mut,
+        SettingMutation::WorkspaceRoots {
+            value: Some(vec!["~/Projects".to_owned(), abs_dir.to_owned()]),
+        }
+    );
+    assert!(
+        text_of(&rt, &row_list_entry_key(roots_key, 1)).contains(abs_dir),
+        "entry 1 should show {abs_dir:?}: {:?}",
+        text_of(&rt, &row_list_entry_key(roots_key, 1))
+    );
+    land(
+        &mut rt,
+        handed(RuntimeEvent::SettingMutationFailed {
+            request_id: fail_req,
+            error: "server down".to_owned(),
+        }),
+    );
+    assert!(
+        find(&rt, &row_list_entry_key(roots_key, 1)).is_none(),
+        "failed add must roll back optimistic entry"
+    );
+    assert_eq!(text_of(&rt, &row_error_key(roots_key)), SAVE_FAILED_MESSAGE);
+
+    // Removing the remaining entry commits an empty pinned list and announces politely.
+    press(&mut rt, &row_list_remove_key(roots_key, 0));
+    let edits = setting_mutations(&mut replies);
+    assert_eq!(edits.len(), 1);
+    assert_eq!(
+        edits[0].1,
+        SettingMutation::WorkspaceRoots {
+            value: Some(Vec::new()),
+        }
+    );
+    assert!(find(&rt, &row_list_entry_key(roots_key, 0)).is_none());
+    let tree = rt.accessibility_json();
+    assert_eq!(
+        announced_words(&tree).as_deref(),
+        Some("Removed ~/Projects")
+    );
+    assert!(a11y_states(a11y_announcer(&tree)).contains(&"live-polite"));
+
+    // Reset (⌘D on the row) sends schema reset and clears both add input and any validation error.
+    rt.update(|w, _| {
+        sync_edit(w.settings.list_input_mut(roots_key), "relative/bad");
+    });
+    rt.frame(0.0);
+    press(&mut rt, &row_list_add_key(roots_key));
+    assert!(find(&rt, &row_error_key(roots_key)).is_some());
+    rt.update(move |w, tx| w.focus_setting_row(roots_idx, true, tx));
+    rt.frame(0.0);
+    send_char(&mut rt, 'd', primary_mods(Platform::Mac));
+    let edits = setting_mutations(&mut replies);
+    assert_eq!(edits.len(), 1);
+    assert_eq!(edits[0].1, SettingMutation::WorkspaceRoots { value: None });
+    assert_eq!(rt.state.settings.list_input(roots_key).text, "");
+    assert!(find(&rt, &row_error_key(roots_key)).is_none());
+
+    // 2. Orchestration: `serving.relays` has NO `Browse…`, validates relay URLs, and refuses canonical duplicates.
+    press(&mut rt, &nav_key(SettingGroup::Orchestration));
+    let relays_key = shaman_protocol::settings::keys::SERVING_RELAYS;
+    scroll_list_to(&mut rt, &row_key(relays_key));
+    assert!(find(&rt, &row_list_input_key(relays_key)).is_some());
+    assert!(find(&rt, &row_list_add_key(relays_key)).is_some());
+    assert!(
+        find(&rt, &row_list_browse_key(relays_key)).is_none(),
+        "serving.relays does not name directories and must omit Browse…"
+    );
+
+    let relays_idx = group_rows(SCHEMA, SettingGroup::Orchestration)
+        .iter()
+        .position(|d| d.key == relays_key)
+        .expect("serving.relays in Orchestration");
+    rt.update(move |w, tx| w.focus_setting_row(relays_idx, true, tx));
+    rt.frame(0.0);
+    rt.update(|w, _| {
+        sync_edit(
+            w.settings.list_input_mut(relays_key),
+            "https://relay.example.com",
+        );
+    });
+    rt.frame(0.0);
+    scroll_list_to(&mut rt, &row_list_add_key(relays_key));
+    press(&mut rt, &row_list_add_key(relays_key));
+    let edits = setting_mutations(&mut replies);
+    assert_eq!(edits.len(), 1);
+    assert_eq!(
+        edits[0].1,
+        SettingMutation::ServingRelays {
+            value: Some(vec!["https://relay.example.com".to_owned()]),
+        }
+    );
+    assert_eq!(
+        text_of(&rt, &row_list_entry_key(relays_key, 0)),
+        "https://relay.example.com"
+    );
+
+    // Canonical duplicate (uppercase host + trailing slash) is refused inline with zero mutation.
+    rt.update(|w, _| {
+        sync_edit(
+            w.settings.list_input_mut(relays_key),
+            "HTTPS://RELAY.EXAMPLE.COM/",
+        );
+    });
+    rt.frame(0.0);
+    press(&mut rt, &row_list_add_key(relays_key));
+    assert!(setting_mutations(&mut replies).is_empty());
+    assert_eq!(
+        text_of(&rt, &row_error_key(relays_key)),
+        "HTTPS://RELAY.EXAMPLE.COM/ is already listed."
+    );
+}
+
+#[test]
+fn text_list_directory_browser_targets_local_under_remote_outlook_commits_refuses_duplicates_and_restores_focus()
+ {
+    let (mut rt, mut replies) = attached_window(Platform::Mac);
+    let local_root = std::path::PathBuf::from(if cfg!(windows) {
+        r"C:\Users\alice\local-work"
+    } else {
+        "/Users/alice/local-work"
+    });
+    let chosen_dir = local_root.join("repo-a");
+    let remote_dir = std::path::PathBuf::from("/srv/studio/remote-work");
+
+    // Seed local Landing workspace, then turn the Client's active Outlook to a Remote!
+    let resolved_dir = |path: std::path::PathBuf| shaman_protocol::ResolvedWorkspace {
+        workspace: shaman_protocol::Workspace::directory(path.clone()),
+        execution_directory: Some(shaman_protocol::ExecutionDirectory { path }),
+        execution_status: shaman_protocol::ExecutionDirectoryStatus::Available,
+        checkout: None,
+        checkouts: Vec::new(),
+    };
+    rt.update(|w, _| {
+        w.model.stand_landing_in(resolved_dir(local_root.clone()));
+        fixtures::turned(w, Outlook::Remote("studio".to_owned()));
+        w.model.stand_landing_in(resolved_dir(remote_dir.clone()));
+    });
+    rt.frame(0.0);
+    assert_eq!(
+        *rt.state.model.outlook(),
+        Outlook::Remote("studio".to_owned())
+    );
+
+    rt.update(|w, tx| w.open_settings(tx));
+    rt.frame(0.0);
+    let _ = asked(&mut replies);
+
+    press(&mut rt, &nav_key(SettingGroup::SourceControl));
+    let roots_key = shaman_protocol::settings::keys::WORKSPACE_ROOTS;
+    let roots_idx = group_rows(SCHEMA, SettingGroup::SourceControl)
+        .iter()
+        .position(|d| d.key == roots_key)
+        .expect("workspace.roots in Source control");
+    rt.update(move |w, tx| w.focus_setting_row(roots_idx, true, tx));
+    rt.frame(0.0);
+
+    // Clicking Browse… opens Directory Browser stacked above Settings targeting Outlook::Local at local_root.
+    press(&mut rt, &row_list_browse_key(roots_key));
+    assert!(
+        rt.state.settings.is_open(),
+        "Settings stays open underneath"
+    );
+    assert!(rt.state.model.directory_browser().opened_from_list_editor());
+    assert_eq!(*rt.state.model.directory_browser().server(), Outlook::Local);
+    assert_eq!(
+        text_of(&rt, "directory-browser-title"),
+        shaman_protocol::settings::WORKSPACE_ROOTS_LIST.label()
+    );
+    assert!(
+        find(&rt, "directory-browser-outlook").is_none(),
+        "FromListEditor browses local Server and must not display Remote outlook label"
+    );
+
+    let (list_outlook, listing_id, list_path) = asked(&mut replies)
+        .into_iter()
+        .find_map(|ask| match ask {
+            Ask::Runtime(RuntimeRequest::ListDirectory {
+                outlook,
+                listing_id,
+                request,
+            }) => Some((outlook, listing_id, request.path)),
+            _ => None,
+        })
+        .expect("expected ListDirectory ask");
+    assert_eq!(list_outlook, Outlook::Local);
+    assert_eq!(
+        list_path, local_root,
+        "FromListEditor must start where the local Landing would start a Session"
+    );
+
+    // Deliver listing and choose `repo-a` -> commits immediately, closes browser, keeps Settings open, focuses Browse….
+    land(
+        &mut rt,
+        handed(RuntimeEvent::DirectoryListed {
+            listing_id,
+            result: Ok(shaman_protocol::DirectoryListing {
+                root: local_root.clone(),
+                parent: local_root.parent().map(std::path::PathBuf::from),
+                source_control: shaman_protocol::DirectorySourceControl::Plain,
+                children: vec![shaman_protocol::ChildDirectory {
+                    name: "repo-a".to_owned(),
+                    path: chosen_dir.clone(),
+                    source_control: shaman_protocol::DirectorySourceControl::Plain,
+                    hidden: false,
+                }],
+            }),
+        }),
+    );
+    press(&mut rt, "directory-browser-row-1");
+    assert!(
+        text_of(&rt, "directory-browser-choose").starts_with("Add repo-a"),
+        "expected 'Add repo-a' button, got {:?}",
+        text_of(&rt, "directory-browser-choose")
+    );
+    press(&mut rt, "directory-browser-choose");
+
+    assert!(!rt.state.model.directory_browser().is_open());
+    assert!(rt.state.settings.is_open());
+    let chosen_str = chosen_dir.to_string_lossy().into_owned();
+    let edits = setting_mutations(&mut replies);
+    assert_eq!(edits.len(), 1);
+    assert_eq!(
+        edits[0].1,
+        SettingMutation::WorkspaceRoots {
+            value: Some(vec![chosen_str.clone()]),
+        }
+    );
+    assert!(
+        text_of(&rt, &row_list_entry_key(roots_key, 0)).contains(&chosen_str),
+        "entry 0 should show {chosen_str:?}: {:?}",
+        text_of(&rt, &row_list_entry_key(roots_key, 0))
+    );
+    assert_eq!(
+        focused(&rt).as_deref(),
+        Some(row_list_browse_key(roots_key).as_str()),
+        "confirming Directory Browser must restore focus to Browse…"
+    );
+
+    // Reopen Browse… and choose the SAME already-listed directory -> refused inline, zero mutation, focus on Browse….
+    press(&mut rt, &row_list_browse_key(roots_key));
+    let dup_listing_id = asked(&mut replies)
+        .into_iter()
+        .find_map(|ask| match ask {
+            Ask::Runtime(RuntimeRequest::ListDirectory { listing_id, .. }) => Some(listing_id),
+            _ => None,
+        })
+        .expect("expected ListDirectory ask");
+    land(
+        &mut rt,
+        handed(RuntimeEvent::DirectoryListed {
+            listing_id: dup_listing_id,
+            result: Ok(shaman_protocol::DirectoryListing {
+                root: local_root.clone(),
+                parent: local_root.parent().map(std::path::PathBuf::from),
+                source_control: shaman_protocol::DirectorySourceControl::Plain,
+                children: vec![shaman_protocol::ChildDirectory {
+                    name: "repo-a".to_owned(),
+                    path: chosen_dir.clone(),
+                    source_control: shaman_protocol::DirectorySourceControl::Plain,
+                    hidden: false,
+                }],
+            }),
+        }),
+    );
+    press(&mut rt, "directory-browser-row-1");
+    press(&mut rt, "directory-browser-choose");
+    assert!(!rt.state.model.directory_browser().is_open());
+    assert!(rt.state.settings.is_open());
+    assert!(setting_mutations(&mut replies).is_empty());
+    assert_eq!(
+        text_of(&rt, &row_error_key(roots_key)),
+        format!("{chosen_str} is already listed.")
+    );
+    let tree = rt.accessibility_json();
+    assert!(a11y_states(a11y_announcer(&tree)).contains(&"live-assertive"));
+    assert_eq!(
+        focused(&rt).as_deref(),
+        Some(row_list_browse_key(roots_key).as_str())
+    );
+
+    // Reopen Browse… and press Escape -> closes browser with zero mutation, keeps Settings open, focuses Browse….
+    press(&mut rt, &row_list_browse_key(roots_key));
+    assert!(rt.state.model.directory_browser().is_open());
+    let _ = asked(&mut replies);
+    send_key(&mut rt, Key::Escape, BARE);
+    assert!(!rt.state.model.directory_browser().is_open());
+    assert!(rt.state.settings.is_open());
+    assert!(setting_mutations(&mut replies).is_empty());
+    assert_eq!(
+        focused(&rt).as_deref(),
+        Some(row_list_browse_key(roots_key).as_str()),
+        "Escape from Directory Browser must restore focus to Browse… without closing Settings"
+    );
+}
+
+#[test]
+fn text_list_keyboard_gating_removal_focus_shift_input_isolation_two_step_escape_a11y_and_scene() {
+    let (mut rt, mut replies) = attached_window(Platform::Mac);
+    let mut snap = SettingsSnapshot::default();
+    snap.settings.workspace.roots = vec![
+        "~/alpha".to_owned(),
+        "~/beta".to_owned(),
+        "~/gamma".to_owned(),
+    ];
+    snap.settings.serving.relays = vec!["https://relay-1.example.com".to_owned()];
+    snap.pinned.insert(
+        shaman_protocol::settings::keys::WORKSPACE_ROOTS.to_owned(),
+        std::path::PathBuf::from("shaman.jsonc"),
+    );
+    land(&mut rt, server(ManagedEvent::SettingsSnapshot(snap)));
+
+    rt.update(|w, tx| w.open_settings(tx));
+    rt.frame(0.0);
+    let _ = asked(&mut replies);
+
+    let roots_key = shaman_protocol::settings::keys::WORKSPACE_ROOTS;
+    let relays_key = shaman_protocol::settings::keys::SERVING_RELAYS;
+
+    // 1. Switch to Source control (row 0 = worktree.afterCreation selected; row 1 = workspace.roots unselected).
+    press(&mut rt, &nav_key(SettingGroup::SourceControl));
+    assert_eq!(
+        focused(&rt).as_deref(),
+        Some("settings-row-worktree.afterCreation")
+    );
+
+    // Tab through the entire sheet while workspace.roots is unselected: none of its inner controls take focus.
+    let mut visited = Vec::new();
+    for _ in 0..5 {
+        send_key(&mut rt, Key::Tab, BARE);
+        visited.push(focused(&rt).unwrap_or_default());
+    }
+    assert!(
+        visited.iter().all(|k| !k.contains(roots_key)),
+        "unselected TextList inner controls must stay out of Tab order, visited: {visited:?}"
+    );
+
+    // Clicking the unselected TextList row's add input selects the row and focuses the input.
+    press(&mut rt, &row_list_input_key(roots_key));
+    assert_eq!(
+        focused(&rt).as_deref(),
+        Some(row_list_input_key(roots_key).as_str()),
+        "clicking an unselected TextList add input must select the row and focus the input"
+    );
+
+    // Return to row 0 and Arrow Down onto `workspace.roots` (now selected).
+    rt.update(|w, tx| w.focus_setting_row(0, true, tx));
+    rt.frame(0.0);
+    send_key(&mut rt, Key::Down, BARE);
+    assert_eq!(focused(&rt).as_deref(), Some(row_key(roots_key).as_str()));
+
+    // Tab traverses selected row's entry `×` buttons -> add input -> Add -> Browse… -> Close.
+    for expected in [
+        row_list_remove_key(roots_key, 0),
+        row_list_remove_key(roots_key, 1),
+        row_list_remove_key(roots_key, 2),
+        row_list_input_key(roots_key),
+        row_list_add_key(roots_key),
+        row_list_browse_key(roots_key),
+        SETTINGS_CLOSE_KEY.to_owned(),
+    ] {
+        send_key(&mut rt, Key::Tab, BARE);
+        assert_eq!(
+            focused(&rt).as_deref(),
+            Some(expected.as_str()),
+            "selected TextList Tab sequence mismatch"
+        );
+    }
+
+    // Check accessible values on workspace.roots (3 folders) and serving.relays (1 entry).
+    let tree = rt.accessibility_json();
+    let roots_a11y = a11y_node(&tree, &row_key(roots_key)).expect("workspace.roots a11y");
+    assert_eq!(roots_a11y["value"], "3 folders");
+
+    press(&mut rt, &nav_key(SettingGroup::Orchestration));
+    let tree = rt.accessibility_json();
+    let relays_a11y = a11y_node(&tree, &row_key(relays_key)).expect("serving.relays a11y");
+    assert_eq!(relays_a11y["value"], "1 entry");
+
+    // Back to Source control (remembers workspace.roots selected); test keyboard removal focus shifting:
+    // Start with [~/alpha, ~/beta, ~/gamma].
+    press(&mut rt, &nav_key(SettingGroup::SourceControl));
+    assert_eq!(focused(&rt).as_deref(), Some(row_key(roots_key).as_str()));
+    // Tab to remove-0 (~/alpha) and press Enter -> moves focus to next `×` (now remove-0 = ~/beta).
+    send_key(&mut rt, Key::Tab, BARE);
+    assert_eq!(
+        focused(&rt).as_deref(),
+        Some(row_list_remove_key(roots_key, 0).as_str())
+    );
+    send_key(&mut rt, Key::Enter, BARE);
+    assert!(text_of(&rt, &row_list_entry_key(roots_key, 0)).contains("~/beta"));
+    assert!(text_of(&rt, &row_list_entry_key(roots_key, 1)).contains("~/gamma"));
+    assert_eq!(
+        focused(&rt).as_deref(),
+        Some(row_list_remove_key(roots_key, 0).as_str()),
+        "removing first entry keeps focus on next entry's ×"
+    );
+
+    // Tab to remove-1 (~/gamma, last entry) and press Enter -> moves focus to previous `×` (remove-0 = ~/beta).
+    send_key(&mut rt, Key::Tab, BARE);
+    assert_eq!(
+        focused(&rt).as_deref(),
+        Some(row_list_remove_key(roots_key, 1).as_str())
+    );
+    send_key(&mut rt, Key::Enter, BARE);
+    assert_eq!(
+        focused(&rt).as_deref(),
+        Some(row_list_remove_key(roots_key, 0).as_str()),
+        "removing last entry moves focus to previous entry's ×"
+    );
+    let tree = rt.accessibility_json();
+    assert_eq!(
+        a11y_node(&tree, &row_key(roots_key)).unwrap()["value"],
+        "1 folder"
+    );
+
+    // Press Enter on remove-0 (only remaining entry ~/beta) -> list becomes empty, focus moves to add input.
+    send_key(&mut rt, Key::Enter, BARE);
+    assert_eq!(
+        focused(&rt).as_deref(),
+        Some(row_list_input_key(roots_key).as_str()),
+        "removing final entry moves focus to the add input"
+    );
+    let tree = rt.accessibility_json();
+    assert_eq!(
+        a11y_node(&tree, &row_key(roots_key)).unwrap()["value"],
+        "None"
+    );
+    let _ = asked(&mut replies);
+
+    // Inside add input: bare `i` types into input (does NOT toggle metadata disclosure), ⌘D does NOT reset.
+    send_text(&mut rt, "bad/item");
+    send_char(&mut rt, 'd', primary_mods(Platform::Mac));
+    assert!(!rt.state.settings.is_info_expanded(roots_key));
+    assert!(setting_mutations(&mut replies).is_empty());
+    assert_eq!(rt.state.settings.list_input(roots_key).text, "bad/item");
+
+    // Trigger inline validation error, then test 2-step Escape:
+    // Step 1: Escape clears draft + error and returns focus to parent row without closing Settings.
+    send_key(&mut rt, Key::Enter, BARE);
+    assert!(find(&rt, &row_error_key(roots_key)).is_some());
+    send_key(&mut rt, Key::Escape, BARE);
+    assert!(
+        rt.state.settings.is_open(),
+        "first Escape out of TextEdit must keep Settings open"
+    );
+    assert_eq!(rt.state.settings.list_input(roots_key).text, "");
+    assert!(find(&rt, &row_error_key(roots_key)).is_none());
+    assert_eq!(focused(&rt).as_deref(), Some(row_key(roots_key).as_str()));
+
+    // Step 2: Second Escape closes Settings.
+    send_key(&mut rt, Key::Escape, BARE);
+    assert!(
+        !rt.state.settings.is_open(),
+        "second Escape closes Settings"
+    );
+
+    // Verify `settings-source-control` debug scene renders cleanly.
+    crate::testing::pose(&mut rt, "settings-source-control");
+    assert_eq!(
+        text_of(&rt, &group_key(SettingGroup::SourceControl)),
+        "Source control"
+    );
+    assert!(text_of(&rt, &row_list_entry_key(roots_key, 0)).contains("~/Projects"));
+    assert!(text_of(&rt, &row_list_entry_key(roots_key, 1)).contains("~/Work"));
+    assert!(find(&rt, &row_list_browse_key(roots_key)).is_some());
+}
+
+static SYNTHETIC_TEXT_LIST_SCHEMA: &[SettingDescriptor] = &[
+    SettingDescriptor {
+        key: "test.tagsList",
+        label: "Allowed tags",
+        description: "Synthetic plain TextList setting",
+        group: SettingGroup::General,
+        scope: SettingScope::Server,
+        sidekick: SidekickAccess::ReadAndChange,
+        values: SettingValues::Open {
+            named: &[],
+            accepts: "a list of lowercase tags",
+            spell: |settings| match settings.serving.relays.as_slice() {
+                [] => "none".to_owned(),
+                items => items.join(", "),
+            },
+            chosen_at: Some(SettingChoiceSurface::TextList(TextListSettingChoice::new(
+                "Allowed tags",
+                "add a tag",
+                "a lowercase tag without spaces",
+                |tag| !tag.is_empty() && tag.chars().all(|c| c.is_ascii_lowercase() || c == '-'),
+                |settings| settings.serving.relays.clone(),
+                |tags| SettingMutation::ServingRelays { value: Some(tags) },
+            ))),
+        },
+        reset: SettingMutation::ServingRelays { value: None },
+    },
+    SettingDescriptor {
+        key: "test.dirList",
+        label: "Extra directories",
+        description: "Synthetic directory TextList setting",
+        group: SettingGroup::General,
+        scope: SettingScope::DESKTOP,
+        sidekick: SidekickAccess::ReadAndChange,
+        values: SettingValues::Open {
+            named: &[],
+            accepts: "a list of directories",
+            spell: |settings| match settings.workspace.roots.as_slice() {
+                [] => "none".to_owned(),
+                items => items.join(", "),
+            },
+            chosen_at: Some(SettingChoiceSurface::TextList(
+                TextListSettingChoice::new(
+                    "Extra directories",
+                    "add a folder",
+                    "a path starting with ~",
+                    |p| p.starts_with('~'),
+                    |settings| settings.workspace.roots.clone(),
+                    |dirs| SettingMutation::WorkspaceRoots { value: Some(dirs) },
+                )
+                .of_directories(),
+            )),
+        },
+        reset: SettingMutation::WorkspaceRoots { value: None },
+    },
+];
+
+#[test]
+fn synthetic_novel_text_list_descriptors_render_and_edit_with_zero_special_casing() {
+    let (mut rt, mut replies) = attached_window(Platform::Linux);
+    rt.update(|w, tx| {
+        w.settings.set_schema(SYNTHETIC_TEXT_LIST_SCHEMA);
+        w.open_settings(tx);
+    });
+    rt.frame(0.0);
+    let _ = asked(&mut replies);
+
+    // Non-directory synthetic list omits Browse… and reports "None" -> "1 entry" -> "2 entries".
+    assert!(find(&rt, &row_key("test.tagsList")).is_some());
+    assert!(find(&rt, &row_list_browse_key("test.tagsList")).is_none());
+    assert_eq!(
+        a11y_node(&rt.accessibility_json(), &row_key("test.tagsList")).unwrap()["value"],
+        "None"
+    );
+
+    // Directory synthetic list shows Browse… strictly from `names_directories()`.
+    assert!(find(&rt, &row_key("test.dirList")).is_some());
+    assert!(find(&rt, &row_list_browse_key("test.dirList")).is_some());
+
+    // Add valid tag via Enter, refuse invalid tag, refuse duplicate, add second tag.
+    send_key(&mut rt, Key::Enter, BARE);
+    send_text(&mut rt, "alpha");
+    send_key(&mut rt, Key::Enter, BARE);
+    let edits = setting_mutations(&mut replies);
+    assert_eq!(edits.len(), 1);
+    assert_eq!(
+        edits[0].1,
+        SettingMutation::ServingRelays {
+            value: Some(vec!["alpha".to_owned()]),
+        }
+    );
+    assert_eq!(
+        a11y_node(&rt.accessibility_json(), &row_key("test.tagsList")).unwrap()["value"],
+        "1 entry"
+    );
+
+    send_text(&mut rt, "Bad Tag");
+    send_key(&mut rt, Key::Enter, BARE);
+    assert!(setting_mutations(&mut replies).is_empty());
+    assert!(
+        text_of(&rt, &row_error_key("test.tagsList")).contains("a lowercase tag without spaces")
+    );
+
+    rt.update(|w, _| sync_edit(w.settings.list_input_mut("test.tagsList"), "beta-two"));
+    rt.frame(0.0);
+    send_key(&mut rt, Key::Enter, BARE);
+    assert_eq!(
+        a11y_node(&rt.accessibility_json(), &row_key("test.tagsList")).unwrap()["value"],
+        "2 entries"
+    );
+
+    // Clicking the unselected directory list's Browse… selects the row and opens Directory Browser with its label.
+    press(&mut rt, &row_list_browse_key("test.dirList"));
+    assert!(rt.state.model.directory_browser().opened_from_list_editor());
+    assert_eq!(text_of(&rt, "directory-browser-title"), "Extra directories");
+    send_key(&mut rt, Key::Escape, BARE);
+    assert_eq!(
+        focused(&rt).as_deref(),
+        Some(row_list_browse_key("test.dirList").as_str())
     );
 }

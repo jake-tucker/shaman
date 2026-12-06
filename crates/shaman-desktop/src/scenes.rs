@@ -1483,6 +1483,10 @@ pub(crate) const SCENES: &[Scene] = &[
     ("settings-diagnostics", |w| {
         pose_settings_diagnostics(w);
     }),
+    // The settings view's Source control group showing `workspace.roots` with inline entry rows, add bar, and Browse….
+    ("settings-source-control", |w| {
+        pose_settings_source_control(w);
+    }),
     // The settings view's Providers group, `920×680 pt`: every kind of Provider listed, an ACP Registry install with an
     // update offered selected.
     ("settings-providers", |w| {
@@ -4216,6 +4220,34 @@ fn pose_settings_view(w: &mut Window, preview_width: Option<f32>) {
     }));
     w.settings.preview_width = preview_width;
     w.settings.pose_open();
+}
+
+/// The settings view open on `Source control` with pinned `workspace.roots` entries and `worktree.autoReclaim` set.
+fn pose_settings_source_control(w: &mut Window) {
+    working(w, Platform::current());
+    let _ = w.model.apply(fixtures::settings_snapshot_event(|snapshot| {
+        snapshot.settings.worktree.auto_reclaim = shaman_protocol::AutoReclaim::AfterDays(14);
+        snapshot.settings.workspace.roots = vec!["~/Projects".to_owned(), "~/Work".to_owned()];
+        snapshot.pinned.insert(
+            shaman_protocol::settings::keys::WORKSPACE_ROOTS.to_owned(),
+            std::path::PathBuf::from("~/.config/shaman/shaman.jsonc"),
+        );
+    }));
+    w.settings.pose_open();
+    w.settings.group = shaman_protocol::settings::SettingGroup::SourceControl;
+    let rows = crate::settings::group_rows(
+        shaman_protocol::settings::SCHEMA,
+        shaman_protocol::settings::SettingGroup::SourceControl,
+    );
+    if let Some(roots_idx) = rows
+        .iter()
+        .position(|d| d.key == shaman_protocol::settings::keys::WORKSPACE_ROOTS)
+    {
+        w.settings.set_selected_row(
+            shaman_protocol::settings::SettingGroup::SourceControl,
+            roots_idx,
+        );
+    }
 }
 
 /// The settings view open on `General` with a whole-file Config Document error banner, both per-key inline diagnostic

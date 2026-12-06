@@ -35,7 +35,8 @@ pub(crate) const ONBOARDING_TITLE: &str = "Choose a workspace root";
 pub(super) fn view(window: &Window, kit: &Kit, layer: &mut Vec<El>) {
     let browser = window.model.directory_browser();
     let for_onboarding = browser.opened_from_onboarding();
-    let outlook = if for_onboarding {
+    let for_list_editor = browser.opened_from_list_editor();
+    let outlook = if for_onboarding || for_list_editor {
         None
     } else {
         window.model.outlook().remote_name()
@@ -236,8 +237,8 @@ pub(super) fn view(window: &Window, kit: &Kit, layer: &mut Vec<El>) {
                     .on_press(move |window: &mut Window| {
                         window.directory_browser_press_row(press_key.clone());
                     })
-                    .on_double_press(move |window: &mut Window| {
-                        window.directory_browser_double_press_row(double_key.clone());
+                    .on_double_press_tx(move |window: &mut Window, tx: &mut Tx| {
+                        window.directory_browser_double_press_row(double_key.clone(), tx);
                     })
                     .child(icon(chevron, 11.0).color(c.icon_muted))
                     .child(icons::glyph(glyph, 13.0, c.icon_muted))
@@ -334,7 +335,7 @@ pub(super) fn view(window: &Window, kit: &Kit, layer: &mut Vec<El>) {
             .workspace_name(browser.server(), dir)
     });
     let (choose_label, choose_enabled) = match focused_name {
-        Some(name) if for_onboarding => (format!("Add {name}"), true),
+        Some(name) if for_onboarding || for_list_editor => (format!("Add {name}"), true),
         Some(name) if moving => (format!("Move to {name}"), true),
         Some(name) => (format!("Start in {name}"), true),
         None => ("Choose a directory".to_owned(), false),
@@ -376,7 +377,7 @@ pub(super) fn view(window: &Window, kit: &Kit, layer: &mut Vec<El>) {
                 .variant(ButtonVariant::Outline)
                 .control_size(ControlSize::Small)
                 .label_with(button_label_with_key("Cancel", esc_hint))
-                .on_press(Window::escape_directory_browser)
+                .on_press_tx(Window::escape_directory_browser)
                 .build(kit)
                 .key("directory-browser-cancel"),
         )
@@ -386,13 +387,15 @@ pub(super) fn view(window: &Window, kit: &Kit, layer: &mut Vec<El>) {
                 .control_size(ControlSize::Small)
                 .disabled(!choose_enabled || unreachable)
                 .label_with(button_label_with_key(choose_label, enter_hint))
-                .on_press(Window::directory_browser_choose_focused)
+                .on_press_tx(Window::directory_browser_choose_focused)
                 .build(kit)
                 .key("directory-browser-choose"),
         );
 
     let title = if for_onboarding {
         ONBOARDING_TITLE
+    } else if for_list_editor {
+        window.settings.list_browser_title().unwrap_or(TITLE)
     } else if moving {
         super::worktree::MOVE_TITLE
     } else {
@@ -435,7 +438,9 @@ fn checkout_chip(reading: CheckoutStateReading<'_>, kit: &Kit) -> El {
 /// Dialog-level keys that work from both the path field and the tree: Esc, Alt+H, and ↑/↓ (plus ⌃N/⌃P on Mac).
 fn dialog_key(window: &mut Window, ev: &KeyEvent, tx: &mut Tx) -> bool {
     if ev.key == Key::Escape {
-        window.escape_directory_browser();
+        if !tx.key_repeat() {
+            window.escape_directory_browser(tx);
+        }
         return true;
     }
     if matches_tx(
@@ -460,9 +465,11 @@ fn dialog_key(window: &mut Window, ev: &KeyEvent, tx: &mut Tx) -> bool {
 
 /// Keys while the path field holds focus: Return chooses the focused directory, Tab completes a partial filter or
 /// lets Rune move focus to the tree.
-fn path_input_key(window: &mut Window, ev: &KeyEvent, _tx: &mut Tx) -> bool {
+fn path_input_key(window: &mut Window, ev: &KeyEvent, tx: &mut Tx) -> bool {
     if ev.key == Key::Enter && bare(ev.mods) {
-        window.directory_browser_choose_focused();
+        if !tx.key_repeat() {
+            window.directory_browser_choose_focused(tx);
+        }
         return true;
     }
     if ev.key == Key::Tab && bare(ev.mods) {
@@ -478,7 +485,7 @@ fn path_input_key(window: &mut Window, ev: &KeyEvent, _tx: &mut Tx) -> bool {
 }
 
 /// Keys while the directory tree holds focus: → steps in, ← goes up, Space toggles open/close, Return chooses.
-fn tree_key(window: &mut Window, ev: &KeyEvent, _tx: &mut Tx) -> bool {
+fn tree_key(window: &mut Window, ev: &KeyEvent, tx: &mut Tx) -> bool {
     if !bare(ev.mods) {
         return false;
     }
@@ -496,7 +503,9 @@ fn tree_key(window: &mut Window, ev: &KeyEvent, _tx: &mut Tx) -> bool {
             true
         }
         Key::Enter => {
-            window.directory_browser_choose_focused();
+            if !tx.key_repeat() {
+                window.directory_browser_choose_focused(tx);
+            }
             true
         }
         _ => false,
@@ -575,13 +584,13 @@ impl Window {
     }
 
     /// Double press on a tree row: focuses and chooses that directory.
-    pub(super) fn directory_browser_double_press_row(&mut self, key: RowKey) {
+    pub(super) fn directory_browser_double_press_row(&mut self, key: RowKey, tx: &mut Tx) {
         if self.refuse_dialog_act_if_unreachable() {
             return;
         }
         let _ = self.model.directory_browser_mut().focus_row(key.clone());
         if self.model.directory_browser().focused() == &key {
-            self.directory_browser_choose_focused();
+            self.directory_browser_choose_focused(tx);
         }
     }
 
@@ -616,7 +625,7 @@ impl Window {
     }
 
     /// Chooses the currently focused directory (`Return` or the primary button).
-    pub(crate) fn directory_browser_choose_focused(&mut self) {
+    pub(crate) fn directory_browser_choose_focused(&mut self, tx: &mut Tx) {
         if self.refuse_dialog_act_if_unreachable() {
             return;
         }
@@ -650,7 +659,11 @@ impl Window {
                 self.onboarding_choose_root_directory(chosen.path);
                 return;
             }
-            DirectoryBrowserProvenance::FromListEditor => return,
+            DirectoryBrowserProvenance::FromListEditor => {
+                self.pickers.browser_path.focused = false;
+                self.settings_choose_list_directory(chosen.path, tx);
+                return;
+            }
         };
         self.conclude_directory(purpose, chosen);
     }
@@ -662,9 +675,9 @@ impl Window {
         }
     }
 
-    /// Dismisses the Directory Browser: returns to the Workspace Picker or Move Picker when opened from one, or closes
-    /// back to the composer otherwise.
-    pub(crate) fn escape_directory_browser(&mut self) {
+    /// Dismisses the Directory Browser: returns to the Workspace Picker, Move Picker, Onboarding, or Settings
+    /// `TextList` `Browse…` button when opened from one, or closes back to the composer otherwise.
+    pub(crate) fn escape_directory_browser(&mut self, tx: &mut Tx) {
         if self
             .resolution
             .cancel(WorkspaceResolutionSurface::MoveWorkspace)
@@ -686,6 +699,10 @@ impl Window {
                 self.model.worktree_picker_mut().step_back();
             }
             Some(DirectoryBrowserProvenance::FromOnboarding) => {}
+            Some(DirectoryBrowserProvenance::FromListEditor) => {
+                self.pickers.browser_path.focused = false;
+                self.settings_cancel_list_directory(tx);
+            }
             _ => {
                 self.set_model_focus(FocusedSurface::Main);
                 self.composer.focused = true;

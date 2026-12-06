@@ -6,7 +6,7 @@ use std::collections::HashSet;
 
 use shaman_protocol::{
     ClientKind, SettingsDiagnostic, SettingsDiagnosticSeverity, WorkspacePaths,
-    settings::{AcpProviderSetting, SettingDescriptor, SettingGroup},
+    settings::{AcpProviderSetting, SettingDescriptor, SettingGroup, TextListSettingChoice},
 };
 
 /// Every Setting group in the order the settings panel's tabs and category
@@ -201,13 +201,55 @@ pub fn group_badge_summary<'a>(
     }
 }
 
+/// Validates a candidate entry before appending it to a [`TextListSettingChoice`]
+/// list, shared by desktop Settings (`workspace.roots`, `serving.relays`, and
+/// any future `TextList` Setting) and desktop Onboarding's Workspace roots step.
+///
+/// Trims surrounding whitespace, rejects blank input, checks `choice.accept`
+/// against the Setting's own rule, and refuses duplicates (both exact matches
+/// and entries that canonicalize to an existing list when `choice.accept`
+/// normalizes values, such as relay URLs). Returns the trimmed accepted entry
+/// or a sentence-cased inline error message.
+pub fn validate_text_list_entry(
+    choice: TextListSettingChoice,
+    existing: &[String],
+    candidate: &str,
+) -> Result<String, String> {
+    let trimmed = candidate.trim();
+    if trimmed.is_empty() {
+        return Err(if choice.names_directories() {
+            "Enter a folder path or choose one with Browse…".to_owned()
+        } else {
+            "Enter a value to add.".to_owned()
+        });
+    }
+    if let Err(refused) = choice.accept(vec![trimmed.to_owned()]) {
+        return Err(refused.reason);
+    }
+    if existing.iter().any(|entry| entry == trimmed) {
+        return Err(format!("{trimmed} is already listed."));
+    }
+    let mut next = existing.to_vec();
+    next.push(trimmed.to_owned());
+    if let (Ok(before), Ok(after)) = (choice.accept(existing.to_vec()), choice.accept(next))
+        && before == after
+    {
+        return Err(format!("{trimmed} is already listed."));
+    }
+    Ok(trimmed.to_owned())
+}
+
 #[cfg(test)]
 mod tests {
     use std::{collections::HashSet, path::PathBuf};
 
     use shaman_protocol::{
-        ClientKind, SettingsDiagnostic, SettingsDiagnosticSeverity, WorkspacePaths,
-        settings::{SCHEMA, SettingGroup, keys},
+        ClientKind, SettingMutation, SettingsDiagnostic, SettingsDiagnosticSeverity,
+        WorkspacePaths,
+        settings::{
+            SCHEMA, SERVING_RELAYS_LIST, SettingGroup, TextListSettingChoice, WORKSPACE_ROOTS_LIST,
+            keys,
+        },
     };
 
     use super::*;
@@ -574,6 +616,98 @@ mod tests {
                 pinned_count: 0,
                 diagnostic: None,
             }
+        );
+    }
+
+    #[test]
+    fn validate_text_list_entry_accepts_trimmed_valid_entries_and_refuses_empty_invalid_and_duplicates()
+     {
+        let abs_dir = if cfg!(windows) {
+            r"C:\Projects\alpha"
+        } else {
+            "/home/user/alpha"
+        };
+
+        // Empty / whitespace input uses directory-aware sentence-cased copy.
+        assert_eq!(
+            validate_text_list_entry(WORKSPACE_ROOTS_LIST, &[], "   "),
+            Err("Enter a folder path or choose one with Browse…".to_owned())
+        );
+        assert_eq!(
+            validate_text_list_entry(SERVING_RELAYS_LIST, &[], "  \t "),
+            Err("Enter a value to add.".to_owned())
+        );
+
+        // Schema validation refusals propagate from choice.accept.
+        let bad_root = validate_text_list_entry(WORKSPACE_ROOTS_LIST, &[], "relative/dir")
+            .expect_err("relative path must be refused");
+        assert!(
+            bad_root.contains("relative/dir") && bad_root.contains("absolute path"),
+            "unexpected root refusal: {bad_root}"
+        );
+        let bad_relay = validate_text_list_entry(SERVING_RELAYS_LIST, &[], "ftp://relay.example")
+            .expect_err("non-http relay must be refused");
+        assert!(
+            bad_relay.contains("ftp://relay.example"),
+            "unexpected relay refusal: {bad_relay}"
+        );
+
+        // Trimmed valid entries are accepted.
+        assert_eq!(
+            validate_text_list_entry(WORKSPACE_ROOTS_LIST, &[], "  ~/Projects  "),
+            Ok("~/Projects".to_owned())
+        );
+        assert_eq!(
+            validate_text_list_entry(WORKSPACE_ROOTS_LIST, &["~/Projects".to_owned()], abs_dir),
+            Ok(abs_dir.to_owned())
+        );
+        assert_eq!(
+            validate_text_list_entry(SERVING_RELAYS_LIST, &[], "  https://relay.example.com  "),
+            Ok("https://relay.example.com".to_owned())
+        );
+
+        // Exact and whitespace-padded duplicates are refused inline.
+        assert_eq!(
+            validate_text_list_entry(
+                WORKSPACE_ROOTS_LIST,
+                &["~/Projects".to_owned()],
+                "  ~/Projects "
+            ),
+            Err("~/Projects is already listed.".to_owned())
+        );
+
+        // Canonical duplicates on normalizing lists (e.g. relay URLs) are also refused inline.
+        assert_eq!(
+            validate_text_list_entry(
+                SERVING_RELAYS_LIST,
+                &["https://relay.example.com".to_owned()],
+                "HTTPS://RELAY.EXAMPLE.COM/"
+            ),
+            Err("HTTPS://RELAY.EXAMPLE.COM/ is already listed.".to_owned())
+        );
+
+        // Synthetic novel TextListSettingChoice works with zero per-setting knowledge.
+        const SYNTHETIC_LIST: TextListSettingChoice = TextListSettingChoice::new(
+            "Allowed tags",
+            "add a tag",
+            "a lowercase tag without spaces",
+            |tag| !tag.is_empty() && tag.chars().all(|c| c.is_ascii_lowercase() || c == '-'),
+            |_| Vec::new(),
+            |tags| SettingMutation::WorkspaceRoots { value: Some(tags) },
+        );
+        assert_eq!(
+            validate_text_list_entry(SYNTHETIC_LIST, &["alpha".to_owned()], "  beta-tag "),
+            Ok("beta-tag".to_owned())
+        );
+        assert_eq!(
+            validate_text_list_entry(SYNTHETIC_LIST, &["alpha".to_owned()], "alpha"),
+            Err("alpha is already listed.".to_owned())
+        );
+        let bad_tag = validate_text_list_entry(SYNTHETIC_LIST, &[], "Bad Tag")
+            .expect_err("invalid synthetic tag must be refused");
+        assert!(
+            bad_tag.contains("a lowercase tag without spaces"),
+            "unexpected synthetic refusal: {bad_tag}"
         );
     }
 }

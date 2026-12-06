@@ -880,7 +880,7 @@ fn open_directory_browser_disables_rows_blocks_navigation_and_preserves_provenan
     assert!(find(&rt, "directory-browser-unreachable").is_none());
 
     // Esc after recovery returns to Workspace Picker because FromWorkspacePicker provenance was preserved.
-    rt.update(|w, _| w.escape_directory_browser());
+    rt.update(|w, tx| w.escape_directory_browser(tx));
     settle(&mut rt);
     assert!(find(&rt, "directory-browser-dialog").is_none());
     assert!(
