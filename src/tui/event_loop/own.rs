@@ -743,20 +743,12 @@ fn identity_refusal_said(error: &anyhow::Error) -> String {
 /// The Relay a refusal says a login is needed at, where that is why: what
 /// the Server's typed reason names, never what its words say.
 fn relay_login_needed(error: &anyhow::Error) -> Option<String> {
-    match error
+    error
         .downcast_ref::<crate::protocol::SessionError>()?
         .unreachable
         .as_ref()?
-    {
-        crate::protocol::UnreachableReason::RelayLoginNeeded { relay } => Some(relay.clone()),
-        crate::protocol::UnreachableReason::RelayCapReached { .. }
-        | crate::protocol::UnreachableReason::RelayDifferentAccounts { .. }
-        | crate::protocol::UnreachableReason::WslDistroMissing { .. }
-        | crate::protocol::UnreachableReason::WslServerStopped { .. }
-        | crate::protocol::UnreachableReason::WslDistroStopped { .. }
-        | crate::protocol::UnreachableReason::WslUnavailable { .. }
-        | crate::protocol::UnreachableReason::Unknown => None,
-    }
+        .relay_login_needed()
+        .map(str::to_owned)
 }
 
 /// Makes the one attempt a reader asked for by typing a machine's code. Nothing

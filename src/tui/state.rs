@@ -1970,16 +1970,7 @@ impl TuiState {
     /// The Relay a login is needed at for the Origin to be reached, where
     /// that is why it cannot be.
     pub(super) fn relay_login_needed(&self, outlook: &Outlook) -> Option<&str> {
-        match self.unreachable_reason(outlook)? {
-            UnreachableReason::RelayLoginNeeded { relay } => Some(relay),
-            UnreachableReason::RelayCapReached { .. }
-            | UnreachableReason::RelayDifferentAccounts { .. }
-            | UnreachableReason::WslDistroMissing { .. }
-            | UnreachableReason::WslServerStopped { .. }
-            | UnreachableReason::WslDistroStopped { .. }
-            | UnreachableReason::WslUnavailable { .. }
-            | UnreachableReason::Unknown => None,
-        }
+        self.unreachable_reason(outlook)?.relay_login_needed()
     }
 
     /// Tells the Sidebar which recovering Remotes wait on a login, read from

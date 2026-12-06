@@ -3480,6 +3480,23 @@ pub enum UnreachableReason {
     Unknown,
 }
 
+impl UnreachableReason {
+    /// The Relay address requiring a login when this reason is
+    /// [`Self::RelayLoginNeeded`].
+    pub fn relay_login_needed(&self) -> Option<&str> {
+        match self {
+            Self::RelayLoginNeeded { relay } => Some(relay.as_str()),
+            Self::RelayCapReached { .. }
+            | Self::RelayDifferentAccounts { .. }
+            | Self::WslDistroMissing { .. }
+            | Self::WslServerStopped { .. }
+            | Self::WslDistroStopped { .. }
+            | Self::WslUnavailable { .. }
+            | Self::Unknown => None,
+        }
+    }
+}
+
 impl Default for ServingSettings {
     fn default() -> Self {
         Self {

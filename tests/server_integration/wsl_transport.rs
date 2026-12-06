@@ -8,7 +8,7 @@ use shaman::{
     managed_client::{ManagedClient, ManagedClientConfig},
     protocol::{
         AnswerOfferRequest, InviteOfferAnswer, InviteRelays, OfferInviteRequest,
-        RedeemInviteRequest, RemoteStatus, SettingMutation, Way,
+        RedeemInviteRequest, RemoteStatus, SettingMutation, Way, WayLeftOut,
     },
     server::{
         RunningServer, ServerConfig, ServerTimings, WINDOWS_HOST_PORT_END, WINDOWS_HOST_PORT_START,
@@ -643,4 +643,156 @@ async fn pair_back_identifies_wsl_peer_via_arrived_from_wsl() {
 
     win_server.shutdown().await.unwrap();
     wsl_server.shutdown().await.unwrap();
+}
+
+/// Regression test for #1035: when LAN or Relay serving is enabled alongside
+/// WSL serving, `offer_invite` with `wsl: None` must NOT silently auto-include
+/// `Way::Wsl` just because the requested non-WSL ways came back empty (e.g.
+/// `--no-addresses`, loopback-only LAN bind, or `--no-relays`).
+#[tokio::test]
+async fn offer_invite_does_not_auto_include_wsl_when_other_ways_are_enabled() {
+    let vm1 = VmId(Uuid::new_v4());
+    let bus = VirtualWslBus::new(vm1);
+
+    let (_state, _data_root, _cfg, _data, server, client) =
+        spawn_server("wsl-no-silent-fallback", bus.windows_transport(), false).await;
+
+    // Case 1: LAN listener enabled (bound to loopback so non-loopback
+    // addresses are empty) alongside WSL serving, no Relays configured.
+    client
+        .mutate_setting(SettingMutation::ServingListener { value: Some(true) })
+        .await
+        .unwrap();
+    client
+        .mutate_setting(SettingMutation::ServingBindAddress {
+            value: Some(std::net::IpAddr::V4(std::net::Ipv4Addr::LOCALHOST)),
+        })
+        .await
+        .unwrap();
+    client
+        .mutate_setting(SettingMutation::ServingPort { value: Some(0) })
+        .await
+        .unwrap();
+    client
+        .mutate_setting(SettingMutation::ServingEnabled { value: Some(true) })
+        .await
+        .unwrap();
+    let wsl_port = server
+        .enable_wsl_serving(WslPortScope::WindowsHost { channel: "release" })
+        .await
+        .unwrap();
+    assert_eq!(server.wsl_way(), Some(Way::Wsl { port: wsl_port }));
+
+    // 1a. `--no-addresses` with no held Relays must report `NoRelayHeld`
+    //     rather than silently issuing a `Way::Wsl` invite.
+    let no_addresses = client
+        .offer_invite(OfferInviteRequest {
+            addresses: false,
+            relays: InviteRelays::Every,
+            wsl: None,
+        })
+        .await
+        .unwrap();
+    assert_eq!(
+        no_addresses,
+        InviteOfferAnswer::NothingToOffer {
+            serving: None,
+            why: vec![WayLeftOut::NoRelayHeld],
+        },
+        "`--no-addresses` must not silently fall back to Way::Wsl when LAN is enabled"
+    );
+
+    // 1b. Default offer when LAN listener is enabled but yields no offerable
+    //     addresses (loopback-only) must report `ListenerLoopback` + `NoRelayHeld`
+    //     rather than silently issuing `Way::Wsl`.
+    let loopback_only = client
+        .offer_invite(OfferInviteRequest {
+            addresses: true,
+            relays: InviteRelays::Every,
+            wsl: None,
+        })
+        .await
+        .unwrap();
+    assert_eq!(
+        loopback_only,
+        InviteOfferAnswer::NothingToOffer {
+            serving: None,
+            why: vec![
+                WayLeftOut::ListenerLoopback {
+                    at: std::net::IpAddr::V4(std::net::Ipv4Addr::LOCALHOST),
+                },
+                WayLeftOut::NoRelayHeld,
+            ],
+        },
+        "an enabled LAN listener that offers no addresses must not silently fall back to Way::Wsl"
+    );
+
+    // 1c. Explicit `--wsl` still issues `Way::Wsl`.
+    let explicit_wsl = match client
+        .offer_invite(OfferInviteRequest {
+            addresses: false,
+            relays: InviteRelays::None,
+            wsl: Some(true),
+        })
+        .await
+        .unwrap()
+    {
+        InviteOfferAnswer::Issued(offered) => offered.issued,
+        other => panic!("expected explicit `--wsl` Invite to succeed, got {other:?}"),
+    };
+    assert_eq!(explicit_wsl.ways, vec![Way::Wsl { port: wsl_port }]);
+
+    // Case 2: LAN listener disabled, Relay configured alongside WSL serving.
+    client
+        .mutate_setting(SettingMutation::ServingListener { value: Some(false) })
+        .await
+        .unwrap();
+    client
+        .mutate_setting(SettingMutation::ServingRelays {
+            value: Some(vec!["https://relay.example.com".to_owned()]),
+        })
+        .await
+        .unwrap();
+
+    // 2a. `--no-relays` must report `ListenerOff` rather than silently issuing `Way::Wsl`.
+    let no_relays = client
+        .offer_invite(OfferInviteRequest {
+            addresses: true,
+            relays: InviteRelays::None,
+            wsl: None,
+        })
+        .await
+        .unwrap();
+    assert_eq!(
+        no_relays,
+        InviteOfferAnswer::NothingToOffer {
+            serving: None,
+            why: vec![WayLeftOut::ListenerOff],
+        },
+        "`--no-relays` must not silently fall back to Way::Wsl when a Relay is configured"
+    );
+
+    // 2b. Removing the Relay makes WSL truly the only enabled way, so default
+    //     `offer_invite` (`wsl: None`) now auto-includes `Way::Wsl`.
+    client
+        .mutate_setting(SettingMutation::ServingRelays {
+            value: Some(Vec::new()),
+        })
+        .await
+        .unwrap();
+    let wsl_only_invite = match client
+        .offer_invite(OfferInviteRequest {
+            addresses: true,
+            relays: InviteRelays::Every,
+            wsl: None,
+        })
+        .await
+        .unwrap()
+    {
+        InviteOfferAnswer::Issued(offered) => offered.issued,
+        other => panic!("expected WSL-only default Invite to succeed, got {other:?}"),
+    };
+    assert_eq!(wsl_only_invite.ways, vec![Way::Wsl { port: wsl_port }]);
+
+    server.shutdown().await.unwrap();
 }

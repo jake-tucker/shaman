@@ -295,9 +295,17 @@ async fn offer_invite(State(state): State<AppState>, request: Request) -> Respon
         Err(response) => return response,
     };
     let wsl_enabled = state.serving.wsl_serving_enabled();
-    let wsl_can_save_empty = wsl_enabled && request.wsl != Some(false);
-    if chosen.ways.is_empty() && !wsl_can_save_empty {
-        let settings = state.settings.borrow().settings.serving.clone();
+    let settings = state.settings.borrow().settings.serving.clone();
+    let any_relay_serving =
+        !settings.relays.is_empty() || held.iter().any(|relay| relay.serve_through);
+    let wsl_only_enabled = wsl_enabled && !settings.listener && !any_relay_serving;
+    let include_wsl = match request.wsl {
+        Some(true) => true,
+        Some(false) => false,
+        None => wsl_only_enabled,
+    };
+    let wsl_can_offer = wsl_enabled && include_wsl;
+    if chosen.ways.is_empty() && !wsl_can_offer {
         let addresses = request
             .addresses
             .then(|| addresses_cannot_be_offered(&state, &settings));
@@ -329,13 +337,16 @@ async fn offer_invite(State(state): State<AppState>, request: Request) -> Respon
         }
     }
     // Include `Way::Wsl` when explicitly asked (`--wsl`), or automatically
-    // when WSL serving is the only enabled way; otherwise keep it opt-in so
-    // external Invites stay clean when LAN or Relay ways are available.
-    let no_other_ways = ways.is_empty() && chosen.ways.is_empty();
+    // when WSL serving is the Server's only enabled way (LAN listener disabled
+    // and no Relays enabled for Serving); otherwise keep it opt-in so external
+    // Invites stay clean when LAN or Relay ways are enabled.
+    let any_relay_serving =
+        !settings.relays.is_empty() || held.iter().any(|relay| relay.serve_through);
+    let wsl_only_enabled = wsl_enabled && !settings.listener && !any_relay_serving;
     let include_wsl = match request.wsl {
         Some(true) => true,
         Some(false) => false,
-        None => no_other_ways && wsl_enabled,
+        None => wsl_only_enabled,
     };
     if include_wsl {
         match wsl_listener {
@@ -344,7 +355,7 @@ async fn offer_invite(State(state): State<AppState>, request: Request) -> Respon
                 // When WSL serving is the only enabled way and the user did
                 // not ask for addresses/relays specifically, don't report
                 // ListenerOff / NoRelayHeld as failures if WSL succeeds.
-                if request.wsl.is_none() && no_other_ways {
+                if request.wsl.is_none() && wsl_only_enabled {
                     left_out.clear();
                 }
             }
@@ -361,7 +372,7 @@ async fn offer_invite(State(state): State<AppState>, request: Request) -> Respon
             }
         }
     }
-    if !(request.wsl.is_none() && no_other_ways && !ways.is_empty()) {
+    if !(request.wsl.is_none() && wsl_only_enabled && !ways.is_empty()) {
         left_out.extend(chosen.left_out);
     }
     ways.extend(chosen.ways);

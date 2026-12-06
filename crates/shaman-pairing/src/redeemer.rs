@@ -310,6 +310,11 @@ impl Redeemer {
         self
     }
 
+    /// The [`WslTransport`] used to dial `Way::Wsl` connections.
+    pub fn wsl_transport(&self) -> &Arc<dyn WslTransport> {
+        &self.wsl_transport
+    }
+
     /// This redeemer as a Peer from before a Pairing was compressed, which
     /// asks for nothing of the kind and is answered plain: what a test
     /// stands such a Peer in with.

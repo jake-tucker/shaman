@@ -13,18 +13,13 @@ pub(super) const LOG_IN_TO_TRY_AGAIN: &str = "Log in to try again";
 /// a login is what is in the way, that it is needed, since that offer leads
 /// to the login rather than trying again at once.
 pub(super) fn offer(reason: Option<&UnreachableReason>) -> &'static str {
-    match reason {
-        Some(UnreachableReason::RelayLoginNeeded { .. }) => LOG_IN_TO_TRY_AGAIN,
-        Some(
-            UnreachableReason::RelayCapReached { .. }
-            | UnreachableReason::RelayDifferentAccounts { .. }
-            | UnreachableReason::WslDistroMissing { .. }
-            | UnreachableReason::WslServerStopped { .. }
-            | UnreachableReason::WslDistroStopped { .. }
-            | UnreachableReason::WslUnavailable { .. },
-        )
-        | None => "Try again",
-        Some(UnreachableReason::Unknown) => "Try again",
+    if reason
+        .and_then(UnreachableReason::relay_login_needed)
+        .is_some()
+    {
+        LOG_IN_TO_TRY_AGAIN
+    } else {
+        "Try again"
     }
 }
 

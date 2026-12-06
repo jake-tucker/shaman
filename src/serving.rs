@@ -1049,6 +1049,12 @@ impl ServingController {
         self
     }
 
+    /// The [`WslTransport`] used for the Serving side's host-only WSL listener.
+    #[cfg(test)]
+    pub(crate) fn wsl_transport(&self) -> &Arc<dyn WslTransport> {
+        &self.wsl_transport
+    }
+
     /// Channel-local WSL serving state persisted in `data_dir/wsl-serving.json`.
     pub(crate) fn wsl_serving_state(&self) -> WslServingState {
         self.wsl_state
@@ -1425,19 +1431,19 @@ impl ServingController {
                 )),
                 WslListenerState::WaitingForVmId { .. } => Err(PairingFailure::new(
                     SessionErrorCode::InvalidInviteWays,
-                    "the WSL serving listener is waiting for a running WSL2 VM, so an Invite \
+                    "the WSL serving listener is waiting for a running WSL2 VM, so an invite \
                      cannot offer a WSL way yet",
                 )),
                 WslListenerState::Failed { reason, .. } => Err(PairingFailure::new(
                     SessionErrorCode::InvalidInviteWays,
                     format!(
-                        "the WSL serving listener is not listening ({reason}), so an Invite \
+                        "the WSL serving listener is not listening ({reason}), so an invite \
                          cannot offer a WSL way"
                     ),
                 )),
                 WslListenerState::Off => Err(PairingFailure::new(
                     SessionErrorCode::InvalidInviteWays,
-                    "WSL serving is off, so an Invite cannot offer a WSL way",
+                    "WSL serving is off, so an invite cannot offer a WSL way",
                 )),
             },
             Way::Relay(relay) => self
@@ -1814,7 +1820,7 @@ impl ServingController {
                     },
                 );
                 Err(anyhow::Error::new(error)
-                    .context(format!("bind WSL Serving listener on vsock port {port}")))
+                    .context(format!("bind WSL serving listener on vsock port {port}")))
             }
         }
     }

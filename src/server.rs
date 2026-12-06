@@ -1988,11 +1988,12 @@ async fn start(
     let wsl_transport = timings
         .wsl_transport
         .as_ref()
-        .map(|shared| shared.0.clone());
-    let mut serving = ServingController::new(
+        .map(|shared| shared.0.clone())
+        .unwrap_or_else(crate::pairing::platform_wsl_transport);
+    let serving = ServingController::new(
         identity,
         |identity| {
-            let mut redeemer = crate::pairing::Redeemer::new(
+            let redeemer = crate::pairing::Redeemer::new(
                 config.data_dir(),
                 timings.pairing_protocol,
                 identity,
@@ -2009,10 +2010,8 @@ async fn start(
                 timings.remote_requests_at_once,
                 crate::serving::AWAITED_BODY_BYTES,
             )
-            .with_direct_proxies(timings.direct_proxies.clone());
-            if let Some(transport) = wsl_transport.clone() {
-                redeemer = redeemer.with_wsl_transport(transport);
-            }
+            .with_direct_proxies(timings.direct_proxies.clone())
+            .with_wsl_transport(wsl_transport.clone());
             Ok(redeemer)
         },
         timings.invite_ttl,
@@ -2030,10 +2029,8 @@ async fn start(
         timings.pair_back_retry_interval,
     )
     .offering_loopback(timings.pair_back_offers_loopback)
-    .with_keepalive(keepalive);
-    if let Some(transport) = wsl_transport {
-        serving = serving.with_wsl_transport(transport);
-    }
+    .with_keepalive(keepalive)
+    .with_wsl_transport(wsl_transport);
     let relays = crate::relays::RelayController::new(
         config.data_dir(),
         crate::paths::workspace_paths_from_home(config.home_dir().as_deref()),
@@ -6911,5 +6908,57 @@ mod tests {
         assert!(!runtime.is_enabled(&crate::protocol::EffectiveSettings::default()));
         server.shutdown().await.expect("shut down the server");
         assert!(!marker.exists(), "finding a program never runs it");
+    }
+
+    /// Regression test for #1035: when `ServerTimings::wsl_transport` is `None`
+    /// (the production code path), `ServingController` and `Redeemer`/`WayDialer`
+    /// must share the same `WslTransport` instance so `rebind_wsl_vm_id` updates
+    /// outbound `Way::Wsl` dialling as well as the Windows listener.
+    #[tokio::test]
+    async fn rebind_wsl_vm_id_updates_shared_transport_for_redeemer_by_default() {
+        let state_dir = tempfile::tempdir().expect("create state directory");
+        let data_dir = tempfile::tempdir().expect("create data directory");
+        let server = start(
+            ServerConfig::new(state_dir.path(), "wsl-shared-transport")
+                .expect("configure server")
+                .with_data_dir(data_dir.path()),
+            ProviderRegistry::new(Vec::new()),
+            ServerTimings {
+                shutdown_grace: Duration::from_millis(5),
+                ..ServerTimings::default()
+            },
+            Arc::new(crate::source_control::GitSourceControl::default()),
+            None,
+        )
+        .await
+        .expect("start the server");
+
+        assert!(
+            Arc::ptr_eq(
+                server.serving.wsl_transport(),
+                server.serving.redeemer().wsl_transport(),
+            ),
+            "ServingController and Redeemer must share one WslTransport instance"
+        );
+
+        let vm_id = crate::pairing::VmId(Uuid::new_v4());
+        server
+            .rebind_wsl_vm_id(Some(vm_id))
+            .await
+            .expect("rebind WSL VmId");
+        #[cfg(windows)]
+        assert_eq!(
+            server.serving.redeemer().wsl_transport().current_vm_id(),
+            Some(vm_id),
+            "rebind_wsl_vm_id must propagate to Redeemer's WslTransport on Windows"
+        );
+        server.rebind_wsl_vm_id(None).await.expect("clear WSL VmId");
+        #[cfg(windows)]
+        assert_eq!(
+            server.serving.redeemer().wsl_transport().current_vm_id(),
+            None
+        );
+
+        server.shutdown().await.expect("shut down the server");
     }
 }

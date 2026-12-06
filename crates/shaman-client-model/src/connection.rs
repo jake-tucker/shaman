@@ -384,16 +384,7 @@ impl Connection {
     /// The Relay address requiring a login to reach `origin`, if its latest
     /// unreachable reason is [`UnreachableReason::RelayLoginNeeded`].
     pub fn relay_login_needed(&self, origin: &Outlook) -> Option<&str> {
-        match self.unreachable_reason(origin)? {
-            UnreachableReason::RelayLoginNeeded { relay } => Some(relay.as_str()),
-            UnreachableReason::RelayCapReached { .. }
-            | UnreachableReason::RelayDifferentAccounts { .. }
-            | UnreachableReason::WslDistroMissing { .. }
-            | UnreachableReason::WslServerStopped { .. }
-            | UnreachableReason::WslDistroStopped { .. }
-            | UnreachableReason::WslUnavailable { .. }
-            | UnreachableReason::Unknown => None,
-        }
+        self.unreachable_reason(origin)?.relay_login_needed()
     }
 
     /// Whether any paired Remote is currently Unreachable.
