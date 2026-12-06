@@ -31,6 +31,7 @@ use shaman_client_model::{
     client::ClientModel,
     commands::SemanticCommandId,
     directory_browser::DirectoryBrowserProvenance,
+    model_picker::{ModelPicker, SelectionPart},
     settings::{
         PANEL_GROUPS, diagnostics_for_keys, format_diagnostic, group_badge_summary,
         group_descriptors, panel_group_index, validate_text_list_entry, whole_file_errors,
@@ -38,7 +39,7 @@ use shaman_client_model::{
 };
 use shaman_client_runtime::RuntimeRequest;
 use shaman_protocol::{
-    ClientKind, EffectiveSettings, Outlook, SettingMutation, SettingsDiagnostic,
+    AgentSelection, ClientKind, EffectiveSettings, Outlook, SettingMutation, SettingsDiagnostic,
     SettingsDiagnosticSeverity, WorkspacePaths,
     settings::{
         NumericSettingChoice, SCHEMA, SettingChoice, SettingChoiceSurface, SettingDescriptor,
@@ -124,6 +125,7 @@ const ROW_LIST_INPUT_KEY_PREFIX: &str = "settings-list-input-";
 const ROW_LIST_REMOVE_KEY_PREFIX: &str = "settings-list-remove-";
 const ROW_LIST_ADD_KEY_PREFIX: &str = "settings-list-add-";
 const ROW_LIST_BROWSE_KEY_PREFIX: &str = "settings-list-browse-";
+const ROW_AGENT_CHANGE_KEY_PREFIX: &str = "settings-agent-change-";
 
 /// Row-local chord toggling the focused Setting row's inline metadata disclosure. Like `SettingsReset` (`⌘D`/`Ctrl+D`)
 /// and `SettingsTabNext`/`SettingsTabPrevious` (`Ctrl+Tab`), it stays `window: None` in the command catalog so bare
@@ -294,6 +296,16 @@ pub(crate) fn row_custom_badge_key(setting_key: &str) -> String {
     format!("settings-custom-badge-{setting_key}")
 }
 
+/// Element key for the compact pinned-model strip on an `AgentSelection` Setting row.
+pub(crate) fn row_agent_strip_key(setting_key: &str) -> String {
+    format!("settings-agent-strip-{setting_key}")
+}
+
+/// Element key for the `Change…` button beside the pinned-model strip on an `AgentSelection` Setting row.
+pub(crate) fn row_agent_change_key(setting_key: &str) -> String {
+    format!("{ROW_AGENT_CHANGE_KEY_PREFIX}{setting_key}")
+}
+
 /// The kind of control a listed Fixed Setting takes, derived solely from its choices.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum ControlKind {
@@ -319,6 +331,11 @@ pub(crate) enum RowControl {
     },
     /// Open Setting with an inline list editor (`chosen_at: Some(TextList)`).
     TextList { choice: TextListSettingChoice },
+    /// Open Setting combining named choices with a Setting-mode `ModelPicker` (`chosen_at: Some(AgentSelection)`).
+    AgentSelection {
+        named: &'static [SettingChoice],
+        choice: AgentSelectionChoice,
+    },
     /// Open Setting with named choices and no separate choice surface (`chosen_at: None`).
     OpenNamed {
         named: &'static [SettingChoice],
@@ -385,6 +402,14 @@ pub(crate) fn row_control(descriptor: &SettingDescriptor) -> Option<RowControl> 
         } => Some(RowControl::TextList { choice }),
         SettingValues::Open {
             named,
+            chosen_at: Some(SettingChoiceSurface::AgentSelection { current, pin }),
+            ..
+        } => Some(RowControl::AgentSelection {
+            named,
+            choice: AgentSelectionChoice { current, pin },
+        }),
+        SettingValues::Open {
+            named,
             spell,
             chosen_at: None,
             ..
@@ -410,6 +435,25 @@ fn fixed_choices(descriptor: &SettingDescriptor) -> Option<&'static [SettingChoi
 pub(crate) fn text_list_choice(descriptor: &SettingDescriptor) -> Option<TextListSettingChoice> {
     match descriptor.chosen_at() {
         Some(SettingChoiceSurface::TextList(choice)) => Some(choice),
+        _ => None,
+    }
+}
+
+/// The `AgentSelection` callbacks of an `AgentSelection` Open Setting.
+#[derive(Clone, Copy)]
+pub(crate) struct AgentSelectionChoice {
+    pub(crate) current: fn(&EffectiveSettings) -> Option<AgentSelection>,
+    pub(crate) pin: fn(AgentSelection) -> SettingMutation,
+}
+
+/// The `AgentSelection` choice callbacks of `descriptor`, where it is an `AgentSelection` Open Setting.
+pub(crate) fn agent_selection_choice(
+    descriptor: &SettingDescriptor,
+) -> Option<AgentSelectionChoice> {
+    match descriptor.chosen_at() {
+        Some(SettingChoiceSurface::AgentSelection { current, pin }) => {
+            Some(AgentSelectionChoice { current, pin })
+        }
         _ => None,
     }
 }
@@ -533,8 +577,31 @@ pub(crate) enum PendingIntent {
         mutation: SettingMutation,
         value: u64,
     },
+    /// Pin an `AgentSelection` Open Setting to `selection` via `mutation`.
+    PinAgentSelection {
+        mutation: SettingMutation,
+        selection: AgentSelection,
+    },
     /// Remove the Setting's pin so its built-in default resumes.
     Reset,
+}
+
+impl PendingIntent {
+    /// The pinned [`SettingMutation`] carried by any pin intent, or `None` for [`Self::Reset`].
+    fn pinned_mutation(&self) -> Option<&SettingMutation> {
+        match self {
+            Self::Pin(mutation)
+            | Self::PinTextList { mutation, .. }
+            | Self::PinNumeric { mutation, .. }
+            | Self::PinAgentSelection { mutation, .. } => Some(mutation),
+            Self::Reset => None,
+        }
+    }
+
+    /// Whether this intent pins the Setting (as opposed to resetting it).
+    fn is_pin(&self) -> bool {
+        self.pinned_mutation().is_some()
+    }
 }
 
 /// Identifies one `TextList` Setting row and its schema choice descriptor across row rendering, mutations, and an
@@ -544,6 +611,15 @@ struct TextListTarget {
     descriptor: &'static SettingDescriptor,
     choice: TextListSettingChoice,
     row_index: usize,
+}
+
+/// Identifies one `AgentSelection` Setting row and its schema callbacks across row rendering, mutations, and an
+/// open Setting-mode `ModelPicker`.
+#[derive(Clone, Copy)]
+struct AgentSelectionTarget {
+    descriptor: &'static SettingDescriptor,
+    choice: AgentSelectionChoice,
+    context: RowContext,
 }
 
 /// What to do with a `TextList` row's add input after a candidate entry commits.
@@ -586,6 +662,8 @@ pub(crate) struct SettingsView {
     list_browser_target: Option<TextListTarget>,
     /// Active inline `TextEdit` draft buffers for Open numeric Settings, keyed by Setting key.
     numeric_drafts: HashMap<&'static str, TextEdit>,
+    /// Active `AgentSelection` target while `ModelPicker` is open in Setting mode.
+    agent_picker_target: Option<AgentSelectionTarget>,
     /// Structured whole-file error list from the latest snapshot while Settings is open, used to detect live arrivals
     /// independently of path-abbreviation changes on reconnect.
     last_file_errors: Vec<SettingsDiagnostic>,
@@ -615,6 +693,7 @@ impl Default for SettingsView {
             empty_list_input: TextEdit::new(""),
             list_browser_target: None,
             numeric_drafts: HashMap::new(),
+            agent_picker_target: None,
             last_file_errors: Vec::new(),
             file_error_viewport_h: 0.0,
             file_error_content_h: 0.0,
@@ -666,6 +745,7 @@ impl SettingsView {
         self.list_inputs.clear();
         self.list_browser_target = None;
         self.numeric_drafts.clear();
+        self.agent_picker_target = None;
         self.last_file_errors.clear();
         self.file_error_viewport_h = 0.0;
         self.file_error_content_h = 0.0;
@@ -693,6 +773,11 @@ impl SettingsView {
         self.list_browser_target = None;
     }
 
+    /// Clears the active Setting-mode `ModelPicker` target (e.g. when closing all pickers).
+    pub(crate) fn clear_agent_picker_target(&mut self) {
+        self.agent_picker_target = None;
+    }
+
     /// The entries currently displayed for a `TextList` Setting (optimistic pending edit, else authoritative snapshot).
     pub(crate) fn displayed_entries(
         &self,
@@ -703,8 +788,29 @@ impl SettingsView {
         match self.pending.get(descriptor.key).map(|p| &p.intent) {
             Some(PendingIntent::PinTextList { entries, .. }) => entries.clone(),
             Some(PendingIntent::Reset) => choice.seed(&EffectiveSettings::default()),
-            Some(PendingIntent::Pin(_) | PendingIntent::PinNumeric { .. }) | None => {
-                choice.seed(settings)
+            Some(
+                PendingIntent::Pin(_)
+                | PendingIntent::PinNumeric { .. }
+                | PendingIntent::PinAgentSelection { .. },
+            )
+            | None => choice.seed(settings),
+        }
+    }
+
+    /// The pinned `AgentSelection` currently displayed for an `AgentSelection` Setting (optimistic pending edit,
+    /// else authoritative snapshot), or `None` when a named choice is active.
+    pub(crate) fn displayed_agent_selection(
+        &self,
+        descriptor: &SettingDescriptor,
+        choice: AgentSelectionChoice,
+        settings: &EffectiveSettings,
+    ) -> Option<AgentSelection> {
+        match self.pending.get(descriptor.key).map(|p| &p.intent) {
+            Some(PendingIntent::PinAgentSelection { selection, .. }) => Some(selection.clone()),
+            Some(PendingIntent::Pin(_)) => None,
+            Some(PendingIntent::Reset) => (choice.current)(&EffectiveSettings::default()),
+            Some(PendingIntent::PinTextList { .. } | PendingIntent::PinNumeric { .. }) | None => {
+                (choice.current)(settings)
             }
         }
     }
@@ -781,6 +887,7 @@ impl SettingsView {
         self.errors.clear();
         self.list_browser_target = None;
         self.numeric_drafts.clear();
+        self.agent_picker_target = None;
         self.providers.clear_transient();
     }
 
@@ -806,17 +913,11 @@ impl SettingsView {
             let Some(descriptor) = schema.iter().find(|d| d.key == *key) else {
                 return false;
             };
-            let settled = match &pending.intent {
-                PendingIntent::Pin(target)
-                | PendingIntent::PinTextList {
-                    mutation: target, ..
+            let settled = match pending.intent.pinned_mutation() {
+                Some(target) => {
+                    descriptor.in_force(settings) == *target && is_pinned(descriptor.key)
                 }
-                | PendingIntent::PinNumeric {
-                    mutation: target, ..
-                } => descriptor.in_force(settings) == *target && is_pinned(descriptor.key),
-                PendingIntent::Reset => {
-                    descriptor.holds_default(settings) && !is_pinned(descriptor.key)
-                }
+                None => descriptor.holds_default(settings) && !is_pinned(descriptor.key),
             };
             !settled
         });
@@ -868,13 +969,12 @@ impl SettingsView {
         descriptor: &SettingDescriptor,
         settings: &EffectiveSettings,
     ) -> SettingMutation {
-        match self.pending.get(descriptor.key).map(|p| &p.intent) {
-            Some(
-                PendingIntent::Pin(mutation)
-                | PendingIntent::PinTextList { mutation, .. }
-                | PendingIntent::PinNumeric { mutation, .. },
-            ) => mutation.clone(),
-            Some(PendingIntent::Reset) => descriptor.built_in_default(),
+        match self.pending.get(descriptor.key) {
+            Some(pending) => pending
+                .intent
+                .pinned_mutation()
+                .cloned()
+                .unwrap_or_else(|| descriptor.built_in_default()),
             None => descriptor.in_force(settings),
         }
     }
@@ -887,15 +987,9 @@ impl SettingsView {
     ) -> Option<usize> {
         let named = descriptor.values.named();
         if let Some(pending) = self.pending.get(descriptor.key) {
-            return match &pending.intent {
-                PendingIntent::Pin(target)
-                | PendingIntent::PinTextList {
-                    mutation: target, ..
-                }
-                | PendingIntent::PinNumeric {
-                    mutation: target, ..
-                } => named.iter().position(|choice| choice.mutation() == *target),
-                PendingIntent::Reset => descriptor
+            return match pending.intent.pinned_mutation() {
+                Some(target) => named.iter().position(|choice| choice.mutation() == *target),
+                None => descriptor
                     .default_choice()
                     .and_then(|default| named.iter().position(|c| c.value == default.value)),
             };
@@ -926,9 +1020,12 @@ impl SettingsView {
         match self.pending.get(descriptor.key).map(|p| &p.intent) {
             Some(PendingIntent::PinNumeric { value, .. }) => value.to_string(),
             Some(PendingIntent::Reset) => numeric.seed(&EffectiveSettings::default()),
-            Some(PendingIntent::Pin(_) | PendingIntent::PinTextList { .. }) | None => {
-                numeric.seed(settings)
-            }
+            Some(
+                PendingIntent::Pin(_)
+                | PendingIntent::PinTextList { .. }
+                | PendingIntent::PinAgentSelection { .. },
+            )
+            | None => numeric.seed(settings),
         }
     }
 
@@ -952,6 +1049,7 @@ impl SettingsView {
         descriptor: &SettingDescriptor,
         control: RowControl,
         settings: &EffectiveSettings,
+        model_picker: &ModelPicker,
     ) -> String {
         let current_index = self.displayed_choice_index(descriptor, settings);
         match control {
@@ -982,6 +1080,18 @@ impl SettingsView {
                 let entries = self.displayed_entries(descriptor, choice, settings);
                 text_list_accessible_value(choice, entries.len())
             }
+            RowControl::AgentSelection { named, choice } => {
+                if let Some(selection) =
+                    self.displayed_agent_selection(descriptor, choice, settings)
+                {
+                    format_pinned_agent_selection(model_picker, &selection).0
+                } else {
+                    current_index
+                        .and_then(|idx| named.get(idx))
+                        .map(choice_words)
+                        .unwrap_or_default()
+                }
+            }
             RowControl::OpenNamed { named, spell } => match current_index {
                 Some(_) => format_segment_value(named, current_index),
                 None => format!("{}, from config", spell(settings)),
@@ -1005,6 +1115,7 @@ impl SettingsView {
             RowControl::Switch { .. }
             | RowControl::Segments { .. }
             | RowControl::TextList { .. }
+            | RowControl::AgentSelection { .. }
             | RowControl::OpenNamed { .. } => None,
         }
     }
@@ -1012,13 +1123,8 @@ impl SettingsView {
     /// Whether `key` is currently pinned in a Config Document, reconciled with any optimistic in-flight edit
     /// (including when pinned to its own built-in default).
     pub(crate) fn row_is_pinned(&self, key: &str, model: &ClientModel) -> bool {
-        match self.pending.get(key).map(|p| &p.intent) {
-            Some(
-                PendingIntent::Pin(_)
-                | PendingIntent::PinTextList { .. }
-                | PendingIntent::PinNumeric { .. },
-            ) => true,
-            Some(PendingIntent::Reset) => false,
+        match self.pending.get(key) {
+            Some(pending) => pending.intent.is_pin(),
             None => model.is_pinned(key),
         }
     }
@@ -1037,12 +1143,7 @@ impl SettingsView {
             .map(Cow::Borrowed)
             .collect();
         for (&key, pending) in &self.pending {
-            if matches!(
-                pending.intent,
-                PendingIntent::Pin(_)
-                    | PendingIntent::PinTextList { .. }
-                    | PendingIntent::PinNumeric { .. }
-            ) {
+            if pending.intent.is_pin() {
                 keys.push(Cow::Borrowed(key));
             }
         }
@@ -1612,7 +1713,8 @@ impl Window {
     }
 
     /// Steps the value of `descriptor` by `delta` (`←` / `→` or screen-reader Decrement / Increment), stopping at
-    /// either end without wrapping.
+    /// either end without wrapping. For `AgentSelection` rows, operates only on named choices (`←` from a pinned Model
+    /// steps to the last named choice; `→` never opens a modal).
     pub(crate) fn step_descriptor_value(
         &mut self,
         descriptor: &'static SettingDescriptor,
@@ -1674,6 +1776,28 @@ impl Window {
                     HybridSegment::Numeric => {
                         self.activate_hybrid_numeric(context, descriptor, numeric, tx);
                     }
+                }
+            }
+            RowControl::AgentSelection { named, .. } => {
+                if named.is_empty() {
+                    return;
+                }
+                let current = self
+                    .settings
+                    .displayed_choice_index(descriptor, self.model.settings());
+                let next = if delta < 0 {
+                    match current {
+                        Some(idx) => step_clamped(idx, named.len(), delta),
+                        None => {
+                            let step = delta.unsigned_abs() as usize;
+                            Some((named.len() - 1).saturating_sub(step - 1))
+                        }
+                    }
+                } else {
+                    current.and_then(|idx| step_clamped(idx, named.len(), delta))
+                };
+                if let Some(next) = next {
+                    self.apply_descriptor_choice(descriptor, next);
                 }
             }
             RowControl::OpenNamed { named, .. } => {
@@ -1759,6 +1883,16 @@ impl Window {
                     }
                 }
             }
+            RowControl::AgentSelection { named, .. } => {
+                if named.is_empty() {
+                    return;
+                }
+                let current = self
+                    .settings
+                    .displayed_choice_index(descriptor, self.model.settings());
+                let next = current.map_or(0, |idx| (idx + 1) % named.len());
+                self.apply_descriptor_choice(descriptor, next);
+            }
             RowControl::OpenNamed { named, .. } => {
                 let current = self
                     .settings
@@ -1770,7 +1904,8 @@ impl Window {
     }
 
     /// Advances the Setting at `row_index` in the active group to its next value round (wrapping past the last), as
-    /// `Space` and clicking a switch do.
+    /// `Space` and clicking a switch do. For `AgentSelection` rows, cycles only among named choices and never opens a
+    /// modal.
     fn cycle_setting_value(&mut self, row_index: usize, tx: &mut Tx) {
         let group = self.settings.group;
         let rows = group_rows(self.settings.schema, group);
@@ -1822,10 +1957,29 @@ impl Window {
         );
     }
 
-    /// Activates the focused Setting row (`Enter`): focuses the inline add `TextEdit` for `TextList` rows, or focuses
-    /// an active inline numeric `TextEdit` with its text selected.
+    /// Optimistically applies an `AgentSelection` mutation for `descriptor` and sends it to the Server.
+    fn apply_agent_selection_mutation(
+        &mut self,
+        descriptor: &'static SettingDescriptor,
+        selection: AgentSelection,
+        mutation: SettingMutation,
+    ) {
+        self.send_setting_mutation(
+            descriptor.key,
+            mutation.clone(),
+            PendingIntent::PinAgentSelection {
+                mutation,
+                selection,
+            },
+        );
+    }
+
+    /// Activates the focused Setting row (`Enter`): focuses the inline add `TextEdit` for `TextList` rows, focuses
+    /// an active inline numeric `TextEdit` with its text selected, or opens desktop's shared `ModelPicker` in Setting
+    /// mode for `AgentSelection` rows.
     fn activate_setting_row(&mut self, row_index: usize, tx: &mut Tx) {
-        let rows = group_rows(self.settings.schema, self.settings.group);
+        let group = self.settings.group;
+        let rows = group_rows(self.settings.schema, group);
         let Some(&descriptor) = rows.get(row_index) else {
             return;
         };
@@ -1836,7 +1990,82 @@ impl Window {
             .row_has_active_numeric_input(descriptor, self.model.settings())
         {
             self.focus_numeric_input_selected(descriptor, numeric, tx);
+        } else if let Some(choice) = agent_selection_choice(descriptor) {
+            self.open_agent_selection_picker(AgentSelectionTarget {
+                descriptor,
+                choice,
+                context: RowContext::Group {
+                    group,
+                    index: row_index,
+                    total: rows.len(),
+                    selected: true,
+                },
+            });
         }
+    }
+
+    /// Opens desktop's shared `ModelPicker` stacked over Settings in Setting mode for `target`, pre-focused on its
+    /// currently pinned `AgentSelection` (if any).
+    fn open_agent_selection_picker(&mut self, target: AgentSelectionTarget) {
+        let current = self.settings.displayed_agent_selection(
+            target.descriptor,
+            target.choice,
+            self.model.settings(),
+        );
+        if let RowContext::Group { group, index, .. } = target.context {
+            self.settings.set_selected_row(group, index);
+        }
+        self.settings.agent_picker_target = Some(target);
+        self.open_setting_model_picker(current.as_ref());
+    }
+
+    /// Receives an `AgentSelection` confirmed in Setting-mode `ModelPicker` (`Use`), commits `pin(selection)` unless
+    /// unchanged and already cleanly pinned, and restores keyboard focus to the originating Setting row (scrolled into
+    /// view) while leaving Settings open.
+    pub(crate) fn settings_apply_agent_selection(
+        &mut self,
+        selection: Option<AgentSelection>,
+        tx: &mut Tx,
+    ) {
+        let Some(target) = self.settings.agent_picker_target.take() else {
+            return;
+        };
+        if let Some(selection) = selection {
+            let mutation = (target.choice.pin)(selection.clone());
+            let unchanged = self
+                .settings
+                .displayed_mutation(target.descriptor, self.model.settings())
+                == mutation
+                && self
+                    .settings
+                    .row_is_pinned(target.descriptor.key, &self.model)
+                && !self.settings.errors.contains_key(target.descriptor.key);
+            if !unchanged {
+                self.apply_agent_selection_mutation(target.descriptor, selection, mutation);
+            }
+        }
+        let key = row_key(target.descriptor.key);
+        tx.focus_when_shown(key.clone(), true);
+        let scroll_key = match target.context {
+            RowContext::Group { .. } => SETTINGS_LIST_KEY,
+            RowContext::ProviderDetail { .. } => providers::DETAIL_KEY,
+        };
+        tx.scroll_into_view_in(scroll_key, key);
+    }
+
+    /// Restores keyboard focus to the originating `AgentSelection` Setting row (scrolled into view) when Setting-mode
+    /// `ModelPicker` is cancelled with `Escape` or `Cancel`, leaving Settings open with zero mutation.
+    pub(crate) fn settings_cancel_agent_selection(&mut self, tx: &mut Tx) {
+        let Some(target) = self.settings.agent_picker_target.take() else {
+            return;
+        };
+        let key = row_key(target.descriptor.key);
+        tx.focus_when_shown(key.clone(), true);
+        let scroll_key = match target.context {
+            RowContext::Group { .. } => SETTINGS_LIST_KEY,
+            RowContext::ProviderDetail { .. } => providers::DETAIL_KEY,
+        };
+        tx.scroll_into_view_in(scroll_key, key);
     }
 
     /// Selects a `TextList` row and focuses its inline add `TextEdit`, scrolling it into view.
@@ -2133,9 +2362,11 @@ fn sheet_key_preview(window: &mut Window, ev: &KeyEvent, tx: &mut Tx) -> bool {
                     || key.starts_with(ROW_LIST_REMOVE_KEY_PREFIX)
                     || key.starts_with(ROW_LIST_ADD_KEY_PREFIX)
                     || key.starts_with(ROW_LIST_BROWSE_KEY_PREFIX)
+                    || key.starts_with(ROW_AGENT_CHANGE_KEY_PREFIX)
                     || (key.starts_with(ROW_KEY_PREFIX)
                         && window.selected_setting_descriptor().is_some_and(|d| {
                             text_list_choice(d).is_some()
+                                || agent_selection_choice(d).is_some()
                                 || window
                                     .settings
                                     .row_has_active_numeric_input(d, window.model.settings())
@@ -3006,6 +3237,14 @@ fn provider_detail_row_key(
                     window.focus_numeric_input_selected(descriptor, numeric, tx);
                     return true;
                 }
+                if let Some(choice) = agent_selection_choice(descriptor) {
+                    window.open_agent_selection_picker(AgentSelectionTarget {
+                        descriptor,
+                        choice,
+                        context,
+                    });
+                    return true;
+                }
             }
             false
         }
@@ -3266,7 +3505,7 @@ fn segmented_track(
         ..kit.ty.ui
     };
     let mut seg_row = row()
-        .equal_columns(labels.len())
+        .equal_columns(labels.len().max(1))
         .h(m.height)
         .center_y()
         .radius(m.radius)
@@ -3457,10 +3696,92 @@ fn numeric_field(
     cluster
 }
 
+/// Formats a pinned `AgentSelection` against `Outlook::Local`'s catalog readings (resolved Model display name plus
+/// any explicit non-default non-user-only Model Option overrides), falling back to `provider · model` when absent
+/// from the local catalog. Returns `(summary, resolved_in_catalog)`.
+fn format_pinned_agent_selection(
+    picker: &ModelPicker,
+    selection: &AgentSelection,
+) -> (String, bool) {
+    if let Some(readings) = picker.setting_selection_readings(selection) {
+        let summary = readings
+            .into_iter()
+            .filter(|r| r.part != SelectionPart::Provider)
+            .map(|r| r.text)
+            .collect::<Vec<_>>()
+            .join(" · ");
+        return (summary, true);
+    }
+    (
+        format!("{} · {}", selection.provider, selection.model),
+        false,
+    )
+}
+
+/// Draws the compact pinned-model strip beneath an `AgentSelection` row's header when a Model is pinned, showing the
+/// resolved Model name + non-default options summary beside a `Change…` button (focusable in Tab order only while the
+/// row is active).
+fn agent_selection_strip(
+    window: &Window,
+    target: AgentSelectionTarget,
+    selection: &AgentSelection,
+    summary: &str,
+    resolved: bool,
+    placement: RowPlacement,
+    kit: &Kit,
+) -> El {
+    let c = &kit.c;
+    let key = target.descriptor.key;
+    let change_btn = row_inner_button(
+        Button::new("Change…")
+            .variant(ButtonVariant::Ghost)
+            .control_size(ControlSize::Small)
+            .on_press(move |w: &mut Window| {
+                w.open_agent_selection_picker(target);
+            })
+            .build(kit)
+            .key(row_agent_change_key(key)),
+        placement.context,
+    );
+
+    let mut strip = row()
+        .key(row_agent_strip_key(key))
+        .w_full()
+        .px(10.0)
+        .py(6.0)
+        .gap(8.0)
+        .center_y()
+        .radius(8.0)
+        .fill(c.bg_base)
+        .border(1.0, c.border_base);
+    if let Some(glyph) = window
+        .model
+        .model_picker()
+        .glyph_on(&Outlook::Local, &selection.provider)
+    {
+        strip = strip.child(icons::glyph(glyph, 13.0, c.icon_muted).a11y_hidden());
+    }
+    strip = strip
+        .child(
+            text(summary.to_owned())
+                .font(if resolved { kit.ty.ui } else { kit.ty.mono })
+                .color(c.text_base)
+                .grow(1.0)
+                .min_w(0.0)
+                .truncate(),
+        )
+        .child(change_btn);
+    if !placement.inner_controls_active() {
+        strip = strip.a11y_hidden();
+    }
+    strip
+}
+
 /// Draws one Setting row across Fixed and Open control families (for both non-Providers group lists and Provider
 /// detail `other_settings`). Fixed rows and `Open` rows without an inline choice surface keep inner controls inert
-/// and hidden from the accessibility tree; Open rows with inline editable controls (`Numeric` or `TextList`) expose
-/// those controls in Tab order and accessibility while their row is active. Inline per-key diagnostics render always
+/// and hidden from the accessibility tree; Open rows with inline editable controls (`Numeric`, `TextList`, or
+/// `AgentSelection`) expose those controls in Tab order and accessibility while their row is active. Inline per-key
+/// diagnostics render always
 /// visible beneath the control/error area, and the optional `i` inline metadata disclosure expands stacked inside the
 /// row with a Tab-reachable `Copy` button.
 pub(crate) fn setting_row(
@@ -3496,9 +3817,12 @@ pub(crate) fn setting_row(
         .map(|(_, message)| message.as_str())
         .collect();
     let value_words = match control_shape {
-        Some(shape) => window
-            .settings
-            .row_accessible_value(descriptor, shape, settings),
+        Some(shape) => window.settings.row_accessible_value(
+            descriptor,
+            shape,
+            settings,
+            window.model.model_picker(),
+        ),
         None => match descriptor.values {
             SettingValues::Open { spell, .. } => format!("{}, from config", spell(settings)),
             SettingValues::Fixed(_) => String::new(),
@@ -3641,6 +3965,7 @@ pub(crate) fn setting_row(
             .settings
             .row_has_active_numeric_input(descriptor, settings)
             .is_some();
+        let mut agent_strip: Option<El> = None;
 
         let control = match control_shape {
             Some(RowControl::Switch { on_index, .. }) => {
@@ -3664,6 +3989,46 @@ pub(crate) fn setting_row(
                     move |window, choice_idx, tx| {
                         focus_row_for_context(window, context, descriptor, tx);
                         window.apply_descriptor_choice(descriptor, choice_idx);
+                    },
+                    kit,
+                )
+            }
+            Some(RowControl::AgentSelection { named, choice }) => {
+                let target = AgentSelectionTarget {
+                    descriptor,
+                    choice,
+                    context,
+                };
+                let pinned_selection = window
+                    .settings
+                    .displayed_agent_selection(descriptor, choice, settings);
+                let active_segment = if pinned_selection.is_some() {
+                    Some(named.len())
+                } else {
+                    current_index
+                };
+                let mut labels: Vec<String> = named.iter().map(choice_words).collect();
+                labels.push("Model".to_owned());
+                let named_len = named.len();
+                if let Some(selection) = &pinned_selection {
+                    let (summary, resolved) =
+                        format_pinned_agent_selection(window.model.model_picker(), selection);
+                    agent_strip = Some(agent_selection_strip(
+                        window, target, selection, &summary, resolved, placement, kit,
+                    ));
+                }
+                segmented_track(
+                    descriptor.key,
+                    labels,
+                    active_segment,
+                    false,
+                    move |window, seg_idx, tx| {
+                        if seg_idx < named_len {
+                            focus_row_for_context(window, context, descriptor, tx);
+                            window.apply_descriptor_choice(descriptor, seg_idx);
+                        } else {
+                            window.open_agent_selection_picker(target);
+                        }
                     },
                     kit,
                 )
@@ -3800,13 +4165,20 @@ pub(crate) fn setting_row(
             content = content.a11y_hidden();
         }
 
+        if matches!(control_shape, Some(RowControl::AgentSelection { .. })) {
+            item = item.instant_changes();
+        }
         item = item.child(content);
+        if let Some(strip) = agent_strip {
+            item = item.child(strip);
+        }
         if matches!(
             control_shape,
             Some(
                 RowControl::Switch { .. }
                     | RowControl::Segments { .. }
                     | RowControl::HybridNumeric { .. }
+                    | RowControl::AgentSelection { .. }
                     | RowControl::OpenNamed { .. }
             )
         ) {

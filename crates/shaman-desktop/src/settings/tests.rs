@@ -221,7 +221,7 @@ static TEST_ONLY_SCHEMA: &[SettingDescriptor] = &[
         ]),
         reset: SettingMutation::ServingEnabled { value: None },
     },
-    // Test-only Open (AgentSelection) Setting -> stays absent until AgentSelection picker lands (#1021).
+    // Test-only Open (AgentSelection) Setting -> listed with its trailing "Model" segment (#1021).
     SettingDescriptor {
         key: "test.openAgentSelection",
         label: "Agent selection setting",
@@ -239,6 +239,22 @@ static TEST_ONLY_SCHEMA: &[SettingDescriptor] = &[
                     value: Some(shaman_protocol::DerivationErrand::Pinned(value)),
                 },
             }),
+        },
+        reset: SettingMutation::DerivationErrand { value: None },
+    },
+    // Test-only Open Setting with neither named choices nor a choice surface -> stays omitted.
+    SettingDescriptor {
+        key: "test.openUnlisted",
+        label: "Unlisted open setting",
+        description: "No desktop control surface",
+        group: SettingGroup::General,
+        scope: SettingScope::Server,
+        sidekick: SidekickAccess::ReadAndChange,
+        values: SettingValues::Open {
+            named: &[],
+            accepts: "a free-form value",
+            spell: |_| "none".to_owned(),
+            chosen_at: None,
         },
         reset: SettingMutation::DerivationErrand { value: None },
     },
@@ -305,9 +321,16 @@ fn schema_driven_filtering_shows_test_only_settings_with_right_controls_and_omit
         "42 widgets"
     );
 
-    // Unread (TUI-only) and not-yet-implemented AgentSelection Settings stay absent.
+    // AgentSelection Open Settings now appear with their trailing "Model" segment (#1021).
+    assert!(find(&rt, &row_key("test.openAgentSelection")).is_some());
+    assert_eq!(
+        text_of(&rt, &row_segment_key("test.openAgentSelection", 0)),
+        "Model"
+    );
+
+    // Unread (TUI-only) and Open Settings with neither named choices nor a choice surface stay absent.
     assert!(find(&rt, &row_key("test.tuiOnly")).is_none());
-    assert!(find(&rt, &row_key("test.openAgentSelection")).is_none());
+    assert!(find(&rt, &row_key("test.openUnlisted")).is_none());
 
     // Synthetic pure Numeric validates, previews live, and commits with zero per-Setting UI code.
     press(&mut rt, &row_numeric_input_key("test.novelNumeric"));
@@ -423,13 +446,14 @@ fn real_schema_lists_all_seven_groups_and_all_desktop_fixed_client_and_server_se
         }
     }
 
-    // Total non-Providers listed Settings offered to Desktop: 31 (21 Fixed + 4 pure Numeric + 3 hybrid Numeric +
-    // serving.bindAddress + 2 TextList).
-    assert_eq!(all_seen.len(), 31);
+    // Total non-Providers listed Settings offered to Desktop: 32 (21 Fixed + 4 pure Numeric + 3 hybrid Numeric +
+    // serving.bindAddress + 2 TextList + 1 AgentSelection).
+    assert_eq!(all_seen.len(), 32);
 
-    // All 7 Fixed Server Settings plus the 4 pure Numeric, 3 hybrid Numeric, serving.bindAddress, and 2 TextList
-    // Open Settings are present.
+    // All 7 Fixed Server Settings plus the 4 pure Numeric, 3 hybrid Numeric, serving.bindAddress, 2 TextList, and
+    // AgentSelection Open Settings are present.
     for expected_key in [
+        "derivation.errand",
         "broker.enabled",
         "broker.crossWorkspaceSubagents",
         "broker.maxDepth",
@@ -841,11 +865,11 @@ fn tab_stops_and_every_key_on_mac_and_windows() {
         assert!(setting_mutations(&mut replies).is_empty());
         assert!(rt.state.settings.is_open());
 
-        // ↓ moves down from row 0 (updates.mode) to row 1 (sidebar.initialVisibility); ↑ moves back up.
+        // ↓ moves down from row 0 (updates.mode) to row 1 (derivation.errand); ↑ moves back up.
         send_key(&mut rt, Key::Down, BARE);
         assert_eq!(
             focused(&rt).as_deref(),
-            Some(row_key("sidebar.initialVisibility").as_str())
+            Some(row_key("derivation.errand").as_str())
         );
         send_key(&mut rt, Key::Up, BARE);
         assert_eq!(
@@ -858,7 +882,7 @@ fn tab_stops_and_every_key_on_mac_and_windows() {
             send_char(&mut rt, 'n', Mods { ctrl: true, ..BARE });
             assert_eq!(
                 focused(&rt).as_deref(),
-                Some(row_key("sidebar.initialVisibility").as_str())
+                Some(row_key("derivation.errand").as_str())
             );
             send_char(&mut rt, 'p', Mods { ctrl: true, ..BARE });
             assert_eq!(
@@ -1148,6 +1172,7 @@ fn accessibility_tree_exposes_each_row_as_one_item_with_role_label_value_descrip
                 | RowControl::PureNumeric { .. }
                 | RowControl::HybridNumeric { .. }
                 | RowControl::TextList { .. }
+                | RowControl::AgentSelection { .. }
                 | RowControl::OpenNamed { .. } => "list-box-option",
             };
             assert_eq!(node["role"], expected_role, "role for {}", descriptor.key);
@@ -1159,7 +1184,7 @@ fn accessibility_tree_exposes_each_row_as_one_item_with_role_label_value_descrip
                 descriptor.key
             );
 
-            // Value matches schema words / formatted numeric value / TextList summary.
+            // Value matches schema words / formatted numeric value / TextList or AgentSelection summary.
             let current_idx = effective_choice_index(descriptor, &effective);
             let expected_value = match control {
                 RowControl::Switch { on_index, .. } => {
@@ -1196,6 +1221,16 @@ fn accessibility_tree_exposes_each_row_as_one_item_with_role_label_value_descrip
                 }
                 RowControl::TextList { choice } => {
                     text_list_accessible_value(choice, choice.seed(&effective).len())
+                }
+                RowControl::AgentSelection { named, choice } => {
+                    if let Some(selection) = (choice.current)(&effective) {
+                        format_pinned_agent_selection(rt.state.model.model_picker(), &selection).0
+                    } else {
+                        current_idx
+                            .and_then(|idx| named.get(idx))
+                            .map(choice_words)
+                            .unwrap_or_default()
+                    }
                 }
                 RowControl::OpenNamed { named, spell } => {
                     if let Some(idx) = current_idx {
@@ -1254,6 +1289,11 @@ fn accessibility_tree_exposes_each_row_as_one_item_with_role_label_value_descrip
             let is_selected = row_idx == rt.state.settings.selected_row(group);
             let exposes_inner = is_selected
                 && (matches!(control, RowControl::TextList { .. })
+                    || matches!(
+                        control,
+                        RowControl::AgentSelection { choice, .. }
+                            if (choice.current)(&effective).is_some()
+                    )
                     || rt
                         .state
                         .settings
@@ -1762,12 +1802,12 @@ fn category_rail_supports_selection_follows_focus_arrows_home_end_enter_ctrl_tab
     rt.frame(0.0);
     let _ = asked(&mut replies);
 
-    // Move to row 2 of General (`sidebar.initialScope`) so we can verify per-group row memory.
+    // Move to row 2 of General (`sidebar.initialVisibility`) so we can verify per-group row memory.
     send_key(&mut rt, Key::Down, BARE);
     send_key(&mut rt, Key::Down, BARE);
     assert_eq!(
         focused(&rt).as_deref(),
-        Some(row_key("sidebar.initialScope").as_str())
+        Some(row_key("sidebar.initialVisibility").as_str())
     );
     assert_eq!(rt.state.settings.selected_row(SettingGroup::General), 2);
 
@@ -1807,11 +1847,11 @@ fn category_rail_supports_selection_follows_focus_arrows_home_end_enter_ctrl_tab
     send_key(&mut rt, Key::Home, BARE);
     assert_eq!(rt.state.settings.group, SettingGroup::General);
 
-    // Enter on the rail steps into General's remembered row (row 2 = `sidebar.initialScope`).
+    // Enter on the rail steps into General's remembered row (row 2 = `sidebar.initialVisibility`).
     send_key(&mut rt, Key::Enter, BARE);
     assert_eq!(
         focused(&rt).as_deref(),
-        Some(row_key("sidebar.initialScope").as_str())
+        Some(row_key("sidebar.initialVisibility").as_str())
     );
 
     // Ctrl+Tab cycles across PANEL_GROUPS and focuses each group's remembered row.
@@ -1846,7 +1886,7 @@ fn category_rail_supports_selection_follows_focus_arrows_home_end_enter_ctrl_tab
     assert_eq!(rt.state.settings.group, SettingGroup::General);
     assert_eq!(
         focused(&rt).as_deref(),
-        Some(row_key("sidebar.initialScope").as_str())
+        Some(row_key("sidebar.initialVisibility").as_str())
     );
 
     // Clicking Transcript restores its remembered row (`transcript.groups`).
@@ -4213,4 +4253,651 @@ fn debug_scene_settings_experimental_renders_minimum_penalty_with_live_dollar_pr
     assert!(find(&rt, &row_numeric_input_key(penalty_key)).is_some());
     assert_eq!(text_of(&rt, &row_numeric_preview_key(penalty_key)), "$2.50");
     assert!(find(&rt, &row_reset_key(penalty_key)).is_some());
+}
+
+// ---- #1021: AgentSelection Open Setting (`derivation.errand`) and Setting-mode `ModelPicker` ----
+
+fn agent_selection_test_catalog() -> shaman_protocol::ModelCatalog {
+    use shaman_protocol::{
+        ApprovalPosture, ClaudePermissionMode, ModelAvailability, ModelCatalog, ModelDescriptor,
+        ModelDetails, ModelId, ModelOptionChoice, ModelOptionChoiceId, ModelOptionDescriptor,
+        ModelOptionId, ModelOptionKind, ModelOptionRole, ProviderCatalogStatus, ProviderId,
+        ProviderKind, ProviderModelCatalog,
+    };
+
+    let sonnet = ModelDescriptor {
+        id: ModelId::new("claude-sonnet-4-6"),
+        provider: ProviderId::new("claude"),
+        display_name: "Sonnet 4.6".to_owned(),
+        description: "Balanced model".to_owned(),
+        is_default: true,
+        availability: ModelAvailability::Available,
+        options: vec![
+            ModelOptionDescriptor {
+                id: ModelOptionId::new("mode"),
+                label: "Mode".to_owned(),
+                description: None,
+                role: ModelOptionRole::Mode,
+                kind: ModelOptionKind::Toggle { default: false },
+            },
+            ModelOptionDescriptor {
+                id: ModelOptionId::new("reasoning_effort"),
+                label: "Reasoning effort".to_owned(),
+                description: None,
+                role: ModelOptionRole::ReasoningEffort,
+                kind: ModelOptionKind::Select {
+                    choices: vec![
+                        ModelOptionChoice {
+                            id: ModelOptionChoiceId::new("low"),
+                            label: "Low".to_owned(),
+                            description: None,
+                            availability: ModelAvailability::Available,
+                        },
+                        ModelOptionChoice {
+                            id: ModelOptionChoiceId::new("medium"),
+                            label: "Medium".to_owned(),
+                            description: None,
+                            availability: ModelAvailability::Available,
+                        },
+                        ModelOptionChoice {
+                            id: ModelOptionChoiceId::new("high"),
+                            label: "High".to_owned(),
+                            description: None,
+                            availability: ModelAvailability::Available,
+                        },
+                    ],
+                    default: ModelOptionChoiceId::new("medium"),
+                },
+            },
+            ModelOptionDescriptor {
+                id: ModelOptionId::new("routing_tier"),
+                label: "Routing tier".to_owned(),
+                description: None,
+                role: ModelOptionRole::RoutingTier,
+                kind: ModelOptionKind::Select {
+                    choices: vec![
+                        ModelOptionChoice {
+                            id: ModelOptionChoiceId::new("standard"),
+                            label: "Standard".to_owned(),
+                            description: None,
+                            availability: ModelAvailability::Available,
+                        },
+                        ModelOptionChoice {
+                            id: ModelOptionChoiceId::new("hydrafusion"),
+                            label: "High".to_owned(),
+                            description: None,
+                            availability: ModelAvailability::Available,
+                        },
+                    ],
+                    default: ModelOptionChoiceId::new("standard"),
+                },
+            },
+        ],
+        details: ModelDetails::default(),
+    };
+    let haiku = ModelDescriptor {
+        id: ModelId::new("claude-haiku-4-5"),
+        provider: ProviderId::new("claude"),
+        display_name: "Haiku 4.5".to_owned(),
+        description: "Fast model".to_owned(),
+        is_default: false,
+        availability: ModelAvailability::Available,
+        options: Vec::new(),
+        details: ModelDetails::default(),
+    };
+    ModelCatalog {
+        providers: vec![ProviderModelCatalog {
+            provider: ProviderId::new("claude"),
+            display_name: "Claude".to_owned(),
+            models: vec![sonnet, haiku],
+            status: ProviderCatalogStatus::Fresh,
+            approval_posture: Some(ApprovalPosture::Claude {
+                permission_mode: ClaudePermissionMode::Default,
+            }),
+            kind: Some(ProviderKind::Native),
+            capabilities: None,
+        }],
+    }
+}
+
+#[test]
+fn agent_selection_derivation_errand_renders_segments_strip_fallback_and_picker_round_trip() {
+    use shaman_protocol::{
+        AgentSelection, DerivationErrand, ModelId, ModelOptionChoiceId, ModelOptionId,
+        ModelOptionSelection, ModelOptionValue, ProviderId,
+    };
+
+    let (mut rt, mut replies) = attached_window(Platform::Mac);
+    rt.update(|w, _| {
+        w.model
+            .model_picker_mut()
+            .adopt_catalog(Outlook::Local, agent_selection_test_catalog());
+    });
+    rt.update(|w, tx| w.open_settings(tx));
+    rt.frame(0.0);
+    let _ = asked(&mut replies);
+
+    let key = shaman_protocol::settings::keys::DERIVATION_ERRAND;
+    // Renders `[Session | Off | Model]` with no pinned-model strip at default (`Session`).
+    assert_eq!(text_of(&rt, &row_segment_key(key, 0)), "Session");
+    assert_eq!(text_of(&rt, &row_segment_key(key, 1)), "Off");
+    assert_eq!(text_of(&rt, &row_segment_key(key, 2)), "Model");
+    assert!(find(&rt, &row_agent_strip_key(key)).is_none());
+    assert!(find(&rt, &row_agent_change_key(key)).is_none());
+    assert_eq!(
+        a11y_node(&rt.accessibility_json(), &row_key(key)).unwrap()["value"],
+        "Session"
+    );
+
+    // Clicking `Model` opens desktop's shared `ModelPicker` stacked over Settings in Setting mode,
+    // without Approval Posture and without user-only Model Options (`mode`, `routing_tier`).
+    press(&mut rt, &row_segment_key(key, 2));
+    assert!(
+        rt.state.settings.is_open(),
+        "Settings stays open underneath"
+    );
+    assert!(rt.state.model.model_picker().is_open());
+    assert_eq!(
+        rt.state.model.model_picker().purpose(),
+        shaman_client_model::model_picker::ModelPickerPurpose::Setting
+    );
+    assert!(find(&rt, "model-picker-dialog").is_some());
+    assert!(
+        find(&rt, "model-picker-posture").is_none(),
+        "Approval Posture must be completely hidden in Setting mode"
+    );
+    assert!(
+        find(&rt, "model-picker-option-0").is_some(),
+        "reasoning_effort option should be shown"
+    );
+    assert!(
+        find(&rt, "model-picker-option-1").is_none(),
+        "user-only Mode and RoutingTier options must be stripped"
+    );
+    let _ = asked(&mut replies);
+
+    // Choose `High` reasoning effort (choice 2 on option 0) and click `Use`.
+    press(&mut rt, "model-picker-option-0-2");
+    press(&mut rt, "model-picker-use");
+
+    assert!(!rt.state.model.model_picker().is_open());
+    assert!(rt.state.settings.is_open());
+    let expected_sel = AgentSelection {
+        provider: ProviderId::new("claude"),
+        model: ModelId::new("claude-sonnet-4-6"),
+        options: vec![ModelOptionSelection {
+            id: ModelOptionId::new("reasoning_effort"),
+            value: ModelOptionValue::Select {
+                choice: ModelOptionChoiceId::new("high"),
+            },
+        }],
+    };
+    let edits = setting_mutations(&mut replies);
+    assert_eq!(edits.len(), 1);
+    assert_eq!(
+        edits[0].1,
+        SettingMutation::DerivationErrand {
+            value: Some(DerivationErrand::Pinned(expected_sel.clone())),
+        }
+    );
+    assert_eq!(
+        focused(&rt).as_deref(),
+        Some(row_key(key).as_str()),
+        "Use must restore focus to derivation.errand row"
+    );
+
+    // Compact pinned-model strip shows resolved display name + non-default option summary + `Change…`.
+    let strip_text = text_of(&rt, &row_agent_strip_key(key));
+    assert!(
+        strip_text.contains("Sonnet 4.6 · High"),
+        "expected resolved summary in strip, got {strip_text:?}"
+    );
+    assert_eq!(text_of(&rt, &row_agent_change_key(key)), "Change…");
+    assert_eq!(
+        a11y_node(&rt.accessibility_json(), &row_key(key)).unwrap()["value"],
+        "Sonnet 4.6 · High"
+    );
+
+    // Confirm the snapshot landing keeps it pinned, then click `Change…` and press `Escape` -> zero mutation & focus restored.
+    let mut snap = SettingsSnapshot::default();
+    snap.settings.derivation.errand = DerivationErrand::Pinned(expected_sel.clone());
+    snap.pinned
+        .insert(key.to_owned(), std::path::PathBuf::from("shaman.jsonc"));
+    land(
+        &mut rt,
+        handed(RuntimeEvent::SettingMutated {
+            request_id: edits[0].0,
+            snapshot: Box::new(snap.clone()),
+        }),
+    );
+    settled(&mut rt);
+
+    press(&mut rt, &row_agent_change_key(key));
+    assert!(rt.state.model.model_picker().is_open());
+    assert_eq!(
+        rt.state
+            .model
+            .model_picker()
+            .focused_model()
+            .map(|m| m.id.as_str()),
+        Some("claude-sonnet-4-6")
+    );
+    let _ = asked(&mut replies);
+    send_key(&mut rt, Key::Escape, BARE);
+    assert!(!rt.state.model.model_picker().is_open());
+    assert!(rt.state.settings.is_open());
+    assert!(
+        setting_mutations(&mut replies).is_empty(),
+        "Escape must make zero mutation"
+    );
+    assert_eq!(focused(&rt).as_deref(), Some(row_key(key).as_str()));
+
+    // Pressing `Enter` on the focused `derivation.errand` row opens `ModelPicker`, and pressing `Use` without
+    // changing the already-pinned selection closes cleanly without sending a redundant mutation.
+    send_key(&mut rt, Key::Enter, BARE);
+    assert!(rt.state.model.model_picker().is_open());
+    let _ = asked(&mut replies);
+    press(&mut rt, "model-picker-use");
+    assert!(!rt.state.model.model_picker().is_open());
+    assert!(rt.state.settings.is_open());
+    assert!(
+        setting_mutations(&mut replies).is_empty(),
+        "re-confirming an unchanged already-pinned selection should not emit a redundant mutation"
+    );
+    assert_eq!(focused(&rt).as_deref(), Some(row_key(key).as_str()));
+
+    // Pressing `Enter` again opens `ModelPicker`, and clicking `Cancel` closes with zero mutation.
+    send_key(&mut rt, Key::Enter, BARE);
+    assert!(rt.state.model.model_picker().is_open());
+    let _ = asked(&mut replies);
+    press(&mut rt, "model-picker-cancel");
+    assert!(!rt.state.model.model_picker().is_open());
+    assert!(rt.state.settings.is_open());
+    assert!(setting_mutations(&mut replies).is_empty());
+    assert_eq!(focused(&rt).as_deref(), Some(row_key(key).as_str()));
+
+    // When a pinned model is absent from the local catalog, strip and a11y value fall back to `provider · model`.
+    let mut unknown_snap = SettingsSnapshot::default();
+    unknown_snap.settings.derivation.errand = DerivationErrand::Pinned(AgentSelection {
+        provider: ProviderId::new("acme"),
+        model: ModelId::new("ghost-model"),
+        options: Vec::new(),
+    });
+    unknown_snap
+        .pinned
+        .insert(key.to_owned(), std::path::PathBuf::from("shaman.jsonc"));
+    land(
+        &mut rt,
+        server(ManagedEvent::SettingsSnapshot(unknown_snap)),
+    );
+    assert!(
+        text_of(&rt, &row_agent_strip_key(key)).contains("acme · ghost-model"),
+        "unresolved model must fall back to provider · model"
+    );
+    assert_eq!(
+        a11y_node(&rt.accessibility_json(), &row_key(key)).unwrap()["value"],
+        "acme · ghost-model"
+    );
+
+    // ⌘D resets to built-in default (`Session`), removing the pinned strip.
+    send_char(&mut rt, 'd', primary_mods(Platform::Mac));
+    let reset_edits = setting_mutations(&mut replies);
+    assert_eq!(reset_edits.len(), 1);
+    assert_eq!(
+        reset_edits[0].1,
+        SettingMutation::DerivationErrand { value: None }
+    );
+    assert!(find(&rt, &row_agent_strip_key(key)).is_none());
+    assert_eq!(
+        a11y_node(&rt.accessibility_json(), &row_key(key)).unwrap()["value"],
+        "Session"
+    );
+}
+
+#[test]
+fn agent_selection_arrows_space_and_change_button_tab_gating() {
+    use shaman_protocol::{AgentSelection, DerivationErrand, ModelId, ProviderId};
+
+    let (mut rt, mut replies) = attached_window(Platform::Windows);
+    rt.update(|w, _| {
+        w.model
+            .model_picker_mut()
+            .adopt_catalog(Outlook::Local, agent_selection_test_catalog());
+    });
+    let key = shaman_protocol::settings::keys::DERIVATION_ERRAND;
+    let pinned_sel = AgentSelection {
+        provider: ProviderId::new("claude"),
+        model: ModelId::new("claude-haiku-4-5"),
+        options: Vec::new(),
+    };
+    let mut snap = SettingsSnapshot::default();
+    snap.settings.derivation.errand = DerivationErrand::Pinned(pinned_sel);
+    snap.pinned
+        .insert(key.to_owned(), std::path::PathBuf::from("shaman.jsonc"));
+    land(&mut rt, server(ManagedEvent::SettingsSnapshot(snap)));
+
+    rt.update(|w, tx| w.open_settings(tx));
+    rt.frame(0.0);
+    let _ = asked(&mut replies);
+
+    // Row 0 (`updates.mode`) is selected; `derivation.errand` is unselected -> `Change…` must NOT be in Tab order.
+    assert_eq!(
+        focused(&rt).as_deref(),
+        Some(row_key("updates.mode").as_str())
+    );
+    let mut visited = Vec::new();
+    for _ in 0..5 {
+        send_key(&mut rt, Key::Tab, BARE);
+        visited.push(focused(&rt).unwrap_or_default());
+    }
+    assert!(
+        visited.iter().all(|k| k != &row_agent_change_key(key)),
+        "Change… must stay out of Tab order when derivation.errand is unselected, visited: {visited:?}"
+    );
+
+    // Clicking `Change…` while `derivation.errand` is unselected selects the row first and opens ModelPicker;
+    // Escape returns focus to `derivation.errand`.
+    press(&mut rt, &row_agent_change_key(key));
+    assert_eq!(rt.state.settings.selected_row(SettingGroup::General), 1);
+    assert!(rt.state.model.model_picker().is_open());
+    send_key(&mut rt, Key::Escape, BARE);
+    assert!(!rt.state.model.model_picker().is_open());
+    assert_eq!(focused(&rt).as_deref(), Some(row_key(key).as_str()));
+    let _ = asked(&mut replies);
+
+    // With `derivation.errand` selected (row 1): Tab reaches `Change…` and Enter on `Change…` opens ModelPicker.
+    send_key(&mut rt, Key::Tab, BARE);
+    assert_eq!(
+        focused(&rt).as_deref(),
+        Some(row_agent_change_key(key).as_str()),
+        "Change… must be focusable in Tab order when derivation.errand is selected"
+    );
+    send_key(&mut rt, Key::Enter, BARE);
+    assert!(rt.state.model.model_picker().is_open());
+    send_key(&mut rt, Key::Escape, BARE);
+    assert!(!rt.state.model.model_picker().is_open());
+    assert_eq!(focused(&rt).as_deref(), Some(row_key(key).as_str()));
+    let _ = asked(&mut replies);
+
+    // From pinned Model: `→` is a no-op (never opens a modal).
+    send_key(&mut rt, Key::Right, BARE);
+    assert!(!rt.state.model.model_picker().is_open());
+    assert!(setting_mutations(&mut replies).is_empty());
+
+    // From pinned Model: `←` steps to `Off` (last named choice) without opening a modal.
+    send_key(&mut rt, Key::Left, BARE);
+    assert!(!rt.state.model.model_picker().is_open());
+    let edits = setting_mutations(&mut replies);
+    assert_eq!(
+        edits.into_iter().map(|(_, m)| m).collect::<Vec<_>>(),
+        vec![SettingMutation::DerivationErrand {
+            value: Some(DerivationErrand::Off),
+        }]
+    );
+    assert_eq!(
+        a11y_node(&rt.accessibility_json(), &row_key(key)).unwrap()["value"],
+        "Off"
+    );
+
+    // From `Off`: `→` stops at `Off` and never opens `ModelPicker`.
+    send_key(&mut rt, Key::Right, BARE);
+    assert!(!rt.state.model.model_picker().is_open());
+    assert!(setting_mutations(&mut replies).is_empty());
+
+    // From `Off`: `Space` wraps to `Session` (never opens `ModelPicker`); `Space` again moves to `Off`.
+    send_char(&mut rt, ' ', BARE);
+    assert!(!rt.state.model.model_picker().is_open());
+    assert_eq!(
+        setting_mutations(&mut replies)
+            .into_iter()
+            .map(|(_, m)| m)
+            .collect::<Vec<_>>(),
+        vec![SettingMutation::DerivationErrand {
+            value: Some(DerivationErrand::FollowSession),
+        }]
+    );
+    send_char(&mut rt, ' ', BARE);
+    assert!(!rt.state.model.model_picker().is_open());
+    assert_eq!(
+        setting_mutations(&mut replies)
+            .into_iter()
+            .map(|(_, m)| m)
+            .collect::<Vec<_>>(),
+        vec![SettingMutation::DerivationErrand {
+            value: Some(DerivationErrand::Off),
+        }]
+    );
+
+    // From `Off`: `←` steps to `Session`; `←` again is a no-op.
+    send_key(&mut rt, Key::Left, BARE);
+    assert_eq!(
+        setting_mutations(&mut replies)
+            .into_iter()
+            .map(|(_, m)| m)
+            .collect::<Vec<_>>(),
+        vec![SettingMutation::DerivationErrand {
+            value: Some(DerivationErrand::FollowSession),
+        }]
+    );
+    send_key(&mut rt, Key::Left, BARE);
+    assert!(setting_mutations(&mut replies).is_empty());
+
+    // Ctrl+D on Windows resets the pin.
+    send_char(&mut rt, 'd', primary_mods(Platform::Windows));
+    assert_eq!(
+        setting_mutations(&mut replies)
+            .into_iter()
+            .map(|(_, m)| m)
+            .collect::<Vec<_>>(),
+        vec![SettingMutation::DerivationErrand { value: None }]
+    );
+}
+
+#[test]
+fn agent_selection_setting_picker_targets_local_while_active_outlook_is_remote() {
+    use shaman_protocol::{
+        DerivationErrand, ModelAvailability, ModelCatalog, ModelDescriptor, ModelDetails, ModelId,
+        ProviderCatalogStatus, ProviderId, ProviderKind, ProviderModelCatalog,
+    };
+
+    let (mut rt, mut replies) = attached_window(Platform::Mac);
+    let remote = Outlook::Remote("studio".to_owned());
+    let remote_catalog = ModelCatalog {
+        providers: vec![ProviderModelCatalog {
+            provider: ProviderId::new("claude"),
+            display_name: "Claude".to_owned(),
+            models: vec![ModelDescriptor {
+                id: ModelId::new("studio-only"),
+                provider: ProviderId::new("claude"),
+                display_name: "Studio Only".to_owned(),
+                description: String::new(),
+                is_default: true,
+                availability: ModelAvailability::Available,
+                options: Vec::new(),
+                details: ModelDetails::default(),
+            }],
+            status: ProviderCatalogStatus::Fresh,
+            approval_posture: None,
+            kind: Some(ProviderKind::Native),
+            capabilities: None,
+        }],
+    };
+    rt.update(|w, _| {
+        w.model
+            .model_picker_mut()
+            .adopt_catalog(Outlook::Local, agent_selection_test_catalog());
+        fixtures::turned(w, remote.clone());
+        w.model
+            .model_picker_mut()
+            .adopt_catalog(remote.clone(), remote_catalog);
+    });
+    rt.frame(0.0);
+    assert_eq!(*rt.state.model.outlook(), remote);
+
+    rt.update(|w, tx| w.open_settings(tx));
+    rt.frame(0.0);
+    let _ = asked(&mut replies);
+
+    let key = shaman_protocol::settings::keys::DERIVATION_ERRAND;
+    press(&mut rt, &row_segment_key(key, 2));
+    assert!(rt.state.model.model_picker().is_open());
+    assert_eq!(
+        *rt.state.model.outlook(),
+        remote,
+        "opening Setting-mode ModelPicker must not overwrite the Client's active Remote Outlook"
+    );
+    assert!(
+        find(&rt, "model-picker-outlook").is_none(),
+        "Setting-mode ModelPicker browses Local and must not show Remote outlook label"
+    );
+    assert!(
+        find(&rt, "model-picker-model-claude-claude-sonnet-4-6").is_some(),
+        "Local models must be listed"
+    );
+    assert!(
+        find(&rt, "model-picker-model-claude-studio-only").is_none(),
+        "Remote-only models must not be listed in Setting mode"
+    );
+
+    let list_outlook = asked(&mut replies)
+        .into_iter()
+        .find_map(|ask| match ask {
+            Ask::Runtime(RuntimeRequest::ListModels(req)) => Some(req.outlook().clone()),
+            _ => None,
+        })
+        .expect("expected ListModels ask");
+    assert_eq!(list_outlook, Outlook::Local);
+
+    // Choose Local `Haiku 4.5` and click `Use` -> commits pin, restores focus, Remote Outlook untouched.
+    press(&mut rt, "model-picker-model-claude-claude-haiku-4-5");
+    press(&mut rt, "model-picker-use");
+    assert!(!rt.state.model.model_picker().is_open());
+    assert!(rt.state.settings.is_open());
+    assert_eq!(*rt.state.model.outlook(), remote);
+    let edits = setting_mutations(&mut replies);
+    assert_eq!(edits.len(), 1);
+    assert_eq!(
+        edits[0].1,
+        SettingMutation::DerivationErrand {
+            value: Some(DerivationErrand::Pinned(shaman_protocol::AgentSelection {
+                provider: ProviderId::new("claude"),
+                model: ModelId::new("claude-haiku-4-5"),
+                options: Vec::new(),
+            })),
+        }
+    );
+    assert!(
+        text_of(&rt, &row_agent_strip_key(key)).contains("Haiku 4.5"),
+        "pinned-model strip must resolve against Outlook::Local while active Outlook is Remote"
+    );
+    assert_eq!(focused(&rt).as_deref(), Some(row_key(key).as_str()));
+}
+
+static SYNTHETIC_AGENT_SELECTION_SCHEMA: &[SettingDescriptor] = &[SettingDescriptor {
+    key: "test.helperAgent",
+    label: "Helper agent",
+    description: "Synthetic novel AgentSelection setting",
+    group: SettingGroup::General,
+    scope: SettingScope::Server,
+    sidekick: SidekickAccess::ReadAndChange,
+    values: SettingValues::Open {
+        named: &[
+            SettingChoice {
+                value: "auto",
+                plain: None,
+                build_mutation: || SettingMutation::DerivationErrand {
+                    value: Some(shaman_protocol::DerivationErrand::FollowSession),
+                },
+            },
+            SettingChoice {
+                value: "disabled",
+                plain: None,
+                build_mutation: || SettingMutation::DerivationErrand {
+                    value: Some(shaman_protocol::DerivationErrand::Off),
+                },
+            },
+        ],
+        accepts: "an agent selection",
+        spell: |settings| match &settings.derivation.errand {
+            shaman_protocol::DerivationErrand::Pinned(sel) => {
+                format!("{} · {}", sel.provider, sel.model)
+            }
+            shaman_protocol::DerivationErrand::FollowSession => "auto".to_owned(),
+            shaman_protocol::DerivationErrand::Off => "disabled".to_owned(),
+        },
+        chosen_at: Some(SettingChoiceSurface::AgentSelection {
+            current: |settings| match &settings.derivation.errand {
+                shaman_protocol::DerivationErrand::Pinned(sel) => Some(sel.clone()),
+                _ => None,
+            },
+            pin: |sel| SettingMutation::DerivationErrand {
+                value: Some(shaman_protocol::DerivationErrand::Pinned(sel)),
+            },
+        }),
+    },
+    reset: SettingMutation::DerivationErrand { value: None },
+}];
+
+#[test]
+fn synthetic_novel_agent_selection_descriptor_renders_and_edits_with_zero_special_casing() {
+    use shaman_protocol::{AgentSelection, DerivationErrand, ModelId, ProviderId};
+
+    let (mut rt, mut replies) = attached_window(Platform::Linux);
+    rt.update(|w, tx| {
+        w.model
+            .model_picker_mut()
+            .adopt_catalog(Outlook::Local, agent_selection_test_catalog());
+        w.settings.set_schema(SYNTHETIC_AGENT_SELECTION_SCHEMA);
+        w.open_settings(tx);
+    });
+    rt.frame(0.0);
+    let _ = asked(&mut replies);
+
+    let key = "test.helperAgent";
+    assert_eq!(text_of(&rt, &row_segment_key(key, 0)), "Auto");
+    assert_eq!(text_of(&rt, &row_segment_key(key, 1)), "Disabled");
+    assert_eq!(text_of(&rt, &row_segment_key(key, 2)), "Model");
+    assert_eq!(
+        a11y_node(&rt.accessibility_json(), &row_key(key)).unwrap()["value"],
+        "Auto"
+    );
+
+    // Enter opens Setting-mode ModelPicker without posture; Use pins the chosen model.
+    send_key(&mut rt, Key::Enter, BARE);
+    assert!(rt.state.model.model_picker().is_open());
+    assert!(find(&rt, "model-picker-posture").is_none());
+    let _ = asked(&mut replies);
+    press(&mut rt, "model-picker-model-claude-claude-haiku-4-5");
+    press(&mut rt, "model-picker-use");
+
+    let edits = setting_mutations(&mut replies);
+    assert_eq!(edits.len(), 1);
+    assert_eq!(
+        edits[0].1,
+        SettingMutation::DerivationErrand {
+            value: Some(DerivationErrand::Pinned(AgentSelection {
+                provider: ProviderId::new("claude"),
+                model: ModelId::new("claude-haiku-4-5"),
+                options: Vec::new(),
+            })),
+        }
+    );
+    assert!(text_of(&rt, &row_agent_strip_key(key)).contains("Haiku 4.5"));
+    assert_eq!(focused(&rt).as_deref(), Some(row_key(key).as_str()));
+
+    // `←` from pinned Model steps to the last named choice (`Disabled`).
+    send_key(&mut rt, Key::Left, BARE);
+    assert_eq!(
+        setting_mutations(&mut replies)
+            .into_iter()
+            .map(|(_, m)| m)
+            .collect::<Vec<_>>(),
+        vec![SettingMutation::DerivationErrand {
+            value: Some(DerivationErrand::Off),
+        }]
+    );
+    assert_eq!(
+        a11y_node(&rt.accessibility_json(), &row_key(key)).unwrap()["value"],
+        "Disabled"
+    );
 }

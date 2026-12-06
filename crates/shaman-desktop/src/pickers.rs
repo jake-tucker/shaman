@@ -293,7 +293,9 @@ impl Window {
     /// Ends any remaining 1-second grace so the dialog's own unreachable notice shows at once, leaving the dialog open
     /// and its rows intact.
     pub(super) fn refuse_dialog_act_if_unreachable(&mut self) -> bool {
-        let outlook = if self.model.directory_browser().is_open() {
+        let outlook = if self.model.model_picker().is_open() {
+            self.model.model_picker().active_outlook().clone()
+        } else if self.model.directory_browser().is_open() {
             self.model.directory_browser().server().clone()
         } else {
             self.model.outlook().clone()
@@ -389,6 +391,12 @@ impl Window {
         }
     }
 
+    /// Closes the Model Picker model state and clears any pending Settings `AgentSelection` target.
+    pub(super) fn close_model_picker_state(&mut self) {
+        self.model.model_picker_mut().close();
+        self.settings.clear_agent_picker_target();
+    }
+
     /// Closes the Directory Browser model state and clears any pending Settings `FromListEditor` target.
     fn close_directory_browser(&mut self) {
         self.model.directory_browser_mut().close();
@@ -421,7 +429,7 @@ impl Window {
         self.pickers.browser_path.focused = false;
         self.pickers.model_search.focused = false;
         self.pickers.model_focus = model::ModelPickerFocus::Search;
-        self.model.model_picker_mut().close();
+        self.close_model_picker_state();
         self.model.workspace_picker_mut().close();
         self.model.worktree_picker_mut().close();
         self.close_directory_browser();
@@ -459,7 +467,7 @@ impl Window {
         self.leave_aside();
         self.sidebar.search.focused = false;
         self.pickers.workspace_menu = None;
-        self.model.model_picker_mut().close();
+        self.close_model_picker_state();
         self.model.worktree_picker_mut().close();
         self.close_directory_browser();
         let mut asks = Vec::new();
@@ -498,7 +506,7 @@ impl Window {
         self.leave_aside();
         self.sidebar.search.focused = false;
         self.pickers.workspace_menu = None;
-        self.model.model_picker_mut().close();
+        self.close_model_picker_state();
         let moving = provenance
             .purpose()
             .is_some_and(DestinationPurpose::is_move);
@@ -592,7 +600,7 @@ impl Window {
         self.sidebar.search.focused = false;
         self.composer.focused = false;
         self.pickers.workspace_menu = None;
-        self.model.model_picker_mut().close();
+        self.close_model_picker_state();
         self.model.workspace_picker_mut().close();
         self.close_directory_browser();
         self.model
@@ -811,7 +819,7 @@ impl Window {
         self.sidebar.search.focused = false;
         self.composer.focused = false;
         self.pickers.workspace_menu = None;
-        self.model.model_picker_mut().close();
+        self.close_model_picker_state();
         self.model.workspace_picker_mut().close();
         self.close_directory_browser();
         let mut asks = Vec::new();

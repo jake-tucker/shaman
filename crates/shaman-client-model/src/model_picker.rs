@@ -434,11 +434,41 @@ struct SelectionPresentation {
     model: Option<ModelDescriptor>,
 }
 
+/// What surface opened the Model Picker: an open Session, the Landing, or an
+/// `AgentSelection` Setting (such as `derivation.errand`).
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub enum ModelPickerPurpose {
+    Session,
+    #[default]
+    Landing,
+    Setting,
+}
+
+impl ModelPickerPurpose {
+    /// Whether this purpose strips user-only Model Options (such as Routing Tiers
+    /// and ACP modes, per ADRs 0070/0093).
+    const fn strips_user_only_options(self) -> bool {
+        matches!(self, Self::Setting)
+    }
+
+    /// Whether this purpose omits default option values so only explicit
+    /// non-default overrides are retained.
+    const fn omits_default_options(self) -> bool {
+        matches!(self, Self::Setting)
+    }
+
+    /// Whether this purpose hides Approval Posture completely.
+    const fn hides_posture(self) -> bool {
+        matches!(self, Self::Setting)
+    }
+}
+
 /// Shared Model Picker state, per-Outlook catalog cache, and staged edits.
 #[derive(Clone, Debug, Default)]
 pub struct ModelPicker {
     outlook: Outlook,
     open: bool,
+    purpose: ModelPickerPurpose,
     request_sequence: u64,
     active_request: Option<ModelListRequest>,
     cached_providers: HashMap<Outlook, Vec<ProviderModels>>,
@@ -451,7 +481,6 @@ pub struct ModelPicker {
     opened_selection: Option<AgentSelection>,
     opened_posture: Option<SessionApprovalPosture>,
     opened_landing_posture: Option<ApprovalPosture>,
-    in_open_session: bool,
     /// Staged option selections per `(ProviderId, ModelId)` while the picker is
     /// open so browsing between Models keeps edited options until closed.
     staged_options: HashMap<ModelKey, AgentSelection>,
@@ -503,8 +532,24 @@ impl ModelPicker {
         self.provider_scope.as_ref()
     }
 
+    pub fn purpose(&self) -> ModelPickerPurpose {
+        self.purpose
+    }
+
     pub fn in_open_session(&self) -> bool {
-        self.in_open_session
+        self.purpose == ModelPickerPurpose::Session
+    }
+
+    /// The Outlook the Model Picker currently browses and refreshes: `Outlook::Local`
+    /// while open in Setting mode (Settings always belong to the local Server even
+    /// while the Client's active Outlook is turned to a Remote), and otherwise the
+    /// Client's active Outlook.
+    pub fn active_outlook(&self) -> &Outlook {
+        if self.open && self.purpose == ModelPickerPurpose::Setting {
+            &Outlook::Local
+        } else {
+            &self.outlook
+        }
     }
 
     pub fn is_active_request(&self, request: &ModelListRequest) -> bool {
@@ -545,7 +590,7 @@ impl ModelPicker {
     /// Takes in a catalog pushed unasked by `outlook`'s Server.
     pub fn adopt_catalog(&mut self, outlook: Outlook, catalog: ModelCatalog) {
         let providers = normalize_catalog(catalog.providers);
-        let sync_open = self.open && outlook == self.outlook;
+        let sync_open = self.open && outlook == *self.active_outlook();
         if sync_open {
             if self.providers.is_empty() {
                 self.providers = providers.clone();
@@ -580,7 +625,7 @@ impl ModelPicker {
             provider_scope,
             session_posture,
             None,
-            true,
+            ModelPickerPurpose::Session,
         )
     }
 
@@ -593,7 +638,22 @@ impl ModelPicker {
         current_selection: Option<&AgentSelection>,
         landing_posture: Option<ApprovalPosture>,
     ) -> ModelListRequest {
-        self.open_internal(current_selection, None, None, landing_posture, false)
+        self.open_internal(
+            current_selection,
+            None,
+            None,
+            landing_posture,
+            ModelPickerPurpose::Landing,
+        )
+    }
+
+    /// Opens the Model Picker in Setting mode for an `AgentSelection` Setting
+    /// (such as `derivation.errand`), pre-focused on `current` if any. Always
+    /// browses and refreshes `Outlook::Local` without changing the Client's
+    /// active Outlook, strips user-only Model Options, retains only explicit
+    /// non-default option overrides, and hides Approval Posture.
+    pub fn open_setting(&mut self, current: Option<&AgentSelection>) -> ModelListRequest {
+        self.open_internal(current, None, None, None, ModelPickerPurpose::Setting)
     }
 
     fn open_internal(
@@ -602,9 +662,10 @@ impl ModelPicker {
         provider_scope: Option<ProviderId>,
         session_posture: Option<SessionApprovalPosture>,
         landing_posture: Option<ApprovalPosture>,
-        in_open_session: bool,
+        purpose: ModelPickerPurpose,
     ) -> ModelListRequest {
         self.open = true;
+        self.purpose = purpose;
         self.query.clear();
         self.provider_scope = provider_scope;
         self.providers = self.cache().to_vec();
@@ -612,39 +673,44 @@ impl ModelPicker {
         self.opened_selection = current_selection.cloned();
         self.opened_posture.clone_from(&session_posture);
         self.opened_landing_posture.clone_from(&landing_posture);
-        self.in_open_session = in_open_session;
         self.staged_options.clear();
         self.staged_postures.clear();
-        if in_open_session {
-            if let Some(posture) = session_posture {
-                let staged = if !posture.value.is_known() {
-                    PendingPosture::KeepUnknown
-                } else if posture.pinned {
-                    PendingPosture::Override(posture.value.clone())
-                } else {
-                    PendingPosture::FollowSetting
-                };
-                let provider = self
-                    .provider_scope
-                    .clone()
-                    .or_else(|| current_selection.map(|sel| sel.provider.clone()))
-                    .unwrap_or_else(|| posture.value.provider());
-                self.staged_postures.insert(provider, staged);
+        match purpose {
+            ModelPickerPurpose::Session => {
+                if let Some(posture) = session_posture {
+                    let staged = if !posture.value.is_known() {
+                        PendingPosture::KeepUnknown
+                    } else if posture.pinned {
+                        PendingPosture::Override(posture.value.clone())
+                    } else {
+                        PendingPosture::FollowSetting
+                    };
+                    let provider = self
+                        .provider_scope
+                        .clone()
+                        .or_else(|| current_selection.map(|sel| sel.provider.clone()))
+                        .unwrap_or_else(|| posture.value.provider());
+                    self.staged_postures.insert(provider, staged);
+                }
             }
-        } else if let Some(posture) = landing_posture {
-            let staged = if posture.is_known() {
-                PendingPosture::Override(posture.clone())
-            } else {
-                PendingPosture::KeepUnknown
-            };
-            let provider = if posture.is_known() {
-                posture.provider()
-            } else {
-                current_selection
-                    .map(|sel| sel.provider.clone())
-                    .unwrap_or_else(|| posture.provider())
-            };
-            self.staged_postures.insert(provider, staged);
+            ModelPickerPurpose::Landing => {
+                if let Some(posture) = landing_posture {
+                    let staged = if posture.is_known() {
+                        PendingPosture::Override(posture.clone())
+                    } else {
+                        PendingPosture::KeepUnknown
+                    };
+                    let provider = if posture.is_known() {
+                        posture.provider()
+                    } else {
+                        current_selection
+                            .map(|sel| sel.provider.clone())
+                            .unwrap_or_else(|| posture.provider())
+                    };
+                    self.staged_postures.insert(provider, staged);
+                }
+            }
+            ModelPickerPurpose::Setting => {}
         }
         self.focus(current_selection, false);
         self.ensure_staged_for_focused();
@@ -654,26 +720,27 @@ impl ModelPicker {
     /// Closes the Model Picker, discarding all staged edits with nothing applied.
     pub fn close(&mut self) {
         self.open = false;
+        self.purpose = ModelPickerPurpose::default();
         self.query.clear();
         self.selected = None;
         self.cursor_moved = false;
         self.opened_selection = None;
         self.opened_posture = None;
         self.opened_landing_posture = None;
-        self.in_open_session = false;
         self.staged_options.clear();
         self.staged_postures.clear();
     }
 
-    /// Begins a catalog refresh request for the current Outlook.
+    /// Begins a catalog refresh request for the active Outlook (`Outlook::Local`
+    /// while open in Setting mode, otherwise the Client's current Outlook).
     pub fn begin_refresh(&mut self) -> ModelListRequest {
         self.request_sequence = self.request_sequence.wrapping_add(1);
-        let request = ModelListRequest::new(self.request_sequence, self.outlook.clone());
+        let request = ModelListRequest::new(self.request_sequence, self.active_outlook().clone());
         self.active_request = Some(request.clone());
         request
     }
 
-    /// Retries catalog loading for the current Outlook (e.g., from a Retry row
+    /// Retries catalog loading for the active Outlook (e.g., from a Retry row
     /// or unavailable Provider row).
     pub fn begin_retry(&mut self) -> ModelListRequest {
         self.begin_refresh()
@@ -693,7 +760,7 @@ impl ModelPicker {
         self.cached_providers
             .insert(request.outlook().clone(), providers.clone());
         self.catalog_revision = self.catalog_revision.wrapping_add(1);
-        if request.outlook() != &self.outlook {
+        if request.outlook() != self.active_outlook() {
             return;
         }
         if self.providers.is_empty() {
@@ -719,7 +786,11 @@ impl ModelPicker {
                 capabilities: None,
             });
         }
-        let target = current.cloned().or_else(|| self.opened_selection.clone());
+        let target = if self.purpose == ModelPickerPurpose::Setting {
+            self.opened_selection.clone()
+        } else {
+            current.cloned().or_else(|| self.opened_selection.clone())
+        };
         self.focus(target.as_ref(), self.cursor_moved);
         self.ensure_staged_for_focused();
     }
@@ -736,7 +807,7 @@ impl ModelPicker {
         if self.active_request.as_ref() != Some(request) {
             return;
         }
-        if request.outlook() == &self.outlook {
+        if request.outlook() == self.active_outlook() {
             let providers = std::mem::take(&mut self.providers);
             self.providers = failed_listing(providers, self.provider_scope.as_ref(), error);
             self.focus(None, true);
@@ -806,9 +877,13 @@ impl ModelPicker {
 
     /// Every row the left list renders under the current search query.
     pub fn rows(&self, current: Option<&AgentSelection>) -> Vec<ModelPickerRow<'_>> {
-        let current_key = current
-            .or(self.opened_selection.as_ref())
-            .map(ModelKey::from_selection);
+        let current_key = match self.purpose {
+            ModelPickerPurpose::Setting => self.opened_selection.as_ref(),
+            ModelPickerPurpose::Session | ModelPickerPurpose::Landing => {
+                current.or(self.opened_selection.as_ref())
+            }
+        }
+        .map(ModelKey::from_selection);
         let mut rows = Vec::new();
         for provider in &self.providers {
             if !self.is_listed(provider) {
@@ -886,12 +961,13 @@ impl ModelPicker {
         let Some(model) = self.focused_model() else {
             return Vec::new();
         };
-        let key = ModelKey::from_model(model);
+        let model = offered_model(model, self.purpose);
+        let key = ModelKey::from_model(&model);
         let fallback;
         let staged = match self.staged_options.get(&key) {
             Some(selection) => selection,
             None => {
-                fallback = stage_selection(model, self.opened_selection.as_ref());
+                fallback = stage_selection(&model, self.opened_selection.as_ref(), self.purpose);
                 &fallback
             }
         };
@@ -964,9 +1040,10 @@ impl ModelPicker {
 
     /// Sets one Model Option on the focused Model's staged selection.
     pub fn set_option_value(&mut self, option_id: &ModelOptionId, value: ModelOptionValue) -> bool {
-        let Some(model) = self.focused_model().cloned() else {
+        let Some(model) = self.focused_model() else {
             return false;
         };
+        let model = offered_model(model, self.purpose);
         let Some(descriptor) = model.options.iter().find(|opt| &opt.id == option_id) else {
             return false;
         };
@@ -975,11 +1052,12 @@ impl ModelPicker {
         }
         let key = ModelKey::from_model(&model);
         let opened = self.opened_selection.clone();
+        let purpose = self.purpose;
         let staged = self
             .staged_options
             .entry(key)
-            .or_insert_with(|| stage_selection(&model, opened.as_ref()));
-        apply_option_value(staged, descriptor, value);
+            .or_insert_with(|| stage_selection(&model, opened.as_ref(), purpose));
+        apply_option_value(staged, descriptor, value, purpose);
         true
     }
 
@@ -1009,9 +1087,12 @@ impl ModelPicker {
 
     /// The Approval Posture section for the open Model Picker.
     pub fn posture_section(&self, settings: &EffectiveSettings) -> Option<PostureSection> {
+        if self.purpose.hides_posture() {
+            return None;
+        }
         let provider = self.active_posture_provider()?;
         let provider_name = self.provider_display_name(&provider).to_owned();
-        let session_unknown = if self.in_open_session {
+        let session_unknown = if self.purpose == ModelPickerPurpose::Session {
             self.opened_posture
                 .as_ref()
                 .is_some_and(|posture| !posture.value.is_known())
@@ -1070,7 +1151,7 @@ impl ModelPicker {
     /// Stages an explicit posture override for `posture`'s Provider without
     /// applying it yet.
     pub fn choose_posture_override(&mut self, posture: ApprovalPosture) -> bool {
-        if !posture.is_known() {
+        if self.purpose.hides_posture() || !posture.is_known() {
             return false;
         }
         let provider = posture.provider();
@@ -1082,6 +1163,9 @@ impl ModelPicker {
     /// Stages following the active Provider's Setting (resetting any override
     /// for that Provider) without applying it yet.
     pub fn choose_posture_follow_setting(&mut self) -> bool {
+        if self.purpose.hides_posture() {
+            return false;
+        }
         let Some(provider) = self.active_posture_provider() else {
             return false;
         };
@@ -1144,12 +1228,18 @@ impl ModelPicker {
     }
 
     /// Whether `"Use"` is currently enabled: either a valid, available Model is
-    /// focused and its staged options materialize cleanly, or a staged Approval
-    /// Posture change can be committed on its own.
+    /// focused and its staged options materialize cleanly, or (outside Setting
+    /// mode) a staged Approval Posture change can be committed on its own.
     pub fn can_apply(&self) -> bool {
-        self.can_apply_focused_model()
-            || (self.in_open_session && self.pending_posture_request().is_some())
-            || (!self.in_open_session && self.pending_landing_posture().is_some())
+        match self.purpose {
+            ModelPickerPurpose::Setting => self.can_apply_focused_model(),
+            ModelPickerPurpose::Session => {
+                self.can_apply_focused_model() || self.pending_posture_request().is_some()
+            }
+            ModelPickerPurpose::Landing => {
+                self.can_apply_focused_model() || self.pending_landing_posture().is_some()
+            }
+        }
     }
 
     /// Commits staged edits on `"Use"`, closing the picker and returning what
@@ -1160,7 +1250,17 @@ impl ModelPicker {
         }
         let selection = if self.can_apply_focused_model() {
             let staged_selection = self.staged_selection()?.clone();
-            (self.opened_selection.as_ref() != Some(&staged_selection)).then_some(staged_selection)
+            if self.purpose.omits_default_options() {
+                let model = offered_model(self.focused_model()?, self.purpose);
+                Some(stage_selection(
+                    &model,
+                    Some(&staged_selection),
+                    self.purpose,
+                ))
+            } else {
+                (self.opened_selection.as_ref() != Some(&staged_selection))
+                    .then_some(staged_selection)
+            }
         } else {
             None
         };
@@ -1187,12 +1287,13 @@ impl ModelPicker {
         let Some(staged) = self.staged_selection() else {
             return false;
         };
-        let effective = selection_preserving_current_values(model, staged);
+        let model = offered_model(model, self.purpose);
+        let effective = selection_preserving_current_values(&model, staged);
         model.materialize_agent_selection(Some(&effective)).is_ok()
     }
 
     fn pending_posture_request(&self) -> Option<UpdateApprovalPostureRequest> {
-        if !self.in_open_session {
+        if self.purpose != ModelPickerPurpose::Session {
             return None;
         }
         let provider = self.active_posture_provider()?;
@@ -1218,7 +1319,7 @@ impl ModelPicker {
     }
 
     fn pending_landing_posture(&self) -> Option<LandingPostureChange> {
-        if self.in_open_session {
+        if self.purpose != ModelPickerPurpose::Landing {
             return None;
         }
         let provider = self.active_posture_provider()?;
@@ -1278,7 +1379,7 @@ impl ModelPicker {
                 .find(|candidate| &candidate.provider == provider)
         }
         let shown = || {
-            (&self.outlook == origin)
+            (self.active_outlook() == origin)
                 .then(|| find(&self.providers, provider))
                 .flatten()
         };
@@ -1316,10 +1417,10 @@ impl ModelPicker {
         shaman_icons::provider_glyph_for(provider, self.kind_on(origin, provider))
     }
 
-    /// The Nerd Font glyph naming `provider` on the Outlook the picker looks
-    /// at, as [`Self::glyph_on`] resolves it.
+    /// The Nerd Font glyph naming `provider` on the active Outlook the picker
+    /// looks at, as [`Self::glyph_on`] resolves it.
     pub fn provider_glyph(&self, provider: &ProviderId) -> Option<char> {
-        self.glyph_on(&self.outlook, provider)
+        self.glyph_on(self.active_outlook(), provider)
     }
 
     /// What `provider` on `origin` is called: its catalog's name for it, else
@@ -1334,7 +1435,7 @@ impl ModelPicker {
     /// The Approval Posture reported on the current Outlook's cached catalog
     /// for `provider`, if any.
     pub fn catalog_setting_posture(&self, provider: &ProviderId) -> Option<ApprovalPosture> {
-        self.listed_provider(provider)
+        self.listed_on(&self.outlook, provider)
             .and_then(|catalog| catalog.approval_posture.clone())
     }
 
@@ -1342,7 +1443,7 @@ impl ModelPicker {
     /// (see [`ProviderModels::has_approval_posture`]); one listed nowhere yet has one
     /// where this build's Settings schema gives that Native Provider one.
     pub fn provider_has_approval_posture(&self, provider: &ProviderId) -> bool {
-        self.listed_provider(provider).map_or_else(
+        self.listed_on(&self.outlook, provider).map_or_else(
             || native_provider_has_approval_posture(provider),
             ProviderModels::has_approval_posture,
         )
@@ -1414,10 +1515,10 @@ impl ModelPicker {
         defaults.next().is_none().then_some(model)
     }
 
-    /// What `provider` is called on the Outlook the picker looks at, as
+    /// What `provider` is called on the active Outlook the picker looks at, as
     /// [`Self::display_name_on`] names it.
     pub fn provider_display_name<'a>(&'a self, provider: &'a ProviderId) -> &'a str {
-        self.display_name_on(&self.outlook, provider)
+        self.display_name_on(self.active_outlook(), provider)
     }
 
     /// What `origin`'s catalog calls `model` of `provider`, else its
@@ -1475,7 +1576,7 @@ impl ModelPicker {
         {
             return;
         }
-        let provider = self.listed_provider(&selection.provider);
+        let provider = self.listed_on(&self.outlook, &selection.provider);
         let provider_display_name = provider.map_or_else(
             || selection.provider.to_string(),
             |provider| provider.display_name.clone(),
@@ -1570,33 +1671,63 @@ impl ModelPicker {
             let Some(selected) = selected else {
                 continue;
             };
-            let value = match (&descriptor.kind, &selected.value) {
-                (ModelOptionKind::Select { choices, .. }, ModelOptionValue::Select { choice }) => {
-                    choices
-                        .iter()
-                        .find(|candidate| candidate.id == *choice)
-                        .map_or_else(|| choice.to_string(), |choice| choice.label.clone())
-                }
-                (ModelOptionKind::Toggle { .. }, ModelOptionValue::Toggle { enabled }) => {
-                    if *enabled { "On" } else { "Off" }.to_owned()
-                }
-                _ => continue,
+            let Some(value) = option_reading_label(descriptor, &selected.value) else {
+                continue;
             };
             parts.push(SelectionReading::new(SelectionPart::Option, value));
         }
         parts
     }
 
+    /// Summary readings for a Setting's pinned `AgentSelection` against `Outlook::Local`:
+    /// Provider display name, Model display name, and any explicit non-default non-user-only
+    /// Model Option overrides in picker order. Returns `None` when the Model is not present
+    /// in the local catalog so callers fall back to `provider · model`.
+    pub fn setting_selection_readings(
+        &self,
+        selection: &AgentSelection,
+    ) -> Option<Vec<SelectionReading>> {
+        let listed = self.listed_on(&Outlook::Local, &selection.provider)?;
+        let model = listed
+            .models
+            .iter()
+            .find(|model| model.id == selection.model)?;
+        let mut parts = vec![
+            SelectionReading::new(SelectionPart::Provider, listed.display_name.as_str()),
+            SelectionReading::new(SelectionPart::Model, model.display_name.clone()),
+        ];
+        for descriptor in in_picker_order(&model.options) {
+            if descriptor.role.is_the_users_alone() {
+                continue;
+            }
+            let Some(selected) = selection
+                .options
+                .iter()
+                .find(|selected| selected.id == descriptor.id)
+            else {
+                continue;
+            };
+            if selected.value == descriptor.default_selection().value {
+                continue;
+            }
+            let Some(value) = option_reading_label(descriptor, &selected.value) else {
+                continue;
+            };
+            parts.push(SelectionReading::new(SelectionPart::Option, value));
+        }
+        Some(parts)
+    }
+
     // ---- Internal helpers ----
 
     fn cache(&self) -> &[ProviderModels] {
         self.cached_providers
-            .get(&self.outlook)
+            .get(self.active_outlook())
             .map_or(&[], Vec::as_slice)
     }
 
     fn listed_provider(&self, provider: &ProviderId) -> Option<&ProviderModels> {
-        self.listed_on(&self.outlook, provider)
+        self.listed_on(self.active_outlook(), provider)
     }
 
     fn listed_model(&self, key: &ModelKey) -> Option<&ModelDescriptor> {
@@ -1690,14 +1821,16 @@ impl ModelPicker {
     }
 
     fn ensure_staged_for_focused(&mut self) {
-        let Some(model) = self.focused_model().cloned() else {
+        let Some(model) = self.focused_model() else {
             return;
         };
+        let model = offered_model(model, self.purpose);
         let key = ModelKey::from_model(&model);
         let opened = self.opened_selection.clone();
+        let purpose = self.purpose;
         self.staged_options
             .entry(key)
-            .or_insert_with(|| stage_selection(&model, opened.as_ref()));
+            .or_insert_with(|| stage_selection(&model, opened.as_ref(), purpose));
     }
 
     fn effective_setting_posture(
@@ -2332,9 +2465,63 @@ pub fn has_details(model: &ModelDescriptor) -> bool {
 
 // ---- Catalog normalization & staging internals ----
 
-fn stage_selection(model: &ModelDescriptor, current: Option<&AgentSelection>) -> AgentSelection {
+fn option_reading_label(
+    descriptor: &ModelOptionDescriptor,
+    value: &ModelOptionValue,
+) -> Option<String> {
+    match (&descriptor.kind, value) {
+        (ModelOptionKind::Select { choices, .. }, ModelOptionValue::Select { choice }) => Some(
+            choices
+                .iter()
+                .find(|candidate| candidate.id == *choice)
+                .map_or_else(|| choice.to_string(), |choice| choice.label.clone()),
+        ),
+        (ModelOptionKind::Toggle { .. }, ModelOptionValue::Toggle { enabled }) => {
+            Some(if *enabled { "On" } else { "Off" }.to_owned())
+        }
+        _ => None,
+    }
+}
+
+/// `model` as offered for `purpose`: with user-only Model Options stripped in Setting mode.
+fn offered_model(model: &ModelDescriptor, purpose: ModelPickerPurpose) -> ModelDescriptor {
+    if purpose.strips_user_only_options() {
+        model.clone().without_the_users_own_options()
+    } else {
+        model.clone()
+    }
+}
+
+fn stage_selection(
+    model: &ModelDescriptor,
+    current: Option<&AgentSelection>,
+    purpose: ModelPickerPurpose,
+) -> AgentSelection {
     let current = current
         .filter(|selection| selection.provider == model.provider && selection.model == model.id);
+    if purpose.omits_default_options() {
+        let options = match current {
+            Some(current) => model
+                .options
+                .iter()
+                .filter_map(|descriptor| {
+                    let default = descriptor.default_selection();
+                    current
+                        .options
+                        .iter()
+                        .find(|selection| selection.id == descriptor.id)
+                        .filter(|named| **named != default)
+                        .cloned()
+                })
+                .collect(),
+            None => Vec::new(),
+        };
+        return AgentSelection {
+            provider: model.provider.clone(),
+            model: model.id.clone(),
+            options,
+        };
+    }
     current.map_or_else(
         || model.default_agent_selection(),
         |current| selection_preserving_current_values(model, current),
@@ -2372,10 +2559,14 @@ fn apply_option_value(
     staged: &mut AgentSelection,
     descriptor: &ModelOptionDescriptor,
     value: ModelOptionValue,
+    purpose: ModelPickerPurpose,
 ) {
-    // Taking the default of an option only the user chooses (such as RoutingTier)
-    // names none, which already means the Provider's default.
-    if descriptor.role.is_the_users_alone() && value == descriptor.default_selection().value {
+    // Taking the default of a Setting's option, or of an option only the user
+    // chooses (such as RoutingTier), names none, which already means the
+    // Provider's default.
+    if (purpose.omits_default_options() || descriptor.role.is_the_users_alone())
+        && value == descriptor.default_selection().value
+    {
         staged
             .options
             .retain(|selection| selection.id != descriptor.id);

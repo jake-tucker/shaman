@@ -1913,3 +1913,358 @@ fn an_acp_providers_mode_leads_the_options_the_picker_lists() {
         .collect::<Vec<_>>();
     assert_eq!(rows, ordered);
 }
+
+#[test]
+fn setting_mode_browses_and_refreshes_local_without_mutating_remote_outlook() {
+    let remote = Outlook::Remote("studio".to_owned());
+    let mut picker = ModelPicker::default();
+
+    let local_model = claude_sonnet();
+    let mut remote_only = claude_opus();
+    remote_only.id = ModelId::new("studio-only-model");
+    remote_only.display_name = "Studio Only".to_owned();
+    remote_only.is_default = true;
+
+    picker.adopt_catalog(
+        Outlook::Local,
+        ModelCatalog {
+            providers: vec![ProviderModelCatalog {
+                provider: ProviderId::new("claude"),
+                display_name: "Claude".to_owned(),
+                models: vec![local_model.clone()],
+                status: ProviderCatalogStatus::Fresh,
+                approval_posture: Some(ApprovalPosture::Claude {
+                    permission_mode: ClaudePermissionMode::Default,
+                }),
+                kind: Some(ProviderKind::Native),
+                capabilities: None,
+            }],
+        },
+    );
+    picker.adopt_outlook(remote.clone());
+    picker.adopt_catalog(
+        remote.clone(),
+        ModelCatalog {
+            providers: vec![ProviderModelCatalog {
+                provider: ProviderId::new("claude"),
+                display_name: "Claude".to_owned(),
+                models: vec![remote_only.clone()],
+                status: ProviderCatalogStatus::Fresh,
+                approval_posture: None,
+                kind: Some(ProviderKind::Native),
+                capabilities: None,
+            }],
+        },
+    );
+
+    let req = picker.open_setting(None);
+    assert_eq!(picker.purpose(), ModelPickerPurpose::Setting);
+    assert_eq!(req.outlook(), &Outlook::Local);
+    assert_eq!(picker.active_outlook(), &Outlook::Local);
+    assert_eq!(
+        picker.focused_model().map(|m| &m.id),
+        Some(&local_model.id),
+        "Setting mode must browse the Local catalog, not the Remote catalog"
+    );
+
+    // A Remote catalog push while open in Setting mode does not replace the open Local list.
+    picker.adopt_catalog(
+        remote.clone(),
+        ModelCatalog {
+            providers: vec![ProviderModelCatalog {
+                provider: ProviderId::new("claude"),
+                display_name: "Claude".to_owned(),
+                models: vec![remote_only.clone()],
+                status: ProviderCatalogStatus::Fresh,
+                approval_posture: None,
+                kind: Some(ProviderKind::Native),
+                capabilities: None,
+            }],
+        },
+    );
+    assert_eq!(picker.focused_model().map(|m| &m.id), Some(&local_model.id));
+
+    // Loading a Local refresh updates the Setting list and ignores the Session's Remote selection.
+    let session_sel = remote_only.default_agent_selection();
+    let local_extra = claude_opus();
+    picker.load(
+        &req,
+        ModelCatalog {
+            providers: vec![ProviderModelCatalog {
+                provider: ProviderId::new("claude"),
+                display_name: "Claude".to_owned(),
+                models: vec![local_model.clone(), local_extra.clone()],
+                status: ProviderCatalogStatus::Fresh,
+                approval_posture: None,
+                kind: Some(ProviderKind::Native),
+                capabilities: None,
+            }],
+        },
+        Some(&session_sel),
+    );
+    picker.finish(&req);
+    assert!(
+        picker.select_model(&local_extra.provider, &local_extra.id),
+        "refreshed Local model is selectable"
+    );
+
+    // Retry also targets Outlook::Local.
+    let retry_req = picker.begin_retry();
+    assert_eq!(retry_req.outlook(), &Outlook::Local);
+
+    // Closing restores the picker's active_outlook to the untouched Remote Outlook.
+    picker.close();
+    assert_eq!(picker.purpose(), ModelPickerPurpose::Landing);
+    assert_eq!(picker.active_outlook(), &remote);
+    let landing_req = picker.open_landing(None, None);
+    assert_eq!(landing_req.outlook(), &remote);
+    assert_eq!(picker.focused_model().map(|m| &m.id), Some(&remote_only.id));
+}
+
+#[test]
+fn setting_mode_strips_user_only_options_keeps_only_non_default_overrides_and_hides_posture() {
+    let mode_opt = ModelOptionDescriptor {
+        id: ModelOptionId::new("mode"),
+        label: "Mode".to_owned(),
+        description: None,
+        role: ModelOptionRole::Mode,
+        kind: ModelOptionKind::Toggle { default: false },
+    };
+    let fast_opt = ModelOptionDescriptor {
+        id: ModelOptionId::new("fast"),
+        label: "Fast".to_owned(),
+        description: None,
+        role: ModelOptionRole::Speed,
+        kind: ModelOptionKind::Toggle { default: false },
+    };
+    let mut model = claude_sonnet();
+    model.options = vec![
+        mode_opt,
+        reasoning_option("medium"),
+        routing_tier_option(),
+        fast_opt,
+    ];
+
+    let mut picker = ModelPicker::default();
+    picker.adopt_catalog(
+        Outlook::Local,
+        ModelCatalog {
+            providers: vec![ProviderModelCatalog {
+                provider: ProviderId::new("claude"),
+                display_name: "Claude".to_owned(),
+                models: vec![model.clone()],
+                status: ProviderCatalogStatus::Fresh,
+                approval_posture: Some(ApprovalPosture::Claude {
+                    permission_mode: ClaudePermissionMode::Default,
+                }),
+                kind: Some(ProviderKind::Native),
+                capabilities: None,
+            }],
+        },
+    );
+
+    // Open with a selection carrying: a user-only RoutingTier, a user-only Mode,
+    // an explicit default option (fast = false), and a real non-default override (reasoning = high).
+    let dirty_current = AgentSelection {
+        provider: model.provider.clone(),
+        model: model.id.clone(),
+        options: vec![
+            ModelOptionSelection {
+                id: ModelOptionId::new("routing_tier"),
+                value: ModelOptionValue::Select {
+                    choice: ModelOptionChoiceId::new("hydrafusion"),
+                },
+            },
+            ModelOptionSelection {
+                id: ModelOptionId::new("mode"),
+                value: ModelOptionValue::Toggle { enabled: true },
+            },
+            ModelOptionSelection {
+                id: ModelOptionId::new("fast"),
+                value: ModelOptionValue::Toggle { enabled: false },
+            },
+            ModelOptionSelection {
+                id: ModelOptionId::new("reasoning_effort"),
+                value: ModelOptionValue::Select {
+                    choice: ModelOptionChoiceId::new("high"),
+                },
+            },
+        ],
+    };
+
+    let _req = picker.open_setting(Some(&dirty_current));
+
+    // User-only options (mode, routing_tier) are stripped; only reasoning_effort and fast remain.
+    let option_ids: Vec<_> = picker
+        .option_rows()
+        .into_iter()
+        .map(|row| row.id.to_string())
+        .collect();
+    assert_eq!(option_ids, vec!["reasoning_effort", "fast"]);
+
+    // Attempting to set stripped user-only options is refused.
+    assert!(!picker.set_option_value(
+        &ModelOptionId::new("routing_tier"),
+        ModelOptionValue::Select {
+            choice: ModelOptionChoiceId::new("hydrafusion"),
+        },
+    ));
+    assert!(!picker.set_option_value(
+        &ModelOptionId::new("mode"),
+        ModelOptionValue::Toggle { enabled: true },
+    ));
+
+    // Approval Posture is completely hidden and cannot be staged or applied.
+    let settings = EffectiveSettings::default();
+    assert!(picker.posture_section(&settings).is_none());
+    assert!(!picker.choose_posture_override(ApprovalPosture::Claude {
+        permission_mode: ClaudePermissionMode::AcceptEdits,
+    }));
+    assert!(!picker.choose_posture_follow_setting());
+    assert!(!picker.step_posture(0, 1, &settings));
+
+    // Initial staged selection contains ONLY the explicit non-default override (reasoning = high).
+    assert_eq!(
+        picker.staged_selection(),
+        Some(&AgentSelection {
+            provider: model.provider.clone(),
+            model: model.id.clone(),
+            options: vec![ModelOptionSelection {
+                id: ModelOptionId::new("reasoning_effort"),
+                value: ModelOptionValue::Select {
+                    choice: ModelOptionChoiceId::new("high"),
+                },
+            }],
+        })
+    );
+
+    // Changing reasoning_effort back to its default ("medium") drops it from staged options.
+    assert!(picker.set_option_value(
+        &ModelOptionId::new("reasoning_effort"),
+        ModelOptionValue::Select {
+            choice: ModelOptionChoiceId::new("medium"),
+        },
+    ));
+    assert!(
+        picker.staged_selection().unwrap().options.is_empty(),
+        "default values must not be persisted as overrides"
+    );
+
+    // Toggling fast = true (non-default) persists only `fast`.
+    assert!(picker.set_option_value(
+        &ModelOptionId::new("fast"),
+        ModelOptionValue::Toggle { enabled: true },
+    ));
+    assert!(picker.can_apply());
+    let applied = picker.apply().expect("Setting-mode Use applies");
+    assert_eq!(applied.posture, None);
+    assert_eq!(applied.landing_posture, None);
+    assert_eq!(
+        applied.selection,
+        Some(AgentSelection {
+            provider: model.provider.clone(),
+            model: model.id.clone(),
+            options: vec![ModelOptionSelection {
+                id: ModelOptionId::new("fast"),
+                value: ModelOptionValue::Toggle { enabled: true },
+            }],
+        })
+    );
+
+    // Opening with `None` stages empty options and applies cleanly with empty options.
+    let _req = picker.open_setting(None);
+    assert!(picker.staged_selection().unwrap().options.is_empty());
+    let applied = picker.apply().expect("default model applies");
+    assert_eq!(
+        applied.selection,
+        Some(AgentSelection {
+            provider: model.provider.clone(),
+            model: model.id.clone(),
+            options: Vec::new(),
+        })
+    );
+}
+
+#[test]
+fn setting_mode_rows_mark_setting_pin_and_selection_readings_resolve_against_local() {
+    let mut model = claude_sonnet();
+    model.options = vec![reasoning_option("medium"), routing_tier_option()];
+    let opus = claude_opus();
+
+    let mut picker = ModelPicker::default();
+    picker.adopt_catalog(
+        Outlook::Local,
+        ModelCatalog {
+            providers: vec![ProviderModelCatalog {
+                provider: ProviderId::new("claude"),
+                display_name: "Claude".to_owned(),
+                models: vec![model.clone(), opus.clone()],
+                status: ProviderCatalogStatus::Fresh,
+                approval_posture: None,
+                kind: Some(ProviderKind::Native),
+                capabilities: None,
+            }],
+        },
+    );
+    // Turn active Outlook to a Remote whose catalog is empty.
+    picker.adopt_outlook(Outlook::Remote("studio".to_owned()));
+
+    // Setting selection readings always read Outlook::Local, ignore RoutingTier default,
+    // and include only non-default non-user-only overrides.
+    let pinned_no_overrides = AgentSelection {
+        provider: model.provider.clone(),
+        model: model.id.clone(),
+        options: Vec::new(),
+    };
+    let texts: Vec<_> = picker
+        .setting_selection_readings(&pinned_no_overrides)
+        .expect("resolved in Local catalog")
+        .into_iter()
+        .map(|r| r.text)
+        .collect();
+    assert_eq!(texts, vec!["Claude", "Sonnet 4.6"]);
+
+    let pinned_with_override = AgentSelection {
+        provider: model.provider.clone(),
+        model: model.id.clone(),
+        options: vec![ModelOptionSelection {
+            id: ModelOptionId::new("reasoning_effort"),
+            value: ModelOptionValue::Select {
+                choice: ModelOptionChoiceId::new("high"),
+            },
+        }],
+    };
+    let texts: Vec<_> = picker
+        .setting_selection_readings(&pinned_with_override)
+        .expect("resolved in Local catalog")
+        .into_iter()
+        .map(|r| r.text)
+        .collect();
+    assert_eq!(texts, vec!["Claude", "Sonnet 4.6", "High"]);
+
+    // Unknown model returns None so callers fall back to `provider · model`.
+    let missing = AgentSelection {
+        provider: ProviderId::new("unknown"),
+        model: ModelId::new("ghost-1"),
+        options: Vec::new(),
+    };
+    assert!(picker.setting_selection_readings(&missing).is_none());
+
+    // In Setting mode, `rows()` marks the Setting's pinned model as `current`,
+    // ignoring the Session's current AgentSelection (`opus`).
+    let _req = picker.open_setting(Some(&pinned_with_override));
+    let session_sel = opus.default_agent_selection();
+    let rows = picker.rows(Some(&session_sel));
+    let current_models: Vec<_> = rows
+        .iter()
+        .filter_map(|row| match row {
+            ModelPickerRow::Model {
+                model,
+                current: true,
+                ..
+            } => Some(model.id.as_str()),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(current_models, vec![model.id.as_str()]);
+}

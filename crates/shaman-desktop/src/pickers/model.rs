@@ -18,14 +18,14 @@ use rune_kit::{
 use shaman_client_model::chord::{Chord, Key as ModelKey, Modifiers};
 use shaman_client_model::entrance::{ClientEvent, ReaderAct};
 use shaman_client_model::model_picker::{
-    LOADING_MODELS, ModelPickerRow, NO_MODELS_FOUND, OptionRowView, PostureDimensionGroup,
-    PostureSection, ReasoningCycle, compact_count, cycle_reasoning_effort, plain_links,
-    price_category_words, price_glyph, price_table,
+    LOADING_MODELS, ModelPickerPurpose, ModelPickerRow, NO_MODELS_FOUND, OptionRowView,
+    PostureDimensionGroup, PostureSection, ReasoningCycle, compact_count, cycle_reasoning_effort,
+    plain_links, price_category_words, price_glyph, price_table,
 };
 use shaman_client_runtime::{RuntimeRequest, owed};
 use shaman_protocol::{
-    ModelAdvisorySeverity, ModelAvailability, ModelDescriptor, ModelId, ModelOptionId,
-    ModelOptionValue, ProviderId, UpdateApprovalPostureRequest,
+    AgentSelection, ModelAdvisorySeverity, ModelAvailability, ModelDescriptor, ModelId,
+    ModelOptionId, ModelOptionValue, ProviderId, UpdateApprovalPostureRequest,
 };
 
 use super::{MODEL_DIALOG_MAX_HEIGHT, MODEL_DIALOG_WIDTH, bare, list_step};
@@ -62,7 +62,7 @@ pub(crate) enum ModelPickerFocus {
 pub(super) fn view(window: &Window, kit: &Kit, layer: &mut Vec<El>) {
     let c = &kit.c;
     let picker = window.model.model_picker();
-    let outlook = window.model.outlook();
+    let outlook = picker.active_outlook();
     let remote_name = outlook.remote_name();
     let target_unreachable = window.model.connection().is_unreachable(outlook);
 
@@ -116,7 +116,7 @@ pub(super) fn view(window: &Window, kit: &Kit, layer: &mut Vec<El>) {
             Button::new("Cancel")
                 .variant(ButtonVariant::Ghost)
                 .control_size(ControlSize::Small)
-                .on_press(Window::close_model_picker)
+                .on_press_tx(Window::close_model_picker)
                 .build(kit)
                 .key("model-picker-cancel"),
         )
@@ -125,7 +125,7 @@ pub(super) fn view(window: &Window, kit: &Kit, layer: &mut Vec<El>) {
                 .variant(ButtonVariant::Contrast)
                 .control_size(ControlSize::Small)
                 .disabled(!can_apply)
-                .on_press(Window::apply_model_picker)
+                .on_press_tx(Window::apply_model_picker)
                 .build(kit)
                 .key("model-picker-use"),
         );
@@ -159,7 +159,7 @@ pub(super) fn view(window: &Window, kit: &Kit, layer: &mut Vec<El>) {
         .variant(IconButtonVariant::GhostMuted)
         .control_size(ControlSize::Regular)
         .label("Close")
-        .on_press(Window::close_model_picker)
+        .on_press_tx(Window::close_model_picker)
         .build(kit)
         .key("model-picker-close")
         .help(tooltip_with_chord("Close", &esc_hint))
@@ -222,8 +222,9 @@ pub(super) fn view(window: &Window, kit: &Kit, layer: &mut Vec<El>) {
         .clip_rounded(kit.radius.xl)
         .fill(c.bg_base)
         .child(header)
-        .children(crate::unreachable::dialog_banner(
+        .children(crate::unreachable::dialog_banner_for_origin(
             window,
+            outlook,
             "model-picker",
             kit,
         ))
@@ -238,7 +239,7 @@ pub(super) fn view(window: &Window, kit: &Kit, layer: &mut Vec<El>) {
         );
     let panel = kit
         .elevate(panel, &kit.elevation.overlay)
-        .modal(true, Window::close_model_picker)
+        .modal_tx(true, Window::close_model_picker)
         .modal_click_outside(true)
         .on_key_preview(model_key);
 
@@ -1384,7 +1385,7 @@ fn retry_row_key(provider: &ProviderId) -> String {
 fn model_key(window: &mut Window, ev: &KeyEvent, tx: &mut Tx) -> bool {
     if ev.key == Key::Escape {
         if !tx.key_repeat() {
-            window.close_model_picker();
+            window.close_model_picker(tx);
         }
         return true;
     }
@@ -1407,7 +1408,7 @@ fn model_key(window: &mut Window, ev: &KeyEvent, tx: &mut Tx) -> bool {
             {
                 window.retry_model_catalog();
             } else if window.model.model_picker().can_apply() {
-                window.apply_model_picker();
+                window.apply_model_picker(tx);
             }
         }
         return true;
@@ -1482,6 +1483,7 @@ impl Window {
         self.leave_aside();
         self.sidebar.search.focused = false;
         self.pickers.workspace_menu = None;
+        self.settings.clear_agent_picker_target();
         self.model.workspace_picker_mut().close();
         self.model.worktree_picker_mut().close();
         self.model.directory_browser_mut().close();
@@ -1513,8 +1515,39 @@ impl Window {
         self.reply(vec![Ask::Runtime(RuntimeRequest::ListModels(request))]);
     }
 
-    /// Shuts the Model Picker with nothing applied and returns focus to the composer.
-    pub(crate) fn close_model_picker(&mut self) {
+    /// Opens the shared Model Picker stacked above Settings in Setting mode for
+    /// an `AgentSelection` Open Setting (such as `derivation.errand`), always
+    /// browsing and refreshing `Outlook::Local` without altering an active
+    /// Remote Outlook.
+    pub(crate) fn open_setting_model_picker(&mut self, current: Option<&AgentSelection>) {
+        self.leave_aside();
+        self.sidebar.search.focused = false;
+        self.pickers.workspace_menu = None;
+        self.model.workspace_picker_mut().close();
+        self.model.worktree_picker_mut().close();
+        self.model.directory_browser_mut().close();
+        self.settings.clear_list_browser_target();
+        self.model.close_subagent_picker();
+
+        let request = self.model.model_picker_mut().open_setting(current);
+        self.composer.focused = false;
+        self.pickers.model_search = TextEdit::new("");
+        self.pickers.model_search.focused = true;
+        self.pickers.model_focus = ModelPickerFocus::Search;
+        self.reply(vec![Ask::Runtime(RuntimeRequest::ListModels(request))]);
+    }
+
+    /// Shuts the Model Picker with nothing applied and returns focus to either
+    /// the originating `AgentSelection` Setting row (in Setting mode) or the
+    /// composer.
+    pub(crate) fn close_model_picker(&mut self, tx: &mut Tx) {
+        if self.model.model_picker().purpose() == ModelPickerPurpose::Setting {
+            self.pickers.model_search.focused = false;
+            self.pickers.model_focus = ModelPickerFocus::Search;
+            self.model.model_picker_mut().close();
+            self.settings_cancel_agent_selection(tx);
+            return;
+        }
         self.close_pickers_and_focus_composer();
     }
 
@@ -1528,15 +1561,20 @@ impl Window {
     }
 
     /// Commits staged Model, Model Options, and/or Approval Posture choices on `"Use"`.
-    pub(crate) fn apply_model_picker(&mut self) {
+    pub(crate) fn apply_model_picker(&mut self, tx: &mut Tx) {
         if self.refuse_dialog_act_if_unreachable() {
             return;
         }
+        let for_setting = self.model.model_picker().purpose() == ModelPickerPurpose::Setting;
         let Some(applied) = self.model.model_picker_mut().apply() else {
             return;
         };
         self.pickers.model_search.focused = false;
         self.pickers.model_focus = ModelPickerFocus::Search;
+        if for_setting {
+            self.settings_apply_agent_selection(applied.selection, tx);
+            return;
+        }
         self.set_model_focus(shaman_client_model::keys::FocusedSurface::Main);
         self.composer.focused = true;
 
