@@ -425,6 +425,8 @@ jobs:
       - name: Build shaman-desktop
         if: steps.existing.outputs.skip != 'true'
         env:
+          # The Release Track an official release follows (ADR-0099).
+          SHAMAN_RELEASE_TRACK: stable
           # The Team ID a macOS release verifies an update's Developer ID signature against (ADR-0098), compiled in
           # from the same repository secret the bundle is signed under.
           SHAMAN_APPLE_TEAM_ID: ${{ runner.os == 'macOS' && secrets.APPLE_TEAM_ID || '' }}

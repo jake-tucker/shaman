@@ -364,11 +364,17 @@ jobs:
         # Shaman's package alone, so the schema the Pairing wire's guard turns on in the shared crates is never built
         # into the binary that ships.
         env:
+          # The Release Track an official release follows (ADR-0099). No other build gets it.
+          SHAMAN_RELEASE_TRACK: ${{ env.RELEASE_TAG != '' && 'stable' || '' }}
           # The Team ID a macOS release verifies an update's Developer ID signature against (ADR-0098), compiled in
           # from the same repository secret the binary is signed under. No other build gets it.
           SHAMAN_APPLE_TEAM_ID: ${{ env.RELEASE_TAG != '' && runner.os == 'macOS' && secrets.APPLE_TEAM_ID || '' }}
         run: |
           set -euo pipefail
+          if [ -z "$RELEASE_TAG" ]; then
+            # Unset rather than empty, so any other build compiles in no Release Track at all.
+            unset SHAMAN_RELEASE_TRACK
+          fi
           if [ -n "$RELEASE_TAG" ] && [ "$RUNNER_OS" = macOS ]; then
             if [ -z "$SHAMAN_APPLE_TEAM_ID" ]; then
               echo "::error::The APPLE_TEAM_ID secret is not set; run scripts/macos-signing-wizard.sh to create it."

@@ -17,9 +17,8 @@ name: Manifest
 # Re-running is safe while the release is a draft: `assemble` deletes the documents an earlier run attached, and
 # `attach` replaces any it finds. A published release is immutable, so a run for one fails at once.
 #
-# release.yml does not call this yet. Until the release keys are committed to the embedded key table, `sign` refuses
-# every key, so calling it would fail every release; the cutover that commits them makes this release.yml's last job
-# (docs/release-signing.md, "First setup").
+# Called by `release.yml` as its last job once `build` and `desktop` have attached the release's archives, or
+# dispatched by hand to re-sign a draft release.
 
 on:
   workflow_dispatch:

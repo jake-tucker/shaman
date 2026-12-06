@@ -312,23 +312,65 @@ fn a_macos_release_build_of_shaman_compiles_in_the_team_id() {
 }
 
 /// While the embedded key table is empty no build trusts any signature, so `sign` refuses every key: a release that
-/// ran `manifest.yml` would fail, and a build following a Release Track would look for updates no one can sign. The
-/// cutover that commits the release keys is what turns both on (docs/release-signing.md, "First setup").
+/// ran `manifest.yml` would fail, and a build following a Release Track would look for updates no one can sign. Once
+/// the release keys are committed, release builds alone stamp the stable Release Track and `release.yml` calls
+/// `manifest.yml` after `build` and `desktop` (docs/release-signing.md, "First setup").
 #[test]
-fn nothing_builds_for_a_track_or_signs_until_the_keys_are_committed() {
-    if !EMBEDDED_PUBLIC_KEYS.is_empty() {
+fn release_track_and_manifest_signing_follow_the_embedded_keys() {
+    if EMBEDDED_PUBLIC_KEYS.is_empty() {
+        for name in ["build.yml", "desktop.yml", "release.yml"] {
+            assert!(
+                !workflow(name).contains("SHAMAN_RELEASE_TRACK"),
+                "{name} must not build for a Release Track while EMBEDDED_PUBLIC_KEYS is empty"
+            );
+        }
+        assert!(
+            !workflow("release.yml").contains("manifest.yml"),
+            "release.yml must not call manifest.yml while EMBEDDED_PUBLIC_KEYS is empty, or every release fails to sign"
+        );
         return;
     }
-    for name in ["build.yml", "desktop.yml", "release.yml"] {
+
+    let build_yml = workflow("build.yml");
+    let build = step(&job(&build_yml, "build"), "Build");
+    for required in [
+        "SHAMAN_RELEASE_TRACK: ${{ env.RELEASE_TAG != '' && 'stable' || '' }}",
+        "unset SHAMAN_RELEASE_TRACK",
+    ] {
         assert!(
-            !workflow(name).contains("SHAMAN_RELEASE_TRACK"),
-            "{name} must not build for a Release Track while EMBEDDED_PUBLIC_KEYS is empty"
+            build.contains(required),
+            "build.yml's Build step is missing `{required}`"
         );
     }
+
+    let desktop_yml = workflow("desktop.yml");
+    let desktop_build = step(&job(&desktop_yml, "package"), "Build shaman-desktop");
     assert!(
-        !workflow("release.yml").contains("manifest.yml"),
-        "release.yml must not call manifest.yml while EMBEDDED_PUBLIC_KEYS is empty, or every release fails to sign"
+        desktop_build.contains("SHAMAN_RELEASE_TRACK: stable"),
+        "desktop.yml's Build shaman-desktop step must stamp SHAMAN_RELEASE_TRACK: stable"
     );
+    for non_release in ["rune-pins", "desktop"] {
+        assert!(
+            !job(&desktop_yml, non_release).contains("SHAMAN_RELEASE_TRACK"),
+            "desktop.yml's non-release `{non_release}` job must not set SHAMAN_RELEASE_TRACK"
+        );
+    }
+
+    let release_yml = workflow("release.yml");
+    let manifest = job(&release_yml, "manifest");
+    for required in [
+        "needs: [prepare, build, desktop]",
+        "uses: ./.github/workflows/manifest.yml",
+        "tag: ${{ needs.prepare.outputs.tag }}",
+        "contents: write",
+        "id-token: write",
+        "attestations: write",
+    ] {
+        assert!(
+            manifest.contains(required),
+            "release.yml's manifest job is missing `{required}`"
+        );
+    }
 }
 
 /// The action, at its pinned commit, that installs `tool` in `job`, as the `uses:` line before `tool: <tool>` names it.
