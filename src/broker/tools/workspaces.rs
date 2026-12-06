@@ -143,7 +143,9 @@ pub(super) const LIST_WORKSPACES_DESCRIPTION: &str = list_workspaces_description
 /// gives, and nothing of the Tools it is not offered.
 pub(super) const LIST_ANY_WORKSPACES_DESCRIPTION: &str = list_workspaces_description!(
     purpose: "know where the user's other work lives, here or on their other machines, and \
-        may read it where your own tools reach or send a subagent to work there",
+        send a subagent to work there (unless the user specifies otherwise, prefer a subagent \
+        over exploring or making changes in another workspace directly, as working there directly \
+        may require additional approvals)",
     takes: "Takes one optional argument, \"origin\": the name of a remote, as \
         list_remotes gives it, to list the workspaces that remote knows instead, or \
         \"everywhere\" to list this server's and then each remote's in turn.",

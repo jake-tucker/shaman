@@ -139,22 +139,26 @@ fn agent_note(
 
 /// What an Agent offered what `profile` offers is told of where the Subagents it spawns may work
 /// besides where it works itself: another directory of this machine where it reaches those, and
-/// a Remote where it reaches those, each Tool's description saying what it takes. Nothing where
-/// it reaches neither.
+/// a Remote where it reaches those, each Tool's description saying what it takes, plus guidance
+/// to prefer a Subagent over working directly in another Workspace. Nothing where it reaches
+/// neither.
 fn reach_note(profile: BrokerProfile, tool_name: &impl Fn(&str) -> String) -> Option<String> {
     let spawn_subagent = tool_name(BrokerTool::SpawnSubagent.name());
     let list_remotes = tool_name(BrokerTool::ListRemotes.name());
+    let prefer_subagent = "Unless the user specifies otherwise, prefer a subagent over working \
+        directly when exploring or making changes in another workspace, as working there directly \
+        may require additional approvals.";
     match (profile.reaches_directories(), profile.reaches_remotes()) {
         (false, false) => None,
         (true, false) => Some(format!(
             "Give {spawn_subagent} a `directory` for a subagent to work in another directory of \
-             this machine; its description says what it takes."
+             this machine; its description says what it takes. {prefer_subagent}"
         )),
         (_, true) => Some(format!(
             "Give {spawn_subagent} a `directory` for a subagent to work in another directory of \
              this machine, and an `origin` too, a remote's name as {list_remotes} gives it, for \
              one to work on another of the user's machines; each tool's description says what it \
-             takes."
+             takes. {prefer_subagent}"
         )),
     }
 }
@@ -468,13 +472,16 @@ mod tests {
             )
         };
         let reaching = told(BrokerProfile::REACHING);
+        let prefer_subagent = "Unless the user specifies otherwise, prefer a subagent over working \
+             directly when exploring or making changes in another workspace, as working there \
+             directly may require additional approvals.";
         assert!(
-            reaching.contains(
+            reaching.contains(&format!(
                 "Give mcp__shaman__spawn_subagent a `directory` for a subagent to work in another \
                  directory of this machine, and an `origin` too, a remote's name as \
                  mcp__shaman__list_remotes gives it, for one to work on another of the user's \
-                 machines; each tool's description says what it takes."
-            ),
+                 machines; each tool's description says what it takes. {prefer_subagent}"
+            )),
             "{reaching}"
         );
         assert!(
@@ -482,19 +489,21 @@ mod tests {
             "and is named the Tool that lists Remotes among its own: {reaching}"
         );
         let words = reaching.split_whitespace().count();
-        assert!(words <= 225, "the note runs to {words} words: {reaching}");
+        assert!(words <= 255, "the note runs to {words} words: {reaching}");
         let peers = told(BrokerProfile::PEERS);
         assert!(
-            peers.contains(
+            peers.contains(&format!(
                 "Give mcp__shaman__spawn_subagent a `directory` for a subagent to work in another \
-                 directory of this machine; its description says what it takes."
-            ),
+                 directory of this machine; its description says what it takes. {prefer_subagent}"
+            )),
             "{peers}"
         );
         for confined in [BrokerProfile::CONFINED, BrokerProfile::CONFINED_PEERS] {
             let note = told(confined);
             assert!(
-                !note.contains("`directory`") && !note.contains("`origin`"),
+                !note.contains("`directory`")
+                    && !note.contains("`origin`")
+                    && !note.contains(prefer_subagent),
                 "{note}"
             );
         }

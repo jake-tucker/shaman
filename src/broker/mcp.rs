@@ -68,6 +68,9 @@ which Providers, Models and Model Options may be chosen, and spawn_subagent to \
 delegate a piece of work to a Subagent on any of them. \
 Each tool's description says where it reaches: which workspaces and machines \
 a subagent may work in, and how a message reaches one at work. \
+Unless the user specifies otherwise, prefer a subagent over working directly \
+when exploring or making changes in another workspace, as working there \
+directly may require additional approvals. \
 Call read_subagent with the session_id spawn_subagent answered with to learn \
 how that Subagent is doing and read what it last wrote, send_to_subagent to \
 send it more work, and stop_subagent to stop one whose work you no longer need. \
