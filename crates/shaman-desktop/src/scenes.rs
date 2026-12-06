@@ -1537,6 +1537,16 @@ pub(crate) const SCENES: &[Scene] = &[
         pose_providers(w, "codex");
         w.settings.preview_width = Some(520.0);
     }),
+    // The Providers tab with Config Document diagnostics: left-list diagnostic indicator dots (Warning and
+    // AtNextStart), subdued enablement key, enablement Reset, and inline per-key provider diagnostics.
+    ("settings-providers-diagnostics", |w| {
+        pose_providers_diagnostics(w);
+    }),
+    // The Providers tab before the initial inventory read has landed (`inventory: None`): Native fallback rows
+    // showing `Checking availability…` beside the quiet inline `"Reading providers…"` indicator.
+    ("settings-providers-loading", |w| {
+        pose_providers_loading(w);
+    }),
     // Removing a Provider defined by hand: the confirmation over the sheet, saying what runs in its place.
     ("settings-provider-removal", |w| {
         pose_providers(w, "goose");
@@ -4355,11 +4365,86 @@ fn pose_settings_experimental(w: &mut Window) {
 /// read under their Settings, `selected` chosen.
 fn pose_providers(w: &mut Window, selected: &str) {
     working(w, Platform::current());
-    let _ = w
-        .model
-        .apply(fixtures::settings_event(fixtures::provider_settings));
+    let _ = w.model.apply(fixtures::settings_snapshot_event(
+        fixtures::provider_settings_snapshot,
+    ));
     w.settings
         .pose_providers(fixtures::provider_inventory(), Some(selected));
+}
+
+/// The settings view open on its Providers tab with active Config Document diagnostics: Warning on Codex enablement,
+/// AtNextStart on Codex approval policy, and AtNextStart on OpenCode permissions, lighting up left-list diagnostic
+/// dots, rail badges, subdued enablement key, enablement Reset, and inline diagnostic strips.
+fn pose_providers_diagnostics(w: &mut Window) {
+    working(w, Platform::current());
+    let home = fixtures::workspace()
+        .parent()
+        .map(PathBuf::from)
+        .unwrap_or_else(fixtures::workspace);
+    let paths = shaman_protocol::WorkspacePaths {
+        home: Some(home.to_string_lossy().into_owned()),
+        ..shaman_protocol::WorkspacePaths::default()
+    };
+    let health = shaman_protocol::Health::new(
+        shaman_protocol::ServerIdentity {
+            instance_id: shaman_protocol::SessionId::new().as_uuid(),
+            pid: 1,
+            protocol_version: shaman_protocol::PROTOCOL_VERSION,
+            build_identity: "shaman-build-v1:test".to_owned(),
+        },
+        shaman_protocol::LifecycleState::Ready,
+    )
+    .with_onboarded(true)
+    .with_workspace_paths(paths);
+    let _ = w.model.apply(ClientEvent::Lifecycle {
+        event: Box::new(shaman_client_model::events::ManagedEvent::Connected(health)),
+        moment: std::time::Instant::now(),
+    });
+    let config_file = home.join(".config").join("shaman").join("shaman.jsonc");
+    let _ = w.model.apply(fixtures::settings_snapshot_event(|snapshot| {
+        fixtures::provider_settings_snapshot(snapshot);
+        for file in snapshot.pinned.values_mut() {
+            *file = config_file.clone();
+        }
+        snapshot
+            .diagnostics
+            .push(shaman_protocol::SettingsDiagnostic {
+                severity: shaman_protocol::SettingsDiagnosticSeverity::Warning,
+                file: config_file.clone(),
+                key: Some(shaman_protocol::settings::keys::PROVIDER_CODEX_ENABLED.to_owned()),
+                message: "ignored because its value is not a boolean".to_owned(),
+            });
+        snapshot
+            .diagnostics
+            .push(shaman_protocol::SettingsDiagnostic {
+                severity: shaman_protocol::SettingsDiagnosticSeverity::AtNextStart,
+                file: config_file.clone(),
+                key: Some(
+                    shaman_protocol::settings::keys::PROVIDER_CODEX_APPROVAL_POLICY.to_owned(),
+                ),
+                message: "changed outside Shaman; takes effect at the next start".to_owned(),
+            });
+        snapshot
+            .diagnostics
+            .push(shaman_protocol::SettingsDiagnostic {
+                severity: shaman_protocol::SettingsDiagnosticSeverity::AtNextStart,
+                file: config_file,
+                key: Some("provider.opencode.permissions".to_owned()),
+                message: "changed outside Shaman; takes effect at the next start".to_owned(),
+            });
+    }));
+    w.settings
+        .pose_providers(fixtures::provider_inventory(), Some("codex"));
+}
+
+/// The settings view open on its Providers tab before initial inventory arrives (`inventory: None`), showing enabled
+/// Native fallback rows (`Checking availability…`) beside the quiet inline `"Reading providers…"` indicator.
+fn pose_providers_loading(w: &mut Window) {
+    working(w, Platform::current());
+    let _ = w.model.apply(fixtures::settings_snapshot_event(
+        fixtures::provider_settings_snapshot,
+    ));
+    w.settings.pose_providers_loading(Some("codex"));
 }
 
 /// The ACP Registry browser open over the Providers tab, reading [`fixtures::registry_catalog`] with `selected` chosen.

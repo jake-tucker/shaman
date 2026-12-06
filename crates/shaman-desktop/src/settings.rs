@@ -13,6 +13,7 @@
 //! changes through the same Server administration call the TUI's settings panel makes.
 
 use std::{
+    borrow::Cow,
     collections::{HashMap, HashSet},
     path::PathBuf,
 };
@@ -127,7 +128,7 @@ const ROW_LIST_BROWSE_KEY_PREFIX: &str = "settings-list-browse-";
 /// Row-local chord toggling the focused Setting row's inline metadata disclosure. Like `SettingsReset` (`⌘D`/`Ctrl+D`)
 /// and `SettingsTabNext`/`SettingsTabPrevious` (`Ctrl+Tab`), it stays `window: None` in the command catalog so bare
 /// `i` never intercepts typing outside a focused Setting row, and is matched/formatted through `chords.rs`.
-const DETAILS_TOGGLE_CHORD: Chord = Chord::plain('i');
+pub(crate) const DETAILS_TOGGLE_CHORD: Chord = Chord::plain('i');
 
 /// Fixed heights of the sheet's header and the Providers footer, in points.
 pub(crate) const HEADER_HEIGHT: f32 = 52.0;
@@ -150,7 +151,7 @@ pub(crate) static GEAR_ICON: Icon = Icon {
 };
 
 /// Info circle icon (16pt view) for the per-row metadata disclosure toggle.
-static INFO_ICON: Icon = Icon {
+pub(crate) static INFO_ICON: Icon = Icon {
     name: "shaman-settings-info",
     view: 16.0,
     body: r#"<circle cx="8" cy="8" r="5.75" stroke="currentColor" stroke-width="1.2" fill="none"/><path d="M8 7.25v3.5" stroke="currentColor" stroke-width="1.25" stroke-linecap="round"/><circle cx="8" cy="5.1" r="0.7" fill="currentColor"/>"#,
@@ -575,7 +576,8 @@ pub(crate) struct SettingsView {
     /// Per-group selected row index while the sheet stays open (reset to `0` on close/reopen).
     selected_by_group: [usize; PANEL_GROUPS.len()],
     /// Setting keys whose inline `i` metadata disclosure is currently expanded (cleared when Settings closes).
-    expanded_info: HashSet<&'static str>,
+    /// Stored as `String` so both static `SCHEMA` keys and dynamic ACP Provider keys (`provider.<id>.*`) share one set.
+    expanded_info: HashSet<String>,
     /// Draft text inputs for inline `TextList` add bars, keyed by Setting key.
     list_inputs: HashMap<&'static str, TextEdit>,
     /// Shared empty `TextEdit` returned when a `TextList` row has no active draft entry yet.
@@ -631,6 +633,11 @@ impl SettingsView {
         self.open
     }
 
+    /// The schema table this settings view lists from (defaults to [`SCHEMA`]).
+    pub(crate) fn schema(&self) -> &'static [SettingDescriptor] {
+        self.schema
+    }
+
     /// Whether the inline metadata disclosure for `key` is currently expanded.
     pub(crate) fn is_info_expanded(&self, key: &str) -> bool {
         self.expanded_info.contains(key)
@@ -638,8 +645,8 @@ impl SettingsView {
 
     /// Expands the inline metadata disclosure for `key` (used by debug scenes and tests).
     #[cfg(any(debug_assertions, test))]
-    pub(crate) fn expand_info(&mut self, key: &'static str) {
-        self.expanded_info.insert(key);
+    pub(crate) fn expand_info(&mut self, key: impl Into<String>) {
+        self.expanded_info.insert(key.into());
     }
 
     /// The remembered selected row index for `group`.
@@ -751,6 +758,15 @@ impl SettingsView {
         self.providers.pose(inventory, selected);
     }
 
+    /// Opens the settings sheet on its Providers group for a debug scene with `inventory: None` (initial load in
+    /// flight), showing Native fallback rows beside the quiet inline loading indicator.
+    #[cfg(any(debug_assertions, test))]
+    pub(crate) fn pose_providers_loading(&mut self, selected: Option<&str>) {
+        self.pose_open();
+        self.group = SettingGroup::Providers;
+        self.providers.pose_loading(selected);
+    }
+
     /// Closes the settings sheet without touching focus (used when a notification press dismisses all overlays).
     pub(crate) fn close(&mut self) {
         self.open = false;
@@ -804,6 +820,7 @@ impl SettingsView {
             };
             !settled
         });
+        self.providers.reconcile_settings(settings, &is_pinned);
     }
 
     fn pending_key_for(&self, request_id: u64) -> Option<&'static str> {
@@ -861,16 +878,6 @@ impl SettingsView {
             None => descriptor.in_force(settings),
         }
     }
-
-    /// Whether `descriptor`'s currently displayed value differs from its built-in default.
-    pub(crate) fn row_differs_from_default(
-        &self,
-        descriptor: &SettingDescriptor,
-        settings: &EffectiveSettings,
-    ) -> bool {
-        self.displayed_mutation(descriptor, settings) != descriptor.built_in_default()
-    }
-
     /// The named choice index currently displayed for `descriptor` (optimistic pending value, else authoritative
     /// snapshot).
     pub(crate) fn displayed_choice_index(
@@ -1016,13 +1023,18 @@ impl SettingsView {
         }
     }
 
-    /// Every Setting key currently pinned in `model`, reconciled with any optimistic in-flight edits.
-    fn effective_pinned_keys<'a>(&'a self, model: &'a ClientModel) -> Vec<&'a str> {
-        let mut keys: Vec<&'a str> = model
+    /// Every Setting key currently pinned in `model`, reconciled with any optimistic in-flight edits (including
+    /// Provider enablement and ACP permissions edits).
+    fn effective_pinned_keys<'a>(&'a self, model: &'a ClientModel) -> Vec<Cow<'a, str>> {
+        let mut keys: Vec<Cow<'a, str>> = model
             .pinned_settings()
             .iter()
             .map(String::as_str)
-            .filter(|key| self.row_is_pinned(key, model))
+            .filter(|key| {
+                self.row_is_pinned(key, model)
+                    && self.providers.pending_pin_override(key).unwrap_or(true)
+            })
+            .map(Cow::Borrowed)
             .collect();
         for (&key, pending) in &self.pending {
             if matches!(
@@ -1031,8 +1043,11 @@ impl SettingsView {
                     | PendingIntent::PinTextList { .. }
                     | PendingIntent::PinNumeric { .. }
             ) {
-                keys.push(key);
+                keys.push(Cow::Borrowed(key));
             }
+        }
+        for key in self.providers.pending_pinned_keys() {
+            keys.push(Cow::Owned(key));
         }
         keys
     }
@@ -1097,16 +1112,20 @@ fn step_clamped(current: usize, len: usize, delta: i32) -> Option<usize> {
     (next != current).then_some(next)
 }
 
-/// Accessible description for a row: the Setting's own description, plus `", pinned"` where pinned,
-/// `", details expanded"` when its inline metadata disclosure is open, and any active per-key diagnostics.
-fn accessible_description(
-    descriptor: &SettingDescriptor,
+/// Joins an optional base description with `", pinned"`, `", details expanded"`, and active per-key diagnostics
+/// for screen-reader focus announcements across Setting rows and Provider controls.
+pub(crate) fn join_accessible_description(
+    base: Option<&str>,
     pinned: bool,
     diagnostics: &[&str],
     info_expanded: bool,
 ) -> String {
     let mut parts: Vec<&str> = Vec::with_capacity(3 + diagnostics.len());
-    parts.push(descriptor.description);
+    if let Some(base) = base
+        && !base.is_empty()
+    {
+        parts.push(base);
+    }
     if pinned {
         parts.push("pinned");
     }
@@ -1117,8 +1136,24 @@ fn accessible_description(
     parts.join(", ")
 }
 
+/// Accessible description for a row: the Setting's own description, plus `", pinned"` where pinned,
+/// `", details expanded"` when its inline metadata disclosure is open, and any active per-key diagnostics.
+fn accessible_description(
+    descriptor: &SettingDescriptor,
+    pinned: bool,
+    diagnostics: &[&str],
+    info_expanded: bool,
+) -> String {
+    join_accessible_description(
+        Some(descriptor.description),
+        pinned,
+        diagnostics,
+        info_expanded,
+    )
+}
+
 /// Human-formatted built-in default value for a Setting's metadata disclosure.
-fn default_value_words(descriptor: &SettingDescriptor) -> String {
+pub(crate) fn default_value_words(descriptor: &SettingDescriptor) -> String {
     if let Some(choices) = fixed_choices(descriptor)
         && let ControlKind::Switch { on_index, .. } = control_kind(choices)
     {
@@ -1146,7 +1181,7 @@ fn default_value_words(descriptor: &SettingDescriptor) -> String {
 }
 
 /// Path facts for this machine's Server (which always owns Settings, regardless of active Outlook).
-fn local_workspace_paths(window: &Window) -> WorkspacePaths {
+pub(crate) fn local_workspace_paths(window: &Window) -> WorkspacePaths {
     window
         .model
         .checkouts_and_paths()
@@ -1350,14 +1385,15 @@ impl Window {
     }
 
     /// Runs a row-scoped settings semantic command (`SettingsRowDetailsToggle` / `SettingsRowKeyCopy`) against an
-    /// explicit `key` without altering the remembered listbox selection.
+    /// explicit `key` without altering the remembered listbox selection. Works on both non-Providers groups and the
+    /// Providers detail pane (suppressed inside Providers subviews).
     pub(crate) fn run_settings_row_command(
         &mut self,
         command: SemanticCommandId,
-        key: &'static str,
+        key: &str,
         tx: &mut Tx,
     ) -> bool {
-        if !self.settings.open || self.settings.group == SettingGroup::Providers {
+        if !self.settings.open || self.in_providers_subview() {
             return false;
         }
         match command {
@@ -1400,16 +1436,6 @@ impl Window {
             ListStep::Next => (current + 1).min(rows.len() - 1),
         };
         self.focus_setting_row(next, true, tx);
-    }
-
-    /// Picks `choice_index` for the Setting at `row_index` in the active group, updating optimistically and asking the
-    /// Server to pin it.
-    fn apply_setting_choice(&mut self, row_index: usize, choice_index: usize) {
-        let rows = group_rows(self.settings.schema, self.settings.group);
-        let Some(&descriptor) = rows.get(row_index) else {
-            return;
-        };
-        self.apply_descriptor_choice(descriptor, choice_index);
     }
 
     /// Records an optimistic in-flight Setting `intent` on `key`, clears any stale row error, and sends `mutation` to
@@ -1502,13 +1528,14 @@ impl Window {
     /// commits `numeric.seed(settings)`, then focuses the inline numeric input with its text selected.
     fn activate_hybrid_numeric(
         &mut self,
-        row_index: usize,
+        context: RowContext,
         descriptor: &'static SettingDescriptor,
         numeric: NumericSettingChoice,
         tx: &mut Tx,
     ) {
-        self.settings
-            .set_selected_row(self.settings.group, row_index);
+        if let RowContext::Group { group, index, .. } = context {
+            self.settings.set_selected_row(group, index);
+        }
         if self
             .settings
             .displayed_hybrid_segment(descriptor, self.model.settings())
@@ -1584,16 +1611,18 @@ impl Window {
         tx.focus(row_key(setting_key), true);
     }
 
-    /// Steps the value of the Setting at `row_index` in the active group by `delta` (`←` / `→` or screen-reader
-    /// Decrement / Increment), stopping at either end without wrapping.
-    pub(crate) fn step_setting_value(&mut self, row_index: usize, delta: i32, tx: &mut Tx) {
+    /// Steps the value of `descriptor` by `delta` (`←` / `→` or screen-reader Decrement / Increment), stopping at
+    /// either end without wrapping.
+    pub(crate) fn step_descriptor_value(
+        &mut self,
+        descriptor: &'static SettingDescriptor,
+        context: RowContext,
+        delta: i32,
+        tx: &mut Tx,
+    ) {
         if delta == 0 {
             return;
         }
-        let rows = group_rows(self.settings.schema, self.settings.group);
-        let Some(&descriptor) = rows.get(row_index) else {
-            return;
-        };
         let Some(control) = row_control(descriptor) else {
             return;
         };
@@ -1618,7 +1647,7 @@ impl Window {
                     }
                     on_index
                 };
-                self.apply_setting_choice(row_index, target);
+                self.apply_descriptor_choice(descriptor, target);
             }
             RowControl::Segments { choices } => {
                 let current = self
@@ -1626,7 +1655,7 @@ impl Window {
                     .displayed_choice_index(descriptor, self.model.settings())
                     .unwrap_or_else(|| default_choice_index(descriptor));
                 if let Some(next) = step_clamped(current, choices.len(), delta) {
-                    self.apply_setting_choice(row_index, next);
+                    self.apply_descriptor_choice(descriptor, next);
                 }
             }
             RowControl::PureNumeric { .. } | RowControl::TextList { .. } => {}
@@ -1643,7 +1672,7 @@ impl Window {
                         self.apply_descriptor_choice(descriptor, choice_idx);
                     }
                     HybridSegment::Numeric => {
-                        self.activate_hybrid_numeric(row_index, descriptor, numeric, tx);
+                        self.activate_hybrid_numeric(context, descriptor, numeric, tx);
                     }
                 }
             }
@@ -1662,13 +1691,30 @@ impl Window {
         }
     }
 
-    /// Advances the Setting at `row_index` in the active group to its next value round (wrapping past the last), as
-    /// `Space` and clicking a switch do.
-    fn cycle_setting_value(&mut self, row_index: usize, tx: &mut Tx) {
-        let rows = group_rows(self.settings.schema, self.settings.group);
+    /// Steps the value of the Setting at `row_index` in the active group by `delta` (`←` / `→` or screen-reader
+    /// Decrement / Increment), stopping at either end without wrapping.
+    pub(crate) fn step_setting_value(&mut self, row_index: usize, delta: i32, tx: &mut Tx) {
+        let group = self.settings.group;
+        let rows = group_rows(self.settings.schema, group);
         let Some(&descriptor) = rows.get(row_index) else {
             return;
         };
+        let context = RowContext::Group {
+            group,
+            index: row_index,
+            total: rows.len(),
+            selected: true,
+        };
+        self.step_descriptor_value(descriptor, context, delta, tx);
+    }
+
+    /// Advances `descriptor` to its next value round (wrapping past the last), as `Space` and clicking a switch do.
+    pub(crate) fn cycle_descriptor_value(
+        &mut self,
+        descriptor: &'static SettingDescriptor,
+        context: RowContext,
+        tx: &mut Tx,
+    ) {
         let Some(control) = row_control(descriptor) else {
             return;
         };
@@ -1687,14 +1733,14 @@ impl Window {
                 } else {
                     on_index
                 };
-                self.apply_setting_choice(row_index, target);
+                self.apply_descriptor_choice(descriptor, target);
             }
             RowControl::Segments { choices } => {
                 let current = self
                     .settings
                     .displayed_choice_index(descriptor, self.model.settings())
                     .unwrap_or_else(|| default_choice_index(descriptor));
-                self.apply_setting_choice(row_index, (current + 1) % choices.len());
+                self.apply_descriptor_choice(descriptor, (current + 1) % choices.len());
             }
             RowControl::PureNumeric { .. } | RowControl::TextList { .. } => {}
             RowControl::HybridNumeric { named, numeric } => {
@@ -1709,7 +1755,7 @@ impl Window {
                         self.apply_descriptor_choice(descriptor, choice_idx);
                     }
                     HybridSegment::Numeric => {
-                        self.activate_hybrid_numeric(row_index, descriptor, numeric, tx);
+                        self.activate_hybrid_numeric(context, descriptor, numeric, tx);
                     }
                 }
             }
@@ -1721,6 +1767,23 @@ impl Window {
                 self.apply_descriptor_choice(descriptor, next);
             }
         }
+    }
+
+    /// Advances the Setting at `row_index` in the active group to its next value round (wrapping past the last), as
+    /// `Space` and clicking a switch do.
+    fn cycle_setting_value(&mut self, row_index: usize, tx: &mut Tx) {
+        let group = self.settings.group;
+        let rows = group_rows(self.settings.schema, group);
+        let Some(&descriptor) = rows.get(row_index) else {
+            return;
+        };
+        let context = RowContext::Group {
+            group,
+            index: row_index,
+            total: rows.len(),
+            selected: true,
+        };
+        self.cycle_descriptor_value(descriptor, context, tx);
     }
 
     /// Removes the pin on the Setting at `row_index` in the active group (`⌘D` / `Ctrl+D` or `"Reset"`), sending
@@ -1983,8 +2046,9 @@ impl Window {
     }
 
     /// Toggles the inline `i` metadata disclosure for `key` independently of other rows.
-    pub(crate) fn toggle_setting_info(&mut self, key: &'static str) {
-        if !self.settings.expanded_info.remove(key) {
+    pub(crate) fn toggle_setting_info(&mut self, key: impl Into<String>) {
+        let key = key.into();
+        if !self.settings.expanded_info.remove(&key) {
             self.settings.expanded_info.insert(key);
         }
     }
@@ -1997,8 +2061,9 @@ impl Window {
     }
 
     /// Copies a Setting's Config Document key via the desktop clipboard service and announces `"Copied <key>"` politely.
-    pub(crate) fn copy_setting_key(&mut self, key: &'static str, tx: &mut Tx) {
-        self.services.clipboard.copy(tx, key.to_owned());
+    pub(crate) fn copy_setting_key(&mut self, key: impl Into<String>, tx: &mut Tx) {
+        let key = key.into();
+        self.services.clipboard.copy(tx, key.clone());
         tx.announce(format!("Copied {key}"), LiveRegion::Polite);
     }
 }
@@ -2059,6 +2124,8 @@ fn sheet_key_preview(window: &mut Window, ev: &KeyEvent, tx: &mut Tx) -> bool {
     if ev.key == RuneKey::Enter && bare(ev.mods) {
         let focused = tx.focused();
         let allow_return = tx.focus_within(SETTINGS_RAIL_KEY)
+            || (window.settings.group == SettingGroup::Providers
+                && focused != Some(SETTINGS_CLOSE_KEY))
             || focused.is_some_and(|key| {
                 key.starts_with(ROW_COPY_KEY_PREFIX)
                     || key.starts_with(ROW_NUMERIC_INPUT_PREFIX)
@@ -2078,7 +2145,8 @@ fn sheet_key_preview(window: &mut Window, ev: &KeyEvent, tx: &mut Tx) -> bool {
         if allow_return {
             return false;
         }
-        // Return does nothing on the close button, Fixed rows, or Open rows without an active input (spec E12).
+        // Return does nothing on the close button, non-Providers Fixed rows, or Open rows without an active input
+        // (spec E12).
         return true;
     }
     false
@@ -2420,7 +2488,7 @@ fn rail_group_summary(
         window.settings.schema,
         group,
         ClientKind::Desktop,
-        pinned_keys,
+        pinned_keys.iter().map(Cow::as_ref),
         window.model.settings_diagnostics(),
     )
 }
@@ -2806,10 +2874,12 @@ fn group_rows_view(
 
     for (row_idx, &descriptor) in rows.iter().enumerate() {
         let placement = RowPlacement {
-            group,
-            index: row_idx,
-            total: total_rows,
-            selected: row_idx == selected,
+            context: RowContext::Group {
+                group,
+                index: row_idx,
+                total: total_rows,
+                selected: row_idx == selected,
+            },
             stacked,
         };
         let row_el = setting_row(window, descriptor, placement, paths, kit);
@@ -2822,27 +2892,152 @@ fn group_rows_view(
     rows_col
 }
 
-/// Position and layout context for a Setting row inside its group's `listbox`.
+/// Where a shared [`setting_row`] stands: inside a non-Providers group's roving `listbox` or inside a Provider's
+/// detail pane (`providers::other_settings`).
+#[derive(Clone, Copy)]
+pub(crate) enum RowContext {
+    Group {
+        group: SettingGroup,
+        index: usize,
+        total: usize,
+        selected: bool,
+    },
+    ProviderDetail {
+        index: usize,
+        total: usize,
+    },
+}
+
+/// Position and layout context for a Setting row.
 #[derive(Clone, Copy)]
 pub(crate) struct RowPlacement {
-    pub(crate) group: SettingGroup,
-    pub(crate) index: usize,
-    pub(crate) total: usize,
-    pub(crate) selected: bool,
+    pub(crate) context: RowContext,
     pub(crate) stacked: bool,
+}
+
+impl RowPlacement {
+    fn index(self) -> usize {
+        match self.context {
+            RowContext::Group { index, .. } | RowContext::ProviderDetail { index, .. } => index,
+        }
+    }
+
+    fn total(self) -> usize {
+        match self.context {
+            RowContext::Group { total, .. } | RowContext::ProviderDetail { total, .. } => total,
+        }
+    }
+
+    fn is_group_selected(self) -> bool {
+        matches!(self.context, RowContext::Group { selected: true, .. })
+    }
+
+    fn inner_controls_active(self) -> bool {
+        matches!(
+            self.context,
+            RowContext::Group { selected: true, .. } | RowContext::ProviderDetail { .. }
+        )
+    }
+}
+
+fn focus_row_for_context(
+    window: &mut Window,
+    context: RowContext,
+    descriptor: &'static SettingDescriptor,
+    tx: &mut Tx,
+) {
+    match context {
+        RowContext::Group { index, .. } => window.focus_setting_row(index, false, tx),
+        RowContext::ProviderDetail { .. } => {
+            let key = row_key(descriptor.key);
+            tx.focus(key.clone(), false);
+            tx.scroll_into_view_in(providers::DETAIL_KEY, key);
+        }
+    }
+}
+
+/// Row-local keyboard handler for Setting rows rendered inside the Providers detail pane (`other_settings`).
+fn provider_detail_row_key(
+    descriptor: &'static SettingDescriptor,
+    context: RowContext,
+    window: &mut Window,
+    ev: &KeyEvent,
+    tx: &mut Tx,
+) -> bool {
+    if tx
+        .focused()
+        .is_some_and(|key| key != row_key(descriptor.key))
+    {
+        return false;
+    }
+    if matches_chord(window.platform, ev, Chord::primary('d')) {
+        if !tx.key_repeat() {
+            window.reset_descriptor(descriptor);
+        }
+        return true;
+    }
+    if matches_chord(window.platform, ev, DETAILS_TOGGLE_CHORD) {
+        if !tx.key_repeat() {
+            let _ = window.run_settings_row_command(
+                SemanticCommandId::SettingsRowDetailsToggle,
+                descriptor.key,
+                tx,
+            );
+        }
+        return true;
+    }
+    if !bare(ev.mods) {
+        return false;
+    }
+    match &ev.key {
+        RuneKey::Enter => {
+            if !tx.key_repeat() {
+                if text_list_choice(descriptor).is_some() {
+                    window.settings.list_input_mut(descriptor.key).focused = true;
+                    let input_key = row_list_input_key(descriptor.key);
+                    tx.focus_when_shown(input_key.clone(), true);
+                    tx.scroll_into_view_in(providers::DETAIL_KEY, input_key);
+                    return true;
+                }
+                if let Some(numeric) = window
+                    .settings
+                    .row_has_active_numeric_input(descriptor, window.model.settings())
+                {
+                    window.focus_numeric_input_selected(descriptor, numeric, tx);
+                    return true;
+                }
+            }
+            false
+        }
+        RuneKey::Left => {
+            window.step_descriptor_value(descriptor, context, -1, tx);
+            true
+        }
+        RuneKey::Right => {
+            window.step_descriptor_value(descriptor, context, 1, tx);
+            true
+        }
+        RuneKey::Text(text) if text == " " => {
+            if !tx.key_repeat() {
+                window.cycle_descriptor_value(descriptor, context, tx);
+            }
+            true
+        }
+        _ => false,
+    }
 }
 
 /// Inert pointer target rendering a pinned Setting row's `Reset` ghost button (keyboard reset uses `⌘D` / `Ctrl+D` on
 /// the focused row). Preserves focus on press and resets before focusing the row so clicking `Reset` while focused in
 /// an invalid numeric draft clears the draft/error before blur fires.
-fn reset_button(setting_key: &'static str, row_idx: usize, kit: &Kit) -> El {
-    el().key(row_reset_key(setting_key))
+fn reset_button(descriptor: &'static SettingDescriptor, context: RowContext, kit: &Kit) -> El {
+    el().key(row_reset_key(descriptor.key))
         .cursor(Cursor::Pointer)
         .preserve_focus_on_press(true)
         .a11y_hidden()
         .on_background_press_tx(move |window: &mut Window, tx: &mut Tx| {
-            window.reset_setting(row_idx);
-            window.focus_setting_row(row_idx, false, tx);
+            window.reset_descriptor(descriptor);
+            focus_row_for_context(window, context, descriptor, tx);
         })
         .child(
             Button::new("Reset")
@@ -2854,25 +3049,29 @@ fn reset_button(setting_key: &'static str, row_idx: usize, kit: &Kit) -> El {
 }
 
 /// Gates an inner button of an Open Setting row (`×`, `Add`, `Browse…`) so it participates in Tab order (even when
-/// macOS Keyboard Navigation is off) and activates on `Return` only while its parent row is selected, staying out of
+/// macOS Keyboard Navigation is off) and activates on `Return` only while its parent row is active, staying out of
 /// the Tab cycle otherwise while remaining pointer-clickable.
-fn row_inner_button(button: El, is_selected: bool) -> El {
-    if is_selected {
-        button
+fn row_inner_button(button: El, context: RowContext) -> El {
+    match context {
+        RowContext::Group { selected: true, .. } => button
             .tab_index(ROW_INNER_TAB_INDEX)
             .press_on_return()
-            .on_key(|_: &mut Window, _, _| false)
-    } else {
-        button.focusable(false)
+            .on_key(|_: &mut Window, _, _| false),
+        RowContext::Group {
+            selected: false, ..
+        } => button.focusable(false),
+        RowContext::ProviderDetail { .. } => button
+            .press_on_return()
+            .on_key(|_: &mut Window, _, _| false),
     }
 }
 
 /// Draws the inline entry rows and add bar for a `TextList` Open Setting directly under its row header, matching
 /// desktop Onboarding's Workspace roots visual grammar.
 ///
-/// Inner controls (`×`, add input, `Add`, `Browse…`) are focusable Tab stops (`ROW_INNER_TAB_INDEX`) only when
-/// `placement.selected` is true; unselected rows keep them out of the Tab cycle and hidden from the accessibility tree
-/// while still allowing pointer clicks to select the row and act directly.
+/// Inner controls (`×`, add input, `Add`, `Browse…`) are focusable Tab stops only when their row is active
+/// (`ROW_INNER_TAB_INDEX` inside a selected group row); unselected group rows keep them out of the Tab cycle and
+/// hidden from the accessibility tree while still allowing pointer clicks to select the row and act directly.
 fn text_list_controls(
     window: &Window,
     target: TextListTarget,
@@ -2883,7 +3082,7 @@ fn text_list_controls(
 ) -> El {
     let c = &kit.c;
     let key = target.descriptor.key;
-    let is_selected = placement.selected;
+    let inner_active = placement.inner_controls_active();
     let names_directories = target.choice.names_directories();
     let mut wrap = col().key(row_control_key(key)).w_full().gap(6.0);
 
@@ -2898,7 +3097,7 @@ fn text_list_controls(
                 })
                 .build(kit)
                 .key(row_list_remove_key(key, entry_idx)),
-            is_selected,
+            placement.context,
         );
 
         let mut entry_row = row()
@@ -2943,17 +3142,23 @@ fn text_list_controls(
         .on_input_key(move |w: &mut Window, ev: &KeyEvent, tx: &mut Tx| {
             text_list_input_key(w, target, ev, tx)
         });
-    input_field = if is_selected {
-        input_field.tab_index(ROW_INNER_TAB_INDEX).on_focus_change(
+    input_field = match placement.context {
+        RowContext::Group {
+            group,
+            index,
+            selected: true,
+            ..
+        } => input_field.tab_index(ROW_INNER_TAB_INDEX).on_focus_change(
             move |w: &mut Window, focused: bool, _| {
                 if focused {
-                    w.settings
-                        .set_selected_row(placement.group, placement.index);
+                    w.settings.set_selected_row(group, index);
                 }
             },
-        )
-    } else {
-        input_field.inert()
+        ),
+        RowContext::Group {
+            selected: false, ..
+        } => input_field.inert(),
+        RowContext::ProviderDetail { .. } => input_field,
     };
 
     let input_border = if has_error {
@@ -2970,10 +3175,11 @@ fn text_list_controls(
         .fill(c.bg_base)
         .border(1.0, input_border)
         .child(input_field);
-    if !is_selected {
+    if !inner_active {
+        let row_idx = placement.index();
         input_box = input_box.cursor(Cursor::Text).on_background_press_tx(
             move |w: &mut Window, tx: &mut Tx| {
-                w.focus_text_list_input(placement.index, key, false, tx);
+                w.focus_text_list_input(row_idx, key, false, tx);
             },
         );
     }
@@ -2987,7 +3193,7 @@ fn text_list_controls(
             })
             .build(kit)
             .key(row_list_add_key(key)),
-        is_selected,
+        placement.context,
     );
 
     let browse_btn = names_directories.then(|| {
@@ -3000,7 +3206,7 @@ fn text_list_controls(
                 })
                 .build(kit)
                 .key(row_list_browse_key(key)),
-            is_selected,
+            placement.context,
         )
     });
 
@@ -3028,7 +3234,7 @@ fn text_list_controls(
     };
 
     wrap = wrap.child(add_bar);
-    if !is_selected {
+    if !inner_active {
         wrap = wrap.a11y_hidden();
     }
     wrap
@@ -3120,8 +3326,9 @@ fn segmented_track(
 }
 
 /// Renders an inline monospace numeric `TextEdit` beside its muted live formatted preview (when `preview()` returns
-/// `Some`). Focusable in the Tab cycle only when its parent row is selected (`ROW_INNER_TAB_INDEX`); unselected rows
-/// use `tab_index(-1)` so they stay out of Tab order while still accepting pointer clicks.
+/// `Some`). Focusable in the Tab cycle only when its parent row is active (`ROW_INNER_TAB_INDEX` inside a selected
+/// group row); unselected group rows use `tab_index(-1)` so they stay out of Tab order while still accepting pointer
+/// clicks.
 fn numeric_field(
     window: &Window,
     descriptor: &'static SettingDescriptor,
@@ -3129,12 +3336,8 @@ fn numeric_field(
     placement: RowPlacement,
     kit: &Kit,
 ) -> El {
-    let RowPlacement {
-        group,
-        index: row_idx,
-        selected: is_selected,
-        ..
-    } = placement;
+    let inner_active = placement.inner_controls_active();
+    let context = placement.context;
     let c = &kit.c;
     let key = descriptor.key;
     let error = window.settings.errors.get(key).map(String::as_str);
@@ -3172,7 +3375,6 @@ fn numeric_field(
         .invalid(has_error)
         .w_full()
         .min_w(0.0)
-        .tab_index(if is_selected { ROW_INNER_TAB_INDEX } else { -1 })
         .on_edit(move |window: &mut Window| {
             let fallback = window.settings.displayed_numeric_text(
                 descriptor,
@@ -3199,7 +3401,9 @@ fn numeric_field(
         })
         .on_focus_change(move |window: &mut Window, focused: bool, tx: &mut Tx| {
             if focused {
-                window.settings.set_selected_row(group, row_idx);
+                if let RowContext::Group { group, index, .. } = context {
+                    window.settings.set_selected_row(group, index);
+                }
                 let fallback = window.settings.displayed_numeric_text(
                     descriptor,
                     numeric,
@@ -3217,6 +3421,13 @@ fn numeric_field(
         .on_focus_lost(move |window: &mut Window, tx: &mut Tx| {
             window.commit_numeric_draft(descriptor, numeric, false, tx);
         });
+    input = match context {
+        RowContext::Group { selected: true, .. } => input.tab_index(ROW_INNER_TAB_INDEX),
+        RowContext::Group {
+            selected: false, ..
+        } => input.tab_index(-1),
+        RowContext::ProviderDetail { .. } => input,
+    };
     if let Some(err) = error {
         input = input.description(err);
     }
@@ -3240,17 +3451,18 @@ fn numeric_field(
                 .a11y_hidden(),
         );
     }
-    if !is_selected {
+    if !inner_active {
         cluster = cluster.a11y_hidden();
     }
     cluster
 }
 
-/// Draws one Setting row across Fixed and Open control families. Fixed rows and `Open` rows without a choice surface
-/// keep inner controls inert and hidden from the accessibility tree; Open rows with inline editable controls
-/// (`Numeric` or `TextList`) expose those controls in Tab order and accessibility only while their row is selected.
-/// Inline per-key diagnostics render always visible beneath the control/error area, and the optional `i` inline
-/// metadata disclosure expands stacked inside the row with a Tab-reachable `Copy` button.
+/// Draws one Setting row across Fixed and Open control families (for both non-Providers group lists and Provider
+/// detail `other_settings`). Fixed rows and `Open` rows without an inline choice surface keep inner controls inert
+/// and hidden from the accessibility tree; Open rows with inline editable controls (`Numeric` or `TextList`) expose
+/// those controls in Tab order and accessibility while their row is active. Inline per-key diagnostics render always
+/// visible beneath the control/error area, and the optional `i` inline metadata disclosure expands stacked inside the
+/// row with a Tab-reachable `Copy` button.
 pub(crate) fn setting_row(
     window: &Window,
     descriptor: &'static SettingDescriptor,
@@ -3258,18 +3470,15 @@ pub(crate) fn setting_row(
     paths: &WorkspacePaths,
     kit: &Kit,
 ) -> El {
-    let RowPlacement {
-        group,
-        index: row_idx,
-        total: total_rows,
-        selected: is_selected,
-        stacked,
-    } = placement;
+    let RowPlacement { context, stacked } = placement;
+    let row_idx = placement.index();
+    let total_rows = placement.total();
+    let is_selected = placement.is_group_selected();
+    let inner_active = placement.inner_controls_active();
     let c = &kit.c;
-    let control_shape = row_control(descriptor).expect("listed settings have a desktop control");
-    let current_index = window
-        .settings
-        .displayed_choice_index(descriptor, window.model.settings());
+    let settings = window.model.settings();
+    let control_shape = row_control(descriptor);
+    let current_index = window.settings.displayed_choice_index(descriptor, settings);
     let pinned = window.settings.row_is_pinned(descriptor.key, &window.model);
     let error = window
         .settings
@@ -3286,10 +3495,15 @@ pub(crate) fn setting_row(
         .iter()
         .map(|(_, message)| message.as_str())
         .collect();
-    let value_words =
-        window
+    let value_words = match control_shape {
+        Some(shape) => window
             .settings
-            .row_accessible_value(descriptor, control_shape, window.model.settings());
+            .row_accessible_value(descriptor, shape, settings),
+        None => match descriptor.values {
+            SettingValues::Open { spell, .. } => format!("{}, from config", spell(settings)),
+            SettingValues::Fixed(_) => String::new(),
+        },
+    };
     let description_words = accessible_description(descriptor, pinned, &diag_texts, info_open);
 
     let mut label_line = row().center_y().gap(6.0);
@@ -3313,8 +3527,12 @@ pub(crate) fn setting_row(
         .hover_fill(c.hover)
         .help(tooltip_with_chord("Show setting details", &info_hint))
         .on_background_press_tx(move |window: &mut Window, tx: &mut Tx| {
-            window.focus_setting_row(row_idx, false, tx);
-            let _ = window.run_settings_command(SemanticCommandId::SettingsRowDetailsToggle, tx);
+            focus_row_for_context(window, context, descriptor, tx);
+            let _ = window.run_settings_row_command(
+                SemanticCommandId::SettingsRowDetailsToggle,
+                descriptor.key,
+                tx,
+            );
         })
         .child(rune::icon(&INFO_ICON, 13.0).color(if info_open {
             c.text_base
@@ -3355,13 +3573,7 @@ pub(crate) fn setting_row(
         .expanded(info_open)
         .position_in_set(row_idx + 1, total_rows)
         .focusable(true)
-        .tab_index(MAIN_TAB_INDEX)
         .focus_selected(is_selected)
-        .on_focus_change(move |window: &mut Window, focused: bool, _| {
-            if focused {
-                window.settings.set_selected_row(group, row_idx);
-            }
-        })
         .w_full()
         .px(10.0)
         .py(10.0)
@@ -3369,13 +3581,29 @@ pub(crate) fn setting_row(
         .radius(8.0)
         .hover_fill(c.hover);
 
-    if let RowControl::TextList { choice } = control_shape {
-        let entries =
-            window
-                .settings
-                .displayed_entries(descriptor, choice, window.model.settings());
+    match context {
+        RowContext::Group { group, index, .. } => {
+            item = item.tab_index(MAIN_TAB_INDEX).on_focus_change(
+                move |window: &mut Window, focused: bool, _| {
+                    if focused {
+                        window.settings.set_selected_row(group, index);
+                    }
+                },
+            );
+        }
+        RowContext::ProviderDetail { .. } => {
+            item = item.on_key(move |window: &mut Window, ev: &KeyEvent, tx: &mut Tx| {
+                provider_detail_row_key(descriptor, context, window, ev, tx)
+            });
+        }
+    }
+
+    if let Some(RowControl::TextList { choice }) = control_shape {
+        let entries = window
+            .settings
+            .displayed_entries(descriptor, choice, settings);
         let header_row = if pinned {
-            let reset = reset_button(descriptor.key, row_idx, kit);
+            let reset = reset_button(descriptor, context, kit);
             if stacked {
                 col()
                     .w_full()
@@ -3411,22 +3639,22 @@ pub(crate) fn setting_row(
     } else {
         let has_active_input = window
             .settings
-            .row_has_active_numeric_input(descriptor, window.model.settings())
+            .row_has_active_numeric_input(descriptor, settings)
             .is_some();
 
         let control = match control_shape {
-            RowControl::Switch { on_index, .. } => {
+            Some(RowControl::Switch { on_index, .. }) => {
                 let is_on = current_index == Some(on_index);
                 el().key(row_switch_key(descriptor.key))
                     .cursor(Cursor::Pointer)
                     .a11y_hidden()
                     .on_background_press_tx(move |window: &mut Window, tx: &mut Tx| {
-                        window.focus_setting_row(row_idx, false, tx);
-                        window.cycle_setting_value(row_idx, tx);
+                        focus_row_for_context(window, context, descriptor, tx);
+                        window.cycle_descriptor_value(descriptor, context, tx);
                     })
                     .child(Switch::new(is_on).build(kit).inert())
             }
-            RowControl::Segments { choices } => {
+            Some(RowControl::Segments { choices }) => {
                 let labels = choices.iter().map(choice_words).collect();
                 segmented_track(
                     descriptor.key,
@@ -3434,19 +3662,19 @@ pub(crate) fn setting_row(
                     current_index,
                     false,
                     move |window, choice_idx, tx| {
-                        window.focus_setting_row(row_idx, false, tx);
-                        window.apply_setting_choice(row_idx, choice_idx);
+                        focus_row_for_context(window, context, descriptor, tx);
+                        window.apply_descriptor_choice(descriptor, choice_idx);
                     },
                     kit,
                 )
             }
-            RowControl::PureNumeric { numeric } => {
+            Some(RowControl::PureNumeric { numeric }) => {
                 numeric_field(window, descriptor, numeric, placement, kit)
             }
-            RowControl::HybridNumeric { named, numeric } => {
+            Some(RowControl::HybridNumeric { named, numeric }) => {
                 let active_segment = window
                     .settings
-                    .displayed_hybrid_segment(descriptor, window.model.settings());
+                    .displayed_hybrid_segment(descriptor, settings);
                 let mut labels: Vec<String> = named.iter().map(choice_words).collect();
                 labels.push("Custom".to_owned());
                 let named_len = named.len();
@@ -3458,10 +3686,10 @@ pub(crate) fn setting_row(
                     move |window, seg_idx, tx| match HybridSegment::from_index(seg_idx, named_len) {
                         HybridSegment::Named(choice_idx) => {
                             window.apply_descriptor_choice(descriptor, choice_idx);
-                            window.focus_setting_row(row_idx, false, tx);
+                            focus_row_for_context(window, context, descriptor, tx);
                         }
                         HybridSegment::Numeric => {
-                            window.activate_hybrid_numeric(row_idx, descriptor, numeric, tx);
+                            window.activate_hybrid_numeric(context, descriptor, numeric, tx);
                         }
                     },
                     kit,
@@ -3481,7 +3709,7 @@ pub(crate) fn setting_row(
                     track
                 }
             }
-            RowControl::OpenNamed { named, spell } => {
+            Some(RowControl::OpenNamed { named, spell }) => {
                 let labels = named.iter().map(choice_words).collect();
                 let track = segmented_track(
                     descriptor.key,
@@ -3489,8 +3717,8 @@ pub(crate) fn setting_row(
                     current_index,
                     false,
                     move |window, choice_idx, tx| {
-                        window.focus_setting_row(row_idx, false, tx);
-                        window.apply_setting_choice(row_idx, choice_idx);
+                        focus_row_for_context(window, context, descriptor, tx);
+                        window.apply_descriptor_choice(descriptor, choice_idx);
                     },
                     kit,
                 );
@@ -3504,7 +3732,7 @@ pub(crate) fn setting_row(
                         .border(1.0, c.border_base)
                         .a11y_hidden()
                         .child(
-                            text(format!("{} · from config", spell(window.model.settings())))
+                            text(format!("{} · from config", spell(settings)))
                                 .font(kit.ty.mono)
                                 .color(c.text_muted),
                         );
@@ -3519,7 +3747,23 @@ pub(crate) fn setting_row(
                     track
                 }
             }
-            RowControl::TextList { .. } => unreachable!("handled above"),
+            Some(RowControl::TextList { .. }) => unreachable!("handled above"),
+            None => match descriptor.values {
+                SettingValues::Open { spell, .. } => row()
+                    .key(row_custom_badge_key(descriptor.key))
+                    .px(8.0)
+                    .py(3.0)
+                    .radius(6.0)
+                    .fill(c.bg_base)
+                    .border(1.0, c.border_base)
+                    .a11y_hidden()
+                    .child(
+                        text(format!("{} · from config", spell(settings)))
+                            .font(kit.ty.mono)
+                            .color(c.text_muted),
+                    ),
+                SettingValues::Fixed(_) => el(),
+            },
         };
 
         let mut controls = row()
@@ -3528,7 +3772,7 @@ pub(crate) fn setting_row(
             .gap(8.0)
             .instant_changes();
         if pinned {
-            let reset = reset_button(descriptor.key, row_idx, kit);
+            let reset = reset_button(descriptor, context, kit);
             if stacked {
                 controls = controls.child(control).child(reset);
             } else {
@@ -3552,25 +3796,29 @@ pub(crate) fn setting_row(
                 .child(text_block.grow(1.0).shrink())
                 .child(controls)
         };
-        if !has_active_input || !is_selected {
+        if !has_active_input || !inner_active {
             content = content.a11y_hidden();
         }
 
         item = item.child(content);
-        if !matches!(control_shape, RowControl::PureNumeric { .. }) {
+        if matches!(
+            control_shape,
+            Some(
+                RowControl::Switch { .. }
+                    | RowControl::Segments { .. }
+                    | RowControl::HybridNumeric { .. }
+                    | RowControl::OpenNamed { .. }
+            )
+        ) {
             item = item.on_step(move |window: &mut Window, delta: i32, tx: &mut Tx| {
-                window.step_setting_value(row_idx, delta, tx);
+                window.step_descriptor_value(descriptor, context, delta, tx);
             });
         }
         item = match control_shape {
-            RowControl::Switch { on_index, .. } => {
+            Some(RowControl::Switch { on_index, .. }) => {
                 item.role("switch").checked(current_index == Some(on_index))
             }
-            RowControl::Segments { .. }
-            | RowControl::PureNumeric { .. }
-            | RowControl::HybridNumeric { .. }
-            | RowControl::OpenNamed { .. }
-            | RowControl::TextList { .. } => item.role("option"),
+            _ => item.role("option"),
         };
     }
 
@@ -3593,6 +3841,7 @@ pub(crate) fn setting_row(
             diag_idx,
             severity,
             message,
+            true,
             kit,
         ));
     }
@@ -3602,17 +3851,22 @@ pub(crate) fn setting_row(
     item
 }
 
-/// Inline per-key Config Document diagnostic strip inside a Setting row, with distinct visual tones for ignored-pin
-/// warnings (`Warning`) versus outside edits waiting for the next Server start (`AtNextStart`).
-fn diagnostic_strip(
+/// Inline per-key Config Document diagnostic strip inside a Setting row or Provider section, with distinct visual tones
+/// for ignored-pin warnings (`Warning`) versus outside edits waiting for the next Server start (`AtNextStart`).
+///
+/// `hidden_from_a11y` is `true` inside [`setting_row`] (where the row's own `description` speaks active diagnostics
+/// on focus) and `false` for standalone Provider diagnostic strips so screen readers can also read diagnostics on
+/// keys without a dedicated focusable row (`provider.<id>.displayName`, `provider.<id>.acp`).
+pub(crate) fn diagnostic_strip(
     setting_key: &str,
     index: usize,
     severity: SettingsDiagnosticSeverity,
     message: String,
+    hidden_from_a11y: bool,
     kit: &Kit,
 ) -> El {
     let tone = crate::theme::diagnostic_tone(kit, severity);
-    row()
+    let strip = row()
         .key(row_diagnostic_key(setting_key, index))
         .w_full()
         .px(10.0)
@@ -3620,7 +3874,6 @@ fn diagnostic_strip(
         .radius(6.0)
         .fill(tone.bg)
         .border(1.0, tone.border)
-        .a11y_hidden()
         .child(
             text(message)
                 .font(kit.ty.small)
@@ -3628,29 +3881,67 @@ fn diagnostic_strip(
                 .grow(1.0)
                 .min_w(0.0)
                 .wrap_anywhere(),
-        )
+        );
+    if hidden_from_a11y {
+        strip.a11y_hidden()
+    } else {
+        strip
+    }
 }
 
-/// Expanded inline stacked metadata disclosure inside a Setting row: monospace Config Document key + Tab-reachable
-/// `Copy` button, pinned-document / built-in default status, built-in default value, Applies phrasing, and Sidekicks
-/// phrasing.
-fn metadata_disclosure(
+/// Five-line reference metadata presented inside an expanded `i` inline disclosure, shared between schema
+/// `SettingDescriptor` rows and dynamic `AcpProviderSettingDescriptor` sections.
+pub(crate) struct MetadataDisclosure<'a> {
+    pub(crate) key: &'a str,
+    pub(crate) pinned: bool,
+    pub(crate) default_value: String,
+    pub(crate) applies: &'static str,
+    pub(crate) sidekicks: Cow<'static, str>,
+}
+
+/// Expanded inline stacked metadata disclosure for a schema [`SettingDescriptor`].
+pub(crate) fn metadata_disclosure(
     window: &Window,
     descriptor: &'static SettingDescriptor,
     pinned: bool,
     paths: &WorkspacePaths,
     kit: &Kit,
 ) -> El {
+    metadata_disclosure_block(
+        window,
+        MetadataDisclosure {
+            key: descriptor.key,
+            pinned,
+            default_value: default_value_words(descriptor),
+            applies: descriptor.scope.applies_words(),
+            sidekicks: descriptor.sidekick.words(),
+        },
+        paths,
+        kit,
+    )
+}
+
+/// Expanded inline stacked metadata disclosure: monospace Config Document key + Tab-reachable `Copy` button,
+/// pinned-document / built-in default status, built-in default value, Applies phrasing, and Sidekicks phrasing.
+pub(crate) fn metadata_disclosure_block(
+    window: &Window,
+    meta: MetadataDisclosure<'_>,
+    paths: &WorkspacePaths,
+    kit: &Kit,
+) -> El {
     let c = &kit.c;
-    let key = descriptor.key;
-    let pin_status = match window.model.pinned_document(key) {
-        Some(path) => format!("Pinned in {}", paths.label(path)),
-        None if pinned => "Saving pin…".to_owned(),
-        None => "Built-in default".to_owned(),
+    let key = meta.key;
+    let owned_key = key.to_owned();
+    let pin_status = if !meta.pinned {
+        "Built-in default".to_owned()
+    } else {
+        match window.model.pinned_document(key) {
+            Some(path) => format!("Pinned in {}", paths.label(path)),
+            None => "Saving pin…".to_owned(),
+        }
     };
-    let default_value = default_value_words(descriptor);
-    let applies = format!("Applies: {}", descriptor.scope.applies_words());
-    let sidekicks = format!("Sidekicks: {}", descriptor.sidekick.words());
+    let applies = format!("Applies: {}", meta.applies);
+    let sidekicks = format!("Sidekicks: {}", meta.sidekicks);
 
     let copy_button = Button::new("Copy")
         .variant(ButtonVariant::Ghost)
@@ -3663,7 +3954,11 @@ fn metadata_disclosure(
                 .child(text("Copy").font(font).color(ink))
         })
         .on_press_tx(move |window: &mut Window, tx: &mut Tx| {
-            let _ = window.run_settings_row_command(SemanticCommandId::SettingsRowKeyCopy, key, tx);
+            let _ = window.run_settings_row_command(
+                SemanticCommandId::SettingsRowKeyCopy,
+                &owned_key,
+                tx,
+            );
         })
         .build(kit)
         .key(row_copy_key(key))
@@ -3690,7 +3985,7 @@ fn metadata_disclosure(
                 .justify_between()
                 .gap(8.0)
                 .child(
-                    text(key)
+                    text(key.to_owned())
                         .font(kit.ty.mono)
                         .color(c.text_base)
                         .grow(1.0)
@@ -3707,7 +4002,7 @@ fn metadata_disclosure(
                 .wrap(),
         )
         .child(
-            text(format!("Default: {default_value}"))
+            text(format!("Default: {}", meta.default_value))
                 .font(kit.ty.small)
                 .color(c.text_muted)
                 .wrap(),

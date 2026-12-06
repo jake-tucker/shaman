@@ -58,9 +58,10 @@ use shaman_client_model::provider_management::{
     AvailabilityWords, DetailsUpdates, EDIT_DEFINITION, ProviderGroup, REMOVAL_KEEPS_SESSIONS,
     RegistryAct, RemovalKind, UNVERIFIED_CHECKSUM, UpdateStep, acp_permissions_change,
     acp_permissions_reset, act_failed_words, availability_words, checksum_unverified, enabled_in,
-    enablement_change, env_names_line, launch_line, listed_with_natives, next_acp_permissions,
+    enablement_change, enablement_key as provider_enablement_key, enablement_reset, env_names_line,
+    launch_line, listed_with_natives, next_acp_permissions, provider_diagnostic_keys,
     read_failed_words, refusal_sentence, removal, shadowed_words, source_words, update_words,
-    updates_check_failed_words, updates_checked_words,
+    updates_check_failed_words, updates_check_summary,
 };
 use shaman_client_model::settings::{PANEL_GROUPS, group_descriptors, panel_group_index};
 
@@ -816,14 +817,7 @@ impl ListedProvider {
 
     /// The key a Config Document turns it on or off by.
     fn enablement_key(&self) -> String {
-        if self.is_native() {
-            provider_enablement(self.id()).map_or_else(
-                || format!("provider.{}.enabled", self.id()),
-                |descriptor| descriptor.key.to_owned(),
-            )
-        } else {
-            AcpProviderSetting::Enabled.key(self.id())
-        }
+        provider_enablement_key(&self.entry)
     }
 
     fn enablement_description(&self) -> Cow<'static, str> {
@@ -840,11 +834,7 @@ impl ListedProvider {
 
     /// The edit taking its Enablement's pin out.
     fn reset_enablement(&self) -> Option<SettingMutation> {
-        if self.is_native() {
-            Some(provider_enablement(self.id())?.reset.clone())
-        } else {
-            Some(AcpProviderSetting::Enabled.reset(self.id()))
-        }
+        enablement_reset(&self.entry)
     }
 
     /// What the reader may do with it beyond turning it on or off from its
@@ -1462,28 +1452,7 @@ impl SettingsPanel {
         }
         self.update_check = None;
         match result {
-            Ok(stale) => {
-                let updates = inventory
-                    .latest()
-                    .into_iter()
-                    .flat_map(|inventory| &inventory.providers)
-                    .filter_map(|entry| {
-                        let version = entry.registry.as_ref()?.update_available.as_ref()?;
-                        Some(format!("{} v{version}", entry.display_name))
-                    })
-                    .collect::<Vec<_>>();
-                let found = if updates.is_empty() {
-                    "Every installed provider is up to date.".to_owned()
-                } else {
-                    format!("Updates available: {}.", updates.join(", "))
-                };
-                // Offline, what it found is only what the ACP Registry
-                // offered when last read, and it says so first.
-                self.say(match updates_checked_words(stale) {
-                    Some(offline) => format!("{offline} {found}"),
-                    None => found,
-                });
-            }
+            Ok(stale) => self.say(updates_check_summary(inventory.latest(), stale)),
             Err(failure) => self.report_failure(updates_check_failed_words(&failure.message)),
         }
     }
@@ -1590,17 +1559,7 @@ impl SettingsPanel {
             Selected::Row(_) => None,
         };
         let speaks_for = match (&provider, focused_provider) {
-            (Some(focus), Some(listed)) => {
-                let mut keys = vec![focus.enablement.clone()];
-                keys.extend(
-                    listed
-                        .own_items()
-                        .into_iter()
-                        .filter_map(|item| item.key(listed.id()))
-                        .filter(|key| *key != focus.enablement),
-                );
-                keys
-            }
+            (Some(_), Some(listed)) => provider_diagnostic_keys(&listed.entry),
             _ => key.clone().into_iter().collect(),
         };
         let note = match (&self.armed, &selected) {

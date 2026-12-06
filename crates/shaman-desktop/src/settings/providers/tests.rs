@@ -17,11 +17,15 @@ use crate::run::own::{
 };
 use crate::settings::{
     SETTINGS_CLOSE_KEY, SETTINGS_FOOT_KEY, SETTINGS_HEADER_KEY, SETTINGS_RAIL_KEY,
-    SETTINGS_SHEET_KEY, SETTINGS_TITLE_KEY, SHEET_MAX_HEIGHT, SHEET_MAX_WIDTH, nav_key,
+    SETTINGS_SHEET_KEY, SETTINGS_TITLE_KEY, SHEET_MAX_HEIGHT, SHEET_MAX_WIDTH, nav_count_key,
+    nav_dot_key, nav_key, row_copy_key, row_custom_badge_key, row_diagnostic_key,
+    row_disclosure_key, row_dot_key, row_info_key, row_key as setting_row_key, row_reset_key,
+    row_segment_key,
 };
 use crate::testing::{
-    Opening, answered_with_onboarding, asked, element, find, hand, hand_own, land, press, rect,
-    running, server, settings_as, text_of, within,
+    Opening, a11y_node, a11y_states, absolute_root, answered_with_onboarding, asked, element, find,
+    hand, hand_own, land, pose, press, rect, running, server, settings_as, settings_snapshot_as,
+    text_of, within,
 };
 use crate::window::Window;
 use shaman_client_model::commands::SemanticCommandId;
@@ -40,11 +44,15 @@ pub(super) fn settled(rt: &mut Runtime<Window>) {
     }
 }
 
-/// A headless window attached to a Server whose Settings are the fixtures' for its Providers.
+/// A headless window attached to a Server whose Settings are the fixtures' for its Providers (including pinned
+/// Config Document entries).
 pub(super) fn attached() -> (Runtime<Window>, Replies<Desktop>) {
     let mut rt = Opening::new().open().rt;
     let mut replies = running(&mut rt);
-    land(&mut rt, settings_as(fixtures::provider_settings));
+    land(
+        &mut rt,
+        settings_snapshot_as(fixtures::provider_settings_snapshot),
+    );
     settled(&mut rt);
     let _ = asked(&mut replies);
     (rt, replies)
@@ -486,10 +494,7 @@ fn enablement_and_approval_posture_change_through_settings_and_spring_back_on_fa
         }]
     );
     assert!(text_of(&rt, DETAIL_KEY).contains("Reasoning summary"));
-    press(
-        &mut rt,
-        &setting_reset_key("provider.codex.reasoningSummary"),
-    );
+    press(&mut rt, &row_reset_key("provider.codex.reasoningSummary"));
     assert_eq!(
         mutations(&asked(&mut replies))
             .into_iter()
@@ -916,6 +921,10 @@ fn a_check_for_updates_says_when_the_registry_was_offline_and_an_update_when_not
             result: Ok(fixtures::provider_inventory()),
         }),
     );
+    assert_eq!(
+        text_of(&rt, FOOT_NOTICE_KEY),
+        provider_management::updates_check_summary(Some(&fixtures::provider_inventory()), true)
+    );
 
     press(&mut rt, UPDATE_BUTTON_KEY);
     let request_id =
@@ -1120,5 +1129,702 @@ fn a_question_goes_once_the_update_it_asks_about_is_withdrawn() {
             )
             .is_none(),
         "and the question is forgotten, not merely hidden"
+    );
+}
+
+#[test]
+fn enablement_and_posture_show_pinned_to_default_resets_subdued_key_diagnostics_and_metadata() {
+    use shaman_protocol::{
+        SettingScope, SettingsDiagnostic, SettingsDiagnosticSeverity, settings::keys,
+    };
+
+    let open = Opening::new().open();
+    let mut rt = open.rt;
+    let recorded = open.recorded;
+    let mut replies = running(&mut rt);
+    let config_file = absolute_root().join("shaman.jsonc");
+    let config_file_for_snap = config_file.clone();
+    land(
+        &mut rt,
+        settings_snapshot_as(move |snapshot| {
+            // Pin Codex enablement (`false` = built-in default), Copilot permissions (`auto` = built-in default),
+            // and OpenCode enablement (`true` = registry default) + permissions (`ask` = ACP default) to prove
+            // `is_pinned` drives dots and Reset even when values equal their defaults.
+            snapshot.settings.provider.codex.enabled = false;
+            snapshot.settings.provider.copilot.enabled = true;
+            snapshot.settings.provider.claude.enabled = true;
+            snapshot.pinned.insert(
+                keys::PROVIDER_CODEX_ENABLED.to_owned(),
+                config_file_for_snap.clone(),
+            );
+            snapshot.pinned.insert(
+                keys::PROVIDER_COPILOT_PERMISSIONS.to_owned(),
+                config_file_for_snap.clone(),
+            );
+            snapshot.pinned.insert(
+                "provider.opencode.enabled".to_owned(),
+                config_file_for_snap.clone(),
+            );
+            snapshot.pinned.insert(
+                "provider.opencode.permissions".to_owned(),
+                config_file_for_snap.clone(),
+            );
+            snapshot.diagnostics.push(SettingsDiagnostic {
+                severity: SettingsDiagnosticSeverity::Warning,
+                file: config_file_for_snap.clone(),
+                key: Some(keys::PROVIDER_CODEX_ENABLED.to_owned()),
+                message: "ignored invalid codex enabled value".to_owned(),
+            });
+            snapshot.diagnostics.push(SettingsDiagnostic {
+                severity: SettingsDiagnosticSeverity::AtNextStart,
+                file: config_file_for_snap.clone(),
+                key: Some(keys::PROVIDER_COPILOT_PERMISSIONS.to_owned()),
+                message: "changed outside Shaman; takes effect at the next start".to_owned(),
+            });
+            snapshot.diagnostics.push(SettingsDiagnostic {
+                severity: SettingsDiagnosticSeverity::AtNextStart,
+                file: config_file_for_snap,
+                key: Some("provider.opencode.permissions".to_owned()),
+                message: "changed outside Shaman; takes effect at the next start".to_owned(),
+            });
+        }),
+    );
+    settled(&mut rt);
+    let _ = asked(&mut replies);
+
+    on_providers(&mut rt, &mut replies);
+
+    // Rail item for Providers shows both the diagnostic dot and the 4 pinned keys count.
+    assert!(find(&rt, &nav_dot_key(SettingGroup::Providers)).is_some());
+    assert_eq!(text_of(&rt, &nav_count_key(SettingGroup::Providers)), "4");
+
+    // Left Providers list shows diagnostic indicator dots on affected Providers (Codex Warning, Copilot & OpenCode
+    // AtNextStart) and none on unaffected Providers (Claude).
+    let codex_id = ProviderId::new("codex");
+    let copilot_id = ProviderId::new("copilot");
+    let opencode_id = ProviderId::new("opencode");
+    let claude_id = ProviderId::new("claude");
+    assert!(find(&rt, &diag_dot_key(&codex_id)).is_some());
+    assert!(find(&rt, &diag_dot_key(&copilot_id)).is_some());
+    assert!(find(&rt, &diag_dot_key(&opencode_id)).is_some());
+    assert!(find(&rt, &diag_dot_key(&claude_id)).is_none());
+    assert_ne!(
+        element(&rt, &diag_dot_key(&codex_id)).fill,
+        element(&rt, &diag_dot_key(&opencode_id)).fill,
+        "Warning and AtNextStart diagnostic dots use distinct theme tones"
+    );
+
+    // Codex (selected by default): subdued enablement key beneath heading, pinned-to-default dot & Reset, Warning
+    // inline strip, and `i` metadata disclosure with Copy.
+    assert_eq!(
+        text_of(&rt, &enable_key_el(&codex_id)),
+        keys::PROVIDER_CODEX_ENABLED
+    );
+    assert!(find(&rt, &row_dot_key(keys::PROVIDER_CODEX_ENABLED)).is_some());
+    let reset_el = element(&rt, &enable_reset_key(&codex_id));
+    assert_eq!(reset_el.role, "button");
+    assert_eq!(reset_el.label.as_deref(), Some("Reset"));
+    let info_el = element(&rt, &row_info_key(keys::PROVIDER_CODEX_ENABLED));
+    assert_eq!(info_el.role, "button");
+    assert_eq!(info_el.label.as_deref(), Some("Details for Codex"));
+    assert!(
+        text_of(&rt, &row_diagnostic_key(keys::PROVIDER_CODEX_ENABLED, 0))
+            .contains("ignored invalid codex enabled value")
+    );
+    let tree = rt.accessibility_json();
+    let switch_node = a11y_node(&tree, ENABLE_KEY).expect("enablement switch in a11y tree");
+    let switch_desc = switch_node["description"].as_str().unwrap_or_default();
+    assert!(
+        switch_desc.contains("pinned")
+            && switch_desc.contains("ignored invalid codex enabled value"),
+        "enablement switch speaks pinned state and active diagnostic on focus: {switch_desc:?}"
+    );
+
+    // Bare `i` on the focused enablement switch toggles the metadata disclosure.
+    rt.update(|_, tx| tx.focus(ENABLE_KEY, true));
+    settled(&mut rt);
+    rt.key(KeyEvent {
+        key: Key::Text("i".to_owned()),
+        mods: BARE,
+    });
+    settled(&mut rt);
+    let codex_disc = text_of(&rt, &row_disclosure_key(keys::PROVIDER_CODEX_ENABLED));
+    assert!(
+        codex_disc.contains(keys::PROVIDER_CODEX_ENABLED),
+        "{codex_disc}"
+    );
+    assert!(codex_disc.contains("Pinned in "), "{codex_disc}");
+    assert!(codex_disc.contains("Default: Off"), "{codex_disc}");
+    assert!(
+        codex_disc.contains(&format!(
+            "Applies: {}",
+            SettingScope::Server.applies_words()
+        )),
+        "{codex_disc}"
+    );
+    assert!(codex_disc.contains("Sidekicks: "), "{codex_disc}");
+    let copy_el = element(&rt, &row_copy_key(keys::PROVIDER_CODEX_ENABLED));
+    assert_eq!(copy_el.role, "button");
+    assert_eq!(
+        copy_el.label.as_deref(),
+        Some("Copy provider.codex.enabled")
+    );
+    press(&mut rt, &row_copy_key(keys::PROVIDER_CODEX_ENABLED));
+    assert_eq!(
+        recorded.copied.borrow().clone(),
+        vec![keys::PROVIDER_CODEX_ENABLED.to_owned()]
+    );
+
+    // Clicking Codex enablement Reset sends ProviderCodexEnabled { value: None }, optimistically decrements rail
+    // count, and immediately updates the expanded disclosure's pin status to "Built-in default".
+    press(&mut rt, &enable_reset_key(&codex_id));
+    settled(&mut rt);
+    assert_eq!(
+        mutations(&asked(&mut replies))
+            .into_iter()
+            .map(|(_, m)| m)
+            .collect::<Vec<_>>(),
+        [SettingMutation::ProviderCodexEnabled { value: None }]
+    );
+    assert!(find(&rt, &enable_reset_key(&codex_id)).is_none());
+    assert_eq!(text_of(&rt, &nav_count_key(SettingGroup::Providers)), "3");
+    assert!(
+        text_of(&rt, &row_disclosure_key(keys::PROVIDER_CODEX_ENABLED))
+            .contains("Built-in default"),
+        "optimistic reset must not leave stale 'Pinned in …' in expanded disclosure"
+    );
+
+    // Copilot: Approval Posture pinned to built-in default (`auto`) still shows dot, Reset, AtNextStart inline strip,
+    // accessible radio description, and `i` + `⌘D`/`Ctrl+D` shortcuts.
+    select(&mut rt, "copilot");
+    assert!(find(&rt, &row_dot_key(keys::PROVIDER_COPILOT_PERMISSIONS)).is_some());
+    let copilot_reset = element(&rt, &setting_reset_key(keys::PROVIDER_COPILOT_PERMISSIONS));
+    assert_eq!(copilot_reset.role, "button");
+    assert_eq!(copilot_reset.label.as_deref(), Some("Reset"));
+    assert!(
+        text_of(
+            &rt,
+            &row_diagnostic_key(keys::PROVIDER_COPILOT_PERMISSIONS, 0)
+        )
+        .contains("takes effect at the next start")
+    );
+    let tree = rt.accessibility_json();
+    let radio_node = a11y_node(
+        &tree,
+        &setting_choice_key(keys::PROVIDER_COPILOT_PERMISSIONS, 1),
+    )
+    .expect("posture radio in a11y tree");
+    let radio_desc = radio_node["description"].as_str().unwrap_or_default();
+    assert!(
+        radio_desc.contains("pinned") && radio_desc.contains("takes effect at the next start"),
+        "posture radio speaks pinned state and active diagnostic on focus: {radio_desc:?}"
+    );
+    rt.update(|_, tx| {
+        tx.focus(
+            setting_choice_key(keys::PROVIDER_COPILOT_PERMISSIONS, 1),
+            true,
+        )
+    });
+    settled(&mut rt);
+    rt.key(KeyEvent {
+        key: Key::Text("i".to_owned()),
+        mods: BARE,
+    });
+    settled(&mut rt);
+    assert!(
+        text_of(&rt, &row_disclosure_key(keys::PROVIDER_COPILOT_PERMISSIONS))
+            .contains(keys::PROVIDER_COPILOT_PERMISSIONS)
+    );
+    let primary_d = Mods {
+        cmd: rt.state.platform == crate::platform::Platform::Mac,
+        ctrl: rt.state.platform != crate::platform::Platform::Mac,
+        ..BARE
+    };
+    rt.key(KeyEvent {
+        key: Key::Text("d".to_owned()),
+        mods: primary_d,
+    });
+    settled(&mut rt);
+    assert_eq!(
+        mutations(&asked(&mut replies))
+            .into_iter()
+            .map(|(_, m)| m)
+            .collect::<Vec<_>>(),
+        [SettingMutation::ProviderCopilotPermissions { value: None }]
+    );
+    assert_eq!(text_of(&rt, &nav_count_key(SettingGroup::Providers)), "2");
+
+    // OpenCode (ACP): subdued enablement key, pinned-to-default enablement Reset, pinned-to-default posture Reset,
+    // inline posture diagnostic, and `i` metadata disclosure on both enablement and permissions.
+    select(&mut rt, "opencode");
+    assert_eq!(
+        text_of(&rt, &enable_key_el(&opencode_id)),
+        "provider.opencode.enabled"
+    );
+    assert!(find(&rt, &row_dot_key("provider.opencode.enabled")).is_some());
+    assert!(find(&rt, &enable_reset_key(&opencode_id)).is_some());
+    assert!(find(&rt, &row_dot_key("provider.opencode.permissions")).is_some());
+    assert!(
+        find(
+            &rt,
+            &setting_reset_key(AcpProviderSetting::Permissions.name())
+        )
+        .is_some()
+    );
+    assert!(
+        text_of(&rt, &row_diagnostic_key("provider.opencode.permissions", 0))
+            .contains("takes effect at the next start")
+    );
+
+    press(&mut rt, &row_info_key("provider.opencode.enabled"));
+    settled(&mut rt);
+    let acp_enable_disc = text_of(&rt, &row_disclosure_key("provider.opencode.enabled"));
+    assert!(
+        acp_enable_disc.contains("provider.opencode.enabled"),
+        "{acp_enable_disc}"
+    );
+    assert!(acp_enable_disc.contains("Default: On"), "{acp_enable_disc}");
+
+    press_in_detail(&mut rt, "settings-info-provider.opencode.permissions");
+    settled(&mut rt);
+    let acp_perm_disc = text_of(&rt, &row_disclosure_key("provider.opencode.permissions"));
+    assert!(
+        acp_perm_disc.contains("provider.opencode.permissions"),
+        "{acp_perm_disc}"
+    );
+    assert!(acp_perm_disc.contains("Default: Ask"), "{acp_perm_disc}");
+    assert!(
+        acp_perm_disc.contains("Sidekicks: read only"),
+        "{acp_perm_disc}"
+    );
+
+    // Resetting OpenCode enablement sends ProviderAcp { Enabled(None) } and decrements rail count.
+    rt.update(|_, tx| tx.scroll_into_view_in(DETAIL_KEY, enable_reset_key(&opencode_id)));
+    settled(&mut rt);
+    press(&mut rt, &enable_reset_key(&opencode_id));
+    settled(&mut rt);
+    assert_eq!(
+        mutations(&asked(&mut replies))
+            .into_iter()
+            .map(|(_, m)| m)
+            .collect::<Vec<_>>(),
+        [SettingMutation::ProviderAcp {
+            provider: opencode_id,
+            pin: AcpProviderPin::Enabled(None),
+        }]
+    );
+    assert_eq!(text_of(&rt, &nav_count_key(SettingGroup::Providers)), "1");
+}
+
+#[test]
+fn other_provider_settings_use_shared_setting_row_without_fixed_only_filter() {
+    use shaman_protocol::{
+        ReasoningSummaryDetail, SettingScope, SettingsDiagnostic, SettingsDiagnosticSeverity,
+        settings::{SettingChoice, SettingDescriptor, SettingValues, SidekickAccess, keys},
+    };
+
+    fn spell_open_test(_: &EffectiveSettings) -> String {
+        "custom-42".to_owned()
+    }
+    fn open_named_mutation() -> SettingMutation {
+        SettingMutation::ProviderCodexReasoningSummary {
+            value: Some(ReasoningSummaryDetail::Auto),
+        }
+    }
+
+    static OPEN_NAMED: &[SettingChoice] = &[SettingChoice {
+        value: "auto",
+        plain: None,
+        build_mutation: open_named_mutation,
+    }];
+    static SYNTHETIC_SCHEMA: &[SettingDescriptor] = &[SettingDescriptor {
+        key: "provider.codex.testOpen",
+        label: "Open provider setting",
+        description: "Synthetic open provider setting proving no Fixed-only filter exists",
+        group: SettingGroup::Providers,
+        scope: SettingScope::Server,
+        sidekick: SidekickAccess::ReadAndChange,
+        values: SettingValues::Open {
+            named: OPEN_NAMED,
+            accepts: "a custom value",
+            spell: spell_open_test,
+            chosen_at: None,
+        },
+        reset: SettingMutation::ProviderCodexReasoningSummary { value: None },
+    }];
+
+    // 1. Default SCHEMA: Codex's `provider.codex.reasoningSummary` renders through the shared `setting_row`.
+    let (mut rt, mut replies) = attached();
+    let config_file = absolute_root().join("shaman.jsonc");
+    land(
+        &mut rt,
+        settings_snapshot_as(move |snapshot| {
+            fixtures::provider_settings_snapshot(snapshot);
+            snapshot.diagnostics.push(SettingsDiagnostic {
+                severity: SettingsDiagnosticSeverity::Warning,
+                file: config_file,
+                key: Some(keys::PROVIDER_CODEX_REASONING_SUMMARY.to_owned()),
+                message: "ignored unknown reasoning summary".to_owned(),
+            });
+        }),
+    );
+    settled(&mut rt);
+    let _ = asked(&mut replies);
+
+    on_providers(&mut rt, &mut replies);
+    select(&mut rt, "codex");
+
+    assert!(
+        find(
+            &rt,
+            &setting_row_key(keys::PROVIDER_CODEX_REASONING_SUMMARY)
+        )
+        .is_some()
+    );
+    assert!(find(&rt, &row_dot_key(keys::PROVIDER_CODEX_REASONING_SUMMARY)).is_some());
+    assert!(find(&rt, &row_reset_key(keys::PROVIDER_CODEX_REASONING_SUMMARY)).is_some());
+    assert!(
+        find(
+            &rt,
+            &row_segment_key(keys::PROVIDER_CODEX_REASONING_SUMMARY, 0)
+        )
+        .is_some()
+    );
+    assert!(
+        text_of(
+            &rt,
+            &row_diagnostic_key(keys::PROVIDER_CODEX_REASONING_SUMMARY, 0)
+        )
+        .contains("ignored unknown reasoning summary")
+    );
+    press_in_detail(&mut rt, "settings-info-provider.codex.reasoningSummary");
+    settled(&mut rt);
+    assert!(
+        text_of(
+            &rt,
+            &row_disclosure_key(keys::PROVIDER_CODEX_REASONING_SUMMARY)
+        )
+        .contains(keys::PROVIDER_CODEX_REASONING_SUMMARY)
+    );
+
+    // 2. Synthetic Open Provider Setting in `window.settings.schema`: renders through `setting_row` with its spelled
+    // custom badge, pinned Reset, inline diagnostic, and `i` metadata disclosure (zero Fixed-only filter).
+    let open_key = "provider.codex.testOpen";
+    let config_file = absolute_root().join("shaman.jsonc");
+    rt.update(|window, _| window.settings.set_schema(SYNTHETIC_SCHEMA));
+    land(
+        &mut rt,
+        settings_snapshot_as(move |snapshot| {
+            fixtures::provider_settings_snapshot(snapshot);
+            snapshot
+                .pinned
+                .insert(open_key.to_owned(), config_file.clone());
+            snapshot.diagnostics.push(SettingsDiagnostic {
+                severity: SettingsDiagnosticSeverity::AtNextStart,
+                file: config_file,
+                key: Some(open_key.to_owned()),
+                message: "changed outside Shaman; takes effect at the next start".to_owned(),
+            });
+        }),
+    );
+    settled(&mut rt);
+    let _ = asked(&mut replies);
+    on_providers(&mut rt, &mut replies);
+    select(&mut rt, "codex");
+
+    assert!(find(&rt, &setting_row_key(open_key)).is_some());
+    assert_eq!(
+        text_of(&rt, &row_custom_badge_key(open_key)),
+        "custom-42 · from config"
+    );
+    assert!(find(&rt, &row_dot_key(open_key)).is_some());
+    assert!(find(&rt, &row_reset_key(open_key)).is_some());
+    assert!(
+        text_of(&rt, &row_diagnostic_key(open_key, 0)).contains("takes effect at the next start")
+    );
+    press_in_detail(&mut rt, "settings-info-provider.codex.testOpen");
+    settled(&mut rt);
+    assert!(text_of(&rt, &row_disclosure_key(open_key)).contains(open_key));
+}
+
+#[test]
+fn check_for_updates_reports_post_read_summary_in_footer_live_region_and_waits_for_owed_read() {
+    let (mut rt, mut replies) = attached();
+    on_providers(&mut rt, &mut replies);
+
+    // 1. Fresh check where OpenCode has an update available.
+    press(&mut rt, CHECK_UPDATES_KEY);
+    let check_id = match providers_requests(&asked(&mut replies)).as_slice() {
+        [ProvidersRequest::CheckForUpdates { request_id }] => *request_id,
+        other => panic!("expected CheckForUpdates: {other:?}"),
+    };
+    hand_own(
+        &mut rt,
+        OwnAnswer::Providers(ProvidersAnswer::UpdatesChecked {
+            request_id: check_id,
+            result: Ok(CatalogRead::Fresh),
+        }),
+    );
+    assert!(
+        find(&rt, FOOT_NOTICE_KEY).is_none(),
+        "fresh summary waits until the post-check inventory read completes"
+    );
+    let read_id = read_asked(&mut replies);
+    hand_own(
+        &mut rt,
+        OwnAnswer::Providers(ProvidersAnswer::Read {
+            request_id: read_id,
+            result: Ok(fixtures::provider_inventory()),
+        }),
+    );
+    settled(&mut rt);
+    assert_eq!(
+        text_of(&rt, FOOT_NOTICE_KEY),
+        "Updates available: OpenCode v1.5.0."
+    );
+    let tree = rt.accessibility_json();
+    let notice = a11y_node(&tree, FOOT_NOTICE_KEY).expect("footer notice in a11y tree");
+    assert_eq!(notice["role"], "status");
+    assert!(
+        a11y_states(notice).contains(&"live-polite"),
+        "footer summary is announced politely via its live region: {:?}",
+        a11y_states(notice)
+    );
+
+    // 2. Fresh check where every installed provider is up to date, with an earlier Read already in flight so the
+    // summary waits for the owed post-check Read rather than reading the stale pre-check Read.
+    rt.update(|window, _| window.read_providers());
+    let pre_check_read = read_asked(&mut replies);
+
+    press(&mut rt, CHECK_UPDATES_KEY);
+    let check_id = match providers_requests(&asked(&mut replies)).as_slice() {
+        [ProvidersRequest::CheckForUpdates { request_id }] => *request_id,
+        other => panic!("expected CheckForUpdates: {other:?}"),
+    };
+    hand_own(
+        &mut rt,
+        OwnAnswer::Providers(ProvidersAnswer::UpdatesChecked {
+            request_id: check_id,
+            result: Ok(CatalogRead::Fresh),
+        }),
+    );
+    assert!(
+        providers_requests(&asked(&mut replies)).is_empty(),
+        "post-check read is owed behind the in-flight pre-check read"
+    );
+
+    // Pre-check read lands with old update_available -> must NOT post the summary yet!
+    hand_own(
+        &mut rt,
+        OwnAnswer::Providers(ProvidersAnswer::Read {
+            request_id: pre_check_read,
+            result: Ok(fixtures::provider_inventory()),
+        }),
+    );
+    assert!(
+        find(&rt, FOOT_NOTICE_KEY).is_none(),
+        "must not summarize from the pre-check inventory read"
+    );
+    let post_check_read = read_asked(&mut replies);
+
+    // Post-check read lands with all providers up to date -> posts "Every installed provider is up to date."
+    let mut up_to_date = fixtures::provider_inventory();
+    for entry in &mut up_to_date.providers {
+        if let Some(install) = entry.registry.as_mut() {
+            install.update_available = None;
+        }
+    }
+    hand_own(
+        &mut rt,
+        OwnAnswer::Providers(ProvidersAnswer::Read {
+            request_id: post_check_read,
+            result: Ok(up_to_date.clone()),
+        }),
+    );
+    settled(&mut rt);
+    assert_eq!(
+        text_of(&rt, FOOT_NOTICE_KEY),
+        "Every installed provider is up to date."
+    );
+
+    // 3. Starting "Re-check availability" while a post-check inventory read is in flight must not discard the pending
+    // update summary, and a succeeding recheck must not clear the posted update summary.
+    press(&mut rt, CHECK_UPDATES_KEY);
+    let check_id = match providers_requests(&asked(&mut replies)).as_slice() {
+        [ProvidersRequest::CheckForUpdates { request_id }] => *request_id,
+        other => panic!("expected CheckForUpdates: {other:?}"),
+    };
+    hand_own(
+        &mut rt,
+        OwnAnswer::Providers(ProvidersAnswer::UpdatesChecked {
+            request_id: check_id,
+            result: Ok(CatalogRead::Fresh),
+        }),
+    );
+    let summary_read = read_asked(&mut replies);
+
+    press(&mut rt, RECHECK_ALL_KEY);
+    let recheck_id = match providers_requests(&asked(&mut replies)).as_slice() {
+        [ProvidersRequest::RecheckAvailability { request_id }] => *request_id,
+        other => panic!("expected RecheckAvailability: {other:?}"),
+    };
+    hand_own(
+        &mut rt,
+        OwnAnswer::Providers(ProvidersAnswer::Read {
+            request_id: summary_read,
+            result: Ok(fixtures::provider_inventory()),
+        }),
+    );
+    settled(&mut rt);
+    assert_eq!(
+        text_of(&rt, FOOT_NOTICE_KEY),
+        "Updates available: OpenCode v1.5.0."
+    );
+    hand_own(
+        &mut rt,
+        OwnAnswer::Providers(ProvidersAnswer::AvailabilityRechecked {
+            request_id: recheck_id,
+            result: Ok(()),
+        }),
+    );
+    let _ = read_asked(&mut replies);
+    settled(&mut rt);
+    assert_eq!(
+        text_of(&rt, FOOT_NOTICE_KEY),
+        "Updates available: OpenCode v1.5.0.",
+        "a succeeding availability recheck preserves the update check summary"
+    );
+}
+
+#[test]
+fn native_providers_show_immediately_before_initial_inventory_loads_and_on_initial_failure() {
+    let mut rt = Opening::new().open().rt;
+    let mut replies = running(&mut rt);
+    land(
+        &mut rt,
+        settings_snapshot_as(|snapshot| {
+            snapshot.settings.provider.codex.enabled = true;
+            snapshot.settings.provider.copilot.enabled = false;
+            snapshot.settings.provider.claude.enabled = true;
+        }),
+    );
+    settled(&mut rt);
+    let _ = asked(&mut replies);
+
+    rt.update(|window, tx| window.open_settings(tx));
+    rt.frame(0.0);
+    press(&mut rt, &nav_key(SettingGroup::Providers));
+    settled(&mut rt);
+    let initial_read = read_asked(&mut replies);
+
+    // 1. Initial read in flight (`inventory: None`): Native Providers appear immediately under Configured providers
+    // beside the quiet inline `"Reading providers…"` indicator.
+    for id in ["codex", "copilot", "claude"] {
+        assert!(
+            find(&rt, &row_key(&ProviderId::new(id))).is_some(),
+            "native provider {id} is visible before initial inventory arrives"
+        );
+    }
+    assert_eq!(text_of(&rt, LOADING_INLINE_KEY), "Reading providers…");
+    // Enabled Native provider (Codex) shows "Checking availability…", NEVER "Off".
+    let codex_avail = text_of(&rt, AVAILABILITY_KEY);
+    assert!(
+        codex_avail.contains("Checking availability…") && !codex_avail.contains("Off"),
+        "enabled native provider while loading must read checking, not off: {codex_avail:?}"
+    );
+    // Disabled Native provider (Copilot) honestly shows "Off, so Shaman leaves it alone".
+    select(&mut rt, "copilot");
+    assert!(text_of(&rt, AVAILABILITY_KEY).contains("Off, so Shaman leaves it alone"));
+
+    // Toggling a Native Provider works even before initial inventory lands.
+    press(&mut rt, ENABLE_KEY);
+    assert_eq!(
+        mutations(&asked(&mut replies))
+            .into_iter()
+            .map(|(_, m)| m)
+            .collect::<Vec<_>>(),
+        [SettingMutation::ProviderCopilotEnabled { value: Some(true) }]
+    );
+
+    // 2. Initial read fails: Native Providers remain visible, enabled ones show "Couldn't check availability" (never
+    // "Off"), and the quiet inline strip shows the failure message + "Try again".
+    select(&mut rt, "codex");
+    hand_own(
+        &mut rt,
+        OwnAnswer::Providers(ProvidersAnswer::Read {
+            request_id: initial_read,
+            result: Err(ProviderFailure {
+                kind: None,
+                message: crate::run::own::NOT_ANSWERING.to_owned(),
+            }),
+        }),
+    );
+    settled(&mut rt);
+    for id in ["codex", "copilot", "claude"] {
+        assert!(find(&rt, &row_key(&ProviderId::new(id))).is_some());
+    }
+    let failed_avail = text_of(&rt, AVAILABILITY_KEY);
+    assert!(
+        failed_avail.contains("Couldn't check availability") && !failed_avail.contains("Off"),
+        "enabled native provider after failed initial read must read failed, not off: {failed_avail:?}"
+    );
+    assert!(text_of(&rt, LOADING_INLINE_KEY).contains("Couldn't read providers."));
+    let retry_el = element(&rt, LIST_RETRY_KEY);
+    assert_eq!(retry_el.role, "button");
+    assert_eq!(retry_el.label.as_deref(), Some("Try again"));
+
+    // 3. Pressing "Try again" returns to "Checking availability…" + "Reading providers…", then lands ACP providers.
+    press(&mut rt, LIST_RETRY_KEY);
+    settled(&mut rt);
+    let retry_read = read_asked(&mut replies);
+    assert!(text_of(&rt, AVAILABILITY_KEY).contains("Checking availability…"));
+    assert_eq!(text_of(&rt, LOADING_INLINE_KEY), "Reading providers…");
+
+    hand_own(
+        &mut rt,
+        OwnAnswer::Providers(ProvidersAnswer::Read {
+            request_id: retry_read,
+            result: Ok(fixtures::provider_inventory()),
+        }),
+    );
+    settled(&mut rt);
+    assert!(find(&rt, LOADING_INLINE_KEY).is_none());
+    assert!(find(&rt, &row_key(&ProviderId::new("opencode"))).is_some());
+}
+
+#[test]
+fn providers_diagnostics_and_loading_scenes_render_expected_states() {
+    let mut rt = Opening::new().open().rt;
+
+    pose(&mut rt, "settings-providers-diagnostics");
+    settled(&mut rt);
+    let codex = ProviderId::new("codex");
+    let opencode = ProviderId::new("opencode");
+    assert!(find(&rt, &diag_dot_key(&codex)).is_some());
+    assert!(find(&rt, &diag_dot_key(&opencode)).is_some());
+    assert_eq!(
+        text_of(&rt, &enable_key_el(&codex)),
+        shaman_protocol::settings::keys::PROVIDER_CODEX_ENABLED
+    );
+    assert!(find(&rt, &enable_reset_key(&codex)).is_some());
+    assert!(
+        find(
+            &rt,
+            &row_diagnostic_key(shaman_protocol::settings::keys::PROVIDER_CODEX_ENABLED, 0)
+        )
+        .is_some()
+    );
+    assert!(find(&rt, &nav_dot_key(SettingGroup::Providers)).is_some());
+
+    pose(&mut rt, "settings-providers-loading");
+    settled(&mut rt);
+    assert!(find(&rt, &row_key(&codex)).is_some());
+    assert!(find(&rt, &row_key(&ProviderId::new("copilot"))).is_some());
+    assert!(find(&rt, &row_key(&ProviderId::new("claude"))).is_some());
+    assert_eq!(text_of(&rt, LOADING_INLINE_KEY), "Reading providers…");
+    let loading_avail = text_of(&rt, AVAILABILITY_KEY);
+    assert!(
+        loading_avail.contains("Checking availability…") && !loading_avail.contains("Off"),
+        "{loading_avail:?}"
     );
 }

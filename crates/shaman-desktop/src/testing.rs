@@ -262,6 +262,15 @@ pub(crate) fn settings_as(edit: impl FnOnce(&mut EffectiveSettings)) -> StartEve
     server(crate::fixtures::settings_pushed(edit))
 }
 
+/// A full SettingsSnapshot (values, pinned Config Document map, diagnostics) pushed by the Server.
+pub(crate) fn settings_snapshot_as(
+    edit: impl FnOnce(&mut shaman_protocol::SettingsSnapshot),
+) -> StartEvent {
+    let mut snapshot = shaman_protocol::SettingsSnapshot::default();
+    edit(&mut snapshot);
+    server(ManagedEvent::SettingsSnapshot(snapshot))
+}
+
 /// Where an element stands, in points: its leading and top edges, its width and its height.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub(crate) struct Rect {
@@ -285,6 +294,27 @@ impl Rect {
 pub(crate) fn rect(rt: &Runtime<Window>, key: &str) -> Rect {
     let [x, y, w, h] = element(rt, key).rect;
     Rect { x, y, w, h }
+}
+
+/// Finds a node in Rune's JSON accessibility tree by its element key.
+pub(crate) fn a11y_node<'a>(
+    tree: &'a serde_json::Value,
+    key: &str,
+) -> Option<&'a serde_json::Value> {
+    if tree.get("key").and_then(|v| v.as_str()) == Some(key) {
+        return Some(tree);
+    }
+    tree.get("children")
+        .and_then(|v| v.as_array())
+        .and_then(|children| children.iter().find_map(|child| a11y_node(child, key)))
+}
+
+/// Lists the string accessibility states reported on `node`.
+pub(crate) fn a11y_states(node: &serde_json::Value) -> Vec<&str> {
+    node.get("states")
+        .and_then(|v| v.as_array())
+        .map(|items| items.iter().filter_map(|v| v.as_str()).collect())
+        .unwrap_or_default()
 }
 
 /// A directory that is absolute on the platform the tests run on, whichever platform's app a test places in it:

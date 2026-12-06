@@ -22,6 +22,7 @@
 //! ([`Window::run_providers_command`]): turning the Provider in focus on or off, the two checks, opening either
 //! subview and stepping back out of it, and what each subview's buttons do.
 
+use std::borrow::Cow;
 use std::collections::HashMap;
 
 use rune::{
@@ -29,19 +30,30 @@ use rune::{
     row, text,
 };
 use rune_kit::{Badge, BadgeVariant, Button, ButtonVariant, ControlSize, Kit, Spinner, Switch};
+use shaman_client_model::chord::Chord;
+use shaman_client_model::client::ClientModel;
 use shaman_client_model::commands::SemanticCommandId;
-use shaman_client_model::provider_management::{
-    self, AvailabilityTone, ProviderGroup, ProvidersListed,
+use shaman_client_model::provider_management::{self, AvailabilityTone, ProviderGroup};
+use shaman_client_model::settings::{
+    diagnostics_for_keys, format_diagnostic, highest_diagnostic_severity,
 };
 use shaman_client_runtime::RuntimeRequest;
 use shaman_protocol::{
-    AcpPermissions, EffectiveSettings, ProviderId, ProviderInventory, ProviderInventoryEntry,
-    ProviderKind, ProviderSource, SettingMutation,
-    settings::{AcpProviderSetting, SettingDescriptor, SettingGroup, SettingValues},
+    AcpPermissions, EffectiveSettings, ProviderCatalogStatus, ProviderId, ProviderInventory,
+    ProviderInventoryEntry, ProviderKind, ProviderSource, SettingMutation,
+    SettingsDiagnosticSeverity, WorkspacePaths,
+    settings::{
+        AcpProviderSetting, SettingDescriptor, SettingGroup, SettingValues, provider_enablement,
+    },
 };
 
-use super::{FOOTER_HEIGHT, HEADER_HEIGHT, SAVE_FAILED_MESSAGE, choice_words};
-use crate::chords::{ListStep, list_step};
+use super::{
+    DETAILS_TOGGLE_CHORD, FOOTER_HEIGHT, HEADER_HEIGHT, INFO_ICON, MetadataDisclosure, RowContext,
+    RowPlacement, SAVE_FAILED_MESSAGE, choice_words, default_value_words, diagnostic_strip,
+    join_accessible_description, local_workspace_paths, metadata_disclosure,
+    metadata_disclosure_block, row_dot_key, row_info_key, setting_row,
+};
+use crate::chords::{ListStep, list_step, matches as matches_chord};
 use crate::composer::bare;
 use crate::icons;
 use crate::run::Ask;
@@ -86,7 +98,7 @@ pub(crate) const PROVIDERS_KEY: &str = "settings-providers";
 pub(crate) const LIST_PANE_KEY: &str = "settings-providers-list-pane";
 pub(crate) const LIST_KEY: &str = "settings-providers-list";
 pub(crate) const LIST_ROWS_KEY: &str = "settings-providers-rows";
-pub(crate) const LIST_STATUS_KEY: &str = "settings-providers-status";
+pub(crate) const LOADING_INLINE_KEY: &str = "providers-loading-inline";
 pub(crate) const LIST_RETRY_KEY: &str = "settings-providers-retry";
 pub(crate) const BROWSE_KEY: &str = "settings-providers-browse";
 pub(crate) const ADD_MANUAL_KEY: &str = "settings-providers-add-manual";
@@ -138,6 +150,21 @@ pub(crate) fn dot_key(provider: &ProviderId) -> String {
     format!("settings-provider-dot-{provider}")
 }
 
+/// Element key of a Provider row's Config Document diagnostic indicator dot.
+pub(crate) fn diag_dot_key(provider: &ProviderId) -> String {
+    format!("providers-row-diag-{provider}")
+}
+
+/// Element key of a Provider's enablement "Reset" button.
+pub(crate) fn enable_reset_key(provider: &ProviderId) -> String {
+    format!("providers-enable-reset-{provider}")
+}
+
+/// Element key of the subdued enablement Config Document key beneath a Provider heading.
+pub(crate) fn enable_key_el(provider: &ProviderId) -> String {
+    format!("providers-enable-key-{provider}")
+}
+
 /// Element key of one choice of a Provider Setting: `setting` names the Setting the choices are of.
 pub(crate) fn setting_choice_key(setting: &str, choice_index: usize) -> String {
     format!("settings-provider-choice-{setting}-{choice_index}")
@@ -177,10 +204,22 @@ impl ProvidersSubview {
 }
 
 /// A Provider Setting change awaiting the Server's answer, shown in the meantime.
+///
+/// `Some(value)` pins the Setting to `value`; `None` resets (unpins) it so its built-in or source default resumes.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 enum PendingChange {
-    Enabled(bool),
-    Permissions(AcpPermissions),
+    Enabled(Option<bool>),
+    Permissions(Option<AcpPermissions>),
+}
+
+/// Tracks the post-check inventory read that `"Check for updates"` triggers so the summary message reflects the
+/// refreshed inventory rather than the stale one that preceded the check.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum PendingUpdatesSummary {
+    /// Another inventory read was already in flight when `UpdatesChecked` arrived; wait for the owed follow-up read.
+    AwaitingOwedRead { stale: bool },
+    /// The follow-up inventory read (`request_id`) is in flight; report the summary once it succeeds.
+    ForRead { request_id: u64, stale: bool },
 }
 
 /// Which of a Provider's Settings a change in flight is of, so a change of one leaves another's in flight alone.
@@ -195,6 +234,22 @@ impl PendingChange {
         match self {
             Self::Enabled(_) => PendingSetting::Enabled,
             Self::Permissions(_) => PendingSetting::Permissions,
+        }
+    }
+
+    /// Config Document key governed by this pending change for `provider`.
+    fn config_key(self, provider: &ProviderId) -> String {
+        match self {
+            Self::Enabled(_) => format!("provider.{provider}.enabled"),
+            Self::Permissions(_) => AcpProviderSetting::Permissions.key(provider),
+        }
+    }
+
+    /// Whether this pending change pins a value (`true`) rather than resetting/unpinning it (`false`).
+    fn is_pin(self) -> bool {
+        match self {
+            Self::Enabled(target) => target.is_some(),
+            Self::Permissions(target) => target.is_some(),
         }
     }
 }
@@ -233,6 +288,7 @@ pub(crate) struct ProvidersView {
     selected: Option<ProviderId>,
     pub(crate) subview: ProvidersSubview,
     checking_updates: Option<u64>,
+    pending_updates_summary: Option<PendingUpdatesSummary>,
     pub(crate) rechecking: Option<u64>,
     pub(crate) foot_notice: Option<FootNotice>,
     /// Updates asked from a Provider's detail: each reads the ACP Registry's catalog first, and asks the reader's word
@@ -264,6 +320,7 @@ impl Default for ProvidersView {
             selected: None,
             subview: ProvidersSubview::Detail,
             checking_updates: None,
+            pending_updates_summary: None,
             rechecking: None,
             foot_notice: None,
             updates: provider_management::DetailsUpdates::default(),
@@ -298,14 +355,19 @@ impl ProvidersView {
         Some(providers_ask(ProvidersRequest::Read { request_id }))
     }
 
-    /// The Provider the detail shows: the one chosen, else the first listed.
-    pub(crate) fn selected_entry(&self) -> Option<&ProviderInventoryEntry> {
-        let inventory = self.inventory.as_ref()?;
-        let listed = provider_management::listed(inventory);
+    /// The Provider the detail shows: the one chosen, else the first listed (falling back to Native Providers before
+    /// the initial inventory read arrives).
+    pub(crate) fn selected_entry(&self) -> Option<Cow<'_, ProviderInventoryEntry>> {
+        let listed = provider_management::listed_with_natives(self.inventory.as_ref());
         self.selected
             .as_ref()
-            .and_then(|selected| listed.in_order().find(|entry| entry.id == *selected))
-            .or_else(|| listed.in_order().next())
+            .and_then(|selected| {
+                listed
+                    .iter()
+                    .find(|(entry, _)| entry.id == *selected)
+                    .map(|(entry, _)| entry.clone())
+            })
+            .or_else(|| listed.into_iter().next().map(|(entry, _)| entry))
     }
 
     /// Forgets what is open as the sheet shuts or opens: the subview, the manual form and every secret it held, and
@@ -315,6 +377,7 @@ impl ProvidersView {
         self.reading = None;
         self.read_owed = false;
         self.checking_updates = None;
+        self.pending_updates_summary = None;
         self.rechecking = None;
         self.updates.clear();
         self.foot_notice = None;
@@ -343,6 +406,17 @@ impl ProvidersView {
     #[cfg(any(debug_assertions, test))]
     pub(crate) fn pose(&mut self, inventory: ProviderInventory, selected: Option<&str>) {
         self.inventory = Some(inventory);
+        self.read_failure = None;
+        self.selected = selected.map(ProviderId::new);
+    }
+
+    /// Poses the Providers tab before the initial inventory read has landed (`inventory: None`), showing Native
+    /// fallback rows beside the quiet inline loading indicator.
+    #[cfg(any(debug_assertions, test))]
+    pub(crate) fn pose_loading(&mut self, selected: Option<&str>) {
+        self.inventory = None;
+        self.reading = None;
+        self.read_failure = None;
         self.selected = selected.map(ProviderId::new);
     }
 
@@ -393,6 +467,108 @@ impl ProvidersView {
         true
     }
 
+    /// Drops any optimistic pending Provider enablement or ACP permissions edit whose target value and pin status now
+    /// match the authoritative `settings` snapshot and `is_pinned` predicate.
+    pub(crate) fn reconcile_settings(
+        &mut self,
+        settings: &EffectiveSettings,
+        is_pinned: &impl Fn(&str) -> bool,
+    ) {
+        let listed: Vec<ProviderInventoryEntry> =
+            provider_management::listed_with_natives(self.inventory.as_ref())
+                .into_iter()
+                .map(|(entry, _)| entry.into_owned())
+                .collect();
+        self.pending.retain(|(provider, _), (_, change)| {
+            let settled = match change {
+                PendingChange::Enabled(target) => {
+                    let entry = listed.iter().find(|entry| entry.id == *provider);
+                    let key = entry.map_or_else(
+                        || format!("provider.{provider}.enabled"),
+                        provider_management::enablement_key,
+                    );
+                    match (target, entry) {
+                        (Some(on), Some(entry)) => {
+                            provider_management::enabled_in(entry, settings) == *on
+                                && is_pinned(&key)
+                        }
+                        (None, Some(entry)) => {
+                            provider_management::enabled_in(entry, settings)
+                                == default_enabled(entry)
+                                && !is_pinned(&key)
+                        }
+                        _ => false,
+                    }
+                }
+                PendingChange::Permissions(target) => {
+                    let key = AcpProviderSetting::Permissions.key(provider);
+                    match target {
+                        Some(permissions) => {
+                            settings.acp_permissions(provider) == *permissions && is_pinned(&key)
+                        }
+                        None => {
+                            settings.acp_permissions(provider) == AcpPermissions::default()
+                                && !is_pinned(&key)
+                        }
+                    }
+                }
+            };
+            !settled
+        });
+    }
+
+    /// Optimistic pin override for `key` from an in-flight Provider enablement or ACP permissions edit, if any.
+    pub(crate) fn pending_pin_override(&self, key: &str) -> Option<bool> {
+        self.pending
+            .iter()
+            .find_map(|((provider, _), (_, change))| {
+                (change.config_key(provider) == key).then_some(change.is_pin())
+            })
+    }
+
+    /// Config Document keys optimistically pinned by an in-flight Provider enablement or ACP permissions edit.
+    pub(crate) fn pending_pinned_keys(&self) -> Vec<String> {
+        self.pending
+            .iter()
+            .filter(|(_, (_, change))| change.is_pin())
+            .map(|((provider, _), (_, change))| change.config_key(provider))
+            .collect()
+    }
+
+    /// Whether `entry`'s enablement is pinned in a Config Document, reconciled with any optimistic in-flight edit
+    /// (including when pinned to its own default).
+    pub(crate) fn is_enablement_pinned(
+        &self,
+        entry: &ProviderInventoryEntry,
+        model: &ClientModel,
+    ) -> bool {
+        match self
+            .pending
+            .get(&(entry.id.clone(), PendingSetting::Enabled))
+        {
+            Some((_, PendingChange::Enabled(Some(_)))) => true,
+            Some((_, PendingChange::Enabled(None))) => false,
+            _ => model.is_pinned(&provider_management::enablement_key(entry)),
+        }
+    }
+
+    /// Whether an ACP Provider's Approval Posture (`provider.<id>.permissions`) is pinned in a Config Document,
+    /// reconciled with any optimistic in-flight edit (including when pinned to `ask`).
+    pub(crate) fn is_acp_permissions_pinned(
+        &self,
+        provider: &ProviderId,
+        model: &ClientModel,
+    ) -> bool {
+        match self
+            .pending
+            .get(&(provider.clone(), PendingSetting::Permissions))
+        {
+            Some((_, PendingChange::Permissions(Some(_)))) => true,
+            Some((_, PendingChange::Permissions(None))) => false,
+            _ => model.is_pinned(&AcpProviderSetting::Permissions.key(provider)),
+        }
+    }
+
     /// Whether `entry` is on as shown now: a change in flight, else the Settings, else the inventory.
     pub(crate) fn shown_enabled(
         &self,
@@ -403,7 +579,8 @@ impl ProvidersView {
             .pending
             .get(&(entry.id.clone(), PendingSetting::Enabled))
         {
-            Some((_, PendingChange::Enabled(on))) => *on,
+            Some((_, PendingChange::Enabled(Some(on)))) => *on,
+            Some((_, PendingChange::Enabled(None))) => default_enabled(entry),
             _ => provider_management::enabled_in(entry, settings),
         }
     }
@@ -418,22 +595,38 @@ impl ProvidersView {
             .pending
             .get(&(provider.clone(), PendingSetting::Permissions))
         {
-            Some((_, PendingChange::Permissions(permissions))) => *permissions,
+            Some((_, PendingChange::Permissions(Some(permissions)))) => *permissions,
+            Some((_, PendingChange::Permissions(None))) => AcpPermissions::default(),
             _ => settings.acp_permissions(provider),
         }
     }
 
-    /// How `entry`'s Availability reads as shown now.
+    /// How `entry`'s Availability reads as shown now. While initial inventory has not yet arrived
+    /// (`self.inventory.is_none()`), enabled Native fallback entries render as checking (`"Checking availability…"`)
+    /// while loading or failed (`"Couldn't check availability"`) when the initial read failed — never falsely `"Off"`.
     fn shown_availability(
         &self,
         entry: &ProviderInventoryEntry,
         settings: &EffectiveSettings,
     ) -> provider_management::AvailabilityWords {
-        provider_management::shown_availability(
-            entry,
-            self.shown_enabled(entry, settings),
-            self.rechecking.is_some(),
-        )
+        let enabled = self.shown_enabled(entry, settings);
+        if !enabled {
+            return provider_management::availability_words(&ProviderCatalogStatus::Disabled);
+        }
+        if self.rechecking.is_some() {
+            return provider_management::availability_words(&ProviderCatalogStatus::Refreshing);
+        }
+        if self.inventory.is_none() {
+            if self.reading.is_none()
+                && let Some(message) = &self.read_failure
+            {
+                return provider_management::availability_words(&ProviderCatalogStatus::Failed {
+                    message: message.clone(),
+                });
+            }
+            return provider_management::availability_words(&ProviderCatalogStatus::Refreshing);
+        }
+        provider_management::shown_availability(entry, true, false)
     }
 
     /// The Provider whose last enablement or posture save failed, if any.
@@ -453,6 +646,18 @@ impl ProvidersView {
     pub(crate) fn is_toggling(&self, provider: &ProviderId) -> bool {
         self.pending
             .contains_key(&(provider.clone(), PendingSetting::Enabled))
+    }
+}
+
+/// Whether `entry` is on when no Config Document pins its enablement.
+fn default_enabled(entry: &ProviderInventoryEntry) -> bool {
+    match entry.kind {
+        ProviderKind::Native => provider_enablement(&entry.id)
+            .and_then(|descriptor| descriptor.default_choice())
+            .map_or(entry.source.enabled_by_default(), |choice| {
+                choice.value == "true"
+            }),
+        ProviderKind::Acp | ProviderKind::Unknown => entry.source.enabled_by_default(),
     }
 }
 
@@ -503,6 +708,12 @@ impl Window {
         match command {
             SemanticCommandId::SettingsProviderToggle => {
                 self.toggle_selected_provider();
+                true
+            }
+            SemanticCommandId::SettingsReset
+                if self.settings.providers.subview == ProvidersSubview::Detail =>
+            {
+                self.reset_selected_provider_enablement();
                 true
             }
             SemanticCommandId::SettingsProvidersRecheck => {
@@ -584,16 +795,47 @@ impl Window {
                     return Vec::new();
                 }
                 view.reading = None;
-                match result {
+                let succeeded = match result {
                     Ok(inventory) => {
                         view.updates.forget_withdrawn(&inventory);
                         view.inventory = Some(inventory);
                         view.read_failure = None;
+                        true
                     }
-                    Err(failure) => view.read_failure = Some(failure.message),
+                    Err(failure) => {
+                        view.read_failure = Some(failure.message);
+                        false
+                    }
+                };
+                if let Some(PendingUpdatesSummary::ForRead {
+                    request_id: target,
+                    stale,
+                }) = view.pending_updates_summary
+                    && target == request_id
+                {
+                    view.pending_updates_summary = None;
+                    if succeeded {
+                        view.foot_notice = Some(FootNotice::Note(
+                            provider_management::updates_check_summary(
+                                view.inventory.as_ref(),
+                                stale,
+                            ),
+                        ));
+                    }
                 }
                 if std::mem::take(&mut view.read_owed) {
-                    return view.begin_read().into_iter().collect();
+                    let asks: Vec<Ask> = view.begin_read().into_iter().collect();
+                    if let (
+                        Some(PendingUpdatesSummary::AwaitingOwedRead { stale }),
+                        Some(next_id),
+                    ) = (view.pending_updates_summary, view.reading)
+                    {
+                        view.pending_updates_summary = Some(PendingUpdatesSummary::ForRead {
+                            request_id: next_id,
+                            stale,
+                        });
+                    }
+                    return asks;
                 }
                 Vec::new()
             }
@@ -603,16 +845,30 @@ impl Window {
                     return Vec::new();
                 }
                 view.checking_updates = None;
-                view.foot_notice = match result {
+                match result {
                     Ok(read) => {
-                        provider_management::updates_checked_words(read == CatalogRead::Stale)
-                            .map(|note| FootNotice::Note(note.to_owned()))
+                        let stale = read == CatalogRead::Stale;
+                        view.foot_notice = provider_management::updates_checked_words(stale)
+                            .map(|note| FootNotice::Note(note.to_owned()));
+                        let asks: Vec<Ask> = view.begin_read().into_iter().collect();
+                        view.pending_updates_summary = if !asks.is_empty() {
+                            view.reading.map(|read_id| PendingUpdatesSummary::ForRead {
+                                request_id: read_id,
+                                stale,
+                            })
+                        } else {
+                            Some(PendingUpdatesSummary::AwaitingOwedRead { stale })
+                        };
+                        asks
                     }
-                    Err(failure) => Some(FootNotice::Failure(
-                        provider_management::updates_check_failed_words(&failure.message),
-                    )),
-                };
-                view.begin_read().into_iter().collect()
+                    Err(failure) => {
+                        view.pending_updates_summary = None;
+                        view.foot_notice = Some(FootNotice::Failure(
+                            provider_management::updates_check_failed_words(&failure.message),
+                        ));
+                        view.begin_read().into_iter().collect()
+                    }
+                }
             }
             ProvidersAnswer::AvailabilityRechecked { request_id, result } => {
                 let view = &mut self.settings.providers;
@@ -620,9 +876,18 @@ impl Window {
                     return Vec::new();
                 }
                 view.rechecking = None;
-                view.foot_notice = result.err().map(|failure| {
-                    FootNotice::Failure(provider_management::recheck_failed_words(&failure.message))
-                });
+                match result {
+                    Ok(()) => {
+                        if matches!(view.foot_notice, Some(FootNotice::Failure(_))) {
+                            view.foot_notice = None;
+                        }
+                    }
+                    Err(failure) => {
+                        view.foot_notice = Some(FootNotice::Failure(
+                            provider_management::recheck_failed_words(&failure.message),
+                        ));
+                    }
+                }
                 view.begin_read().into_iter().collect()
             }
             ProvidersAnswer::Updated {
@@ -698,15 +963,14 @@ impl Window {
         tx.scroll_into_view_in(LIST_KEY, key);
     }
 
-    /// Steps the list's selection by `step`, stopping at either end.
+    /// Steps the list's selection by `step`, stopping at either end (covering Native fallback rows before initial
+    /// inventory arrives).
     fn step_provider(&mut self, step: ListStep, tx: &mut Tx) {
-        let Some(inventory) = self.settings.providers.inventory.as_ref() else {
-            return;
-        };
-        let ids = provider_management::listed(inventory)
-            .in_order()
-            .map(|entry| entry.id.clone())
-            .collect::<Vec<_>>();
+        let ids =
+            provider_management::listed_with_natives(self.settings.providers.inventory.as_ref())
+                .into_iter()
+                .map(|(entry, _)| entry.id.clone())
+                .collect::<Vec<_>>();
         if ids.is_empty() {
             return;
         }
@@ -752,17 +1016,50 @@ impl Window {
         else {
             return;
         };
-        self.change_provider_setting(provider, PendingChange::Enabled(on), mutation);
+        self.change_provider_setting(provider, PendingChange::Enabled(Some(on)), mutation);
+    }
+
+    /// Removes the pin on `provider`'s enablement so its built-in or source default resumes.
+    fn reset_provider_enablement(&mut self, provider: &ProviderId) {
+        let listed =
+            provider_management::listed_with_natives(self.settings.providers.inventory.as_ref());
+        let Some(mutation) = listed
+            .iter()
+            .find(|(entry, _)| &entry.id == provider)
+            .and_then(|(entry, _)| provider_management::enablement_reset(entry))
+        else {
+            return;
+        };
+        self.change_provider_setting(provider, PendingChange::Enabled(None), mutation);
+    }
+
+    /// Removes the pin on the selected Provider's enablement when it is currently pinned.
+    fn reset_selected_provider_enablement(&mut self) {
+        let Some(entry) = self
+            .settings
+            .providers
+            .selected_entry()
+            .map(Cow::into_owned)
+        else {
+            return;
+        };
+        if self
+            .settings
+            .providers
+            .is_enablement_pinned(&entry, &self.model)
+        {
+            self.reset_provider_enablement(&entry.id);
+        }
     }
 
     /// Turns `provider` on where it is off, and off where it is on.
     fn toggle_provider(&mut self, provider: &ProviderId) {
         let view = &self.settings.providers;
-        let Some(on) = view
-            .inventory
-            .as_ref()
-            .and_then(|inventory| inventory.entry(provider))
-            .map(|entry| view.shown_enabled(entry, self.model.settings()))
+        let listed = provider_management::listed_with_natives(view.inventory.as_ref());
+        let Some(on) = listed
+            .iter()
+            .find(|(entry, _)| &entry.id == provider)
+            .map(|(entry, _)| view.shown_enabled(entry, self.model.settings()))
         else {
             return;
         };
@@ -787,18 +1084,14 @@ impl Window {
             .settings
             .providers
             .shown_permissions(provider, self.model.settings());
-        if Some(shown) == permissions {
+        if Some(shown) == permissions && self.settings.providers.failed.as_ref() != Some(provider) {
             return;
         }
         let mutation = match permissions {
             Some(permissions) => provider_management::acp_permissions_change(provider, permissions),
             None => provider_management::acp_permissions_reset(provider),
         };
-        self.change_provider_setting(
-            provider,
-            PendingChange::Permissions(permissions.unwrap_or_default()),
-            mutation,
-        );
+        self.change_provider_setting(provider, PendingChange::Permissions(permissions), mutation);
     }
 
     /// Asks the Server to look at what the ACP Registry offers now, which the Providers are then read against.
@@ -808,6 +1101,7 @@ impl Window {
         }
         let request_id = self.settings.providers.take_request_id();
         self.settings.providers.checking_updates = Some(request_id);
+        self.settings.providers.pending_updates_summary = None;
         self.settings.providers.foot_notice = None;
         self.reply(vec![providers_ask(ProvidersRequest::CheckForUpdates {
             request_id,
@@ -821,7 +1115,12 @@ impl Window {
         }
         let request_id = self.settings.providers.take_request_id();
         self.settings.providers.rechecking = Some(request_id);
-        self.settings.providers.foot_notice = None;
+        if matches!(
+            self.settings.providers.foot_notice,
+            Some(FootNotice::Failure(_))
+        ) {
+            self.settings.providers.foot_notice = None;
+        }
         self.reply(vec![providers_ask(ProvidersRequest::RecheckAvailability {
             request_id,
         })]);
@@ -832,7 +1131,7 @@ impl Window {
     /// and it updates.
     fn update_selected_provider(&mut self, tx: &mut Tx) {
         let view = &mut self.settings.providers;
-        let Some(entry) = view.selected_entry().cloned() else {
+        let Some(entry) = view.selected_entry().map(Cow::into_owned) else {
             return;
         };
         let request_id = view.take_request_id();
@@ -1002,11 +1301,7 @@ pub(crate) fn body(window: &Window, kit: &Kit, geometry: Geometry) -> El {
         ProvidersSubview::ManualForm { .. } => return manual::body(window, kit, geometry),
     }
     let c = &kit.c;
-    let listed = view
-        .inventory
-        .as_ref()
-        .map(provider_management::listed)
-        .unwrap_or_default();
+    let listed = provider_management::listed_with_natives(view.inventory.as_ref());
     let list_height = if geometry.narrow {
         STACKED_LIST_HEIGHT.min(geometry.body_height * 0.45)
     } else {
@@ -1023,25 +1318,44 @@ pub(crate) fn body(window: &Window, kit: &Kit, geometry: Geometry) -> El {
         geometry.body_height
     };
 
+    let mut list_scroll = col()
+        .key(LIST_KEY)
+        .w_full()
+        .grow(1.0)
+        .shrink()
+        .min_h(0.0)
+        // A grown viewport's own bound: a `max_h` alone collapses it to 0 pt in Rune.
+        .h((list_height - actions_height).max(0.0))
+        .scroll(ScrollSpec {
+            stick_bottom: false,
+        });
+    if view.inventory.is_some()
+        && let Some(failure) = &view.read_failure
+    {
+        // The list last read stays; that it could not be read again is said quietly above it.
+        list_scroll = list_scroll.child(
+            text(provider_management::read_failed_words(failure, true))
+                .key(REFRESH_FAILED_KEY)
+                .role("status")
+                .live_region(LiveRegion::Polite)
+                .font(kit.ty.small)
+                .color(c.text_muted)
+                .wrap()
+                .px(16.0)
+                .pt(8.0),
+        );
+    }
+    list_scroll = list_scroll.child(list_rows(window, &listed, kit));
+    if view.inventory.is_none() {
+        list_scroll = list_scroll.child(loading_inline_strip(window, kit));
+    }
+
     let mut list_pane = col()
         .key(LIST_PANE_KEY)
         .fill(c.layer_01)
         .min_w(0.0)
         .h(list_height)
-        .child(
-            col()
-                .key(LIST_KEY)
-                .w_full()
-                .grow(1.0)
-                .shrink()
-                .min_h(0.0)
-                // A grown viewport's own bound: a `max_h` alone collapses it to 0 pt in Rune.
-                .h((list_height - actions_height).max(0.0))
-                .scroll(ScrollSpec {
-                    stick_bottom: false,
-                })
-                .child(list_rows(window, &listed, kit)),
-        )
+        .child(list_scroll)
         .child(list_actions(kit, geometry.narrow, actions_height));
     list_pane = if geometry.narrow {
         list_pane
@@ -1079,8 +1393,56 @@ pub(crate) fn body(window: &Window, kit: &Kit, geometry: Geometry) -> El {
         .child(detail)
 }
 
-/// The list's rows under their group headings, or what stands in for them before the Providers are read.
-fn list_rows(window: &Window, listed: &ProvidersListed<'_>, kit: &Kit) -> El {
+/// Quiet inline status strip beneath the Native fallback rows while the initial Provider inventory read is in flight
+/// or has failed (with `"Try again"`).
+fn loading_inline_strip(window: &Window, kit: &Kit) -> El {
+    let c = &kit.c;
+    let view = &window.settings.providers;
+    if view.reading.is_none()
+        && let Some(failure) = &view.read_failure
+    {
+        return col()
+            .key(LOADING_INLINE_KEY)
+            .w_full()
+            .px(16.0)
+            .py(8.0)
+            .gap(8.0)
+            .child(
+                text(provider_management::read_failed_words(failure, false))
+                    .font(kit.ty.small)
+                    .color(c.danger.fg)
+                    .wrap(),
+            )
+            .child(
+                Button::new("Try again")
+                    .variant(ButtonVariant::Outline)
+                    .control_size(ControlSize::Small)
+                    .on_press(Window::read_providers)
+                    .build(kit)
+                    .key(LIST_RETRY_KEY),
+            );
+    }
+    row()
+        .key(LOADING_INLINE_KEY)
+        .w_full()
+        .px(16.0)
+        .py(8.0)
+        .gap(8.0)
+        .center_y()
+        .child(Spinner::new().size(12.0).color(c.text_muted).build(kit))
+        .child(
+            text("Reading providers…")
+                .font(kit.ty.small)
+                .color(c.text_muted),
+        )
+}
+
+/// The list's rows under their group headings, including Native fallback rows before the initial inventory lands.
+fn list_rows(
+    window: &Window,
+    listed: &[(Cow<'_, ProviderInventoryEntry>, ProviderGroup)],
+    kit: &Kit,
+) -> El {
     let c = &kit.c;
     let view = &window.settings.providers;
     let mut rows = col()
@@ -1093,64 +1455,14 @@ fn list_rows(window: &Window, listed: &ProvidersListed<'_>, kit: &Kit) -> El {
         .py(8.0)
         .gap(2.0)
         .on_key(list_key);
-    if view.inventory.is_none() {
-        let status = match &view.read_failure {
-            Some(failure) => col()
-                .key(LIST_STATUS_KEY)
-                .w_full()
-                .px(8.0)
-                .py(8.0)
-                .gap(8.0)
-                .child(
-                    text(provider_management::read_failed_words(failure, false))
-                        .font(kit.ty.small)
-                        .color(c.danger.fg)
-                        .wrap(),
-                )
-                .child(
-                    Button::new("Try again")
-                        .variant(ButtonVariant::Outline)
-                        .control_size(ControlSize::Small)
-                        .on_press(Window::read_providers)
-                        .build(kit)
-                        .key(LIST_RETRY_KEY),
-                ),
-            None => row()
-                .key(LIST_STATUS_KEY)
-                .px(8.0)
-                .py(8.0)
-                .gap(8.0)
-                .center_y()
-                .child(Spinner::new().size(12.0).color(c.text_muted).build(kit))
-                .child(
-                    text("Reading providers…")
-                        .font(kit.ty.small)
-                        .color(c.text_muted),
-                ),
-        };
-        return rows.child(status);
-    }
-    if let Some(failure) = &view.read_failure {
-        // The list last read stays; that it could not be read again is said quietly above it.
-        rows = rows.child(
-            text(provider_management::read_failed_words(failure, true))
-                .key(REFRESH_FAILED_KEY)
-                .role("status")
-                .live_region(LiveRegion::Polite)
-                .font(kit.ty.small)
-                .color(c.text_muted)
-                .wrap()
-                .px(8.0)
-                .pb(4.0),
-        );
-    }
     let selected = view.selected_entry().map(|entry| entry.id.clone());
-    let total = listed.configured.len() + listed.detected.len();
+    let total = listed.len();
     let mut position = 0;
-    for (group, entries) in [
-        (ProviderGroup::Configured, &listed.configured),
-        (ProviderGroup::Detected, &listed.detected),
-    ] {
+    for group in [ProviderGroup::Configured, ProviderGroup::Detected] {
+        let entries: Vec<&ProviderInventoryEntry> = listed
+            .iter()
+            .filter_map(|(entry, entry_group)| (*entry_group == group).then_some(entry.as_ref()))
+            .collect();
         if entries.is_empty() {
             continue;
         }
@@ -1169,7 +1481,7 @@ fn list_rows(window: &Window, listed: &ProvidersListed<'_>, kit: &Kit) -> El {
                 })
                 .pb(3.0),
         );
-        for entry in entries.iter() {
+        for entry in entries {
             position += 1;
             rows = rows.child(list_row(
                 window,
@@ -1183,7 +1495,7 @@ fn list_rows(window: &Window, listed: &ProvidersListed<'_>, kit: &Kit) -> El {
     rows
 }
 
-/// One Provider's row: its glyph, name, badge and Availability dot.
+/// One Provider's row: its glyph, name, diagnostic indicator (if any), badge and Availability dot.
 fn list_row(
     window: &Window,
     entry: &ProviderInventoryEntry,
@@ -1198,7 +1510,22 @@ fn list_row(
     let availability = view.shown_availability(entry, settings);
     let dot_colour = dot_colour(availability.tone, kit);
     let badge = provider_management::list_badge(entry, enabled);
+    let diag_keys = provider_management::provider_diagnostic_keys(entry);
+    let diag_severity = highest_diagnostic_severity(diagnostics_for_keys(
+        window.model.settings_diagnostics(),
+        &diag_keys,
+    ));
     let mut trailing = row().gap(6.0).center_y();
+    if let Some(severity) = diag_severity {
+        let tone = crate::theme::diagnostic_tone(kit, severity);
+        trailing = trailing.child(
+            el().key(diag_dot_key(&entry.id))
+                .size(6.0, 6.0)
+                .radius(3.0)
+                .fill(tone.icon)
+                .a11y_hidden(),
+        );
+    }
     if let Some(badge) = badge {
         let variant = match badge {
             provider_management::ListBadge::Update => BadgeVariant::Accent,
@@ -1224,6 +1551,14 @@ fn list_row(
     let mut description = availability.headline.clone();
     if let Some(badge) = badge {
         description = format!("{}, {description}", badge.label());
+    }
+    if let Some(severity) = diag_severity {
+        let diag_note = match severity {
+            SettingsDiagnosticSeverity::Error => "has config error",
+            SettingsDiagnosticSeverity::Warning => "has warning",
+            SettingsDiagnosticSeverity::AtNextStart => "takes effect at next start",
+        };
+        description = format!("{description}, {diag_note}");
     }
     let item = row()
         .key(row_key(&entry.id))
@@ -1328,6 +1663,84 @@ fn dot_colour(tone: AvailabilityTone, kit: &Kit) -> rune::Color {
     }
 }
 
+/// Pointer-clickable `i` info button toggling the inline metadata disclosure for `config_key`. Stays out of Tab order
+/// and hidden from the accessibility tree (matching `#1015 §5` / `§8.2`) because the associated control already
+/// handles bare `i` and exposes `.expanded(info_open)` and `"details expanded"`.
+fn provider_info_button(config_key: String, label: String, info_open: bool, kit: &Kit) -> El {
+    let c = &kit.c;
+    let toggle_key = config_key.clone();
+    let mut button = el()
+        .key(row_info_key(&config_key))
+        .role("button")
+        .label(format!("Details for {label}"))
+        .a11y_hidden()
+        .px(3.0)
+        .py(2.0)
+        .radius(4.0)
+        .cursor(Cursor::Pointer)
+        .hover_fill(c.hover)
+        .help("Show setting details")
+        .on_background_press_tx(move |window: &mut Window, tx: &mut Tx| {
+            let _ = window.run_settings_row_command(
+                SemanticCommandId::SettingsRowDetailsToggle,
+                &toggle_key,
+                tx,
+            );
+        })
+        .child(icon(&INFO_ICON, 13.0).color(if info_open { c.text_base } else { c.text_faint }));
+    if info_open {
+        button = button.fill(c.layer_02);
+    }
+    button
+}
+
+/// Formatted active per-key Config Document diagnostics for `config_key`.
+fn formatted_key_diagnostics(
+    window: &Window,
+    config_key: &str,
+    paths: &WorkspacePaths,
+) -> Vec<(SettingsDiagnosticSeverity, String)> {
+    diagnostics_for_keys(window.model.settings_diagnostics(), &[config_key])
+        .into_iter()
+        .map(|diagnostic| (diagnostic.severity, format_diagnostic(diagnostic, paths)))
+        .collect()
+}
+
+/// Joins optional base description, pinned/expanded states, and active diagnostic texts for screen-reader focus
+/// announcements on Provider controls.
+fn provider_control_description(
+    base: Option<&str>,
+    pinned: bool,
+    info_open: bool,
+    diagnostics: &[(SettingsDiagnosticSeverity, String)],
+) -> Option<String> {
+    let diag_texts: Vec<&str> = diagnostics
+        .iter()
+        .map(|(_, message)| message.as_str())
+        .collect();
+    let joined = join_accessible_description(base, pinned, &diag_texts, info_open);
+    (!joined.is_empty()).then_some(joined)
+}
+
+/// Appends every active Config Document diagnostic strip for `config_key` to `container`.
+fn append_key_diagnostics(
+    mut container: El,
+    window: &Window,
+    config_key: &str,
+    paths: &WorkspacePaths,
+    kit: &Kit,
+) -> El {
+    for (diag_idx, (severity, message)) in formatted_key_diagnostics(window, config_key, paths)
+        .into_iter()
+        .enumerate()
+    {
+        container = container.child(diagnostic_strip(
+            config_key, diag_idx, severity, message, false, kit,
+        ));
+    }
+    container
+}
+
 /// The selected Provider's detail.
 fn detail_content(window: &Window, kit: &Kit, narrow: bool) -> El {
     let c = &kit.c;
@@ -1343,6 +1756,8 @@ fn detail_content(window: &Window, kit: &Kit, narrow: bool) -> El {
             .color(c.text_muted),
         );
     };
+    let entry = entry.as_ref();
+    let paths = local_workspace_paths(window);
     let enabled = view.shown_enabled(entry, window.model.settings());
     let mut content = col()
         .w_full()
@@ -1350,7 +1765,7 @@ fn detail_content(window: &Window, kit: &Kit, narrow: bool) -> El {
         .py(16.0)
         .gap(14.0)
         .min_w(0.0)
-        .child(identity(entry, enabled, kit));
+        .child(identity(window, entry, enabled, &paths, kit));
     if view.failed.as_ref() == Some(&entry.id) {
         content = content.child(
             text(SAVE_FAILED_MESSAGE)
@@ -1393,15 +1808,36 @@ fn detail_content(window: &Window, kit: &Kit, narrow: bool) -> El {
             ),
         );
     }
-    if let Some(launch) = launch_summary(entry, kit) {
+    if let Some(launch) = launch_summary(window, entry, &paths, kit) {
         content = content.child(launch);
     }
     if let Some(install) = install_summary(entry, kit) {
         content = content.child(install);
     }
-    content = content.child(posture_section(window, entry, narrow, kit));
-    for descriptor in other_settings(entry) {
-        content = content.child(segmented_setting(window, descriptor, kit));
+    content = content.child(posture_section(window, entry, narrow, &paths, kit));
+    let other = other_settings(window, entry);
+    if !other.is_empty() {
+        let total = other.len();
+        let mut other_col = col()
+            .role("listbox")
+            .label("Provider settings")
+            .w_full()
+            .pt(10.0)
+            .gap(2.0)
+            .border_sides([1.0, 0.0, 0.0, 0.0], c.border_muted);
+        for (index, descriptor) in other.into_iter().enumerate() {
+            other_col = other_col.child(setting_row(
+                window,
+                descriptor,
+                RowPlacement {
+                    context: RowContext::ProviderDetail { index, total },
+                    stacked: narrow,
+                },
+                &paths,
+                kit,
+            ));
+        }
+        content = content.child(other_col);
     }
     if let Some(actions) = lifecycle_actions(entry, kit) {
         content = content.child(actions);
@@ -1409,9 +1845,24 @@ fn detail_content(window: &Window, kit: &Kit, narrow: bool) -> El {
     content
 }
 
-/// The Provider's glyph, name, ID and source, beside its Enablement.
-fn identity(entry: &ProviderInventoryEntry, enabled: bool, kit: &Kit) -> El {
+/// The Provider's glyph, name, subdued enablement key, source, enablement switch, pinned dot & Reset, inline per-key
+/// diagnostics, and `i` metadata disclosure.
+fn identity(
+    window: &Window,
+    entry: &ProviderInventoryEntry,
+    enabled: bool,
+    paths: &WorkspacePaths,
+    kit: &Kit,
+) -> El {
     let c = &kit.c;
+    let enable_key = provider_management::enablement_key(entry);
+    let enable_pinned = window
+        .settings
+        .providers
+        .is_enablement_pinned(entry, &window.model);
+    let can_reset = enable_pinned && provider_management::enablement_reset(entry).is_some();
+    let info_open = window.settings.is_info_expanded(&enable_key);
+
     let mut source = row().gap(6.0).center_y().child(
         Badge::new(provider_management::source_words(entry))
             .variant(BadgeVariant::Neutral)
@@ -1431,14 +1882,90 @@ fn identity(entry: &ProviderInventoryEntry, enabled: bool, kit: &Kit) -> El {
             .build(kit),
         );
     }
+
+    let mut heading = row().gap(8.0).center_y().min_w(0.0);
+    if enable_pinned {
+        heading = heading.child(
+            el().key(row_dot_key(&enable_key))
+                .size(6.0, 6.0)
+                .radius(3.0)
+                .fill(c.bg_accent)
+                .a11y_hidden(),
+        );
+    }
+    heading = heading
+        .child(icons::glyph(glyph_of(entry), 16.0, c.icon_base))
+        .child(
+            text(entry.display_name.clone())
+                .key(TITLE_KEY)
+                .role("heading")
+                .level(3)
+                .font(kit.ty.body_medium)
+                .color(c.text_base)
+                .truncate()
+                .min_w(0.0),
+        )
+        .child(provider_info_button(
+            enable_key.clone(),
+            entry.display_name.clone(),
+            info_open,
+            kit,
+        ));
+
+    let enable_diags = formatted_key_diagnostics(window, &enable_key, paths);
     let id = entry.id.clone();
-    let switch = Switch::new(enabled)
+    let toggle_info_key = enable_key.clone();
+    let mut switch = Switch::new(enabled)
         .label(format!("Turn on {}", entry.display_name))
         .hide_label()
         .on_toggle(move |window: &mut Window| window.toggle_provider(&id))
         .build(kit)
-        .key(ENABLE_KEY);
-    row()
+        .key(ENABLE_KEY)
+        .expanded(info_open)
+        .on_key(move |window: &mut Window, ev: &KeyEvent, tx: &mut Tx| {
+            if matches_chord(window.platform, ev, DETAILS_TOGGLE_CHORD) {
+                if !tx.key_repeat() {
+                    let _ = window.run_settings_row_command(
+                        SemanticCommandId::SettingsRowDetailsToggle,
+                        &toggle_info_key,
+                        tx,
+                    );
+                }
+                return true;
+            }
+            if matches_chord(window.platform, ev, Chord::primary('d')) {
+                if !tx.key_repeat() {
+                    let _ = window.run_providers_command(SemanticCommandId::SettingsReset, tx);
+                }
+                return true;
+            }
+            false
+        });
+    if let Some(desc) = provider_control_description(None, enable_pinned, info_open, &enable_diags)
+    {
+        switch = switch.description(desc);
+    }
+
+    let mut controls = row().gap(8.0).center_y();
+    if can_reset {
+        controls = controls.child(
+            Button::new("Reset")
+                .variant(ButtonVariant::Ghost)
+                .control_size(ControlSize::Small)
+                .on_press_tx(runs(SemanticCommandId::SettingsReset))
+                .build(kit)
+                .key(enable_reset_key(&entry.id)),
+        );
+    }
+    controls = controls
+        .child(
+            text(if enabled { "On" } else { "Off" })
+                .font(kit.ty.small)
+                .color(c.text_muted),
+        )
+        .child(switch);
+
+    let header_row = row()
         .w_full()
         .gap(12.0)
         .center_y()
@@ -1448,43 +1975,56 @@ fn identity(entry: &ProviderInventoryEntry, enabled: bool, kit: &Kit) -> El {
                 .shrink()
                 .min_w(0.0)
                 .gap(4.0)
+                .child(heading)
                 .child(
-                    row()
-                        .gap(8.0)
-                        .center_y()
-                        .min_w(0.0)
-                        .child(icons::glyph(glyph_of(entry), 16.0, c.icon_base))
-                        .child(
-                            text(entry.display_name.clone())
-                                .key(TITLE_KEY)
-                                .role("heading")
-                                .level(3)
-                                .font(kit.ty.body_medium)
-                                .color(c.text_base)
-                                .truncate()
-                                .min_w(0.0),
-                        )
-                        .child(
-                            text(entry.id.to_string())
-                                .font(kit.ty.mono)
-                                .color(c.text_faint)
-                                .truncate()
-                                .min_w(0.0),
-                        ),
+                    text(enable_key.clone())
+                        .key(enable_key_el(&entry.id))
+                        .font(kit.ty.mono)
+                        .color(c.text_faint)
+                        .truncate()
+                        .min_w(0.0),
                 )
                 .child(source),
         )
-        .child(
-            row()
-                .gap(8.0)
-                .center_y()
-                .child(
-                    text(if enabled { "On" } else { "Off" })
-                        .font(kit.ty.small)
-                        .color(c.text_muted),
-                )
-                .child(switch),
-        )
+        .child(controls);
+
+    let mut block = col().w_full().gap(6.0).min_w(0.0).child(header_row);
+    block = append_key_diagnostics(block, window, &enable_key, paths, kit);
+    if entry.kind == ProviderKind::Acp {
+        let display_name_key = AcpProviderSetting::DisplayName.key(&entry.id);
+        block = append_key_diagnostics(block, window, &display_name_key, paths, kit);
+        if entry.launch.is_none() {
+            let launch_key = AcpProviderSetting::Launch.key(&entry.id);
+            block = append_key_diagnostics(block, window, &launch_key, paths, kit);
+        }
+    }
+    if info_open {
+        let disclosure = if entry.kind == ProviderKind::Native
+            && let Some(descriptor) = provider_enablement(&entry.id)
+        {
+            metadata_disclosure(window, descriptor, enable_pinned, paths, kit)
+        } else {
+            let descriptor = AcpProviderSetting::Enabled.descriptor();
+            metadata_disclosure_block(
+                window,
+                MetadataDisclosure {
+                    key: &enable_key,
+                    pinned: enable_pinned,
+                    default_value: if default_enabled(entry) {
+                        "On".to_owned()
+                    } else {
+                        "Off".to_owned()
+                    },
+                    applies: descriptor.scope.applies_words(),
+                    sidekicks: descriptor.sidekick.words(),
+                },
+                paths,
+                kit,
+            )
+        };
+        block = block.child(disclosure);
+    }
+    block
 }
 
 #[derive(Clone, Copy)]
@@ -1791,8 +2331,14 @@ fn summary(key: &str, heading: &str, kit: &Kit) -> El {
         )
 }
 
-/// How an ACP Provider is launched: its command, its arguments and its `env` by key names alone.
-fn launch_summary(entry: &ProviderInventoryEntry, kit: &Kit) -> Option<El> {
+/// How an ACP Provider is launched: its command, its arguments and its `env` by key names alone, plus any active
+/// Config Document diagnostics on `provider.<id>.acp`.
+fn launch_summary(
+    window: &Window,
+    entry: &ProviderInventoryEntry,
+    paths: &WorkspacePaths,
+    kit: &Kit,
+) -> Option<El> {
     let launch = entry.launch.as_ref()?;
     let none = || "None".to_owned();
     let args = if launch.args.is_empty() {
@@ -1805,12 +2351,22 @@ fn launch_summary(entry: &ProviderInventoryEntry, kit: &Kit) -> Option<El> {
     } else {
         launch.env.join(", ")
     };
-    Some(
-        summary(LAUNCH_KEY, "How it starts", kit)
-            .child(fact("Command", launch.command.clone(), kit))
-            .child(fact("Arguments", args, kit))
-            .child(fact("Environment", env, kit)),
-    )
+    let card = summary(LAUNCH_KEY, "How it starts", kit)
+        .child(fact("Command", launch.command.clone(), kit))
+        .child(fact("Arguments", args, kit))
+        .child(fact("Environment", env, kit));
+    if entry.kind == ProviderKind::Acp {
+        let launch_key = AcpProviderSetting::Launch.key(&entry.id);
+        Some(append_key_diagnostics(
+            card,
+            window,
+            &launch_key,
+            paths,
+            kit,
+        ))
+    } else {
+        Some(card)
+    }
 }
 
 /// What is installed of a Provider from the ACP Registry.
@@ -1834,16 +2390,28 @@ struct PostureChoice {
 
 /// One Setting of an Approval Posture as a list of its choices draws it.
 struct PostureSetting {
-    /// The Setting's key, or for an ACP Provider its name beneath `provider.<id>`.
+    /// Element-key suffix for posture choices/reset (`permissions` for ACP, full schema key for Native).
     key: &'static str,
+    /// Full Config Document key (`provider.<id>.permissions` for ACP, schema key for Native).
+    config_key: String,
     label: &'static str,
     choices: Vec<PostureChoice>,
     current: Option<usize>,
-    modified: bool,
+    pinned: bool,
+    default_value: String,
+    applies: &'static str,
+    sidekicks: Cow<'static, str>,
 }
 
-/// The Provider's Approval Posture: each Setting of it, a list of its choices.
-fn posture_section(window: &Window, entry: &ProviderInventoryEntry, narrow: bool, kit: &Kit) -> El {
+/// The Provider's Approval Posture: each Setting of it, a list of its choices, with `is_pinned`-driven dot & Reset,
+/// inline per-key diagnostics, and `i` metadata disclosure.
+fn posture_section(
+    window: &Window,
+    entry: &ProviderInventoryEntry,
+    narrow: bool,
+    paths: &WorkspacePaths,
+    kit: &Kit,
+) -> El {
     let c = &kit.c;
     let settings = window.model.settings();
     let mut section = col()
@@ -1872,12 +2440,19 @@ fn posture_section(window: &Window, entry: &ProviderInventoryEntry, narrow: bool
     match entry.kind {
         ProviderKind::Acp => {
             let descriptor = AcpProviderSetting::Permissions.descriptor();
+            let config_key = AcpProviderSetting::Permissions.key(&entry.id);
             let shown = window
                 .settings
                 .providers
                 .shown_permissions(&entry.id, settings);
+            let default_permissions = AcpPermissions::default();
+            let default_value = default_permissions.plain_words().map_or_else(
+                || default_permissions.as_wire_value().to_owned(),
+                |plain| plain.words.to_owned(),
+            );
             let setting = PostureSetting {
                 key: descriptor.name,
+                config_key,
                 label: descriptor.label,
                 choices: AcpPermissions::ALL
                     .iter()
@@ -1898,13 +2473,21 @@ fn posture_section(window: &Window, entry: &ProviderInventoryEntry, narrow: bool
                 current: AcpPermissions::ALL
                     .iter()
                     .position(|permissions| *permissions == shown),
-                modified: shown != AcpPermissions::default(),
+                pinned: window
+                    .settings
+                    .providers
+                    .is_acp_permissions_pinned(&entry.id, &window.model),
+                default_value,
+                applies: descriptor.scope.applies_words(),
+                sidekicks: descriptor.sidekick.words(),
             };
             let provider = entry.id.clone();
             let reset_provider = entry.id.clone();
             section = section.child(posture_setting(
+                window,
                 &setting,
                 narrow,
+                paths,
                 kit,
                 move |window: &mut Window, choice_index: usize| {
                     window.set_acp_permissions(
@@ -1922,6 +2505,7 @@ fn posture_section(window: &Window, entry: &ProviderInventoryEntry, narrow: bool
                 };
                 let setting = PostureSetting {
                     key: descriptor.key,
+                    config_key: descriptor.key.to_owned(),
                     label: descriptor.label,
                     choices: fixed
                         .iter()
@@ -1935,13 +2519,16 @@ fn posture_section(window: &Window, entry: &ProviderInventoryEntry, narrow: bool
                         })
                         .collect(),
                     current: window.settings.displayed_choice_index(descriptor, settings),
-                    modified: window
-                        .settings
-                        .row_differs_from_default(descriptor, settings),
+                    pinned: window.settings.row_is_pinned(descriptor.key, &window.model),
+                    default_value: default_value_words(descriptor),
+                    applies: descriptor.scope.applies_words(),
+                    sidekicks: descriptor.sidekick.words(),
                 };
                 section = section.child(posture_setting(
+                    window,
                     &setting,
                     narrow,
+                    paths,
                     kit,
                     move |window: &mut Window, choice_index: usize| {
                         window.apply_descriptor_choice(descriptor, choice_index);
@@ -1963,71 +2550,86 @@ fn posture_section(window: &Window, entry: &ProviderInventoryEntry, narrow: bool
     section
 }
 
-/// Every other Setting configuring a Native Provider: Codex's "Reasoning summary".
-fn other_settings(entry: &ProviderInventoryEntry) -> Vec<&'static SettingDescriptor> {
+/// Every non-posture Setting configuring a Native Provider (Fixed or Open): Codex's "Reasoning summary" and any
+/// future Provider Setting declared in the active schema.
+fn other_settings(
+    window: &Window,
+    entry: &ProviderInventoryEntry,
+) -> Vec<&'static SettingDescriptor> {
     if entry.kind != ProviderKind::Native {
         return Vec::new();
     }
-    provider_management::other_provider_settings(&entry.id)
-        .into_iter()
-        .filter(|descriptor| matches!(descriptor.values, SettingValues::Fixed(choices) if !choices.is_empty()))
-        .collect()
+    provider_management::other_provider_settings_in(window.settings.schema(), &entry.id)
 }
 
-/// A Provider Setting's head: the dot where it has left its default, its label, and then "Reset".
+/// A Provider posture Setting's head: the pinned dot, its label, its `i` metadata disclosure toggle, and then "Reset".
 fn setting_head(
-    key: &str,
-    label: El,
-    modified: bool,
+    setting: &PostureSetting,
+    info_open: bool,
     kit: &Kit,
     reset: impl Fn(&mut Window) + 'static,
 ) -> El {
     let mut head = row().w_full().gap(6.0).center_y();
-    if modified {
-        head = head.child(el().size(6.0, 6.0).radius(3.0).fill(kit.c.bg_accent));
+    if setting.pinned {
+        head = head.child(
+            el().key(row_dot_key(&setting.config_key))
+                .size(6.0, 6.0)
+                .radius(3.0)
+                .fill(kit.c.bg_accent)
+                .a11y_hidden(),
+        );
     }
-    head = head.child(label);
-    if modified {
+    head = head
+        .child(
+            text(setting.label)
+                .font(kit.ty.small)
+                .color(kit.c.text_faint),
+        )
+        .child(provider_info_button(
+            setting.config_key.clone(),
+            setting.label.to_owned(),
+            info_open,
+            kit,
+        ));
+    if setting.pinned {
         head = head.child(el().grow(1.0)).child(
             Button::new("Reset")
                 .variant(ButtonVariant::Ghost)
                 .control_size(ControlSize::Mini)
                 .on_press(reset)
                 .build(kit)
-                .key(setting_reset_key(key)),
+                .key(setting_reset_key(setting.key)),
         );
     }
     head
 }
 
-/// One Approval Posture Setting: its label, "Reset" where it has left its default, and a row per choice of the
+/// One Approval Posture Setting: its label, `i` metadata toggle, "Reset" where pinned, and a row per choice of the
 /// choice's plain words, what it means and its Config Document spelling. The choices are one Tab stop: the arrows
-/// move among them choosing as they go, as a radio group's do, and `Space` chooses the one in focus. Below the two-column floor each choice takes two lines,
-/// the meaning wrapped beneath; beside it the meaning wraps onto a second line where it must.
+/// move among them choosing as they go, as a radio group's do, and `Space` chooses the one in focus. Below the
+/// two-column floor each choice takes two lines, the meaning wrapped beneath; beside it the meaning wraps onto a
+/// second line where it must. Inline per-key diagnostics and expanded metadata disclosure stand directly beneath.
 fn posture_setting(
+    window: &Window,
     setting: &PostureSetting,
     narrow: bool,
+    paths: &WorkspacePaths,
     kit: &Kit,
     choose: impl Fn(&mut Window, usize) + Clone + 'static,
-    reset: impl Fn(&mut Window) + 'static,
+    reset: impl Fn(&mut Window) + Clone + 'static,
 ) -> El {
     let c = &kit.c;
-    let head = setting_head(
-        setting.key,
-        text(setting.label).font(kit.ty.small).color(c.text_faint),
-        setting.modified,
-        kit,
-        reset,
-    )
-    .px(8.0)
-    .pt(4.0);
+    let info_open = window.settings.is_info_expanded(&setting.config_key);
+    let posture_diags = formatted_key_diagnostics(window, &setting.config_key, paths);
+    let head = setting_head(setting, info_open, kit, reset.clone())
+        .px(8.0)
+        .pt(4.0);
     let mut group = col()
         .role("radiogroup")
         .label(setting.label)
         .focus_group()
         .w_full()
-        .gap(2.0)
-        .child(head);
+        .gap(2.0);
     let count = setting.choices.len();
     for (index, choice) in setting.choices.iter().enumerate() {
         let on = setting.current == Some(index);
@@ -2085,12 +2687,23 @@ fn posture_setting(
         };
         let press = choose.clone();
         let key = choose.clone();
+        let reset_key = reset.clone();
+        let info_key = setting.config_key.clone();
+        let pinned = setting.pinned;
+        let desc = provider_control_description(
+            Some(choice.meaning.as_str()),
+            pinned,
+            info_open,
+            &posture_diags,
+        )
+        .unwrap_or_default();
         let item = base
             .key(setting_choice_key(setting.key, index))
             .role("radio")
             .label(choice.words.clone())
-            .description(choice.meaning.clone())
+            .description(desc)
             .checked(on)
+            .expanded(info_open)
             .position_in_set(index + 1, count)
             .focusable(true)
             .focus_selected(on)
@@ -2100,6 +2713,22 @@ fn posture_setting(
             .cursor(Cursor::Pointer)
             .on_press(move |window: &mut Window| press(window, index))
             .on_key(move |window: &mut Window, ev: &KeyEvent, tx: &mut Tx| {
+                if matches_chord(window.platform, ev, DETAILS_TOGGLE_CHORD) {
+                    if !tx.key_repeat() {
+                        let _ = window.run_settings_row_command(
+                            SemanticCommandId::SettingsRowDetailsToggle,
+                            &info_key,
+                            tx,
+                        );
+                    }
+                    return true;
+                }
+                if matches_chord(window.platform, ev, Chord::primary('d')) {
+                    if !tx.key_repeat() && pinned {
+                        reset_key(window);
+                    }
+                    return true;
+                }
                 if !is_space(ev) {
                     return false;
                 }
@@ -2114,72 +2743,21 @@ fn posture_setting(
             kit.interactive(item)
         });
     }
-    group
-}
-
-/// A Provider Setting with no plain words, such as Codex's "Reasoning summary": a button per choice, with "Reset"
-/// where it has left its default.
-fn segmented_setting(window: &Window, descriptor: &'static SettingDescriptor, kit: &Kit) -> El {
-    let c = &kit.c;
-    let SettingValues::Fixed(choices) = descriptor.values else {
-        return el();
-    };
-    let settings = window.model.settings();
-    let current = window.settings.displayed_choice_index(descriptor, settings);
-    let modified = window
-        .settings
-        .row_differs_from_default(descriptor, settings);
-    let head = setting_head(
-        descriptor.key,
-        text(descriptor.label)
-            .font(kit.ty.small_medium)
-            .color(c.text_muted),
-        modified,
-        kit,
-        move |window: &mut Window| window.reset_descriptor(descriptor),
-    );
-    let mut buttons = row()
-        .role("radiogroup")
-        .label(descriptor.label)
-        .gap(4.0)
-        .center_y();
-    for (index, choice) in choices.iter().enumerate() {
-        let on = current == Some(index);
-        buttons = buttons.child(
-            Button::new(choice_words(choice))
-                .variant(if on {
-                    ButtonVariant::Contrast
-                } else {
-                    ButtonVariant::Outline
-                })
-                .control_size(ControlSize::Mini)
-                .on_press(move |window: &mut Window| {
-                    window.apply_descriptor_choice(descriptor, index);
-                })
-                .build(kit)
-                .key(setting_choice_key(descriptor.key, index)),
-        );
-    }
-    let mut block = col()
-        .w_full()
-        .gap(6.0)
-        .pt(10.0)
-        .border_sides([1.0, 0.0, 0.0, 0.0], c.border_muted)
-        .child(head)
-        .child(
-            text(descriptor.description)
-                .font(kit.ty.small)
-                .color(c.text_faint)
-                .wrap(),
-        )
-        .child(buttons);
-    if let Some(error) = window.settings.errors.get(descriptor.key) {
-        block = block.child(
-            text(error.clone())
-                .font(kit.ty.small)
-                .color(c.danger.fg)
-                .wrap(),
-        );
+    let mut block = col().w_full().gap(4.0).child(head).child(group);
+    block = append_key_diagnostics(block, window, &setting.config_key, paths, kit);
+    if info_open {
+        block = block.child(metadata_disclosure_block(
+            window,
+            MetadataDisclosure {
+                key: &setting.config_key,
+                pinned: setting.pinned,
+                default_value: setting.default_value.clone(),
+                applies: setting.applies,
+                sidekicks: setting.sidekicks.clone(),
+            },
+            paths,
+            kit,
+        ));
     }
     block
 }

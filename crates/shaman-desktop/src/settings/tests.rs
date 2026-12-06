@@ -110,26 +110,10 @@ fn setting_mutations(replies: &mut Replies<Desktop>) -> Vec<(u64, SettingMutatio
         .collect()
 }
 
-/// Finds a node by `"key"` recursively in `rt.accessibility_json()`.
-fn a11y_node<'a>(node: &'a Value, key: &str) -> Option<&'a Value> {
-    if node.get("key").and_then(Value::as_str) == Some(key) {
-        return Some(node);
-    }
-    node.get("children")
-        .and_then(Value::as_array)?
-        .iter()
-        .find_map(|child| a11y_node(child, key))
-}
+use crate::testing::{a11y_node, a11y_states};
 
 fn a11y_actions(node: &Value) -> Vec<&str> {
     node.get("actions")
-        .and_then(Value::as_array)
-        .map(|arr| arr.iter().filter_map(Value::as_str).collect())
-        .unwrap_or_default()
-}
-
-fn a11y_states(node: &Value) -> Vec<&str> {
-    node.get("states")
         .and_then(Value::as_array)
         .map(|arr| arr.iter().filter_map(Value::as_str).collect())
         .unwrap_or_default()
@@ -2467,7 +2451,7 @@ fn whole_file_error_banner_overflow_stays_bounded_and_keyboard_scrollable_in_sho
         "single long wrapped error must actually overflow the narrow 640 × 320 banner viewport"
     );
     let mut reached_narrow_banner = false;
-    for _ in 0..10 {
+    for _ in 0..24 {
         send_key(&mut rt, Key::Tab, BARE);
         if focused(&rt).as_deref() == Some(SETTINGS_FILE_ERRORS_SCROLL_KEY) {
             reached_narrow_banner = true;

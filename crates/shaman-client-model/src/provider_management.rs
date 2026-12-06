@@ -24,7 +24,10 @@ use shaman_protocol::{
     ProviderCatalogStatus, ProviderId, ProviderInventory, ProviderInventoryEntry, ProviderKind,
     ProviderSource, RegistryCatalog, RegistryCatalogEntry, RegistryInstall, RegistryUpdate,
     SettingMutation,
-    settings::{SCHEMA, SettingDescriptor, keys, provider_enablement, provider_settings},
+    settings::{
+        AcpProviderSetting, SCHEMA, SettingDescriptor, SettingGroup, keys, provider_enablement,
+        provider_settings,
+    },
 };
 
 /// The group of a Providers list an entry stands in.
@@ -336,6 +339,18 @@ pub fn enabled_in(entry: &ProviderInventoryEntry, settings: &EffectiveSettings) 
     }
 }
 
+/// The Config Document key turning `entry` on or off: a Native Provider's
+/// schema Enablement key, or an ACP Provider's `provider.<id>.enabled`.
+pub fn enablement_key(entry: &ProviderInventoryEntry) -> String {
+    match entry.kind {
+        ProviderKind::Native => provider_enablement(&entry.id).map_or_else(
+            || format!("provider.{}.enabled", entry.id),
+            |descriptor| descriptor.key.to_owned(),
+        ),
+        ProviderKind::Acp | ProviderKind::Unknown => AcpProviderSetting::Enabled.key(&entry.id),
+    }
+}
+
 /// The change turning `entry` on or off: a Native Provider's Enablement
 /// Setting, or an ACP Provider's `enabled` pin. None for a Native Provider
 /// this build's schema gives no Enablement, or a kind this build does not
@@ -358,6 +373,41 @@ pub fn enablement_change(entry: &ProviderInventoryEntry, on: bool) -> Option<Set
             pin: AcpProviderPin::Enabled(Some(on)),
         }),
         ProviderKind::Unknown => None,
+    }
+}
+
+/// The change taking `entry`'s Enablement pin out so its built-in or source
+/// default resumes. None for a Native Provider this build's schema gives no
+/// Enablement, or a kind this build does not know.
+pub fn enablement_reset(entry: &ProviderInventoryEntry) -> Option<SettingMutation> {
+    match entry.kind {
+        ProviderKind::Native => Some(provider_enablement(&entry.id)?.reset.clone()),
+        ProviderKind::Acp => Some(AcpProviderSetting::Enabled.reset(&entry.id)),
+        ProviderKind::Unknown => None,
+    }
+}
+
+/// Every Config Document key whose diagnostics belong to `entry`: its
+/// Enablement key plus every static [`provider_settings`] key for a Native
+/// Provider, or every `provider.<id>.*` key of [`AcpProviderSetting::ALL`] for
+/// an ACP Provider.
+pub fn provider_diagnostic_keys(entry: &ProviderInventoryEntry) -> Vec<String> {
+    match entry.kind {
+        ProviderKind::Native => {
+            let enablement = enablement_key(entry);
+            let mut keys = vec![enablement.clone()];
+            for descriptor in provider_settings(&entry.id) {
+                if descriptor.key != enablement {
+                    keys.push(descriptor.key.to_owned());
+                }
+            }
+            keys
+        }
+        ProviderKind::Acp => AcpProviderSetting::ALL
+            .into_iter()
+            .map(|setting| setting.key(&entry.id))
+            .collect(),
+        ProviderKind::Unknown => vec![enablement_key(entry)],
     }
 }
 
@@ -529,6 +579,30 @@ pub fn updates_checked_words(stale: bool) -> Option<&'static str> {
     stale.then_some("Offline: updates are judged by what the ACP registry offered when last read.")
 }
 
+/// The summary reported after checking for ACP Provider updates and reading
+/// the refreshed inventory: `"Every installed provider is up to date."` or
+/// `"Updates available: <Name> v<ver>, …."`, prefixed with
+/// [`updates_checked_words`] when `stale` is true.
+pub fn updates_check_summary(inventory: Option<&ProviderInventory>, stale: bool) -> String {
+    let updates = inventory
+        .into_iter()
+        .flat_map(|inventory| &inventory.providers)
+        .filter_map(|entry| {
+            let version = entry.registry.as_ref()?.update_available.as_ref()?;
+            Some(format!("{} v{version}", entry.display_name))
+        })
+        .collect::<Vec<_>>();
+    let found = if updates.is_empty() {
+        "Every installed provider is up to date.".to_owned()
+    } else {
+        format!("Updates available: {}.", updates.join(", "))
+    };
+    match updates_checked_words(stale) {
+        Some(offline) => format!("{offline} {found}"),
+        None => found,
+    }
+}
+
 /// The footer's note where a check for updates failed, `message` saying why.
 pub fn updates_check_failed_words(message: &str) -> String {
     format!("Couldn't check for updates. {message}")
@@ -574,14 +648,31 @@ pub fn approval_posture_settings(provider: &ProviderId) -> Vec<&'static SettingD
         .collect()
 }
 
+/// Every other Setting configuring a Native Provider in `schema`, its
+/// Enablement and Approval Posture left out: Codex's "Reasoning summary" and
+/// any future Fixed or Open Provider Setting declared in `schema`.
+pub fn other_provider_settings_in(
+    schema: &'static [SettingDescriptor],
+    provider: &ProviderId,
+) -> Vec<&'static SettingDescriptor> {
+    let prefix = format!("provider.{provider}.");
+    let enablement = format!("provider.{provider}.enabled");
+    let posture = approval_posture_settings(provider);
+    schema
+        .iter()
+        .filter(|descriptor| {
+            descriptor.group == SettingGroup::Providers
+                && descriptor.key.starts_with(&prefix)
+                && descriptor.key != enablement
+                && !posture.iter().any(|posture| posture.key == descriptor.key)
+        })
+        .collect()
+}
+
 /// Every other Setting configuring a Native Provider, its Enablement and
 /// Approval Posture left out: Codex's "Reasoning summary".
 pub fn other_provider_settings(provider: &ProviderId) -> Vec<&'static SettingDescriptor> {
-    let posture = approval_posture_settings(provider);
-    provider_settings(provider)
-        .into_iter()
-        .filter(|descriptor| !posture.iter().any(|posture| posture.key == descriptor.key))
-        .collect()
+    other_provider_settings_in(SCHEMA, provider)
 }
 
 /// The note a change to a running Provider leaves where Sessions were
@@ -2330,5 +2421,100 @@ mod tests {
         };
         assert_eq!(draft.definition().unwrap_err().message, said);
         assert_eq!(id_refusal("my-acp"), None);
+    }
+
+    #[test]
+    fn updates_check_summary_reports_up_to_date_available_and_stale_prefix() {
+        assert_eq!(
+            updates_check_summary(None, false),
+            "Every installed provider is up to date."
+        );
+        assert_eq!(
+            updates_check_summary(None, true),
+            "Offline: updates are judged by what the ACP registry offered when last read. \
+             Every installed provider is up to date."
+        );
+
+        let none_available = ProviderInventory {
+            providers: vec![native_floor_entry("codex"), offering("opencode", None)],
+        };
+        assert_eq!(
+            updates_check_summary(Some(&none_available), false),
+            "Every installed provider is up to date."
+        );
+
+        let mut opencode = offering("opencode", Some("1.5.0"));
+        opencode.display_name = "OpenCode".to_owned();
+        let mut qwen = offering("qwen-code", Some("2.0.0"));
+        qwen.display_name = "Qwen Code".to_owned();
+        let available = ProviderInventory {
+            providers: vec![native_floor_entry("codex"), opencode, qwen],
+        };
+        assert_eq!(
+            updates_check_summary(Some(&available), false),
+            "Updates available: OpenCode v1.5.0, Qwen Code v2.0.0."
+        );
+        assert_eq!(
+            updates_check_summary(Some(&available), true),
+            "Offline: updates are judged by what the ACP registry offered when last read. \
+             Updates available: OpenCode v1.5.0, Qwen Code v2.0.0."
+        );
+    }
+
+    #[test]
+    fn enablement_key_reset_and_diagnostic_keys_cover_native_acp_and_unknown() {
+        let codex = native_floor_entry("codex");
+        assert_eq!(enablement_key(&codex), keys::PROVIDER_CODEX_ENABLED);
+        assert_eq!(
+            enablement_reset(&codex),
+            Some(SettingMutation::ProviderCodexEnabled { value: None })
+        );
+        assert_eq!(
+            provider_diagnostic_keys(&codex),
+            vec![
+                keys::PROVIDER_CODEX_ENABLED.to_owned(),
+                keys::PROVIDER_CODEX_REASONING_SUMMARY.to_owned(),
+                keys::PROVIDER_CODEX_APPROVAL_POLICY.to_owned(),
+                keys::PROVIDER_CODEX_SANDBOX_MODE.to_owned(),
+            ]
+        );
+
+        let copilot = native_floor_entry("copilot");
+        assert_eq!(
+            provider_diagnostic_keys(&copilot),
+            vec![
+                keys::PROVIDER_COPILOT_ENABLED.to_owned(),
+                keys::PROVIDER_COPILOT_PERMISSIONS.to_owned(),
+            ],
+            "Experimental provider.copilot.fusionTiers stays in Experimental, not Providers"
+        );
+
+        let acp = offering("opencode", None);
+        assert_eq!(enablement_key(&acp), "provider.opencode.enabled");
+        assert_eq!(
+            enablement_reset(&acp),
+            Some(SettingMutation::ProviderAcp {
+                provider: ProviderId::new("opencode"),
+                pin: AcpProviderPin::Enabled(None),
+            })
+        );
+        assert_eq!(
+            provider_diagnostic_keys(&acp),
+            vec![
+                "provider.opencode.enabled".to_owned(),
+                "provider.opencode.displayName".to_owned(),
+                "provider.opencode.permissions".to_owned(),
+                "provider.opencode.acp".to_owned(),
+            ]
+        );
+
+        let mut unknown = offering("future", None);
+        unknown.kind = ProviderKind::Unknown;
+        assert_eq!(enablement_key(&unknown), "provider.future.enabled");
+        assert_eq!(enablement_reset(&unknown), None);
+        assert_eq!(
+            provider_diagnostic_keys(&unknown),
+            vec!["provider.future.enabled".to_owned()]
+        );
     }
 }

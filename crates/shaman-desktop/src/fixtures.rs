@@ -1445,6 +1445,28 @@ pub(crate) fn provider_settings(settings: &mut EffectiveSettings) {
     settings.provider.codex.reasoning_summary = ReasoningSummaryDetail::Concise;
 }
 
+/// The full [`SettingsSnapshot`] (effective values + pinned Config Document entries) [`provider_inventory`] stands
+/// under, using a platform-rooted Config Document path so `Path::is_absolute` holds on every OS.
+pub(crate) fn provider_settings_snapshot(snapshot: &mut SettingsSnapshot) {
+    use shaman_protocol::settings::keys;
+    provider_settings(&mut snapshot.settings);
+    let home = workspace()
+        .parent()
+        .map(PathBuf::from)
+        .unwrap_or_else(workspace);
+    let config_file = home.join(".config").join("shaman").join("shaman.jsonc");
+    for key in [
+        keys::PROVIDER_CODEX_ENABLED,
+        keys::PROVIDER_COPILOT_ENABLED,
+        keys::PROVIDER_CLAUDE_ENABLED,
+        keys::PROVIDER_CODEX_REASONING_SUMMARY,
+        "provider.qwen-code.enabled",
+        "provider.goose.permissions",
+    ] {
+        snapshot.pinned.insert(key.to_owned(), config_file.clone());
+    }
+}
+
 /// What the ACP Registry offers as `GET /v1/providers/registry` answers it, one entry of each kind the browser draws:
 /// one installed with an update offered (`opencode`, against [`provider_inventory`]'s install), one installed at the
 /// version offered (`qwen-code`), one offering a `binary` build whose checksum the ACP Registry does not publish

@@ -169,6 +169,17 @@ fn severity_rank(severity: SettingsDiagnosticSeverity) -> u8 {
     }
 }
 
+/// Highest diagnostic severity across `diagnostics` (`Error` > `Warning` >
+/// `AtNextStart`), if any.
+pub fn highest_diagnostic_severity<'a>(
+    diagnostics: impl IntoIterator<Item = &'a SettingsDiagnostic>,
+) -> Option<SettingsDiagnosticSeverity> {
+    diagnostics
+        .into_iter()
+        .map(|diagnostic| diagnostic.severity)
+        .max_by_key(|&severity| severity_rank(severity))
+}
+
 /// Highest per-key diagnostic severity among `diagnostics` belonging to `group`
 /// for `client`, if any.
 pub fn group_diagnostic_severity(
@@ -177,13 +188,12 @@ pub fn group_diagnostic_severity(
     client: ClientKind,
     diagnostics: &[SettingsDiagnostic],
 ) -> Option<SettingsDiagnosticSeverity> {
-    diagnostics
-        .iter()
-        .filter_map(|diagnostic| {
-            let key = diagnostic.key.as_deref()?;
-            key_in_group(schema, group, client, key).then_some(diagnostic.severity)
-        })
-        .max_by_key(|&severity| severity_rank(severity))
+    highest_diagnostic_severity(diagnostics.iter().filter(|diagnostic| {
+        diagnostic
+            .key
+            .as_deref()
+            .is_some_and(|key| key_in_group(schema, group, client, key))
+    }))
 }
 
 /// Combined pinned-setting count and highest per-key diagnostic severity for
