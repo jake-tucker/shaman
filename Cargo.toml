@@ -76,7 +76,7 @@ default-members = [
 # release workflow bumps it here. Every other crate keeps a version of its own: the Relay's is released apart
 # (ADR-0047), and the rest are never released alone.
 [workspace.package]
-version = "0.5.5"
+version = "0.5.6"
 
 [workspace.dependencies]
 # Reads Agent-authored Markdown for the TUI's transcript and, in the thin Client's core, cuts an agent Message into its
