@@ -112,19 +112,7 @@ async fn prepare_serving(State(state): State<AppState>, headers: HeaderMap) -> R
         Err(response) => return response,
     };
     if let Some(not_adopted) = prepared.not_adopted {
-        // Serving that could not start for want of the identity key says
-        // why in kind, as every other use of the key does.
-        return super::error_response(
-            StatusCode::CONFLICT,
-            crate::protocol::SessionError {
-                code: SessionErrorCode::ServingListenerFailed,
-                message: not_adopted.detail(),
-                unreachable: None,
-                identity_problem: not_adopted
-                    .identity_problem()
-                    .map(|problem| state.identity.for_own_clients(Box::new(problem))),
-            },
-        );
+        return serving_not_adopted_response(&state, not_adopted);
     }
     let settings = state.settings.borrow().settings.serving.clone();
     let wsl_way = state.serving.wsl_way();
@@ -189,9 +177,11 @@ async fn enable_wsl_serving(State(state): State<AppState>, request: Request) -> 
 
     let current_serving = state.settings.borrow().settings.serving.clone();
     // Pin `serving.listener = false` BEFORE turning `serving.enabled = true`
-    // so a fresh WSL2 setup never transiently binds a LAN TCP port.
+    // (or starting Serving after a prior failed start / identity reset) so
+    // host-only WSL setup never binds a LAN TCP port, while preserving an
+    // already-active LAN listener if the user intentionally had Serving running.
     if request.host_only
-        && !current_serving.enabled
+        && !state.serving.is_serving()
         && current_serving.listener
         && let Err(error) = state
             .operations
@@ -211,17 +201,7 @@ async fn enable_wsl_serving(State(state): State<AppState>, request: Request) -> 
         Err(response) => return response,
     };
     if let Some(not_adopted) = prepared.not_adopted {
-        return super::error_response(
-            StatusCode::CONFLICT,
-            crate::protocol::SessionError {
-                code: SessionErrorCode::ServingListenerFailed,
-                message: not_adopted.detail(),
-                unreachable: None,
-                identity_problem: not_adopted
-                    .identity_problem()
-                    .map(|problem| state.identity.for_own_clients(Box::new(problem))),
-            },
-        );
+        return serving_not_adopted_response(&state, not_adopted);
     }
     if let crate::serving::WslListenerState::Failed { reason, .. } =
         state.serving.wsl_listener().borrow().clone()
@@ -233,6 +213,22 @@ async fn enable_wsl_serving(State(state): State<AppState>, request: Request) -> 
         wsl_way: state.serving.wsl_way(),
     })
     .into_response()
+}
+
+/// Serving that could not start for want of the identity key says why in kind,
+/// as every other use of the key does.
+fn serving_not_adopted_response(state: &AppState, not_adopted: ServingNotAdopted) -> Response {
+    super::error_response(
+        StatusCode::CONFLICT,
+        crate::protocol::SessionError {
+            code: SessionErrorCode::ServingListenerFailed,
+            message: not_adopted.detail(),
+            unreachable: None,
+            identity_problem: not_adopted
+                .identity_problem()
+                .map(|problem| state.identity.for_own_clients(Box::new(problem))),
+        },
+    )
 }
 
 fn listener_failed(detail: String) -> Response {

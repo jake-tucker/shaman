@@ -707,6 +707,129 @@ async fn wsl_enable_serving_and_wsl_redeem_are_stdin_only_host_only_and_pair_bid
     assert_eq!(redeemed.status, RemoteStatus::Available);
     assert_eq!(redeemed.ways, vec![Way::Wsl { port: win_port }]);
 
+    // 5b. Idempotent re-run against the SAME Windows Server with `name: None`
+    //     or `suffix_on_collision: true` must keep `"windows"` rather than
+    //     creating a duplicate `"windows-2"`.
+    let win_invite_2 = match win_client
+        .offer_invite(OfferInviteRequest {
+            addresses: false,
+            relays: InviteRelays::None,
+            wsl: Some(true),
+        })
+        .await
+        .expect("issue second Windows WSL-only Invite")
+    {
+        InviteOfferAnswer::Issued(offered) => offered.issued.invite,
+        other => panic!("expected Issued second Windows WSL-only Invite, got {other:?}"),
+    };
+    let rerun_none_out = run_redeem(&WslRedeemInput {
+        invite: win_invite_2.clone(),
+        name: None,
+        suffix_on_collision: false,
+    })
+    .await;
+    assert!(
+        rerun_none_out.status.success(),
+        "idempotent __wsl-redeem (name: None) failed: {}",
+        String::from_utf8_lossy(&rerun_none_out.stderr)
+    );
+    let rerun_none: Remote =
+        serde_json::from_slice(&rerun_none_out.stdout).expect("parse idempotent Remote JSON");
+    assert_eq!(rerun_none.name, "windows");
+    assert_eq!(rerun_none.status, RemoteStatus::Available);
+
+    let rerun_suffix_out = run_redeem(&WslRedeemInput {
+        invite: win_invite_2.clone(),
+        name: Some("windows".to_owned()),
+        suffix_on_collision: true,
+    })
+    .await;
+    assert!(
+        rerun_suffix_out.status.success(),
+        "idempotent __wsl-redeem (suffix_on_collision: true) failed: {}",
+        String::from_utf8_lossy(&rerun_suffix_out.stderr)
+    );
+    let rerun_suffix: Remote =
+        serde_json::from_slice(&rerun_suffix_out.stdout).expect("parse idempotent Remote JSON");
+    assert_eq!(rerun_suffix.name, "windows");
+    assert_eq!(
+        wsl_client
+            .list_remotes()
+            .await
+            .expect("list WSL remotes")
+            .len(),
+        1,
+        "idempotent re-run against same Windows Server must not create a duplicate windows-2"
+    );
+
+    // 5c. Redeeming a DIFFERENT Windows Server when `"windows"` is already
+    //     taken must suffix to `"windows-2"`.
+    let win2_state = tempfile::tempdir().expect("win2 state");
+    let win2_data = tempfile::tempdir().expect("win2 data");
+    let win2_cfg = tempfile::tempdir().expect("win2 cfg");
+    let win2_channel = "wsl-helpers-win-2";
+    let win2_server = shaman::server::spawn_on_this_machine(
+        ServerConfig::new(win2_state.path(), win2_channel)
+            .expect("win2 config")
+            .with_data_dir(win2_data.path())
+            .with_config_dir(win2_cfg.path())
+            .with_identity_store(shaman::IdentityStoreChoice::File),
+        timings(bus.windows_transport()),
+    )
+    .await
+    .expect("spawn second Windows Server");
+    let win2_client = ManagedClient::connect(
+        ManagedClientConfig::new(win2_state.path(), win2_channel).expect("win2 client config"),
+    )
+    .await
+    .expect("connect win2 client");
+    win2_client
+        .mutate_setting(SettingMutation::ServingListener { value: Some(false) })
+        .await
+        .expect("keep win2 TCP listener off");
+    win2_client
+        .mutate_setting(SettingMutation::ServingEnabled { value: Some(true) })
+        .await
+        .expect("enable Serving on win2");
+    let win2_port = win2_server
+        .enable_wsl_serving(WslPortScope::WindowsHost {
+            channel: win2_channel,
+        })
+        .await
+        .expect("enable WSL serving on win2");
+    let win2_invite = match win2_client
+        .offer_invite(OfferInviteRequest {
+            addresses: false,
+            relays: InviteRelays::None,
+            wsl: Some(true),
+        })
+        .await
+        .expect("issue win2 WSL-only Invite")
+    {
+        InviteOfferAnswer::Issued(offered) => offered.issued.invite,
+        other => panic!("expected Issued win2 Invite, got {other:?}"),
+    };
+    let collide_out = run_redeem(&WslRedeemInput {
+        invite: win2_invite.clone(),
+        name: None,
+        suffix_on_collision: false,
+    })
+    .await;
+    assert!(
+        collide_out.status.success(),
+        "different-key __wsl-redeem collision suffixing failed: {}",
+        String::from_utf8_lossy(&collide_out.stderr)
+    );
+    let collided: Remote =
+        serde_json::from_slice(&collide_out.stdout).expect("parse suffixed Remote JSON");
+    assert_eq!(collided.name, "windows-2");
+    assert_eq!(collided.ways, vec![Way::Wsl { port: win2_port }]);
+    drop(win2_client);
+    win2_server
+        .shutdown()
+        .await
+        .expect("shutdown second Windows Server");
+
     // 6. Verify non-WSL invites are refused cleanly by `__wsl-redeem` without
     //    echoing the invite secret on stderr.
     let bad_secret = "not-a-valid-invite-secret-token-xyz789";
@@ -729,6 +852,8 @@ async fn wsl_enable_serving_and_wsl_redeem_are_stdin_only_host_only_and_pair_bid
         enabled.invite.as_ref(),
         enabled_2.invite.as_ref(),
         win_invite.as_ref(),
+        win_invite_2.as_ref(),
+        win2_invite.as_ref(),
         bad_secret,
     ] {
         assert_no_secret_in_tree(wsl_state.path(), secret);
@@ -763,6 +888,123 @@ async fn wsl_enable_serving_and_wsl_redeem_are_stdin_only_host_only_and_pair_bid
         .shutdown()
         .await
         .expect("shutdown Windows Server");
+}
+
+/// Regression test for #1036: when `serving.enabled` is already `true` in
+/// Settings (with default `serving.listener == true`) while Serving is not
+/// actively running (`!is_serving()`, e.g., after an earlier `IdentityKeyProblem`
+/// failure or identity reset), `enable_wsl_serving(host_only: true)` must still
+/// pin `serving.listener = false` before starting Serving so no LAN TCP port
+/// opens. When a user already has active LAN Serving running (`is_serving()`),
+/// `host_only: true` preserves their active LAN listener.
+#[tokio::test]
+async fn wsl_enable_serving_keeps_lan_off_when_not_serving_and_preserves_active_lan() {
+    let vm_id = VmId(Uuid::new_v4());
+    let bus = VirtualWslBus::new(vm_id);
+    let state_dir = tempfile::tempdir().expect("state dir");
+    let data_dir = tempfile::tempdir().expect("data dir");
+    let config_dir = tempfile::tempdir().expect("config dir");
+    let channel = "wsl-host-only-guard";
+
+    let server = shaman::server::spawn_on_this_machine(
+        ServerConfig::new(state_dir.path(), channel)
+            .expect("server config")
+            .with_data_dir(data_dir.path())
+            .with_config_dir(config_dir.path())
+            .with_identity_store(shaman::IdentityStoreChoice::File),
+        ServerTimings {
+            shutdown_grace: Duration::from_millis(5),
+            ..ServerTimings::default()
+        }
+        .with_wsl_transport(bus.wsl_transport()),
+    )
+    .await
+    .expect("spawn Server");
+
+    let client = ManagedClient::connect(
+        ManagedClientConfig::new(state_dir.path(), channel).expect("client config"),
+    )
+    .await
+    .expect("connect client");
+
+    // Configure an ephemeral TCP port, enable Serving, then reset identity so
+    // Settings still have `serving.enabled == true` and `serving.listener == true`
+    // while Serving is NOT running (`!is_serving()`, `ListenerState::Off`).
+    client
+        .mutate_setting(SettingMutation::ServingPort { value: Some(0) })
+        .await
+        .expect("use ephemeral TCP port");
+    client
+        .mutate_setting(SettingMutation::ServingEnabled { value: Some(true) })
+        .await
+        .expect("enable Serving initially");
+    client
+        .administration()
+        .reset_identity()
+        .await
+        .expect("reset identity to leave Serving unstarted");
+
+    let standing_before = client.serving_standing().await.expect("standing before");
+    assert!(standing_before.enabled, "serving.enabled stays true");
+    assert_eq!(standing_before.listener, ListenerState::Off);
+    assert_eq!(server.serving_address(), None);
+
+    // Calling `enable_wsl_serving(host_only: true)` while `!is_serving()` must
+    // pin `serving.listener = false` before starting Serving, so zero LAN TCP
+    // listener is opened.
+    let enabled = client
+        .enable_wsl_serving(shaman::protocol::EnableWslServingRequest {
+            distro: Some("Ubuntu-24.04".to_owned()),
+            host_only: true,
+        })
+        .await
+        .expect("enable host-only WSL serving after unstarted Serving");
+    assert!(
+        (WSL_DISTRO_PORT_START..=WSL_DISTRO_PORT_END).contains(&enabled.port),
+        "allocated WSL port {:#x} in distro range",
+        enabled.port
+    );
+    assert_eq!(enabled.wsl_way, Some(Way::Wsl { port: enabled.port }));
+    assert_eq!(
+        server.serving_address(),
+        None,
+        "host_only WSL enable must not open a LAN TCP listener when Serving was not running"
+    );
+    assert_eq!(
+        client
+            .serving_standing()
+            .await
+            .expect("standing after host-only enable")
+            .listener,
+        ListenerState::Off
+    );
+
+    // Conversely, if the user explicitly turns on LAN Serving while Serving IS
+    // running, a subsequent `enable_wsl_serving(host_only: true)` preserves
+    // their active LAN listener.
+    client
+        .mutate_setting(SettingMutation::ServingListener { value: Some(true) })
+        .await
+        .expect("explicitly enable LAN listener");
+    let lan_address = server
+        .serving_address()
+        .expect("LAN listener is open after explicit enable");
+    let reenabled = client
+        .enable_wsl_serving(shaman::protocol::EnableWslServingRequest {
+            distro: Some("Ubuntu-24.04".to_owned()),
+            host_only: true,
+        })
+        .await
+        .expect("re-enable WSL serving while LAN is active");
+    assert_eq!(reenabled.port, enabled.port);
+    assert_eq!(
+        server.serving_address(),
+        Some(lan_address),
+        "already-active LAN listener must be preserved"
+    );
+
+    drop(client);
+    server.shutdown().await.expect("shutdown Server");
 }
 
 /// On Linux, `shaman server identity status --json` tailors the `NoHardware`

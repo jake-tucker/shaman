@@ -40,7 +40,8 @@ use crate::{
     },
     protocol::{
         EnableWslServingRequest, InviteOfferAnswer, InviteRelays, InviteText, OfferInviteRequest,
-        PROTOCOL_FLOOR, PROTOCOL_VERSION, RedeemInviteRequest, Way, update::UpdateEligibility,
+        PROTOCOL_FLOOR, PROTOCOL_VERSION, RedeemInviteRequest, Remote, RemoteStatus, Way,
+        update::UpdateEligibility,
     },
 };
 
@@ -360,29 +361,33 @@ async fn run_wsl_redeem_io(
     stdout: &mut dyn io::Write,
 ) -> Result<()> {
     let payload: WslRedeemInput = read_stdin_json(stdin, "WSL redeem parameters")?;
-    validate_wsl_only_invite(&payload.invite)?;
+    let parsed = validate_wsl_only_invite(&payload.invite)?;
+    let invite_fingerprint = crate::pairing::fingerprint(&parsed.server_key);
     let reached = ReachedServer::connect(config).await?;
-    let (base_name, allow_suffix) = match payload
-        .name
-        .as_deref()
-        .map(str::trim)
-        .filter(|name| !name.is_empty())
+    let existing_remotes = reached.admin().list_remotes().await?;
+    let target_name = choose_wsl_redeem_name(
+        payload.name.as_deref(),
+        payload.suffix_on_collision,
+        &invite_fingerprint,
+        &existing_remotes,
+    );
+    if let Some(existing) = existing_remotes
+        .into_iter()
+        .find(|remote| remote.fingerprint == invite_fingerprint && remote.name == target_name)
     {
-        Some(name) => (name.to_owned(), payload.suffix_on_collision),
-        None => (DEFAULT_WINDOWS_REMOTE_NAME.to_owned(), true),
-    };
-    let target_name = if allow_suffix {
-        let existing: HashSet<String> = reached
-            .admin()
-            .list_remotes()
-            .await?
-            .into_iter()
-            .map(|remote| remote.name)
-            .collect();
-        choose_available_remote_name(&base_name, &existing)
-    } else {
-        base_name
-    };
+        if existing.ways == parsed.ways
+            && let Ok(health) = reached.admin().probe_remote(&existing.name).await
+            && health.status == RemoteStatus::Available
+        {
+            let mut active = existing;
+            active.status = health.status;
+            return write_json_line(stdout, &active);
+        }
+        // Existing pairing to the same Windows Server is stale (e.g., revoked
+        // or vsock port changed): remove it so re-redemption can keep the same
+        // Remote name idempotently.
+        let _ = reached.admin().remove_remote(&existing.name).await;
+    }
     let remote = reached
         .admin()
         .redeem_invite(RedeemInviteRequest {
@@ -462,13 +467,54 @@ pub(crate) fn resolve_distro_name(
 
 /// Verifies that `invite` parses as a valid Shaman Invite carrying only
 /// `Way::Wsl` ways, never leaking the raw Invite text in error messages.
-pub(crate) fn validate_wsl_only_invite(invite: &InviteText) -> Result<()> {
+pub(crate) fn validate_wsl_only_invite(
+    invite: &InviteText,
+) -> Result<crate::pairing::ParsedInvite> {
     let parsed = crate::pairing::parse_invite(invite)
         .map_err(|failure| anyhow::anyhow!("invalid WSL invite: {}", failure.message))?;
     if parsed.ways.is_empty() || !parsed.ways.iter().all(|way| matches!(way, Way::Wsl { .. })) {
         bail!("WSL pair-back invite must contain only WSL ways");
     }
-    Ok(())
+    Ok(parsed)
+}
+
+/// Resolves the target Remote name for `shaman __wsl-redeem`:
+/// - Excludes any existing Remote whose `fingerprint` matches
+///   `invite_fingerprint` when checking name collisions so idempotent re-runs
+///   against the same Windows Server keep its existing name rather than
+///   suffixing to `windows-2`.
+/// - When `requested_name` is omitted or blank, reuses the existing same-key
+///   Remote's name if already paired, otherwise picks `"windows"` suffixed
+///   (`windows-2`, `windows-3`, ...) against other-key Remotes.
+/// - When `requested_name` is given and `suffix_on_collision` is true,
+///   suffixes only against Remotes with a different fingerprint.
+pub(crate) fn choose_wsl_redeem_name(
+    requested_name: Option<&str>,
+    suffix_on_collision: bool,
+    invite_fingerprint: &str,
+    existing_remotes: &[Remote],
+) -> String {
+    let other_names: HashSet<String> = existing_remotes
+        .iter()
+        .filter(|remote| remote.fingerprint != invite_fingerprint)
+        .map(|remote| remote.name.clone())
+        .collect();
+    match requested_name
+        .map(str::trim)
+        .filter(|name| !name.is_empty())
+    {
+        Some(name) if suffix_on_collision => choose_available_remote_name(name, &other_names),
+        Some(name) => name.to_owned(),
+        None => {
+            if let Some(same_key) = existing_remotes
+                .iter()
+                .find(|remote| remote.fingerprint == invite_fingerprint)
+            {
+                return same_key.name.clone();
+            }
+            choose_available_remote_name(DEFAULT_WINDOWS_REMOTE_NAME, &other_names)
+        }
+    }
 }
 
 /// Picks `base` if unused in `existing`, otherwise `base-2`, `base-3`, ...
@@ -619,6 +665,55 @@ mod tests {
         assert_eq!(
             choose_available_remote_name("windows", &existing),
             "windows-3"
+        );
+    }
+
+    #[test]
+    fn choose_wsl_redeem_name_keeps_same_key_name_and_suffixes_different_key_collisions() {
+        let remote = |name: &str, fingerprint: &str| Remote {
+            name: name.to_owned(),
+            fingerprint: fingerprint.to_owned(),
+            ways: vec![Way::Wsl { port: 0x5349_0001 }],
+            status: RemoteStatus::Available,
+            icon: None,
+        };
+        let same_fp = "fp-windows-host";
+        let other_fp = "fp-other-host";
+
+        // Same Windows Server already paired as "windows": idempotent re-run
+        // with `name: None` or `suffix_on_collision: true` keeps "windows".
+        let existing_same = vec![remote("windows", same_fp)];
+        assert_eq!(
+            choose_wsl_redeem_name(None, false, same_fp, &existing_same),
+            "windows"
+        );
+        assert_eq!(
+            choose_wsl_redeem_name(Some("windows"), true, same_fp, &existing_same),
+            "windows"
+        );
+
+        // Same Windows Server already paired under a custom or suffixed name:
+        // omitted `name` reuses its existing name instead of creating a duplicate.
+        let existing_suffixed = vec![remote("windows", other_fp), remote("windows-2", same_fp)];
+        assert_eq!(
+            choose_wsl_redeem_name(None, false, same_fp, &existing_suffixed),
+            "windows-2"
+        );
+
+        // Different server owns "windows": suffixes to "windows-2".
+        let existing_other = vec![remote("windows", other_fp)];
+        assert_eq!(
+            choose_wsl_redeem_name(None, false, same_fp, &existing_other),
+            "windows-2"
+        );
+        assert_eq!(
+            choose_wsl_redeem_name(Some("windows"), true, same_fp, &existing_other),
+            "windows-2"
+        );
+        // Explicit name without `suffix_on_collision` stays as requested.
+        assert_eq!(
+            choose_wsl_redeem_name(Some("windows"), false, same_fp, &existing_other),
+            "windows"
         );
     }
 

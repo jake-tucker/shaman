@@ -73,8 +73,6 @@ pub use redeemer::{
     RedeemerTimings, Redemption, StoredMadeOffer, StoredRemote, WayStanding,
 };
 pub use speaking::{Behind, PairingProtocol, stated_version};
-#[cfg(target_os = "linux")]
-pub use wsl::is_wsl;
 pub use wsl::{
     UnsupportedWslTransport, VmId, WslAccept, WslDial, WslListener, WslTransport, is_wsl_from,
     platform_wsl_transport, running_in_wsl,
