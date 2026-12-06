@@ -450,6 +450,7 @@ mod tests {
             location: RepositoryLocation::UnknownMain,
             availability: SourceControlAvailability::Available,
             capabilities: SourceControlCapabilities::discovery_only(),
+            origin_url: None,
         }));
         assert_eq!(
             unix.workspace_name(&workspace),

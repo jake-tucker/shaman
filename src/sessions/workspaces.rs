@@ -59,6 +59,7 @@ fn presented_repository(
             recover_checkout: unread(),
             remove_checkout: unread(),
         },
+        origin_url: None,
     })
 }
 
@@ -118,9 +119,11 @@ impl SessionStoreState {
     pub(super) fn registry_presentation(&self, id: &WorkspaceId) -> Option<Workspace> {
         let stored = self.workspaces.get(id)?;
         let path = stored.path.clone()?;
-        let repository = stored
-            .presentation
-            .and_then(|presentation| presented_repository(id, &path, presentation));
+        let repository = self.repositories.get(id).cloned().or_else(|| {
+            stored
+                .presentation
+                .and_then(|presentation| presented_repository(id, &path, presentation))
+        });
         Some(Workspace {
             id: id.clone(),
             path,
@@ -186,6 +189,7 @@ impl SessionStoreState {
         let dropped = self.workspaces.remove(workspace_id)?;
         self.sightings.forget(workspace_id);
         self.standings.remove(workspace_id);
+        self.repositories.remove(workspace_id);
         self.registry_changed();
         Some(dropped)
     }
@@ -351,6 +355,14 @@ impl SessionStore {
                     presentation,
                     stored.provenance.clone(),
                 );
+                changed = true;
+            }
+            if let Some(repository) = workspace.repository.as_deref()
+                && state.repositories.get(workspace_id) != Some(repository)
+            {
+                state
+                    .repositories
+                    .insert(workspace_id.clone(), repository.clone());
                 changed = true;
             }
         }

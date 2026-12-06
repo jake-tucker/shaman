@@ -123,8 +123,12 @@ async fn an_agent_reads_its_own_servers_workspaces_and_is_refused_any_other_serv
         .as_str()
         .expect("list_workspaces is described");
     assert!(
-        !described.contains("Remote") && !described.contains("origin"),
+        !described.contains("Remote") && !described.contains("\"origin\""),
         "an Agent is told of no Remote: {described}"
+    );
+    assert!(
+        described.contains("\"repository\""),
+        "an Agent is told of each row's repository field: {described}"
     );
 
     let rows = listed_workspaces(&mut agent).await;
@@ -330,7 +334,11 @@ async fn an_agent_lists_the_repositories_discovered_within_the_workspace_roots()
     .await;
     let mut agent = McpClient::handed(&handoff);
     agent.initialize().await;
-    let discovered = |repository: &Path| {
+    let discovered = |repository: &Path, origin_url: Option<&Path>| {
+        let mut info = json!({ "system": "git", "kind": "main" });
+        if let Some(origin_url) = origin_url {
+            info["origin_url"] = json!(origin_url);
+        }
         json!({
             "workspace_id": RepositoryId::from_metadata("git", &repository.join(".git"))
                 .workspace_id(),
@@ -339,13 +347,14 @@ async fn an_agent_lists_the_repositories_discovered_within_the_workspace_roots()
             "path": repository,
             "description": null,
             "icon": null,
+            "repository": info,
         })
     };
 
     hosted.server.workspace_listing_caught_up().await;
     let rows = listed_workspaces(&mut agent).await;
     assert!(
-        rows.contains(&discovered(&atlas)),
+        rows.contains(&discovered(&atlas, None)),
         "the Repository within the Root is listed though no Session began there: {rows:?}"
     );
 
@@ -363,7 +372,7 @@ async fn an_agent_lists_the_repositories_discovered_within_the_workspace_roots()
     hosted.server.workspace_listing_caught_up().await;
     let rows = listed_workspaces(&mut agent).await;
     assert!(
-        rows.contains(&discovered(&atlas)) && rows.contains(&discovered(&copy)),
+        rows.contains(&discovered(&atlas, None)) && rows.contains(&discovered(&copy, Some(&atlas))),
         "the clone made by hand since is listed once a call has it discovered: {rows:?}"
     );
 

@@ -201,10 +201,11 @@ impl GitSourceControl {
                 let underway = self.cloning.landings.begin();
                 let rename = self.cloning.rename.clone();
                 let destination = destination.to_owned();
+                let origin_url = url.to_owned();
                 let landing = tokio::spawn(async move {
                     let _underway = underway;
                     staged.land(destination.clone(), rename).await?;
-                    Ok(cloned_workspace(&destination))
+                    Ok(cloned_workspace(&destination, &origin_url))
                 });
                 return Ok(CloneLanding::new(async move {
                     landing.await.unwrap_or_else(|error| {
@@ -273,7 +274,7 @@ impl GitSourceControl {
 /// The Workspace a Git clone at `destination` is, as the Clone knows it
 /// without reading it: a Repository whose main root is `destination` and
 /// whose metadata is the `.git` within it, read as discovery reads it.
-fn cloned_workspace(destination: &Path) -> Workspace {
+fn cloned_workspace(destination: &Path, url: &str) -> Workspace {
     let metadata = destination.join(".git");
     repository_workspace(&Repository {
         id: RepositoryId::from_metadata("git", &metadata),
@@ -284,6 +285,7 @@ fn cloned_workspace(destination: &Path) -> Workspace {
         },
         availability: SourceControlAvailability::Available,
         capabilities: SourceControlCapabilities::discovery_only(),
+        origin_url: crate::source_control::redacted_repository_url(url),
     })
 }
 
@@ -1876,7 +1878,7 @@ mod tests {
             .expect("the landing comes to what it lands")
             .expect("the clone lands");
         assert_eq!(landed.path, destination);
-        assert_eq!(landed.id, cloned_workspace(&destination).id);
+        assert_eq!(landed.id, cloned_workspace(&destination, "").id);
         tokio::time::timeout(SURELY, settling)
             .await
             .expect("the Clones settle once it has landed")

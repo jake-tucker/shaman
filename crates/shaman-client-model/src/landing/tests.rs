@@ -27,6 +27,7 @@ fn in_a_repository(root: &Path, directory: &Path, branch: &str) -> ResolvedWorks
         },
         availability: SourceControlAvailability::Available,
         capabilities: SourceControlCapabilities::discovery_only(),
+        origin_url: None,
     }));
     ResolvedWorkspace {
         execution_status: ExecutionDirectoryStatus::Available,

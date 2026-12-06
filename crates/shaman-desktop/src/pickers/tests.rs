@@ -152,6 +152,7 @@ fn bare_resolved() -> ResolvedWorkspace {
             remove_checkout: SourceControlCapability::Available,
             ..SourceControlCapabilities::discovery_only()
         },
+        origin_url: None,
     };
     let mut ws = Workspace::directory(root);
     ws.repository = Some(Box::new(repository));

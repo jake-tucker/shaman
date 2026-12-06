@@ -791,6 +791,7 @@ pub(crate) fn in_a_repository(
         },
         availability: SourceControlAvailability::Available,
         capabilities: SourceControlCapabilities::discovery_only(),
+        origin_url: None,
     };
     let mut workspace = Workspace::directory(root.to_owned());
     workspace.repository = Some(Box::new(repository));

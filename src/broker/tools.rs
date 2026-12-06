@@ -3028,7 +3028,7 @@ mod tests {
         let agents = tool.description(BrokerProfile::CONFINED);
         for unknown in [
             "Remote",
-            "origin",
+            "\"origin\"",
             "everywhere",
             "list_remotes",
             "list_sessions",
@@ -3048,6 +3048,7 @@ mod tests {
             "\"path\"",
             "\"description\"",
             "\"icon\"",
+            "\"repository\"",
         ] {
             assert!(
                 agents.contains(field),

@@ -121,7 +121,14 @@ pub(super) fn repository_id(clone: &Path) -> WorkspaceId {
 
 /// The row `list_workspaces` gives the Repository Cloned to `clone` while it
 /// carries `description` and the Icon named `icon`.
-fn cloned_row(clone: &Path, description: Value, icon: Value) -> Value {
+fn cloned_row(clone: &Path, origin_url: Option<&str>, description: Value, icon: Value) -> Value {
+    let mut repository = json!({
+        "system": "git",
+        "kind": "main",
+    });
+    if let Some(origin_url) = origin_url {
+        repository["origin_url"] = json!(origin_url);
+    }
     json!({
         "workspace_id": repository_id(clone),
         "name": clone
@@ -131,6 +138,7 @@ fn cloned_row(clone: &Path, description: Value, icon: Value) -> Value {
         "path": clone,
         "description": description,
         "icon": icon,
+        "repository": repository,
     })
 }
 
@@ -274,7 +282,7 @@ async fn a_sidekick_clones_a_repository_url_into_the_only_root_and_is_answered_i
     .await;
     assert_eq!(
         answered,
-        cloned_row(&atlas, Value::Null, Value::Null),
+        cloned_row(&atlas, Some(spelled(&origin)), Value::Null, Value::Null),
         "the Clone goes directly within the only Root, named as the URL ends without .git"
     );
     assert!(
@@ -380,6 +388,7 @@ async fn a_cloned_workspace_has_its_icon_and_description_derived_at_once() {
     assert!(
         rows.contains(&cloned_row(
             &atlas,
+            Some(spelled(&origin)),
             json!({ "text": "Where the atlas is charted.", "set": false }),
             json!("dev-rust"),
         )),
@@ -461,7 +470,7 @@ async fn with_several_roots_a_clone_names_its_root_and_is_refused_one_that_is_no
             json!({ "repository_url": url, "root": archive }),
         )
         .await,
-        cloned_row(&charts, Value::Null, Value::Null),
+        cloned_row(&charts, Some(&url), Value::Null, Value::Null),
         "a Root named as the Setting spells it takes the Clone, named as its file URL ends"
     );
     let through = format!("{}{}", spelled(&projects), std::path::MAIN_SEPARATOR);
@@ -472,7 +481,12 @@ async fn with_several_roots_a_clone_names_its_root_and_is_refused_one_that_is_no
             json!({ "repository_url": url, "root": through }),
         )
         .await,
-        cloned_row(&projects.join("charts"), Value::Null, Value::Null),
+        cloned_row(
+            &projects.join("charts"),
+            Some(&url),
+            Value::Null,
+            Value::Null
+        ),
         "and so does one named by another spelling of the directory it names"
     );
 
@@ -613,7 +627,7 @@ async fn a_name_must_be_one_plain_directory_name_and_a_branch_is_checked_out() {
             json!({ "repository_url": origin, "name": "charts", "branch": "charts" }),
         )
         .await,
-        cloned_row(&charts, Value::Null, Value::Null),
+        cloned_row(&charts, Some(spelled(&origin)), Value::Null, Value::Null),
         "a plain name names the Clone"
     );
     assert_eq!(
@@ -1147,7 +1161,7 @@ async fn shaman_s_own_data_directory_is_no_root_a_clone_may_go_in() {
             json!({ "repository_url": origin }),
         )
         .await,
-        cloned_row(&atlas, Value::Null, Value::Null),
+        cloned_row(&atlas, Some(spelled(&origin)), Value::Null, Value::Null),
         "a Clone naming no Root goes in the only one it may"
     );
 
@@ -1293,7 +1307,7 @@ async fn a_clone_has_the_roots_discovered_afresh_and_its_workspace_stays_cloned(
 
     let maps = projects.join("maps");
     repository(&maps);
-    let maps_row = cloned_row(&maps, Value::Null, Value::Null);
+    let maps_row = cloned_row(&maps, None, Value::Null, Value::Null);
     assert!(
         !list_workspaces(&mut sidekick).await.contains(&maps_row),
         "a listing reuses the scan made before the Repository was put there"
@@ -1305,7 +1319,10 @@ async fn a_clone_has_the_roots_discovered_afresh_and_its_workspace_stays_cloned(
         json!({ "repository_url": origin }),
     )
     .await;
-    assert_eq!(answered, cloned_row(&atlas, Value::Null, Value::Null));
+    assert_eq!(
+        answered,
+        cloned_row(&atlas, Some(spelled(&origin)), Value::Null, Value::Null)
+    );
     let rows = list_workspaces(&mut sidekick).await;
     assert!(
         rows.contains(&maps_row) && rows.contains(&answered),
@@ -1471,6 +1488,7 @@ async fn a_clone_still_landing_at_its_bound_is_refused_saying_so_and_lands_and_i
     }));
     let landed = cloned_row(
         &atlas,
+        Some(spelled(&atlas_origin)),
         json!({ "text": "Where the atlas is charted.", "set": false }),
         json!("dev-rust"),
     );

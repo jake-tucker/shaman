@@ -731,6 +731,7 @@ mod tests {
             location: RepositoryLocation::Main { root: root("main") },
             availability: SourceControlAvailability::Available,
             capabilities: SourceControlCapabilities::discovery_only(),
+            origin_url: None,
         }));
         let mut picker = WorktreePicker::default();
         picker.open(DestinationPurpose::Landing);

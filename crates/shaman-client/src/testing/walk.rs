@@ -132,6 +132,7 @@ pub async fn walk_every_command(judge: impl Fn(&'static str, Vec<(Method, http::
         location: RepositoryLocation::Main { root: root.clone() },
         availability: SourceControlAvailability::Available,
         capabilities: SourceControlCapabilities::discovery_only(),
+        origin_url: None,
     };
     let checkout = CheckoutAssociation {
         id: CheckoutId::from_root(&repository.id, &root),

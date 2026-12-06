@@ -2601,6 +2601,7 @@ fn bare_repository_resolved() -> shaman_protocol::ResolvedWorkspace {
             remove_checkout: shaman_protocol::SourceControlCapability::Available,
             ..shaman_protocol::SourceControlCapabilities::discovery_only()
         },
+        origin_url: None,
     };
     let mut workspace = shaman_protocol::Workspace::directory(root);
     workspace.repository = Some(Box::new(repository));

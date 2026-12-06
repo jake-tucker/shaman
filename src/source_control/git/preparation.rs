@@ -382,6 +382,7 @@ mod tests {
                 },
                 availability: SourceControlAvailability::Available,
                 capabilities: SourceControlCapabilities::discovery_only(),
+                origin_url: None,
             },
             destination: ExecutionDirectory {
                 path: "repository/.shaman-worktrees/fix-the-cost-indicator".into(),

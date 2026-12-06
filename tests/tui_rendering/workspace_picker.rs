@@ -3385,6 +3385,7 @@ fn repository_rows_deduplicate_by_metadata_identity_and_preserve_execution_conte
         location: RepositoryLocation::UnknownMain,
         availability: SourceControlAvailability::Available,
         capabilities: SourceControlCapabilities::discovery_only(),
+        origin_url: None,
     };
     let unknown = Workspace {
         id: repository.id.workspace_id(),
@@ -3485,6 +3486,7 @@ fn bare_repository_landing(root: &Path) -> Application {
         location: RepositoryLocation::Bare { root: root.clone() },
         availability: SourceControlAvailability::Available,
         capabilities: SourceControlCapabilities::discovery_only(),
+        origin_url: None,
     };
     let workspace = Workspace {
         id: repository.id.workspace_id(),

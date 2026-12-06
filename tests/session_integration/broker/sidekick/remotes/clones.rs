@@ -44,7 +44,7 @@ async fn name_roots(descriptor: &RuntimeDescriptor, roots: &[&Path]) {
 
 /// The row list_workspaces gives the Repository Cloned to `clone` on the
 /// Remote while it carries `description` and the Icon named `icon`.
-fn row_there(clone: &Path, description: Value, icon: Value) -> Value {
+fn row_there(clone: &Path, origin_url: &Path, description: Value, icon: Value) -> Value {
     json!({
         "workspace_id": repository_id(clone),
         "origin": REMOTE,
@@ -55,6 +55,11 @@ fn row_there(clone: &Path, description: Value, icon: Value) -> Value {
         "path": clone,
         "description": description,
         "icon": icon,
+        "repository": {
+            "system": "git",
+            "kind": "main",
+            "origin_url": origin_url,
+        },
     })
 }
 
@@ -144,7 +149,7 @@ async fn a_clone_on_a_remote_lands_within_the_remotes_root_and_is_listed_from_th
     .await;
     assert_eq!(
         answered,
-        row_there(&atlas, Value::Null, Value::Null),
+        row_there(&atlas, &origin, Value::Null, Value::Null),
         "the Clone goes directly within the Remote's only Root, named as the URL ends"
     );
     assert!(
@@ -233,6 +238,7 @@ async fn a_clone_on_a_remote_has_its_icon_and_description_derived_there() {
     }));
     let derived = row_there(
         &atlas,
+        &origin,
         json!({ "text": "Where the atlas is charted.", "set": false }),
         json!("dev-rust"),
     );
@@ -576,18 +582,19 @@ async fn a_clone_on_a_remote_is_waited_on_as_a_clone_and_one_whose_answer_is_los
         assert_ne!(answered["isError"], json!(true), "{answered}");
         assert_eq!(
             answered["structuredContent"],
-            row_there(&atlas, Value::Null, Value::Null)
+            row_there(&atlas, &origin, Value::Null, Value::Null)
         );
     }
 
     // Its answer is lost on the way back, once the Remote has cloned.
     let charts = there.join("charts");
     let (reached, release) = pair.remote.git.hold_discovery_of(&charts);
+    let cloning_origin = origin.clone();
     let cloning = tokio::spawn(async move {
         let refusal = refused(
             &mut sidekick,
             "clone_workspace",
-            json!({ "repository_url": origin, "origin": REMOTE, "name": "charts" }),
+            json!({ "repository_url": cloning_origin, "origin": REMOTE, "name": "charts" }),
         )
         .await;
         (sidekick, refusal)
@@ -610,7 +617,11 @@ async fn a_clone_on_a_remote_is_waited_on_as_a_clone_and_one_whose_answer_is_los
         "a Clone the Remote took is never denied"
     );
     pair.remote.route.set_online(true).await;
-    listed_until(&mut sidekick, &row_there(&charts, Value::Null, Value::Null)).await;
+    listed_until(
+        &mut sidekick,
+        &row_there(&charts, &origin, Value::Null, Value::Null),
+    )
+    .await;
 
     assert_eq!(
         entry_left_there(pair, &repository_id(&charts)).await,

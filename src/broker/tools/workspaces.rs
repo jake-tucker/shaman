@@ -22,7 +22,8 @@
 //! and every one described before any Session did — and lists them from the
 //! Registry alone. The listing names each as a compact row: its identity,
 //! its name, its presented root's path, its Description and whether that was
-//! set rather than derived, its Icon's name, and — where its directory
+//! set rather than derived, its Icon's name, its repository (system, kind and
+//! origin remote URL) where it belongs to one, and — where its directory
 //! cannot be read now — why it cannot be opened. A directory a Client merely
 //! stands in, which its Server was never told of, is no Workspace the Server
 //! knows, and is not listed.
@@ -69,9 +70,9 @@ use super::{
 };
 use crate::{
     protocol::{
-        CloneWorkspaceRequest, Outlook, SetWorkspaceDescriptionRequest, Workspace,
-        WorkspaceDescription, WorkspaceId, WorkspacePaths, WorkspaceUnavailability,
-        one_line_description,
+        CloneWorkspaceRequest, Outlook, Repository, RepositoryLocation,
+        SetWorkspaceDescriptionRequest, Workspace, WorkspaceDescription, WorkspaceId,
+        WorkspacePaths, WorkspaceUnavailability, one_line_description,
     },
     server::operations::{OriginRefusal, Origins, Refusal, RemoteActRefusal},
 };
@@ -108,7 +109,12 @@ macro_rules! list_workspaces_description {
             "; \"description\", what it is for, as {\"text\": \"...\", \"set\": \
              true} where the user or a sidekick set it, \"set\": false where Shaman \
              derived it, or null where it has none; \"icon\", the name of its Icon \
-             in Shaman's Icon Catalog, or null; \"sidekick\": true, only for a \
+             in Shaman's Icon Catalog, or null; \"repository\", only where the \
+             workspace belongs to a repository, of the shape {\"system\": \"...\", \
+             \"kind\": \"...\", \"origin_url\": \"...\"}, where \"kind\" is \"main\", \
+             \"bare\", \"unknown_main\" or \"unknown\" and \"origin_url\" is its \
+             origin remote URL with credentials redacted (omitted when none is \
+             known); \"sidekick\": true, only for a \
              server's own sidekick workspace, where no subagent may be sent to work; \
              and, only where Shaman cannot read its \
              directory now, \"unavailable\", saying why in plain words — its \
@@ -202,7 +208,8 @@ server's Workspace Roots — the directories the user named for their work — \
 and nowhere else, or within one of a Remote's own. Answers once the Clone is \
 done with the new Workspace as a row of list_workspaces, {\"workspace_id\": \
 \"...\", \"name\": \"...\", \"path\": \"...\", \"description\": null, \
-\"icon\": null}, ready to work in; Shaman derives its Icon and \
+\"icon\": null, \"repository\": {\"system\": \"git\", \"kind\": \"main\", \
+\"origin_url\": \"...\"}}, ready to work in; Shaman derives its Icon and \
 Description at once, as for a Workspace a first Session begins in, and \
 list_workspaces shows them once they land. Takes \"repository_url\", the \
 address to Clone from as Git reads one: an https or ssh URL, user@host:path, \
@@ -450,6 +457,36 @@ struct WorkspaceListing {
     unanswered: Vec<Unanswered>,
 }
 
+/// What a row says of its workspace's repository, where it belongs to one.
+#[derive(Debug, Serialize)]
+struct ListedRepository {
+    /// The source control system, such as `"git"`.
+    system: String,
+    /// How the repository stands: `"main"`, `"bare"`, `"unknown_main"`, or
+    /// `"unknown"`.
+    kind: &'static str,
+    /// The repository's `origin` remote URL with any credentials removed,
+    /// omitted when none is configured or known.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    origin_url: Option<String>,
+}
+
+impl From<Repository> for ListedRepository {
+    fn from(repository: Repository) -> Self {
+        let kind = match repository.location {
+            RepositoryLocation::Main { .. } => "main",
+            RepositoryLocation::Bare { .. } => "bare",
+            RepositoryLocation::UnknownMain => "unknown_main",
+            RepositoryLocation::Unknown => "unknown",
+        };
+        Self {
+            system: repository.system,
+            kind,
+            origin_url: repository.origin_url,
+        }
+    }
+}
+
 /// One row of a listing.
 #[derive(Debug, Serialize)]
 pub(super) struct ListedWorkspace {
@@ -467,6 +504,10 @@ pub(super) struct ListedWorkspace {
     /// The Icon Catalog's name for its Icon, never the glyph: a name is what
     /// an Agent can read.
     icon: Option<String>,
+    /// What its repository is, where the workspace belongs to one, and
+    /// omitted for a plain directory.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    repository: Option<ListedRepository>,
     /// Whether it is its Server's own Sidekick Workspace, said only of that
     /// one.
     #[serde(skip_serializing_if = "std::ops::Not::not")]
@@ -506,6 +547,9 @@ fn listed_workspace(
         workspace_id: workspace.id,
         description: workspace.description,
         icon: workspace.icon,
+        repository: workspace
+            .repository
+            .map(|repository| ListedRepository::from(*repository)),
         unavailable: workspace.unavailable.map(WorkspaceUnavailability::reason),
     }
 }
@@ -828,8 +872,8 @@ mod tests {
 
     use super::*;
     use crate::protocol::{
-        MAX_WORKSPACE_DESCRIPTION_CHARS, Repository, RepositoryId, RepositoryLocation,
-        SourceControlAvailability, SourceControlCapabilities,
+        MAX_WORKSPACE_DESCRIPTION_CHARS, RepositoryId, SourceControlAvailability,
+        SourceControlCapabilities,
     };
 
     fn arguments(arguments: Value) -> Result<DescribeArguments, ToolRefusal> {
@@ -948,12 +992,87 @@ mod tests {
                 location: RepositoryLocation::UnknownMain,
                 availability: SourceControlAvailability::Available,
                 capabilities: SourceControlCapabilities::discovery_only(),
+                origin_url: None,
             })),
             ..metadata
         };
         assert_eq!(
             listed_workspace(None, &here, unknown_main, false).name,
             "atlas.git (main checkout unknown)"
+        );
+    }
+
+    #[test]
+    fn a_repository_row_includes_its_system_kind_and_origin_url_and_a_directory_omits_it() {
+        let here = WorkspacePaths::default();
+        let plain = workspace("notes");
+        let plain_row = serde_json::to_value(listed_workspace(None, &here, plain, false))
+            .expect("a row serializes");
+        assert!(
+            plain_row.get("repository").is_none(),
+            "a directory workspace omits repository: {plain_row}"
+        );
+
+        let repository_row =
+            |name: &str, location: RepositoryLocation, origin_url: Option<&str>| {
+                let base = workspace(name);
+                let ws = Workspace {
+                    repository: Some(Box::new(Repository {
+                        id: RepositoryId::from_metadata("git", &base.path),
+                        system: "git".to_owned(),
+                        metadata_directory: base.path.clone(),
+                        location,
+                        availability: SourceControlAvailability::Available,
+                        capabilities: SourceControlCapabilities::discovery_only(),
+                        origin_url: origin_url.map(str::to_owned),
+                    })),
+                    ..base
+                };
+                serde_json::to_value(listed_workspace(None, &here, ws, false))
+                    .expect("a row serializes")
+            };
+
+        let main_path = workspace("atlas").path;
+        assert_eq!(
+            repository_row(
+                "atlas",
+                RepositoryLocation::Main { root: main_path },
+                Some("https://github.com/org/atlas.git"),
+            )["repository"],
+            json!({
+                "system": "git",
+                "kind": "main",
+                "origin_url": "https://github.com/org/atlas.git",
+            })
+        );
+
+        let bare_path = workspace("bare.git").path;
+        assert_eq!(
+            repository_row(
+                "bare.git",
+                RepositoryLocation::Bare { root: bare_path },
+                None,
+            )["repository"],
+            json!({
+                "system": "git",
+                "kind": "bare",
+            })
+        );
+
+        assert_eq!(
+            repository_row("mystery.git", RepositoryLocation::UnknownMain, None)["repository"],
+            json!({
+                "system": "git",
+                "kind": "unknown_main",
+            })
+        );
+
+        assert_eq!(
+            repository_row("future.git", RepositoryLocation::Unknown, None)["repository"],
+            json!({
+                "system": "git",
+                "kind": "unknown",
+            })
         );
     }
 
@@ -1220,6 +1339,7 @@ mod tests {
             "directly within one of this server's Workspace Roots",
             "and nowhere else",
             "as a row of list_workspaces",
+            "\"repository\"",
             "ready to work in",
             "\"repository_url\"",
             "\"root\"",

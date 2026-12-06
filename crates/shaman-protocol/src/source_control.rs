@@ -130,6 +130,10 @@ pub struct Repository {
     pub location: RepositoryLocation,
     pub availability: SourceControlAvailability,
     pub capabilities: SourceControlCapabilities,
+    /// The repository's `origin` remote URL, with any embedded credentials
+    /// redacted, when one is configured and has been read.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub origin_url: Option<String>,
 }
 
 impl Repository {

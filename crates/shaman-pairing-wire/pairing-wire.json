@@ -1,5 +1,5 @@
 {
-  "protocol_version": 138,
+  "protocol_version": 139,
   "protocol_floor": 136,
   "headers": {
     "accept-encoding": {
@@ -7480,6 +7480,12 @@
         },
         "capabilities": {
           "$ref": "#/$defs/SourceControlCapabilities"
+        },
+        "origin_url": {
+          "type": [
+            "string",
+            "null"
+          ]
         }
       },
       "required": [

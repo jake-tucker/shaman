@@ -77,6 +77,19 @@ impl Stamp {
     }
 }
 
+/// What reading a repository's own `config` on disk learned of its `origin`
+/// URL.
+#[derive(Debug, Eq, PartialEq)]
+pub(super) enum OriginUrl {
+    /// `[remote "origin"]` names this URL (trimmed, with credentials redacted).
+    Found(String),
+    /// The file is plain and names no `origin` remote.
+    Absent,
+    /// The file cannot be decided on disk (includes, `url.*.insteadOf`
+    /// rewrites, per-worktree config, or syntax declined here) — ask Git.
+    Declined,
+}
+
 impl OnDisk {
     /// The branch and commit a Worktree root's HEAD names, as `symbolic-ref
     /// HEAD` and `rev-parse HEAD^{commit}` would read them.
@@ -178,6 +191,34 @@ impl OnDisk {
     /// calls the Repository bare, or leaves it unsaid, is Git's to judge.
     pub(super) fn configured_not_bare(&self, common: &Path) -> bool {
         Format::of(common, common).is_some_and(|format| format.bare == Some(false))
+    }
+
+    /// The `origin` URL as the repository's own `config` gives it, or
+    /// [`OriginUrl::Declined`] where Git must judge (an include, a
+    /// `url.*.insteadOf` section, per-worktree config, or anything this parser
+    /// declines).
+    pub(super) fn origin_url(&self, common: &Path) -> OriginUrl {
+        let Some(Some(bytes)) = regular_file(&common.join("config")) else {
+            return OriginUrl::Declined;
+        };
+        let mut config = Config::default();
+        if config.read(&bytes).is_none() {
+            return OriginUrl::Declined;
+        }
+        if config.url_rewrites
+            || (config.worktree_config
+                && !matches!(regular_file(&common.join("config.worktree")), Some(None)))
+        {
+            return OriginUrl::Declined;
+        }
+        match config
+            .origin_url
+            .as_deref()
+            .and_then(crate::source_control::redacted_repository_url)
+        {
+            Some(url) => OriginUrl::Found(url),
+            None => OriginUrl::Absent,
+        }
     }
 
     /// The root `rev-parse --show-toplevel` would answer at `path`, where
@@ -671,9 +712,22 @@ struct Config {
     worktree_config: bool,
     version: Option<i64>,
     extensions: Vec<(String, Option<String>)>,
+    /// The first `url` under `[remote "origin"]`, when the file names one.
+    origin_url: Option<String>,
     /// Whether the file includes another, whose settings it would carry.
     includes: bool,
+    /// Whether the file declares a `[url "..."]` rewrite section.
+    url_rewrites: bool,
 }
+enum SectionState {
+    Before,
+    Unreadable,
+    Inside {
+        name: String,
+        subsection: Option<String>,
+    },
+}
+
 impl Config {
     fn read(&mut self, contents: &[u8]) -> Option<()> {
         self.read_lines(std::str::from_utf8(contents).ok()?, false)?;
@@ -693,9 +747,7 @@ impl Config {
     /// cannot be read unless `lenient`, which passes that line over.
     fn read_lines(&mut self, contents: &str, lenient: bool) -> Option<()> {
         let contents = contents.strip_prefix('\u{feff}').unwrap_or(contents);
-        // `None` before any section; `Some(None)` within one with a
-        // subsection, which never holds these settings.
-        let mut section: Option<Option<String>> = None;
+        let mut section = SectionState::Before;
         let mut lines = contents
             .split('\n')
             .map(|line| line.strip_suffix('\r').unwrap_or(line));
@@ -714,17 +766,18 @@ impl Config {
     fn read_line<'a>(
         &mut self,
         line: &'a str,
-        section: &mut Option<Option<String>>,
+        section: &mut SectionState,
         continued: Option<&mut dyn Iterator<Item = &'a str>>,
     ) -> Option<()> {
         let mut rest = line.trim_start_matches([' ', '\t']);
         if let Some(header) = rest.strip_prefix('[') {
             // What follows a header that cannot be read is not taken for
             // these settings.
-            *section = Some(None);
+            *section = SectionState::Unreadable;
             let (name, subsection, after) = section_header(header)?;
             self.includes |= name == "include" || name == "includeif";
-            *section = Some((!subsection).then_some(name));
+            self.url_rewrites |= name == "url" && subsection.is_some();
+            *section = SectionState::Inside { name, subsection };
             // A setting may follow its header on the same line.
             rest = after.trim_start_matches([' ', '\t']);
         }
@@ -732,18 +785,28 @@ impl Config {
             return Some(());
         }
         let (key, value) = setting(rest, continued)?;
-        if let Some(name) = section.as_ref()? {
-            self.set(name, &key, value.as_deref())?;
+        match section {
+            SectionState::Before => return None,
+            SectionState::Unreadable => {}
+            SectionState::Inside { name, subsection } => {
+                self.set(name, subsection.as_deref(), &key, value.as_deref())?;
+            }
         }
         Some(())
     }
 
-    fn set(&mut self, section: &str, key: &str, value: Option<&str>) -> Option<()> {
-        match (section, key) {
-            ("core", "bare") => self.bare = Some(boolean(value)?),
-            ("core", "worktree") => self.work_tree = true,
-            ("core", "repositoryformatversion") => self.version = Some(value?.parse().ok()?),
-            ("extensions", name) => {
+    fn set(
+        &mut self,
+        section: &str,
+        subsection: Option<&str>,
+        key: &str,
+        value: Option<&str>,
+    ) -> Option<()> {
+        match (section, subsection, key) {
+            ("core", None, "bare") => self.bare = Some(boolean(value)?),
+            ("core", None, "worktree") => self.work_tree = true,
+            ("core", None, "repositoryformatversion") => self.version = Some(value?.parse().ok()?),
+            ("extensions", None, name) => {
                 // Git refuses an extension whose value it cannot read.
                 match name {
                     "worktreeconfig" => self.worktree_config = boolean(value)?,
@@ -757,6 +820,12 @@ impl Config {
                 }
                 self.extensions
                     .push((name.to_owned(), value.map(str::to_owned)));
+            }
+            ("remote", Some("origin"), "url") => {
+                let url = value?;
+                if self.origin_url.is_none() {
+                    self.origin_url = Some(url.to_owned());
+                }
             }
             _ => {}
         }
@@ -793,37 +862,47 @@ impl Config {
     }
 }
 
-/// A section header after its `[`: the section's name, lowercased, whether
-/// it has a subsection, and what follows the `]`.
-fn section_header(header: &str) -> Option<(String, bool, &str)> {
+/// A section header after its `[`: the section's name, lowercased, its
+/// subsection if any, and what follows the `]`.
+fn section_header(header: &str) -> Option<(String, Option<String>, &str)> {
     let end = header
         .find(|c: char| !(c.is_ascii_alphanumeric() || c == '-' || c == '.'))
         .unwrap_or(header.len());
     let (name, rest) = header.split_at(end);
-    let base = name
-        .split('.')
-        .next()
-        .unwrap_or_default()
-        .to_ascii_lowercase();
+    let (base, dotted) = match name.split_once('.') {
+        Some((base, sub)) => (base.to_ascii_lowercase(), Some(sub.to_ascii_lowercase())),
+        None => (name.to_ascii_lowercase(), None),
+    };
     if base.is_empty() {
         return None;
     }
     if let Some(rest) = rest.strip_prefix(']') {
-        return Some((base, name.contains('.'), rest));
+        return Some((base, dotted, rest));
+    }
+    if dotted.is_some() {
+        return None;
     }
     // `[section "subsection"]`, its subsection quoted with escapes.
     let quoted = rest
         .strip_prefix([' ', '\t'])?
         .trim_start_matches([' ', '\t'])
         .strip_prefix('"')?;
+    let mut subsection = String::new();
     let mut chars = quoted.char_indices();
     while let Some((index, c)) = chars.next() {
         match c {
-            '\\' => {
-                chars.next()?;
+            '\\' => match chars.next()?.1 {
+                escaped @ ('\\' | '"') => subsection.push(escaped),
+                _ => return None,
+            },
+            '"' => {
+                return Some((
+                    base,
+                    Some(subsection),
+                    quoted[index + 1..].strip_prefix(']')?,
+                ));
             }
-            '"' => return Some((base, true, quoted[index + 1..].strip_prefix(']')?)),
-            _ => {}
+            c => subsection.push(c),
         }
     }
     None
@@ -1778,8 +1857,8 @@ mod tests {
             RepositoryLocation::Main { root: main.clone() }
         );
         assert_eq!(readings(&from_linked), read);
-        // Where the disk cannot confirm them, or the Repository's bareness,
-        // Git confirms each, to the same effect.
+        // Where the disk cannot confirm them, the Repository's bareness, or its
+        // origin remote URL, Git confirms each, to the same effect.
         let config = main.join(".git").join("config");
         let contents = std::fs::read_to_string(&config).unwrap();
         std::fs::write(
@@ -1789,7 +1868,7 @@ mod tests {
         .unwrap();
         let (confirmed, commands) = counting_git(fixture.adapter.discover(&main)).await;
         assert_eq!(readings(&confirmed), read);
-        assert_eq!(commands, alone + 1 + read.len());
+        assert_eq!(commands, alone + 2 + read.len());
         // A Worktree whose own configuration Git refuses is unavailable,
         // though discovery from another Worktree never reads it.
         std::fs::write(&config, &contents).unwrap();
@@ -1902,6 +1981,55 @@ mod tests {
             ),
             "{:?}",
             resolved.workspace.source_control
+        );
+    }
+
+    #[test]
+    fn origin_url_reads_plain_config_and_declines_includes_and_rewrites() {
+        use super::OriginUrl;
+
+        let dir = tempfile::tempdir().unwrap();
+        let on_disk = OnDisk::default();
+        let write = |text: &str| std::fs::write(dir.path().join("config"), text).unwrap();
+
+        write("[core]\n\trepositoryformatversion = 0\n\tbare = false\n");
+        assert_eq!(on_disk.origin_url(dir.path()), OriginUrl::Absent);
+
+        write(
+            "[remote \"origin\"]\n\turl = https://github.com/org/atlas.git\n\turl = https://mirror.example.com/atlas.git\n",
+        );
+        assert_eq!(
+            on_disk.origin_url(dir.path()),
+            OriginUrl::Found("https://github.com/org/atlas.git".to_owned()),
+            "takes the first origin url, matching git remote get-url origin"
+        );
+
+        write("[remote \"origin\"]\n\turl = https://octocat:ghp_secret@github.com/org/atlas.git\n");
+        assert_eq!(
+            on_disk.origin_url(dir.path()),
+            OriginUrl::Found("https://***@github.com/org/atlas.git".to_owned()),
+            "redacts embedded credentials"
+        );
+
+        write("[remote \"upstream\"]\n\turl = https://github.com/other/atlas.git\n");
+        assert_eq!(on_disk.origin_url(dir.path()), OriginUrl::Absent);
+
+        write(
+            "[include]\n\tpath = extra.gitconfig\n[remote \"origin\"]\n\turl = https://github.com/org/atlas.git\n",
+        );
+        assert_eq!(
+            on_disk.origin_url(dir.path()),
+            OriginUrl::Declined,
+            "declines configs with includes so Git resolves them"
+        );
+
+        write(
+            "[url \"ssh://git@github.com/\"]\n\tinsteadOf = https://github.com/\n[remote \"origin\"]\n\turl = https://github.com/org/atlas.git\n",
+        );
+        assert_eq!(
+            on_disk.origin_url(dir.path()),
+            OriginUrl::Declined,
+            "declines configs with url rewrites so Git resolves insteadOf"
         );
     }
 }

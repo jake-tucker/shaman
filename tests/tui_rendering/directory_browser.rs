@@ -4320,6 +4320,7 @@ fn inside_linked_worktree(main: &Path, linked: &Path, directory: &Path) -> Resol
         },
         availability: SourceControlAvailability::Available,
         capabilities: SourceControlCapabilities::discovery_only(),
+        origin_url: None,
     };
     let checkouts = [
         (main, CheckoutKind::Main, "main"),
@@ -4373,6 +4374,7 @@ fn bare_repository(root: &Path) -> ResolvedWorkspace {
         },
         availability: SourceControlAvailability::Available,
         capabilities: SourceControlCapabilities::discovery_only(),
+        origin_url: None,
     };
     ResolvedWorkspace {
         execution_status: ExecutionDirectoryStatus::RequiresWorkingCopy,

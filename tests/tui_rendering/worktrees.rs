@@ -43,6 +43,7 @@ impl Layout {
             location: RepositoryLocation::Main { root: main.clone() },
             availability: SourceControlAvailability::Available,
             capabilities: SourceControlCapabilities::discovery_only(),
+            origin_url: None,
         };
         let workspace = Workspace {
             id: id.workspace_id(),

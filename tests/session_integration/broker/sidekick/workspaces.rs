@@ -634,13 +634,15 @@ async fn a_managed_worktrees_session_is_listed_under_its_repositorys_workspace()
     assert_ne!(worktree, main, "the Session works in a Worktree of its own");
     let repository = resolve(&descriptor, &main).await.workspace;
 
+    let mut expected = row(&repository, Value::Null, Value::Null);
+    expected["repository"] = json!({ "system": "git", "kind": "main" });
     let rows = list_workspaces(&mut sidekick).await;
     assert_eq!(
         rows.iter()
             .filter(|row| row["workspace_id"] == json!(repository.id))
             .cloned()
             .collect::<Vec<_>>(),
-        [row(&repository, Value::Null, Value::Null)],
+        [expected],
         "the Repository's Workspace is listed once, by its main checkout's root: {rows:?}"
     );
     assert!(
@@ -652,6 +654,129 @@ async fn a_managed_worktrees_session_is_listed_under_its_repositorys_workspace()
         describe(&mut sidekick, json!(worktree), "Where auth is kept.").await,
         described(&repository, description("Where auth is kept.", true)),
         "the Worktree's directory names its Repository's Workspace"
+    );
+
+    hosted.server.shutdown().await.expect("shut down server");
+}
+
+#[tokio::test]
+async fn list_workspaces_reports_repository_system_kind_and_redacted_origin_url() {
+    let git = |directory: &Path, args: &[&str]| {
+        let output = std::process::Command::new("git")
+            .arg("-C")
+            .arg(directory)
+            .args(args)
+            .output()
+            .expect("run git");
+        assert!(
+            output.status.success(),
+            "git {args:?}: {}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+    };
+
+    let temporary = tempfile::tempdir().expect("create temp dir");
+    let root = shaman::paths::canonical(temporary.path()).expect("canonicalize temp dir");
+
+    let with_origin = root.join("atlas");
+    committed(&with_origin);
+    git(
+        &with_origin,
+        &[
+            "remote",
+            "add",
+            "origin",
+            "https://github.com/org/atlas.git",
+        ],
+    );
+
+    let with_credentials = root.join("private");
+    committed(&with_credentials);
+    git(
+        &with_credentials,
+        &[
+            "remote",
+            "add",
+            "origin",
+            "https://octocat:ghp_secret@github.com/org/private.git",
+        ],
+    );
+
+    let local_only = root.join("local-only");
+    committed(&local_only);
+
+    let bare = root.join("bare.git");
+    std::fs::create_dir(&bare).expect("create bare dir");
+    git(&bare, &["init", "--bare", "--quiet"]);
+    git(
+        &bare,
+        &["remote", "add", "origin", "git@github.com:org/bare.git"],
+    );
+
+    let plain = root.join("notes");
+    std::fs::create_dir(&plain).expect("create plain dir");
+
+    let state_dir = tempfile::tempdir().expect("create isolated state directory");
+    let mut hosted = host_providers(state_dir.path(), "sidekick-workspace-repository", None).await;
+    let descriptor = hosted.server.descriptor().clone();
+    let (_sidekick, mut sidekick, _provider) =
+        start_sidekick(&descriptor, &mut hosted.claude).await;
+
+    let with_origin_ws = quiet_session(&descriptor, &with_origin, "Chart atlas")
+        .await
+        .session
+        .workspace;
+    let with_credentials_ws = quiet_session(&descriptor, &with_credentials, "Private work")
+        .await
+        .session
+        .workspace;
+    let local_only_ws = quiet_session(&descriptor, &local_only, "Local work")
+        .await
+        .session
+        .workspace;
+    let plain_ws = quiet_session(&descriptor, &plain, "Take notes")
+        .await
+        .session
+        .workspace;
+    // Describe the bare repository so it enters the registry without a working-copy session.
+    describe(&mut sidekick, json!(&bare), "Bare mirror.").await;
+    let bare_ws = resolve(&descriptor, &bare).await.workspace;
+
+    assert_eq!(
+        listed_row(&mut sidekick, &with_origin_ws).await["repository"],
+        json!({
+            "system": "git",
+            "kind": "main",
+            "origin_url": "https://github.com/org/atlas.git",
+        })
+    );
+    assert_eq!(
+        listed_row(&mut sidekick, &with_credentials_ws).await["repository"],
+        json!({
+            "system": "git",
+            "kind": "main",
+            "origin_url": "https://***@github.com/org/private.git",
+        })
+    );
+    assert_eq!(
+        listed_row(&mut sidekick, &local_only_ws).await["repository"],
+        json!({
+            "system": "git",
+            "kind": "main",
+        })
+    );
+    assert_eq!(
+        listed_row(&mut sidekick, &bare_ws).await["repository"],
+        json!({
+            "system": "git",
+            "kind": "bare",
+            "origin_url": "git@github.com:org/bare.git",
+        })
+    );
+    let plain_row = listed_row(&mut sidekick, &plain_ws).await;
+    assert!(
+        plain_row.get("repository").is_none(),
+        "a directory workspace omits repository: {plain_row}"
     );
 
     hosted.server.shutdown().await.expect("shut down server");

@@ -270,6 +270,11 @@ struct SessionStoreState {
     /// kept from one reading to the next and dropped with the entry. An
     /// entry not yet read, or last found readable, is not here.
     standings: HashMap<WorkspaceId, crate::protocol::WorkspaceUnavailability>,
+    /// The repository most recently read for each registry entry during this
+    /// run (from root discovery, cloning, workspace description, or a session),
+    /// kept in memory and dropped with the entry so listings carry repository
+    /// metadata without starting checkout observation on unworked repositories.
+    repositories: HashMap<WorkspaceId, crate::protocol::Repository>,
     /// Counts each change of what the Workspace listing reads of this
     /// store (see [`SessionStore::registry_changes`]).
     registry_changes: crate::change_count::ChangeCount,
@@ -664,6 +669,7 @@ impl SessionStore {
             workspaces,
             sightings: Default::default(),
             standings: HashMap::new(),
+            repositories: HashMap::new(),
             registry_changes: Default::default(),
             worked_order: Vec::new(),
             report_notices: None,

@@ -59,6 +59,13 @@ pub(crate) fn without_credentials(url: &str) -> std::borrow::Cow<'_, str> {
     }
 }
 
+/// `url`, trimmed and with any embedded credentials redacted, or `None` when
+/// blank.
+pub(crate) fn redacted_repository_url(url: &str) -> Option<String> {
+    let trimmed = url.trim();
+    (!trimmed.is_empty()).then(|| without_credentials(trimmed).into_owned())
+}
+
 /// Observable preparation boundaries, injectable for interruption testing and hosts.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum PreparationCheckpoint {
@@ -912,6 +919,10 @@ impl SourceControlService {
                         known.location = repository.location.clone();
                         moved = true;
                     }
+                    if known.origin_url.is_none() && repository.origin_url.is_some() {
+                        known.origin_url = repository.origin_url.clone();
+                        moved = true;
+                    }
                 })
                 .or_insert_with(|| {
                     moved = true;
@@ -1169,18 +1180,28 @@ impl SourceControlService {
         }
     }
 
-    /// Teaches a Repository this Server remembers without its main checkout
-    /// where that checkout is, from `read` — a reading of it just taken —
-    /// so it is presented by that checkout from then on. A Repository not
-    /// remembered stays so.
+    /// Teaches a Repository this Server remembers what a fresh reading `read`
+    /// found of its main checkout (where it had none) and its `origin` URL. A
+    /// Repository not remembered stays so.
     pub(crate) fn learn_main_checkout(&self, read: &Repository) {
-        if matches!(read.location, RepositoryLocation::UnknownMain) {
+        let Some(mut repositories) = self.repositories.lock().ok() else {
             return;
-        }
-        if let Some(known) = self.repositories.lock().unwrap().get_mut(&read.id)
+        };
+        let Some(known) = repositories.get_mut(&read.id) else {
+            return;
+        };
+        let mut changed = false;
+        if !matches!(read.location, RepositoryLocation::UnknownMain)
             && matches!(known.location, RepositoryLocation::UnknownMain)
         {
             known.location = read.location.clone();
+            changed = true;
+        }
+        if known.origin_url != read.origin_url {
+            known.origin_url = read.origin_url.clone();
+            changed = true;
+        }
+        if changed {
             self.repository_changes.changed();
         }
     }
@@ -1466,6 +1487,7 @@ mod tests {
                     },
                     availability: SourceControlAvailability::Available,
                     capabilities: crate::protocol::SourceControlCapabilities::discovery_only(),
+                    origin_url: None,
                 };
                 resolved.workspace = repository_workspace(&repository);
             } else {
@@ -1533,6 +1555,7 @@ mod tests {
                 },
                 availability: SourceControlAvailability::Available,
                 capabilities: crate::protocol::SourceControlCapabilities::discovery_only(),
+                origin_url: None,
             };
             resolved.workspace = repository_workspace(&repository);
             resolved.checkouts = [

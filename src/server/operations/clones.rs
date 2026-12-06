@@ -1854,6 +1854,7 @@ mod tests {
             },
             availability: SourceControlAvailability::Available,
             capabilities,
+            origin_url: None,
         };
         let known = crate::source_control::repository_workspace(&repository(
             SourceControlCapabilities::discovery_only(),

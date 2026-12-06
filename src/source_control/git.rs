@@ -1142,7 +1142,19 @@ impl SourceControl for GitSourceControl {
             Ok::<_, String>(bare.as_deref() == Some("true"))
         };
         let listing = self.command(&path, &["worktree", "list", "--porcelain", "-z"]);
-        let (bare, listing) = tokio::join!(bare, listing);
+        let origin_url = async {
+            match self.on_disk.origin_url(&common) {
+                on_disk::OriginUrl::Found(url) => Some(url),
+                on_disk::OriginUrl::Absent => None,
+                on_disk::OriginUrl::Declined => self
+                    .text(&common, &["remote", "get-url", "origin"])
+                    .await
+                    .ok()
+                    .flatten()
+                    .and_then(|url| super::redacted_repository_url(&url)),
+            }
+        };
+        let (bare, listing, origin_url) = tokio::join!(bare, listing, origin_url);
         let bare = match bare {
             Ok(bare) => bare,
             Err(reason) => {
@@ -1278,6 +1290,7 @@ impl SourceControl for GitSourceControl {
             location,
             availability,
             capabilities,
+            origin_url,
         };
         resolved.workspace = repository_workspace(&repository);
         resolved.checkout = checkout;
@@ -1576,5 +1589,99 @@ mod tests {
         ] {
             assert_eq!(root_and_common(&indistinct), None);
         }
+    }
+
+    #[tokio::test]
+    async fn discovery_reads_the_origin_remote_url_without_credentials() {
+        use super::{GitSourceControl, SourceControl};
+
+        let git = |directory: &std::path::Path, args: &[&str]| {
+            let output = std::process::Command::new("git")
+                .arg("-C")
+                .arg(directory)
+                .args(args)
+                .output()
+                .expect("run git");
+            assert!(
+                output.status.success(),
+                "git {args:?}: {}",
+                String::from_utf8_lossy(&output.stderr)
+            );
+        };
+
+        let temporary = tempfile::tempdir().expect("create temp dir");
+        let adapter = GitSourceControl::default();
+
+        // A repository with no origin remote has no origin_url.
+        let local = temporary.path().join("local");
+        std::fs::create_dir(&local).unwrap();
+        git(&local, &["init", "--quiet"]);
+        let discovered = adapter.discover(&local).await;
+        assert_eq!(
+            discovered
+                .workspace
+                .repository
+                .as_deref()
+                .and_then(|r| r.origin_url.as_deref()),
+            None
+        );
+
+        // Adding an origin remote surfaces its URL.
+        git(
+            &local,
+            &[
+                "remote",
+                "add",
+                "origin",
+                "https://github.com/org/atlas.git",
+            ],
+        );
+        let discovered = adapter.discover(&local).await;
+        assert_eq!(
+            discovered
+                .workspace
+                .repository
+                .as_deref()
+                .and_then(|r| r.origin_url.as_deref()),
+            Some("https://github.com/org/atlas.git")
+        );
+
+        // Embedded credentials in the origin URL are redacted.
+        git(
+            &local,
+            &[
+                "remote",
+                "set-url",
+                "origin",
+                "https://octocat:ghp_secret@github.com/org/atlas.git",
+            ],
+        );
+        let discovered = adapter.discover(&local).await;
+        assert_eq!(
+            discovered
+                .workspace
+                .repository
+                .as_deref()
+                .and_then(|r| r.origin_url.as_deref()),
+            Some("https://***@github.com/org/atlas.git")
+        );
+
+        // A bare repository also surfaces its origin URL.
+        let bare = temporary.path().join("bare.git");
+        std::fs::create_dir(&bare).unwrap();
+        git(&bare, &["init", "--bare", "--quiet"]);
+        git(
+            &bare,
+            &["remote", "add", "origin", "git@github.com:org/bare.git"],
+        );
+        let discovered = adapter.discover(&bare).await;
+        assert_eq!(
+            discovered
+                .workspace
+                .repository
+                .as_deref()
+                .and_then(|r| r.origin_url.as_deref()),
+            Some("git@github.com:org/bare.git")
+        );
     }
 }

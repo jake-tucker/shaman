@@ -448,6 +448,7 @@ mod tests {
             location: RepositoryLocation::Main { root },
             availability: SourceControlAvailability::Available,
             capabilities: SourceControlCapabilities::discovery_only(),
+            origin_url: None,
         }
     }
 

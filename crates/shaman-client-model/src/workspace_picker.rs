@@ -913,6 +913,7 @@ mod tests {
             location: RepositoryLocation::Bare { root: path },
             availability: SourceControlAvailability::Available,
             capabilities: SourceControlCapabilities::discovery_only(),
+            origin_url: None,
         }));
         ws.source_control = SourceControlAvailability::Available;
         ws
