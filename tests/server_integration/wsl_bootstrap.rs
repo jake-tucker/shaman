@@ -32,11 +32,11 @@ use shaman::{
             InstallKind, ManualReason, ReleaseSummary, UpdateEligibility, VerificationSummary,
         },
         wsl::{
-            WslDistroState, WslHostState, WslPairBackRequest, WslSetupOutcome, WslSetupRequest,
-            WslSnapshot, WslUpdateOutcome, WslUpdateRequest,
+            WslBrokenReason, WslDistroState, WslHostState, WslPairBackRequest, WslSetupOutcome,
+            WslSetupRequest, WslSnapshot, WslStoppedKind, WslUpdateOutcome, WslUpdateRequest,
         },
     },
-    server::{RunningServer, ServerConfig, ServerTimings},
+    server::{PairingProtocol, RunningServer, ServerConfig, ServerTimings},
     updater::{InstallTarget, ReleaseSource, UpdaterAccess},
     wsl::{
         SpawnedWslAnchor, UnsupportedWslHost, WslAnchor, WslAnchorExit, WslCommand,
@@ -1040,4 +1040,158 @@ async fn unsupported_host_disables_wsl_routes_and_peers_are_refused() {
 
     peer_srv.shutdown().await.unwrap();
     srv.shutdown().await.unwrap();
+}
+
+#[tokio::test]
+async fn remote_status_behind_and_revoked_and_wake_to_running_stream_live_without_refresh() {
+    let vm_id = VmId(Uuid::new_v4());
+    let bus = VirtualWslBus::new(vm_id);
+    let wsl_distro = RealSimulatedWslDistro::new("release", bus.clone());
+    let host = PairedBootstrapHost::new(wsl_distro.clone(), vm_id);
+
+    // 1. Pair Windows with Ubuntu-24.04, then restart Windows so Ubuntu-24.04
+    //    starts in Dormant (PairedStopped).
+    let win_dirs = ServerDirs::new("release");
+    let win_server = server::spawn_with_timings(
+        win_dirs.config(),
+        fast_server_timings(bus.windows_transport(), Some(host.clone())),
+    )
+    .await
+    .unwrap();
+    let client = win_dirs.connect_client().await;
+    client
+        .administration()
+        .wsl_start_setup(WslSetupRequest {
+            distro: Some(DISTRO_NAME.to_owned()),
+            pair_back: false,
+            ..WslSetupRequest::default()
+        })
+        .await
+        .unwrap();
+    wait_for_setup_done(&client, DISTRO_NAME).await;
+    win_server.shutdown().await.unwrap();
+
+    let win_server2 = server::spawn_with_timings(
+        win_dirs.config(),
+        fast_server_timings(bus.windows_transport(), Some(host.clone())),
+    )
+    .await
+    .unwrap();
+    let mut client2 = win_dirs.connect_client().await;
+
+    // Initial snapshot before waking reports PairedStopped(Dormant).
+    let initial = client2.administration().wsl_status(false).await.unwrap();
+    assert_eq!(
+        initial.distro(DISTRO_NAME).unwrap().state,
+        WslDistroState::PairedStopped {
+            reason: WslStoppedKind::Dormant
+        }
+    );
+
+    // 2. Wake the Dormant distro via `probe_remote_with_wake` (which drives
+    //    `WslSupervisor::mark_running`): SSE MUST push `PairedRunning` live!
+    let health = client2
+        .administration()
+        .probe_remote_with_wake(DISTRO_NAME, true)
+        .await
+        .unwrap();
+    assert_eq!(health.status, RemoteStatus::Available);
+
+    let deadline = Instant::now() + PROGRESS_DEADLINE;
+    let mut saw_running_sse = false;
+    while !saw_running_sse {
+        assert!(
+            Instant::now() < deadline,
+            "timed out waiting for live PairedRunning SSE event after wake"
+        );
+        if let Ok(Some(ManagedEvent::WslStatus(snap))) =
+            timeout(Duration::from_millis(500), client2.next()).await
+            && snap
+                .distro(DISTRO_NAME)
+                .is_some_and(|d| d.state == WslDistroState::PairedRunning)
+        {
+            saw_running_sse = true;
+        }
+    }
+
+    // 3. Restart the simulated WSL2 Server speaking an older protocol below
+    //    Windows's floor so `Redeemer` records `RemoteStatus::Behind`.
+    wsl_distro.shutdown().await;
+    let mut older_timings = fast_server_timings(bus.wsl_transport(), None);
+    older_timings.pairing_protocol = PairingProtocol {
+        version: shaman::protocol::PROTOCOL_FLOOR - 1,
+        floor: shaman::protocol::PROTOCOL_FLOOR - 1,
+    };
+    let older_wsl_srv = server::spawn_with_timings(wsl_distro.dirs.config(), older_timings)
+        .await
+        .unwrap();
+
+    let behind_health = client2
+        .administration()
+        .probe_remote(DISTRO_NAME)
+        .await
+        .unwrap();
+    assert_eq!(behind_health.status, RemoteStatus::Behind);
+
+    // WITHOUT calling `wsl_status(true)` (refresh), `WslSnapshot` MUST already
+    // reflect `protocol_behind` and `update_available` from `Redeemer`'s RemoteStatus!
+    let deadline = Instant::now() + PROGRESS_DEADLINE;
+    loop {
+        let snap = client2.administration().wsl_status(false).await.unwrap();
+        if snap
+            .distro(DISTRO_NAME)
+            .and_then(|d| d.update.as_ref())
+            .is_some_and(|u| u.update_available && u.protocol_behind)
+        {
+            break;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "WslSnapshot must reflect RemoteStatus::Behind without refresh=true; latest: {snap:?}"
+        );
+        tokio::time::sleep(Duration::from_millis(15)).await;
+    }
+
+    // 4. Restart the WSL2 Server at current protocol and revoke Windows's Peer
+    //    so `Redeemer` records `RemoteStatus::Revoked`.
+    older_wsl_srv.shutdown().await.unwrap();
+    wsl_distro.ensure_running().await;
+    let wsl_client = wsl_distro.dirs.connect_client().await;
+    for peer in wsl_client.administration().list_peers().await.unwrap() {
+        wsl_client
+            .administration()
+            .remove_peer(&peer.id)
+            .await
+            .unwrap();
+    }
+
+    let revoked_health = client2
+        .administration()
+        .probe_remote(DISTRO_NAME)
+        .await
+        .unwrap();
+    assert_eq!(revoked_health.status, RemoteStatus::Revoked);
+
+    // WITHOUT calling `wsl_status(true)` (refresh), `WslSnapshot` MUST surface
+    // `Broken { reason: Revoked }` immediately!
+    let deadline = Instant::now() + PROGRESS_DEADLINE;
+    loop {
+        let snap = client2.administration().wsl_status(false).await.unwrap();
+        if matches!(
+            snap.distro(DISTRO_NAME).map(|d| &d.state),
+            Some(WslDistroState::Broken {
+                reason: WslBrokenReason::Revoked { .. }
+            })
+        ) {
+            break;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "WslSnapshot must reflect RemoteStatus::Revoked without refresh=true; latest: {snap:?}"
+        );
+        tokio::time::sleep(Duration::from_millis(15)).await;
+    }
+
+    win_server2.shutdown().await.unwrap();
+    wsl_distro.shutdown().await;
 }

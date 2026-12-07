@@ -408,7 +408,7 @@ pub(crate) async fn ensure_linux_binary(
     }
 
     // 3. Probe existing installs (`$HOME/.local/bin/shaman`, channel bin, login PATH).
-    let upgrade_path = match probe_existing_install(
+    let existing = probe_existing_install(
         host,
         distro,
         channel,
@@ -416,31 +416,34 @@ pub(crate) async fn ensure_linux_binary(
         local_protocol,
         &release_url,
     )
-    .await?
-    {
-        ExistingInstall::Compatible { path, info } => {
-            return Ok(ResolvedLinuxBinary {
-                executable: path,
-                version: Some(info.version),
-                reused_existing: true,
-            });
-        }
-        ExistingInstall::IncompatibleRefused { guidance, .. } => {
-            return Err(DeliveryError::manual("preflight", guidance));
-        }
-        ExistingInstall::IncompatibleWritable { path, .. } => {
-            // Stop any running server on the old binary before upgrading in place.
-            let _ = host
-                .run_command(WslCommand::exec(distro, &path, ["server", "stop"]))
-                .await;
-            Some(path)
-        }
-        ExistingInstall::None => None,
-    };
+    .await?;
+    if let ExistingInstall::Compatible { path, info } = existing {
+        return Ok(ResolvedLinuxBinary {
+            executable: path,
+            version: Some(info.version),
+            reused_existing: true,
+        });
+    }
 
-    // 4. Official release build (or configured test source): fetch Windows's
-    //    exact `v<windows_version>` release and deliver atomically over stdin.
+    // 4. Official release build (or configured test source): upgrade writable
+    //    incompatible installs in place (stopping any running server first),
+    //    refuse externally managed / non-writable installs with ADR-0099
+    //    guidance, or download Windows's exact `v<windows_version>` release.
     if let Some(source) = official_source {
+        let upgrade_path = match existing {
+            ExistingInstall::IncompatibleRefused { guidance, .. } => {
+                return Err(DeliveryError::manual("preflight", guidance));
+            }
+            ExistingInstall::IncompatibleWritable { path, .. } => {
+                // Stop any running server on the old binary only once we know
+                // we have a verified release source to replace it with.
+                let _ = host
+                    .run_command(WslCommand::exec(distro, &path, ["server", "stop"]))
+                    .await;
+                Some(path)
+            }
+            ExistingInstall::None | ExistingInstall::Compatible { .. } => None,
+        };
         let dest = if is_release_channel {
             upgrade_path.unwrap_or_else(|| preflight.release_bin_path())
         } else {
@@ -460,13 +463,45 @@ pub(crate) async fn ensure_linux_binary(
     }
 
     // 5. Dev build (`SHAMAN_RELEASE_TRACK` unset) or non-release channel with no
-    //    override and no compatible existing install: NEVER download from GitHub.
+    //    override and no compatible existing install: NEVER download from GitHub
+    //    and never stop an existing server when no replacement source is configured.
     Err(DeliveryError::install(format!(
         "This is a development build (channel `{channel}`), so Shaman will not automatically \
          download a release from GitHub. Build Shaman inside WSL2 and pass `--binary <linux-path>` \
          (or set `{WSL_BINARY_ENV}`), pass a cross-compiled Linux ELF binary with `--binary <windows-path>`, \
          or explicitly install a release with `--install-release latest`."
     )))
+}
+
+/// Formats an ADR-0078-compliant incompatibility message naming the side to
+/// update and never using the words "version" or "floor".
+fn incompatible_binary_message(
+    distro: &str,
+    linux_path: &str,
+    info: &BuildInfo,
+    local: PairingProtocol,
+) -> String {
+    if !info.wsl_vsock {
+        format!(
+            "Shaman at `{linux_path}` inside `{distro}` does not support WSL2 connections; \
+             update Shaman inside `{distro}`."
+        )
+    } else if info.protocol_version < local.floor {
+        format!(
+            "Shaman at `{linux_path}` inside `{distro}` is too old for this Windows server; \
+             update Shaman inside `{distro}`."
+        )
+    } else if local.version < info.protocol_floor {
+        format!(
+            "Shaman at `{linux_path}` inside `{distro}` is too new for this Windows server; \
+             update Shaman on Windows."
+        )
+    } else {
+        format!(
+            "Shaman at `{linux_path}` inside `{distro}` cannot speak with this Windows server; \
+             update Shaman so both sides match."
+        )
+    }
 }
 
 async fn resolve_explicit_binary(
@@ -495,15 +530,11 @@ async fn resolve_explicit_binary(
             {
                 Some(info) => {
                     if !is_build_compatible(&info, local_protocol) {
-                        return Err(DeliveryError::install(format!(
-                            "Linux binary `{linux_path}` (version {}, protocol {}/floor {}, wsl_vsock={}) \
-                             is incompatible with this Windows server (protocol {}/floor {})",
-                            info.version,
-                            info.protocol_version,
-                            info.protocol_floor,
-                            info.wsl_vsock,
-                            local_protocol.version,
-                            local_protocol.floor,
+                        return Err(DeliveryError::install(incompatible_binary_message(
+                            distro,
+                            &linux_path,
+                            &info,
+                            local_protocol,
                         )));
                     }
                     Some(info.version)
@@ -1503,7 +1534,8 @@ mod tests {
         assert!(resolved.reused_existing);
         assert_eq!(resolved.executable, "/home/alice/.local/bin/shaman");
 
-        // 2. Externally managed incompatible install is refused with ADR-0099 ManualGuidance.
+        // 2. Externally managed incompatible install on an official release is
+        //    refused with ADR-0099 ManualGuidance.
         let ext_host = MockDeliveryHost::ubuntu_x64();
         {
             let mut st = ext_host.state.lock().unwrap();
@@ -1527,12 +1559,15 @@ mod tests {
         let preflight = probe_distro_preflight(ext_host.as_ref(), "Ubuntu-24.04")
             .await
             .unwrap();
+        let official_access =
+            UpdaterAccess::following(ReleaseSource::served_at("http://127.0.0.1:9", Vec::new()))
+                .with_running_version(Version::new(0, 4, 0));
         let err = ensure_linux_binary(
             ext_host.as_ref(),
             "Ubuntu-24.04",
             Channel::RELEASE,
             PairingProtocol::CURRENT,
-            &UpdaterAccess::dev_build(),
+            &official_access,
             &WslSetupRequest::default(),
             None,
             &preflight,
@@ -1792,6 +1827,146 @@ mod tests {
             .await
             .unwrap_err();
         assert!(err.message.contains("2.34"), "{err:?}");
+    }
+
+    #[test]
+    fn incompatible_binary_message_names_side_to_update_without_version_or_floor() {
+        let local = PairingProtocol {
+            version: 143,
+            floor: 136,
+        };
+        let make_info = |wsl_vsock, protocol_version, protocol_floor| BuildInfo {
+            version: "0.1.0".to_owned(),
+            protocol_version,
+            protocol_floor,
+            build_identity: "id".to_owned(),
+            release_track: None,
+            wsl_vsock,
+            canonical_exe: PathBuf::from("/home/alice/shaman"),
+            update_eligibility: UpdateEligibility::DevBuild,
+        };
+
+        let no_vsock = incompatible_binary_message(
+            "Ubuntu-24.04",
+            "/home/alice/shaman",
+            &make_info(false, 143, 136),
+            local,
+        );
+        let linux_old = incompatible_binary_message(
+            "Ubuntu-24.04",
+            "/home/alice/shaman",
+            &make_info(true, 130, 120),
+            local,
+        );
+        let windows_old = incompatible_binary_message(
+            "Ubuntu-24.04",
+            "/home/alice/shaman",
+            &make_info(true, 200, 150),
+            local,
+        );
+
+        assert!(
+            no_vsock.contains("update Shaman inside `Ubuntu-24.04`"),
+            "{no_vsock}"
+        );
+        assert!(
+            linux_old.contains("update Shaman inside `Ubuntu-24.04`"),
+            "{linux_old}"
+        );
+        assert!(
+            windows_old.contains("update Shaman on Windows"),
+            "{windows_old}"
+        );
+
+        for msg in [&no_vsock, &linux_old, &windows_old] {
+            let lower = msg.to_ascii_lowercase();
+            assert!(
+                !lower.contains("version"),
+                "ADR-0078 forbids 'version': {msg}"
+            );
+            assert!(!lower.contains("floor"), "ADR-0078 forbids 'floor': {msg}");
+        }
+    }
+
+    #[tokio::test]
+    async fn dev_build_never_stops_incompatible_server_or_returns_manual_guidance() {
+        // 1. Incompatible writable install on a dev build must NOT call `server stop`.
+        let writable_host = MockDeliveryHost::ubuntu_x64();
+        writable_host.state.lock().unwrap().files.insert(
+            "/home/alice/.local/bin/shaman".to_owned(),
+            b"old-bin".to_vec(),
+        );
+        let preflight = probe_distro_preflight(writable_host.as_ref(), "Ubuntu-24.04")
+            .await
+            .unwrap();
+        let err = ensure_linux_binary(
+            writable_host.as_ref(),
+            "Ubuntu-24.04",
+            "dev",
+            PairingProtocol::CURRENT,
+            &UpdaterAccess::dev_build(),
+            &WslSetupRequest::default(),
+            None,
+            &preflight,
+            |_, _, _| {},
+        )
+        .await
+        .unwrap_err();
+        assert!(err.manual_guidance.is_none(), "{err:?}");
+        assert!(err.message.contains("--binary"), "{err:?}");
+        assert!(err.message.contains("SHAMAN_WSL_BINARY"), "{err:?}");
+        assert!(
+            !writable_host
+                .state
+                .lock()
+                .unwrap()
+                .commands
+                .iter()
+                .any(|c| c.args == ["server", "stop"]),
+            "dev build with no replacement source must not stop an existing Linux server"
+        );
+
+        // 2. Externally managed incompatible install on a dev build returns dev
+        //    instructions rather than official-release ManualGuidance.
+        let ext_host = MockDeliveryHost::ubuntu_x64();
+        {
+            let mut st = ext_host.state.lock().unwrap();
+            st.command_v = Some("/usr/bin/shaman".to_owned());
+            st.build_infos.insert(
+                "/usr/bin/shaman".to_owned(),
+                BuildInfo {
+                    version: "0.1.0".to_owned(),
+                    protocol_version: 100,
+                    protocol_floor: 100,
+                    build_identity: "old".to_owned(),
+                    release_track: Some("stable".to_owned()),
+                    wsl_vsock: false,
+                    canonical_exe: PathBuf::from("/usr/bin/shaman"),
+                    update_eligibility: UpdateEligibility::ExternallyManaged {
+                        manager: ExternalManager::SystemPrefix,
+                    },
+                },
+            );
+        }
+        let preflight = probe_distro_preflight(ext_host.as_ref(), "Ubuntu-24.04")
+            .await
+            .unwrap();
+        let err = ensure_linux_binary(
+            ext_host.as_ref(),
+            "Ubuntu-24.04",
+            "dev",
+            PairingProtocol::CURRENT,
+            &UpdaterAccess::dev_build(),
+            &WslSetupRequest::default(),
+            None,
+            &preflight,
+            |_, _, _| {},
+        )
+        .await
+        .unwrap_err();
+        assert!(err.manual_guidance.is_none(), "{err:?}");
+        assert!(err.message.contains("--binary"), "{err:?}");
+        assert!(err.message.contains("--install-release"), "{err:?}");
     }
 
     #[tokio::test]

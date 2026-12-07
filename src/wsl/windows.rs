@@ -172,9 +172,8 @@ struct WindowsWslAnchor {
     terminated_by_supervisor: Arc<AtomicBool>,
 }
 
-#[async_trait::async_trait]
-impl WslAnchor for WindowsWslAnchor {
-    async fn kill(&self) {
+impl WindowsWslAnchor {
+    fn signal_kill(&self) {
         self.terminated_by_supervisor.store(true, Ordering::Release);
         if let Some(tx) = self
             .kill_tx
@@ -184,6 +183,19 @@ impl WslAnchor for WindowsWslAnchor {
         {
             let _ = tx.send(());
         }
+    }
+}
+
+impl Drop for WindowsWslAnchor {
+    fn drop(&mut self) {
+        self.signal_kill();
+    }
+}
+
+#[async_trait::async_trait]
+impl WslAnchor for WindowsWslAnchor {
+    async fn kill(&self) {
+        self.signal_kill();
     }
 }
 
@@ -345,7 +357,8 @@ impl WslHost for WindowsWslHost {
             ])
             .args(&spec.args)
             .stdout(Stdio::piped())
-            .stderr(Stdio::piped());
+            .stderr(Stdio::piped())
+            .kill_on_drop(true);
         if spec.stdin.is_some() {
             command.stdin(Stdio::piped());
         } else {

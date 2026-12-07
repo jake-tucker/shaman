@@ -1478,6 +1478,9 @@ impl WslService {
             .spawn_anchor(distro, &resolved.executable, &self.inner.channel)
             .await
             .map_err(|error| JobAbort::failed("starting_server", error.to_string()))?;
+        // Ensure any early return or task abort before `attach_running_distro`
+        // terminates the uncommitted anchor instead of leaking it.
+        let mut anchor_guard = UncommittedAnchorGuard::new(anchor);
 
         // Phase 5: PairingToWsl (redeem WSL-only Invite over AF_HYPERV)
         self.set_setup_phase(distro, WslSetupPhase::PairingToWsl);
@@ -1496,7 +1499,7 @@ impl WslService {
         ) {
             Ok(name) => name,
             Err(err) => {
-                anchor.handle.kill().await;
+                anchor_guard.kill_now().await;
                 return Err(JobAbort::failed("pairing_to_wsl", err.message));
             }
         };
@@ -1518,7 +1521,7 @@ impl WslService {
             Ok(remote) => remote,
             Err(abort) => {
                 // Clean up dangling anchor when pairing fails before committing.
-                anchor.handle.kill().await;
+                anchor_guard.kill_now().await;
                 return Err(abort);
             }
         };
@@ -1530,6 +1533,7 @@ impl WslService {
             vsock_port: enabled.port,
             linux_executable: resolved.executable.clone(),
         };
+        let anchor = anchor_guard.take();
         if let Err(error) = self
             .inner
             .supervisor
@@ -2238,13 +2242,13 @@ impl WslService {
             .into_iter()
             .map(|r| (r.distro.clone(), r))
             .collect();
-        let active_remotes: HashSet<String> = self
+        let active_remotes: HashMap<String, RemoteStatus> = self
             .inner
             .serving
             .redeemer()
             .list_remotes()
             .into_iter()
-            .map(|r| r.name)
+            .map(|r| (r.name, r.status))
             .collect();
 
         let mut seen = HashSet::new();
@@ -2252,9 +2256,12 @@ impl WslService {
         let release_tag = format!("v{}", self.inner.windows_version);
         let release_url = shaman_release_manifest::release_url(&release_tag);
 
-        let build_update_info = |meta: Option<&DistroMeta>| -> WslUpdateInfo {
+        let build_update_info = |meta: Option<&DistroMeta>,
+                                 remote_status: Option<RemoteStatus>|
+         -> WslUpdateInfo {
             let installed_version = meta.and_then(|m| m.installed_version.clone());
-            let protocol_behind = meta.is_some_and(|m| m.protocol_behind);
+            let protocol_behind = meta.is_some_and(|m| m.protocol_behind)
+                || remote_status == Some(RemoteStatus::Behind);
             let version_behind = installed_version
                 .as_deref()
                 .and_then(|v| v.parse::<Version>().ok())
@@ -2272,58 +2279,48 @@ impl WslService {
             }
         };
 
+        let paired_state = |distro: &str,
+                            rec: &WslDistroRecord,
+                            meta: Option<&DistroMeta>,
+                            remote_status: RemoteStatus|
+         -> WslDistroState {
+            if let Some(detail) = self.inner.supervisor.binary_missing(distro) {
+                WslDistroState::Broken {
+                    reason: WslBrokenReason::BinaryMissing {
+                        executable: rec.linux_executable.clone(),
+                        detail,
+                    },
+                }
+            } else if let Some(broken) = meta.and_then(|m| m.broken_reason.clone()) {
+                WslDistroState::Broken { reason: broken }
+            } else if remote_status == RemoteStatus::Revoked {
+                WslDistroState::Broken {
+                    reason: WslBrokenReason::Revoked {
+                        detail: "the WSL2 server revoked this pairing or its identity key changed"
+                            .to_owned(),
+                    },
+                }
+            } else {
+                wake_state_to_distro_state(self.inner.supervisor.wake_state(distro))
+            }
+        };
+
         for info in &state.discovered {
             seen.insert(info.name.clone());
             let record = records.get(&info.name);
             let meta = state.meta.get(&info.name);
+            let remote_status = record.and_then(|r| active_remotes.get(&r.remote_name).copied());
             let distro_state = if let Some(job) = state.jobs.get(&info.name) {
-                match &job.kind {
-                    ActiveJobKind::Setup(phase) => WslDistroState::SettingUp {
-                        phase: phase.clone(),
-                    },
-                    ActiveJobKind::Updating { phase, detail } => WslDistroState::Updating {
-                        phase: phase.clone(),
-                        detail: detail.clone(),
-                    },
-                }
+                active_job_to_distro_state(&job.kind)
             } else if !info.is_wsl2() {
                 WslDistroState::UnsupportedWsl1
-            } else if let Some(rec) = record {
-                if !active_remotes.contains(&rec.remote_name) {
-                    WslDistroState::ReadyToSetup
-                } else if let Some(detail) = self.inner.supervisor.binary_missing(&info.name) {
-                    WslDistroState::Broken {
-                        reason: WslBrokenReason::BinaryMissing {
-                            executable: rec.linux_executable.clone(),
-                            detail,
-                        },
-                    }
-                } else if let Some(broken) = meta.and_then(|m| m.broken_reason.clone()) {
-                    WslDistroState::Broken { reason: broken }
-                } else {
-                    match self.inner.supervisor.wake_state(&info.name) {
-                        Some(WslWakeState::Running | WslWakeState::Starting) => {
-                            WslDistroState::PairedRunning
-                        }
-                        Some(WslWakeState::ExternallyStopped) => WslDistroState::PairedStopped {
-                            reason: WslStoppedKind::ExternallyStopped,
-                        },
-                        Some(WslWakeState::ManuallyStopped) => WslDistroState::PairedStopped {
-                            reason: WslStoppedKind::ManuallyStopped,
-                        },
-                        Some(WslWakeState::Missing) => WslDistroState::Broken {
-                            reason: WslBrokenReason::DistroMissing,
-                        },
-                        Some(WslWakeState::Dormant) | None => WslDistroState::PairedStopped {
-                            reason: WslStoppedKind::Dormant,
-                        },
-                    }
-                }
+            } else if let (Some(rec), Some(status)) = (record, remote_status) {
+                paired_state(&info.name, rec, meta, status)
             } else {
                 WslDistroState::ReadyToSetup
             };
 
-            let paired = record.is_some_and(|r| active_remotes.contains(&r.remote_name));
+            let paired = remote_status.is_some();
             rows.push(WslDistroSnapshot {
                 name: info.name.clone(),
                 wsl_version: info.version,
@@ -2333,7 +2330,7 @@ impl WslService {
                 vsock_port: paired.then(|| record.unwrap().vsock_port),
                 linux_executable: record.map(|r| r.linux_executable.clone()),
                 paired_back: meta.is_some_and(|m| m.paired_back),
-                update: paired.then(|| build_update_info(meta)),
+                update: paired.then(|| build_update_info(meta, remote_status)),
                 last_setup: meta.and_then(|m| m.last_setup.clone()),
                 last_update: meta.and_then(|m| m.last_update.clone()),
             });
@@ -2346,38 +2343,17 @@ impl WslService {
                 continue;
             }
             let meta = state.meta.get(&rec.distro);
+            let remote_status = active_remotes.get(&rec.remote_name).copied();
             let distro_state = if let Some(job) = state.jobs.get(&rec.distro) {
-                match &job.kind {
-                    ActiveJobKind::Setup(phase) => WslDistroState::SettingUp {
-                        phase: phase.clone(),
-                    },
-                    ActiveJobKind::Updating { phase, detail } => WslDistroState::Updating {
-                        phase: phase.clone(),
-                        detail: detail.clone(),
-                    },
-                }
+                active_job_to_distro_state(&job.kind)
             } else if state.has_discovered {
                 WslDistroState::Broken {
                     reason: WslBrokenReason::DistroMissing,
                 }
+            } else if let Some(status) = remote_status {
+                paired_state(&rec.distro, &rec, meta, status)
             } else {
-                match self.inner.supervisor.wake_state(&rec.distro) {
-                    Some(WslWakeState::Running | WslWakeState::Starting) => {
-                        WslDistroState::PairedRunning
-                    }
-                    Some(WslWakeState::ExternallyStopped) => WslDistroState::PairedStopped {
-                        reason: WslStoppedKind::ExternallyStopped,
-                    },
-                    Some(WslWakeState::ManuallyStopped) => WslDistroState::PairedStopped {
-                        reason: WslStoppedKind::ManuallyStopped,
-                    },
-                    Some(WslWakeState::Missing) => WslDistroState::Broken {
-                        reason: WslBrokenReason::DistroMissing,
-                    },
-                    Some(WslWakeState::Dormant) | None => WslDistroState::PairedStopped {
-                        reason: WslStoppedKind::Dormant,
-                    },
-                }
+                wake_state_to_distro_state(self.inner.supervisor.wake_state(&rec.distro))
             };
             rows.push(WslDistroSnapshot {
                 name: rec.distro.clone(),
@@ -2388,7 +2364,7 @@ impl WslService {
                 vsock_port: Some(rec.vsock_port),
                 linux_executable: Some(rec.linux_executable.clone()),
                 paired_back: meta.is_some_and(|m| m.paired_back),
-                update: Some(build_update_info(meta)),
+                update: Some(build_update_info(meta, remote_status)),
                 last_setup: meta.and_then(|m| m.last_setup.clone()),
                 last_update: meta.and_then(|m| m.last_update.clone()),
             });
@@ -2423,6 +2399,73 @@ async fn probe_distro_home(host: &dyn WslHost, distro: &str) -> String {
             }
         }
         _ => "/root".to_owned(),
+    }
+}
+
+fn active_job_to_distro_state(kind: &ActiveJobKind) -> WslDistroState {
+    match kind {
+        ActiveJobKind::Setup(phase) => WslDistroState::SettingUp {
+            phase: phase.clone(),
+        },
+        ActiveJobKind::Updating { phase, detail } => WslDistroState::Updating {
+            phase: phase.clone(),
+            detail: detail.clone(),
+        },
+    }
+}
+
+fn wake_state_to_distro_state(wake_state: Option<WslWakeState>) -> WslDistroState {
+    match wake_state {
+        Some(WslWakeState::Running | WslWakeState::Starting) => WslDistroState::PairedRunning,
+        Some(WslWakeState::ExternallyStopped) => WslDistroState::PairedStopped {
+            reason: WslStoppedKind::ExternallyStopped,
+        },
+        Some(WslWakeState::ManuallyStopped) => WslDistroState::PairedStopped {
+            reason: WslStoppedKind::ManuallyStopped,
+        },
+        Some(WslWakeState::Missing) => WslDistroState::Broken {
+            reason: WslBrokenReason::DistroMissing,
+        },
+        Some(WslWakeState::Dormant) | None => WslDistroState::PairedStopped {
+            reason: WslStoppedKind::Dormant,
+        },
+    }
+}
+
+/// Drop guard ensuring a newly spawned keepalive anchor is terminated if the
+/// setup task is aborted or returns before `attach_running_distro` takes ownership.
+struct UncommittedAnchorGuard {
+    anchor: Option<crate::wsl::host::SpawnedWslAnchor>,
+}
+
+impl UncommittedAnchorGuard {
+    fn new(anchor: crate::wsl::host::SpawnedWslAnchor) -> Self {
+        Self {
+            anchor: Some(anchor),
+        }
+    }
+
+    fn take(&mut self) -> crate::wsl::host::SpawnedWslAnchor {
+        self.anchor.take().expect("uncommitted anchor still held")
+    }
+
+    async fn kill_now(&mut self) {
+        if let Some(anchor) = self.anchor.take() {
+            anchor.handle.kill().await;
+        }
+    }
+}
+
+impl Drop for UncommittedAnchorGuard {
+    fn drop(&mut self) {
+        if let Some(anchor) = self.anchor.take() {
+            let handle = anchor.handle;
+            if let Ok(rt) = tokio::runtime::Handle::try_current() {
+                rt.spawn(async move {
+                    handle.kill().await;
+                });
+            }
+        }
     }
 }
 

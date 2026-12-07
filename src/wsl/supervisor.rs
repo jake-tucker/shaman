@@ -427,12 +427,18 @@ impl WslSupervisor {
         self.inner.state_changes.subscribe()
     }
 
-    /// Wakes the zero-wake `VmId` watcher so it re-evaluates whether polling is
-    /// needed (e.g. after Windows enables host-only WSL serving).
-    pub fn notify_watcher(&self) {
+    /// Notifies subscribers (such as `WslService`) that wake-gate or record
+    /// state changed without necessarily poking the zero-wake watcher.
+    fn notify_state_change(&self) {
         self.inner
             .state_changes
             .send_modify(|rev| *rev = rev.wrapping_add(1));
+    }
+
+    /// Wakes the zero-wake `VmId` watcher so it re-evaluates whether polling is
+    /// needed (e.g. after Windows enables host-only WSL serving).
+    pub fn notify_watcher(&self) {
+        self.notify_state_change();
         self.inner.watcher_notify.notify_one();
     }
 
@@ -1220,17 +1226,25 @@ impl WslSupervisor {
     }
 
     fn mark_running(&self, distro: &str, generation: u64) {
-        let mut entries = self
-            .inner
-            .entries
-            .lock()
-            .expect("WSL supervisor lock is not poisoned");
-        if let Some(entry) = entries.get_mut(distro)
-            && entry.generation == generation
-        {
-            entry.state = WslWakeState::Running;
-            entry.in_flight = None;
-            entry.binary_missing = None;
+        let updated = {
+            let mut entries = self
+                .inner
+                .entries
+                .lock()
+                .expect("WSL supervisor lock is not poisoned");
+            if let Some(entry) = entries.get_mut(distro)
+                && entry.generation == generation
+            {
+                entry.state = WslWakeState::Running;
+                entry.in_flight = None;
+                entry.binary_missing = None;
+                true
+            } else {
+                false
+            }
+        };
+        if updated {
+            self.notify_state_change();
         }
     }
 
