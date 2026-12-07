@@ -2774,6 +2774,9 @@ fn peer_route_class(method: &Method, path: &str) -> PeerRouteClass {
     // Only a Client's own Server says where a Client with no directory of
     // its own opens; the Outlook is never turned toward a Remote then.
     let recent_workspace = path == "/v1/workspaces/recent";
+    // WSL2 discovery, bootstrap, and lifecycle are this Windows Server's own
+    // administration: a Peer never drives them over a Pairing.
+    let wsl_management = path == "/v1/wsl" || path.starts_with("/v1/wsl/");
     if crate::broker::is_broker_path(path) {
         PeerRouteClass::LoopbackOnly
     } else if settings_mutation
@@ -2786,6 +2789,7 @@ fn peer_route_class(method: &Method, path: &str) -> PeerRouteClass {
         || onboarding
         || update_management
         || recent_workspace
+        || wsl_management
     {
         PeerRouteClass::Administration
     } else {
