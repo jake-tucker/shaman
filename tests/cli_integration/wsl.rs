@@ -210,6 +210,12 @@ struct CliFakeWslHost {
     delivered_files: StdMutex<HashMap<String, Vec<u8>>>,
     /// Optional handle to simulate an anchor exit (e.g. `ManuallyStopped` / `ExternallyStopped`).
     anchor_exit_tx: StdMutex<Option<oneshot::Sender<WslAnchorExit>>>,
+    /// Whether `shaman server status` inside WSL2 reports a running server.
+    wsl_server_status_running: AtomicBool,
+    /// When `true`, the first `__wsl-enable-serving` fails with a reactive
+    /// `store_refused_fallback` error and downgrades `wsl_identity_override`'s
+    /// `strongest_software_tier` to `File`.
+    fail_first_enable_serving_store_refused: AtomicBool,
     /// Whether `spawn_anchor` marks the distro running.
     distro_running: AtomicBool,
 }
@@ -243,6 +249,8 @@ impl CliFakeWslHost {
             login_path: StdMutex::new("/usr/local/bin:/usr/bin:/bin".to_owned()),
             delivered_files: StdMutex::new(HashMap::new()),
             anchor_exit_tx: StdMutex::new(None),
+            wsl_server_status_running: AtomicBool::new(false),
+            fail_first_enable_serving_store_refused: AtomicBool::new(false),
             distro_running: AtomicBool::new(false),
         })
     }
@@ -463,7 +471,34 @@ impl WslHost for CliFakeWslHost {
             });
         }
 
+        if command.args == ["server", "status"] {
+            let running = self.wsl_server_status_running.load(Ordering::Acquire);
+            return Ok(WslCommandOutput {
+                exit_code: Some(if running { 0 } else { 1 }),
+                stdout: if running {
+                    b"Shaman server ready\n".to_vec()
+                } else {
+                    Vec::new()
+                },
+                stderr: Vec::new(),
+            });
+        }
+
         if command.args == [WSL_ENABLE_SERVING_COMMAND] {
+            if self
+                .fail_first_enable_serving_store_refused
+                .swap(false, Ordering::AcqRel)
+            {
+                if let Some(status) = self.wsl_identity_override.lock().unwrap().as_mut() {
+                    status.strongest_software_tier = Some(SoftwareFallbackTier::File);
+                }
+                return Ok(WslCommandOutput {
+                    exit_code: Some(1),
+                    stdout: Vec::new(),
+                    stderr: b"could not obtain server identity key: platform credential store did not answer"
+                        .to_vec(),
+                });
+            }
             let input: WslEnableServingInput =
                 serde_json::from_slice(command.stdin.as_deref().unwrap_or(b"{}")).unwrap();
             self.distro_server.ensure_running().await;
@@ -1491,6 +1526,242 @@ async fn wsl_start_update_yes_gating_manual_guidance_and_non_destructive_remove(
             .unwrap()
             .contains_key(LINUX_EXE),
         "Linux binary must remain intact after remove"
+    );
+
+    harness.shutdown().await;
+}
+
+// ---------------------------------------------------------------------------
+// 8. Regression tests for #1039 review findings:
+//    - `--yes` gate catches running WSL2 server when cached Windows state is stale
+//    - Attached CLI `setup` detaches without cancelling another client's job
+//    - Reactive second `WslDistro` consent prompt (`StoreRefusedFallback`) never deadlocks
+// ---------------------------------------------------------------------------
+
+#[tokio::test]
+async fn wsl_update_without_yes_refuses_when_wsl_server_runs_under_stale_stopped_state() {
+    let harness = CliTestHarness::spawn("wsl-cli-update-stale").await;
+
+    let (code, _, stderr) = harness
+        .run(WslCommand::Setup(WslSetupArguments {
+            distro: Some(DISTRO_NAME.to_owned()),
+            ..WslSetupArguments::default()
+        }))
+        .await;
+    assert_eq!(code, cli::SUCCESS, "setup stderr: {stderr}");
+
+    // Transition Windows supervisor to `ManuallyStopped` (`PairedStopped`), then
+    // simulate the user starting the WSL2 distro and Shaman server manually inside WSL2.
+    harness.host.trigger_anchor_exit(WslAnchorExit::ManualStop);
+    let client = harness.win_dirs.connect_client().await;
+    timeout(PROGRESS_DEADLINE, async {
+        loop {
+            let snap = client.administration().wsl_status(false).await.unwrap();
+            if matches!(
+                snap.distro(DISTRO_NAME).map(|d| &d.state),
+                Some(shaman::protocol::wsl::WslDistroState::PairedStopped { .. })
+            ) {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(15)).await;
+        }
+    })
+    .await
+    .expect("distro transitions to ManuallyStopped");
+
+    // Now distro and its Shaman server are running inside WSL2 while Windows's cached
+    // state is still `ManuallyStopped`.
+    for d in harness.host.distros.lock().unwrap().iter_mut() {
+        if d.name == DISTRO_NAME {
+            d.state = WslDistroRunState::Running;
+        }
+    }
+    harness
+        .host
+        .wsl_server_status_running
+        .store(true, Ordering::Release);
+
+    // `shaman wsl update` without `--yes` MUST refresh, detect the running WSL2 server,
+    // refuse with NOT_UPDATED (3), and NEVER invoke `update --yes --json`.
+    let (code, stdout, stderr) = harness
+        .run(WslCommand::Update {
+            distro: DISTRO_NAME.to_owned(),
+            yes: false,
+            json: true,
+        })
+        .await;
+    assert_eq!(code, cli::NOT_UPDATED, "stderr: {stderr}");
+    assert!(
+        stderr.contains("--yes"),
+        "expected --yes guidance: {stderr}"
+    );
+    assert_eq!(
+        harness.host.update_calls.load(Ordering::Acquire),
+        0,
+        "must not restart running WSL2 server without --yes"
+    );
+    let declined: serde_json::Value = serde_json::from_str(&stdout).unwrap();
+    assert_eq!(declined["outcome"], "declined");
+
+    // Passing `--yes` proceeds cleanly.
+    let (code, stdout, stderr) = harness
+        .run(WslCommand::Update {
+            distro: DISTRO_NAME.to_owned(),
+            yes: true,
+            json: true,
+        })
+        .await;
+    assert_eq!(code, cli::SUCCESS, "stderr: {stderr}");
+    assert_eq!(harness.host.update_calls.load(Ordering::Acquire), 1);
+    let updated: serde_json::Value = serde_json::from_str(&stdout).unwrap();
+    assert_eq!(updated["outcome"], "updated");
+
+    harness.shutdown().await;
+}
+
+#[tokio::test]
+async fn wsl_setup_attached_to_another_clients_job_detaches_without_cancelling_it() {
+    use shaman::protocol::wsl::{
+        WslDistroState, WslIdentityConsentDecision, WslIdentityConsentTarget, WslSetupPhase,
+        WslSetupRequest,
+    };
+
+    let harness = CliTestHarness::spawn_with(
+        "wsl-cli-attached-no-cancel",
+        |host| {
+            host.set_wsl_fallback_eligible(SoftwareFallbackTier::File);
+        },
+        |_| {},
+    )
+    .await;
+
+    // Client 1 (simulating TUI/desktop) starts setup and waits until it pauses in
+    // `AwaitingIdentityConsent`.
+    let client1 = harness.win_dirs.connect_client().await;
+    let started = client1
+        .administration()
+        .wsl_start_setup(WslSetupRequest {
+            distro: Some(DISTRO_NAME.to_owned()),
+            ..WslSetupRequest::default()
+        })
+        .await
+        .expect("client1 starts setup");
+    assert!(!started.attached);
+
+    timeout(PROGRESS_DEADLINE, async {
+        loop {
+            let snap = client1.administration().wsl_status(false).await.unwrap();
+            if matches!(
+                snap.distro(DISTRO_NAME).map(|d| &d.state),
+                Some(WslDistroState::SettingUp {
+                    phase: WslSetupPhase::AwaitingIdentityConsent { .. }
+                })
+            ) {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(15)).await;
+        }
+    })
+    .await
+    .expect("client1 job reaches AwaitingIdentityConsent");
+
+    // CLI attaches without `--allow-software-identity` -> must fail & detach WITHOUT
+    // cancelling client1's active setup job!
+    let (code, stdout, stderr) = harness
+        .run(WslCommand::Setup(WslSetupArguments {
+            distro: Some(DISTRO_NAME.to_owned()),
+            ..WslSetupArguments::default()
+        }))
+        .await;
+    assert_eq!(code, cli::FAILED);
+    assert!(stdout.is_empty());
+    assert!(
+        stderr.contains("Attached to setup already in progress"),
+        "expected attachment notice: {stderr}"
+    );
+    assert!(
+        stderr.contains("Detached without cancelling"),
+        "expected non-cancellation detach notice: {stderr}"
+    );
+
+    // Verify client1's job is STILL awaiting identity consent and can be approved!
+    let snap = client1.administration().wsl_status(false).await.unwrap();
+    assert!(
+        matches!(
+            snap.distro(DISTRO_NAME).map(|d| &d.state),
+            Some(WslDistroState::SettingUp {
+                phase: WslSetupPhase::AwaitingIdentityConsent { .. }
+            })
+        ),
+        "attached CLI must NOT cancel another client's setup job; got: {snap:?}"
+    );
+
+    client1
+        .administration()
+        .wsl_submit_identity_consent(
+            DISTRO_NAME,
+            WslIdentityConsentDecision {
+                target: WslIdentityConsentTarget::WslDistro,
+                allow_tier: Some(SoftwareFallbackTier::File),
+            },
+        )
+        .await
+        .expect("client1 can still approve its own setup job");
+
+    timeout(PROGRESS_DEADLINE, async {
+        loop {
+            let snap = client1.administration().wsl_status(false).await.unwrap();
+            if matches!(
+                snap.distro(DISTRO_NAME).map(|d| &d.state),
+                Some(WslDistroState::PairedRunning)
+            ) {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(15)).await;
+        }
+    })
+    .await
+    .expect("client1 setup completes after CLI detached");
+
+    harness.shutdown().await;
+}
+
+#[tokio::test]
+async fn wsl_setup_handles_reactive_second_consent_prompt_without_deadlocking() {
+    let harness = CliTestHarness::spawn_with(
+        "wsl-cli-reactive-consent",
+        |host| {
+            // Initial probe reports `System` is available, then `__wsl-enable-serving`
+            // fails reactively with `store_refused_fallback` dropping to `File`.
+            host.set_wsl_fallback_eligible(SoftwareFallbackTier::System);
+            host.fail_first_enable_serving_store_refused
+                .store(true, Ordering::Release);
+        },
+        |_| {},
+    )
+    .await;
+
+    // CLI passes `--allow-software-identity system`:
+    //   1st prompt (`FallbackEligible`, tier `System`) -> CLI approves `System`.
+    //   2nd prompt (`StoreRefusedFallback`, tier `File`) -> CLI must NOT ignore it or
+    //   deadlock; it must immediately refuse to downgrade `system` -> `file` and exit 1!
+    let (code, stdout, stderr) = harness
+        .run(WslCommand::Setup(WslSetupArguments {
+            distro: Some(DISTRO_NAME.to_owned()),
+            allow_software_identity: Some(SoftwareTier::System),
+            ..WslSetupArguments::default()
+        }))
+        .await;
+    assert_eq!(code, cli::FAILED);
+    assert!(stdout.is_empty());
+    assert!(
+        stderr.contains("downgrade") && stderr.contains("--allow-software-identity file"),
+        "expected non-downgrade error on reactive StoreRefusedFallback prompt: {stderr}"
+    );
+    assert_eq!(
+        *harness.host.allow_software_calls.lock().unwrap(),
+        vec!["system".to_owned()],
+        "must only have allowed `system` on the first prompt, never silently `file`"
     );
 
     harness.shutdown().await;

@@ -454,6 +454,7 @@ struct DistroMeta {
     installed_version: Option<String>,
     update_eligibility: Option<UpdateEligibility>,
     protocol_behind: bool,
+    wsl_server_running: bool,
     broken_reason: Option<WslBrokenReason>,
     last_setup: Option<WslSetupOutcome>,
     last_update: Option<WslUpdateOutcome>,
@@ -604,6 +605,25 @@ impl WslService {
                         if changed.is_err() {
                             return;
                         }
+                        {
+                            let mut state = service
+                                .inner
+                                .state
+                                .lock()
+                                .expect("WSL service state lock is not poisoned");
+                            for (distro, meta) in state.meta.iter_mut() {
+                                if matches!(
+                                    service.inner.supervisor.wake_state(distro),
+                                    Some(
+                                        WslWakeState::ManuallyStopped
+                                            | WslWakeState::ExternallyStopped
+                                            | WslWakeState::Missing
+                                    )
+                                ) {
+                                    meta.wsl_server_running = false;
+                                }
+                            }
+                        }
                         service.publish_snapshot();
                     }
                     changed = remote_changes.changed() => {
@@ -648,6 +668,17 @@ impl WslService {
         let mut changed = false;
         for record in records {
             if !running.contains(&record.distro) {
+                let mut state = self
+                    .inner
+                    .state
+                    .lock()
+                    .expect("WSL service state lock is not poisoned");
+                if let Some(meta) = state.meta.get_mut(&record.distro)
+                    && meta.wsl_server_running
+                {
+                    meta.wsl_server_running = false;
+                    changed = true;
+                }
                 continue;
             }
             if let Ok(Some(info)) = probe_build_info(
@@ -667,13 +698,20 @@ impl WslService {
                 meta.update_eligibility = Some(info.update_eligibility);
                 changed = true;
             }
-            // Non-waking health probe to detect `RemoteStatus::Behind` or `Revoked`.
-            if let Ok(health) = self
-                .inner
-                .serving
-                .redeemer()
-                .probe_remote(&record.remote_name)
-                .await
+            // Non-waking health probe when Windows already supervises this distro
+            // (`Running`), so a `Dormant` distro running only a user shell is never
+            // woken into spawning a Shaman server.
+            let mut server_running = matches!(
+                self.inner.supervisor.wake_state(&record.distro),
+                Some(WslWakeState::Running | WslWakeState::Starting)
+            );
+            if server_running
+                && let Ok(health) = self
+                    .inner
+                    .serving
+                    .redeemer()
+                    .probe_remote(&record.remote_name)
+                    .await
             {
                 let mut state = self
                     .inner
@@ -691,6 +729,33 @@ impl WslService {
                     meta.broken_reason = None;
                 }
                 changed = true;
+            }
+            if !server_running
+                && let Ok(out) = self
+                    .inner
+                    .supervisor
+                    .host()
+                    .run_command(WslCommand::exec(
+                        &record.distro,
+                        &record.linux_executable,
+                        ["server", "status"],
+                    ))
+                    .await
+                && out.success()
+            {
+                server_running = true;
+            }
+            {
+                let mut state = self
+                    .inner
+                    .state
+                    .lock()
+                    .expect("WSL service state lock is not poisoned");
+                let meta = state.meta.entry(record.distro.clone()).or_default();
+                if meta.wsl_server_running != server_running {
+                    meta.wsl_server_running = server_running;
+                    changed = true;
+                }
             }
         }
         if changed {
@@ -1084,6 +1149,41 @@ impl WslService {
         })
     }
 
+    /// Checks whether a Shaman Server is currently running inside `distro`
+    /// without waking stopped distributions or launching a dormant Server.
+    async fn is_wsl_server_running_non_waking(
+        &self,
+        distro: &str,
+        record: &WslDistroRecord,
+    ) -> bool {
+        if matches!(
+            self.inner.supervisor.wake_state(distro),
+            Some(WslWakeState::Running | WslWakeState::Starting)
+        ) {
+            return true;
+        }
+        let running = self
+            .inner
+            .supervisor
+            .host()
+            .list_running_distros()
+            .await
+            .unwrap_or_default();
+        if !running.iter().any(|name| name == distro) {
+            return false;
+        }
+        self.inner
+            .supervisor
+            .host()
+            .run_command(WslCommand::exec(
+                distro,
+                &record.linux_executable,
+                ["server", "status"],
+            ))
+            .await
+            .is_ok_and(|out| out.success())
+    }
+
     /// Delegates an explicit Windows-side update to
     /// `wsl.exe -d <distro> -- <recorded_shaman_path> update --yes --json`,
     /// streaming `WslDistroState::Updating` and the structured outcome into
@@ -1091,7 +1191,7 @@ impl WslService {
     pub async fn update_distro(
         &self,
         distro: &str,
-        _request: WslUpdateRequest,
+        request: WslUpdateRequest,
     ) -> Result<WslUpdateResponse, WslServiceError> {
         if !self.is_supported() {
             return Err(WslServiceError::unsupported());
@@ -1101,6 +1201,14 @@ impl WslService {
                 "WSL2 distro `{distro}` is not configured"
             )));
         };
+
+        // Never silently restart a running WSL2 Server without explicit `yes: true`.
+        if !request.yes && self.is_wsl_server_running_non_waking(distro, &record).await {
+            return Err(WslServiceError::conflict(format!(
+                "updating restarts the running Shaman server in `{distro}`; re-run with `--yes` \
+                 to proceed"
+            )));
+        }
 
         // Serialize per distro against active setup or update jobs.
         {
@@ -2300,6 +2408,8 @@ impl WslService {
                             .to_owned(),
                     },
                 }
+            } else if meta.is_some_and(|m| m.wsl_server_running) {
+                WslDistroState::PairedRunning
             } else {
                 wake_state_to_distro_state(self.inner.supervisor.wake_state(distro))
             }

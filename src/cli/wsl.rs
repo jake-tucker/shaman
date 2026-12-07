@@ -29,7 +29,7 @@ use super::{
 use crate::{
     managed_client::{ConnectStage, ManagedClient, ManagedClientConfig, ManagedEvent},
     protocol::{
-        IdentityKeyProblem, Outlook, SoftwareFallbackTier,
+        IdentityKeyProblem, Outlook, SessionError, SessionErrorCode, SoftwareFallbackTier,
         update::ManualGuidance,
         wsl::{
             WslBrokenReason, WslDistroSnapshot, WslDistroState, WslHostState,
@@ -481,23 +481,20 @@ async fn setup(
         );
     }
 
-    let mut last_progress = String::new();
-    let mut consent_submitted = false;
+    let mut run = SetupRun {
+        admin: &admin,
+        distro: &distro,
+        attached: started.attached,
+        arguments,
+        last_progress: String::new(),
+        last_answered_prompt: None,
+    };
 
     // Inspect the snapshot returned by `start_setup` immediately in case the job
     // already entered consent or finished before we listen on SSE.
-    if let SetupStepAction::Finished(code) = handle_setup_snapshot(
-        &admin,
-        &distro,
-        &started.snapshot,
-        arguments,
-        &mut last_progress,
-        &mut consent_submitted,
-        true,
-        out,
-        err,
-    )
-    .await?
+    if let SetupStepAction::Finished(code) = run
+        .handle_snapshot(&started.snapshot, true, out, err)
+        .await?
     {
         return Ok(code);
     }
@@ -505,25 +502,25 @@ async fn setup(
     loop {
         tokio::select! {
             () = interrupt.arrives() => {
-                let _ = admin.wsl_cancel_setup(&distro).await;
-                say(err, &format!("Cancelled WSL setup for `{distro}`."));
+                if run.attached {
+                    say(
+                        err,
+                        &format!(
+                            "Detached from WSL setup for `{distro}`; it remains in progress on \
+                             the Windows server."
+                        ),
+                    );
+                } else {
+                    let _ = admin.wsl_cancel_setup(&distro).await;
+                    say(err, &format!("Cancelled WSL setup for `{distro}`."));
+                }
                 return Ok(INTERRUPTED);
             }
             event = client.next() => {
                 match event {
                     Some(ManagedEvent::WslStatus(snapshot)) => {
-                        if let SetupStepAction::Finished(code) = handle_setup_snapshot(
-                            &admin,
-                            &distro,
-                            &snapshot,
-                            arguments,
-                            &mut last_progress,
-                            &mut consent_submitted,
-                            false,
-                            out,
-                            err,
-                        )
-                        .await?
+                        if let SetupStepAction::Finished(code) =
+                            run.handle_snapshot(&snapshot, false, out, err).await?
                         {
                             return Ok(code);
                         }
@@ -545,191 +542,220 @@ async fn setup(
     }
 }
 
-#[allow(clippy::too_many_arguments)]
-async fn handle_setup_snapshot(
-    admin: &crate::managed_client::Administration,
-    distro: &str,
-    snapshot: &WslSnapshot,
-    arguments: &WslSetupArguments,
-    last_progress: &mut String,
-    consent_submitted: &mut bool,
-    authoritative: bool,
-    out: &mut dyn Write,
-    err: &mut dyn Write,
-) -> Result<SetupStepAction> {
-    let mut current = snapshot.clone();
-    let mut is_authoritative = authoritative;
-
-    loop {
-        let Some(entry) = current.distro(distro) else {
-            if !is_authoritative {
-                current = admin.wsl_status(false).await?;
-                is_authoritative = true;
-                continue;
-            }
-            say(
-                err,
-                &format!("Error: WSL distribution `{distro}` disappeared during setup"),
-            );
-            return Ok(SetupStepAction::Finished(FAILED));
-        };
-
-        match &entry.state {
-            WslDistroState::SettingUp { phase } => {
-                report_setup_phase(distro, phase, last_progress, err);
-                match phase {
-                    WslSetupPhase::AwaitingIdentityConsent { prompt } => {
-                        if *consent_submitted
-                            && prompt.target == WslIdentityConsentTarget::WslDistro
-                        {
-                            // Wait for the job task to transition out of the prompt we already answered.
-                            return Ok(SetupStepAction::Continue);
-                        }
-                        match handle_identity_consent(admin, distro, prompt, arguments, err).await?
-                        {
-                            ConsentHandled::CancelledAndFailed => {
-                                return Ok(SetupStepAction::Finished(FAILED));
-                            }
-                            ConsentHandled::Approved(next_snapshot) => {
-                                *consent_submitted = true;
-                                current = next_snapshot;
-                                is_authoritative = true;
-                                continue;
-                            }
-                        }
-                    }
-                    _ => {
-                        *consent_submitted = false;
-                        return Ok(SetupStepAction::Continue);
-                    }
-                }
-            }
-            _ => {
-                // An SSE event queued from pre-job `refresh_discovery()` can arrive after
-                // `start_setup` returns with a non-`SettingUp` state. Confirm against the
-                // Server's authoritative snapshot once before treating the job as finished.
-                if !is_authoritative {
-                    current = admin.wsl_status(false).await?;
-                    is_authoritative = true;
-                    continue;
-                }
-                let code = finish_setup(distro, entry, arguments, out, err)?;
-                return Ok(SetupStepAction::Finished(code));
-            }
-        }
-    }
+struct SetupRun<'a> {
+    admin: &'a crate::managed_client::Administration,
+    distro: &'a str,
+    attached: bool,
+    arguments: &'a WslSetupArguments,
+    last_progress: String,
+    last_answered_prompt: Option<WslIdentityConsentPrompt>,
 }
 
 enum ConsentHandled {
     Approved(WslSnapshot),
-    CancelledAndFailed,
+    StoppedAndFailed,
 }
 
-async fn handle_identity_consent(
-    admin: &crate::managed_client::Administration,
-    distro: &str,
-    prompt: &WslIdentityConsentPrompt,
-    arguments: &WslSetupArguments,
-    err: &mut dyn Write,
-) -> Result<ConsentHandled> {
-    match prompt.target {
-        WslIdentityConsentTarget::WindowsHost => {
-            let _ = admin.wsl_cancel_setup(distro).await;
-            say(
-                err,
-                &format!(
-                    "Error: this Windows server cannot keep its identity key in hardware: {}",
-                    prompt.cause
-                ),
-            );
-            if arguments.allow_software_identity.is_some() {
-                say(
-                    err,
-                    "Note: `--allow-software-identity` applies only to the target WSL2 \
-                     distribution, never to this Windows server.",
-                );
-            }
-            if let Some(remediation) = prompt.remediation.as_deref().filter(|s| !s.is_empty()) {
-                say(err, remediation);
-            }
-            say(err, risk_for_tier(prompt.tier));
-            say(
-                err,
-                &format!(
-                    "To allow software fallback on this Windows server alone, run: `shaman server \
-                     identity allow-software {}`",
-                    prompt.tier
-                ),
-            );
-            Ok(ConsentHandled::CancelledAndFailed)
-        }
-        WslIdentityConsentTarget::WslDistro => {
-            let Some(requested) = arguments.allow_software_identity else {
-                let _ = admin.wsl_cancel_setup(distro).await;
+impl SetupRun<'_> {
+    async fn handle_snapshot(
+        &mut self,
+        snapshot: &WslSnapshot,
+        authoritative: bool,
+        out: &mut dyn Write,
+        err: &mut dyn Write,
+    ) -> Result<SetupStepAction> {
+        let mut current = snapshot.clone();
+        let mut is_authoritative = authoritative;
+
+        loop {
+            let Some(entry) = current.distro(self.distro) else {
+                if !is_authoritative {
+                    current = self.admin.wsl_status(false).await?;
+                    is_authoritative = true;
+                    continue;
+                }
                 say(
                     err,
                     &format!(
-                        "Error: WSL2 distribution `{distro}` cannot keep its server identity key \
-                         in hardware: {}",
+                        "Error: WSL distribution `{}` disappeared during setup",
+                        self.distro
+                    ),
+                );
+                return Ok(SetupStepAction::Finished(FAILED));
+            };
+
+            match &entry.state {
+                WslDistroState::SettingUp { phase } => {
+                    report_setup_phase(self.distro, phase, &mut self.last_progress, err);
+                    match phase {
+                        WslSetupPhase::AwaitingIdentityConsent { prompt } => {
+                            if self.last_answered_prompt.as_ref() == Some(prompt) {
+                                // Wait for the job task to transition out of the exact prompt we
+                                // already answered. A different prompt (e.g. a reactive
+                                // `StoreRefusedFallback` or `WindowsHost` prompt) is handled at
+                                // once without waiting for an intermediate phase event.
+                                return Ok(SetupStepAction::Continue);
+                            }
+                            match self.handle_identity_consent(prompt, err).await? {
+                                ConsentHandled::StoppedAndFailed => {
+                                    return Ok(SetupStepAction::Finished(FAILED));
+                                }
+                                ConsentHandled::Approved(next_snapshot) => {
+                                    self.last_answered_prompt = Some(prompt.clone());
+                                    current = next_snapshot;
+                                    is_authoritative = true;
+                                    continue;
+                                }
+                            }
+                        }
+                        _ => {
+                            self.last_answered_prompt = None;
+                            return Ok(SetupStepAction::Continue);
+                        }
+                    }
+                }
+                _ => {
+                    // An SSE event queued from pre-job `refresh_discovery()` can arrive after
+                    // `start_setup` returns with a non-`SettingUp` state. Confirm against the
+                    // Server's authoritative snapshot once before treating the job as finished.
+                    if !is_authoritative {
+                        current = self.admin.wsl_status(false).await?;
+                        is_authoritative = true;
+                        continue;
+                    }
+                    let code = finish_setup(self.distro, entry, self.arguments, out, err)?;
+                    return Ok(SetupStepAction::Finished(code));
+                }
+            }
+        }
+    }
+
+    async fn cancel_if_owned(&self, err: &mut dyn Write) {
+        if self.attached {
+            say(
+                err,
+                "Detached without cancelling the setup started by another client.",
+            );
+        } else {
+            let _ = self.admin.wsl_cancel_setup(self.distro).await;
+        }
+    }
+
+    async fn handle_identity_consent(
+        &self,
+        prompt: &WslIdentityConsentPrompt,
+        err: &mut dyn Write,
+    ) -> Result<ConsentHandled> {
+        match prompt.target {
+            WslIdentityConsentTarget::WindowsHost => {
+                self.cancel_if_owned(err).await;
+                say(
+                    err,
+                    &format!(
+                        "Error: this Windows server cannot keep its identity key in hardware: {}",
                         prompt.cause
                     ),
                 );
+                if self.arguments.allow_software_identity.is_some() {
+                    say(
+                        err,
+                        "Note: `--allow-software-identity` applies only to the target WSL2 \
+                         distribution, never to this Windows server.",
+                    );
+                }
                 if let Some(remediation) = prompt.remediation.as_deref().filter(|s| !s.is_empty()) {
                     say(err, remediation);
                 }
-                say(err, wsl_risk_for_tier(prompt.tier));
+                say(err, risk_for_tier(prompt.tier));
                 say(
                     err,
                     &format!(
-                        "To allow software fallback in `{distro}` and continue, re-run:\n  {}",
-                        format_setup_rerun_command(distro, arguments, prompt.tier)
+                        "To allow software fallback on this Windows server alone, run: `shaman \
+                         server identity allow-software {}`",
+                        prompt.tier
                     ),
                 );
-                return Ok(ConsentHandled::CancelledAndFailed);
-            };
-
-            let requested_tier: SoftwareFallbackTier = requested.into();
-            if requested_tier == SoftwareFallbackTier::System
-                && (prompt.tier == SoftwareFallbackTier::File
-                    || prompt.kind == WslIdentityConsentKind::StoreRefusedFallback)
-            {
-                let _ = admin.wsl_cancel_setup(distro).await;
-                say(
-                    err,
-                    &format!(
-                        "Error: the platform credential store is unavailable inside `{distro}`, \
-                         and Shaman will not silently downgrade `--allow-software-identity system` \
-                         to `file`."
-                    ),
-                );
-                say(err, wsl_risk_for_tier(SoftwareFallbackTier::File));
-                say(
-                    err,
-                    &format!(
-                        "To explicitly allow an owner-only file in `{distro}`, re-run:\n  {}",
-                        format_setup_rerun_command(distro, arguments, SoftwareFallbackTier::File)
-                    ),
-                );
-                return Ok(ConsentHandled::CancelledAndFailed);
+                Ok(ConsentHandled::StoppedAndFailed)
             }
+            WslIdentityConsentTarget::WslDistro => {
+                let Some(requested) = self.arguments.allow_software_identity else {
+                    self.cancel_if_owned(err).await;
+                    say(
+                        err,
+                        &format!(
+                            "Error: WSL2 distribution `{}` cannot keep its server identity key \
+                             in hardware: {}",
+                            self.distro, prompt.cause
+                        ),
+                    );
+                    if let Some(remediation) =
+                        prompt.remediation.as_deref().filter(|s| !s.is_empty())
+                    {
+                        say(err, remediation);
+                    }
+                    say(err, wsl_risk_for_tier(prompt.tier));
+                    say(
+                        err,
+                        &format!(
+                            "To allow software fallback in `{}` and continue, re-run:\n  {}",
+                            self.distro,
+                            format_setup_rerun_command(self.distro, self.arguments, prompt.tier)
+                        ),
+                    );
+                    return Ok(ConsentHandled::StoppedAndFailed);
+                };
 
-            say(
-                err,
-                &format!(
-                    "Warning: allowing software identity (`{requested_tier}`) in `{distro}`: {}",
-                    wsl_risk_for_tier(requested_tier)
-                ),
-            );
-            let snapshot = admin
-                .wsl_submit_identity_consent(
-                    distro,
-                    WslIdentityConsentDecision {
-                        target: WslIdentityConsentTarget::WslDistro,
-                        allow_tier: Some(requested_tier),
-                    },
-                )
-                .await?;
-            Ok(ConsentHandled::Approved(snapshot))
+                let requested_tier: SoftwareFallbackTier = requested.into();
+                if requested_tier == SoftwareFallbackTier::System
+                    && (prompt.tier == SoftwareFallbackTier::File
+                        || prompt.kind == WslIdentityConsentKind::StoreRefusedFallback)
+                {
+                    self.cancel_if_owned(err).await;
+                    say(
+                        err,
+                        &format!(
+                            "Error: the platform credential store is unavailable inside `{}`, \
+                             and Shaman will not silently downgrade `--allow-software-identity \
+                             system` to `file`.",
+                            self.distro
+                        ),
+                    );
+                    say(err, wsl_risk_for_tier(SoftwareFallbackTier::File));
+                    say(
+                        err,
+                        &format!(
+                            "To explicitly allow an owner-only file in `{}`, re-run:\n  {}",
+                            self.distro,
+                            format_setup_rerun_command(
+                                self.distro,
+                                self.arguments,
+                                SoftwareFallbackTier::File
+                            )
+                        ),
+                    );
+                    return Ok(ConsentHandled::StoppedAndFailed);
+                }
+
+                say(
+                    err,
+                    &format!(
+                        "Warning: allowing software identity (`{requested_tier}`) in `{}`: {}",
+                        self.distro,
+                        wsl_risk_for_tier(requested_tier)
+                    ),
+                );
+                let snapshot = self
+                    .admin
+                    .wsl_submit_identity_consent(
+                        self.distro,
+                        WslIdentityConsentDecision {
+                            target: WslIdentityConsentTarget::WslDistro,
+                            allow_tier: Some(requested_tier),
+                        },
+                    )
+                    .await?;
+                Ok(ConsentHandled::Approved(snapshot))
+            }
         }
     }
 }
@@ -840,23 +866,33 @@ fn print_setup_identity_problem(message: &str, problem: &IdentityKeyProblem, err
     }
 }
 
+fn manual_guidance_lines(guidance: &ManualGuidance, already_said: Option<&str>) -> Vec<String> {
+    let mut lines = Vec::new();
+    if !guidance.message.is_empty()
+        && already_said.is_none_or(|said| !said.contains(guidance.message.as_str()))
+    {
+        lines.push(guidance.message.clone());
+    }
+    if let Some(command) = &guidance.suggested_command
+        && !guidance.message.contains(command.as_str())
+    {
+        lines.push(format!("Run: {command}"));
+    }
+    if let Some(url) = &guidance.release_url
+        && !guidance.message.contains(url.as_str())
+    {
+        lines.push(format!("Release: {url}"));
+    }
+    lines
+}
+
 fn print_manual_guidance_to_err(
     guidance: &ManualGuidance,
     already_said: &str,
     err: &mut dyn Write,
 ) {
-    if !guidance.message.is_empty() && !already_said.contains(guidance.message.as_str()) {
-        say(err, &guidance.message);
-    }
-    if let Some(command) = &guidance.suggested_command
-        && !guidance.message.contains(command.as_str())
-    {
-        say(err, &format!("Run: {command}"));
-    }
-    if let Some(url) = &guidance.release_url
-        && !guidance.message.contains(url.as_str())
-    {
-        say(err, &format!("Release: {url}"));
+    for line in manual_guidance_lines(guidance, Some(already_said)) {
+        say(err, &line);
     }
 }
 
@@ -935,9 +971,10 @@ async fn update(
     let mut interrupt = Interrupt::listen();
     let admin = client.administration();
 
-    // Read current snapshot without waking stopped distros so we can gate `--yes`
-    // cleanly before delegating `update --yes --json`.
-    let snapshot = admin.wsl_status(false).await?;
+    // When `--yes` was omitted, refresh live non-waking discovery so we detect
+    // any running WSL2 Server even if Windows's cached state was `Dormant` or
+    // `ManuallyStopped` (without waking stopped distributions).
+    let snapshot = admin.wsl_status(!yes).await?;
     let Some(entry) = snapshot.distro(distro) else {
         say(
             err,
@@ -996,7 +1033,31 @@ async fn update(
 
     let response = loop {
         tokio::select! {
-            result = &mut updating => break result?,
+            result = &mut updating => match result {
+                Ok(response) => break response,
+                Err(error) => {
+                    if !yes
+                        && let Some(refusal) = error.downcast_ref::<SessionError>()
+                        && refusal.code == SessionErrorCode::ServingListenerFailed
+                        && refusal.message.contains("--yes")
+                    {
+                        say(err, &format!("Error: {}", refusal.message));
+                        if json {
+                            write_json(
+                                out,
+                                &WslUpdateReport {
+                                    distro: distro.to_owned(),
+                                    outcome: CliWslUpdateOutcome::Declined {
+                                        message: refusal.message.clone(),
+                                    },
+                                },
+                            )?;
+                        }
+                        return Ok(NOT_UPDATED);
+                    }
+                    return Err(error);
+                }
+            },
             Some(event) = client.next() => {
                 if let ManagedEvent::WslStatus(snap) = event
                     && let Some(row) = snap.distro(distro)
@@ -1387,9 +1448,10 @@ fn format_setup_handoff(handoff: &WslPostSetupHandoff, skipped_pair_back: bool) 
     }
 
     if !handoff.on_login_path {
+        let bin_dir = linux_parent_dir(&handoff.linux_executable).unwrap_or("$HOME/.local/bin");
         lines.push(format!(
-            "PATH note: `$HOME/.local/bin` is not on `{}`'s login shell `PATH`. Add `export \
-             PATH=\"$HOME/.local/bin:$PATH\"` to your shell profile, or re-run `shaman wsl setup \
+            "PATH note: `{bin_dir}` is not on `{}`'s login shell `PATH`. Add `export \
+             PATH=\"{bin_dir}:$PATH\"` to your shell profile, or re-run `shaman wsl setup \
              {quoted} --update-path`.",
             handoff.distro
         ));
@@ -1398,19 +1460,20 @@ fn format_setup_handoff(handoff: &WslPostSetupHandoff, skipped_pair_back: bool) 
     lines.join("\n")
 }
 
+/// Returns the POSIX parent directory of a Linux executable path (safe across
+/// Windows, macOS, and Linux regardless of host path separator semantics).
+fn linux_parent_dir(linux_executable: &str) -> Option<&str> {
+    let trimmed = linux_executable.trim_end_matches('/');
+    let (parent, _) = trimmed.rsplit_once('/')?;
+    if parent.is_empty() {
+        Some("/")
+    } else {
+        Some(parent)
+    }
+}
+
 fn format_manual_guidance(guidance: &ManualGuidance) -> String {
-    let mut lines = vec![guidance.message.clone()];
-    if let Some(command) = &guidance.suggested_command
-        && !guidance.message.contains(command.as_str())
-    {
-        lines.push(format!("Run: {command}"));
-    }
-    if let Some(url) = &guidance.release_url
-        && !guidance.message.contains(url.as_str())
-    {
-        lines.push(format!("Release: {url}"));
-    }
-    lines.join("\n")
+    manual_guidance_lines(guidance, None).join("\n")
 }
 
 /// Builds the exact re-run command for `shaman wsl setup` with
@@ -1716,7 +1779,25 @@ mod tests {
             text.contains("wsl -d Ubuntu-24.04 -- ~/.local/bin/shaman"),
             "{text}"
         );
+        assert!(text.contains("/home/alice/.local/bin"), "{text}");
         assert!(text.contains("--update-path"), "{text}");
+
+        // Non-release / dev-channel path uses that binary's parent directory, not hardcoded ~/.local/bin.
+        let dev_handoff = WslPostSetupHandoff {
+            linux_executable: "/home/alice/.local/share/shaman/dev/bin/shaman".to_owned(),
+            wsl_command: "wsl -d Ubuntu-24.04 -- /home/alice/.local/share/shaman/dev/bin/shaman"
+                .to_owned(),
+            ..needs_onboarding.clone()
+        };
+        let dev_text = format_setup_handoff(&dev_handoff, false);
+        assert!(
+            dev_text.contains("/home/alice/.local/share/shaman/dev/bin"),
+            "{dev_text}"
+        );
+        assert!(
+            !dev_text.contains("$HOME/.local/bin"),
+            "must not hardcode $HOME/.local/bin for channel-scoped installs: {dev_text}"
+        );
 
         let ready = WslPostSetupHandoff {
             on_login_path: true,
@@ -1729,5 +1810,13 @@ mod tests {
         assert!(ready_text.contains("Ready: 2 providers"), "{ready_text}");
         assert!(ready_text.contains("Switch outlook"), "{ready_text}");
         assert!(!ready_text.contains("--update-path"), "{ready_text}");
+
+        // linux_parent_dir edge cases
+        assert_eq!(
+            linux_parent_dir("/home/alice/.local/bin/shaman"),
+            Some("/home/alice/.local/bin")
+        );
+        assert_eq!(linux_parent_dir("/shaman"), Some("/"));
+        assert_eq!(linux_parent_dir("shaman"), None);
     }
 }
