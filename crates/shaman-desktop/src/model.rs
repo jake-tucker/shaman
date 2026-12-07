@@ -186,6 +186,7 @@ impl Window {
         self.replier = None;
         self.restart.clear();
         self.update.surface = crate::update::Surface::Closed;
+        self.close_wsl_quietly();
         self.settings.close_and_clear();
         self.metrics.clear_in_flight();
         self.onboarding.close();
@@ -224,6 +225,7 @@ impl Window {
             return;
         }
         asks.extend(self.update_asks());
+        asks.extend(self.wsl_asks());
         let reply = Reply::asking(self.whereabouts(), asks).wanting(self.wants());
         if let Some(replier) = self.replier.as_mut() {
             replier.send(reply);
@@ -261,6 +263,7 @@ impl Window {
         self.sync_composer_skills_and_completion();
         self.collect_visible_picture_asks(&mut asks);
         asks.extend(self.update_asks());
+        asks.extend(self.wsl_asks());
         self.speak_announcements(tx);
         let reply = Reply::answering(ticket, self.whereabouts(), asks).wanting(self.wants());
         if let Some(replier) = self.replier.as_mut() {
@@ -538,6 +541,7 @@ impl Window {
             }
             RuntimeEvent::Wsl(answer) => {
                 self.model.wsl_mut().take_answer(answer);
+                self.sync_wsl_after_update(tx);
                 return Vec::new();
             }
             RuntimeEvent::InsightsRead { request_id, result } => {
@@ -745,10 +749,14 @@ impl Window {
         let was = self.pinned();
         let had_settings = self.model.settings_received();
         let before_origins = self.catalog_origins();
+        let wsl_status_pushed = matches!(event, ManagedEvent::WslStatus(_));
         if matches!(event, ManagedEvent::Connected(_)) {
             self.restart.clear_overlay();
             self.settings.clear_transient();
             self.onboarding.reset_for_connection();
+            if self.platform == crate::platform::Platform::Windows {
+                self.model.wsl_mut().server_answered();
+            }
         }
         // Another window, the TUI or the Server itself may have changed a Provider: read them again where shown.
         let providers_pushed = matches!(
@@ -806,6 +814,9 @@ impl Window {
         asks.extend(self.sync_onboarding());
         if providers_pushed {
             asks.extend(self.providers_follow_push());
+        }
+        if wsl_status_pushed {
+            self.sync_wsl_after_update(tx);
         }
         asks
     }
@@ -1617,6 +1628,7 @@ impl Window {
         }
         self.settings.close();
         self.onboarding.close();
+        self.close_wsl_quietly();
         self.close_palette_quietly();
         if self.model.diff_sheet().is_some() {
             self.close_diff_sheet();

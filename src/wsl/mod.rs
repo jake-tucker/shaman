@@ -11,6 +11,7 @@ pub mod supervisor;
 #[cfg(windows)]
 pub(crate) mod windows;
 
+pub use crate::pairing::VmId;
 pub use bootstrap::{WslService, WslServiceError};
 pub use delivery::WSL_BINARY_ENV;
 pub use host::{

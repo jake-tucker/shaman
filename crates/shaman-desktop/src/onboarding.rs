@@ -38,6 +38,7 @@ pub(crate) const LOCK_NOTE_KEY: &str = "onboarding-lock-note";
 pub(crate) const RECHECK_KEY: &str = "onboarding-recheck";
 pub(crate) const BROWSE_REGISTRY_KEY: &str = "onboarding-browse-registry";
 pub(crate) const REGISTRY_BACK_KEY: &str = "onboarding-registry-back";
+pub(crate) const WSL_ESCAPE_KEY: &str = "onboarding-wsl-escape";
 
 /// Element key for a rail step row (`1`, `2`, or `3`).
 pub(crate) fn rail_step_key(step: OnboardingStep) -> String {
@@ -625,6 +626,16 @@ impl Window {
         if needs_mark {
             self.mark_server_onboarded();
         }
+    }
+
+    /// Skips local onboarding (same as [`Self::onboarding_skip`]) and opens the Windows WSL2 setup dialog immediately
+    /// (Spec #1034 Section 8.3). No-op on non-Windows platforms.
+    pub(crate) fn onboarding_skip_to_wsl(&mut self, tx: &mut Tx) {
+        if self.platform != crate::platform::Platform::Windows || !self.onboarding.is_open() {
+            return;
+        }
+        self.onboarding_skip();
+        let _ = self.open_wsl_dialog(tx);
     }
 
     /// Sends `PUT /v1/onboarded` to this machine's Server.

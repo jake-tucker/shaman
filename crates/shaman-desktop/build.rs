@@ -14,6 +14,12 @@ fn main() {
     if std::env::var("CARGO_CFG_TARGET_OS").as_deref() != Ok("windows") {
         return;
     }
+    // Windows defaults the main thread to a 1 MiB stack (compared with 8 MiB on macOS and Linux), which unoptimized
+    // debug builds of Rune/wgpu can exhaust during GPU pipeline initialization and `--snap` smoke rendering. Match the
+    // 8 MiB stack used on macOS and Linux for the desktop executable.
+    if std::env::var("CARGO_CFG_TARGET_ENV").as_deref() == Ok("msvc") {
+        println!("cargo::rustc-link-arg-bin=shaman-desktop=/STACK:8388608");
+    }
     let crate_dir = std::env::var("CARGO_MANIFEST_DIR").expect("Cargo names the crate's directory");
     let crate_dir = Path::new(&crate_dir);
     // Joined a part at a time, so the resource script holds one kind of separator.

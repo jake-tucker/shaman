@@ -133,3 +133,26 @@ fn the_smoke_pictures_every_settings_parity_scene() {
         );
     }
 }
+
+/// Every Windows WSL2 surface is a scene the smoke pictures in light and dark on every GPU runner: the Look-into menu
+/// ("Set up WSL…" and "WSL distros…"), the Windows Onboarding Step 1 escape hatch, the WSL distro list sheet,
+/// in-progress setup, guarded ADR-0096 identity consent, guarded confirmation, and post-setup handoff.
+#[test]
+fn the_smoke_pictures_every_surface_of_wsl() {
+    let scenes = scenes();
+    for scene in [
+        "wsl-look-into-setup",
+        "wsl-look-into-distros",
+        "wsl-onboarding-escape",
+        "wsl-sheet-distros",
+        "wsl-sheet-setup-progress",
+        "wsl-sheet-identity-consent",
+        "wsl-sheet-confirm",
+        "wsl-sheet-handoff",
+    ] {
+        assert!(
+            scenes.iter().any(|listed| listed == scene),
+            "{scene} is not among the scenes"
+        );
+    }
+}

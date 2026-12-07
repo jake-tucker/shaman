@@ -13,8 +13,8 @@ use shaman_client_model::provider_management::{
 use shaman_protocol::{Outlook, ProviderCatalogStatus, ProviderInventoryEntry, ProviderSource};
 
 use super::{
-    BROWSE_REGISTRY_KEY, RECHECK_KEY, REGISTRY_BACK_KEY, provider_card_key, provider_fix_key,
-    provider_status_key,
+    BROWSE_REGISTRY_KEY, RECHECK_KEY, REGISTRY_BACK_KEY, WSL_ESCAPE_KEY, provider_card_key,
+    provider_fix_key, provider_status_key,
 };
 use crate::icons;
 use crate::settings::providers::{self as settings_providers, Geometry, ProvidersSubview};
@@ -207,6 +207,21 @@ pub(crate) fn view(window: &Window, kit: &Kit) -> El {
                         .font(kit.ty.small)
                         .color(c.text_muted),
                 ),
+        );
+    }
+
+    if window.platform == crate::platform::Platform::Windows
+        && window.model.wsl().has_wsl2_distros()
+    {
+        wrap = wrap.child(
+            row().w_full().pt(4.0).child(
+                Button::new(shaman_client_model::wsl::WSL_ESCAPE_HATCH_COPY)
+                    .variant(ButtonVariant::Ghost)
+                    .control_size(ControlSize::Small)
+                    .on_press_tx(Window::onboarding_skip_to_wsl)
+                    .build(kit)
+                    .key(WSL_ESCAPE_KEY),
+            ),
         );
     }
 

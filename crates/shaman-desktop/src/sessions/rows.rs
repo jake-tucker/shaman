@@ -29,12 +29,13 @@ use shaman_client_model::sidebar::words::{
 };
 use shaman_protocol::{
     Outlook, SessionReference, SessionStanding, SessionTimestamp, SidebarRowDensity,
+    UnreachableReason,
 };
 
 use super::{
     Entry, is_origin_unreachable, key_of, place, remote_icon, row_key, title,
     unreachable_copy_login_key, unreachable_key, unreachable_login_needed_key,
-    unreachable_retry_key,
+    unreachable_reason_key, unreachable_retry_key,
 };
 use crate::icons;
 use crate::theme;
@@ -684,6 +685,21 @@ pub(super) fn unreachable(window: &Window, outlook: &Outlook, kit: &Kit) -> El {
             );
     }
 
+    let wsl_reason = window
+        .model
+        .connection()
+        .unreachable_reason(outlook)
+        .filter(|reason| {
+            matches!(
+                reason,
+                UnreachableReason::WslDistroMissing { .. }
+                    | UnreachableReason::WslServerStopped { .. }
+                    | UnreachableReason::WslDistroStopped { .. }
+                    | UnreachableReason::WslUnavailable { .. }
+            )
+        })
+        .map(shaman_client_model::connection::unreachable_reason_brief);
+
     let retry_origin = outlook.clone();
     let row_retry_origin = outlook.clone();
     let retry_text = if retrying { TRYING } else { TRY_AGAIN };
@@ -712,26 +728,57 @@ pub(super) fn unreachable(window: &Window, outlook: &Outlook, kit: &Kit) -> El {
                 window.retry_unreachable_origin(retry_origin.clone());
             })
     };
-    let built = row()
-        .w_full()
-        .h(SLIM)
-        .pl(13.0)
-        .pr(6.0)
-        .gap(6.0)
-        .center_y()
-        .radius(kit.radius.md)
-        .child(icons::glyph(
-            remote_icon(window, remote),
-            13.0,
-            kit.c.icon_faint,
-        ))
-        .child(row().grow(1.0).min_w(0.0).child(name_line))
-        .child(retry);
+    let (built, label) = if let Some(reason_text) = wsl_reason {
+        let content = col().grow(1.0).min_w(0.0).gap(2.0).child(name_line).child(
+            text(reason_text.clone())
+                .key(unreachable_reason_key(remote))
+                .font(kit.ty.small)
+                .color(theme::role(
+                    kit,
+                    shaman_client_model::status::StatusRole::Warning,
+                ))
+                .truncate(),
+        );
+        let built = row()
+            .w_full()
+            .min_h(SLIM)
+            .pl(13.0)
+            .pr(6.0)
+            .py(4.0)
+            .gap(6.0)
+            .center_y()
+            .radius(kit.radius.md)
+            .child(icons::glyph(
+                remote_icon(window, remote),
+                13.0,
+                kit.c.icon_faint,
+            ))
+            .child(content)
+            .child(retry);
+        (built, format!("{remote}, unreachable, {reason_text}"))
+    } else {
+        let built = row()
+            .w_full()
+            .h(SLIM)
+            .pl(13.0)
+            .pr(6.0)
+            .gap(6.0)
+            .center_y()
+            .radius(kit.radius.md)
+            .child(icons::glyph(
+                remote_icon(window, remote),
+                13.0,
+                kit.c.icon_faint,
+            ))
+            .child(row().grow(1.0).min_w(0.0).child(name_line))
+            .child(retry);
+        (built, format!("{remote}, unreachable"))
+    };
     let mut row_interactive = kit
         .interactive(built)
         .key(key)
         .role("button")
-        .label(format!("{remote}, unreachable"))
+        .label(label)
         .preserve_focus_on_press(true)
         .on_secondary_press(
             move |window: &mut Window, press: PointerPress, _: &mut Tx| {

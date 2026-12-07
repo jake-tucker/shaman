@@ -60,6 +60,8 @@ use shaman_desktop::start::{
 mod release;
 #[path = "server/updates.rs"]
 mod updates;
+#[path = "server/wsl.rs"]
+mod wsl;
 
 /// The marker `src/main.rs` gives Shaman's executable, so a Server this executable runs, in this process or another,
 /// is of its build, and the build is read without hashing the whole of it.
@@ -136,6 +138,14 @@ const TESTS: &[(&str, fn())] = &[
     (
         "an_apply_the_app_asks_for_is_handed_to_its_helper_as_the_platform_spawns_it",
         updates::an_apply_the_app_asks_for_is_handed_to_its_helper_as_the_platform_spawns_it,
+    ),
+    (
+        "wsl_discovery_streams_live_snapshots_and_refresh_updates_distros",
+        wsl::wsl_discovery_streams_live_snapshots_and_refresh_updates_distros,
+    ),
+    (
+        "wsl_setup_streams_identity_consent_and_handles_cancel_end_to_end",
+        wsl::wsl_setup_streams_identity_consent_and_handles_cancel_end_to_end,
     ),
 ];
 
@@ -926,8 +936,19 @@ impl DrivenModel {
         owed::update_asks(&mut self.model, presentable)
     }
 
+    /// What the model asks of this machine's Server for WSL2 management.
+    fn wsl_asks(&mut self) -> Vec<Ask> {
+        self.model
+            .wsl_mut()
+            .take_asks()
+            .into_iter()
+            .map(|ask| Ask::Runtime(shaman_client_runtime::RuntimeRequest::Wsl(ask)))
+            .collect()
+    }
+
     fn reply(&mut self, mut asks: Vec<Ask>) {
         asks.extend(self.update_asks());
+        asks.extend(self.wsl_asks());
         let reply = Reply::asking(self.whereabouts(), asks).wanting(self.wants());
         if let Some(replier) = self.replier.as_mut() {
             replier.send(reply);
@@ -970,6 +991,7 @@ impl DrivenModel {
                 };
                 let mut asks = self.take(event);
                 asks.extend(self.update_asks());
+                asks.extend(self.wsl_asks());
                 let reply =
                     Reply::answering(ticket, self.whereabouts(), asks).wanting(self.wants());
                 if let Some(replier) = self.replier.as_mut() {
@@ -997,6 +1019,11 @@ impl DrivenModel {
         if let RuntimeEvent::Update(answer) = event {
             self.trace.push(format!("Update({answer:?})"));
             self.model.hear_update_answer(answer);
+            return Vec::new();
+        }
+        if let RuntimeEvent::Wsl(answer) = event {
+            self.trace.push(format!("Wsl({answer:?})"));
+            self.model.wsl_mut().take_answer(answer);
             return Vec::new();
         }
         let label = match &event {

@@ -83,6 +83,7 @@ mod unreachable;
 mod update;
 mod whole_window;
 mod window;
+mod wsl;
 
 use lasting::DoesNotLast;
 use launch::Launch;

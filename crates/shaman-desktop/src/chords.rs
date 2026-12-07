@@ -566,6 +566,13 @@ impl Window {
             SemanticCommandId::UpdateOpen | SemanticCommandId::UpdateCheck => {
                 self.run_update_command(id)
             }
+            SemanticCommandId::WslOpen => {
+                if !tx.key_repeat() {
+                    self.open_wsl_dialog(tx)
+                } else {
+                    false
+                }
+            }
             SemanticCommandId::ApplicationExit => {
                 self.quit(tx);
                 true

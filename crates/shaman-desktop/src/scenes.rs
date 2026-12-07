@@ -1765,6 +1765,38 @@ pub(crate) const SCENES: &[Scene] = &[
     ("metrics-error", |w| {
         pose_metrics(w, MetricsPose::Error);
     }),
+    // Windows Sidebar "Look into" menu with zero paired WSL remotes: active "Set up WSL…" directly above dimmed PAIR_HINT.
+    ("wsl-look-into-setup", |w| {
+        pose_wsl_look_into(w, false);
+    }),
+    // Windows Sidebar "Look into" menu with a paired WSL remote: active "WSL distros…" directly above dimmed PAIR_HINT.
+    ("wsl-look-into-distros", |w| {
+        pose_wsl_look_into(w, true);
+    }),
+    // Windows Onboarding Step 1 (Providers) with detected WSL2 distros showing the quiet escape hatch.
+    ("wsl-onboarding-escape", |w| {
+        pose_wsl_onboarding_escape(w);
+    }),
+    // Windows WSL modal dialog listing ready, paired + update available, stopped, broken, and disabled WSL1 distros.
+    ("wsl-sheet-distros", |w| {
+        pose_wsl_sheet_distros(w);
+    }),
+    // Windows WSL modal dialog with an in-progress binary installation phase, inline progress bar, and Cancel.
+    ("wsl-sheet-setup-progress", |w| {
+        pose_wsl_sheet_setup_progress(w);
+    }),
+    // Windows WSL modal dialog paused on guarded ADR-0096 identity-key consent (focus defaulting to Cancel).
+    ("wsl-sheet-identity-consent", |w| {
+        pose_wsl_sheet_identity_consent(w);
+    }),
+    // Windows WSL modal dialog showing the guarded Remove confirmation explaining non-destructive disconnect.
+    ("wsl-sheet-confirm", |w| {
+        pose_wsl_sheet_confirm(w);
+    }),
+    // Windows WSL modal dialog showing the post-setup handoff with copyable WSL command, PATH hint, and Switch outlook.
+    ("wsl-sheet-handoff", |w| {
+        pose_wsl_sheet_handoff(w);
+    }),
 ];
 
 #[derive(Clone, Copy)]
@@ -4540,4 +4572,254 @@ fn pose_onboarding(w: &mut Window, step: crate::onboarding::OnboardingStep, open
             .registry
             .pose(fixtures::registry_catalog(false), Some("opencode"));
     }
+}
+
+fn wsl_scene_distro(
+    name: &str,
+    wsl_version: u32,
+    is_default: bool,
+    state: shaman_protocol::wsl::WslDistroState,
+) -> shaman_protocol::wsl::WslDistroSnapshot {
+    shaman_protocol::wsl::WslDistroSnapshot {
+        name: name.to_owned(),
+        wsl_version,
+        is_default,
+        state,
+        remote_name: None,
+        vsock_port: None,
+        linux_executable: None,
+        paired_back: false,
+        update: None,
+        last_setup: None,
+        last_update: None,
+    }
+}
+
+fn wsl_scene_snapshot(
+    distros: Vec<shaman_protocol::wsl::WslDistroSnapshot>,
+) -> shaman_protocol::wsl::WslSnapshot {
+    shaman_protocol::wsl::WslSnapshot {
+        supported: true,
+        channel: "release".to_owned(),
+        windows_version: "0.10.0".to_owned(),
+        release_build: true,
+        host: shaman_protocol::wsl::WslHostState::Ready {
+            wsl_version: Some("2.4.11".to_owned()),
+        },
+        distros,
+    }
+}
+
+fn pose_wsl_base(w: &mut Window) {
+    working(w, Platform::Windows);
+    w.model.wsl_mut().open();
+    let _ = w.model.wsl_mut().take_asks();
+}
+
+fn pose_wsl_settled(w: &mut Window, snapshot: shaman_protocol::wsl::WslSnapshot) {
+    w.model
+        .wsl_mut()
+        .take_answer(shaman_client_model::wsl::WslAnswer::Snapshot {
+            ask: shaman_client_model::wsl::WslAsk::Read { refresh: true },
+            snapshot: Box::new(snapshot),
+        });
+}
+
+fn pose_wsl_look_into(w: &mut Window, with_paired_wsl: bool) {
+    working(w, Platform::Windows);
+    let mut remotes = vec![fixtures::remote(
+        "studio",
+        "fp-studio",
+        shaman_protocol::RemoteStatus::Available,
+    )];
+    let snap = if with_paired_wsl {
+        remotes.push(fixtures::remote(
+            "Ubuntu",
+            "fp-ubuntu",
+            shaman_protocol::RemoteStatus::Available,
+        ));
+        let mut ubuntu = wsl_scene_distro(
+            "Ubuntu",
+            2,
+            true,
+            shaman_protocol::wsl::WslDistroState::PairedRunning,
+        );
+        ubuntu.remote_name = Some("Ubuntu".to_owned());
+        ubuntu.paired_back = true;
+        wsl_scene_snapshot(vec![ubuntu])
+    } else {
+        wsl_scene_snapshot(vec![wsl_scene_distro(
+            "Ubuntu",
+            2,
+            true,
+            shaman_protocol::wsl::WslDistroState::ReadyToSetup,
+        )])
+    };
+    fixtures::remotes(w, remotes);
+    w.model.wsl_mut().hear(snap);
+    w.sidebar.choosing_scope = true;
+}
+
+fn pose_wsl_onboarding_escape(w: &mut Window) {
+    pose_onboarding(w, crate::onboarding::OnboardingStep::Providers, false);
+    w.platform = Platform::Windows;
+    w.model
+        .wsl_mut()
+        .hear(wsl_scene_snapshot(vec![wsl_scene_distro(
+            "Ubuntu",
+            2,
+            true,
+            shaman_protocol::wsl::WslDistroState::ReadyToSetup,
+        )]));
+}
+
+fn pose_wsl_sheet_distros(w: &mut Window) {
+    use shaman_protocol::wsl::{WslBrokenReason, WslDistroState, WslStoppedKind, WslUpdateInfo};
+
+    pose_wsl_base(w);
+    let ready = wsl_scene_distro("Ubuntu-24.04", 2, true, WslDistroState::ReadyToSetup);
+
+    let mut paired = wsl_scene_distro("Ubuntu", 2, false, WslDistroState::PairedRunning);
+    paired.remote_name = Some("Ubuntu".to_owned());
+    paired.paired_back = false;
+    paired.update = Some(WslUpdateInfo {
+        update_available: true,
+        installed_version: Some("0.9.0".to_owned()),
+        target_version: Some("0.10.0".to_owned()),
+        protocol_behind: false,
+        manual_guidance: None,
+    });
+
+    let mut stopped = wsl_scene_distro(
+        "Debian",
+        2,
+        false,
+        WslDistroState::PairedStopped {
+            reason: WslStoppedKind::Dormant,
+        },
+    );
+    stopped.remote_name = Some("Debian".to_owned());
+    stopped.paired_back = true;
+
+    let mut broken = wsl_scene_distro(
+        "Fedora",
+        2,
+        false,
+        WslDistroState::Broken {
+            reason: WslBrokenReason::KeyMismatch {
+                detail: "fingerprint changed".to_owned(),
+            },
+        },
+    );
+    broken.remote_name = Some("Fedora".to_owned());
+
+    let wsl1 = wsl_scene_distro("Legacy", 1, false, WslDistroState::UnsupportedWsl1);
+
+    pose_wsl_settled(
+        w,
+        wsl_scene_snapshot(vec![ready, paired, stopped, broken, wsl1]),
+    );
+}
+
+fn pose_wsl_sheet_setup_progress(w: &mut Window) {
+    use shaman_protocol::wsl::{WslDistroState, WslSetupPhase};
+
+    pose_wsl_base(w);
+    pose_wsl_settled(
+        w,
+        wsl_scene_snapshot(vec![
+            wsl_scene_distro(
+                "Ubuntu",
+                2,
+                true,
+                WslDistroState::SettingUp {
+                    phase: WslSetupPhase::InstallingBinary {
+                        bytes_downloaded: Some(62),
+                        total_bytes: Some(100),
+                        detail: Some(
+                            "Downloading verified Linux shaman binary (x86_64)".to_owned(),
+                        ),
+                    },
+                },
+            ),
+            wsl_scene_distro("Debian", 2, false, WslDistroState::ReadyToSetup),
+        ]),
+    );
+}
+
+fn pose_wsl_sheet_identity_consent(w: &mut Window) {
+    use shaman_protocol::SoftwareFallbackTier;
+    use shaman_protocol::wsl::{
+        WslDistroState, WslIdentityConsentKind, WslIdentityConsentPrompt, WslIdentityConsentTarget,
+        WslSetupPhase,
+    };
+
+    pose_wsl_base(w);
+    w.model
+        .wsl_mut()
+        .hear(wsl_scene_snapshot(vec![wsl_scene_distro(
+            "Ubuntu",
+            2,
+            true,
+            WslDistroState::SettingUp {
+                phase: WslSetupPhase::AwaitingIdentityConsent {
+                    prompt: WslIdentityConsentPrompt {
+                        target: WslIdentityConsentTarget::WslDistro,
+                        kind: WslIdentityConsentKind::FallbackEligible,
+                        distro: "Ubuntu".to_owned(),
+                        tier: SoftwareFallbackTier::File,
+                        hardware_backend: Some("Linux TPM (/dev/tpmrm0)".to_owned()),
+                        cause: "WSL2 does not expose a TPM to Linux distros.".to_owned(),
+                        remediation: None,
+                    },
+                },
+            },
+        )]));
+}
+
+fn pose_wsl_sheet_confirm(w: &mut Window) {
+    use shaman_protocol::wsl::WslDistroState;
+
+    pose_wsl_base(w);
+    let mut paired = wsl_scene_distro("Ubuntu", 2, true, WslDistroState::PairedRunning);
+    paired.remote_name = Some("Ubuntu".to_owned());
+    paired.paired_back = true;
+    w.model.wsl_mut().hear(wsl_scene_snapshot(vec![paired]));
+    w.model.wsl_mut().request_remove("Ubuntu");
+}
+
+fn pose_wsl_sheet_handoff(w: &mut Window) {
+    use shaman_protocol::wsl::{
+        WslDistroState, WslPostSetupHandoff, WslSetupOutcome, WslSetupPhase,
+    };
+
+    pose_wsl_base(w);
+    w.model
+        .wsl_mut()
+        .hear(wsl_scene_snapshot(vec![wsl_scene_distro(
+            "Ubuntu",
+            2,
+            true,
+            WslDistroState::SettingUp {
+                phase: WslSetupPhase::PairingToWsl,
+            },
+        )]));
+    let mut completed = wsl_scene_distro("Ubuntu", 2, true, WslDistroState::PairedRunning);
+    completed.remote_name = Some("Ubuntu".to_owned());
+    completed.paired_back = true;
+    completed.last_setup = Some(WslSetupOutcome::Completed {
+        handoff: WslPostSetupHandoff {
+            distro: "Ubuntu".to_owned(),
+            remote_name: "Ubuntu".to_owned(),
+            paired_back: true,
+            pair_back_error: None,
+            linux_executable: "/home/dev/.local/bin/shaman".to_owned(),
+            on_login_path: false,
+            wsl_command: "wsl -d Ubuntu -- /home/dev/.local/bin/shaman".to_owned(),
+            enabled_available_providers: Some(0),
+            has_ready_provider: false,
+            provider_probe_error: None,
+        },
+    });
+    w.model.wsl_mut().hear(wsl_scene_snapshot(vec![completed]));
 }

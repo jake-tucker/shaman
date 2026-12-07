@@ -30,7 +30,7 @@ use crate::whole_window::ServerStanding;
 use crate::window::Window;
 
 mod foot;
-mod head;
+pub(crate) mod head;
 mod menu;
 mod rows;
 #[cfg(test)]
@@ -151,6 +151,11 @@ pub(crate) fn unreachable_login_needed_key(remote: &str) -> String {
 /// The key of the `"Copy login command"` control on the `[unreachable]` row when a Relay needs a login.
 pub(crate) fn unreachable_copy_login_key(remote: &str) -> String {
     format!("unreachable-{remote}-copy-login")
+}
+
+/// The key of the second line naming a WSL unreachable reason on the `[unreachable]` row.
+pub(crate) fn unreachable_reason_key(remote: &str) -> String {
+    format!("unreachable-{remote}-reason")
 }
 
 /// The glyph standing for the Remote `remote`: its chosen Icon, or the plain monitor glyph where it has none.
