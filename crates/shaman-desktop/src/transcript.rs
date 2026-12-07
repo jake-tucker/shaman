@@ -337,23 +337,19 @@ fn transcript(
     drawing: Rc<Drawing>,
     version: u64,
 ) -> El {
-    let kit = drawing.kit.clone();
     let (count, keys_version) = window
         .model
         .transcript_rows()
         .map_or((0, KeysVersion::default()), |rows| {
             (rows.len(), rows.keys_version())
         });
-    let selected_stop = Rc::new(
-        window
-            .transcript_focus
-            .active_key(session)
-            .map(str::to_owned)
-            .or_else(|| nav::latest_stop_key(window)),
-    );
-    let working_indicator = window.model.working_indicator();
-    let has_working = working_indicator.is_some();
-    let selected_for_rows = selected_stop.clone();
+    let selected_stop = window
+        .transcript_focus
+        .active_key(session)
+        .map(str::to_owned)
+        .or_else(|| nav::latest_stop_key(window));
+    let has_working = window.model.working_indicator().is_some();
+    let total_count = count + usize::from(has_working);
     let delegations = drawing.spawn_places(window).fingerprint(
         window
             .model
@@ -364,9 +360,12 @@ fn transcript(
     );
     let rows = col()
         .key("rows")
-        // Omitted from the accessibility tree so each mounted virtual row stands as a direct
-        // `listitem` child of the `"Transcript"` `"list"`, carrying Rune's virtual `position`
-        // and `setSize` without extra wrapper layers.
+        // Omitted from the accessibility tree so each mounted virtual row (including the trailing
+        // Working Indicator while the Session works) stands as a direct `listitem` child of the
+        // `"Transcript"` `"list"`, carrying Rune's virtual `position` and `setSize` without extra
+        // wrapper layers. Keeping the Working Indicator inside the growth stack also makes `rows`
+        // the sole child of the scroll viewport so streaming growth pushes rows up smoothly while
+        // the indicator stays fixed at the foot once it reaches the composer.
         .role("none")
         .w_full()
         .max_w(COLUMN)
@@ -378,9 +377,12 @@ fn transcript(
         // One drag crosses every Message: the list is the one selection, and each Message's Markdown clears its own.
         .selection_group(true)
         .virtual_rows(
-            count,
+            total_count,
             ROW_ESTIMATE,
-            |window: &Window, at| {
+            move |window: &Window, at| {
+                if has_working && at == count {
+                    return Cow::Borrowed(WORKING_INDICATOR);
+                }
                 Cow::Owned(
                     window
                         .model
@@ -390,6 +392,30 @@ fn transcript(
                 )
             },
             move |window: &Window, at| {
+                if has_working && at == count {
+                    let Some(indicator) = window.model.working_indicator() else {
+                        return el();
+                    };
+                    let show_subagents = window.model.has_subagents_to_browse();
+                    let model_name = indicator.model.as_ref().map(|(provider, model)| {
+                        window.model.model_picker().actual_model_display_name_on(
+                            &drawing.session.origin,
+                            provider,
+                            model,
+                        )
+                    });
+                    let indicator_selected = selected_stop.as_deref() == Some(WORKING_INDICATOR);
+                    return working_indicator_row(
+                        &indicator,
+                        model_name,
+                        window.session_clock.now(),
+                        None,
+                        show_subagents,
+                        Some((&drawing.session, indicator_selected, count)),
+                        window.platform,
+                        &drawing.kit,
+                    );
+                }
                 let Some(row) = window
                     .model
                     .transcript_rows()
@@ -399,15 +425,11 @@ fn transcript(
                 };
                 let key = row.key.to_string();
                 let fold_run = matches!(row.key, RowKey::FoldRun(_));
-                let row_selected = selected_for_rows
+                let row_selected = selected_stop
                     .as_deref()
                     .filter(|target| nav::row_contains_stop(window, at, &key, fold_run, target))
                     .map(str::to_owned);
-                let row_place = (at + 1, count + usize::from(has_working));
-                // When the Working Indicator stands below the virtual rows as one more `listitem`
-                // of `"Transcript"`, every top-level virtual row declares its explicit place in
-                // the full `count + 1` set so no virtual row disagrees with the list's `setSize`.
-                let row_set = (has_working && !fold_run).then_some(row_place);
+                let row_place = (at + 1, total_count);
                 let build = || {
                     window
                         .model
@@ -422,7 +444,6 @@ fn transcript(
                                     window,
                                     row_selected.as_deref(),
                                     row_place,
-                                    row_set,
                                 )
                             }
                         })
@@ -449,7 +470,6 @@ fn transcript(
                             catalog_revision,
                             row_selected.clone(),
                             row_place,
-                            row_set,
                             delegations,
                         ),
                         build,
@@ -458,9 +478,13 @@ fn transcript(
             },
         )
         .on_visible_rows(|window: &mut Window, range| window.note_visible_rows(range))
-        .virtual_rows_version(keys_version)
+        // Include `has_working` and (while working) `count` in the keys version: streaming into an
+        // existing row keeps the version constant (O(1) skip), idle appends keep the append-only
+        // fast path, and mid-turn inserts before the trailing Working Indicator or Turn completion
+        // cleanly rekey without breaking the append-only promise.
+        .virtual_rows_version((keys_version, has_working, has_working.then_some(count)))
         .virtual_rows_append_only();
-    let mut column = col()
+    col()
         .key(viewport_key(session))
         .role("list")
         .label("Transcript")
@@ -492,29 +516,7 @@ fn transcript(
                 window.transcript_selected();
             }
         })
-        .child(rows);
-    if let Some(indicator) = working_indicator {
-        let show_subagents = window.model.has_subagents_to_browse();
-        let model_name = indicator.model.as_ref().map(|(provider, model)| {
-            window.model.model_picker().actual_model_display_name_on(
-                &session.origin,
-                provider,
-                model,
-            )
-        });
-        let indicator_selected = selected_stop.as_deref() == Some(WORKING_INDICATOR);
-        column = column.child(working_indicator_row(
-            &indicator,
-            model_name,
-            window.session_clock.now(),
-            None,
-            show_subagents,
-            Some((session, indicator_selected, count)),
-            window.platform,
-            &kit,
-        ));
-    }
-    column
+        .child(rows)
 }
 
 /// The Working Indicator, after the latest row: the Spinner, which kind of work is under way, what a Monitoring
@@ -752,9 +754,8 @@ fn drawn_row(
     window: &Window,
     selected: Option<&str>,
     row_place: (usize, usize),
-    row_set: Option<(usize, usize)>,
 ) -> El {
-    let mut row = match units {
+    let row = match units {
         [TranscriptUnit::TurnFold(marker), work @ ..] => {
             turn_fold(key, *marker, work, drawing, window, selected)
         }
@@ -767,10 +768,11 @@ fn drawn_row(
         [unit, ..] => drawn_unit(key, unit, drawing, window, selected, row_place),
         [] => el(),
     };
-    if let Some((position, total)) = row_set {
-        row = row.position_in_set(position, total);
-    }
-    row.py(6.0)
+    // Because `"rows"` is omitted from the accessibility tree (`role("none")`) under the
+    // `"Transcript"` `"list"`, declaring `position_in_set` on each top-level row propagates the
+    // unified `setSize` onto the `"Transcript"` list container and omits per-item `setSize`.
+    row.position_in_set(row_place.0, row_place.1)
+        .py(6.0)
         .on_secondary_press(|window: &mut Window, press, tx| window.offer_copy(press, None, tx))
 }
 

@@ -397,6 +397,177 @@ fn a_streaming_message_with_a_short_last_line_settles_without_clipping_or_fading
 }
 
 #[test]
+fn working_indicator_stays_fixed_at_bottom_once_it_reaches_the_composer_while_streaming() {
+    let (mut snapshot, answer) = conversation("Long streaming", 20);
+    snapshot.session.status = shaman_protocol::SessionStatus::Active;
+    snapshot.session.working_since = Some(shaman_protocol::SessionTimestamp(1_000));
+    let (mut rt, _replies) = reading(&snapshot);
+    let viewport = viewport_key(&SessionReference::new(
+        Default::default(),
+        snapshot.session.id,
+    ));
+    let view = element(&rt, &viewport).rect;
+    let view_bottom = view[1] + view[3];
+    let initial_indicator = element(&rt, WORKING_INDICATOR).rect;
+    assert!(
+        (initial_indicator[1] + initial_indicator[3] - view_bottom).abs() <= 0.5,
+        "overflowing Transcript starts with Working Indicator flush at viewport bottom: indicator={initial_indicator:?}, view={view:?}"
+    );
+
+    // Stream text chunk-by-chunk across many wrapped lines and check EVERY frame.
+    let mut revision = snapshot.revision.0;
+    let chunk =
+        " This sentence keeps adding words so the streaming Agent Message wraps onto another line.";
+    for step in 0..8 {
+        revision += 1;
+        stream(&mut rt, &snapshot, revision, vec![appended(answer, chunk)]);
+        for frame in 0..10 {
+            rt.frame(1.0 / 60.0);
+            let indicator = element(&rt, WORKING_INDICATOR).rect;
+            let message = element(&rt, &message_key(answer)).rect;
+            let indicator_bottom = indicator[1] + indicator[3];
+            assert!(
+                (indicator_bottom - view_bottom).abs() <= 0.5,
+                "step {step} frame {frame}: Working Indicator bounced away from viewport bottom: \
+                 indicator={indicator:?}, view_bottom={view_bottom}"
+            );
+            assert!(
+                (message[1] + message[3] - indicator[1]).abs() <= 1.0,
+                "step {step} frame {frame}: streaming Message detached from Working Indicator: \
+                 message={message:?}, indicator={indicator:?}"
+            );
+        }
+    }
+
+    // Adding a second streaming Message mid-turn also keeps the Working Indicator pinned in place.
+    let follow_up = MessageId::new();
+    revision += 1;
+    stream(
+        &mut rt,
+        &snapshot,
+        revision,
+        vec![SessionChange::MessageAdded {
+            message: shaman_protocol::Message {
+                id: follow_up,
+                turn_id: snapshot.turns.last().unwrap().id,
+                role: MessageRole::Agent,
+                status: MessageStatus::Streaming,
+                content: "A follow-up streaming paragraph that arrives mid-turn while the Session still works.".to_owned(),
+                model: None,
+                skill_invocations: Vec::new(),
+                attachments: Vec::new(),
+                truncated: false,
+                pictures: Vec::new(),
+                author: None,
+            },
+        }],
+    );
+    for frame in 0..30 {
+        rt.frame(1.0 / 60.0);
+        let indicator = element(&rt, WORKING_INDICATOR).rect;
+        let indicator_bottom = indicator[1] + indicator[3];
+        assert!(
+            (indicator_bottom - view_bottom).abs() <= 0.5,
+            "mid-turn follow-up frame {frame}: Working Indicator bounced away from viewport bottom: \
+             indicator={indicator:?}, view_bottom={view_bottom}"
+        );
+    }
+
+    // Completing the Turn alongside a final Message removes the Working Indicator cleanly without
+    // leaving stale keys in the virtual list.
+    let closing = MessageId::new();
+    revision += 1;
+    let turn_id = snapshot.turns.last().unwrap().id;
+    stream(
+        &mut rt,
+        &snapshot,
+        revision,
+        vec![
+            SessionChange::MessageAdded {
+                message: shaman_protocol::Message {
+                    id: closing,
+                    turn_id,
+                    role: MessageRole::Agent,
+                    status: MessageStatus::Completed,
+                    content: "All done.".to_owned(),
+                    model: None,
+                    skill_invocations: Vec::new(),
+                    attachments: Vec::new(),
+                    truncated: false,
+                    pictures: Vec::new(),
+                    author: None,
+                },
+            },
+            SessionChange::TurnStatusChanged {
+                turn_id,
+                status: TurnStatus::Completed,
+                settled_at: Some(shaman_protocol::SessionTimestamp(2_000)),
+            },
+            SessionChange::SessionWorkingChanged {
+                working_since: None,
+            },
+        ],
+    );
+    frames(&mut rt, 30);
+    assert!(
+        find(&rt, WORKING_INDICATOR).is_none(),
+        "Working Indicator leaves when the Turn completes"
+    );
+    assert_eq!(said(&rt, closing), "All done.");
+}
+
+#[test]
+fn working_indicator_glides_down_then_locks_at_composer_as_short_transcript_overflows() {
+    let (mut snapshot, answer) = conversation("Short to overflowing", 1);
+    snapshot.session.status = shaman_protocol::SessionStatus::Active;
+    snapshot.session.working_since = Some(shaman_protocol::SessionTimestamp(1_000));
+    let (mut rt, _replies) = reading(&snapshot);
+    let viewport = viewport_key(&SessionReference::new(
+        Default::default(),
+        snapshot.session.id,
+    ));
+    let view = element(&rt, &viewport).rect;
+    let view_bottom = view[1] + view[3];
+    let mut prev_top = element(&rt, WORKING_INDICATOR).rect[1];
+    assert!(
+        prev_top + MARKER_HEIGHT < view_bottom - 100.0,
+        "starts well above the composer: prev_top={prev_top}, view_bottom={view_bottom}"
+    );
+
+    let mut revision = snapshot.revision.0;
+    let mut reached_bottom = false;
+    let chunk = "\n\nAnother paragraph of streamed output that pushes the Working Indicator further down toward the composer.";
+    for step in 0..24 {
+        revision += 1;
+        stream(&mut rt, &snapshot, revision, vec![appended(answer, chunk)]);
+        for frame in 0..8 {
+            rt.frame(1.0 / 60.0);
+            let indicator = element(&rt, WORKING_INDICATOR).rect;
+            let indicator_bottom = indicator[1] + indicator[3];
+            assert!(
+                indicator[1] >= prev_top - 0.5,
+                "step {step} frame {frame}: Working Indicator jumped up from {prev_top} to {}",
+                indicator[1]
+            );
+            if reached_bottom {
+                assert!(
+                    (indicator_bottom - view_bottom).abs() <= 0.5,
+                    "step {step} frame {frame}: once at the composer, Working Indicator must stay fixed: \
+                     indicator={indicator:?}, view_bottom={view_bottom}"
+                );
+            } else if (indicator_bottom - view_bottom).abs() <= 0.5 {
+                reached_bottom = true;
+            }
+            prev_top = indicator[1];
+        }
+    }
+    assert!(
+        reached_bottom,
+        "streamed enough lines for the Working Indicator to reach the composer"
+    );
+}
+
+#[test]
 fn scrolled_back_the_readers_place_holds_while_a_message_streams_in_below() {
     let (snapshot, answer) = conversation("Scrolled back", 40);
     let (mut rt, _replies) = reading(&snapshot);

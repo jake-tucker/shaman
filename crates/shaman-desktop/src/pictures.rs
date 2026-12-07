@@ -602,7 +602,9 @@ impl Window {
         let Some(session) = self.model.open().reference().cloned() else {
             return false;
         };
-        self.pictures.visible_rows = Some((session, range));
+        let row_count = self.model.transcript_rows().map_or(0, |rows| rows.len());
+        let clamped = range.start.min(row_count)..range.end.min(row_count);
+        self.pictures.visible_rows = Some((session, clamped));
         let mut asks = Vec::new();
         self.collect_visible_picture_asks(&mut asks);
         if !asks.is_empty() {
