@@ -10,6 +10,7 @@
 //! command exits is [`EXIT_STATUSES`], which `docs/relay/README.md` repeats.
 
 mod update;
+mod wsl;
 
 use std::io::{IsTerminal as _, Write};
 
@@ -34,6 +35,10 @@ use crate::{
 
 pub use update::{
     NOT_UPDATED, UPDATE_EXIT_STATUSES, UpdateArguments, update, update_exit_status_help,
+};
+pub use wsl::{
+    UNSUPPORTED_PLATFORM_MESSAGE as WSL_UNSUPPORTED_PLATFORM_MESSAGE, WslCommand,
+    WslSetupArguments, wsl, wsl_with_io,
 };
 
 pub const SUCCESS: u8 = 0;

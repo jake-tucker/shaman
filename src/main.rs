@@ -4,7 +4,7 @@ use anyhow::{Context, Result};
 use clap::{Parser, Subcommand};
 use shaman::{
     IdentityStoreChoice, LastStop,
-    cli::{self, IdentityCommand, RelayCommand, ServeCommand},
+    cli::{self, IdentityCommand, RelayCommand, ServeCommand, WslCommand},
     logging,
     login_start::{self, KeeperArguments, LoginStart, ServiceManagerStandIn},
     managed_client::{
@@ -55,6 +55,12 @@ enum CliCommand {
     /// app. With a server running it is updated through that server; with none, none is started.
     #[command(after_help = cli::update_exit_status_help())]
     Update(cli::UpdateArguments),
+    /// Discovers, sets up, and manages WSL2 distributions on Windows.
+    #[cfg_attr(not(windows), command(hide = true))]
+    Wsl {
+        #[command(subcommand)]
+        command: WslCommand,
+    },
     #[command(name = "__server", hide = true)]
     InternalServer {
         #[arg(long = "state-dir")]
@@ -224,6 +230,20 @@ async fn main() -> Result<ExitCode> {
             return Ok(ExitCode::from(
                 cli::serve(default_client_config()?, command).await,
             ));
+        }
+        Some(CliCommand::Wsl { command }) => {
+            #[cfg(not(windows))]
+            {
+                let _ = command;
+                eprintln!("{}", cli::WSL_UNSUPPORTED_PLATFORM_MESSAGE);
+                return Ok(ExitCode::from(cli::FAILED));
+            }
+            #[cfg(windows)]
+            {
+                return Ok(ExitCode::from(
+                    cli::wsl(default_client_config()?, command).await,
+                ));
+            }
         }
         Some(CliCommand::Server {
             command:

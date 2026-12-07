@@ -100,7 +100,6 @@ pub(crate) enum HardwareKeyRef {
 
 impl HardwareKeyRef {
     /// Whether the hardware it names is of the platform this Server runs on.
-    #[cfg(any(test, not(any(target_os = "macos", windows, target_os = "linux"))))]
     pub(crate) fn native_here(&self) -> bool {
         match self {
             Self::MacosSecureEnclave { .. } => cfg!(target_os = "macos"),
@@ -417,10 +416,8 @@ pub(crate) fn platform_hardware_key_store(signing: HardwareSigning) -> Arc<dyn H
 
 /// Hardware a Server does not use: none is available, and a key its marker
 /// names in another platform's hardware is refused for good.
-#[cfg(any(test, not(any(target_os = "macos", windows, target_os = "linux"))))]
 pub(crate) struct NoHardwareKeyStore;
 
-#[cfg(any(test, not(any(target_os = "macos", windows, target_os = "linux"))))]
 impl NoHardwareKeyStore {
     /// Why `key_ref` cannot be reached.
     fn unreachable(key_ref: &HardwareKeyRef) -> HardwareError {
@@ -432,7 +429,6 @@ impl NoHardwareKeyStore {
     }
 }
 
-#[cfg(any(test, not(any(target_os = "macos", windows, target_os = "linux"))))]
 impl HardwareKeyStore for NoHardwareKeyStore {
     fn backend_name(&self) -> &'static str {
         platform_hardware()

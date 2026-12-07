@@ -113,19 +113,22 @@ pub(crate) use wsl::{WslListenerState, WslPortScope, WslServingState};
 use crate::shown_text::{fingerprint_prefixes, folded, short_fingerprint, shown};
 #[cfg(test)]
 pub(crate) use hardware::{
-    FakeHardwareKeyStore, FakeKind, HardwareCause, HardwareError, NoHardwareKeyStore,
-    PermanentLossReason, assert_lowercase_domain_terms,
+    FakeHardwareKeyStore, FakeKind, HardwareCause, HardwareError, PermanentLossReason,
+    assert_lowercase_domain_terms,
 };
 pub(crate) use hardware::{
-    HardwareProbe, HardwareSigning, IDENTITY_SIGN_TIMEOUT, platform_hardware_key_store,
+    HardwareProbe, HardwareSigning, IDENTITY_SIGN_TIMEOUT, NoHardwareKeyStore,
+    platform_hardware_key_store,
 };
 pub(crate) use identity::{
     IDENTITY_STORE_TIMEOUT, IdentityBacking, IdentityKeeping, IdentityKey, IdentityKeyUnavailable,
 };
 pub(crate) use identity_policy::{IdentityPolicy, SoftwareFallbackTier};
 #[cfg(test)]
-pub(crate) use identity_store::{FakeIdentityStore, NoIdentityStore, Selection};
-pub(crate) use identity_store::{platform_identity_store, this_build_ships};
+pub(crate) use identity_store::FakeIdentityStore;
+pub(crate) use identity_store::{
+    NoIdentityStore, Selection, platform_identity_store, this_build_ships,
+};
 
 const PEERS_FILE: &str = "peers.json";
 const REVOKED_PEERS_FILE: &str = "revoked-peers.json";

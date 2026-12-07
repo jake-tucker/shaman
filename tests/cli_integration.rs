@@ -43,6 +43,9 @@ use uuid::Uuid;
 
 use crate::support;
 
+#[path = "cli_integration/wsl.rs"]
+mod wsl;
+
 use support::{
     detached_servers::DetachedServers, mark_onboarded, observed_tcp_proxy::ObservedTcpProxy,
     read_runtime_descriptor, receive_initial_state, request_server_shutdown,

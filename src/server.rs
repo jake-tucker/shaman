@@ -363,8 +363,8 @@ pub struct ServerTimings {
     /// Test-only override for Windows Server identity keeping & release-build
     /// policy (e.g. simulating a TPM-less Windows release host for ADR-0096
     /// separate consent tests).
-    #[cfg(test)]
-    pub(crate) identity_test_override: Option<TestIdentityOverride>,
+    #[doc(hidden)]
+    pub identity_test_override: Option<TestIdentityOverride>,
     /// How long each call to the platform credential store, or to the
     /// hardware, the Server's identity key is kept in may take before it
     /// counts as unavailable.
@@ -567,7 +567,6 @@ impl Default for ServerTimings {
             wsl_host: None,
             wsl_supervisor: crate::wsl::WslSupervisorTimings::default(),
             wsl_env_binary: None,
-            #[cfg(test)]
             identity_test_override: None,
         }
     }
@@ -601,14 +600,13 @@ impl std::fmt::Debug for SharedWslHost {
     }
 }
 
-#[cfg(test)]
+#[doc(hidden)]
 #[derive(Clone)]
-pub(crate) struct TestIdentityOverride {
+pub struct TestIdentityOverride {
     pub(crate) keeping: crate::serving::IdentityKeeping,
     pub(crate) release_build: bool,
 }
 
-#[cfg(test)]
 impl std::fmt::Debug for TestIdentityOverride {
     fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         formatter
@@ -664,6 +662,24 @@ impl ServerTimings {
         self.identity_test_override = Some(TestIdentityOverride {
             keeping,
             release_build,
+        });
+        self
+    }
+
+    /// Simulates a TPM-less release-build host with no platform credential
+    /// store so integration tests can verify separate Windows-host ADR-0096
+    /// identity handling without mutating process environment variables.
+    #[doc(hidden)]
+    pub fn with_tpm_less_release_identity_for_tests(mut self) -> Self {
+        self.identity_test_override = Some(TestIdentityOverride {
+            keeping: crate::serving::IdentityKeeping {
+                store: Arc::new(crate::serving::NoIdentityStore),
+                hardware: Arc::new(crate::serving::NoHardwareKeyStore),
+                selection: crate::serving::Selection::ReleaseBuild,
+                channel: "release".to_owned(),
+                store_timeout: self.identity_store_timeout,
+            },
+            release_build: true,
         });
         self
     }
@@ -2078,8 +2094,7 @@ async fn start(
             },
         },
     );
-    let (identity_keeping, identity_release_build) = {
-        #[cfg(test)]
+    let (identity_keeping, identity_release_build) =
         if let Some(override_cfg) = timings.identity_test_override.clone() {
             (override_cfg.keeping, override_cfg.release_build)
         } else {
@@ -2092,20 +2107,7 @@ async fn start(
                 ),
                 crate::serving::this_build_ships(),
             )
-        }
-        #[cfg(not(test))]
-        {
-            (
-                crate::serving::IdentityKeeping::for_this_machine(
-                    config.channel(),
-                    config.identity_store(),
-                    timings.identity_store_timeout,
-                    timings.identity_sign_timeout,
-                ),
-                crate::serving::this_build_ships(),
-            )
-        }
-    };
+        };
     let identity = crate::serving::IdentityKey::kept_in(config.data_dir(), identity_keeping);
     let keepalive = crate::pairing::Keepalive {
         interval: timings.pairing_keepalive_interval,
