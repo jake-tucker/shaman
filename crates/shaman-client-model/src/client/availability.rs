@@ -57,12 +57,16 @@ pub const CANNOT_MOVE: &str =
 
 /// What a Client supplies beside [`ClientModel`] when asking whether a listed
 /// Semantic Command can act: the few facts that live in the Client's own half
-/// (which Client is asking, the cached Model descriptor for reasoning effort,
-/// and whether the open Session stands in its Server's Sidekick Workspace).
+/// (which Client is asking, which platform it runs on, the cached Model
+/// descriptor for reasoning effort, and whether the open Session stands in its
+/// Server's Sidekick Workspace).
 #[derive(Clone, Debug)]
 pub struct AvailabilityContext<'a> {
     /// Which kind of Client is asking.
     pub client: ClientKind,
+    /// Which platform the Client is running on (injectable in cross-platform
+    /// tests and desktop scenes).
+    pub platform: crate::chord::Platform,
     /// Whether the open Session stands in its Server's Sidekick Workspace,
     /// which makes it a Sidekick's (one that never Moves).
     pub in_sidekick_workspace: bool,
@@ -82,6 +86,7 @@ impl<'a> AvailabilityContext<'a> {
     pub const fn for_client(client: ClientKind) -> Self {
         Self {
             client,
+            platform: crate::chord::Platform::current(),
             in_sidekick_workspace: false,
             current_model: None,
         }
@@ -95,6 +100,14 @@ impl<'a> AvailabilityContext<'a> {
     /// Context for the desktop app.
     pub const fn for_desktop() -> Self {
         Self::for_client(ClientKind::Desktop)
+    }
+
+    /// Overrides the platform this context evaluates platform-gated commands
+    /// against.
+    #[must_use]
+    pub const fn with_platform(mut self, platform: crate::chord::Platform) -> Self {
+        self.platform = platform;
+        self
     }
 }
 
@@ -308,6 +321,13 @@ impl ClientModel {
             _ => {}
         }
 
+        if !command.offered_on(ctx.platform) {
+            return CommandAvailability::Unavailable(format!(
+                "{} is only available on Windows",
+                command.title
+            ));
+        }
+
         // Any command whose work travels to a Server waits while that Remote
         // is Unreachable: the open Session's, for what acts on it, and the
         // Outlook's for the rest.
@@ -335,6 +355,7 @@ impl ClientModel {
             | SemanticCommandId::SettingsOpen
             | SemanticCommandId::UpdateOpen
             | SemanticCommandId::UpdateCheck
+            | SemanticCommandId::WslOpen
             | SemanticCommandId::ServerRestart
             | SemanticCommandId::ApplicationExit => CommandAvailability::Available,
 

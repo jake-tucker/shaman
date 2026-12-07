@@ -189,6 +189,7 @@ async fn run_loop(
         run.sync_move_follow();
         run.sync_title_proposal();
         run.sync_update();
+        run.sync_wsl();
         // Before the frame, so a line the wall clock has moved past while no
         // wakeup came — as across a suspend — is drawn by this frame.
         run.redraw_passed_composer_top_change();
@@ -929,6 +930,18 @@ impl RunLoop {
         }
     }
 
+    fn sync_wsl(&mut self) {
+        let asks: Vec<_> = self
+            .application
+            .take_wsl_asks()
+            .into_iter()
+            .map(|ask| Ask::Runtime(RuntimeRequest::Wsl(ask)))
+            .collect();
+        if !asks.is_empty() {
+            let _ = self.carry_out(asks);
+        }
+    }
+
     /// Asks for a frame where the moment the line above the composer was
     /// to change has passed on the wall clock with its wakeup still asleep,
     /// as across a suspend, which a monotonic sleep does not follow. It runs
@@ -1423,6 +1436,10 @@ impl RunLoop {
             RuntimeEvent::Update(answer) => {
                 self.needs_redraw = true;
                 self.apply(ApplicationEvent::Update(answer), asks)?;
+            }
+            RuntimeEvent::Wsl(answer) => {
+                self.needs_redraw = true;
+                self.apply(ApplicationEvent::Wsl(answer), asks)?;
             }
             RuntimeEvent::UsageMetricsRead { request_id, result } => {
                 self.needs_redraw = true;

@@ -73,5 +73,6 @@ mod questionnaires;
 mod selection;
 
 mod worktrees;
+mod wsl;
 
 mod unreachable;

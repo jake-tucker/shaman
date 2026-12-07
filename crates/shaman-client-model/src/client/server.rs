@@ -41,14 +41,11 @@ impl ClientModel {
         self.connection.forget_new_instance_asked();
     }
 
-    /// How many Sessions on this machine's own Server (`Outlook::Local`)
-    /// currently have a working Turn that a Restart would interrupt, whatever
-    /// the Outlook is turned to. Sessions working on paired Remotes are never
-    /// counted.
-    pub fn local_working_sessions(&self) -> usize {
-        let mut working = self.sidebar.listing().working_session_ids(&Outlook::Local);
+    /// How many Sessions on `origin` currently have a working Turn.
+    pub fn working_sessions_on(&self, origin: &Outlook) -> usize {
+        let mut working = self.sidebar.listing().working_session_ids(origin);
         if let Some(reference) = self.open.reference()
-            && reference.origin == Outlook::Local
+            && &reference.origin == origin
             && let Some(snapshot) = self.open.snapshot()
         {
             if snapshot.working_since().is_some()
@@ -59,13 +56,21 @@ impl ClientModel {
                 working.remove(&reference.session_id);
             }
         }
-        if self.outlook == Outlook::Local
+        if &self.outlook == origin
             && let Some(provisional) = self.provisional()
             && matches!(provisional.state(), ClaimState::Claimed { .. })
         {
             working.insert(provisional.session_id());
         }
         working.len()
+    }
+
+    /// How many Sessions on this machine's own Server (`Outlook::Local`)
+    /// currently have a working Turn that a Restart would interrupt, whatever
+    /// the Outlook is turned to. Sessions working on paired Remotes are never
+    /// counted.
+    pub fn local_working_sessions(&self) -> usize {
+        self.working_sessions_on(&Outlook::Local)
     }
 
     /// Takes an event of the Client's own Server's lifecycle stream.
@@ -446,6 +451,8 @@ impl ClientModel {
             // The updater is this machine's Server's, whichever Server the
             // event came by.
             ManagedEvent::UpdateStatus(snapshot) => self.update.hear(snapshot.as_ref().clone()),
+            // Live WSL2 snapshots come strictly from this machine's Server.
+            ManagedEvent::WslStatus(snapshot) => self.wsl.hear(snapshot.as_ref().clone()),
             // An update's helper may be what stopped it, which its journal
             // says.
             ManagedEvent::Recovering(_) if lifecycle_origin == &Outlook::Local => {

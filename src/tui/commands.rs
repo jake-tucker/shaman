@@ -20,10 +20,10 @@ use shaman_client_model::commands::LEADER;
 pub use shaman_client_model::commands::{NumericDigit, SemanticCommandId};
 pub(super) use shaman_client_model::{
     commands::{
-        SemanticCommandDescriptor, SemanticReach, descriptor, descriptors, slash_text_invocation,
-        unknown_slash_command,
+        SemanticCommandDescriptor, SemanticReach, descriptor, descriptors,
+        slash_text_invocation_on, unknown_slash_command_on,
     },
-    completion::{command_matches, slash_trigger},
+    completion::{command_matches_for_on, slash_trigger},
 };
 
 /// What a semantic command acts on. Most act on the view as a whole; one that

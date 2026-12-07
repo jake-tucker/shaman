@@ -44,6 +44,7 @@ use super::{
     found_machines::{FoundMachine, FoundMachines, MachineChoice},
     list_window::ListWindow,
     pair_back::{Accepting, OfferBook, PairBackChoice, PickerRow, PickerRows},
+    pointer_targets::PointerTargets,
     relay_overlay::{RelayOutcome, RelayRequest},
     unreachable_reason,
 };
@@ -92,6 +93,8 @@ pub(super) struct ConnectOverlay {
     last_request: u64,
     /// The offers to pair back the Server holds and has made.
     offers: OfferBook,
+    /// Clickable `"Set up a WSL2 distro…"` shortcut target on Windows `/pair`.
+    pub(super) wsl_shortcut_target: PointerTargets<()>,
 }
 
 #[derive(Clone, Debug, Default)]

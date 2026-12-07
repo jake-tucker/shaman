@@ -1495,6 +1495,11 @@ impl<C: Client> Runtime<C> {
                 self.updates.clone(),
                 self.arrivals.clone(),
             ),
+            RuntimeRequest::Wsl(ask) => crate::spawn::spawn_wsl_ask(
+                self.managed.administration(),
+                ask,
+                self.arrivals.clone(),
+            ),
             RuntimeRequest::ReadUsageMetrics {
                 origin,
                 request_id,

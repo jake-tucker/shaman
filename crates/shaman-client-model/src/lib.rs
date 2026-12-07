@@ -108,3 +108,4 @@ pub mod working;
 pub mod workspace_picker;
 pub mod workspaces;
 pub mod worktree_picker;
+pub mod wsl;

@@ -167,7 +167,7 @@ impl ClientModel {
                     .filter(|command| {
                         command.group() == Some(group)
                             && command.id != SemanticCommandId::CommandPaletteOpen
-                            && command.offered_to(ctx.client)
+                            && command.offered_to_on(ctx.client, ctx.platform)
                     })
                     .peekable();
                 if group_commands.peek().is_none() {
@@ -195,7 +195,7 @@ impl ClientModel {
 
         for (order, command) in listed_commands().enumerate() {
             if command.id == SemanticCommandId::CommandPaletteOpen
-                || !command.offered_to(ctx.client)
+                || !command.offered_to_on(ctx.client, ctx.platform)
             {
                 continue;
             }
@@ -221,6 +221,9 @@ impl ClientModel {
 
         if ctx.client == ClientKind::Desktop {
             for (order, command) in tui_slash_commands().enumerate() {
+                if !command.offered_on(ctx.platform) {
+                    continue;
+                }
                 let title = command.title;
                 let Some(score) = palette_score(trimmed, slash_query, command, title) else {
                     continue;

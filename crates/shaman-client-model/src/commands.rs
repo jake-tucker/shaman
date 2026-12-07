@@ -529,6 +529,9 @@ pub enum SemanticCommandId {
     /// Opens `/update`, this machine's software update: the release an
     /// update moves to, its notes, and what may be done about it.
     UpdateOpen,
+    /// Opens `/wsl`, Windows WSL2 distribution setup and management.
+    /// Offered only on Windows (`Platform::Windows`); hidden on macOS and Linux.
+    WslOpen,
     /// Has this machine's Server check for a newer release now, whatever
     /// `updates.mode` says.
     UpdateCheck,
@@ -1028,6 +1031,7 @@ impl SemanticCommandId {
             Self::RemoteRetry => "remote.retry",
             Self::SettingsOpen => "settings.open",
             Self::UpdateOpen => "update.open",
+            Self::WslOpen => "wsl.open",
             Self::UpdateCheck => "update.check",
             Self::UpdateClose => "update.close",
             Self::UpdateActionPrevious => "update.action.previous",
@@ -1287,6 +1291,40 @@ impl SemanticCommandDescriptor {
         }
     }
 
+    /// The one platform that offers this command, or `None` where every
+    /// platform offers it.
+    pub const fn only_platform(&self) -> Option<crate::chord::Platform> {
+        match self.id {
+            SemanticCommandId::WslOpen => Some(crate::chord::Platform::Windows),
+            _ => None,
+        }
+    }
+
+    /// Whether `platform` offers this command.
+    pub const fn offered_on(&self, platform: crate::chord::Platform) -> bool {
+        match self.only_platform() {
+            None => true,
+            Some(required) => matches!(
+                (required, platform),
+                (crate::chord::Platform::MacOs, crate::chord::Platform::MacOs)
+                    | (
+                        crate::chord::Platform::Windows,
+                        crate::chord::Platform::Windows
+                    )
+                    | (crate::chord::Platform::Linux, crate::chord::Platform::Linux)
+            ),
+        }
+    }
+
+    /// Whether `client` on `platform` offers this command.
+    pub const fn offered_to_on(
+        &self,
+        client: ClientKind,
+        platform: crate::chord::Platform,
+    ) -> bool {
+        self.offered_to(client) && self.offered_on(platform)
+    }
+
     /// The fixed title for `client` (before toggle-state resolution): uses
     /// [`ListedCommand::window_title`] on desktop when declared, and
     /// [`Self::title`] otherwise.
@@ -1376,12 +1414,26 @@ pub fn listed_commands() -> impl Iterator<Item = &'static SemanticCommandDescrip
     LISTED_ORDER.iter().map(|&id| descriptor(id))
 }
 
+/// Every listed Semantic Command offered on `platform`, in catalog order.
+pub fn listed_commands_on(
+    platform: crate::chord::Platform,
+) -> impl Iterator<Item = &'static SemanticCommandDescriptor> {
+    listed_commands().filter(move |command| command.offered_on(platform))
+}
+
 /// The TUI-only commands that carry a Slash Command (`/connect`, `/pair`,
 /// `/serve`, `/relay`, `/themes`, `/onboarding`): left out of the
 /// desktop app's composer completions and shown last and dimmed in the Command
 /// Palette only when a query matches one.
 pub fn tui_slash_commands() -> impl Iterator<Item = &'static SemanticCommandDescriptor> {
     descriptors().filter(|command| command.only == Some(ClientKind::Tui) && command.slash.is_some())
+}
+
+/// The TUI-only Slash Commands offered on `platform`.
+pub fn tui_slash_commands_on(
+    platform: crate::chord::Platform,
+) -> impl Iterator<Item = &'static SemanticCommandDescriptor> {
+    tui_slash_commands().filter(move |command| command.offered_on(platform))
 }
 
 /// The composer-line answer when a reader asks the desktop app for a TUI-only
@@ -1475,10 +1527,22 @@ pub fn descriptor(id: SemanticCommandId) -> &'static SemanticCommandDescriptor {
 /// trimmed, is its text, and a draft with nothing after the name carries none.
 /// Every other draft is the composer's ordinary business.
 pub fn slash_text_invocation(text: &str) -> Option<(SemanticCommandId, Option<String>)> {
+    slash_text_invocation_on(text, crate::chord::Platform::current())
+}
+
+/// [`slash_text_invocation`] evaluated against `platform`, ignoring commands
+/// gated to another platform.
+pub fn slash_text_invocation_on(
+    text: &str,
+    platform: crate::chord::Platform,
+) -> Option<(SemanticCommandId, Option<String>)> {
     let draft = text.strip_prefix('/')?;
     let (name, rest) = draft.split_once(char::is_whitespace).unwrap_or((draft, ""));
     let rest = rest.trim();
     SEMANTIC_COMMANDS.iter().find_map(|command| {
+        if !command.offered_on(platform) {
+            return None;
+        }
         let slash = command.slash.filter(|slash| slash.takes_text)?;
         (slash.name == name || slash.aliases.contains(&name))
             .then(|| (command.id, (!rest.is_empty()).then(|| rest.to_owned())))
@@ -1491,7 +1555,16 @@ pub fn slash_text_invocation(text: &str) -> Option<(SemanticCommandId, Option<St
 /// command that takes no text matches when nothing follows its name but
 /// whitespace. Every other draft returns `None`.
 pub fn slash_command_invocation(text: &str) -> Option<SemanticCommandId> {
-    if let Some((id, _)) = slash_text_invocation(text) {
+    slash_command_invocation_on(text, crate::chord::Platform::current())
+}
+
+/// [`slash_command_invocation`] evaluated against `platform`, ignoring commands
+/// gated to another platform.
+pub fn slash_command_invocation_on(
+    text: &str,
+    platform: crate::chord::Platform,
+) -> Option<SemanticCommandId> {
+    if let Some((id, _)) = slash_text_invocation_on(text, platform) {
         return Some(id);
     }
     let draft = text.strip_prefix('/')?;
@@ -1500,6 +1573,9 @@ pub fn slash_command_invocation(text: &str) -> Option<SemanticCommandId> {
         return None;
     }
     SEMANTIC_COMMANDS.iter().find_map(|command| {
+        if !command.offered_on(platform) {
+            return None;
+        }
         let slash = command.slash.filter(|slash| !slash.takes_text)?;
         (slash.name == name || slash.aliases.contains(&name)).then_some(command.id)
     })
@@ -1514,6 +1590,12 @@ pub fn slash_command_invocation(text: &str) -> Option<SemanticCommandId> {
 /// `/tmp/build.log is empty`, or `//` — is not a command and is the
 /// composer's ordinary business.
 pub fn unknown_slash_command(text: &str) -> Option<&str> {
+    unknown_slash_command_on(text, crate::chord::Platform::current())
+}
+
+/// [`unknown_slash_command`] evaluated against `platform`, treating commands
+/// gated to another platform as unknown so they remain completely hidden.
+pub fn unknown_slash_command_on(text: &str, platform: crate::chord::Platform) -> Option<&str> {
     let draft = text.strip_prefix('/')?;
     let name = draft
         .split(char::is_whitespace)
@@ -1526,9 +1608,10 @@ pub fn unknown_slash_command(text: &str) -> Option<&str> {
         return None;
     }
     let known = SEMANTIC_COMMANDS.iter().any(|command| {
-        command
-            .slash
-            .is_some_and(|slash| slash.name == name || slash.aliases.contains(&name))
+        command.offered_on(platform)
+            && command
+                .slash
+                .is_some_and(|slash| slash.name == name || slash.aliases.contains(&name))
     });
     (!known).then_some(name)
 }

@@ -69,6 +69,7 @@ mod usage;
 mod workspace_picker;
 mod worktree_picker;
 mod wrapped_text;
+mod wsl;
 
 pub use crate::terminal::{
     CellSize, GraphicsProtocol, TerminalColor, TerminalColorProbe, TerminalFacts,
@@ -96,10 +97,13 @@ pub use serve_overlay::ServeRequest;
 pub use shaman_client_model::listing::{
     EverywhereListRequest, SessionListRequest, SessionListScope, SessionListSurface,
 };
-pub use shaman_client_model::{session::AttachFailure, submission::PreparationFailure};
+pub use shaman_client_model::{
+    chord::Platform, session::AttachFailure, submission::PreparationFailure,
+};
 pub use state::{
     Application, ApplicationEvent, ApplicationTransition, CommandId, ModelListRequest,
     ScrollDirection, SettingRequest, TerminalEventTaken, TuiState, WorkspaceListRequest,
     WorkspaceResolutionSurface,
 };
 pub use update::{RunEnd, UPDATED, UpdateAnswer, UpdateAsk, UpdateHandoff, hand_over};
+pub use wsl::{WslAnswer, WslAsk, WslInputCommand};

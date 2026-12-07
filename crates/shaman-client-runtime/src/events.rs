@@ -278,6 +278,9 @@ pub enum RuntimeEvent {
     },
     /// What one of the model's asks of this machine's updater came to.
     Update(shaman_client_model::update::UpdateAnswer),
+    /// What one of the model's asks of this machine's WSL2 administration
+    /// routes came to.
+    Wsl(shaman_client_model::wsl::WslAnswer),
     UsageMetricsRead {
         request_id: uuid::Uuid,
         result: Result<Box<UsageMetricsReport>, MetricsReadRefusal>,

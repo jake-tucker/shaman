@@ -55,7 +55,7 @@ fn empty_query_lists_all_five_groups_in_order_excluding_palette_itself_and_tui_c
     let expected: Vec<SemanticCommandId> = listed_commands()
         .filter(|cmd| {
             cmd.id != SemanticCommandId::CommandPaletteOpen
-                && cmd.offered_to(shaman_protocol::ClientKind::Desktop)
+                && cmd.offered_to_on(shaman_protocol::ClientKind::Desktop, desktop_ctx().platform)
         })
         .map(|cmd| cmd.id)
         .collect();
@@ -405,4 +405,54 @@ fn update_describes_itself_in_the_palette_as_the_updater_stands() {
         rollback_notice: None,
     });
     assert_eq!(described(&model), "Download & install Shaman v0.6.0");
+}
+
+#[test]
+fn wsl_command_appears_in_app_group_on_windows_and_is_completely_hidden_on_macos_and_linux() {
+    use crate::chord::Platform;
+
+    let model = desktop_model();
+    let win_ctx = AvailabilityContext::for_desktop().with_platform(Platform::Windows);
+    let mac_ctx = AvailabilityContext::for_desktop().with_platform(Platform::MacOs);
+    let linux_ctx = AvailabilityContext::for_desktop().with_platform(Platform::Linux);
+
+    let win_empty = model.palette_rows("", &win_ctx, panes_open());
+    let app_header_pos = win_empty
+        .iter()
+        .position(|row| matches!(row, PaletteRow::Header(CommandGroup::App)))
+        .expect("App header present");
+    let wsl_pos = win_empty
+        .iter()
+        .position(
+            |row| matches!(row, PaletteRow::Command(cmd) if cmd.id == SemanticCommandId::WslOpen),
+        )
+        .expect("WslOpen listed on Windows");
+    assert!(
+        wsl_pos > app_header_pos,
+        "WslOpen sits in CommandGroup::App"
+    );
+    match &win_empty[wsl_pos] {
+        PaletteRow::Command(cmd) => assert!(!cmd.is_dimmed(), "WslOpen is available on Windows"),
+        _ => unreachable!(),
+    }
+
+    let win_search = model.palette_rows("wsl", &win_ctx, panes_open());
+    assert!(
+        win_search.iter().any(
+            |row| matches!(row, PaletteRow::Command(cmd) if cmd.id == SemanticCommandId::WslOpen)
+        ),
+        "searching 'wsl' on Windows finds WslOpen"
+    );
+
+    for (name, ctx) in [("macOS", mac_ctx), ("Linux", linux_ctx)] {
+        for query in ["", "wsl", "/wsl", "distro", "ubuntu"] {
+            let rows = model.palette_rows(query, &ctx, panes_open());
+            assert!(
+                !rows.iter().any(
+                    |row| matches!(row, PaletteRow::Command(cmd) if cmd.id == SemanticCommandId::WslOpen)
+                ),
+                "WslOpen must be completely hidden (never dimmed) on {name} for query {query:?}"
+            );
+        }
+    }
 }

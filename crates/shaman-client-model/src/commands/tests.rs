@@ -512,10 +512,11 @@ fn every_listed_command_declares_its_group_and_matches_the_specs_table_order() {
             CommandGroup::View,
         ),
         (SemanticCommandId::ComposerPasteExpand, CommandGroup::View),
-        // App (7)
+        // App (8)
         (SemanticCommandId::SettingsOpen, CommandGroup::App),
         (SemanticCommandId::UpdateOpen, CommandGroup::App),
         (SemanticCommandId::UpdateCheck, CommandGroup::App),
+        (SemanticCommandId::WslOpen, CommandGroup::App),
         (SemanticCommandId::OnboardingOpen, CommandGroup::App),
         (SemanticCommandId::RemoteRetry, CommandGroup::App),
         (SemanticCommandId::ServerRestart, CommandGroup::App),
@@ -671,5 +672,58 @@ fn client_only_commands_declare_their_client() {
         (SemanticCommandId::SettingsValueNext, "Next setting value"),
     ] {
         assert_eq!(descriptor(id).title, title);
+    }
+}
+
+#[test]
+fn wsl_open_is_gated_to_windows_and_hidden_on_macos_and_linux() {
+    use crate::chord::Platform;
+    use crate::completion::command_matches_for_on;
+
+    let desc = descriptor(SemanticCommandId::WslOpen);
+    assert_eq!(desc.only, None);
+    assert_eq!(desc.only_platform(), Some(Platform::Windows));
+    assert_eq!(desc.group(), Some(CommandGroup::App));
+    assert!(desc.offered_on(Platform::Windows));
+    assert!(!desc.offered_on(Platform::MacOs));
+    assert!(!desc.offered_on(Platform::Linux));
+
+    assert_eq!(
+        slash_command_invocation_on("/wsl", Platform::Windows),
+        Some(SemanticCommandId::WslOpen)
+    );
+    assert_eq!(unknown_slash_command_on("/wsl", Platform::Windows), None);
+
+    for non_windows in [Platform::MacOs, Platform::Linux] {
+        assert_eq!(
+            slash_command_invocation_on("/wsl", non_windows),
+            None,
+            "/wsl must not match on {non_windows:?}"
+        );
+        assert_eq!(
+            unknown_slash_command_on("/wsl", non_windows),
+            Some("wsl"),
+            "/wsl must be treated as unknown on {non_windows:?}"
+        );
+        assert!(
+            !listed_commands_on(non_windows).any(|cmd| cmd.id == SemanticCommandId::WslOpen),
+            "listed_commands_on({non_windows:?}) must hide WslOpen"
+        );
+        for client in [ClientKind::Tui, ClientKind::Desktop] {
+            assert!(
+                !command_matches_for_on(client, non_windows, "wsl")
+                    .contains(&SemanticCommandId::WslOpen),
+                "slash completion for {client:?} on {non_windows:?} must hide WslOpen"
+            );
+        }
+    }
+
+    assert!(listed_commands_on(Platform::Windows).any(|cmd| cmd.id == SemanticCommandId::WslOpen));
+    for client in [ClientKind::Tui, ClientKind::Desktop] {
+        assert!(
+            command_matches_for_on(client, Platform::Windows, "wsl")
+                .contains(&SemanticCommandId::WslOpen),
+            "slash completion for {client:?} on Windows must include WslOpen"
+        );
     }
 }

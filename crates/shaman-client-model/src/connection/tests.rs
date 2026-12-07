@@ -456,43 +456,67 @@ fn the_three_actionable_reasons_match_the_tuis_exact_sentences_and_login_command
 #[test]
 fn wsl_unreachable_reasons_render_brief_and_actionable_wording() {
     use super::{unreachable_reason_actionable_in_full, unreachable_reason_brief};
+    use crate::events::RecoveryStatus;
+    use std::time::Duration;
 
     let cases = [
         (
             UnreachableReason::WslDistroMissing {
                 distro: "Ubuntu".to_owned(),
             },
-            "Ubuntu",
+            "WSL distro Ubuntu is missing",
+            "WSL distro Ubuntu is no longer registered on this machine; remove this remote, or \
+             set it up again if you recreated the distro",
         ),
         (
             UnreachableReason::WslServerStopped {
                 distro: "Ubuntu".to_owned(),
             },
-            "Ubuntu",
+            "Shaman in Ubuntu is stopped",
+            "Shaman inside WSL distro Ubuntu was stopped manually; try again to start it",
         ),
         (
             UnreachableReason::WslDistroStopped {
                 distro: "Debian".to_owned(),
             },
-            "Debian",
+            "WSL distro Debian is stopped",
+            "WSL distro Debian is stopped; try again to wake it",
         ),
         (
             UnreachableReason::WslUnavailable {
                 detail: "wsl.exe missing".to_owned(),
             },
-            "wsl.exe missing",
+            "WSL unavailable: wsl.exe missing",
+            "WSL is unavailable on this machine: wsl.exe missing",
         ),
     ];
-    for (reason, expected_substring) in cases {
-        assert!(
-            unreachable_reason_brief(&reason).contains(expected_substring),
-            "brief wording for {reason:?} should mention {expected_substring}"
-        );
+    for (reason, expected_brief, expected_full) in cases {
+        let brief = unreachable_reason_brief(&reason);
+        assert_eq!(brief, expected_brief);
         let full = unreachable_reason_actionable_in_full(&reason)
             .expect("WSL reasons carry actionable full wording");
+        assert_eq!(full, expected_full);
         assert!(
-            full.contains(expected_substring),
-            "full wording for {reason:?} should mention {expected_substring}"
+            !full.contains("Remote") && !full.contains("Server"),
+            "domain terms stay lowercase in user-facing copy: {full}"
+        );
+
+        let mut connection = Connection::default();
+        let wsl_remote = Outlook::Remote("ubuntu".to_owned());
+        connection.begin_recovery(
+            wsl_remote.clone(),
+            RecoveryStatus {
+                attempt: 1,
+                retry_in: Duration::from_secs(5),
+                unreachable: Some(reason),
+            },
+        );
+        let refusal = connection
+            .unreachable_refusal(&wsl_remote)
+            .expect("unreachable refusal present");
+        assert!(
+            refusal.contains(expected_brief),
+            "refusal includes brief reason: {refusal}"
         );
     }
 }

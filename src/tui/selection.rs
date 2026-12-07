@@ -188,6 +188,8 @@ pub(super) enum SelectionSurface {
     Metrics,
     /// `/update`, and the confirmation stacked over it.
     Update,
+    /// Windows-only `/wsl` overlay, confirmations, identity consent, and handoff.
+    Wsl,
 }
 
 /// A prose surface recorded by the draw, before selection highlighting.

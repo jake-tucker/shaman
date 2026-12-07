@@ -491,6 +491,7 @@ impl Window {
     pub(crate) fn availability_context(&self) -> AvailabilityContext<'_> {
         AvailabilityContext {
             client: ClientKind::Desktop,
+            platform: crate::chords::chord_platform(self.platform),
             in_sidekick_workspace: self.open_session_in_sidekick_workspace(),
             current_model: self.model.current_model_descriptor(),
         }

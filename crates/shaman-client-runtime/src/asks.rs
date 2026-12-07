@@ -299,6 +299,10 @@ pub enum RuntimeRequest {
     /// of its apply helper's journal, answering with
     /// [`crate::RuntimeEvent::Update`].
     Update(shaman_client_model::update::UpdateAsk),
+    /// Carry out what the model asks of this Windows machine's Server for
+    /// WSL2 discovery, bootstrap, consent, lifecycle, pair-back, update, or
+    /// removal, answering with [`crate::RuntimeEvent::Wsl`].
+    Wsl(shaman_client_model::wsl::WslAsk),
     /// List Sessions as `request` asks, superseding the listing in flight for
     /// its surface and Origin.
     ListSessions(SessionListRequest),

@@ -684,6 +684,11 @@ pub struct TuiState {
     /// `/update`, the confirmation over it, and what they ask of this
     /// machine's Server's updater.
     pub(super) update: super::update::UpdateSurface,
+    /// Windows-only `/wsl` overlay surface state (driven by `model.wsl()`).
+    pub(super) wsl: super::wsl::WslSurface,
+    /// Value-based host platform for gating Windows-only WSL surfaces while
+    /// remaining injectable in cross-platform tests.
+    pub(super) platform: shaman_client_model::chord::Platform,
     /// Where Shaman was updated under this Client, which then leaves to hand
     /// over to the new build.
     pub(super) update_handoff: Option<shaman_client_model::update::UpdateHandoff>,
@@ -822,6 +827,8 @@ impl TuiState {
             relay_overlay: RelayOverlay::default(),
             context_overlay: ContextOverlay::default(),
             update: super::update::UpdateSurface::default(),
+            wsl: super::wsl::WslSurface::default(),
+            platform: shaman_client_model::chord::Platform::current(),
             update_handoff: None,
             metrics_view: MetricsView::default(),
             onboarding: Onboarding::default(),
@@ -956,7 +963,7 @@ impl TuiState {
         true
     }
 
-    fn turn_outlook(&mut self, outlook: Outlook) {
+    pub(super) fn turn_outlook(&mut self, outlook: Outlook) {
         self.turn_outlook_with(outlook, OutlookTurn::Deliberate);
         self.begin_workspace_resolution(WorkspaceResolutionSurface::Outlook);
     }
@@ -1124,7 +1131,7 @@ impl TuiState {
     /// Remote catalog streams required by the current Outlook and independently
     /// scoped Session surfaces. Narrowing a listing must not release the Model
     /// Catalog of the Session on screen or another surface's interest.
-    fn catalog_origins(&self) -> HashSet<Outlook> {
+    pub(super) fn catalog_origins(&self) -> HashSet<Outlook> {
         let mut origins = self.model.sidebar().catalog_origins();
         origins.extend(self.session_picker.catalog_origins());
         origins.extend(self.model.subagent_tree().catalog_origins());
@@ -1326,6 +1333,7 @@ impl TuiState {
         self.composer_completion.sync(
             composers.text(key.clone()),
             composers.cursor(key.clone()),
+            self.platform,
             catalog.as_ref(),
             &bound_skills,
             |offset| composers.label_ends_at(key.clone(), offset),
@@ -2365,6 +2373,9 @@ impl TuiState {
                 // connection that is gone, and the Server pushes what it is now.
                 self.onboarding.forget_recheck();
                 self.learn_onboarded(onboarded);
+                if self.platform == shaman_client_model::chord::Platform::Windows {
+                    self.model.wsl_mut().server_answered();
+                }
             }
             ManagedEvent::SettingsSnapshot(_) => {
                 self.adopt_settings();
@@ -2576,16 +2587,25 @@ impl TuiState {
         }
     }
 
+    /// Whether the quiet Windows Onboarding Step 1 WSL2 escape hatch should be
+    /// offered (Windows platform + at least one WSL2 distro detected).
+    pub(super) fn wsl_escape_hatch(&self) -> bool {
+        self.platform == shaman_client_model::chord::Platform::Windows
+            && self.model.wsl().has_wsl2_distros()
+    }
+
     /// Opens Onboarding at its first step with the values in force in place.
     /// Onboarding settles the Client's own Server whichever Outlook is on
     /// screen, so the Models it offers are that Server's too.
     fn open_onboarding(&mut self, opening: Opening) {
+        let escape = self.wsl_escape_hatch();
         self.onboarding.open(
             opening,
             OwnServer::of(
                 self.model.settings(),
                 &self.model_picker,
                 self.provider_inventory.latest(),
+                escape,
             ),
         );
         self.read_providers();
@@ -2630,11 +2650,13 @@ impl TuiState {
     /// Provider turned off or found unavailable — refuses to apply until it
     /// is offered again.
     fn refresh_onboarding(&mut self, heard: Heard) {
+        let escape = self.wsl_escape_hatch();
         self.onboarding.adopt(
             OwnServer::of(
                 self.model.settings(),
                 &self.model_picker,
                 self.provider_inventory.latest(),
+                escape,
             ),
             heard,
         );
@@ -3443,6 +3465,8 @@ impl TuiState {
             Some(SelectionSurface::IdentityModal)
         } else if self.update.is_open() {
             Some(SelectionSurface::Update)
+        } else if self.wsl_is_open() {
+            Some(SelectionSurface::Wsl)
         } else if self.rename_dialog.is_open() {
             Some(SelectionSurface::RenameDialog)
         } else if self.icon_picker.is_open() {
@@ -3526,6 +3550,7 @@ impl TuiState {
         self.metrics_view.is_open()
             || self.identity_modal.is_open()
             || self.update.is_open()
+            || self.wsl_is_open()
             || self.rename_dialog.is_open()
             || self.icon_picker.is_open()
             || self.theme_picker.is_open()
@@ -4234,6 +4259,8 @@ pub enum ApplicationEvent {
     },
     /// What one of the TUI's asks of this machine's Server's updater came to.
     Update(super::update::UpdateAnswer),
+    /// What one of `/wsl`'s asks of the local Windows Server came to.
+    Wsl(super::wsl::WslAnswer),
     /// The Server answered this Client's claim of the Notice of the offer `id`:
     /// `claimed` where it gave this Client that Notice, which it then raises.
     OfferNoticeClaimed {
@@ -4480,6 +4507,13 @@ pub enum CommandId {
     /// [`Application::invoke_semantic`] like every other semantic command
     /// rather than mutating picker state directly from the keymap.
     InvokeSemanticText(SemanticCommandId, String),
+    /// An input command scoped to the Windows-only `/wsl` overlay.
+    Wsl(super::wsl::WslInputCommand),
+    /// Jumps from Windows `/pair` into `/wsl`.
+    ConnectOpenWsl,
+    /// Quiet Windows Onboarding Step 1 escape hatch: marks local onboarding
+    /// handled and opens `/wsl`.
+    OnboardingSkipToWsl,
     InsertText(String),
     PasteText(String),
     InsertConnectText(String),
@@ -4981,6 +5015,23 @@ impl Application {
         self
     }
 
+    /// Overrides the value-based platform used to gate Windows-only surfaces
+    /// (`/wsl`, `/pair` WSL shortcut, Windows Onboarding Step 1 escape hatch)
+    /// for cross-platform tests.
+    pub fn with_platform(mut self, platform: shaman_client_model::chord::Platform) -> Self {
+        self.set_platform(platform);
+        self
+    }
+
+    /// Updates the value-based platform for cross-platform tests.
+    pub fn set_platform(&mut self, platform: shaman_client_model::chord::Platform) {
+        self.state.platform = platform;
+        if platform != shaman_client_model::chord::Platform::Windows {
+            self.state.close_wsl();
+        }
+        self.state.sync_composer_completion();
+    }
+
     fn refresh_user_themes(&mut self) {
         let (catalog, diagnostics) = ThemeCatalog::scan(self.config_root.as_deref());
         for diagnostic in &diagnostics {
@@ -5320,6 +5371,10 @@ impl Application {
         match event {
             ApplicationEvent::Command(command) => self.handle_command(command),
             ApplicationEvent::Update(answer) => Ok(self.hear_update_answer(answer)),
+            ApplicationEvent::Wsl(answer) => {
+                self.take_wsl_answer(answer);
+                Ok(ApplicationTransition::Continue)
+            }
             ApplicationEvent::SpinnerTick => {
                 self.advance_spinner();
                 Ok(ApplicationTransition::Continue)
@@ -6645,6 +6700,26 @@ impl Application {
             CommandId::InvokeSemanticText(command, text) => {
                 self.invoke_semantic(command.on_text(text))
             }
+            CommandId::Wsl(command) => Ok(self.handle_wsl_command(command)),
+            CommandId::ConnectOpenWsl => {
+                if self.state.platform == shaman_client_model::chord::Platform::Windows
+                    && self.state.connect_overlay.is_open()
+                {
+                    self.state.connect_overlay.close();
+                    Ok(self.invoke_wsl_open())
+                } else {
+                    Ok(ApplicationTransition::Continue)
+                }
+            }
+            CommandId::OnboardingSkipToWsl => {
+                if self.state.onboarding.is_open() && self.state.wsl_escape_hatch() {
+                    let transition = self.state.take_onboarding();
+                    self.state.open_wsl();
+                    Ok(transition)
+                } else {
+                    Ok(ApplicationTransition::Continue)
+                }
+            }
             CommandId::InsertConnectText(text) => {
                 self.state.connect_overlay.insert(&text);
                 Ok(ApplicationTransition::Continue)
@@ -7169,6 +7244,7 @@ impl Application {
         let current = self.state.agent_selection();
         let current_model = self.state.model_picker.cached_model_for_options(current);
         let context = AvailabilityContext {
+            platform: self.state.platform,
             in_sidekick_workspace: self.state.open_session_is_sidekicks(),
             current_model: current_model.as_ref(),
             ..AvailabilityContext::for_tui()
@@ -7379,6 +7455,26 @@ impl Application {
                 Some(command) => self.invoke_semantic(command),
                 None => Ok(ApplicationTransition::Continue),
             };
+        }
+        if self.state.wsl_is_open() && !self.state.metrics_view.is_open() {
+            return match self.state.wsl.targets.at(position) {
+                Some(target) => {
+                    Ok(self.handle_wsl_command(super::wsl::WslInputCommand::Pointer(target)))
+                }
+                None => Ok(ApplicationTransition::Continue),
+            };
+        }
+        if self.state.connect_overlay.is_open()
+            && self.state.platform == shaman_client_model::chord::Platform::Windows
+            && self
+                .state
+                .connect_overlay
+                .wsl_shortcut_target
+                .at(position)
+                .is_some()
+        {
+            self.state.connect_overlay.close();
+            return Ok(self.invoke_wsl_open());
         }
         if let Some(pressed) = self.press_pointer_list(position) {
             return pressed;
@@ -9005,11 +9101,13 @@ impl Application {
         // Paste can make a command of it; a command the reader did write
         // takes its text with every paste put back.
         let key = self.state.composer_key();
-        if let Some((command, _)) =
-            super::commands::slash_text_invocation(self.state.composers().text(key.clone()))
-        {
-            let text = super::commands::slash_text_invocation(
+        if let Some((command, _)) = super::commands::slash_text_invocation_on(
+            self.state.composers().text(key.clone()),
+            self.state.platform,
+        ) {
+            let text = super::commands::slash_text_invocation_on(
                 &self.state.composers().expanded_text(key.clone()),
+                self.state.platform,
             )
             .and_then(|(_, text)| text);
             let invocation = text.map_or_else(|| command.into(), |text| command.on_text(text));
@@ -9025,9 +9123,10 @@ impl Application {
         // A draft opening with a slash command no command answers to is a
         // mistyped command, not a Prompt: it is refused with the name it
         // spelled, and the draft stays to be corrected.
-        if let Some(name) =
-            super::commands::unknown_slash_command(self.state.composers().text(key.clone()))
-        {
+        if let Some(name) = super::commands::unknown_slash_command_on(
+            self.state.composers().text(key.clone()),
+            self.state.platform,
+        ) {
             self.state.model.say(format!("Unknown command /{name}"));
             return ApplicationTransition::Continue;
         }
@@ -10451,6 +10550,7 @@ impl Application {
             | SemanticCommandId::UpdateApplyCancel
             | SemanticCommandId::UpdateCopyCommand
             | SemanticCommandId::UpdateCopyReleaseUrl => Ok(ApplicationTransition::Continue),
+            SemanticCommandId::WslOpen => Ok(self.invoke_wsl_open()),
             SemanticCommandId::HyperlinkOpen => {
                 let SemanticSubject::Hyperlink(target) = invocation.subject else {
                     return Ok(ApplicationTransition::Continue);
@@ -10918,28 +11018,34 @@ impl Application {
                 Ok(ApplicationTransition::Continue)
             }
             SemanticCommandId::OnboardingProvidersPrevious => {
+                let escape = self.state.wsl_escape_hatch();
                 self.state
                     .onboarding
-                    .select_previous_provider(self.state.provider_inventory.latest());
+                    .select_previous_provider(self.state.provider_inventory.latest(), escape);
                 Ok(ApplicationTransition::Continue)
             }
             SemanticCommandId::OnboardingProvidersNext => {
+                let escape = self.state.wsl_escape_hatch();
                 self.state
                     .onboarding
-                    .select_next_provider(self.state.provider_inventory.latest());
+                    .select_next_provider(self.state.provider_inventory.latest(), escape);
                 Ok(ApplicationTransition::Continue)
             }
-            SemanticCommandId::OnboardingProvidersToggle => Ok(self
-                .state
-                .onboarding
-                .toggle_provider(OwnServer::of(
-                    self.state.model.settings(),
-                    &self.state.model_picker,
-                    self.state.provider_inventory.latest(),
-                ))
-                .map_or(ApplicationTransition::Continue, |(mutation, request)| {
-                    ApplicationTransition::MutateSetting { mutation, request }
-                })),
+            SemanticCommandId::OnboardingProvidersToggle => {
+                let escape = self.state.wsl_escape_hatch();
+                Ok(self
+                    .state
+                    .onboarding
+                    .toggle_provider(OwnServer::of(
+                        self.state.model.settings(),
+                        &self.state.model_picker,
+                        self.state.provider_inventory.latest(),
+                        escape,
+                    ))
+                    .map_or(ApplicationTransition::Continue, |(mutation, request)| {
+                        ApplicationTransition::MutateSetting { mutation, request }
+                    }))
+            }
             SemanticCommandId::OnboardingProvidersRecheck => {
                 let recheck = self
                     .state
@@ -10978,10 +11084,12 @@ impl Application {
                 if !self.state.onboarding.is_open() {
                     return Ok(ApplicationTransition::Continue);
                 }
+                let escape = self.state.wsl_escape_hatch();
                 let server = OwnServer::of(
                     self.state.model.settings(),
                     &self.state.model_picker,
                     self.state.provider_inventory.latest(),
+                    escape,
                 );
                 let advance = self.state.onboarding.next(server);
                 Ok(self.follow_onboarding(advance))
@@ -13412,6 +13520,9 @@ impl Application {
                         self.state.update.confirming(),
                     );
                 }
+                SelectionSurface::Wsl => {
+                    return super::wsl::command_for_wsl_event(event, self.state.model.wsl());
+                }
                 SelectionSurface::Metrics => {
                     let view = &self.state.metrics_view;
                     let keys = MetricsKeys {
@@ -13429,10 +13540,11 @@ impl Application {
                 SelectionSurface::Models => return command_for_model_picker_event(event),
                 SelectionSurface::ModelOptions => return command_for_model_options_event(event),
                 SelectionSurface::Onboarding => {
-                    return self
-                        .state
-                        .onboarding
-                        .command_for_event(event, self.state.provider_inventory.latest());
+                    return self.state.onboarding.command_for_event(
+                        event,
+                        self.state.provider_inventory.latest(),
+                        self.state.wsl_escape_hatch(),
+                    );
                 }
                 SelectionSurface::NumericEditor => {
                     return command_for_numeric_editor_event(event);

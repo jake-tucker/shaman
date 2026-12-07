@@ -175,7 +175,7 @@ pub(crate) fn build(window: &Window) -> Vec<MenuEntry> {
         let location = location_for(group);
         let commands = listed_commands().filter(|command| {
             command.group() == Some(group)
-                && command.offered_to(ClientKind::Desktop)
+                && command.offered_to_on(ClientKind::Desktop, chord::Platform::MacOs)
                 // "Quit Shaman" is Rune's own built-in Quit item in the Shaman menu, not a second one.
                 && command.id != SemanticCommandId::ApplicationExit
         });

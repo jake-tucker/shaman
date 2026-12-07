@@ -143,6 +143,24 @@ pub enum Platform {
     Linux,
 }
 
+impl Platform {
+    /// The platform this build is running on.
+    pub const fn current() -> Self {
+        #[cfg(target_os = "macos")]
+        {
+            Self::MacOs
+        }
+        #[cfg(target_os = "windows")]
+        {
+            Self::Windows
+        }
+        #[cfg(not(any(target_os = "macos", target_os = "windows")))]
+        {
+            Self::Linux
+        }
+    }
+}
+
 /// The chord a window presses a command by: one written against the primary
 /// modifier for every platform, with an override in its place where a
 /// platform needs another chord, or none.

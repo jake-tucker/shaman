@@ -811,6 +811,7 @@ pub(super) fn command_for_connect_overlay_event(
             return Some(CommandId::InsertConnectText(text));
         }
         InputEvent::Key(key) => key,
+        event @ InputEvent::Mouse(_) => return command_for_terminal_event(event),
         _ => return None,
     };
     if key.kind != KeyEventKind::Press {
@@ -869,6 +870,9 @@ pub(super) fn command_for_connect_overlay_event(
         (ConnectInputMode::Invite, KeyCode::Char('r'), KeyModifiers::CONTROL) => Some(
             CommandId::InvokeSemantic(SemanticCommandId::ConnectLookAgain),
         ),
+        (ConnectInputMode::Invite, KeyCode::Char('w'), KeyModifiers::CONTROL) => {
+            Some(CommandId::ConnectOpenWsl)
+        }
         (
             ConnectInputMode::Picker | ConnectInputMode::PickerOnOffer,
             KeyCode::Char('a'),

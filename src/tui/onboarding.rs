@@ -170,6 +170,9 @@ pub(super) struct OwnServer<'a> {
     /// now is answered against.
     pushes: u64,
     inventory: Option<&'a ProviderInventory>,
+    /// Whether the quiet Windows Onboarding Step 1 WSL2 escape hatch is shown
+    /// (Windows host with at least one WSL2 distro detected).
+    wsl_escape_hatch: bool,
 }
 
 impl<'a> OwnServer<'a> {
@@ -177,6 +180,7 @@ impl<'a> OwnServer<'a> {
         settings: &'a EffectiveSettings,
         model_picker: &'a ModelPicker,
         inventory: Option<&'a ProviderInventory>,
+        wsl_escape_hatch: bool,
     ) -> Self {
         Self {
             settings,
@@ -184,6 +188,7 @@ impl<'a> OwnServer<'a> {
             providers: model_picker.catalog_of(&Outlook::Local),
             pushes: model_picker.pushes(&Outlook::Local),
             inventory,
+            wsl_escape_hatch,
         }
     }
 }
@@ -479,16 +484,32 @@ impl ProvidersStep {
         &self,
         key: KeyEvent,
         inventory: Option<&ProviderInventory>,
+        wsl_escape_hatch: bool,
     ) -> Option<CommandId> {
         let providers = step_providers(inventory);
+        if wsl_escape_hatch {
+            if matches!(
+                (key.code, key.modifiers),
+                (KeyCode::Char('w'), KeyModifiers::NONE)
+            ) {
+                return Some(CommandId::OnboardingSkipToWsl);
+            }
+            if matches!(
+                (key.code, key.modifiers),
+                (KeyCode::Char(' ') | KeyCode::Enter, KeyModifiers::NONE)
+            ) && self.skipping_to_wsl(&providers, true)
+            {
+                return Some(CommandId::OnboardingSkipToWsl);
+            }
+        }
         let command = match (key.code, key.modifiers) {
             (KeyCode::Char(' ') | KeyCode::Enter, KeyModifiers::NONE)
-                if self.confirming(&providers) =>
+                if self.confirming(&providers, wsl_escape_hatch) =>
             {
                 SemanticCommandId::OnboardingNext
             }
             (KeyCode::Char(' ') | KeyCode::Enter, KeyModifiers::NONE)
-                if self.installing(&providers) =>
+                if self.installing(&providers, wsl_escape_hatch) =>
             {
                 SemanticCommandId::OnboardingProvidersBrowseRegistry
             }
@@ -512,10 +533,19 @@ impl ProvidersStep {
     /// What the row opening the ACP Registry browser reads.
     const INSTALL: &'static str = "Install from ACP registry…";
 
-    /// Where the cursor stands among `providers`' rows, the install and
-    /// Confirm rows past them: on the Provider it was put on, wherever that
-    /// now stands, else on the row it was.
-    fn place(&self, providers: &[StepProvider]) -> usize {
+    /// What the quiet Windows WSL2 escape-hatch row reads when WSL2 distros
+    /// are detected.
+    const WSL_ESCAPE: &'static str = shaman_client_model::wsl::WSL_ESCAPE_HATCH_COPY;
+
+    fn confirm_index(providers: &[StepProvider], wsl_escape_hatch: bool) -> usize {
+        providers.len() + 1 + usize::from(wsl_escape_hatch)
+    }
+
+    /// Where the cursor stands among `providers`' rows, the install, optional
+    /// WSL2 escape hatch, and Confirm rows past them: on the Provider it was
+    /// put on, wherever that now stands, else on the row it was.
+    fn place(&self, providers: &[StepProvider], wsl_escape_hatch: bool) -> usize {
+        let last = Self::confirm_index(providers, wsl_escape_hatch);
         self.anchor
             .as_ref()
             .and_then(|anchor| {
@@ -523,26 +553,31 @@ impl ProvidersStep {
                     .iter()
                     .position(|provider| provider.id() == anchor)
             })
-            .unwrap_or_else(|| self.cursor.min(providers.len() + 1))
+            .unwrap_or_else(|| self.cursor.min(last))
     }
 
     /// Whether the cursor stands on the row opening the ACP Registry
     /// browser, past every Provider's.
-    fn installing(&self, providers: &[StepProvider]) -> bool {
-        self.place(providers) == providers.len()
+    fn installing(&self, providers: &[StepProvider], wsl_escape_hatch: bool) -> bool {
+        self.place(providers, wsl_escape_hatch) == providers.len()
+    }
+
+    /// Whether the cursor stands on the quiet Windows WSL2 escape-hatch row.
+    fn skipping_to_wsl(&self, providers: &[StepProvider], wsl_escape_hatch: bool) -> bool {
+        wsl_escape_hatch && self.place(providers, true) == providers.len() + 1
     }
 
     /// Whether the cursor stands on the Confirm row, past every other.
-    fn confirming(&self, providers: &[StepProvider]) -> bool {
-        self.place(providers) == providers.len() + 1
+    fn confirming(&self, providers: &[StepProvider], wsl_escape_hatch: bool) -> bool {
+        self.place(providers, wsl_escape_hatch) == Self::confirm_index(providers, wsl_escape_hatch)
     }
 
-    /// Moves the cursor `distance` rows, the install and Confirm rows among
-    /// them, wrapping past either end.
-    fn move_cursor(&mut self, distance: isize, providers: &[StepProvider]) {
-        let rows = providers.len() + 2;
-        self.cursor =
-            (self.place(providers) as isize + distance).rem_euclid(rows as isize) as usize;
+    /// Moves the cursor `distance` rows, the install, optional WSL2 escape
+    /// hatch, and Confirm rows among them, wrapping past either end.
+    fn move_cursor(&mut self, distance: isize, providers: &[StepProvider], wsl_escape_hatch: bool) {
+        let rows = Self::confirm_index(providers, wsl_escape_hatch) + 1;
+        self.cursor = (self.place(providers, wsl_escape_hatch) as isize + distance)
+            .rem_euclid(rows as isize) as usize;
         self.anchor = providers
             .get(self.cursor)
             .map(|provider| provider.id().clone());
@@ -551,8 +586,8 @@ impl ProvidersStep {
 
     /// Whether the row under the cursor is one the reader can see: the last
     /// frame drew it, or no frame has been drawn yet.
-    fn cursor_seen(&self, providers: &[StepProvider]) -> bool {
-        let place = self.place(providers);
+    fn cursor_seen(&self, providers: &[StepProvider], wsl_escape_hatch: bool) -> bool {
+        let place = self.place(providers, wsl_escape_hatch);
         self.drawn
             .borrow()
             .as_ref()
@@ -568,10 +603,10 @@ impl ProvidersStep {
     fn toggle(&mut self, server: OwnServer<'_>) -> Option<(SettingMutation, SettingRequest)> {
         let settings = server.settings;
         let providers = step_providers(server.inventory);
-        if !self.cursor_seen(&providers) {
+        if !self.cursor_seen(&providers, server.wsl_escape_hatch) {
             return None;
         }
-        let place = self.place(&providers);
+        let place = self.place(&providers, server.wsl_escape_hatch);
         let provider = providers.into_iter().nth(place)?;
         if self
             .toggling(provider.id())
@@ -686,7 +721,7 @@ impl ProvidersStep {
         server: OwnServer<'a>,
     ) -> Vec<ProviderEntry<'a>> {
         let providers = step_providers(server.inventory);
-        let cursor = self.place(&providers);
+        let cursor = self.place(&providers, server.wsl_escape_hatch);
         let mut entries = providers
             .iter()
             .enumerate()
@@ -767,7 +802,7 @@ impl ProvidersStep {
                 }
             })
             .collect::<Vec<_>>();
-        let selected = self.installing(&providers);
+        let selected = self.installing(&providers, server.wsl_escape_hatch);
         entries.push(ProviderEntry {
             heading: None,
             line: Line::styled(
@@ -783,6 +818,40 @@ impl ProvidersStep {
             ),
             beneath: Beneath::Nothing,
         });
+        if server.wsl_escape_hatch {
+            let escape_selected = self.skipping_to_wsl(&providers, true);
+            let marker = if escape_selected { "› " } else { "  " };
+            let style = if escape_selected {
+                theme.selection.focused
+            } else {
+                theme.text.subdued
+            };
+            let full = format!("{marker}{}", Self::WSL_ESCAPE);
+            let (line, beneath) = if full.width() <= width {
+                (Line::styled(full, style), Beneath::Nothing)
+            } else if let Some((first, second)) = Self::WSL_ESCAPE.split_once("? ") {
+                (
+                    Line::styled(
+                        truncate_to_width(&format!("{marker}{first}?"), width),
+                        style,
+                    ),
+                    Beneath::Message(Line::styled(
+                        format!("  {}", truncate_to_width(second, width.saturating_sub(2))),
+                        style,
+                    )),
+                )
+            } else {
+                (
+                    Line::styled(truncate_to_width(&full, width), style),
+                    Beneath::Nothing,
+                )
+            };
+            entries.push(ProviderEntry {
+                heading: None,
+                line,
+                beneath,
+            });
+        }
         entries
     }
 
@@ -864,8 +933,9 @@ impl ProvidersStep {
         // A single line is the row under the cursor's, which the Confirm
         // row is while the cursor is on it.
         let providers = step_providers(server.inventory);
-        let cursor = self.place(&providers);
-        let confirm = room > 1 || (room == 1 && self.confirming(&providers));
+        let cursor = self.place(&providers, server.wsl_escape_hatch);
+        let confirm =
+            room > 1 || (room == 1 && self.confirming(&providers, server.wsl_escape_hatch));
         let foot = room;
         let room = room - usize::from(confirm);
         let entries = self.entries(width, theme, server);
@@ -943,11 +1013,15 @@ impl ProvidersStep {
             }
         }
         if confirm {
-            drawn.push(providers.len() + 1);
+            drawn.push(Self::confirm_index(&providers, server.wsl_escape_hatch));
             push_confirm(
                 &mut lines,
                 foot,
-                confirm_line(self.confirming(&providers), width, theme),
+                confirm_line(
+                    self.confirming(&providers, server.wsl_escape_hatch),
+                    width,
+                    theme,
+                ),
             );
         }
         self.drawn.replace(Some(drawn));
@@ -1911,9 +1985,10 @@ impl Onboarding {
             // while a toggle is unanswered.
             Some(Step::Providers)
                 if self.providers.lock(server).is_some()
-                    || !self
-                        .providers
-                        .cursor_seen(&step_providers(server.inventory))
+                    || !self.providers.cursor_seen(
+                        &step_providers(server.inventory),
+                        server.wsl_escape_hatch,
+                    )
                     || self.providers.is_saving() =>
             {
                 Advance::Held
@@ -2110,16 +2185,26 @@ impl Onboarding {
     }
 
     /// Moves the Providers step's cursor to the Provider above.
-    pub(super) fn select_previous_provider(&mut self, inventory: Option<&ProviderInventory>) {
+    pub(super) fn select_previous_provider(
+        &mut self,
+        inventory: Option<&ProviderInventory>,
+        wsl_escape_hatch: bool,
+    ) {
         if self.shows_providers() {
-            self.providers.move_cursor(-1, &step_providers(inventory));
+            self.providers
+                .move_cursor(-1, &step_providers(inventory), wsl_escape_hatch);
         }
     }
 
     /// Moves the Providers step's cursor to the Provider below.
-    pub(super) fn select_next_provider(&mut self, inventory: Option<&ProviderInventory>) {
+    pub(super) fn select_next_provider(
+        &mut self,
+        inventory: Option<&ProviderInventory>,
+        wsl_escape_hatch: bool,
+    ) {
         if self.shows_providers() {
-            self.providers.move_cursor(1, &step_providers(inventory));
+            self.providers
+                .move_cursor(1, &step_providers(inventory), wsl_escape_hatch);
         }
     }
 
@@ -2184,6 +2269,7 @@ impl Onboarding {
         &self,
         event: InputEvent,
         inventory: Option<&ProviderInventory>,
+        wsl_escape_hatch: bool,
     ) -> Option<CommandId> {
         let step = self.step?;
         let key = match event {
@@ -2200,7 +2286,9 @@ impl Onboarding {
             return None;
         }
         let own = match step {
-            Step::Providers => self.providers.command_for_key(key, inventory),
+            Step::Providers => self
+                .providers
+                .command_for_key(key, inventory, wsl_escape_hatch),
             Step::Derivation => self.derivation.command_for_key(key),
             Step::Roots => self.roots.command_for_key(key),
             Step::Icons => self.icons.command_for_key(key),
@@ -2277,7 +2365,12 @@ impl Onboarding {
             Step::Roots => &RootsStep::KEYS,
             Step::Icons => &IconsStep::KEYS,
         };
-        let footer = footer(step, self.enter(step, server.inventory), own_keys, width);
+        let footer = footer(
+            step,
+            self.enter(step, server.inventory, server.wsl_escape_hatch),
+            own_keys,
+            width,
+        );
         // The keys stay at the foot however much the step draws, and are
         // what gives way last.
         lines.truncate(height.saturating_sub(1));
@@ -2291,11 +2384,19 @@ impl Onboarding {
 
     /// What Enter does on `step`, as the keys at its foot name it: on a step
     /// confirmed from its Confirm row, what it does to the row under focus.
-    fn enter(&self, step: Step, inventory: Option<&ProviderInventory>) -> &'static str {
+    fn enter(
+        &self,
+        step: Step,
+        inventory: Option<&ProviderInventory>,
+        wsl_escape_hatch: bool,
+    ) -> &'static str {
         let providers = step_providers(inventory);
         match step {
-            Step::Providers if self.providers.installing(&providers) => "Install",
-            Step::Providers if !self.providers.confirming(&providers) => "Toggle",
+            Step::Providers if self.providers.installing(&providers, wsl_escape_hatch) => "Install",
+            Step::Providers if self.providers.skipping_to_wsl(&providers, wsl_escape_hatch) => {
+                "Set up WSL2"
+            }
+            Step::Providers if !self.providers.confirming(&providers, wsl_escape_hatch) => "Toggle",
             Step::Roots if !self.roots.confirming => "Browse",
             _ if step.next().is_none() => "Finish",
             _ => "Next",

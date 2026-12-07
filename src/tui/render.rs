@@ -166,6 +166,7 @@ impl ResponsiveDetail {
 }
 
 mod update;
+mod wsl;
 
 pub(super) fn render_with_slots(
     frame: &mut Frame<'_>,
@@ -508,6 +509,9 @@ pub(super) fn render_with_slots(
     if state.update.is_open() && !state.reconnect_overlay_visible() {
         update::render_inspector(frame, state, main, theme);
     }
+    if state.wsl_is_open() && !state.reconnect_overlay_visible() {
+        wsl::render_wsl_overlay(frame, state, main, theme);
+    }
     // Drawn last among the overlays, so it stands over every one of them —
     // matching how [`TuiState::top_selection_overlay`] and `handle_click`
     // already answer for it first.
@@ -550,6 +554,7 @@ pub(super) fn render_with_slots(
         && !state.rename_dialog.is_open()
         && !state.identity_modal.is_open()
         && !state.update.is_open()
+        && !state.wsl_is_open()
         && state.model.update().applying_overlay().is_none()
         && state.composer_focused()
         && matches!(state.model.composer_mode(), ComposerMode::Draft)
@@ -653,6 +658,7 @@ fn relay_notice_affordance(
 
 fn render_connect_overlay(frame: &mut Frame<'_>, state: &TuiState, main: Rect, theme: &Theme) {
     let overlay = &state.connect_overlay;
+    overlay.wsl_shortcut_target.forget();
     let area = centered_rect(
         main,
         main.width.saturating_sub(4).min(88),
@@ -671,7 +677,9 @@ fn render_connect_overlay(frame: &mut Frame<'_>, state: &TuiState, main: Rect, t
         return;
     }
     if let Some((invite, error)) = overlay.invite_entry() {
-        let lines = invite_entry_lines(overlay, invite, error, area, theme);
+        let on_windows = state.platform == shaman_client_model::chord::Platform::Windows;
+        let (lines, wsl_shortcut_row) =
+            invite_entry_lines(overlay, invite, error, area, on_windows, theme);
         render_overlay_box(
             frame,
             state,
@@ -681,6 +689,20 @@ fn render_connect_overlay(frame: &mut Frame<'_>, state: &TuiState, main: Rect, t
             " Connect ",
             theme,
         );
+        if let Some(row) = wsl_shortcut_row {
+            let inner = Rect::new(
+                area.x.saturating_add(1),
+                area.y.saturating_add(1),
+                area.width.saturating_sub(2),
+                area.height.saturating_sub(2),
+            );
+            if let Ok(offset) = u16::try_from(row)
+                && let Some(y) = inner.y.checked_add(offset)
+                && y < inner.bottom()
+            {
+                overlay.wsl_shortcut_target.record_row(inner, y, ());
+            }
+        }
         return;
     }
     if let Some((machine, typed, error)) = overlay.code_entry() {
@@ -1278,8 +1300,9 @@ fn invite_entry_lines(
     invite: &str,
     error: Option<&str>,
     area: Rect,
+    on_windows: bool,
     theme: &Theme,
-) -> Vec<Line<'static>> {
+) -> (Vec<Line<'static>>, Option<usize>) {
     let width = area.width.saturating_sub(2);
     let machines = overlay.machines();
     let on_the_field = machines.selected_fingerprint().is_none();
@@ -1304,6 +1327,7 @@ fn invite_entry_lines(
         ));
     }
     let mut below = Vec::new();
+    let mut wsl_row_in_below = None;
     if let Some(machine) = machines.selected() {
         below.extend(found_machine_detail(machine, width, theme));
     }
@@ -1316,6 +1340,19 @@ fn invite_entry_lines(
              logged in there are then listed here",
             width,
             theme.text.subdued,
+        ));
+    }
+    if on_windows {
+        wsl_row_in_below = Some(below.len());
+        below.push(Line::styled(
+            truncate_to_width(
+                &format!(
+                    "{}  (Ctrl+W)",
+                    shaman_client_model::wsl::PAIR_WSL_SHORTCUT_COPY
+                ),
+                usize::from(width),
+            ),
+            theme.accent.primary,
         ));
     }
     let walking = match (on_the_field, machines.any_relays()) {
@@ -1346,8 +1383,10 @@ fn invite_entry_lines(
         lines.extend(field);
         lines.extend(found);
     }
+    let below_start = lines.len();
     lines.extend(below);
-    lines
+    let wsl_row = wsl_row_in_below.map(|offset| below_start + offset);
+    (lines, wsl_row)
 }
 
 /// The code being typed for a machine chosen, in the box at `area`. The field,
@@ -5324,6 +5363,7 @@ fn render_onboarding(frame: &mut Frame<'_>, state: &TuiState, main: Rect, theme:
         state.settings(),
         &state.model_picker,
         state.provider_inventory.latest(),
+        state.wsl_escape_hatch(),
     );
     let width = main.width.saturating_sub(4).min(76);
     // The box keeps one height from step to step, and grows past it only for

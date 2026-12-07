@@ -49,6 +49,7 @@ pub(crate) const LISTED_ORDER: &[SemanticCommandId] = &[
     SemanticCommandId::SettingsOpen,
     SemanticCommandId::UpdateOpen,
     SemanticCommandId::UpdateCheck,
+    SemanticCommandId::WslOpen,
     SemanticCommandId::OnboardingOpen,
     SemanticCommandId::RemoteRetry,
     SemanticCommandId::ServerRestart,
@@ -3444,6 +3445,27 @@ pub(crate) const SEMANTIC_COMMANDS: &[SemanticCommandDescriptor] = &[
         listed: Some(ListedCommand::in_group(CommandGroup::App).opens_picker()),
         slash: Some(SlashCommand {
             name: "update",
+            aliases: &[],
+            takes_text: false,
+        }),
+        terminal: None,
+        window: None,
+    },
+    SemanticCommandDescriptor {
+        id: SemanticCommandId::WslOpen,
+        title: "WSL distros",
+        // WSL2 setup and management talk to this Windows machine's own Server,
+        // whichever way the Outlook is turned.
+        reach: SemanticReach::Client,
+        description: "Manage WSL2 distros",
+        only: None,
+        listed: Some(
+            ListedCommand::in_group(CommandGroup::App)
+                .opens_picker()
+                .search_aliases(&["wsl2", "linux", "distro", "ubuntu"]),
+        ),
+        slash: Some(SlashCommand {
+            name: "wsl",
             aliases: &[],
             takes_text: false,
         }),

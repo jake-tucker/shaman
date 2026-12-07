@@ -11,7 +11,7 @@ use shaman_client_model::completion::{SkillCompletion, skill_completion, skill_t
 use crate::protocol::{SkillCatalog, SkillDescriptor, SkillId};
 
 use super::commands::{
-    SemanticCommandDescriptor, SemanticCommandId, command_matches, descriptor, slash_trigger,
+    SemanticCommandDescriptor, SemanticCommandId, command_matches_for_on, descriptor, slash_trigger,
 };
 use ratatui::layout::Position;
 
@@ -265,6 +265,7 @@ impl ComposerCompletion {
         &mut self,
         text: &str,
         cursor: usize,
+        platform: shaman_client_model::chord::Platform,
         catalog: Option<&SkillCatalog>,
         bound_skills: &HashSet<SkillId>,
         against_label: impl Fn(usize) -> bool,
@@ -317,7 +318,8 @@ impl ComposerCompletion {
             self.window.open();
         }
         let selected = selected.unwrap_or(0);
-        let matches = command_matches(&trigger.query);
+        let matches =
+            command_matches_for_on(crate::protocol::ClientKind::Tui, platform, &trigger.query);
         let selected = selected.min(matches.len().saturating_sub(1));
         self.mode = Some(CompletionMode::commands(trigger, matches, selected));
     }

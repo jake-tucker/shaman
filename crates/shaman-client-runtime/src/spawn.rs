@@ -1688,6 +1688,76 @@ pub(crate) fn spawn_update_ask(
     });
 }
 
+/// Carries out one ask of this Windows machine's local Server WSL2
+/// administration routes (`GET /v1/wsl`, setup, cancel, consent, start,
+/// pair-back, update, remove).
+pub(crate) fn spawn_wsl_ask(
+    commands: Administration,
+    ask: shaman_client_model::wsl::WslAsk,
+    arrivals: UnboundedSender<Arrival>,
+) {
+    use shaman_client_model::wsl::{WslAnswer, WslAsk};
+    tokio::spawn(async move {
+        let snap = |result: Result<shaman_protocol::wsl::WslSnapshot>, ask: WslAsk| match result {
+            Ok(snapshot) => WslAnswer::Snapshot {
+                ask,
+                snapshot: Box::new(snapshot),
+            },
+            Err(error) => WslAnswer::Failed {
+                ask,
+                message: error.to_string(),
+            },
+        };
+        let answer = match ask.clone() {
+            WslAsk::Read { refresh } => snap(commands.wsl_status(refresh).await, ask),
+            WslAsk::StartSetup(request) => match commands.wsl_start_setup(request).await {
+                Ok(response) => WslAnswer::SetupStarted {
+                    ask,
+                    response: Box::new(response),
+                },
+                Err(error) => WslAnswer::Failed {
+                    ask,
+                    message: error.to_string(),
+                },
+            },
+            WslAsk::CancelSetup { distro } => snap(commands.wsl_cancel_setup(&distro).await, ask),
+            WslAsk::SubmitIdentityConsent { distro, decision } => snap(
+                commands
+                    .wsl_submit_identity_consent(&distro, decision)
+                    .await,
+                ask,
+            ),
+            WslAsk::StartDistro { distro } => snap(commands.wsl_start_distro(&distro).await, ask),
+            WslAsk::PairBack { distro, request } => {
+                match commands.wsl_pair_back(&distro, request).await {
+                    Ok(response) => WslAnswer::PairedBack {
+                        ask,
+                        response: Box::new(response),
+                    },
+                    Err(error) => WslAnswer::Failed {
+                        ask,
+                        message: error.to_string(),
+                    },
+                }
+            }
+            WslAsk::UpdateDistro { distro, request } => {
+                match commands.wsl_update_distro(&distro, request).await {
+                    Ok(response) => WslAnswer::Updated {
+                        ask,
+                        response: Box::new(response),
+                    },
+                    Err(error) => WslAnswer::Failed {
+                        ask,
+                        message: error.to_string(),
+                    },
+                }
+            }
+            WslAsk::RemoveDistro { distro } => snap(commands.wsl_remove_distro(&distro).await, ask),
+        };
+        let _ = arrivals.send(Arrival::Answer(RuntimeEvent::Wsl(answer)));
+    });
+}
+
 /// Spawns, with `spawn`, the apply helper the Server handed this Client to spawn, where it handed one: it names the
 /// helper and its handoff only where the Client asked to spawn it.
 fn spawn_handed_helper(

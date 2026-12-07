@@ -39,11 +39,21 @@ pub fn command_matches(query: &str) -> Vec<SemanticCommandId> {
 /// The commands a slash command's completion offers for `query` in `client`,
 /// best first and at most [`AUTOCOMPLETE_LIMIT`] of them: leaves out commands
 /// belonging solely to the other Client (such as the seven TUI commands in the
-/// desktop app).
+/// desktop app) and commands gated to another platform.
 pub fn command_matches_for(client: ClientKind, query: &str) -> Vec<SemanticCommandId> {
+    command_matches_for_on(client, crate::chord::Platform::current(), query)
+}
+
+/// [`command_matches_for`] evaluated against an explicit `platform`, hiding
+/// commands gated to another platform (such as `/wsl` on macOS and Linux).
+pub fn command_matches_for_on(
+    client: ClientKind,
+    platform: crate::chord::Platform,
+    query: &str,
+) -> Vec<SemanticCommandId> {
     let mut matches = SEMANTIC_COMMANDS
         .iter()
-        .filter(|command| command.offered_to(client))
+        .filter(|command| command.offered_to_on(client, platform))
         .filter_map(|command| {
             let slash = command.slash?;
             let score = fuzzy_score(query, slash.name)
