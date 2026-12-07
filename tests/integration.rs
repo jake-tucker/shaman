@@ -66,3 +66,7 @@ mod tui_rendering;
 
 #[path = "wsl_helpers.rs"]
 mod wsl_helpers;
+
+#[cfg(windows)]
+#[path = "wsl_live.rs"]
+mod wsl_live;
