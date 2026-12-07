@@ -282,6 +282,7 @@ struct Inner {
     bridge: Arc<dyn WslServingBridge>,
     timings: WslSupervisorTimings,
     entries: StdMutex<HashMap<String, DistroEntry>>,
+    state_changes: watch::Sender<u64>,
     watcher_saw_running: AtomicBool,
     watcher_notify: Notify,
     watcher_task: StdMutex<Option<tokio::task::JoinHandle<()>>>,
@@ -321,6 +322,7 @@ impl WslSupervisor {
                 bridge,
                 timings,
                 entries: StdMutex::new(entries),
+                state_changes: watch::channel(0).0,
                 watcher_saw_running: AtomicBool::new(false),
                 watcher_notify: Notify::new(),
                 watcher_task: StdMutex::new(None),
@@ -420,9 +422,17 @@ impl WslSupervisor {
         Ok(())
     }
 
+    /// Subscribes to supervisor wake-gate / record change notifications.
+    pub fn subscribe_changes(&self) -> watch::Receiver<u64> {
+        self.inner.state_changes.subscribe()
+    }
+
     /// Wakes the zero-wake `VmId` watcher so it re-evaluates whether polling is
     /// needed (e.g. after Windows enables host-only WSL serving).
     pub fn notify_watcher(&self) {
+        self.inner
+            .state_changes
+            .send_modify(|rev| *rev = rev.wrapping_add(1));
         self.inner.watcher_notify.notify_one();
     }
 

@@ -63,6 +63,8 @@ mod unreachable_remote;
 mod updates;
 #[path = "server_integration/usage_metrics.rs"]
 mod usage_metrics;
+#[path = "server_integration/wsl_bootstrap.rs"]
+mod wsl_bootstrap;
 #[path = "server_integration/wsl_supervisor.rs"]
 mod wsl_supervisor;
 #[path = "server_integration/wsl_transport.rs"]

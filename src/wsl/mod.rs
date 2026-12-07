@@ -2,6 +2,8 @@
 //! channel-local distro record store, lazy wake gate, and zero-wake `VmId`
 //! watcher (Spec #1034 Section 7; ADR-0103; ADR-0104).
 
+pub mod bootstrap;
+pub mod delivery;
 pub mod host;
 pub mod parse;
 pub mod records;
@@ -9,6 +11,8 @@ pub mod supervisor;
 #[cfg(windows)]
 pub(crate) mod windows;
 
+pub use bootstrap::{WslService, WslServiceError};
+pub use delivery::WSL_BINARY_ENV;
 pub use host::{
     SpawnedWslAnchor, UnsupportedWslHost, WslAnchor, WslAnchorExit, WslCommand, WslCommandOutput,
     WslHost, WslHostError, WslHostStatus, platform_wsl_host,

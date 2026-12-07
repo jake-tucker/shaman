@@ -375,6 +375,12 @@ impl UpdaterAccess {
             .filter(|_| release_channel || self.any_channel)
     }
 
+    /// The configured release source regardless of channel (used when a dev or
+    /// non-release channel explicitly opts in via `--install-release`).
+    pub(crate) fn configured_source(&self) -> Option<&ReleaseSource> {
+        self.source.as_ref()
+    }
+
     pub fn running_version(&self) -> Version {
         self.running_version
     }

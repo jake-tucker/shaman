@@ -33,21 +33,14 @@ use std::cell::RefCell;
 
 use ratatui::layout::{Position, Rect};
 
-use shaman_client_model::provider_management::refusal_sentence;
+use shaman_client_model::{
+    identity_copy::{FILE_RISK, SYSTEM_RISK},
+    provider_management::refusal_sentence,
+};
 
 use crate::protocol::{
     IdentityBlastRadius, IdentityKeyProblem, IdentityProblemDisposition, SoftwareFallbackTier,
 };
-
-/// What allowing the platform credential store risks, said before it is.
-pub(super) const SYSTEM_RISK: &str = "Using the platform credential store keeps the key out of \
-                                      backups, but it is loaded into memory and can be read by \
-                                      same-user processes.";
-
-/// What allowing an owner-only file risks, said before it is.
-pub(super) const FILE_RISK: &str = "Using an owner-only file stores the plaintext private key on \
-                                    disk in the data directory; it can travel with backups, \
-                                    synced directories, and copies.";
 
 /// What moving to hardware does, said before it is.
 const MOVES: &str = "A new identity key is made in this machine's hardware, where it cannot be \

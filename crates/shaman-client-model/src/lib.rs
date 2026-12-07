@@ -73,6 +73,7 @@ pub mod file_diffs;
 mod fixtures;
 pub mod header;
 pub mod icon_picker;
+pub mod identity_copy;
 pub mod keys;
 pub mod landing;
 pub mod listing;

@@ -89,6 +89,7 @@ mod root_discovery;
 mod serve;
 mod signals;
 mod updates;
+mod wsl;
 
 use operations::{
     AgentSelectionRefusal, AnswerRefusal, CloneRefusal, DescriptionRefusal, InterruptRefusal,
@@ -356,6 +357,14 @@ pub struct ServerTimings {
     /// Builder-configurable intervals for the Windows WSL2 supervisor and
     /// zero-wake `VmId` watcher.
     pub wsl_supervisor: crate::wsl::WslSupervisorTimings,
+    /// Optional override for `SHAMAN_WSL_BINARY` (builder-injected for parallel
+    /// tests so they do not mutate process-global environment variables).
+    pub wsl_env_binary: Option<String>,
+    /// Test-only override for Windows Server identity keeping & release-build
+    /// policy (e.g. simulating a TPM-less Windows release host for ADR-0096
+    /// separate consent tests).
+    #[cfg(test)]
+    pub(crate) identity_test_override: Option<TestIdentityOverride>,
     /// How long each call to the platform credential store, or to the
     /// hardware, the Server's identity key is kept in may take before it
     /// counts as unavailable.
@@ -557,6 +566,9 @@ impl Default for ServerTimings {
             wsl_transport: None,
             wsl_host: None,
             wsl_supervisor: crate::wsl::WslSupervisorTimings::default(),
+            wsl_env_binary: None,
+            #[cfg(test)]
+            identity_test_override: None,
         }
     }
 }
@@ -589,6 +601,23 @@ impl std::fmt::Debug for SharedWslHost {
     }
 }
 
+#[cfg(test)]
+#[derive(Clone)]
+pub(crate) struct TestIdentityOverride {
+    pub(crate) keeping: crate::serving::IdentityKeeping,
+    pub(crate) release_build: bool,
+}
+
+#[cfg(test)]
+impl std::fmt::Debug for TestIdentityOverride {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter
+            .debug_struct("TestIdentityOverride")
+            .field("release_build", &self.release_build)
+            .finish()
+    }
+}
+
 impl ServerTimings {
     pub fn with_remote_withdrawal_timeout(mut self, timeout: Duration) -> Self {
         self.remote_withdrawal_timeout = timeout;
@@ -616,6 +645,26 @@ impl ServerTimings {
         timings: crate::wsl::WslSupervisorTimings,
     ) -> Self {
         self.wsl_supervisor = timings;
+        self
+    }
+
+    /// Overrides `SHAMAN_WSL_BINARY` for this Server instance (used by tests to
+    /// exercise dev-channel binary resolution without mutating process env).
+    pub fn with_wsl_env_binary(mut self, binary: impl Into<String>) -> Self {
+        self.wsl_env_binary = Some(binary.into());
+        self
+    }
+
+    #[cfg(test)]
+    pub(crate) fn with_test_identity(
+        mut self,
+        keeping: crate::serving::IdentityKeeping,
+        release_build: bool,
+    ) -> Self {
+        self.identity_test_override = Some(TestIdentityOverride {
+            keeping,
+            release_build,
+        });
         self
     }
 
@@ -1774,6 +1823,8 @@ struct AppState {
     serving: ServingController,
     /// Windows WSL2 supervisor owning lazy wake gating, anchors, and watcher.
     wsl: crate::wsl::WslSupervisor,
+    /// Windows WSL2 orchestration service owning bootstrap, updates, and live snapshots.
+    wsl_service: crate::wsl::WslService,
     /// The Relays this Server holds entries for, and its Logins at them.
     relays: crate::relays::RelayController,
     /// This Server's identity key, as it is administered.
@@ -2027,15 +2078,35 @@ async fn start(
             },
         },
     );
-    let identity = crate::serving::IdentityKey::kept_in(
-        config.data_dir(),
-        crate::serving::IdentityKeeping::for_this_machine(
-            config.channel(),
-            config.identity_store(),
-            timings.identity_store_timeout,
-            timings.identity_sign_timeout,
-        ),
-    );
+    let (identity_keeping, identity_release_build) = {
+        #[cfg(test)]
+        if let Some(override_cfg) = timings.identity_test_override.clone() {
+            (override_cfg.keeping, override_cfg.release_build)
+        } else {
+            (
+                crate::serving::IdentityKeeping::for_this_machine(
+                    config.channel(),
+                    config.identity_store(),
+                    timings.identity_store_timeout,
+                    timings.identity_sign_timeout,
+                ),
+                crate::serving::this_build_ships(),
+            )
+        }
+        #[cfg(not(test))]
+        {
+            (
+                crate::serving::IdentityKeeping::for_this_machine(
+                    config.channel(),
+                    config.identity_store(),
+                    timings.identity_store_timeout,
+                    timings.identity_sign_timeout,
+                ),
+                crate::serving::this_build_ships(),
+            )
+        }
+    };
+    let identity = crate::serving::IdentityKey::kept_in(config.data_dir(), identity_keeping);
     let keepalive = crate::pairing::Keepalive {
         interval: timings.pairing_keepalive_interval,
         timeout: timings.pairing_keepalive_timeout,
@@ -2118,7 +2189,7 @@ async fn start(
         relays.clone(),
         crate::identity_admin::AdminRun {
             settings: Some(settings.subscribe()),
-            release_build: crate::serving::this_build_ships(),
+            release_build: identity_release_build,
             forget_budget: timings.identity_forget_budget,
         },
     );
@@ -2515,6 +2586,7 @@ async fn start(
     // reading a Subagent reads it from the same Session store, and a
     // Sidekick's act on a Session is the very operation a Client's request
     // performs.
+    let wsl_shutdown = provider_shutdown_rx.clone();
     let update_shutdown = provider_shutdown_rx.clone();
     let broker_routes = broker::router(
         broker_access,
@@ -2549,6 +2621,22 @@ async fn start(
         update_shutdown,
     );
     updates.spawn();
+    let wsl_env_binary = timings
+        .wsl_env_binary
+        .clone()
+        .or_else(crate::wsl::WslService::env_binary_from_process);
+    let wsl_service = crate::wsl::WslService::new(
+        config.channel(),
+        timings.pairing_protocol,
+        timings.updates.clone(),
+        wsl.clone(),
+        serving.clone(),
+        identity_admin.clone(),
+        operations.clone(),
+        settings.subscribe(),
+        wsl_env_binary,
+    );
+    wsl_service.spawn_background(wsl_shutdown, updates.committed_self_update_on_start());
     let state = AppState {
         channel: Arc::<str>::from(config.channel()),
         preparations,
@@ -2571,6 +2659,7 @@ async fn start(
         settings,
         serving: serving.clone(),
         wsl: wsl.clone(),
+        wsl_service: wsl_service.clone(),
         relays: relays.clone(),
         identity: identity_admin.clone(),
         shutdown: shutdown.clone(),
@@ -2879,6 +2968,7 @@ async fn events(State(state): State<AppState>, headers: HeaderMap) -> Response {
         OnboardingAndUpdates {
             onboarded: state.onboarded.subscribe(),
             updates: state.updates.subscribe(),
+            wsl: state.wsl_service.subscribe(),
         },
         state.timings.sse_keepalive_interval,
     ))
@@ -2898,12 +2988,16 @@ struct ServingEvents {
     identity: watch::Receiver<crate::protocol::IdentityStanding>,
 }
 
-/// What the event stream tells a Client of whether the Server was onboarded and how its updater stands.
+/// What the event stream tells a Client of whether the Server was onboarded,
+/// how its updater stands, and how its WSL2 service stands.
 struct OnboardingAndUpdates {
     onboarded: watch::Receiver<bool>,
     /// How its updater stands, told as it changes and never as the stream
     /// opens: a Client reads it once from `GET /v1/update`.
     updates: watch::Receiver<crate::protocol::update::UpdateSnapshot>,
+    /// How the Windows WSL2 service stands, told as it changes and never as
+    /// the stream opens: a Client reads it once from `GET /v1/wsl`.
+    wsl: watch::Receiver<crate::protocol::wsl::WslSnapshot>,
 }
 
 struct EventStreamState {
@@ -2933,6 +3027,9 @@ struct EventStreamState {
     /// How the updater stands, told as it changes and never as the stream
     /// opens: a Client reads it once from `GET /v1/update`.
     updates: watch::Receiver<crate::protocol::update::UpdateSnapshot>,
+    /// How the Windows WSL2 service stands, told as it changes and never as
+    /// the stream opens: a Client reads it once from `GET /v1/wsl`.
+    wsl: watch::Receiver<crate::protocol::wsl::WslSnapshot>,
     keepalive: tokio::time::Interval,
     finished: bool,
 }
@@ -3016,6 +3113,7 @@ fn event_stream(
     OnboardingAndUpdates {
         mut onboarded,
         mut updates,
+        mut wsl,
     }: OnboardingAndUpdates,
     keepalive_interval: Duration,
 ) -> impl futures_util::Stream<Item = std::result::Result<Event, std::convert::Infallible>> {
@@ -3136,6 +3234,10 @@ fn event_stream(
         updates: {
             updates.mark_unchanged();
             updates
+        },
+        wsl: {
+            wsl.mark_unchanged();
+            wsl
         },
         keepalive: tokio::time::interval_at(
             Instant::now() + keepalive_interval,
@@ -3260,6 +3362,16 @@ fn event_stream(
                         .event(crate::protocol::update::UPDATE_STATUS_EVENT)
                         .json_data(&*state.updates.borrow_and_update())
                         .expect("how the updater stands always serializes");
+                    return Some((Ok::<_, std::convert::Infallible>(event), state));
+                }
+                changed = state.wsl.changed() => {
+                    if changed.is_err() {
+                        return None;
+                    }
+                    let event = Event::default()
+                        .event(crate::protocol::wsl::WSL_STATUS_EVENT)
+                        .json_data(&*state.wsl.borrow_and_update())
+                        .expect("WSL snapshot always serializes");
                     return Some((Ok::<_, std::convert::Infallible>(event), state));
                 }
                 _ = state.keepalive.tick() => return Some((
@@ -4105,6 +4217,7 @@ fn served_routes(state: Option<&AppState>) -> Routes<AppState> {
         .merge(identity::routes())
         .merge(providers::routes())
         .merge(serve::routes())
+        .merge(wsl::routes())
 }
 
 async fn health(State(state): State<AppState>, headers: HeaderMap) -> impl IntoResponse {
@@ -6794,6 +6907,7 @@ mod tests {
             OnboardingAndUpdates {
                 onboarded: onboarded.subscribe(),
                 updates: updates.subscribe(),
+                wsl: watch::channel(test_wsl_snapshot()).1,
             },
             Duration::from_secs(60),
         );
@@ -6911,6 +7025,7 @@ mod tests {
             OnboardingAndUpdates {
                 onboarded: onboarded.subscribe(),
                 updates: updates.subscribe(),
+                wsl: watch::channel(test_wsl_snapshot()).1,
             },
             Duration::from_secs(60),
         );
@@ -6930,6 +7045,7 @@ mod tests {
             OnboardingAndUpdates {
                 onboarded: onboarded.subscribe(),
                 updates: updates.subscribe(),
+                wsl: watch::channel(test_wsl_snapshot()).1,
             },
             Duration::from_secs(60),
         );
@@ -7125,5 +7241,16 @@ mod tests {
         );
 
         server.shutdown().await.expect("shut down the server");
+    }
+
+    fn test_wsl_snapshot() -> crate::protocol::wsl::WslSnapshot {
+        crate::protocol::wsl::WslSnapshot {
+            supported: false,
+            channel: "test".to_owned(),
+            windows_version: env!("CARGO_PKG_VERSION").to_owned(),
+            release_build: false,
+            host: crate::protocol::wsl::WslHostState::Unsupported,
+            distros: Vec::new(),
+        }
     }
 }

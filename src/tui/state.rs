@@ -2435,6 +2435,8 @@ impl TuiState {
             // The model took how the updater stands; what `/update` wants of
             // it, and an apply it began, are asked for here.
             ManagedEvent::UpdateStatus(_) => self.after_update_standing(),
+            // Live WSL snapshot updates from the local Windows Server.
+            ManagedEvent::WslStatus(_) => {}
             // What a shutdown stops of an opening is the model's.
             ManagedEvent::ServerShutdown(_) => {}
             // A creation says an id and nothing a row is drawn from, so there

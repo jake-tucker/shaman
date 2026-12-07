@@ -170,6 +170,11 @@ pub enum ManagedEvent {
     /// it fresh by this. The lifecycle stream is the local Server's, so it is
     /// always its own updater (ADR-0099).
     UpdateStatus(Box<shaman_protocol::update::UpdateSnapshot>),
+    /// How the local Windows Server's WSL2 host, distros, active bootstrap
+    /// jobs, identity-consent prompts, and delegated updates stand, pushed
+    /// whenever they change (Spec #1034 Section 8). Loopback administration
+    /// only.
+    WslStatus(Box<shaman_protocol::wsl::WslSnapshot>),
     /// A Remote catalog stream resumed after a transient link failure.
     RemoteRecovered,
     /// A Remote rejected further use of its Pairing. Unlike a transient drop,

@@ -215,6 +215,9 @@ struct Inner {
     updater: Option<Updater>,
     install: InstallTarget,
     current_version: Version,
+    /// `true` when startup cleared a staged release at or below `current_version`,
+    /// indicating this Server just started after committing a self-update.
+    committed_self_update_on_start: bool,
     snapshot: watch::Sender<UpdateSnapshot>,
     standing: Mutex<UpdaterStanding>,
     runs: Mutex<RunsUnderWay>,
@@ -312,7 +315,7 @@ impl UpdateService {
                 ..crate::updater::this_install_unchecked()
             },
         };
-        let (stored, discovered, state) = match &updater {
+        let (stored, discovered, state, committed_self_update_on_start) = match &updater {
             Some(updater) => opening_state(updater),
             None => (
                 StoredState::default(),
@@ -320,6 +323,7 @@ impl UpdateService {
                 UpdateState::Idle {
                     last_checked_at: None,
                 },
+                false,
             ),
         };
         let standing = UpdaterStanding {
@@ -335,6 +339,7 @@ impl UpdateService {
                 updater,
                 install,
                 current_version,
+                committed_self_update_on_start,
                 snapshot,
                 standing: Mutex::new(standing),
                 runs: Mutex::default(),
@@ -357,6 +362,12 @@ impl UpdateService {
 
     pub(crate) fn subscribe(&self) -> watch::Receiver<UpdateSnapshot> {
         self.inner.snapshot.subscribe()
+    }
+
+    /// Whether this Server started immediately after committing a self-update
+    /// (detected when startup cleared a staged release at or below this version).
+    pub(crate) fn committed_self_update_on_start(&self) -> bool {
+        self.inner.committed_self_update_on_start
     }
 
     pub(crate) fn snapshot(&self) -> UpdateSnapshot {
@@ -1199,7 +1210,7 @@ fn apply_guidance(
 /// What the updater opens with: what it stored, swept of what a newer running build made moot and of every staged
 /// release but the one it records, and that one restored where it still verifies. Read once as the Server starts,
 /// before it serves anything.
-fn opening_state(updater: &Updater) -> (StoredState, Option<DiscoveredRelease>, UpdateState) {
+fn opening_state(updater: &Updater) -> (StoredState, Option<DiscoveredRelease>, UpdateState, bool) {
     let Some(store) = updater.store() else {
         return (
             StoredState::default(),
@@ -1207,6 +1218,7 @@ fn opening_state(updater: &Updater) -> (StoredState, Option<DiscoveredRelease>, 
             UpdateState::Idle {
                 last_checked_at: None,
             },
+            false,
         );
     };
     // A helper that failed having replaced nothing leaves why, which is told once — where it tells of an apply over this
@@ -1224,6 +1236,10 @@ fn opening_state(updater: &Updater) -> (StoredState, Option<DiscoveredRelease>, 
         current
     });
     let mut stored = store.load();
+    let committed_self_update = stored
+        .staged
+        .as_ref()
+        .is_some_and(|staged| staged.version <= running);
     let mut changed = stored.clear_moot(running, None);
     if failed_apply
         .as_ref()
@@ -1266,7 +1282,7 @@ fn opening_state(updater: &Updater) -> (StoredState, Option<DiscoveredRelease>, 
     if changed && let Err(error) = store.save(&stored) {
         tracing::warn!("the updater's state could not be stored: {error}");
     }
-    (stored, discovered, state)
+    (stored, discovered, state, committed_self_update)
 }
 
 /// How the updater of a build that follows no release stands, for a test standing an event stream up alone.

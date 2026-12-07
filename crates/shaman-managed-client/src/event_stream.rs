@@ -124,6 +124,11 @@ fn decode_event(event: Event, expected_instance_id: uuid::Uuid) -> Result<Manage
                 serde_json::from_str(&event.data).context("decode how the updater stands")?;
             Ok(ManagedEvent::UpdateStatus(Box::new(snapshot)))
         }
+        crate::protocol::wsl::WSL_STATUS_EVENT => {
+            let snapshot: crate::protocol::wsl::WslSnapshot =
+                serde_json::from_str(&event.data).context("decode WSL snapshot")?;
+            Ok(ManagedEvent::WslStatus(Box::new(snapshot)))
+        }
         SERVER_SHUTDOWN_EVENT => {
             let shutdown: ServerShutdown =
                 serde_json::from_str(&event.data).context("decode server shutdown intent")?;

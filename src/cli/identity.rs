@@ -266,19 +266,11 @@ fn blast_radius_said(radius: &IdentityBlastRadius) -> String {
 
 /// The risk of keeping a key in `tier`, as its user is warned before
 /// allowing it.
-fn tier_warning(tier: SoftwareFallbackTier) -> &'static str {
-    match tier {
-        SoftwareFallbackTier::System => {
-            "Warning: a key kept in the platform credential store is not hardware-backed. It is \
-             read into memory to be used, and same-user processes the store admits can read it \
-             out and copy it to another machine."
-        }
-        SoftwareFallbackTier::File | SoftwareFallbackTier::Unknown => {
-            "Warning: a key kept in an owner-only file is not hardware-backed. The plaintext \
-             private key is stored on disk in the data directory, and travels with its \
-             backups, synced directories and copies."
-        }
-    }
+fn tier_warning(tier: SoftwareFallbackTier) -> String {
+    format!(
+        "Warning: {}",
+        shaman_client_model::identity_copy::risk_for_tier(tier)
+    )
 }
 
 async fn allow_software(
@@ -286,7 +278,7 @@ async fn allow_software(
     tier: SoftwareFallbackTier,
     err: &mut dyn Write,
 ) -> anyhow::Result<u8> {
-    say(err, tier_warning(tier));
+    say(err, &tier_warning(tier));
     let status = match reached {
         Reached::Online(administration) => administration.allow_identity_software(tier).await?,
         Reached::AtRest { admin, .. } => admin.allow_software(tier).await?,
@@ -681,7 +673,7 @@ mod tests {
         crate::serving::assert_lowercase_domain_terms(&lost);
         crate::serving::assert_lowercase_domain_terms(&eligible);
         for tier in [SoftwareFallbackTier::System, SoftwareFallbackTier::File] {
-            crate::serving::assert_lowercase_domain_terms(tier_warning(tier));
+            crate::serving::assert_lowercase_domain_terms(&tier_warning(tier));
         }
     }
 }

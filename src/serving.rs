@@ -124,9 +124,7 @@ pub(crate) use identity::{
 };
 pub(crate) use identity_policy::{IdentityPolicy, SoftwareFallbackTier};
 #[cfg(test)]
-pub(crate) use identity_store::FakeIdentityStore;
-#[cfg(test)]
-pub(crate) use identity_store::Selection;
+pub(crate) use identity_store::{FakeIdentityStore, NoIdentityStore, Selection};
 pub(crate) use identity_store::{platform_identity_store, this_build_ships};
 
 const PEERS_FILE: &str = "peers.json";

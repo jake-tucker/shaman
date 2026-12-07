@@ -36,8 +36,103 @@ pub(crate) use apply::{
 };
 pub(crate) use fetch::FetchError;
 use fetch::{Latest, ReleaseHttp};
-pub(crate) use install::{Platform, apply_guidance, installed_shaman};
+pub(crate) use install::{Platform, apply_guidance, guidance_for, installed_shaman};
 pub use store::ApplyHandoff;
+
+/// Verified, unpacked bare Linux `shaman` binary acquired on Windows via
+/// ADR-0098 release manifests for atomic stdin delivery into WSL2.
+pub(crate) struct VerifiedBareLinuxRelease {
+    pub(crate) version: Version,
+    pub(crate) binary_bytes: Vec<u8>,
+}
+
+/// Fetches, Ed25519-verifies, SHA-256/size-verifies, and unpacks the bare
+/// Linux `shaman` binary for `target_triple` at `requested_tag` (`v<version>`
+/// or `"latest"`), streaming `(bytes_downloaded, total_bytes)` progress.
+pub(crate) async fn fetch_bare_linux_release(
+    source: &ReleaseSource,
+    requested_tag: &str,
+    target_triple: &str,
+    timings: &UpdaterTimings,
+    mut on_progress: impl FnMut(u64, u64) + Send,
+) -> std::result::Result<VerifiedBareLinuxRelease, String> {
+    let http = ReleaseHttp::new(source, timings.request_timeout);
+    let tag = if requested_tag.eq_ignore_ascii_case("latest") {
+        match fetch::latest(&http, source, Version::new(0, 0, 0))
+            .await
+            .map_err(|error| error.to_string())?
+        {
+            Latest::Newer { tag, .. } => tag,
+            Latest::NotNewer => return Err("no stable release was found".to_owned()),
+        }
+    } else if requested_tag.starts_with('v') {
+        requested_tag.to_owned()
+    } else {
+        format!("v{requested_tag}")
+    };
+    let manifest_bytes = fetch::read_asset(&http, source, &tag, MANIFEST_FILE, MAX_MANIFEST_BYTES)
+        .await
+        .map_err(|error| error.to_string())?;
+    let sig_bytes = fetch::read_asset(&http, source, &tag, SIGNATURES_FILE, MAX_SIGNATURES_BYTES)
+        .await
+        .map_err(|error| error.to_string())?;
+    let manifest = shaman_release_manifest::verify_signatures(
+        &manifest_bytes,
+        &sig_bytes,
+        &source.trusted_keys,
+    )
+    .and_then(|verified| verified.parse())
+    .map_err(|error| format!("release manifest verification failed: {error}"))?;
+    shaman_release_manifest::ensure_requested_release(
+        &manifest,
+        &RequestedRelease {
+            track: ReleaseTrack::Stable,
+            tag: &tag,
+        },
+    )
+    .map_err(|error| format!("release manifest did not match `{tag}`: {error}"))?;
+    let Some(artifact) = manifest.artifacts.bare.get(target_triple).cloned() else {
+        let guidance = install::target_missing(
+            InstallKind::Bare,
+            &manifest.version.to_string(),
+            target_triple,
+            &manifest.release_url,
+        );
+        return Err(guidance.message);
+    };
+
+    let staging = tempfile::tempdir()
+        .map_err(|error| format!("create temporary staging directory: {error}"))?;
+    let archive_path = staging.path().join(artifact.file.filename.as_str());
+    fetch::download(
+        &http,
+        source,
+        &tag,
+        &artifact.file,
+        &archive_path,
+        timings.download_idle_timeout,
+        &mut on_progress,
+    )
+    .await
+    .map_err(|error| error.to_string())?;
+
+    let unpacked_dir = staging.path().join("unpacked");
+    let kind = artifact.archive;
+    let binary_bytes = tokio::task::spawn_blocking(move || -> Result<Vec<u8>, String> {
+        unpack::extract(&archive_path, kind, &unpacked_dir)
+            .map_err(|error| format!("could not unpack Linux release archive: {error}"))?;
+        let payload = unpack::locate(&unpacked_dir, InstallKind::Bare, Platform::Linux)?;
+        std::fs::read(&payload.shaman)
+            .map_err(|error| format!("could not read unpacked Linux shaman binary: {error}"))
+    })
+    .await
+    .map_err(|error| format!("unpack task failed: {error}"))??;
+
+    Ok(VerifiedBareLinuxRelease {
+        version: manifest.version,
+        binary_bytes,
+    })
+}
 
 /// The compile-time Release Track stamped into this build (`SHAMAN_RELEASE_TRACK`),
 /// or `None` for non-release / dev builds.

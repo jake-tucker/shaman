@@ -21,6 +21,10 @@ use crate::protocol::update::{
     ApplyUpdateRequest, ApplyUpdateResponse, ReleaseNotesResponse, RollbackNoticeClaim,
     RollbackNoticeClaimRequest, SnoozeRequest, UpdateRefusal, UpdateSnapshot,
 };
+use crate::protocol::wsl::{
+    WslIdentityConsentDecision, WslPairBackRequest, WslPairBackResponse, WslSetupRequest,
+    WslSetupStartResponse, WslSnapshot, WslStatusQuery, WslUpdateRequest, WslUpdateResponse,
+};
 
 use shaman_client::{
     TransportResponse, decode_api_error, decode_api_response, decode_empty_api_response,
@@ -658,6 +662,101 @@ impl Administration {
             )
             .await?;
         Ok(claim.claimed)
+    }
+
+    /// Reads the local Server's WSL2 host and per-distro snapshot without waking
+    /// stopped distributions (`GET /v1/wsl`). Set `refresh` to re-run host/distro
+    /// discovery and check already-running paired distros for updates.
+    pub async fn wsl_status(&self, refresh: bool) -> Result<WslSnapshot> {
+        let query = refresh.then_some(WslStatusQuery { refresh: true });
+        let response = self
+            .send_with_query(reqwest::Method::GET, &["wsl"], query.as_ref(), None::<&()>)
+            .await
+            .context("send WSL status request")?;
+        decode_api_response(response, "WSL status").await
+    }
+
+    /// Starts (or attaches to) the serialized WSL2 bootstrap job for a
+    /// distribution (`POST /v1/wsl/setup`).
+    pub async fn wsl_start_setup(&self, request: WslSetupRequest) -> Result<WslSetupStartResponse> {
+        self.post(&["wsl", "setup"], &request, "WSL setup start")
+            .await
+    }
+
+    /// Cancels an in-flight WSL2 bootstrap job for `distro`
+    /// (`POST /v1/wsl/distros/{distro}/setup/cancel`).
+    pub async fn wsl_cancel_setup(&self, distro: &str) -> Result<WslSnapshot> {
+        self.post_without_body(
+            &["wsl", "distros", distro, "setup", "cancel"],
+            "WSL setup cancel",
+        )
+        .await
+    }
+
+    /// Answers a pending ADR-0096 identity-consent prompt for an active WSL2
+    /// bootstrap job (`POST /v1/wsl/distros/{distro}/setup/consent`).
+    pub async fn wsl_submit_identity_consent(
+        &self,
+        distro: &str,
+        decision: WslIdentityConsentDecision,
+    ) -> Result<WslSnapshot> {
+        self.post(
+            &["wsl", "distros", distro, "setup", "consent"],
+            &decision,
+            "WSL identity consent decision",
+        )
+        .await
+    }
+
+    /// Explicitly wakes a configured WSL2 distribution, overriding `Dormant`,
+    /// `ExternallyStopped`, and `ManuallyStopped` (`POST /v1/wsl/distros/{distro}/start`).
+    pub async fn wsl_start_distro(&self, distro: &str) -> Result<WslSnapshot> {
+        self.post_without_body(&["wsl", "distros", distro, "start"], "WSL distro start")
+            .await
+    }
+
+    /// Completes or retries `WSL2 -> Windows` pair-back independently
+    /// (`POST /v1/wsl/distros/{distro}/pair-back`).
+    pub async fn wsl_pair_back(
+        &self,
+        distro: &str,
+        request: WslPairBackRequest,
+    ) -> Result<WslPairBackResponse> {
+        self.post(
+            &["wsl", "distros", distro, "pair-back"],
+            &request,
+            "WSL pair-back",
+        )
+        .await
+    }
+
+    /// Delegates an explicit Windows-side update inside `distro`
+    /// (`POST /v1/wsl/distros/{distro}/update`).
+    pub async fn wsl_update_distro(
+        &self,
+        distro: &str,
+        request: WslUpdateRequest,
+    ) -> Result<WslUpdateResponse> {
+        self.post(
+            &["wsl", "distros", distro, "update"],
+            &request,
+            "WSL distro update",
+        )
+        .await
+    }
+
+    /// Non-destructively disconnects a configured WSL2 distribution on Windows
+    /// (`DELETE /v1/wsl/distros/{distro}`).
+    pub async fn wsl_remove_distro(&self, distro: &str) -> Result<WslSnapshot> {
+        let response = self
+            .send(
+                reqwest::Method::DELETE,
+                &["wsl", "distros", distro],
+                None::<&()>,
+            )
+            .await
+            .context("send WSL distro removal")?;
+        decode_api_response(response, "WSL distro removal").await
     }
 
     /// Asks the updater `method` `segments`, with `body` where there is one. A refusal is answered as the
