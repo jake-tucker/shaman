@@ -4509,8 +4509,6 @@ pub enum CommandId {
     InvokeSemanticText(SemanticCommandId, String),
     /// An input command scoped to the Windows-only `/wsl` overlay.
     Wsl(super::wsl::WslInputCommand),
-    /// Jumps from Windows `/pair` into `/wsl`.
-    ConnectOpenWsl,
     /// Quiet Windows Onboarding Step 1 escape hatch: marks local onboarding
     /// handled and opens `/wsl`.
     OnboardingSkipToWsl,
@@ -6701,16 +6699,6 @@ impl Application {
                 self.invoke_semantic(command.on_text(text))
             }
             CommandId::Wsl(command) => Ok(self.handle_wsl_command(command)),
-            CommandId::ConnectOpenWsl => {
-                if self.state.platform == shaman_client_model::chord::Platform::Windows
-                    && self.state.connect_overlay.is_open()
-                {
-                    self.state.connect_overlay.close();
-                    Ok(self.invoke_wsl_open())
-                } else {
-                    Ok(ApplicationTransition::Continue)
-                }
-            }
             CommandId::OnboardingSkipToWsl => {
                 if self.state.onboarding.is_open() && self.state.wsl_escape_hatch() {
                     let transition = self.state.take_onboarding();
@@ -7473,8 +7461,7 @@ impl Application {
                 .at(position)
                 .is_some()
         {
-            self.state.connect_overlay.close();
-            return Ok(self.invoke_wsl_open());
+            return self.invoke_semantic(SemanticCommandId::WslOpen);
         }
         if let Some(pressed) = self.press_pointer_list(position) {
             return pressed;

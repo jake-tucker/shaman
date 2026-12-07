@@ -32,8 +32,8 @@ use shaman_client_model::{
     announcements::AnnouncementPriority,
     client::CommandAvailability,
     commands::{
-        SemanticCommandId, slash_command_invocation, slash_text_invocation,
-        tui_command_unavailable_message, unknown_slash_command,
+        SemanticCommandId, slash_command_invocation_on, slash_text_invocation_on,
+        tui_command_unavailable_message, unknown_slash_command_on,
     },
     draft::DraftKey,
     entrance::{
@@ -1549,8 +1549,9 @@ impl Window {
     pub(crate) fn submit_tx(&mut self, delivery: PromptDelivery, tx: &mut Tx) {
         let key = self.model.draft_in_view();
         let written = self.model.drafts().text(&key).to_owned();
-        if let Some(command) = slash_command_invocation(&written) {
-            let text_arg = slash_text_invocation(&written).and_then(|(_, text)| text);
+        let platform = crate::chords::chord_platform(self.platform);
+        if let Some(command) = slash_command_invocation_on(&written, platform) {
+            let text_arg = slash_text_invocation_on(&written, platform).and_then(|(_, text)| text);
             self.composer_completion.dismiss_active();
             self.execute_slash_command(command, text_arg, tx);
             // Never fall through to `self.submit(delivery)` for a matched known slash command: a known slash command
@@ -1558,7 +1559,7 @@ impl Window {
             // Prompt.
             return;
         }
-        if let Some(name) = unknown_slash_command(&written) {
+        if let Some(name) = unknown_slash_command_on(&written, platform) {
             self.composer_completion.dismiss_active();
             self.model.say(format!("Unknown command /{name}"));
             return;

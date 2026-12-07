@@ -245,12 +245,11 @@ fn distro_row_line(
 ) -> Line<'static> {
     let marker = if selected { "› " } else { "  " };
     let default_tag = if distro.is_default { " *" } else { "" };
-    let busy_prefix =
-        if distro.status_label.ends_with('…') || distro.status_label.contains("Updating") {
-            format!("{} ", spinner::frame(spinner_frame))
-        } else {
-            String::new()
-        };
+    let busy_prefix = if distro.busy {
+        format!("{} ", spinner::frame(spinner_frame))
+    } else {
+        String::new()
+    };
     let badge = distro
         .update_badge
         .as_deref()
@@ -484,6 +483,7 @@ fn render_identity_consent(
         ]));
     }
 
+    append_notice(&mut lines, state, width, theme);
     frame.render_widget(Paragraph::new(lines), area);
 }
 
@@ -538,6 +538,7 @@ fn render_confirmation(
         Span::styled(confirm_label, confirm_style),
     ]));
 
+    append_notice(&mut lines, state, width, theme);
     frame.render_widget(Paragraph::new(lines), area);
 }
 

@@ -20,7 +20,7 @@ use shaman::{
     },
     tui::{
         Application, ApplicationEvent, ApplicationTransition, CommandId, Platform,
-        SemanticCommandId, TerminalFacts, WslAsk,
+        SemanticCommandId, TerminalFacts, WslAnswer, WslAsk,
     },
 };
 
@@ -683,5 +683,135 @@ fn unreachable_wsl_remote_shows_clear_copy_and_try_again_dispatches_explicit_ret
     assert!(
         matches!(transition, ApplicationTransition::RetryCatalogOrigin(ref req) if req.outlook() == &Outlook::Remote("studio".to_owned())),
         "Ctrl+X R must dispatch RetryCatalogOrigin, got {transition:?}"
+    );
+}
+
+#[test]
+fn identity_consent_submission_failure_is_visible_in_consent_modal() {
+    let dir = workspace_dir();
+    let mut app = connected_application(dir.path()).with_platform(Platform::Windows);
+    let _ = app.take_wsl_asks();
+    app.handle_event(ApplicationEvent::Command(CommandId::InvokeSemantic(
+        SemanticCommandId::WslOpen,
+    )))
+    .expect("open /wsl");
+    let _ = app.take_wsl_asks();
+
+    push_wsl(
+        &mut app,
+        win_snapshot(
+            WslHostState::Ready { wsl_version: None },
+            vec![distro(
+                "Ubuntu",
+                WslDistroState::SettingUp {
+                    phase: WslSetupPhase::AwaitingIdentityConsent {
+                        prompt: WslIdentityConsentPrompt {
+                            target: WslIdentityConsentTarget::WslDistro,
+                            kind: WslIdentityConsentKind::FallbackEligible,
+                            distro: "Ubuntu".to_owned(),
+                            tier: SoftwareFallbackTier::File,
+                            hardware_backend: None,
+                            cause: "no TPM device in WSL2".to_owned(),
+                            remediation: None,
+                        },
+                    },
+                },
+            )],
+        ),
+    );
+
+    // Move focus to Allow and submit.
+    press(&mut app, KeyCode::Tab);
+    press(&mut app, KeyCode::Enter);
+    let asks = app.take_wsl_asks();
+    assert_eq!(asks.len(), 1);
+    let ask = asks.into_iter().next().expect("consent ask");
+    assert!(
+        screen(&app).contains("Applying decision"),
+        "submitting state should show while awaiting server reply"
+    );
+
+    // Server returns an error for the consent submission while the consent prompt stays open.
+    app.handle_event(ApplicationEvent::Wsl(WslAnswer::Failed {
+        ask,
+        message: "consent token expired on server".to_owned(),
+    }))
+    .expect("handle failed consent answer");
+
+    let rendered = screen(&app);
+    assert!(
+        rendered.contains("Identity key for WSL2 distro Ubuntu"),
+        "consent modal must stay open on failure:\n{rendered}"
+    );
+    assert!(
+        rendered.contains("consent token expired on server"),
+        "consent submission error must be visible inside the consent modal:\n{rendered}"
+    );
+    assert!(
+        rendered.contains("[Cancel]"),
+        "buttons must return after submission fails so user can retry or cancel:\n{rendered}"
+    );
+}
+
+#[test]
+fn expanded_options_collapse_when_another_client_starts_setup_so_enter_cancels() {
+    let dir = workspace_dir();
+    let mut app = connected_application(dir.path()).with_platform(Platform::Windows);
+    let _ = app.take_wsl_asks();
+    app.handle_event(ApplicationEvent::Command(CommandId::InvokeSemantic(
+        SemanticCommandId::WslOpen,
+    )))
+    .expect("open /wsl");
+    let _ = app.take_wsl_asks();
+
+    push_wsl(
+        &mut app,
+        win_snapshot(
+            WslHostState::Ready { wsl_version: None },
+            vec![distro("Ubuntu", WslDistroState::ReadyToSetup)],
+        ),
+    );
+    // Expand inline setup options on Ubuntu.
+    press(&mut app, KeyCode::Char('o'));
+    let with_options = screen(&app);
+    assert!(
+        with_options.contains("Remote name:"),
+        "options should be expanded:\n{with_options}"
+    );
+
+    // Another client starts setup on Ubuntu.
+    push_wsl(
+        &mut app,
+        win_snapshot(
+            WslHostState::Ready { wsl_version: None },
+            vec![distro(
+                "Ubuntu",
+                WslDistroState::SettingUp {
+                    phase: WslSetupPhase::InstallingBinary {
+                        bytes_downloaded: None,
+                        total_bytes: None,
+                        detail: None,
+                    },
+                },
+            )],
+        ),
+    );
+    let setting_up = screen(&app);
+    assert!(
+        !setting_up.contains("Remote name:"),
+        "options should collapse once distro leaves ReadyToSetup:\n{setting_up}"
+    );
+    assert!(
+        setting_up.contains("[Cancel]"),
+        "Cancel action must be offered while setting up:\n{setting_up}"
+    );
+
+    // Pressing Enter now cancels setup instead of hitting a stale options submit path.
+    press(&mut app, KeyCode::Enter);
+    assert_eq!(
+        app.take_wsl_asks(),
+        vec![WslAsk::CancelSetup {
+            distro: "Ubuntu".to_owned(),
+        }]
     );
 }

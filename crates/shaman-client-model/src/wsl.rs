@@ -188,6 +188,9 @@ pub struct WslDistroReading {
     pub remote_name: Option<String>,
     pub paired_back: bool,
     pub disabled: bool,
+    /// `true` while an active background operation (bootstrap phase other than
+    /// waiting on user consent, or a delegated update) is running for this distro.
+    pub busy: bool,
     pub status_label: String,
     pub status_tone: Option<StatusRole>,
     pub update_available: bool,
@@ -672,6 +675,13 @@ impl WslFlow {
 
         self.snapshot = Some(snapshot);
         self.reconcile_selection();
+        if self.options.expanded
+            && !self
+                .selected_distro()
+                .is_some_and(|distro| matches!(distro.state, WslDistroState::ReadyToSetup))
+        {
+            self.options.collapse();
+        }
         self.reconcile_consent_focus();
     }
 
@@ -774,6 +784,11 @@ impl WslFlow {
                 }
                 if matches!(ask, WslAsk::SubmitIdentityConsent { .. }) {
                     self.submitting_consent = None;
+                }
+                if let WslAsk::StartSetup(request) = &ask
+                    && let Some(distro) = &request.distro
+                {
+                    self.watching_setup.remove(distro);
                 }
                 self.notice = Some(WslNotice {
                     message,
@@ -1516,6 +1531,18 @@ fn distro_reading(distro: &WslDistroSnapshot) -> WslDistroReading {
         }
     };
 
+    let busy = matches!(
+        distro.state,
+        WslDistroState::Updating { .. }
+            | WslDistroState::SettingUp {
+                phase: WslSetupPhase::Preflight
+                    | WslSetupPhase::InstallingBinary { .. }
+                    | WslSetupPhase::StartingServer
+                    | WslSetupPhase::PairingToWsl
+                    | WslSetupPhase::PairingBack
+            }
+    );
+
     WslDistroReading {
         name: distro.name.clone(),
         wsl_version: distro.wsl_version,
@@ -1523,6 +1550,7 @@ fn distro_reading(distro: &WslDistroSnapshot) -> WslDistroReading {
         remote_name: distro.remote_name.clone(),
         paired_back: distro.paired_back,
         disabled,
+        busy,
         status_label,
         status_tone,
         update_available,

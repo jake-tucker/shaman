@@ -437,14 +437,10 @@ impl Application {
             return ApplicationTransition::Continue;
         }
         if self.state.model.wsl().options().expanded
-            && let Some(name) = self
-                .state
-                .model
-                .wsl()
-                .selected_distro_name()
-                .map(str::to_owned)
+            && let Some(reading) = self.state.model.wsl().selected_distro_reading()
+            && reading.actions.contains(&WslDistroAction::ToggleOptions)
         {
-            self.state.model.wsl_mut().start_setup(&name);
+            self.state.model.wsl_mut().start_setup(&reading.name);
             return ApplicationTransition::Continue;
         }
         if let Some(reading) = self.state.model.wsl().selected_distro_reading() {

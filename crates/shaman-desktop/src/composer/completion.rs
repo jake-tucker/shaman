@@ -5,7 +5,7 @@
 //! Matching and ranking live in `shaman_client_model::completion` (ADR-0084):
 //! - `/word` as the whole draft (single line, no whitespace, caret at end)
 //!   offers at most [`AUTOCOMPLETE_LIMIT`] Slash Commands via
-//!   [`command_matches_for`] for [`ClientKind::Desktop`], omitting the seven
+//!   [`command_matches_for_on`] for [`ClientKind::Desktop`], omitting the seven
 //!   TUI-only commands.
 //! - `$word` at the start of a token offers at most [`AUTOCOMPLETE_LIMIT`]
 //!   Skills via [`skill_completion`], alongside disabled (at provider limit),
@@ -24,11 +24,12 @@ use rune::{Cursor, El, GrowthSpec, Mark, MarkRange, Transition, Tx, col, el, row
 use rune_kit::popover::fit_scroll;
 use rune_kit::{Kit, PopupRowMetrics};
 use shaman_client_model::attachments::PasteId;
+use shaman_client_model::chord::Platform as ChordPlatform;
 use shaman_client_model::commands::{
-    SemanticCommandId, descriptor, slash_command_invocation, tui_command_unavailable_message,
+    SemanticCommandId, descriptor, slash_command_invocation_on, tui_command_unavailable_message,
 };
 use shaman_client_model::completion::{
-    AUTOCOMPLETE_LIMIT, SkillCompletion, command_matches_for, skill_completion, skill_trigger,
+    AUTOCOMPLETE_LIMIT, SkillCompletion, command_matches_for_on, skill_completion, skill_trigger,
     slash_trigger,
 };
 use shaman_client_model::text_binding::BindingKind;
@@ -254,12 +255,13 @@ impl ComposerCompletion {
     pub(crate) fn sync(
         &mut self,
         text: &str,
-        anchor: usize,
-        focus: usize,
+        selection: (usize, usize),
         pill_ranges: &[Range<usize>],
         catalog: Option<&SkillCatalog>,
         bound_skills: &HashSet<SkillId>,
+        platform: ChordPlatform,
     ) {
+        let (anchor, focus) = selection;
         // With a non-empty text selection, never show completions.
         if anchor != focus {
             self.mode = None;
@@ -347,7 +349,7 @@ impl ComposerCompletion {
         // Never pop up unrelated fuzzy matches when the reader has spelled a
         // TUI-only command in full (e.g. `/pair` or `/serve`), so Return
         // answers it cleanly on the composer line with the draft kept.
-        if slash_command_invocation(text)
+        if slash_command_invocation_on(text, platform)
             .and_then(tui_command_unavailable_message)
             .is_some()
         {
@@ -355,7 +357,7 @@ impl ComposerCompletion {
             return;
         }
 
-        let matches = command_matches_for(ClientKind::Desktop, query);
+        let matches = command_matches_for_on(ClientKind::Desktop, platform, query);
         if matches.is_empty() {
             self.mode = None;
             return;
@@ -1329,11 +1331,11 @@ impl Window {
             self.composer.pills().map(|(range, _)| range).collect();
         self.composer_completion.sync(
             &self.composer.text,
-            self.composer.anchor,
-            self.composer.focus,
+            (self.composer.anchor, self.composer.focus),
             &pill_ranges,
             catalog.as_ref(),
             &bound_skills,
+            crate::chords::chord_platform(self.platform),
         );
     }
 

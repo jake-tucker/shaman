@@ -963,3 +963,174 @@ fn start_pair_back_and_update_outcomes_update_notices_cleanly() {
             .is_some_and(|n| n.message.contains("Attached"))
     );
 }
+
+#[test]
+fn options_collapse_when_selected_distro_leaves_ready_to_setup() {
+    let mut flow = WslFlow::default();
+    flow.open();
+    let _ = flow.take_asks();
+
+    flow.hear(base_snapshot(
+        WslHostState::Ready { wsl_version: None },
+        vec![distro("Ubuntu", WslDistroState::ReadyToSetup)],
+    ));
+    assert!(flow.toggle_options());
+    assert!(flow.options().expanded);
+    flow.options_mut().insert_text("ubuntu-dev");
+
+    // Another client starts setup on Ubuntu while options are expanded.
+    flow.hear(base_snapshot(
+        WslHostState::Ready { wsl_version: None },
+        vec![distro(
+            "Ubuntu",
+            WslDistroState::SettingUp {
+                phase: WslSetupPhase::InstallingBinary {
+                    bytes_downloaded: None,
+                    total_bytes: None,
+                    detail: None,
+                },
+            },
+        )],
+    ));
+    assert!(
+        !flow.options().expanded,
+        "options must collapse when the selected distro leaves ReadyToSetup"
+    );
+    let reading = flow.selected_distro_reading().expect("selected Ubuntu");
+    assert_eq!(reading.actions, vec![WslDistroAction::CancelSetup]);
+    assert!(reading.busy);
+}
+
+#[test]
+fn failed_start_setup_clears_watching_setup_so_stale_completion_does_not_open_handoff() {
+    let mut flow = WslFlow::default();
+    flow.open();
+    let _ = flow.take_asks();
+
+    let mut ubuntu = distro("Ubuntu", WslDistroState::ReadyToSetup);
+    let stale_handoff = WslPostSetupHandoff {
+        distro: "Ubuntu".to_owned(),
+        remote_name: "ubuntu".to_owned(),
+        paired_back: true,
+        pair_back_error: None,
+        linux_executable: "/home/u/.local/bin/shaman".to_owned(),
+        on_login_path: true,
+        wsl_command: "wsl -d Ubuntu -- shaman".to_owned(),
+        enabled_available_providers: Some(1),
+        has_ready_provider: true,
+        provider_probe_error: None,
+    };
+    ubuntu.last_setup = Some(WslSetupOutcome::Completed {
+        handoff: stale_handoff,
+    });
+    flow.hear(base_snapshot(
+        WslHostState::Ready { wsl_version: None },
+        vec![ubuntu.clone()],
+    ));
+
+    assert!(flow.start_setup("Ubuntu"));
+    let asks = flow.take_asks();
+    assert_eq!(asks.len(), 1);
+    let ask = asks.into_iter().next().expect("StartSetup ask");
+
+    // Server rejects StartSetup before any new run starts.
+    flow.take_answer(WslAnswer::Failed {
+        ask,
+        message: "setup already failed to start".to_owned(),
+    });
+    assert!(flow.notice().is_some_and(|n| {
+        n.tone == WslNoticeTone::Error && n.message.contains("setup already failed to start")
+    }));
+
+    // A subsequent snapshot carrying the stale prior Completed outcome must NOT open handoff.
+    flow.hear(base_snapshot(
+        WslHostState::Ready { wsl_version: None },
+        vec![ubuntu],
+    ));
+    assert!(
+        flow.handoff().is_none(),
+        "failed StartSetup must clear watching_setup so stale completions never open handoff"
+    );
+}
+
+#[test]
+fn distro_reading_busy_flag_reflects_active_work_without_string_matching() {
+    let mut flow = WslFlow::default();
+    flow.open();
+    let _ = flow.take_asks();
+
+    flow.hear(base_snapshot(
+        WslHostState::Ready { wsl_version: None },
+        vec![
+            distro("Ready", WslDistroState::ReadyToSetup),
+            distro(
+                "Installing",
+                WslDistroState::SettingUp {
+                    phase: WslSetupPhase::InstallingBinary {
+                        bytes_downloaded: None,
+                        total_bytes: None,
+                        detail: None,
+                    },
+                },
+            ),
+            distro(
+                "Consent",
+                WslDistroState::SettingUp {
+                    phase: WslSetupPhase::AwaitingIdentityConsent {
+                        prompt: WslIdentityConsentPrompt {
+                            target: WslIdentityConsentTarget::WslDistro,
+                            kind: WslIdentityConsentKind::FallbackEligible,
+                            distro: "Consent".to_owned(),
+                            tier: SoftwareFallbackTier::File,
+                            hardware_backend: None,
+                            cause: "no tpm".to_owned(),
+                            remediation: None,
+                        },
+                    },
+                },
+            ),
+            distro("Running", WslDistroState::PairedRunning),
+            distro(
+                "Stopped",
+                WslDistroState::PairedStopped {
+                    reason: WslStoppedKind::Dormant,
+                },
+            ),
+            distro(
+                "Updating",
+                WslDistroState::Updating {
+                    phase: Some("downloading".to_owned()),
+                    detail: Some("Replacing binary".to_owned()),
+                },
+            ),
+            distro(
+                "Broken",
+                WslDistroState::Broken {
+                    reason: WslBrokenReason::BinaryMissing {
+                        executable: "/home/u/.local/bin/shaman".to_owned(),
+                        detail: "binary removed".to_owned(),
+                    },
+                },
+            ),
+            {
+                let mut d = distro("Legacy", WslDistroState::UnsupportedWsl1);
+                d.wsl_version = 1;
+                d
+            },
+        ],
+    ));
+
+    let busy_by_name: std::collections::HashMap<String, bool> = flow
+        .distros()
+        .into_iter()
+        .map(|reading| (reading.name, reading.busy))
+        .collect();
+    assert_eq!(busy_by_name.get("Ready"), Some(&false));
+    assert_eq!(busy_by_name.get("Installing"), Some(&true));
+    assert_eq!(busy_by_name.get("Consent"), Some(&false));
+    assert_eq!(busy_by_name.get("Running"), Some(&false));
+    assert_eq!(busy_by_name.get("Stopped"), Some(&false));
+    assert_eq!(busy_by_name.get("Updating"), Some(&true));
+    assert_eq!(busy_by_name.get("Broken"), Some(&false));
+    assert_eq!(busy_by_name.get("Legacy"), Some(&false));
+}

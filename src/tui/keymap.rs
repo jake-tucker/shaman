@@ -871,7 +871,7 @@ pub(super) fn command_for_connect_overlay_event(
             CommandId::InvokeSemantic(SemanticCommandId::ConnectLookAgain),
         ),
         (ConnectInputMode::Invite, KeyCode::Char('w'), KeyModifiers::CONTROL) => {
-            Some(CommandId::ConnectOpenWsl)
+            Some(CommandId::InvokeSemantic(SemanticCommandId::WslOpen))
         }
         (
             ConnectInputMode::Picker | ConnectInputMode::PickerOnOffer,
