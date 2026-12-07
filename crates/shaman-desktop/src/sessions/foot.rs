@@ -23,7 +23,7 @@ pub(crate) fn window_title(channel: &Channel) -> String {
 /// The foot: a strip across the Sidebar's bottom, holding the settings gear at its left and the Channel's tag at its
 /// right where there is one to name.
 pub(super) fn view(window: &Window, kit: &Kit) -> El {
-    let strip = row()
+    let mut strip = row()
         .key("sidebar-foot")
         .w_full()
         .h(32.0)
@@ -33,6 +33,10 @@ pub(super) fn view(window: &Window, kit: &Kit) -> El {
         .border_sides([1.0, 0.0, 0.0, 0.0], kit.c.border_base)
         .child(crate::settings::gear_button(window, kit))
         .child(crate::metrics::sidebar_button(window, kit));
+    #[cfg(any(debug_assertions, test))]
+    if let Some(issues_btn) = crate::prototype_issues::sidebar_button(window, kit) {
+        strip = strip.child(issues_btn);
+    }
     if window.channel.is_release() {
         return strip;
     }

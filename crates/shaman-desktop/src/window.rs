@@ -136,6 +136,9 @@ pub(crate) struct Window {
     /// active range/measure/breakdown/lens choices, cached Usage/Insights/Workspaces reports,
     /// and chart drill-down selection.
     pub(crate) metrics: crate::metrics::MetricsView,
+    /// Throwaway Rune prototype state for the Desktop GitHub Issues browser (#1060).
+    #[cfg(any(debug_assertions, test))]
+    pub(crate) issues_proto: crate::prototype_issues::IssuesPrototype,
     /// What the window holds of the desktop onboarding flow: whether it is open, which step is on show, and its drafts.
     pub(crate) onboarding: crate::onboarding::OnboardingView,
     /// Whether the window's title has been set to name its Channel. A workaround: Rune's `AppSpec::title` is a
@@ -276,6 +279,8 @@ impl Window {
             palette: crate::palette::PaletteViewState::default(),
             settings: crate::settings::SettingsView::default(),
             metrics: crate::metrics::MetricsView::default(),
+            #[cfg(any(debug_assertions, test))]
+            issues_proto: crate::prototype_issues::IssuesPrototype::default(),
             onboarding: crate::onboarding::OnboardingView::default(),
             titled: false,
             resolution: Resolution::default(),
@@ -535,6 +540,11 @@ fn poll(window: &mut Window, clock: f64, tx: &mut Tx) -> bool {
 /// Keeps Rune's focus aligned whenever the model moves [`KeySurface`], and rescues focus if a pane that held the
 /// keyboard closes (e.g. via its toggle button or window resize).
 fn sync_focus(window: &mut Window, tx: &mut Tx) -> bool {
+    #[cfg(any(debug_assertions, test))]
+    if window.issues_proto.active {
+        window.synced_surface = None;
+        return false;
+    }
     if window.metrics.is_open() {
         window.synced_surface = None;
         return false;
@@ -736,6 +746,8 @@ pub(crate) fn view(window: &Window, cx: &mut Cx<Window>) -> El {
             diff_sheet::view(window, &styles, &mut layer);
             crate::dialogs::view(window, kit, &mut layer);
             crate::settings::view(window, kit, &mut layer);
+            #[cfg(any(debug_assertions, test))]
+            crate::prototype_issues::view_overlay(window, &styles, &mut layer);
             crate::pickers::view(window, kit, &mut layer);
             crate::pictures::viewer::view(window, kit, cx.is_reduced_motion(), &mut layer);
             crate::update::band::popover(window, kit, &mut layer);
@@ -787,15 +799,58 @@ fn panes(
     layer: &mut Vec<El>,
 ) -> El {
     let kit = &styles.kit;
-    let main_body = if window.metrics.is_open() {
+    #[cfg(any(debug_assertions, test))]
+    let issues_canvas = window.issues_proto.is_canvas();
+    #[cfg(not(any(debug_assertions, test)))]
+    let issues_canvas = false;
+    #[cfg(any(debug_assertions, test))]
+    let issues_aside = window.issues_proto.is_workbench_aside();
+    #[cfg(not(any(debug_assertions, test)))]
+    let issues_aside = false;
+    #[cfg(any(debug_assertions, test))]
+    let issues_sidebar = window.issues_proto.is_sidebar_mode_switcher();
+    #[cfg(not(any(debug_assertions, test)))]
+    let issues_sidebar = false;
+
+    let main_body = if issues_canvas {
+        #[cfg(any(debug_assertions, test))]
+        {
+            crate::prototype_issues::view_main(window, styles)
+        }
+        #[cfg(not(any(debug_assertions, test)))]
+        {
+            unreachable!()
+        }
+    } else if window.metrics.is_open() {
         crate::metrics::view::view_main(window, styles)
     } else {
         transcript::view(window, styles, version)
     };
-    let aside_body = if window.metrics.is_open() {
+    let aside_body = if issues_aside {
+        #[cfg(any(debug_assertions, test))]
+        {
+            crate::prototype_issues::view_aside(window, styles)
+        }
+        #[cfg(not(any(debug_assertions, test)))]
+        {
+            unreachable!()
+        }
+    } else if window.metrics.is_open() {
         crate::metrics::view::view_inspector(window, styles)
     } else {
         aside::view(window, kit)
+    };
+    let sidebar_body = if issues_sidebar {
+        #[cfg(any(debug_assertions, test))]
+        {
+            crate::prototype_issues::view_sidebar(window, styles, layer)
+        }
+        #[cfg(not(any(debug_assertions, test)))]
+        {
+            unreachable!()
+        }
+    } else {
+        sessions::view(window, kit, layer)
     };
 
     let mut main = col()
@@ -826,7 +881,7 @@ fn panes(
         .sidebar(
             &window.panes.sidebar,
             |window: &mut Window| &mut window.panes.sidebar,
-            sessions::view(window, kit, layer),
+            sidebar_body,
         )
         .inspector(
             &window.panes.aside,

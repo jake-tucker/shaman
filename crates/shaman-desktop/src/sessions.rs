@@ -38,6 +38,12 @@ mod tests;
 
 pub(crate) use foot::window_title;
 
+/// Draws the real Sidebar footer strip (Settings, Metrics, Issues toggle, and Channel tag).
+#[cfg(any(debug_assertions, test))]
+pub(crate) fn footer_view(window: &Window, kit: &Kit) -> El {
+    foot::view(window, kit)
+}
+
 /// What the window holds of its Sidebar beside what the model lists: the reader's look at it.
 #[derive(Clone, Debug)]
 pub(crate) struct Sidebar {

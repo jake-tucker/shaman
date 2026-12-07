@@ -229,6 +229,10 @@ impl Window {
         if self.handle_metrics_key(ev, tx) {
             return true;
         }
+        #[cfg(any(debug_assertions, test))]
+        if crate::prototype_issues::handle_key(self, ev, tx) {
+            return true;
+        }
         if matches!(self.server, ServerStanding::Attached)
             && !self.reconnect_overlay_open()
             && self.model.command_palette().is_open()

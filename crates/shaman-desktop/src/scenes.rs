@@ -1765,6 +1765,106 @@ pub(crate) const SCENES: &[Scene] = &[
     ("metrics-error", |w| {
         pose_metrics(w, MetricsPose::Error);
     }),
+    // Interactive Desktop GitHub Issues browser prototype (#1060) with floating bottom variant switcher (defaults to refined C).
+    ("proto-issues", |w| {
+        pose_issues_proto(
+            w,
+            crate::prototype_issues::IssuesVariant::SidebarModeSwitcher,
+            true,
+        );
+    }),
+    // Variant A: T3 split canvas (grouped inbox + tabbed right detail drawer).
+    ("proto-issues-a", |w| {
+        pose_issues_proto(
+            w,
+            crate::prototype_issues::IssuesVariant::T3SplitCanvas,
+            false,
+        );
+    }),
+    // Variant B: Workbench split (Metrics-style: Views rail + inbox + live Aside inspector).
+    ("proto-issues-b", |w| {
+        pose_issues_proto(
+            w,
+            crate::prototype_issues::IssuesVariant::WorkbenchSplit,
+            false,
+        );
+    }),
+    // Variant B drilled into full-width Issue Reader + live Aside inspector.
+    ("proto-issues-b-detail", |w| {
+        pose_issues_proto(
+            w,
+            crate::prototype_issues::IssuesVariant::WorkbenchSplit,
+            false,
+        );
+        w.issues_proto.workbench_reading_detail = true;
+    }),
+    // Variant C: Sidebar mode switcher (`Sessions | Issues` in Sidebar + full-width Reader + Aside).
+    ("proto-issues-c", |w| {
+        pose_issues_proto(
+            w,
+            crate::prototype_issues::IssuesVariant::SidebarModeSwitcher,
+            false,
+        );
+    }),
+    // Variant D: Floating command-center overlay sheet over the live Session.
+    ("proto-issues-d", |w| {
+        pose_issues_proto(
+            w,
+            crate::prototype_issues::IssuesVariant::OverlaySheet,
+            false,
+        );
+    }),
+    // `.github/ISSUE_TEMPLATE` picker modal (YAML form, Markdown, contact_links external, blank).
+    ("proto-issues-create", |w| {
+        pose_issues_proto(
+            w,
+            crate::prototype_issues::IssuesVariant::WorkbenchSplit,
+            false,
+        );
+        w.issues_proto.open_create_issue();
+    }),
+    // "Start a session from an issue" pre-populated Landing preview modal.
+    ("proto-issues-start-session", |w| {
+        pose_issues_proto(
+            w,
+            crate::prototype_issues::IssuesVariant::WorkbenchSplit,
+            false,
+        );
+        w.issues_proto.open_start_session("iss-1048");
+    }),
+    // Rate-limited SWR countdown banner keeping cached list/detail readable.
+    ("proto-issues-rate-limit", |w| {
+        pose_issues_proto(
+            w,
+            crate::prototype_issues::IssuesVariant::T3SplitCanvas,
+            false,
+        );
+        w.issues_proto.scenario = crate::prototype_issues::DegradedScenario::RateLimitedSwr;
+    }),
+    // Outside-Workspace read-only issue (`anomalyco/rune#412`) in Variant C.
+    ("proto-issues-readonly", |w| {
+        pose_issues_proto(
+            w,
+            crate::prototype_issues::IssuesVariant::SidebarModeSwitcher,
+            false,
+        );
+        w.issues_proto.selected_issue_id = "iss-412".into();
+    }),
+    // Private GitHub media `ImageZoom` lightbox over Variant C.
+    ("proto-issues-zoom", |w| {
+        pose_issues_proto(
+            w,
+            crate::prototype_issues::IssuesVariant::SidebarModeSwitcher,
+            false,
+        );
+        if let Some(media) = w
+            .issues_proto
+            .selected_issue()
+            .and_then(|i| i.inline_media.clone())
+        {
+            w.issues_proto.zoomed_media = Some(("#1048".into(), media));
+        }
+    }),
 ];
 
 #[derive(Clone, Copy)]
@@ -4540,4 +4640,22 @@ fn pose_onboarding(w: &mut Window, step: crate::onboarding::OnboardingStep, open
             .registry
             .pose(fixtures::registry_catalog(false), Some("opencode"));
     }
+}
+
+/// Poses the throwaway Desktop GitHub Issues browser prototype (#1060) over a working Session.
+fn pose_issues_proto(
+    w: &mut Window,
+    variant: crate::prototype_issues::IssuesVariant,
+    show_switcher: bool,
+) {
+    working(w, Platform::current());
+    w.issues_proto.pose(variant, show_switcher);
+    // Variant A uses its own right tabbed drawer inside Main, so close Shaman's native Aside;
+    // Variants B and C use Shaman's native Aside as the Live Issue Inspector.
+    w.panes.aside.set_open(matches!(
+        variant,
+        crate::prototype_issues::IssuesVariant::WorkbenchSplit
+            | crate::prototype_issues::IssuesVariant::SidebarModeSwitcher
+            | crate::prototype_issues::IssuesVariant::OverlaySheet
+    ));
 }

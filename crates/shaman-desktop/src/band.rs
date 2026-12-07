@@ -114,6 +114,42 @@ fn header(window: &Window, kit: &Kit) -> El {
                 .min_w(0.0),
         );
     }
+    #[cfg(any(debug_assertions, test))]
+    if window.issues_proto.is_canvas() {
+        let mut line = line;
+        if window.issues_proto.variant
+            == crate::prototype_issues::IssuesVariant::SidebarModeSwitcher
+            && !window.panes.sidebar.is_open()
+        {
+            line = line.child(
+                rune_kit::Button::new("← Sessions")
+                    .variant(rune_kit::ButtonVariant::Ghost)
+                    .control_size(rune_kit::ControlSize::Small)
+                    .on_press(|w: &mut Window| {
+                        w.issues_proto.sidebar_mode =
+                            crate::prototype_issues::SidebarMode::Sessions;
+                    })
+                    .build(kit)
+                    .key("band-back-sessions"),
+            );
+        }
+        let subtitle = match window.issues_proto.variant {
+            crate::prototype_issues::IssuesVariant::SidebarModeSwitcher => window
+                .issues_proto
+                .selected_issue()
+                .map(|i| format!("· {} · {}", i.scope, i.display_key))
+                .unwrap_or_else(|| "· Issues".to_owned()),
+            _ => format!("· {}", window.issues_proto.origin_filter.label()),
+        };
+        return line.child(title("Issues".to_owned(), kit)).child(
+            text(subtitle)
+                .key("band-outlook")
+                .font(kit.ty.small)
+                .color(kit.c.text_muted)
+                .truncate()
+                .min_w(0.0),
+        );
+    }
     let open = window.model.open();
     if open.route().is_none() {
         // The Provisional Session is named by the Title its Prompt gives and the place it claims, a new Worktree until
