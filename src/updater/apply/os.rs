@@ -388,21 +388,7 @@ pub(crate) fn relaunch_desktop(
     #[cfg(target_os = "macos")]
     {
         let _ = gui_env;
-        let mut command = Command::new("/usr/bin/open");
-        for (key, value) in extra_env {
-            command.arg("--env").arg(format!("{key}={value}"));
-        }
-        let status = command
-            .arg(target)
-            .stdin(std::process::Stdio::null())
-            .stdout(std::process::Stdio::null())
-            .stderr(std::process::Stdio::null())
-            .status()?;
-        if status.success() {
-            Ok(Relaunch::Started)
-        } else {
-            Err(io::Error::other(format!("open exited with {status}")))
-        }
+        relaunch_macos(target, extra_env)
     }
     #[cfg(windows)]
     {
@@ -468,6 +454,104 @@ pub(crate) enum Relaunch {
     /// No graphical session to start it in.
     #[cfg_attr(any(windows, target_os = "macos"), allow(dead_code))]
     Headless,
+}
+
+/// How long macOS relaunch waits for Launch Services to finish clearing an exited app's registration before falling
+/// back to `open -n`. In practice `runningboardd` / `launchservicesd` drops the exited process within ~50–100 ms.
+#[cfg(target_os = "macos")]
+const MACOS_RELAUNCH_PATIENCE: std::time::Duration = std::time::Duration::from_secs(2);
+
+/// Initial pause before retrying `/usr/bin/open` after Launch Services `procNotFound` (`-600`), increasing by this
+/// amount up to [`MACOS_RELAUNCH_MAX_STEP`].
+#[cfg(target_os = "macos")]
+const MACOS_RELAUNCH_STEP: std::time::Duration = std::time::Duration::from_millis(50);
+
+#[cfg(target_os = "macos")]
+const MACOS_RELAUNCH_MAX_STEP: std::time::Duration = std::time::Duration::from_millis(200);
+
+#[cfg(target_os = "macos")]
+fn relaunch_macos(target: &Path, extra_env: &[(String, String)]) -> io::Result<Relaunch> {
+    relaunch_macos_with(
+        MACOS_RELAUNCH_PATIENCE,
+        MACOS_RELAUNCH_STEP,
+        MACOS_RELAUNCH_MAX_STEP,
+        |new_instance| run_open(target, extra_env, new_instance),
+        std::thread::sleep,
+    )
+}
+
+#[cfg(target_os = "macos")]
+fn run_open(
+    target: &Path,
+    extra_env: &[(String, String)],
+    new_instance: bool,
+) -> io::Result<std::process::Output> {
+    let mut command = Command::new("/usr/bin/open");
+    if new_instance {
+        command.arg("-n");
+    }
+    for (key, value) in extra_env {
+        command.arg("--env").arg(format!("{key}={value}"));
+    }
+    command
+        .arg(target)
+        .stdin(std::process::Stdio::null())
+        .output()
+}
+
+/// Whether `open`'s stderr reports macOS Launch Services `procNotFound` (`-600`), which happens when `kill(pid, 0)`
+/// already sees the old app gone while Launch Services still holds its entry and tries to send it a reopen event.
+#[cfg(target_os = "macos")]
+fn is_launch_services_proc_not_found(stderr: &str) -> bool {
+    stderr.contains("error -600") || stderr.contains("Code=-600") || stderr.contains("procNotFound")
+}
+
+#[cfg(target_os = "macos")]
+fn open_error(status: std::process::ExitStatus, stderr: &str) -> io::Error {
+    let detail = stderr.trim();
+    if detail.is_empty() {
+        io::Error::other(format!("open exited with {status}"))
+    } else {
+        io::Error::other(format!("open exited with {status}: {detail}"))
+    }
+}
+
+/// Opens a macOS app bundle through `open`, retrying across the brief window where `kill(pid, 0)` already reports the
+/// old app gone while Launch Services has not yet removed its registration (`-600` / `procNotFound`). If `procNotFound`
+/// still persists past `patience`, tries `open -n` once so Launch Services launches a fresh instance instead of
+/// targeting the dead process.
+#[cfg(target_os = "macos")]
+fn relaunch_macos_with(
+    patience: std::time::Duration,
+    initial_step: std::time::Duration,
+    max_step: std::time::Duration,
+    mut run: impl FnMut(bool) -> io::Result<std::process::Output>,
+    mut sleep: impl FnMut(std::time::Duration),
+) -> io::Result<Relaunch> {
+    let mut waited = std::time::Duration::ZERO;
+    let mut step = initial_step;
+    loop {
+        let output = run(false)?;
+        if output.status.success() {
+            return Ok(Relaunch::Started);
+        }
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        if !is_launch_services_proc_not_found(&stderr) {
+            return Err(open_error(output.status, &stderr));
+        }
+        let pause = step.min(patience.saturating_sub(waited));
+        if waited >= patience || pause.is_zero() {
+            let output = run(true)?;
+            if output.status.success() {
+                return Ok(Relaunch::Started);
+            }
+            let stderr = String::from_utf8_lossy(&output.stderr);
+            return Err(open_error(output.status, &stderr));
+        }
+        sleep(pause);
+        waited = waited.saturating_add(pause);
+        step = step.saturating_add(initial_step).min(max_step);
+    }
 }
 
 #[cfg(test)]
@@ -567,5 +651,154 @@ mod tests {
         touch_bundle(&bundle).unwrap();
         let modified = std::fs::metadata(&bundle).unwrap().modified().unwrap();
         assert!(modified > old + std::time::Duration::from_secs(60));
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn relaunch_surfaces_open_stderr_when_a_bundle_is_missing() {
+        let directory = tempfile::tempdir().unwrap();
+        let missing = directory.path().join("Missing.app");
+        let error = relaunch_desktop(&missing, &HashMap::new(), &[]).unwrap_err();
+        let message = error.to_string();
+        assert!(message.contains("open exited with"), "{message}");
+        assert!(message.contains("does not exist"), "{message}");
+    }
+
+    #[cfg(target_os = "macos")]
+    fn fake_open_output(code: i32, stderr: &str) -> std::process::Output {
+        use std::os::unix::process::ExitStatusExt;
+        std::process::Output {
+            status: std::process::ExitStatus::from_raw(code << 8),
+            stdout: Vec::new(),
+            stderr: stderr.as_bytes().to_vec(),
+        }
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn relaunch_retries_when_launch_services_still_holds_the_exited_app() {
+        use std::time::Duration;
+        let mut calls = Vec::new();
+        let mut pauses = Vec::new();
+        let result = relaunch_macos_with(
+            Duration::from_millis(500),
+            Duration::from_millis(50),
+            Duration::from_millis(200),
+            |new_instance| {
+                calls.push(new_instance);
+                if calls.len() < 3 {
+                    Ok(fake_open_output(
+                        1,
+                        "_LSOpenURLsWithCompletionHandler() failed with error -600.\n",
+                    ))
+                } else {
+                    Ok(fake_open_output(0, ""))
+                }
+            },
+            |pause| pauses.push(pause),
+        );
+        assert_eq!(result.unwrap(), Relaunch::Started);
+        assert_eq!(calls, vec![false, false, false]);
+        assert_eq!(
+            pauses,
+            vec![Duration::from_millis(50), Duration::from_millis(100)]
+        );
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn relaunch_falls_back_to_a_new_instance_when_proc_not_found_persists() {
+        use std::time::Duration;
+        let mut calls = Vec::new();
+        let mut pauses = Vec::new();
+        let result = relaunch_macos_with(
+            Duration::from_millis(200),
+            Duration::from_millis(50),
+            Duration::from_millis(100),
+            |new_instance| {
+                calls.push(new_instance);
+                if new_instance {
+                    Ok(fake_open_output(0, ""))
+                } else {
+                    Ok(fake_open_output(
+                        1,
+                        "LSOpenURLsWithCompletionHandler() failed with error -600.\n",
+                    ))
+                }
+            },
+            |pause| pauses.push(pause),
+        );
+        assert_eq!(result.unwrap(), Relaunch::Started);
+        assert_eq!(calls, vec![false, false, false, false, true]);
+        assert_eq!(
+            pauses,
+            vec![
+                Duration::from_millis(50),
+                Duration::from_millis(100),
+                Duration::from_millis(50),
+            ]
+        );
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn relaunch_does_not_retry_unrelated_open_failures_even_with_minus_600_in_path() {
+        use std::time::Duration;
+        let mut calls = Vec::new();
+        let mut pauses = Vec::new();
+        let error = relaunch_macos_with(
+            Duration::from_secs(2),
+            Duration::from_millis(50),
+            Duration::from_millis(200),
+            |new_instance| {
+                calls.push(new_instance);
+                Ok(fake_open_output(
+                    1,
+                    "The file /tmp/run-600/Shaman.app does not exist.\n",
+                ))
+            },
+            |pause| pauses.push(pause),
+        )
+        .unwrap_err();
+        assert_eq!(calls, vec![false]);
+        assert!(pauses.is_empty());
+        assert!(
+            error
+                .to_string()
+                .contains("The file /tmp/run-600/Shaman.app does not exist."),
+            "{error}"
+        );
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn relaunch_propagates_stderr_when_new_instance_fallback_also_fails() {
+        use std::time::Duration;
+        let mut calls = Vec::new();
+        let error = relaunch_macos_with(
+            Duration::from_millis(50),
+            Duration::from_millis(50),
+            Duration::from_millis(50),
+            |new_instance| {
+                calls.push(new_instance);
+                if new_instance {
+                    Ok(fake_open_output(1, "The application cannot be opened.\n"))
+                } else {
+                    Ok(fake_open_output(
+                        1,
+                        "NSOSStatusErrorDomain Code=-600 \"procNotFound\"\n",
+                    ))
+                }
+            },
+            |_| {},
+        )
+        .unwrap_err();
+        assert_eq!(calls, vec![false, false, true]);
+        assert!(
+            error
+                .to_string()
+                .contains("The application cannot be opened."),
+            "{error}"
+        );
     }
 }
