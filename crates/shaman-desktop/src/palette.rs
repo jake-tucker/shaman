@@ -623,8 +623,8 @@ impl Window {
         self.restore_focus_to(target, tx);
     }
 
-    /// Restores Rune focus and surface flags to `target` after the palette closes.
-    fn restore_focus_to(&mut self, target: KeySurface, tx: &mut Tx) {
+    /// Restores Rune focus and surface flags to `target` after a modal overlay closes.
+    pub(crate) fn restore_focus_to(&mut self, target: KeySurface, tx: &mut Tx) {
         match target {
             KeySurface::Sidebar
                 if self.panes.sidebar.is_open() || self.panes.sidebar.is_peeking() =>

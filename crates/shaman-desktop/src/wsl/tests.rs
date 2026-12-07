@@ -1007,3 +1007,168 @@ fn unreachable_sidebar_rows_surface_all_four_wsl_reasons_and_send_wake_intent_on
         );
     }
 }
+
+#[test]
+fn wsl_dialog_renders_updating_distro_progress_without_actions() {
+    let (mut rt, _, _) = attached_on(Platform::Windows);
+    rt.update(|w, tx| {
+        assert!(w.open_wsl_dialog(tx));
+    });
+    rt.frame(0.0);
+
+    let mut updating_with_phase = distro_entry(
+        "Ubuntu",
+        2,
+        true,
+        WslDistroState::Updating {
+            phase: Some("Installing binary".to_owned()),
+            detail: Some("Replacing /home/dev/.local/bin/shaman".to_owned()),
+        },
+    );
+    updating_with_phase.remote_name = Some("Ubuntu".to_owned());
+
+    let mut updating_bare = distro_entry(
+        "Debian",
+        2,
+        false,
+        WslDistroState::Updating {
+            phase: None,
+            detail: None,
+        },
+    );
+    updating_bare.remote_name = Some("Debian".to_owned());
+
+    feed_wsl_snapshot(
+        &mut rt,
+        ready_snapshot(vec![updating_with_phase, updating_bare]),
+    );
+
+    let distros = rt.state.model.wsl().distros();
+    assert!(distros.iter().all(|d| d.busy));
+
+    let ubuntu_status = text_of(&rt, &distro_status_key("Ubuntu"));
+    assert!(
+        ubuntu_status.contains("Updating") && ubuntu_status.contains("Installing binary"),
+        "expected Updating status with phase, got {ubuntu_status:?}"
+    );
+    assert_eq!(
+        text_of(&rt, &distro_detail_key("Ubuntu")),
+        "Replacing /home/dev/.local/bin/shaman"
+    );
+
+    let debian_status = text_of(&rt, &distro_status_key("Debian"));
+    assert!(
+        debian_status.contains("Updating"),
+        "expected fallback Updating status, got {debian_status:?}"
+    );
+    assert!(find(&rt, &distro_detail_key("Debian")).is_none());
+
+    for distro in ["Ubuntu", "Debian"] {
+        for action in [
+            WslDistroAction::SetUp,
+            WslDistroAction::ToggleOptions,
+            WslDistroAction::CancelSetup,
+            WslDistroAction::SwitchOutlook,
+            WslDistroAction::Start,
+            WslDistroAction::PairBack,
+            WslDistroAction::Update,
+            WslDistroAction::SetUpAgain,
+            WslDistroAction::Remove,
+        ] {
+            assert!(
+                find(&rt, &distro_action_key(distro, action)).is_none(),
+                "Updating distro {distro} must not offer {action:?}"
+            );
+        }
+    }
+}
+
+#[test]
+fn removing_currently_viewed_wsl_remote_does_not_steal_focus_behind_open_wsl_modal() {
+    let (mut rt, mut replies, _) = attached_on(Platform::Windows);
+    hand(
+        &mut rt,
+        shaman_client_runtime::RuntimeEvent::Lifecycle(ManagedEvent::Remotes(vec![
+            fixtures::remote("Ubuntu", "fp-ubuntu", RemoteStatus::Available),
+        ])),
+    );
+    rt.update(|w, _| {
+        w.turn_outlook(Outlook::Remote("Ubuntu".to_owned()));
+    });
+    rt.frame(0.0);
+    assert_eq!(
+        rt.state.model.outlook(),
+        &Outlook::Remote("Ubuntu".to_owned())
+    );
+
+    let mut running_distro = distro_entry("Ubuntu", 2, true, WslDistroState::PairedRunning);
+    running_distro.remote_name = Some("Ubuntu".to_owned());
+    feed_wsl_snapshot(&mut rt, ready_snapshot(vec![running_distro]));
+
+    rt.update(|w, tx| {
+        assert!(w.open_wsl_dialog(tx));
+    });
+    rt.frame(0.0);
+    let _ = asked(&mut replies);
+    assert!(find(&rt, WSL_DIALOG_KEY).is_some());
+    assert!(!rt.state.composer.focused);
+
+    // Server removes the currently-viewed WSL Remote while the WSL modal is still open.
+    hand(
+        &mut rt,
+        shaman_client_runtime::RuntimeEvent::Lifecycle(ManagedEvent::Remotes(Vec::new())),
+    );
+
+    assert_eq!(rt.state.model.outlook(), &Outlook::Local);
+    assert!(find(&rt, WSL_DIALOG_KEY).is_some());
+    assert!(
+        !rt.state.composer.focused,
+        "finish_outlook_left_remote must not focus composer behind the open WSL modal"
+    );
+    assert_ne!(
+        focused_key(&rt).as_deref(),
+        Some("composer"),
+        "composer must not steal Rune focus underneath the open WSL modal"
+    );
+
+    // Closing the WSL modal afterwards restores focus cleanly to the local main foot.
+    send_key(&mut rt, RuneKey::Escape, BARE);
+    assert!(find(&rt, WSL_DIALOG_KEY).is_none());
+    assert!(rt.state.composer.focused);
+}
+
+#[test]
+fn closing_wsl_dialog_restores_focus_to_surface_that_opened_it() {
+    let (mut rt, _, _) = attached_on(Platform::Windows);
+    rt.update(|w, _| {
+        w.set_model_focus(shaman_client_model::keys::FocusedSurface::Sidebar);
+        w.composer.focused = false;
+        w.sidebar.search.focused = true;
+    });
+    rt.frame(0.0);
+    assert_eq!(
+        rt.state.model.focused_surface(),
+        shaman_client_model::keys::FocusedSurface::Sidebar
+    );
+    assert!(rt.state.sidebar.search.focused);
+
+    rt.update(|w, tx| {
+        assert!(w.open_wsl_dialog(tx));
+    });
+    rt.frame(0.0);
+    assert!(find(&rt, WSL_DIALOG_KEY).is_some());
+    assert!(!rt.state.sidebar.search.focused);
+    assert!(!rt.state.composer.focused);
+
+    send_key(&mut rt, RuneKey::Escape, BARE);
+    assert!(find(&rt, WSL_DIALOG_KEY).is_none());
+    assert_eq!(
+        rt.state.model.focused_surface(),
+        shaman_client_model::keys::FocusedSurface::Sidebar
+    );
+    assert!(
+        rt.state.sidebar.search.focused,
+        "closing the WSL dialog should restore focus to the Sidebar that opened it"
+    );
+    assert!(!rt.state.composer.focused);
+}

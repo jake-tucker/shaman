@@ -1246,19 +1246,20 @@ impl Window {
         self.wsl.reset_inputs();
     }
 
-    /// Closes the WSL2 modal dialog and restores keyboard focus.
+    /// Closes the WSL2 modal dialog and restores keyboard focus to the surface that opened it.
     pub(crate) fn close_wsl_dialog(&mut self, tx: &mut Tx) {
         if !self.model.wsl().is_open() {
             return;
         }
+        let return_to = self.wsl.return_to.take();
         self.model.wsl_mut().close();
         self.wsl.announced_consent = None;
         self.wsl.announced_handoff = None;
         self.wsl.reset_inputs();
-        self.wsl.return_to = None;
         self.synced_surface = None;
         if !self.overlay_open() {
-            self.focus_main_foot(tx);
+            let target = return_to.unwrap_or_else(|| self.model.key_surface());
+            self.restore_focus_to(target, tx);
         }
     }
 
@@ -1364,40 +1365,33 @@ impl Window {
                     })
                     .unwrap_or(0);
                 if self.model.wsl_mut().request_update(distro, active_sessions) {
-                    if let Some(confirm) = self.model.wsl().confirmation() {
-                        tx.focus_when_shown(WSL_CONFIRM_CANCEL_KEY, false);
-                        tx.announce(
-                            format!("{}. Focus is on Cancel.", confirm.heading),
-                            LiveRegion::Polite,
-                        );
-                    }
+                    self.focus_and_announce_wsl_confirmation(tx);
                     self.reply(Vec::new());
                 }
             }
             WslDistroAction::SetUpAgain => {
                 if self.model.wsl_mut().request_set_up_again(distro) {
-                    if let Some(confirm) = self.model.wsl().confirmation() {
-                        tx.focus_when_shown(WSL_CONFIRM_CANCEL_KEY, false);
-                        tx.announce(
-                            format!("{}. Focus is on Cancel.", confirm.heading),
-                            LiveRegion::Polite,
-                        );
-                    }
+                    self.focus_and_announce_wsl_confirmation(tx);
                     self.reply(Vec::new());
                 }
             }
             WslDistroAction::Remove => {
                 if self.model.wsl_mut().request_remove(distro) {
-                    if let Some(confirm) = self.model.wsl().confirmation() {
-                        tx.focus_when_shown(WSL_CONFIRM_CANCEL_KEY, false);
-                        tx.announce(
-                            format!("{}. Focus is on Cancel.", confirm.heading),
-                            LiveRegion::Polite,
-                        );
-                    }
+                    self.focus_and_announce_wsl_confirmation(tx);
                     self.reply(Vec::new());
                 }
             }
+        }
+    }
+
+    /// Places keyboard focus on the confirmation's Cancel button and announces the dialog politely.
+    fn focus_and_announce_wsl_confirmation(&self, tx: &mut Tx) {
+        if let Some(confirm) = self.model.wsl().confirmation() {
+            tx.focus_when_shown(WSL_CONFIRM_CANCEL_KEY, false);
+            tx.announce(
+                format!("{}. Focus is on Cancel.", confirm.heading),
+                LiveRegion::Polite,
+            );
         }
     }
 
@@ -1440,8 +1434,12 @@ impl Window {
     /// Switches Outlook to the paired WSL2 Remote and closes the WSL modal dialog.
     pub(crate) fn wsl_switch_outlook(&mut self, remote_name: String, tx: &mut Tx) {
         self.model.wsl_mut().dismiss_handoff();
-        self.close_wsl_dialog(tx);
+        self.close_wsl_quietly();
         self.turn_outlook(Outlook::Remote(remote_name));
+        self.synced_surface = None;
+        if !self.overlay_open() {
+            self.focus_main_foot(tx);
+        }
     }
 
     /// Copies a WSL command via [`crate::os::Clipboard`], notes it in the inline banner, and announces politely.

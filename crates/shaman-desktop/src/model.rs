@@ -952,6 +952,7 @@ impl Window {
             && !self.restart_dialog_open()
             && !self.settings.is_open()
             && !self.metrics.is_open()
+            && !self.model.wsl().is_open()
         {
             self.composer.focused = true;
             tx.focus_when_shown("composer", false);
