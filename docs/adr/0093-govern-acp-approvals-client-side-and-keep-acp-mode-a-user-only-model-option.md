@@ -2,6 +2,8 @@
 
 _Complements ADR-0026 for ACP Providers and extends ADR-0036's fixed cross-Provider table._
 
+_Extended by ADR-0107: ACP `ModelOptionRole::Mode` is also withheld from any Peer whose Posture Ceiling is below `unrestricted`._
+
 ACP v1 defines interactive `session/request_permission` callbacks (`allow_once`, `allow_always`, `reject_once`, `reject_always`) but defines no standard approval-posture concept: some agents use `mode` for permissions (`default` / `auto_edit` / `yolo`), while others use `mode` for agent personas (`code` / `plan` / `architect`). Shaman therefore governs ACP Approvals client-side through a uniform three-value posture while keeping ACP `mode` separate as a user-only Model Option:
 
 - **`ApprovalPosture::Acp { provider_id, permissions }`.** Every ACP Provider takes `provider.<id>.permissions` in `shaman.jsonc` (`OutsideEdit::AtNextStart` per ADR-0067, `SidekickAccess::ReadOnly` per ADR-0043) with three camelCase values — `ask` (default, surfaces every `session/request_permission` as an Approval), `dontAsk` (auto-replies `reject_once`, never raising an Approval), and `allowAll` (auto-replies `allow_once`) — plus `#[serde(other)] Unknown`. Mid-Session changes apply immediately to subsequent requests and never decide an Approval already pending (ADR-0026). Errands on ACP Providers run locked to `dontAsk`.

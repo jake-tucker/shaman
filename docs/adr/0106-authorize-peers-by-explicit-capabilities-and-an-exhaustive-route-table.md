@@ -1,0 +1,40 @@
+# Authorize Peers by explicit Capabilities and an exhaustive route table
+
+_Amends ADR-0017, ADR-0044, ADR-0077, and ADR-0095: an enrolled Peer no longer receives everything short of administration by default; every Peer request is authorized against an explicit Capability Grant stored on the Serving Server._
+
+Previously, `src/serving.rs::peer_route_class` defaulted every unmatched path to `PeerRouteClass::Api`, so any enrolled Peer — Server or thin Client — could read every Session, mutate every Workspace, drive Sidekick acts, and spawn remote brokered Subagents on the Serving machine. A lost device, semi-trusted observer Peer, or over-eager remote Sidekick had no server-enforced least-privilege boundary short of removing the Pairing altogether.
+
+We decided to authorize Peers through explicit, composable **Capabilities** stored as a **Grant** on `StoredPeer` and enforced by an exhaustive route table:
+
+- **Composable `namespace:action` Capabilities and non-wildcard Presets.** Each `StoredPeer` holds an explicit `capabilities: Vec<PeerCapability>` across a 5-Capability initial base: `sessions:read`, `sessions:operate` (including answering Approvals and Questionnaires and interrupting work), `filesystem:read`, `usage:read`, and `agents:remote`. An empty Grant (`[]`) is valid and acts as a reversible pause without ending the Pairing. **Observe** (`[sessions:read]`), **Operate** (`[sessions:read, sessions:operate, filesystem:read, usage:read]`), and **Full** (all five) exist strictly as UI/CLI **Presets** that expand to explicit Capability sets on write — never stored as an `"all"` wildcard — so future Capabilities (`terminal:*`, `settings:write`, `providers:manage`, `access:write`) never silently widen existing Peers on upgrade.
+- **Exhaustive 55-route table replacing default-allow.** Replace `peer_route_class`'s catch-all `else { PeerRouteClass::Api }` with an exhaustive route-to-Capability table verified by a three-way structural test against `served_api_routes()` and `crates/shaman-pairing-wire/src/pairing.rs` (`schema_routes("api")`):
+  - Any enrolled Peer (1 route): `GET /health` (plus the Pairing control-plane `GET /v1/pairing/offered-relays`).
+  - `sessions:read` (16 strictly side-effect-free read/stream routes).
+  - `filesystem:read` (2 routes: `GET /v1/workspaces/directory`, `POST /v1/workspaces/resolve`).
+  - `usage:read` (2 routes: `POST /v1/usage-metrics`, `POST /v1/usage-metrics/insights`).
+  - `sessions:operate` (28 interactive Session, Intervention, Attachment, Workspace metadata, Checkout, Landing, and catalog-refresh routes).
+  - `agents:remote` (6 routes: `POST /v1/workspaces/clone`, `POST /v1/brokered-subagents`, `GET /v1/sessions/{id}/brokered-reading`, `POST /v1/sessions/{id}/delegations`, `PUT /v1/sessions/{id}/remote-parent-posture`, `GET /v1/sessions/{id}/brokered-events`).
+  - `Administration` routes (including `/v1/remotes/*` per ADR-0105) remain plain `403 Forbidden`.
+  Stamp the Peer's live Grant into `ForwardedPeer` (vouched by `x-shaman-forwarded-author-proof`) so handler-level checks read the same authoritative Grant.
+- **Honest-peer Sidekick vs. cryptographic brokered-Subagent boundary (ADR-0077 / ADR-0095).** Any request carrying `AUTHOR_HEADER` (`Author::PeerSidekick`) on the 6 shared `takes_an_author` routes (`prompts`, `interrupt`, `settlement`, `move`, `questionnaires`, `workspaces/description`) requires **both** `sessions:operate` and `agents:remote`. Per ADR-0077, `agents:remote` is cryptographically enforced against the Peer's mTLS key for the 5 brokered-Subagent routes and `POST /v1/workspaces/clone`, while `AUTHOR_HEADER` gating on shared routes is explicitly honest-peer containment against over-eager fleet Sidekicks (a compromised Peer holding `sessions:operate` can omit `AUTHOR_HEADER`).
+- **Live downgrade semantics without tearing down the Pairing.** Grant edits (`PATCH /v1/pairing/peers/{peer_id}`) take effect immediately on `PeerRecords` without re-pairing:
+  - Active proxied SSE streams (`session-events`, `sessions/{id}/events`, `subagent-tree`, `brokered-events`) whose required Capability was removed are terminated immediately, while the underlying mTLS connection and `GET /v1/pairing/offered-relays` stream stay open so restoring Capabilities heals the Peer at once without reconnect loops.
+  - Removing `agents:remote` live immediately stops and cascade-deletes all peer-owned remote brokered Subagents (and their B-local descendants) belonging to that Peer via ADR-0095's `gone_peers` cleanup path so no autonomous remote work continues and no hidden Sessions leak on disk.
+- **Defaults, re-enrollment, additive Pairing wire (ADR-0078), and non-retryable Client parking.**
+  - Already-enrolled Peers in `peers.json` with no stored Grant upgrade to **Full** (stored explicitly) so existing Pairings never break silently. Newly issued Invites and Offer-to-pair-back (ADR-0066) default to **Operate** (interactive without `agents:remote`). Keep `InvitePayload` (`{ w, k, t, h }`) untouched; re-enrolling an existing Peer with a fresh Invite overwrites its Grant with the new Invite's Grant.
+  - Add optional additive `capabilities` (tolerant of unknown capability strings via `x-unknown-kinds` in `shaman-pairing-wire/src/fallbacks.rs`) on `EnrollmentResponse`, `PairingHealth`, and `OfferedRelays`, mirrored on loopback `Remote` and persisted as last-known in `remotes.json` (while keeping `RemoteStatus` orthogonal to authorization).
+  - Refuse missing Capabilities with `403 Forbidden`, `SessionErrorCode::PeerCapabilityRequired`, and optional `required_capability: Option<PeerCapability>` (unknown variants deserialize as `None`, falling back to `SessionError.message`). Clients and local `RemoteFollowing` classify `PeerCapabilityRequired` as non-retryable `RemoteConnectionFailure::Forbidden` so streams and Sidekick following park cleanly without marking the Remote `Unreachable` and resume silently when `OfferedRelays` restores access.
+
+## Considered Options
+
+- **Coarse ordered roles (`observe < intervene < operate < full`) or a stored `"all"` wildcard.** Rejected: a linear ladder cannot express orthogonal capabilities such as `usage:read` without `filesystem:read` or interactive `sessions:operate` without `agents:remote`, and a stored wildcard silently grants future high-privilege capabilities on upgrade.
+- **A separate `intervene` Capability apart from `sessions:operate`.** Rejected: answering Approvals/Questionnaires and interrupting Turns are core interactive Session operations; splitting them adds friction for a single-user fleet without meaningfully restricting a Peer that can already prompt an Agent.
+- **Skip `AUTHOR_HEADER` gating because a hostile Peer can omit the header.** Rejected: over-eager remote Sidekicks inside the user's own honest device fleet are a primary threat scenario; AND-composing `Author::PeerSidekick` with `agents:remote` contains fleet Sidekicks cleanly on `Operate` Peers while keeping the cryptographic boundary documented honestly.
+- **Drop the Peer's mTLS connection or mark the Remote `Unreachable` when `sessions:read` is removed.** Rejected: forces futile reconnect loops and prevents instant silent recovery over `OfferedRelays` when the owner unpauses a Peer.
+- **Embed the Grant inside `InvitePayload` / QR codes.** Rejected: bloats QR codes, duplicates authoritative Server state, and goes stale as soon as a Grant is edited live.
+
+## Consequences
+
+- Adding any route to `served_api_routes()` without classifying it in the peer-authorization table (and in `pairing.rs` if Peer-reachable) fails tests immediately, eliminating accidental default-allow exposures.
+- Existing Pairings upgrade without disruption (`Full`), while newly paired devices and Offer-to-pair-back Pairings start interactive-only (`Operate`) until the Serving user explicitly grants `agents:remote`.
+- Older Serving Servers omitting `capabilities` continue to work as uncapped pre-flight, while newer Servers adding future Capabilities degrade gracefully via unknown-string tolerance and `SessionError.message` fallbacks.
