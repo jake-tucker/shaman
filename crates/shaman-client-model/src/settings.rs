@@ -316,13 +316,16 @@ mod tests {
         assert!(!tui_keys.contains(keys::SIDEBAR_ROW_DENSITY));
         assert!(!tui_keys.contains(keys::NOTIFICATIONS_EVENTS));
 
-        // All 40 desktop-offered settings across all 7 groups, 8 TUI-only excluded.
+        // Every Setting offered to the Desktop is on one of the panel's tabs, none lost and none twice.
         let desktop_total: usize = PANEL_GROUPS
             .iter()
             .map(|&group| group_descriptors(SCHEMA, group, ClientKind::Desktop, &[]).len())
             .sum();
-        assert_eq!(desktop_total, 40);
-        assert_eq!(SCHEMA.len() - desktop_total, 8);
+        let offered = SCHEMA
+            .iter()
+            .filter(|descriptor| descriptor.scope.offered_to(ClientKind::Desktop))
+            .count();
+        assert_eq!(desktop_total, offered);
     }
 
     #[test]
