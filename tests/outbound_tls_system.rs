@@ -1,7 +1,8 @@
 //! Outbound HTTPS from the Server — the ACP Registry (catalog, quarantine list and binary
 //! archive downloads) and models.dev pricing — verifies servers against the operating system's
 //! trust store rather than a bundled root set alone; and a GitHub Enterprise Server signed
-//! by a corporate CA is reached over HTTPS once that CA is trusted, on every platform,
+//! by a corporate CA is reached over HTTPS: through the trust store where a test can put
+//! the CA there (Linux), and on every platform where `outbound_tls` is told to trust it,
 //! without touching the machine's trust store. The trust store is named in the
 //! environment on Linux, so this binary holds this one test alone.
 
@@ -38,7 +39,10 @@ use trusted_certificate::TrustedCertificate;
 
 #[test]
 fn outbound_https_honours_the_operating_systems_trust_store() {
-    let trust = TrustedCertificate::mint("Outbound TLS test authority");
+    // The machine's own CA, as a corporate one would be: its certificate names loopback,
+    // which the ACP Registry and pricing are served on, and the test's GHES.
+    let trust =
+        TrustedCertificate::mint_for("Outbound TLS test authority", &["127.0.0.1", GHES_HOST]);
     // SAFETY: nothing else in this process reads or writes the environment while it changes:
     // the binary holds this one test, and no runtime has started yet.
     unsafe {
@@ -67,8 +71,8 @@ fn outbound_https_honours_the_operating_systems_trust_store() {
         .build()
         .unwrap()
         .block_on(async {
-            exercise_outbound_https(trust).await;
-            reach_ghes_signed_by_a_corporate_ca().await;
+            exercise_outbound_https(&trust).await;
+            reach_ghes_signed_by_a_corporate_ca(&trust).await;
         });
 }
 
@@ -98,7 +102,7 @@ fn tar_gz_tool() -> (Vec<u8>, String) {
     (archive, hex)
 }
 
-async fn exercise_outbound_https(trust: TrustedCertificate) {
+async fn exercise_outbound_https(trust: &TrustedCertificate) {
     let listener = TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, 0))
         .await
         .unwrap();
@@ -309,11 +313,13 @@ async fn exercise_outbound_https(trust: TrustedCertificate) {
 /// its clients alone.
 const GHES_HOST: &str = "ghes.corp.example";
 
-/// A GitHub Enterprise Server whose certificate a corporate CA signed — one no trust
-/// store holds, on any platform — is reached over HTTPS, REST and GraphQL alike, by a
-/// client of `outbound_tls` told to trust that CA, and refused by one that is not.
-async fn reach_ghes_signed_by_a_corporate_ca() {
-    let corporate = TrustedCertificate::mint_for("Corporate GHES test authority", &[GHES_HOST]);
+/// A GitHub Enterprise Server whose certificate the machine's corporate CA signed is
+/// reached over HTTPS, REST and GraphQL alike. Where the operating system's trust store
+/// holds that CA — on Linux, the bundle `SSL_CERT_FILE` names, as `TrustedCertificate`
+/// injects it — the production TLS configuration reaches it as it is; a test cannot add
+/// a CA to the trust store of macOS or Windows without touching the machine's, so there
+/// it is refused, and reached by the same configuration told to trust that CA besides.
+async fn reach_ghes_signed_by_a_corporate_ca(corporate: &TrustedCertificate) {
     let listener = TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, 0))
         .await
         .unwrap();
@@ -347,9 +353,11 @@ async fn reach_ghes_signed_by_a_corporate_ca() {
             });
         }
     });
+    // A client of `outbound_tls`, trusting `extra_roots` besides the trust store: none,
+    // as Shaman's own clients do.
     let client = |extra_roots| {
         reqwest::Client::builder()
-            .use_preconfigured_tls(shaman::outbound_tls::platform_tls_config_trusting(
+            .use_preconfigured_tls(shaman::platform_tls_config_trusting(
                 "the test's GitHub Enterprise Server",
                 extra_roots,
             ))
@@ -359,51 +367,72 @@ async fn reach_ghes_signed_by_a_corporate_ca() {
             .unwrap()
     };
 
-    let trusting = client(vec![corporate.authority()]);
-    let meta: serde_json::Value = trusting
+    let production = ask_ghes(&client(Vec::new()), &ghes).await;
+    if cfg!(target_os = "linux") {
+        production.expect("reach the GHES over the CA the trust store holds");
+    } else {
+        let refused = production.expect_err("a CA the trust store does not hold is refused");
+        assert!(
+            refused_certificate(&refused),
+            "expected the certificate refused, got: {refused:?}"
+        );
+        assert!(ghes.requests().is_empty(), "nothing reached it untrusted");
+    }
+
+    ask_ghes(&client(vec![corporate.authority()]), &ghes)
+        .await
+        .expect("reach the GHES over the corporate CA trusted besides the trust store");
+    let asked = ghes
+        .requests()
+        .iter()
+        .map(|request| {
+            (
+                request.path.clone(),
+                request.authorization().map(str::to_owned),
+            )
+        })
+        .collect::<Vec<_>>();
+    let once = [
+        (
+            "/api/v3/meta".to_owned(),
+            Some("Bearer ghp_corporate".to_owned()),
+        ),
+        (
+            "/api/graphql".to_owned(),
+            Some("Bearer ghp_corporate".to_owned()),
+        ),
+    ];
+    assert_eq!(
+        asked,
+        (0..if cfg!(target_os = "linux") { 2 } else { 1 })
+            .flat_map(|_| once.clone())
+            .collect::<Vec<_>>()
+    );
+
+    server.abort();
+}
+
+/// Asks the GHES `ghes`, through `client`, for its version over REST and its viewer
+/// over GraphQL, with a token, checking what each answers.
+async fn ask_ghes(client: &reqwest::Client, ghes: &FakeGithub) -> Result<(), reqwest::Error> {
+    let meta: serde_json::Value = client
         .get(ghes.rest_url("/meta"))
         .bearer_auth("ghp_corporate")
         .send()
-        .await
-        .expect("reach the GHES REST API over the corporate CA")
+        .await?
         .json()
-        .await
-        .unwrap();
+        .await?;
     assert_eq!(meta["installed_version"], "3.17.0");
-    let viewer: serde_json::Value = trusting
+    let viewer: serde_json::Value = client
         .post(ghes.graphql_url())
         .bearer_auth("ghp_corporate")
         .json(&json!({ "query": "{ viewer { login } }" }))
         .send()
-        .await
-        .expect("reach the GHES GraphQL API over the corporate CA")
+        .await?
         .json()
-        .await
-        .unwrap();
+        .await?;
     assert_eq!(viewer["data"]["viewer"]["login"], "octocat");
-    assert_eq!(
-        ghes.requests()
-            .iter()
-            .map(|request| (request.path.as_str(), request.authorization()))
-            .collect::<Vec<_>>(),
-        [
-            ("/api/v3/meta", Some("Bearer ghp_corporate")),
-            ("/api/graphql", Some("Bearer ghp_corporate")),
-        ]
-    );
-
-    let refused = client(Vec::new())
-        .get(ghes.rest_url("/meta"))
-        .send()
-        .await
-        .expect_err("a corporate CA no trust store holds is refused");
-    assert!(
-        refused_certificate(&refused),
-        "expected the certificate refused, got: {refused:?}"
-    );
-    assert_eq!(ghes.requests().len(), 2, "nothing reached it untrusted");
-
-    server.abort();
+    Ok(())
 }
 
 /// Whether `error` came of the TLS handshake refusing a certificate, however deeply

@@ -18,7 +18,7 @@ mod memories;
 mod message_markdown;
 mod model_catalog;
 pub mod open_files;
-pub mod outbound_tls;
+mod outbound_tls;
 pub mod paths;
 mod pictures;
 pub mod pricing;
@@ -45,6 +45,11 @@ pub mod updater;
 pub mod wsl;
 pub mod wsl_helpers;
 
+// For the process-isolated `outbound_tls_system` test alone: on macOS and Windows a test
+// cannot put a CA in the operating system's trust store without touching the machine's,
+// so it trusts its own besides. Nothing in Shaman trusts roots of its own.
+#[doc(hidden)]
+pub use outbound_tls::platform_tls_config_trusting;
 pub use runtime::{IdentityStoreChoice, LastStop, RuntimeConfig};
 pub use shaman_managed_client::{self as managed_client, build_identity};
 use shaman_pairing::{self as pairing, signer};
