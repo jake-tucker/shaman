@@ -11,13 +11,12 @@ use std::{
     time::Duration,
 };
 
-pub use shared::{GH_SCENARIO, HOOK_SCENARIO};
-use shared::{count_running, from_one_line};
+use shared::{HOOK_SCENARIO, count_running, from_one_line};
 
 // What the stub and these fixtures agree on.
 #[allow(dead_code)]
 #[path = "../stub/shared.rs"]
-mod shared;
+pub mod shared;
 
 /// The stub, as Cargo built it for this test binary.
 pub const TEST_STUB: &str = env!("CARGO_BIN_EXE_shaman-test-stub");

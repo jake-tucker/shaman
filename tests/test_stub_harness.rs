@@ -14,7 +14,8 @@ use std::{
 use crate::support::{
     deadlines::PROGRESS_DEADLINE,
     test_stub::{
-        FakeGh, GH_SCENARIO, HOOK_SCENARIO, HookScenario, SessionBus, TEST_STUB, sandboxed,
+        FakeGh, HookScenario, SessionBus, TEST_STUB, sandboxed,
+        shared::{GH_SCENARIO, HOOK_SCENARIO},
     },
 };
 
