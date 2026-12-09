@@ -1,5 +1,6 @@
-//! A test CA and leaf certificate for `127.0.0.1`, shared by the process-isolated TLS
-//! system tests (`relay_system` and `outbound_tls_system`).
+//! A test CA and leaf certificate for `127.0.0.1`, or for names of a test's choosing,
+//! shared by the process-isolated TLS system tests (`relay_system` and
+//! `outbound_tls_system`).
 
 use std::sync::Arc;
 
@@ -14,6 +15,12 @@ pub(crate) struct TrustedCertificate {
 
 impl TrustedCertificate {
     pub(crate) fn mint(authority_name: &str) -> Self {
+        Self::mint_for(authority_name, &["127.0.0.1"])
+    }
+
+    /// A certificate for each of `names` — a host's DNS name, say — issued by a CA
+    /// named `authority_name`.
+    pub(crate) fn mint_for(authority_name: &str, names: &[&str]) -> Self {
         let mut authority = rcgen::CertificateParams::new(Vec::<String>::new()).unwrap();
         authority.is_ca = rcgen::IsCa::Ca(rcgen::BasicConstraints::Unconstrained);
         authority.key_usages = vec![
@@ -27,7 +34,11 @@ impl TrustedCertificate {
             rcgen::CertifiedIssuer::self_signed(authority, rcgen::KeyPair::generate().unwrap())
                 .unwrap();
         let key = rcgen::KeyPair::generate().unwrap();
-        let certificate = rcgen::CertificateParams::new(vec!["127.0.0.1".to_owned()])
+        let names = names
+            .iter()
+            .map(|name| (*name).to_owned())
+            .collect::<Vec<_>>();
+        let certificate = rcgen::CertificateParams::new(names)
             .unwrap()
             .signed_by(&key, &*authority)
             .unwrap();
@@ -40,6 +51,15 @@ impl TrustedCertificate {
             chain: vec![certificate.der().clone(), authority.der().clone()],
             key: key.serialize_der(),
         }
+    }
+
+    /// The CA's certificate, to trust beside the machine's trust store.
+    #[allow(dead_code)]
+    pub(crate) fn authority(&self) -> rustls::pki_types::CertificateDer<'static> {
+        self.chain
+            .last()
+            .expect("the chain ends with its CA")
+            .clone()
     }
 
     /// Writes the certificate's chain and its key to `directory`, in PEM, as
