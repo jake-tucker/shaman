@@ -175,12 +175,23 @@ pub(super) fn render_with_slots(
     theme: &Theme,
     truecolor: bool,
 ) {
+    render_with_slots_in_area(frame, frame.area(), state, slots, theme, truecolor);
+}
+
+pub(super) fn render_with_slots_in_area(
+    frame: &mut Frame<'_>,
+    root_area: Rect,
+    state: &TuiState,
+    slots: &RenderSlots,
+    theme: &Theme,
+    truecolor: bool,
+) {
     // A named Theme owns the entire canvas. For System and transparent Themes
     // the base uses Reset, so this same fill deliberately exposes the
     // terminal's background instead.
     frame.render_widget(
         Block::default().style(theme.surface.base.patch(theme.text.primary)),
-        frame.area(),
+        root_area,
     );
     // The settings panel is pointable, and only a frame that drew it can say
     // where. Every frame starts by giving up what the last one recorded, so the
@@ -255,7 +266,7 @@ pub(super) fn render_with_slots(
     state.session_animation_on_screen.set(false);
     state.composer_top_drawn.set(None);
     state.caret.forget_frame();
-    if terminal_is_too_small(frame.area()) {
+    if terminal_is_too_small(root_area) {
         render_terminal_too_small(frame, theme);
         return;
     }
@@ -273,7 +284,7 @@ pub(super) fn render_with_slots(
     // floor outranking both columns and the Aside giving way first. The Aside
     // answers for an open Session, so on the Landing it takes nothing.
     let columns = side_column::lay_out(
-        frame.area(),
+        root_area,
         Some(state.sidebar.column()),
         state.aside_is_present().then(|| state.aside.column()),
     );
@@ -304,6 +315,15 @@ pub(super) fn render_with_slots(
                 places: state.places(),
             },
         );
+        if let Some(ref proto_rc) = state.pr_proto {
+            super::pr_prototype::hooks::render_variant_b_aside_links(
+                frame,
+                &mut proto_rc.borrow_mut(),
+                area,
+                state.aside_owns_input(),
+                theme,
+            );
+        }
     }
     let main = columns.main;
     let main = render_application_notice(frame, state, main, slots, theme);
@@ -6474,6 +6494,14 @@ fn render_sidebar(
     let (lines, rows, rails) = sidebar_lines(state, content, theme);
     frame.render_widget(Paragraph::new(lines).style(theme.surface.elevated), content);
     paint_standing_rails(frame, &rails, inside.x, theme, state, truecolor);
+    if let Some(ref proto_rc) = state.pr_proto {
+        super::pr_prototype::hooks::render_compact_sidebar_card(
+            frame,
+            &proto_rc.borrow(),
+            content,
+            theme,
+        );
+    }
     state
         .selection_frames
         .borrow_mut()
@@ -6811,19 +6839,8 @@ fn sidebar_entry_lines(
                 working_since,
                 monitoring_since,
                 ..
-            } => sidebar_active_row_lines(
-                row,
-                SidebarLocation {
-                    workspace: workspace
-                        .map(|path| state.workspace_name(&row.reference.origin, path))
-                        .unwrap_or_default(),
-                    remote_glyph: row
-                        .reference
-                        .origin
-                        .remote_name()
-                        .map_or(shaman_icons::MONITOR, |remote| remote_glyph(state, remote)),
-                },
-                sidebar_words::active_slot(
+            } => {
+                let slot = sidebar_words::active_slot(
                     row.standing,
                     sidebar_words::Liveness {
                         working_since,
@@ -6832,14 +6849,60 @@ fn sidebar_entry_lines(
                     updated_at,
                     now,
                 )
-                .to_string(),
-                width,
-                driving,
-                theme,
-                state.settings().appearance.show_icons,
-            )
-            .to_vec(),
+                .to_string();
+                let show_icons = state.settings().appearance.show_icons;
+                let default_lines = sidebar_active_row_lines(
+                    row,
+                    SidebarLocation {
+                        workspace: workspace
+                            .map(|path| state.workspace_name(&row.reference.origin, path))
+                            .unwrap_or_default(),
+                        remote_glyph: row
+                            .reference
+                            .origin
+                            .remote_name()
+                            .map_or(shaman_icons::MONITOR, |remote| remote_glyph(state, remote)),
+                    },
+                    slot.clone(),
+                    width,
+                    driving,
+                    theme,
+                    show_icons,
+                );
+                if let Some(ref proto_rc) = state.pr_proto {
+                    let highlight = sidebar_row_style(row, driving, theme);
+                    let checkout = sidebar_checkout_label(row.shelf, width, show_icons);
+                    super::pr_prototype::hooks::decorate_sidebar_active_row(
+                        &proto_rc.borrow(),
+                        row.reference.session_id,
+                        default_lines,
+                        row.title,
+                        &checkout,
+                        &slot,
+                        width,
+                        highlight,
+                        theme,
+                    )
+                } else {
+                    default_lines.to_vec()
+                }
+            }
             SidebarShelf::Settled { ended_at } => {
+                if let Some(ref proto_rc) = state.pr_proto {
+                    let highlight = sidebar_row_style(row, driving, theme);
+                    let slot = sidebar_words::compact_age(ended_at, now).to_string();
+                    if let Some(decorated) = super::pr_prototype::hooks::decorate_sidebar_settled_row(
+                        &proto_rc.borrow(),
+                        row.reference.session_id,
+                        row.title,
+                        &slot,
+                        width,
+                        highlight,
+                        theme,
+                    ) {
+                        return vec![decorated];
+                    }
+                }
                 vec![sidebar_settled_row_line(
                     row, ended_at, width, now, driving, theme,
                 )]
@@ -7639,6 +7702,14 @@ fn render_landing(
         row = row.saturating_add(1);
     }
     let composer_area = Rect::new(panel.x, row, panel.width, composer_height);
+    if let Some(ref proto_rc) = state.pr_proto {
+        super::pr_prototype::hooks::render_landing_pr_pill(
+            frame,
+            &mut proto_rc.borrow_mut(),
+            composer_area,
+            theme,
+        );
+    }
     let cursor = Some(render_composer(
         frame,
         composer_area,
@@ -8142,9 +8213,14 @@ fn render_session_surface(
     } else {
         (queued_prompts.len() as u16).min(3).saturating_add(2)
     };
+    let pr_dock_height = state
+        .pr_proto
+        .as_ref()
+        .map_or(0, |rc| super::pr_prototype::hooks::variant_c_dock_height(&rc.borrow(), area.height));
+    let composer_top_total = composer_top.height().saturating_add(pr_dock_height);
     let core_height = u16::from(show_header)
         .saturating_add(desired_composer_height)
-        .saturating_add(composer_top.height())
+        .saturating_add(composer_top_total)
         .saturating_add(footer_height)
         .saturating_add(TRANSCRIPT_BOTTOM_MARGIN)
         .saturating_add(1);
@@ -8156,7 +8232,7 @@ fn render_session_surface(
     };
     let reserved_height = u16::from(show_header)
         .saturating_add(pending_height)
-        .saturating_add(composer_top.height())
+        .saturating_add(composer_top_total)
         .saturating_add(footer_height)
         .saturating_add(TRANSCRIPT_BOTTOM_MARGIN)
         .saturating_add(1);
@@ -8168,7 +8244,7 @@ fn render_session_surface(
         u16::from(show_header),
         pending_height,
         0,
-        composer_top.height(),
+        composer_top_total,
         composer_height,
         footer_height,
     );
@@ -8178,7 +8254,7 @@ fn render_session_surface(
         u16::from(show_header),
         pending_height,
         1,
-        composer_top.height(),
+        composer_top_total,
         composer_height,
         footer_height,
     );
@@ -8237,7 +8313,7 @@ fn render_session_surface(
         u16::from(show_header),
         pending_height,
         latest_height,
-        composer_top.height(),
+        composer_top_total,
         composer_height,
         footer_height,
     );
@@ -8412,7 +8488,30 @@ fn render_session_surface(
             latest_area,
         );
     }
-    render_slot(frame, composer_top_area, composer_top, theme);
+    let top_slot_h = composer_top.height().min(composer_top_area.height);
+    let real_top_area = Rect::new(
+        composer_top_area.x,
+        composer_top_area.y,
+        composer_top_area.width,
+        top_slot_h,
+    );
+    render_slot(frame, real_top_area, composer_top, theme);
+    if pr_dock_height > 0 && composer_top_area.height > top_slot_h {
+        let dock_area = Rect::new(
+            composer_top_area.x,
+            composer_top_area.y.saturating_add(top_slot_h),
+            composer_top_area.width,
+            composer_top_area.height.saturating_sub(top_slot_h),
+        );
+        if let Some(ref proto_rc) = state.pr_proto {
+            super::pr_prototype::hooks::render_variant_c_dock(
+                frame,
+                &mut proto_rc.borrow_mut(),
+                dock_area,
+                theme,
+            );
+        }
+    }
     state.composer_top_drawn.set(Some(session_id));
     let cursor = if subagent_view {
         frame.render_widget(
@@ -8720,31 +8819,74 @@ fn render_session_header(
     let side_width = (width / 3).max(centered_side);
     let (orientation, orientation_presses) = fit_execution_readings(orientation, side_width);
     record_readings(state, area.y, area.x, orientation_presses);
-    // The branch its Worktree stands on, across from the Workspace: the model
-    // names none where there is no branch to name.
+    // THROWAWAY PROTOTYPE (#1063): Variant A trailing PR/Git cluster & Variant B Aside-hidden fallback.
+    let (proto_parts, proto_w) = state.pr_proto.as_ref().map_or_else(
+        || (Vec::new(), 0usize),
+        |rc| {
+            super::pr_prototype::hooks::header_cluster_parts(
+                &rc.borrow(),
+                width,
+                state.aside.column().is_on_screen(),
+                theme,
+            )
+        },
+    );
+    let branch_budget = if proto_w > 0 {
+        // Reserve room for the PR/Git cluster beside Checkout State, shrinking branch cleanly first.
+        let right_max = (width / 2).max(side_width);
+        right_max.saturating_sub(proto_w + 2)
+    } else {
+        side_width
+    };
     let branch = header
         .checkout
-        .filter(|_| detail.shows_secondary())
-        .map(|reading| reading.context_cut_to(show_icons, side_width))
+        .filter(|_| detail.shows_secondary() && branch_budget >= 6)
+        .map(|reading| reading.context_cut_to(show_icons, branch_budget))
         .unwrap_or_default();
+    let right_sep_w = if !branch.is_empty() && proto_w > 0 { 2 } else { 0 };
+    let total_right_w = branch.width() + right_sep_w + proto_w;
     // The Title has all the sides leave it, and gives up the center before it
     // gives up any of its text.
-    let side_reach = |side: &str| match side.width() {
+    let side_reach = |side_w: usize| match side_w {
         0 => 0,
         drawn_width => drawn_width + SESSION_HEADER_TITLE_GAP,
     };
-    let title_start = side_reach(&orientation);
-    let title_room = width.saturating_sub(title_start + side_reach(&branch));
+    let title_start = side_reach(orientation.width());
+    let title_room = width.saturating_sub(title_start + side_reach(total_right_w));
     let title = truncate_to_width(title, title_room.saturating_sub(icon_width));
-    let spacing = " ".repeat(width.saturating_sub(orientation.width() + branch.width()));
-    frame.render_widget(
-        Paragraph::new(Line::from(vec![
-            Span::styled(orientation, theme.text.subdued),
-            Span::raw(spacing),
-            Span::styled(branch, theme.text.subdued),
-        ])),
-        area,
-    );
+    let spacing = " ".repeat(width.saturating_sub(orientation.width() + total_right_w));
+    let mut header_spans = vec![
+        Span::styled(orientation.clone(), theme.text.subdued),
+        Span::raw(spacing),
+    ];
+    let mut rx = area.x + (orientation.width() + width.saturating_sub(orientation.width() + total_right_w)) as u16;
+    if !branch.is_empty() {
+        let bw = branch.width() as u16;
+        if let Some(ref proto_rc) = state.pr_proto {
+            proto_rc.borrow_mut().record_hit(
+                Rect::new(rx, area.y, bw, 1),
+                super::pr_prototype::state::ClickAction::OpenWorktreeSelector,
+            );
+        }
+        rx = rx.saturating_add(bw);
+        header_spans.push(Span::styled(branch, theme.text.subdued));
+    }
+    if right_sep_w > 0 {
+        rx = rx.saturating_add(2);
+        header_spans.push(Span::styled("  ", theme.text.subdued));
+    }
+    if !proto_parts.is_empty() {
+        let mut proto_mut = state.pr_proto.as_ref().map(|rc| rc.borrow_mut());
+        for (text, style, action) in proto_parts {
+            let tw = text.width() as u16;
+            if let (Some(act), Some(p)) = (action, proto_mut.as_deref_mut()) {
+                p.record_hit(Rect::new(rx, area.y, tw.min(area.right().saturating_sub(rx)), 1), act);
+            }
+            rx = rx.saturating_add(tw);
+            header_spans.push(Span::styled(text, style));
+        }
+    }
+    frame.render_widget(Paragraph::new(Line::from(header_spans)), area);
     if !title.is_empty() {
         let drawn_width = icon_width + title.width();
         let title_offset = (width.saturating_sub(drawn_width) / 2).clamp(

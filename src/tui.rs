@@ -39,6 +39,7 @@ mod notice;
 mod onboarding;
 mod pair_back;
 mod pointer_targets;
+pub mod pr_prototype;
 mod provider_icons;
 mod provider_management;
 mod questionnaire;

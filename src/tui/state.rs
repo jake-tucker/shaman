@@ -120,7 +120,6 @@ use super::{
         RelayOverlay, RelayRequest, RelaySurface,
     },
     rename_dialog::{RenameDialog, RenamePress},
-    render::render_with_slots,
     selection::{
         SelectionCell, SelectionFrame, SelectionGranularity, SelectionSurface, TextSelection,
     },
@@ -504,6 +503,8 @@ pub struct TuiState {
     pub(super) text_selection: Cell<Option<TextSelection>>,
     pub(super) selection_frames: RefCell<Vec<SelectionFrame>>,
     pub(super) selection_overlay_area: Cell<Option<ratatui::layout::Rect>>,
+    /// THROWAWAY PROTOTYPE (#1063) hook: `None` in real Shaman, populated only by `prototype-pr`.
+    pub(super) pr_proto: Option<std::rc::Rc<RefCell<super::pr_prototype::state::ProtoState>>>,
     pub(super) worktree_picker: WorktreePickerView,
     initial_context_resolved: bool,
     workspace_resolution_sequence: u64,
@@ -753,6 +754,7 @@ impl TuiState {
             text_selection: Cell::new(None),
             selection_frames: RefCell::new(Vec::new()),
             selection_overlay_area: Cell::new(None),
+            pr_proto: None,
             worktree_picker: Default::default(),
             initial_context_resolved: false,
             workspace_resolution_sequence: 0,
@@ -13011,8 +13013,15 @@ impl Application {
     }
 
     pub fn render(&self, frame: &mut Frame<'_>) {
-        render_with_slots(
+        self.render_in_area(frame, frame.area());
+    }
+
+    /// THROWAWAY PROTOTYPE (#1063): renders the real Application into a sub-rect (leaving room for
+    /// the floating prototype switcher bar and optional narrow-width simulator).
+    pub(super) fn render_in_area(&self, frame: &mut Frame<'_>, area: ratatui::layout::Rect) {
+        super::render::render_with_slots_in_area(
             frame,
+            area,
             &self.state,
             &self.slots,
             &self.theme,
@@ -13024,6 +13033,69 @@ impl Application {
                 && !self.state.reconnect_overlay_visible()
                 && self.state.active_selection_overlay_area().is_none(),
         );
+    }
+
+    pub(super) fn set_pr_proto(
+        &mut self,
+        proto: std::rc::Rc<RefCell<super::pr_prototype::state::ProtoState>>,
+    ) {
+        self.state.pr_proto = Some(proto);
+    }
+
+    pub(super) fn theme(&self) -> &Theme {
+        &self.theme
+    }
+
+    pub(super) fn set_theme_direct(&mut self, theme: Theme) {
+        self.theme = theme;
+    }
+
+    pub(super) fn aside_is_on_screen(&self) -> bool {
+        self.state.aside.column().is_on_screen()
+    }
+
+    pub(super) fn aside_has_focus(&self) -> bool {
+        self.state.aside_owns_input()
+    }
+
+    pub(super) fn sidebar_has_focus(&self) -> bool {
+        self.state.sidebar_owns_input()
+    }
+
+    pub(super) fn is_on_landing(&self) -> bool {
+        self.state.model.open().projection().is_none()
+            && self.state.model.open().route().is_none()
+            && self.state.model.provisional().is_none()
+    }
+
+    pub(super) fn active_composer_text(&self) -> String {
+        let key = match self.state.model.open().reference() {
+            Some(reference) => DraftKey::Session(reference.clone()),
+            None => DraftKey::Landing,
+        };
+        self.state.composers().text(key).to_owned()
+    }
+
+    pub(super) fn clear_active_composer(&mut self) {
+        self.state.model.clear_composer_line();
+        self.state.sync_composer_completion();
+    }
+
+    pub(super) fn replace_sidebar_sessions_for_prototype(
+        &mut self,
+        sessions: Vec<SessionListItem>,
+    ) {
+        self.state.model.sidebar_mut().ask_for_sessions();
+        let requests = self.state.model.sidebar_mut().take_listing_requests();
+        let open = self.state.sidebar_highlight();
+        for request in requests {
+            self.state.sidebar.load(
+                self.state.model.sidebar_mut(),
+                &request,
+                sessions.clone(),
+                open.as_ref(),
+            );
+        }
     }
 
     /// Draws the composer's caret over a frame [`Self::render`] has drawn,

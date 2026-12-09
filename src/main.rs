@@ -136,6 +136,16 @@ enum CliCommand {
     /// Stdin-only internal helper redeeming a Windows WSL-only Invite for pair-back (ADR-0008).
     #[command(name = wsl_helpers::WSL_REDEEM_COMMAND, hide = true)]
     WslRedeem,
+    /// THROWAWAY PROTOTYPE (#1063): interactive 3-variant TUI Session PR workflows & watches UX.
+    #[command(name = "prototype-pr", hide = true)]
+    PrototypePr {
+        /// Starting variant (A, B, or C).
+        #[arg(long, short = 'v')]
+        variant: Option<char>,
+        /// Starting Sidebar row density (detailed, balanced, compact).
+        #[arg(long, short = 'd')]
+        density: Option<String>,
+    },
 }
 
 #[derive(Debug, Subcommand)]
@@ -203,6 +213,10 @@ async fn main() -> Result<ExitCode> {
         }
         Some(CliCommand::WslRedeem) => {
             return Ok(wsl_helpers::run_wsl_redeem(default_client_config()?).await);
+        }
+        Some(CliCommand::PrototypePr { variant, density }) => {
+            tui::pr_prototype::run(variant, density.as_deref())?;
+            return Ok(ExitCode::SUCCESS);
         }
         Some(CliCommand::ApplyUpdate { handoff }) => {
             return Ok(shaman::updater::run_from_handoff(&handoff).await);
