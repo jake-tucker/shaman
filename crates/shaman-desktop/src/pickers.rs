@@ -166,7 +166,7 @@ pub(super) fn dialog(frame: DialogFrame<'_>, kit: &Kit, layer: &mut Vec<El>) {
         close_button
             .help(tooltip_with_chord("Close", &esc_hint))
             .shortcut_hint(esc_hint)
-            .on_press_tx(frame.dismiss)
+            .on_press(frame.dismiss)
     };
 
     let header = row()

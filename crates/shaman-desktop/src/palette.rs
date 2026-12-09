@@ -122,7 +122,7 @@ pub(crate) fn band_button(window: &Window, kit: &Kit) -> El {
         .control_size(ControlSize::Regular)
         .expanded(window.model.command_palette().is_open())
         .label(PALETTE_BUTTON_LABEL)
-        .on_press_tx(Window::toggle_palette)
+        .on_press(Window::toggle_palette)
         .build(kit)
         .key(PALETTE_BUTTON_KEY)
         .preserve_focus_on_press(true);
@@ -416,7 +416,7 @@ fn command_row(
         item.on_press(|_: &mut Window| {})
     } else {
         item.cursor(Cursor::Pointer)
-            .on_press_tx(move |window: &mut Window, tx: &mut Tx| {
+            .on_press(move |window: &mut Window, tx: &mut Tx| {
                 window.activate_palette_command(id, tx);
             })
     }

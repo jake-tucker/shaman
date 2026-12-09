@@ -113,7 +113,7 @@ pub(crate) fn view(window: &Window, kit: &Kit, layer: &mut Vec<El>) {
         close_button
             .help(tooltip_with_chord("Close", &esc_hint))
             .shortcut_hint(esc_hint.clone())
-            .on_press_tx(Window::cancel_provider_removal)
+            .on_press(Window::cancel_provider_removal)
     };
 
     let header = row()
@@ -183,7 +183,7 @@ pub(crate) fn view(window: &Window, kit: &Kit, layer: &mut Vec<El>) {
         .control_size(ControlSize::Regular)
         .disabled(removing)
         .label_with(button_label_with_key("Cancel", esc_hint))
-        .on_press_tx(Window::cancel_provider_removal)
+        .on_press(Window::cancel_provider_removal)
         .build(kit)
         .key(CANCEL_KEY)
         .autofocus()

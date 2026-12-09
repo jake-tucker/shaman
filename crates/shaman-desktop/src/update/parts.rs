@@ -215,7 +215,7 @@ fn notes_foot(foot: NotesFoot, kit: &Kit) -> El {
         .cursor(Cursor::Pointer);
     match foot {
         NotesFoot::Sheet => link.on_press(Window::open_update_sheet),
-        NotesFoot::GitHub => link.on_press_tx(Window::open_update_release_page),
+        NotesFoot::GitHub => link.on_press(Window::open_update_release_page),
     }
 }
 
@@ -315,7 +315,7 @@ pub(crate) fn manual_guidance(guidance: &ManualGuidance, copied: bool, kit: &Kit
                     .child(rune::icon(&COPY_ICON, 12.0).color(ink))
                     .child(text(words).font(font).color(ink))
             })
-            .on_press_tx(Window::copy_update_command)
+            .on_press(Window::copy_update_command)
             .build(kit)
             .key("update-manual-copy");
         card = card.child(

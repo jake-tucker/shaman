@@ -718,7 +718,7 @@ fn remove_button(words: String, subject: ProvidersSubject, key: String, kit: &Ki
         .variant(IconButtonVariant::GhostMuted)
         .control_size(ControlSize::Small)
         .label(words)
-        .on_press_tx(runs_on(SemanticCommandId::ManualFormRemoveRow, subject))
+        .on_press(runs_on(SemanticCommandId::ManualFormRemoveRow, subject))
         .build(kit)
         .key(key)
 }
@@ -729,7 +729,7 @@ fn arguments(form: &ManualForm, kit: &Kit) -> El {
     let add = Button::new("+ Add argument")
         .variant(ButtonVariant::Ghost)
         .control_size(ControlSize::Small)
-        .on_press_tx(|window: &mut Window, tx: &mut Tx| {
+        .on_press(|window: &mut Window, tx: &mut Tx| {
             if let Some(form) = window.manual_form_mut() {
                 form.args.push(TextEdit::default());
                 let row = form.args.len() - 1;
@@ -806,7 +806,7 @@ fn environment(form: &ManualForm, narrow: bool, kit: &Kit) -> El {
             })
             .variant(ButtonVariant::Ghost)
             .control_size(ControlSize::Small)
-            .on_press_tx(runs(SemanticCommandId::ManualFormRevealToggle))
+            .on_press(runs(SemanticCommandId::ManualFormRevealToggle))
             .build(kit)
             .key(REVEAL_ALL_KEY),
         );
@@ -815,7 +815,7 @@ fn environment(form: &ManualForm, narrow: bool, kit: &Kit) -> El {
         Button::new("+ Add variable")
             .variant(ButtonVariant::Ghost)
             .control_size(ControlSize::Small)
-            .on_press_tx(|window: &mut Window, tx: &mut Tx| {
+            .on_press(|window: &mut Window, tx: &mut Tx| {
                 if let Some(form) = window.manual_form_mut() {
                     form.env.push(VariableRow::new("", ""));
                     let row = form.env.len() - 1;
@@ -864,7 +864,7 @@ fn environment(form: &ManualForm, narrow: bool, kit: &Kit) -> El {
         } else {
             format!("Reveal value {}", index + 1)
         })
-        .on_press_tx(runs_on(
+        .on_press(runs_on(
             SemanticCommandId::ManualFormRevealToggle,
             ProvidersSubject::Variable(index),
         ))
@@ -936,7 +936,7 @@ fn form_footer(form: &ManualForm, kit: &Kit) -> El {
         })
         .variant(ButtonVariant::Contrast)
         .control_size(ControlSize::Regular)
-        .on_press_tx(runs(SemanticCommandId::ManualFormSave))
+        .on_press(runs(SemanticCommandId::ManualFormSave))
         .build(kit)
     };
     row()
@@ -951,7 +951,7 @@ fn form_footer(form: &ManualForm, kit: &Kit) -> El {
             Button::new("Cancel")
                 .variant(ButtonVariant::Outline)
                 .control_size(ControlSize::Regular)
-                .on_press_tx(runs(SemanticCommandId::ManualFormCancel))
+                .on_press(runs(SemanticCommandId::ManualFormCancel))
                 .build(kit)
                 .key(CANCEL_KEY),
         )

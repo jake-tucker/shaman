@@ -1583,7 +1583,7 @@ fn list_row(
                 }
             }
         })
-        .on_press_tx(move |window: &mut Window, tx: &mut Tx| {
+        .on_press(move |window: &mut Window, tx: &mut Tx| {
             window.select_provider(id.clone(), tx, false);
         })
         .child(icons::glyph(
@@ -1629,7 +1629,7 @@ fn list_actions(kit: &Kit, narrow: bool, height: f32) -> El {
             Button::new(BROWSE_REGISTRY)
                 .variant(ButtonVariant::Outline)
                 .control_size(ControlSize::Small)
-                .on_press_tx(runs(SemanticCommandId::SettingsProvidersBrowseRegistry))
+                .on_press(runs(SemanticCommandId::SettingsProvidersBrowseRegistry))
                 .build(kit)
                 .key(BROWSE_KEY)
                 .grid_cell(0)
@@ -1639,7 +1639,7 @@ fn list_actions(kit: &Kit, narrow: bool, height: f32) -> El {
             Button::new(ADD_MANUAL)
                 .variant(ButtonVariant::Ghost)
                 .control_size(ControlSize::Small)
-                .on_press_tx(runs(SemanticCommandId::SettingsProvidersAddManual))
+                .on_press(runs(SemanticCommandId::SettingsProvidersAddManual))
                 .build(kit)
                 .key(ADD_MANUAL_KEY)
                 .grid_cell(1)
@@ -1680,7 +1680,7 @@ fn provider_info_button(config_key: String, label: String, info_open: bool, kit:
         .cursor(Cursor::Pointer)
         .hover_fill(c.hover)
         .help("Show setting details")
-        .on_background_press_tx(move |window: &mut Window, tx: &mut Tx| {
+        .on_background_press(move |window: &mut Window, tx: &mut Tx| {
             let _ = window.run_settings_row_command(
                 SemanticCommandId::SettingsRowDetailsToggle,
                 &toggle_key,
@@ -1956,7 +1956,7 @@ fn identity(
             Button::new("Reset")
                 .variant(ButtonVariant::Ghost)
                 .control_size(ControlSize::Small)
-                .on_press_tx(runs(SemanticCommandId::SettingsReset))
+                .on_press(runs(SemanticCommandId::SettingsReset))
                 .build(kit)
                 .key(enable_reset_key(&entry.id)),
         );
@@ -2100,7 +2100,7 @@ fn update_callout(window: &Window, entry: &ProviderInventoryEntry, kit: &Kit) ->
         Button::new(format!("Update to v{next}"))
             .variant(ButtonVariant::Contrast)
             .control_size(ControlSize::Small)
-            .on_press_tx(runs(SemanticCommandId::SettingsProviderUpdate))
+            .on_press(runs(SemanticCommandId::SettingsProviderUpdate))
             .build(kit)
     };
     Some(
@@ -2199,7 +2199,7 @@ pub(crate) fn confirm_box(question: ConfirmBox, kit: &Kit) -> El {
                 Button::new("Cancel")
                     .variant(ButtonVariant::Outline)
                     .control_size(ControlSize::Small)
-                    .on_press_tx(runs(question.cancel.1))
+                    .on_press(runs(question.cancel.1))
                     .build(kit)
                     .key(question.cancel.0),
             )
@@ -2207,7 +2207,7 @@ pub(crate) fn confirm_box(question: ConfirmBox, kit: &Kit) -> El {
                 Button::new(question.action)
                     .variant(ButtonVariant::Danger)
                     .control_size(ControlSize::Small)
-                    .on_press_tx(runs(question.confirm.1))
+                    .on_press(runs(question.confirm.1))
                     .build(kit)
                     .key(question.confirm.0),
             ),
@@ -2254,7 +2254,7 @@ fn availability_card(window: &Window, entry: &ProviderInventoryEntry, kit: &Kit)
             Button::new("Re-check")
                 .variant(ButtonVariant::Ghost)
                 .control_size(ControlSize::Mini)
-                .on_press_tx(runs(SemanticCommandId::SettingsProvidersRecheck))
+                .on_press(runs(SemanticCommandId::SettingsProvidersRecheck))
                 .build(kit)
                 .key(RECHECK_KEY),
         );
@@ -2781,7 +2781,7 @@ fn lifecycle_actions(entry: &ProviderInventoryEntry, kit: &Kit) -> Option<El> {
             Button::new(provider_management::EDIT_DEFINITION)
                 .variant(ButtonVariant::Outline)
                 .control_size(ControlSize::Small)
-                .on_press_tx(move |window: &mut Window, tx: &mut Tx| {
+                .on_press(move |window: &mut Window, tx: &mut Tx| {
                     window.open_manual_form(Some(provider.clone()), tx);
                 })
                 .build(kit)
@@ -2794,7 +2794,7 @@ fn lifecycle_actions(entry: &ProviderInventoryEntry, kit: &Kit) -> Option<El> {
         Button::new(format!("{}…", removal.kind.action()))
             .variant(ButtonVariant::Danger)
             .control_size(ControlSize::Small)
-            .on_press_tx(move |window: &mut Window, tx: &mut Tx| {
+            .on_press(move |window: &mut Window, tx: &mut Tx| {
                 window.open_provider_removal(provider.clone(), name.clone(), removal.clone(), tx);
             })
             .build(kit)
@@ -2845,7 +2845,7 @@ pub(crate) fn footer(window: &Window, kit: &Kit) -> El {
             .variant(ButtonVariant::Ghost)
             .control_size(ControlSize::Small)
             .disabled(view.checking_updates.is_some())
-            .on_press_tx(runs(SemanticCommandId::SettingsProvidersCheckUpdates))
+            .on_press(runs(SemanticCommandId::SettingsProvidersCheckUpdates))
             .build(kit)
             .key(CHECK_UPDATES_KEY),
         )
@@ -2858,7 +2858,7 @@ pub(crate) fn footer(window: &Window, kit: &Kit) -> El {
             .variant(ButtonVariant::Ghost)
             .control_size(ControlSize::Small)
             .disabled(view.rechecking.is_some())
-            .on_press_tx(runs(SemanticCommandId::SettingsProvidersRecheck))
+            .on_press(runs(SemanticCommandId::SettingsProvidersRecheck))
             .build(kit)
             .key(RECHECK_ALL_KEY),
         )
@@ -2880,7 +2880,7 @@ pub(crate) fn breadcrumb(window: &Window, kit: &Kit, close: El) -> El {
             Button::new("← Providers")
                 .variant(ButtonVariant::Ghost)
                 .control_size(ControlSize::Small)
-                .on_press_tx(runs(SemanticCommandId::SettingsProviderLeave))
+                .on_press(runs(SemanticCommandId::SettingsProviderLeave))
                 .build(kit)
                 .key(super::SETTINGS_BACK_KEY),
         )

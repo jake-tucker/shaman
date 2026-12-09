@@ -334,7 +334,7 @@ pub(crate) fn agent_message_view(
                         .role("image")
                         .label(label)
                         .cursor(Cursor::ZoomIn)
-                        .on_press_tx(move |window: &mut Window, tx: &mut Tx| {
+                        .on_press(move |window: &mut Window, tx: &mut Tx| {
                             window.open_viewer(source.clone(), tx);
                         });
                 }
@@ -465,11 +465,11 @@ fn drawn_tile(
                 .role("image")
                 .label(tile.name.clone());
             if let Some(source) = tile.source.clone() {
-                el = el.cursor(Cursor::ZoomIn).on_press_tx(
-                    move |window: &mut Window, tx: &mut Tx| {
+                el = el
+                    .cursor(Cursor::ZoomIn)
+                    .on_press(move |window: &mut Window, tx: &mut Tx| {
                         window.open_viewer(source.clone(), tx);
-                    },
-                );
+                    });
             }
             el
         }
@@ -511,7 +511,7 @@ fn drawn_tile(
                 .label(tile.name.clone())
                 .child(Spinner::new().size(16.0).color(kit.c.icon_muted).build(kit));
             if let Some(source) = tile.source.clone() {
-                frame = frame.cursor(Cursor::ZoomIn).on_press_tx(
+                frame = frame.cursor(Cursor::ZoomIn).on_press(
                     move |window: &mut Window, tx: &mut Tx| {
                         window.open_viewer(source.clone(), tx);
                     },
@@ -545,7 +545,7 @@ pub(crate) fn loading_inline_frame(
         .role("image")
         .label(label)
         .cursor(Cursor::ZoomIn)
-        .on_press_tx(move |window: &mut Window, tx: &mut Tx| {
+        .on_press(move |window: &mut Window, tx: &mut Tx| {
             window.open_viewer(source.clone(), tx);
         })
         .child(Spinner::new().size(16.0).color(kit.c.icon_muted).build(kit))

@@ -156,7 +156,8 @@ fn a_turn_fold_is_one_row_that_glides_open_and_shut_on_a_spring_of_its_own() {
     let (_, open) = heights(&rt, &fold);
     assert!(open > shut + 20.0, "{shut} then {open}");
 
-    // It glides: partway at a twentieth of a second, there by its spring's 0.16 seconds and still after.
+    // It glides: partway at a twentieth of a second, within a point of there by its spring's 0.16 seconds, and at rest
+    // there soon after.
     rt.frame(0.05);
     let (partway, _) = heights(&rt, &fold);
     assert!(
@@ -167,7 +168,7 @@ fn a_turn_fold_is_one_row_that_glides_open_and_shut_on_a_spring_of_its_own() {
     let (there, _) = heights(&rt, &fold);
     assert!((there - open).abs() <= 1.0, "{there} at 0.18s, not {open}");
     rt.frame(0.25);
-    assert_eq!(heights(&rt, &fold).0, there, "and rests");
+    assert_eq!(heights(&rt, &fold).0, open, "and rests open");
 
     // Its Group opens in place onto its members, each found by its key and saying what it is, and shut: each opens in
     // place by its line.

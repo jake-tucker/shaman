@@ -307,7 +307,7 @@ pub(crate) fn view(window: &Window, kit: &Kit) -> El {
             Button::new(action.label())
                 .variant(ButtonVariant::Ghost)
                 .control_size(ControlSize::Small)
-                .on_press_tx(Window::trigger_notice_action)
+                .on_press(Window::trigger_notice_action)
                 .build(kit)
                 .key("notice-strip-action"),
         );

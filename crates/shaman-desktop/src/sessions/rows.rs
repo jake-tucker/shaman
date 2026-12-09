@@ -641,7 +641,7 @@ pub(super) fn unreachable(window: &Window, outlook: &Outlook, kit: &Kit) -> El {
             .role("button")
             .label(format!("{COPY_LOGIN_COMMAND} for {remote}"))
             .preserve_focus_on_press(true)
-            .on_press_tx(move |window: &mut Window, tx: &mut Tx| {
+            .on_press(move |window: &mut Window, tx: &mut Tx| {
                 window.copy_relay_login_command(tx, &copy_btn_relay);
             });
         let content = col().grow(1.0).min_w(0.0).gap(2.0).child(name_line).child(
@@ -675,7 +675,7 @@ pub(super) fn unreachable(window: &Window, outlook: &Outlook, kit: &Kit) -> El {
             .role("button")
             .label(format!("{remote}, unreachable, {LOGIN_NEEDED}"))
             .preserve_focus_on_press(true)
-            .on_press_tx(move |window: &mut Window, tx: &mut Tx| {
+            .on_press(move |window: &mut Window, tx: &mut Tx| {
                 window.copy_relay_login_command(tx, &copy_row_relay);
             })
             .on_secondary_press(
@@ -832,7 +832,7 @@ fn pressed(said: &Said, built: El, kit: &Kit) -> El {
         .role("button")
         .focus_selected(said.keyboard_highlighted)
         .on_hover_change(track_hover)
-        .on_press_tx(move |window: &mut Window, tx| {
+        .on_press(move |window: &mut Window, tx: &mut Tx| {
             window.panes.sidebar.end_peek();
             window.sidebar.search.focused = false;
             window.open_session(opens.clone());

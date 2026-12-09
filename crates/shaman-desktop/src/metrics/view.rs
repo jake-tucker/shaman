@@ -6,7 +6,7 @@
 //!   heatmap hour, or the default Period Summary KPIs + Cache savings + interactive Share donut
 //!   (`Breakdown | Role`) + Token mix.
 
-use rune::{Color, Cursor, El, ScrollSpec, TextStyle, col, el, row, text};
+use rune::{Color, Cursor, El, ScrollSpec, TextStyle, Tx, col, el, row, text};
 use rune_kit::{
     Button, ButtonVariant, ControlSize, IconButton, IconButtonVariant, Kit, SegmentedControl,
     Spinner,
@@ -171,7 +171,7 @@ pub(crate) fn view_main(window: &Window, styles: &Styles) -> El {
                     Button::new("Done")
                         .variant(ButtonVariant::Outline)
                         .control_size(ControlSize::Small)
-                        .on_press_tx(Window::close_metrics)
+                        .on_press(Window::close_metrics)
                         .build(kit)
                         .key("metrics-done")
                         .help("Close metrics (Esc)"),
@@ -636,7 +636,7 @@ fn spending_report_view(
                 .label(format!("Open session {title_text}"))
                 .cursor(Cursor::Pointer)
                 .help("Open session")
-                .on_press_tx(move |w: &mut Window, tx| w.open_metrics_session(sid, tx)),
+                .on_press(move |w: &mut Window, tx: &mut Tx| w.open_metrics_session(sid, tx)),
             );
         }
         stack = stack.child(ledger);

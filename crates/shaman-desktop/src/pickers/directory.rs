@@ -237,7 +237,7 @@ pub(super) fn view(window: &Window, kit: &Kit, layer: &mut Vec<El>) {
                     .on_press(move |window: &mut Window| {
                         window.directory_browser_press_row(press_key.clone());
                     })
-                    .on_double_press_tx(move |window: &mut Window, tx: &mut Tx| {
+                    .on_double_press(move |window: &mut Window, tx: &mut Tx| {
                         window.directory_browser_double_press_row(double_key.clone(), tx);
                     })
                     .child(icon(chevron, 11.0).color(c.icon_muted))
@@ -377,7 +377,7 @@ pub(super) fn view(window: &Window, kit: &Kit, layer: &mut Vec<El>) {
                 .variant(ButtonVariant::Outline)
                 .control_size(ControlSize::Small)
                 .label_with(button_label_with_key("Cancel", esc_hint))
-                .on_press_tx(Window::escape_directory_browser)
+                .on_press(Window::escape_directory_browser)
                 .build(kit)
                 .key("directory-browser-cancel"),
         )
@@ -387,7 +387,7 @@ pub(super) fn view(window: &Window, kit: &Kit, layer: &mut Vec<El>) {
                 .control_size(ControlSize::Small)
                 .disabled(!choose_enabled || unreachable)
                 .label_with(button_label_with_key(choose_label, enter_hint))
-                .on_press_tx(Window::directory_browser_choose_focused)
+                .on_press(Window::directory_browser_choose_focused)
                 .build(kit)
                 .key("directory-browser-choose"),
         );

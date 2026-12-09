@@ -537,7 +537,7 @@ fn keyed(main: Option<&str>, key: &'static str, button: El) -> El {
 }
 
 fn quit(kit: &Kit) -> El {
-    Button::new("Quit").on_press_tx(Window::quit).build(kit)
+    Button::new("Quit").on_press(Window::quit).build(kit)
 }
 
 /// What a window laid out for `platform` says where the app runs from a path that does not last, `why`. A disk image
@@ -636,7 +636,7 @@ fn failure(window: &Window, failed: &StartFailed, main: Option<&str>, kit: &Kit)
     if failed.failure.log.is_some() {
         actions = actions.child(
             Button::new("Show log")
-                .on_press_tx(|w: &mut Window, tx: &mut Tx| {
+                .on_press(|w: &mut Window, tx: &mut Tx| {
                     let Some(log) = w.start_failed().and_then(|f| f.failure.log.clone()) else {
                         return;
                     };
@@ -648,7 +648,7 @@ fn failure(window: &Window, failed: &StartFailed, main: Option<&str>, kit: &Kit)
     }
     actions = actions.child(
         Button::new("Copy details")
-            .on_press_tx(|w: &mut Window, tx: &mut Tx| {
+            .on_press(|w: &mut Window, tx: &mut Tx| {
                 let development = w.development;
                 let Some(details) = w.start_failed().map(|f| details(&f.failure, development))
                 else {

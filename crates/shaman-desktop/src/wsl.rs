@@ -277,7 +277,7 @@ pub(crate) fn view(window: &Window, kit: &Kit, layer: &mut Vec<El>) {
         close_btn
             .help(tooltip_with_chord("Close", &esc_hint))
             .shortcut_hint(esc_hint.clone())
-            .on_press_tx(Window::wsl_handle_close_button)
+            .on_press(Window::wsl_handle_close_button)
     };
     header = header.child(close_btn);
 
@@ -403,7 +403,7 @@ fn command_box(
             Button::new("Copy")
                 .variant(ButtonVariant::Outline)
                 .control_size(ControlSize::Small)
-                .on_press_tx(move |window: &mut Window, tx: &mut Tx| {
+                .on_press(move |window: &mut Window, tx: &mut Tx| {
                     window.wsl_copy_command(tx, copy_cmd.clone(), description);
                 })
                 .build(kit)
@@ -704,7 +704,7 @@ fn distro_card(window: &Window, distro: &WslDistroReading, selected: bool, kit: 
                 Button::new(label)
                     .variant(variant)
                     .control_size(ControlSize::Small)
-                    .on_press_tx(move |window: &mut Window, tx: &mut Tx| {
+                    .on_press(move |window: &mut Window, tx: &mut Tx| {
                         window.wsl_run_distro_action(&distro_name, action, tx);
                     })
                     .build(kit)
@@ -916,7 +916,7 @@ fn consent_view(consent: &WslIdentityConsentView, esc_hint: String, kit: &Kit) -
         .control_size(ControlSize::Regular)
         .disabled(consent.submitting)
         .label_with(button_label_with_key(consent.cancel_label, esc_hint))
-        .on_press_tx(Window::wsl_consent_cancel)
+        .on_press(Window::wsl_consent_cancel)
         .build(kit)
         .key(WSL_CONSENT_CANCEL_KEY)
         .autofocus()
@@ -929,7 +929,7 @@ fn consent_view(consent: &WslIdentityConsentView, esc_hint: String, kit: &Kit) -
         Button::new(consent.allow_label)
             .variant(ButtonVariant::Contrast)
             .control_size(ControlSize::Regular)
-            .on_press_tx(Window::wsl_consent_approve)
+            .on_press(Window::wsl_consent_approve)
             .build(kit)
             .key(WSL_CONSENT_ALLOW_KEY)
             .press_on_return()
@@ -990,7 +990,7 @@ fn confirmation_view(confirm: &WslConfirmationView, esc_hint: String, kit: &Kit)
         .variant(ButtonVariant::Outline)
         .control_size(ControlSize::Regular)
         .label_with(button_label_with_key(confirm.cancel_label, esc_hint))
-        .on_press_tx(Window::wsl_confirmation_cancel)
+        .on_press(Window::wsl_confirmation_cancel)
         .build(kit)
         .key(WSL_CONFIRM_CANCEL_KEY)
         .autofocus()
@@ -1125,7 +1125,7 @@ fn handoff_view(handoff: &WslHandoffReading, kit: &Kit) -> El {
             Button::new(switch_label)
                 .variant(ButtonVariant::Contrast)
                 .control_size(ControlSize::Regular)
-                .on_press_tx(move |window: &mut Window, tx: &mut Tx| {
+                .on_press(move |window: &mut Window, tx: &mut Tx| {
                     window.wsl_switch_outlook(remote_name.clone(), tx);
                 })
                 .build(kit)

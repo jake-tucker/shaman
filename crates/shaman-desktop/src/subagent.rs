@@ -492,7 +492,7 @@ fn picker_row(window: &Window, entry: &SubagentPickerRow, is_selected: bool, kit
             .label(accessible_label.clone())
             .focus_selected(is_selected)
             .preserve_focus_on_press(true)
-            .on_press_tx(move |window: &mut Window, tx: &mut Tx| {
+            .on_press(move |window: &mut Window, tx: &mut Tx| {
                 window.open_from_subagent_picker(open_target.clone(), tx);
             })
             .on_hover_change(move |window: &mut Window, over: bool, _| {

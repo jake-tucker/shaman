@@ -966,7 +966,7 @@ fn bind_candidate_row(item: El, index: usize) -> El {
             tx.live_only();
         }
     })
-    .on_press_tx(move |window: &mut Window, tx: &mut Tx| {
+    .on_press(move |window: &mut Window, tx: &mut Tx| {
         window.composer_completion.select_index(index);
         window.accept_completion(tx);
     })

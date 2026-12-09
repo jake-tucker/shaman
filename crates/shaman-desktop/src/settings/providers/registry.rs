@@ -674,7 +674,7 @@ fn refresh_button(
     .variant(variant)
     .control_size(size)
     .disabled(refreshing)
-    .on_press_tx(runs(SemanticCommandId::RegistryBrowserRefresh))
+    .on_press(runs(SemanticCommandId::RegistryBrowserRefresh))
     .build(kit)
 }
 
@@ -785,7 +785,7 @@ fn list_rows(
                     Button::new("Try again")
                         .variant(ButtonVariant::Outline)
                         .control_size(ControlSize::Small)
-                        .on_press_tx(runs(SemanticCommandId::RegistryBrowserRefresh))
+                        .on_press(runs(SemanticCommandId::RegistryBrowserRefresh))
                         .build(kit)
                         .key(RETRY_KEY),
                 ),
@@ -931,7 +931,7 @@ fn list_row(
                 }
             }
         })
-        .on_press_tx(move |window: &mut Window, tx: &mut Tx| {
+        .on_press(move |window: &mut Window, tx: &mut Tx| {
             window.select_registry_entry(id.clone(), tx, false);
         })
         .child(icons::glyph(
@@ -1124,7 +1124,7 @@ fn detail_content(window: &Window, selected: Option<&RegistryCatalogEntry>, kit:
                                 Button::new("Show in providers")
                                     .variant(ButtonVariant::Outline)
                                     .control_size(ControlSize::Mini)
-                                    .on_press_tx(move |window: &mut Window, tx: &mut Tx| {
+                                    .on_press(move |window: &mut Window, tx: &mut Tx| {
                                         window.show_installed(provider.clone(), tx);
                                     })
                                     .build(kit)
@@ -1191,7 +1191,7 @@ fn channel_row(
                     })
                     .control_size(ControlSize::Small)
                     .disabled(!state.chooses_channel())
-                    .on_press_tx(runs_on(
+                    .on_press(runs_on(
                         SemanticCommandId::RegistryBrowserChannelChoose,
                         ProvidersSubject::Channel(channel),
                     ))
@@ -1238,7 +1238,7 @@ fn primary_action(
                 kind_variant
             })
             .control_size(ControlSize::Regular)
-            .on_press_tx(runs(SemanticCommandId::RegistryBrowserInstall))
+            .on_press(runs(SemanticCommandId::RegistryBrowserInstall))
             .build(kit)
             .key(INSTALL_KEY)
     };

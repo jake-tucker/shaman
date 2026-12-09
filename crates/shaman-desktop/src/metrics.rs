@@ -660,7 +660,7 @@ pub(crate) fn sidebar_button(window: &Window, kit: &Kit) -> El {
         })
         .control_size(ControlSize::Small)
         .label("Show metrics")
-        .on_press_tx(|w: &mut Window, tx| {
+        .on_press(|w: &mut Window, tx: &mut Tx| {
             if w.metrics.is_open() {
                 w.close_metrics(tx);
             } else {

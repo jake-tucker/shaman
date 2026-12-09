@@ -349,7 +349,7 @@ pub(crate) fn view(window: &Window, kit: &Kit) -> El {
                 window.surface_left_from_view(FocusedSurface::Aside);
             }
         })
-        .on_press_tx(|window: &mut Window, tx: &mut Tx| window.focus_aside(tx))
+        .on_press(|window: &mut Window, tx: &mut Tx| window.focus_aside(tx))
         .on_key_preview(handle_key)
         // Registers this list container as owning its keyboard so Tab visits it even with macOS Full Keyboard Access off.
         .on_key(|_: &mut Window, _, _| false);
@@ -1203,7 +1203,7 @@ fn selectable_row(
             .label(label)
             .focus_selected(is_open || is_focused)
             .preserve_focus_on_press(true)
-            .on_press_tx(move |window: &mut Window, tx: &mut Tx| {
+            .on_press(move |window: &mut Window, tx: &mut Tx| {
                 window.open_tree_entry(target.clone());
                 window.focus_main_foot(tx);
             })

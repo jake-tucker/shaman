@@ -189,7 +189,7 @@ pub(crate) fn view(window: &Window, kit: &Kit) -> El {
                 Button::new("Browse ACP registry…")
                     .variant(ButtonVariant::Ghost)
                     .control_size(ControlSize::Regular)
-                    .on_press_tx(Window::onboarding_open_registry)
+                    .on_press(Window::onboarding_open_registry)
                     .build(kit)
                     .key(BROWSE_REGISTRY_KEY),
             ),
@@ -218,7 +218,7 @@ pub(crate) fn view(window: &Window, kit: &Kit) -> El {
                 Button::new(shaman_client_model::wsl::WSL_ESCAPE_HATCH_COPY)
                     .variant(ButtonVariant::Ghost)
                     .control_size(ControlSize::Small)
-                    .on_press_tx(Window::onboarding_skip_to_wsl)
+                    .on_press(Window::onboarding_skip_to_wsl)
                     .build(kit)
                     .key(WSL_ESCAPE_KEY),
             ),
@@ -426,7 +426,7 @@ pub(crate) fn registry_view(window: &Window, kit: &Kit) -> El {
             Button::new("← Back to providers")
                 .variant(ButtonVariant::Ghost)
                 .control_size(ControlSize::Small)
-                .on_press_tx(Window::onboarding_close_registry)
+                .on_press(Window::onboarding_close_registry)
                 .build(kit)
                 .key(REGISTRY_BACK_KEY),
         )

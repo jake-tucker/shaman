@@ -680,7 +680,7 @@ pub(crate) fn view(window: &Window, styles: &Styles, layer: &mut Vec<El>) {
             Button::new(SHOW_IN_TRANSCRIPT)
                 .variant(ButtonVariant::Ghost)
                 .control_size(ControlSize::Regular)
-                .on_press_tx(move |window: &mut Window, tx: &mut Tx| {
+                .on_press(move |window: &mut Window, tx: &mut Tx| {
                     window.reveal_activity_in_transcript(activity_id, tx);
                 })
                 .build(k)

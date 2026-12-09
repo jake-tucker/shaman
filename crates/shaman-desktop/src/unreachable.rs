@@ -246,7 +246,7 @@ fn action_button(
         Button::new(COPY_LOGIN_COMMAND)
             .variant(ButtonVariant::Outline)
             .control_size(ControlSize::Small)
-            .on_press_tx(move |window: &mut Window, tx: &mut Tx| {
+            .on_press(move |window: &mut Window, tx: &mut Tx| {
                 window.copy_relay_login_command(tx, &relay);
             })
             .build(kit)

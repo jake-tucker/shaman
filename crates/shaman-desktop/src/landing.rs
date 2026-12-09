@@ -26,7 +26,7 @@
 
 use std::collections::HashMap;
 
-use rune::{Cursor, El, ScrollSpec, col, icon, row, text};
+use rune::{Cursor, El, ScrollSpec, Tx, col, icon, row, text};
 use rune_kit::{Button, ButtonVariant, Kit, Spinner};
 use shaman_client_model::checkouts_and_paths::{
     CheckoutStateForm, CheckoutStateLabel, workspace_icon,
@@ -431,7 +431,7 @@ fn readings_line(window: &Window, kit: &Kit) -> El {
                 .py(2.0)
                 .hover_fill(c.hover)
                 .preserve_focus_on_press(true)
-                .on_press_tx(move |window: &mut Window, tx| {
+                .on_press(move |window: &mut Window, tx: &mut Tx| {
                     let _ = window.run_command(command, tx);
                 });
         } else {

@@ -2553,7 +2553,7 @@ pub(crate) fn view(window: &Window, kit: &Kit, layer: &mut Vec<El>) {
         .size(22.0, 22.0)
         .help(tooltip_with_chord("Close", &esc_hint))
         .shortcut_hint(esc_hint)
-        .on_press_tx(Window::close_settings)
+        .on_press(Window::close_settings)
         // Keep the sheet's Close button in Tab order even when macOS Keyboard Navigation is off.
         .on_key(|_: &mut Window, _, _| false);
     if window.settings.group != SettingGroup::Providers {
@@ -2784,7 +2784,7 @@ fn category_nav_item(
                 window.select_settings_group_from_rail(group);
             }
         })
-        .on_press_tx(move |window: &mut Window, tx: &mut Tx| {
+        .on_press(move |window: &mut Window, tx: &mut Tx| {
             window.show_settings_group(group, false, tx);
         })
         // Keep the roving category rail/pill tab stop in Tab order even when macOS Keyboard Navigation is off.
@@ -3293,7 +3293,7 @@ fn reset_button(descriptor: &'static SettingDescriptor, context: RowContext, kit
         .cursor(Cursor::Pointer)
         .preserve_focus_on_press(true)
         .a11y_hidden()
-        .on_background_press_tx(move |window: &mut Window, tx: &mut Tx| {
+        .on_background_press(move |window: &mut Window, tx: &mut Tx| {
             window.reset_descriptor(descriptor);
             focus_row_for_context(window, context, descriptor, tx);
         })
@@ -3350,7 +3350,7 @@ fn text_list_controls(
                 .variant(IconButtonVariant::Ghost)
                 .control_size(ControlSize::Small)
                 .label(format!("Remove {entry}"))
-                .on_press_tx(move |window: &mut Window, tx: &mut Tx| {
+                .on_press(move |window: &mut Window, tx: &mut Tx| {
                     window.remove_text_list_entry(target, entry_idx, tx);
                 })
                 .build(kit)
@@ -3435,7 +3435,7 @@ fn text_list_controls(
         .child(input_field);
     if !inner_active {
         let row_idx = placement.index();
-        input_box = input_box.cursor(Cursor::Text).on_background_press_tx(
+        input_box = input_box.cursor(Cursor::Text).on_background_press(
             move |w: &mut Window, tx: &mut Tx| {
                 w.focus_text_list_input(row_idx, key, false, tx);
             },
@@ -3446,7 +3446,7 @@ fn text_list_controls(
         Button::new("Add")
             .variant(ButtonVariant::Outline)
             .control_size(ControlSize::Small)
-            .on_press_tx(move |w: &mut Window, tx: &mut Tx| {
+            .on_press(move |w: &mut Window, tx: &mut Tx| {
                 w.add_text_list_entry_from_input(target, AfterListAdd::ClearInput, tx);
             })
             .build(kit)
@@ -3502,7 +3502,7 @@ fn text_list_controls(
 /// the settings listbox stays one roving Tab stop per spec E12).
 ///
 /// Workaround over Rune at rev `07bf8c5`: `rune_kit::SegmentedControl` hard-codes `.focus_group()` and
-/// `.focusable(true)` segments with `.on_press_tx(...)` and fixed `"segment{i}"` keys. This goes away once
+/// `.focusable(true)` segments with `.on_press(...)` and fixed `"segment{i}"` keys. This goes away once
 /// `SegmentedControl` supports non-focusable pointer-only segments with caller-scoped keys.
 fn segmented_track(
     setting_key: &'static str,
@@ -3567,7 +3567,7 @@ fn segmented_track(
             .radius(inner_r)
             .cursor(Cursor::Pointer)
             .preserve_focus_on_press(preserve_focus)
-            .on_background_press_tx(move |window: &mut Window, tx: &mut Tx| {
+            .on_background_press(move |window: &mut Window, tx: &mut Tx| {
                 on_pick(window, seg_idx, tx);
             })
             .child(if !on {
@@ -3869,7 +3869,7 @@ pub(crate) fn setting_row(
         .cursor(Cursor::Pointer)
         .hover_fill(c.hover)
         .help(tooltip_with_chord("Show setting details", &info_hint))
-        .on_background_press_tx(move |window: &mut Window, tx: &mut Tx| {
+        .on_background_press(move |window: &mut Window, tx: &mut Tx| {
             focus_row_for_context(window, context, descriptor, tx);
             let _ = window.run_settings_row_command(
                 SemanticCommandId::SettingsRowDetailsToggle,
@@ -3992,7 +3992,7 @@ pub(crate) fn setting_row(
                 el().key(row_switch_key(descriptor.key))
                     .cursor(Cursor::Pointer)
                     .a11y_hidden()
-                    .on_background_press_tx(move |window: &mut Window, tx: &mut Tx| {
+                    .on_background_press(move |window: &mut Window, tx: &mut Tx| {
                         focus_row_for_context(window, context, descriptor, tx);
                         window.cycle_descriptor_value(descriptor, context, tx);
                     })
@@ -4344,7 +4344,7 @@ pub(crate) fn metadata_disclosure_block(
                 .child(rune::icon(&COPY_ICON, 11.0).color(ink))
                 .child(text("Copy").font(font).color(ink))
         })
-        .on_press_tx(move |window: &mut Window, tx: &mut Tx| {
+        .on_press(move |window: &mut Window, tx: &mut Tx| {
             let _ = window.run_settings_row_command(
                 SemanticCommandId::SettingsRowKeyCopy,
                 &owned_key,
@@ -4414,7 +4414,7 @@ pub(crate) fn gear_button(window: &Window, kit: &Kit) -> El {
         .variant(IconButtonVariant::GhostMuted)
         .control_size(ControlSize::Small)
         .label("Settings")
-        .on_press_tx(Window::open_settings)
+        .on_press(Window::open_settings)
         .build(kit)
         .key(GEAR_BUTTON_KEY)
         .preserve_focus_on_press(true);

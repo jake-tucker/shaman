@@ -604,7 +604,7 @@ pub(crate) fn band_fallback_pill(window: &Window, kit: &Kit) -> Option<El> {
             .help(tip)
             .cursor(Cursor::Pointer)
             .preserve_focus_on_press(true)
-            .on_press_tx(Window::toggle_aside),
+            .on_press(Window::toggle_aside),
     )
 }
 
@@ -780,7 +780,7 @@ fn details_view(
             .variant(ButtonVariant::Outline)
             .control_size(ControlSize::Small)
             .disabled(!enabled)
-            .on_press_tx(|w: &mut Window, tx: &mut Tx| {
+            .on_press(|w: &mut Window, tx: &mut Tx| {
                 let _ = w.run_command(SemanticCommandId::SessionCompact, tx);
             })
             .build(kit)

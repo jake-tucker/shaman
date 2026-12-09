@@ -61,7 +61,7 @@ pub(crate) fn view(window: &Window, kit: &Kit, layer: &mut Vec<El>) {
                 row().key("update-applying-actions").gap(8.0).child(
                     Button::new("Quit")
                         .variant(ButtonVariant::Contrast)
-                        .on_press_tx(Window::quit)
+                        .on_press(Window::quit)
                         .build(kit)
                         .key("update-applying-quit")
                         .default_button()

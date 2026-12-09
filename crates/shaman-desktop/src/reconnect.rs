@@ -131,14 +131,14 @@ pub(crate) fn view(window: &Window, kit: &Kit, layer: &mut Vec<El>) {
         if window.server_log.is_some() {
             buttons = buttons.child(
                 Button::new("Show log")
-                    .on_press_tx(Window::reveal_server_log)
+                    .on_press(Window::reveal_server_log)
                     .build(kit)
                     .key("reconnect-show-log"),
             );
         }
         buttons = buttons.child(
             Button::new("Quit")
-                .on_press_tx(Window::quit)
+                .on_press(Window::quit)
                 .build(kit)
                 .key("reconnect-quit"),
         );

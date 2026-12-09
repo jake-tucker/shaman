@@ -110,7 +110,7 @@ pub(super) fn view(window: &Window, kit: &Kit, layer: &mut Vec<El>) -> El {
     let mut new = IconButton::new(&rune_kit::glyphs::PLUS)
         .variant(IconButtonVariant::GhostMuted)
         .label(NEW_SESSION)
-        .on_press_tx(|window: &mut Window, tx| {
+        .on_press(|window: &mut Window, tx: &mut Tx| {
             window.new_session();
             window.focus_main_foot(tx);
         })

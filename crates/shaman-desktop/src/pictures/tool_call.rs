@@ -82,7 +82,7 @@ pub(crate) fn view_under_row(
                     .role("image")
                     .label(label.clone())
                     .cursor(Cursor::ZoomIn)
-                    .on_press_tx(move |window: &mut Window, tx: &mut Tx| {
+                    .on_press(move |window: &mut Window, tx: &mut Tx| {
                         window.open_viewer(source.clone(), tx);
                     })
             }

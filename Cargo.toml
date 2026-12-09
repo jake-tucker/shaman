@@ -316,11 +316,12 @@ opt-level = 3
 # `Cargo.toml`, at the same revision as every Rune line in `crates/shaman-desktop/Cargo.toml`, which
 # `crates/shaman-desktop/ci/check-rune-pins.sh` checks. Shaman adds no patch of its own beside them.
 [patch.crates-io]
-winit = { git = "https://github.com/anomalyco/rune", rev = "07bf8c5d3b04d2291f5493392aee8e0694096ce5" }
-sctk-adwaita = { git = "https://github.com/anomalyco/rune", rev = "07bf8c5d3b04d2291f5493392aee8e0694096ce5" }
-parley_engine = { git = "https://github.com/anomalyco/rune", rev = "07bf8c5d3b04d2291f5493392aee8e0694096ce5" }
-wgpu-hal = { git = "https://github.com/anomalyco/rune", rev = "07bf8c5d3b04d2291f5493392aee8e0694096ce5" }
-naga = { git = "https://github.com/anomalyco/rune", rev = "07bf8c5d3b04d2291f5493392aee8e0694096ce5" }
-accesskit_windows = { git = "https://github.com/anomalyco/rune", rev = "07bf8c5d3b04d2291f5493392aee8e0694096ce5" }
-accesskit_macos = { git = "https://github.com/anomalyco/rune", rev = "07bf8c5d3b04d2291f5493392aee8e0694096ce5" }
-accesskit_atspi_common = { git = "https://github.com/anomalyco/rune", rev = "07bf8c5d3b04d2291f5493392aee8e0694096ce5" }
+winit = { git = "https://github.com/anomalyco/rune", rev = "5df8fadfa61b48218d421d16b22280263beccd96" }
+sctk-adwaita = { git = "https://github.com/anomalyco/rune", rev = "5df8fadfa61b48218d421d16b22280263beccd96" }
+parley_engine = { git = "https://github.com/anomalyco/rune", rev = "5df8fadfa61b48218d421d16b22280263beccd96" }
+wgpu-hal = { git = "https://github.com/anomalyco/rune", rev = "5df8fadfa61b48218d421d16b22280263beccd96" }
+naga = { git = "https://github.com/anomalyco/rune", rev = "5df8fadfa61b48218d421d16b22280263beccd96" }
+accesskit_windows = { git = "https://github.com/anomalyco/rune", rev = "5df8fadfa61b48218d421d16b22280263beccd96" }
+accesskit_macos = { git = "https://github.com/anomalyco/rune", rev = "5df8fadfa61b48218d421d16b22280263beccd96" }
+accesskit_atspi_common = { git = "https://github.com/anomalyco/rune", rev = "5df8fadfa61b48218d421d16b22280263beccd96" }
+accesskit_unix = { git = "https://github.com/anomalyco/rune", rev = "5df8fadfa61b48218d421d16b22280263beccd96" }

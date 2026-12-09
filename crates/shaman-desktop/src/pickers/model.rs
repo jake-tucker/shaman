@@ -116,7 +116,7 @@ pub(super) fn view(window: &Window, kit: &Kit, layer: &mut Vec<El>) {
             Button::new("Cancel")
                 .variant(ButtonVariant::Ghost)
                 .control_size(ControlSize::Small)
-                .on_press_tx(Window::close_model_picker)
+                .on_press(Window::close_model_picker)
                 .build(kit)
                 .key("model-picker-cancel"),
         )
@@ -125,7 +125,7 @@ pub(super) fn view(window: &Window, kit: &Kit, layer: &mut Vec<El>) {
                 .variant(ButtonVariant::Contrast)
                 .control_size(ControlSize::Small)
                 .disabled(!can_apply)
-                .on_press_tx(Window::apply_model_picker)
+                .on_press(Window::apply_model_picker)
                 .build(kit)
                 .key("model-picker-use"),
         );
@@ -159,7 +159,7 @@ pub(super) fn view(window: &Window, kit: &Kit, layer: &mut Vec<El>) {
         .variant(IconButtonVariant::GhostMuted)
         .control_size(ControlSize::Regular)
         .label("Close")
-        .on_press_tx(Window::close_model_picker)
+        .on_press(Window::close_model_picker)
         .build(kit)
         .key("model-picker-close")
         .help(tooltip_with_chord("Close", &esc_hint))

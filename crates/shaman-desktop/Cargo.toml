@@ -13,12 +13,12 @@ publish = false
 # Every Rune line here and every `[patch.crates-io]` entry in the workspace root names one revision, Rune's pin, which
 # `ci/check-rune-pins.sh` holds them to. Rune's `tooling` feature stays off, so a release build takes none of Rune's
 # flags; a debug build always has it.
-rune = { git = "https://github.com/anomalyco/rune", rev = "07bf8c5d3b04d2291f5493392aee8e0694096ce5" }
+rune = { git = "https://github.com/anomalyco/rune", rev = "5df8fadfa61b48218d421d16b22280263beccd96" }
 # Rune's components and the neutral kit the theme is drawn from, with the Markdown style the theme holds for the
-# Transcript (`markdown`, which brings Rune's syntax highlighting with it).
-rune-kit = { git = "https://github.com/anomalyco/rune", rev = "07bf8c5d3b04d2291f5493392aee8e0694096ce5", default-features = false, features = ["markdown"] }
+# Transcript (`markdown`), and Rune's syntax highlighting (`syntax`), which `markdown` no longer brings with it.
+rune-kit = { git = "https://github.com/anomalyco/rune", rev = "5df8fadfa61b48218d421d16b22280263beccd96", default-features = false, features = ["markdown", "syntax"] }
 # OS notifications: UNUserNotificationCenter on macOS, toast notifications on Windows, D-Bus / portal on Linux.
-rune-notify = { git = "https://github.com/anomalyco/rune", rev = "07bf8c5d3b04d2291f5493392aee8e0694096ce5" }
+rune-notify = { git = "https://github.com/anomalyco/rune", rev = "5df8fadfa61b48218d421d16b22280263beccd96" }
 # The Channel, chosen as `shaman` chooses it, and the connect that finds, starts and attaches to its Server.
 shaman-managed-client = { path = "../shaman-managed-client" }
 # The errors a start fails with before any connect, which `shaman-managed-client` speaks too.

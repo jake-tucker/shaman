@@ -11,7 +11,7 @@
 //! the Sidebar's toggle on a Mac, the caption buttons over the band's trailing end on Windows, which the band keeps
 //! clear, and on Linux nothing, the system's frame standing above the band.
 
-use rune::{El, el, row, text};
+use rune::{El, Tx, el, row, text};
 use rune_kit::shell::{self, Toolbar};
 use rune_kit::{IconButton, IconButtonVariant, Kit, Loader};
 use shaman_client_model::checkouts_and_paths::{CheckoutStateForm, CheckoutStateLabel};
@@ -65,7 +65,7 @@ pub(crate) fn view(window: &Window, kit: &Kit, controls: Controls) -> Toolbar {
         .variant(IconButtonVariant::GhostMuted)
         .expanded(open)
         .label(label)
-        .on_press_tx(Window::toggle_aside)
+        .on_press(Window::toggle_aside)
         .build(kit)
         .key("aside-toggle")
         // A press leaves the keys where they were, in the composer as they rest.
@@ -278,7 +278,7 @@ fn subagent_trail(window: &Window, line: El, header: &SessionHeader<'_>, kit: &K
             .role("button")
             .label(label)
             .preserve_focus_on_press(true)
-            .on_press_tx(move |window: &mut Window, tx| {
+            .on_press(move |window: &mut Window, tx: &mut Tx| {
                 window.open_tree_entry(target.clone());
                 window.focus_main_foot(tx);
             });

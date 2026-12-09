@@ -655,20 +655,18 @@ fn button(window: &Window, kit: &Kit) -> El {
         }
         ComposerAct::Steer => Button::new(STEER)
             .variant(ButtonVariant::Contrast)
-            .on_press_tx(|window: &mut Window, tx: &mut Tx| {
+            .on_press(|window: &mut Window, tx: &mut Tx| {
                 window.submit_tx(PromptDelivery::Steer, tx)
             }),
         // The Provider takes no steer, so what Return sends waits for the Turn at work to end.
         ComposerAct::Queue => Button::new(QUEUE)
             .variant(ButtonVariant::Contrast)
-            .on_press_tx(|window: &mut Window, tx: &mut Tx| {
+            .on_press(|window: &mut Window, tx: &mut Tx| {
                 window.submit_tx(PromptDelivery::Queue, tx)
             }),
-        ComposerAct::Send => Button::new(SEND)
-            .variant(ButtonVariant::Contrast)
-            .on_press_tx(|window: &mut Window, tx: &mut Tx| {
-                window.submit_tx(PromptDelivery::Steer, tx)
-            }),
+        ComposerAct::Send => Button::new(SEND).variant(ButtonVariant::Contrast).on_press(
+            |window: &mut Window, tx: &mut Tx| window.submit_tx(PromptDelivery::Steer, tx),
+        ),
         // The interrupt is held for the Session a claim asked for: Stop, saying so in the model's words, with nothing
         // more to press.
         ComposerAct::Interrupting => {

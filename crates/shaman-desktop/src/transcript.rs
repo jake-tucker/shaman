@@ -498,7 +498,7 @@ fn transcript(
         .scroll(ScrollSpec::stick_bottom())
         // A press on a row, or on the space between, leaves the keys in the composer (or Subagent bar).
         .preserve_focus_on_press(true)
-        .on_press_tx(|window: &mut Window, tx: &mut Tx| window.focus_main_foot(tx))
+        .on_press(|window: &mut Window, tx: &mut Tx| window.focus_main_foot(tx))
         .on_focus_within_change(|window: &mut Window, within: bool, tx| {
             if within {
                 window.surface_entered_from_view(FocusedSurface::Transcript);
@@ -892,7 +892,7 @@ fn turn_fold(
         .role("button")
         .label(spoken.clone())
         .expanded(open)
-        .on_press_tx(move |window: &mut Window, tx| {
+        .on_press(move |window: &mut Window, tx: &mut Tx| {
             tx.keep_on_screen(pressed.clone());
             window.toggle_turn(turn_id);
         })
@@ -1213,7 +1213,7 @@ fn group(
         .role("button")
         .label(spoken.clone())
         .expanded(expanded)
-        .on_press_tx(move |window: &mut Window, tx| {
+        .on_press(move |window: &mut Window, tx: &mut Tx| {
             tx.keep_on_screen(pressed.clone());
             window.press_group(group_id, !expanded);
         })
@@ -1587,7 +1587,7 @@ fn activity_row(
                         .role("button")
                         .label(spoken_label.clone())
                         .preserve_focus_on_press(true)
-                        .on_press_tx(move |window: &mut Window, tx: &mut Tx| {
+                        .on_press(move |window: &mut Window, tx: &mut Tx| {
                             window.open_tree_entry(target.clone());
                             window.focus_main_foot(tx);
                         }),
@@ -2040,7 +2040,10 @@ pub(crate) fn highlighted_styles(read: &ShownRead<'_>, styles: &Styles) -> (Stri
 fn highlighted_with(read: &ShownRead<'_>, syntax: &SyntaxTheme) -> (String, Vec<Span>) {
     let content = read.code();
     let lang = rune_kit::syntax::lang_for_path(&read.path.to_string_lossy());
-    let spans = syntax.spans(&rune_kit::syntax::highlight(lang, &content), 0);
+    let spans = syntax.spans(
+        &rune_kit::syntax::Highlighter::builtin().highlight(lang, &content),
+        0,
+    );
     (content, spans)
 }
 
