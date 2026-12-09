@@ -660,6 +660,15 @@ mod linux_vsock {
         Ok(unsafe { OwnedFd::from_raw_fd(fd) })
     }
 
+    /// Registers a socket this side owns into the Tokio reactor.
+    fn register(fd: OwnedFd) -> io::Result<AsyncFd<OwnedFd>> {
+        // SAFETY: an `OwnedFd` is an open descriptor that only it closes, and
+        // its `as_raw_fd` always answers that same descriptor; the `AsyncFd`
+        // takes ownership of it, so it stays open for as long as it is
+        // registered.
+        Ok(unsafe { AsyncFd::register(fd) }?)
+    }
+
     struct VsockStream {
         fd: AsyncFd<OwnedFd>,
     }
@@ -776,7 +785,7 @@ mod linux_vsock {
             let owned = raw.take().ok_or_else(|| {
                 io::Error::new(io::ErrorKind::BrokenPipe, "vsock listener already closed")
             })?;
-            let registered = AsyncFd::new(owned)?;
+            let registered = register(owned)?;
             let _ = self.async_fd.set(registered);
             Ok(self.async_fd.get().expect("async_fd was just initialized"))
         }
@@ -805,7 +814,7 @@ mod linux_vsock {
                     }) {
                         Ok(Ok(peer)) => {
                             return Ok(Box::new(VsockStream {
-                                fd: AsyncFd::new(peer)?,
+                                fd: register(peer)?,
                             }) as Box<dyn ByteStream>);
                         }
                         Ok(Err(error)) => return Err(error),
@@ -879,7 +888,7 @@ mod linux_vsock {
                     if error.raw_os_error() != Some(libc::EINPROGRESS) {
                         return Err(error);
                     }
-                    let async_fd = AsyncFd::new(fd)?;
+                    let async_fd = register(fd)?;
                     let mut interest = wanted.0;
                     tokio::select! {
                         biased;
@@ -909,9 +918,7 @@ mod linux_vsock {
                     }
                     return Ok(Box::new(VsockStream { fd: async_fd }) as Box<dyn ByteStream>);
                 }
-                Ok(Box::new(VsockStream {
-                    fd: AsyncFd::new(fd)?,
-                }) as Box<dyn ByteStream>)
+                Ok(Box::new(VsockStream { fd: register(fd)? }) as Box<dyn ByteStream>)
             })
         }
     }
