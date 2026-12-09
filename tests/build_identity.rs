@@ -225,6 +225,13 @@ fn main() {
 }
 "#;
     std::fs::write(root.join("src/main.rs"), main).unwrap();
+    // Resolve offline from the versions the workspace already builds with, as a fresh resolution
+    // refuses any the registry has yanked since they were locked.
+    std::fs::copy(
+        std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("Cargo.lock"),
+        root.join("Cargo.lock"),
+    )
+    .unwrap();
     let executable = root
         .join("target/debug")
         .join(format!("identity-fixture{}", std::env::consts::EXE_SUFFIX));
