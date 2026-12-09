@@ -398,13 +398,18 @@ fn changes_section(window: &Window, name: &'static str, cap: Option<f32>, kit: &
                     focused_key == Some(&AsideItemKey::ChangedFile(entry.path.clone()));
                 list = list.child(changed_file_row(entry, is_focused, kit));
             }
-            section_shell(
+            #[cfg(any(debug_assertions, test))]
+            let trailing = crate::prototype_pr::view_changes_header_action(window, kit);
+            #[cfg(not(any(debug_assertions, test)))]
+            let trailing = None;
+            section_shell_with_trailing(
                 SectionKind::Changes,
                 name,
                 Some(entries.len()),
                 0,
                 list,
                 cap,
+                trailing,
                 kit,
             )
         }
@@ -731,6 +736,20 @@ fn section_shell(
     cap: Option<f32>,
     kit: &Kit,
 ) -> El {
+    section_shell_with_trailing(kind, name, count, working, body, cap, None, kit)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn section_shell_with_trailing(
+    kind: SectionKind,
+    name: &'static str,
+    count: Option<usize>,
+    working: usize,
+    body: El,
+    cap: Option<f32>,
+    trailing: Option<El>,
+    kit: &Kit,
+) -> El {
     let key = kind.key();
     let c = &kit.c;
     let label = match (count, working) {
@@ -772,6 +791,9 @@ fn section_shell(
                 .font(kit.ty.small_medium)
                 .color(c.info.icon),
         );
+    }
+    if let Some(trailing) = trailing {
+        header = header.child(el().grow(1.0)).child(trailing);
     }
 
     let content = col()

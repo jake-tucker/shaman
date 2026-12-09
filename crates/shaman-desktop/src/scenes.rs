@@ -1765,7 +1765,250 @@ pub(crate) const SCENES: &[Scene] = &[
     ("metrics-error", |w| {
         pose_metrics(w, MetricsPose::Error);
     }),
+    // Interactive Desktop Session PR workflows, status badges, Aside links, and PR watch prototype (#1061; defaults to winning Variant C).
+    ("proto-pr", |w| {
+        pose_pr_proto(
+            w,
+            crate::prototype_pr::PrVariant::BandActionBarAndPopovers,
+            true,
+            SidebarRowDensity::Detailed,
+        );
+    }),
+    // Variant A: T3 Thread Details style (Git actions split control + flat PR/Issue rows at top of Aside).
+    ("proto-pr-a", |w| {
+        pose_pr_proto(
+            w,
+            crate::prototype_pr::PrVariant::T3ThreadDetails,
+            false,
+            SidebarRowDensity::Detailed,
+        );
+    }),
+    // Variant B: Shaman-native Aside `Links` + `Changes` header `Commit & PR ▾` trigger.
+    ("proto-pr-b", |w| {
+        pose_pr_proto(
+            w,
+            crate::prototype_pr::PrVariant::AsideLinksAndChangesHeader,
+            false,
+            SidebarRowDensity::Balanced,
+        );
+    }),
+    // Variant C: Band-first action bar & popovers (Aside untouched, Band Links/Watch popover open).
+    ("proto-pr-c", |w| {
+        pose_pr_proto(
+            w,
+            crate::prototype_pr::PrVariant::BandActionBarAndPopovers,
+            false,
+            SidebarRowDensity::Detailed,
+        );
+        w.pr_proto.band_links_popover = true;
+    }),
+    // Variant D: Composer-top Git & PR Dock (expanded inline with streaming hooks) + split Aside sections.
+    ("proto-pr-d", |w| {
+        pose_pr_proto(
+            w,
+            crate::prototype_pr::PrVariant::ComposerDockAndSplitAside,
+            false,
+            SidebarRowDensity::Detailed,
+        );
+        w.pr_proto.dock_expanded = true;
+        w.pr_proto.stacked.start_running();
+    }),
+    // Stacked git actions modal showing partial-failure no-rollback recovery & hook log.
+    ("proto-pr-stacked", |w| {
+        pose_pr_proto(
+            w,
+            crate::prototype_pr::PrVariant::AsideLinksAndChangesHeader,
+            false,
+            SidebarRowDensity::Detailed,
+        );
+        w.pr_proto.stacked.open = true;
+        w.pr_proto.stacked.fail_at_push();
+    }),
+    // PR checkout modal resolved to a writable fork PR (#159).
+    ("proto-pr-checkout", |w| {
+        pose_pr_proto(
+            w,
+            crate::prototype_pr::PrVariant::AsideLinksAndChangesHeader,
+            false,
+            SidebarRowDensity::Detailed,
+        );
+        w.pr_proto.checkout.open = true;
+    }),
+    // Aside shut: Band fallback showing clickable PR status/watch chip + Commit & PR button.
+    ("proto-pr-aside-shut", |w| {
+        pose_pr_proto(
+            w,
+            crate::prototype_pr::PrVariant::AsideLinksAndChangesHeader,
+            false,
+            SidebarRowDensity::Detailed,
+        );
+        w.panes.toggle_aside();
+    }),
+    // Compact Sidebar density with hover card open showing rich PR & Watch status.
+    ("proto-pr-compact-card", |w| {
+        let first_ref = pose_pr_proto(
+            w,
+            crate::prototype_pr::PrVariant::AsideLinksAndChangesHeader,
+            false,
+            SidebarRowDensity::Compact,
+        );
+        w.sidebar.resting_on = Some(first_ref);
+    }),
 ];
+
+fn pose_pr_proto(
+    window: &mut Window,
+    variant: crate::prototype_pr::PrVariant,
+    show_switcher: bool,
+    density: SidebarRowDensity,
+) -> SessionReference {
+    use crate::prototype_pr::{PrChecksState, PrState, PrWatchUntil, SidebarPrBadge};
+
+    attached(window, Platform::current());
+    let _ = window.model.apply(fixtures::settings_event(|settings| {
+        settings.sidebar.row_density = density;
+    }));
+    let now = window.sidebar.clock.now();
+
+    let rows_spec: &[(&str, &str, Option<SessionStanding>, Option<SidebarPrBadge>)] = &[
+        (
+            "Server-run PR watches and Monitoring hold",
+            "feat/github-pr-watches",
+            Some(SessionStanding::Monitoring),
+            Some(SidebarPrBadge {
+                number: 142,
+                title: "Server-run pull request watches and Monitoring reconciliation",
+                state: PrState::Open,
+                checks: PrChecksState::Pending,
+                watch_until: Some(PrWatchUntil::Checks),
+                watch_holding: true,
+                ahead_commits: 2,
+            }),
+        ),
+        (
+            "Proxy private GitHub images through server",
+            "feat/forge-media-proxy",
+            Some(SessionStanding::Working),
+            Some(SidebarPrBadge {
+                number: 158,
+                title: "Proxy private GitHub images with LFS and SAML fallback",
+                state: PrState::Draft,
+                checks: PrChecksState::Pending,
+                watch_until: Some(PrWatchUntil::Merged),
+                watch_holding: true,
+                ahead_commits: 1,
+            }),
+        ),
+        (
+            "Additive Pairing wire schema for forge routes",
+            "feat/pairing-forge-wire",
+            Some(SessionStanding::Done),
+            Some(SidebarPrBadge {
+                number: 139,
+                title: "Additive Pairing wire schema for forge and issue routes",
+                state: PrState::Open,
+                checks: PrChecksState::Failing,
+                watch_until: Some(PrWatchUntil::Checks),
+                watch_holding: false,
+                ahead_commits: 0,
+            }),
+        ),
+        (
+            "Conditional ETag polling for REST checks",
+            "feat/etag-polling",
+            Some(SessionStanding::Done),
+            Some(SidebarPrBadge {
+                number: 131,
+                title: "Add conditional ETag polling for GitHub REST checks",
+                state: PrState::Merged,
+                checks: PrChecksState::Passing,
+                watch_until: None,
+                watch_holding: false,
+                ahead_commits: 0,
+            }),
+        ),
+        (
+            "Tune subprocess concurrency cap for gh CLI",
+            "feat/gh-concurrency-cap",
+            None,
+            Some(SidebarPrBadge {
+                number: 0,
+                title: "",
+                state: PrState::Open,
+                checks: PrChecksState::None,
+                watch_until: None,
+                watch_holding: false,
+                ahead_commits: 2,
+            }),
+        ),
+    ];
+
+    let mut sessions = Vec::new();
+    let mut items = Vec::new();
+    let mut badges = std::collections::HashMap::new();
+
+    for (idx, (title, branch, standing, badge)) in rows_spec.iter().enumerate() {
+        let mut s = fixtures::session();
+        if idx == 0 {
+            let assoc = fixtures::worktree(fixtures::workspace(), CheckoutKind::Linked);
+            s.checkout = Some(assoc.clone());
+            fixtures::reads_branch(window, &Outlook::Local, &assoc, branch);
+        }
+        let mut item = fixtures::on_branch(fixtures::listed_at(&s, title, now), branch);
+        fixtures::summary_of(&mut item).created_at =
+            fixtures::before(now, (idx as u64 + 1) * fixtures::MINUTE * 12);
+        if let Some(st) = standing {
+            item = fixtures::standing(item, *st, now);
+        }
+        if let Some(b) = badge {
+            badges.insert(s.id, b.clone());
+        }
+        items.push(item);
+        sessions.push(s);
+    }
+
+    // One settled session with a merged PR badge
+    let settled_session = fixtures::session();
+    let settled_item = fixtures::set_aside(
+        fixtures::listed_at(&settled_session, "Generalize identity_store for PATs", now),
+        1,
+        now,
+    );
+    badges.insert(
+        settled_session.id,
+        SidebarPrBadge {
+            number: 124,
+            title: "Generalize identity_store for forge tokens",
+            state: PrState::Merged,
+            checks: PrChecksState::Passing,
+            watch_until: None,
+            watch_holding: false,
+            ahead_commits: 0,
+        },
+    );
+    items.push(settled_item);
+
+    fixtures::listing(window, items);
+
+    let mut snapshot = fixtures::snapshot(&sessions[0], rows_spec[0].0);
+    snapshot.icon = Some(ICON.to_owned());
+    snapshot.session.context_fill = Some(shaman_protocol::ContextFill {
+        occupied_tokens: 54_200,
+        capacity_tokens: Some(200_000),
+    });
+    fixtures::settled_conversation(&mut snapshot, 1);
+    let _ = fixtures::worked(&mut snapshot);
+    fixtures::open(window, snapshot);
+
+    let mut proto = crate::prototype_pr::PrPrototype::seeded();
+    proto.active = true;
+    proto.show_switcher = show_switcher;
+    proto.variant = variant;
+    proto.sidebar_badges = badges;
+    window.pr_proto = proto;
+
+    window.model.in_outlook(sessions[0].id)
+}
 
 #[derive(Clone, Copy)]
 enum MetricsPose {

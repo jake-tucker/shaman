@@ -386,17 +386,22 @@ fn slotted(said: &Said, kit: &Kit) -> El {
 }
 
 /// An active row, laid out as `sidebar.rowDensity` says.
-pub(super) fn active(drawing: &Drawing<'_>, row: &ListedSession, kit: &Kit) -> El {
+pub(super) fn active(
+    drawing: &Drawing<'_>,
+    row: &ListedSession,
+    styles: &crate::theme::Styles,
+) -> El {
     let said = Said::of(drawing, row, true);
     match drawing.density {
-        SidebarRowDensity::Detailed => detailed(&said, kit),
-        SidebarRowDensity::Balanced => balanced(&said, kit),
-        SidebarRowDensity::Compact => compact(drawing, &said, kit),
+        SidebarRowDensity::Detailed => detailed(drawing, &said, styles),
+        SidebarRowDensity::Balanced => balanced(drawing, &said, styles),
+        SidebarRowDensity::Compact => compact(drawing, &said, styles),
     }
 }
 
 /// Three lines behind the Rail: the Workspace and the right slot, the Icon and Title, the Checkout State.
-fn detailed(said: &Said, kit: &Kit) -> El {
+fn detailed(drawing: &Drawing<'_>, said: &Said, styles: &crate::theme::Styles) -> El {
+    let kit = &styles.kit;
     let first = row()
         .gap(8.0)
         .center_y()
@@ -407,6 +412,25 @@ fn detailed(said: &Said, kit: &Kit) -> El {
         .center_y()
         .child(icon_slot(said, 14.0, kit.c.icon_base, true, kit))
         .child(titled(said, kit.ty.ui_medium, kit.c.text_base, kit));
+    #[cfg(any(debug_assertions, test))]
+    let pr_badge = crate::prototype_pr::view_sidebar_row_badge(
+        drawing.window,
+        said.reference.session_id,
+        SidebarRowDensity::Detailed,
+        styles,
+    );
+    #[cfg(not(any(debug_assertions, test)))]
+    let pr_badge: Option<El> = None;
+    let _ = drawing;
+    let third = match pr_badge {
+        Some(badge) => row()
+            .w_full()
+            .gap(6.0)
+            .center_y()
+            .child(row().grow(1.0).min_w(0.0).child(checked_out(said, kit)))
+            .child(badge),
+        None => checked_out(said, kit),
+    };
     railed(
         said,
         col()
@@ -415,25 +439,37 @@ fn detailed(said: &Said, kit: &Kit) -> El {
             .gap(2.0)
             .child(first)
             .child(second)
-            .child(checked_out(said, kit)),
+            .child(third),
         kit,
     )
 }
 
 /// Two lines behind the Rail: the Icon and Title, then the Workspace, the Checkout State and the right slot.
-fn balanced(said: &Said, kit: &Kit) -> El {
+fn balanced(drawing: &Drawing<'_>, said: &Said, styles: &crate::theme::Styles) -> El {
+    let kit = &styles.kit;
     let top = row()
         .gap(6.0)
         .center_y()
         .child(icon_slot(said, 14.0, kit.c.icon_base, true, kit))
         .child(titled(said, kit.ty.ui_medium, kit.c.text_base, kit));
+    #[cfg(any(debug_assertions, test))]
+    let pr_badge = crate::prototype_pr::view_sidebar_row_badge(
+        drawing.window,
+        said.reference.session_id,
+        SidebarRowDensity::Balanced,
+        styles,
+    );
+    #[cfg(not(any(debug_assertions, test)))]
+    let pr_badge: Option<El> = None;
+    let _ = drawing;
     let place = row()
         .grow(1.0)
         .min_w(0.0)
         .gap(8.0)
         .center_y()
         .child(placed(said, kit))
-        .children(said.checkout.is_some().then(|| checked_out(said, kit)));
+        .children(said.checkout.is_some().then(|| checked_out(said, kit)))
+        .children(pr_badge);
     let under = row()
         .gap(8.0)
         .center_y()
@@ -499,7 +535,8 @@ fn railed(said: &Said, lines: El, kit: &Kit) -> El {
 
 /// One line: the Standing's mark, the Icon, the Title, the Workspace where the scope ranges past one, then a duration
 /// or an age. Resting the pointer on it shows its card.
-fn compact(drawing: &Drawing<'_>, said: &Said, kit: &Kit) -> El {
+fn compact(drawing: &Drawing<'_>, said: &Said, styles: &crate::theme::Styles) -> El {
+    let kit = &styles.kit;
     let mark = match (said.standing, said.tone(kit)) {
         (Some(SessionStanding::Working), Some(color)) => {
             Spinner::new().size(12.0).color(color).build(kit)
@@ -544,6 +581,15 @@ fn compact(drawing: &Drawing<'_>, said: &Said, kit: &Kit) -> El {
                 .color(kit.c.text_faint),
         );
     }
+    #[cfg(any(debug_assertions, test))]
+    if let Some(badge) = crate::prototype_pr::view_sidebar_row_badge(
+        drawing.window,
+        said.reference.session_id,
+        SidebarRowDensity::Compact,
+        styles,
+    ) {
+        built = built.child(badge);
+    }
     let slot = if said.shows_hover_settlement() {
         hover_settle_button(said, kit)
     } else {
@@ -555,7 +601,12 @@ fn compact(drawing: &Drawing<'_>, said: &Said, kit: &Kit) -> El {
 
 /// A settled row: one slim line, with no Rail, at every density. Under Everywhere, a Remote's settled row carries its
 /// Remote's name, while this machine's carries nothing.
-pub(super) fn settled(drawing: &Drawing<'_>, row_: &ListedSession, kit: &Kit) -> El {
+pub(super) fn settled(
+    drawing: &Drawing<'_>,
+    row_: &ListedSession,
+    styles: &crate::theme::Styles,
+) -> El {
+    let kit = &styles.kit;
     let said = Said::of(drawing, row_, false);
     let mut built = row()
         .w_full()
@@ -576,6 +627,15 @@ pub(super) fn settled(drawing: &Drawing<'_>, row_: &ListedSession, kit: &Kit) ->
                 .font(kit.ty.small)
                 .color(kit.c.text_faint),
         );
+    }
+    #[cfg(any(debug_assertions, test))]
+    if let Some(badge) = crate::prototype_pr::view_sidebar_row_badge(
+        drawing.window,
+        said.reference.session_id,
+        SidebarRowDensity::Compact,
+        styles,
+    ) {
+        built = built.child(badge);
     }
     built = built.child(slotted(&said, kit));
     pressed(&said, built, kit)
@@ -849,7 +909,12 @@ pub(super) fn show_more(count: usize, kit: &Kit) -> El {
 /// The card a one-line active row shows beside it while the pointer rests on it: the whole Title, the Standing's word,
 /// the Workspace, the Checkout State and when the Session last moved. None at any other density, or where the row the
 /// pointer rested on has left the list.
-pub(super) fn card(drawing: &Drawing<'_>, body: &[Entry<'_>], kit: &Kit) -> Option<El> {
+pub(super) fn card(
+    drawing: &Drawing<'_>,
+    body: &[Entry<'_>],
+    styles: &crate::theme::Styles,
+) -> Option<El> {
+    let kit = &styles.kit;
     if drawing.density != SidebarRowDensity::Compact {
         return None;
     }
@@ -924,6 +989,14 @@ pub(super) fn card(drawing: &Drawing<'_>, body: &[Entry<'_>], kit: &Kit) -> Opti
     );
     if said.checkout.is_some() {
         card = card.child(checked_out(&said, kit).key("session-card-checkout"));
+    }
+    #[cfg(any(debug_assertions, test))]
+    if let Some(pr_card) = crate::prototype_pr::view_sidebar_hover_card_pr(
+        drawing.window,
+        said.reference.session_id,
+        styles,
+    ) {
+        card = card.child(pr_card);
     }
     Some(
         card.child(

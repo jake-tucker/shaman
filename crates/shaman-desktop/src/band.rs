@@ -58,7 +58,8 @@ pub(crate) fn trail_crumb_key(index: usize) -> String {
 /// The band above the main view and the Aside: the open Session's header, then the Command Palette button and the
 /// Aside's toggle, clear of the window's own controls at its trailing end. Rune's split view lays it out across the
 /// top of the two.
-pub(crate) fn view(window: &Window, kit: &Kit, controls: Controls) -> Toolbar {
+pub(crate) fn view(window: &Window, styles: &crate::theme::Styles, controls: Controls) -> Toolbar {
+    let kit = &styles.kit;
     let open = window.panes.aside.is_open();
     let label = if open { HIDE_ASIDE } else { SHOW_ASIDE };
     let mut toggle = IconButton::new(&shell::INSPECTOR)
@@ -79,7 +80,11 @@ pub(crate) fn view(window: &Window, kit: &Kit, controls: Controls) -> Toolbar {
     } else {
         toggle = toggle.help(label);
     }
-    let mut toolbar = Toolbar::new().leading(header(window, kit));
+    let mut toolbar = Toolbar::new().leading(header(window, styles));
+    #[cfg(any(debug_assertions, test))]
+    for item in crate::prototype_pr::view_band_trailing(window, styles) {
+        toolbar = toolbar.trailing(item);
+    }
     if !window.metrics.is_open()
         && let Some(pill) = crate::aside::context::band_fallback_pill(window, kit)
     {
@@ -97,7 +102,8 @@ pub(crate) fn view(window: &Window, kit: &Kit, controls: Controls) -> Toolbar {
 }
 
 /// The open Session's header, or what the band says on the Landing.
-fn header(window: &Window, kit: &Kit) -> El {
+fn header(window: &Window, styles: &crate::theme::Styles) -> El {
+    let kit = &styles.kit;
     let line = row()
         .key("band-header")
         .gap(8.0)
@@ -173,7 +179,17 @@ fn header(window: &Window, kit: &Kit) -> El {
             if window.model.is_subagent_session() {
                 subagent_trail(window, line, &header, kit)
             } else {
-                session(window, line, &header, kit, true)
+                let built = session(window, line, &header, kit, true);
+                #[cfg(any(debug_assertions, test))]
+                {
+                    built.children(crate::prototype_pr::view_band_after_checkout(
+                        window, styles,
+                    ))
+                }
+                #[cfg(not(any(debug_assertions, test)))]
+                {
+                    built
+                }
             }
         }
         _ => {

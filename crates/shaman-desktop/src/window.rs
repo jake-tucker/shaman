@@ -136,6 +136,9 @@ pub(crate) struct Window {
     /// active range/measure/breakdown/lens choices, cached Usage/Insights/Workspaces reports,
     /// and chart drill-down selection.
     pub(crate) metrics: crate::metrics::MetricsView,
+    /// Throwaway Rune prototype state for Desktop Session PR workflows, links, and watches (#1061).
+    #[cfg(any(debug_assertions, test))]
+    pub(crate) pr_proto: crate::prototype_pr::PrPrototype,
     /// What the window holds of the desktop onboarding flow: whether it is open, which step is on show, and its drafts.
     pub(crate) onboarding: crate::onboarding::OnboardingView,
     /// Whether the window's title has been set to name its Channel. A workaround: Rune's `AppSpec::title` is a
@@ -276,6 +279,8 @@ impl Window {
             palette: crate::palette::PaletteViewState::default(),
             settings: crate::settings::SettingsView::default(),
             metrics: crate::metrics::MetricsView::default(),
+            #[cfg(any(debug_assertions, test))]
+            pr_proto: crate::prototype_pr::PrPrototype::default(),
             onboarding: crate::onboarding::OnboardingView::default(),
             titled: false,
             resolution: Resolution::default(),
@@ -736,6 +741,8 @@ pub(crate) fn view(window: &Window, cx: &mut Cx<Window>) -> El {
             diff_sheet::view(window, &styles, &mut layer);
             crate::dialogs::view(window, kit, &mut layer);
             crate::settings::view(window, kit, &mut layer);
+            #[cfg(any(debug_assertions, test))]
+            crate::prototype_pr::view_overlay(window, &styles, &mut layer);
             crate::pickers::view(window, kit, &mut layer);
             crate::pictures::viewer::view(window, kit, cx.is_reduced_motion(), &mut layer);
             crate::update::band::popover(window, kit, &mut layer);
@@ -790,12 +797,28 @@ fn panes(
     let main_body = if window.metrics.is_open() {
         crate::metrics::view::view_main(window, styles)
     } else {
-        transcript::view(window, styles, version)
+        let base = transcript::view(window, styles, version);
+        #[cfg(any(debug_assertions, test))]
+        {
+            crate::prototype_pr::view_main(window, styles, base)
+        }
+        #[cfg(not(any(debug_assertions, test)))]
+        {
+            base
+        }
     };
     let aside_body = if window.metrics.is_open() {
         crate::metrics::view::view_inspector(window, styles)
     } else {
-        aside::view(window, kit)
+        let base = aside::view(window, kit);
+        #[cfg(any(debug_assertions, test))]
+        {
+            crate::prototype_pr::view_aside(window, styles, base)
+        }
+        #[cfg(not(any(debug_assertions, test)))]
+        {
+            base
+        }
     };
 
     let mut main = col()
@@ -826,14 +849,14 @@ fn panes(
         .sidebar(
             &window.panes.sidebar,
             |window: &mut Window| &mut window.panes.sidebar,
-            sessions::view(window, kit, layer),
+            sessions::view(window, styles, layer),
         )
         .inspector(
             &window.panes.aside,
             |window: &mut Window| &mut window.panes.aside,
             aside_body,
         )
-        .toolbar(band::view(window, kit, controls))
+        .toolbar(band::view(window, styles, controls))
         .titlebar_inset(controls.leading)
         .sidebar_toggle(
             SidebarToggle::new().shortcut(crate::chords::sidebar_toggle_shortcut_spec()),

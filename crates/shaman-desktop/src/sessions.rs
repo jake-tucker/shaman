@@ -15,7 +15,6 @@ use std::path::Path;
 use std::time::Duration;
 
 use rune::{El, PointerPress, ScrollSpec, TextEdit, Tx, col, el, text};
-use rune_kit::Kit;
 use shaman_client_model::keys::FocusedSurface;
 use shaman_client_model::listing::ListedSession;
 use shaman_client_model::sidebar::shelves::{
@@ -252,7 +251,8 @@ pub(crate) fn body(window: &Window, settlement: Settlement) -> Vec<Entry<'_>> {
 
 /// The Sidebar: its head, the list beneath it and the strip at its foot. What stands over the window, the card beside
 /// a row and the menus, goes on `layer`.
-pub(crate) fn view(window: &Window, kit: &Kit, layer: &mut Vec<El>) -> El {
+pub(crate) fn view(window: &Window, styles: &crate::theme::Styles, layer: &mut Vec<El>) -> El {
+    let kit = &styles.kit;
     let settlement = window.settlement();
     let body = body(window, settlement);
     // What has the Sidebar drawn again as time passes, as the TUI's: a duration an active row draws, which it draws
@@ -310,14 +310,14 @@ pub(crate) fn view(window: &Window, kit: &Kit, layer: &mut Vec<El>) -> El {
     let drawing = rows::Drawing::of(window, settlement);
     for entry in &body {
         list = list.child(match entry {
-            Entry::Active(row) => rows::active(&drawing, row, kit),
+            Entry::Active(row) => rows::active(&drawing, row, styles),
             Entry::Unreachable(outlook) => rows::unreachable(window, outlook, kit),
             Entry::Divider => rows::divider(kit),
-            Entry::Settled(row) => rows::settled(&drawing, row, kit),
+            Entry::Settled(row) => rows::settled(&drawing, row, styles),
             Entry::ShowMore(count) => rows::show_more(*count, kit),
         });
     }
-    if let Some(card) = rows::card(&drawing, &body, kit) {
+    if let Some(card) = rows::card(&drawing, &body, styles) {
         layer.push(card);
     }
     let scrolled = col()
