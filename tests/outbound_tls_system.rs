@@ -1,6 +1,8 @@
 //! Outbound HTTPS from the Server — the ACP Registry (catalog, quarantine list and binary
 //! archive downloads) and models.dev pricing — verifies servers against the operating system's
-//! trust store rather than a bundled root set alone. The trust store is named in the
+//! trust store rather than a bundled root set alone; and a GitHub Enterprise Server signed
+//! by a corporate CA is reached over HTTPS once that CA is trusted, on every platform,
+//! without touching the machine's trust store. The trust store is named in the
 //! environment on Linux, so this binary holds this one test alone.
 
 use std::{
@@ -26,6 +28,12 @@ use tokio::net::TcpListener;
 #[path = "support/trusted_certificate.rs"]
 mod trusted_certificate;
 
+// The fake GitHub the Forge suites share, served here over TLS.
+#[allow(dead_code)]
+#[path = "support/fake_github.rs"]
+mod fake_github;
+
+use fake_github::{FakeGithub, FakeResponse, Flavor};
 use trusted_certificate::TrustedCertificate;
 
 #[test]
@@ -58,7 +66,10 @@ fn outbound_https_honours_the_operating_systems_trust_store() {
         .enable_all()
         .build()
         .unwrap()
-        .block_on(exercise_outbound_https(trust));
+        .block_on(async {
+            exercise_outbound_https(trust).await;
+            reach_ghes_signed_by_a_corporate_ca().await;
+        });
 }
 
 fn tar_gz_tool() -> (Vec<u8>, String) {
@@ -292,4 +303,121 @@ async fn exercise_outbound_https(trust: TrustedCertificate) {
 
     untrusted_server.abort();
     server.abort();
+}
+
+/// The DNS name of the test's GitHub Enterprise Server, which resolves to loopback for
+/// its clients alone.
+const GHES_HOST: &str = "ghes.corp.example";
+
+/// A GitHub Enterprise Server whose certificate a corporate CA signed — one no trust
+/// store holds, on any platform — is reached over HTTPS, REST and GraphQL alike, by a
+/// client of `outbound_tls` told to trust that CA, and refused by one that is not.
+async fn reach_ghes_signed_by_a_corporate_ca() {
+    let corporate = TrustedCertificate::mint_naming("Corporate GHES test authority", &[GHES_HOST]);
+    let listener = TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, 0))
+        .await
+        .unwrap();
+    let address = listener.local_addr().unwrap();
+    let ghes = FakeGithub::unserved(
+        Flavor::Enterprise,
+        &format!("https://{GHES_HOST}:{}", address.port()),
+    );
+    ghes.on(
+        axum::http::Method::GET,
+        "/meta",
+        FakeResponse::json(json!({ "installed_version": "3.17.0" })),
+    );
+    ghes.on_graphql(FakeResponse::graphql_data(
+        json!({ "viewer": { "login": "octocat" } }),
+    ));
+
+    let acceptor = corporate.acceptor();
+    let app = ghes.router();
+    let server = tokio::spawn(async move {
+        while let Ok((stream, _)) = listener.accept().await {
+            let acceptor = acceptor.clone();
+            let app = app.clone();
+            tokio::spawn(async move {
+                let Ok(stream) = acceptor.accept(stream).await else {
+                    return;
+                };
+                let _ = hyper::server::conn::http1::Builder::new()
+                    .serve_connection(TokioIo::new(stream), TowerToHyperService::new(app))
+                    .await;
+            });
+        }
+    });
+    let client = |extra_roots| {
+        reqwest::Client::builder()
+            .use_preconfigured_tls(shaman::outbound_tls::platform_tls_config_trusting(
+                "the test's GitHub Enterprise Server",
+                extra_roots,
+            ))
+            .resolve(GHES_HOST, address)
+            .no_proxy()
+            .build()
+            .unwrap()
+    };
+
+    let trusting = client(vec![corporate.authority()]);
+    let meta: serde_json::Value = trusting
+        .get(ghes.rest_url("/meta"))
+        .bearer_auth("ghp_corporate")
+        .send()
+        .await
+        .expect("reach the GHES REST API over the corporate CA")
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(meta["installed_version"], "3.17.0");
+    let viewer: serde_json::Value = trusting
+        .post(ghes.graphql_url())
+        .bearer_auth("ghp_corporate")
+        .json(&json!({ "query": "{ viewer { login } }" }))
+        .send()
+        .await
+        .expect("reach the GHES GraphQL API over the corporate CA")
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(viewer["data"]["viewer"]["login"], "octocat");
+    assert_eq!(
+        ghes.requests()
+            .iter()
+            .map(|request| (request.path.as_str(), request.authorization()))
+            .collect::<Vec<_>>(),
+        [
+            ("/api/v3/meta", Some("Bearer ghp_corporate")),
+            ("/api/graphql", Some("Bearer ghp_corporate")),
+        ]
+    );
+
+    let refused = client(Vec::new())
+        .get(ghes.rest_url("/meta"))
+        .send()
+        .await
+        .expect_err("a corporate CA no trust store holds is refused");
+    assert!(
+        refused_certificate(&refused),
+        "expected the certificate refused, got: {refused:?}"
+    );
+    assert_eq!(ghes.requests().len(), 2, "nothing reached it untrusted");
+
+    server.abort();
+}
+
+/// Whether `error` came of the TLS handshake refusing a certificate, however deeply
+/// it is wrapped.
+fn refused_certificate(error: &(dyn std::error::Error + 'static)) -> bool {
+    if let Some(rustls::Error::InvalidCertificate(_)) = error.downcast_ref::<rustls::Error>() {
+        return true;
+    }
+    if let Some(wrapped) = error
+        .downcast_ref::<std::io::Error>()
+        .and_then(std::io::Error::get_ref)
+        && refused_certificate(wrapped)
+    {
+        return true;
+    }
+    error.source().is_some_and(refused_certificate)
 }

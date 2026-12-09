@@ -1,20 +1,43 @@
-//! TLS configuration for outbound HTTPS requests from the Server (the ACP Registry and
-//! models.dev pricing), trusting what the operating system's trust store trusts so a
-//! corporate TLS-inspecting proxy trusted by the machine is trusted by Shaman too.
+//! TLS configuration for outbound HTTPS requests from the Server (the ACP Registry,
+//! models.dev pricing, Shaman's releases, and GitHub), trusting what the operating
+//! system's trust store trusts so a corporate TLS-inspecting proxy, or a GitHub
+//! Enterprise Server signed by a corporate CA, trusted by the machine is trusted by
+//! Shaman too.
 
-use rustls::ClientConfig;
+use std::sync::Arc;
+
+use rustls::{ClientConfig, pki_types::CertificateDer};
 
 /// A `rustls::ClientConfig` verified against the operating system's trust store and
 /// negotiating HTTP/1.1. A trust store that cannot be read trusts nothing, so every HTTPS
 /// endpoint is refused rather than the Server failing.
 pub(crate) fn platform_tls_config(target: &str) -> ClientConfig {
-    use rustls_platform_verifier::BuilderVerifierExt as _;
+    platform_tls_config_trusting(target, Vec::new())
+}
+
+/// [`platform_tls_config`], trusting the CA certificates `extra_roots` besides what the
+/// operating system's trust store trusts, on every platform: how a test trusts a CA of
+/// its own without touching the machine's trust store.
+pub fn platform_tls_config_trusting(
+    target: &str,
+    extra_roots: Vec<CertificateDer<'static>>,
+) -> ClientConfig {
+    use rustls_platform_verifier::Verifier;
 
     let builder = ClientConfig::builder_with_provider(shaman_tls::https_provider())
         .with_safe_default_protocol_versions()
         .expect("shaman-tls speaks every TLS version rustls deems safe");
-    let mut tls = match builder.clone().with_platform_verifier() {
-        Ok(verified) => verified.with_no_client_auth(),
+    let provider = Arc::clone(builder.crypto_provider());
+    let verifier = if extra_roots.is_empty() {
+        Verifier::new(provider)
+    } else {
+        Verifier::new_with_extra_roots(extra_roots, provider)
+    };
+    let mut tls = match verifier {
+        Ok(verifier) => builder
+            .dangerous()
+            .with_custom_certificate_verifier(Arc::new(verifier))
+            .with_no_client_auth(),
         Err(error) => {
             tracing::warn!(
                 "no HTTPS request to {target} is trusted: the trust store is unreadable: {error}"
