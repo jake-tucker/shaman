@@ -76,8 +76,8 @@ async fn each_flavor_serves_rest_and_graphql_where_github_does() {
             .unwrap();
         assert_eq!(elsewhere.status(), StatusCode::NOT_FOUND, "{flavor:?}");
 
-        assert_eq!(fake.calls_to(Method::GET, "/user"), 1);
-        assert_eq!(fake.requests_to(graphql_path).len(), 1);
+        assert_eq!(fake.rest_calls_to(Method::GET, "/user"), 1);
+        assert_eq!(fake.requests_to_path(graphql_path).len(), 1);
         assert_eq!(
             fake.authorizations(),
             [Some(TOKEN.to_owned()), Some(TOKEN.to_owned()), None]
@@ -282,7 +282,7 @@ async fn planning_statuses_are_refused_while_the_host_lacks_them() {
     fake.on_graphql(FakeResponse::graphql_data(
         json!({ "node": { "id": "I_1" } }),
     ));
-    fake.reject_planning_statuses(true);
+    fake.reject_planning_statuses();
     let refused: Value = graphql(
         &fake,
         "{ node(id: \"I_1\") { ... on Issue { planningStatuses { name } } } }",
@@ -304,7 +304,7 @@ async fn planning_statuses_are_refused_while_the_host_lacks_them() {
         .unwrap();
     assert_eq!(plain["data"]["node"]["id"], "I_1");
 
-    fake.reject_planning_statuses(false);
+    fake.accept_planning_statuses();
     let accepted: Value = graphql(
         &fake,
         "{ node(id: \"I_1\") { ... on Issue { planningStatuses { name } } } }",
@@ -406,11 +406,29 @@ async fn lfs_pointers_and_saml_pages_stand_in_for_images() {
     );
     let image = loopback_client().get(&signed).send().await.unwrap();
     assert_eq!(image.bytes().await.unwrap().as_ref(), PNG);
-    let markdown = &fake.requests_to("/markdown")[0];
+    let markdown = &fake.requests_to_path("/markdown")[0];
     let asked: Value = serde_json::from_slice(&markdown.body).unwrap();
     assert_eq!(asked["context"], "o/r");
     assert_eq!(
-        fake.requests_to("/signed/1")[0].query.as_deref(),
+        fake.requests_to_path("/signed/1")[0].query.as_deref(),
         Some("jwt=signed")
+    );
+}
+
+/// A fake serving itself knows its loopback socket; one its test serves at a
+/// DNS name — a GHES over TLS, say — knows none, and says so rather than
+/// failing.
+#[tokio::test]
+async fn only_a_fake_serving_itself_has_a_socket() {
+    let started = FakeGithub::start(Flavor::DotCom).await;
+    let address = started.address().expect("it serves itself");
+    assert_eq!(started.origin(), format!("http://{address}"));
+
+    let unserved = FakeGithub::unserved(Flavor::Enterprise, "https://ghes.corp.example:8443/");
+    assert_eq!(unserved.address(), None);
+    assert_eq!(unserved.origin(), "https://ghes.corp.example:8443");
+    assert_eq!(
+        unserved.rest_url("/meta"),
+        "https://ghes.corp.example:8443/api/v3/meta"
     );
 }
