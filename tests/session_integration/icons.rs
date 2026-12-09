@@ -277,7 +277,8 @@ async fn a_chosen_icon_stands_against_a_later_derivation() {
         SessionTitleChanged {
             session_id,
             title: "Explain the seam".to_owned(),
-            title_pending: false,
+            // An Icon is not a rename: the Title is still being derived.
+            title_pending: true,
             icon: Some("md-bug".to_owned()),
         },
         "the user's choice reaches the catalog before the Errand answers"

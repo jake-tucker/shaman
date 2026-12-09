@@ -1815,7 +1815,10 @@ async fn a_resume_begins_the_next_turn_in_the_subagents_own_session_and_a_row_of
         second.prompt_id, None,
         "a Delegation, not a Prompt, begins it"
     );
-    assert_eq!(second.agent, None);
+    assert_eq!(
+        second.agent, first.agent,
+        "the resume carries the Agent its last Turn ran under until its stretch says otherwise"
+    );
 
     emit_for(&fixture, &subagent, agent_message("Mapped the tests.")).await;
     fixture
@@ -1830,7 +1833,12 @@ async fn a_resume_begins_the_next_turn_in_the_subagents_own_session_and_a_row_of
         fixture.server.descriptor(),
         child_id,
         "the resumed stretch's Model evidence reaches its Turn",
-        |snapshot| snapshot.turns[1].agent.is_some(),
+        |snapshot| {
+            snapshot.turns[1]
+                .agent
+                .as_ref()
+                .is_some_and(|agent| agent.selection.model.as_str() == "resumed-model")
+        },
     )
     .await;
     let models = child

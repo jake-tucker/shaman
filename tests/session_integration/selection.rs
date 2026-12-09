@@ -2,7 +2,10 @@
 
 use crate::session_integration::{
     provider_support::ControlledProvider,
-    support::{controlled_selection, next_session_update, receive_managed_client_initial_state},
+    support::{
+        controlled_selection, next_session_update, opening_snapshot,
+        receive_managed_client_initial_state,
+    },
 };
 use crate::support::PROGRESS_DEADLINE;
 use crossterm::event::{Event as InputEvent, KeyCode, KeyEvent, KeyModifiers};
@@ -354,15 +357,8 @@ async fn agent_selection_commands_are_idempotent_and_converge_across_clients() {
         .subscribe_session(created.session.id)
         .await
         .expect("subscribe second client");
-    for feed in [&mut first_feed, &mut second_feed] {
-        assert!(matches!(
-            feed.next()
-                .await
-                .expect("snapshot arrives")
-                .expect("valid feed"),
-            SessionEvent::Snapshot(_)
-        ));
-    }
+    let opened = opening_snapshot(&mut first_feed).await.revision;
+    assert_eq!(opening_snapshot(&mut second_feed).await.revision, opened);
 
     let operation_id = AgentSelectionOperationId::new();
     let selected = controlled_selection("gpt-selected", "high-native", "fast-native");
@@ -380,7 +376,7 @@ async fn agent_selection_commands_are_idempotent_and_converge_across_clients() {
     let first_update = next_session_update(&mut first_feed).await;
     let second_update = next_session_update(&mut second_feed).await;
     assert_eq!(first_update, second_update);
-    assert_eq!(first_update.revision, SessionRevision(2));
+    assert_eq!(first_update.revision, SessionRevision(opened.0 + 1));
     assert_eq!(
         first_update.changes,
         vec![SessionChange::AgentSelectionChanged {
@@ -432,7 +428,7 @@ async fn agent_selection_commands_are_idempotent_and_converge_across_clients() {
     let first_final = next_session_update(&mut first_feed).await;
     let second_final = next_session_update(&mut second_feed).await;
     assert_eq!(first_final, second_final);
-    assert_eq!(first_final.revision, SessionRevision(3));
+    assert_eq!(first_final.revision, SessionRevision(opened.0 + 2));
     assert_eq!(
         first
             .read_session(created.session.id)
@@ -572,21 +568,19 @@ async fn rapid_reasoning_cycles_serialize_coalesce_and_converge_across_clients()
         .subscribe_session(session_id)
         .await
         .expect("subscribe second client");
-    for feed in [&mut first_feed, &mut second_feed] {
-        assert!(matches!(
-            feed.next()
-                .await
-                .expect("snapshot arrives")
-                .expect("valid feed"),
-            SessionEvent::Snapshot(_)
-        ));
-    }
+    let opening = opening_snapshot(&mut first_feed).await;
+    let opened = opening.revision;
+    assert_eq!(opening_snapshot(&mut second_feed).await.revision, opened);
 
-    // Drive the first client's TUI: warm the catalog, then cycle rapidly.
+    // Drive the first client's TUI, attached and then handed its feed's snapshot as a TUI
+    // is: warm the catalog, then cycle rapidly.
     let mut application = Application::new(workspace.path(), Default::default());
     application
         .handle_event(ApplicationEvent::SessionAttached(created))
         .expect("attach the driving TUI client");
+    application
+        .handle_event(ApplicationEvent::Session(SessionEvent::Snapshot(opening)))
+        .expect("hand the driving TUI client its feed's snapshot");
     let ApplicationTransition::ListModels(catalog_request) = application
         .handle_event(ApplicationEvent::Command(CommandId::InvokeSemantic(
             SemanticCommandId::ModelList,
@@ -675,8 +669,8 @@ async fn rapid_reasoning_cycles_serialize_coalesce_and_converge_across_clients()
         next_session_update(&mut second_feed).await,
     ];
     assert_eq!(first_updates, second_updates);
-    assert_eq!(first_updates[0].revision, SessionRevision(2));
-    assert_eq!(first_updates[1].revision, SessionRevision(3));
+    assert_eq!(first_updates[0].revision, SessionRevision(opened.0 + 1));
+    assert_eq!(first_updates[1].revision, SessionRevision(opened.0 + 2));
     assert_eq!(
         first_updates[0].changes,
         vec![SessionChange::AgentSelectionChanged {
@@ -790,12 +784,8 @@ async fn concurrent_clients_converge_in_server_acceptance_order() {
         .subscribe_session(created.session.id)
         .await
         .expect("subscribe second client");
-    for feed in [&mut first_feed, &mut second_feed] {
-        feed.next()
-            .await
-            .expect("snapshot arrives")
-            .expect("snapshot is valid");
-    }
+    let opened = opening_snapshot(&mut first_feed).await.revision;
+    assert_eq!(opening_snapshot(&mut second_feed).await.revision, opened);
     let first_selection = AgentSelection {
         provider: ProviderId::new("controlled"),
         model: ModelId::new("first-client"),
@@ -834,8 +824,8 @@ async fn concurrent_clients_converge_in_server_acceptance_order() {
         next_session_update(&mut second_feed).await,
     ];
     assert_eq!(first_updates, second_updates);
-    assert_eq!(first_updates[0].revision, SessionRevision(2));
-    assert_eq!(first_updates[1].revision, SessionRevision(3));
+    assert_eq!(first_updates[0].revision, SessionRevision(opened.0 + 1));
+    assert_eq!(first_updates[1].revision, SessionRevision(opened.0 + 2));
     let accepted_last = first_updates[1]
         .changes
         .iter()

@@ -123,6 +123,22 @@ pub fn controlled_selection(model: &str, effort: &str, speed: &str) -> AgentSele
     }
 }
 
+/// The snapshot `subscription` opens with, whose revision every update after it counts on
+/// from.
+pub async fn opening_snapshot(
+    subscription: &mut shaman::managed_client::SessionSubscription,
+) -> Box<SessionSnapshot> {
+    let SessionEvent::Snapshot(snapshot) = timeout(PROGRESS_DEADLINE, subscription.next())
+        .await
+        .expect("Session snapshot arrives")
+        .expect("Session stream remains open")
+        .expect("Session snapshot is valid")
+    else {
+        panic!("expected the feed to open with a Session snapshot");
+    };
+    snapshot
+}
+
 pub async fn next_session_update(
     subscription: &mut shaman::managed_client::SessionSubscription,
 ) -> SessionUpdate {
