@@ -26,6 +26,7 @@ mod fuzzy;
 mod hyperlink;
 mod icon_picker;
 mod identity_modal;
+pub mod issues_prototype;
 mod keymap;
 mod list_editor;
 mod list_window;
