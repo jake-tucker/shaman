@@ -13,7 +13,9 @@ use std::{
 
 use crate::support::{
     deadlines::PROGRESS_DEADLINE,
-    test_stub::{FakeGh, HookScenario, TEST_STUB},
+    test_stub::{
+        FakeGh, GH_SCENARIO, HOOK_SCENARIO, HookScenario, SessionBus, TEST_STUB, sandboxed,
+    },
 };
 
 /// Runs the fake `gh` with `args`, its environment as Shaman sets it.
@@ -21,16 +23,6 @@ fn gh(fake: &FakeGh, args: &[&str]) -> Output {
     sandboxed(Command::new(fake.program()).args(args))
         .output()
         .unwrap()
-}
-
-/// `command`, with the environment Shaman runs `gh` in (ADR-0109).
-fn sandboxed(command: &mut Command) -> &mut Command {
-    command
-        .env("GH_PROMPT_DISABLED", "1")
-        .env_remove("GH_DEBUG")
-        .env_remove("GH_ENTERPRISE_TOKEN")
-        .env_remove("GITHUB_ENTERPRISE_TOKEN")
-        .env("DBUS_SESSION_BUS_ADDRESS", "disabled:")
 }
 
 fn stdout(output: &Output) -> String {
@@ -179,10 +171,13 @@ fn the_fake_gh_records_the_environment_each_call_ran_in() {
 
     let calls = fake.calls();
     assert_eq!(calls.len(), 2);
-    assert_eq!(calls[0].sandbox_violations(true), Vec::<String>::new());
+    assert_eq!(
+        calls[0].sandbox_violations(SessionBus::Guarded),
+        Vec::<String>::new()
+    );
     assert_eq!(calls[0].env("GH_PROMPT_DISABLED"), Some("1"));
     assert_eq!(calls[0].env("GH_DEBUG"), None);
-    let violations = calls[1].sandbox_violations(false);
+    let violations = calls[1].sandbox_violations(SessionBus::Own);
     assert!(
         violations.contains(&"GH_PROMPT_DISABLED is None, not \"1\"".to_owned()),
         "{violations:?}"
@@ -210,7 +205,7 @@ fn the_fake_gh_is_found_on_a_path_as_gh() {
     // Run by its own name, it answers as `gh` when told to.
     let named = Command::new(TEST_STUB)
         .args(["gh", "auth", "token"])
-        .env("SHAMAN_TEST_STUB_GH", fake.directory())
+        .env(GH_SCENARIO, fake.directory())
         .output()
         .unwrap();
     assert_eq!(stdout(&named), "gho_octocat\n");
@@ -383,7 +378,7 @@ fn a_blocking_hook_runs_until_killed_or_abandoned() {
 
     let mut hook = Command::new(TEST_STUB)
         .args(["hook", "pre-commit"])
-        .env("SHAMAN_TEST_STUB_HOOKS", hooks.scenario())
+        .env(HOOK_SCENARIO, hooks.scenario())
         .spawn()
         .unwrap();
     eventually("the hook starts", || hooks.holds("started"));
@@ -459,4 +454,37 @@ fn a_pre_push_hook_reads_the_refs_pushed_and_can_refuse_them() {
     ok(git(repository.path(), &hooks, &["push", "origin", "main"])
         .output()
         .unwrap());
+}
+
+/// An argument is read back as it was given, backslashes and line breaks
+/// alike: a Windows path among them.
+#[test]
+fn the_fake_gh_records_arguments_as_they_were_given() {
+    let fake = FakeGh::new();
+    let given = [r"C:\new\task", "two\nlines", r"ends with \", r"\\server\n"];
+    gh(&fake, &given);
+    assert_eq!(fake.calls()[0].args, given);
+}
+
+/// A call killed while it runs — at a timeout, say — is not counted as
+/// under way once it is gone, nor by any call after it.
+#[test]
+fn a_killed_gh_call_is_not_counted_as_running() {
+    let fake = FakeGh::new();
+    let held = fake.hold();
+    let mut killed = sandboxed(Command::new(fake.program()).arg("--version"))
+        .stdout(Stdio::null())
+        .spawn()
+        .unwrap();
+    eventually("the held call starts", || fake.running() == 1);
+    killed.kill().unwrap();
+    killed.wait().unwrap();
+    eventually("the killed call is not counted", || fake.running() == 0);
+    drop(held);
+
+    assert!(gh(&fake, &["--version"]).status.success());
+    let calls = fake.calls();
+    assert_eq!(calls.len(), 2);
+    assert_eq!(calls[1].concurrent, 1, "the lone call ran alone");
+    assert_eq!(fake.running(), 0);
 }
