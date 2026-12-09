@@ -40,6 +40,9 @@ mod codex_integration;
 #[path = "copilot_integration/main.rs"]
 mod copilot_integration;
 
+#[path = "fake_github_harness.rs"]
+mod fake_github_harness;
+
 #[path = "login_start.rs"]
 mod login_start;
 
