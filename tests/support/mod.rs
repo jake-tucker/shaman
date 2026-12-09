@@ -91,9 +91,11 @@ pub async fn mark_onboarded(descriptor: &RuntimeDescriptor) {
         .expect("the Server marks itself onboarded");
 }
 
-/// Seeds `shaman.jsonc` before spawning a test Server so its explicitly hosted
-/// (non-`AutoDetected`) Providers start enabled, without opening any HTTP or
-/// SSE connections.
+/// Seeds `shaman.jsonc` before spawning a test Server so its built-in Native
+/// Providers, which start disabled, start enabled, without opening any HTTP or
+/// SSE connections. Manual and Registry Providers start enabled already, so a
+/// Server hosting only those gets no document, leaving it to a test that owns
+/// one; `AutoDetected` ones stay off as they would.
 ///
 /// - When `config` has no `config_dir`, a `test-config` directory inside its
 ///   isolated `state_dir` is used so nothing ever touches the host machine's
@@ -108,7 +110,7 @@ pub fn seed_enabled_providers(
 ) -> shaman::server::ServerConfig {
     let providers: Vec<shaman::protocol::ProviderId> = runtimes
         .iter()
-        .filter(|runtime| runtime.source() != shaman::protocol::ProviderSource::AutoDetected)
+        .filter(|runtime| runtime.source() == shaman::protocol::ProviderSource::Native)
         .map(|runtime| runtime.provider_id())
         .collect();
     if providers.is_empty() {
