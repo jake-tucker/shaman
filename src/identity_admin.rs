@@ -233,7 +233,7 @@ impl IdentityAdmin {
             relays,
             AdminRun {
                 settings: None,
-                release_build: crate::serving::this_build_ships(),
+                release_build: crate::runtime::this_build_ships(),
                 forget_budget: FORGET_BUDGET,
             },
         ))

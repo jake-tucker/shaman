@@ -954,11 +954,24 @@ mod tests {
 
     /// Takes the item out of this machine's Secret Service when dropped,
     /// however the test holding it ends.
-    struct Throwaway(SecretNamespace, ItemId);
+    struct Throwaway {
+        namespace: SecretNamespace,
+        item: ItemId,
+    }
+
+    impl Throwaway {
+        /// A new item under `namespace`, for the test to keep.
+        fn new(namespace: SecretNamespace) -> Self {
+            Self {
+                namespace,
+                item: ItemId::random(),
+            }
+        }
+    }
 
     impl Drop for Throwaway {
         fn drop(&mut self) {
-            let _ = SecretServiceStore::new(self.0).delete(&self.1);
+            let _ = SecretServiceStore::new(self.namespace).delete(&self.item);
         }
     }
 
@@ -978,17 +991,18 @@ mod tests {
             SecretNamespace::GithubToken,
         ] {
             let store = SecretServiceStore::new(namespace);
-            let item = Throwaway(namespace, ItemId::random());
+            let throwaway = Throwaway::new(namespace);
+            let item = throwaway.item;
             let label = "Shaman smoke test item (safe to delete)";
 
-            assert_eq!(store.get(&item.1).unwrap(), Stored::NoSuchItem);
-            store.put(&item.1, label, b"first").unwrap();
-            assert_eq!(store.get(&item.1).unwrap(), Stored::found(b"first"));
-            store.put(&item.1, label, b"second").unwrap();
-            assert_eq!(store.get(&item.1).unwrap(), Stored::found(b"second"));
-            store.delete(&item.1).unwrap();
-            assert_eq!(store.get(&item.1).unwrap(), Stored::NoSuchItem);
-            store.delete(&item.1).unwrap();
+            assert_eq!(store.get(&item).unwrap(), Stored::NoSuchItem);
+            store.put(&item, label, b"first").unwrap();
+            assert_eq!(store.get(&item).unwrap(), Stored::found(b"first"));
+            store.put(&item, label, b"second").unwrap();
+            assert_eq!(store.get(&item).unwrap(), Stored::found(b"second"));
+            store.delete(&item).unwrap();
+            assert_eq!(store.get(&item).unwrap(), Stored::NoSuchItem);
+            store.delete(&item).unwrap();
         }
     }
 }

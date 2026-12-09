@@ -105,7 +105,7 @@ mod client_command_routes;
 mod hardware;
 mod identity;
 mod identity_policy;
-mod identity_store;
+mod identity_selection;
 // Windows and Linux read a TPM's raw coordinates and scalars; macOS's
 // Secure Enclave answers with DER already.
 #[cfg(any(windows, target_os = "linux", test))]
@@ -139,7 +139,7 @@ pub(crate) use identity::{
     IDENTITY_STORE_TIMEOUT, IdentityBacking, IdentityKeeping, IdentityKey, IdentityKeyUnavailable,
 };
 pub(crate) use identity_policy::{IdentityPolicy, SoftwareFallbackTier};
-pub(crate) use identity_store::{Selection, this_build_ships};
+pub(crate) use identity_selection::Selection;
 
 const PEERS_FILE: &str = "peers.json";
 const REVOKED_PEERS_FILE: &str = "revoked-peers.json";
