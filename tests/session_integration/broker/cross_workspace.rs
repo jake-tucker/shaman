@@ -289,13 +289,15 @@ async fn no_directory_a_subagent_cannot_work_in_is_taken() {
         missing.contains("No directory Shaman can read stands at"),
         "{missing}"
     );
-    let mut sheltered = vec![sidekick.clone(), within.clone()];
+    let sheltered = vec![sidekick.clone(), within.clone()];
     #[cfg(unix)]
-    {
+    let sheltered = {
         let link = fixtures.path().join("into-the-sidekick");
         std::os::unix::fs::symlink(&within, &link).expect("link into the Sidekick Workspace");
+        let mut sheltered = sheltered;
         sheltered.push(link);
-    }
+        sheltered
+    };
     for directory in sheltered {
         let refused = spawning
             .client
