@@ -6,6 +6,16 @@ edition = "2024"
 build = "build.rs"
 # The integration tests are one binary, rather than one per file Cargo would discover; see `tests/integration.rs`.
 autotests = false
+# `cargo run` runs Shaman, not the test stub beside it.
+default-run = "shaman"
+
+# The program tests run in place of `gh` and of Git hooks, alike on every platform; see `tests/stub/main.rs`. It
+# depends on nothing beyond the standard library, and release builds never build it (`--bin shaman`).
+[[bin]]
+name = "shaman-test-stub"
+path = "tests/stub/main.rs"
+test = false
+bench = false
 
 [[test]]
 name = "integration"
