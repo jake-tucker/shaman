@@ -7,8 +7,17 @@ use std::{
     collections::BTreeMap,
     fs,
     path::{Path, PathBuf},
+    process::Command,
     time::Duration,
 };
+
+pub use shared::{GH_SCENARIO, HOOK_SCENARIO};
+use shared::{count_running, from_one_line};
+
+// What the stub and these fixtures agree on.
+#[allow(dead_code)]
+#[path = "../stub/shared.rs"]
+mod shared;
 
 /// The stub, as Cargo built it for this test binary.
 pub const TEST_STUB: &str = env!("CARGO_BIN_EXE_shaman-test-stub");
@@ -100,9 +109,9 @@ impl FakeGh {
         GhHold(gate)
     }
 
-    /// How many calls are under way now.
+    /// How many calls are under way now: none a call killed left behind.
     pub fn running(&self) -> usize {
-        fs::read_dir(self.directory().join("running")).map_or(0, |entries| entries.count())
+        count_running(&self.directory().join("running"))
     }
 
     /// Every call it has recorded, in the order they started.
@@ -157,7 +166,6 @@ pub struct GhCall {
 
 impl GhCall {
     fn parse(record: &str) -> Self {
-        let unescape = |text: &str| text.replace("\\n", "\n").replace("\\\\", "\\");
         let mut call = Self {
             args: Vec::new(),
             env: BTreeMap::new(),
@@ -165,10 +173,12 @@ impl GhCall {
         };
         for line in record.lines() {
             if let Some(arg) = line.strip_prefix("arg ") {
-                call.args.push(unescape(arg));
+                call.args.push(from_one_line(arg));
             } else if let Some(variable) = line.strip_prefix("env ") {
                 match variable.split_once('=') {
-                    Some((name, value)) => call.env.insert(name.to_owned(), Some(unescape(value))),
+                    Some((name, value)) => {
+                        call.env.insert(name.to_owned(), Some(from_one_line(value)))
+                    }
                     None => call.env.insert(variable.to_owned(), None),
                 };
             } else if let Some(concurrent) = line.strip_prefix("concurrent ") {
@@ -185,10 +195,10 @@ impl GhCall {
 
     /// How the call's environment differs from the one Shaman runs `gh` in
     /// (ADR-0109): prompts disabled, the variables of [`GH_CLEARED_ENV`]
-    /// unset, and on Linux, where `dbus_guarded` says the session has no bus
-    /// of its own, the D-Bus session bus disabled so `gh` cannot reach a
-    /// keyring through a leaked address.
-    pub fn sandbox_violations(&self, dbus_guarded: bool) -> Vec<String> {
+    /// unset, and on Linux, where `bus` says the session has no bus of its
+    /// own, the D-Bus session bus disabled so `gh` cannot reach a keyring
+    /// through a leaked address.
+    pub fn sandbox_violations(&self, bus: SessionBus) -> Vec<String> {
         let mut violations = Vec::new();
         if self.env("GH_PROMPT_DISABLED") != Some("1") {
             violations.push(format!(
@@ -202,7 +212,7 @@ impl GhCall {
             }
         }
         if cfg!(target_os = "linux")
-            && dbus_guarded
+            && bus == SessionBus::Guarded
             && self.env("DBUS_SESSION_BUS_ADDRESS") != Some("disabled:")
         {
             violations.push(format!(
@@ -212,6 +222,30 @@ impl GhCall {
         }
         violations
     }
+}
+
+/// Whether Shaman's `gh` subprocess is to have the D-Bus session bus
+/// guarded, as [`GhCall::sandbox_violations`] checks.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SessionBus {
+    /// The session has no valid bus of its own, so `gh` must be given
+    /// `DBUS_SESSION_BUS_ADDRESS=disabled:`.
+    Guarded,
+    /// The session has a bus of its own, which `gh` may reach.
+    Own,
+}
+
+/// `command`, with the environment Shaman runs `gh` in (ADR-0109): prompts
+/// disabled, the variables of [`GH_CLEARED_ENV`] unset, and the D-Bus
+/// session bus disabled.
+pub fn sandboxed(command: &mut Command) -> &mut Command {
+    command
+        .env("GH_PROMPT_DISABLED", "1")
+        .env("DBUS_SESSION_BUS_ADDRESS", "disabled:");
+    for name in GH_CLEARED_ENV {
+        command.env_remove(name);
+    }
+    command
 }
 
 /// Git hooks run by the stub: a `core.hooksPath` directory of two-line
@@ -301,8 +335,7 @@ impl HookScenario {
 /// its steps from `scenario`: what Git runs, with its own `sh` on Windows.
 pub fn trampoline_for(hook: &str, scenario: &Path) -> String {
     format!(
-        "#!/bin/sh\n{}={} exec {} hook {hook} \"$@\"\n",
-        "SHAMAN_TEST_STUB_HOOKS",
+        "#!/bin/sh\n{HOOK_SCENARIO}={} exec {} hook {hook} \"$@\"\n",
         sh_quoted(scenario),
         sh_quoted(Path::new(TEST_STUB)),
     )

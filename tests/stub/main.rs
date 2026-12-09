@@ -35,7 +35,9 @@
 //! Each call is recorded as `calls/<start>-<pid>.call`: a line `arg <arg>` for
 //! each argument, `env <NAME>=<value>` or `env <NAME>` unset for each variable
 //! a `gh` subprocess's environment is checked for, and `concurrent <n>`, how
-//! many calls were under way as it started, itself included.
+//! many calls were under way as it started, itself included, each value on one
+//! line as `shared::one_line` writes it. A call under way holds a marker in
+//! `running/` (`shared::Running`), which a call killed leaves unheld.
 //!
 //! # A hook scenario
 //!
@@ -61,11 +63,11 @@ use std::{
     time::{Duration, SystemTime, UNIX_EPOCH},
 };
 
-/// Names the scenario directory of `gh`, where it is not the one `gh` is run
-/// from.
-const GH_SCENARIO: &str = "SHAMAN_TEST_STUB_GH";
-/// Names the scenario directory of a hook.
-const HOOK_SCENARIO: &str = "SHAMAN_TEST_STUB_HOOKS";
+use shared::{GH_SCENARIO, HOOK_SCENARIO, Running, count_running, one_line};
+
+#[allow(dead_code)]
+mod shared;
+
 /// The version `gh` says it is where its scenario names none.
 const DEFAULT_GH_VERSION: &str = "2.81.0";
 /// The first version of `gh` that takes `gh auth status --json`.
@@ -147,10 +149,8 @@ fn gh(args: Vec<OsString>) -> ExitCode {
         .map(|arg| arg.to_string_lossy().into_owned())
         .collect::<Vec<_>>();
     let running = scenario.join("running");
-    let _ = fs::create_dir_all(&running);
-    let marker = running.join(std::process::id().to_string());
-    let _ = fs::write(&marker, "");
-    let concurrent = fs::read_dir(&running).map_or(1, |entries| entries.count());
+    let marked = Running::start(&running);
+    let concurrent = count_running(&running).max(1);
     record_call(&scenario, &args, concurrent);
 
     if let Some(delay) = read_number(&scenario.join("delay-ms")) {
@@ -160,7 +160,7 @@ fn gh(args: Vec<OsString>) -> ExitCode {
     wait_until(&scenario, || !hold.exists());
 
     let answered = answer_gh(&scenario, &args);
-    let _ = fs::remove_file(&marker);
+    drop(marked);
     answered
 }
 
@@ -189,11 +189,6 @@ fn record_call(scenario: &Path, args: &[String], concurrent: usize) {
     if fs::write(&writing, record).is_ok() {
         let _ = fs::rename(&writing, calls.join(format!("{name}.call")));
     }
-}
-
-/// `text` on one line, its line breaks escaped.
-fn one_line(text: &str) -> String {
-    text.replace('\\', "\\\\").replace('\n', "\\n")
 }
 
 fn read_number(path: &Path) -> Option<u64> {
