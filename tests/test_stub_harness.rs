@@ -477,7 +477,9 @@ fn a_killed_gh_call_is_not_counted_as_running() {
         .stdout(Stdio::null())
         .spawn()
         .unwrap();
-    eventually("the held call starts", || fake.running() == 1);
+    eventually("the held call is under way and recorded", || {
+        fake.running() == 1 && fake.calls().len() == 1
+    });
     killed.kill().unwrap();
     killed.wait().unwrap();
     eventually("the killed call is not counted", || fake.running() == 0);
