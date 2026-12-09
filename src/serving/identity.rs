@@ -44,10 +44,10 @@ use super::{
         HardwareProbe, LinuxTpmParentSrk, PermanentLossReason, base64_bytes,
     },
     identity_policy::{IdentityPolicy, SoftwareFallbackTier},
-    identity_store::{
-        BoundedStore, Creation, IdentityStore, ItemId, PLATFORM_STORE, Selection, StoreUnavailable,
-        Stored,
-    },
+    identity_store::{Creation, Selection},
+};
+use crate::secret_store::{
+    BoundedStore, ItemId, PLATFORM_STORE, SecretStore, StoreUnavailable, Stored,
 };
 use crate::{
     pairing::IdentityMaterial,
@@ -78,7 +78,7 @@ type WriteFile = Arc<dyn Fn(&Path, &[u8]) -> Result<()> + Send + Sync>;
 #[derive(Clone)]
 pub(crate) struct IdentityKeeping {
     /// The platform credential store.
-    pub(crate) store: Arc<dyn IdentityStore>,
+    pub(crate) store: Arc<dyn SecretStore>,
     /// The platform's hardware.
     pub(crate) hardware: Arc<dyn HardwareKeyStore>,
     /// Which store a new key is kept in, and what chose it.
@@ -104,7 +104,9 @@ impl IdentityKeeping {
         sign_timeout: Duration,
     ) -> Self {
         Self {
-            store: super::platform_identity_store(),
+            store: crate::secret_store::platform_secret_store(
+                crate::secret_store::SecretNamespace::ServerIdentity,
+            ),
             hardware: super::platform_hardware_key_store(super::HardwareSigning {
                 sign_timeout,
                 ..super::HardwareSigning::default()
@@ -120,7 +122,7 @@ impl IdentityKeeping {
     #[cfg(test)]
     fn in_file() -> Self {
         Self {
-            store: Arc::new(super::identity_store::NoIdentityStore),
+            store: Arc::new(crate::secret_store::NoSecretStore),
             hardware: Arc::new(super::hardware::NoHardwareKeyStore),
             selection: Selection::DebugBuild,
             channel: "debug".to_owned(),
@@ -1156,7 +1158,7 @@ impl KeptKey {
         marker: &Marker,
         kept: SoftwareKept,
     ) -> Result<Zeroizing<Vec<u8>>> {
-        let key = Zeroizing::new(match kept {
+        let key = match kept {
             SoftwareKept::Store(item) => match self.store.get(&item) {
                 Ok(Stored::Found(key)) => key,
                 Ok(Stored::NoSuchItem) => {
@@ -1166,11 +1168,12 @@ impl KeptKey {
                     return Err(IdentityKeyUnavailable::unanswered(&unavailable).into());
                 }
             },
-            SoftwareKept::File => self
-                .file
-                .read()?
-                .ok_or_else(|| IdentityKeyUnavailable::file_gone(&self.file.path))?,
-        });
+            SoftwareKept::File => Zeroizing::new(
+                self.file
+                    .read()?
+                    .ok_or_else(|| IdentityKeyUnavailable::file_gone(&self.file.path))?,
+            ),
+        };
         let place = marker.place();
         if fingerprint_of(&key)? != marker.fingerprint() {
             return Err(IdentityKeyUnavailable::not_its_key(
@@ -1602,7 +1605,7 @@ impl KeptKey {
         let item = ItemId::random();
         self.store.put(&item, &self.label, key)?;
         let refused = match self.store.get(&item) {
-            Ok(Stored::Found(kept)) if kept == key => return Ok(item),
+            Ok(Stored::Found(kept)) if kept.as_slice() == key => return Ok(item),
             Ok(Stored::Found(_)) => anyhow!("it gave back another key than it was given").into(),
             Ok(Stored::NoSuchItem) => anyhow!("it kept nothing of what it was given").into(),
             Err(unanswered) => unanswered,
@@ -2274,8 +2277,9 @@ mod tests {
     use serde_json::json;
 
     use super::*;
-    use crate::serving::{
-        FakeHardwareKeyStore, FakeIdentityStore, FakeKind, hardware::FakeFailure,
+    use crate::{
+        secret_store::FakeSecretStore,
+        serving::{FakeHardwareKeyStore, FakeKind, hardware::FakeFailure},
     };
 
     /// The DER SubjectPublicKeyInfo of the PKCS#8 key `private_key`.
@@ -2289,7 +2293,7 @@ mod tests {
     /// key: what the platform credential store does with a key is the same
     /// whichever selection put it there, and release builds, which keep a
     /// new key in hardware first, are tried with [`hardware_first`].
-    fn kept_in(store: &Arc<FakeIdentityStore>) -> IdentityKeeping {
+    fn kept_in(store: &Arc<FakeSecretStore>) -> IdentityKeeping {
         IdentityKeeping {
             store: store.clone(),
             hardware: Arc::new(crate::serving::NoHardwareKeyStore),
@@ -2475,7 +2479,7 @@ mod tests {
     /// into `store`, as it is: the file is gone, the store keeps the key as
     /// the item the marker names, labelled as a new key's item is, and the
     /// marker records the key's fingerprint. The item.
-    fn assert_moved_into(store: &FakeIdentityStore, directory: &Path, key: &[u8]) -> ItemId {
+    fn assert_moved_into(store: &FakeSecretStore, directory: &Path, key: &[u8]) -> ItemId {
         assert!(
             !directory.join("server-identity.pk8").exists(),
             "no key is kept in the data directory"
@@ -2531,7 +2535,7 @@ mod tests {
     async fn a_key_file_with_no_marker_is_moved_into_the_store() {
         let kept = KeyPair::generate().unwrap().serialize_der();
         let directory = key_file_with_no_marker(&kept);
-        let store = Arc::new(FakeIdentityStore::default());
+        let store = Arc::new(FakeSecretStore::default());
         let identity = IdentityKey::kept_in(directory.path(), kept_in(&store));
 
         let (public_key, log) = record_log(identity.public_key()).await;
@@ -2569,7 +2573,7 @@ mod tests {
     #[tokio::test]
     async fn a_key_kept_in_the_file_is_moved_into_the_store_once_it_answers() {
         let directory = tempfile::tempdir().unwrap();
-        let store = Arc::new(FakeIdentityStore::default());
+        let store = Arc::new(FakeSecretStore::default());
         let release = IdentityKeeping {
             selection: Selection::ReleaseBuild,
             ..kept_in(&store)
@@ -2628,7 +2632,7 @@ mod tests {
     async fn a_key_file_is_kept_and_nothing_deleted_while_the_store_does_not_answer() {
         let kept = KeyPair::generate().unwrap().serialize_der();
         let directory = key_file_with_no_marker(&kept);
-        let store = Arc::new(FakeIdentityStore::default());
+        let store = Arc::new(FakeSecretStore::default());
         store.set_available(false);
 
         for _ in 0..2 {
@@ -2642,7 +2646,7 @@ mod tests {
             assert!(
                 lines[0].contains("owner-only file")
                     && lines[0].contains(PLATFORM_STORE)
-                    && lines[0].contains("the identity store is unavailable"),
+                    && lines[0].contains("the secret store is unavailable"),
                 "{log}"
             );
         }
@@ -2656,7 +2660,7 @@ mod tests {
     async fn a_move_interrupted_after_the_store_took_the_key_is_finished_at_the_next_load() {
         let kept = KeyPair::generate().unwrap().serialize_der();
         let directory = key_file_with_no_marker(&kept);
-        let store = Arc::new(FakeIdentityStore::default());
+        let store = Arc::new(FakeSecretStore::default());
 
         store.lock_after(1);
         assert_eq!(
@@ -2692,7 +2696,7 @@ mod tests {
     async fn a_key_file_a_finished_move_left_is_deleted_at_the_next_load() {
         let kept = KeyPair::generate().unwrap().serialize_der();
         let directory = key_file_with_no_marker(&kept);
-        let store = Arc::new(FakeIdentityStore::default());
+        let store = Arc::new(FakeSecretStore::default());
         IdentityKey::kept_in(directory.path(), kept_in(&store))
             .public_key()
             .await
@@ -2735,7 +2739,7 @@ mod tests {
     #[tokio::test]
     async fn a_key_file_keeping_another_key_than_the_stores_is_left_as_it_is() {
         let directory = tempfile::tempdir().unwrap();
-        let store = Arc::new(FakeIdentityStore::default());
+        let store = Arc::new(FakeSecretStore::default());
         let public_key = IdentityKey::kept_in(directory.path(), kept_in(&store))
             .public_key()
             .await
@@ -2761,7 +2765,7 @@ mod tests {
     async fn a_key_the_store_gives_back_otherwise_is_left_in_its_file() {
         let kept = KeyPair::generate().unwrap().serialize_der();
         let directory = key_file_with_no_marker(&kept);
-        let store = Arc::new(FakeIdentityStore::default());
+        let store = Arc::new(FakeSecretStore::default());
         store.mangle();
 
         for _ in 0..2 {
@@ -2799,7 +2803,7 @@ mod tests {
         ] {
             let kept = KeyPair::generate().unwrap().serialize_der();
             let directory = key_file_with_no_marker(&kept);
-            let store = Arc::new(FakeIdentityStore::default());
+            let store = Arc::new(FakeSecretStore::default());
             let keeping = IdentityKeeping {
                 selection,
                 ..kept_in(&store)
@@ -2876,7 +2880,7 @@ mod tests {
     #[tokio::test]
     async fn a_first_identity_key_is_made_into_the_store_and_marked_as_kept_there() {
         let directory = tempfile::tempdir().unwrap();
-        let store = Arc::new(FakeIdentityStore::default());
+        let store = Arc::new(FakeSecretStore::default());
         let identity = IdentityKey::kept_in(directory.path(), kept_in(&store));
 
         let (public_key, log) = record_log(async {
@@ -2937,7 +2941,7 @@ mod tests {
     #[tokio::test]
     async fn a_debug_build_keeps_a_first_identity_key_in_the_file() {
         let directory = tempfile::tempdir().unwrap();
-        let store = Arc::new(FakeIdentityStore::default());
+        let store = Arc::new(FakeSecretStore::default());
         let identity = IdentityKey::kept_in(
             directory.path(),
             IdentityKeeping {
@@ -2964,7 +2968,7 @@ mod tests {
     /// marker. The store is never asked anything, and the Log says why.
     #[tokio::test]
     async fn a_build_cargo_runs_never_puts_or_moves_a_key_into_the_store() {
-        let store = Arc::new(FakeIdentityStore::default());
+        let store = Arc::new(FakeSecretStore::default());
         let keeping = IdentityKeeping {
             selection: Selection::CargoRun,
             ..kept_in(&store)
@@ -3002,7 +3006,7 @@ mod tests {
     async fn a_key_the_store_keeps_is_never_made_anew_while_the_store_does_not_answer() {
         let directory = tempfile::tempdir().unwrap();
         let marker_path = directory.path().join("server-identity.json");
-        let store = Arc::new(FakeIdentityStore::default());
+        let store = Arc::new(FakeSecretStore::default());
         let public_key = IdentityKey::kept_in(directory.path(), kept_in(&store))
             .public_key()
             .await
@@ -3040,7 +3044,7 @@ mod tests {
     async fn a_key_the_store_has_lost_is_never_made_anew() {
         let directory = tempfile::tempdir().unwrap();
         let marker_path = directory.path().join("server-identity.json");
-        let store = Arc::new(FakeIdentityStore::default());
+        let store = Arc::new(FakeSecretStore::default());
         IdentityKey::kept_in(directory.path(), kept_in(&store))
             .public_key()
             .await
@@ -3069,7 +3073,7 @@ mod tests {
     #[tokio::test]
     async fn a_key_other_than_the_one_marked_is_never_used() {
         let directory = tempfile::tempdir().unwrap();
-        let store = Arc::new(FakeIdentityStore::default());
+        let store = Arc::new(FakeSecretStore::default());
         IdentityKey::kept_in(directory.path(), kept_in(&store))
             .public_key()
             .await
@@ -3139,7 +3143,7 @@ mod tests {
         let directory = tempfile::tempdir().unwrap();
         let marker_path = directory.path().join("server-identity.json");
         fs::write(&marker_path, b"not a marker").unwrap();
-        let store = Arc::new(FakeIdentityStore::default());
+        let store = Arc::new(FakeSecretStore::default());
 
         let error = IdentityKey::kept_in(directory.path(), kept_in(&store))
             .public_key()
@@ -3160,7 +3164,7 @@ mod tests {
     #[tokio::test(flavor = "current_thread")]
     async fn a_store_holding_up_the_key_holds_up_nothing_else() {
         let directory = tempfile::tempdir().unwrap();
-        let store = Arc::new(FakeIdentityStore::default());
+        let store = Arc::new(FakeSecretStore::default());
         let public_key = IdentityKey::kept_in(directory.path(), kept_in(&store))
             .public_key()
             .await
@@ -3190,7 +3194,7 @@ mod tests {
     #[tokio::test(flavor = "current_thread")]
     async fn a_key_made_for_a_use_given_up_on_is_the_key_the_next_use_gets() {
         let directory = tempfile::tempdir().unwrap();
-        let store = Arc::new(FakeIdentityStore::default());
+        let store = Arc::new(FakeSecretStore::default());
         let identity = IdentityKey::kept_in(directory.path(), kept_in(&store));
         let getting = || {
             let identity = identity.clone();
@@ -3236,7 +3240,7 @@ mod tests {
     #[tokio::test]
     async fn a_key_is_got_at_the_next_use_though_the_store_never_answers_one_call() {
         let directory = tempfile::tempdir().unwrap();
-        let store = Arc::new(FakeIdentityStore::default());
+        let store = Arc::new(FakeSecretStore::default());
         let public_key = IdentityKey::kept_in(directory.path(), kept_in(&store))
             .public_key()
             .await
@@ -3264,7 +3268,7 @@ mod tests {
         let directory = tempfile::tempdir().unwrap();
         // Nothing can be written in a data directory that is not there.
         let data_dir = directory.path().join("data");
-        let store = Arc::new(FakeIdentityStore::default());
+        let store = Arc::new(FakeSecretStore::default());
         let identity = IdentityKey::kept_in(&data_dir, kept_in(&store));
 
         let error = identity.public_key().await.unwrap_err();
@@ -3343,7 +3347,7 @@ mod tests {
         for unflushed in [1, 2, 3] {
             let directory = tempfile::tempdir().unwrap();
             let marker_path = directory.path().join("server-identity.json");
-            let store = Arc::new(FakeIdentityStore::default());
+            let store = Arc::new(FakeSecretStore::default());
             let disk = Arc::new(FakeDisk::default());
             let identity =
                 || IdentityKey::written_with(directory.path(), kept_in(&store), disk.writing());
@@ -3389,7 +3393,7 @@ mod tests {
     async fn a_first_key_in_the_file_is_never_used_before_the_file_is_on_the_disk() {
         for unflushed in ["server-identity.pk8", "server-identity.json"] {
             let directory = tempfile::tempdir().unwrap();
-            let store = Arc::new(FakeIdentityStore::default());
+            let store = Arc::new(FakeSecretStore::default());
             let keeping = IdentityKeeping {
                 selection: Selection::chosen(IdentityStoreChoice::File),
                 ..kept_in(&store)
@@ -3415,7 +3419,7 @@ mod tests {
     #[tokio::test]
     async fn data_directories_sharing_a_store_have_identities_of_their_own() {
         let (first, second) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
-        let store = Arc::new(FakeIdentityStore::default());
+        let store = Arc::new(FakeSecretStore::default());
 
         let first_key = IdentityKey::kept_in(first.path(), kept_in(&store))
             .public_key()
@@ -3445,7 +3449,7 @@ mod tests {
     #[tokio::test]
     async fn a_store_that_never_answers_counts_as_unavailable() {
         let (kept, first) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
-        let store = Arc::new(FakeIdentityStore::default());
+        let store = Arc::new(FakeSecretStore::default());
         let impatient = IdentityKeeping {
             store_timeout: Duration::from_millis(20),
             ..kept_in(&store)
@@ -3496,7 +3500,7 @@ mod tests {
     /// Keeping as a release build keeps a key: in `hardware` first, and in
     /// `store` only as the machine's identity policy allows.
     fn hardware_first(
-        store: &Arc<FakeIdentityStore>,
+        store: &Arc<FakeSecretStore>,
         hardware: &Arc<FakeHardwareKeyStore>,
     ) -> IdentityKeeping {
         IdentityKeeping {
@@ -3510,9 +3514,9 @@ mod tests {
 
     /// Fresh hardware making keys of the kind `kind`, and a fresh platform
     /// credential store.
-    fn fresh(kind: FakeKind) -> (Arc<FakeIdentityStore>, Arc<FakeHardwareKeyStore>) {
+    fn fresh(kind: FakeKind) -> (Arc<FakeSecretStore>, Arc<FakeHardwareKeyStore>) {
         (
-            Arc::new(FakeIdentityStore::default()),
+            Arc::new(FakeSecretStore::default()),
             Arc::new(FakeHardwareKeyStore::new(kind)),
         )
     }
@@ -3539,7 +3543,7 @@ mod tests {
     /// `store` and `hardware` none.
     fn assert_nothing_made(
         directory: &Path,
-        store: &FakeIdentityStore,
+        store: &FakeSecretStore,
         hardware: &FakeHardwareKeyStore,
     ) {
         assert!(
@@ -4010,7 +4014,7 @@ mod tests {
     /// hardware-backed.
     #[tokio::test]
     async fn shaman_identity_store_names_the_one_store_a_first_key_is_kept_in() {
-        let chosen = |store: &Arc<FakeIdentityStore>,
+        let chosen = |store: &Arc<FakeSecretStore>,
                       hardware: &Arc<FakeHardwareKeyStore>,
                       choice| IdentityKeeping {
             selection: Selection::chosen(choice),
@@ -4423,7 +4427,7 @@ mod tests {
             hardware: Arc<dyn HardwareKeyStore>,
         ) -> (IdentityProblemDisposition, String) {
             let marked = fs::read(directory.join("server-identity.json")).unwrap();
-            let store = Arc::new(FakeIdentityStore::default());
+            let store = Arc::new(FakeSecretStore::default());
             let error = IdentityKey::kept_in(
                 directory,
                 IdentityKeeping {

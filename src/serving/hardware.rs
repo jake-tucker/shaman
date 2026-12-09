@@ -14,7 +14,7 @@ use std::{fmt, sync::Arc, time::Duration};
 use anyhow::anyhow;
 use serde::{Deserialize, Serialize};
 
-use super::identity_store::{BoundedCalls, ItemId};
+use crate::secret_store::{BoundedCalls, ItemId};
 use crate::signer::IdentitySigner;
 
 // The Secure Enclave's store is tested on every platform, over a stand-in

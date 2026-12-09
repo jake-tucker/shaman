@@ -28,6 +28,7 @@ mod relay_said;
 mod relays;
 mod route_table;
 mod runtime;
+mod secret_store;
 pub mod server;
 mod serving;
 mod session_projection;

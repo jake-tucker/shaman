@@ -1,14 +1,15 @@
-//! Windows Credential Manager as an [`IdentityStore`]: each item a generic
+//! Windows Credential Manager as a [`SecretStore`]: each item a generic
 //! credential in the credential set of the user the Server runs as, which
 //! Windows keeps encrypted under that user's DPAPI keys.
 //!
-//! An item is the credential named [`TARGET_PREFIX`] and the item's id, so
-//! the id alone finds it. Its label is the credential's user name, which
+//! An item is the credential named for its [`SecretNamespace`], a `/`, and
+//! the item's id, so the namespace and the id alone find it. Its label is the credential's user name, which
 //! Credential Manager shows beneath its name, and its comment, which only
 //! other programs read; a label longer than either holds is cut short in
 //! the middle. The credential persists on this machine alone
 //! (`CRED_PERSIST_LOCAL_MACHINE`), never carried to another by a roaming
-//! profile: a Server's identity is its machine's.
+//! profile: a Server's identity is its machine's, and so are the Forge
+//! tokens it reaches its Forge Hosts with.
 //!
 //! Credential Manager brings up no prompt for what Shaman asks of it; the
 //! [`super::BoundedStore`] every call goes through bounds each call all the
@@ -33,12 +34,12 @@ use windows_sys::Win32::Security::Credentials::{
 use zeroize::Zeroize;
 
 #[cfg(windows)]
-use super::IdentityStore;
-use super::{ItemId, StoreUnavailable, Stored};
+use zeroize::Zeroizing;
 
-/// What every credential Shaman keeps a Server identity key as is named
-/// first, before the item's id.
-const TARGET_PREFIX: &str = "ai.shaman.server-identity/";
+#[cfg(windows)]
+use super::SecretStore;
+use super::{ItemId, SecretNamespace, StoreUnavailable, Stored};
+
 /// The most bytes a credential's secret holds:
 /// `CRED_MAX_CREDENTIAL_BLOB_SIZE`.
 const BLOB_LIMIT: usize = 5 * 512;
@@ -67,18 +68,28 @@ const _: () = {
 };
 
 /// Windows Credential Manager, keeping each item in the credential set of
-/// the user the Server runs as.
+/// the user the Server runs as, under its namespace.
 #[cfg(windows)]
-pub(crate) struct CredentialManagerStore;
+pub(crate) struct CredentialManagerStore {
+    namespace: SecretNamespace,
+}
 
 #[cfg(windows)]
-impl IdentityStore for CredentialManagerStore {
+impl CredentialManagerStore {
+    /// Credential Manager, keeping items under `namespace`.
+    pub(crate) fn new(namespace: SecretNamespace) -> Self {
+        Self { namespace }
+    }
+}
+
+#[cfg(windows)]
+impl SecretStore for CredentialManagerStore {
     /// Replaces a credential kept as `item` already, as Credential Manager
     /// does a credential written by a name it keeps, so putting it again
     /// keeps the one credential.
     fn put(&self, item: &ItemId, label: &str, bytes: &[u8]) -> Result<(), StoreUnavailable> {
         let size = blob_size(bytes)?;
-        let mut target = wide(&target_name(item));
+        let mut target = wide(&target_name(self.namespace, item));
         let mut user_name = wide(&fitted(label, USER_NAME_LIMIT));
         let mut comment = wide(&fitted(label, COMMENT_LIMIT));
         let credential = CREDENTIALW {
@@ -102,14 +113,14 @@ impl IdentityStore for CredentialManagerStore {
     }
 
     fn get(&self, item: &ItemId) -> Result<Stored, StoreUnavailable> {
-        match ReadCredential::read(item) {
-            Ok(credential) => Ok(Stored::Found(credential.secret().to_vec())),
+        match ReadCredential::read(self.namespace, item) {
+            Ok(credential) => Ok(Stored::Found(Zeroizing::new(credential.secret().to_vec()))),
             Err(failure) => failed_get(failure),
         }
     }
 
     fn delete(&self, item: &ItemId) -> Result<(), StoreUnavailable> {
-        let target = wide(&target_name(item));
+        let target = wide(&target_name(self.namespace, item));
         // SAFETY: `target` is NUL-terminated, and alive until the call
         // returns.
         if unsafe { CredDeleteW(target.as_ptr(), CRED_TYPE_GENERIC, 0) } == 0 {
@@ -126,9 +137,9 @@ struct ReadCredential(NonNull<CREDENTIALW>);
 
 #[cfg(windows)]
 impl ReadCredential {
-    /// The credential kept as `item`.
-    fn read(item: &ItemId) -> Result<Self, Failure> {
-        let target = wide(&target_name(item));
+    /// The credential kept as `item` under `namespace`.
+    fn read(namespace: SecretNamespace, item: &ItemId) -> Result<Self, Failure> {
+        let target = wide(&target_name(namespace, item));
         let mut credential = ptr::null_mut();
         // SAFETY: `target` is NUL-terminated, and alive until the call
         // returns; `credential` is where it answers the buffer it makes.
@@ -183,9 +194,10 @@ fn wide(text: &str) -> Vec<u16> {
     text.encode_utf16().chain([0]).collect()
 }
 
-/// The name of the credential the item `item` is kept as.
-fn target_name(item: &ItemId) -> String {
-    format!("{TARGET_PREFIX}{item}")
+/// The name of the credential the item `item` is kept as under
+/// `namespace`.
+fn target_name(namespace: SecretNamespace, item: &ItemId) -> String {
+    format!("{namespace}/{item}")
 }
 
 /// `label`, cut short in the middle where it is longer than `limit` UTF-16
@@ -292,16 +304,23 @@ mod tests {
         }
     }
 
-    /// Each item is the credential named for Shaman's Server identity keys
-    /// and the item's id, so the id alone finds it.
+    /// Each item is the credential named for its namespace and the item's
+    /// id, so the two alone find it, and no namespace finds another's.
     #[test]
-    fn an_item_is_the_credential_named_for_shaman_and_its_id() {
+    fn an_item_is_the_credential_named_for_its_namespace_and_its_id() {
         let item = ItemId::random();
         assert_eq!(
-            target_name(&item),
+            target_name(SecretNamespace::ServerIdentity, &item),
             format!("ai.shaman.server-identity/{item}")
         );
-        assert_ne!(target_name(&item), target_name(&ItemId::random()));
+        assert_eq!(
+            target_name(SecretNamespace::GithubToken, &item),
+            format!("ai.shaman.github-token/{item}")
+        );
+        assert_ne!(
+            target_name(SecretNamespace::ServerIdentity, &item),
+            target_name(SecretNamespace::ServerIdentity, &ItemId::random())
+        );
     }
 
     /// A label that fits is kept as it is.
@@ -440,12 +459,12 @@ mod tests {
     /// Takes the credential out of this user's Credential Manager when
     /// dropped, however the test holding it ends.
     #[cfg(windows)]
-    struct Throwaway(ItemId);
+    struct Throwaway(SecretNamespace, ItemId);
 
     #[cfg(windows)]
     impl Drop for Throwaway {
         fn drop(&mut self) {
-            let _ = CredentialManagerStore.delete(&self.0);
+            let _ = CredentialManagerStore::new(self.0).delete(&self.1);
         }
     }
 
@@ -457,38 +476,48 @@ mod tests {
     #[test]
     #[ignore = "touches this user's Credential Manager"]
     fn credential_manager_keeps_gives_up_and_deletes_a_throwaway_credential() {
-        let store = CredentialManagerStore;
-        let item = Throwaway(ItemId::random());
-        // Longer than a user name or a comment holds.
-        let label = format!(
-            "Shaman smoke test credential, safe to delete ({})",
-            "padding ".repeat(80)
-        );
-
-        assert_eq!(store.get(&item.0).unwrap(), Stored::NoSuchItem);
-        store.put(&item.0, &label, b"first").unwrap();
-        assert_eq!(
-            store.get(&item.0).unwrap(),
-            Stored::Found(b"first".to_vec())
-        );
-        let credential = ReadCredential::read(&item.0).unwrap();
-        assert_eq!(
-            shown(&credential),
+        for (namespace, other) in [
             (
-                fitted(&label, USER_NAME_LIMIT).into_owned(),
-                fitted(&label, COMMENT_LIMIT).into_owned(),
-                CRED_PERSIST_LOCAL_MACHINE,
-            )
-        );
-        drop(credential);
+                SecretNamespace::ServerIdentity,
+                SecretNamespace::GithubToken,
+            ),
+            (
+                SecretNamespace::GithubToken,
+                SecretNamespace::ServerIdentity,
+            ),
+        ] {
+            let store = CredentialManagerStore::new(namespace);
+            let item = Throwaway(namespace, ItemId::random());
+            // Longer than a user name or a comment holds.
+            let label = format!(
+                "Shaman smoke test credential, safe to delete ({})",
+                "padding ".repeat(80)
+            );
 
-        store.put(&item.0, &label, &[7; BLOB_LIMIT]).unwrap();
-        assert_eq!(
-            store.get(&item.0).unwrap(),
-            Stored::Found(vec![7; BLOB_LIMIT])
-        );
-        store.delete(&item.0).unwrap();
-        assert_eq!(store.get(&item.0).unwrap(), Stored::NoSuchItem);
-        store.delete(&item.0).unwrap();
+            assert_eq!(store.get(&item.1).unwrap(), Stored::NoSuchItem);
+            store.put(&item.1, &label, b"first").unwrap();
+            assert_eq!(store.get(&item.1).unwrap(), Stored::found(b"first"));
+            assert_eq!(
+                CredentialManagerStore::new(other).get(&item.1).unwrap(),
+                Stored::NoSuchItem,
+                "{other} keeps none of {namespace}'s items"
+            );
+            let credential = ReadCredential::read(namespace, &item.1).unwrap();
+            assert_eq!(
+                shown(&credential),
+                (
+                    fitted(&label, USER_NAME_LIMIT).into_owned(),
+                    fitted(&label, COMMENT_LIMIT).into_owned(),
+                    CRED_PERSIST_LOCAL_MACHINE,
+                )
+            );
+            drop(credential);
+
+            store.put(&item.1, &label, &[7; BLOB_LIMIT]).unwrap();
+            assert_eq!(store.get(&item.1).unwrap(), Stored::found(&[7; BLOB_LIMIT]));
+            store.delete(&item.1).unwrap();
+            assert_eq!(store.get(&item.1).unwrap(), Stored::NoSuchItem);
+            store.delete(&item.1).unwrap();
+        }
     }
 }

@@ -1,9 +1,9 @@
-//! The login keychain, the platform credential store a Server keeps its
-//! identity key in on macOS (ADR-0050).
+//! The login keychain, the platform credential store Shaman keeps secrets in
+//! on macOS: a Server's identity key (ADR-0050), and Forge tokens (ADR-0109).
 //!
 //! Each item is a generic password in the user's login keychain — the
 //! file-based keychain, which needs no entitlements — kept under the service
-//! [`SERVICE`] with the item's id as its account, and labelled as it is put,
+//! its [`SecretNamespace`] names with the item's id as its account, and labelled as it is put,
 //! so its user can find it in Keychain Access. Putting an item the keychain
 //! already keeps replaces its bytes and its label.
 //!
@@ -40,11 +40,9 @@ use security_framework::{
     os::macos::keychain::SecKeychain,
 };
 
-use super::{IdentityStore, ItemId, StoreUnavailable, Stored};
+use zeroize::Zeroizing;
 
-/// The service every item is kept under, which Keychain Access shows as
-/// where the item is used.
-const SERVICE: &str = "ai.shaman.server-identity";
+use super::{ItemId, SecretNamespace, SecretStore, StoreUnavailable, Stored};
 
 /// The login keychain, by the name Keychain Services finds it by among the
 /// user's own keychains, whatever its file is called on this macOS.
@@ -75,17 +73,21 @@ unsafe extern "C" {
     fn SecKeychainGetStatus(keychain: *mut c_void, status: *mut u32) -> i32;
 }
 
-/// The user's login keychain, as an [`super::IdentityStore`].
+/// The user's login keychain, as a [`super::SecretStore`] keeping items
+/// under the service its namespace names, which Keychain Access shows as
+/// where the item is used.
 pub(crate) struct LoginKeychain {
     /// The keychain, by its name or its path.
     keychain: PathBuf,
+    service: &'static str,
 }
 
 impl LoginKeychain {
-    /// The user's login keychain.
-    pub(crate) fn new() -> Self {
+    /// The user's login keychain, keeping items under `namespace`.
+    pub(crate) fn new(namespace: SecretNamespace) -> Self {
         Self {
             keychain: PathBuf::from(LOGIN_KEYCHAIN),
+            service: namespace.as_str(),
         }
     }
 
@@ -94,6 +96,7 @@ impl LoginKeychain {
     fn at(path: impl Into<PathBuf>) -> Self {
         Self {
             keychain: path.into(),
+            service: SecretNamespace::ServerIdentity.as_str(),
         }
     }
 
@@ -103,18 +106,18 @@ impl LoginKeychain {
     }
 
     /// A search of `keychain` for the item `item`, and nothing else.
-    fn search(keychain: SecKeychain, item: &ItemId) -> ItemSearchOptions {
+    fn search(&self, keychain: SecKeychain, item: &ItemId) -> ItemSearchOptions {
         let mut search = ItemSearchOptions::new();
         search
             .keychains(&[keychain])
             .class(ItemClass::generic_password())
-            .service(SERVICE)
+            .service(self.service)
             .account(&item.to_string());
         search
     }
 }
 
-impl IdentityStore for LoginKeychain {
+impl SecretStore for LoginKeychain {
     fn put(&self, item: &ItemId, label: &str, bytes: &[u8]) -> Result<(), StoreUnavailable> {
         let keychain = self.keychain()?;
         // Keychain Services is never asked to add to a keychain that is not
@@ -126,7 +129,7 @@ impl IdentityStore for LoginKeychain {
         });
         adding
             .set_location(Location::FileKeychain(keychain.clone()))
-            .set_service(SERVICE)
+            .set_service(self.service)
             .set_account_name(item.to_string())
             .set_label(label);
         match adding.add() {
@@ -135,7 +138,7 @@ impl IdentityStore for LoginKeychain {
                 replacing
                     .set_value(ItemUpdateValue::Data(CFData::from_buffer(bytes)))
                     .set_label(label);
-                update_item(&Self::search(keychain, item), &replacing).map_err(unavailable)
+                update_item(&self.search(keychain, item), &replacing).map_err(unavailable)
             }
             added => added.map_err(unavailable),
         }
@@ -144,7 +147,7 @@ impl IdentityStore for LoginKeychain {
     fn get(&self, item: &ItemId) -> Result<Stored, StoreUnavailable> {
         let keychain = self.keychain()?;
         let before = lock_of(&keychain)?;
-        let mut search = Self::search(keychain.clone(), item);
+        let mut search = self.search(keychain.clone(), item);
         match stored(search.load_data(true).search())? {
             Stored::NoSuchItem => {
                 kept_nothing(before, lock_of(&keychain)?)?;
@@ -157,7 +160,7 @@ impl IdentityStore for LoginKeychain {
     fn delete(&self, item: &ItemId) -> Result<(), StoreUnavailable> {
         let keychain = self.keychain()?;
         let before = lock_of(&keychain)?;
-        match Self::search(keychain.clone(), item).delete() {
+        match self.search(keychain.clone(), item).delete() {
             Err(error) if error.code() == ERR_SEC_ITEM_NOT_FOUND => {
                 kept_nothing(before, lock_of(&keychain)?)
             }
@@ -170,7 +173,7 @@ impl IdentityStore for LoginKeychain {
 /// says, asking its user nothing: why not, where it is not. The Secure
 /// Enclave's store probes the keychain its keys' blobs are kept in by it.
 pub(crate) fn login_keychain_unlocked() -> Result<(), StoreUnavailable> {
-    match lock_of(&LoginKeychain::new().keychain()?)? {
+    match lock_of(&LoginKeychain::new(SecretNamespace::ServerIdentity).keychain()?)? {
         Lock::Unlocked => Ok(()),
         Lock::Locked => Err(anyhow!("it is locked").into()),
     }
@@ -227,7 +230,7 @@ fn kept_nothing(before: Lock, after: Lock) -> Result<(), StoreUnavailable> {
 fn stored(found: Result<Vec<SearchResult>, Error>) -> Result<Stored, StoreUnavailable> {
     match found {
         Ok(found) => match found.into_iter().next() {
-            Some(SearchResult::Data(bytes)) => Ok(Stored::Found(bytes)),
+            Some(SearchResult::Data(bytes)) => Ok(Stored::Found(Zeroizing::new(bytes))),
             _ => Err(anyhow!("it answered with something other than the item's bytes").into()),
         },
         Err(error) if error.code() == ERR_SEC_ITEM_NOT_FOUND => Ok(Stored::NoSuchItem),
@@ -269,7 +272,7 @@ mod tests {
     fn a_search_finds_the_item_or_no_such_item() {
         assert_eq!(
             stored(Ok(vec![SearchResult::Data(b"key".to_vec())])).unwrap(),
-            Stored::Found(b"key".to_vec())
+            Stored::found(b"key")
         );
         assert_eq!(
             stored(Err(Error::from_code(ERR_SEC_ITEM_NOT_FOUND))).unwrap(),
@@ -389,8 +392,9 @@ mod tests {
     }
 
     /// What the login keychain labels the item `item`, where it keeps it.
-    fn label_of(item: &ItemId) -> Option<String> {
-        let mut search = LoginKeychain::search(LoginKeychain::new().keychain().unwrap(), item);
+    fn label_of(namespace: SecretNamespace, item: &ItemId) -> Option<String> {
+        let login = LoginKeychain::new(namespace);
+        let mut search = login.search(login.keychain().unwrap(), item);
         match search.load_attributes(true).search() {
             Ok(found) => found
                 .first()
@@ -403,46 +407,57 @@ mod tests {
 
     /// An item in the login keychain, deleted from it once this is dropped,
     /// however the test holding it ends.
-    struct Throwaway(ItemId);
+    struct Throwaway(SecretNamespace, ItemId);
 
     impl Drop for Throwaway {
         fn drop(&mut self) {
-            if let Err(error) = LoginKeychain::new().delete(&self.0) {
-                eprintln!("the throwaway item {} is left behind: {error}", self.0);
+            if let Err(error) = LoginKeychain::new(self.0).delete(&self.1) {
+                eprintln!("the throwaway item {} is left behind: {error}", self.1);
             }
         }
     }
 
-    /// The store a Server on macOS is given keeps a throwaway item in this
-    /// user's real login keychain, labelled as it is put, gives it back,
-    /// replaces it, and deletes it. It touches the real keychain, so it runs
-    /// only by hand, on a Mac whose login keychain is unlocked:
+    /// The store Shaman on macOS is given keeps a throwaway item, under each
+    /// namespace, in this user's real login keychain, labelled as it is put,
+    /// gives it back, replaces it, and deletes it, no namespace seeing
+    /// another's. It touches the real keychain, so it runs only by hand, on a
+    /// Mac whose login keychain is unlocked:
     /// `cargo nextest run --lib --run-ignored only login_keychain`.
     #[test]
     #[ignore = "touches this user's real login keychain"]
     fn the_login_keychain_keeps_gives_back_replaces_and_deletes_an_item() {
-        let store = crate::serving::platform_identity_store();
-        let item = Throwaway(ItemId::random());
-        let label = format!("Shaman Server identity key (smoke test, {})", item.0);
+        for (namespace, other) in [
+            (
+                SecretNamespace::ServerIdentity,
+                SecretNamespace::GithubToken,
+            ),
+            (
+                SecretNamespace::GithubToken,
+                SecretNamespace::ServerIdentity,
+            ),
+        ] {
+            let store = crate::secret_store::platform_secret_store(namespace);
+            let item = Throwaway(namespace, ItemId::random());
+            let label = format!("Shaman {namespace} (smoke test, {})", item.1);
 
-        store.put(&item.0, &label, b"first").unwrap();
-        assert_eq!(
-            store.get(&item.0).unwrap(),
-            Stored::Found(b"first".to_vec())
-        );
-        assert_eq!(label_of(&item.0), Some(label.clone()));
+            store.put(&item.1, &label, b"first").unwrap();
+            assert_eq!(store.get(&item.1).unwrap(), Stored::found(b"first"));
+            assert_eq!(label_of(namespace, &item.1), Some(label.clone()));
+            assert_eq!(
+                LoginKeychain::new(other).get(&item.1).unwrap(),
+                Stored::NoSuchItem,
+                "{other} keeps none of {namespace}'s items"
+            );
 
-        let relabelled = format!("{label}, replaced");
-        store.put(&item.0, &relabelled, b"second").unwrap();
-        assert_eq!(
-            store.get(&item.0).unwrap(),
-            Stored::Found(b"second".to_vec())
-        );
-        assert_eq!(label_of(&item.0), Some(relabelled));
+            let relabelled = format!("{label}, replaced");
+            store.put(&item.1, &relabelled, b"second").unwrap();
+            assert_eq!(store.get(&item.1).unwrap(), Stored::found(b"second"));
+            assert_eq!(label_of(namespace, &item.1), Some(relabelled));
 
-        store.delete(&item.0).unwrap();
-        assert_eq!(store.get(&item.0).unwrap(), Stored::NoSuchItem);
-        assert_eq!(label_of(&item.0), None);
-        store.delete(&item.0).unwrap();
+            store.delete(&item.1).unwrap();
+            assert_eq!(store.get(&item.1).unwrap(), Stored::NoSuchItem);
+            assert_eq!(label_of(namespace, &item.1), None);
+            store.delete(&item.1).unwrap();
+        }
     }
 }

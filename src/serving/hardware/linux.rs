@@ -1965,10 +1965,10 @@ mod tests {
         store.delete(&key_ref).unwrap();
         for foreign in [
             HardwareKeyRef::MacosSecureEnclave {
-                item: crate::serving::identity_store::ItemId::random(),
+                item: crate::secret_store::ItemId::random(),
             },
             HardwareKeyRef::WindowsTpm {
-                item: crate::serving::identity_store::ItemId::random(),
+                item: crate::secret_store::ItemId::random(),
             },
         ] {
             assert!(matches!(
@@ -2383,9 +2383,10 @@ mod tests {
                 RemoteStatus, ServingSettings, SettingsSnapshot, Way,
             },
             runtime::IdentityStoreChoice,
+            secret_store::FakeSecretStore,
             serving::{
-                FakeIdentityStore, IdentityKeeping, IdentityKey, IdentityPolicy, Selection,
-                ServingController, SoftwareFallbackTier,
+                IdentityKeeping, IdentityKey, IdentityPolicy, Selection, ServingController,
+                SoftwareFallbackTier,
             },
         };
 
@@ -2703,7 +2704,7 @@ mod tests {
         /// TPM where it keeps one in hardware.
         fn keeping(swtpm: &Swtpm, selection: Selection) -> IdentityKeeping {
             IdentityKeeping {
-                store: Arc::new(FakeIdentityStore::default()),
+                store: Arc::new(FakeSecretStore::default()),
                 hardware: Arc::new(swtpm.store()),
                 selection,
                 channel: "test".to_owned(),
