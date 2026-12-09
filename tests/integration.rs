@@ -58,6 +58,9 @@ mod settings_integration;
 #[path = "source_control.rs"]
 mod source_control;
 
+#[path = "test_stub_harness.rs"]
+mod test_stub_harness;
+
 #[path = "transcript_perf.rs"]
 mod transcript_perf;
 

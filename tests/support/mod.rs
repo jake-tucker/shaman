@@ -19,6 +19,7 @@ pub mod relay_voice;
 pub mod scripted_binary;
 pub mod serving_connection;
 pub mod short_code_forms;
+pub mod test_stub;
 pub mod usage;
 pub mod waiting_steer;
 

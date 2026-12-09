@@ -384,7 +384,8 @@ jobs:
             # Unset rather than empty, so any other build compiles in no Team ID at all.
             unset SHAMAN_APPLE_TEAM_ID
           fi
-          cargo build --profile "$BUILD_PROFILE" --locked --target "$TARGET" --package shaman
+          # `--bin shaman`, so the test stub beside it is never built nor shipped.
+          cargo build --profile "$BUILD_PROFILE" --locked --target "$TARGET" --package shaman --bin shaman
 
       # The macOS binary links only what every Mac it runs on already carries, the Secure Enclave bridge's Swift
       # runtime and CryptoKit included, so it runs as a bare executable and inside Shaman.app alike, with no
