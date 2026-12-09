@@ -2887,11 +2887,9 @@ mod tests {
                     WslIdentityConsentTarget, WslSetupOutcome, WslSetupPhase, WslSetupRequest,
                 },
             },
+            secret_store::NoSecretStore,
             server::{ServerConfig, ServerTimings},
-            serving::{
-                IDENTITY_STORE_TIMEOUT, IdentityKeeping, NoHardwareKeyStore, NoIdentityStore,
-                Selection,
-            },
+            serving::{IDENTITY_STORE_TIMEOUT, IdentityKeeping, NoHardwareKeyStore, Selection},
             wsl::{
                 host::{SpawnedWslAnchor, WslCommandOutput, WslHostError, WslHostStatus},
                 parse::{WslDistroInfo, WslDistroRunState},
@@ -3055,7 +3053,7 @@ mod tests {
 
         fn tpm_less_release_keeping() -> IdentityKeeping {
             IdentityKeeping {
-                store: Arc::new(NoIdentityStore),
+                store: Arc::new(NoSecretStore),
                 hardware: Arc::new(NoHardwareKeyStore),
                 selection: Selection::ReleaseBuild,
                 channel: "release".to_owned(),

@@ -743,9 +743,10 @@ mod tests {
     use crate::{
         pairing::{StoredRemote, fingerprint, relay::RELAYS_FILE},
         protocol::{IdentityProblemDisposition, Remote, RemoteStatus},
+        secret_store::FakeSecretStore,
         serving::{
-            FakeHardwareKeyStore, FakeIdentityStore, FakeKind, HardwareCause, HardwareError,
-            IdentityKeeping, PermanentLossReason, Selection,
+            FakeHardwareKeyStore, FakeKind, HardwareCause, HardwareError, IdentityKeeping,
+            PermanentLossReason, Selection,
         },
     };
 
@@ -754,7 +755,7 @@ mod tests {
     struct Fixture {
         directory: tempfile::TempDir,
         hardware: Arc<FakeHardwareKeyStore>,
-        store: Arc<FakeIdentityStore>,
+        store: Arc<FakeSecretStore>,
         selection: Selection,
         settings: watch::Sender<SettingsSnapshot>,
     }
@@ -764,7 +765,7 @@ mod tests {
             Self {
                 directory: tempfile::tempdir().unwrap(),
                 hardware: Arc::new(FakeHardwareKeyStore::new(FakeKind::LinuxTpm)),
-                store: Arc::new(FakeIdentityStore::default()),
+                store: Arc::new(FakeSecretStore::default()),
                 selection: Selection::ReleaseBuild,
                 settings: watch::Sender::new(SettingsSnapshot::default()),
             }

@@ -24,10 +24,8 @@ use super::{
     signer::{HandleFailure, HardwareSigner, SigningHandle},
 };
 use crate::{
-    serving::{
-        identity_store::ItemId,
-        p256_der::{ecdsa_der_from_rs, p256_spki_from_xy},
-    },
+    secret_store::ItemId,
+    serving::p256_der::{ecdsa_der_from_rs, p256_spki_from_xy},
     signer::IdentitySigner,
 };
 

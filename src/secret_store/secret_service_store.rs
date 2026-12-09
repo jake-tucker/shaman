@@ -1,10 +1,11 @@
 //! The Secret Service a Linux desktop keeps its secrets in — GNOME Keyring,
 //! KWallet, KeePassXC, whichever answers on the D-Bus session bus — as an
-//! [`IdentityStore`]. It is spoken to through the `secret-service` crate,
+//! [`SecretStore`]. It is spoken to through the `secret-service` crate,
 //! over zbus, a D-Bus client written in Rust, so Shaman links no libdbus, in a
 //! session whose secrets are encrypted by Rust code rather than OpenSSL.
 //!
-//! An item is a secret whose attributes name Shaman and the item's id. A put
+//! An item is a secret whose attributes name its [`SecretNamespace`] and the
+//! item's id. A put
 //! keeps it in the default collection; a get and a delete find it in any.
 //! Shaman never asks to unlock anything: what is asked of a locked collection
 //! or item counts as unavailable. A prompt the Secret Service brings up on
@@ -23,14 +24,16 @@ use zbus::{
     address::transport::{Transport, UnixSocket},
 };
 
-use super::{IdentityStore, ItemId, StoreUnavailable, Stored};
+use zeroize::Zeroizing;
+
+use super::{ItemId, SecretNamespace, SecretStore, StoreUnavailable, Stored};
 
 #[cfg(test)]
 mod fake;
 
-/// The attribute every item Shaman keeps in the Secret Service carries, as it
-/// names Shaman's Server identity keys.
-const APPLICATION: (&str, &str) = ("application", "ai.shaman.server-identity");
+/// The attribute every item Shaman keeps in the Secret Service carries,
+/// naming the item's [`SecretNamespace`].
+const APPLICATION: &str = "application";
 /// The attribute naming an item's [`ItemId`].
 const ITEM: &str = "item";
 /// What the Secret Service is told an item's secret is: a key's bytes.
@@ -52,6 +55,7 @@ const GIVE_UP_AFTER: Duration = Duration::from_secs(30);
 pub(crate) struct SecretServiceStore {
     bus: Bus,
     give_up_after: Duration,
+    namespace: SecretNamespace,
 }
 
 /// The D-Bus bus the Secret Service is asked on.
@@ -70,21 +74,32 @@ enum Bus {
 }
 
 impl SecretServiceStore {
-    /// The Secret Service on this user's D-Bus session bus.
-    pub(crate) fn new() -> Self {
+    /// The Secret Service on this user's D-Bus session bus, keeping items
+    /// under `namespace`.
+    pub(crate) fn new(namespace: SecretNamespace) -> Self {
         Self {
             bus: Bus::Session,
             give_up_after: GIVE_UP_AFTER,
+            namespace,
         }
     }
 
-    /// The store, asking the Secret Service on `bus`.
+    /// The store, asking the Secret Service on `bus`, keeping a Server's
+    /// identity keys.
     #[cfg(test)]
     fn on(bus: Bus) -> Self {
         Self {
             bus,
             give_up_after: GIVE_UP_AFTER,
+            namespace: SecretNamespace::ServerIdentity,
         }
+    }
+
+    /// The store, keeping items under `namespace` instead.
+    #[cfg(test)]
+    fn under(mut self, namespace: SecretNamespace) -> Self {
+        self.namespace = namespace;
+        self
     }
 
     /// The store, each call to which is dropped after `give_up_after`.
@@ -134,19 +149,22 @@ impl SecretServiceStore {
     }
 }
 
-impl IdentityStore for SecretServiceStore {
+impl SecretStore for SecretServiceStore {
     /// Replaces an item the default collection keeps as `item` already, so
     /// putting it again keeps the one item.
     fn put(&self, item: &ItemId, label: &str, bytes: &[u8]) -> Result<(), StoreUnavailable> {
-        self.answered(async |service| put(service, item, label, bytes).await)
+        let namespace = self.namespace;
+        self.answered(async |service| put(service, namespace, item, label, bytes).await)
     }
 
     fn get(&self, item: &ItemId) -> Result<Stored, StoreUnavailable> {
-        self.answered(async |service| get(service, item).await)
+        let namespace = self.namespace;
+        self.answered(async |service| get(service, namespace, item).await)
     }
 
     fn delete(&self, item: &ItemId) -> Result<(), StoreUnavailable> {
-        self.answered(async |service| delete(service, item).await)
+        let namespace = self.namespace;
+        self.answered(async |service| delete(service, namespace, item).await)
     }
 }
 
@@ -232,6 +250,7 @@ fn socket_of(address: &zbus::Address) -> anyhow::Result<PathBuf> {
 
 async fn put(
     service: &SecretService<'_>,
+    namespace: SecretNamespace,
     item: &ItemId,
     label: &str,
     bytes: &[u8],
@@ -251,21 +270,37 @@ async fn put(
     }
     let item = item.to_string();
     collection
-        .create_item(label, attributes(&item), bytes, true, CONTENT_TYPE)
+        .create_item(
+            label,
+            attributes(namespace, &item),
+            bytes,
+            true,
+            CONTENT_TYPE,
+        )
         .await
         .map_err(failed)?;
     Ok(())
 }
 
-async fn get(service: &SecretService<'_>, item: &ItemId) -> Result<Stored, StoreUnavailable> {
-    let Some(found) = search(service, item).await?.readable()? else {
+async fn get(
+    service: &SecretService<'_>,
+    namespace: SecretNamespace,
+    item: &ItemId,
+) -> Result<Stored, StoreUnavailable> {
+    let Some(found) = search(service, namespace, item).await?.readable()? else {
         return Ok(Stored::NoSuchItem);
     };
-    Ok(Stored::Found(found.get_secret().await.map_err(failed)?))
+    Ok(Stored::Found(Zeroizing::new(
+        found.get_secret().await.map_err(failed)?,
+    )))
 }
 
-async fn delete(service: &SecretService<'_>, item: &ItemId) -> Result<(), StoreUnavailable> {
-    for found in search(service, item).await?.deletable()? {
+async fn delete(
+    service: &SecretService<'_>,
+    namespace: SecretNamespace,
+    item: &ItemId,
+) -> Result<(), StoreUnavailable> {
+    for found in search(service, namespace, item).await?.deletable()? {
         found.delete().await.map_err(failed)?;
     }
     Ok(())
@@ -276,12 +311,13 @@ async fn delete(service: &SecretService<'_>, item: &ItemId) -> Result<(), StoreU
 /// as Shaman searches is seen one way or the other.
 async fn search<'service>(
     service: &'service SecretService<'_>,
+    namespace: SecretNamespace,
     item: &ItemId,
 ) -> Result<Search<Item<'service>>, StoreUnavailable> {
     let hidden_before = may_hide_items(service).await?;
     let item = item.to_string();
     let found = service
-        .search_items(attributes(&item))
+        .search_items(attributes(namespace, &item))
         .await
         .map_err(failed)?;
     let hidden_after = may_hide_items(service).await?;
@@ -309,9 +345,10 @@ async fn may_hide_items(service: &SecretService<'_>) -> Result<bool, StoreUnavai
     Ok(false)
 }
 
-/// The attributes the item `item` is kept under, as its id is written.
-fn attributes(item: &str) -> HashMap<&str, &str> {
-    HashMap::from([APPLICATION, (ITEM, item)])
+/// The attributes the item `item` is kept under in `namespace`, as its id is
+/// written.
+fn attributes(namespace: SecretNamespace, item: &str) -> HashMap<&'static str, &str> {
+    HashMap::from([(APPLICATION, namespace.as_str()), (ITEM, item)])
 }
 
 /// What a search for an item found: the items it found unlocked, the ones
@@ -429,19 +466,48 @@ mod tests {
         SecretServiceStore::on(Bus::Peer(fake.socket().to_owned()))
     }
 
-    /// Each item is kept under attributes naming Shaman's Server identity
-    /// keys and the item's id, so no other item, Shaman's or not, answers a
-    /// search for it.
+    /// Each item is kept under attributes naming its namespace and the
+    /// item's id, so no other item, Shaman's or not, answers a search for it.
     #[test]
-    fn an_item_is_kept_under_shaman_and_its_id() {
+    fn an_item_is_kept_under_its_namespace_and_its_id() {
         let item = ItemId::random().to_string();
         assert_eq!(
-            attributes(&item),
+            attributes(SecretNamespace::ServerIdentity, &item),
             HashMap::from([
                 ("application", "ai.shaman.server-identity"),
                 ("item", item.as_str()),
             ])
         );
+        assert_eq!(
+            attributes(SecretNamespace::GithubToken, &item),
+            HashMap::from([
+                ("application", "ai.shaman.github-token"),
+                ("item", item.as_str()),
+            ])
+        );
+    }
+
+    /// An item kept under one namespace is none of another's: a search
+    /// under the other finds nothing, and a delete under it leaves it be.
+    #[test]
+    fn an_item_is_kept_apart_from_every_other_namespace() {
+        let fake = FakeSecrets::new();
+        let identity = asking(&fake);
+        let tokens = asking(&fake).under(SecretNamespace::GithubToken);
+        let item = ItemId::random();
+
+        tokens
+            .put(&item, "Shaman GitHub token", b"the token")
+            .unwrap();
+        assert_eq!(
+            fake.state().items()[0].attributes["application"],
+            "ai.shaman.github-token"
+        );
+        assert_eq!(identity.get(&item).unwrap(), Stored::NoSuchItem);
+        identity.delete(&item).unwrap();
+        assert_eq!(tokens.get(&item).unwrap(), Stored::found(b"the token"));
+        tokens.delete(&item).unwrap();
+        assert!(fake.state().items().is_empty());
     }
 
     /// A bus is reached at its Unix socket, an abstract one as tokio takes
@@ -613,10 +679,7 @@ mod tests {
             ])
         );
         assert_eq!(kept[0].secret, b"the key");
-        assert_eq!(
-            store.get(&item).unwrap(),
-            Stored::Found(b"the key".to_vec())
-        );
+        assert_eq!(store.get(&item).unwrap(), Stored::found(b"the key"));
         assert_eq!(store.get(&ItemId::random()).unwrap(), Stored::NoSuchItem);
 
         store.delete(&item).unwrap();
@@ -635,7 +698,7 @@ mod tests {
         store.put(&item, "label", b"first").unwrap();
         store.put(&item, "label", b"second").unwrap();
         assert_eq!(fake.state().items().len(), 1);
-        assert_eq!(store.get(&item).unwrap(), Stored::Found(b"second".to_vec()));
+        assert_eq!(store.get(&item).unwrap(), Stored::found(b"second"));
     }
 
     /// Nothing is asked of a default collection that is locked, so no
@@ -677,7 +740,7 @@ mod tests {
 
         store.put(&item, "label", b"key").unwrap();
         assert_eq!(fake.state().prompts_shown, 1);
-        assert_eq!(store.get(&item).unwrap(), Stored::Found(b"key".to_vec()));
+        assert_eq!(store.get(&item).unwrap(), Stored::found(b"key"));
         store.delete(&item).unwrap();
         assert_eq!(fake.state().prompts_shown, 2);
         assert!(fake.state().items().is_empty());
@@ -718,7 +781,7 @@ mod tests {
 
         fake.state().prompts_on_create = false;
         store.put(&item, "label", b"key").unwrap();
-        assert_eq!(store.get(&item).unwrap(), Stored::Found(b"key".to_vec()));
+        assert_eq!(store.get(&item).unwrap(), Stored::found(b"key"));
     }
 
     /// An item kept in a locked collection is neither read nor deleted,
@@ -740,7 +803,7 @@ mod tests {
             assert_eq!(fake.state().prompts_shown, 0);
 
             fake.state().lock_all(false);
-            assert_eq!(store.get(&item).unwrap(), Stored::Found(b"key".to_vec()));
+            assert_eq!(store.get(&item).unwrap(), Stored::found(b"key"));
         }
     }
 
@@ -777,7 +840,7 @@ mod tests {
         fake.state().unlocks_as_searched = true;
         assert!(store.get(&item).is_err());
         fake.state().unlocks_as_searched = false;
-        assert_eq!(store.get(&item).unwrap(), Stored::Found(b"key".to_vec()));
+        assert_eq!(store.get(&item).unwrap(), Stored::found(b"key"));
 
         fake.state().locks_as_searched = true;
         assert!(store.get(&item).is_err());
@@ -891,11 +954,11 @@ mod tests {
 
     /// Takes the item out of this machine's Secret Service when dropped,
     /// however the test holding it ends.
-    struct Throwaway(ItemId);
+    struct Throwaway(SecretNamespace, ItemId);
 
     impl Drop for Throwaway {
         fn drop(&mut self) {
-            let _ = SecretServiceStore::new().delete(&self.0);
+            let _ = SecretServiceStore::new(self.0).delete(&self.1);
         }
     }
 
@@ -910,23 +973,22 @@ mod tests {
     #[test]
     #[ignore = "touches this machine's Secret Service"]
     fn the_secret_service_keeps_gives_up_and_deletes_a_throwaway_item() {
-        let store = SecretServiceStore::new();
-        let item = Throwaway(ItemId::random());
-        let label = "Shaman smoke test item (safe to delete)";
+        for namespace in [
+            SecretNamespace::ServerIdentity,
+            SecretNamespace::GithubToken,
+        ] {
+            let store = SecretServiceStore::new(namespace);
+            let item = Throwaway(namespace, ItemId::random());
+            let label = "Shaman smoke test item (safe to delete)";
 
-        assert_eq!(store.get(&item.0).unwrap(), Stored::NoSuchItem);
-        store.put(&item.0, label, b"first").unwrap();
-        assert_eq!(
-            store.get(&item.0).unwrap(),
-            Stored::Found(b"first".to_vec())
-        );
-        store.put(&item.0, label, b"second").unwrap();
-        assert_eq!(
-            store.get(&item.0).unwrap(),
-            Stored::Found(b"second".to_vec())
-        );
-        store.delete(&item.0).unwrap();
-        assert_eq!(store.get(&item.0).unwrap(), Stored::NoSuchItem);
-        store.delete(&item.0).unwrap();
+            assert_eq!(store.get(&item.1).unwrap(), Stored::NoSuchItem);
+            store.put(&item.1, label, b"first").unwrap();
+            assert_eq!(store.get(&item.1).unwrap(), Stored::found(b"first"));
+            store.put(&item.1, label, b"second").unwrap();
+            assert_eq!(store.get(&item.1).unwrap(), Stored::found(b"second"));
+            store.delete(&item.1).unwrap();
+            assert_eq!(store.get(&item.1).unwrap(), Stored::NoSuchItem);
+            store.delete(&item.1).unwrap();
+        }
     }
 }

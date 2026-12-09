@@ -1,7 +1,7 @@
 //! This Mac's Secure Enclave, as a Server keeps its identity key in it
 //! (ADR-0096, ADR-0097): the key is made in the chip and never leaves it,
 //! and the opaque blob that names it, which only this chip can use, is kept
-//! in the login keychain, through the [`IdentityStore`] a Server is given,
+//! in the login keychain, through the [`SecretStore`] a Server is given,
 //! as the item its marker names.
 //!
 //! The chip is reached through `shaman-macos-enclave`, a small Swift library
@@ -20,7 +20,7 @@ use super::{
     signer::{HandleFailure, HardwareSigner, SigningHandle},
 };
 use crate::{
-    serving::identity_store::{IdentityStore, ItemId, StoreUnavailable, Stored},
+    secret_store::{ItemId, SecretStore, StoreUnavailable, Stored},
     signer::IdentitySigner,
 };
 
@@ -94,7 +94,7 @@ pub(crate) type KeychainUnlocked = Arc<dyn Fn() -> Result<(), StoreUnavailable> 
 pub(crate) struct MacosSecureEnclaveKeyStore<E: Enclave> {
     enclave: Arc<E>,
     /// Where each key's blob is kept, as the item its key ref names.
-    blobs: Arc<dyn IdentityStore>,
+    blobs: Arc<dyn SecretStore>,
     keychain_unlocked: KeychainUnlocked,
     signing: HardwareSigning,
 }
@@ -105,7 +105,7 @@ impl<E: Enclave> MacosSecureEnclaveKeyStore<E> {
     /// `signing` says.
     pub(crate) fn new(
         enclave: E,
-        blobs: Arc<dyn IdentityStore>,
+        blobs: Arc<dyn SecretStore>,
         keychain_unlocked: KeychainUnlocked,
         signing: HardwareSigning,
     ) -> Self {
@@ -141,7 +141,7 @@ impl<E: Enclave> MacosSecureEnclaveKeyStore<E> {
             ));
         }
         let refused = match self.blobs.get(&item) {
-            Ok(Stored::Found(kept)) if kept == blob => return Ok(item),
+            Ok(Stored::Found(kept)) if kept.as_slice() == blob => return Ok(item),
             Ok(Stored::Found(_)) => HardwareError::Transient(anyhow!(
                 "the login keychain gave back another Secure Enclave key than it was given"
             )),
@@ -222,7 +222,8 @@ impl<E: Enclave> HardwareKeyStore for MacosSecureEnclaveKeyStore<E> {
             return Err(HardwareError::Unavailable(no_enclave()));
         }
         let blob = match self.blobs.get(item) {
-            Ok(Stored::Found(blob)) => blob,
+            // A blob the Secure Enclave alone can open: no secret to wipe.
+            Ok(Stored::Found(blob)) => blob.to_vec(),
             // A password reset may have left the item in the login keychain
             // it renamed, so it is never given up for lost.
             Ok(Stored::NoSuchItem) => {
@@ -306,11 +307,11 @@ impl EnclaveKey for shaman_macos_enclave::Key {
 /// in the login keychain.
 #[cfg(target_os = "macos")]
 pub(crate) fn platform_secure_enclave(signing: HardwareSigning) -> Arc<dyn HardwareKeyStore> {
-    use crate::serving::identity_store::{login_keychain_unlocked, platform_identity_store};
+    use crate::secret_store::{SecretNamespace, login_keychain_unlocked, platform_secret_store};
 
     Arc::new(MacosSecureEnclaveKeyStore::new(
         SecureEnclave,
-        platform_identity_store(),
+        platform_secret_store(SecretNamespace::ServerIdentity),
         Arc::new(login_keychain_unlocked),
         signing,
     ))
@@ -328,7 +329,7 @@ mod tests {
 
     use super::*;
     use crate::{
-        serving::identity_store::FakeIdentityStore,
+        secret_store::FakeSecretStore,
         signer::{Signer, SoftwareSigner},
     };
 
@@ -445,7 +446,7 @@ mod tests {
     /// unlocked while `unlocked` says.
     fn store_over(
         enclave: &Arc<FakeEnclave>,
-        blobs: &Arc<FakeIdentityStore>,
+        blobs: &Arc<FakeSecretStore>,
         unlocked: &Arc<AtomicBool>,
     ) -> MacosSecureEnclaveKeyStore<Arc<FakeEnclave>> {
         let unlocked = Arc::clone(unlocked);
@@ -470,12 +471,12 @@ mod tests {
     /// store over them.
     fn fixture() -> (
         Arc<FakeEnclave>,
-        Arc<FakeIdentityStore>,
+        Arc<FakeSecretStore>,
         Arc<AtomicBool>,
         MacosSecureEnclaveKeyStore<Arc<FakeEnclave>>,
     ) {
         let enclave = Arc::new(FakeEnclave::default());
-        let blobs = Arc::new(FakeIdentityStore::default());
+        let blobs = Arc::new(FakeSecretStore::default());
         let unlocked = Arc::new(AtomicBool::new(true));
         let store = store_over(&enclave, &blobs, &unlocked);
         (enclave, blobs, unlocked, store)
@@ -773,7 +774,7 @@ mod tests {
 
         /// The store over this Mac's Secure Enclave, its blobs kept in
         /// `blobs`, the fake keychain unlocked.
-        fn store_over(blobs: &Arc<FakeIdentityStore>) -> MacosSecureEnclaveKeyStore<SecureEnclave> {
+        fn store_over(blobs: &Arc<FakeSecretStore>) -> MacosSecureEnclaveKeyStore<SecureEnclave> {
             MacosSecureEnclaveKeyStore::new(
                 SecureEnclave,
                 blobs.clone(),
@@ -788,7 +789,7 @@ mod tests {
         #[test]
         #[ignore = "uses this Mac's Secure Enclave"]
         fn secure_enclave_store_makes_opens_signs_and_deletes_a_key() {
-            let blobs = Arc::new(FakeIdentityStore::default());
+            let blobs = Arc::new(FakeSecretStore::default());
             let store = store_over(&blobs);
             assert_eq!(store.probe(), HardwareProbe::Available);
 
@@ -818,7 +819,7 @@ mod tests {
         #[test]
         #[ignore = "uses this Mac's Secure Enclave"]
         fn secure_enclave_store_refuses_a_blob_it_did_not_make_for_good() {
-            let blobs = Arc::new(FakeIdentityStore::default());
+            let blobs = Arc::new(FakeSecretStore::default());
             let store = store_over(&blobs);
             let (key_ref, signer) = store.create(LABEL).unwrap();
             drop(signer);
@@ -864,9 +865,9 @@ mod tests {
         #[ignore = "uses this Mac's Secure Enclave"]
         async fn secure_enclave_keeps_a_servers_identity_key() {
             let directory = tempfile::tempdir().unwrap();
-            let blobs = Arc::new(FakeIdentityStore::default());
+            let blobs = Arc::new(FakeSecretStore::default());
             let keeping = || IdentityKeeping {
-                store: Arc::new(FakeIdentityStore::default()),
+                store: Arc::new(FakeSecretStore::default()),
                 hardware: Arc::new(store_over(&blobs)),
                 selection: Selection::chosen(IdentityStoreChoice::Hardware),
                 channel: "test".to_owned(),
@@ -929,7 +930,7 @@ mod tests {
         #[test]
         #[ignore = "touches this user's real login keychain"]
         fn the_login_keychain_keeps_a_hardware_backed_key_and_lets_it_go() {
-            crate::serving::identity_store::login_keychain_unlocked()
+            crate::secret_store::login_keychain_unlocked()
                 .expect("the login keychain is to be unlocked first, so nothing asks to unlock it");
             let store = crate::serving::platform_hardware_key_store(HardwareSigning::default());
             assert_eq!(store.probe(), HardwareProbe::Available);

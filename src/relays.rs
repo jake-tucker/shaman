@@ -1142,7 +1142,7 @@ mod tests {
     #[tokio::test]
     async fn a_login_begun_while_the_identity_store_does_not_answer_says_why() {
         let directory = tempfile::tempdir().unwrap();
-        let store = Arc::new(crate::serving::FakeIdentityStore::default());
+        let store = Arc::new(crate::secret_store::FakeSecretStore::default());
         let relays = || {
             let serving = ServingController::for_tests(
                 directory.path(),

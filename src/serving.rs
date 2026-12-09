@@ -124,11 +124,7 @@ pub(crate) use identity::{
     IDENTITY_STORE_TIMEOUT, IdentityBacking, IdentityKeeping, IdentityKey, IdentityKeyUnavailable,
 };
 pub(crate) use identity_policy::{IdentityPolicy, SoftwareFallbackTier};
-#[cfg(test)]
-pub(crate) use identity_store::FakeIdentityStore;
-pub(crate) use identity_store::{
-    NoIdentityStore, Selection, platform_identity_store, this_build_ships,
-};
+pub(crate) use identity_store::{Selection, this_build_ships};
 
 const PEERS_FILE: &str = "peers.json";
 const REVOKED_PEERS_FILE: &str = "revoked-peers.json";
@@ -5256,7 +5252,7 @@ mod tests {
             IdentityKey::kept_in(
                 data.path(),
                 IdentityKeeping {
-                    store: Arc::new(FakeIdentityStore::default()),
+                    store: Arc::new(crate::secret_store::FakeSecretStore::default()),
                     hardware: hardware.clone(),
                     selection: Selection::chosen(crate::runtime::IdentityStoreChoice::Hardware),
                     channel: "test".to_owned(),
@@ -5325,7 +5321,7 @@ mod tests {
     #[tokio::test]
     async fn serving_that_cannot_start_for_want_of_its_identity_key_says_why_and_starts_later() {
         let data = tempfile::tempdir().unwrap();
-        let store = Arc::new(FakeIdentityStore::default());
+        let store = Arc::new(crate::secret_store::FakeSecretStore::default());
         let controller = || {
             ServingController::for_tests(
                 data.path(),
@@ -5485,7 +5481,7 @@ mod tests {
             .await
             .unwrap_or_else(|failure| panic!("{}", failure.message))
             .invite;
-        let store = Arc::new(FakeIdentityStore::default());
+        let store = Arc::new(crate::secret_store::FakeSecretStore::default());
         let redeeming = || {
             ServingController::for_tests(
                 redeeming_data.path(),

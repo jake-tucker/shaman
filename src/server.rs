@@ -673,7 +673,7 @@ impl ServerTimings {
     pub fn with_tpm_less_release_identity_for_tests(mut self) -> Self {
         self.identity_test_override = Some(TestIdentityOverride {
             keeping: crate::serving::IdentityKeeping {
-                store: Arc::new(crate::serving::NoIdentityStore),
+                store: Arc::new(crate::secret_store::NoSecretStore),
                 hardware: Arc::new(crate::serving::NoHardwareKeyStore),
                 selection: crate::serving::Selection::ReleaseBuild,
                 channel: "release".to_owned(),
