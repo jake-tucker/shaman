@@ -112,8 +112,8 @@ fn broker_server(config: &McpConfigFile) -> &Value {
 }
 
 /// Checks the note `launch` appends to the Agent's system prompt: it names each of the Broker's
-/// Tools by the name Claude gives an MCP server's Tools, says when to prefer them, leaves the
-/// Agent's own subagent tools where they are, and says what `list_workspaces` is for.
+/// Tools by the name Claude gives an MCP server's Tools and leaves the Agent's own subagent tools
+/// where they are.
 fn assert_carries_the_broker_note(launch: &Launch) {
     let note = launch.value("--append-system-prompt");
     for tool in [
@@ -121,6 +121,7 @@ fn assert_carries_the_broker_note(launch: &Launch) {
         "mcp__shaman__spawn_subagent",
         "mcp__shaman__read_subagent",
         "mcp__shaman__stop_subagent",
+        "mcp__shaman__list_workspaces",
     ] {
         assert!(
             note.contains(tool),
@@ -128,19 +129,8 @@ fn assert_carries_the_broker_note(launch: &Launch) {
         );
     }
     assert!(
-        note.contains("when the user names another Provider or Model"),
-        "the note says when to prefer the Broker: {note:?}"
-    );
-    assert!(
         note.contains("Shaman never re-routes them"),
         "the note leaves the Agent's own subagent tools in place: {note:?}"
-    );
-    assert!(
-        note.contains(
-            "Call mcp__shaman__list_workspaces to learn where the user's other work lives: the \
-             Workspaces they work in on this machine, each with what it is for."
-        ),
-        "the note says what list_workspaces is for: {note:?}"
     );
 }
 

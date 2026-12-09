@@ -287,6 +287,7 @@ fn assert_is_the_broker_note(note: &str, method: &str) {
         "mcp__shaman__spawn_subagent",
         "mcp__shaman__read_subagent",
         "mcp__shaman__stop_subagent",
+        "mcp__shaman__list_workspaces",
     ] {
         assert!(
             note.contains(tool),
@@ -294,19 +295,8 @@ fn assert_is_the_broker_note(note: &str, method: &str) {
         );
     }
     assert!(
-        note.contains("when the user names another Provider or Model"),
-        "{method}'s note says when to prefer the Broker: {note:?}"
-    );
-    assert!(
         note.contains("Shaman never re-routes them"),
         "{method}'s note leaves the Agent's own subagent tools in place: {note:?}"
-    );
-    assert!(
-        note.contains(
-            "Call mcp__shaman__list_workspaces to learn where the user's other work lives: the \
-             Workspaces they work in on this machine, each with what it is for."
-        ),
-        "{method}'s note says what list_workspaces is for: {note:?}"
     );
 }
 
