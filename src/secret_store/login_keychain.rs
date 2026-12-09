@@ -407,12 +407,25 @@ mod tests {
 
     /// An item in the login keychain, deleted from it once this is dropped,
     /// however the test holding it ends.
-    struct Throwaway(SecretNamespace, ItemId);
+    struct Throwaway {
+        namespace: SecretNamespace,
+        item: ItemId,
+    }
+
+    impl Throwaway {
+        /// A new item under `namespace`, for the test to keep.
+        fn new(namespace: SecretNamespace) -> Self {
+            Self {
+                namespace,
+                item: ItemId::random(),
+            }
+        }
+    }
 
     impl Drop for Throwaway {
         fn drop(&mut self) {
-            if let Err(error) = LoginKeychain::new(self.0).delete(&self.1) {
-                eprintln!("the throwaway item {} is left behind: {error}", self.1);
+            if let Err(error) = LoginKeychain::new(self.namespace).delete(&self.item) {
+                eprintln!("the throwaway item {} is left behind: {error}", self.item);
             }
         }
     }
@@ -437,27 +450,28 @@ mod tests {
             ),
         ] {
             let store = crate::secret_store::platform_secret_store(namespace);
-            let item = Throwaway(namespace, ItemId::random());
-            let label = format!("Shaman {namespace} (smoke test, {})", item.1);
+            let throwaway = Throwaway::new(namespace);
+            let item = throwaway.item;
+            let label = format!("Shaman {namespace} (smoke test, {})", item);
 
-            store.put(&item.1, &label, b"first").unwrap();
-            assert_eq!(store.get(&item.1).unwrap(), Stored::found(b"first"));
-            assert_eq!(label_of(namespace, &item.1), Some(label.clone()));
+            store.put(&item, &label, b"first").unwrap();
+            assert_eq!(store.get(&item).unwrap(), Stored::found(b"first"));
+            assert_eq!(label_of(namespace, &item), Some(label.clone()));
             assert_eq!(
-                LoginKeychain::new(other).get(&item.1).unwrap(),
+                LoginKeychain::new(other).get(&item).unwrap(),
                 Stored::NoSuchItem,
                 "{other} keeps none of {namespace}'s items"
             );
 
             let relabelled = format!("{label}, replaced");
-            store.put(&item.1, &relabelled, b"second").unwrap();
-            assert_eq!(store.get(&item.1).unwrap(), Stored::found(b"second"));
-            assert_eq!(label_of(namespace, &item.1), Some(relabelled));
+            store.put(&item, &relabelled, b"second").unwrap();
+            assert_eq!(store.get(&item).unwrap(), Stored::found(b"second"));
+            assert_eq!(label_of(namespace, &item), Some(relabelled));
 
-            store.delete(&item.1).unwrap();
-            assert_eq!(store.get(&item.1).unwrap(), Stored::NoSuchItem);
-            assert_eq!(label_of(namespace, &item.1), None);
-            store.delete(&item.1).unwrap();
+            store.delete(&item).unwrap();
+            assert_eq!(store.get(&item).unwrap(), Stored::NoSuchItem);
+            assert_eq!(label_of(namespace, &item), None);
+            store.delete(&item).unwrap();
         }
     }
 }

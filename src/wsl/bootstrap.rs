@@ -512,7 +512,7 @@ impl WslService {
         let release_build = updater_access
             .source_for(channel == Channel::RELEASE)
             .is_some()
-            || crate::serving::this_build_ships();
+            || crate::runtime::this_build_ships();
         let initial_host = if supported {
             WslHostState::Ready { wsl_version: None }
         } else {

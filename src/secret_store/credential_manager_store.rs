@@ -459,12 +459,26 @@ mod tests {
     /// Takes the credential out of this user's Credential Manager when
     /// dropped, however the test holding it ends.
     #[cfg(windows)]
-    struct Throwaway(SecretNamespace, ItemId);
+    struct Throwaway {
+        namespace: SecretNamespace,
+        item: ItemId,
+    }
+
+    #[cfg(windows)]
+    impl Throwaway {
+        /// A new item under `namespace`, for the test to keep.
+        fn new(namespace: SecretNamespace) -> Self {
+            Self {
+                namespace,
+                item: ItemId::random(),
+            }
+        }
+    }
 
     #[cfg(windows)]
     impl Drop for Throwaway {
         fn drop(&mut self) {
-            let _ = CredentialManagerStore::new(self.0).delete(&self.1);
+            let _ = CredentialManagerStore::new(self.namespace).delete(&self.item);
         }
     }
 
@@ -487,22 +501,23 @@ mod tests {
             ),
         ] {
             let store = CredentialManagerStore::new(namespace);
-            let item = Throwaway(namespace, ItemId::random());
+            let throwaway = Throwaway::new(namespace);
+            let item = throwaway.item;
             // Longer than a user name or a comment holds.
             let label = format!(
                 "Shaman smoke test credential, safe to delete ({})",
                 "padding ".repeat(80)
             );
 
-            assert_eq!(store.get(&item.1).unwrap(), Stored::NoSuchItem);
-            store.put(&item.1, &label, b"first").unwrap();
-            assert_eq!(store.get(&item.1).unwrap(), Stored::found(b"first"));
+            assert_eq!(store.get(&item).unwrap(), Stored::NoSuchItem);
+            store.put(&item, &label, b"first").unwrap();
+            assert_eq!(store.get(&item).unwrap(), Stored::found(b"first"));
             assert_eq!(
-                CredentialManagerStore::new(other).get(&item.1).unwrap(),
+                CredentialManagerStore::new(other).get(&item).unwrap(),
                 Stored::NoSuchItem,
                 "{other} keeps none of {namespace}'s items"
             );
-            let credential = ReadCredential::read(namespace, &item.1).unwrap();
+            let credential = ReadCredential::read(namespace, &item).unwrap();
             assert_eq!(
                 shown(&credential),
                 (
@@ -513,11 +528,11 @@ mod tests {
             );
             drop(credential);
 
-            store.put(&item.1, &label, &[7; BLOB_LIMIT]).unwrap();
-            assert_eq!(store.get(&item.1).unwrap(), Stored::found(&[7; BLOB_LIMIT]));
-            store.delete(&item.1).unwrap();
-            assert_eq!(store.get(&item.1).unwrap(), Stored::NoSuchItem);
-            store.delete(&item.1).unwrap();
+            store.put(&item, &label, &[7; BLOB_LIMIT]).unwrap();
+            assert_eq!(store.get(&item).unwrap(), Stored::found(&[7; BLOB_LIMIT]));
+            store.delete(&item).unwrap();
+            assert_eq!(store.get(&item).unwrap(), Stored::NoSuchItem);
+            store.delete(&item).unwrap();
         }
     }
 }

@@ -2105,7 +2105,7 @@ async fn start(
                     timings.identity_store_timeout,
                     timings.identity_sign_timeout,
                 ),
-                crate::serving::this_build_ships(),
+                crate::runtime::this_build_ships(),
             )
         };
     let identity = crate::serving::IdentityKey::kept_in(config.data_dir(), identity_keeping);

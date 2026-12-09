@@ -44,7 +44,7 @@ use super::{
         HardwareProbe, LinuxTpmParentSrk, PermanentLossReason, base64_bytes,
     },
     identity_policy::{IdentityPolicy, SoftwareFallbackTier},
-    identity_store::{Creation, Selection},
+    identity_selection::{Creation, Selection},
 };
 use crate::secret_store::{
     BoundedStore, ItemId, PLATFORM_STORE, SecretStore, StoreUnavailable, Stored,
