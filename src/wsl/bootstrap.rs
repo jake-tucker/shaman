@@ -3376,13 +3376,15 @@ mod tests {
             assert!(server.wsl_supervisor().records().list().is_empty());
 
             // Verify zero serving or allow-software mutations were sent into WSL2.
-            let cmds = host.commands.lock().unwrap();
-            assert!(
-                !cmds
-                    .iter()
-                    .any(|c| c.iter().any(|a| a == WSL_ENABLE_SERVING_COMMAND))
-            );
-            assert!(!cmds.iter().any(|c| c.iter().any(|a| a == "allow-software")));
+            {
+                let cmds = host.commands.lock().unwrap();
+                assert!(
+                    !cmds
+                        .iter()
+                        .any(|c| c.iter().any(|a| a == WSL_ENABLE_SERVING_COMMAND))
+                );
+                assert!(!cmds.iter().any(|c| c.iter().any(|a| a == "allow-software")));
+            }
 
             server.shutdown().await.unwrap();
         }
@@ -3479,12 +3481,14 @@ mod tests {
                 }
                 other => panic!("expected Failed with identity_problem, got {other:?}"),
             }
-            let cmds2 = host2.commands.lock().unwrap();
-            assert!(
-                !cmds2
-                    .iter()
-                    .any(|c| c.iter().any(|a| a == "reset" || a == "rotate"))
-            );
+            {
+                let cmds2 = host2.commands.lock().unwrap();
+                assert!(
+                    !cmds2
+                        .iter()
+                        .any(|c| c.iter().any(|a| a == "reset" || a == "rotate"))
+                );
+            }
             server2.shutdown().await.unwrap();
         }
     }

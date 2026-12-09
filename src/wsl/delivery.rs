@@ -2119,8 +2119,11 @@ mod tests {
                 libc::kill(pid as i32, libc::SIGTERM);
             }
         }
-        let _ = child.wait().await;
+        // A cancelled delivery loses its pipe as well, as when `wsl.exe` is killed. Close it before waiting: a shell
+        // runs a trap only once its foreground `cat` returns, and `cat` returns only at the end of its input, so a
+        // pipe still open here leaves both waiting for ever (macOS's `/bin/sh` does).
         drop(stdin);
+        let _ = child.wait().await;
         assert!(
             !dest.exists(),
             "cancelled delivery must not create destination"
