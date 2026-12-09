@@ -17,7 +17,10 @@ pub(crate) fn platform_tls_config(target: &str) -> ClientConfig {
 
 /// [`platform_tls_config`], trusting the CA certificates `extra_roots` besides what the
 /// operating system's trust store trusts, on every platform: how a test trusts a CA of
-/// its own without touching the machine's trust store.
+/// its own without touching the machine's trust store. With none, it is
+/// [`platform_tls_config`] exactly, the verifier Shaman's own clients use; with some, the
+/// verifier differs on Windows, which checks them in a chain engine of their own, so
+/// only a test passes any.
 pub fn platform_tls_config_trusting(
     target: &str,
     extra_roots: Vec<CertificateDer<'static>>,
