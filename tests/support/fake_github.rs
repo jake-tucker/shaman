@@ -248,7 +248,10 @@ impl FakeResponse {
 
     /// GraphQL's `200 OK` refusal of a query naming `field`, which `type_name`
     /// does not have on this host: how GitHub Enterprise Server, or a
-    /// `github.com` without the preview, refuses `planningStatuses`.
+    /// `github.com` without the preview, refuses `planningStatuses`. This is
+    /// the "FIELD_NOT_FOUND" refusal spec #1089 names, in the shape GitHub
+    /// really answers it: `extensions.code` is `undefinedField`, and there is
+    /// no `FIELD_NOT_FOUND` literal on the wire.
     pub fn graphql_field_not_found(type_name: &str, field: &str) -> Self {
         Self::json(json!({
             "errors": [{
@@ -395,6 +398,8 @@ impl Shared {
 pub struct FakeGithub {
     shared: Arc<Shared>,
     origin: String,
+    /// The loopback socket it serves itself on, where it does.
+    address: Option<SocketAddr>,
     server: Option<tokio::task::JoinHandle<()>>,
 }
 
@@ -414,6 +419,7 @@ impl FakeGithub {
             .unwrap();
         let address = listener.local_addr().unwrap();
         let mut fake = Self::unserved(flavor, &format!("http://{address}"));
+        fake.address = Some(address);
         let router = fake.router();
         fake.server = Some(tokio::spawn(async move {
             let _ = axum::serve(listener, router).await;
@@ -436,6 +442,7 @@ impl FakeGithub {
                 programmed: Mutex::new(programmed),
             }),
             origin: origin.trim_end_matches('/').to_owned(),
+            address: None,
             server: None,
         }
     }
@@ -456,10 +463,10 @@ impl FakeGithub {
         &self.origin
     }
 
-    /// The socket it is served on.
-    pub fn address(&self) -> SocketAddr {
-        let authority = self.origin.split_once("://").map_or("", |(_, rest)| rest);
-        authority.parse().unwrap()
+    /// The loopback socket it serves itself on: none for a fake its test
+    /// serves, whose origin may name a host by its DNS name.
+    pub fn address(&self) -> Option<SocketAddr> {
+        self.address
     }
 
     /// The REST API's base URL, as Shaman builds it for the fake's flavor.
@@ -525,10 +532,20 @@ impl FakeGithub {
         self
     }
 
-    /// Refuses any query naming `planningStatuses` as a host without it
-    /// does, whatever else would answer it, while `rejected`.
-    pub fn reject_planning_statuses(&self, rejected: bool) -> &Self {
-        self.shared.lock().reject_planning_statuses = rejected;
+    /// Refuses any query naming `planningStatuses`, whatever else would
+    /// answer it, as a host without them does, with
+    /// [`FakeResponse::graphql_field_not_found`], until
+    /// [`Self::accept_planning_statuses`].
+    pub fn reject_planning_statuses(&self) -> &Self {
+        self.shared.lock().reject_planning_statuses = true;
+        self
+    }
+
+    /// Answers queries naming `planningStatuses` as any other, as a host
+    /// with them does: what a fake does until
+    /// [`Self::reject_planning_statuses`].
+    pub fn accept_planning_statuses(&self) -> &Self {
+        self.shared.lock().reject_planning_statuses = false;
         self
     }
 
@@ -553,16 +570,18 @@ impl FakeGithub {
         self.shared.lock().requests.clone()
     }
 
-    /// Every request for the whole path `path`.
-    pub fn requests_to(&self, path: &str) -> Vec<RecordedRequest> {
+    /// Every request for `path`, whole: any REST or GraphQL prefix
+    /// included, as for media outside the API.
+    pub fn requests_to_path(&self, path: &str) -> Vec<RecordedRequest> {
         self.requests()
             .into_iter()
             .filter(|request| request.path == path)
             .collect()
     }
 
-    /// How many requests for `method` of the REST path `path` it was sent.
-    pub fn calls_to(&self, method: Method, path: &str) -> usize {
+    /// How many requests for `method` of the REST path `path` — as
+    /// [`Self::on`] takes it, under the flavor's REST prefix — it was sent.
+    pub fn rest_calls_to(&self, method: Method, path: &str) -> usize {
         let whole = format!("{}{path}", self.flavor().rest_prefix());
         self.requests()
             .iter()
@@ -636,11 +655,11 @@ async fn answer(State(shared): State<Arc<Shared>>, request: Request) -> Response
                 "core"
             };
             let key = (parts.method.clone(), path.clone());
-            let response = match programmed.routes.get_mut(&key) {
-                Some(queued) if queued.len() > 1 => queued.pop_front().unwrap(),
-                Some(queued) => queued.front().cloned().unwrap(),
-                None => FakeResponse::not_found(),
-            };
+            let response = programmed
+                .routes
+                .get_mut(&key)
+                .and_then(next_answer)
+                .unwrap_or_else(FakeResponse::not_found);
             (resource, response)
         }
     };
@@ -721,13 +740,21 @@ fn answer_graphql(programmed: &mut Programmed, request: &GraphqlRequest) -> Fake
     {
         return FakeResponse::graphql_data(Value::Object(data));
     }
-    match programmed.graphql.len() {
-        0 => FakeResponse::json(json!({
+    next_answer(&mut programmed.graphql).unwrap_or_else(|| {
+        FakeResponse::json(json!({
             "data": null,
             "errors": [{ "message": "the fake GitHub has no answer for this query" }],
-        })),
-        1 => programmed.graphql.front().cloned().unwrap(),
-        _ => programmed.graphql.pop_front().unwrap(),
+        }))
+    })
+}
+
+/// The next of the answers `queued`: each given once, in turn, the last
+/// again and again.
+fn next_answer(queued: &mut VecDeque<FakeResponse>) -> Option<FakeResponse> {
+    if queued.len() > 1 {
+        queued.pop_front()
+    } else {
+        queued.front().cloned()
     }
 }
 
