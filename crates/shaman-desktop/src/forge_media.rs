@@ -2,21 +2,27 @@
 //! (`GET /v1/forge/media`, [`RuntimeRequest::FetchForgeMedia`]), never by the app itself, and held in memory alone up
 //! to 64 MiB of their own ([`HeldImages`]), least recently shown dropped first, apart from a Transcript's pictures.
 //!
+//! Whoever writes an issue chooses its images, so what one costs decoded is bounded too: one past [`MOST_PIXELS`], by
+//! its header, is never decoded; a body draws previews, which take at most [`PREVIEWS_BUDGET`] between them; and the
+//! lightbox alone decodes one whole, and lets go of it as it shuts.
+//!
 //! A surface showing a body's images asks for those in and near view with [`Window::show_forge_media`], each time it
 //! shows them, as the Transcript does its own, and draws each with [`image`]. One that is here opens in a lightbox over
 //! the window when pressed; one that is not says it is on its way. Whatever its Server passes nothing on of — no PNG,
-//! JPEG, GIF or WebP, one past 10 MiB, one the Forge would not give — or that Rune cannot draw stands as a link by its
-//! name, which opens it in the browser, where the reader's own sign-in may reach it.
+//! JPEG, GIF or WebP, one past 10 MiB, one the Forge would not give — or that is not drawn stands as a link by its name,
+//! which opens it in the browser, where the reader's own sign-in may reach it. One that may yet be fetched, a rate limit
+//! having passed or a Server come back, is asked for again as it is next shown ([`ForgeMediaFailure::retry`]).
 
-use rune::{Cursor, El, ImageCache, KeyEvent, Tx, el, row, text};
-use rune_kit::{ImageZoom, Kit, Link, LinkUnderline, Preview, Spinner};
-use shaman_client_model::forge_media::{ForgeMedia, ForgeMediaBytes, ForgeMediaRequest};
+use rune::{Cursor, El, Image, ImageCache, ImageLimits, KeyEvent, Tx, el, row, text};
+use rune_kit::{ImageZoom, Kit, Link, LinkUnderline, Spinner};
+use shaman_client_model::forge_media::{
+    ForgeMedia, ForgeMediaBytes, ForgeMediaFailure, ForgeMediaRequest,
+};
 use shaman_client_model::pictures::DEFAULT_PICTURE_CACHE_BYTES;
 use shaman_client_runtime::RuntimeRequest;
 
-use crate::chords::is_mac_quit_or_close;
-use crate::pictures::viewer::{ZOOM_IN_ICON, ZOOM_OUT_ICON, pill};
-use crate::pictures::{HeldImages, PictureState};
+use crate::pictures::viewer::{self, FullWindow};
+use crate::pictures::{Decoding, HeldImages, PictureState};
 use crate::run::Ask;
 use crate::window::Window;
 
@@ -24,14 +30,36 @@ use crate::window::Window;
 /// the lightbox shows it at its size.
 const INLINE_MAX_HEIGHT: f32 = 420.0;
 
+/// The most pixels an image may measure to be drawn at all: a 6K display's whole picture, and four bytes each of memory
+/// while the lightbox shows it.
+const MOST_PIXELS: u64 = 24_000_000;
+
+/// The most a preview's longer side measures, in pixels: twice over what a body draws it at.
+const PREVIEW_SIDE: f32 = 1_280.0;
+
+/// The most bytes the previews decoded take between them: some twenty of the largest there are.
+const PREVIEWS_BUDGET: usize = 128 * 1024 * 1024;
+
+/// Past this, an animation is decoded as it plays rather than held whole.
+const STREAM_ANIMATIONS_OVER: u64 = 8 * 1024 * 1024;
+
+/// What an image may measure and take, read from its header before any of it is decoded.
+const LIMITS: ImageLimits = ImageLimits::new()
+    .with_max_pixels(MOST_PIXELS)
+    .with_stream_animations_over(STREAM_ANIMATIONS_OVER);
+
 /// Element keys of the lightbox: its backdrop and its image.
 pub(crate) const LIGHTBOX_SCRIM_KEY: &str = "forge-media-scrim";
 pub(crate) const LIGHTBOX_IMAGE_KEY: &str = "forge-media-image";
 
-/// The image the lightbox stands on, and what it returns to.
+/// The image the lightbox stands on, and what it returns to. It holds the image whole for itself, so nothing the store
+/// drops meanwhile takes it from under the reader.
 struct Lightbox {
     media: ForgeMedia,
     name: String,
+    whole: Image,
+    /// Whether the window was drawn since `whole` finished decoding.
+    reported: bool,
     /// What held the keys as it opened, where anything did.
     returns_to: Option<String>,
 }
@@ -41,14 +69,28 @@ pub(crate) struct ForgeMediaStore {
     held: HeldImages<ForgeMedia, ForgeMediaRequest>,
     lightbox: Option<Lightbox>,
     zoom: ImageZoom,
+    /// The images, with what each was called, that a test has the window show over its panes, until a surface of its
+    /// own shows any.
+    #[cfg(test)]
+    pub(crate) posed: Vec<(ForgeMedia, &'static str)>,
 }
 
 impl Default for ForgeMediaStore {
     fn default() -> Self {
         Self {
-            held: HeldImages::with_budget(DEFAULT_PICTURE_CACHE_BYTES, ForgeMediaRequest::numbered),
+            held: HeldImages::new(
+                DEFAULT_PICTURE_CACHE_BYTES,
+                Decoding::Previews {
+                    side: PREVIEW_SIDE,
+                    limits: LIMITS,
+                    budget: PREVIEWS_BUDGET,
+                },
+                ForgeMediaRequest::numbered,
+            ),
             lightbox: None,
             zoom: ImageZoom::new(),
+            #[cfg(test)]
+            posed: Vec::new(),
         }
     }
 }
@@ -68,19 +110,9 @@ impl ForgeMediaStore {
         self.lightbox.is_some()
     }
 
-    /// Lands what `request` came to. The image in the lightbox counts as shown as others arrive, so it is never the one
-    /// dropped for them.
-    pub(crate) fn land(&mut self, request: ForgeMediaRequest, bytes: Option<ForgeMediaBytes>) {
-        if let Some(lightbox) = &self.lightbox {
-            self.held.show(&lightbox.media);
-        }
-        self.held
-            .land(request, bytes.map(|ForgeMediaBytes(bytes)| bytes));
-    }
-
     /// Lets go of what the run that ended was asked, and of the lightbox with the surface under it.
     pub(crate) fn end_run(&mut self) {
-        self.held.clear_fetches();
+        self.held.end_run();
         self.close_lightbox_quietly();
     }
 
@@ -95,18 +127,28 @@ impl ForgeMediaStore {
     pub(crate) fn held(&mut self) -> &mut HeldImages<ForgeMedia, ForgeMediaRequest> {
         &mut self.held
     }
+
+    /// Stands `whole` in the open lightbox, as one still decoding, or that came to nothing, would stand.
+    #[cfg(test)]
+    pub(crate) fn pose_whole(&mut self, whole: Image) {
+        let lightbox = self.lightbox.as_mut().expect("the lightbox is open");
+        lightbox.reported = whole.is_ready();
+        lightbox.whole = whole;
+    }
 }
 
 impl Window {
-    /// Marks each of `shown` as shown now, and asks its Server for those not held.
+    /// Marks each of `shown` as shown now, and asks its Server for those not held, those among them that could not be
+    /// fetched before and now may be.
     pub(crate) fn show_forge_media(&mut self, shown: impl IntoIterator<Item = ForgeMedia>) {
         if self.replier.is_none() {
             return;
         }
+        let now = self.session_clock.now();
         let asks: Vec<Ask> = shown
             .into_iter()
             .filter_map(|media| {
-                let request = self.forge_media.held.want(&media)?;
+                let request = self.forge_media.held.want(&media, now)?;
                 Some(Ask::Runtime(RuntimeRequest::FetchForgeMedia {
                     request,
                     media,
@@ -118,19 +160,41 @@ impl Window {
         }
     }
 
-    /// Opens the lightbox on `media`, called `name`.
+    /// Lands what `request` came to.
+    pub(crate) fn land_forge_media(
+        &mut self,
+        request: ForgeMediaRequest,
+        result: Result<ForgeMediaBytes, ForgeMediaFailure>,
+    ) {
+        let now = self.session_clock.now();
+        let held = &mut self.forge_media.held;
+        let before = held
+            .awaits(request)
+            .map_or(0, |media| held.times_failed(media));
+        held.land(
+            request,
+            result
+                .map(|ForgeMediaBytes(bytes)| bytes)
+                .map_err(|failure| failure.retry(now, before)),
+        );
+    }
+
+    /// Opens the lightbox on `media`, called `name`, where it is held.
     pub(crate) fn open_forge_media(&mut self, media: ForgeMedia, name: String, tx: &mut Tx) {
-        if !matches!(
-            self.forge_media.held.state_of(&media),
-            PictureState::Ready(_)
-        ) {
+        let Some(bytes) = self.forge_media.held.bytes_of(&media) else {
             return;
-        }
-        self.forge_media.held.show(&media);
+        };
+        let whole = self
+            .forge_media
+            .held
+            .cache()
+            .load_with_limits(bytes, LIMITS);
         self.forge_media.zoom.reset();
         self.forge_media.lightbox = Some(Lightbox {
             media,
             name,
+            reported: whole.is_ready(),
+            whole,
             returns_to: tx.focused().map(str::to_owned),
         });
         tx.focus_when_shown(rune_kit::image_zoom::KEY, false);
@@ -151,11 +215,18 @@ impl Window {
 
     /// What moves of its own accord at the start of a frame: the lightbox's zoom, and images that finished decoding.
     pub(crate) fn poll_forge_media(&mut self, clock: f64, tx: &mut Tx) -> bool {
+        let store = &mut self.forge_media;
         let mut changed = false;
-        if self.forge_media.lightbox.is_some() && self.forge_media.zoom.gliding() {
-            changed |= self.forge_media.zoom.poll(clock, tx);
+        if let Some(lightbox) = &mut store.lightbox {
+            if store.zoom.gliding() {
+                changed |= store.zoom.poll(clock, tx);
+            }
+            if !lightbox.reported && lightbox.whole.is_ready() {
+                lightbox.reported = true;
+                changed = true;
+            }
         }
-        changed | self.forge_media.held.poll_decoded()
+        changed | store.held.poll_decoded()
     }
 }
 
@@ -210,76 +281,86 @@ pub(crate) fn image(
                     .truncate()
                     .min_w(0.0),
             ),
-        PictureState::Failed => match media.link() {
-            Some(url) => {
-                let url = url.to_owned();
-                Link::new(format!("{name} ↗"))
-                    .underline(LinkUnderline::Always)
-                    .truncate()
-                    .on_press(move |window: &mut Window, tx: &mut Tx| {
-                        window.services.links.open(tx, &url);
-                    })
-                    .build(kit)
-                    .key(key)
-            }
-            // An address no browser opens is said rather than offered.
-            None => text(name)
-                .key(key)
-                .font(kit.ty.small)
-                .color(kit.c.text_muted)
-                .truncate()
-                .min_w(0.0),
-        },
+        PictureState::Failed => link(media, &name, kit).key(key),
     }
 }
 
-/// Pushes the lightbox into `layer`, where one is open on an image still held.
+/// `name` as a link opening `media` in the browser, or said alone where no browser opens its address.
+fn link(media: &ForgeMedia, name: &str, kit: &Kit) -> El {
+    let Some(url) = media.link().map(str::to_owned) else {
+        return text(name.to_owned())
+            .font(kit.ty.small)
+            .color(kit.c.text_muted)
+            .truncate()
+            .min_w(0.0);
+    };
+    Link::new(format!("{name} ↗"))
+        .underline(LinkUnderline::Always)
+        .truncate()
+        .on_press(move |window: &mut Window, tx: &mut Tx| {
+            window.services.links.open(tx, &url);
+        })
+        .build(kit)
+}
+
+/// Pushes the lightbox into `layer` where one is open: on its image, on a spinner while that is decoded whole, or, where
+/// it could not be, on what opens it in the browser.
 pub(crate) fn view(window: &Window, kit: &Kit, reduced_motion: bool, layer: &mut Vec<El>) {
     let store = &window.forge_media;
     let Some(lightbox) = &store.lightbox else {
         return;
     };
-    let PictureState::Ready(image) = store.held.state_of(&lightbox.media) else {
-        return;
+    let whole = &lightbox.whole;
+    let drawn = match whole.size() {
+        Some(_) => el()
+            .role("image")
+            .label(lightbox.name.clone())
+            .pixels(whole.pixels()),
+        None if whole.is_ready() => viewer::not_drawn(
+            &lightbox.name,
+            link(&lightbox.media, &lightbox.name, kit),
+            kit,
+        ),
+        None => viewer::loading(&lightbox.name, kit),
     };
-    let [width, height] = image.size().unwrap_or([1, 1]);
-    let drawn = el()
-        .key(LIGHTBOX_IMAGE_KEY)
-        .role("image")
-        .label(lightbox.name.clone())
-        .pixels(image.pixels());
-    let preview = Preview::new(
-        |window: &mut Window| &mut window.forge_media.zoom,
-        [width as f32, height as f32],
-        drawn,
-    )
-    .icons(&ZOOM_OUT_ICON, &ZOOM_IN_ICON)
-    .on_key(handle_key);
-    // As `pictures::viewer` says: told from `App::on_close`, which `tests/source.rs` forbids.
-    let preview = Preview::on_close(preview, Window::close_forge_media);
-    layer.push(
-        el().key(LIGHTBOX_SCRIM_KEY)
-            .absolute(0.0, 0.0)
-            .w_full()
-            .h_full()
-            .fill(kit.c.scrim),
-    );
-    layer.push(
-        preview
-            .build(&store.zoom, kit, window.viewport, reduced_motion)
-            .child(pill(lightbox.name.clone(), kit)),
-    );
+    let [width, height] = whole.size().unwrap_or(viewer::NOTHING_DRAWN);
+    FullWindow {
+        scrim: LIGHTBOX_SCRIM_KEY,
+        image: drawn.key(LIGHTBOX_IMAGE_KEY),
+        natural: [width as f32, height as f32],
+        zoom: |window| &mut window.forge_media.zoom,
+        says: lightbox.name.clone(),
+        on_key: |_: &mut Window, _: &KeyEvent, _: &mut Tx| false,
+        dismissed: Window::close_forge_media,
+    }
+    .push(&store.zoom, window, kit, reduced_motion, layer);
 }
 
-/// Quitting and closing stay the window's on a Mac while the lightbox holds the keys; the rest are Rune's.
-fn handle_key(window: &mut Window, ev: &KeyEvent, tx: &mut Tx) -> bool {
-    if !is_mac_quit_or_close(window.platform, ev) {
-        return false;
+/// The images a test has the window show ([`ForgeMediaStore::posed`]), over the panes and under everything that stands
+/// over them, as a surface's body would show them.
+#[cfg(test)]
+pub(crate) fn posed(window: &Window, kit: &Kit, layer: &mut Vec<El>) {
+    if window.forge_media.posed.is_empty() {
+        return;
     }
-    if !tx.key_repeat() {
-        window.quit(tx);
+    let mut body = rune::col()
+        .key("forge-media-posed")
+        .absolute(0.0, 0.0)
+        .w_full()
+        .h_full()
+        .fill(kit.c.bg_base)
+        .items_start();
+    for (index, (media, alt)) in window.forge_media.posed.iter().enumerate() {
+        body = body.child(image(
+            window,
+            media,
+            alt,
+            format!("body-{index}"),
+            600.0,
+            kit,
+        ));
     }
-    true
+    layer.push(body);
 }
 
 #[cfg(test)]

@@ -11,7 +11,7 @@ use shaman_client_model::{
     directory_browser::DirectoryListingId,
     events::{ManagedEvent, SessionEvent, SubagentTreeEvent},
     file_diffs::FileChangeDiffFailure,
-    forge_media::{ForgeMediaBytes, ForgeMediaRequest},
+    forge_media::{ForgeMediaBytes, ForgeMediaFailure, ForgeMediaRequest},
     integrations::ForgeFailure,
     listing::SessionListRequest,
     metrics::MetricsReadRefusal,
@@ -1863,12 +1863,23 @@ pub(crate) fn spawn_forge_media(
         let result = match commands.forge_media(&query).await {
             Ok((_, bytes)) => Ok(ForgeMediaBytes(bytes.into())),
             Err(error) => {
-                let failure = match error.downcast_ref::<SessionError>() {
-                    Some(_) => forge_failure(error),
-                    None => ForgeFailure::new(None, "its server didn't answer with it"),
-                };
-                tracing::warn!("could not fetch a forge image: {}", failure.message);
-                Err(failure)
+                let refusal = error.downcast_ref::<SessionError>();
+                tracing::warn!(
+                    "could not fetch a forge image: {}",
+                    refusal.map_or("its server didn't answer with it", |refusal| &refusal
+                        .message)
+                );
+                Err(match refusal {
+                    Some(refusal) if refusal.code == SessionErrorCode::ForgeMediaRefused => {
+                        ForgeMediaFailure::Refused
+                    }
+                    Some(refusal) => refusal
+                        .forge
+                        .as_deref()
+                        .copied()
+                        .map_or(ForgeMediaFailure::Unanswered, ForgeMediaFailure::Forge),
+                    None => ForgeMediaFailure::Unanswered,
+                })
             }
         };
         let _ = arrivals.send(Arrival::Answer(RuntimeEvent::ForgeMediaFetched {

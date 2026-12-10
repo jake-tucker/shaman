@@ -749,6 +749,8 @@ pub(crate) fn view(window: &Window, cx: &mut Cx<Window>) -> El {
                 cx.is_reduced_motion(),
                 &mut layer,
             );
+            #[cfg(test)]
+            crate::forge_media::posed(window, kit, &mut layer);
             crate::palette::view(window, kit, &mut layer);
             diff_sheet::view(window, &styles, &mut layer);
             crate::dialogs::view(window, kit, &mut layer);
