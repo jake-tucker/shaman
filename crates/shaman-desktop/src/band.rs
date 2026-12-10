@@ -80,7 +80,8 @@ pub(crate) fn view(window: &Window, kit: &Kit, controls: Controls, layer: &mut V
     } else {
         toggle = toggle.help(label);
     }
-    let mut toolbar = Toolbar::new().leading(header(window, kit));
+    let fit = crate::pr::band::Fit::of(window, kit, controls);
+    let mut toolbar = Toolbar::new().leading(header(window, fit.workspace, kit));
     if !window.metrics.is_open()
         && !window.issues_open()
         && let Some(pill) = crate::aside::context::band_fallback_pill(window, kit)
@@ -88,7 +89,7 @@ pub(crate) fn view(window: &Window, kit: &Kit, controls: Controls, layer: &mut V
         toolbar = toolbar.trailing(pill);
     }
     // What the open Session links, and what its branch wants done: here whether the Aside shows or not.
-    for piece in crate::pr::band::cluster(window, kit, layer) {
+    for piece in crate::pr::band::cluster(window, fit, kit, layer) {
         toolbar = toolbar.trailing(piece);
     }
     // The software update's quiet pill stands directly beside the Command Palette's button.
@@ -105,8 +106,8 @@ pub(crate) fn view(window: &Window, kit: &Kit, controls: Controls, layer: &mut V
 /// Element key of the way back to the Sessions while the Sidebar that holds it is shut.
 pub(crate) const BAND_SESSIONS_KEY: &str = "band-issues-back";
 
-/// The open Session's header, or what the band says on the Landing.
-fn header(window: &Window, kit: &Kit) -> El {
+/// The open Session's header, naming its Workspace where `says_workspace`, or what the band says on the Landing.
+fn header(window: &Window, says_workspace: bool, kit: &Kit) -> El {
     let line = row()
         .key("band-header")
         .gap(8.0)
@@ -144,7 +145,7 @@ fn header(window: &Window, kit: &Kit) -> El {
         if let Some(claimed) = crate::landing::claimed(window) {
             let mut header = window.model.header_of(window.model.outlook(), &claimed);
             header.checkout = None;
-            let line = session(window, line, &header, kit, false);
+            let line = session(window, line, &header, says_workspace, kit, false);
             let making = window
                 .model
                 .working_indicator()
@@ -197,9 +198,9 @@ fn header(window: &Window, kit: &Kit) -> El {
     match window.model.session_header() {
         Some(header) if open.opening_error().is_none() => {
             if window.model.is_subagent_session() {
-                subagent_trail(window, line, &header, kit)
+                subagent_trail(window, line, &header, says_workspace, kit)
             } else {
-                session(window, line, &header, kit, true)
+                session(window, line, &header, says_workspace, kit, true)
             }
         }
         _ => {
@@ -255,7 +256,13 @@ fn unreachable_badge(kit: &Kit) -> El {
 /// them. A peer-owned Subagent opened apart from its parent's tree has no
 /// trail this Client reaches: a crumb saying whose it is, which opens nothing,
 /// stands in its place.
-fn subagent_trail(window: &Window, line: El, header: &SessionHeader<'_>, kit: &Kit) -> El {
+fn subagent_trail(
+    window: &Window,
+    line: El,
+    header: &SessionHeader<'_>,
+    says_workspace: bool,
+    kit: &Kit,
+) -> El {
     let c = &kit.c;
     let crumbs: Vec<TrailCrumb> = window.model.band_trail();
     let mut trail = row()
@@ -326,18 +333,28 @@ fn subagent_trail(window: &Window, line: El, header: &SessionHeader<'_>, kit: &K
     };
     trail = trail.child(title(own_title, kit));
     line.child(trail)
-        .child(place(window, header, kit))
+        .children(place(window, header, says_workspace, kit))
         .children(checkout(header, kit))
 }
 
 /// What the band names the main view by: a Session's Title, or "New session" on the Landing, cut to the room it has.
 fn title(said: String, kit: &Kit) -> El {
+    let least = title_least(&said, kit);
     text(said)
         .key("band-title")
         .font(kit.ty.body_medium)
         .color(kit.c.text_base)
         .truncate()
-        .min_w(0.0)
+        .min_w(least)
+        .shrink_by(TITLE_GIVES)
+}
+
+/// How much sooner the Title gives way than what stands beside it.
+const TITLE_GIVES: f32 = 50.0;
+
+/// The least of the Title `said` that is always kept.
+fn title_least(said: &str, kit: &Kit) -> f32 {
+    crate::pr::parts::width(said, kit.ty.body_medium).min(crate::pr::band::TITLE_LEAST)
 }
 
 /// What the band shows in place of a Session's Title while the Session is still being created or its initial Title is
@@ -373,6 +390,7 @@ fn session(
     window: &Window,
     mut line: El,
     header: &SessionHeader<'_>,
+    says_workspace: bool,
     kit: &Kit,
     interactive: bool,
 ) -> El {
@@ -429,8 +447,8 @@ fn session(
                         .py(2.0)
                         .radius(kit.radius.sm)
                         .center_y()
-                        .min_w(0.0)
-                        .shrink()
+                        .min_w(title_least(&header.title, kit) + 8.0)
+                        .shrink_by(TITLE_GIVES)
                         .child(
                             text(header.title.clone())
                                 .font(kit.ty.body_medium)
@@ -452,13 +470,22 @@ fn session(
             line = line.child(title(header.title.clone(), kit));
         }
     }
-    line.child(place(window, header, kit))
+    line.children(place(window, header, says_workspace, kit))
         .children(checkout(header, kit))
 }
 
 /// Where the open Session works, as its header names it: its Workspace beside its Icon, preceded by its Remote beside
 /// the Icon the user chose for it, and `unreachable` after the Remote while it does not answer.
-fn place(window: &Window, header: &SessionHeader<'_>, kit: &Kit) -> El {
+/// Short of room for its Workspace, its Remote alone is said.
+fn place(
+    window: &Window,
+    header: &SessionHeader<'_>,
+    says_workspace: bool,
+    kit: &Kit,
+) -> Option<El> {
+    if !says_workspace && header.remote.is_none() {
+        return None;
+    }
     let c = &kit.c;
     let mut place = row()
         .key("band-place")
@@ -486,30 +513,42 @@ fn place(window: &Window, header: &SessionHeader<'_>, kit: &Kit) -> El {
                 kit,
             ));
         }
-        place = place.child(
-            text(REMOTE_SEPARATOR)
-                .font(kit.ty.small)
-                .color(c.text_faint)
-                .a11y_hidden(),
-        );
+        if says_workspace {
+            place = place.child(
+                text(REMOTE_SEPARATOR)
+                    .font(kit.ty.small)
+                    .color(c.text_faint)
+                    .a11y_hidden(),
+            );
+        }
     }
-    place
-        .child(icons::glyph(header.workspace_icon, 13.0, c.icon_muted))
-        .child(
-            text(header.workspace_name.clone())
-                .key("band-workspace")
-                .font(kit.ty.small)
-                .color(c.text_muted)
-                .truncate()
-                .min_w(0.0),
-        )
+    if !says_workspace {
+        return Some(place);
+    }
+    Some(
+        place
+            .child(icons::glyph(header.workspace_icon, 13.0, c.icon_muted))
+            .child(
+                text(header.workspace_name.clone())
+                    .key("band-workspace")
+                    .font(kit.ty.small)
+                    .color(c.text_muted)
+                    .truncate()
+                    .min_w(0.0),
+            ),
+    )
 }
 
 /// The branch the open Session's Worktree stands on, led by its glyph, where the model's reading names one.
 fn checkout(header: &SessionHeader<'_>, kit: &Kit) -> Option<El> {
     let reading = header.checkout?;
     let label = CheckoutStateLabel::spell(reading, CheckoutStateForm::Standing);
-    let mut line = row().key("band-checkout").gap(4.0).center_y().min_w(0.0);
+    let mut line = row()
+        .key("band-checkout")
+        .gap(4.0)
+        .center_y()
+        .min_w(0.0)
+        .shrink();
     if let Some(glyph) = reading.glyph() {
         line = line.child(icons::glyph(glyph, 13.0, kit.c.icon_muted));
     }

@@ -877,13 +877,17 @@ pub(crate) fn in_a_repository(
 /// The window's Landing stands in the fixtures' Repository, on `main`, as its Server resolved it: a window still
 /// waiting to be told where it opens waits no longer.
 pub(crate) fn landing_in_repository(window: &mut Window) {
-    let root = workspace();
+    landing_in(window, &workspace(), "main");
+}
+
+/// The window's Landing stands in the Worktree at `root`, on `branch`, as its Server resolved it.
+pub(crate) fn landing_in(window: &mut Window, root: &std::path::Path, branch: &str) {
     window
         .resolution
         .cancel(shaman_client_model::workspaces::WorkspaceResolutionSurface::Outlook);
     window
         .model
-        .adopt_landing(in_a_repository(&root, &root, "main"));
+        .adopt_landing(in_a_repository(root, root, branch));
 }
 
 /// The reader has written `said` on the Landing and sent it, as the first Prompt of a Session, which the window shows

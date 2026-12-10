@@ -22,7 +22,7 @@ use crate::fixtures::pr::{NUMBER, World, issue_link, link, named, read, watched}
 use crate::os::Recorded;
 use crate::platform::Platform;
 use crate::run::{Ask, Desktop};
-use crate::scenes::{pose_pull_requests, pose_pull_requests_beside};
+use crate::scenes::{Work, pose_pull_requests, pose_work};
 use crate::testing::{
     NOW, Opening, a11y_node, asked, element, find, hand, opens_at_home, press, rect, running,
     text_of, within,
@@ -300,6 +300,31 @@ fn row_of(desk: &Desk, place: usize) -> String {
 // ---- The Sidebar ----
 
 #[test]
+fn a_monitoring_row_of_two_lines_keeps_its_branch_and_lets_its_workspace_go() {
+    let mut desk = Desk::at(SidebarRowDensity::Balanced);
+    let (open, quiet) = (row_of(&desk, 0), row_of(&desk, 1));
+    assert!(!desk.shows(&format!("{open}-place")));
+    assert!(desk.shows(&format!("{quiet}-place")), "where it has room");
+    let least = |desk: &Desk, row: &str, chars: f32| {
+        let branch = rect(&desk.rt, &format!("{row}-checkout"));
+        // Its glyph aside, and at no less than five points a character.
+        assert!(branch.w - 15.0 >= chars * 5.0, "{branch:?}");
+        let slot = rect(&desk.rt, &format!("{row}-slot"));
+        assert!(branch.right() <= slot.x, "{branch:?} {slot:?}");
+    };
+    least(&desk, &open, 8.0);
+    assert!(desk.shows(&format!("{open}-badge-watch")));
+    // Narrower still, the badge gives up its marks before the branch its characters.
+    desk.rt.update(|window, _| {
+        window.panes.sidebar.set_width(255.0);
+    });
+    desk.settle();
+    least(&desk, &open, 8.0);
+    assert!(!desk.shows(&format!("{open}-badge-watch")));
+    assert_eq!(desk.text(&format!("{open}-badge-number")), "#142");
+}
+
+#[test]
 fn a_row_of_three_lines_says_its_pull_request_its_checks_and_its_watch_beside_the_branch() {
     let desk = Desk::open();
     let open = row_of(&desk, 0);
@@ -535,10 +560,51 @@ fn the_git_button_says_what_the_branch_most_wants_and_gives_up_its_words_before_
         desk.key(Key::Escape);
         assert_eq!(desk.text("band-git-words"), says);
     }
+}
+
+#[test]
+fn a_narrowing_band_cuts_the_title_then_lets_go_of_the_workspace_and_last_of_the_git_buttons_words()
+{
+    let mut desk = Desk::open();
+    let whole = rect(&desk.rt, "band-title").w;
+    assert!(desk.shows("band-workspace") && desk.shows("band-links-until"));
+    let inside = |desk: &Desk| {
+        let (header, git, end) = (
+            rect(&desk.rt, "band-header"),
+            rect(&desk.rt, band::GIT_KEY),
+            rect(&desk.rt, "aside-toggle"),
+        );
+        assert!(
+            header.right() <= rect(&desk.rt, band::LINKS_KEY).x && git.right() <= end.x,
+            "nothing stands over anything: {header:?} {git:?} {end:?}"
+        );
+    };
+    // Whatever the width, what is left of the branch is enough to tell it by.
+    for width in [
+        1180.0, 1040.0, 960.0, 900.0, 860.0, 820.0, 760.0, 700.0, 640.0,
+    ] {
+        desk.resize(width, 640.0);
+        inside(&desk);
+        let branch = rect(&desk.rt, "band-checkout-state").w;
+        assert!(branch > 45.0, "{branch} at {width}");
+        let title = rect(&desk.rt, "band-title").w;
+        assert!(title >= band::TITLE_LEAST, "{title} at {width}");
+    }
+    desk.resize(900.0, 640.0);
+    assert!(desk.shows("band-git-words"));
     desk.resize(760.0, 640.0);
+    assert_eq!(desk.text("band-git-words"), "Commit & push");
+    assert!(!desk.shows("band-workspace"), "rather than a letter of it");
+    let title = rect(&desk.rt, "band-title").w;
+    assert!(title < whole && title >= band::TITLE_LEAST, "{title}");
+    let branch = rect(&desk.rt, "band-checkout-state").w;
+    assert!(branch > 50.0, "{branch}");
+    inside(&desk);
+    desk.resize(520.0, 640.0);
     assert!(!desk.shows("band-git-words") && desk.shows(band::GIT_ACT_KEY));
-    assert_eq!(desk.label(band::GIT_ACT_KEY), "Git actions");
-    assert!(rect(&desk.rt, "band-title").w > 100.0);
+    let button = element(&desk.rt, band::GIT_ACT_KEY);
+    assert_eq!(button.label.as_deref(), Some("Commit & push"));
+    inside(&desk);
 }
 
 // ---- Links and watches ----
@@ -805,6 +871,360 @@ fn a_press_too_soon_begins_nothing_says_so_and_leaves_the_plan_whole() {
 }
 
 #[test]
+fn a_second_press_where_one_was_begun_stops_nothing() {
+    for (width, height) in [(1180.0, 800.0), (420.0, 800.0)] {
+        let mut desk = Desk::acting();
+        desk.resize(width, height);
+        desk.wait(CONFIRMS_AFTER_MS);
+        let at = |desk: &Desk, key: &str| {
+            let rect = rect(&desk.rt, key);
+            assert!(rect.x >= 0.0 && rect.right() <= width, "{key}: {rect:?}");
+            rect
+        };
+        let submit = at(&desk, actions::SUBMIT_KEY);
+        desk.press(actions::SUBMIT_KEY);
+        assert_eq!(desk.begun().len(), 1);
+        for key in [actions::STOP_KEY, "git-hide"] {
+            let there = at(&desk, key);
+            assert!(
+                there.right() <= submit.x || there.x >= submit.right(),
+                "{key} at {there:?} where {submit:?} was, {width} wide"
+            );
+        }
+        // The same point once more, as a double press has it.
+        let (x, y) = (submit.x + submit.w / 2.0, submit.y + submit.h / 2.0);
+        desk.rt.pointer_down(x, y);
+        desk.rt.pointer_up(x, y);
+        desk.settle();
+        assert!(
+            !desk
+                .work
+                .iter()
+                .any(|ask| matches!(ask.request, WorkRequest::CancelAction { .. }))
+        );
+        // Nor where it was tried again from.
+        desk.hear(
+            1,
+            vec![Heard::ActionFailed {
+                outcome: Box::new(came_to(None, Some(GitActionPhase::Commit))),
+            }],
+        );
+        assert!(
+            desk.shows(actions::DIALOG_KEY),
+            "it is not put out of sight"
+        );
+        let (retry, again) = (at(&desk, actions::RETRY_KEY), at(&desk, actions::AGAIN_KEY));
+        desk.wait(CONFIRMS_AFTER_MS);
+        desk.press(actions::RETRY_KEY);
+        assert_eq!(desk.begun().len(), 2);
+        let stop = at(&desk, actions::STOP_KEY);
+        assert!(
+            stop.right() <= retry.x && stop.right() <= again.x,
+            "{stop:?}"
+        );
+    }
+}
+
+/// The overlays that may stand over the dialog of git actions: what each is called, how it is stood there, and how it
+/// is put away.
+type Over = (
+    &'static str,
+    fn(&mut Window, &mut rune::Tx),
+    fn(&mut Window, &mut rune::Tx),
+);
+
+const OVERLAYS: &[Over] = &[
+    (
+        "the command palette",
+        |w, _| w.model.command_palette_mut().open(),
+        |w, _| w.close_palette_quietly(),
+    ),
+    (
+        "the settings",
+        |w, tx| w.open_settings(tx),
+        |w, _| w.settings.close(),
+    ),
+    (
+        "a picker",
+        |w, _| w.open_workspace_picker(),
+        |w, _| {
+            w.close_all_pickers();
+        },
+    ),
+    (
+        "a dialog on the session",
+        |w, _| {
+            w.open_rename_dialog_for_open_session(None);
+        },
+        |w, _| {
+            w.dialogs.close_all();
+        },
+    ),
+    (
+        "the restart dialog",
+        |w, _| w.open_restart_dialog(),
+        |w, _| w.restart.dialog = None,
+    ),
+    (
+        "the reconnect overlay",
+        |w, _| w.restart.restarting = true,
+        |w, _| w.restart.restarting = false,
+    ),
+    (
+        "the update sheet",
+        |w, _| w.update.surface = crate::update::Surface::Sheet,
+        |w, _| w.update.surface = crate::update::Surface::Closed,
+    ),
+    (
+        "the dialog filing an issue",
+        |w, _| {
+            w.open_issues_quietly();
+            w.model.issues_mut().open_create(None);
+        },
+        |w, _| w.close_issues_quietly(),
+    ),
+    (
+        "the onboarding",
+        |w, _| {
+            let settings = w.model.settings().clone();
+            w.onboarding
+                .open_fresh(crate::onboarding::OnboardingOpening::Requested, &settings);
+        },
+        |w, _| w.onboarding.close(),
+    ),
+    (
+        "the scope menu",
+        |w, _| w.sidebar.choosing_scope = true,
+        |w, _| w.sidebar.choosing_scope = false,
+    ),
+    (
+        "a remote's menu",
+        |w, _| {
+            w.sidebar.unreachable_menu = Some(crate::sessions::UnreachableRowMenu {
+                origin: shaman_protocol::Outlook::Local,
+                at: (10.0, 10.0),
+            });
+        },
+        |w, _| w.sidebar.unreachable_menu = None,
+    ),
+    (
+        "the menu of git actions",
+        |w, _| w.pr.menu_open = true,
+        |w, _| w.pr.menu_open = false,
+    ),
+    (
+        "another window, which has the keys",
+        |w, tx| w.focus_changed(false, tx),
+        |w, tx| w.focus_changed(true, tx),
+    ),
+    (
+        "another window, which covers it",
+        |w, tx| w.visibility_changed(false, tx),
+        |w, tx| w.visibility_changed(true, tx),
+    ),
+    (
+        "a state of the whole window",
+        |w, _| {
+            w.server = crate::whole_window::ServerStanding::WholeWindow(
+                crate::whole_window::WholeWindow::Stopped,
+            );
+        },
+        |w, _| w.server = crate::whole_window::ServerStanding::Attached,
+    ),
+];
+
+/// Stands `over` the dialog of git actions as it opens, and holds that nothing is begun beneath it.
+fn held_back_by(desk: &mut Desk, (name, put, take): Over) {
+    desk.rt.update(move |window, tx| {
+        put(window, tx);
+        window
+            .model
+            .open_git_actions(Some(GitStackedAction::CommitPushPr));
+    });
+    desk.settle();
+    desk.wait(CONFIRMS_AFTER_MS);
+    assert!(!desk.rt.state.git_actions_uncovered(), "under {name}");
+    desk.rt
+        .update(|window, tx| window.run_work(super::WorkAct::Submit, tx));
+    desk.settle();
+    assert_eq!(desk.begun().len(), 0, "under {name}");
+    desk.rt.update(take);
+    desk.settle();
+    assert!(desk.rt.state.git_actions_uncovered(), "{name} was put away");
+    // It is read from then on, whatever of it was drawn beneath.
+    desk.rt
+        .update(|window, tx| window.run_work(super::WorkAct::Submit, tx));
+    desk.settle();
+    assert_eq!(desk.begun().len(), 0, "as {name} is put away");
+    assert!(desk.rt.state.pr.seen.is_some(), "seen again after {name}");
+}
+
+#[test]
+fn nothing_is_begun_that_was_only_ever_shown_beneath_a_dialog() {
+    begins_only_uncovered(&OVERLAYS[..OVERLAYS.len() / 2]);
+}
+
+#[test]
+fn nothing_is_begun_that_was_only_ever_shown_beneath_a_menu_or_out_of_sight() {
+    begins_only_uncovered(&OVERLAYS[OVERLAYS.len() / 2..]);
+}
+
+fn begins_only_uncovered(overlays: &[Over]) {
+    let mut desk = Desk::open();
+    desk.world.branch = None;
+    for over in overlays {
+        held_back_by(&mut desk, *over);
+        desk.rt.update(|window, _| window.close_work_quietly());
+        desk.settle();
+        assert!(desk.rt.state.pr.seen.is_none());
+    }
+    desk.command(SemanticCommandId::GitCommitPushPullRequest);
+    desk.wait(CONFIRMS_AFTER_MS);
+    desk.press(actions::SUBMIT_KEY);
+    assert_eq!(desk.begun().len(), 1);
+}
+
+#[test]
+fn nothing_is_begun_beneath_a_picture() {
+    let mut desk = Desk::acting();
+    // One the transcript does not hold is let go of as a frame is drawn, so it is asked between two.
+    desk.rt.update(|window, _| {
+        assert!(window.git_actions_uncovered());
+        let session = window
+            .model
+            .open()
+            .reference()
+            .expect("one is open")
+            .clone();
+        window.pictures.viewer = Some(crate::pictures::viewer::PictureViewer {
+            session,
+            current: shaman_client_model::pictures::PictureSource::PromptAttachment {
+                message_id: Default::default(),
+                index: 0,
+            },
+        });
+        assert!(!window.git_actions_uncovered());
+    });
+}
+
+#[test]
+fn nothing_is_begun_beneath_the_diff_sheet() {
+    let mut desk = Desk::posed(|window| {
+        crate::scenes::worked_edit(window);
+        let worked = window.model.open().snapshot().expect("it is open").clone();
+        let world = pose_pull_requests(window, SidebarRowDensity::Detailed);
+        let mut snapshot = window.model.open().snapshot().expect("it is open").clone();
+        snapshot.turns = worked.turns;
+        snapshot.activities = worked.activities;
+        crate::fixtures::pr::open(window, snapshot, world.links.clone(), Vec::new());
+        world
+    });
+    desk.world.branch = None;
+    held_back_by(
+        &mut desk,
+        (
+            "the diff sheet",
+            |w, _| {
+                let edit = w
+                    .model
+                    .open()
+                    .snapshot()
+                    .expect("it is open")
+                    .activities
+                    .iter()
+                    .map(|activity| activity.id())
+                    .collect::<Vec<_>>();
+                for activity in edit {
+                    if w.model.diff_sheet().is_none() {
+                        w.open_diff_sheet(activity);
+                    }
+                }
+                assert!(w.model.diff_sheet().is_some());
+            },
+            |w, _| w.close_diff_sheet(),
+        ),
+    );
+}
+
+#[test]
+fn every_file_to_be_committed_is_read_however_many_there_are_and_may_be_left_out() {
+    let mut desk = Desk::open();
+    desk.world.branch = None;
+    let paths = (0..1_200)
+        .map(|at| format!("src/generated/part_{at:04}.rs"))
+        .collect::<Vec<_>>();
+    desk.world.tree.unstaged =
+        crate::fixtures::pr::changed(&paths.iter().map(String::as_str).collect::<Vec<_>>());
+    // Two drawn alike, each a file of its own.
+    desk.world.tree.untracked = vec!["zz\u{1b}[31m.rs".to_owned(), "zz\u{7}.rs".to_owned()];
+    desk.command(SemanticCommandId::GitCommitPushPullRequest);
+    assert!(desk.said(actions::PLAN_KEY).contains("Commits 1202 files"));
+    let drawn = |desk: &Desk| {
+        within(&desk.rt, actions::FILES_KEY)
+            .into_iter()
+            .filter(|element| {
+                element
+                    .key
+                    .as_ref()
+                    .is_some_and(|key| key.starts_with("git-file-"))
+            })
+            .count()
+    };
+    assert!((1..100).contains(&drawn(&desk)), "only those in view");
+    let to_the_end = |desk: &mut Desk| {
+        for _ in 0..40 {
+            let list = rect(&desk.rt, actions::FILES_KEY);
+            desk.rt
+                .wheel(list.x + 40.0, list.y + list.h / 2.0, -4_000.0);
+            desk.rt.frame(0.2);
+        }
+        desk.settle();
+    };
+    to_the_end(&mut desk);
+    assert!(desk.said(actions::FILES_KEY).contains("part_1199.rs"));
+    desk.press(actions::CHOSEN_FILES_KEY);
+    to_the_end(&mut desk);
+    desk.press(&actions::file_key("src/generated/part_1199.rs"));
+    assert!(desk.said(actions::PLAN_KEY).contains("Commits 1201 files"));
+    desk.wait(CONFIRMS_AFTER_MS);
+    desk.press(actions::SUBMIT_KEY);
+    let chosen = desk.begun()[0]
+        .file_paths
+        .clone()
+        .expect("only those chosen");
+    assert_eq!(chosen.len(), 1_201);
+    assert!(!chosen.iter().any(|path| path.contains("part_1199")));
+}
+
+#[test]
+fn a_base_is_taken_from_the_branches_known_to_be_there() {
+    let mut desk = Desk::acting();
+    assert!(desk.shows(&actions::base_key("main")));
+    desk.press(&actions::base_key("release/0.9"));
+    assert_eq!(desk.rt.state.pr.fields.base.text, "release/0.9");
+    assert!(
+        desk.said(actions::PLAN_KEY)
+            .contains("Opens a pull request into release/0.9")
+    );
+    assert!(
+        !desk.shows(&actions::base_key("release/0.9")),
+        "it is taken"
+    );
+    desk.wait(CONFIRMS_AFTER_MS);
+    desk.press(actions::SUBMIT_KEY);
+    assert_eq!(desk.begun()[0].base_branch.as_deref(), Some("release/0.9"));
+}
+
+#[test]
+fn the_git_actions_own_command_shuts_what_it_opened() {
+    let mut desk = Desk::open();
+    desk.command(SemanticCommandId::GitActionsToggle);
+    assert!(desk.shows(actions::DIALOG_KEY));
+    desk.command(SemanticCommandId::GitActionsToggle);
+    assert!(!desk.shows(actions::DIALOG_KEY));
+}
+
+#[test]
 fn what_moved_since_it_was_shown_is_shown_again_before_it_is_begun() {
     let mut desk = Desk::acting();
     desk.wait(CONFIRMS_AFTER_MS);
@@ -866,7 +1286,7 @@ fn one_opened_in_a_window_too_small_for_it_is_never_begun_by_its_chord() {
 #[test]
 fn another_session_working_there_refuses_a_commit_by_name_and_no_push() {
     let mut desk =
-        Desk::posed(|window| pose_pull_requests_beside(window, SidebarRowDensity::Detailed, true));
+        Desk::posed(|window| pose_work(window, SidebarRowDensity::Detailed, Work::Beside));
     desk.command(SemanticCommandId::GitCommitPush);
     assert!(
         desk.said(actions::REFUSAL_KEY)

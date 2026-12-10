@@ -2056,9 +2056,24 @@ pub(crate) const SCENES: &[Scene] = &[
     }),
     // The same refused: another Session is working in the Worktree.
     ("git-stacked-actions-refused", |w| {
-        let mut world = pose_pull_requests_beside(w, SidebarRowDensity::Detailed, true);
+        let mut world = pose_work(w, SidebarRowDensity::Detailed, Work::Beside);
         w.open_git_actions(Some(shaman_protocol::GitStackedAction::CommitPush));
         world.settle(w);
+    }),
+    // The same in a window with no room for all of what it does, which nothing begins.
+    ("git-stacked-actions-too-small", |w| {
+        pose_git_actions(w);
+        w.pr.small_preview = true;
+    }),
+    // One as it runs, its commit made and its push's hook at work.
+    ("git-stacked-actions-running", |w| {
+        let mut world = pose_git_actions(w);
+        run_to_its_push(w, &mut world);
+    }),
+    // One that did all of it.
+    ("git-stacked-actions-finished", |w| {
+        let mut world = pose_git_actions(w);
+        run_to_its_end(w, &mut world);
     }),
     // One that stopped at its push, what its hooks wrote above, to be tried again from there.
     ("git-stacked-actions-failed", |w| {
@@ -2076,7 +2091,11 @@ pub(crate) const SCENES: &[Scene] = &[
     ("landing-pull-request", |w| {
         attached(w, Platform::current());
         listed(w);
-        fixtures::landing_in_repository(w);
+        fixtures::landing_in(
+            w,
+            &fixtures::pr::checked_out_at(),
+            fixtures::pr::CHECKED_OUT,
+        );
         let now = w.session_clock.now();
         let mut link = fixtures::pr::link(
             159,
@@ -2088,10 +2107,10 @@ pub(crate) const SCENES: &[Scene] = &[
             &shaman_client_model::pull_request_work::StartFromPullRequest {
                 origin: Outlook::Local,
                 directory: shaman_protocol::ExecutionDirectory {
-                    path: fixtures::workspace(),
+                    path: fixtures::pr::checked_out_at(),
                 },
                 link,
-                note: Some("Read-only: pushes don't reach this pull request"),
+                note: None,
             },
         );
     }),
@@ -2836,7 +2855,7 @@ fn worked(window: &mut Window) -> shaman_protocol::TurnId {
 }
 
 /// Same as [`worked`], answering the settled Turn's File Change id.
-fn worked_edit(window: &mut Window) -> shaman_protocol::ActivityId {
+pub(crate) fn worked_edit(window: &mut Window) -> shaman_protocol::ActivityId {
     let turn = worked(window);
     window
         .model
@@ -2900,14 +2919,25 @@ pub(crate) fn pose_pull_requests(
     window: &mut Window,
     density: SidebarRowDensity,
 ) -> fixtures::pr::World {
-    pose_pull_requests_beside(window, density, false)
+    pose_work(window, density, Work::Opened)
 }
 
-/// [`pose_pull_requests`], with another Session working in the open one's Worktree where `busy`.
-pub(crate) fn pose_pull_requests_beside(
+/// How the open Session's work stands in [`pose_work`].
+#[derive(Clone, Copy, PartialEq)]
+pub(crate) enum Work {
+    /// Its branch's pull request is open, and watched.
+    Opened,
+    /// The same, with another Session working in its Worktree.
+    Beside,
+    /// Its branch has no pull request yet.
+    Unopened,
+}
+
+/// [`pose_pull_requests`], the open Session's work standing as `work` says.
+pub(crate) fn pose_work(
     window: &mut Window,
     density: SidebarRowDensity,
-    busy: bool,
+    work: Work,
 ) -> fixtures::pr::World {
     use fixtures::pr::{NUMBER, TITLE, link, read, watched};
     use shaman_protocol::{PullRequestChecksState, PullRequestState, PullRequestWatchUntil};
@@ -2945,8 +2975,9 @@ pub(crate) fn pose_pull_requests_beside(
     let failing = read(link(161, "Chase the flaky pairing test", now), |read| {
         read.checks_state = PullRequestChecksState::Failure;
     });
+    let opened = work != Work::Unopened;
     let rows = [
-        (TITLES[0], Some(main.clone()), false),
+        (TITLES[0], opened.then(|| main.clone()), false),
         (
             "Measure the band in every theme",
             Some(follows.clone()),
@@ -2961,7 +2992,7 @@ pub(crate) fn pose_pull_requests_beside(
     let mut items = Vec::new();
     for (place, (title, linked, settled)) in rows.into_iter().enumerate() {
         let mut session = fixtures::session();
-        let beside = busy && place == 4;
+        let beside = work == Work::Beside && place == 4;
         if place == 0 || beside {
             session = fixtures::pr::on_the_branch(session);
         }
@@ -2976,7 +3007,7 @@ pub(crate) fn pose_pull_requests_beside(
         let summary = fixtures::summary_of(&mut item);
         summary.created_at = fixtures::before(moved, (place as u64 + 1) * 10 * fixtures::MINUTE);
         summary.linked_pull_requests = linked.into_iter().collect();
-        if place == 0 {
+        if place == 0 && opened {
             item = fixtures::standing(item, SessionStanding::Monitoring, moved);
         }
         if beside {
@@ -2994,8 +3025,10 @@ pub(crate) fn pose_pull_requests_beside(
     snapshot.icon = Some(ICON.to_owned());
     fixtures::settled_conversation(&mut snapshot, 2);
     let mut world = fixtures::pr::World::new(now);
-    world.links = vec![main, follows, merged];
-    world.branch = Some(fixtures::pr::snapshot(TITLE, now));
+    if opened {
+        world.links = vec![main, follows, merged];
+        world.branch = Some(fixtures::pr::snapshot(TITLE, now));
+    }
     fixtures::pr::open(
         window,
         snapshot,
@@ -3008,27 +3041,28 @@ pub(crate) fn pose_pull_requests_beside(
 
 /// The same with no pull request of its branch yet, the git actions open on all three steps.
 fn pose_git_actions(window: &mut Window) -> fixtures::pr::World {
-    let mut world = pose_pull_requests(window, SidebarRowDensity::Detailed);
-    world.branch = None;
+    let mut world = pose_work(window, SidebarRowDensity::Detailed, Work::Unopened);
     window.open_git_actions(Some(shaman_protocol::GitStackedAction::CommitPushPr));
     world.settle(window);
     world
 }
 
-/// The git action set out begun, and stopped by its push's hook.
-pub(crate) fn run_to_a_failed_push(window: &mut Window, world: &mut fixtures::pr::World) {
-    use shaman_client_model::pull_request_work::{CONFIRMS_AFTER_MS, WorkAnswer, WorkRequest};
-    use shaman_protocol::{
-        GitActionError, GitActionErrorKind, GitActionEventKind as Heard, GitActionOutcome,
-        GitActionPhase, GitCommitOutcome, GitHookStream,
-    };
-    // No frame draws here, so what one would have shown its reader is told of outright.
+/// The git action set out begun, its commit made and its push's hook at work. Answers what follows it, and the place in
+/// what is said of it that comes next.
+fn run_to_its_push(
+    window: &mut Window,
+    world: &mut fixtures::pr::World,
+) -> (shaman_client_model::pull_request_work::WorkAsk, u64) {
+    use shaman_client_model::pull_request_work::{CONFIRMS_AFTER_MS, WorkRequest};
+    use shaman_protocol::{GitActionEventKind as Heard, GitActionPhase};
+    // No frame draws here, so what one would have shown its reader is told of outright, longer ago than it must be:
+    // the model's own clock stands where it was last told the time.
     let now = window.session_clock.now();
     let work = window.model.work_mut();
     let plan = work.action_plan().expect("it may be begun");
     work.note_plan_shown(
         plan,
-        shaman_protocol::SessionTimestamp(now.0.saturating_sub(CONFIRMS_AFTER_MS)),
+        shaman_protocol::SessionTimestamp(now.0.saturating_sub(10 * CONFIRMS_AFTER_MS)),
     );
     work.begin_action();
     let followed = world
@@ -3036,67 +3070,153 @@ pub(crate) fn run_to_a_failed_push(window: &mut Window, world: &mut fixtures::pr
         .into_iter()
         .find(|ask| matches!(ask.request, WorkRequest::FollowAction { .. }))
         .expect("what began is followed");
-    let hook = |hook: &str| hook.to_owned();
-    let wrote = |text: &str| Heard::HookOutput {
-        stream: GitHookStream::Stdout,
-        text: text.to_owned(),
-    };
-    for (seq, heard) in [
-        Heard::PhaseStarted {
-            phase: GitActionPhase::Commit,
-        },
-        Heard::HookStarted {
-            hook: hook("pre-commit"),
-        },
-        wrote("cargo fmt --check"),
-        Heard::HookFinished {
-            hook: hook("pre-commit"),
-            exit_code: 0,
-        },
-        Heard::PhaseStarted {
-            phase: GitActionPhase::Push,
-        },
-        Heard::HookStarted {
-            hook: hook("pre-push"),
-        },
-        wrote("running 418 tests"),
-        wrote("test menu::tests::the_menu_stands_clear_of_the_band ... FAILED"),
-        wrote("test result: FAILED. 417 passed; 1 failed; 0 ignored"),
-        Heard::HookFinished {
-            hook: hook("pre-push"),
-            exit_code: 101,
-        },
-        Heard::ActionFailed {
-            outcome: Box::new(GitActionOutcome {
-                branch: None,
-                commit: Some(GitCommitOutcome {
-                    sha: "9a4f1c2d".to_owned(),
-                    subject: "fix(menu): keep the scope menu clear of the band".to_owned(),
-                    copy: None,
-                    index_problem: None,
-                }),
-                push: None,
-                pr: None,
-                failed_phase: Some(GitActionPhase::Push),
-                error: Some(GitActionError::new(
-                    GitActionErrorKind::HookFailed,
-                    "the pre-push hook failed with code 101",
-                )),
-            }),
-        },
-    ]
-    .into_iter()
-    .enumerate()
-    {
-        window.model.take_work_answer(WorkAnswer {
-            id: followed.id,
-            result: Ok(fixtures::pr::event(seq as u64 + 1, heard)),
-        });
+    let next = hear(
+        window,
+        &followed,
+        1,
+        [
+            Heard::PhaseStarted {
+                phase: GitActionPhase::Commit,
+            },
+            Heard::HookStarted {
+                hook: "pre-commit".to_owned(),
+            },
+            hook_wrote("cargo fmt --check"),
+            Heard::HookFinished {
+                hook: "pre-commit".to_owned(),
+                exit_code: 0,
+            },
+            Heard::PhaseStarted {
+                phase: GitActionPhase::Push,
+            },
+            Heard::HookStarted {
+                hook: "pre-push".to_owned(),
+            },
+            hook_wrote("running 418 tests"),
+        ],
+    );
+    (followed, next)
+}
+
+/// Says each of `heard` of the action `followed`, from the `seq`th, answering the place of what comes next.
+fn hear(
+    window: &mut Window,
+    followed: &shaman_client_model::pull_request_work::WorkAsk,
+    mut seq: u64,
+    heard: impl IntoIterator<Item = shaman_protocol::GitActionEventKind>,
+) -> u64 {
+    for heard in heard {
+        window
+            .model
+            .take_work_answer(shaman_client_model::pull_request_work::WorkAnswer {
+                id: followed.id,
+                result: Ok(fixtures::pr::event(seq, heard)),
+            });
+        seq += 1;
     }
-    // The commit it made is no longer changed.
+    seq
+}
+
+fn hook_wrote(text: &str) -> shaman_protocol::GitActionEventKind {
+    shaman_protocol::GitActionEventKind::HookOutput {
+        stream: shaman_protocol::GitHookStream::Stdout,
+        text: text.to_owned(),
+    }
+}
+
+/// What the action came to by its commit.
+fn its_commit() -> shaman_protocol::GitActionOutcome {
+    shaman_protocol::GitActionOutcome {
+        branch: None,
+        commit: Some(shaman_protocol::GitCommitOutcome {
+            sha: "9a4f1c2d".to_owned(),
+            subject: "fix(menu): keep the scope menu clear of the band".to_owned(),
+            copy: None,
+            index_problem: None,
+        }),
+        push: None,
+        pr: None,
+        failed_phase: None,
+        error: None,
+    }
+}
+
+/// The same stopped by that hook.
+fn run_to_a_failed_push(window: &mut Window, world: &mut fixtures::pr::World) {
+    use shaman_protocol::{GitActionError, GitActionErrorKind, GitActionEventKind as Heard};
+    let (followed, next) = run_to_its_push(window, world);
+    let outcome = shaman_protocol::GitActionOutcome {
+        failed_phase: Some(shaman_protocol::GitActionPhase::Push),
+        error: Some(GitActionError::new(
+            GitActionErrorKind::HookFailed,
+            "the pre-push hook failed with code 101",
+        )),
+        ..its_commit()
+    };
+    hear(
+        window,
+        &followed,
+        next,
+        [
+            hook_wrote("test menu::tests::the_menu_stands_clear_of_the_band ... FAILED"),
+            hook_wrote("test result: FAILED. 417 passed; 1 failed; 0 ignored"),
+            Heard::HookFinished {
+                hook: "pre-push".to_owned(),
+                exit_code: 101,
+            },
+            Heard::ActionFailed {
+                outcome: Box::new(outcome),
+            },
+        ],
+    );
+    nothing_changed(window, world, 1);
+}
+
+/// The same pushed, and its pull request opened.
+fn run_to_its_end(window: &mut Window, world: &mut fixtures::pr::World) {
+    use fixtures::pr::{NUMBER, TITLE, named};
+    use shaman_protocol::{GitActionEventKind as Heard, GitActionPhase};
+    let (followed, next) = run_to_its_push(window, world);
+    world.branch = Some(fixtures::pr::snapshot(TITLE, world.now));
+    let outcome = shaman_protocol::GitActionOutcome {
+        pr: Some(shaman_protocol::GitPullRequestOutcome {
+            pull_request: named(NUMBER),
+            url: named(NUMBER).page(),
+            title: TITLE.to_owned(),
+            base_branch: "main".to_owned(),
+            is_draft: false,
+            already_open: false,
+            linked: true,
+            copy: None,
+        }),
+        ..its_commit()
+    };
+    hear(
+        window,
+        &followed,
+        next,
+        [
+            hook_wrote("test result: ok. 418 passed; 0 failed; 0 ignored"),
+            Heard::HookFinished {
+                hook: "pre-push".to_owned(),
+                exit_code: 0,
+            },
+            Heard::PhaseStarted {
+                phase: GitActionPhase::Pr,
+            },
+            Heard::ActionFinished {
+                outcome: Box::new(outcome),
+            },
+        ],
+    );
+    nothing_changed(window, world, 0);
+}
+
+/// The commit an action made is no longer changed, and `ahead` commits of its branch are nobody else's.
+fn nothing_changed(window: &mut Window, world: &mut fixtures::pr::World, ahead: u64) {
     world.tree.unstaged.clear();
     world.tree.untracked.clear();
-    world.tree.ahead_count = 1;
+    world.tree.ahead_count = ahead;
     world.settle(window);
 }
 

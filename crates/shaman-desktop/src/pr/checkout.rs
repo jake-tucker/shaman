@@ -123,6 +123,7 @@ pub(crate) fn view(window: &Window, kit: &Kit, layer: &mut Vec<El>) {
         body,
         foot,
         on_key: |window, ev, tx| super::sheet_key(window, ev, tx, WorkAct::Close),
+        shut_outside: true,
     }
     .draw(kit, layer);
 }
@@ -246,6 +247,7 @@ fn summary(found: &FoundPullRequest, kit: &Kit) -> El {
 
 fn destinations(window: &Window, sheet: &CheckoutSheet, kit: &Kit) -> El {
     let c = &kit.c;
+    let edge = theme::control_edge(kit);
     let mut list = col()
         .role("radiogroup")
         .label("Check out into")
@@ -258,7 +260,7 @@ fn destinations(window: &Window, sheet: &CheckoutSheet, kit: &Kit) -> El {
             .size(14.0, 14.0)
             .center()
             .radius(7.0)
-            .border(1.0, c.border_strong)
+            .border(1.0, edge)
             .children(
                 offered
                     .chosen

@@ -1584,7 +1584,7 @@ pub(crate) const SEMANTIC_COMMANDS: &[SemanticCommandDescriptor] = &[
     SemanticCommandDescriptor {
         id: SemanticCommandId::PullRequestCheckout,
         over_issues: OverIssues::Leaves,
-        title: "Check out pull request",
+        title: "Checkout pull request",
         reach: SemanticReach::Origin,
         description: "Begin a session on a pull request, checked out to work on",
         only: None,

@@ -2209,6 +2209,42 @@ fn stops_at(
 }
 
 #[test]
+fn a_hook_that_refused_is_said_to_have_once_in_what_was_written() {
+    for heard_to_end in [true, false] {
+        let (mut work, place) = open(Some(GitStackedAction::CommitPush), &["menu.rs"]);
+        work.take_asks();
+        let (_, follow) = begin(&mut work);
+        if heard_to_end {
+            answer(
+                &mut work,
+                &follow,
+                event(
+                    89,
+                    GitActionEventKind::HookFinished {
+                        hook: "pre-commit".to_owned(),
+                        exit_code: 1,
+                    },
+                ),
+            );
+        }
+        stops_at(&mut work, &follow, GitActionPhase::Commit, outcome());
+        let run = work.run(&place.at).expect("it stopped");
+        let failed = run
+            .output()
+            .lines()
+            .filter(|line| line.kind == OutputKind::Failed)
+            .map(|line| line.text.as_str())
+            .collect::<Vec<_>>();
+        let said = if heard_to_end {
+            "The pre-commit hook failed with code 1"
+        } else {
+            "a hook refused"
+        };
+        assert_eq!(failed, [said]);
+    }
+}
+
+#[test]
 fn trying_again_confirms_only_what_was_shown_once_it_stopped() {
     for action in ACTIONS {
         let (mut work, place) = open(Some(action), &[]);

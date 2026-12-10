@@ -65,8 +65,17 @@ pub(crate) enum WorkAct {
     Retry,
     SetOutAgain,
     OpenCreated,
+    /// Merges into this branch.
+    Base(String),
     Destination(CheckoutDestination),
     Guidance(GuidanceAction),
+}
+
+/// A plan of a git action as it is drawn, numbered apart from every other: what is drawn of it, and what was measured
+/// and seen of that, is told by its number.
+pub(crate) struct DrawnPlan {
+    pub(crate) number: u64,
+    pub(crate) plan: ActionPlan,
 }
 
 /// What the window holds of the work beside the shared model's state.
@@ -77,10 +86,21 @@ pub(crate) struct PrView {
     pub(crate) fields: Fields,
     /// Whether what is to be linked was asked for outside the list of links, which is then not stepped back to.
     link_alone: bool,
-    /// The plan the screen shows whole now.
-    seen: Option<Rc<ActionPlan>>,
+    /// What the git action set out, or the one to be tried again, would do as it stands.
+    pub(crate) plan: Option<Rc<DrawnPlan>>,
+    /// How many plans have been drawn.
+    plans: u64,
+    /// The number of the plan the screen shows whole now.
+    seen: Option<u64>,
     /// How tall the dialog of git actions needs its foot to stand, for the plan and the width it was measured at.
     pub(crate) foot: Option<(u64, f32, f32)>,
+    /// Whether another window has the reader's keys, and whether this one is off the screen: a plan is shown to nobody
+    /// then.
+    pub(crate) inactive: bool,
+    occluded: bool,
+    /// Whether the window is drawn as one with no room for a plan, for a scene of a size others share.
+    #[cfg(any(test, debug_assertions))]
+    pub(crate) small_preview: bool,
 }
 
 /// Each field's text as the reader edits it, with its caret: handed to the model on each edit, and taken from it
@@ -151,57 +171,84 @@ impl Window {
         let now = self.session_clock.now();
         self.note_plan();
         self.model.settle_work(now);
+        self.hold_plan();
         self.sync_work_fields();
+    }
+
+    /// Holds the plan of the git action as it now stands, numbered anew where it differs from the one held.
+    fn hold_plan(&mut self) {
+        // What was drawn of one is gone with the dialog, or with the whole view it stood in.
+        if !self.git_actions_drawn() {
+            self.pr.seen = None;
+        }
+        let plan = self.model.work().action_plan();
+        if self.pr.plan.as_ref().map(|held| &held.plan) == plan.as_ref() {
+            return;
+        }
+        self.pr.plan = plan.map(|plan| {
+            self.pr.plans += 1;
+            Rc::new(DrawnPlan {
+                number: self.pr.plans,
+                plan,
+            })
+        });
     }
 
     /// Tells the model of the plan on the screen, where that is still what would be done and nothing stands over it.
     /// It is told again however often it is asked: what was shown stops counting whenever its reader is asked to look
     /// again.
     fn note_plan(&mut self) {
-        let Some(seen) = &self.pr.seen else {
+        self.hold_plan();
+        // Where another is to be drawn, it says so once it is.
+        let Some(held) = self
+            .pr
+            .plan
+            .clone()
+            .filter(|held| self.pr.seen == Some(held.number))
+        else {
             return;
         };
-        if !self.git_actions_uncovered() {
-            return;
-        }
-        match self.model.work().action_plan() {
-            // All of the foot it stands in is to have been measured to fit, what carries it out among it.
-            Some(plan) if plan == **seen && actions::has_room(self, &plan) == Some(true) => {
-                let now = self.session_clock.now();
-                self.model.work_mut().note_plan_shown(plan, now);
-            }
-            // Another is to be drawn, and says so once it is.
-            _ => {}
+        // All of the foot it stands in is to have been measured to fit, what carries it out among it.
+        if self.git_actions_uncovered() && actions::has_room(self, held.number) == Some(true) {
+            let now = self.session_clock.now();
+            self.model
+                .work_mut()
+                .note_plan_shown(held.plan.clone(), now);
         }
     }
 
-    /// Whether the dialog of git actions stands open with nothing over it.
-    fn git_actions_uncovered(&self) -> bool {
+    /// Whether the dialog of git actions is drawn, whatever stands over it.
+    fn git_actions_drawn(&self) -> bool {
         matches!(self.server, ServerStanding::Attached)
+            && !self.onboarding.is_open()
             && matches!(self.model.work().sheet(), Some(WorkSheet::Actions(_)))
-            && !self.reconnect_overlay_open()
-            && !self.applying_overlay_open()
-            && !self.update.is_open()
-            && !self.restart_dialog_open()
-            && !self.has_picker_open()
-            && !self.dialogs.is_open()
-            && !self.settings.is_open()
-            && !self.model.wsl().is_open()
-            && !self.viewer_open()
-            && !self.forge_media.lightbox_open()
-            && !self.model.command_palette().is_open()
     }
 
-    /// Rune drew all of `plan` on the screen, or only some of it.
-    pub(crate) fn plan_seen(&mut self, plan: &Rc<ActionPlan>, whole: bool) {
+    /// Whether the dialog of git actions stands open with nothing over it, in a window its reader is looking at.
+    fn git_actions_uncovered(&self) -> bool {
+        self.git_actions_drawn()
+            && !self.overlay_beside_work_open()
+            && !self.has_open_menu()
+            && !self.pr.menu_open
+            && !self.pr.inactive
+            && !self.pr.occluded
+    }
+
+    /// The window went off the screen, or came back on it (`App::on_visibility`).
+    pub(crate) fn visibility_changed(&mut self, visible: bool, _tx: &mut Tx) {
+        self.pr.occluded = !visible;
+    }
+
+    /// Rune drew all of the plan numbered `number` on the screen, or only some of it.
+    pub(crate) fn plan_seen(&mut self, number: u64, whole: bool) {
         // The foot it stands in is laid out for it, and says its size again only where that differs.
         if let Some((of, ..)) = &mut self.pr.foot {
-            *of = actions::identity(plan);
+            *of = number;
         }
         if whole {
-            self.pr.seen = Some(Rc::clone(plan));
+            self.pr.seen = Some(number);
             self.note_plan();
-        } else if self.pr.seen.as_ref() == Some(plan) {
+        } else if self.pr.seen == Some(number) {
             self.pr.seen = None;
         }
     }
@@ -247,6 +294,14 @@ impl Window {
         self.pr.link_alone = true;
         self.pr.fields.link.focused = true;
         self.work_opened();
+    }
+
+    /// Opens the git actions on `preset`; with none, on what the branch most wants, or shuts them.
+    pub(crate) fn toggle_git_actions(&mut self, preset: Option<GitStackedAction>, tx: &mut Tx) {
+        if preset.is_none() && matches!(self.model.work().sheet(), Some(WorkSheet::Actions(_))) {
+            return self.run_work(WorkAct::Close, tx);
+        }
+        self.open_git_actions(preset);
     }
 
     /// Opens the git actions on `preset`, or else on what the branch most wants.
@@ -307,8 +362,8 @@ impl Window {
         self.settle_work();
         // Nothing is carried out that the window says it has no room to show.
         if matches!(act, WorkAct::Submit | WorkAct::Retry)
-            && let Some(plan) = self.model.work().action_plan()
-            && actions::has_room(self, &plan) == Some(false)
+            && let Some(held) = &self.pr.plan
+            && actions::has_room(self, held.number) == Some(false)
         {
             return;
         }
@@ -374,6 +429,10 @@ impl Window {
             WorkAct::Retry => work.retry_action(),
             WorkAct::SetOutAgain => work.set_out_again(),
             WorkAct::OpenCreated => return work.open_created(),
+            WorkAct::Base(branch) => {
+                work.take_base(Some(branch));
+                work.finish_editing();
+            }
             WorkAct::Destination(destination) => work.choose_destination(destination),
             WorkAct::Guidance(action) => {
                 work.close();
@@ -465,6 +524,7 @@ impl Window {
         let now = self.session_clock.now();
         self.note_plan();
         self.model.settle_work(now);
+        self.hold_plan();
     }
 
     /// Has each field hold what the model does.
@@ -501,6 +561,8 @@ impl Window {
     /// alone.
     pub(crate) fn poll_work(&mut self, tx: &mut Tx) -> bool {
         if !matches!(self.server, ServerStanding::Attached) {
+            // The whole view was replaced, the dialog and the plan in it too.
+            self.pr.seen = None;
             return false;
         }
         let was_open = self.model.work().is_open();

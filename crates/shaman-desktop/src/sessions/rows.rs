@@ -278,17 +278,7 @@ impl Said {
                 look,
                 checks,
                 watch,
-            } => {
-                let mut said = vec![
-                    format!("Pull request #{number}"),
-                    look.word().to_lowercase(),
-                ];
-                said.extend(checks.map(|(words, _)| words.to_owned()));
-                said.extend(
-                    watch.map(|(until, holding)| pr::watch_words(until, holding).to_lowercase()),
-                );
-                Some(said.join(", "))
-            }
+            } => Some(pr::pull_request_words(number, look, checks, watch)),
             // A settled row has no room for it.
             RowBadge::Unpushed(_) if self.settled => None,
             RowBadge::Unpushed(commits) => Some(unpushed_words(commits)),
@@ -566,18 +556,28 @@ fn balanced(drawing: &Drawing<'_>, said: &Said, kit: &Kit) -> El {
         .center_y()
         .child(icon_slot(said, 14.0, kit.c.icon_base, true, kit))
         .child(titled(said, kit.ty.ui_medium, kit.c.text_base, kit));
+    let room = drawing.window.panes.sidebar.width() - BALANCED_BESIDE - slot_room(said, kit);
+    let (placing, badging) = balanced_fit(said, room, kit);
     let place = row()
         .grow(1.0)
         .min_w(0.0)
-        .gap(8.0)
+        .gap(BALANCED_GAP)
         .center_y()
-        .child(placed(said, kit))
+        // The branch gives way beside it, and it alone where there is none.
+        .children(placing.then(|| {
+            let placed = placed(said, kit);
+            if said.checkout.is_some() {
+                placed.shrink_by(0.0)
+            } else {
+                placed
+            }
+        }))
         .children(said.checkout.is_some().then(|| checked_out(said, kit)))
-        .children(badge(said, drawing, BadgeRoom::Inline, kit));
+        .children(badging.and_then(|room| badge(said, drawing, room, kit)));
     let under = row()
-        .gap(8.0)
+        .gap(BALANCED_GAP)
         .center_y()
-        .pl(22.0)
+        .pl(BALANCED_INDENT)
         .child(place)
         .child(slotted(said, kit));
     railed(
@@ -585,6 +585,64 @@ fn balanced(drawing: &Drawing<'_>, said: &Said, kit: &Kit) -> El {
         col().grow(1.0).min_w(0.0).gap(3.0).child(top).child(under),
         kit,
     )
+}
+
+/// How far apart what a Balanced row's second line says stands, and how far in it begins, under the Title.
+const BALANCED_GAP: f32 = 8.0;
+const BALANCED_INDENT: f32 = 22.0;
+/// What of the Sidebar's width that line never has: the list's padding and the row's, the Rail, and its own indent.
+const BALANCED_BESIDE: f32 = 12.0 + 10.0 + RAIL + 8.0 + BALANCED_INDENT;
+
+/// The room the right slot takes with the gap before it, or would were its row rested on.
+fn slot_room(said: &Said, kit: &Kit) -> f32 {
+    let slot = pr::width(&said.slot.to_string(), kit.ty.small);
+    let settle = pr::width(words::SETTLE, kit.ty.small_medium) + 12.0;
+    BALANCED_GAP + slot.max(settle)
+}
+
+/// What a Balanced row's second line says in `room`: whether where its Session works stands there, and how much of its
+/// badge. The branch tells one row from the next, so it keeps enough to be read by: the Workspace goes first, whole,
+/// then the badge's marks, and last its number.
+fn balanced_fit(said: &Said, room: f32, kit: &Kit) -> (bool, Option<BadgeRoom>) {
+    let small = kit.ty.small;
+    let Some((glyph, branch)) = &said.checkout else {
+        return (true, Some(BadgeRoom::Inline));
+    };
+    let branch = pr::least_branch(branch, small) + if glyph.is_some() { 15.0 } else { 0.0 };
+    let place = 16.0 + pr::width(&said.place, small) + BALANCED_GAP;
+    let badge = |room| badge_width(said.badge, room, kit).map_or(0.0, |badge| badge + BALANCED_GAP);
+    if place + branch + badge(BadgeRoom::Inline) <= room {
+        return (true, Some(BadgeRoom::Inline));
+    }
+    let badging = [BadgeRoom::Inline, BadgeRoom::Least, BadgeRoom::Number]
+        .into_iter()
+        .find(|badging| branch + badge(*badging) <= room);
+    (false, badging)
+}
+
+/// How wide [`badge`] stands with no box.
+fn badge_width(badge: Option<RowBadge>, room: BadgeRoom, kit: &Kit) -> Option<f32> {
+    match badge? {
+        RowBadge::PullRequest {
+            number,
+            checks,
+            watch,
+            ..
+        } => {
+            let number = pr::width(&format!("#{number}"), kit.ty.small_medium);
+            if room == BadgeRoom::Number {
+                return Some(number);
+            }
+            let watched = watch.is_some_and(|(_, holding)| holding || room != BadgeRoom::Least);
+            Some(
+                number
+                    + if checks.is_some() { 14.0 } else { 0.0 }
+                    + if watched { 16.0 } else { 0.0 },
+            )
+        }
+        RowBadge::Unpushed(commits) => matches!(room, BadgeRoom::Boxed | BadgeRoom::Inline)
+            .then(|| pr::width(&format!("↑{commits}"), kit.ty.small)),
+    }
 }
 
 /// A row of lines beside the Rail, which stands in the Standing's colour, or in none. While a reachable Session is

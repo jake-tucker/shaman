@@ -1,7 +1,7 @@
 //! What every place a pull request is drawn shares: its mark and its ink, how its checks stand, that it is watched,
 //! and the small controls the popover and the dialogs are made of.
 
-use rune::{El, Icon, Tx, el, icon, row, text};
+use rune::{El, Icon, TextStyle, Tx, el, icon, row, text};
 use rune_kit::{Button, ButtonVariant, ControlSize, IconButton, IconButtonVariant, Kit, Spinner};
 use shaman_client_model::forge_guidance::Guidance;
 use shaman_client_model::pull_request_work::{PullRequestLook, WorkNotice, until_word};
@@ -74,6 +74,13 @@ pub(crate) static CHEVRON_ICON: Icon = Icon {
     body: r#"<path d="M4.5 6.25L8 9.75l3.5-3.5" fill="none" stroke="currentColor" stroke-width="1.3" stroke-linecap="round" stroke-linejoin="round"/>"#,
 };
 
+/// What turns the window itself to something: nothing is opened outside it.
+pub(crate) static TURN_TO_ICON: Icon = Icon {
+    name: "shaman-turn-to",
+    view: 16.0,
+    body: r#"<path d="M3 8h9.5M8.75 4.25L12.5 8l-3.75 3.75" fill="none" stroke="currentColor" stroke-width="1.25" stroke-linecap="round" stroke-linejoin="round"/>"#,
+};
+
 /// The mark of a pull request standing as `look` says.
 pub(crate) const fn look_icon(look: PullRequestLook) -> &'static Icon {
     match look {
@@ -116,7 +123,7 @@ pub(crate) fn watch_mark(until: PullRequestWatchUntil, holding: bool, size: f32,
 }
 
 /// What [`watch_mark`] is called.
-pub(crate) fn watch_words(until: PullRequestWatchUntil, holding: bool) -> String {
+fn watch_words(until: PullRequestWatchUntil, holding: bool) -> String {
     format!(
         "Watching until {}, {}",
         until_word(until),
@@ -137,6 +144,23 @@ pub(crate) fn look_pill(look: PullRequestLook, inks: &PullRequestInks, kit: &Kit
         .border(1.0, ink.alpha(0.28))
         .child(icon(look_icon(look), 11.0).color(ink).a11y_hidden())
         .child(text(look.word()).font(kit.ty.small_medium).color(ink))
+}
+
+/// How wide `words` stand on one line, before anything is laid out.
+pub(crate) fn width(words: &str, style: TextStyle) -> f32 {
+    rune::text::measure(words, &[], style, None).0.ceil()
+}
+
+/// How many characters of a branch are always left to tell it by.
+const BRANCH_CHARS: usize = 8;
+
+/// The least room `branch` is told by: all of it, or its first few characters where it is longer.
+pub(crate) fn least_branch(branch: &str, style: TextStyle) -> f32 {
+    if branch.chars().count() <= BRANCH_CHARS {
+        return width(branch, style);
+    }
+    let kept = branch.chars().take(BRANCH_CHARS).collect::<String>();
+    width(&format!("{kept}…"), style)
 }
 
 /// What parts one fact of a line from the next.
@@ -187,6 +211,36 @@ pub(crate) fn problem(problem: &Guidance, key: &'static str, kit: &Kit) -> El {
     line
 }
 
+/// `words` in a box of their own, in the tone of `role`: what stands in the way of a git action, or stopped one.
+pub(crate) fn boxed(role: StatusRole, words: &str, key: &'static str, kit: &Kit) -> El {
+    let tone = theme::role_tone(kit, role);
+    row()
+        .w_full()
+        .min_w(0.0)
+        .px(10.0)
+        .py(8.0)
+        .radius(kit.radius.md)
+        .fill(tone.bg)
+        .border(1.0, tone.border)
+        .child(said::said(role, words, kit).key(key))
+}
+
+/// What a screen reader is told of a pull request marked in a row or the band, in the words its marks are called by.
+pub(crate) fn pull_request_words(
+    number: u64,
+    look: PullRequestLook,
+    checks: Option<(&'static str, StatusRole)>,
+    watch: Option<(PullRequestWatchUntil, bool)>,
+) -> String {
+    let mut said = vec![
+        format!("Pull request #{number}"),
+        look.word().to_lowercase(),
+    ];
+    said.extend(checks.map(|(words, _)| words.to_owned()));
+    said.extend(watch.map(|(until, holding)| watch_words(until, holding).to_lowercase()));
+    said.join(", ")
+}
+
 /// `words` beginning with a capital, every line of them drawn safely.
 pub(crate) fn sentence(words: &str) -> String {
     let plain = shaman_client_model::issues::plain::prose(words.trim());
@@ -200,7 +254,6 @@ pub(crate) fn sentence(words: &str) -> String {
 /// One of several things of which one is chosen.
 pub(crate) fn choice(
     words: impl Into<String>,
-    role: &'static str,
     chosen: bool,
     key: impl Into<String>,
     act: WorkAct,
@@ -236,16 +289,11 @@ pub(crate) fn choice(
     } else {
         kit.interactive(chip)
     };
-    let chip = chip
-        .role(role)
+    chip.role("radio")
         .label(words)
+        .checked(chosen)
         .focusable(true)
-        .on_press(does(act));
-    if role == "tab" {
-        chip.focus_selected(chosen)
-    } else {
-        chip.checked(chosen)
-    }
+        .on_press(does(act))
 }
 
 /// A button saying `label`, doing `act`.
@@ -296,6 +344,8 @@ pub(crate) struct Sheet {
     pub(crate) body: El,
     pub(crate) foot: El,
     pub(crate) on_key: fn(&mut Window, &rune::KeyEvent, &mut Tx) -> bool,
+    /// Whether a press outside it shuts it.
+    pub(crate) shut_outside: bool,
 }
 
 /// How far a dialog stands from the window's edges.
@@ -366,7 +416,7 @@ impl Sheet {
             .modal_tx(true, |window: &mut Window, tx: &mut Tx| {
                 window.run_work(WorkAct::Close, tx);
             })
-            .modal_click_outside(true)
+            .modal_click_outside(self.shut_outside)
             .on_key_preview(self.on_key);
         layer.push(
             el().key(format!("{prefix}-scrim"))

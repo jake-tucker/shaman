@@ -20,7 +20,7 @@ use crate::{
 };
 
 /// What checking one out is called.
-pub const CHECK_OUT_PULL_REQUEST: &str = "Check out pull request";
+pub const CHECK_OUT_PULL_REQUEST: &str = "Checkout pull request";
 /// What its field shows while nothing is written in it.
 pub const REFERENCE_PLACEHOLDER: &str = "#159, a pull request's URL or gh pr checkout 159";
 
