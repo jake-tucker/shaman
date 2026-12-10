@@ -33,6 +33,28 @@ pub(super) fn render_with_hyperlinks(
     render_prose(content, theme, false, width, hyperlinks)
 }
 
+/// An issue's Markdown, as anyone may have written it: a link is followed
+/// only to a web page, and an image is a link to one — `[image: alt ↗]`, by
+/// its file's name where it has no words of its own — since an issue's thread
+/// scrolls and draws no picture. Nothing of it is drawn for a copy to read.
+pub(super) fn render_issue(content: &str, theme: &Theme, width: u16) -> Vec<StyledLine> {
+    let events = html::normalize(Parser::new_ext(content, options()));
+    let footnotes = footnote_numbers(&events);
+    let mut renderer = Renderer::new(theme, false, width, true, list_plans(content), footnotes);
+    renderer.image_links = true;
+    for event in events {
+        renderer.event(event);
+    }
+    let mut lines = renderer.finish();
+    for span in lines.iter_mut().flat_map(|line| &mut line.spans) {
+        span.target = span
+            .target
+            .take()
+            .filter(|target| shaman_client_model::issues::plain::web_url(target).is_some());
+    }
+    lines
+}
+
 #[cfg(test)]
 pub(super) fn render_reasoning(content: &str, theme: &Theme, width: u16) -> Vec<StyledLine> {
     render_reasoning_with_hyperlinks(content, theme, width, false)
@@ -108,6 +130,23 @@ fn paint(
         renderer.event(event);
     }
     (renderer.finish(), builder.map(copy::Builder::finish))
+}
+
+/// What an image with no words of its own is called: its file's name, or an
+/// untitled one where its address has none.
+fn image_name(destination: &str) -> String {
+    destination
+        .split(['?', '#'])
+        .next()
+        .and_then(|path| {
+            path.split_once("://")
+                .map_or(path, |(_, rest)| rest)
+                .split_once('/')
+        })
+        .and_then(|(_, path)| path.rsplit('/').find(|part| !part.is_empty()))
+        .map(shaman_client_model::issues::plain::one_line)
+        .filter(|name| !name.is_empty())
+        .unwrap_or_else(|| "untitled".to_owned())
 }
 
 fn footnote_numbers(events: &[Event<'_>]) -> HashMap<String, usize> {
@@ -221,6 +260,11 @@ struct Renderer<'a> {
     subdued: bool,
     width: u16,
     hyperlinks: bool,
+    /// Whether an image reads as a link to it, marked as one.
+    image_links: bool,
+    /// How many spans stood before the image being read, so one with no words
+    /// of its own is named by its file.
+    image_from: usize,
     lines: Vec<StyledLine>,
     current: Vec<StyledSpan>,
     styles: Vec<Style>,
@@ -279,6 +323,8 @@ impl<'a> Renderer<'a> {
             subdued,
             width,
             hyperlinks,
+            image_links: false,
+            image_from: 0,
             lines: Vec::new(),
             current: Vec::new(),
             styles: vec![theme.markdown.text],
@@ -444,6 +490,7 @@ impl<'a> Renderer<'a> {
                 );
                 self.links.push((dest_url.into_string(), false));
                 self.push_style(self.theme.markdown.image_text);
+                self.image_from = self.spans_pushed();
             }
             Tag::BlockQuote(_) => {
                 self.flush_line();
@@ -569,6 +616,17 @@ impl<'a> Renderer<'a> {
             }
             TagEnd::Emphasis | TagEnd::Strong | TagEnd::Strikethrough => self.pop_style(),
             TagEnd::Link => self.close_destination(self.theme.markdown.link, None),
+            TagEnd::Image if self.image_links => {
+                if self.spans_pushed() == self.image_from
+                    && let Some(name) = self
+                        .links
+                        .last()
+                        .map(|(destination, _)| image_name(destination))
+                {
+                    self.push(name, self.current_style());
+                }
+                self.close_destination(self.theme.markdown.image, Some(" ↗]"));
+            }
             TagEnd::Image => self.close_destination(self.theme.markdown.image, Some("]")),
             TagEnd::BlockQuote(_) => {
                 self.flush_line();
@@ -632,6 +690,14 @@ impl<'a> Renderer<'a> {
         } else {
             self.push(text, self.current_style());
         }
+    }
+
+    /// How many spans the line, or the table cell, being written holds.
+    fn spans_pushed(&self) -> usize {
+        self.table
+            .as_ref()
+            .and_then(|table| table.current_cell.as_ref())
+            .map_or(self.current.len(), |cell| cell.spans.len())
     }
 
     fn push_style(&mut self, style: Style) {
@@ -2059,6 +2125,46 @@ pub(super) mod tests {
                         theme.markdown.image.fg
                     }
         }));
+    }
+
+    #[test]
+    fn an_issues_images_are_links_named_by_their_words_or_their_file() {
+        let theme = Theme::system();
+        let lines = super::render_issue(
+            "![The menu](https://github.com/user-attachments/assets/menu.png) and \
+             <img width=\"90\" alt=\"\" src=\"https://github.com/user-attachments/assets/9f.png?raw=1\" />\n\n\
+             ![](/relative.png) [mail](mailto:a@b.test) [page](https://b.test)",
+            &theme,
+            200,
+        );
+        assert_eq!(
+            line_texts(&lines)[..3],
+            [
+                "[image: The menu ↗] and [image: 9f.png ↗]",
+                "",
+                "[image: relative.png ↗] (/relative.png) mail page",
+            ]
+        );
+        let targets = lines
+            .iter()
+            .flat_map(|line| &line.spans)
+            .filter_map(|span| Some((span.content.trim(), span.target.as_deref()?)))
+            .collect::<Vec<_>>();
+        assert!(targets.contains(&(
+            "The menu",
+            "https://github.com/user-attachments/assets/menu.png"
+        )));
+        assert!(targets.contains(&(
+            "9f.png",
+            "https://github.com/user-attachments/assets/9f.png?raw=1"
+        )));
+        assert!(targets.contains(&("page", "https://b.test")));
+        assert!(
+            !targets
+                .iter()
+                .any(|(_, target)| target.starts_with("mailto") || target.contains("relative")),
+            "only a web page is followed: {targets:?}"
+        );
     }
 
     #[test]

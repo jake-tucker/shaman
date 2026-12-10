@@ -414,6 +414,7 @@ fn query_matches_aliases_omits_headers_and_shows_seven_tui_commands_last_and_dim
         ("serve", SemanticCommandId::ServeOpen),
         ("relay", SemanticCommandId::RelayOpen),
         ("themes", SemanticCommandId::ThemeList),
+        ("issues", SemanticCommandId::IssuesToggle),
     ];
     assert_eq!(tui_queries.len(), tui_slash_commands().count());
 

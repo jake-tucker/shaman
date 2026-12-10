@@ -1170,7 +1170,7 @@ pub(super) struct VisibleHyperlink {
     pub(super) target: String,
 }
 
-fn hyperlink_ranges(
+pub(super) fn hyperlink_ranges(
     source: &StyledLine,
     wrapped: &StyledRow,
     row: usize,

@@ -188,6 +188,8 @@ pub(super) enum SelectionSurface {
     Metrics,
     /// `/update`, and the confirmation stacked over it.
     Update,
+    /// The Issues browser, in the place of the columns and the main view.
+    Issues,
     /// Windows-only `/wsl` overlay, confirmations, identity consent, and handoff.
     Wsl,
 }

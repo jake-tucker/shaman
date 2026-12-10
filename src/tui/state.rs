@@ -654,7 +654,7 @@ pub struct TuiState {
     /// cut off, and the Session the model stepped back to from a remote
     /// Subagent whose Pairing ended, waiting for the Client to take it beside
     /// the transition that event answered.
-    asked_again: Vec<ApplicationTransition>,
+    pub(super) asked_again: Vec<ApplicationTransition>,
     /// What the surfaces presenting the Providers asked of the Client's own
     /// Server's Provider routes beside the transition an event answered —
     /// the inventory read afresh as one of them arrives or hears the Server
@@ -690,6 +690,8 @@ pub struct TuiState {
     /// were last drained, so arriving on the tab and leaving it are each
     /// noticed once.
     pub(super) integrations_shown: bool,
+    /// The Issues browser's columns, scroll and drawn places.
+    pub(super) issues: super::issues::IssuesSurface,
     /// Whether the last frame drew the focused GitHub host's countdown, so
     /// the run loop wakes when it next reads differently.
     pub(super) integrations_countdown_drawn: Cell<bool>,
@@ -840,6 +842,7 @@ impl TuiState {
             update: super::update::UpdateSurface::default(),
             wsl: super::wsl::WslSurface::default(),
             integrations_shown: false,
+            issues: super::issues::IssuesSurface::default(),
             integrations_countdown_drawn: Cell::new(false),
             integrations_targets: super::pointer_targets::PointerTargets::default(),
             platform: shaman_client_model::chord::Platform::current(),
@@ -934,7 +937,8 @@ impl TuiState {
     /// holds it open so the target's arrival is the one moment the client
     /// swaps — and what it sends is taken and dropped rather than drawn,
     /// because a projection under this route would be the wrong Session.
-    fn open_session_route(&mut self, target: SessionReference) {
+    pub(super) fn open_session_route(&mut self, target: SessionReference) {
+        self.leave_issues();
         self.forget_route_resolutions();
         self.opening_led = None;
         self.let_go_of_any_claim();
@@ -953,6 +957,31 @@ impl TuiState {
         self.subagent_picker.close();
         self.context_overlay.close();
         self.sync_composer_completion();
+    }
+
+    /// Whether the Landing is in view with an issue attached and nothing
+    /// written in its composer.
+    fn landing_issue_stands_alone(&self) -> bool {
+        let key = self.composer_key();
+        key == DraftKey::Landing
+            && self.model.provisional().is_none()
+            && !self.model.landing().issues().is_empty()
+            && self.composers().is_empty(key)
+    }
+
+    /// Whether the keys are the Issues browser's, nothing standing over it.
+    pub(super) fn issues_hold_keys(&self) -> bool {
+        !self.approval_posture_picker.is_open()
+            && !self.reconnect_overlay_visible()
+            && self.top_selection_overlay() == Some(SelectionSurface::Issues)
+    }
+
+    /// Leaves the Issues browser for what it covered, where it is open.
+    pub(super) fn leave_issues(&mut self) {
+        if self.model.issues().is_open() {
+            self.model.issues_mut().leave();
+            self.text_selection.set(None);
+        }
     }
 
     /// What the TUI's own surfaces give up as the main view leaves a Session,
@@ -980,6 +1009,12 @@ impl TuiState {
     pub(super) fn turn_outlook(&mut self, outlook: Outlook) {
         self.turn_outlook_with(outlook, OutlookTurn::Deliberate);
         self.begin_workspace_resolution(WorkspaceResolutionSurface::Outlook);
+    }
+
+    /// Turns toward `outlook` to land in a Workspace of its Server already
+    /// chosen, which is what is resolved there.
+    pub(super) fn turn_outlook_to_land(&mut self, outlook: Outlook) {
+        self.turn_outlook_with(outlook, OutlookTurn::Deliberate);
     }
 
     /// Turns toward the Origin of a Session already present in a merged
@@ -3537,6 +3572,8 @@ impl TuiState {
             Some(SelectionSurface::Subagents)
         } else if self.composer_menu.is_open() {
             Some(SelectionSurface::ComposerMenu)
+        } else if self.model.issues().is_open() {
+            Some(SelectionSurface::Issues)
         } else if self.composer_completion.is_visible() {
             Some(SelectionSurface::Completions)
         } else {
@@ -3587,6 +3624,7 @@ impl TuiState {
             || self.model.directory_browser().is_open()
             || self.model.worktree_picker().open
             || self.subagent_picker.is_open()
+            || self.model.issues().is_open()
             || self.approvals.is_open(self.model.open().reference())
             || self.questionnaires.is_open(self.model.open().reference())
     }
@@ -4281,6 +4319,8 @@ pub enum ApplicationEvent {
     Wsl(super::wsl::WslAnswer),
     /// What one of Settings → Integrations' asks of a Forge came to.
     Forge(super::integrations::ForgeAnswer),
+    /// What one of the Issues browser's asks came to.
+    Issues(super::issues::IssuesAnswer),
     /// The Server answered this Client's claim of the Notice of the offer `id`:
     /// `claimed` where it gave this Client that Notice, which it then raises.
     OfferNoticeClaimed {
@@ -4531,6 +4571,8 @@ pub enum CommandId {
     Wsl(super::wsl::WslInputCommand),
     /// An input command scoped to the settings panel's Integrations tab.
     Integrations(super::integrations::IntegrationsInputCommand),
+    /// An input command scoped to the Issues browser.
+    Issues(super::issues::IssuesInputCommand),
     /// Quiet Windows Onboarding Step 1 escape hatch: marks local onboarding
     /// handled and opens `/wsl`.
     OnboardingSkipToWsl,
@@ -4947,6 +4989,15 @@ pub enum ApplicationTransition {
         outlook: Outlook,
         catalog_origins: HashSet<Outlook>,
     },
+    /// Turn to one Server and land in a Workspace of its already chosen:
+    /// [`Self::TurnOutlook`] with the resolution [`Self::DetachSessionAndResolveWorkspace`]
+    /// asks for in place of where the Outlook last stood there.
+    TurnOutlookAndResolveWorkspace {
+        outlook: Outlook,
+        catalog_origins: HashSet<Outlook>,
+        request_id: u64,
+        request: ResolveWorkspaceRequest,
+    },
     /// Turn to a foreign listed Session's Origin, report it Viewed, and attach
     /// it, while retaining the independent scopes of the listing surfaces.
     TurnOutlookAndViewAndAttach {
@@ -5188,13 +5239,15 @@ impl Application {
 
     /// The next moment anything a frame drew changes of its own accord, and
     /// how long until then: the line above the composer, or a countdown on
-    /// Settings → Integrations, whichever comes first.
+    /// Settings → Integrations or in the Issues browser, whichever comes
+    /// first.
     pub(super) fn presentation_change_due(
         &self,
     ) -> Option<(crate::protocol::SessionTimestamp, Duration)> {
         self.composer_top_due()
             .into_iter()
             .chain(super::integrations::countdown_due(&self.state))
+            .chain(super::issues::countdown_due(&self.state))
             .min_by_key(|(moment, _)| *moment)
     }
 
@@ -5409,6 +5462,10 @@ impl Application {
             }
             ApplicationEvent::Forge(answer) => {
                 self.take_forge_answer(answer);
+                Ok(ApplicationTransition::Continue)
+            }
+            ApplicationEvent::Issues(answer) => {
+                self.take_issues_answer(answer);
                 Ok(ApplicationTransition::Continue)
             }
             ApplicationEvent::SpinnerTick => {
@@ -6738,6 +6795,7 @@ impl Application {
             }
             CommandId::Wsl(command) => Ok(self.handle_wsl_command(command)),
             CommandId::Integrations(command) => Ok(self.handle_integrations_command(command)),
+            CommandId::Issues(command) => Ok(self.handle_issues_command(command)),
             CommandId::OnboardingSkipToWsl => {
                 if self.state.onboarding.is_open() && self.state.wsl_escape_hatch() {
                     let transition = self.state.take_onboarding();
@@ -7373,6 +7431,11 @@ impl Application {
             CommandId::InsertNewline => self
                 .state
                 .edit_composer(|composers, key| composers.insert(key, "\n")),
+            // With nothing left in the Landing's composer to delete, what the
+            // next Session begins from is what stands before the caret.
+            CommandId::DeleteBackward if self.state.landing_issue_stands_alone() => {
+                self.state.model.landing_mut().detach_issues();
+            }
             CommandId::DeleteBackward => self
                 .state
                 .edit_composer(|composers, key| composers.delete_backward(key)),
@@ -8125,9 +8188,7 @@ impl Application {
             Destination::Workspace(workspace) => {
                 self.state.workspace_picker.close_menu();
                 self.state.model.workspace_picker_mut().close();
-                let request =
-                    self.workspace_landing_request(self.state.model.outlook(), &workspace);
-                self.land_in_chosen_workspace(workspace, request)
+                self.land_in_workspace(workspace)
             }
             // Until the Server answers, all the client knows of where the
             // reader chose is the directory itself, so that is what the
@@ -8137,6 +8198,27 @@ impl Application {
                 self.land_in_chosen_workspace(directory, chosen.into_workspace_resolution())
             }
         }
+    }
+
+    /// Opens the Landing in `workspace`, one of the Server's the Outlook is
+    /// turned toward.
+    pub(super) fn land_in_workspace(&mut self, workspace: Workspace) -> ApplicationTransition {
+        let request = self.workspace_landing_request(self.state.model.outlook(), &workspace);
+        self.land_in_chosen_workspace(workspace, request)
+    }
+
+    /// Opens the Workspace Picker for the next Session to begin in what is
+    /// picked, answering the listing it needs.
+    pub(super) fn open_workspaces_to_land_in(&mut self) -> ApplicationTransition {
+        self.state.workspace_picker.close_menu();
+        self.state.workspace_picker.window.open();
+        let request = self
+            .state
+            .model
+            .workspace_picker_mut()
+            .open(DestinationPurpose::Landing);
+        self.state.close_composer_mode();
+        ApplicationTransition::ListWorkspaces(request)
     }
 
     /// Takes the Landing to a Worktree chosen in the Worktree Selector, which
@@ -9217,6 +9299,9 @@ impl Application {
         };
         let mut context = CommandContext::default();
         let leaves_route = id == SemanticCommandId::SessionNew;
+        if leaves_route {
+            self.state.leave_issues();
+        }
         match id {
             SemanticCommandId::SessionMove => {
                 context.in_sidekick_workspace = self.state.open_session_is_sidekicks();
@@ -10474,7 +10559,10 @@ impl Application {
     /// opening a row of it under Everywhere does, toward the Workspace the
     /// client remembers there, since that Session is now what the main view
     /// is for.
-    fn open_across_outlook(&mut self, session: SessionReference) -> ApplicationTransition {
+    pub(super) fn open_across_outlook(
+        &mut self,
+        session: SessionReference,
+    ) -> ApplicationTransition {
         self.state.turn_outlook_for_session(
             session.clone(),
             crate::protocol::ResolvedWorkspace::directory(PathBuf::from(".")),
@@ -10485,7 +10573,7 @@ impl Application {
         }
     }
 
-    fn invoke_semantic(
+    pub(super) fn invoke_semantic(
         &mut self,
         invocation: impl Into<SemanticInvocation>,
     ) -> Result<ApplicationTransition> {
@@ -11556,17 +11644,7 @@ impl Application {
             | SemanticCommandId::WorktreeNext
             | SemanticCommandId::WorktreeSelect
             | SemanticCommandId::WorktreeClose => Ok(self.handle_worktree_command(command)),
-            SemanticCommandId::WorkspaceList => {
-                self.state.workspace_picker.close_menu();
-                self.state.workspace_picker.window.open();
-                let request = self
-                    .state
-                    .model
-                    .workspace_picker_mut()
-                    .open(DestinationPurpose::Landing);
-                self.state.close_composer_mode();
-                Ok(ApplicationTransition::ListWorkspaces(request))
-            }
+            SemanticCommandId::WorkspaceList => Ok(self.open_workspaces_to_land_in()),
             SemanticCommandId::WorkspaceBrowse => Ok(self.open_directory_browser()),
             command @ (SemanticCommandId::DirectoryBrowserPrevious
             | SemanticCommandId::DirectoryBrowserNext
@@ -11692,6 +11770,14 @@ impl Application {
                 self.invoke_semantic(SemanticCommandId::TextSelectionClear)?;
                 self.state.metrics_view.open();
                 Ok(self.read_usage_metrics())
+            }
+            SemanticCommandId::IssuesToggle => {
+                self.toggle_issues();
+                Ok(ApplicationTransition::Continue)
+            }
+            SemanticCommandId::LandingIssueDetach => {
+                self.state.model.landing_mut().detach_issues();
+                Ok(ApplicationTransition::Continue)
             }
             SemanticCommandId::MetricsRefresh => Ok(if self.state.metrics_view.is_open() {
                 self.refresh_metrics_tab()
@@ -12053,6 +12139,16 @@ impl Application {
                 }
                 Ok(ApplicationTransition::Continue)
             }
+            // The browser's columns stand in the Sidebar's and the Aside's
+            // place, and answer to their acts while they do.
+            SemanticCommandId::AsideToggle if self.state.model.issues().is_open() => {
+                self.toggle_issues_column(shaman_client_model::issues::IssuesFocus::Inspector);
+                Ok(ApplicationTransition::Continue)
+            }
+            SemanticCommandId::SidebarToggle if self.state.model.issues().is_open() => {
+                self.toggle_issues_column(shaman_client_model::issues::IssuesFocus::Inbox);
+                Ok(ApplicationTransition::Continue)
+            }
             SemanticCommandId::AsideToggle => {
                 // One of the two columns holds the keys at most, so an Aside
                 // taking them takes them from the Sidebar.
@@ -12219,7 +12315,7 @@ impl Application {
     /// A Session open when it opens is left where it stands — still listed,
     /// and still working if it is mid-Turn. Only this client stops watching
     /// it, which is why nothing is asked before it happens.
-    fn open_landing(&mut self) -> ApplicationTransition {
+    pub(super) fn open_landing(&mut self) -> ApplicationTransition {
         self.take_session_command(SemanticCommandId::SessionNew.into())
     }
 
@@ -13083,7 +13179,10 @@ impl Application {
         );
         super::event_loop::frame_backend::finish_frame(
             frame.buffer_mut(),
-            !self.state.overlay_owns_input()
+            // The Issues browser stands in the main view's place rather than
+            // over it, so its links are the terminal's as a Transcript's are.
+            (!self.state.overlay_owns_input()
+                || self.state.issues_hold_keys() && self.state.model.issues().sheet().is_none())
                 && !self.state.reconnect_overlay_visible()
                 && self.state.active_selection_overlay_area().is_none(),
         );
@@ -13572,6 +13671,16 @@ impl Application {
                 }
                 SelectionSurface::Wsl => {
                     return super::wsl::command_for_wsl_event(event, self.state.model.wsl());
+                }
+                SelectionSurface::Issues => {
+                    if matches!(self.state.model.composer_mode(), ComposerMode::Leader) {
+                        return super::issues::command_for_issues_leader_event(event);
+                    }
+                    return super::issues::command_for_issues_event(
+                        event,
+                        self.state.model.issues(),
+                        &self.state.issues.targets,
+                    );
                 }
                 SelectionSurface::Metrics => {
                     let view = &self.state.metrics_view;

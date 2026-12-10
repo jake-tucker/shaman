@@ -146,6 +146,11 @@ impl HostedServer {
         &self.config
     }
 
+    /// The directory its Clients find it beneath.
+    pub fn state_base(&self) -> &std::path::Path {
+        self.directories[0].path()
+    }
+
     /// A directory its tests may work in, which outlives a restart.
     pub fn workspace(&self) -> &std::path::Path {
         self.directories[2].path()
