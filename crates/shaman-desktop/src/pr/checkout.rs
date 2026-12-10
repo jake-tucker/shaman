@@ -104,7 +104,9 @@ pub(crate) fn view(window: &Window, kit: &Kit, layer: &mut Vec<El>) {
                 .disabled(busy)
                 .on_press(does(WorkAct::Submit))
                 .build(kit)
-                .key(SUBMIT_KEY),
+                .key(SUBMIT_KEY)
+                // What was written may have to be put right.
+                .preserve_focus_on_press(true),
         );
     Sheet {
         prefix: "checkout",

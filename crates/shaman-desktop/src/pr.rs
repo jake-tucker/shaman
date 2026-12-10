@@ -165,7 +165,8 @@ impl Window {
             return;
         }
         match self.model.work().action_plan() {
-            Some(plan) if plan == **seen => {
+            // All of the foot it stands in is to have been measured to fit, what carries it out among it.
+            Some(plan) if plan == **seen && actions::has_room(self, &plan) == Some(true) => {
                 let now = self.session_clock.now();
                 self.model.work_mut().note_plan_shown(plan, now);
             }
@@ -191,8 +192,12 @@ impl Window {
             && !self.model.command_palette().is_open()
     }
 
-    /// Rune drew all of `plan` on the screen, or no longer does.
+    /// Rune drew all of `plan` on the screen, or only some of it.
     pub(crate) fn plan_seen(&mut self, plan: &Rc<ActionPlan>, whole: bool) {
+        // The foot it stands in is laid out for it, and says its size again only where that differs.
+        if let Some((of, ..)) = &mut self.pr.foot {
+            *of = actions::identity(plan);
+        }
         if whole {
             self.pr.seen = Some(Rc::clone(plan));
             self.note_plan();
@@ -300,6 +305,13 @@ impl Window {
             return;
         }
         self.settle_work();
+        // Nothing is carried out that the window says it has no room to show.
+        if matches!(act, WorkAct::Submit | WorkAct::Retry)
+            && let Some(plan) = self.model.work().action_plan()
+            && actions::has_room(self, &plan) == Some(false)
+        {
+            return;
+        }
         let outcome = self.do_work(act, tx);
         self.after_work(outcome, tx);
         self.settle_work();

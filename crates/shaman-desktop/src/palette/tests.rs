@@ -344,8 +344,8 @@ fn empty_query_shows_headers_passed_over_by_list_keys_and_row_layout_with_chords
             }
         );
 
-        // Stepping down 12 times from SessionNew (12 Session commands) crosses the Workspace header onto WorkspaceList.
-        for _ in 0..12 {
+        // Stepping down 16 times from SessionNew (16 Session commands) crosses the Workspace header onto WorkspaceList.
+        for _ in 0..16 {
             send_key(&mut rt, RuneKey::Down, BARE);
         }
         assert_eq!(

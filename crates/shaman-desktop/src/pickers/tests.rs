@@ -692,19 +692,23 @@ fn worktree_selector_shows_current_heading_new_worktree_and_arms_intent() {
 
     assert!(find(&rt, "worktree-picker-current").is_some());
     assert_eq!(text_of(&rt, "worktree-picker-new-label"), "New worktree");
-    assert_eq!(text_of(&rt, "worktree-picker-row-1-state"), "main");
-    assert!(find(&rt, "worktree-picker-row-1-current").is_some());
+    assert_eq!(
+        text_of(&rt, "worktree-picker-pull-request-label"),
+        worktree::CHECK_OUT_PULL_REQUEST
+    );
+    assert_eq!(text_of(&rt, "worktree-picker-row-2-state"), "main");
+    assert!(find(&rt, "worktree-picker-row-2-current").is_some());
     assert!(
-        find(&rt, "worktree-picker-row-1-remove").is_none(),
+        find(&rt, "worktree-picker-row-2-remove").is_none(),
         "main Worktree is not removable"
     );
     assert_eq!(
-        text_of(&rt, "worktree-picker-row-2-state"),
+        text_of(&rt, "worktree-picker-row-3-state"),
         "feature/pickers (worktree)"
     );
-    assert!(find(&rt, "worktree-picker-row-2-location").is_some());
+    assert!(find(&rt, "worktree-picker-row-3-location").is_some());
     assert!(
-        find(&rt, "worktree-picker-row-2-remove").is_some(),
+        find(&rt, "worktree-picker-row-3-remove").is_some(),
         "linked Worktree is removable"
     );
     assert_eq!(focused(&rt).as_deref(), Some("worktree-picker-list"));
@@ -750,7 +754,7 @@ fn worktree_selector_shows_current_heading_new_worktree_and_arms_intent() {
             result: Ok(resolved),
         },
     );
-    press(&mut rt, "worktree-picker-row-1");
+    press(&mut rt, "worktree-picker-row-2");
     assert!(find(&rt, "worktree-picker-dialog").is_none());
     assert!(find(&rt, "reading-worktree-intent").is_none());
 }
@@ -789,6 +793,7 @@ fn worktree_removal_shows_preview_facts_and_supports_remove_force_remove_and_can
     );
 
     // Move to the linked Worktree and press ⌘D / Ctrl+D to preview removal.
+    send_key(&mut rt, Key::Down, Mods::default());
     send_key(&mut rt, Key::Down, Mods::default());
     send_key(&mut rt, Key::Down, Mods::default());
     send_key(&mut rt, Key::Command('d'), primary(platform));
@@ -892,7 +897,7 @@ fn worktree_removal_shows_preview_facts_and_supports_remove_force_remove_and_can
     assert!(find(&rt, "worktree-picker-list").is_some());
 
     // A failed preview shows its error and fires NO follow-up ResolveWorkspace ask.
-    press(&mut rt, "worktree-picker-row-2-remove");
+    press(&mut rt, "worktree-picker-row-3-remove");
     let failed_preview_id = asked(&mut replies)
         .into_iter()
         .find_map(|ask| match ask {
@@ -919,7 +924,7 @@ fn worktree_removal_shows_preview_facts_and_supports_remove_force_remove_and_can
     );
 
     // Open preview again via row Remove button, then force remove via ⇧⌘D / Ctrl+Shift+D.
-    press(&mut rt, "worktree-picker-row-2-remove");
+    press(&mut rt, "worktree-picker-row-3-remove");
     let preview_id = asked(&mut replies)
         .into_iter()
         .find_map(|ask| match ask {

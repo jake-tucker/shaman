@@ -19,10 +19,10 @@ use crate::testing::{find, press, rect, said_by, within};
 
 #[allow(
     dead_code,
-    reason = "the suites' fake GitHub, of which this test asks only part"
+    reason = "the suites' fake GitHub, of which the tests here ask only part"
 )]
 #[path = "../../../../tests/support/fake_github.rs"]
-mod fake_github;
+pub(super) mod fake_github;
 
 use fake_github::{FakeGithub, FakeResponse, Flavor, GraphqlRequest};
 
@@ -134,7 +134,7 @@ fn hold_issues(github: &FakeGithub) {
         );
 }
 
-fn git(directory: &Path, arguments: &[&str]) {
+pub(super) fn git(directory: &Path, arguments: &[&str]) {
     let output = Command::new("git")
         .args([
             "-c",
@@ -155,7 +155,7 @@ fn git(directory: &Path, arguments: &[&str]) {
     );
 }
 
-fn write(served: &mut Served, words: &str) {
+pub(super) fn write(served: &mut Served, words: &str) {
     for character in words.chars() {
         served.rt.key(KeyEvent {
             key: Key::Text(character.to_string()),
@@ -166,7 +166,7 @@ fn write(served: &mut Served, words: &str) {
 }
 
 /// Presses what is keyed `key` once it is drawn and has come to rest in view.
-fn push(served: &mut Served, key: &str) {
+pub(super) fn push(served: &mut Served, key: &str) {
     served.until(&format!("{key} is drawn"), |rt| find(rt, key).map(|_| ()));
     let shown = key.to_owned();
     served.rt.update(move |_, tx| tx.scroll_into_view(shown));
@@ -281,7 +281,10 @@ fn an_issue_is_listed_read_with_its_image_commented_on_and_a_session_begun_from_
     let checked = github
         .graphql_requests()
         .iter()
-        .filter(|request| request.query.contains("statusCheckRollup"))
+        .filter(|request| {
+            // Which pull request the Landing's own branch has is asked apart, by its name.
+            request.query.contains("statusCheckRollup") && !request.query.contains("pullRequests(")
+        })
         .count();
     assert_eq!(checked, 1, "both issues name one, read of GitHub once");
 
