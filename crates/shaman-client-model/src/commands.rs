@@ -1255,12 +1255,28 @@ impl ListedCommand {
     }
 }
 
+/// What becomes of an open Issues browser as a command is carried out in a
+/// Client whose browser takes the Sessions' place: one acting on the Sessions
+/// is never carried out beneath it, where its reader could not see what it
+/// did.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum OverIssues {
+    /// It stands: the command is the browser's own, the window's, or opens
+    /// over it.
+    Stands,
+    /// It is left for the Sessions first.
+    Leaves,
+}
+
 #[derive(Clone, Copy, Debug)]
 pub struct SemanticCommandDescriptor {
     pub id: SemanticCommandId,
     pub title: &'static str,
     pub description: &'static str,
     pub reach: SemanticReach,
+    /// What becomes of the Issues browser as the command is carried out over
+    /// it.
+    pub over_issues: OverIssues,
     /// The one kind of Client that offers this command, or `None` where every
     /// Client offers it: `Some(ClientKind::Tui)` for a TUI command,
     /// `Some(ClientKind::Desktop)` for a desktop command.

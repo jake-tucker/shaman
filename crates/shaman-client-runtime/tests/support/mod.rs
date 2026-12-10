@@ -609,6 +609,10 @@ impl Held {
                 self.media.push((request, result));
                 return Vec::new();
             }
+            RuntimeEvent::PullRequestStatuses(answer) => {
+                self.model.pull_requests_mut().take_answer(*answer);
+                return Vec::new();
+            }
             // What a Server answered the Issues browser is its to take, on the
             // same terms.
             RuntimeEvent::Issues(answer) => {
@@ -693,6 +697,12 @@ impl Held {
             .take_asks()
             .into_iter()
             .map(|ask| Ask::Runtime(RuntimeRequest::Issues(ask)))
+            .chain(
+                self.model
+                    .take_pull_request_asks()
+                    .into_iter()
+                    .map(|ask| Ask::Runtime(RuntimeRequest::PullRequestStatuses(ask))),
+            )
             .collect()
     }
 

@@ -7,7 +7,7 @@ use std::collections::BTreeMap;
 use shaman_protocol::{
     IssueComment, IssueCommentsRequest, IssueDetail, IssueDetailRequest, IssueErrorKind,
     IssueEvent, IssueEventKind, IssueLinkedPullRequest, IssueReactionKind, IssueSummary, Outlook,
-    SessionReference, SessionTimestamp, UpdateIssueRequest,
+    PullRequestRef, SessionReference, SessionTimestamp, UpdateIssueRequest,
 };
 
 use super::{
@@ -253,6 +253,23 @@ pub enum ThreadItem<'a> {
     Event(&'a IssueEvent),
 }
 
+/// Where an entry of an issue's thread stands in what was read of it.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum ThreadPlace {
+    Comment(usize),
+    Event(usize),
+}
+
+impl ThreadPlace {
+    /// The entry, where `detail` still holds it.
+    pub fn of(self, detail: &IssueDetail) -> Option<ThreadItem<'_>> {
+        match self {
+            Self::Comment(at) => detail.comments.get(at).map(ThreadItem::Comment),
+            Self::Event(at) => detail.timeline.get(at).map(ThreadItem::Event),
+        }
+    }
+}
+
 impl ThreadItem<'_> {
     fn at(&self) -> SessionTimestamp {
         match self {
@@ -376,6 +393,14 @@ impl IssuesBrowser {
         match result {
             Ok(mut detail) => {
                 plain::detail(&mut detail);
+                let named = detail
+                    .linked_pull_requests
+                    .iter()
+                    .filter_map(|named| PullRequestRef::of_page(&named.url))
+                    .collect::<Vec<_>>();
+                if !named.is_empty() {
+                    self.pull_requests_read.push((at.origin.clone(), named));
+                }
                 held.hold(*detail, now);
                 let summary = held
                     .detail()
@@ -445,22 +470,31 @@ impl IssuesBrowser {
     /// The selected issue's comments, and what happened to it where that is
     /// shown, in the order each came.
     pub fn thread(&self) -> Vec<ThreadItem<'_>> {
-        let Some(at) = self.selected() else {
+        let Some(detail) = self.selected().and_then(|at| self.detail_of(&at)) else {
             return Vec::new();
         };
-        let Some(detail) = self.details.get(&at).and_then(HeldIssue::detail) else {
-            return Vec::new();
-        };
-        let mut thread = detail
-            .comments
-            .iter()
-            .map(ThreadItem::Comment)
+        self.thread_places(detail)
+            .into_iter()
+            .filter_map(|place| place.of(detail))
+            .collect()
+    }
+
+    /// What is held of `at`, where it was read whole.
+    pub fn detail_of(&self, at: &IssueAt) -> Option<&IssueDetail> {
+        self.details.get(at).and_then(HeldIssue::detail)
+    }
+
+    /// Where each entry of `detail`'s thread stands in it, in the order each
+    /// came, for a Client drawing only those in view.
+    pub fn thread_places(&self, detail: &IssueDetail) -> Vec<ThreadPlace> {
+        let mut places = (0..detail.comments.len())
+            .map(ThreadPlace::Comment)
             .collect::<Vec<_>>();
         if self.shows_timeline() {
-            thread.extend(detail.timeline.iter().map(ThreadItem::Event));
+            places.extend((0..detail.timeline.len()).map(ThreadPlace::Event));
         }
-        thread.sort_by_key(ThreadItem::at);
-        thread
+        places.sort_by_key(|place| place.of(detail).map(|item| item.at()));
+        places
     }
 
     /// Reads the comments before those shown.

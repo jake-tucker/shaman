@@ -4,8 +4,8 @@
 //! browser.
 
 use shaman_protocol::{
-    CreateIssueRequest, IssueExternalTemplate, IssueScopeRef, IssueTemplate, IssueTemplates,
-    IssueTemplatesRequest, Outlook, SessionReference,
+    CreateIssueRequest, IssueCandidatesRequest, IssueExternalTemplate, IssueLabel, IssueScopeRef,
+    IssueTemplate, IssueTemplates, IssueTemplatesRequest, Outlook, SessionReference,
 };
 
 use super::{
@@ -107,6 +107,10 @@ pub struct CreateSheet {
     /// filed through.
     active: Option<ActiveSession>,
     pub link: bool,
+    /// The labels its repository has, where they were read to show those
+    /// chosen in their own colours, and the ask reading them.
+    known_labels: Vec<IssueLabel>,
+    reading_labels: Option<u64>,
     /// The labels or assignees being chosen, over the form.
     pub picking: Option<ChoicesSheet>,
     pub(super) filing: Option<u64>,
@@ -115,6 +119,34 @@ pub struct CreateSheet {
 }
 
 impl CreateSheet {
+    /// The label `name` as its repository has it, its colour among it where
+    /// that is known.
+    pub fn label(&self, name: &str) -> IssueLabel {
+        self.known_labels
+            .iter()
+            .find(|label| label.name == name)
+            .cloned()
+            .unwrap_or_else(|| IssueLabel {
+                name: name.to_owned(),
+                color: None,
+                description: None,
+            })
+    }
+
+    /// Takes `labels` as those its repository has.
+    pub(super) fn know_labels(&mut self, labels: &[IssueLabel]) {
+        if !labels.is_empty() {
+            self.known_labels = labels.to_vec();
+        }
+    }
+
+    /// Whether `id` read those labels, which it no longer does.
+    pub(super) fn read_labels_with(&mut self, id: u64) -> bool {
+        self.reading_labels
+            .take_if(|reading| *reading == id)
+            .is_some()
+    }
+
     /// Whether letting go of what was typed was asked for once, and is asked
     /// again.
     pub const fn is_discarding(&self) -> bool {
@@ -226,6 +258,8 @@ impl IssuesBrowser {
             begun: (String::new(), String::new()),
             link: active.is_some(),
             active,
+            known_labels: Vec::new(),
+            reading_labels: None,
             picking: None,
             filing: None,
             failure: None,
@@ -256,6 +290,33 @@ impl IssuesBrowser {
             .cloned();
         if let Some(target) = target {
             self.stand_create_in(target);
+        }
+    }
+
+    /// Reads the labels the repository filed in has, where the form holds any
+    /// whose colour is not known: for a Client that shows them in it.
+    pub fn read_draft_labels(&mut self) {
+        let Some(IssuesSheet::Create(sheet)) = &self.sheet else {
+            return;
+        };
+        let known = sheet.reading_labels.is_some()
+            || sheet
+                .labels
+                .iter()
+                .all(|name| sheet.known_labels.iter().any(|label| label.name == *name));
+        let Some(target) = sheet.target.clone().filter(|_| !known) else {
+            return;
+        };
+        let id = self.ask(
+            &target.origin,
+            Pending::Candidates,
+            IssuesRequest::Candidates(IssueCandidatesRequest {
+                scope: target.scope,
+                query: None,
+            }),
+        );
+        if let Some(IssuesSheet::Create(sheet)) = &mut self.sheet {
+            sheet.reading_labels = Some(id);
         }
     }
 
@@ -294,6 +355,8 @@ impl IssuesBrowser {
         if let Some(IssuesSheet::Create(sheet)) = &mut self.sheet {
             sheet.target = Some(target);
             sheet.templates = None;
+            sheet.known_labels.clear();
+            sheet.reading_labels = None;
             sheet.reading = id;
             sheet.cursor = 0;
             sheet.failure = None;

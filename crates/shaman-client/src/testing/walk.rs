@@ -25,14 +25,14 @@ use crate::{
         IssueRef, IssueSavedViewInput, IssueStatusesRequest, IssueTemplatesRequest,
         IssueTrackerKind, LinkSessionIssueRequest, ListDirectoryRequest, ModelId, MoveDestination,
         MoveSessionRequest, PreparationId, PrepareCheckoutRequest, PromptDelivery, PromptId,
-        ProviderId, PullRequestRef, QuestionnaireId, QuestionnaireSubmission,
-        RemoveCheckoutRequest, Repository, RepositoryId, RepositoryLocation,
-        ResolveWorkspaceRequest, SessionError, SessionId, SessionTimestamp, SetIssueStateRequest,
-        SkillCatalogRequest, SourceControlAvailability, SourceControlCapabilities,
-        UnlinkSessionIssueRequest, UnwatchPullRequestRequest, UpdateAgentSelectionRequest,
-        UpdateApprovalPostureRequest, UpdateIssueRequest, UsageMetricsBreakdown,
-        UsageMetricsInterval, UsageMetricsQuery, ViewSessionOperationId, ViewSessionRequest,
-        WatchPullRequestRequest, WorkspaceId,
+        ProviderId, PullRequestRef, PullRequestStatusesRequest, QuestionnaireId,
+        QuestionnaireSubmission, RemoveCheckoutRequest, Repository, RepositoryId,
+        RepositoryLocation, ResolveWorkspaceRequest, SessionError, SessionId, SessionTimestamp,
+        SetIssueStateRequest, SkillCatalogRequest, SourceControlAvailability,
+        SourceControlCapabilities, UnlinkSessionIssueRequest, UnwatchPullRequestRequest,
+        UpdateAgentSelectionRequest, UpdateApprovalPostureRequest, UpdateIssueRequest,
+        UsageMetricsBreakdown, UsageMetricsInterval, UsageMetricsQuery, ViewSessionOperationId,
+        ViewSessionRequest, WatchPullRequestRequest, WorkspaceId,
     },
     transport::{Transport, TransportResponse, TryNow, full_body},
 };
@@ -287,6 +287,11 @@ pub async fn walk_every_command(judge: impl Fn(&'static str, Vec<(Method, http::
         "issue_statuses" => commands.issue_statuses(&IssueStatusesRequest {
             issues: vec![issue.clone()],
         }).await,
+        "pull_request_statuses" => commands
+            .pull_request_statuses(&PullRequestStatusesRequest {
+                pull_requests: Vec::new(),
+            })
+            .await,
         "issue_comments" => commands.issue_comments(&IssueCommentsRequest {
             issue: issue.clone(),
             cursor: None,

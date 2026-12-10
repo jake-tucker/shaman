@@ -204,6 +204,7 @@ pub struct ClientModel {
     /// Settings → Integrations, and the standing of Remotes' Forge Hosts.
     pub(crate) integrations: crate::integrations::IntegrationsSettings,
     pub(crate) issues: crate::issues::IssuesBrowser,
+    pub(crate) pull_requests: crate::pull_request_statuses::PullRequestStatuses,
     /// Which top-level Sessions call a reader who is not looking, with the
     /// model's whole-Server Session listing(s).
     notifications: Notifications,
@@ -320,6 +321,7 @@ impl ClientModel {
             wsl: crate::wsl::WslFlow::default(),
             integrations: crate::integrations::IntegrationsSettings::default(),
             issues: crate::issues::IssuesBrowser::default(),
+            pull_requests: crate::pull_request_statuses::PullRequestStatuses::default(),
             notifications: Notifications::new(current_workspace),
             announcements: OpenSessionAnnouncements::default(),
             local_onboarded: None,
@@ -1336,9 +1338,48 @@ impl ClientModel {
         self.issues.arrive(remotes);
     }
 
+    /// How the pull requests a surface shows stand.
+    pub fn pull_requests(&self) -> &crate::pull_request_statuses::PullRequestStatuses {
+        &self.pull_requests
+    }
+
+    /// How those pull requests stand, to say which are shown and take what is
+    /// answered of them.
+    pub fn pull_requests_mut(&mut self) -> &mut crate::pull_request_statuses::PullRequestStatuses {
+        &mut self.pull_requests
+    }
+
+    /// What is to be asked of the pull requests shown, those the issues read
+    /// since name among them.
+    pub fn take_pull_request_asks(
+        &mut self,
+    ) -> Vec<crate::pull_request_statuses::PullRequestStatusesAsk> {
+        for (origin, named) in self.issues.take_pull_requests_read() {
+            self.pull_requests.read(&origin, named);
+        }
+        self.pull_requests.take_asks()
+    }
+
+    /// How the checks of `linked`, a pull request an issue `origin`'s Server
+    /// read names, stand in words, where anything is known of them.
+    pub fn linked_checks(
+        &self,
+        origin: &Outlook,
+        linked: &shaman_protocol::IssueLinkedPullRequest,
+    ) -> Option<(&'static str, crate::status::StatusRole)> {
+        let pull_request = shaman_protocol::PullRequestRef::of_page(&linked.url)?;
+        let snapshot = self.pull_requests.of(origin, &pull_request)?;
+        crate::pull_request_statuses::checks_words(snapshot.checks_state)
+    }
+
     /// Has the Issues browser read the Remotes now paired, and no other.
     pub fn reconcile_issues(&mut self) {
         let remotes = self.paired_remotes();
+        self.pull_requests.keep_origins(|origin| {
+            origin
+                .remote_name()
+                .is_none_or(|name| remotes.iter().any(|remote| remote == name))
+        });
         self.issues.set_remotes(remotes);
     }
 

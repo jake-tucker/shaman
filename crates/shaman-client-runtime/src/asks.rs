@@ -319,6 +319,10 @@ pub enum RuntimeRequest {
     /// Carry out what the Issues browser asks of the Server the ask names,
     /// answering with [`crate::RuntimeEvent::Issues`] under its number.
     Issues(shaman_client_model::issues::IssuesAsk),
+    /// Read how several pull requests stand, of the Server the ask names,
+    /// answering with [`crate::RuntimeEvent::PullRequestStatuses`] under its
+    /// number.
+    PullRequestStatuses(shaman_client_model::pull_request_statuses::PullRequestStatusesAsk),
     /// List Sessions as `request` asks, superseding the listing in flight for
     /// its surface and Origin.
     ListSessions(SessionListRequest),

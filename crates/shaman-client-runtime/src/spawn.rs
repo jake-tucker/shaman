@@ -1928,6 +1928,31 @@ pub(crate) fn spawn_issues_ask(
     });
 }
 
+/// Reads how the pull requests `ask` names stand, of the Server `commands`
+/// reach, which keeps what its Forge last said and says when that lapses.
+pub(crate) fn spawn_pull_request_statuses(
+    commands: SessionCommands,
+    ask: shaman_client_model::pull_request_statuses::PullRequestStatusesAsk,
+    arrivals: UnboundedSender<Arrival>,
+) {
+    tokio::spawn(async move {
+        let result = commands
+            .pull_request_statuses(&shaman_protocol::PullRequestStatusesRequest {
+                pull_requests: ask.pull_requests,
+            })
+            .await
+            .map_err(|error| format!("{error:#}"));
+        let _ = arrivals.send(Arrival::Answer(RuntimeEvent::PullRequestStatuses(
+            Box::new(
+                shaman_client_model::pull_request_statuses::PullRequestStatusesAnswer {
+                    id: ask.id,
+                    result,
+                },
+            ),
+        )));
+    });
+}
+
 async fn carry_out_issues_request(
     commands: &SessionCommands,
     request: shaman_client_model::issues::IssuesRequest,

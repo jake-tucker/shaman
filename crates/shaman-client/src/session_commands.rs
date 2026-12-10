@@ -346,6 +346,20 @@ impl SessionCommands {
         .await
     }
 
+    /// How several pull requests stand now, each read or why it could not
+    /// be, in order.
+    pub async fn pull_request_statuses(
+        &self,
+        request: &crate::protocol::PullRequestStatusesRequest,
+    ) -> Result<crate::protocol::PullRequestStatuses> {
+        self.post_json(
+            crate::protocol::PULL_REQUEST_STATUSES_PATH,
+            request,
+            "pull request statuses",
+        )
+        .await
+    }
+
     /// An issue's comments before a cursor.
     pub async fn issue_comments(
         &self,

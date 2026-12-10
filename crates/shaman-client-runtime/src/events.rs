@@ -292,6 +292,8 @@ pub enum RuntimeEvent {
     },
     /// What one of the Issues browser's asks came to.
     Issues(Box<shaman_client_model::issues::IssuesAnswer>),
+    /// How the pull requests one ask named stand.
+    PullRequestStatuses(Box<shaman_client_model::pull_request_statuses::PullRequestStatusesAnswer>),
     UsageMetricsRead {
         request_id: uuid::Uuid,
         result: Result<Box<UsageMetricsReport>, MetricsReadRefusal>,

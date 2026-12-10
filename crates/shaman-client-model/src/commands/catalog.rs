@@ -3,8 +3,8 @@
 use shaman_protocol::{ClientKind, UsageMetricsBreakdown, UsageMetricsModelView};
 
 use super::{
-    CommandGroup, ListedCommand, NumericDigit, SemanticCommandDescriptor, SemanticCommandId,
-    SemanticReach, SlashCommand, TerminalBinding,
+    CommandGroup, ListedCommand, NumericDigit, OverIssues, SemanticCommandDescriptor,
+    SemanticCommandId, SemanticReach, SlashCommand, TerminalBinding,
 };
 use crate::{
     chord::{Chord, Modifiers, Platform, WindowChord},
@@ -63,6 +63,7 @@ const fn numeric_insert_descriptor(
 ) -> SemanticCommandDescriptor {
     SemanticCommandDescriptor {
         id,
+        over_issues: OverIssues::Leaves,
         title,
         reach: SemanticReach::Client,
         description: "Insert one digit in the open numeric setting editor",
@@ -103,6 +104,7 @@ const fn metrics_range_descriptor(
 ) -> SemanticCommandDescriptor {
     SemanticCommandDescriptor {
         id: SemanticCommandId::MetricsRangeSelect(range),
+        over_issues: OverIssues::Leaves,
         title,
         reach: SemanticReach::Client,
         description: "Show one range in the usage metrics view",
@@ -122,6 +124,7 @@ const fn metrics_measure_descriptor(
 ) -> SemanticCommandDescriptor {
     SemanticCommandDescriptor {
         id: SemanticCommandId::MetricsMeasureSelect(measure),
+        over_issues: OverIssues::Leaves,
         title,
         reach: SemanticReach::Client,
         description: "Plot one measure in the usage metrics view",
@@ -142,6 +145,7 @@ const fn metrics_breakdown_descriptor(
 ) -> SemanticCommandDescriptor {
     SemanticCommandDescriptor {
         id: SemanticCommandId::MetricsBreakdownSelect(breakdown),
+        over_issues: OverIssues::Leaves,
         title,
         reach: SemanticReach::Client,
         description: "Split the usage metrics view's bars by one breakdown",
@@ -162,6 +166,7 @@ const fn metrics_model_view_descriptor(
 ) -> SemanticCommandDescriptor {
     SemanticCommandDescriptor {
         id: SemanticCommandId::MetricsModelViewSelect(view),
+        over_issues: OverIssues::Leaves,
         title,
         reach: SemanticReach::Client,
         description,
@@ -179,6 +184,7 @@ const fn metrics_model_view_descriptor(
 const fn metrics_tab_descriptor(tab: MetricsTab, title: &'static str) -> SemanticCommandDescriptor {
     SemanticCommandDescriptor {
         id: SemanticCommandId::MetricsTabSelect(tab),
+        over_issues: OverIssues::Leaves,
         title,
         reach: SemanticReach::Client,
         description: "Show one tab of the usage metrics view",
@@ -198,6 +204,7 @@ const fn metrics_panel_descriptor(
 ) -> SemanticCommandDescriptor {
     SemanticCommandDescriptor {
         id: SemanticCommandId::MetricsPanelFocus(panel),
+        over_issues: OverIssues::Leaves,
         title,
         reach: SemanticReach::Client,
         description: "Focus one of the usage metrics view's insights panels",
@@ -212,6 +219,7 @@ const fn metrics_panel_descriptor(
 pub(crate) const SEMANTIC_COMMANDS: &[SemanticCommandDescriptor] = &[
     SemanticCommandDescriptor {
         id: SemanticCommandId::ApprovalPostureCycle,
+        over_issues: OverIssues::Leaves,
         title: "Cycle approval posture",
         reach: SemanticReach::Origin,
         description: "Advance this session's provider-native approval posture",
@@ -223,6 +231,7 @@ pub(crate) const SEMANTIC_COMMANDS: &[SemanticCommandDescriptor] = &[
     },
     SemanticCommandDescriptor {
         id: SemanticCommandId::ApprovalPostureOpen,
+        over_issues: OverIssues::Leaves,
         title: "Choose approval posture",
         reach: SemanticReach::Origin,
         description: "Choose every provider-native approval posture value or follow settings",
@@ -238,6 +247,7 @@ pub(crate) const SEMANTIC_COMMANDS: &[SemanticCommandDescriptor] = &[
     },
     SemanticCommandDescriptor {
         id: SemanticCommandId::ApprovalPosturePrevious,
+        over_issues: OverIssues::Leaves,
         title: "Previous approval posture",
         reach: SemanticReach::Client,
         description: "Focus the previous approval posture choice",
@@ -249,6 +259,7 @@ pub(crate) const SEMANTIC_COMMANDS: &[SemanticCommandDescriptor] = &[
     },
     SemanticCommandDescriptor {
         id: SemanticCommandId::ApprovalPostureNext,
+        over_issues: OverIssues::Leaves,
         title: "Next approval posture",
         reach: SemanticReach::Client,
         description: "Focus the next approval posture choice",
@@ -260,6 +271,7 @@ pub(crate) const SEMANTIC_COMMANDS: &[SemanticCommandDescriptor] = &[
     },
     SemanticCommandDescriptor {
         id: SemanticCommandId::ApprovalPostureSelect,
+        over_issues: OverIssues::Leaves,
         title: "Select approval posture",
         reach: SemanticReach::Origin,
         description: "Apply the focused approval posture choice",
@@ -271,6 +283,7 @@ pub(crate) const SEMANTIC_COMMANDS: &[SemanticCommandDescriptor] = &[
     },
     SemanticCommandDescriptor {
         id: SemanticCommandId::ApprovalPostureClose,
+        over_issues: OverIssues::Leaves,
         title: "Close approval posture picker",
         reach: SemanticReach::Client,
         description: "Close the approval posture picker",
@@ -282,6 +295,7 @@ pub(crate) const SEMANTIC_COMMANDS: &[SemanticCommandDescriptor] = &[
     },
     SemanticCommandDescriptor {
         id: SemanticCommandId::ApprovalOpen,
+        over_issues: OverIssues::Leaves,
         title: "Open approval",
         reach: SemanticReach::Origin,
         description: "Focus a pending approval and choose a decision",
@@ -297,6 +311,7 @@ pub(crate) const SEMANTIC_COMMANDS: &[SemanticCommandDescriptor] = &[
     },
     SemanticCommandDescriptor {
         id: SemanticCommandId::ApprovalHide,
+        over_issues: OverIssues::Leaves,
         title: "Hide approval",
         reach: SemanticReach::Client,
         description: "Return focus to the composer without deciding",
@@ -308,6 +323,7 @@ pub(crate) const SEMANTIC_COMMANDS: &[SemanticCommandDescriptor] = &[
     },
     SemanticCommandDescriptor {
         id: SemanticCommandId::ApprovalChoicePrevious,
+        over_issues: OverIssues::Leaves,
         title: "Previous decision",
         reach: SemanticReach::Client,
         description: "Focus the previous decision without submitting it",
@@ -319,6 +335,7 @@ pub(crate) const SEMANTIC_COMMANDS: &[SemanticCommandDescriptor] = &[
     },
     SemanticCommandDescriptor {
         id: SemanticCommandId::ApprovalChoiceNext,
+        over_issues: OverIssues::Leaves,
         title: "Next decision",
         reach: SemanticReach::Client,
         description: "Focus the next decision without submitting it",
@@ -330,6 +347,7 @@ pub(crate) const SEMANTIC_COMMANDS: &[SemanticCommandDescriptor] = &[
     },
     SemanticCommandDescriptor {
         id: SemanticCommandId::ApprovalChoose,
+        over_issues: OverIssues::Leaves,
         title: "Choose decision",
         reach: SemanticReach::Origin,
         description: "Submit the focused decision",
@@ -341,6 +359,7 @@ pub(crate) const SEMANTIC_COMMANDS: &[SemanticCommandDescriptor] = &[
     },
     SemanticCommandDescriptor {
         id: SemanticCommandId::ApprovalAccept,
+        over_issues: OverIssues::Leaves,
         title: "Accept approval",
         reach: SemanticReach::Origin,
         description: "Accept this request once",
@@ -352,6 +371,7 @@ pub(crate) const SEMANTIC_COMMANDS: &[SemanticCommandDescriptor] = &[
     },
     SemanticCommandDescriptor {
         id: SemanticCommandId::ApprovalAcceptForSession,
+        over_issues: OverIssues::Leaves,
         title: "Accept approval for session",
         reach: SemanticReach::Origin,
         description: "Accept this kind of request for the session",
@@ -363,6 +383,7 @@ pub(crate) const SEMANTIC_COMMANDS: &[SemanticCommandDescriptor] = &[
     },
     SemanticCommandDescriptor {
         id: SemanticCommandId::ApprovalDecline,
+        over_issues: OverIssues::Leaves,
         title: "Decline approval",
         reach: SemanticReach::Origin,
         description: "Decline this request and let the turn continue",
@@ -374,6 +395,7 @@ pub(crate) const SEMANTIC_COMMANDS: &[SemanticCommandDescriptor] = &[
     },
     SemanticCommandDescriptor {
         id: SemanticCommandId::ApprovalDeclineAndInterrupt,
+        over_issues: OverIssues::Leaves,
         title: "Decline approval and interrupt",
         reach: SemanticReach::Origin,
         description: "Decline this request and interrupt the turn",
@@ -385,6 +407,7 @@ pub(crate) const SEMANTIC_COMMANDS: &[SemanticCommandDescriptor] = &[
     },
     SemanticCommandDescriptor {
         id: SemanticCommandId::QuestionnaireRequestNext,
+        over_issues: OverIssues::Leaves,
         title: "Next pending questionnaire",
         reach: SemanticReach::Client,
         description: "Switch pending questionnaires without losing the answer draft",
@@ -396,6 +419,7 @@ pub(crate) const SEMANTIC_COMMANDS: &[SemanticCommandDescriptor] = &[
     },
     SemanticCommandDescriptor {
         id: SemanticCommandId::QuestionnaireRequestPrevious,
+        over_issues: OverIssues::Leaves,
         title: "Previous pending questionnaire",
         reach: SemanticReach::Client,
         description: "Switch pending questionnaires without losing the answer draft",
@@ -407,6 +431,7 @@ pub(crate) const SEMANTIC_COMMANDS: &[SemanticCommandDescriptor] = &[
     },
     SemanticCommandDescriptor {
         id: SemanticCommandId::QuestionnaireScrollUp,
+        over_issues: OverIssues::Leaves,
         title: "Scroll questionnaire up",
         reach: SemanticReach::Client,
         description: "Read more of the question",
@@ -418,6 +443,7 @@ pub(crate) const SEMANTIC_COMMANDS: &[SemanticCommandDescriptor] = &[
     },
     SemanticCommandDescriptor {
         id: SemanticCommandId::QuestionnaireScrollDown,
+        over_issues: OverIssues::Leaves,
         title: "Scroll questionnaire down",
         reach: SemanticReach::Client,
         description: "Read more of the question",
@@ -429,6 +455,7 @@ pub(crate) const SEMANTIC_COMMANDS: &[SemanticCommandDescriptor] = &[
     },
     SemanticCommandDescriptor {
         id: SemanticCommandId::QuestionnaireBack,
+        over_issues: OverIssues::Leaves,
         title: "Previous question",
         reach: SemanticReach::Client,
         description: "Return to the previous question without discarding edits",
@@ -440,6 +467,7 @@ pub(crate) const SEMANTIC_COMMANDS: &[SemanticCommandDescriptor] = &[
     },
     SemanticCommandDescriptor {
         id: SemanticCommandId::QuestionnaireNext,
+        over_issues: OverIssues::Leaves,
         title: "Next question",
         reach: SemanticReach::Client,
         description: "Validate this question and advance toward review",
@@ -451,6 +479,7 @@ pub(crate) const SEMANTIC_COMMANDS: &[SemanticCommandDescriptor] = &[
     },
     SemanticCommandDescriptor {
         id: SemanticCommandId::QuestionnaireOmit,
+        over_issues: OverIssues::Leaves,
         title: "Omit question",
         reach: SemanticReach::Client,
         description: "Leave a question unanswered only when the provider permits it",
@@ -462,6 +491,7 @@ pub(crate) const SEMANTIC_COMMANDS: &[SemanticCommandDescriptor] = &[
     },
     SemanticCommandDescriptor {
         id: SemanticCommandId::QuestionnaireOpen,
+        over_issues: OverIssues::Leaves,
         title: "Open questionnaire",
         reach: SemanticReach::Origin,
         description: "Open the structured answer panel",
@@ -477,6 +507,7 @@ pub(crate) const SEMANTIC_COMMANDS: &[SemanticCommandDescriptor] = &[
     },
     SemanticCommandDescriptor {
         id: SemanticCommandId::QuestionnaireHide,
+        over_issues: OverIssues::Leaves,
         title: "Hide questionnaire",
         reach: SemanticReach::Client,
         description: "Hide the structured answer panel",
@@ -488,6 +519,7 @@ pub(crate) const SEMANTIC_COMMANDS: &[SemanticCommandDescriptor] = &[
     },
     SemanticCommandDescriptor {
         id: SemanticCommandId::QuestionnaireChoicePrevious,
+        over_issues: OverIssues::Leaves,
         title: "Previous choice",
         reach: SemanticReach::Client,
         description: "Highlight the previous choice without selecting it",
@@ -499,6 +531,7 @@ pub(crate) const SEMANTIC_COMMANDS: &[SemanticCommandDescriptor] = &[
     },
     SemanticCommandDescriptor {
         id: SemanticCommandId::QuestionnaireChoiceNext,
+        over_issues: OverIssues::Leaves,
         title: "Next choice",
         reach: SemanticReach::Client,
         description: "Highlight the next choice without selecting it",
@@ -510,6 +543,7 @@ pub(crate) const SEMANTIC_COMMANDS: &[SemanticCommandDescriptor] = &[
     },
     SemanticCommandDescriptor {
         id: SemanticCommandId::QuestionnaireSelect,
+        over_issues: OverIssues::Leaves,
         title: "Select questionnaire",
         reach: SemanticReach::Client,
         description: "Select the structured answer panel",
@@ -521,6 +555,7 @@ pub(crate) const SEMANTIC_COMMANDS: &[SemanticCommandDescriptor] = &[
     },
     SemanticCommandDescriptor {
         id: SemanticCommandId::QuestionnaireReview,
+        over_issues: OverIssues::Leaves,
         title: "Review questionnaire",
         reach: SemanticReach::Client,
         description: "Review the structured answer panel",
@@ -532,6 +567,7 @@ pub(crate) const SEMANTIC_COMMANDS: &[SemanticCommandDescriptor] = &[
     },
     SemanticCommandDescriptor {
         id: SemanticCommandId::QuestionnaireSubmit,
+        over_issues: OverIssues::Leaves,
         title: "Submit questionnaire",
         reach: SemanticReach::Origin,
         description: "Submit the reviewed answer, or advance toward review",
@@ -543,6 +579,7 @@ pub(crate) const SEMANTIC_COMMANDS: &[SemanticCommandDescriptor] = &[
     },
     SemanticCommandDescriptor {
         id: SemanticCommandId::QuestionnaireDecline,
+        over_issues: OverIssues::Leaves,
         title: "Decline questionnaire",
         reach: SemanticReach::Origin,
         description: "Decline the structured answer panel",
@@ -554,6 +591,7 @@ pub(crate) const SEMANTIC_COMMANDS: &[SemanticCommandDescriptor] = &[
     },
     SemanticCommandDescriptor {
         id: SemanticCommandId::ApplicationExit,
+        over_issues: OverIssues::Stands,
         title: "Exit Shaman",
         reach: SemanticReach::Client,
         description: "Close this TUI",
@@ -571,6 +609,7 @@ pub(crate) const SEMANTIC_COMMANDS: &[SemanticCommandDescriptor] = &[
     },
     SemanticCommandDescriptor {
         id: SemanticCommandId::CommandPaletteOpen,
+        over_issues: OverIssues::Stands,
         title: "Command palette",
         reach: SemanticReach::Client,
         description: "Search and run listed commands",
@@ -584,6 +623,7 @@ pub(crate) const SEMANTIC_COMMANDS: &[SemanticCommandDescriptor] = &[
     },
     SemanticCommandDescriptor {
         id: SemanticCommandId::ServerRestart,
+        over_issues: OverIssues::Stands,
         title: "Restart server",
         reach: SemanticReach::Client,
         description: "Stop this machine's Shaman server and start a fresh one",
@@ -595,6 +635,7 @@ pub(crate) const SEMANTIC_COMMANDS: &[SemanticCommandDescriptor] = &[
     },
     SemanticCommandDescriptor {
         id: SemanticCommandId::QueuedPromptsOpen,
+        over_issues: OverIssues::Leaves,
         title: "Queued prompts",
         reach: SemanticReach::Client,
         description: "Focus queued prompts to steer, edit, or cancel one",
@@ -606,6 +647,7 @@ pub(crate) const SEMANTIC_COMMANDS: &[SemanticCommandDescriptor] = &[
     },
     SemanticCommandDescriptor {
         id: SemanticCommandId::ThemeList,
+        over_issues: OverIssues::Leaves,
         title: "Choose theme",
         reach: SemanticReach::Client,
         description: "Search and preview themes",
@@ -621,6 +663,7 @@ pub(crate) const SEMANTIC_COMMANDS: &[SemanticCommandDescriptor] = &[
     },
     SemanticCommandDescriptor {
         id: SemanticCommandId::ModelList,
+        over_issues: OverIssues::Leaves,
         title: "Choose model",
         reach: SemanticReach::Origin,
         description: "Search available provider models",
@@ -643,6 +686,7 @@ pub(crate) const SEMANTIC_COMMANDS: &[SemanticCommandDescriptor] = &[
     },
     SemanticCommandDescriptor {
         id: SemanticCommandId::ModelOptions,
+        over_issues: OverIssues::Leaves,
         title: "Configure model options",
         reach: SemanticReach::Origin,
         description: "Configure the current model's options",
@@ -658,6 +702,7 @@ pub(crate) const SEMANTIC_COMMANDS: &[SemanticCommandDescriptor] = &[
     },
     SemanticCommandDescriptor {
         id: SemanticCommandId::ModelOptionsPrevious,
+        over_issues: OverIssues::Leaves,
         title: "Previous model option",
         reach: SemanticReach::Client,
         description: "Focus the previous model option or choice",
@@ -669,6 +714,7 @@ pub(crate) const SEMANTIC_COMMANDS: &[SemanticCommandDescriptor] = &[
     },
     SemanticCommandDescriptor {
         id: SemanticCommandId::ModelOptionsNext,
+        over_issues: OverIssues::Leaves,
         title: "Next model option",
         reach: SemanticReach::Client,
         description: "Focus the next model option or choice",
@@ -680,6 +726,7 @@ pub(crate) const SEMANTIC_COMMANDS: &[SemanticCommandDescriptor] = &[
     },
     SemanticCommandDescriptor {
         id: SemanticCommandId::ModelOptionsSelect,
+        over_issues: OverIssues::Leaves,
         title: "Select model option",
         reach: SemanticReach::Client,
         description: "Open or select the focused model option choice",
@@ -691,6 +738,7 @@ pub(crate) const SEMANTIC_COMMANDS: &[SemanticCommandDescriptor] = &[
     },
     SemanticCommandDescriptor {
         id: SemanticCommandId::ModelOptionsApply,
+        over_issues: OverIssues::Leaves,
         title: "Apply model options",
         reach: SemanticReach::Origin,
         description: "Apply the complete staged agent selection",
@@ -702,6 +750,7 @@ pub(crate) const SEMANTIC_COMMANDS: &[SemanticCommandDescriptor] = &[
     },
     SemanticCommandDescriptor {
         id: SemanticCommandId::ModelOptionsCancel,
+        over_issues: OverIssues::Leaves,
         title: "Cancel model options",
         reach: SemanticReach::Client,
         description: "Discard every staged model option edit",
@@ -713,6 +762,7 @@ pub(crate) const SEMANTIC_COMMANDS: &[SemanticCommandDescriptor] = &[
     },
     SemanticCommandDescriptor {
         id: SemanticCommandId::ModelOptionReasoningCycle,
+        over_issues: OverIssues::Leaves,
         title: "Cycle reasoning effort",
         reach: SemanticReach::Origin,
         description: "Advance the reasoning effort to the next advertised choice",
@@ -724,6 +774,7 @@ pub(crate) const SEMANTIC_COMMANDS: &[SemanticCommandDescriptor] = &[
     },
     SemanticCommandDescriptor {
         id: SemanticCommandId::SessionList,
+        over_issues: OverIssues::Leaves,
         title: "Switch session",
         reach: SemanticReach::Client,
         description: "Search and attach to a live session",
@@ -739,6 +790,7 @@ pub(crate) const SEMANTIC_COMMANDS: &[SemanticCommandDescriptor] = &[
     },
     SemanticCommandDescriptor {
         id: SemanticCommandId::WorktreeRemove,
+        over_issues: OverIssues::Leaves,
         title: "Remove selected worktree",
         reach: SemanticReach::Origin,
         description: "Remove selected worktree",
@@ -750,6 +802,7 @@ pub(crate) const SEMANTIC_COMMANDS: &[SemanticCommandDescriptor] = &[
     },
     SemanticCommandDescriptor {
         id: SemanticCommandId::WorktreeForceRemove,
+        over_issues: OverIssues::Leaves,
         title: "Force remove selected worktree",
         reach: SemanticReach::Origin,
         description: "Force remove selected worktree",
@@ -761,6 +814,7 @@ pub(crate) const SEMANTIC_COMMANDS: &[SemanticCommandDescriptor] = &[
     },
     SemanticCommandDescriptor {
         id: SemanticCommandId::WorktreePrevious,
+        over_issues: OverIssues::Leaves,
         title: "Previous worktree",
         reach: SemanticReach::Client,
         description: "Previous worktree",
@@ -772,6 +826,7 @@ pub(crate) const SEMANTIC_COMMANDS: &[SemanticCommandDescriptor] = &[
     },
     SemanticCommandDescriptor {
         id: SemanticCommandId::WorktreeNext,
+        over_issues: OverIssues::Leaves,
         title: "Next worktree",
         reach: SemanticReach::Client,
         description: "Next worktree",
@@ -783,6 +838,7 @@ pub(crate) const SEMANTIC_COMMANDS: &[SemanticCommandDescriptor] = &[
     },
     SemanticCommandDescriptor {
         id: SemanticCommandId::WorktreeSelect,
+        over_issues: OverIssues::Leaves,
         title: "Select worktree",
         reach: SemanticReach::Origin,
         description: "Select worktree",
@@ -794,6 +850,7 @@ pub(crate) const SEMANTIC_COMMANDS: &[SemanticCommandDescriptor] = &[
     },
     SemanticCommandDescriptor {
         id: SemanticCommandId::WorktreeClose,
+        over_issues: OverIssues::Leaves,
         title: "Close worktree chooser",
         reach: SemanticReach::Client,
         description: "Close worktree chooser",
@@ -805,6 +862,7 @@ pub(crate) const SEMANTIC_COMMANDS: &[SemanticCommandDescriptor] = &[
     },
     SemanticCommandDescriptor {
         id: SemanticCommandId::WorktreeList,
+        over_issues: OverIssues::Leaves,
         title: "Choose worktree",
         reach: SemanticReach::Origin,
         description: "Choose an existing worktree, or a new one, for a new session",
@@ -820,6 +878,7 @@ pub(crate) const SEMANTIC_COMMANDS: &[SemanticCommandDescriptor] = &[
     },
     SemanticCommandDescriptor {
         id: SemanticCommandId::WorkspaceList,
+        over_issues: OverIssues::Stands,
         title: "Switch workspace",
         reach: SemanticReach::Origin,
         description: "Choose the workspace to work in",
@@ -838,6 +897,7 @@ pub(crate) const SEMANTIC_COMMANDS: &[SemanticCommandDescriptor] = &[
     },
     SemanticCommandDescriptor {
         id: SemanticCommandId::WorkspaceBrowse,
+        over_issues: OverIssues::Leaves,
         title: "Browse for a workspace",
         // Everything the browser lists is read from the Outlook's Server, so
         // an Origin that has stopped answering refuses it like any other
@@ -856,6 +916,7 @@ pub(crate) const SEMANTIC_COMMANDS: &[SemanticCommandDescriptor] = &[
     },
     SemanticCommandDescriptor {
         id: SemanticCommandId::DirectoryBrowserPrevious,
+        over_issues: OverIssues::Leaves,
         title: "Directory browser previous",
         reach: SemanticReach::Client,
         description: "Move the directory browser's focus to the directory drawn above",
@@ -867,6 +928,7 @@ pub(crate) const SEMANTIC_COMMANDS: &[SemanticCommandDescriptor] = &[
     },
     SemanticCommandDescriptor {
         id: SemanticCommandId::DirectoryBrowserNext,
+        over_issues: OverIssues::Leaves,
         title: "Directory browser next",
         reach: SemanticReach::Client,
         description: "Move the directory browser's focus to the directory drawn below",
@@ -881,6 +943,7 @@ pub(crate) const SEMANTIC_COMMANDS: &[SemanticCommandDescriptor] = &[
     // is said beneath the row it was asked for.
     SemanticCommandDescriptor {
         id: SemanticCommandId::DirectoryBrowserRowToggle,
+        over_issues: OverIssues::Leaves,
         title: "Open or close directory",
         reach: SemanticReach::Client,
         description: "Open the directory browser's focused directory, or close it where it is open",
@@ -892,6 +955,7 @@ pub(crate) const SEMANTIC_COMMANDS: &[SemanticCommandDescriptor] = &[
     },
     SemanticCommandDescriptor {
         id: SemanticCommandId::DirectoryBrowserRowEnter,
+        over_issues: OverIssues::Leaves,
         title: "Enter directory",
         reach: SemanticReach::Client,
         description: "Open the directory browser's focused directory and step onto its first \
@@ -904,6 +968,7 @@ pub(crate) const SEMANTIC_COMMANDS: &[SemanticCommandDescriptor] = &[
     },
     SemanticCommandDescriptor {
         id: SemanticCommandId::DirectoryBrowserRowParent,
+        over_issues: OverIssues::Leaves,
         title: "Go to parent directory",
         reach: SemanticReach::Client,
         description: "Step the directory browser's focus onto the focused directory's parent, or \
@@ -919,6 +984,7 @@ pub(crate) const SEMANTIC_COMMANDS: &[SemanticCommandDescriptor] = &[
     // the same terms.
     SemanticCommandDescriptor {
         id: SemanticCommandId::DirectoryBrowserPathInsert,
+        over_issues: OverIssues::Leaves,
         title: "Insert path text",
         reach: SemanticReach::Client,
         description: "Add typed or pasted text to the end of the directory browser's path field",
@@ -930,6 +996,7 @@ pub(crate) const SEMANTIC_COMMANDS: &[SemanticCommandDescriptor] = &[
     },
     SemanticCommandDescriptor {
         id: SemanticCommandId::DirectoryBrowserPathDeleteBackward,
+        over_issues: OverIssues::Leaves,
         title: "Delete path text",
         reach: SemanticReach::Client,
         description: "Take the last character back from the directory browser's path field",
@@ -941,6 +1008,7 @@ pub(crate) const SEMANTIC_COMMANDS: &[SemanticCommandDescriptor] = &[
     },
     SemanticCommandDescriptor {
         id: SemanticCommandId::DirectoryBrowserPathComplete,
+        over_issues: OverIssues::Leaves,
         title: "Complete path",
         reach: SemanticReach::Client,
         description: "Complete the directory browser's path field to the focused directory",
@@ -955,6 +1023,7 @@ pub(crate) const SEMANTIC_COMMANDS: &[SemanticCommandDescriptor] = &[
     // refuses it as it refuses that choice.
     SemanticCommandDescriptor {
         id: SemanticCommandId::DirectoryBrowserChoose,
+        over_issues: OverIssues::Leaves,
         title: "Choose directory",
         reach: SemanticReach::Origin,
         description: "Open the landing in the directory browser's focused directory",
@@ -966,6 +1035,7 @@ pub(crate) const SEMANTIC_COMMANDS: &[SemanticCommandDescriptor] = &[
     },
     SemanticCommandDescriptor {
         id: SemanticCommandId::DirectoryBrowserClose,
+        over_issues: OverIssues::Leaves,
         title: "Close directory browser",
         reach: SemanticReach::Client,
         description: "Dismiss the directory browser without choosing",
@@ -979,6 +1049,7 @@ pub(crate) const SEMANTIC_COMMANDS: &[SemanticCommandDescriptor] = &[
     // hiding them asks the Server for nothing.
     SemanticCommandDescriptor {
         id: SemanticCommandId::DirectoryBrowserHiddenToggle,
+        over_issues: OverIssues::Leaves,
         title: "Show or hide hidden directories",
         reach: SemanticReach::Client,
         description: "Show the directory browser's hidden directories among the others, or leave them out again",
@@ -990,6 +1061,7 @@ pub(crate) const SEMANTIC_COMMANDS: &[SemanticCommandDescriptor] = &[
     },
     SemanticCommandDescriptor {
         id: SemanticCommandId::SessionDelete,
+        over_issues: OverIssues::Leaves,
         title: "Delete session",
         reach: SemanticReach::Origin,
         description: "Delete the selected session and everything it owns",
@@ -1001,6 +1073,7 @@ pub(crate) const SEMANTIC_COMMANDS: &[SemanticCommandDescriptor] = &[
     },
     SemanticCommandDescriptor {
         id: SemanticCommandId::TranscriptFoldsToggle,
+        over_issues: OverIssues::Leaves,
         title: "Toggle transcript folds",
         reach: SemanticReach::Client,
         description: "Show every transcript entry in full, or fold them back down",
@@ -1015,6 +1088,7 @@ pub(crate) const SEMANTIC_COMMANDS: &[SemanticCommandDescriptor] = &[
     },
     SemanticCommandDescriptor {
         id: SemanticCommandId::TranscriptGroupsToggle,
+        over_issues: OverIssues::Leaves,
         title: "Toggle transcript groups",
         reach: SemanticReach::Client,
         description: "Expand every group into its members, or collapse them back down",
@@ -1029,6 +1103,7 @@ pub(crate) const SEMANTIC_COMMANDS: &[SemanticCommandDescriptor] = &[
     },
     SemanticCommandDescriptor {
         id: SemanticCommandId::TranscriptFocus,
+        over_issues: OverIssues::Leaves,
         title: "Focus transcript",
         reach: SemanticReach::Client,
         description: "Move keyboard focus into the open session's transcript",
@@ -1040,6 +1115,7 @@ pub(crate) const SEMANTIC_COMMANDS: &[SemanticCommandDescriptor] = &[
     },
     SemanticCommandDescriptor {
         id: SemanticCommandId::TranscriptTurnToggle,
+        over_issues: OverIssues::Leaves,
         title: "Toggle turn fold",
         reach: SemanticReach::Client,
         description: "Fold one settled turn to its marker, or open the work behind it",
@@ -1054,6 +1130,7 @@ pub(crate) const SEMANTIC_COMMANDS: &[SemanticCommandDescriptor] = &[
     },
     SemanticCommandDescriptor {
         id: SemanticCommandId::TranscriptTurnsToggle,
+        over_issues: OverIssues::Leaves,
         title: "Toggle turn folds",
         reach: SemanticReach::Client,
         description: "Open every settled turn's fold, or fold them back down",
@@ -1065,6 +1142,7 @@ pub(crate) const SEMANTIC_COMMANDS: &[SemanticCommandDescriptor] = &[
     },
     SemanticCommandDescriptor {
         id: SemanticCommandId::SessionNew,
+        over_issues: OverIssues::Leaves,
         title: "New session",
         reach: SemanticReach::Origin,
         description: "Open a fresh landing composer without ending the current session",
@@ -1080,6 +1158,7 @@ pub(crate) const SEMANTIC_COMMANDS: &[SemanticCommandDescriptor] = &[
     },
     SemanticCommandDescriptor {
         id: SemanticCommandId::SessionSidekick,
+        over_issues: OverIssues::Leaves,
         title: "Sidekick",
         // It asks the Outlook's Server for its Sidekick Workspace, so an
         // Origin that has stopped answering refuses it like any other start.
@@ -1097,6 +1176,7 @@ pub(crate) const SEMANTIC_COMMANDS: &[SemanticCommandDescriptor] = &[
     },
     SemanticCommandDescriptor {
         id: SemanticCommandId::SidekickOpen,
+        over_issues: OverIssues::Leaves,
         title: "Open sidekick",
         reach: SemanticReach::Client,
         description: "Open the session of the sidekick that sent a message or gave an answer",
@@ -1112,6 +1192,7 @@ pub(crate) const SEMANTIC_COMMANDS: &[SemanticCommandDescriptor] = &[
     },
     SemanticCommandDescriptor {
         id: SemanticCommandId::SessionSettle,
+        over_issues: OverIssues::Leaves,
         title: "Settle session",
         reach: SemanticReach::Origin,
         // The command acts on the Session it names, and names the open one
@@ -1134,6 +1215,7 @@ pub(crate) const SEMANTIC_COMMANDS: &[SemanticCommandDescriptor] = &[
     },
     SemanticCommandDescriptor {
         id: SemanticCommandId::SessionUnsettle,
+        over_issues: OverIssues::Leaves,
         title: "Unsettle session",
         reach: SemanticReach::Origin,
         description: "Take a session back off the settled shelf",
@@ -1149,6 +1231,7 @@ pub(crate) const SEMANTIC_COMMANDS: &[SemanticCommandDescriptor] = &[
     },
     SemanticCommandDescriptor {
         id: SemanticCommandId::SessionCompact,
+        over_issues: OverIssues::Leaves,
         title: "Compact context",
         reach: SemanticReach::Origin,
         // Listed whatever the open Session's Provider is: one that compacts
@@ -1166,6 +1249,7 @@ pub(crate) const SEMANTIC_COMMANDS: &[SemanticCommandDescriptor] = &[
     },
     SemanticCommandDescriptor {
         id: SemanticCommandId::SessionContext,
+        over_issues: OverIssues::Leaves,
         title: "Show context",
         reach: SemanticReach::Origin,
         // Listed whatever the open Session's Provider is: one that attributes
@@ -1183,6 +1267,7 @@ pub(crate) const SEMANTIC_COMMANDS: &[SemanticCommandDescriptor] = &[
     },
     SemanticCommandDescriptor {
         id: SemanticCommandId::ContextScrollUp,
+        over_issues: OverIssues::Leaves,
         title: "Scroll context up",
         reach: SemanticReach::Client,
         description: "Scroll the context breakdown up a row",
@@ -1194,6 +1279,7 @@ pub(crate) const SEMANTIC_COMMANDS: &[SemanticCommandDescriptor] = &[
     },
     SemanticCommandDescriptor {
         id: SemanticCommandId::ContextScrollDown,
+        over_issues: OverIssues::Leaves,
         title: "Scroll context down",
         reach: SemanticReach::Client,
         description: "Scroll the context breakdown down a row",
@@ -1205,6 +1291,7 @@ pub(crate) const SEMANTIC_COMMANDS: &[SemanticCommandDescriptor] = &[
     },
     SemanticCommandDescriptor {
         id: SemanticCommandId::ContextPageUp,
+        over_issues: OverIssues::Leaves,
         title: "Page context up",
         reach: SemanticReach::Client,
         description: "Scroll the context breakdown up a page",
@@ -1216,6 +1303,7 @@ pub(crate) const SEMANTIC_COMMANDS: &[SemanticCommandDescriptor] = &[
     },
     SemanticCommandDescriptor {
         id: SemanticCommandId::ContextPageDown,
+        over_issues: OverIssues::Leaves,
         title: "Page context down",
         reach: SemanticReach::Client,
         description: "Scroll the context breakdown down a page",
@@ -1227,6 +1315,7 @@ pub(crate) const SEMANTIC_COMMANDS: &[SemanticCommandDescriptor] = &[
     },
     SemanticCommandDescriptor {
         id: SemanticCommandId::ContextClose,
+        over_issues: OverIssues::Leaves,
         title: "Close context",
         reach: SemanticReach::Client,
         description: "Dismiss the context breakdown",
@@ -1238,6 +1327,7 @@ pub(crate) const SEMANTIC_COMMANDS: &[SemanticCommandDescriptor] = &[
     },
     SemanticCommandDescriptor {
         id: SemanticCommandId::MetricsShow,
+        over_issues: OverIssues::Leaves,
         title: "Show metrics",
         // It reads the Server the Outlook is turned toward, so an Origin
         // that has stopped answering refuses it.
@@ -1255,6 +1345,7 @@ pub(crate) const SEMANTIC_COMMANDS: &[SemanticCommandDescriptor] = &[
     },
     SemanticCommandDescriptor {
         id: SemanticCommandId::IssuesToggle,
+        over_issues: OverIssues::Stands,
         title: "Show issues",
         // Each Server in the inbox answers or fails for itself, so one out of
         // reach keeps no reader from the rest.
@@ -1276,6 +1367,7 @@ pub(crate) const SEMANTIC_COMMANDS: &[SemanticCommandDescriptor] = &[
     },
     SemanticCommandDescriptor {
         id: SemanticCommandId::LandingIssueDetach,
+        over_issues: OverIssues::Leaves,
         title: "Detach issue",
         reach: SemanticReach::Client,
         description: "Begin the next session without the issue attached to it",
@@ -1287,6 +1379,8 @@ pub(crate) const SEMANTIC_COMMANDS: &[SemanticCommandDescriptor] = &[
     },
     SemanticCommandDescriptor {
         id: SemanticCommandId::MetricsRefresh,
+        // It acts on the metrics view, which is never open beneath.
+        over_issues: OverIssues::Stands,
         title: "Refresh metrics",
         reach: SemanticReach::Origin,
         description: "Read the usage metrics view's figures again",
@@ -1298,6 +1392,8 @@ pub(crate) const SEMANTIC_COMMANDS: &[SemanticCommandDescriptor] = &[
     },
     SemanticCommandDescriptor {
         id: SemanticCommandId::MetricsClose,
+        // It acts on the metrics view, which is never open beneath.
+        over_issues: OverIssues::Stands,
         title: "Close metrics",
         reach: SemanticReach::Client,
         description: "Close the usage metrics view",
@@ -1314,6 +1410,7 @@ pub(crate) const SEMANTIC_COMMANDS: &[SemanticCommandDescriptor] = &[
     metrics_range_descriptor(MetricsRange::AllTime, "Show All metrics"),
     SemanticCommandDescriptor {
         id: SemanticCommandId::MetricsRangeNext,
+        over_issues: OverIssues::Leaves,
         title: "Next metrics range",
         reach: SemanticReach::Client,
         description: "Show the next, longer range in the usage metrics view",
@@ -1325,6 +1422,7 @@ pub(crate) const SEMANTIC_COMMANDS: &[SemanticCommandDescriptor] = &[
     },
     SemanticCommandDescriptor {
         id: SemanticCommandId::MetricsRangePrevious,
+        over_issues: OverIssues::Leaves,
         title: "Previous metrics range",
         reach: SemanticReach::Client,
         description: "Show the previous, shorter range in the usage metrics view",
@@ -1339,6 +1437,7 @@ pub(crate) const SEMANTIC_COMMANDS: &[SemanticCommandDescriptor] = &[
     metrics_measure_descriptor(MetricsMeasure::Sessions, "Show session metrics"),
     SemanticCommandDescriptor {
         id: SemanticCommandId::MetricsMeasureNext,
+        over_issues: OverIssues::Leaves,
         title: "Next metrics measure",
         reach: SemanticReach::Client,
         description: "Plot the next measure in the usage metrics view",
@@ -1356,6 +1455,7 @@ pub(crate) const SEMANTIC_COMMANDS: &[SemanticCommandDescriptor] = &[
     ),
     SemanticCommandDescriptor {
         id: SemanticCommandId::MetricsBreakdownNext,
+        over_issues: OverIssues::Leaves,
         title: "Next metrics breakdown",
         reach: SemanticReach::Client,
         description: "Split the usage metrics view's bars by the next breakdown",
@@ -1377,6 +1477,7 @@ pub(crate) const SEMANTIC_COMMANDS: &[SemanticCommandDescriptor] = &[
     ),
     SemanticCommandDescriptor {
         id: SemanticCommandId::MetricsModelViewToggle,
+        over_issues: OverIssues::Leaves,
         title: "Toggle metrics model view",
         reach: SemanticReach::Client,
         description: "File the usage metrics view's work by the other model view",
@@ -1390,6 +1491,7 @@ pub(crate) const SEMANTIC_COMMANDS: &[SemanticCommandDescriptor] = &[
     // figures, which the legend shows in place of the range's.
     SemanticCommandDescriptor {
         id: SemanticCommandId::MetricsBucketPrevious,
+        over_issues: OverIssues::Leaves,
         title: "Previous metrics bucket",
         reach: SemanticReach::Client,
         description: "Select the bucket before the usage metrics view's selected one",
@@ -1401,6 +1503,7 @@ pub(crate) const SEMANTIC_COMMANDS: &[SemanticCommandDescriptor] = &[
     },
     SemanticCommandDescriptor {
         id: SemanticCommandId::MetricsBucketNext,
+        over_issues: OverIssues::Leaves,
         title: "Next metrics bucket",
         reach: SemanticReach::Client,
         description: "Select the bucket after the usage metrics view's selected one",
@@ -1412,6 +1515,7 @@ pub(crate) const SEMANTIC_COMMANDS: &[SemanticCommandDescriptor] = &[
     },
     SemanticCommandDescriptor {
         id: SemanticCommandId::MetricsBucketFirst,
+        over_issues: OverIssues::Leaves,
         title: "First metrics bucket",
         reach: SemanticReach::Client,
         description: "Select the usage metrics view's first bucket",
@@ -1423,6 +1527,7 @@ pub(crate) const SEMANTIC_COMMANDS: &[SemanticCommandDescriptor] = &[
     },
     SemanticCommandDescriptor {
         id: SemanticCommandId::MetricsBucketLast,
+        over_issues: OverIssues::Leaves,
         title: "Last metrics bucket",
         reach: SemanticReach::Client,
         description: "Select the usage metrics view's last bucket",
@@ -1435,6 +1540,7 @@ pub(crate) const SEMANTIC_COMMANDS: &[SemanticCommandDescriptor] = &[
     SemanticCommandDescriptor {
         // The bucket's place is invocation data, as a Sidebar width is.
         id: SemanticCommandId::MetricsBucketSelect { bucket: 0 },
+        over_issues: OverIssues::Leaves,
         title: "Select metrics bucket",
         reach: SemanticReach::Client,
         description: "Select one of the usage metrics view's buckets by its place",
@@ -1446,6 +1552,7 @@ pub(crate) const SEMANTIC_COMMANDS: &[SemanticCommandDescriptor] = &[
     },
     SemanticCommandDescriptor {
         id: SemanticCommandId::MetricsBucketClear,
+        over_issues: OverIssues::Leaves,
         title: "Clear metrics bucket",
         reach: SemanticReach::Client,
         description: "Clear the usage metrics view's bucket selection",
@@ -1460,6 +1567,7 @@ pub(crate) const SEMANTIC_COMMANDS: &[SemanticCommandDescriptor] = &[
     SemanticCommandDescriptor {
         // The series' place is invocation data, as a bucket's is.
         id: SemanticCommandId::MetricsSeriesToggle { series: 0 },
+        over_issues: OverIssues::Leaves,
         title: "Toggle metrics series",
         reach: SemanticReach::Client,
         description: "Hide or show one of the usage metrics view's series",
@@ -1471,6 +1579,7 @@ pub(crate) const SEMANTIC_COMMANDS: &[SemanticCommandDescriptor] = &[
     },
     SemanticCommandDescriptor {
         id: SemanticCommandId::MetricsSeriesSolo { series: 0 },
+        over_issues: OverIssues::Leaves,
         title: "Show metrics series alone",
         reach: SemanticReach::Client,
         description: "Show one of the usage metrics view's series alone, or every series again",
@@ -1482,6 +1591,7 @@ pub(crate) const SEMANTIC_COMMANDS: &[SemanticCommandDescriptor] = &[
     },
     SemanticCommandDescriptor {
         id: SemanticCommandId::MetricsFocusPrevious,
+        over_issues: OverIssues::Leaves,
         title: "Previous metrics row",
         reach: SemanticReach::Client,
         description: "Focus the row before the usage metrics view's focused one",
@@ -1493,6 +1603,7 @@ pub(crate) const SEMANTIC_COMMANDS: &[SemanticCommandDescriptor] = &[
     },
     SemanticCommandDescriptor {
         id: SemanticCommandId::MetricsFocusNext,
+        over_issues: OverIssues::Leaves,
         title: "Next metrics row",
         reach: SemanticReach::Client,
         description: "Focus the row after the usage metrics view's focused one",
@@ -1504,6 +1615,7 @@ pub(crate) const SEMANTIC_COMMANDS: &[SemanticCommandDescriptor] = &[
     },
     SemanticCommandDescriptor {
         id: SemanticCommandId::MetricsFocusClear,
+        over_issues: OverIssues::Leaves,
         title: "Clear metrics focus",
         reach: SemanticReach::Client,
         description: "Let go of the usage metrics view's focused row",
@@ -1517,6 +1629,7 @@ pub(crate) const SEMANTIC_COMMANDS: &[SemanticCommandDescriptor] = &[
         // The Session's place among those listed is invocation data, as a
         // series' is; opening it is the open-Session path every list takes.
         id: SemanticCommandId::MetricsSessionOpen { session: 0 },
+        over_issues: OverIssues::Leaves,
         title: "Open metrics session",
         reach: SemanticReach::Client,
         description: "Open one of the sessions the usage metrics view lists as costing the most",
@@ -1530,6 +1643,7 @@ pub(crate) const SEMANTIC_COMMANDS: &[SemanticCommandDescriptor] = &[
     metrics_tab_descriptor(MetricsTab::Insights, "Show metrics insights"),
     SemanticCommandDescriptor {
         id: SemanticCommandId::MetricsTabNext,
+        over_issues: OverIssues::Leaves,
         title: "Next metrics Tab",
         reach: SemanticReach::Client,
         description: "Show the usage metrics view's next tab",
@@ -1541,6 +1655,7 @@ pub(crate) const SEMANTIC_COMMANDS: &[SemanticCommandDescriptor] = &[
     },
     SemanticCommandDescriptor {
         id: SemanticCommandId::MetricsTabPrevious,
+        over_issues: OverIssues::Leaves,
         title: "Previous metrics Tab",
         reach: SemanticReach::Client,
         description: "Show the usage metrics view's previous tab",
@@ -1560,6 +1675,7 @@ pub(crate) const SEMANTIC_COMMANDS: &[SemanticCommandDescriptor] = &[
     metrics_panel_descriptor(InsightsPanel::Workspaces, "Focus workspaces insights"),
     SemanticCommandDescriptor {
         id: SemanticCommandId::MetricsPanelFocusNext,
+        over_issues: OverIssues::Leaves,
         title: "Next insights panel",
         reach: SemanticReach::Client,
         description: "Focus the insights panel after the focused one",
@@ -1571,6 +1687,7 @@ pub(crate) const SEMANTIC_COMMANDS: &[SemanticCommandDescriptor] = &[
     },
     SemanticCommandDescriptor {
         id: SemanticCommandId::MetricsPanelFocusPrevious,
+        over_issues: OverIssues::Leaves,
         title: "Previous insights panel",
         reach: SemanticReach::Client,
         description: "Focus the insights panel before the focused one",
@@ -1582,6 +1699,7 @@ pub(crate) const SEMANTIC_COMMANDS: &[SemanticCommandDescriptor] = &[
     },
     SemanticCommandDescriptor {
         id: SemanticCommandId::MetricsPanelFocusClear,
+        over_issues: OverIssues::Leaves,
         title: "Leave insights panel",
         reach: SemanticReach::Client,
         description: "Leave the focused insights panel",
@@ -1593,6 +1711,7 @@ pub(crate) const SEMANTIC_COMMANDS: &[SemanticCommandDescriptor] = &[
     },
     SemanticCommandDescriptor {
         id: SemanticCommandId::MetricsPanelItemClear,
+        over_issues: OverIssues::Leaves,
         title: "Clear insights selection",
         reach: SemanticReach::Client,
         description: "Clear what the focused insights panel has selected",
@@ -1606,6 +1725,7 @@ pub(crate) const SEMANTIC_COMMANDS: &[SemanticCommandDescriptor] = &[
     // figures.
     SemanticCommandDescriptor {
         id: SemanticCommandId::MetricsPanelItemPrevious,
+        over_issues: OverIssues::Leaves,
         title: "Previous insights item",
         reach: SemanticReach::Client,
         description: "Select the item before the focused insights panel's selected one",
@@ -1617,6 +1737,7 @@ pub(crate) const SEMANTIC_COMMANDS: &[SemanticCommandDescriptor] = &[
     },
     SemanticCommandDescriptor {
         id: SemanticCommandId::MetricsPanelItemNext,
+        over_issues: OverIssues::Leaves,
         title: "Next insights item",
         reach: SemanticReach::Client,
         description: "Select the item after the focused insights panel's selected one",
@@ -1628,6 +1749,7 @@ pub(crate) const SEMANTIC_COMMANDS: &[SemanticCommandDescriptor] = &[
     },
     SemanticCommandDescriptor {
         id: SemanticCommandId::MetricsPanelItemUp,
+        over_issues: OverIssues::Leaves,
         title: "Insights item above",
         reach: SemanticReach::Client,
         description: "Select the item a row above the focused insights panel's selected one",
@@ -1639,6 +1761,7 @@ pub(crate) const SEMANTIC_COMMANDS: &[SemanticCommandDescriptor] = &[
     },
     SemanticCommandDescriptor {
         id: SemanticCommandId::MetricsPanelItemDown,
+        over_issues: OverIssues::Leaves,
         title: "Insights item below",
         reach: SemanticReach::Client,
         description: "Select the item a row below the focused insights panel's selected one",
@@ -1655,6 +1778,7 @@ pub(crate) const SEMANTIC_COMMANDS: &[SemanticCommandDescriptor] = &[
             panel: InsightsPanel::Turns,
             item: 0,
         },
+        over_issues: OverIssues::Leaves,
         title: "Select insights item",
         reach: SemanticReach::Client,
         description: "Select one of an insights panel's items by its place",
@@ -1673,6 +1797,7 @@ pub(crate) const SEMANTIC_COMMANDS: &[SemanticCommandDescriptor] = &[
             panel: InsightsPanel::Workspaces,
             item: 0,
         },
+        over_issues: OverIssues::Leaves,
         title: "Open insights item",
         reach: SemanticReach::Client,
         description: "Open one of an insights panel's items by its place: a workspace's trend on Overview",
@@ -1688,6 +1813,7 @@ pub(crate) const SEMANTIC_COMMANDS: &[SemanticCommandDescriptor] = &[
         id: SemanticCommandId::MetricsPanelScrollUp {
             panel: InsightsPanel::Tools,
         },
+        over_issues: OverIssues::Leaves,
         title: "Scroll insights panel up",
         reach: SemanticReach::Client,
         description: "Scroll an insights panel's rows back toward its first",
@@ -1701,6 +1827,7 @@ pub(crate) const SEMANTIC_COMMANDS: &[SemanticCommandDescriptor] = &[
         id: SemanticCommandId::MetricsPanelScrollDown {
             panel: InsightsPanel::Tools,
         },
+        over_issues: OverIssues::Leaves,
         title: "Scroll insights panel down",
         reach: SemanticReach::Client,
         description: "Scroll an insights panel's rows on toward its last",
@@ -1712,6 +1839,7 @@ pub(crate) const SEMANTIC_COMMANDS: &[SemanticCommandDescriptor] = &[
     },
     SemanticCommandDescriptor {
         id: SemanticCommandId::MetricsToolsSortToggle,
+        over_issues: OverIssues::Leaves,
         title: "Sort insights tools",
         reach: SemanticReach::Client,
         description: "Sort the insights tools panel by failures, or by uses again",
@@ -1724,6 +1852,7 @@ pub(crate) const SEMANTIC_COMMANDS: &[SemanticCommandDescriptor] = &[
     // Scrolling the panels reads nothing, as scrolling a panel's rows does.
     SemanticCommandDescriptor {
         id: SemanticCommandId::MetricsInsightsPageUp,
+        over_issues: OverIssues::Leaves,
         title: "Insights page up",
         reach: SemanticReach::Client,
         description: "Scroll the insights panels a frame back toward the first",
@@ -1735,6 +1864,7 @@ pub(crate) const SEMANTIC_COMMANDS: &[SemanticCommandDescriptor] = &[
     },
     SemanticCommandDescriptor {
         id: SemanticCommandId::MetricsInsightsPageDown,
+        over_issues: OverIssues::Leaves,
         title: "Insights page down",
         reach: SemanticReach::Client,
         description: "Scroll the insights panels a frame on toward the last",
@@ -1746,6 +1876,7 @@ pub(crate) const SEMANTIC_COMMANDS: &[SemanticCommandDescriptor] = &[
     },
     SemanticCommandDescriptor {
         id: SemanticCommandId::MetricsInsightsScrollUp,
+        over_issues: OverIssues::Leaves,
         title: "Scroll insights up",
         reach: SemanticReach::Client,
         description: "Scroll the insights panels a wheel's step back toward the first",
@@ -1757,6 +1888,7 @@ pub(crate) const SEMANTIC_COMMANDS: &[SemanticCommandDescriptor] = &[
     },
     SemanticCommandDescriptor {
         id: SemanticCommandId::MetricsInsightsScrollDown,
+        over_issues: OverIssues::Leaves,
         title: "Scroll insights down",
         reach: SemanticReach::Client,
         description: "Scroll the insights panels a wheel's step on toward the last",
@@ -1768,6 +1900,7 @@ pub(crate) const SEMANTIC_COMMANDS: &[SemanticCommandDescriptor] = &[
     },
     SemanticCommandDescriptor {
         id: SemanticCommandId::SessionIconChoose,
+        over_issues: OverIssues::Leaves,
         title: "Choose session icon",
         reach: SemanticReach::Origin,
         // The command names the Session it acts on, so it is invoked from a
@@ -1783,6 +1916,7 @@ pub(crate) const SEMANTIC_COMMANDS: &[SemanticCommandDescriptor] = &[
     },
     SemanticCommandDescriptor {
         id: SemanticCommandId::WorkspaceIconChoose,
+        over_issues: OverIssues::Leaves,
         title: "Choose workspace icon",
         reach: SemanticReach::Origin,
         // The command names the Workspace it acts on by Origin and identity,
@@ -1798,6 +1932,7 @@ pub(crate) const SEMANTIC_COMMANDS: &[SemanticCommandDescriptor] = &[
     },
     SemanticCommandDescriptor {
         id: SemanticCommandId::RemoteIconChoose,
+        over_issues: OverIssues::Leaves,
         title: "Choose remote icon",
         // The Icon is kept by the Client's own Server beside the Remote's
         // name, so a Remote that does not answer takes one all the same.
@@ -1815,6 +1950,7 @@ pub(crate) const SEMANTIC_COMMANDS: &[SemanticCommandDescriptor] = &[
     },
     SemanticCommandDescriptor {
         id: SemanticCommandId::SessionRename,
+        over_issues: OverIssues::Leaves,
         title: "Rename session",
         reach: SemanticReach::Origin,
         // A Sidebar row's context menu and a press on the header's Title name
@@ -1836,6 +1972,7 @@ pub(crate) const SEMANTIC_COMMANDS: &[SemanticCommandDescriptor] = &[
     // stands as an alias.
     SemanticCommandDescriptor {
         id: SemanticCommandId::SessionMove,
+        over_issues: OverIssues::Leaves,
         title: "Move session",
         reach: SemanticReach::Origin,
         description: "Move the open session to another directory of its server",
@@ -1851,6 +1988,7 @@ pub(crate) const SEMANTIC_COMMANDS: &[SemanticCommandDescriptor] = &[
     },
     SemanticCommandDescriptor {
         id: SemanticCommandId::RenameInsert,
+        over_issues: OverIssues::Leaves,
         title: "Insert title text",
         reach: SemanticReach::Client,
         description: "Add typed or pasted text to the title being written",
@@ -1862,6 +2000,7 @@ pub(crate) const SEMANTIC_COMMANDS: &[SemanticCommandDescriptor] = &[
     },
     SemanticCommandDescriptor {
         id: SemanticCommandId::RenameDeleteBackward,
+        over_issues: OverIssues::Leaves,
         title: "Delete title text",
         reach: SemanticReach::Client,
         description: "Take the last character back from the title being written",
@@ -1873,6 +2012,7 @@ pub(crate) const SEMANTIC_COMMANDS: &[SemanticCommandDescriptor] = &[
     },
     SemanticCommandDescriptor {
         id: SemanticCommandId::RenameClear,
+        over_issues: OverIssues::Leaves,
         title: "Clear title",
         reach: SemanticReach::Client,
         description: "Empty the title being written",
@@ -1884,6 +2024,7 @@ pub(crate) const SEMANTIC_COMMANDS: &[SemanticCommandDescriptor] = &[
     },
     SemanticCommandDescriptor {
         id: SemanticCommandId::RenameDerive,
+        over_issues: OverIssues::Leaves,
         title: "Derive title",
         reach: SemanticReach::Origin,
         description: "Propose a title derived from the session's prompts so far",
@@ -1895,6 +2036,7 @@ pub(crate) const SEMANTIC_COMMANDS: &[SemanticCommandDescriptor] = &[
     },
     SemanticCommandDescriptor {
         id: SemanticCommandId::RenameSave,
+        over_issues: OverIssues::Leaves,
         title: "Save title",
         reach: SemanticReach::Origin,
         description: "Rename the session to the title written",
@@ -1906,6 +2048,7 @@ pub(crate) const SEMANTIC_COMMANDS: &[SemanticCommandDescriptor] = &[
     },
     SemanticCommandDescriptor {
         id: SemanticCommandId::RenameCancel,
+        over_issues: OverIssues::Leaves,
         title: "Cancel rename",
         reach: SemanticReach::Client,
         description: "Stop deriving a proposal, or close the rename dialog",
@@ -1917,6 +2060,7 @@ pub(crate) const SEMANTIC_COMMANDS: &[SemanticCommandDescriptor] = &[
     },
     SemanticCommandDescriptor {
         id: SemanticCommandId::IconPickerLeft,
+        over_issues: OverIssues::Leaves,
         title: "Icon picker left",
         reach: SemanticReach::Client,
         description: "Move the icon picker's focus one cell left",
@@ -1928,6 +2072,7 @@ pub(crate) const SEMANTIC_COMMANDS: &[SemanticCommandDescriptor] = &[
     },
     SemanticCommandDescriptor {
         id: SemanticCommandId::IconPickerRight,
+        over_issues: OverIssues::Leaves,
         title: "Icon picker right",
         reach: SemanticReach::Client,
         description: "Move the icon picker's focus one cell right",
@@ -1939,6 +2084,7 @@ pub(crate) const SEMANTIC_COMMANDS: &[SemanticCommandDescriptor] = &[
     },
     SemanticCommandDescriptor {
         id: SemanticCommandId::IconPickerUp,
+        over_issues: OverIssues::Leaves,
         title: "Icon picker up",
         reach: SemanticReach::Client,
         description: "Move the icon picker's focus one row up",
@@ -1950,6 +2096,7 @@ pub(crate) const SEMANTIC_COMMANDS: &[SemanticCommandDescriptor] = &[
     },
     SemanticCommandDescriptor {
         id: SemanticCommandId::IconPickerDown,
+        over_issues: OverIssues::Leaves,
         title: "Icon picker down",
         reach: SemanticReach::Client,
         description: "Move the icon picker's focus one row down",
@@ -1961,6 +2108,7 @@ pub(crate) const SEMANTIC_COMMANDS: &[SemanticCommandDescriptor] = &[
     },
     SemanticCommandDescriptor {
         id: SemanticCommandId::IconPickerChoose,
+        over_issues: OverIssues::Leaves,
         title: "Choose icon",
         reach: SemanticReach::Origin,
         description: "Set the target's icon to the icon picker's focused glyph and close it",
@@ -1972,6 +2120,7 @@ pub(crate) const SEMANTIC_COMMANDS: &[SemanticCommandDescriptor] = &[
     },
     SemanticCommandDescriptor {
         id: SemanticCommandId::IconPickerClose,
+        over_issues: OverIssues::Leaves,
         title: "Close icon picker",
         reach: SemanticReach::Client,
         description: "Dismiss the icon picker without choosing",
@@ -1983,6 +2132,7 @@ pub(crate) const SEMANTIC_COMMANDS: &[SemanticCommandDescriptor] = &[
     },
     SemanticCommandDescriptor {
         id: SemanticCommandId::IconPickerSearchInsert,
+        over_issues: OverIssues::Leaves,
         title: "Insert icon search text",
         reach: SemanticReach::Client,
         description: "Narrow the icon picker's grid by typed text",
@@ -1994,6 +2144,7 @@ pub(crate) const SEMANTIC_COMMANDS: &[SemanticCommandDescriptor] = &[
     },
     SemanticCommandDescriptor {
         id: SemanticCommandId::IconPickerSearchDelete,
+        over_issues: OverIssues::Leaves,
         title: "Delete icon search text",
         reach: SemanticReach::Client,
         description: "Widen the icon picker's grid by deleting the last typed character",
@@ -2005,6 +2156,7 @@ pub(crate) const SEMANTIC_COMMANDS: &[SemanticCommandDescriptor] = &[
     },
     SemanticCommandDescriptor {
         id: SemanticCommandId::WorkspaceDescriptionEdit,
+        over_issues: OverIssues::Leaves,
         title: "Describe workspace",
         reach: SemanticReach::Origin,
         // Bound inside the Workspace Picker, where "this Workspace" is the
@@ -2019,6 +2171,7 @@ pub(crate) const SEMANTIC_COMMANDS: &[SemanticCommandDescriptor] = &[
     },
     SemanticCommandDescriptor {
         id: SemanticCommandId::WorkspaceDescriptionInsert,
+        over_issues: OverIssues::Leaves,
         title: "Insert description text",
         reach: SemanticReach::Client,
         description: "Add typed or pasted text to the description being written",
@@ -2030,6 +2183,7 @@ pub(crate) const SEMANTIC_COMMANDS: &[SemanticCommandDescriptor] = &[
     },
     SemanticCommandDescriptor {
         id: SemanticCommandId::WorkspaceDescriptionDeleteBackward,
+        over_issues: OverIssues::Leaves,
         title: "Delete description text",
         reach: SemanticReach::Client,
         description: "Take the last character back from the description being written",
@@ -2041,6 +2195,7 @@ pub(crate) const SEMANTIC_COMMANDS: &[SemanticCommandDescriptor] = &[
     },
     SemanticCommandDescriptor {
         id: SemanticCommandId::WorkspaceDescriptionClear,
+        over_issues: OverIssues::Leaves,
         title: "Clear description",
         reach: SemanticReach::Client,
         description: "Empty the description being written, so saving lets Shaman derive one",
@@ -2052,6 +2207,7 @@ pub(crate) const SEMANTIC_COMMANDS: &[SemanticCommandDescriptor] = &[
     },
     SemanticCommandDescriptor {
         id: SemanticCommandId::WorkspaceDescriptionSave,
+        over_issues: OverIssues::Leaves,
         title: "Save description",
         reach: SemanticReach::Origin,
         description: "Set the workspace's description to what was written, or clear it if blank",
@@ -2063,6 +2219,7 @@ pub(crate) const SEMANTIC_COMMANDS: &[SemanticCommandDescriptor] = &[
     },
     SemanticCommandDescriptor {
         id: SemanticCommandId::WorkspaceDescriptionCancel,
+        over_issues: OverIssues::Leaves,
         title: "Cancel description",
         reach: SemanticReach::Client,
         description: "Close the description editor without saving",
@@ -2074,6 +2231,7 @@ pub(crate) const SEMANTIC_COMMANDS: &[SemanticCommandDescriptor] = &[
     },
     SemanticCommandDescriptor {
         id: SemanticCommandId::WorkspacePickerMenuPrevious,
+        over_issues: OverIssues::Leaves,
         title: "Previous workspace picker menu item",
         reach: SemanticReach::Client,
         description: "Move to the workspace picker row menu's previous item",
@@ -2085,6 +2243,7 @@ pub(crate) const SEMANTIC_COMMANDS: &[SemanticCommandDescriptor] = &[
     },
     SemanticCommandDescriptor {
         id: SemanticCommandId::WorkspacePickerMenuNext,
+        over_issues: OverIssues::Leaves,
         title: "Next workspace picker menu item",
         reach: SemanticReach::Client,
         description: "Move to the workspace picker row menu's next item",
@@ -2096,6 +2255,7 @@ pub(crate) const SEMANTIC_COMMANDS: &[SemanticCommandDescriptor] = &[
     },
     SemanticCommandDescriptor {
         id: SemanticCommandId::WorkspacePickerMenuSelect,
+        over_issues: OverIssues::Leaves,
         title: "Invoke workspace picker menu item",
         reach: SemanticReach::Client,
         description: "Act on the workspace picker row menu's selected item",
@@ -2107,6 +2267,7 @@ pub(crate) const SEMANTIC_COMMANDS: &[SemanticCommandDescriptor] = &[
     },
     SemanticCommandDescriptor {
         id: SemanticCommandId::WorkspacePickerMenuClose,
+        over_issues: OverIssues::Leaves,
         title: "Close workspace picker menu",
         reach: SemanticReach::Client,
         description: "Dismiss the workspace picker's row menu, leaving its row alone",
@@ -2118,6 +2279,7 @@ pub(crate) const SEMANTIC_COMMANDS: &[SemanticCommandDescriptor] = &[
     },
     SemanticCommandDescriptor {
         id: SemanticCommandId::ConnectOpen,
+        over_issues: OverIssues::Leaves,
         title: "Choose a remote",
         reach: SemanticReach::Client,
         description: "Turn the outlook toward a paired remote or Local",
@@ -2133,6 +2295,7 @@ pub(crate) const SEMANTIC_COMMANDS: &[SemanticCommandDescriptor] = &[
     },
     SemanticCommandDescriptor {
         id: SemanticCommandId::PairOpen,
+        over_issues: OverIssues::Leaves,
         title: "Pair with a remote",
         reach: SemanticReach::Client,
         description: "Find your machines at your relays, or redeem an invite from another",
@@ -2148,6 +2311,7 @@ pub(crate) const SEMANTIC_COMMANDS: &[SemanticCommandDescriptor] = &[
     },
     SemanticCommandDescriptor {
         id: SemanticCommandId::ConnectConfirm,
+        over_issues: OverIssues::Leaves,
         title: "Confirm connect step",
         reach: SemanticReach::Client,
         description: "Inspect the invite, choose a machine found, trust its fingerprint, or try again a pairing a relay login stopped",
@@ -2159,6 +2323,7 @@ pub(crate) const SEMANTIC_COMMANDS: &[SemanticCommandDescriptor] = &[
     },
     SemanticCommandDescriptor {
         id: SemanticCommandId::ConnectFocusNext,
+        over_issues: OverIssues::Leaves,
         title: "Next connect field",
         reach: SemanticReach::Client,
         description: "Move between the remote name and address priorities",
@@ -2170,6 +2335,7 @@ pub(crate) const SEMANTIC_COMMANDS: &[SemanticCommandDescriptor] = &[
     },
     SemanticCommandDescriptor {
         id: SemanticCommandId::ConnectPrevious,
+        over_issues: OverIssues::Leaves,
         title: "Previous connect item",
         reach: SemanticReach::Client,
         description: "Focus the previous remote or address",
@@ -2181,6 +2347,7 @@ pub(crate) const SEMANTIC_COMMANDS: &[SemanticCommandDescriptor] = &[
     },
     SemanticCommandDescriptor {
         id: SemanticCommandId::ConnectNext,
+        over_issues: OverIssues::Leaves,
         title: "Next connect item",
         reach: SemanticReach::Client,
         description: "Focus the next remote or address",
@@ -2192,6 +2359,7 @@ pub(crate) const SEMANTIC_COMMANDS: &[SemanticCommandDescriptor] = &[
     },
     SemanticCommandDescriptor {
         id: SemanticCommandId::OutlookSelect,
+        over_issues: OverIssues::Leaves,
         title: "Turn outlook",
         reach: SemanticReach::Client,
         description: "Present the selected local or remote server",
@@ -2203,6 +2371,7 @@ pub(crate) const SEMANTIC_COMMANDS: &[SemanticCommandDescriptor] = &[
     },
     SemanticCommandDescriptor {
         id: SemanticCommandId::ConnectMoveAddressUp,
+        over_issues: OverIssues::Leaves,
         title: "Raise address priority",
         reach: SemanticReach::Client,
         description: "Move the focused address earlier in the dialing order",
@@ -2214,6 +2383,7 @@ pub(crate) const SEMANTIC_COMMANDS: &[SemanticCommandDescriptor] = &[
     },
     SemanticCommandDescriptor {
         id: SemanticCommandId::ConnectMoveAddressDown,
+        over_issues: OverIssues::Leaves,
         title: "Lower address priority",
         reach: SemanticReach::Client,
         description: "Move the focused address later in the dialing order",
@@ -2225,6 +2395,7 @@ pub(crate) const SEMANTIC_COMMANDS: &[SemanticCommandDescriptor] = &[
     },
     SemanticCommandDescriptor {
         id: SemanticCommandId::ConnectRemoveRemote,
+        over_issues: OverIssues::Leaves,
         title: "Remove remote",
         reach: SemanticReach::Client,
         description: "End the pairing with the selected remote",
@@ -2236,6 +2407,7 @@ pub(crate) const SEMANTIC_COMMANDS: &[SemanticCommandDescriptor] = &[
     },
     SemanticCommandDescriptor {
         id: SemanticCommandId::ConnectPairBackAct,
+        over_issues: OverIssues::Leaves,
         title: "Offer to pair back",
         reach: SemanticReach::Client,
         description: "Choose whether the remote is offered this machine too, or put right what stands in the way",
@@ -2247,6 +2419,7 @@ pub(crate) const SEMANTIC_COMMANDS: &[SemanticCommandDescriptor] = &[
     },
     SemanticCommandDescriptor {
         id: SemanticCommandId::ConnectPairBackAddRelay,
+        over_issues: OverIssues::Leaves,
         title: "Add relay to offer",
         reach: SemanticReach::Client,
         description: "Add a relay this machine could be offered through",
@@ -2258,6 +2431,7 @@ pub(crate) const SEMANTIC_COMMANDS: &[SemanticCommandDescriptor] = &[
     },
     SemanticCommandDescriptor {
         id: SemanticCommandId::ConnectAcceptOffer,
+        over_issues: OverIssues::Leaves,
         title: "Accept offer to pair back",
         reach: SemanticReach::Client,
         description: "Name the remote the selected offer would be, and accept it",
@@ -2269,6 +2443,7 @@ pub(crate) const SEMANTIC_COMMANDS: &[SemanticCommandDescriptor] = &[
     },
     SemanticCommandDescriptor {
         id: SemanticCommandId::ConnectDeclineOffer,
+        over_issues: OverIssues::Leaves,
         title: "Decline offer to pair back",
         reach: SemanticReach::Client,
         description: "Decline the selected offer to be reached",
@@ -2280,6 +2455,7 @@ pub(crate) const SEMANTIC_COMMANDS: &[SemanticCommandDescriptor] = &[
     },
     SemanticCommandDescriptor {
         id: SemanticCommandId::ConnectWithdrawOffer,
+        over_issues: OverIssues::Leaves,
         title: "Withdraw offer to pair back",
         reach: SemanticReach::Client,
         description: "Withdraw the offer the selected remote was made to reach this machine",
@@ -2291,6 +2467,7 @@ pub(crate) const SEMANTIC_COMMANDS: &[SemanticCommandDescriptor] = &[
     },
     SemanticCommandDescriptor {
         id: SemanticCommandId::ConnectPairAnother,
+        over_issues: OverIssues::Leaves,
         title: "Pair another remote",
         reach: SemanticReach::Client,
         description: "Open invite entry from the paired remotes picker",
@@ -2302,6 +2479,7 @@ pub(crate) const SEMANTIC_COMMANDS: &[SemanticCommandDescriptor] = &[
     },
     SemanticCommandDescriptor {
         id: SemanticCommandId::ConnectLookAgain,
+        over_issues: OverIssues::Leaves,
         title: "Look for machines again",
         reach: SemanticReach::Client,
         description: "Ask the server's relays again which machines are logged in there",
@@ -2313,6 +2491,7 @@ pub(crate) const SEMANTIC_COMMANDS: &[SemanticCommandDescriptor] = &[
     },
     SemanticCommandDescriptor {
         id: SemanticCommandId::ConnectScrollUp,
+        over_issues: OverIssues::Leaves,
         title: "Scroll connect step up",
         reach: SemanticReach::Client,
         description: "Scroll the invite's preview, or why pairing was refused, a row back",
@@ -2324,6 +2503,7 @@ pub(crate) const SEMANTIC_COMMANDS: &[SemanticCommandDescriptor] = &[
     },
     SemanticCommandDescriptor {
         id: SemanticCommandId::ConnectScrollDown,
+        over_issues: OverIssues::Leaves,
         title: "Scroll connect step down",
         reach: SemanticReach::Client,
         description: "Scroll the invite's preview, or why pairing was refused, a row on",
@@ -2335,6 +2515,7 @@ pub(crate) const SEMANTIC_COMMANDS: &[SemanticCommandDescriptor] = &[
     },
     SemanticCommandDescriptor {
         id: SemanticCommandId::ConnectPageUp,
+        over_issues: OverIssues::Leaves,
         title: "Page connect step up",
         reach: SemanticReach::Client,
         description: "Scroll the invite's preview, or why pairing was refused, a page back",
@@ -2346,6 +2527,7 @@ pub(crate) const SEMANTIC_COMMANDS: &[SemanticCommandDescriptor] = &[
     },
     SemanticCommandDescriptor {
         id: SemanticCommandId::ConnectPageDown,
+        over_issues: OverIssues::Leaves,
         title: "Page connect step down",
         reach: SemanticReach::Client,
         description: "Scroll the invite's preview, or why pairing was refused, a page on",
@@ -2357,6 +2539,7 @@ pub(crate) const SEMANTIC_COMMANDS: &[SemanticCommandDescriptor] = &[
     },
     SemanticCommandDescriptor {
         id: SemanticCommandId::ConnectClose,
+        over_issues: OverIssues::Leaves,
         title: "Close connect overlay",
         reach: SemanticReach::Client,
         description: "Step back from the relay login a pairing waits on, or dismiss the remote pairing surface",
@@ -2368,6 +2551,7 @@ pub(crate) const SEMANTIC_COMMANDS: &[SemanticCommandDescriptor] = &[
     },
     SemanticCommandDescriptor {
         id: SemanticCommandId::ServeOpen,
+        over_issues: OverIssues::Leaves,
         title: "Serve this machine",
         reach: SemanticReach::Client,
         description: "Issue an invite and manage enrolled peers",
@@ -2383,6 +2567,7 @@ pub(crate) const SEMANTIC_COMMANDS: &[SemanticCommandDescriptor] = &[
     },
     SemanticCommandDescriptor {
         id: SemanticCommandId::ServePrevious,
+        over_issues: OverIssues::Leaves,
         title: "Previous serve item",
         reach: SemanticReach::Client,
         description: "Focus the previous address or peer",
@@ -2394,6 +2579,7 @@ pub(crate) const SEMANTIC_COMMANDS: &[SemanticCommandDescriptor] = &[
     },
     SemanticCommandDescriptor {
         id: SemanticCommandId::ServeNext,
+        over_issues: OverIssues::Leaves,
         title: "Next serve item",
         reach: SemanticReach::Client,
         description: "Focus the next address or peer",
@@ -2405,6 +2591,7 @@ pub(crate) const SEMANTIC_COMMANDS: &[SemanticCommandDescriptor] = &[
     },
     SemanticCommandDescriptor {
         id: SemanticCommandId::ServeToggleAddress,
+        over_issues: OverIssues::Leaves,
         title: "Toggle invite address",
         reach: SemanticReach::Client,
         description: "Include or exclude the focused address from the invite",
@@ -2416,6 +2603,7 @@ pub(crate) const SEMANTIC_COMMANDS: &[SemanticCommandDescriptor] = &[
     },
     SemanticCommandDescriptor {
         id: SemanticCommandId::ServeConfirm,
+        over_issues: OverIssues::Leaves,
         title: "Confirm serve selection",
         reach: SemanticReach::Client,
         description: "Issue an invite for the chosen addresses",
@@ -2427,6 +2615,7 @@ pub(crate) const SEMANTIC_COMMANDS: &[SemanticCommandDescriptor] = &[
     },
     SemanticCommandDescriptor {
         id: SemanticCommandId::ServeCopyInvite,
+        over_issues: OverIssues::Leaves,
         title: "Copy invite",
         reach: SemanticReach::Client,
         description: "Copy the fresh invite through the terminal",
@@ -2438,6 +2627,7 @@ pub(crate) const SEMANTIC_COMMANDS: &[SemanticCommandDescriptor] = &[
     },
     SemanticCommandDescriptor {
         id: SemanticCommandId::ServeCopyShortCode,
+        over_issues: OverIssues::Leaves,
         title: "Copy short code",
         reach: SemanticReach::Client,
         description: "Copy the fresh invite's short code through the terminal",
@@ -2449,6 +2639,7 @@ pub(crate) const SEMANTIC_COMMANDS: &[SemanticCommandDescriptor] = &[
     },
     SemanticCommandDescriptor {
         id: SemanticCommandId::ServeNewShortCode,
+        over_issues: OverIssues::Leaves,
         title: "New short code",
         reach: SemanticReach::Client,
         description: "Replace the fresh invite's short code, leaving the invite as it is",
@@ -2460,6 +2651,7 @@ pub(crate) const SEMANTIC_COMMANDS: &[SemanticCommandDescriptor] = &[
     },
     SemanticCommandDescriptor {
         id: SemanticCommandId::ServeRemovePeer,
+        over_issues: OverIssues::Leaves,
         title: "Remove peer",
         reach: SemanticReach::Client,
         description: "Revoke the focused peer and end its live connections",
@@ -2471,6 +2663,7 @@ pub(crate) const SEMANTIC_COMMANDS: &[SemanticCommandDescriptor] = &[
     },
     SemanticCommandDescriptor {
         id: SemanticCommandId::ServeShowQrCode,
+        over_issues: OverIssues::Leaves,
         title: "Show invite QR code",
         reach: SemanticReach::Client,
         description: "Draw the fresh invite as a QR code for a phone to scan, in place of the overlay",
@@ -2482,6 +2675,7 @@ pub(crate) const SEMANTIC_COMMANDS: &[SemanticCommandDescriptor] = &[
     },
     SemanticCommandDescriptor {
         id: SemanticCommandId::ServeHideQrCode,
+        over_issues: OverIssues::Leaves,
         title: "Hide invite QR code",
         reach: SemanticReach::Client,
         description: "Take the invite's QR code down, back to the overlay",
@@ -2493,6 +2687,7 @@ pub(crate) const SEMANTIC_COMMANDS: &[SemanticCommandDescriptor] = &[
     },
     SemanticCommandDescriptor {
         id: SemanticCommandId::ServeRelayLogin,
+        over_issues: OverIssues::Leaves,
         title: "Log in at focused relay",
         reach: SemanticReach::Client,
         description: "Have this server log in at the relay focused among the invite addresses, showing where to go and the code",
@@ -2504,6 +2699,7 @@ pub(crate) const SEMANTIC_COMMANDS: &[SemanticCommandDescriptor] = &[
     },
     SemanticCommandDescriptor {
         id: SemanticCommandId::ServeRelayServeThrough,
+        over_issues: OverIssues::Leaves,
         title: "Serve through focused relay",
         reach: SemanticReach::Client,
         description: "Have this server serve through the relay focused among the invite addresses, making this machine reachable through it; does nothing unless the last frame showed its row saying so",
@@ -2515,6 +2711,7 @@ pub(crate) const SEMANTIC_COMMANDS: &[SemanticCommandDescriptor] = &[
     },
     SemanticCommandDescriptor {
         id: SemanticCommandId::ServeRelayAdd,
+        over_issues: OverIssues::Leaves,
         title: "Add relay while serving",
         reach: SemanticReach::Client,
         description: "Type a relay's address and add it to this server, from among the invite addresses",
@@ -2526,6 +2723,7 @@ pub(crate) const SEMANTIC_COMMANDS: &[SemanticCommandDescriptor] = &[
     },
     SemanticCommandDescriptor {
         id: SemanticCommandId::ServeMoveToHardware,
+        over_issues: OverIssues::Leaves,
         title: "Move to hardware",
         reach: SemanticReach::Client,
         description: "Replace this server's software-backed identity key with one kept in hardware, ending every pairing and relay login",
@@ -2537,6 +2735,7 @@ pub(crate) const SEMANTIC_COMMANDS: &[SemanticCommandDescriptor] = &[
     },
     SemanticCommandDescriptor {
         id: SemanticCommandId::ServeDismissIdentityNotice,
+        over_issues: OverIssues::Leaves,
         title: "Don't remind me to move to hardware",
         reach: SemanticReach::Client,
         description: "Keep the notice that hardware could keep this server's software-backed identity key dismissed for that key",
@@ -2548,6 +2747,7 @@ pub(crate) const SEMANTIC_COMMANDS: &[SemanticCommandDescriptor] = &[
     },
     SemanticCommandDescriptor {
         id: SemanticCommandId::ServeClose,
+        over_issues: OverIssues::Leaves,
         title: "Close serve overlay",
         reach: SemanticReach::Client,
         description: "Dismiss the serving management surface",
@@ -2559,6 +2759,7 @@ pub(crate) const SEMANTIC_COMMANDS: &[SemanticCommandDescriptor] = &[
     },
     SemanticCommandDescriptor {
         id: SemanticCommandId::IdentityModalSwitch,
+        over_issues: OverIssues::Leaves,
         title: "Switch identity choice",
         reach: SemanticReach::Client,
         description: "Move between the identity modal's action and Cancel",
@@ -2570,6 +2771,7 @@ pub(crate) const SEMANTIC_COMMANDS: &[SemanticCommandDescriptor] = &[
     },
     SemanticCommandDescriptor {
         id: SemanticCommandId::IdentityModalChoose,
+        over_issues: OverIssues::Leaves,
         title: "Choose identity action",
         reach: SemanticReach::Client,
         description: "Press the identity modal's button the keys are on",
@@ -2581,6 +2783,7 @@ pub(crate) const SEMANTIC_COMMANDS: &[SemanticCommandDescriptor] = &[
     },
     SemanticCommandDescriptor {
         id: SemanticCommandId::IdentityModalCancel,
+        over_issues: OverIssues::Leaves,
         title: "Cancel identity action",
         reach: SemanticReach::Client,
         description: "Close the identity modal, changing nothing",
@@ -2592,6 +2795,7 @@ pub(crate) const SEMANTIC_COMMANDS: &[SemanticCommandDescriptor] = &[
     },
     SemanticCommandDescriptor {
         id: SemanticCommandId::RelayOpen,
+        over_issues: OverIssues::Leaves,
         title: "Relays",
         // The Relays are the Client's own Server's whichever way the Outlook
         // is turned, so a Remote that has stopped answering refuses nothing.
@@ -2609,6 +2813,7 @@ pub(crate) const SEMANTIC_COMMANDS: &[SemanticCommandDescriptor] = &[
     },
     SemanticCommandDescriptor {
         id: SemanticCommandId::RelayPrevious,
+        over_issues: OverIssues::Leaves,
         title: "Previous relay",
         reach: SemanticReach::Client,
         description: "Focus the previous relay",
@@ -2620,6 +2825,7 @@ pub(crate) const SEMANTIC_COMMANDS: &[SemanticCommandDescriptor] = &[
     },
     SemanticCommandDescriptor {
         id: SemanticCommandId::RelayNext,
+        over_issues: OverIssues::Leaves,
         title: "Next relay",
         reach: SemanticReach::Client,
         description: "Focus the next relay",
@@ -2631,6 +2837,7 @@ pub(crate) const SEMANTIC_COMMANDS: &[SemanticCommandDescriptor] = &[
     },
     SemanticCommandDescriptor {
         id: SemanticCommandId::RelayAdd,
+        over_issues: OverIssues::Leaves,
         title: "Add relay",
         reach: SemanticReach::Client,
         description: "Type a relay's address and add it to this server",
@@ -2642,6 +2849,7 @@ pub(crate) const SEMANTIC_COMMANDS: &[SemanticCommandDescriptor] = &[
     },
     SemanticCommandDescriptor {
         id: SemanticCommandId::RelayAddressInsert,
+        over_issues: OverIssues::Leaves,
         title: "Type relay address",
         reach: SemanticReach::Client,
         description: "Insert text into the address of the relay being added",
@@ -2653,6 +2861,7 @@ pub(crate) const SEMANTIC_COMMANDS: &[SemanticCommandDescriptor] = &[
     },
     SemanticCommandDescriptor {
         id: SemanticCommandId::RelayAddressDeleteBackward,
+        over_issues: OverIssues::Leaves,
         title: "Delete relay address backward",
         reach: SemanticReach::Client,
         description: "Delete the character before the end of the relay address",
@@ -2664,6 +2873,7 @@ pub(crate) const SEMANTIC_COMMANDS: &[SemanticCommandDescriptor] = &[
     },
     SemanticCommandDescriptor {
         id: SemanticCommandId::RelayLogin,
+        over_issues: OverIssues::Leaves,
         title: "Log in at relay",
         reach: SemanticReach::Client,
         description: "Have this server log in at the focused relay, or the one named, showing where to go and the code",
@@ -2675,6 +2885,7 @@ pub(crate) const SEMANTIC_COMMANDS: &[SemanticCommandDescriptor] = &[
     },
     SemanticCommandDescriptor {
         id: SemanticCommandId::RelayCopyAddress,
+        over_issues: OverIssues::Leaves,
         title: "Copy login address",
         reach: SemanticReach::Client,
         description: "Copy the address a relay login is finished at",
@@ -2686,6 +2897,7 @@ pub(crate) const SEMANTIC_COMMANDS: &[SemanticCommandDescriptor] = &[
     },
     SemanticCommandDescriptor {
         id: SemanticCommandId::RelayCopyCode,
+        over_issues: OverIssues::Leaves,
         title: "Copy login code",
         reach: SemanticReach::Client,
         description: "Copy the code a relay login is finished with",
@@ -2697,6 +2909,7 @@ pub(crate) const SEMANTIC_COMMANDS: &[SemanticCommandDescriptor] = &[
     },
     SemanticCommandDescriptor {
         id: SemanticCommandId::RelayRemove,
+        over_issues: OverIssues::Leaves,
         title: "Remove relay",
         reach: SemanticReach::Client,
         description: "Remove the focused relay, which forgets this server's login there",
@@ -2708,6 +2921,7 @@ pub(crate) const SEMANTIC_COMMANDS: &[SemanticCommandDescriptor] = &[
     },
     SemanticCommandDescriptor {
         id: SemanticCommandId::RelayServeThroughToggle,
+        over_issues: OverIssues::Leaves,
         title: "Serve through relay",
         reach: SemanticReach::Client,
         description: "Choose whether this server serves through the focused relay, which it does only while logged in there and serving",
@@ -2719,6 +2933,7 @@ pub(crate) const SEMANTIC_COMMANDS: &[SemanticCommandDescriptor] = &[
     },
     SemanticCommandDescriptor {
         id: SemanticCommandId::RelayClose,
+        over_issues: OverIssues::Leaves,
         title: "Close relays",
         reach: SemanticReach::Client,
         description: "Step back to the relay list, or dismiss it",
@@ -2730,6 +2945,7 @@ pub(crate) const SEMANTIC_COMMANDS: &[SemanticCommandDescriptor] = &[
     },
     SemanticCommandDescriptor {
         id: SemanticCommandId::OnboardingOpen,
+        over_issues: OverIssues::Leaves,
         title: "Onboarding",
         // The flow onboards the Client's own Server whichever way the Outlook
         // is turned, and opening it asks nothing of any Server.
@@ -2747,6 +2963,7 @@ pub(crate) const SEMANTIC_COMMANDS: &[SemanticCommandDescriptor] = &[
     },
     SemanticCommandDescriptor {
         id: SemanticCommandId::OnboardingProvidersPrevious,
+        over_issues: OverIssues::Leaves,
         title: "Previous onboarding provider",
         reach: SemanticReach::Client,
         description: "Move to the provider above on onboarding's providers step",
@@ -2758,6 +2975,7 @@ pub(crate) const SEMANTIC_COMMANDS: &[SemanticCommandDescriptor] = &[
     },
     SemanticCommandDescriptor {
         id: SemanticCommandId::OnboardingProvidersNext,
+        over_issues: OverIssues::Leaves,
         title: "Next onboarding provider",
         reach: SemanticReach::Client,
         description: "Move to the provider below on onboarding's providers step",
@@ -2769,6 +2987,7 @@ pub(crate) const SEMANTIC_COMMANDS: &[SemanticCommandDescriptor] = &[
     },
     SemanticCommandDescriptor {
         id: SemanticCommandId::OnboardingProvidersToggle,
+        over_issues: OverIssues::Leaves,
         title: "Toggle onboarding provider",
         // Like the settings panel's edits, it writes the Client's own Server's
         // Setting, never the Origin's, so an Origin out of reach does not
@@ -2783,6 +3002,7 @@ pub(crate) const SEMANTIC_COMMANDS: &[SemanticCommandDescriptor] = &[
     },
     SemanticCommandDescriptor {
         id: SemanticCommandId::OnboardingProvidersRecheck,
+        over_issues: OverIssues::Leaves,
         title: "Re-check providers",
         // It asks the Client's own Server, whose Onboarding this is, whichever
         // Origin is on screen, so no Origin out of reach refuses it.
@@ -2796,6 +3016,7 @@ pub(crate) const SEMANTIC_COMMANDS: &[SemanticCommandDescriptor] = &[
     },
     SemanticCommandDescriptor {
         id: SemanticCommandId::OnboardingIconsPrevious,
+        over_issues: OverIssues::Leaves,
         title: "Previous onboarding icons answer",
         reach: SemanticReach::Client,
         description: "Move to the answer above on onboarding's icons step",
@@ -2807,6 +3028,7 @@ pub(crate) const SEMANTIC_COMMANDS: &[SemanticCommandDescriptor] = &[
     },
     SemanticCommandDescriptor {
         id: SemanticCommandId::OnboardingIconsNext,
+        over_issues: OverIssues::Leaves,
         title: "Next onboarding icons answer",
         reach: SemanticReach::Client,
         description: "Move to the answer below on onboarding's icons step",
@@ -2818,6 +3040,7 @@ pub(crate) const SEMANTIC_COMMANDS: &[SemanticCommandDescriptor] = &[
     },
     SemanticCommandDescriptor {
         id: SemanticCommandId::OnboardingNext,
+        over_issues: OverIssues::Leaves,
         title: "Next onboarding step",
         reach: SemanticReach::Client,
         description: "Confirm this step of onboarding and go on to the next, or finish",
@@ -2829,6 +3052,7 @@ pub(crate) const SEMANTIC_COMMANDS: &[SemanticCommandDescriptor] = &[
     },
     SemanticCommandDescriptor {
         id: SemanticCommandId::OnboardingBack,
+        over_issues: OverIssues::Leaves,
         title: "Previous onboarding step",
         reach: SemanticReach::Client,
         description: "Go back to the step of onboarding before this one",
@@ -2840,6 +3064,7 @@ pub(crate) const SEMANTIC_COMMANDS: &[SemanticCommandDescriptor] = &[
     },
     SemanticCommandDescriptor {
         id: SemanticCommandId::OnboardingLeave,
+        over_issues: OverIssues::Leaves,
         title: "Leave onboarding",
         reach: SemanticReach::Client,
         description: "Leave onboarding, which counts as taking it",
@@ -2851,6 +3076,7 @@ pub(crate) const SEMANTIC_COMMANDS: &[SemanticCommandDescriptor] = &[
     },
     SemanticCommandDescriptor {
         id: SemanticCommandId::OnboardingDerivationPrevious,
+        over_issues: OverIssues::Leaves,
         title: "Previous derivation choice",
         reach: SemanticReach::Client,
         description: "Move to the choice above in onboarding's derivation step",
@@ -2862,6 +3088,7 @@ pub(crate) const SEMANTIC_COMMANDS: &[SemanticCommandDescriptor] = &[
     },
     SemanticCommandDescriptor {
         id: SemanticCommandId::OnboardingDerivationNext,
+        over_issues: OverIssues::Leaves,
         title: "Next derivation choice",
         reach: SemanticReach::Client,
         description: "Move to the choice below in onboarding's derivation step",
@@ -2873,6 +3100,7 @@ pub(crate) const SEMANTIC_COMMANDS: &[SemanticCommandDescriptor] = &[
     },
     SemanticCommandDescriptor {
         id: SemanticCommandId::OnboardingDerivationPageUp,
+        over_issues: OverIssues::Leaves,
         title: "Page derivation choices up",
         reach: SemanticReach::Client,
         description: "Move a page up the choices in onboarding's derivation step",
@@ -2884,6 +3112,7 @@ pub(crate) const SEMANTIC_COMMANDS: &[SemanticCommandDescriptor] = &[
     },
     SemanticCommandDescriptor {
         id: SemanticCommandId::OnboardingDerivationPageDown,
+        over_issues: OverIssues::Leaves,
         title: "Page derivation choices down",
         reach: SemanticReach::Client,
         description: "Move a page down the choices in onboarding's derivation step",
@@ -2895,6 +3124,7 @@ pub(crate) const SEMANTIC_COMMANDS: &[SemanticCommandDescriptor] = &[
     },
     SemanticCommandDescriptor {
         id: SemanticCommandId::OnboardingRootsPrevious,
+        over_issues: OverIssues::Leaves,
         title: "Previous onboarding root",
         reach: SemanticReach::Client,
         description: "Focus the row above on onboarding's workspace roots step",
@@ -2906,6 +3136,7 @@ pub(crate) const SEMANTIC_COMMANDS: &[SemanticCommandDescriptor] = &[
     },
     SemanticCommandDescriptor {
         id: SemanticCommandId::OnboardingRootsNext,
+        over_issues: OverIssues::Leaves,
         title: "Next onboarding root",
         reach: SemanticReach::Client,
         description: "Focus the row below on onboarding's workspace roots step",
@@ -2917,6 +3148,7 @@ pub(crate) const SEMANTIC_COMMANDS: &[SemanticCommandDescriptor] = &[
     },
     SemanticCommandDescriptor {
         id: SemanticCommandId::OnboardingRootsInsert,
+        over_issues: OverIssues::Leaves,
         title: "Insert onboarding root text",
         reach: SemanticReach::Client,
         description: "Add typed or pasted text to the focused row on onboarding's workspace roots step",
@@ -2928,6 +3160,7 @@ pub(crate) const SEMANTIC_COMMANDS: &[SemanticCommandDescriptor] = &[
     },
     SemanticCommandDescriptor {
         id: SemanticCommandId::OnboardingRootsDeleteBackward,
+        over_issues: OverIssues::Leaves,
         title: "Delete onboarding root text",
         reach: SemanticReach::Client,
         description: "Take the last character back from the focused row on onboarding's workspace roots step",
@@ -2939,6 +3172,7 @@ pub(crate) const SEMANTIC_COMMANDS: &[SemanticCommandDescriptor] = &[
     },
     SemanticCommandDescriptor {
         id: SemanticCommandId::OnboardingRootsRemove,
+        over_issues: OverIssues::Leaves,
         title: "Remove onboarding root",
         reach: SemanticReach::Client,
         description: "Remove the focused entry on onboarding's workspace roots step",
@@ -2950,6 +3184,7 @@ pub(crate) const SEMANTIC_COMMANDS: &[SemanticCommandDescriptor] = &[
     },
     SemanticCommandDescriptor {
         id: SemanticCommandId::OnboardingRootsBrowse,
+        over_issues: OverIssues::Leaves,
         title: "Browse for an onboarding root",
         // The browser lists the Client's own Server's directories, whose
         // Onboarding this is, so no Remote's loss refuses it.
@@ -2963,6 +3198,7 @@ pub(crate) const SEMANTIC_COMMANDS: &[SemanticCommandDescriptor] = &[
     },
     SemanticCommandDescriptor {
         id: SemanticCommandId::SidebarToggle,
+        over_issues: OverIssues::Stands,
         title: "Toggle sidebar",
         reach: SemanticReach::Client,
         description: "Show the sidebar and give it the keys, give a shown sidebar the keys, or hide one holding them",
@@ -2982,6 +3218,7 @@ pub(crate) const SEMANTIC_COMMANDS: &[SemanticCommandDescriptor] = &[
     },
     SemanticCommandDescriptor {
         id: SemanticCommandId::SidebarWiden,
+        over_issues: OverIssues::Leaves,
         title: "Widen sidebar",
         reach: SemanticReach::Client,
         description: "Move the sidebar's chosen edge one column to the right",
@@ -2993,6 +3230,7 @@ pub(crate) const SEMANTIC_COMMANDS: &[SemanticCommandDescriptor] = &[
     },
     SemanticCommandDescriptor {
         id: SemanticCommandId::SidebarNarrow,
+        over_issues: OverIssues::Leaves,
         title: "Narrow sidebar",
         reach: SemanticReach::Client,
         description: "Move the sidebar's chosen edge one column to the left",
@@ -3007,6 +3245,7 @@ pub(crate) const SEMANTIC_COMMANDS: &[SemanticCommandDescriptor] = &[
         // one descriptor cover every explicit width without enumerating an
         // open integer command in the registry.
         id: SemanticCommandId::SidebarWidthSet { columns: 0 },
+        over_issues: OverIssues::Leaves,
         title: "Set sidebar width",
         reach: SemanticReach::Client,
         description: "Set the sidebar's chosen width to an explicit column count",
@@ -3018,6 +3257,7 @@ pub(crate) const SEMANTIC_COMMANDS: &[SemanticCommandDescriptor] = &[
     },
     SemanticCommandDescriptor {
         id: SemanticCommandId::SidebarWidthReset,
+        over_issues: OverIssues::Leaves,
         title: "Reset sidebar width",
         reach: SemanticReach::Client,
         description: "Restore the sidebar width from its current launch setting",
@@ -3029,6 +3269,7 @@ pub(crate) const SEMANTIC_COMMANDS: &[SemanticCommandDescriptor] = &[
     },
     SemanticCommandDescriptor {
         id: SemanticCommandId::SidebarPrevious,
+        over_issues: OverIssues::Leaves,
         title: "Previous sidebar session",
         reach: SemanticReach::Client,
         description: "Move the sidebar's selection to the row above, wrapping past the top",
@@ -3040,6 +3281,7 @@ pub(crate) const SEMANTIC_COMMANDS: &[SemanticCommandDescriptor] = &[
     },
     SemanticCommandDescriptor {
         id: SemanticCommandId::SidebarNext,
+        over_issues: OverIssues::Leaves,
         title: "Next sidebar session",
         reach: SemanticReach::Client,
         description: "Move the sidebar's selection to the row below, wrapping past the end",
@@ -3051,6 +3293,7 @@ pub(crate) const SEMANTIC_COMMANDS: &[SemanticCommandDescriptor] = &[
     },
     SemanticCommandDescriptor {
         id: SemanticCommandId::SidebarAttach,
+        over_issues: OverIssues::Leaves,
         title: "Attach selected session",
         reach: SemanticReach::Client,
         // Every one of the Sidebar's own affordances is acted on from the row
@@ -3070,6 +3313,7 @@ pub(crate) const SEMANTIC_COMMANDS: &[SemanticCommandDescriptor] = &[
         id: SemanticCommandId::PointerClick {
             modifiers: Modifiers::NONE,
         },
+        over_issues: OverIssues::Leaves,
         title: "Click",
         reach: SemanticReach::Client,
         description: "Act on a screen cell in the active surface",
@@ -3081,6 +3325,7 @@ pub(crate) const SEMANTIC_COMMANDS: &[SemanticCommandDescriptor] = &[
     },
     SemanticCommandDescriptor {
         id: SemanticCommandId::HyperlinkOpen,
+        over_issues: OverIssues::Leaves,
         title: "Open hyperlink",
         reach: SemanticReach::Client,
         description: "Open the hyperlink named by a rendered transcript cell",
@@ -3092,6 +3337,7 @@ pub(crate) const SEMANTIC_COMMANDS: &[SemanticCommandDescriptor] = &[
     },
     SemanticCommandDescriptor {
         id: SemanticCommandId::AttachmentOpen,
+        over_issues: OverIssues::Leaves,
         title: "Open attachment",
         reach: SemanticReach::Client,
         description: "Open the attachment a thumbnail shows (reserved: does nothing yet)",
@@ -3103,6 +3349,7 @@ pub(crate) const SEMANTIC_COMMANDS: &[SemanticCommandDescriptor] = &[
     },
     SemanticCommandDescriptor {
         id: SemanticCommandId::TextSelectionCopy,
+        over_issues: OverIssues::Leaves,
         title: "Copy text selection",
         reach: SemanticReach::Client,
         description: "Copy the selected transcript text",
@@ -3114,6 +3361,7 @@ pub(crate) const SEMANTIC_COMMANDS: &[SemanticCommandDescriptor] = &[
     },
     SemanticCommandDescriptor {
         id: SemanticCommandId::TextSelectionClear,
+        over_issues: OverIssues::Leaves,
         title: "Clear text selection",
         reach: SemanticReach::Client,
         description: "Clear the standing text selection",
@@ -3125,6 +3373,7 @@ pub(crate) const SEMANTIC_COMMANDS: &[SemanticCommandDescriptor] = &[
     },
     SemanticCommandDescriptor {
         id: SemanticCommandId::TextSelectionWord,
+        over_issues: OverIssues::Leaves,
         title: "Select word",
         reach: SemanticReach::Client,
         description: "Select the word under a transcript cell as a text selection",
@@ -3136,6 +3385,7 @@ pub(crate) const SEMANTIC_COMMANDS: &[SemanticCommandDescriptor] = &[
     },
     SemanticCommandDescriptor {
         id: SemanticCommandId::TextSelectionLine,
+        over_issues: OverIssues::Leaves,
         title: "Select line",
         reach: SemanticReach::Client,
         description: "Select the whole line under a transcript cell as a text selection",
@@ -3147,6 +3397,7 @@ pub(crate) const SEMANTIC_COMMANDS: &[SemanticCommandDescriptor] = &[
     },
     SemanticCommandDescriptor {
         id: SemanticCommandId::PointerDrag,
+        over_issues: OverIssues::Leaves,
         title: "Drag",
         reach: SemanticReach::Client,
         description: "Move the held pointer without invoking a click",
@@ -3158,6 +3409,7 @@ pub(crate) const SEMANTIC_COMMANDS: &[SemanticCommandDescriptor] = &[
     },
     SemanticCommandDescriptor {
         id: SemanticCommandId::ComposerPlaceCursor,
+        over_issues: OverIssues::Leaves,
         title: "Place composer cursor",
         reach: SemanticReach::Client,
         description: "Focus the composer and place its insertion point at a text offset",
@@ -3169,6 +3421,7 @@ pub(crate) const SEMANTIC_COMMANDS: &[SemanticCommandDescriptor] = &[
     },
     SemanticCommandDescriptor {
         id: SemanticCommandId::ComposerFocus,
+        over_issues: OverIssues::Leaves,
         title: "Focus composer",
         reach: SemanticReach::Client,
         description: "Give the composer the keys the sidebar or the aside holds",
@@ -3180,6 +3433,7 @@ pub(crate) const SEMANTIC_COMMANDS: &[SemanticCommandDescriptor] = &[
     },
     SemanticCommandDescriptor {
         id: SemanticCommandId::ComposerClipboardPaste,
+        over_issues: OverIssues::Leaves,
         title: "Paste from clipboard",
         // Reading the clipboard is the Client's own; an image's upload that
         // cannot reach its Server fails with a Notice like any other refusal,
@@ -3194,6 +3448,7 @@ pub(crate) const SEMANTIC_COMMANDS: &[SemanticCommandDescriptor] = &[
     },
     SemanticCommandDescriptor {
         id: SemanticCommandId::ComposerPasteExpand,
+        over_issues: OverIssues::Leaves,
         title: "Expand paste",
         reach: SemanticReach::Client,
         description: "Put a collapsed paste's text back in the composer in place of its label",
@@ -3205,6 +3460,7 @@ pub(crate) const SEMANTIC_COMMANDS: &[SemanticCommandDescriptor] = &[
     },
     SemanticCommandDescriptor {
         id: SemanticCommandId::ComposerMenuPrevious,
+        over_issues: OverIssues::Leaves,
         title: "Previous composer menu item",
         reach: SemanticReach::Client,
         description: "Move to the composer menu's previous item",
@@ -3216,6 +3472,7 @@ pub(crate) const SEMANTIC_COMMANDS: &[SemanticCommandDescriptor] = &[
     },
     SemanticCommandDescriptor {
         id: SemanticCommandId::ComposerMenuNext,
+        over_issues: OverIssues::Leaves,
         title: "Next composer menu item",
         reach: SemanticReach::Client,
         description: "Move to the composer menu's next item",
@@ -3227,6 +3484,7 @@ pub(crate) const SEMANTIC_COMMANDS: &[SemanticCommandDescriptor] = &[
     },
     SemanticCommandDescriptor {
         id: SemanticCommandId::ComposerMenuSelect,
+        over_issues: OverIssues::Leaves,
         title: "Invoke composer menu item",
         reach: SemanticReach::Client,
         description: "Act on the composer menu's selected item",
@@ -3238,6 +3496,7 @@ pub(crate) const SEMANTIC_COMMANDS: &[SemanticCommandDescriptor] = &[
     },
     SemanticCommandDescriptor {
         id: SemanticCommandId::ComposerMenuClose,
+        over_issues: OverIssues::Leaves,
         title: "Close composer menu",
         reach: SemanticReach::Client,
         description: "Dismiss the composer's menu, leaving the draft alone",
@@ -3249,6 +3508,7 @@ pub(crate) const SEMANTIC_COMMANDS: &[SemanticCommandDescriptor] = &[
     },
     SemanticCommandDescriptor {
         id: SemanticCommandId::SidebarLeave,
+        over_issues: OverIssues::Leaves,
         title: "Leave sidebar",
         reach: SemanticReach::Client,
         // Backing out of a set of selector entries or a search is an inner
@@ -3264,6 +3524,7 @@ pub(crate) const SEMANTIC_COMMANDS: &[SemanticCommandDescriptor] = &[
     },
     SemanticCommandDescriptor {
         id: SemanticCommandId::SidebarFocus,
+        over_issues: OverIssues::Leaves,
         title: "Focus sidebar",
         reach: SemanticReach::Client,
         description: "Give a shown sidebar the keys, so what is typed searches it",
@@ -3275,6 +3536,7 @@ pub(crate) const SEMANTIC_COMMANDS: &[SemanticCommandDescriptor] = &[
     },
     SemanticCommandDescriptor {
         id: SemanticCommandId::SidebarScopeChoose,
+        over_issues: OverIssues::Leaves,
         title: "Choose sidebar scope",
         reach: SemanticReach::Client,
         description: "Open the sidebar and focus its scope and outlook selector",
@@ -3286,6 +3548,7 @@ pub(crate) const SEMANTIC_COMMANDS: &[SemanticCommandDescriptor] = &[
     },
     SemanticCommandDescriptor {
         id: SemanticCommandId::AsideToggle,
+        over_issues: OverIssues::Stands,
         title: "Toggle aside",
         reach: SemanticReach::Client,
         description: "Show the aside and give it the keys, give a shown aside the keys, or hide one holding them",
@@ -3305,6 +3568,7 @@ pub(crate) const SEMANTIC_COMMANDS: &[SemanticCommandDescriptor] = &[
     },
     SemanticCommandDescriptor {
         id: SemanticCommandId::AsideWiden,
+        over_issues: OverIssues::Leaves,
         title: "Widen aside",
         reach: SemanticReach::Client,
         description: "Move the aside's chosen edge one column to the left",
@@ -3316,6 +3580,7 @@ pub(crate) const SEMANTIC_COMMANDS: &[SemanticCommandDescriptor] = &[
     },
     SemanticCommandDescriptor {
         id: SemanticCommandId::AsideNarrow,
+        over_issues: OverIssues::Leaves,
         title: "Narrow aside",
         reach: SemanticReach::Client,
         description: "Move the aside's chosen edge one column to the right",
@@ -3328,6 +3593,7 @@ pub(crate) const SEMANTIC_COMMANDS: &[SemanticCommandDescriptor] = &[
     SemanticCommandDescriptor {
         // The column count is invocation data, as it is for the Sidebar's.
         id: SemanticCommandId::AsideWidthSet { columns: 0 },
+        over_issues: OverIssues::Leaves,
         title: "Set aside width",
         reach: SemanticReach::Client,
         description: "Set the aside's chosen width to an explicit column count",
@@ -3339,6 +3605,7 @@ pub(crate) const SEMANTIC_COMMANDS: &[SemanticCommandDescriptor] = &[
     },
     SemanticCommandDescriptor {
         id: SemanticCommandId::AsideWidthReset,
+        over_issues: OverIssues::Leaves,
         title: "Reset aside width",
         reach: SemanticReach::Client,
         description: "Restore the aside width it began at",
@@ -3350,6 +3617,7 @@ pub(crate) const SEMANTIC_COMMANDS: &[SemanticCommandDescriptor] = &[
     },
     SemanticCommandDescriptor {
         id: SemanticCommandId::AsidePrevious,
+        over_issues: OverIssues::Leaves,
         title: "Previous aside entry",
         reach: SemanticReach::Client,
         description: "Move the aside's row focus to the entry above, wrapping past the top",
@@ -3361,6 +3629,7 @@ pub(crate) const SEMANTIC_COMMANDS: &[SemanticCommandDescriptor] = &[
     },
     SemanticCommandDescriptor {
         id: SemanticCommandId::AsideNext,
+        over_issues: OverIssues::Leaves,
         title: "Next aside entry",
         reach: SemanticReach::Client,
         description: "Move the aside's row focus to the entry below, wrapping past the end",
@@ -3372,6 +3641,7 @@ pub(crate) const SEMANTIC_COMMANDS: &[SemanticCommandDescriptor] = &[
     },
     SemanticCommandDescriptor {
         id: SemanticCommandId::AsideOpen,
+        over_issues: OverIssues::Leaves,
         title: "Open aside entry",
         reach: SemanticReach::Client,
         description: "Open the session the aside's focused entry stands for",
@@ -3383,6 +3653,7 @@ pub(crate) const SEMANTIC_COMMANDS: &[SemanticCommandDescriptor] = &[
     },
     SemanticCommandDescriptor {
         id: SemanticCommandId::AsideLeave,
+        over_issues: OverIssues::Leaves,
         title: "Leave aside",
         reach: SemanticReach::Client,
         description: "Hand the keys back from the aside to the composer, leaving it shown",
@@ -3394,6 +3665,7 @@ pub(crate) const SEMANTIC_COMMANDS: &[SemanticCommandDescriptor] = &[
     },
     SemanticCommandDescriptor {
         id: SemanticCommandId::SidebarMenuPrevious,
+        over_issues: OverIssues::Leaves,
         title: "Previous sidebar menu item",
         reach: SemanticReach::Client,
         description: "Move the sidebar menu's selection to the item above, wrapping past the top",
@@ -3405,6 +3677,7 @@ pub(crate) const SEMANTIC_COMMANDS: &[SemanticCommandDescriptor] = &[
     },
     SemanticCommandDescriptor {
         id: SemanticCommandId::SidebarMenuNext,
+        over_issues: OverIssues::Leaves,
         title: "Next sidebar menu item",
         reach: SemanticReach::Client,
         description: "Move the sidebar menu's selection to the item below, wrapping past the end",
@@ -3416,6 +3689,7 @@ pub(crate) const SEMANTIC_COMMANDS: &[SemanticCommandDescriptor] = &[
     },
     SemanticCommandDescriptor {
         id: SemanticCommandId::SidebarMenuSelect,
+        over_issues: OverIssues::Leaves,
         title: "Invoke sidebar menu item",
         reach: SemanticReach::Client,
         // Delete asks again rather than acting, so the account of the command
@@ -3429,6 +3703,7 @@ pub(crate) const SEMANTIC_COMMANDS: &[SemanticCommandDescriptor] = &[
     },
     SemanticCommandDescriptor {
         id: SemanticCommandId::SidebarMenuClose,
+        over_issues: OverIssues::Leaves,
         title: "Close sidebar menu",
         reach: SemanticReach::Client,
         description: "Dismiss the sidebar's context menu, leaving its row alone",
@@ -3440,6 +3715,7 @@ pub(crate) const SEMANTIC_COMMANDS: &[SemanticCommandDescriptor] = &[
     },
     SemanticCommandDescriptor {
         id: SemanticCommandId::RemoteRetry,
+        over_issues: OverIssues::Stands,
         title: "Retry remote",
         reach: SemanticReach::Client,
         description: "Restart an unreachable remote's catalog stream and refresh its sessions, or log in at the relay it needs a login at",
@@ -3454,6 +3730,7 @@ pub(crate) const SEMANTIC_COMMANDS: &[SemanticCommandDescriptor] = &[
     },
     SemanticCommandDescriptor {
         id: SemanticCommandId::SettingsOpen,
+        over_issues: OverIssues::Stands,
         title: "Settings",
         reach: SemanticReach::Client,
         description: "View and edit every setting",
@@ -3469,6 +3746,7 @@ pub(crate) const SEMANTIC_COMMANDS: &[SemanticCommandDescriptor] = &[
     },
     SemanticCommandDescriptor {
         id: SemanticCommandId::SettingsIntegrationsOpen,
+        over_issues: OverIssues::Stands,
         title: "Integrations settings",
         // A Forge Host is this machine's Server's to manage, whichever way
         // the Outlook is turned: a Remote's are managed on the Remote.
@@ -3486,6 +3764,7 @@ pub(crate) const SEMANTIC_COMMANDS: &[SemanticCommandDescriptor] = &[
     },
     SemanticCommandDescriptor {
         id: SemanticCommandId::UpdateOpen,
+        over_issues: OverIssues::Stands,
         title: "Software update",
         // The updater is this machine's Server's, which every request goes
         // through whichever way the Outlook is turned.
@@ -3503,6 +3782,7 @@ pub(crate) const SEMANTIC_COMMANDS: &[SemanticCommandDescriptor] = &[
     },
     SemanticCommandDescriptor {
         id: SemanticCommandId::WslOpen,
+        over_issues: OverIssues::Stands,
         title: "WSL distros",
         // WSL2 setup and management talk to this Windows machine's own Server,
         // whichever way the Outlook is turned.
@@ -3524,6 +3804,7 @@ pub(crate) const SEMANTIC_COMMANDS: &[SemanticCommandDescriptor] = &[
     },
     SemanticCommandDescriptor {
         id: SemanticCommandId::UpdateCheck,
+        over_issues: OverIssues::Stands,
         title: "Check for updates",
         reach: SemanticReach::Client,
         description: "Ask GitHub Releases for a newer Shaman now",
@@ -3535,6 +3816,7 @@ pub(crate) const SEMANTIC_COMMANDS: &[SemanticCommandDescriptor] = &[
     },
     SemanticCommandDescriptor {
         id: SemanticCommandId::UpdateClose,
+        over_issues: OverIssues::Leaves,
         title: "Close software update",
         reach: SemanticReach::Client,
         description: "Close the software update view",
@@ -3546,6 +3828,7 @@ pub(crate) const SEMANTIC_COMMANDS: &[SemanticCommandDescriptor] = &[
     },
     SemanticCommandDescriptor {
         id: SemanticCommandId::UpdateActionPrevious,
+        over_issues: OverIssues::Leaves,
         title: "Previous update action",
         reach: SemanticReach::Client,
         description: "Focus the previous software update action",
@@ -3557,6 +3840,7 @@ pub(crate) const SEMANTIC_COMMANDS: &[SemanticCommandDescriptor] = &[
     },
     SemanticCommandDescriptor {
         id: SemanticCommandId::UpdateActionNext,
+        over_issues: OverIssues::Leaves,
         title: "Next update action",
         reach: SemanticReach::Client,
         description: "Focus the next software update action",
@@ -3568,6 +3852,7 @@ pub(crate) const SEMANTIC_COMMANDS: &[SemanticCommandDescriptor] = &[
     },
     SemanticCommandDescriptor {
         id: SemanticCommandId::UpdateActionRun,
+        over_issues: OverIssues::Leaves,
         title: "Run update action",
         reach: SemanticReach::Client,
         description: "Run the focused software update action",
@@ -3579,6 +3864,7 @@ pub(crate) const SEMANTIC_COMMANDS: &[SemanticCommandDescriptor] = &[
     },
     SemanticCommandDescriptor {
         id: SemanticCommandId::UpdateNotesPageUp,
+        over_issues: OverIssues::Leaves,
         title: "Page release notes up",
         reach: SemanticReach::Client,
         description: "Scroll the release notes up a page",
@@ -3590,6 +3876,7 @@ pub(crate) const SEMANTIC_COMMANDS: &[SemanticCommandDescriptor] = &[
     },
     SemanticCommandDescriptor {
         id: SemanticCommandId::UpdateNotesPageDown,
+        over_issues: OverIssues::Leaves,
         title: "Page release notes down",
         reach: SemanticReach::Client,
         description: "Scroll the release notes down a page",
@@ -3601,6 +3888,7 @@ pub(crate) const SEMANTIC_COMMANDS: &[SemanticCommandDescriptor] = &[
     },
     SemanticCommandDescriptor {
         id: SemanticCommandId::UpdateSnooze,
+        over_issues: OverIssues::Leaves,
         title: "Snooze update",
         reach: SemanticReach::Client,
         description: "Hide the update indicator until a newer release",
@@ -3612,6 +3900,7 @@ pub(crate) const SEMANTIC_COMMANDS: &[SemanticCommandDescriptor] = &[
     },
     SemanticCommandDescriptor {
         id: SemanticCommandId::UpdateStage,
+        over_issues: OverIssues::Leaves,
         title: "Download update",
         reach: SemanticReach::Client,
         description: "Download, verify and stage the newer release",
@@ -3623,6 +3912,7 @@ pub(crate) const SEMANTIC_COMMANDS: &[SemanticCommandDescriptor] = &[
     },
     SemanticCommandDescriptor {
         id: SemanticCommandId::UpdateApplyConfirm,
+        over_issues: OverIssues::Leaves,
         title: "Update and restart",
         reach: SemanticReach::Client,
         description: "Confirm applying the staged update",
@@ -3634,6 +3924,7 @@ pub(crate) const SEMANTIC_COMMANDS: &[SemanticCommandDescriptor] = &[
     },
     SemanticCommandDescriptor {
         id: SemanticCommandId::UpdateApply,
+        over_issues: OverIssues::Leaves,
         title: "Apply update",
         reach: SemanticReach::Client,
         description: "Apply the staged update and restart Shaman on this machine",
@@ -3645,6 +3936,7 @@ pub(crate) const SEMANTIC_COMMANDS: &[SemanticCommandDescriptor] = &[
     },
     SemanticCommandDescriptor {
         id: SemanticCommandId::UpdateApplyCancel,
+        over_issues: OverIssues::Leaves,
         title: "Cancel update",
         reach: SemanticReach::Client,
         description: "Leave the confirmation without updating",
@@ -3656,6 +3948,7 @@ pub(crate) const SEMANTIC_COMMANDS: &[SemanticCommandDescriptor] = &[
     },
     SemanticCommandDescriptor {
         id: SemanticCommandId::UpdateCopyCommand,
+        over_issues: OverIssues::Leaves,
         title: "Copy upgrade command",
         reach: SemanticReach::Client,
         description: "Copy the command that upgrades this install",
@@ -3667,6 +3960,7 @@ pub(crate) const SEMANTIC_COMMANDS: &[SemanticCommandDescriptor] = &[
     },
     SemanticCommandDescriptor {
         id: SemanticCommandId::UpdateCopyReleaseUrl,
+        over_issues: OverIssues::Leaves,
         title: "Copy release URL",
         reach: SemanticReach::Client,
         description: "Copy the address of the release on GitHub",
@@ -3678,6 +3972,7 @@ pub(crate) const SEMANTIC_COMMANDS: &[SemanticCommandDescriptor] = &[
     },
     SemanticCommandDescriptor {
         id: SemanticCommandId::SettingsPrevious,
+        over_issues: OverIssues::Leaves,
         title: "Previous setting",
         reach: SemanticReach::Client,
         description: "Focus the previous setting",
@@ -3689,6 +3984,7 @@ pub(crate) const SEMANTIC_COMMANDS: &[SemanticCommandDescriptor] = &[
     },
     SemanticCommandDescriptor {
         id: SemanticCommandId::SettingsNext,
+        over_issues: OverIssues::Leaves,
         title: "Next setting",
         reach: SemanticReach::Client,
         description: "Focus the next setting",
@@ -3700,6 +3996,7 @@ pub(crate) const SEMANTIC_COMMANDS: &[SemanticCommandDescriptor] = &[
     },
     SemanticCommandDescriptor {
         id: SemanticCommandId::SettingsTabPrevious,
+        over_issues: OverIssues::Leaves,
         title: "Previous settings Tab",
         reach: SemanticReach::Client,
         description: "Show the settings tab before this one, wrapping past the first",
@@ -3711,6 +4008,7 @@ pub(crate) const SEMANTIC_COMMANDS: &[SemanticCommandDescriptor] = &[
     },
     SemanticCommandDescriptor {
         id: SemanticCommandId::SettingsTabNext,
+        over_issues: OverIssues::Leaves,
         title: "Next settings Tab",
         reach: SemanticReach::Client,
         description: "Show the settings tab after this one, wrapping past the last",
@@ -3722,6 +4020,7 @@ pub(crate) const SEMANTIC_COMMANDS: &[SemanticCommandDescriptor] = &[
     },
     SemanticCommandDescriptor {
         id: SemanticCommandId::SettingsRowOpen,
+        over_issues: OverIssues::Leaves,
         title: "Open settings row",
         reach: SemanticReach::Client,
         description: "Open what focus stands on: a provider's own settings, or the surface a value is chosen at",
@@ -3733,6 +4032,7 @@ pub(crate) const SEMANTIC_COMMANDS: &[SemanticCommandDescriptor] = &[
     },
     SemanticCommandDescriptor {
         id: SemanticCommandId::SettingsProviderLeave,
+        over_issues: OverIssues::Leaves,
         title: "Leave provider settings",
         reach: SemanticReach::Client,
         description: "Return from a provider's own settings to the list of providers",
@@ -3744,6 +4044,7 @@ pub(crate) const SEMANTIC_COMMANDS: &[SemanticCommandDescriptor] = &[
     },
     SemanticCommandDescriptor {
         id: SemanticCommandId::SettingsProviderToggle,
+        over_issues: OverIssues::Leaves,
         title: "Turn provider on or off",
         reach: SemanticReach::Client,
         description: "Turn the provider in focus on, or off where it is on",
@@ -3755,6 +4056,7 @@ pub(crate) const SEMANTIC_COMMANDS: &[SemanticCommandDescriptor] = &[
     },
     SemanticCommandDescriptor {
         id: SemanticCommandId::SettingsProvidersRecheck,
+        over_issues: OverIssues::Leaves,
         title: "Re-check availability",
         reach: SemanticReach::Client,
         description: "Look at every provider's availability again",
@@ -3766,6 +4068,7 @@ pub(crate) const SEMANTIC_COMMANDS: &[SemanticCommandDescriptor] = &[
     },
     SemanticCommandDescriptor {
         id: SemanticCommandId::SettingsProvidersCheckUpdates,
+        over_issues: OverIssues::Leaves,
         title: "Check for updates",
         reach: SemanticReach::Client,
         description: "Read what the ACP registry offers now, which an installed provider's update is judged by",
@@ -3777,6 +4080,7 @@ pub(crate) const SEMANTIC_COMMANDS: &[SemanticCommandDescriptor] = &[
     },
     SemanticCommandDescriptor {
         id: SemanticCommandId::SettingsProviderUpdate,
+        over_issues: OverIssues::Leaves,
         title: "Update provider",
         reach: SemanticReach::Client,
         description: "Update the provider in focus from the ACP registry, asking first where the registry quarantined it",
@@ -3788,6 +4092,7 @@ pub(crate) const SEMANTIC_COMMANDS: &[SemanticCommandDescriptor] = &[
     },
     SemanticCommandDescriptor {
         id: SemanticCommandId::SettingsProviderUpdateCancel,
+        over_issues: OverIssues::Leaves,
         title: "Cancel updating a quarantined provider",
         reach: SemanticReach::Client,
         description: "Take back the question updating a provider asks where the ACP registry quarantined it",
@@ -3799,6 +4104,7 @@ pub(crate) const SEMANTIC_COMMANDS: &[SemanticCommandDescriptor] = &[
     },
     SemanticCommandDescriptor {
         id: SemanticCommandId::SettingsValueCycle,
+        over_issues: OverIssues::Leaves,
         title: "Cycle setting value",
         reach: SemanticReach::Client,
         description: "Pin the focused setting's next value, wrapping past the last",
@@ -3810,6 +4116,7 @@ pub(crate) const SEMANTIC_COMMANDS: &[SemanticCommandDescriptor] = &[
     },
     SemanticCommandDescriptor {
         id: SemanticCommandId::SettingsValuePrevious,
+        over_issues: OverIssues::Leaves,
         title: "Previous setting value",
         reach: SemanticReach::Client,
         description: "Step the focused setting to its previous value, stopping at the first",
@@ -3821,6 +4128,7 @@ pub(crate) const SEMANTIC_COMMANDS: &[SemanticCommandDescriptor] = &[
     },
     SemanticCommandDescriptor {
         id: SemanticCommandId::SettingsValueNext,
+        over_issues: OverIssues::Leaves,
         title: "Next setting value",
         reach: SemanticReach::Client,
         description: "Step the focused setting to its next value, stopping at the last",
@@ -3832,6 +4140,7 @@ pub(crate) const SEMANTIC_COMMANDS: &[SemanticCommandDescriptor] = &[
     },
     SemanticCommandDescriptor {
         id: SemanticCommandId::SettingsReset,
+        over_issues: OverIssues::Leaves,
         title: "Reset setting",
         reach: SemanticReach::Client,
         description: "Unpin the focused setting so its built-in default resumes",
@@ -3843,6 +4152,7 @@ pub(crate) const SEMANTIC_COMMANDS: &[SemanticCommandDescriptor] = &[
     },
     SemanticCommandDescriptor {
         id: SemanticCommandId::SettingsRowDetailsToggle,
+        over_issues: OverIssues::Leaves,
         title: "Toggle setting details",
         reach: SemanticReach::Client,
         description: "Show or hide the focused setting's inline metadata disclosure",
@@ -3854,6 +4164,7 @@ pub(crate) const SEMANTIC_COMMANDS: &[SemanticCommandDescriptor] = &[
     },
     SemanticCommandDescriptor {
         id: SemanticCommandId::SettingsRowKeyCopy,
+        over_issues: OverIssues::Leaves,
         title: "Copy setting key",
         reach: SemanticReach::Client,
         description: "Copy the focused setting's config document key to the clipboard",
@@ -3865,6 +4176,7 @@ pub(crate) const SEMANTIC_COMMANDS: &[SemanticCommandDescriptor] = &[
     },
     SemanticCommandDescriptor {
         id: SemanticCommandId::SettingsClose,
+        over_issues: OverIssues::Leaves,
         title: "Close settings",
         reach: SemanticReach::Client,
         description: "Leave the settings panel",
@@ -3876,6 +4188,7 @@ pub(crate) const SEMANTIC_COMMANDS: &[SemanticCommandDescriptor] = &[
     },
     SemanticCommandDescriptor {
         id: SemanticCommandId::SubagentBrowse,
+        over_issues: OverIssues::Leaves,
         title: "Browse subagents",
         reach: SemanticReach::Client,
         description: "Open the subagent picker over the open session's working subagents",
@@ -3891,6 +4204,7 @@ pub(crate) const SEMANTIC_COMMANDS: &[SemanticCommandDescriptor] = &[
     },
     SemanticCommandDescriptor {
         id: SemanticCommandId::SubagentOpen,
+        over_issues: OverIssues::Leaves,
         title: "Open subagent",
         reach: SemanticReach::Client,
         description: "Open a subagent's session from the row that names it",
@@ -3906,6 +4220,7 @@ pub(crate) const SEMANTIC_COMMANDS: &[SemanticCommandDescriptor] = &[
     },
     SemanticCommandDescriptor {
         id: SemanticCommandId::SubagentStop,
+        over_issues: OverIssues::Leaves,
         title: "Stop subagent",
         reach: SemanticReach::Origin,
         description: "Stop a working subagent from the row that names it, where its provider allows",
@@ -3920,6 +4235,7 @@ pub(crate) const SEMANTIC_COMMANDS: &[SemanticCommandDescriptor] = &[
     },
     SemanticCommandDescriptor {
         id: SemanticCommandId::SubagentLeave,
+        over_issues: OverIssues::Leaves,
         title: "Leave subagent",
         reach: SemanticReach::Client,
         description: "Return from a subagent's session to its parent",
@@ -3933,6 +4249,7 @@ pub(crate) const SEMANTIC_COMMANDS: &[SemanticCommandDescriptor] = &[
     },
     SemanticCommandDescriptor {
         id: SemanticCommandId::SettingsNumericDeleteBackward,
+        over_issues: OverIssues::Leaves,
         title: "Delete numeric digit",
         reach: SemanticReach::Client,
         description: "Delete the last digit in the open numeric setting editor",
@@ -3944,6 +4261,7 @@ pub(crate) const SEMANTIC_COMMANDS: &[SemanticCommandDescriptor] = &[
     },
     SemanticCommandDescriptor {
         id: SemanticCommandId::SettingsNumericApply,
+        over_issues: OverIssues::Leaves,
         title: "Apply numeric setting",
         reach: SemanticReach::Client,
         description: "Validate and apply the open numeric setting editor",
@@ -3955,6 +4273,7 @@ pub(crate) const SEMANTIC_COMMANDS: &[SemanticCommandDescriptor] = &[
     },
     SemanticCommandDescriptor {
         id: SemanticCommandId::SettingsNumericCancel,
+        over_issues: OverIssues::Leaves,
         title: "Cancel numeric setting",
         reach: SemanticReach::Client,
         description: "Discard the open numeric setting editor",
@@ -3966,6 +4285,7 @@ pub(crate) const SEMANTIC_COMMANDS: &[SemanticCommandDescriptor] = &[
     },
     SemanticCommandDescriptor {
         id: SemanticCommandId::SettingsListPrevious,
+        over_issues: OverIssues::Leaves,
         title: "Previous list row",
         reach: SemanticReach::Client,
         description: "Focus the previous row of the open list setting editor",
@@ -3977,6 +4297,7 @@ pub(crate) const SEMANTIC_COMMANDS: &[SemanticCommandDescriptor] = &[
     },
     SemanticCommandDescriptor {
         id: SemanticCommandId::SettingsListNext,
+        over_issues: OverIssues::Leaves,
         title: "Next list row",
         reach: SemanticReach::Client,
         description: "Focus the next row of the open list setting editor",
@@ -3988,6 +4309,7 @@ pub(crate) const SEMANTIC_COMMANDS: &[SemanticCommandDescriptor] = &[
     },
     SemanticCommandDescriptor {
         id: SemanticCommandId::SettingsListInsert,
+        over_issues: OverIssues::Leaves,
         title: "Insert list text",
         reach: SemanticReach::Client,
         description: "Add typed or pasted text to the focused row of the open list setting editor",
@@ -3999,6 +4321,7 @@ pub(crate) const SEMANTIC_COMMANDS: &[SemanticCommandDescriptor] = &[
     },
     SemanticCommandDescriptor {
         id: SemanticCommandId::SettingsListDeleteBackward,
+        over_issues: OverIssues::Leaves,
         title: "Delete list text",
         reach: SemanticReach::Client,
         description: "Take the last character back from the focused row of the open list editor",
@@ -4010,6 +4333,7 @@ pub(crate) const SEMANTIC_COMMANDS: &[SemanticCommandDescriptor] = &[
     },
     SemanticCommandDescriptor {
         id: SemanticCommandId::SettingsListRemove,
+        over_issues: OverIssues::Leaves,
         title: "Remove list row",
         reach: SemanticReach::Client,
         description: "Remove the focused entry from the open list setting editor",
@@ -4021,6 +4345,7 @@ pub(crate) const SEMANTIC_COMMANDS: &[SemanticCommandDescriptor] = &[
     },
     SemanticCommandDescriptor {
         id: SemanticCommandId::SettingsListBrowse,
+        over_issues: OverIssues::Leaves,
         title: "Browse for a list entry",
         // The browser lists the Client's own Server's directories, whose
         // Settings the panel edits, so no Remote's loss refuses it.
@@ -4034,6 +4359,7 @@ pub(crate) const SEMANTIC_COMMANDS: &[SemanticCommandDescriptor] = &[
     },
     SemanticCommandDescriptor {
         id: SemanticCommandId::SettingsListSave,
+        over_issues: OverIssues::Leaves,
         title: "Save list setting",
         reach: SemanticReach::Client,
         description: "Validate and pin the whole list in the open list setting editor",
@@ -4045,6 +4371,7 @@ pub(crate) const SEMANTIC_COMMANDS: &[SemanticCommandDescriptor] = &[
     },
     SemanticCommandDescriptor {
         id: SemanticCommandId::SettingsListCancel,
+        over_issues: OverIssues::Leaves,
         title: "Cancel list setting",
         reach: SemanticReach::Client,
         description: "Discard the open list setting editor",
@@ -4056,6 +4383,7 @@ pub(crate) const SEMANTIC_COMMANDS: &[SemanticCommandDescriptor] = &[
     },
     SemanticCommandDescriptor {
         id: SemanticCommandId::SettingsProvidersBrowseRegistry,
+        over_issues: OverIssues::Leaves,
         title: "Browse the ACP registry",
         reach: SemanticReach::Client,
         description: "Open the ACP registry browser over the settings panel's providers tab",
@@ -4067,6 +4395,7 @@ pub(crate) const SEMANTIC_COMMANDS: &[SemanticCommandDescriptor] = &[
     },
     SemanticCommandDescriptor {
         id: SemanticCommandId::SettingsProvidersAddManual,
+        over_issues: OverIssues::Leaves,
         title: "Add a manual ACP provider",
         reach: SemanticReach::Client,
         description: "Open the form defining an ACP provider by hand over the settings panel's providers tab",
@@ -4078,6 +4407,7 @@ pub(crate) const SEMANTIC_COMMANDS: &[SemanticCommandDescriptor] = &[
     },
     SemanticCommandDescriptor {
         id: SemanticCommandId::RegistryBrowserPrevious,
+        over_issues: OverIssues::Leaves,
         title: "Previous ACP registry entry",
         reach: SemanticReach::Client,
         description: "Focus the entry above in the ACP registry browser",
@@ -4089,6 +4419,7 @@ pub(crate) const SEMANTIC_COMMANDS: &[SemanticCommandDescriptor] = &[
     },
     SemanticCommandDescriptor {
         id: SemanticCommandId::RegistryBrowserNext,
+        over_issues: OverIssues::Leaves,
         title: "Next ACP registry entry",
         reach: SemanticReach::Client,
         description: "Focus the entry below in the ACP registry browser",
@@ -4100,6 +4431,7 @@ pub(crate) const SEMANTIC_COMMANDS: &[SemanticCommandDescriptor] = &[
     },
     SemanticCommandDescriptor {
         id: SemanticCommandId::RegistryBrowserSearchInsert,
+        over_issues: OverIssues::Leaves,
         title: "Search the ACP registry",
         reach: SemanticReach::Client,
         description: "Add typed text to what the ACP registry browser searches for",
@@ -4111,6 +4443,7 @@ pub(crate) const SEMANTIC_COMMANDS: &[SemanticCommandDescriptor] = &[
     },
     SemanticCommandDescriptor {
         id: SemanticCommandId::RegistryBrowserSearchDeleteBackward,
+        over_issues: OverIssues::Leaves,
         title: "Delete ACP registry search character",
         reach: SemanticReach::Client,
         description: "Take the last character off what the ACP registry browser searches for",
@@ -4122,6 +4455,7 @@ pub(crate) const SEMANTIC_COMMANDS: &[SemanticCommandDescriptor] = &[
     },
     SemanticCommandDescriptor {
         id: SemanticCommandId::RegistryBrowserChannelCycle,
+        over_issues: OverIssues::Leaves,
         title: "Cycle install channel",
         reach: SemanticReach::Client,
         description: "Install the focused entry through the next channel it offers",
@@ -4133,6 +4467,7 @@ pub(crate) const SEMANTIC_COMMANDS: &[SemanticCommandDescriptor] = &[
     },
     SemanticCommandDescriptor {
         id: SemanticCommandId::RegistryBrowserRefresh,
+        over_issues: OverIssues::Leaves,
         title: "Refresh the ACP registry",
         reach: SemanticReach::Client,
         description: "Read the ACP registry afresh rather than what was read last",
@@ -4144,6 +4479,7 @@ pub(crate) const SEMANTIC_COMMANDS: &[SemanticCommandDescriptor] = &[
     },
     SemanticCommandDescriptor {
         id: SemanticCommandId::RegistryBrowserInstall,
+        over_issues: OverIssues::Leaves,
         title: "Install from the ACP registry",
         reach: SemanticReach::Client,
         description: "Install the focused entry, or update it where an update is available",
@@ -4155,6 +4491,7 @@ pub(crate) const SEMANTIC_COMMANDS: &[SemanticCommandDescriptor] = &[
     },
     SemanticCommandDescriptor {
         id: SemanticCommandId::RegistryBrowserClose,
+        over_issues: OverIssues::Leaves,
         title: "Close the ACP registry browser",
         reach: SemanticReach::Client,
         description: "Close the ACP registry browser, letting installs under way finish",
@@ -4166,6 +4503,7 @@ pub(crate) const SEMANTIC_COMMANDS: &[SemanticCommandDescriptor] = &[
     },
     SemanticCommandDescriptor {
         id: SemanticCommandId::RegistryBrowserInstallCancel,
+        over_issues: OverIssues::Leaves,
         title: "Cancel installing a quarantined provider",
         reach: SemanticReach::Client,
         description: "Take back the question a quarantined entry asks before it installs",
@@ -4177,6 +4515,7 @@ pub(crate) const SEMANTIC_COMMANDS: &[SemanticCommandDescriptor] = &[
     },
     SemanticCommandDescriptor {
         id: SemanticCommandId::RegistryBrowserChannelChoose,
+        over_issues: OverIssues::Leaves,
         title: "Choose install channel",
         reach: SemanticReach::Client,
         description: "Install the focused entry through the channel named, among those it offers",
@@ -4188,6 +4527,7 @@ pub(crate) const SEMANTIC_COMMANDS: &[SemanticCommandDescriptor] = &[
     },
     SemanticCommandDescriptor {
         id: SemanticCommandId::ManualFormPrevious,
+        over_issues: OverIssues::Leaves,
         title: "Previous manual provider field",
         reach: SemanticReach::Client,
         description: "Focus the field or row above in the manual ACP form",
@@ -4199,6 +4539,7 @@ pub(crate) const SEMANTIC_COMMANDS: &[SemanticCommandDescriptor] = &[
     },
     SemanticCommandDescriptor {
         id: SemanticCommandId::ManualFormNext,
+        over_issues: OverIssues::Leaves,
         title: "Next manual provider field",
         reach: SemanticReach::Client,
         description: "Focus the field or row below in the manual ACP form",
@@ -4210,6 +4551,7 @@ pub(crate) const SEMANTIC_COMMANDS: &[SemanticCommandDescriptor] = &[
     },
     SemanticCommandDescriptor {
         id: SemanticCommandId::ManualFormInsert,
+        over_issues: OverIssues::Leaves,
         title: "Type into manual provider field",
         reach: SemanticReach::Client,
         description: "Add typed text to the focused field of the manual ACP form",
@@ -4221,6 +4563,7 @@ pub(crate) const SEMANTIC_COMMANDS: &[SemanticCommandDescriptor] = &[
     },
     SemanticCommandDescriptor {
         id: SemanticCommandId::ManualFormDeleteBackward,
+        over_issues: OverIssues::Leaves,
         title: "Delete manual provider character",
         reach: SemanticReach::Client,
         description: "Take the last character off the focused field of the manual ACP form",
@@ -4232,6 +4575,7 @@ pub(crate) const SEMANTIC_COMMANDS: &[SemanticCommandDescriptor] = &[
     },
     SemanticCommandDescriptor {
         id: SemanticCommandId::ManualFormRemoveRow,
+        over_issues: OverIssues::Leaves,
         title: "Remove manual provider row",
         reach: SemanticReach::Client,
         description: "Remove the focused argument or variable from the manual ACP form",
@@ -4243,6 +4587,7 @@ pub(crate) const SEMANTIC_COMMANDS: &[SemanticCommandDescriptor] = &[
     },
     SemanticCommandDescriptor {
         id: SemanticCommandId::ManualFormRevealToggle,
+        over_issues: OverIssues::Leaves,
         title: "Reveal environment values",
         reach: SemanticReach::Client,
         description: "Show or mask the environment values in the manual ACP form",
@@ -4254,6 +4599,7 @@ pub(crate) const SEMANTIC_COMMANDS: &[SemanticCommandDescriptor] = &[
     },
     SemanticCommandDescriptor {
         id: SemanticCommandId::ManualFormEnter,
+        over_issues: OverIssues::Leaves,
         title: "Confirm manual provider field",
         reach: SemanticReach::Client,
         description: "Move to the next field of the manual ACP form, or save it from its save row",
@@ -4265,6 +4611,7 @@ pub(crate) const SEMANTIC_COMMANDS: &[SemanticCommandDescriptor] = &[
     },
     SemanticCommandDescriptor {
         id: SemanticCommandId::ManualFormSave,
+        over_issues: OverIssues::Leaves,
         title: "Save manual provider",
         reach: SemanticReach::Client,
         description: "Validate and save the manual ACP form's definition",
@@ -4276,6 +4623,7 @@ pub(crate) const SEMANTIC_COMMANDS: &[SemanticCommandDescriptor] = &[
     },
     SemanticCommandDescriptor {
         id: SemanticCommandId::ManualFormCancel,
+        over_issues: OverIssues::Leaves,
         title: "Cancel manual provider",
         reach: SemanticReach::Client,
         description: "Close the manual ACP form without saving",
@@ -4287,6 +4635,7 @@ pub(crate) const SEMANTIC_COMMANDS: &[SemanticCommandDescriptor] = &[
     },
     SemanticCommandDescriptor {
         id: SemanticCommandId::OnboardingProvidersBrowseRegistry,
+        over_issues: OverIssues::Leaves,
         title: "Install from the ACP registry",
         reach: SemanticReach::Client,
         description: "Open the ACP registry browser over onboarding's providers step",
