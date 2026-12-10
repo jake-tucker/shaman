@@ -12,7 +12,14 @@
 //! aliases a remote may name it by, and, for a host added by hand, its
 //! removal. A personal access token is set, checked live against the host,
 //! saved or removed in a subview of its own, stepped into and back out of;
-//! the token is never shown, nor kept past the subview.
+//! the token is never shown, never echoed back in an answer, and wiped once
+//! the subview closes.
+//!
+//! A host is configured from what the Server last said of it. Until the
+//! Server has answered — or where its read failed — `github.com` is listed
+//! all the same, but nothing it is configured by may be changed, since
+//! changing it would put a configuration the model never read over the one
+//! the Server keeps.
 //!
 //! Everything here is this machine's own Server's administration, which no
 //! Pairing carries: a Remote's hosts are signed in on the Remote, and a
@@ -23,6 +30,9 @@
 //! The model carries out nothing itself. Every act queues a [`ForgeAsk`],
 //! which `shaman-client-runtime` carries out and answers with a
 //! [`ForgeAnswer`], fed back through [`IntegrationsSettings::take_answer`].
+//! Whatever presents a countdown tells the model the time through
+//! [`IntegrationsSettings::tick`] while [`IntegrationsSettings::counts_down`]
+//! says one is running.
 
 use std::collections::{BTreeMap, HashMap};
 
@@ -31,6 +41,7 @@ use shaman_protocol::{
     ForgeHostStatus, ForgeKind, ForgeSavedToken, ForgeStatus, ForgeStorageTier, ForgeTokenCheck,
     Outlook, SessionTimestamp, forge_host_name,
 };
+use zeroize::Zeroizing;
 
 use crate::{
     forge_guidance::{ErrorGuidance, GITHUB_DOT_COM, GuidanceContext},
@@ -44,10 +55,23 @@ mod tests;
 pub const GITHUB_HOSTS_HEADING: &str = "GitHub hosts";
 /// The row at the foot of the hosts that adds one.
 pub const ADD_GITHUB_HOST: &str = "+ Add GitHub host…";
+/// What the subview adding a host is called.
+pub const ADD_GITHUB_HOST_TITLE: &str = "Add GitHub host";
 /// What the tab is called where a subview names the way back to it.
 pub const INTEGRATIONS: &str = "Integrations";
+/// The way back from a host a narrow panel drilled into.
+pub const BACK_TO_GITHUB_HOSTS: &str = "← GitHub hosts";
 /// What the token subview is called.
 pub const PERSONAL_ACCESS_TOKEN: &str = "Personal access token";
+/// What the preferred `gh` user is called, as an item and a subview.
+pub const PREFERRED_GH_USER: &str = "Preferred gh user";
+/// What a host's SSH aliases are called, as an item, a subview and the list
+/// editor they are edited in.
+pub const SSH_ALIASES: &str = "SSH aliases";
+/// What anything read and not yet answered says meanwhile.
+pub const CHECKING: &str = "Checking…";
+/// What anything being saved says meanwhile.
+pub const SAVING: &str = "Saving…";
 /// Which scopes a token is told to carry.
 pub const TOKEN_SCOPES: &str = "Use a fine-grained token with read and write access to contents, \
                                 issues and pull requests, or a classic token with the repo and \
@@ -58,10 +82,20 @@ pub const NO_PREFERRED_USER: &str = "gh's active account";
 /// host it is signed in to.
 pub const GH_LISTS_ACCOUNTS_FROM: &str = "2.81.0";
 
+/// Room enough for any token typed, so typing one never moves it and leaves
+/// a copy behind.
+const TOKEN_CAPACITY: usize = 256;
+
 /// A personal access token as the reader typed it: never shown, never
-/// logged, and dropped once the subview it was typed in closes.
-#[derive(Clone, Default, Eq, PartialEq)]
-pub struct TokenText(String);
+/// logged, and wiped from memory once dropped.
+#[derive(Clone, Eq, PartialEq)]
+pub struct TokenText(Zeroizing<String>);
+
+impl Default for TokenText {
+    fn default() -> Self {
+        Self(Zeroizing::new(String::with_capacity(TOKEN_CAPACITY)))
+    }
+}
 
 impl std::fmt::Debug for TokenText {
     fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
@@ -70,8 +104,10 @@ impl std::fmt::Debug for TokenText {
 }
 
 impl TokenText {
-    pub fn new(text: impl Into<String>) -> Self {
-        Self(text.into())
+    pub fn new(text: &str) -> Self {
+        let mut token = Self::default();
+        token.push(text);
+        token
     }
 
     /// The token itself, for the one request that carries it.
@@ -86,6 +122,22 @@ impl TokenText {
     /// The token as it is drawn: one dot a character, none of it shown.
     pub fn masked(&self) -> String {
         "•".repeat(self.0.chars().count())
+    }
+
+    fn push(&mut self, text: &str) {
+        if self.0.len() + text.len() > self.0.capacity() {
+            // Grown into a buffer of its own, the old one wiped as it goes.
+            let mut grown = Zeroizing::new(String::with_capacity(
+                (self.0.len() + text.len()).max(TOKEN_CAPACITY) * 2,
+            ));
+            grown.push_str(&self.0);
+            self.0 = grown;
+        }
+        self.0.push_str(text);
+    }
+
+    fn pop(&mut self) -> bool {
+        self.0.pop().is_some()
     }
 }
 
@@ -103,8 +155,13 @@ pub enum ForgeAsk {
     },
     /// `DELETE /v1/forge/hosts/{host}`.
     RemoveHost { host: String },
-    /// `POST /v1/forge/hosts/{host}/token/check`.
-    CheckToken { host: String, token: TokenText },
+    /// `POST /v1/forge/hosts/{host}/token/check`, the `check`th since the
+    /// model began, which its answer is matched to.
+    CheckToken {
+        host: String,
+        token: TokenText,
+        check: u64,
+    },
     /// `PUT /v1/forge/hosts/{host}/token`.
     SaveToken { host: String, token: TokenText },
     /// `DELETE /v1/forge/hosts/{host}/token`.
@@ -141,25 +198,49 @@ impl ForgeFailure {
     }
 }
 
-/// What an ask came to, carried back by the runtime.
+/// Which of the asks answered with a host's diagnostics an answer is to.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum HostAct {
+    /// [`ForgeAsk::Recheck`].
+    Recheck,
+    /// [`ForgeAsk::PutHost`].
+    Put,
+    /// [`ForgeAsk::SaveToken`].
+    SaveToken,
+}
+
+/// Which removal an answer is to.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum Removal {
+    /// [`ForgeAsk::RemoveHost`].
+    Host,
+    /// [`ForgeAsk::RemoveToken`].
+    Token,
+}
+
+/// What an ask came to, carried back by the runtime. No answer carries the
+/// token an ask did.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub enum ForgeAnswer {
     /// What [`ForgeAsk::Administration`] read.
     Administration(Result<Box<ForgeAdministration>, ForgeFailure>),
-    /// What [`ForgeAsk::Recheck`], [`ForgeAsk::PutHost`] or
-    /// [`ForgeAsk::SaveToken`] left the host standing as.
+    /// What `act` left `host` standing as.
     Host {
-        ask: ForgeAsk,
+        host: String,
+        act: HostAct,
         result: Result<Box<ForgeHostDiagnostics>, ForgeFailure>,
     },
-    /// Whom [`ForgeAsk::CheckToken`]'s token speaks for.
+    /// Whom the token of [`ForgeAsk::CheckToken`] number `check` speaks for
+    /// on `host`.
     TokenChecked {
-        ask: ForgeAsk,
+        host: String,
+        check: u64,
         result: Result<ForgeTokenCheck, ForgeFailure>,
     },
-    /// What [`ForgeAsk::RemoveHost`] or [`ForgeAsk::RemoveToken`] came to.
+    /// What removing `host`, or its token, came to.
     Removed {
-        ask: ForgeAsk,
+        host: String,
+        removal: Removal,
         result: Result<(), ForgeFailure>,
     },
     /// What [`ForgeAsk::Status`] read of `origin`.
@@ -204,7 +285,7 @@ pub enum HostStanding {
 impl HostStanding {
     pub const fn label(self) -> &'static str {
         match self {
-            Self::Checking => "Checking…",
+            Self::Checking => CHECKING,
             Self::SignedIn => "Signed in",
             Self::RateLimited => "Rate limited",
             Self::NotSignedIn => "Not signed in",
@@ -262,8 +343,11 @@ pub struct HostReading {
     pub host: String,
     pub standing: HostStanding,
     pub enabled: bool,
-    /// Added by hand rather than known to Shaman for itself, so it may be
-    /// removed.
+    /// Whether the Server has said how it stands, rather than the model
+    /// listing it ahead of any answer. Only a host read is configured.
+    pub read: bool,
+    /// Neither `github.com` nor found by Shaman for itself, so removing it
+    /// takes it away, and it may be removed.
     pub custom: bool,
     /// Whom it is signed in as, `@login`.
     pub identity: Option<String>,
@@ -290,8 +374,8 @@ pub enum HostBusy {
 impl HostBusy {
     pub const fn label(self) -> &'static str {
         match self {
-            Self::Rechecking => "Checking…",
-            Self::Saving => "Saving…",
+            Self::Rechecking => CHECKING,
+            Self::Saving => SAVING,
             Self::RemovingHost => "Removing…",
             Self::RemovingToken => "Removing the token…",
         }
@@ -338,9 +422,9 @@ impl IntegrationsSheet {
     pub fn breadcrumb(&self) -> String {
         let (host, title) = match self {
             Self::Token(sheet) => (Some(sheet.host.as_str()), PERSONAL_ACCESS_TOKEN),
-            Self::AddHost(_) => (None, "Add GitHub host"),
-            Self::PreferredUser(sheet) => (Some(sheet.host.as_str()), "Preferred gh user"),
-            Self::SshAliases(sheet) => (Some(sheet.host.as_str()), "SSH aliases"),
+            Self::AddHost(_) => (None, ADD_GITHUB_HOST_TITLE),
+            Self::PreferredUser(sheet) => (Some(sheet.host.as_str()), PREFERRED_GH_USER),
+            Self::SshAliases(sheet) => (Some(sheet.host.as_str()), SSH_ALIASES),
         };
         match host {
             Some(host) => format!("← {INTEGRATIONS} / {host} / {title}"),
@@ -364,15 +448,12 @@ pub enum TokenCheck {
     /// Not yet checked since it was last typed.
     #[default]
     Unchecked,
-    Checking,
+    /// The `check`th check asked, not yet answered.
+    Checking { check: u64 },
     /// The host says it speaks for `login`.
-    Valid {
-        login: String,
-    },
+    Valid { login: String },
     /// The host refused it, or could not be asked.
-    Invalid {
-        message: String,
-    },
+    Invalid { message: String },
 }
 
 /// The personal access token subview.
@@ -406,7 +487,9 @@ pub struct AddHostSheet {
     pub draft: String,
     /// Why the name typed is no host to add, judged as it is typed.
     pub refusal: Option<String>,
-    pub adding: bool,
+    /// The host asked to be added and not yet answered, by its name as the
+    /// Server keeps it.
+    pub adding: Option<String>,
     pub failure: Option<String>,
 }
 
@@ -425,7 +508,10 @@ pub struct PreferredUserSheet {
 pub struct SshAliasesSheet {
     pub host: String,
     pub saving: bool,
+    /// The entry refused, where one was.
     pub refusal: Option<AliasRefusal>,
+    /// Why the Server did not save the aliases, where it did not.
+    pub failure: Option<String>,
 }
 
 /// An entry the SSH aliases list refuses, and why.
@@ -496,7 +582,10 @@ pub struct IntegrationsSettings {
     notice: Option<IntegrationsNotice>,
     asks: Vec<ForgeAsk>,
     remotes: HashMap<Outlook, RemoteForgeStatus>,
-    /// When the model was last told the time, which failures are worded at.
+    /// How many token checks have been asked, which numbers the next.
+    checks: u64,
+    /// When the model was last told the time, which failures and
+    /// countdowns are worded at.
     now: u64,
 }
 
@@ -527,9 +616,30 @@ impl IntegrationsSettings {
         }
     }
 
-    /// Tells the model the time, which failures are worded at.
+    /// Tells the model the time, which failures and countdowns are worded
+    /// at: a Client drives it while [`Self::counts_down`] holds.
     pub fn tick(&mut self, now: SessionTimestamp) {
         self.now = now.0;
+    }
+
+    /// Whether anything shown counts down to a moment yet to come — a host
+    /// paused for its rate limit — so a Client keeps telling the model the
+    /// time.
+    pub fn counts_down(&self) -> bool {
+        let now = self.now;
+        self.administration
+            .iter()
+            .flat_map(|read| &read.hosts)
+            .any(|host| {
+                let retry_at = match host.problem {
+                    Some(ForgeErrorKind::RateLimited { retry_at, .. }) => retry_at,
+                    _ => None,
+                };
+                [host.status.rate_limited_until, retry_at]
+                    .into_iter()
+                    .flatten()
+                    .any(|until| until.0 > now)
+            })
     }
 
     fn now(&self) -> SessionTimestamp {
@@ -588,6 +698,15 @@ impl IntegrationsSettings {
         })
     }
 
+    /// What the Server last said of `host`, where it said anything.
+    fn read_host(&self, host: &str) -> Option<&ForgeHostDiagnostics> {
+        self.administration
+            .as_ref()?
+            .hosts
+            .iter()
+            .find(|diagnostics| diagnostics.status.host == host)
+    }
+
     /// The hosts as the server last told them, `github.com` first whether
     /// or not it was, and every other by name.
     fn hosts(&self) -> Vec<ForgeHostDiagnostics> {
@@ -614,9 +733,12 @@ impl IntegrationsSettings {
 
     fn reading_of(&self, diagnostics: &ForgeHostDiagnostics) -> HostReading {
         let host = diagnostics.status.host.clone();
-        let read = self.administration.is_some();
+        let read = self.read_host(&host).is_some();
         let busy = self.busy.get(&host).copied();
-        let standing = if !read || busy == Some(HostBusy::Rechecking) {
+        // Listed before anything was answered, a host is being checked;
+        // once the Server answered, one it left out is as unsigned as any.
+        let answered = self.administration.is_some() || self.read_failure.is_some();
+        let standing = if !answered || busy == Some(HostBusy::Rechecking) {
             HostStanding::Checking
         } else if !diagnostics.status.enabled {
             HostStanding::Off
@@ -651,7 +773,8 @@ impl IntegrationsSettings {
         HostReading {
             standing,
             enabled: diagnostics.status.enabled,
-            custom: diagnostics.configured && host != GITHUB_DOT_COM,
+            read,
+            custom: read && !diagnostics.discovered,
             identity: diagnostics
                 .status
                 .viewer_login
@@ -726,12 +849,14 @@ impl IntegrationsSettings {
         self.focus_row(rows[next].clone());
     }
 
-    /// Moves focus onto `row`, answering whether it is listed.
+    /// Moves focus onto `row` of the host list, with the keys, as pointing
+    /// at it does, answering whether it is listed.
     pub fn select(&mut self, row: IntegrationsRow) -> bool {
         if !self.rows().contains(&row) {
             return false;
         }
         self.focus_row(row);
+        self.in_host = false;
         true
     }
 
@@ -789,7 +914,7 @@ impl IntegrationsSettings {
                         host.saved_token.as_ref().map(|saved| saved.hint.clone()),
                     ),
                     HostItem::PreferredUser => (
-                        "Preferred gh user",
+                        PREFERRED_GH_USER,
                         Some(
                             host.preferred_user
                                 .clone()
@@ -797,7 +922,7 @@ impl IntegrationsSettings {
                         ),
                     ),
                     HostItem::SshAliases => (
-                        "SSH aliases",
+                        SSH_ALIASES,
                         Some(if host.ssh_aliases.is_empty() {
                             "none".to_owned()
                         } else {
@@ -823,7 +948,12 @@ impl IntegrationsSettings {
             .collect()
     }
 
+    /// What may be done with `host`: until the Server has said how it
+    /// stands, nothing it is configured by, only a re-check and its token.
     fn offered(&self, host: &HostReading) -> Vec<HostItem> {
+        if !host.read {
+            return vec![HostItem::Recheck, HostItem::Token];
+        }
         let mut items = vec![
             HostItem::Enabled,
             HostItem::Recheck,
@@ -904,17 +1034,18 @@ impl IntegrationsSettings {
         Activated::Nothing
     }
 
-    /// Turns `host` on or off.
+    /// Turns `host` on or off, once the Server has said how it is
+    /// configured: its configuration is put back whole, enablement flipped.
     pub fn toggle_enabled(&mut self, host: &str) {
-        let Some(diagnostics) = self.host(host) else {
-            return;
-        };
         if self.busy.contains_key(host) {
             return;
         }
+        let Some(diagnostics) = self.read_host(host) else {
+            return;
+        };
         let config = ForgeHostConfig {
             enabled: !diagnostics.status.enabled,
-            ..diagnostics.config
+            ..diagnostics.config.clone()
         };
         self.put_host(host, config);
     }
@@ -1006,9 +1137,13 @@ impl IntegrationsSettings {
     }
 
     fn open_preferred_user(&mut self, host: &str) {
-        let draft = self
-            .host(host)
-            .and_then(|host| host.config.preferred_user)
+        let Some(diagnostics) = self.read_host(host) else {
+            return;
+        };
+        let draft = diagnostics
+            .config
+            .preferred_user
+            .clone()
             .unwrap_or_default();
         self.notice = None;
         self.sheet = Some(IntegrationsSheet::PreferredUser(PreferredUserSheet {
@@ -1020,15 +1155,16 @@ impl IntegrationsSettings {
     }
 
     fn open_ssh_aliases(&mut self, host: &str) -> Activated {
-        let entries = self
-            .host(host)
-            .map(|host| host.config.ssh_aliases)
-            .unwrap_or_default();
+        let Some(diagnostics) = self.read_host(host) else {
+            return Activated::Nothing;
+        };
+        let entries = diagnostics.config.ssh_aliases.clone();
         self.notice = None;
         self.sheet = Some(IntegrationsSheet::SshAliases(SshAliasesSheet {
             host: host.to_owned(),
             saving: false,
             refusal: None,
+            failure: None,
         }));
         Activated::EditSshAliases(entries)
     }
@@ -1041,16 +1177,17 @@ impl IntegrationsSettings {
     /// Types `text` into the subview's field, where it has one and focus
     /// stands on it. A line break is no part of any.
     pub fn insert(&mut self, text: &str) {
-        let text = text
-            .chars()
-            .filter(|character| !character.is_control())
-            .collect::<String>();
+        let text = Zeroizing::new(
+            text.chars()
+                .filter(|character| !character.is_control())
+                .collect::<String>(),
+        );
         if text.is_empty() {
             return;
         }
         match &mut self.sheet {
             Some(IntegrationsSheet::Token(sheet)) if sheet.focus == TokenFocus::Input => {
-                sheet.draft.0.push_str(&text);
+                sheet.draft.push(&text);
                 sheet.check = TokenCheck::Unchecked;
                 sheet.failure = None;
             }
@@ -1071,7 +1208,7 @@ impl IntegrationsSettings {
     pub fn delete_backward(&mut self) {
         match &mut self.sheet {
             Some(IntegrationsSheet::Token(sheet)) if sheet.focus == TokenFocus::Input => {
-                if sheet.draft.0.pop().is_some() {
+                if sheet.draft.pop() {
                     sheet.check = TokenCheck::Unchecked;
                     sheet.failure = None;
                 }
@@ -1092,7 +1229,7 @@ impl IntegrationsSettings {
     /// Moves the token subview's focus between its field and removing the
     /// token saved, where one is.
     pub fn sheet_focus_next(&mut self) {
-        let saved = self.selected_saved_token();
+        let saved = self.offers_token_removal();
         if let Some(IntegrationsSheet::Token(sheet)) = &mut self.sheet {
             sheet.remove_armed = false;
             sheet.focus = match sheet.focus {
@@ -1102,144 +1239,149 @@ impl IntegrationsSettings {
         }
     }
 
-    fn selected_saved_token(&self) -> bool {
+    /// Whether the token subview offers removing a saved token.
+    pub fn offers_token_removal(&self) -> bool {
         let Some(IntegrationsSheet::Token(sheet)) = &self.sheet else {
             return false;
         };
-        self.host(&sheet.host)
+        self.read_host(&sheet.host)
             .is_some_and(|host| host.saved_token.is_some())
-    }
-
-    /// Whether the token subview offers removing a saved token.
-    pub fn offers_token_removal(&self) -> bool {
-        self.selected_saved_token()
     }
 
     /// Carries out what the subview's focus stands on: checks the token
     /// typed, then saves it once the host takes it, or removes the saved one
     /// once confirmed; adds the host named; saves the preferred user.
     pub fn submit(&mut self) {
-        match &mut self.sheet {
-            Some(IntegrationsSheet::Token(sheet)) => match sheet.focus {
-                TokenFocus::Remove => {
-                    if sheet.removing {
-                        return;
-                    }
-                    if !sheet.remove_armed {
-                        sheet.remove_armed = true;
-                        return;
-                    }
-                    sheet.remove_armed = false;
-                    sheet.removing = true;
-                    sheet.failure = None;
-                    let host = sheet.host.clone();
-                    self.busy.insert(host.clone(), HostBusy::RemovingToken);
-                    self.asks.push(ForgeAsk::RemoveToken { host });
-                }
-                TokenFocus::Input => {
-                    if sheet.draft.is_empty() || sheet.saving {
-                        return;
-                    }
-                    match sheet.check {
-                        TokenCheck::Checking => {}
-                        TokenCheck::Valid { .. } => {
-                            sheet.saving = true;
-                            sheet.failure = None;
-                            let ask = ForgeAsk::SaveToken {
-                                host: sheet.host.clone(),
-                                token: sheet.draft.clone(),
-                            };
-                            self.busy.insert(sheet.host.clone(), HostBusy::Saving);
-                            self.asks.push(ask);
-                        }
-                        TokenCheck::Unchecked | TokenCheck::Invalid { .. } => {
-                            sheet.check = TokenCheck::Checking;
-                            self.asks.push(ForgeAsk::CheckToken {
-                                host: sheet.host.clone(),
-                                token: sheet.draft.clone(),
-                            });
-                        }
-                    }
-                }
-            },
-            Some(IntegrationsSheet::AddHost(sheet)) => {
-                if sheet.adding {
-                    return;
-                }
-                let refusal = add_host_refusal(&sheet.draft, self.administration.as_ref());
-                let Some(host) = forge_host_name(&sheet.draft).filter(|_| refusal.is_none()) else {
-                    sheet.refusal = refusal.or_else(|| Some(BARE_HOST.to_owned()));
-                    return;
-                };
-                sheet.adding = true;
+        match self.sheet.take() {
+            Some(IntegrationsSheet::Token(sheet)) => self.submit_token(sheet),
+            Some(IntegrationsSheet::AddHost(sheet)) => self.submit_add_host(sheet),
+            Some(IntegrationsSheet::PreferredUser(sheet)) => self.submit_preferred_user(sheet),
+            sheet @ (Some(IntegrationsSheet::SshAliases(_)) | None) => self.sheet = sheet,
+        }
+    }
+
+    fn submit_token(&mut self, mut sheet: TokenSheet) {
+        match sheet.focus {
+            TokenFocus::Remove if sheet.removing => {}
+            TokenFocus::Remove if !sheet.remove_armed => sheet.remove_armed = true,
+            TokenFocus::Remove => {
+                sheet.remove_armed = false;
+                sheet.removing = true;
                 sheet.failure = None;
-                self.asks.push(ForgeAsk::PutHost {
-                    host,
-                    config: ForgeHostConfig::default(),
+                self.busy
+                    .insert(sheet.host.clone(), HostBusy::RemovingToken);
+                self.asks.push(ForgeAsk::RemoveToken {
+                    host: sheet.host.clone(),
                 });
             }
-            Some(IntegrationsSheet::PreferredUser(sheet)) => {
-                if sheet.saving {
-                    return;
+            TokenFocus::Input if sheet.draft.is_empty() || sheet.saving => {}
+            TokenFocus::Input => match sheet.check {
+                TokenCheck::Checking { .. } => {}
+                TokenCheck::Valid { .. } => {
+                    sheet.saving = true;
+                    sheet.failure = None;
+                    self.busy.insert(sheet.host.clone(), HostBusy::Saving);
+                    self.asks.push(ForgeAsk::SaveToken {
+                        host: sheet.host.clone(),
+                        token: sheet.draft.clone(),
+                    });
                 }
-                let host = sheet.host.clone();
-                let user = sheet.draft.trim();
-                let user = (!user.is_empty()).then(|| user.to_owned());
-                sheet.saving = true;
-                sheet.failure = None;
-                let Some(diagnostics) = self.host(&host) else {
-                    return;
-                };
-                let config = ForgeHostConfig {
-                    preferred_user: user,
-                    ..diagnostics.config
-                };
-                self.busy.insert(host.clone(), HostBusy::Saving);
-                self.asks.push(ForgeAsk::PutHost { host, config });
-            }
-            Some(IntegrationsSheet::SshAliases(_)) | None => {}
+                TokenCheck::Unchecked | TokenCheck::Invalid { .. } => {
+                    self.checks += 1;
+                    sheet.check = TokenCheck::Checking { check: self.checks };
+                    self.asks.push(ForgeAsk::CheckToken {
+                        host: sheet.host.clone(),
+                        token: sheet.draft.clone(),
+                        check: self.checks,
+                    });
+                }
+            },
         }
+        self.sheet = Some(IntegrationsSheet::Token(sheet));
+    }
+
+    fn submit_add_host(&mut self, mut sheet: AddHostSheet) {
+        if sheet.adding.is_none() {
+            let refusal = add_host_refusal(&sheet.draft, self.administration.as_ref());
+            match forge_host_name(&sheet.draft).filter(|_| refusal.is_none()) {
+                Some(host) => {
+                    sheet.adding = Some(host.clone());
+                    sheet.failure = None;
+                    self.asks.push(ForgeAsk::PutHost {
+                        host,
+                        config: ForgeHostConfig::default(),
+                    });
+                }
+                None => sheet.refusal = refusal.or_else(|| Some(BARE_HOST.to_owned())),
+            }
+        }
+        self.sheet = Some(IntegrationsSheet::AddHost(sheet));
+    }
+
+    fn submit_preferred_user(&mut self, mut sheet: PreferredUserSheet) {
+        if !sheet.saving
+            && let Some(diagnostics) = self.read_host(&sheet.host)
+        {
+            let user = sheet.draft.trim();
+            let config = ForgeHostConfig {
+                preferred_user: (!user.is_empty()).then(|| user.to_owned()),
+                ..diagnostics.config.clone()
+            };
+            sheet.saving = true;
+            sheet.failure = None;
+            let host = sheet.host.clone();
+            self.put_host(&host, config);
+        }
+        self.sheet = Some(IntegrationsSheet::PreferredUser(sheet));
     }
 
     /// Saves `entries` as the SSH aliases of the host the subview edits,
     /// a blank entry being none, or says which entry is no alias.
     pub fn save_ssh_aliases(&mut self, entries: &[String]) -> Result<(), AliasRefusal> {
-        let Some(IntegrationsSheet::SshAliases(sheet)) = &mut self.sheet else {
+        let Some(IntegrationsSheet::SshAliases(sheet)) = &self.sheet else {
             return Ok(());
         };
+        let host = sheet.host.clone();
         let mut aliases: Vec<String> = Vec::new();
+        let mut refused = None;
         for (index, entry) in entries.iter().enumerate() {
             let entry = entry.trim();
             if entry.is_empty() {
                 continue;
             }
-            let Some(alias) = forge_host_name(entry).filter(|alias| !alias.contains(':')) else {
-                let refusal = AliasRefusal {
-                    index,
-                    reason: format!(
-                        "{entry:?} isn't an SSH alias — use a host name from your SSH config, \
-                         with no user, port or path"
-                    ),
-                };
-                sheet.refusal = Some(refusal.clone());
-                return Err(refusal);
-            };
-            if !aliases.contains(&alias) {
-                aliases.push(alias);
+            match forge_host_name(entry).filter(|alias| !alias.contains(':')) {
+                Some(alias) if !aliases.contains(&alias) => aliases.push(alias),
+                Some(_) => {}
+                None => {
+                    refused = Some(AliasRefusal {
+                        index,
+                        reason: format!(
+                            "{entry:?} isn't an SSH alias — use a host name from your SSH \
+                             config, with no user, port or path"
+                        ),
+                    });
+                    break;
+                }
             }
         }
-        let host = sheet.host.clone();
-        sheet.refusal = None;
-        sheet.saving = true;
-        let Some(diagnostics) = self.host(&host) else {
+        let config = self.read_host(&host).map(|diagnostics| ForgeHostConfig {
+            ssh_aliases: aliases,
+            ..diagnostics.config.clone()
+        });
+        let Some(IntegrationsSheet::SshAliases(sheet)) = &mut self.sheet else {
             return Ok(());
         };
-        let config = ForgeHostConfig {
-            ssh_aliases: aliases,
-            ..diagnostics.config
+        sheet.failure = None;
+        if let Some(refusal) = refused {
+            sheet.refusal = Some(refusal.clone());
+            return Err(refusal);
+        }
+        sheet.refusal = None;
+        let Some(config) = config else {
+            return Ok(());
         };
-        self.busy.insert(host.clone(), HostBusy::Saving);
-        self.asks.push(ForgeAsk::PutHost { host, config });
+        sheet.saving = true;
+        self.put_host(&host, config);
         Ok(())
     }
 
@@ -1256,18 +1398,19 @@ impl IntegrationsSettings {
                     Err(failure) => self.read_failure = Some(failure),
                 }
             }
-            ForgeAnswer::Host { ask, result } => self.take_host(ask, result),
-            ForgeAnswer::TokenChecked { ask, result } => {
-                let ForgeAsk::CheckToken { host, token } = ask else {
-                    return;
-                };
+            ForgeAnswer::Host { host, act, result } => self.take_host(host, act, result),
+            ForgeAnswer::TokenChecked {
+                host,
+                check,
+                result,
+            } => {
                 let now = self.now();
                 let Some(IntegrationsSheet::Token(sheet)) = &mut self.sheet else {
                     return;
                 };
                 // A check of a token since typed over says nothing of the
                 // one there now.
-                if sheet.host != host || sheet.draft != token {
+                if sheet.host != host || sheet.check != (TokenCheck::Checking { check }) {
                     return;
                 }
                 sheet.check = match result {
@@ -1277,7 +1420,11 @@ impl IntegrationsSettings {
                     },
                 };
             }
-            ForgeAnswer::Removed { ask, result } => self.take_removal(ask, result),
+            ForgeAnswer::Removed {
+                host,
+                removal,
+                result,
+            } => self.take_removal(host, removal, result),
             ForgeAnswer::Status { origin, result } => {
                 self.remotes.insert(
                     origin,
@@ -1290,46 +1437,46 @@ impl IntegrationsSettings {
         }
     }
 
+    /// Whether the subview standing is the one waiting on `act` of `host`.
+    fn sheet_awaits(&self, host: &str, act: HostAct) -> bool {
+        match &self.sheet {
+            Some(IntegrationsSheet::Token(sheet)) => {
+                act == HostAct::SaveToken && sheet.saving && sheet.host == host
+            }
+            Some(IntegrationsSheet::PreferredUser(PreferredUserSheet {
+                host: edited,
+                saving,
+                ..
+            }))
+            | Some(IntegrationsSheet::SshAliases(SshAliasesSheet {
+                host: edited,
+                saving,
+                ..
+            })) => act == HostAct::Put && *saving && edited == host,
+            // Only the answer to the host the subview asked to add is its
+            // own: a change to another host answered meanwhile is not.
+            Some(IntegrationsSheet::AddHost(sheet)) => {
+                act == HostAct::Put && sheet.adding.as_deref() == Some(host)
+            }
+            None => false,
+        }
+    }
+
     fn take_host(
         &mut self,
-        ask: ForgeAsk,
+        host: String,
+        act: HostAct,
         result: Result<Box<ForgeHostDiagnostics>, ForgeFailure>,
     ) {
-        let host = match &ask {
-            ForgeAsk::Recheck { host }
-            | ForgeAsk::PutHost { host, .. }
-            | ForgeAsk::SaveToken { host, .. } => host.clone(),
-            _ => return,
-        };
         self.busy.remove(&host);
-        let adding = matches!(
-            (&ask, &self.sheet),
-            (
-                ForgeAsk::PutHost { .. },
-                Some(IntegrationsSheet::AddHost(_))
-            )
-        );
+        let now = self.now();
+        let own_sheet = self.sheet_awaits(&host, act);
         match result {
             Ok(diagnostics) => {
-                self.store(*diagnostics.clone());
-                let mut close = false;
-                match (&ask, &mut self.sheet) {
-                    (ForgeAsk::SaveToken { .. }, Some(IntegrationsSheet::Token(sheet)))
-                        if sheet.host == host =>
-                    {
-                        close = true;
-                        self.notice = Some(IntegrationsNotice {
-                            text: match &diagnostics.status.viewer_login {
-                                Some(login) => {
-                                    format!("Saved a token for {host} — signed in as @{login}")
-                                }
-                                None => format!("Saved a token for {host}"),
-                            },
-                            role: StatusRole::Success,
-                        });
-                    }
-                    (ForgeAsk::PutHost { .. }, _) if adding => {
-                        close = true;
+                let login = diagnostics.status.viewer_login.clone();
+                self.store(*diagnostics);
+                match (&self.sheet, own_sheet) {
+                    (Some(IntegrationsSheet::AddHost(_)), true) => {
                         self.selection = Some(IntegrationsRow::Host(host.clone()));
                         self.in_host = true;
                         self.item = None;
@@ -1338,62 +1485,52 @@ impl IntegrationsSettings {
                             role: StatusRole::Success,
                         });
                     }
-                    (
-                        ForgeAsk::PutHost { .. },
-                        Some(
-                            IntegrationsSheet::PreferredUser(PreferredUserSheet {
-                                host: edited,
-                                ..
-                            })
-                            | IntegrationsSheet::SshAliases(SshAliasesSheet { host: edited, .. }),
-                        ),
-                    ) if *edited == host => close = true,
+                    (Some(IntegrationsSheet::Token(_)), true) => {
+                        self.notice = Some(IntegrationsNotice {
+                            text: match login {
+                                Some(login) => {
+                                    format!("Saved a token for {host} — signed in as @{login}")
+                                }
+                                None => format!("Saved a token for {host}"),
+                            },
+                            role: StatusRole::Success,
+                        });
+                    }
                     _ => {}
                 }
-                if close {
+                if own_sheet {
                     self.sheet = None;
                 }
             }
             Err(failure) => {
-                let now = self.now();
                 let words = failure.words(Some(&host), now);
-                match (&ask, &mut self.sheet) {
-                    (ForgeAsk::SaveToken { .. }, Some(IntegrationsSheet::Token(sheet)))
-                        if sheet.host == host =>
-                    {
+                match self.sheet.as_mut().filter(|_| own_sheet) {
+                    Some(IntegrationsSheet::Token(sheet)) => {
                         sheet.saving = false;
                         sheet.check = TokenCheck::Invalid {
                             message: token_refusal(&failure, &host, now),
                         };
                     }
-                    (ForgeAsk::PutHost { .. }, Some(IntegrationsSheet::AddHost(sheet))) => {
-                        sheet.adding = false;
+                    Some(IntegrationsSheet::AddHost(sheet)) => {
+                        sheet.adding = None;
                         sheet.failure = Some(format!("Couldn't add {host}: {words}"));
                     }
-                    (ForgeAsk::PutHost { .. }, Some(IntegrationsSheet::PreferredUser(sheet)))
-                        if sheet.host == host =>
-                    {
+                    Some(IntegrationsSheet::PreferredUser(sheet)) => {
                         sheet.saving = false;
                         sheet.failure = Some(format!("Couldn't save: {words}"));
                     }
-                    (ForgeAsk::PutHost { .. }, Some(IntegrationsSheet::SshAliases(sheet)))
-                        if sheet.host == host =>
-                    {
+                    Some(IntegrationsSheet::SshAliases(sheet)) => {
                         sheet.saving = false;
-                        sheet.refusal = Some(AliasRefusal {
-                            index: 0,
-                            reason: format!("Couldn't save: {words}"),
-                        });
+                        sheet.failure = Some(format!("Couldn't save: {words}"));
                     }
-                    (ForgeAsk::Recheck { .. }, _) => {
+                    None => {
                         self.notice = Some(IntegrationsNotice {
-                            text: format!("Couldn't re-check {host}: {words}"),
-                            role: StatusRole::Error,
-                        });
-                    }
-                    _ => {
-                        self.notice = Some(IntegrationsNotice {
-                            text: format!("Couldn't change {host}: {words}"),
+                            text: match act {
+                                HostAct::Recheck => format!("Couldn't re-check {host}: {words}"),
+                                HostAct::Put | HostAct::SaveToken => {
+                                    format!("Couldn't change {host}: {words}")
+                                }
+                            },
                             role: StatusRole::Error,
                         });
                     }
@@ -1402,60 +1539,56 @@ impl IntegrationsSettings {
         }
     }
 
-    fn take_removal(&mut self, ask: ForgeAsk, result: Result<(), ForgeFailure>) {
-        let (host, token) = match &ask {
-            ForgeAsk::RemoveHost { host } => (host.clone(), false),
-            ForgeAsk::RemoveToken { host } => (host.clone(), true),
-            _ => return,
-        };
+    fn take_removal(&mut self, host: String, removal: Removal, result: Result<(), ForgeFailure>) {
         self.busy.remove(&host);
+        let own_sheet = removal == Removal::Token
+            && matches!(
+                &self.sheet,
+                Some(IntegrationsSheet::Token(sheet)) if sheet.host == host && sheet.removing
+            );
         match result {
             Ok(()) => {
-                if token {
-                    if let Some(IntegrationsSheet::Token(sheet)) = &self.sheet
-                        && sheet.host == host
-                    {
-                        self.sheet = None;
+                match removal {
+                    Removal::Token => {
+                        if own_sheet {
+                            self.sheet = None;
+                        }
+                        self.notice = Some(IntegrationsNotice {
+                            text: format!("Removed the saved token for {host}"),
+                            role: StatusRole::Success,
+                        });
                     }
-                    self.notice = Some(IntegrationsNotice {
-                        text: format!("Removed the saved token for {host}"),
-                        role: StatusRole::Success,
-                    });
-                } else {
-                    if self.selection == Some(IntegrationsRow::Host(host.clone())) {
-                        self.selection = None;
-                        self.in_host = false;
+                    Removal::Host => {
+                        if self.selection == Some(IntegrationsRow::Host(host.clone())) {
+                            self.selection = None;
+                            self.in_host = false;
+                        }
+                        if let Some(administration) = &mut self.administration {
+                            administration
+                                .hosts
+                                .retain(|diagnostics| diagnostics.status.host != host);
+                        }
+                        self.notice = Some(IntegrationsNotice {
+                            text: format!("Removed {host}"),
+                            role: StatusRole::Success,
+                        });
                     }
-                    if let Some(administration) = &mut self.administration {
-                        administration
-                            .hosts
-                            .retain(|diagnostics| diagnostics.status.host != host);
-                    }
-                    self.notice = Some(IntegrationsNotice {
-                        text: format!("Removed {host}"),
-                        role: StatusRole::Success,
-                    });
                 }
-                // What else the removal changed — a host `gh` still knows
-                // listed again, a sign-in falling back to `gh` — is read
-                // afresh.
+                // What else the removal changed — a sign-in falling back to
+                // `gh` — is read afresh.
                 self.read();
             }
             Err(failure) => {
                 let words = failure.words(Some(&host), self.now());
-                if let Some(IntegrationsSheet::Token(sheet)) = &mut self.sheet
-                    && token
-                    && sheet.host == host
-                {
+                if own_sheet && let Some(IntegrationsSheet::Token(sheet)) = &mut self.sheet {
                     sheet.removing = false;
                     sheet.failure = Some(format!("Couldn't remove the token: {words}"));
                     return;
                 }
                 self.notice = Some(IntegrationsNotice {
-                    text: if token {
-                        format!("Couldn't remove the token for {host}: {words}")
-                    } else {
-                        format!("Couldn't remove {host}: {words}")
+                    text: match removal {
+                        Removal::Token => format!("Couldn't remove the token for {host}: {words}"),
+                        Removal::Host => format!("Couldn't remove {host}: {words}"),
                     },
                     role: StatusRole::Error,
                 });
@@ -1555,11 +1688,9 @@ fn add_host_refusal(draft: &str, administration: Option<&ForgeAdministration>) -
 /// What a token's refusal by `host` reads as in its subview.
 fn token_refusal(failure: &ForgeFailure, host: &str, now: SessionTimestamp) -> String {
     match failure.kind {
-        Some(ForgeErrorKind::Unauthenticated) => {
-            format!(
-                "{host} didn't accept this token — check it was copied whole and hasn't expired"
-            )
-        }
+        Some(ForgeErrorKind::Unauthenticated) => format!(
+            "{host} didn't accept this token — check it was copied whole and hasn't expired"
+        ),
         Some(ForgeErrorKind::Forbidden) => {
             format!("{host} accepted this token but won't let it read your account")
         }
@@ -1579,6 +1710,7 @@ fn unread(host: &str) -> ForgeHostDiagnostics {
             rate_limited_until: None,
         },
         configured: false,
+        discovered: true,
         config: ForgeHostConfig::default(),
         auth_source: None,
         environment_variable: None,

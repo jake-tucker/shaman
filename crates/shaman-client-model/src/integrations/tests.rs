@@ -17,6 +17,9 @@ fn host(name: &str) -> ForgeHostDiagnostics {
             rate_limited_until: None,
         },
         configured: false,
+        // Shaman found it for itself, as it does github.com and a host gh
+        // is signed in to.
+        discovered: true,
         config: ForgeHostConfig::default(),
         auth_source: None,
         environment_variable: None,
@@ -37,6 +40,7 @@ fn signed_in(name: &str, login: &str, source: ForgeAuthSource) -> ForgeHostDiagn
 fn custom(name: &str) -> ForgeHostDiagnostics {
     ForgeHostDiagnostics {
         configured: true,
+        discovered: false,
         ..host(name)
     }
 }
@@ -101,9 +105,48 @@ fn focus_host(settings: &mut IntegrationsSettings, name: &str) {
 }
 
 fn answered_host(ask: ForgeAsk, diagnostics: ForgeHostDiagnostics) -> ForgeAnswer {
+    host_answer(&ask, Ok(Box::new(diagnostics)))
+}
+
+/// The answer the runtime gives `ask`, which carries no token.
+fn host_answer(
+    ask: &ForgeAsk,
+    result: Result<Box<ForgeHostDiagnostics>, ForgeFailure>,
+) -> ForgeAnswer {
+    let (host, act) = match ask {
+        ForgeAsk::Recheck { host } => (host, HostAct::Recheck),
+        ForgeAsk::PutHost { host, .. } => (host, HostAct::Put),
+        ForgeAsk::SaveToken { host, .. } => (host, HostAct::SaveToken),
+        other => panic!("{other:?} is answered with no host"),
+    };
     ForgeAnswer::Host {
-        ask,
-        result: Ok(Box::new(diagnostics)),
+        host: host.clone(),
+        act,
+        result,
+    }
+}
+
+fn check_answer(ask: &ForgeAsk, result: Result<ForgeTokenCheck, ForgeFailure>) -> ForgeAnswer {
+    let ForgeAsk::CheckToken { host, check, .. } = ask else {
+        panic!("{ask:?} checks no token");
+    };
+    ForgeAnswer::TokenChecked {
+        host: host.clone(),
+        check: *check,
+        result,
+    }
+}
+
+fn removed_answer(ask: &ForgeAsk, result: Result<(), ForgeFailure>) -> ForgeAnswer {
+    let (host, removal) = match ask {
+        ForgeAsk::RemoveHost { host } => (host, Removal::Host),
+        ForgeAsk::RemoveToken { host } => (host, Removal::Token),
+        other => panic!("{other:?} removes nothing"),
+    };
+    ForgeAnswer::Removed {
+        host: host.clone(),
+        removal,
+        result,
     }
 }
 
@@ -428,10 +471,10 @@ fn a_failed_change_is_said_in_the_pane() {
     settings.open_selected();
     settings.activate_item();
     let asked = settings.take_asks().remove(0);
-    settings.take_answer(ForgeAnswer::Host {
-        ask: asked,
-        result: Err(ForgeFailure::new(None, "the settings could not be written")),
-    });
+    settings.take_answer(host_answer(
+        &asked,
+        Err(ForgeFailure::new(None, "the settings could not be written")),
+    ));
     assert_eq!(
         settings.notice().map(|notice| notice.text.as_str()),
         Some("Couldn't change github.com: the settings could not be written")
@@ -500,16 +543,20 @@ fn the_token_subview_masks_the_token_and_checks_it_live_before_saving() {
         [ForgeAsk::CheckToken {
             host: "github.com".to_owned(),
             token: TokenText::new("ghp_secret"),
+            check: 1,
         }]
     );
     assert!(!format!("{asked:?}").contains("ghp_secret"));
-    assert_eq!(token_sheet(&settings).check, TokenCheck::Checking);
-    settings.take_answer(ForgeAnswer::TokenChecked {
-        ask: asked[0].clone(),
-        result: Ok(ForgeTokenCheck {
+    assert_eq!(
+        token_sheet(&settings).check,
+        TokenCheck::Checking { check: 1 }
+    );
+    settings.take_answer(check_answer(
+        &asked[0].clone(),
+        Ok(ForgeTokenCheck {
             login: "octocat".to_owned(),
         }),
-    });
+    ));
     let sheet = token_sheet(&settings);
     assert_eq!(
         sheet.check,
@@ -562,12 +609,12 @@ fn typing_over_a_checked_token_checks_again_and_a_stale_check_is_ignored() {
     let first = settings.take_asks().remove(0);
     settings.insert("x");
     assert_eq!(token_sheet(&settings).check, TokenCheck::Unchecked);
-    settings.take_answer(ForgeAnswer::TokenChecked {
-        ask: first,
-        result: Ok(ForgeTokenCheck {
+    settings.take_answer(check_answer(
+        &first,
+        Ok(ForgeTokenCheck {
             login: "octocat".to_owned(),
         }),
-    });
+    ));
     assert_eq!(
         token_sheet(&settings).check,
         TokenCheck::Unchecked,
@@ -586,13 +633,13 @@ fn a_refused_token_says_so_plainly_and_is_never_saved() {
     settings.insert("ghp_revoked");
     settings.submit();
     let asked = settings.take_asks().remove(0);
-    settings.take_answer(ForgeAnswer::TokenChecked {
-        ask: asked,
-        result: Err(ForgeFailure::new(
+    settings.take_answer(check_answer(
+        &asked,
+        Err(ForgeFailure::new(
             Some(ForgeErrorKind::Unauthenticated),
             "Bad credentials",
         )),
-    });
+    ));
     assert_eq!(
         token_sheet(&settings).check,
         TokenCheck::Invalid {
@@ -640,10 +687,7 @@ fn a_saved_token_is_removed_from_the_subview_once_confirmed() {
         }]
     );
     assert!(token_sheet(&settings).removing);
-    settings.take_answer(ForgeAnswer::Removed {
-        ask: asked[0].clone(),
-        result: Ok(()),
-    });
+    settings.take_answer(removed_answer(&asked[0].clone(), Ok(())));
     assert_eq!(settings.sheet(), None);
     assert_eq!(
         settings.notice().map(|notice| notice.text.as_str()),
@@ -754,13 +798,13 @@ fn a_host_the_server_refuses_to_add_says_why() {
     settings.insert("corp.example");
     settings.submit();
     let asked = settings.take_asks().remove(0);
-    settings.take_answer(ForgeAnswer::Host {
-        ask: asked,
-        result: Err(ForgeFailure::new(None, "the settings could not be written")),
-    });
+    settings.take_answer(host_answer(
+        &asked,
+        Err(ForgeFailure::new(None, "the settings could not be written")),
+    ));
     match settings.sheet() {
         Some(IntegrationsSheet::AddHost(sheet)) => {
-            assert!(!sheet.adding);
+            assert_eq!(sheet.adding, None);
             assert_eq!(
                 sheet.failure.as_deref(),
                 Some("Couldn't add corp.example: the settings could not be written")
@@ -806,10 +850,7 @@ fn removing_a_custom_host_asks_twice_more_before_it_is_done() {
         }]
     );
     assert_eq!(settings.items()[5].value.as_deref(), Some("Removing…"));
-    settings.take_answer(ForgeAnswer::Removed {
-        ask: asked[0].clone(),
-        result: Ok(()),
-    });
+    settings.take_answer(removed_answer(&asked[0].clone(), Ok(())));
     assert_eq!(names(&settings)[1..], ["github.com", "+ Add GitHub host…"]);
     assert_eq!(
         settings.selection(),
@@ -948,20 +989,15 @@ fn ssh_aliases_are_judged_entry_by_entry_and_saved_whole() {
             },
         }]
     );
-    settings.take_answer(ForgeAnswer::Host {
-        ask: asked[0].clone(),
-        result: Err(ForgeFailure::new(None, "refused")),
-    });
+    settings.take_answer(host_answer(
+        &asked[0].clone(),
+        Err(ForgeFailure::new(None, "refused")),
+    ));
     match settings.sheet() {
         Some(IntegrationsSheet::SshAliases(sheet)) => {
             assert!(!sheet.saving);
-            assert_eq!(
-                sheet
-                    .refusal
-                    .as_ref()
-                    .map(|refusal| refusal.reason.as_str()),
-                Some("Couldn't save: refused")
-            );
+            assert_eq!(sheet.refusal, None, "no entry was refused");
+            assert_eq!(sheet.failure.as_deref(), Some("Couldn't save: refused"));
         }
         other => panic!("{other:?}"),
     }
@@ -1078,10 +1114,7 @@ fn a_rate_limited_failure_is_worded_with_its_countdown() {
     settings.item_next();
     settings.activate_item();
     let asked = settings.take_asks().remove(0);
-    settings.take_answer(ForgeAnswer::Host {
-        ask: asked,
-        result: Err(failure),
-    });
+    settings.take_answer(host_answer(&asked, Err(failure)));
     assert_eq!(
         settings.notice().map(|notice| notice.text.as_str()),
         Some("Couldn't re-check github.com: GitHub rate limit reached — resuming in 3m")
@@ -1132,4 +1165,165 @@ fn the_tab_s_words_are_sentence_case() {
             assert!(!text.contains(term), "{term:?} in {text:?}");
         }
     }
+}
+
+#[test]
+fn nothing_a_host_is_configured_by_changes_before_the_server_says_how_it_is() {
+    // Ahead of any answer, and after a failed read, github.com is listed
+    // with nothing read of it: toggling it would put a default
+    // configuration over the one the Server keeps.
+    let mut settings = IntegrationsSettings::default();
+    settings.arrive();
+    settings.take_asks();
+    settings.take_answer(ForgeAnswer::Administration(Err(ForgeFailure::new(
+        None,
+        "unreachable",
+    ))));
+    let github = reading(&settings, "github.com");
+    assert!(!github.read);
+    assert!(!github.custom);
+    settings.open_selected();
+    let items = settings
+        .items()
+        .into_iter()
+        .map(|item| item.item)
+        .collect::<Vec<_>>();
+    assert_eq!(items, [HostItem::Recheck, HostItem::Token]);
+    settings.toggle_enabled("github.com");
+    assert!(!settings.focus_item(HostItem::Enabled));
+    assert!(!settings.focus_item(HostItem::PreferredUser));
+    assert!(!settings.focus_item(HostItem::SshAliases));
+    assert!(settings.take_asks().is_empty(), "no configuration is put");
+
+    // A re-check reads it without writing anything.
+    settings.recheck("github.com");
+    assert_eq!(
+        settings.take_asks(),
+        [ForgeAsk::Recheck {
+            host: "github.com".to_owned()
+        }]
+    );
+}
+
+#[test]
+fn only_the_answer_to_the_host_being_added_closes_its_subview() {
+    let mut settings = read(vec![host("github.com"), custom("ghe.example.com")]);
+    settings.toggle_enabled("ghe.example.com");
+    let toggled = settings.take_asks().remove(0);
+    settings.select(IntegrationsRow::AddHost);
+    settings.open_selected();
+    settings.insert("corp.example");
+    settings.submit();
+    let added = settings.take_asks().remove(0);
+
+    let mut off = custom("ghe.example.com");
+    off.status.enabled = false;
+    settings.take_answer(answered_host(toggled, off));
+    assert!(
+        matches!(settings.sheet(), Some(IntegrationsSheet::AddHost(_))),
+        "the toggle's answer is not the addition's"
+    );
+    assert_eq!(settings.notice(), None);
+    assert_eq!(
+        reading(&settings, "ghe.example.com").standing,
+        HostStanding::Off
+    );
+
+    settings.take_answer(answered_host(added, custom("corp.example")));
+    assert_eq!(settings.sheet(), None);
+    assert_eq!(
+        settings.notice().map(|notice| notice.text.as_str()),
+        Some("Added corp.example")
+    );
+}
+
+#[test]
+fn a_host_gone_before_its_edit_is_saved_leaves_nothing_saving() {
+    let mut settings = read(vec![host("github.com"), custom("ghe.example.com")]);
+    focus_host(&mut settings, "ghe.example.com");
+    settings.focus_item(HostItem::PreferredUser);
+    settings.activate_item();
+    settings.take_answer(ForgeAnswer::Administration(Ok(Box::new(administration(
+        vec![host("github.com")],
+    )))));
+    settings.insert("corp");
+    settings.submit();
+    assert!(settings.take_asks().is_empty());
+    match settings.sheet() {
+        Some(IntegrationsSheet::PreferredUser(sheet)) => assert!(!sheet.saving),
+        other => panic!("{other:?}"),
+    }
+
+    let mut settings = read(vec![host("github.com"), custom("ghe.example.com")]);
+    focus_host(&mut settings, "ghe.example.com");
+    settings.focus_item(HostItem::SshAliases);
+    settings.activate_item();
+    settings.take_answer(ForgeAnswer::Administration(Ok(Box::new(administration(
+        vec![host("github.com")],
+    )))));
+    assert_eq!(settings.save_ssh_aliases(&["corp".to_owned()]), Ok(()));
+    assert!(settings.take_asks().is_empty());
+    match settings.sheet() {
+        Some(IntegrationsSheet::SshAliases(sheet)) => assert!(!sheet.saving),
+        other => panic!("{other:?}"),
+    }
+}
+
+#[test]
+fn a_host_shaman_finds_for_itself_is_never_removed_however_configured() {
+    let mut found = signed_in("acme.ghe.com", "me", ForgeAuthSource::GhCli);
+    found.configured = true;
+    found.config.preferred_user = Some("me".to_owned());
+    let mut settings = read(vec![host("github.com"), found]);
+    focus_host(&mut settings, "acme.ghe.com");
+    assert!(!reading(&settings, "acme.ghe.com").custom);
+    assert!(!settings.focus_item(HostItem::RemoveHost));
+    for _ in 0..3 {
+        settings.remove_host("acme.ghe.com");
+    }
+    assert!(settings.take_asks().is_empty());
+}
+
+#[test]
+fn a_rate_limit_counts_down_as_the_model_is_told_the_time() {
+    let start = 1_000_000;
+    let mut limited = signed_in("github.com", "octocat", ForgeAuthSource::GhCli);
+    limited.problem = Some(ForgeErrorKind::RateLimited {
+        retry_at: Some(SessionTimestamp(start + 4 * 60_000)),
+        secondary: false,
+    });
+    let mut settings = read(vec![limited]);
+    settings.tick(SessionTimestamp(start));
+    assert!(settings.counts_down());
+    assert_eq!(
+        reading(&settings, "github.com").problem.as_deref(),
+        Some("GitHub rate limit reached — resuming in 4m")
+    );
+    settings.tick(SessionTimestamp(start + 3 * 60_000));
+    assert_eq!(
+        reading(&settings, "github.com").problem.as_deref(),
+        Some("GitHub rate limit reached — resuming in 1m")
+    );
+    settings.tick(SessionTimestamp(start + 5 * 60_000));
+    assert!(!settings.counts_down(), "nothing is left to count down");
+    assert!(!read(vec![host("github.com")]).counts_down());
+}
+
+#[test]
+fn no_answer_carries_a_token() {
+    let mut settings = read(vec![host("github.com")]);
+    settings.open_selected();
+    settings.focus_item(HostItem::Token);
+    settings.activate_item();
+    settings.insert("ghp_never_echoed");
+    settings.submit();
+    let asked = settings.take_asks().remove(0);
+    let answer = check_answer(
+        &asked,
+        Ok(ForgeTokenCheck {
+            login: "octocat".to_owned(),
+        }),
+    );
+    assert!(!format!("{answer:?}").contains("ghp_never_echoed"));
+    assert!(!format!("{asked:?}").contains("ghp_never_echoed"));
 }

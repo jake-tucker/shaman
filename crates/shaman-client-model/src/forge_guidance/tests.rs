@@ -84,15 +84,71 @@ fn a_remote_not_signed_in_is_named_and_fixed_there_never_here() {
     );
     assert_eq!(guidance.alternative, None);
 
+    // A sign-in GitHub refused there is fixed the same way, and said so.
     let guidance = ForgeErrorKind::Unauthenticated.guidance(&studio(None));
-    assert!(
-        guidance
-            .message
-            .ends_with("— sign in with gh or add a token in studio's settings"),
-        "{}",
-        guidance.message
+    assert_eq!(
+        guidance.message,
+        "GitHub isn't signed in on studio — sign in with gh or add a token in studio's settings"
     );
     assert_eq!(guidance.action, None);
+}
+
+#[test]
+fn a_read_only_issue_is_badged_and_explained_without_offering_a_change() {
+    let guarded = MutationGuard::ReadOnly;
+    assert_eq!(
+        guarded.badge(),
+        Some("Read-only · outside local workspaces")
+    );
+    let guidance = guarded.guidance(&local(None));
+    assert_eq!(
+        guidance.message,
+        "This issue is outside your local workspaces, so it can be read here but not changed"
+    );
+    assert_eq!(guidance.presentation, GuidancePresentation::Badge);
+    assert_eq!(guidance.role, StatusRole::Info);
+    assert_eq!(guidance.action, None);
+}
+
+#[test]
+fn a_refused_change_is_said_inline_where_it_was_made() {
+    for (guard, here, there) in [
+        (
+            MutationGuard::SilentWriteRejected,
+            "GitHub didn't make the change — the account signed in on this machine may not change this",
+            "GitHub at ghe.example.com didn't make the change — the account signed in on studio may not change this",
+        ),
+        (
+            MutationGuard::ReopenRequired,
+            "Reopen the issue before changing this",
+            "Reopen the issue before changing this",
+        ),
+        (
+            MutationGuard::UnsupportedRichTextEdit,
+            "This has formatting that can't be edited here without losing it — edit it on GitHub instead",
+            "This has formatting that can't be edited here without losing it — edit it on GitHub at ghe.example.com instead",
+        ),
+        (
+            MutationGuard::AmbiguousTransition,
+            "More than one status matches — choose which one to move it to",
+            "More than one status matches — choose which one to move it to",
+        ),
+    ] {
+        let guidance = guard.guidance(&local(Some("github.com")));
+        assert_eq!(guidance.message, here, "{guard:?}");
+        assert_eq!(
+            guidance.presentation,
+            GuidancePresentation::Inline,
+            "{guard:?}"
+        );
+        assert_eq!(guidance.action, None, "{guard:?}");
+        assert_eq!(guard.badge(), None, "{guard:?}");
+        assert_eq!(
+            guard.guidance(&studio(Some("ghe.example.com"))).message,
+            there,
+            "{guard:?}"
+        );
+    }
 }
 
 #[test]
@@ -232,7 +288,18 @@ fn guidance_is_plain_sentence_case_english() {
         ForgeErrorKind::UpstreamUnavailable,
         ForgeErrorKind::Unknown,
     ];
-    for kind in kinds {
+    let guards = [
+        MutationGuard::ReadOnly,
+        MutationGuard::SilentWriteRejected,
+        MutationGuard::ReopenRequired,
+        MutationGuard::UnsupportedRichTextEdit,
+        MutationGuard::AmbiguousTransition,
+    ];
+    let errors = kinds
+        .iter()
+        .map(|kind| kind as &dyn ErrorGuidance)
+        .chain(guards.iter().map(|guard| guard as &dyn ErrorGuidance));
+    for kind in errors {
         for context in [local(Some("github.com")), studio(Some("ghe.example.com"))] {
             let guidance = kind.guidance(&context);
             let words = [

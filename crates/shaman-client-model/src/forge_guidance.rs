@@ -25,8 +25,8 @@ pub const OPEN_INTEGRATIONS_SETTINGS: &str = "Open Integrations settings";
 /// What tells the reader their own data is shown while a Forge pauses.
 pub const SHOWING_CACHED_DATA: &str = "Showing cached data";
 
-/// What marks an issue read from outside every local Workspace, which may be
-/// read and not changed.
+/// What badges an issue read from outside every local Workspace, which may
+/// be read and not changed.
 pub const READ_ONLY_OUTSIDE_WORKSPACES: &str = "Read-only · outside local workspaces";
 
 /// The Forge Host every GitHub user has, which needs no configuring.
@@ -130,6 +130,12 @@ pub enum GuidancePresentation {
     Blocking,
     /// As a strip above what is still shown, which stays readable.
     Strip,
+    /// Within the control or form the reader was using, which stays as
+    /// they left it.
+    Inline,
+    /// As a quiet badge beside what it is of, whose controls that would
+    /// change it are withheld.
+    Badge,
 }
 
 /// What a reader is told of an error.
@@ -200,8 +206,12 @@ impl ErrorGuidance for ForgeErrorKind {
                         alternative: Some(gh_auth_login(context.host)),
                         ..Guidance::blocking(said, StatusRole::Warning)
                     },
+                    // Whether a Remote has no sign-in or one GitHub refused,
+                    // its reader fixes it the same way, on the Remote.
                     ForgeOwner::Remote(remote) => Guidance::blocking(
-                        format!("{said} — sign in with gh or add a token in {remote}'s settings"),
+                        format!(
+                            "{forge} isn't signed in {on} — sign in with gh or add a token in {remote}'s settings"
+                        ),
                         StatusRole::Warning,
                     ),
                 }
@@ -276,6 +286,81 @@ impl ErrorGuidance for ForgeErrorKind {
                 StatusRole::Error,
             )
             .over_cache(context.cached),
+        }
+    }
+}
+
+/// Why a change to something on a Forge was refused or cannot be made from
+/// here, whatever surface it was made from: an issue tracker's own error
+/// kinds name these through [`ErrorGuidance`], so every Client words them
+/// alike.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum MutationGuard {
+    /// The issue is outside every local Workspace: it may be read, and not
+    /// changed from here.
+    ReadOnly,
+    /// The Forge answered as though it made the change, and did not: the
+    /// account may not change what was asked.
+    SilentWriteRejected,
+    /// The change needs the issue open, and it is closed.
+    ReopenRequired,
+    /// What is being edited holds formatting this Client cannot edit
+    /// without losing it.
+    UnsupportedRichTextEdit,
+    /// More than one status the change could move to matches what was
+    /// asked.
+    AmbiguousTransition,
+}
+
+impl MutationGuard {
+    /// The badge a surface shows while the guard holds, where it shows one.
+    pub const fn badge(self) -> Option<&'static str> {
+        match self {
+            Self::ReadOnly => Some(READ_ONLY_OUTSIDE_WORKSPACES),
+            _ => None,
+        }
+    }
+}
+
+impl ErrorGuidance for MutationGuard {
+    fn guidance(&self, context: &GuidanceContext<'_>) -> Guidance {
+        let forge = context.forge();
+        let (message, role, presentation) = match self {
+            Self::ReadOnly => (
+                "This issue is outside your local workspaces, so it can be read here but not changed"
+                    .to_owned(),
+                StatusRole::Info,
+                GuidancePresentation::Badge,
+            ),
+            Self::SilentWriteRejected => (
+                format!(
+                    "{forge} didn't make the change — the account signed in {} may not change this",
+                    context.owner.on()
+                ),
+                StatusRole::Error,
+                GuidancePresentation::Inline,
+            ),
+            Self::ReopenRequired => (
+                "Reopen the issue before changing this".to_owned(),
+                StatusRole::Warning,
+                GuidancePresentation::Inline,
+            ),
+            Self::UnsupportedRichTextEdit => (
+                format!(
+                    "This has formatting that can't be edited here without losing it — edit it on {forge} instead"
+                ),
+                StatusRole::Warning,
+                GuidancePresentation::Inline,
+            ),
+            Self::AmbiguousTransition => (
+                "More than one status matches — choose which one to move it to".to_owned(),
+                StatusRole::Warning,
+                GuidancePresentation::Inline,
+            ),
+        };
+        Guidance {
+            presentation,
+            ..Guidance::blocking(message, role)
         }
     }
 }
