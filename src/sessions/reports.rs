@@ -10,7 +10,7 @@
 //! orchestration hands it to that Agent's Provider: at once — steering a Turn
 //! at work, or waking an idle Agent into a Continuation — or at the head of
 //! the Session's next Turn when no Provider process is running to take it.
-//! Shaman never relaunches a Provider to deliver one, but for the note below. A
+//! Shaman never relaunches a Provider to deliver one, but for the two below. A
 //! Report its Provider takes has its Agent working again, so a Session the
 //! user had set aside is brought back once one is delivered — never while one
 //! only waits.
@@ -22,15 +22,21 @@
 //! beside it. It wakes nothing but the Agent that asked for the Move of its own
 //! Session and ended its Turn for it (ADR 0059): that Agent is owed a
 //! Continuation whose input the note is, and since the Move ended whatever
-//! Provider connection could have taken it, this is the one Report Shaman starts
+//! Provider connection could have taken it, this is a Report Shaman starts
 //! a Provider to deliver.
 //!
 //! What a Session started from issues tells its Agent of them (ADR-0110) is
 //! stored with the Session and owed as the note is, heads its first Turn after
 //! any such note, and wakes nothing.
 //!
-//! Nothing here reaches a Transcript: a Report stands in none, and a Move
-//! is recorded by its own Activity.
+//! What the Watches of a Session's pull requests found (ADR-0111) is stored
+//! with them, and owed until a Provider takes it. The Server runs those
+//! Watches whatever Provider runs, so this is the other Report Shaman starts a
+//! Provider to deliver.
+//!
+//! Nothing here reaches a Transcript but what such a Watch told, as a Watch
+//! Outcome: a Report stands in none, and a Move is recorded by its own
+//! Activity.
 
 use anyhow::anyhow;
 use tokio::sync::mpsc;
@@ -38,7 +44,11 @@ use tokio::sync::mpsc;
 use crate::protocol::{AgentIdentity, SessionChange, SessionId, Turn, TurnId};
 use crate::provider::{MoveNote, Report};
 
-use super::{SessionRecord, SessionStore, SessionStoreState, projection::active_turn_id};
+use super::{
+    SessionRecord, SessionStore, SessionStoreState, projection::active_turn_id,
+    pull_request_watches::watch_outcomes,
+};
+use crate::storage::StorageSink;
 
 impl SessionStore {
     /// Asks to hear, by the Session it is for, of every Report that
@@ -56,13 +66,17 @@ impl SessionStore {
     /// Provider input about to carry them: the head of a Turn beginning, or a
     /// steer of the Turn at work.
     pub(crate) fn take_held_reports(&self, session_id: SessionId) -> Vec<Report> {
-        self.state
+        let mut state = self
+            .state
             .lock()
-            .expect("Session store lock is not poisoned")
+            .expect("Session store lock is not poisoned");
+        let mut reports = state
             .sessions
             .get_mut(&session_id)
-            .map(|record| record.held_reports.drain(..).collect())
-            .unwrap_or_default()
+            .map(|record| record.held_reports.drain(..).collect::<Vec<_>>())
+            .unwrap_or_default();
+        reports.extend(state.take_watch_report(&self.storage, session_id));
+        reports
     }
 
     /// Takes what the head of `session_id`'s next Turn carries ahead of its
@@ -78,11 +92,29 @@ impl SessionStore {
             .lock()
             .expect("Session store lock is not poisoned");
         state.take_move_continuation(session_id);
-        state
+        let reports = state.take_turn_head(&self.storage, session_id);
+        let turn_id = state
             .sessions
-            .get_mut(&session_id)
-            .map(SessionRecord::take_turn_head)
-            .unwrap_or_default()
+            .get(&session_id)
+            .and_then(|record| active_turn_id(&record.snapshot).ok().flatten());
+        if let Some(turn_id) = turn_id {
+            state.record_watch_outcomes(&self.storage, session_id, turn_id, &reports);
+        }
+        reports
+    }
+
+    /// Records in `turn_id` of `session_id`, which `reports` just steered,
+    /// what of them Watches of pull requests told.
+    pub(crate) fn watches_steered(
+        &self,
+        session_id: SessionId,
+        turn_id: TurnId,
+        reports: &[Report],
+    ) {
+        self.state
+            .lock()
+            .expect("Session store lock is not poisoned")
+            .record_watch_outcomes(&self.storage, session_id, turn_id, reports);
     }
 
     /// Puts `reports` — taken for input its Provider never took — back where
@@ -95,14 +127,17 @@ impl SessionStore {
             .state
             .lock()
             .expect("Session store lock is not poisoned");
-        let Some(record) = state.sessions.get_mut(&session_id) else {
-            return;
-        };
         for report in reports.into_iter().rev() {
+            let Some(record) = state.sessions.get_mut(&session_id) else {
+                return;
+            };
             match report {
                 Report::Move(note) => record.owe_move_note(note.from),
                 Report::IssueContext(context) => record.owe_issue_context(context),
                 Report::PullRequest(context) => record.owe_pull_request_context(context),
+                Report::PullRequestWatch(report) => {
+                    state.owe_watch_report_again(&self.storage, session_id, report);
+                }
                 report => record.held_reports.push_front(report),
             }
         }
@@ -156,7 +191,7 @@ impl SessionStore {
             .sessions
             .get(&session_id)
             .ok_or_else(|| anyhow!("Session does not exist on this server instance"))?;
-        let nothing_waits = record.held_reports.is_empty();
+        let nothing_waits = record.held_reports.is_empty() && !record.owes_watch_updates();
         let note_owed = record.moved_from.is_some();
         if active_turn_id(&record.snapshot)?.is_some() {
             return Ok(ReportContinuation::TurnOpen);
@@ -177,11 +212,8 @@ impl SessionStore {
             session_id,
             vec![SessionChange::TurnAdded { turn }],
         )?;
-        let mut reports = state
-            .sessions
-            .get_mut(&session_id)
-            .map(SessionRecord::take_turn_head)
-            .unwrap_or_default();
+        let mut reports = state.take_turn_head(&self.storage, session_id);
+        state.record_watch_outcomes(&self.storage, session_id, turn_id, &reports);
         if continues && let Some(Report::Move(note)) = reports.first_mut() {
             note.continues = true;
         }
@@ -265,6 +297,35 @@ impl SessionRecord {
 }
 
 impl SessionStoreState {
+    /// Takes the head of `session_id`'s next Turn: what its record has for it
+    /// and then what the Watches of its pull requests found.
+    fn take_turn_head(&mut self, storage: &StorageSink, session_id: SessionId) -> Vec<Report> {
+        let mut reports = self
+            .sessions
+            .get_mut(&session_id)
+            .map(SessionRecord::take_turn_head)
+            .unwrap_or_default();
+        reports.extend(self.take_watch_report(storage, session_id));
+        reports
+    }
+
+    /// Records in `turn_id` what of `reports` Watches of pull requests told,
+    /// so whoever reads the Turn meets what it was woken for first.
+    fn record_watch_outcomes(
+        &mut self,
+        storage: &StorageSink,
+        session_id: SessionId,
+        turn_id: TurnId,
+        reports: &[Report],
+    ) {
+        let outcomes = watch_outcomes(turn_id, reports);
+        if !outcomes.is_empty()
+            && let Err(error) = self.commit(storage, session_id, outcomes)
+        {
+            tracing::warn!(%session_id, "a Watch Outcome could not be recorded: {error:#}");
+        }
+    }
+
     /// Holds `report` for `recipient`'s Agent and says so to whoever asked to
     /// hear. Held, the Report leaves a Session the user set aside where it
     /// stands: nothing is working on it until a Provider takes it (see

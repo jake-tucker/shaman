@@ -16,7 +16,7 @@ use crate::protocol::{
 };
 
 /// What a pull request's every read selects of it.
-const PULL_REQUEST_FIELDS: &str = "number url title body state isDraft headRefName baseRefName \
+pub(super) const PULL_REQUEST_FIELDS: &str = "number url title body state isDraft headRefName baseRefName \
      headRefOid additions deletions changedFiles updatedAt mergeable reviewDecision \
      isCrossRepository maintainerCanModify author { login } headRepository { nameWithOwner } \
      headRepositoryOwner { login } commits(last: 1) { nodes { commit { statusCheckRollup { \
@@ -46,7 +46,7 @@ pub struct PullRequestDetail {
 
 /// `text`, an RFC 3339 moment as GitHub writes one, in milliseconds since
 /// the Unix epoch.
-fn moment(text: &str) -> Option<SessionTimestamp> {
+pub(super) fn moment(text: &str) -> Option<SessionTimestamp> {
     let parsed =
         time::OffsetDateTime::parse(text, &time::format_description::well_known::Rfc3339).ok()?;
     u64::try_from(parsed.unix_timestamp_nanos() / 1_000_000)
@@ -175,7 +175,7 @@ pub(crate) fn detail_of(
 }
 
 /// `owner/name` split in two, where it is.
-fn owner_and_name(repository: &str) -> Result<(&str, &str), ForgeError> {
+pub(super) fn owner_and_name(repository: &str) -> Result<(&str, &str), ForgeError> {
     repository.split_once('/').ok_or_else(|| {
         ForgeError::new(
             ForgeErrorKind::NotFound,

@@ -39,13 +39,15 @@ use crate::{
         CheckoutRevision, ExecutionDirectory, ForgeErrorKind, ForgeKind, GIT_BRANCH_PR_STATUS_PATH,
         GIT_CHECKOUT_PR_PATH, GIT_RESOLVE_PR_PATH, GIT_WORKING_TREE_STATUS_PATH,
         LinkPullRequestRequest, PULL_REQUEST_LINKED_SESSIONS_PATH, PULL_REQUEST_STATUSES_PATH,
-        PullRequestCheckout, PullRequestCheckoutMode, PullRequestLinkSource,
-        PullRequestLinkedSessions, PullRequestLinkedSessionsAnswer,
+        PullRequestCheckout, PullRequestCheckoutMode, PullRequestChecksState,
+        PullRequestLinkSource, PullRequestLinkedSessions, PullRequestLinkedSessionsAnswer,
         PullRequestLinkedSessionsRequest, PullRequestRef, PullRequestState, PullRequestStatus,
-        PullRequestStatuses, PullRequestStatusesRequest, Repository, RepositoryId,
-        ResolvePullRequestRequest, ResolvedPullRequest, SessionErrorCode, SessionId,
-        SessionPullRequestLink, SessionPullRequestLinks, UnlinkPullRequestRequest,
-        WorkingTreeStatus, WorkingTreeStatusRequest,
+        PullRequestStatuses, PullRequestStatusesRequest, PullRequestWatchUntil, Repository,
+        RepositoryId, ResolvePullRequestRequest, ResolvedPullRequest,
+        SESSION_PULL_REQUEST_WATCH_PATH, SessionErrorCode, SessionId, SessionPullRequestLink,
+        SessionPullRequestLinks, UnlinkPullRequestRequest, UnwatchPullRequestRequest,
+        WatchPullRequestAnswer, WatchPullRequestRequest, WorkingTreeStatus,
+        WorkingTreeStatusRequest,
     },
     sessions::{CheckoutMove, HoldsNoLinks, PullRequestLinkError, SessionStore},
     source_control::{
@@ -74,6 +76,8 @@ pub(super) fn session_routes() -> crate::route_table::Routes<AppState> {
             "/v1/sessions/{session_id}/pull-requests",
             unlink_pull_request,
         )
+        .put(SESSION_PULL_REQUEST_WATCH_PATH, watch_pull_request)
+        .delete(SESSION_PULL_REQUEST_WATCH_PATH, unwatch_pull_request)
 }
 
 /// A remote of a Repository naming a repository on a Forge Host.
@@ -144,6 +148,18 @@ impl From<PullRequestCheckoutRefusal> for Failure {
             PullRequestCheckoutRefusal::Working => Self::Working(refusal.to_string()),
             refusal => Self::Refused(refusal.to_string()),
         }
+    }
+}
+
+/// Why a Session was not made to watch a pull request.
+enum WatchRefusal {
+    Link(PullRequestLinkError),
+    Forge(ForgeError),
+}
+
+impl From<PullRequestLinkError> for WatchRefusal {
+    fn from(error: PullRequestLinkError) -> Self {
+        Self::Link(error)
     }
 }
 
@@ -603,6 +619,7 @@ impl PullRequests {
                 source: PullRequestLinkSource::Checkout,
                 linked_at: now,
                 snapshot: Some(detail.snapshot.clone()),
+                watch: None,
             },
             suggested_prompt: format!(
                 "Work on PR #{}: {}",
@@ -852,6 +869,91 @@ impl PullRequests {
         PullRequestStatuses { statuses }
     }
 
+    /// Has `session_id` watch the pull request `request` names, linking it
+    /// first where it is not. One not watched yet is read first, so that one
+    /// which has ended already is answered as such, with nothing watched or
+    /// linked, and so that checks running now are told of however soon they
+    /// finish; a host that cannot say just now keeps no Watch from starting.
+    async fn watch(
+        &self,
+        session_id: SessionId,
+        request: WatchPullRequestRequest,
+    ) -> Result<WatchPullRequestAnswer, WatchRefusal> {
+        let pull_request = request
+            .pull_request
+            .normalized()
+            .ok_or(PullRequestLinkError::InvalidPullRequest)?;
+        let links = self
+            .sessions
+            .pull_request_links(session_id)
+            .map_err(WatchRefusal::Link)?;
+        let held = links
+            .iter()
+            .find(|link| link.pull_request.same_as(&pull_request));
+        let mut link = SessionPullRequestLink {
+            url: Some(pull_request.page()),
+            pull_request: pull_request.clone(),
+            source: PullRequestLinkSource::Manual,
+            linked_at: crate::protocol::SessionTimestamp(0),
+            snapshot: None,
+            watch: None,
+        };
+        let mut checks = held
+            .and_then(|link| link.snapshot.as_ref())
+            .map(|snapshot| snapshot.checks_state);
+        if held.is_none_or(|link| link.watch.is_none()) {
+            let read = self
+                .forge
+                .refresh_pull_request(
+                    &pull_request,
+                    Priority::Interactive,
+                    BatchPolicy::INTERACTIVE,
+                )
+                .await;
+            match read {
+                Ok(read) => {
+                    let detail = read.into_value();
+                    self.sessions.record_pull_request_snapshot(
+                        &pull_request,
+                        Some(&detail.url),
+                        &detail.snapshot,
+                    );
+                    let state = detail.snapshot.state;
+                    if matches!(state, PullRequestState::Merged | PullRequestState::Closed) {
+                        return Ok(WatchPullRequestAnswer {
+                            linked_pull_requests: self
+                                .sessions
+                                .pull_request_links(session_id)
+                                .map_err(WatchRefusal::Link)?,
+                            already_ended_state: Some(state),
+                        });
+                    }
+                    checks = Some(detail.snapshot.checks_state);
+                    link.url = Some(detail.url);
+                    link.snapshot = Some(detail.snapshot);
+                }
+                Err(error) => match error.kind {
+                    ForgeErrorKind::RateLimited { .. }
+                    | ForgeErrorKind::UpstreamUnavailable
+                    | ForgeErrorKind::Unknown => {
+                        tracing::info!("a pull request is watched unread: {error}");
+                    }
+                    _ => return Err(WatchRefusal::Forge(error)),
+                },
+            }
+        }
+        let linked_pull_requests = self.sessions.watch_pull_request(
+            session_id,
+            link,
+            request.until,
+            checks == Some(PullRequestChecksState::Pending),
+        )?;
+        Ok(WatchPullRequestAnswer {
+            linked_pull_requests,
+            already_ended_state: None,
+        })
+    }
+
     /// Reads what each of `links` names behind whoever linked it, and keeps
     /// it on every Session linking it.
     fn read_linked_behind(&self, links: &[SessionPullRequestLink]) {
@@ -1050,6 +1152,7 @@ async fn link_pull_request(
         source: request.source,
         linked_at: crate::protocol::SessionTimestamp(0),
         snapshot: None,
+        watch: None,
     };
     match state.sessions.link_pull_request(session_id, link) {
         Ok(linked_pull_requests) => {
@@ -1083,6 +1186,63 @@ async fn unlink_pull_request(
     match state
         .sessions
         .unlink_pull_request(session_id, &request.pull_request)
+    {
+        Ok(linked_pull_requests) => Json(SessionPullRequestLinks {
+            linked_pull_requests,
+        })
+        .into_response(),
+        Err(error) => link_refusal(error),
+    }
+}
+
+async fn watch_pull_request(
+    State(state): State<AppState>,
+    AxumPath(session_id): AxumPath<SessionId>,
+    request: Request,
+) -> Response {
+    let request = match decode_session_command::<WatchPullRequestRequest>(
+        &state,
+        request,
+        "pull request watch",
+    )
+    .await
+    {
+        Ok(request) => request,
+        Err(response) => return response,
+    };
+    if request.until == Some(PullRequestWatchUntil::Unknown) {
+        return session_error_response(
+            StatusCode::BAD_REQUEST,
+            SessionErrorCode::InvalidCommand,
+            "a pull request is watched until its checks finish or until it is merged: checks or \
+             merged",
+        );
+    }
+    match state.pull_requests.watch(session_id, request).await {
+        Ok(answer) => Json(answer).into_response(),
+        Err(WatchRefusal::Link(error)) => link_refusal(error),
+        Err(WatchRefusal::Forge(error)) => forge_error_response(&state, &error),
+    }
+}
+
+async fn unwatch_pull_request(
+    State(state): State<AppState>,
+    AxumPath(session_id): AxumPath<SessionId>,
+    request: Request,
+) -> Response {
+    let request = match decode_session_command::<UnwatchPullRequestRequest>(
+        &state,
+        request,
+        "pull request unwatch",
+    )
+    .await
+    {
+        Ok(request) => request,
+        Err(response) => return response,
+    };
+    match state
+        .sessions
+        .unwatch_pull_request(session_id, &request.pull_request)
     {
         Ok(linked_pull_requests) => Json(SessionPullRequestLinks {
             linked_pull_requests,

@@ -12,7 +12,11 @@ use std::collections::HashMap;
 
 use diesel::prelude::*;
 
-use super::{StorageError, StorageRepository, connect, stamp_column};
+use super::{
+    StorageError, StorageRepository, StoredPullRequestWatch, connect,
+    pull_request_watch_table::{PullRequestWatchRow, write_watches},
+    stamp_column,
+};
 use crate::protocol::{
     ForgeKind, PullRequestLinkSource, PullRequestRef, PullRequestSnapshot, SessionId,
     SessionPullRequestLink, SessionTimestamp,
@@ -50,7 +54,7 @@ pub(super) struct PullRequestLinkRow {
 }
 
 /// The word `value` — one of the protocol's kinds — is spelled as.
-fn word<T: serde::Serialize>(value: &T) -> String {
+pub(super) fn word<T: serde::Serialize>(value: &T) -> String {
     serde_json::to_value(value)
         .ok()
         .and_then(|value| value.as_str().map(str::to_owned))
@@ -59,8 +63,39 @@ fn word<T: serde::Serialize>(value: &T) -> String {
 
 /// `word` read as one of the protocol's kinds: one this build does not know
 /// reads as its `Unknown`.
-fn read_word<T: serde::de::DeserializeOwned>(word: &str) -> Option<T> {
+pub(super) fn read_word<T: serde::de::DeserializeOwned>(word: &str) -> Option<T> {
     serde_json::from_value(serde_json::Value::String(word.to_owned())).ok()
+}
+
+/// The columns a pull request is keyed by, beside its Session, wherever one
+/// is: lower-cased, as [`PullRequestRef::normalized`] spells it.
+pub(super) struct PullRequestKeyColumns {
+    pub(super) forge: String,
+    pub(super) host: String,
+    pub(super) repository: String,
+    pub(super) number: i64,
+}
+
+impl PullRequestKeyColumns {
+    /// None for a pull request no row may name.
+    pub(super) fn of(pull_request: &PullRequestRef) -> Option<Self> {
+        let pull_request = pull_request.normalized()?;
+        Some(Self {
+            forge: word(&pull_request.forge),
+            host: pull_request.host,
+            repository: pull_request.repository,
+            number: i64::try_from(pull_request.number).ok()?,
+        })
+    }
+
+    pub(super) fn read(self) -> Option<PullRequestRef> {
+        Some(PullRequestRef {
+            forge: read_word(&self.forge).unwrap_or(ForgeKind::Unknown),
+            host: self.host,
+            repository: self.repository,
+            number: u64::try_from(self.number).ok()?,
+        })
+    }
 }
 
 impl PullRequestLinkRow {
@@ -74,13 +109,13 @@ impl PullRequestLinkRow {
     }
 
     fn of(session_id: &str, link: &SessionPullRequestLink, position: i32) -> Option<Self> {
-        let pull_request = link.pull_request.normalized()?;
+        let key = PullRequestKeyColumns::of(&link.pull_request)?;
         Some(Self {
             session_id: session_id.to_string(),
-            forge: word(&pull_request.forge),
-            host: pull_request.host,
-            repository: pull_request.repository,
-            number: i64::try_from(pull_request.number).ok()?,
+            forge: key.forge,
+            host: key.host,
+            repository: key.repository,
+            number: key.number,
             url: link.url.clone(),
             source: link.source.as_str().to_owned(),
             linked_at: stamp_column(link.linked_at),
@@ -96,12 +131,15 @@ impl PullRequestLinkRow {
     /// build cannot read is left out, to be read again.
     fn readable(self) -> Option<(String, SessionPullRequestLink)> {
         let link = SessionPullRequestLink {
-            pull_request: PullRequestRef {
-                forge: read_word(&self.forge).unwrap_or(ForgeKind::Unknown),
+            pull_request: PullRequestKeyColumns {
+                forge: self.forge,
                 host: self.host,
                 repository: self.repository,
-                number: u64::try_from(self.number).ok()?,
-            },
+                number: self.number,
+            }
+            .read()?,
+            // Dressed in its Watch by the store, which holds that.
+            watch: None,
             url: self.url,
             source: read_word(&self.source).unwrap_or(PullRequestLinkSource::Unknown),
             linked_at: SessionTimestamp(u64::try_from(self.linked_at).unwrap_or_default()),
@@ -136,33 +174,66 @@ pub(super) fn read_links(
     Ok(links)
 }
 
-/// Replaces every link the Session `session_id` holds with `rows`, within
-/// the transaction its caller holds open.
+/// The rows of everything one Session links, and of the Watches of them,
+/// which are written together or not at all.
+pub(super) struct PullRequestLinkRows {
+    links: Vec<PullRequestLinkRow>,
+    watches: Vec<PullRequestWatchRow>,
+}
+
+impl PullRequestLinkRows {
+    /// Of a Watch whose pull request `links` do not name there is no row.
+    pub(super) fn of_session(
+        session_id: &str,
+        links: &[SessionPullRequestLink],
+        watches: &[StoredPullRequestWatch],
+    ) -> Self {
+        let linked = watches
+            .iter()
+            .filter(|watch| {
+                links
+                    .iter()
+                    .any(|link| link.pull_request.same_as(&watch.pull_request))
+            })
+            .cloned()
+            .collect::<Vec<_>>();
+        Self {
+            links: PullRequestLinkRow::of_session(session_id, links),
+            watches: PullRequestWatchRow::of_session(session_id, &linked),
+        }
+    }
+}
+
+/// Replaces every link the Session `session_id` holds with `rows`, and their
+/// Watches, which go with the links replaced, within the transaction its
+/// caller holds open.
 pub(super) fn write_links(
     connection: &mut SqliteConnection,
     session_id: &str,
-    rows: &[PullRequestLinkRow],
+    rows: &PullRequestLinkRows,
 ) -> QueryResult<()> {
     diesel::delete(session_pr_links::table.filter(session_pr_links::session_id.eq(session_id)))
         .execute(connection)?;
-    if !rows.is_empty() {
+    if !rows.links.is_empty() {
         diesel::insert_into(session_pr_links::table)
-            .values(rows)
+            .values(&rows.links)
             .execute(connection)?;
     }
-    Ok(())
+    write_watches(connection, &rows.watches)
 }
 
 impl StorageRepository {
     /// Records `links` as every pull request `session_id`, a Session storage
-    /// holds and whose history waits there, links.
+    /// holds and whose history waits there, links, and `watches` as their
+    /// Watches.
     pub(super) fn write_pull_request_links(
         &self,
         session_id: SessionId,
         links: &[SessionPullRequestLink],
+        watches: &[StoredPullRequestWatch],
     ) -> Result<(), StorageError> {
         let id = session_id.to_string();
-        let rows = PullRequestLinkRow::of_session(&id, links);
+        let rows = PullRequestLinkRows::of_session(&id, links, watches);
         connect(&self.database_path)?
             .immediate_transaction(|connection| write_links(connection, &id, &rows))
             .map_err(|error| StorageError::Write {

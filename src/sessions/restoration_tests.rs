@@ -1066,6 +1066,7 @@ pub(crate) fn persisted(workspace: &Path, parent: Option<SessionId>) -> Persiste
         brokered: false,
         moved_from: None,
         pull_request_context: None,
+        pull_request_watches: Vec::new(),
     }
 }
 

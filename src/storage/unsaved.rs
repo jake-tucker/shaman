@@ -54,6 +54,9 @@ pub(crate) struct SessionRows<'a> {
     pub(crate) issue_context: Option<&'a crate::provider::IssueContext>,
     /// What its Agent is owed of the pull request it was begun on.
     pub(crate) pull_request_context: Option<&'a crate::provider::PullRequestContext>,
+    /// The Watches of the pull requests it links, saved with those links
+    /// (ADR-0111).
+    pub(crate) pull_request_watches: &'a [super::StoredPullRequestWatch],
     /// The diffs of its File Changes it holds, by their Activities
     /// (ADR-0085).
     pub(crate) file_diffs: &'a HashMap<ActivityId, HeldDiffs>,
@@ -209,6 +212,16 @@ impl Unsaved {
         if !self.held {
             return;
         }
+        self.owe();
+    }
+
+    /// Notes that what is stored with the Session's links moved without a
+    /// revision: what the Watch of one remembers.
+    pub(crate) fn note_links(&mut self) {
+        if !self.held {
+            return;
+        }
+        self.rows.links = true;
         self.owe();
     }
 

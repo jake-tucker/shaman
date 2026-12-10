@@ -30,6 +30,9 @@ pub const PULL_REQUEST_LINKED_SESSIONS_PATH: &str = "/v1/pull-requests/linked-se
 /// Where a Server reads many pull requests' statuses at once.
 pub const PULL_REQUEST_STATUSES_PATH: &str = "/v1/pull-requests/statuses";
 
+/// Where a Session is made to watch a pull request, and to watch it no more.
+pub const SESSION_PULL_REQUEST_WATCH_PATH: &str = "/v1/sessions/{session_id}/pull-requests/watch";
+
 /// The most of a pull request's body the first Turn of a Session begun to
 /// work on it carries.
 pub const PULL_REQUEST_CONTEXT_BODY_BYTES: usize = 8 * 1024;
@@ -128,6 +131,43 @@ impl PullRequestLinkSource {
             Self::Unknown => "unknown",
         }
     }
+}
+
+/// How long a pull request Watch holds its Session Monitoring (ADR-0111).
+#[derive(Clone, Copy, Debug, Default, Deserialize, Eq, Hash, PartialEq, Serialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
+#[cfg_attr(feature = "schema", schemars(extend("x-unknown-kinds" = "tolerated")))]
+#[serde(rename_all = "snake_case")]
+pub enum PullRequestWatchUntil {
+    /// Until every check of its head commit has finished.
+    #[default]
+    Checks,
+    /// Until the pull request is merged or closed.
+    Merged,
+    /// A kind this build does not know, from a side newer than it.
+    #[serde(other)]
+    Unknown,
+}
+
+/// The Watch following a pull request a Session links (ADR-0111): polled by
+/// the Server itself, whatever Provider runs, and waking the Session's Agent
+/// on what becomes of it.
+#[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
+pub struct PullRequestWatchSummary {
+    pub until: PullRequestWatchUntil,
+    /// Whether it holds its Session Monitoring now, rather than following
+    /// the pull request quietly.
+    pub holding: bool,
+    /// Whether checks of the head commit still run; none until they have
+    /// been read since the Watch started or the branch was last pushed.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub checks_pending: Option<bool>,
+    pub started_at: SessionTimestamp,
+    /// When the Forge last answered for it. What moves nothing else is told
+    /// only every few minutes, so it may have been asked since.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_checked_at: Option<SessionTimestamp>,
 }
 
 /// One pull request, by where it is: its Forge, its Forge Host, its
@@ -236,6 +276,10 @@ pub struct SessionPullRequestLink {
     pub linked_at: SessionTimestamp,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub snapshot: Option<PullRequestSnapshot>,
+    /// The Watch following it, where one does: this Server's to say, and
+    /// passed over where a Client sends one.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub watch: Option<PullRequestWatchSummary>,
 }
 
 /// The pull request a branch has, as its Forge last said.
@@ -474,6 +518,39 @@ pub struct UnlinkPullRequestRequest {
     pub pull_request: PullRequestRef,
 }
 
+/// What `PUT /v1/sessions/{session_id}/pull-requests/watch` is asked: a pull
+/// request for the Session to watch, linked first where it is not, and until
+/// when that holds the Session Monitoring. Asked of one it watches already, it
+/// changes `until` alone, and nothing where that goes unsaid.
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
+pub struct WatchPullRequestRequest {
+    pub pull_request: PullRequestRef,
+    /// Until its checks have finished, where a Watch starts with this unsaid.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub until: Option<PullRequestWatchUntil>,
+}
+
+/// What watching a pull request came to: the Session's Pull Request Links as
+/// it leaves them.
+#[derive(Clone, Debug, Default, Deserialize, Eq, PartialEq, Serialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
+pub struct WatchPullRequestAnswer {
+    pub linked_pull_requests: Vec<SessionPullRequestLink>,
+    /// How the pull request had ended already, where it had: there was
+    /// nothing left to watch, so no Watch started.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub already_ended_state: Option<PullRequestState>,
+}
+
+/// What `DELETE /v1/sessions/{session_id}/pull-requests/watch` is asked: the
+/// pull request the Session is to watch no more, linked still.
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
+pub struct UnwatchPullRequestRequest {
+    pub pull_request: PullRequestRef,
+}
+
 /// A Session's Pull Request Links, as linking or unlinking one leaves them.
 #[derive(Clone, Debug, Default, Deserialize, Eq, PartialEq, Serialize)]
 #[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
@@ -573,6 +650,10 @@ mod tests {
         assert_eq!(
             serde_json::from_str::<PullRequestLinkSource>("\"watch\"").unwrap(),
             PullRequestLinkSource::Unknown
+        );
+        assert_eq!(
+            serde_json::from_str::<PullRequestWatchUntil>("\"approved\"").unwrap(),
+            PullRequestWatchUntil::Unknown
         );
         assert_eq!(
             serde_json::from_str::<WorkingTreeChange>("\"ignored\"").unwrap(),

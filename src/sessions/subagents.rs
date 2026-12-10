@@ -684,6 +684,8 @@ impl SessionStoreState {
                 issue_context: None,
                 moved_from: None,
                 pull_request_context: None,
+                pull_request_watches: Vec::new(),
+                pull_request_closings: Vec::new(),
                 // Storage has never held it, so its first save writes it
                 // whole, with what its spawn fixed about it.
                 unsaved: crate::storage::Unsaved::created(),

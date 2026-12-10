@@ -49,7 +49,8 @@ use shaman_protocol::{
     PULL_REQUEST_STATUSES_PATH, PullRequestCheckout, PullRequestLinkedSessionsAnswer,
     PullRequestLinkedSessionsRequest, PullRequestStatuses, PullRequestStatusesRequest,
     ResolvePullRequestRequest, ResolvedPullRequest, SessionPullRequestLinks,
-    UnlinkPullRequestRequest, WorkingTreeStatus, WorkingTreeStatusRequest,
+    UnlinkPullRequestRequest, UnwatchPullRequestRequest, WatchPullRequestAnswer,
+    WatchPullRequestRequest, WorkingTreeStatus, WorkingTreeStatusRequest,
 };
 
 use crate::{HeaderEncoding, HeaderSent, WireSchema};
@@ -332,6 +333,12 @@ fn session(wire: &mut WireSchema) {
         .answer::<SessionPullRequestLinks>();
     wire.api(&at("DELETE /pull-requests"))
         .body::<UnlinkPullRequestRequest>()
+        .answer::<SessionPullRequestLinks>();
+    wire.api(&at("PUT /pull-requests/watch"))
+        .body::<WatchPullRequestRequest>()
+        .answer::<WatchPullRequestAnswer>();
+    wire.api(&at("DELETE /pull-requests/watch"))
+        .body::<UnwatchPullRequestRequest>()
         .answer::<SessionPullRequestLinks>();
     wire.api(&at("GET /title/proposal"))
         .answer::<SessionTitleProposalOffer>();

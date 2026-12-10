@@ -1351,6 +1351,7 @@ fn activity_label(activity: &Activity) -> Spans {
                 WatchOutcomeStatus::Completed => "completed",
                 WatchOutcomeStatus::Failed => "failed",
                 WatchOutcomeStatus::Stopped => "stopped",
+                WatchOutcomeStatus::Updated => "updated",
                 WatchOutcomeStatus::Unknown => "unknown",
             }
         ),

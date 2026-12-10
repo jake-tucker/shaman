@@ -170,6 +170,7 @@ impl SessionStoreState {
         let update = record.commit(storage, revision, updated_at)?;
         let standing_inputs = record.summary.standing_inputs.clone();
         self.follow_stopped_messages(session_id, &update.changes);
+        self.follow_agent_closings(session_id, &update.changes);
         // Whether this Session's own Interventions came or went, which its
         // entry in a subscribed tree says.
         let own_interventions_moved = previous_standing.pending_questionnaires
@@ -558,7 +559,9 @@ impl SessionStoreState {
     /// changed child need a separate derived revision.
     ///
     /// Monitoring is what is left when nothing is Working and a Watch anywhere
-    /// in the subtree is live. It breaks Working's continuity rather than
+    /// in the subtree holds: any a Provider runs while it is live, and one
+    /// the Server runs of a pull request from when it last began to wait
+    /// (ADR-0111). It breaks Working's continuity rather than
     /// extending it, so it counts from whichever came later: when Working last
     /// ended, or when the earliest live Watch started. A Watch the Agent
     /// started mid-Turn therefore reads Monitoring only from that Turn's
@@ -575,8 +578,13 @@ impl SessionStoreState {
         let earliest_watch = subtree
             .iter()
             .filter_map(|current| self.sessions.get(current))
-            .flat_map(|record| record.watches.values())
-            .map(|watch| watch.started_at)
+            .flat_map(|record| {
+                record
+                    .watches
+                    .values()
+                    .map(|watch| watch.started_at)
+                    .chain(record.pull_requests_hold_since())
+            })
             .chain(remote_monitoring)
             .min();
         let monitoring_since = match (working_since, earliest_watch) {
@@ -964,6 +972,7 @@ impl SessionRecord {
             moved_from: self.moved_from.as_ref(),
             issue_context: self.issue_context.as_ref(),
             pull_request_context: self.pull_request_context.as_ref(),
+            pull_request_watches: &self.pull_request_watches,
             file_diffs: &self.file_diffs,
         })?;
         if let Some(save) = &save {

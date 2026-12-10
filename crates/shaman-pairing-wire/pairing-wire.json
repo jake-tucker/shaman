@@ -1,5 +1,5 @@
 {
-  "protocol_version": 148,
+  "protocol_version": 149,
   "protocol_floor": 136,
   "headers": {
     "accept-encoding": {
@@ -159,6 +159,18 @@
       "body": {
         "json": {
           "$ref": "#/$defs/UnlinkPullRequestRequest"
+        }
+      },
+      "answer": {
+        "json": {
+          "$ref": "#/$defs/SessionPullRequestLinks"
+        }
+      }
+    },
+    "DELETE /v1/sessions/{session_id}/pull-requests/watch": {
+      "body": {
+        "json": {
+          "$ref": "#/$defs/UnwatchPullRequestRequest"
         }
       },
       "answer": {
@@ -994,6 +1006,18 @@
       "answer": {
         "json": {
           "$ref": "#/$defs/AgentSelection"
+        }
+      }
+    },
+    "PUT /v1/sessions/{session_id}/pull-requests/watch": {
+      "body": {
+        "json": {
+          "$ref": "#/$defs/WatchPullRequestRequest"
+        }
+      },
+      "answer": {
+        "json": {
+          "$ref": "#/$defs/WatchPullRequestAnswer"
         }
       }
     },
@@ -9807,6 +9831,58 @@
         "pull_requests"
       ]
     },
+    "PullRequestWatchSummary": {
+      "type": "object",
+      "properties": {
+        "until": {
+          "$ref": "#/$defs/PullRequestWatchUntil"
+        },
+        "holding": {
+          "type": "boolean"
+        },
+        "checks_pending": {
+          "type": [
+            "boolean",
+            "null"
+          ]
+        },
+        "started_at": {
+          "$ref": "#/$defs/SessionTimestamp"
+        },
+        "last_checked_at": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/SessionTimestamp"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        }
+      },
+      "required": [
+        "until",
+        "holding",
+        "started_at"
+      ]
+    },
+    "PullRequestWatchUntil": {
+      "oneOf": [
+        {
+          "type": "string",
+          "const": "checks"
+        },
+        {
+          "type": "string",
+          "const": "merged"
+        },
+        {
+          "type": "string",
+          "const": "unknown"
+        }
+      ],
+      "x-unknown-kinds": "tolerated"
+    },
     "QuarterHourTurns": {
       "type": "object",
       "properties": {
@@ -14093,6 +14169,16 @@
               "type": "null"
             }
           ]
+        },
+        "watch": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/PullRequestWatchSummary"
+            },
+            {
+              "type": "null"
+            }
+          ]
         }
       },
       "required": [
@@ -16811,6 +16897,17 @@
         "workspace"
       ]
     },
+    "UnwatchPullRequestRequest": {
+      "type": "object",
+      "properties": {
+        "pull_request": {
+          "$ref": "#/$defs/PullRequestRef"
+        }
+      },
+      "required": [
+        "pull_request"
+      ]
+    },
     "UpdateAgentSelectionRequest": {
       "type": "object",
       "properties": {
@@ -17491,6 +17588,23 @@
         "questionnaires"
       ]
     },
+    "WatchKind": {
+      "oneOf": [
+        {
+          "type": "string",
+          "const": "provider"
+        },
+        {
+          "type": "string",
+          "const": "pull_request"
+        },
+        {
+          "type": "string",
+          "const": "unknown"
+        }
+      ],
+      "x-unknown-kinds": "tolerated"
+    },
     "WatchOutcomeStatus": {
       "oneOf": [
         {
@@ -17503,10 +17617,59 @@
         },
         {
           "type": "string",
+          "const": "updated"
+        },
+        {
+          "type": "string",
           "const": "unknown"
         }
       ],
       "x-unknown-kinds": "tolerated"
+    },
+    "WatchPullRequestAnswer": {
+      "type": "object",
+      "properties": {
+        "linked_pull_requests": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/SessionPullRequestLink"
+          }
+        },
+        "already_ended_state": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/PullRequestState"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        }
+      },
+      "required": [
+        "linked_pull_requests"
+      ]
+    },
+    "WatchPullRequestRequest": {
+      "type": "object",
+      "properties": {
+        "pull_request": {
+          "$ref": "#/$defs/PullRequestRef"
+        },
+        "until": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/PullRequestWatchUntil"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        }
+      },
+      "required": [
+        "pull_request"
+      ]
     },
     "WatchSummary": {
       "type": "object",
@@ -17516,11 +17679,20 @@
         },
         "started_at": {
           "$ref": "#/$defs/SessionTimestamp"
+        },
+        "kind": {
+          "$ref": "#/$defs/WatchKind",
+          "default": "provider"
         }
       },
       "required": [
         "description",
         "started_at"
+      ],
+      "x-always-written": [
+        "description",
+        "started_at",
+        "kind"
       ]
     },
     "Way": {

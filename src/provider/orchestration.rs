@@ -1858,6 +1858,48 @@ impl ProviderOrchestrator {
         }
     }
 
+    /// Wakes `session_id`'s Agent to be told what the Watches of its pull
+    /// requests found (ADR-0111), wherever the Session is: its history read
+    /// back in where it waits in storage, and its Provider started where none
+    /// runs — by the actor, which steers a Turn at work instead. One whose
+    /// Provider the user has turned off, or this Server no longer hosts, has
+    /// nobody to wake, so it watches them no more.
+    pub(crate) async fn wake_for_pull_request_watches(&self, session_id: SessionId) {
+        let mut shutdown = self.shutdown.clone();
+        let hydrated = tokio::select! {
+            biased;
+            _ = super::wait_for_shutdown(&mut shutdown) => return,
+            hydrated = self.sessions.hydrate(session_id) => hydrated,
+        };
+        if let Err(error) = hydrated {
+            self.sessions.watch_wake_failed(
+                session_id,
+                &format!("its history could not be read back in: {error}"),
+            );
+            return;
+        }
+        if !self.sessions.owes_watch_wake(session_id) {
+            return;
+        }
+        let runtime = match self.disabled_provider_failure(session_id) {
+            Some(message) => Err(message),
+            None => self.resolve_runtime(session_id),
+        };
+        let runtime = match runtime {
+            Ok(runtime) => runtime,
+            Err(message) => {
+                tracing::info!(%session_id, "the Session watches no pull request any more: {message}");
+                self.sessions.end_pull_request_watches(session_id);
+                return;
+            }
+        };
+        // None starts only for a Server that is stopping, which the next
+        // makes good.
+        if let Ok(actor) = self.get_or_spawn_actor_commands(session_id, runtime) {
+            let _ = actor.send(ProviderCommand::DeliverReports { target: session_id });
+        }
+    }
+
     pub(crate) fn hold_checkout_guard(
         &self,
         session: SessionId,
@@ -2710,8 +2752,11 @@ impl ProviderOrchestrator {
             // connection of the actor its conversation rides, and only its
             // own subtree's are stopped — those a brokered Subagent beneath
             // it runs, over that Subagent's own actor.
-            InterruptTarget::Watches => self
-                .with_work_beneath(
+            // Those of its pull requests the Server runs itself (ADR-0111),
+            // and they are stopped here, whatever the Provider does.
+            InterruptTarget::Watches => {
+                self.sessions.end_pull_request_watches(session_id);
+                self.with_work_beneath(
                     session_id,
                     OwnerStop::Watches,
                     ask_actor_or_find_nothing_running(actor, |response| {
@@ -2722,7 +2767,8 @@ impl ProviderOrchestrator {
                     }),
                 )
                 .await
-                .map(|()| SessionStop::Watches),
+                .map(|()| SessionStop::Watches)
+            }
         }
     }
 
@@ -4900,7 +4946,11 @@ async fn run_provider_session(
                 };
                 match steered {
                     Ok(()) => {
-                        let _ = updates.apply(|| sessions.reports_delivered(session_id));
+                        let turn_id = current.turn_id;
+                        let _ = updates.apply(|| {
+                            sessions.watches_steered(session_id, turn_id, &reports);
+                            sessions.reports_delivered(session_id);
+                        });
                     }
                     Err(error) => {
                         // The Provider's Turn ended before the steer reached
@@ -5976,11 +6026,13 @@ enum AgentWake {
 /// the user had set aside is brought back. A Provider connection already open
 /// takes them, and only while the user has left that Provider on; otherwise
 /// they wait for the Session's next Turn, since Shaman starts no Provider to
-/// deliver a Report but one: the note of a Move the Session's own Agent asked
-/// for and ended its Turn for (ADR 0059). That Move stopped the Provider, so
-/// one is started where the Session now works for the Agent to carry on in,
-/// the note the whole of its input where no Report waits beside it. The
-/// Session's Worktree is leased as any Turn's start leases it, and a connection
+/// deliver a Report but two. One is what a Watch of a pull request found, which
+/// the Server runs whatever Provider does (ADR-0111): a wake for it that fails
+/// is counted, so whatever polls tries it again a bounded number of times. The
+/// other is the note of a Move the Session's own Agent asked for and ended its
+/// Turn for (ADR 0059). That Move stopped the Provider, so one is started where
+/// the Session now works for the Agent to carry on in, the note the whole of
+/// its input where no Report waits beside it. The Session's Worktree is leased as any Turn's start leases it, and a connection
 /// opened over a copy since recreated is let go rather than woken there.
 async fn wake_idle_agent(
     connector: &ProviderConnector<'_>,
@@ -6000,7 +6052,10 @@ async fn wake_idle_agent(
     let session_id = *session_id;
     // The Move ended the connection its note would have been taken over, so
     // the Continuation owed for it is begun over one opened for it.
-    let opens_a_connection = sessions.owes_move_continuation(session_id);
+    // What a Watch the Server runs found is told whether or not a Provider
+    // runs: its Agent handed the wait over, and its process was let go.
+    let owes_watch_wake = sessions.owes_watch_wake(session_id);
+    let opens_a_connection = sessions.owes_move_continuation(session_id) || owes_watch_wake;
     if (provider.is_none() && !opens_a_connection)
         || !runtime.is_enabled(&settings.borrow().settings)
     {
@@ -6017,6 +6072,7 @@ async fn wake_idle_agent(
         Err(ConnectionFailure::Stopping) => return AgentWake::Stopping,
         Err(ConnectionFailure::Failed(message)) => {
             tracing::warn!(%session_id, "Reports wait for the next Turn: {message}");
+            sessions.watch_wake_failed(session_id, &message);
             return AgentWake::Waiting;
         }
     };
@@ -6030,9 +6086,10 @@ async fn wake_idle_agent(
             Err(ConnectionFailure::Failed(message)) => {
                 tracing::warn!(
                     %session_id,
-                    "a Move's note waits for the next Turn, no Provider starting to take it: \
-                     {message}"
+                    "what the Agent is owed waits for the next Turn, no Provider starting to take \
+                     it: {message}"
                 );
+                sessions.watch_wake_failed(session_id, &message);
                 return AgentWake::Waiting;
             }
         }
@@ -6104,6 +6161,9 @@ async fn wake_idle_agent(
     drop(lease);
     if let Err(error) = started {
         sessions.hold_reports_again(session_id, reports);
+        if owes_watch_wake {
+            sessions.watch_wake_failed(session_id, &error.to_string());
+        }
         let settled = updates.apply(|| {
             sessions.fail_turn(
                 session_id,

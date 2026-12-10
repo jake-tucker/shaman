@@ -94,7 +94,7 @@ pub use workspace_paths::{MANAGED_WORKTREE_DIRECTORY, PathStyle, WorkspacePaths}
 /// The protocol version this build speaks: stated on every request a Peer
 /// makes of a Serving Server and on every answer that Server gives, and
 /// moved with every change to the wire (ADR-0078).
-pub const PROTOCOL_VERSION: u32 = 148;
+pub const PROTOCOL_VERSION: u32 = 149;
 
 /// The first protocol version whose issue listings take
 /// [`IssueFilter::mentions`] and [`IssueFilter::sort`]: a Server speaking an
@@ -4418,9 +4418,9 @@ pub enum ActivityStatus {
     Unknown,
 }
 
-/// How a Watch settled, as recorded by its Watch Outcome. A Watch lost with
-/// its Provider process wakes nothing and so records no outcome, which is why
-/// there is no lost status here.
+/// What a Watch reported or how it settled, as recorded by its Watch Outcome.
+/// A Watch lost with its Provider process wakes nothing and so records no
+/// outcome, which is why there is no lost status here.
 #[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
 #[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 #[cfg_attr(feature = "schema", schemars(extend("x-unknown-kinds" = "tolerated")))]
@@ -4429,6 +4429,9 @@ pub enum WatchOutcomeStatus {
     Completed,
     Failed,
     Stopped,
+    /// A Watch the Server runs told of something neither good nor bad — a
+    /// comment, say — and may well go on (ADR-0111, added at protocol 149).
+    Updated,
     /// A kind this build does not know, from a side newer than it.
     #[serde(other)]
     Unknown,
@@ -5109,7 +5112,9 @@ impl Activity {
             | Self::Compaction { status, .. }
             | Self::Move { status, .. } => Some(*status),
             Self::WatchOutcome { status, .. } => Some(match status {
-                WatchOutcomeStatus::Completed => ActivityStatus::Completed,
+                WatchOutcomeStatus::Completed | WatchOutcomeStatus::Updated => {
+                    ActivityStatus::Completed
+                }
                 WatchOutcomeStatus::Failed => ActivityStatus::Failed,
                 WatchOutcomeStatus::Stopped => ActivityStatus::Interrupted,
                 WatchOutcomeStatus::Unknown => ActivityStatus::Unknown,
@@ -7958,15 +7963,37 @@ impl SubagentInterventions {
     }
 }
 
-/// One Watch live somewhere in a Session's subtree, as a reader viewing that
-/// Session is told what it is Monitoring: in the words its Provider gave it,
-/// and since when the Server heard it start. It is never stored, since no
-/// Watch outlives the Provider process that runs it.
+/// What runs a Watch (ADR-0111).
+#[derive(Clone, Copy, Debug, Default, Deserialize, Eq, Hash, PartialEq, Serialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
+#[cfg_attr(feature = "schema", schemars(extend("x-unknown-kinds" = "tolerated")))]
+#[serde(rename_all = "snake_case")]
+pub enum WatchKind {
+    /// The Session's Provider process, which it ends with.
+    #[default]
+    Provider,
+    /// The Server, following a pull request the Session links, however often
+    /// it or the Provider restarts.
+    PullRequest,
+    /// A kind this build does not know, from a side newer than it.
+    #[serde(other)]
+    Unknown,
+}
+
+/// One Watch holding somewhere in a Session's subtree, as a reader viewing
+/// that Session is told what it is Monitoring: one a Provider runs in the
+/// words that Provider gave it, since when the Server heard it start, and
+/// never stored, since it does not outlive the process that runs it; one the
+/// Server runs of a pull request, since it last began to hold.
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
 #[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 pub struct WatchSummary {
     pub description: String,
     pub started_at: SessionTimestamp,
+    /// What runs it: a Provider's, on one told of by a Server that did not
+    /// say (added at protocol 149).
+    #[serde(default)]
+    pub kind: WatchKind,
 }
 
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
@@ -8019,10 +8046,10 @@ pub struct SessionSnapshot {
     /// Revision at which either live Approval list last changed.
     #[serde(default)]
     pub pending_approvals_revision: SessionRevision,
-    /// The Watches live anywhere in this Session's subtree, earliest first —
+    /// The Watches holding anywhere in this Session's subtree, earliest first —
     /// what the Session is waiting on while it is Monitoring. Derived by the
-    /// server beside [`Session::monitoring_since`], and like it never stored,
-    /// so a Session read after a restart has none. Only an open Session needs
+    /// server beside [`Session::monitoring_since`], so a Session read after a
+    /// restart has only those the Server itself runs. Only an open Session needs
     /// them, so they ride the Session's own stream and no listing.
     #[serde(default)]
     pub watches: Vec<WatchSummary>,

@@ -36,6 +36,8 @@ mod issue_tables;
 pub(crate) use issue_tables::SavedViews;
 mod memory_table;
 mod pull_request_link_table;
+mod pull_request_watch_table;
+pub(crate) use pull_request_watch_table::StoredPullRequestWatch;
 mod remote_subagent_table;
 pub(crate) use remote_subagent_table::RemoteSubagentRow;
 mod rows;
@@ -58,7 +60,7 @@ use rows::{
 };
 
 const DATABASE_FILE: &str = "shaman.db";
-const CURRENT_SCHEMA_VERSION: &str = "20261210010000";
+const CURRENT_SCHEMA_VERSION: &str = "20261210020000";
 const MIGRATIONS: EmbeddedMigrations = embed_migrations!("migrations");
 
 diesel::table! {
@@ -276,6 +278,8 @@ pub(crate) struct PersistedSession {
     /// What its Agent is owed of the pull request it was begun on, until its
     /// first Turn begins.
     pub(crate) pull_request_context: Option<crate::provider::PullRequestContext>,
+    /// The Watches of the pull requests it links (ADR-0111).
+    pub(crate) pull_request_watches: Vec<StoredPullRequestWatch>,
 }
 
 impl PersistedSession {
@@ -293,6 +297,7 @@ impl PersistedSession {
             moved_from: None,
             issue_context: None,
             pull_request_context: None,
+            pull_request_watches: Vec::new(),
         }
     }
 }
@@ -1171,6 +1176,7 @@ fn load_sessions(repository: StorageRepository) -> Result<RestoredSessions, Stor
         .map_err(|error| StorageError::Read(error.to_string()))?;
     let mut links = issue_tables::every_sessions_links(&mut connection)?;
     let mut pull_requests = pull_request_link_table::read_links(&mut connection, None)?;
+    let mut watches = pull_request_watch_table::read_watches(&mut connection, None)?;
     let decode_started = std::time::Instant::now();
     let mut by_session: HashMap<String, Vec<TurnRow>> = HashMap::new();
     for turn in turn_rows {
@@ -1198,6 +1204,7 @@ fn load_sessions(repository: StorageRepository) -> Result<RestoredSessions, Stor
         let turns = by_session.remove(&row.id).unwrap_or_default();
         let linked_issues = links.remove(&row.id).unwrap_or_default();
         let linked = pull_requests.remove(&row.id).unwrap_or_default();
+        let pull_request_watches = watches.remove(&row.id).unwrap_or_default();
         let brokered = row.brokered();
         let moved_from = row.moved_from();
         let issue_context = row.issue_context();
@@ -1248,6 +1255,7 @@ fn load_sessions(repository: StorageRepository) -> Result<RestoredSessions, Stor
                 moved_from,
                 issue_context,
                 pull_request_context,
+                pull_request_watches,
             })
         })();
         match result {
@@ -1435,6 +1443,12 @@ fn load_session(
         moved_from,
         issue_context,
         pull_request_context,
+        pull_request_watches: pull_request_watch_table::read_watches(
+            connection,
+            Some(&stored_session_id),
+        )?
+        .remove(&stored_session_id)
+        .unwrap_or_default(),
     })
 }
 

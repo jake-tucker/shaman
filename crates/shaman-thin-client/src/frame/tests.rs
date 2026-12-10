@@ -213,6 +213,7 @@ fn a_monitoring_session_names_its_watch_or_counts_them() {
     monitoring.watches = vec![WatchSummary {
         description: "the nightly backup".to_owned(),
         started_at: SessionTimestamp(30_000),
+        kind: shaman_protocol::WatchKind::Provider,
     }];
     let bar = framed(&monitoring, &Local::default(), false)
         .bar
@@ -226,6 +227,7 @@ fn a_monitoring_session_names_its_watch_or_counts_them() {
     monitoring.watches.push(WatchSummary {
         description: "the deploy".to_owned(),
         started_at: SessionTimestamp(31_000),
+        kind: shaman_protocol::WatchKind::Provider,
     });
     assert_eq!(
         framed(&monitoring, &Local::default(), false)

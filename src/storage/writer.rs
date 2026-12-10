@@ -206,6 +206,7 @@ enum WriterCommand {
     SavePullRequestLinks {
         session_id: SessionId,
         links: Vec<crate::protocol::SessionPullRequestLink>,
+        watches: Vec<super::StoredPullRequestWatch>,
     },
     Shutdown,
 }
@@ -545,8 +546,14 @@ impl Writer {
                     );
                 }
             }
-            WriterCommand::SavePullRequestLinks { session_id, links } => {
-                if let Err(error) = repository.write_pull_request_links(session_id, &links) {
+            WriterCommand::SavePullRequestLinks {
+                session_id,
+                links,
+                watches,
+            } => {
+                if let Err(error) =
+                    repository.write_pull_request_links(session_id, &links, &watches)
+                {
                     tracing::warn!(%session_id, "could not save pull request links: {error}");
                 }
             }
@@ -761,6 +768,7 @@ impl StorageSink {
                 moved_from: persisted.moved_from.as_ref(),
                 issue_context: persisted.issue_context.as_ref(),
                 pull_request_context: persisted.pull_request_context.as_ref(),
+                pull_request_watches: &persisted.pull_request_watches,
                 file_diffs: &std::collections::HashMap::new(),
             })
             .expect("a fixture encodes");
@@ -949,15 +957,18 @@ impl StorageSink {
     }
 
     /// Best-effort persistence of every pull request a Session whose history
-    /// waits in storage links.
+    /// waits in storage links, and of their Watches.
     pub(crate) fn save_pull_request_links(
         &self,
         session_id: SessionId,
         links: Vec<crate::protocol::SessionPullRequestLink>,
+        watches: Vec<super::StoredPullRequestWatch>,
     ) {
-        let _ = self
-            .commands
-            .send(WriterCommand::SavePullRequestLinks { session_id, links });
+        let _ = self.commands.send(WriterCommand::SavePullRequestLinks {
+            session_id,
+            links,
+            watches,
+        });
     }
 
     /// Best-effort persistence (or clearing) of a Session's latest Context
@@ -1084,6 +1095,7 @@ mod tests {
                 moved_from: persisted.moved_from.as_ref(),
                 issue_context: persisted.issue_context.as_ref(),
                 pull_request_context: persisted.pull_request_context.as_ref(),
+                pull_request_watches: &persisted.pull_request_watches,
                 file_diffs: &std::collections::HashMap::new(),
             })
             .unwrap()

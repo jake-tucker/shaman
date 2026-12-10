@@ -358,15 +358,29 @@ impl SessionStoreState {
             .any(|session_id| self.remote_reports.owes_sidekick(*session_id))
     }
 
+    /// Whether a Watch some Provider runs is live in `session_id` or beneath
+    /// it, on a Remote among them.
+    fn provider_watches_run(&self, session_id: SessionId) -> bool {
+        let subtree = self.subtree(session_id);
+        subtree
+            .iter()
+            .filter_map(|current| self.sessions.get(current))
+            .any(|record| !record.watches.is_empty())
+            || self.remote_liveness(&subtree).1.is_some()
+    }
+
     /// Whether work runs in `session_id`, whose record is `record`, or is
     /// owed there: anything its Provider may yet act on or answer, or that
-    /// still waits on it, whoever reads the Session meanwhile.
+    /// still waits on it, whoever reads the Session meanwhile. A Watch the
+    /// Server runs is none of it, however long it holds the Session
+    /// Monitoring: it needs neither the Provider's process nor the Session's
+    /// history until it has something to say (ADR-0111).
     fn holds_work(&self, session_id: SessionId, record: &super::SessionRecord) -> bool {
         let snapshot = &record.snapshot;
         let session = &snapshot.session;
         // Work runs in it, or is owed there.
         session.working_since.is_some()
-            || session.monitoring_since.is_some()
+            || (session.monitoring_since.is_some() && self.provider_watches_run(session_id))
             || session.pending_move.is_some()
             || session.status != SessionStatus::Idle
             || snapshot.turns.iter().any(|turn| !turn.status.is_terminal())
@@ -383,11 +397,11 @@ impl SessionStoreState {
                     }
                 ) || recovery_moves(activity)
             })
-            || !snapshot.watches.is_empty()
             || !record.watches.is_empty()
             || snapshot.waiting_on_subagents.is_some()
             || !record.subagent_waits.is_empty()
             || !record.held_reports.is_empty()
+            || record.owes_watch_wake()
             || !record.sidekick_work.is_empty()
             || !record.sidekick_prompts.is_empty()
             || !record.delegated_work.is_empty()

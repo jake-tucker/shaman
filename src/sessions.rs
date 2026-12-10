@@ -60,11 +60,15 @@ mod owed_output;
 mod posture;
 pub(crate) use posture::ProviderKinds;
 pub(crate) use pull_request_links::PullRequestLinkError;
+pub(crate) use pull_request_watches::{
+    PullRequestWatchNotice, WatchFinding, WatchOutcome, WatchedTarget,
+};
 #[cfg(test)]
 mod posture_tests;
 mod projection;
 mod prompt_cache;
 mod pull_request_links;
+mod pull_request_watches;
 pub(crate) use prompt_cache::{
     CacheDeclarations, CacheOutput, CacheRefresh, LapseRateRequest, LapseRateSource, RatesAnswer,
     RatesFor, ReportedLapse,
@@ -316,6 +320,9 @@ struct SessionStoreState {
     /// request read again as its ref moves (see
     /// [`SessionStore::hear_checkout_moves`]).
     checkout_moves: Option<mpsc::UnboundedSender<CheckoutMove>>,
+    /// Told of what the polling of pull requests is to act on at once, where
+    /// the Server polls them (see [`SessionStore::hear_pull_request_watches`]).
+    pull_request_watch_notices: Option<mpsc::UnboundedSender<PullRequestWatchNotice>>,
     /// Where the store finds the prices a Lapse Penalty is forecast at, once
     /// Provider orchestration has said it answers them (see
     /// [`SessionStore::forecast_lapse_penalties_through`]).
@@ -484,6 +491,14 @@ struct SessionRecord {
     /// at the head of its first Turn alone; stored with the Session, so a
     /// restart before that Turn begins still owes it.
     pull_request_context: Option<crate::provider::PullRequestContext>,
+    /// The Watch of each pull request the Session links that has or had one
+    /// (ADR-0111): run by the Server, and stored with those links. Never
+    /// among [`Self::watches`], which are the Provider's and die with it.
+    pull_request_watches: Vec<crate::storage::StoredPullRequestWatch>,
+    /// The pull requests the Session's own Agent is merging or closing, or
+    /// has just (see [`pull_request_watches::Closing`]). Never stored: a
+    /// restart finds each ended, and wakes the Agent no worse than to say so.
+    pull_request_closings: Vec<pull_request_watches::Closing>,
     /// What this Session owes storage: which of its rows moved since its
     /// last save, and the acts of Sidekicks on it that land in the same
     /// transaction as the changes they follow. A save is encoded from this
@@ -703,6 +718,7 @@ impl SessionStore {
             worked_order: Vec::new(),
             report_notices: None,
             checkout_moves: None,
+            pull_request_watch_notices: None,
             lapse_rate_source: None,
             cache_declarations,
             effective_selection_names: None,
@@ -731,6 +747,7 @@ impl SessionStore {
         // be listed or opened, without committing synthetic changes.
         let projection_started = std::time::Instant::now();
         state.restore_projections();
+        state.restore_pull_request_watches();
         // A history read eagerly rather than on access is withdrawn here
         // instead; a deferred one waits for the hydration that reads it.
         let readable = state.sessions.keys().copied().collect::<Vec<_>>();
@@ -1366,6 +1383,13 @@ impl SessionStoreState {
             }
             _ => None,
         };
+        if let SessionCatalogChange::StandingInputsChanged { session_id, inputs } = &change
+            && inputs
+                .latest_turn
+                .is_some_and(|turn| turn.status.is_terminal())
+        {
+            self.follow_turn_settled(*session_id);
+        }
         if let (Some(checkout), Some(moves)) = (maybe_moved, &self.checkout_moves)
             && moves.send(checkout).is_err()
         {
