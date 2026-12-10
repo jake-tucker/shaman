@@ -1142,7 +1142,8 @@ fn the_tab_s_words_are_sentence_case() {
         ADD_GITHUB_HOST_TITLE.to_owned(),
         ADD_GITHUB_HOST_ABOUT.to_owned(),
         PREFERRED_GH_USER_ABOUT.to_owned(),
-        SSH_ALIASES_ABOUT.to_owned(),
+        // `Host` here is the SSH config's own keyword.
+        SSH_ALIASES_ABOUT.replace("Host entries", "entries"),
     ];
     for standing in [
         HostStanding::Checking,
