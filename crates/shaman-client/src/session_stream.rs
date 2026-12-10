@@ -9,8 +9,8 @@ use http_body_util::BodyExt;
 use tokio::{sync::mpsc, task::JoinHandle};
 
 use crate::protocol::{
-    PeerCapability, RemoteStatus, SESSION_SNAPSHOT_EVENT, SESSION_UPDATED_EVENT, SessionErrorCode,
-    SessionId, SessionSnapshot, SessionUpdate,
+    PeerRefusal, RemoteStatus, SESSION_SNAPSHOT_EVENT, SESSION_UPDATED_EVENT, SessionId,
+    SessionSnapshot, SessionUpdate,
 };
 
 use crate::{
@@ -36,15 +36,7 @@ enum SessionStreamErrorKind {
     /// The Server holds no such Session.
     Missing(SessionId),
     /// The Remote does not let this side read it.
-    Forbidden(Refused),
-}
-
-/// What a Remote refused a reader for what it may not do there under.
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub struct Refused {
-    pub code: SessionErrorCode,
-    /// The Capability wanting, where the Remote named one this build knows.
-    pub required: Option<PeerCapability>,
+    Forbidden(PeerRefusal),
 }
 
 impl SessionStreamError {
@@ -134,9 +126,9 @@ impl SessionStreamError {
     /// What the Remote refused this stream under, where it does not let this
     /// side read the Session. The Pairing stands and the Session may too, so
     /// it is worth opening again once the Remote allows it, and not before.
-    pub fn forbidden(&self) -> Option<Refused> {
-        match self.kind {
-            SessionStreamErrorKind::Forbidden(refused) => Some(refused),
+    pub fn forbidden(&self) -> Option<&PeerRefusal> {
+        match &self.kind {
+            SessionStreamErrorKind::Forbidden(refusal) => Some(refusal),
             _ => None,
         }
     }
@@ -279,13 +271,9 @@ async fn open_response(
             RemoteConnectionFailure::Removed(message) => {
                 Some(SessionStreamError::remote_removed(message))
             }
-            RemoteConnectionFailure::Forbidden {
-                code,
-                message,
-                required,
-            } => Some(SessionStreamError {
-                kind: SessionStreamErrorKind::Forbidden(Refused { code, required }),
-                message,
+            RemoteConnectionFailure::Forbidden(refusal) => Some(SessionStreamError {
+                message: refusal.message.clone(),
+                kind: SessionStreamErrorKind::Forbidden(refusal),
             }),
             // Whatever its code, a code this build does not know among
             // them, the refusal says why in its own words.
@@ -346,11 +334,11 @@ async fn run_attached(
             // What was read of the Session stands, and its reader hears of it
             // again once the Remote lets it be read.
             Err(Some(SessionStreamError {
-                kind: SessionStreamErrorKind::Forbidden(refused),
+                kind: SessionStreamErrorKind::Forbidden(refusal),
                 ..
             })) => {
                 parking
-                    .wait(transport.as_ref(), refused.required, &mut backoff)
+                    .wait(transport.allowed_again(refusal.required), &mut backoff)
                     .await;
                 continue;
             }
@@ -489,7 +477,9 @@ fn decode_event(
 mod tests {
     use super::*;
     use crate::{
-        protocol::{SessionChange, SessionError, SessionRevision},
+        protocol::{
+            PeerCapability, SessionChange, SessionError, SessionErrorCode, SessionRevision,
+        },
         testing::{ScriptedTransport, session_snapshot as snapshot, stream_of, unreachable},
     };
 
@@ -794,11 +784,8 @@ mod tests {
             .downcast_ref::<SessionStreamError>()
             .expect("in the stream's own terms");
         assert_eq!(
-            refused.forbidden(),
-            Some(Refused {
-                code: SessionErrorCode::PeerCapabilityRequired,
-                required: Some(PeerCapability::SessionsRead),
-            })
+            refused.forbidden().cloned(),
+            SessionError::capability_required(PeerCapability::SessionsRead).peer_refusal()
         );
         assert!(!refused.is_recoverable());
         assert_eq!(refused.remote_status(), None, "its Remote answers");

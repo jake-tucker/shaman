@@ -10,7 +10,7 @@ use axum::http::Method;
 
 use crate::{
     protocol::{PeerCapability, PeerGrant},
-    route_table::route_answers,
+    route_table::Route,
 };
 
 /// What a Peer's Grant must allow for the Peer to ask a route.
@@ -147,7 +147,13 @@ pub(super) fn peer_route_class(method: &Method, path: &str) -> PeerRouteClass {
     }
     PEER_ROUTES
         .iter()
-        .find(|(answered, route, _)| route_answers(answered, route, method, path))
+        .find(|(answers, at, _)| {
+            Route {
+                method: answers,
+                path: at,
+            }
+            .answers(method, path)
+        })
         .map_or(PeerRouteClass::Unserved, |(_, _, access)| {
             PeerRouteClass::Api(*access)
         })

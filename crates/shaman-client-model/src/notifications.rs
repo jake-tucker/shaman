@@ -618,7 +618,7 @@ impl Notifications {
                 }
             }
             ManagedEvent::Recovering(_)
-            | ManagedEvent::RemoteForbidden { .. }
+            | ManagedEvent::RemoteForbidden(_)
             | ManagedEvent::ServerShutdown(_) => {
                 if let Some(sync) = self.origin_sync.get_mut(origin)
                     && *sync == OriginSync::Live

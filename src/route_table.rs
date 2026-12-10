@@ -10,7 +10,7 @@ use axum::{
     handler::Handler,
     http::Method,
     response::IntoResponse,
-    routing::{MethodFilter, MethodRouter, Route},
+    routing::{self, MethodFilter, MethodRouter},
 };
 use tower_layer::Layer;
 use tower_service::Service;
@@ -24,13 +24,6 @@ pub(crate) struct Served {
 }
 
 impl Served {
-    /// Whether this route answers `method` at `path`, as [`route_answers`]
-    /// says.
-    #[cfg(test)]
-    pub(crate) fn answers(&self, method: &Method, path: &str) -> bool {
-        route_answers(&self.method, self.path, method, path)
-    }
-
     /// The route as the Pairing wire's schema names it: `METHOD /path`.
     #[cfg(test)]
     pub(crate) fn named(&self) -> String {
@@ -38,34 +31,43 @@ impl Served {
     }
 }
 
-/// Whether the route answering `answered`, or every method where that is
-/// `ANY`, at the template `route` answers `method` at `path`, a path as a
-/// request spells it: each `{name}` of the route's taking one segment, a
-/// closing `{*name}` the rest, and a `GET` route a `HEAD` too, as axum answers
-/// one.
-pub(crate) fn route_answers(answered: &str, route: &str, method: &Method, path: &str) -> bool {
-    let method_matches = answered == "ANY"
-        || answered == method.as_str()
-        || (answered == "GET" && *method == Method::HEAD);
-    if !method_matches {
-        return false;
-    }
-    let mut asked = path.trim_start_matches('/').split('/');
-    for segment in route.trim_start_matches('/').split('/') {
-        if segment.starts_with("{*") {
-            return asked.next().is_some_and(|rest| !rest.is_empty());
+/// A route by the method it answers, or `ANY`, and its path as the router
+/// spells it.
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct Route<'a> {
+    pub(crate) method: &'a str,
+    pub(crate) path: &'a str,
+}
+
+impl Route<'_> {
+    /// Whether this route answers `method` at `path`, a path as a request
+    /// spells it: each `{name}` of the route's taking one segment, a closing
+    /// `{*name}` the rest, and a `GET` route a `HEAD` too, as axum answers
+    /// one.
+    pub(crate) fn answers(&self, method: &Method, path: &str) -> bool {
+        let method_matches = self.method == "ANY"
+            || self.method == method.as_str()
+            || (self.method == "GET" && *method == Method::HEAD);
+        if !method_matches {
+            return false;
         }
-        match asked.next() {
-            Some(given) if segment.starts_with('{') => {
-                if given.is_empty() {
-                    return false;
-                }
+        let mut asked = path.trim_start_matches('/').split('/');
+        for segment in self.path.trim_start_matches('/').split('/') {
+            if segment.starts_with("{*") {
+                return asked.next().is_some_and(|rest| !rest.is_empty());
             }
-            Some(given) if given == segment => {}
-            _ => return false,
+            match asked.next() {
+                Some(given) if segment.starts_with('{') => {
+                    if given.is_empty() {
+                        return false;
+                    }
+                }
+                Some(given) if given == segment => {}
+                _ => return false,
+            }
         }
+        asked.next().is_none()
     }
-    asked.next().is_none()
 }
 
 /// A [`Router`] with the list of the routes it serves.
@@ -173,7 +175,7 @@ impl<S: Clone + Send + Sync + 'static> Routes<S> {
     /// These routes, each behind `layer`, which can add none of its own.
     pub(crate) fn route_layer<L>(mut self, layer: L) -> Self
     where
-        L: Layer<Route> + Clone + Send + Sync + 'static,
+        L: Layer<routing::Route> + Clone + Send + Sync + 'static,
         L::Service: Service<Request> + Clone + Send + Sync + 'static,
         <L::Service as Service<Request>>::Response: IntoResponse + 'static,
         <L::Service as Service<Request>>::Error: Into<Infallible> + 'static,
@@ -197,16 +199,12 @@ impl<S: Clone + Send + Sync + 'static> Routes<S> {
 mod tests {
     use super::*;
 
-    fn served(method: &str, path: &'static str) -> Served {
-        Served {
-            method: method.to_owned(),
-            path,
-        }
-    }
-
     #[test]
     fn a_route_answers_the_paths_its_template_spells() {
-        let session = served("GET", "/v1/sessions/{session_id}/events");
+        let session = Route {
+            method: "GET",
+            path: "/v1/sessions/{session_id}/events",
+        };
         assert!(session.answers(&Method::GET, "/v1/sessions/abc/events"));
         assert!(session.answers(&Method::HEAD, "/v1/sessions/abc/events"));
         assert!(!session.answers(&Method::POST, "/v1/sessions/abc/events"));
@@ -214,7 +212,10 @@ mod tests {
         assert!(!session.answers(&Method::GET, "/v1/sessions/abc/events/more"));
         assert!(!session.answers(&Method::GET, "/v1/sessions/abc"));
 
-        let remote = served("ANY", "/v1/remotes/{name}/{*path}");
+        let remote = Route {
+            method: "ANY",
+            path: "/v1/remotes/{name}/{*path}",
+        };
         assert!(remote.answers(&Method::DELETE, "/v1/remotes/laptop/v1/sessions"));
         assert!(!remote.answers(&Method::GET, "/v1/remotes/laptop"));
         assert!(!remote.answers(&Method::GET, "/v1/remotes/laptop/"));

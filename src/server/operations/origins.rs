@@ -43,9 +43,9 @@ use super::SessionOperations;
 use crate::{
     pairing::{PairingFailure, Redeemer},
     protocol::{
-        ACT_HEADER, ActId, Author, Health, ModelCatalog, Outlook, PeerCapability, ReadRequest,
-        Remote, RemoteHostInfo, RemoteStatus, SessionError, SessionErrorCode, SessionId,
-        SessionListItem, SessionListing, SessionReadingAnswer, SessionReadingQuery,
+        ACT_HEADER, ActId, Author, Health, ModelCatalog, Outlook, PeerCapability, PeerRefusal,
+        ReadRequest, Remote, RemoteHostInfo, RemoteStatus, SessionError, SessionErrorCode,
+        SessionId, SessionListItem, SessionListing, SessionReadingAnswer, SessionReadingQuery,
         SnapshotWithSummary, Workspace, WorkspaceId, WorkspaceListing, WorkspacePaths,
         WorkspaceUnavailability,
     },
@@ -399,8 +399,12 @@ impl RemoteReach {
             return serde_json::from_slice(&exchanged.body)
                 .map_err(|_| silent(unreadable_answer()));
         }
-        if let Some(forbidden) = exchanged.error.as_ref().and_then(forbidden) {
-            return Err(silent(forbidden));
+        if let Some(refusal) = exchanged
+            .error
+            .as_ref()
+            .and_then(SessionError::peer_refusal)
+        {
+            return Err(silent(Silence::Forbidden(refusal)));
         }
         Err(match exchanged.error.map(|error| error.code) {
             Some(SessionErrorCode::SessionNotFound) => RemoteReadFailure::SessionNotFound,
@@ -560,8 +564,8 @@ impl RemoteReach {
             }),
             Ok(Ok(Err(refused))) => {
                 let refused = serde_json::from_slice::<SessionError>(&refused).ok();
-                if let Some(forbidden) = refused.as_ref().and_then(forbidden) {
-                    return Err(silent(forbidden));
+                if let Some(refusal) = refused.as_ref().and_then(SessionError::peer_refusal) {
+                    return Err(silent(Silence::Forbidden(refusal)));
                 }
                 Err(match refused.map(|error| error.code) {
                     Some(SessionErrorCode::PairingServerBehind) => silent(Silence::Behind),
@@ -680,19 +684,6 @@ impl Exchanged {
             OriginRefusal::Silent(SilentRemote::new(&self.remote, unreadable_answer())).into()
         })
     }
-}
-
-/// What `error`, a Remote's refusal, says it gave nothing for, where it is that
-/// this Server may not do what was asked there.
-fn forbidden(error: &SessionError) -> Option<Silence> {
-    matches!(
-        error.code,
-        SessionErrorCode::PeerCapabilityRequired | SessionErrorCode::PeerPostureCeilingExceeded
-    )
-    .then(|| Silence::Forbidden {
-        said: error.message.clone(),
-        required: error.required_capability,
-    })
 }
 
 /// What a Remote that answered with what this Server cannot read is said to
@@ -885,12 +876,12 @@ impl SilentRemote {
         matches!(self.silence, Silence::NotHeld)
     }
 
-    /// The Capability it refused this Server for want of, where that is why
-    /// it gave nothing: `None` within where it named none this build knows.
-    /// It answers, and its Pairing stands.
-    pub(crate) fn forbidden_for(&self) -> Option<Option<PeerCapability>> {
+    /// What it refused this Server for, where it gave nothing since this
+    /// Server may not do there what was asked. It answers, and its Pairing
+    /// stands.
+    pub(crate) fn forbidden(&self) -> Option<&PeerRefusal> {
         match &self.silence {
-            Silence::Forbidden { required, .. } => Some(*required),
+            Silence::Forbidden(refusal) => Some(refusal),
             _ => None,
         }
     }
@@ -912,7 +903,7 @@ impl SilentRemote {
             | Silence::Behind
             | Silence::Ahead
             | Silence::TooOld
-            | Silence::Forbidden { .. }
+            | Silence::Forbidden(_)
             | Silence::NotHeld => false,
             Silence::BrokeOff
             | Silence::TimedOut(_)
@@ -952,13 +943,9 @@ enum Silence {
     PastBudget(usize),
     /// Its name was paired anew, to another key, while it was asked.
     Repaired,
-    /// It answered that this Server may not do what was asked there, as
-    /// `said` in its own words, for want of the Capability `required` where it
-    /// named one this build knows (ADR-0106).
-    Forbidden {
-        said: String,
-        required: Option<PeerCapability>,
-    },
+    /// It answered that this Server may not do what was asked there
+    /// (ADR-0106).
+    Forbidden(PeerRefusal),
     /// It answered that it holds no Session by the one asked for.
     NotHeld,
     /// It answered, but not with what was asked, for the reason given.
@@ -1012,9 +999,11 @@ impl fmt::Display for SilentRemote {
                  answer from a remote, so nothing it said was read.",
                 spelled_bytes(*budget)
             ),
-            Silence::Forbidden { said, .. } => {
-                write!(formatter, "The remote `{name}` refused this: {said}")
-            }
+            Silence::Forbidden(refusal) => write!(
+                formatter,
+                "The remote `{name}` refused this: {}",
+                refusal.message
+            ),
             Silence::NotHeld => write!(
                 formatter,
                 "The remote `{name}` holds no such session any longer."
@@ -1136,8 +1125,9 @@ impl RemoteActRefusal {
         }
     }
 
-    /// Whether the Remote refused the act as one this Server may not do there.
-    pub(crate) fn is_forbidden(&self) -> bool {
+    /// Whether the Remote refused the act for want of a Capability this Server
+    /// does not hold there.
+    pub(crate) fn lacks_capability(&self) -> bool {
         matches!(
             self,
             Self::Refused {

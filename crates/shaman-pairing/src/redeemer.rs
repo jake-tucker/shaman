@@ -446,7 +446,7 @@ impl Redeemer {
         if !self.protocol.speaks_with(enrolled.protocol_version) {
             return Err(Behind::Server.pairing_refused());
         }
-        let grant = PeerGrant::stated(enrolled.capabilities.as_deref(), enrolled.posture_ceiling);
+        let grant = enrolled.grant.grant();
         let name = request.name.unwrap_or(enrolled.hostname).trim().to_owned();
         validate_remote_name(&name)?;
         self.ensure_remote_name_free(&name, replaced)?;
@@ -492,7 +492,7 @@ impl Redeemer {
                 return Err(error);
             }
         };
-        let grant = PeerGrant::stated(enrolled.capabilities.as_deref(), enrolled.posture_ceiling);
+        let grant = enrolled.grant.grant();
         remote.hear_grant(grant.clone());
         // The Pairing is made: whatever its records say from here on, it
         // stands, and is answered as made — unless the key it was made under
@@ -1403,10 +1403,7 @@ impl Redeemer {
         let stored = &mut remotes[index];
         let before = stored.remote.clone();
         stored.remote.ways = kept_up(&before.ways, &said.relays);
-        stored.remote.hear_grant(PeerGrant::stated(
-            said.capabilities.as_deref(),
-            said.posture_ceiling,
-        ));
+        stored.remote.hear_grant(said.grant.grant());
         let StoredRemote {
             remote, answered, ..
         } = stored;
@@ -1667,11 +1664,7 @@ impl Redeemer {
                         // judged this side against its own in answering.
                         Some(health) => {
                             let status = if protocol.speaks_with(health.protocol_version) {
-                                let grant = PeerGrant::stated(
-                                    health.capabilities.as_deref(),
-                                    health.posture_ceiling,
-                                );
-                                self.take_up_grant(remote, grant);
+                                self.take_up_grant(remote, health.grant.grant());
                                 RemoteStatus::Available
                             } else {
                                 RemoteStatus::Behind

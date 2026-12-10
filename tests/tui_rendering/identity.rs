@@ -886,8 +886,7 @@ fn moving_to_hardware_from_an_invite_lists_the_peers_anew() {
                 fingerprint: "laptop-fingerprint".to_owned(),
                 name: "laptop".to_owned(),
                 behind: false,
-                capabilities: None,
-                posture_ceiling: None,
+                grant: Default::default(),
             }],
         })
         .unwrap();

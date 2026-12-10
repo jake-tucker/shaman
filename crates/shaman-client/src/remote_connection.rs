@@ -1,12 +1,12 @@
 //! Classification shared by every stream a reader opens over a transport.
 
 use crate::protocol::{
-    PeerCapability, RemoteStatus, SessionError, SessionErrorCode, UnreachableReason,
+    PeerRefusal, RemoteStatus, SessionError, SessionErrorCode, UnreachableReason,
 };
 
 use crate::{
     RecoveryBackoff,
-    transport::{self, Transport, TransportResponse},
+    transport::{self, TransportResponse},
 };
 
 pub(crate) enum RemoteConnectionFailure {
@@ -18,16 +18,10 @@ pub(crate) enum RemoteConnectionFailure {
         message: String,
     },
     Rejected(String),
-    /// The Server refused this side for what it may not do there: `required`
-    /// where it named the Capability wanting, and this build knows it. The
-    /// Pairing stands and the Server answers, so it is neither out of reach
-    /// nor tried again: the reader is parked until the Server allows it
-    /// ([`Parking`]).
-    Forbidden {
-        code: SessionErrorCode,
-        message: String,
-        required: Option<PeerCapability>,
-    },
+    /// The Server refused this side for what it may not do there. The Pairing
+    /// stands and the Server answers, so it is neither out of reach nor tried
+    /// again: the reader is parked until the Server allows it ([`Parking`]).
+    Forbidden(PeerRefusal),
     /// The asking side holds no such Remote: one removed or renamed is never
     /// reached by asking again.
     Removed(String),
@@ -40,30 +34,29 @@ pub(crate) enum RemoteConnectionFailure {
     Replaced,
 }
 
-/// Where a reader a Server refused for what it may not do there waits, asking
+/// Where whatever a Server refused for what it may not do there waits, asking
 /// nothing, until the Server allows it (ADR-0106).
 #[derive(Default)]
-pub(crate) struct Parking {
+pub struct Parking {
     /// Whether the last thing asked was refused so too, though it was said to
     /// be allowed: a Server that says one thing and does another.
     refused_before: bool,
 }
 
 impl Parking {
-    /// Waits until the Server `transport` reaches is worth asking again for
-    /// what takes `wanted`. Refused again the moment it was said to be
-    /// allowed, a reader waits out `backoff` first, so no such Server is asked
-    /// without end.
-    pub(crate) async fn wait(
+    /// Waits out `allowed_again`, which says the Server is worth asking again,
+    /// as [`Transport::allowed_again`](crate::Transport::allowed_again) does.
+    /// Refused again the moment it was said to be allowed, whoever asks waits
+    /// out `backoff` first, so no such Server is asked without end.
+    pub async fn wait(
         &mut self,
-        transport: &dyn Transport,
-        wanted: Option<PeerCapability>,
+        allowed_again: impl Future<Output = ()>,
         backoff: &mut RecoveryBackoff,
     ) {
         if std::mem::replace(&mut self.refused_before, true) {
             tokio::time::sleep(backoff.next()).await;
         }
-        transport.allowed_again(wanted).await;
+        allowed_again.await;
     }
 
     /// Whether the last thing asked was refused so too.
@@ -71,8 +64,8 @@ impl Parking {
         self.refused_before
     }
 
-    /// The Server answered what was asked.
-    pub(crate) fn allowed(&mut self) {
+    /// The Server answered what was asked, or failed it otherwise.
+    pub fn allowed(&mut self) {
         self.refused_before = false;
     }
 }
@@ -113,18 +106,14 @@ pub(crate) async fn classify(
 /// What `error` failed a request for, `server_error` saying whether it is a
 /// failure to be tried again whatever its code.
 fn failure_of(error: SessionError, server_error: bool) -> RemoteConnectionFailure {
+    if let Some(refusal) = error.peer_refusal() {
+        return RemoteConnectionFailure::Forbidden(refusal);
+    }
     match error.code {
         SessionErrorCode::PairingAuthenticationFailed => RemoteConnectionFailure::Terminal {
             status: RemoteStatus::Revoked,
             message: "Remote revoked this pairing".to_owned(),
         },
-        SessionErrorCode::PeerCapabilityRequired | SessionErrorCode::PeerPostureCeilingExceeded => {
-            RemoteConnectionFailure::Forbidden {
-                code: error.code,
-                message: error.message,
-                required: error.required_capability,
-            }
-        }
         // The Pairing stands, so nothing is tried again until the side
         // behind is updated.
         SessionErrorCode::PairingPeerBehind => RemoteConnectionFailure::Terminal {
@@ -166,6 +155,7 @@ pub(crate) fn too_old_for_this() -> SessionError {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::protocol::PeerCapability;
 
     /// What a Server answers with `status` and `body`.
     fn answered(status: u16, body: serde_json::Value) -> Result<TransportResponse, SessionError> {
@@ -298,17 +288,12 @@ mod tests {
                 .unwrap()
                 .extend(named.as_object().unwrap().clone());
             let refused = classify(answered(403, body.clone())).await;
-            let Err(RemoteConnectionFailure::Forbidden {
-                code: refused_under,
-                message,
-                required,
-            }) = refused
-            else {
+            let Err(RemoteConnectionFailure::Forbidden(refusal)) = refused else {
                 panic!("{body} is a refusal to park on");
             };
-            assert_eq!(refused_under.wire_name(), code);
-            assert_eq!(message, said);
-            assert_eq!(required, expected, "{body}");
+            assert_eq!(refusal.code.wire_name(), code);
+            assert_eq!(refusal.message, said);
+            assert_eq!(refusal.required, expected, "{body}");
         }
     }
 

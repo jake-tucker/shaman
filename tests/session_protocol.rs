@@ -1302,8 +1302,7 @@ fn a_sidekick_on_a_peer_is_named_by_the_peer_alone() {
         fingerprint: "ab12".to_owned(),
         name: "laptop".to_owned(),
         behind: true,
-        capabilities: None,
-        posture_ceiling: None,
+        grant: Default::default(),
     };
     assert_eq!(
         serde_json::to_value(&peer).expect("encode a Peer"),

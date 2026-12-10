@@ -203,7 +203,7 @@ impl HostedServer {
             .bearer_auth(&self.descriptor().token)
             .json(
                 &IssueInviteRequest::offering(vec![Way::Direct(self.route().address)])
-                    .granting(&PeerGrantPreset::Full.grant()),
+                    .granting(PeerGrantPreset::Full.grant()),
             )
             .send()
             .await

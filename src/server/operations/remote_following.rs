@@ -43,6 +43,7 @@ use std::{
 };
 
 use futures_util::StreamExt;
+use shaman_client::{Parking, RecoveryBackoff};
 use tokio::{sync::Notify, task::JoinHandle};
 
 use super::{
@@ -208,9 +209,9 @@ impl From<OriginRefusal> for Followed {
         match refusal {
             OriginRefusal::UnknownRemote(_) => Self::Unpaired,
             OriginRefusal::Silent(silent) if silent.is_repaired() => Self::Repaired,
-            OriginRefusal::Silent(silent) => {
-                silent.forbidden_for().map_or(Self::Silent, Self::Forbidden)
-            }
+            OriginRefusal::Silent(silent) => silent
+                .forbidden()
+                .map_or(Self::Silent, |refusal| Self::Forbidden(refusal.required)),
         }
     }
 }
@@ -263,9 +264,9 @@ impl SessionOperations {
     /// each Sidekick owed Reports there so, once, and owes them nothing more.
     async fn keep_in_view(self, remote: String, asked: Arc<Asked>) {
         let mut last_paired = None;
-        // Whether it refused this Server its Sessions the last time it was
-        // followed too, though it had said it would not.
-        let mut refused_before = false;
+        let mut parking = Parking::default();
+        let mut backoff =
+            RecoveryBackoff::new(self.remote_following.retry, self.remote_following.retry);
         loop {
             // Only what was owed through the Pairing that was followed — or,
             // where none stood, through any made before it was looked for —
@@ -273,10 +274,9 @@ impl SessionOperations {
             // the name meanwhile, even to the same key, is the next
             // following's.
             let (followed, ended) = self.follow(&remote, &asked, &mut last_paired).await;
-            let refused_again = std::mem::replace(
-                &mut refused_before,
-                matches!(followed, Followed::Forbidden(_)),
-            );
+            if !matches!(followed, Followed::Forbidden(_)) {
+                parking.allowed();
+            }
             match followed {
                 // What it said under its old Pairing goes with that Pairing;
                 // where the name is paired anew, it is followed afresh under
@@ -320,14 +320,11 @@ impl SessionOperations {
                     if self.let_go_unless_owed(&remote) {
                         return;
                     }
-                    if refused_again {
-                        tokio::time::sleep(self.remote_following.retry).await;
-                    }
                     let Some(paired) = last_paired.clone() else {
                         continue;
                     };
                     tokio::select! {
-                        () = self.remotes.allowed_again(&remote, wanted) => {}
+                        () = parking.wait(self.remotes.allowed_again(&remote, wanted), &mut backoff) => {}
                         _ = self.stopping(&paired) => {}
                     }
                 }

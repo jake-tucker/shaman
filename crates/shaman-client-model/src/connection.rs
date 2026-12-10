@@ -226,7 +226,7 @@ impl Connection {
             // A Remote refusing this side what it may not do there answers.
             ManagedEvent::RemoteRecovered
             | ManagedEvent::SessionCatalogReconciled(_)
-            | ManagedEvent::RemoteForbidden { .. } => {
+            | ManagedEvent::RemoteForbidden(_) => {
                 self.end_recovery(origin);
             }
             _ => {}

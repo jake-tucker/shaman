@@ -62,7 +62,7 @@ pub use launcher::launch_detached;
 pub use launcher::{ConnectStage, RestartStage, StartupError, StartupFailure, StoppedDuringLaunch};
 pub use provider_refusal::{ProviderRefusal, ProviderRefusalKind};
 pub use shaman_client::{
-    NotReached, RecoveryBackoff, SESSION_EVENT_CAPACITY, SessionCatalogEvent,
+    NotReached, Parking, RecoveryBackoff, SESSION_EVENT_CAPACITY, SessionCatalogEvent,
     SessionCommandTimings, SessionCommands, SessionStreamError, SessionSubscription,
     SubagentTreeSubscription,
 };

@@ -2539,7 +2539,7 @@ async fn follow_catalog(
                 }
                 // The Remote answers, and does not let this phone read its
                 // Sessions: the stream stays, asking nothing until it does.
-                SessionCatalogEvent::RemoteForbidden { .. } => None,
+                SessionCatalogEvent::RemoteForbidden(_) => None,
                 // The phone holds the Remote no longer, so the stream ends
                 // and is not opened again: its Pairing has ended here.
                 SessionCatalogEvent::RemoteRemoved => None,

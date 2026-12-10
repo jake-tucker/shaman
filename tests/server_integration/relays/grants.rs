@@ -10,8 +10,8 @@ use hyper::{Method, Request, StatusCode};
 use serde_json::{Value, json};
 use shaman::protocol::{
     AUTHOR_HEADER, Author, IssueInviteRequest, Outlook, PROTOCOL_VERSION, Peer, PeerCapability,
-    PeerGrant, PeerGrantPreset, PostureCeiling, RemoteStatus, SessionError, SessionErrorCode,
-    SessionId, UpdatePeerRequest,
+    PeerGrant, PeerGrantPreset, PeerRefusal, PostureCeiling, RemoteStatus, SessionError,
+    SessionErrorCode, SessionId, StatedGrant, UpdatePeerRequest,
 };
 use shaman_pairing::PairingProtocol;
 use tokio::time::timeout;
@@ -199,7 +199,7 @@ impl Granted {
             .workstation
             .client
             .issue_invite(
-                IssueInviteRequest::offering(vec![self.workstation.way()]).granting(grant),
+                IssueInviteRequest::offering(vec![self.workstation.way()]).granting(grant.clone()),
             )
             .await
             .expect("issue an Invite")
@@ -220,12 +220,9 @@ impl Granted {
     }
 
     async fn hold(&self, capabilities: &[PeerCapability]) {
-        self.update(UpdatePeerRequest {
-            capabilities: Some(capabilities.to_vec()),
-            posture_ceiling: None,
-        })
-        .await
-        .expect("edit the Peer's Grant");
+        self.update(UpdatePeerRequest::holding(capabilities.iter().copied()))
+            .await
+            .expect("edit the Peer's Grant");
     }
 
     /// What the laptop was last told it may do, as it lists the workstation.
@@ -398,7 +395,7 @@ async fn an_invite_grants_what_it_says_and_operating_where_it_says_nothing() {
         .redeem_as(invite.await, REMOTE)
         .await
         .expect("pair");
-    assert_eq!(servers.peer().await.grant(), Some(operate()));
+    assert_eq!(servers.peer().await.grant.grant(), Some(operate()));
     assert_eq!(
         servers.held_by_the_laptop().await,
         Some(operate()),
@@ -412,7 +409,8 @@ async fn an_invite_grants_what_it_says_and_operating_where_it_says_nothing() {
             .workstation
             .client
             .issue_invite(
-                IssueInviteRequest::offering(vec![servers.workstation.way()]).granting(&grant),
+                IssueInviteRequest::offering(vec![servers.workstation.way()])
+                    .granting(grant.clone()),
             )
             .await
             .expect("issue an Invite")
@@ -422,7 +420,7 @@ async fn an_invite_grants_what_it_says_and_operating_where_it_says_nothing() {
             .redeem_as(invite, &format!("{REMOTE}-{}", grant.summary().len()))
             .await
             .expect("pair again");
-        assert_eq!(servers.peer().await.grant(), Some(grant));
+        assert_eq!(servers.peer().await.grant.grant(), Some(grant));
     }
 
     // What this build knows nothing of is granted to no one.
@@ -465,8 +463,10 @@ async fn a_grant_is_edited_whole_or_not_at_all_told_the_peer_and_kept_by_both() 
 
     let lowered = servers
         .update(UpdatePeerRequest {
-            capabilities: None,
-            posture_ceiling: Some(PostureCeiling::Ask),
+            grant: StatedGrant {
+                capabilities: None,
+                posture_ceiling: Some(PostureCeiling::Ask),
+            },
         })
         .await
         .expect("lower the ceiling alone");
@@ -474,7 +474,7 @@ async fn a_grant_is_edited_whole_or_not_at_all_told_the_peer_and_kept_by_both() 
         operate().capabilities().iter().copied(),
         PostureCeiling::Ask,
     );
-    assert_eq!(lowered.grant(), Some(expected.clone()));
+    assert_eq!(lowered.grant.grant(), Some(expected.clone()));
     servers.until_the_laptop_holds(&expected).await;
 
     let nothing = servers.update(UpdatePeerRequest::default()).await;
@@ -484,8 +484,10 @@ async fn a_grant_is_edited_whole_or_not_at_all_told_the_peer_and_kept_by_both() 
     );
     let unknown = servers
         .update(UpdatePeerRequest {
-            capabilities: Some(vec![PeerCapability::SessionsRead, PeerCapability::Unknown]),
-            posture_ceiling: Some(PostureCeiling::Unrestricted),
+            grant: StatedGrant {
+                capabilities: Some(vec![PeerCapability::SessionsRead, PeerCapability::Unknown]),
+                posture_ceiling: Some(PostureCeiling::Unrestricted),
+            },
         })
         .await;
     assert_eq!(
@@ -493,20 +495,14 @@ async fn a_grant_is_edited_whole_or_not_at_all_told_the_peer_and_kept_by_both() 
         SessionErrorCode::InvalidCommand
     );
     assert_eq!(
-        servers.peer().await.grant(),
+        servers.peer().await.grant.grant(),
         Some(expected.clone()),
         "nothing of a refused edit is made"
     );
     let missing = servers
         .workstation
         .client
-        .update_peer(
-            "0000",
-            &UpdatePeerRequest {
-                capabilities: Some(Vec::new()),
-                posture_ceiling: None,
-            },
-        )
+        .update_peer("0000", &UpdatePeerRequest::holding(Vec::new()))
         .await;
     assert_eq!(
         error_code(&missing.expect_err("no such Peer")),
@@ -517,7 +513,7 @@ async fn a_grant_is_edited_whole_or_not_at_all_told_the_peer_and_kept_by_both() 
     // it was last told, read before anything is asked of the workstation.
     drop(catalog);
     servers.workstation.restart().await;
-    assert_eq!(servers.peer().await.grant(), Some(expected.clone()));
+    assert_eq!(servers.peer().await.grant.grant(), Some(expected.clone()));
     servers.laptop.restart().await;
     assert_eq!(servers.held_by_the_laptop().await, Some(expected));
     servers.shutdown().await;
@@ -539,7 +535,7 @@ async fn a_peer_enrolled_before_grants_holds_everything_written_out() {
         })
         .await;
 
-    assert_eq!(servers.peer().await.grant(), Some(full()));
+    assert_eq!(servers.peer().await.grant.grant(), Some(full()));
     let stored: Value = serde_json::from_slice(
         &std::fs::read(servers.workstation.config.data_dir().join("peers.json")).unwrap(),
     )
@@ -564,7 +560,7 @@ async fn a_server_paired_back_may_operate_whatever_the_first_pairing_granted() {
         .workstation
         .client
         .issue_invite(
-            IssueInviteRequest::offering(vec![servers.workstation.way()]).granting(&full()),
+            IssueInviteRequest::offering(vec![servers.workstation.way()]).granting(full()),
         )
         .await
         .unwrap()
@@ -590,8 +586,8 @@ async fn a_server_paired_back_may_operate_whatever_the_first_pairing_granted() {
     })
     .await
     .expect("the workstation pairs back");
-    assert_eq!(enrolled.grant(), Some(operate()));
-    assert_eq!(servers.peer().await.grant(), Some(full()));
+    assert_eq!(enrolled.grant.grant(), Some(operate()));
+    assert_eq!(servers.peer().await.grant.grant(), Some(full()));
     servers.shutdown().await;
 }
 
@@ -682,11 +678,11 @@ async fn a_client_refused_a_remotes_sessions_waits_in_silence_and_reads_on_once_
                 event => break event,
             }
         };
-        let Some(ManagedEvent::RemoteForbidden {
+        let Some(ManagedEvent::RemoteForbidden(PeerRefusal {
             code,
             message,
             required,
-        }) = forbidden
+        })) = forbidden
         else {
             panic!("the Client is told it may not, {round}: {forbidden:?}");
         };

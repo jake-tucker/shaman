@@ -6160,7 +6160,7 @@
         },
         {
           "type": "string",
-          "const": "Unknown"
+          "const": "unknown"
         }
       ],
       "x-unknown-kinds": "tolerated"

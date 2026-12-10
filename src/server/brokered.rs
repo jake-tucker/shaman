@@ -30,7 +30,7 @@ use axum::{
     response::{IntoResponse, Response},
 };
 
-use cleanup::forget_if_unserved;
+use cleanup::forget_if_disallowed;
 
 use super::{
     AppState, decode_session_command, is_authenticated, session_error_response, too_old_for_this,
@@ -290,7 +290,7 @@ pub(super) async fn spawn_brokered_subagent(
     };
     // The Peer's Agents may have been stopped acting here while this was under
     // way, after what they own here was let go of.
-    if forget_if_unserved(&state, &peer.fingerprint).await {
+    if forget_if_disallowed(&state, &peer.fingerprint).await {
         return capability_refusal(PeerCapability::AgentsRemote);
     }
     let Some(session) = state.sessions.session(spawn.session_id) else {

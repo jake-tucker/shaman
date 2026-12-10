@@ -88,7 +88,7 @@ use crate::{
         INVITE_OPENING, InvitePreview, InviteStanding, InviteState, IssueInviteRequest,
         IssuedInvite, IssuedShortCode, ListenerState, Peer, PeerCapability, PeerGrant,
         PeerGrantPreset, PostureCeiling, ServingSettings, SessionError, SessionErrorCode,
-        ShortCodeStanding, UpdatePeerRequest, Way,
+        ShortCodeStanding, StatedGrant, UpdatePeerRequest, Way,
     },
 };
 
@@ -724,10 +724,12 @@ fn ceiling_before_grants() -> PostureCeiling {
 /// The Peers' records in `file`, each enrolled before Grants given its own,
 /// stored there and then rather than whenever they next change.
 fn read_peers(file: &std::path::Path) -> Result<Vec<StoredPeer>> {
-    let peers: Vec<StoredPeer> = read_records(file)?;
-    let before_grants = read_records::<Vec<serde_json::Value>>(file)?
+    let stored: Vec<serde_json::Value> = read_records(file)?;
+    let before_grants = stored
         .iter()
         .any(|peer| peer.get("capabilities").is_none() || peer.get("posture_ceiling").is_none());
+    let peers: Vec<StoredPeer> = serde_json::from_value(stored.into())
+        .with_context(|| format!("read Pairing records {file:?}"))?;
     if before_grants {
         write_private_json(file, &peers)?;
     }
@@ -757,8 +759,7 @@ impl StoredPeer {
             fingerprint: self.id.clone(),
             name: self.name(),
             behind,
-            capabilities: Some(self.grant().capabilities().to_vec()),
-            posture_ceiling: Some(self.posture_ceiling),
+            grant: self.grant().into(),
         }
     }
 
@@ -1335,11 +1336,7 @@ impl ServingController {
         &self,
         request: IssueInviteRequest,
     ) -> std::result::Result<IssuedInvite, PairingFailure> {
-        let grant = granted(
-            PeerGrantPreset::Operate.grant(),
-            request.capabilities.as_deref(),
-            request.posture_ceiling,
-        )?;
+        let grant = granted(PeerGrantPreset::Operate.grant(), &request.grant)?;
         {
             let mut active = self.active.lock().await;
             if active.is_none() {
@@ -1647,7 +1644,7 @@ impl ServingController {
         id: &str,
         request: &UpdatePeerRequest,
     ) -> std::result::Result<Peer, PairingFailure> {
-        if request.capabilities.is_none() && request.posture_ceiling.is_none() {
+        if request.grant == StatedGrant::default() {
             return Err(PairingFailure::new(
                 SessionErrorCode::InvalidCommand,
                 "Name the capabilities or the posture ceiling to change",
@@ -1661,11 +1658,7 @@ impl ServingController {
                 ));
             };
             let before = peer.grant();
-            let after = granted(
-                before.clone(),
-                request.capabilities.as_deref(),
-                request.posture_ceiling,
-            )?;
+            let after = granted(before.clone(), &request.grant)?;
             peer.hold(&after);
             Ok((before, after, peer.listed(self.peers.is_behind(id))))
         })?;
@@ -2327,21 +2320,19 @@ impl ServingController {
             );
             // Enrolling again is another ceremony, and another Pairing: whatever
             // offer the last made gives way to what this one makes, if anything.
+            // What it held before goes with the rest of what the last made:
+            // it holds what this Invite grants, and is told so.
             let held_before = peers.iter().find(|peer| peer.id == id).cloned();
-            let mut enrolled = StoredPeer {
+            let enrolled = StoredPeer {
                 id: id.clone(),
                 public_key: public_key.clone(),
                 name,
                 offer,
                 arrived_via_wsl,
-                capabilities: Vec::new(),
-                posture_ceiling: PostureCeiling::Ask,
-                grant_edits: 0,
+                capabilities: grant.capabilities().to_vec(),
+                posture_ceiling: grant.posture_ceiling(),
+                grant_edits: held_before.as_ref().map_or(0, |peer| peer.grant_edits + 1),
             };
-            // What it held before goes with the rest of what the last made:
-            // it holds what this Invite grants, and is told so.
-            enrolled.hold(&grant);
-            enrolled.grant_edits += held_before.as_ref().map_or(0, |peer| peer.grant_edits);
             let paired = enrolled.listed(false);
             match peers.iter_mut().find(|peer| peer.id == id) {
                 Some(existing) => *existing = enrolled,
@@ -2404,25 +2395,21 @@ impl ServingController {
     }
 }
 
-/// The Grant `held` becomes where `capabilities` and `posture_ceiling` say
-/// otherwise of it, refused where either names what this Server does not
-/// know: a Grant is never given for less, or more, than was asked.
-fn granted(
-    held: PeerGrant,
-    capabilities: Option<&[PeerCapability]>,
-    posture_ceiling: Option<PostureCeiling>,
-) -> std::result::Result<PeerGrant, PairingFailure> {
+/// The Grant `held` becomes where `asked` says otherwise of it, refused where
+/// that names what this Server does not know: a Grant is never given for less,
+/// or more, than was asked.
+fn granted(held: PeerGrant, asked: &StatedGrant) -> std::result::Result<PeerGrant, PairingFailure> {
     let unknown = |what: &str| {
         PairingFailure::new(
             SessionErrorCode::InvalidCommand,
             format!("This server knows no such {what}, so nothing was changed"),
         )
     };
-    let capabilities = capabilities.unwrap_or(held.capabilities());
+    let capabilities = asked.capabilities.as_deref().unwrap_or(held.capabilities());
     if capabilities.contains(&PeerCapability::Unknown) {
         return Err(unknown("capability"));
     }
-    let posture_ceiling = posture_ceiling.unwrap_or(held.posture_ceiling());
+    let posture_ceiling = asked.posture_ceiling.unwrap_or(held.posture_ceiling());
     if posture_ceiling == PostureCeiling::Unknown {
         return Err(unknown("posture ceiling"));
     }
@@ -3113,8 +3100,7 @@ async fn serving_health(
     Json(PairingHealth {
         protocol_version: state.protocol.version,
         host: Some(state.controller.host_info()),
-        capabilities: Some(peer.grant.capabilities().to_vec()),
-        posture_ceiling: Some(peer.grant.posture_ceiling()),
+        grant: peer.grant.into(),
     })
     .into_response()
 }
@@ -3203,8 +3189,7 @@ async fn enroll_peer(
         Ok(grant) => Json(EnrollmentResponse {
             hostname: state.hostname,
             protocol_version: state.protocol.version,
-            capabilities: Some(grant.capabilities().to_vec()),
-            posture_ceiling: Some(grant.posture_ceiling()),
+            grant: grant.into(),
         })
         .into_response(),
         Err(error) => failure_response(error),
@@ -3274,8 +3259,7 @@ async fn tell_offered_relays(
                 let telling = OfferedRelays {
                     relays: offered.borrow_and_update().clone(),
                     offer: controller.pair_back.told_offer(&peer_key),
-                    capabilities: Some(grant.capabilities().to_vec()),
-                    posture_ceiling: Some(grant.posture_ceiling()),
+                    grant: grant.into(),
                 };
                 offers.borrow_and_update();
                 let said = serde_json::to_vec(&telling).expect("Relays told always encode");
@@ -5346,10 +5330,104 @@ mod tests {
         }
     }
 
-    /// The version a Peer stated, once the listener judged it speaks with
-    /// it, rides on to the Session API, which refuses a posture an older Peer
-    /// sent back unread as that Peer's to update: one stated version, the
-    /// Peer's, whatever else the Peer sent.
+    /// Each stream a Peer follows ends as the Capability it takes is taken
+    /// away, whatever becomes of what it follows, and no other edit ends it.
+    #[tokio::test]
+    async fn each_stream_a_peer_follows_ends_with_the_capability_it_takes() {
+        // Every stream says one thing and then nothing, for as long as it is
+        // read.
+        let app = axum::Router::new().fallback(|| async {
+            let said = stream::once(async {
+                Ok::<_, std::convert::Infallible>(Bytes::from_static(b": connected\n\n"))
+            });
+            (
+                [(header::CONTENT_TYPE, "text/event-stream")],
+                Body::from_stream(said.chain(stream::pending())),
+            )
+        });
+        let listener = tokio::net::TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, 0))
+            .await
+            .expect("bind the local API");
+        let base_url = format!("http://{}", listener.local_addr().unwrap());
+        tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+        let data = tempfile::tempdir().expect("create a data directory");
+        let controller =
+            ServingController::for_tests(data.path(), IdentityKey::new(data.path()), base_url);
+        let key = b"the peer's public key".to_vec();
+        let id = "ab12cd34ef567890";
+        controller.peers.write().push(enrolled(id, &key, "laptop"));
+        let hold = |capabilities: Vec<PeerCapability>| {
+            let edited = controller.update_peer(id, &UpdatePeerRequest::holding(capabilities));
+            assert!(edited.is_ok());
+        };
+        let all_but = |taken: PeerCapability| {
+            PeerCapability::ALL
+                .into_iter()
+                .filter(|capability| *capability != taken)
+                .collect::<Vec<_>>()
+        };
+
+        let session = "/v1/sessions/0198b27e-26ec-7c4c-a83b-a83a4787453f";
+        for (path, takes) in [
+            (
+                "/v1/session-events".to_owned(),
+                PeerCapability::SessionsRead,
+            ),
+            (format!("{session}/events"), PeerCapability::SessionsRead),
+            (
+                format!("{session}/subagent-tree"),
+                PeerCapability::SessionsRead,
+            ),
+            (
+                format!("{session}/brokered-events"),
+                PeerCapability::AgentsRemote,
+            ),
+        ] {
+            hold(PeerCapability::ALL.to_vec());
+            let answered = forward_peer_api(
+                State(ServingState {
+                    controller: controller.clone(),
+                    hostname: "workstation".to_owned(),
+                    protocol: PairingProtocol::CURRENT,
+                }),
+                ConnectInfo(ServingConnectionInfo {
+                    peer_key: Some(key.clone()),
+                    arrived_via_wsl: false,
+                }),
+                AxumPath(path.clone()),
+                Request::get(format!("{PEER_API_PREFIX}{path}"))
+                    .header(PAIRING_PROTOCOL_HEADER, crate::protocol::PROTOCOL_VERSION)
+                    .body(Body::empty())
+                    .expect("a Peer's request"),
+            )
+            .await;
+            assert_eq!(answered.status(), StatusCode::OK, "{path}");
+            let mut following = answered.into_body().into_data_stream();
+            assert!(following.next().await.is_some(), "{path} is followed");
+
+            for other in PeerCapability::ALL {
+                if other != takes {
+                    hold(all_but(other));
+                }
+            }
+            assert!(
+                tokio::time::timeout(tokio::time::Duration::from_millis(20), following.next())
+                    .await
+                    .is_err(),
+                "{path} goes on without every other"
+            );
+
+            hold(all_but(takes));
+            let ended =
+                tokio::time::timeout(tokio::time::Duration::from_secs(10), following.next())
+                    .await
+                    .unwrap_or_else(|_| panic!("{path} ends with {takes:?}"));
+            assert!(ended.is_none(), "{path} has no more to say");
+        }
+    }
+
     /// An edit undone before a Peer was told of either is told it all the same:
     /// refused in between, it waits to hear that it may ask again, and would
     /// hear nothing of a Grant that stands as it was last told.
@@ -5386,13 +5464,7 @@ mod tests {
         let first = telling.next().await.expect("told at once").unwrap();
 
         for capabilities in [Vec::new(), PeerCapability::ALL.to_vec()] {
-            let edited = controller.update_peer(
-                &id,
-                &UpdatePeerRequest {
-                    capabilities: Some(capabilities),
-                    posture_ceiling: None,
-                },
-            );
+            let edited = controller.update_peer(&id, &UpdatePeerRequest::holding(capabilities));
             assert!(edited.is_ok());
         }
         let again = tokio::time::timeout(tokio::time::Duration::from_secs(10), telling.next())
@@ -5405,15 +5477,16 @@ mod tests {
         // An edit that changes nothing says nothing.
         let unedited = controller.update_peer(
             &id,
-            &UpdatePeerRequest {
-                capabilities: Some(PeerCapability::ALL.to_vec()),
-                posture_ceiling: None,
-            },
+            &UpdatePeerRequest::holding(PeerCapability::ALL.to_vec()),
         );
         assert!(unedited.is_ok());
         assert!(telling.next().now_or_never().is_none());
     }
 
+    /// The version a Peer stated, once the listener judged it speaks with
+    /// it, rides on to the Session API, which refuses a posture an older Peer
+    /// sent back unread as that Peer's to update: one stated version, the
+    /// Peer's, whatever else the Peer sent.
     #[tokio::test]
     async fn a_peers_stated_version_reaches_the_session_api() {
         let data = tempfile::tempdir().expect("create a data directory");

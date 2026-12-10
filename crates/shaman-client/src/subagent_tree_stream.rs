@@ -89,9 +89,9 @@ async fn run(
             },
             // What the reader holds of the tree stands, and is read afresh
             // once the Remote lets it be.
-            Err(RemoteConnectionFailure::Forbidden { required, .. }) => {
+            Err(RemoteConnectionFailure::Forbidden(refusal)) => {
                 parking
-                    .wait(transport.as_ref(), required, &mut backoff)
+                    .wait(transport.allowed_again(refusal.required), &mut backoff)
                     .await;
                 continue;
             }

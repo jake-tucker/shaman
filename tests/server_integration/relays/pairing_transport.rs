@@ -12,10 +12,11 @@ use rcgen::PublicKeyData as _;
 use shaman::protocol::{
     Activity, AdmitPromptRequest, AgentId, AgentIdentity, AgentSelection, Approval, ApprovalId,
     ApprovalSubject, CreateSessionRequest, Decision, ExecutionDirectory, InitialPrompt,
-    ModelAvailability, ModelDescriptor, ModelId, Outlook, PROTOCOL_VERSION, PeerCapability, Prompt,
-    PromptDelivery, PromptId, ProviderId, RedeemInviteRequest, RelayLoginOutcome, Remote,
-    RemoteStatus, SessionChange, SessionCreated, SessionDeleted, SessionError, SessionErrorCode,
-    SessionId, SessionSnapshot, UPLOAD_BODY_LIMIT, UpdatePeerRequest, Way,
+    ModelAvailability, ModelDescriptor, ModelId, Outlook, PROTOCOL_VERSION, PeerCapability,
+    PeerRefusal, Prompt, PromptDelivery, PromptId, ProviderId, RedeemInviteRequest,
+    RelayLoginOutcome, Remote, RemoteStatus, SessionChange, SessionCreated, SessionDeleted,
+    SessionError, SessionErrorCode, SessionId, SessionSnapshot, UPLOAD_BODY_LIMIT,
+    UpdatePeerRequest, Way,
 };
 use shaman::provider::ProviderEvent;
 use shaman_client::{
@@ -817,10 +818,7 @@ async fn a_stream_over_a_pairing_stands_through_its_sessions_being_withheld() {
             .client
             .update_peer(
                 &paired.client.fingerprint(),
-                &UpdatePeerRequest {
-                    capabilities: Some(capabilities.to_vec()),
-                    posture_ceiling: None,
-                },
+                &UpdatePeerRequest::holding(capabilities.iter().copied()),
             )
             .await
             .expect("edit what the Client may do");
@@ -833,10 +831,10 @@ async fn a_stream_over_a_pairing_stands_through_its_sessions_being_withheld() {
             SessionCatalogEvent::Recovering(_)
         ))
         .await,
-        SessionCatalogEvent::RemoteForbidden {
+        SessionCatalogEvent::RemoteForbidden(PeerRefusal {
             required: Some(PeerCapability::SessionsRead),
             ..
-        }
+        })
     ));
     let refused = commands
         .attach_session(session_id)

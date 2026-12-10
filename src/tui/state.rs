@@ -1799,7 +1799,7 @@ impl TuiState {
         // it stands by no loss.
         if matches!(
             &event,
-            ManagedEvent::RemoteRemoved | ManagedEvent::RemoteForbidden { .. }
+            ManagedEvent::RemoteRemoved | ManagedEvent::RemoteForbidden(_)
         ) {
             self.sidebar
                 .end_origin_recovery(self.model.sidebar_mut(), outlook);
@@ -2423,7 +2423,7 @@ impl TuiState {
             // refusal is taken in `apply_origin_catalog`.
             ManagedEvent::Recovering(_)
             | ManagedEvent::RemoteRecovered
-            | ManagedEvent::RemoteForbidden { .. } => {}
+            | ManagedEvent::RemoteForbidden(_) => {}
             // The local Server is never newer than this Client, whose wire to
             // it matches exactly, so its catalog has nothing to pass over.
             ManagedEvent::ChangeSkipped => {}
@@ -9964,7 +9964,7 @@ impl Application {
                     event,
                     ManagedEvent::Recovering(_)
                         | ManagedEvent::RemoteRecovered
-                        | ManagedEvent::RemoteForbidden { .. }
+                        | ManagedEvent::RemoteForbidden(_)
                         | ManagedEvent::RemoteRemoved
                 ))
     }

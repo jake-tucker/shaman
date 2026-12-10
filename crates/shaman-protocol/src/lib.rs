@@ -138,8 +138,8 @@ pub use brokered::*;
 pub use divided_usage::DividedUsage;
 pub use file_change_diffs::*;
 pub use grant::{
-    AwaitGrantQuery, PeerCapability, PeerGrant, PeerGrantPreset, PostureCeiling, UpdatePeerRequest,
-    known_capabilities_if_stated,
+    AwaitAllowedQuery, PeerCapability, PeerGrant, PeerGrantPreset, PeerRefusal, PostureCeiling,
+    StatedGrant, UpdatePeerRequest,
 };
 pub use identity::*;
 pub use pair_back::*;
@@ -3013,15 +3013,11 @@ impl PartialEq<&str> for InviteText {
 #[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 pub struct IssueInviteRequest {
     pub ways: Vec<Way>,
-    /// The Capabilities whoever redeems it is to hold: those of
-    /// [`PeerGrantPreset::Operate`] where none are said, and none at all where
-    /// none are listed, which enrolls it paused.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub capabilities: Option<Vec<PeerCapability>>,
-    /// How far its work here may run on its own: as far as
-    /// [`PeerGrantPreset::Operate`] lets it where nothing is said.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub posture_ceiling: Option<PostureCeiling>,
+    /// What whoever redeems it may do here. Each part left out is as
+    /// [`PeerGrantPreset::Operate`] gives it, and no Capability listed enrolls
+    /// it paused.
+    #[serde(flatten)]
+    pub grant: StatedGrant,
 }
 
 impl IssueInviteRequest {
@@ -3030,16 +3026,14 @@ impl IssueInviteRequest {
     pub fn offering(ways: Vec<Way>) -> Self {
         Self {
             ways,
-            capabilities: None,
-            posture_ceiling: None,
+            grant: StatedGrant::default(),
         }
     }
 
     /// This Invite, whoever redeems it holding `grant`.
     #[must_use]
-    pub fn granting(mut self, grant: &PeerGrant) -> Self {
-        self.capabilities = Some(grant.capabilities().to_vec());
-        self.posture_ceiling = Some(grant.posture_ceiling());
+    pub fn granting(mut self, grant: PeerGrant) -> Self {
+        self.grant = grant.into();
         self
     }
 }
@@ -3341,11 +3335,14 @@ pub struct Remote {
     #[serde(
         default,
         skip_serializing_if = "Option::is_none",
-        deserialize_with = "known_capabilities_if_stated"
+        deserialize_with = "grant::known_capabilities_if_stated"
     )]
     pub capabilities: Option<Vec<PeerCapability>>,
     /// How far the Remote last said this Server's work there may run on its
-    /// own, `None` as [`Self::capabilities`] is.
+    /// own, `None` as [`Self::capabilities`] is. The two stand here, rather
+    /// than as the [`StatedGrant`] they make, since the record a Remote is
+    /// stored in is strict of what it does not know, which holds of one
+    /// flattened struct and of none within it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub posture_ceiling: Option<PostureCeiling>,
 }
@@ -3354,13 +3351,18 @@ impl Remote {
     /// What the Remote last said this Server may do there, or `None` where it
     /// says nothing of it and limits nothing.
     pub fn grant(&self) -> Option<PeerGrant> {
-        PeerGrant::stated(self.capabilities.as_deref(), self.posture_ceiling)
+        StatedGrant {
+            capabilities: self.capabilities.clone(),
+            posture_ceiling: self.posture_ceiling,
+        }
+        .grant()
     }
 
     /// Takes what the Remote says this Server may do there.
     pub fn hear_grant(&mut self, grant: Option<PeerGrant>) {
-        self.posture_ceiling = grant.as_ref().map(PeerGrant::posture_ceiling);
-        self.capabilities = grant.map(|grant| grant.capabilities().to_vec());
+        let stated = grant.map(StatedGrant::from).unwrap_or_default();
+        self.capabilities = stated.capabilities;
+        self.posture_ceiling = stated.posture_ceiling;
     }
 
     /// Whether the Remote, as it last said, lets this Server do what
@@ -3439,23 +3441,9 @@ pub struct Peer {
     /// Pairing stands meanwhile, so updating it heals the Pairing.
     #[serde(default)]
     pub behind: bool,
-    /// The Capabilities it holds here; none where it is paused.
-    #[serde(
-        default,
-        skip_serializing_if = "Option::is_none",
-        deserialize_with = "known_capabilities_if_stated"
-    )]
-    pub capabilities: Option<Vec<PeerCapability>>,
-    /// How far its work here may run on its own.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub posture_ceiling: Option<PostureCeiling>,
-}
-
-impl Peer {
-    /// What the Peer may do here, where the Server says.
-    pub fn grant(&self) -> Option<PeerGrant> {
-        PeerGrant::stated(self.capabilities.as_deref(), self.posture_ceiling)
-    }
+    /// What it may do here.
+    #[serde(flatten)]
+    pub grant: StatedGrant,
 }
 
 /// Whether a Remote can serve this Server's protocol. Kept on the successful

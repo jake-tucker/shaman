@@ -20,8 +20,8 @@ use shaman_client_model::{
     worktree_picker::CheckoutRemovalId,
 };
 use shaman_managed_client::{
-    Administration, NotReached, RecoveryBackoff, SessionCatalogSubscription, SessionCommands,
-    SessionStreamError, SessionSubscription,
+    Administration, NotReached, Parking, RecoveryBackoff, SessionCatalogSubscription,
+    SessionCommands, SessionStreamError, SessionSubscription,
 };
 use shaman_protocol::{
     Activity, ActivityId, AdmitPromptRequest, AgentSelection, AgentSelectionOperationId,
@@ -1231,7 +1231,7 @@ pub(crate) fn spawn_session_subscription(
         let session_id = reference.session_id;
         let (initial_backoff, max_backoff) = commands.recovery_backoff();
         let mut backoff = RecoveryBackoff::new(initial_backoff, max_backoff);
-        let mut parked = false;
+        let mut parking = Parking::default();
         loop {
             if arrivals.is_closed() {
                 return;
@@ -1252,16 +1252,14 @@ pub(crate) fn spawn_session_subscription(
                         return;
                     }
                     // Asked nothing more until its Remote lets the Session be
-                    // read, and then on a fresh schedule; one refusing it all
-                    // the same is asked as one failing is.
-                    let forbidden = failed.and_then(SessionStreamError::forbidden);
-                    if let Some(refused) = forbidden.filter(|_| !parked) {
-                        commands.allowed_again(refused.required).await;
-                        backoff.reset();
-                        parked = true;
+                    // read.
+                    if let Some(refusal) = failed.and_then(SessionStreamError::forbidden) {
+                        parking
+                            .wait(commands.allowed_again(refusal.required), &mut backoff)
+                            .await;
                         continue;
                     }
-                    parked = false;
+                    parking.allowed();
                     tokio::time::sleep(backoff.next()).await;
                 }
             }

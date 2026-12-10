@@ -746,7 +746,7 @@ impl SessionOperations {
             // there, as the Remote let go of it then.
             Err(refusal) => {
                 refusal.is_session_not_found()
-                    || (refusal.is_forbidden()
+                    || (refusal.lacks_capability()
                         && !self
                             .remotes
                             .lets(&row.remote_name, PeerCapability::AgentsRemote))
@@ -989,7 +989,8 @@ impl SessionOperations {
             // this Server's either: it let go of each as it stopped letting
             // them.
             Err(OriginRefusal::Silent(silent))
-                if silent.forbidden_for() == Some(Some(PeerCapability::AgentsRemote)) =>
+                if silent.forbidden().and_then(|refusal| refusal.required)
+                    == Some(PeerCapability::AgentsRemote) =>
             {
                 return Followed::Gone(RemoteEnding::Disallowed);
             }

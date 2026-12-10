@@ -305,7 +305,7 @@ impl ServingServer {
             .client
             .issue_invite(
                 IssueInviteRequest::offering(vec![Way::Direct(way)])
-                    .granting(&PeerGrantPreset::Full.grant()),
+                    .granting(PeerGrantPreset::Full.grant()),
             )
             .await
             .expect("issue an Invite")
@@ -419,10 +419,7 @@ impl ServingServer {
         self.client
             .update_peer(
                 &peer.id,
-                &UpdatePeerRequest {
-                    capabilities: Some(capabilities.to_vec()),
-                    posture_ceiling: None,
-                },
+                &UpdatePeerRequest::holding(capabilities.iter().copied()),
             )
             .await
             .expect("edit what the phone may do");

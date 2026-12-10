@@ -863,10 +863,7 @@ async fn a_remote_withholding_its_sessions_still_owes_a_report_told_once_it_give
         crate::support::loopback_client()
             .patch(format!("{}/v1/pairing/peers/{}", remote.base_url, peer.id))
             .bearer_auth(&remote.token)
-            .json(&UpdatePeerRequest {
-                capabilities: Some(capabilities.to_vec()),
-                posture_ceiling: None,
-            })
+            .json(&UpdatePeerRequest::holding(capabilities.iter().copied()))
             .send()
             .await
             .expect("edit what this Server may do there")

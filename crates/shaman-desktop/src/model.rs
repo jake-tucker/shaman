@@ -728,7 +728,7 @@ impl Window {
         let sidebar = self.model.sidebar_mut();
         match event {
             ManagedEvent::Recovering(_) => sidebar.mark_origin_recovering(origin.clone()),
-            ManagedEvent::RemoteRemoved | ManagedEvent::RemoteForbidden { .. } => {
+            ManagedEvent::RemoteRemoved | ManagedEvent::RemoteForbidden(_) => {
                 sidebar.end_origin_recovery(origin);
             }
             ManagedEvent::RemoteRecovered => sidebar.mark_origin_answering(origin, true),

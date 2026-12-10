@@ -8,7 +8,7 @@ use shaman_client::{Transport, TransportResponse, TryNow};
 use tokio::sync::watch;
 
 use crate::protocol::{
-    AwaitGrantQuery, Outlook, PeerCapability, RuntimeDescriptor, SessionError, SessionErrorCode,
+    AwaitAllowedQuery, Outlook, PeerCapability, RuntimeDescriptor, SessionError, SessionErrorCode,
 };
 
 /// Reaches one Outlook's work through the local Server the descriptor names
@@ -126,14 +126,14 @@ impl Transport for LoopbackTransport {
         if let Ok(mut segments) = url.path_segments_mut() {
             segments
                 .clear()
-                .extend(["v1", "pairing", "remotes", name, "grant"]);
+                .extend(["v1", "pairing", "remotes", name, "await-allowed"]);
         }
         // However it is answered, asking the Remote again finds out how it
         // stands.
         let _ = self
             .http
             .get(url)
-            .query(&AwaitGrantQuery { allowing: wanted })
+            .query(&AwaitAllowedQuery { wanted })
             .bearer_auth(&descriptor.token)
             .send()
             .await;

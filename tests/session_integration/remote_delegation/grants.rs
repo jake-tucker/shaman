@@ -17,17 +17,14 @@ async fn hold(paired: &PairedServers, capabilities: &[PeerCapability]) {
             Method::PATCH,
             &format!("/v1/pairing/peers/{}", paired.peer_fingerprint),
             Some(
-                &serde_json::to_value(UpdatePeerRequest {
-                    capabilities: Some(capabilities.to_vec()),
-                    posture_ceiling: None,
-                })
-                .unwrap(),
+                &serde_json::to_value(UpdatePeerRequest::holding(capabilities.iter().copied()))
+                    .unwrap(),
             ),
         )
         .await;
     assert_eq!(edited.status(), StatusCode::OK);
     let edited: Peer = edited.json().await.expect("decode the Peer");
-    assert_eq!(edited.capabilities.as_deref(), Some(capabilities));
+    assert_eq!(edited.grant.capabilities.as_deref(), Some(capabilities));
 }
 
 /// All a Peer may hold but having its Agents act.

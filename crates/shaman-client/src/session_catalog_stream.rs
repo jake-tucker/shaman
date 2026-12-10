@@ -13,11 +13,11 @@ use tokio::{
 };
 
 use crate::protocol::{
-    CheckoutStateChanged, CheckoutSummary, MODEL_CATALOG_EVENT, ModelCatalog, PeerCapability,
+    CheckoutStateChanged, CheckoutSummary, MODEL_CATALOG_EVENT, ModelCatalog, PeerRefusal,
     RemoteStatus, SESSION_CATALOG_SNAPSHOT_EVENT, SESSION_CATALOG_UPDATED_EVENT,
     SKILL_CATALOG_UPDATED_EVENT, SessionCatalogChange, SessionCatalogRevision,
-    SessionCatalogSnapshot, SessionCatalogUpdate, SessionCreated, SessionDeleted, SessionErrorCode,
-    SessionId, SessionMonitoringChanged, SessionSettlementChanged, SessionStandingInputsChanged,
+    SessionCatalogSnapshot, SessionCatalogUpdate, SessionCreated, SessionDeleted, SessionId,
+    SessionMonitoringChanged, SessionSettlementChanged, SessionStandingInputsChanged,
     SessionTitleChanged, SessionTitlePendingChanged, SessionUsageChanged, SessionWorkingChanged,
     SkillCatalog, UnreachableReason, WORKSPACE_LISTING_EVENT, WorkspaceDescriptionChanged,
     WorkspaceIconChanged, WorkspaceListing,
@@ -60,13 +60,7 @@ pub enum SessionCatalogEvent {
     /// stands and it answers: nothing more is heard, and nothing asked,
     /// until it does, when [`Self::SessionCatalogReconciled`] says the
     /// catalog stands again. Told once, however long that takes.
-    RemoteForbidden {
-        code: SessionErrorCode,
-        message: String,
-        /// The Capability wanting, where the Remote named one this build
-        /// knows.
-        required: Option<PeerCapability>,
-    },
+    RemoteForbidden(PeerRefusal),
     /// The local Server no longer holds the Remote: removed or renamed by
     /// whichever Client or command. This ends the reading, which is not
     /// tried again.
@@ -116,15 +110,7 @@ impl From<SessionCatalogEvent> for ManagedEvent {
             SessionCatalogEvent::RemoteFailed { status, message } => {
                 ManagedEvent::RemoteFailed { status, message }
             }
-            SessionCatalogEvent::RemoteForbidden {
-                code,
-                message,
-                required,
-            } => ManagedEvent::RemoteForbidden {
-                code,
-                message,
-                required,
-            },
+            SessionCatalogEvent::RemoteForbidden(refusal) => ManagedEvent::RemoteForbidden(refusal),
             SessionCatalogEvent::RemoteRemoved => ManagedEvent::RemoteRemoved,
             SessionCatalogEvent::SessionCreated(created) => ManagedEvent::SessionCreated(created),
             SessionCatalogEvent::SessionCatalogInvalidated { session_id } => {
@@ -304,22 +290,15 @@ async fn run_attached(
             }
             // Parked, it is recovering from nothing: the Remote answers, and
             // is asked nothing more until it allows what was asked.
-            Err(RemoteConnectionFailure::Forbidden {
-                code,
-                message,
-                required,
-            }) => {
+            Err(RemoteConnectionFailure::Forbidden(refusal)) => {
                 recovery.active = false;
-                let forbidden = SessionCatalogEvent::RemoteForbidden {
-                    code,
-                    message,
-                    required,
-                };
+                let wanted = refusal.required;
+                let forbidden = SessionCatalogEvent::RemoteForbidden(refusal);
                 if !parking.refused_before() && events.send(forbidden).await.is_err() {
                     return;
                 }
                 parking
-                    .wait(transport.as_ref(), required, &mut recovery.backoff)
+                    .wait(transport.allowed_again(wanted), &mut recovery.backoff)
                     .await;
                 continue;
             }
@@ -752,7 +731,7 @@ fn validate_event_id(id: &str, revision: SessionCatalogRevision) -> Result<()> {
 mod tests {
     use super::*;
     use crate::{
-        protocol::SessionTimestamp,
+        protocol::{PeerCapability, SessionErrorCode, SessionTimestamp},
         testing::{ScriptedTransport, open_stream_of, stream_of, unreachable},
     };
 
@@ -1127,11 +1106,11 @@ mod tests {
 
         assert_eq!(
             subscription.next().await,
-            Some(SessionCatalogEvent::RemoteForbidden {
+            Some(SessionCatalogEvent::RemoteForbidden(PeerRefusal {
                 code: SessionErrorCode::PeerCapabilityRequired,
                 message: PeerCapability::SessionsRead.refusal().to_owned(),
                 required: Some(PeerCapability::SessionsRead),
-            })
+            }))
         );
         let silent = tokio::time::timeout(Duration::from_secs(86_400), subscription.next()).await;
         assert!(silent.is_err(), "nothing more is said in a day: {silent:?}");
@@ -1181,7 +1160,7 @@ mod tests {
 
         assert!(matches!(
             subscription.next().await,
-            Some(SessionCatalogEvent::RemoteForbidden { .. })
+            Some(SessionCatalogEvent::RemoteForbidden(_))
         ));
         assert!(
             matches!(

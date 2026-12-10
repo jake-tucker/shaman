@@ -42,7 +42,7 @@ mod acts;
 /// An Invite offering `ways` to a Server whose Sidekicks may act here, as one
 /// grants only where its user says so.
 fn letting_agents_act(ways: Vec<Way>) -> IssueInviteRequest {
-    IssueInviteRequest::offering(ways).granting(&PeerGrantPreset::Full.grant())
+    IssueInviteRequest::offering(ways).granting(PeerGrantPreset::Full.grant())
 }
 mod clones;
 mod kept_apart;

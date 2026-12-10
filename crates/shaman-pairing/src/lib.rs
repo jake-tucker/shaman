@@ -49,8 +49,8 @@ use shaman_text::shown_text;
 
 use crate::{
     protocol::{
-        InviteText, OfferHeldUp, PeerCapability, PeerGrant, PostureCeiling, RelayAddressError,
-        SessionErrorCode, UnreachableReason, Way,
+        InviteText, OfferHeldUp, PeerGrant, RelayAddressError, SessionErrorCode, StatedGrant,
+        UnreachableReason, Way,
     },
     signer::IdentitySigner,
 };
@@ -402,17 +402,10 @@ pub enum EnrollmentPhase {
 pub struct EnrollmentResponse {
     pub hostname: String,
     pub protocol_version: u32,
-    /// The Capabilities the Peer asking holds there, none where it is paused;
-    /// unsaid by a Serving Server older than Grants (ADR-0106).
-    #[serde(
-        default,
-        skip_serializing_if = "Option::is_none",
-        deserialize_with = "shaman_protocol::known_capabilities_if_stated"
-    )]
-    pub capabilities: Option<Vec<PeerCapability>>,
-    /// How far the Peer's work there may run on its own, unsaid as they are.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub posture_ceiling: Option<PostureCeiling>,
+    /// What the Peer asking may do there, unsaid by a Serving Server older than
+    /// Grants (ADR-0106).
+    #[serde(flatten)]
+    pub grant: StatedGrant,
 }
 
 /// What a Serving Server answers a Peer asking whether it answers: the
@@ -424,17 +417,10 @@ pub struct PairingHealth {
     pub protocol_version: u32,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub host: Option<shaman_protocol::RemoteHostInfo>,
-    /// The Capabilities the Peer asking holds there, none where it is paused;
-    /// unsaid by a Serving Server older than Grants (ADR-0106).
-    #[serde(
-        default,
-        skip_serializing_if = "Option::is_none",
-        deserialize_with = "shaman_protocol::known_capabilities_if_stated"
-    )]
-    pub capabilities: Option<Vec<PeerCapability>>,
-    /// How far the Peer's work there may run on its own, unsaid as they are.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub posture_ceiling: Option<PostureCeiling>,
+    /// What the Peer asking may do there, unsaid by a Serving Server older than
+    /// Grants (ADR-0106).
+    #[serde(flatten)]
+    pub grant: StatedGrant,
 }
 
 /// What a Serving Server tells a Peer of the Relays it Serves through, and of
@@ -449,17 +435,10 @@ pub struct OfferedRelays {
     /// one. Nothing is told here of any other Peer's.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub offer: Option<ToldOffer>,
-    /// The Capabilities the Peer asking holds there, none where it is paused;
-    /// unsaid by a Serving Server older than Grants (ADR-0106).
-    #[serde(
-        default,
-        skip_serializing_if = "Option::is_none",
-        deserialize_with = "shaman_protocol::known_capabilities_if_stated"
-    )]
-    pub capabilities: Option<Vec<PeerCapability>>,
-    /// How far the Peer's work there may run on its own, unsaid as they are.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub posture_ceiling: Option<PostureCeiling>,
+    /// What the Peer asking may do there, unsaid by a Serving Server older than
+    /// Grants (ADR-0106).
+    #[serde(flatten)]
+    pub grant: StatedGrant,
 }
 
 /// How a Peer's own offer to pair back stands, as the Server it made it to
@@ -1509,6 +1488,8 @@ mod tests {
     /// than Grants, and from one newer than this build what it knows of it.
     #[test]
     fn every_answer_naming_a_grant_is_read_from_an_older_side_and_a_newer_one() {
+        use crate::protocol::{PeerCapability, PostureCeiling};
+
         fn stated<T: DeserializeOwned>(
             mut answer: serde_json::Value,
             grant: serde_json::Value,
@@ -1525,15 +1506,15 @@ mod tests {
                 stated::<EnrollmentResponse>(
                     serde_json::json!({ "hostname": "workstation", "protocol_version": 900 }),
                     grant.clone(),
-                    |said| PeerGrant::stated(said.capabilities.as_deref(), said.posture_ceiling),
+                    |said| said.grant.grant(),
                 ),
                 stated::<PairingHealth>(
                     serde_json::json!({ "protocol_version": 900 }),
                     grant.clone(),
-                    |said| PeerGrant::stated(said.capabilities.as_deref(), said.posture_ceiling),
+                    |said| said.grant.grant(),
                 ),
                 stated::<OfferedRelays>(serde_json::json!({ "relays": [] }), grant, |said| {
-                    PeerGrant::stated(said.capabilities.as_deref(), said.posture_ceiling)
+                    said.grant.grant()
                 }),
             ]
         };
@@ -1560,8 +1541,7 @@ mod tests {
         let health = serde_json::to_vec(&PairingHealth {
             protocol_version: 7,
             host: None,
-            capabilities: None,
-            posture_ceiling: None,
+            grant: StatedGrant::default(),
         })
         .expect("encode a health answer");
         assert!(

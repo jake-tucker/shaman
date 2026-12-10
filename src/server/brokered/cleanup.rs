@@ -24,7 +24,7 @@ pub(in crate::server) async fn forget_gone_peers(
 ) {
     let retry = state.timings.orphaned_subagent_retry;
     let mut retry_at =
-        (!forget_unserved_peers(&state).await).then(|| tokio::time::Instant::now() + retry);
+        (!forget_peers_disallowed(&state).await).then(|| tokio::time::Instant::now() + retry);
     loop {
         let retrying = async {
             match retry_at {
@@ -35,12 +35,12 @@ pub(in crate::server) async fn forget_gone_peers(
         let forgotten = tokio::select! {
             told = gone.recv() => match told {
                 Ok(peer) => forget(&state, |owner| owner == peer).await,
-                // A telling missed is a Peer gone unforgotten: whatever
-                // this Server serves no longer is.
-                Err(broadcast::error::RecvError::Lagged(_)) => forget_unserved_peers(&state).await,
+                // A telling missed is a Peer gone unforgotten: every one that
+                // may own nothing here is.
+                Err(broadcast::error::RecvError::Lagged(_)) => forget_peers_disallowed(&state).await,
                 Err(broadcast::error::RecvError::Closed) => return,
             },
-            () = retrying => forget_unserved_peers(&state).await,
+            () = retrying => forget_peers_disallowed(&state).await,
         };
         retry_at = match (forgotten, retry_at) {
             (true, _) => None,
@@ -53,20 +53,20 @@ pub(in crate::server) async fn forget_gone_peers(
 /// Deletes every remote brokered Subagent owned by a Peer that may own none
 /// here, answering whether each was: one this Server no longer serves, or
 /// whose Agents may no longer act here.
-async fn forget_unserved_peers(state: &AppState) -> bool {
-    let served = state.serving.peers_with_agents();
-    forget(state, |owner| !served.contains(owner)).await
+async fn forget_peers_disallowed(state: &AppState) -> bool {
+    let allowed = state.serving.peers_with_agents();
+    forget(state, |owner| !allowed.contains(owner)).await
 }
 
 /// Deletes every remote brokered Subagent the Peer `peer` owns here, where it
 /// may own none, answering whether it may not: what a spawn under way as that
 /// came may have made after the rest were let go of.
-pub(super) async fn forget_if_unserved(state: &AppState, peer: &str) -> bool {
-    let unserved = !state.serving.peers_with_agents().contains(peer);
-    if unserved {
+pub(super) async fn forget_if_disallowed(state: &AppState, peer: &str) -> bool {
+    let disallowed = !state.serving.peers_with_agents().contains(peer);
+    if disallowed {
         forget(state, |owner| owner == peer).await;
     }
-    unserved
+    disallowed
 }
 
 /// Deletes every remote brokered Subagent owned by a Peer `gone` says has

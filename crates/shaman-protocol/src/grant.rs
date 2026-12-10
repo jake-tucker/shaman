@@ -4,9 +4,12 @@
 //!
 //! On the wire a Grant is always its two parts side by side, `capabilities`
 //! and `posture_ceiling`, each left out by a Server older than Grants, which
-//! limits its Peers in nothing.
+//! limits its Peers in nothing: a [`StatedGrant`], flattened into whatever
+//! states one. What a Server refuses for want of one is a [`PeerRefusal`].
 
 use serde::{Deserialize, Deserializer, Serialize};
+
+use crate::{SessionError, SessionErrorCode};
 
 /// One thing a Peer may be allowed to do on a Serving Server.
 #[derive(Clone, Copy, Debug, Deserialize, Eq, Hash, Ord, PartialEq, PartialOrd, Serialize)]
@@ -32,8 +35,8 @@ pub enum PeerCapability {
     #[serde(rename = "agents:remote")]
     AgentsRemote,
     /// One this build does not know, from a side newer than it. No Grant
-    /// holds it: a list read off the wire passes over it.
-    #[serde(other)]
+    /// holds it.
+    #[serde(other, rename = "unknown")]
     Unknown,
 }
 
@@ -164,22 +167,6 @@ impl PeerGrant {
         }
     }
 
-    /// The Grant a Server states as its two parts, or `None` where it states
-    /// neither, being older than Grants and limiting its Peers in nothing. A
-    /// part left out beside the other limits nothing either.
-    pub fn stated(
-        capabilities: Option<&[PeerCapability]>,
-        posture_ceiling: Option<PostureCeiling>,
-    ) -> Option<Self> {
-        if capabilities.is_none() && posture_ceiling.is_none() {
-            return None;
-        }
-        Some(Self::new(
-            capabilities.unwrap_or(&PeerCapability::ALL).iter().copied(),
-            posture_ceiling.unwrap_or(PostureCeiling::Unrestricted),
-        ))
-    }
-
     pub fn capabilities(&self) -> &[PeerCapability] {
         &self.capabilities
     }
@@ -280,21 +267,102 @@ impl PeerGrantPreset {
     }
 }
 
-/// What to change of an enrolled Peer's Grant, the rest of it staying as it
-/// is: whole, or not at all.
+/// A Grant as the wire carries it: its two parts, side by side with whatever
+/// else says one, each left out where nothing is said of it. As an answer says
+/// it, what is left out limits nothing; as a request asks for one, it leaves
+/// that part to whoever is asked.
+///
+/// A Capability this build does not know is read as one, for a request naming
+/// it to be refused, and is passed over by [`Self::grant`].
 #[derive(Clone, Debug, Default, Deserialize, Eq, PartialEq, Serialize)]
-pub struct UpdatePeerRequest {
-    /// The Capabilities it is to hold from now on, in place of those it held;
-    /// none pauses it.
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
+pub struct StatedGrant {
+    /// The Capabilities held; none of them by a Peer that is paused.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub capabilities: Option<Vec<PeerCapability>>,
+    /// How far work may run on its own.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub posture_ceiling: Option<PostureCeiling>,
 }
 
-/// What a Client waits on a Remote for, having been refused by it.
+impl StatedGrant {
+    /// The Grant stated, or `None` where neither part is, by a Server older
+    /// than Grants. A part left out beside the other limits nothing either.
+    pub fn grant(&self) -> Option<PeerGrant> {
+        if self.capabilities.is_none() && self.posture_ceiling.is_none() {
+            return None;
+        }
+        Some(PeerGrant::new(
+            self.capabilities
+                .as_deref()
+                .unwrap_or(&PeerCapability::ALL)
+                .iter()
+                .copied(),
+            self.posture_ceiling.unwrap_or(PostureCeiling::Unrestricted),
+        ))
+    }
+}
+
+impl From<PeerGrant> for StatedGrant {
+    fn from(grant: PeerGrant) -> Self {
+        Self {
+            capabilities: Some(grant.capabilities),
+            posture_ceiling: Some(grant.posture_ceiling),
+        }
+    }
+}
+
+/// What to change of an enrolled Peer's Grant, the rest of it staying as it
+/// is: whole, or not at all. Capabilities given take the place of those held,
+/// none of them pausing the Peer.
+#[derive(Clone, Debug, Default, Deserialize, Eq, PartialEq, Serialize)]
+pub struct UpdatePeerRequest {
+    #[serde(flatten)]
+    pub grant: StatedGrant,
+}
+
+impl UpdatePeerRequest {
+    /// Has the Peer hold `capabilities`, its work running as far as it did.
+    pub fn holding(capabilities: impl IntoIterator<Item = PeerCapability>) -> Self {
+        Self {
+            grant: StatedGrant {
+                capabilities: Some(capabilities.into_iter().collect()),
+                posture_ceiling: None,
+            },
+        }
+    }
+}
+
+/// What a Server refused this side for what it may not do there.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct PeerRefusal {
+    pub code: SessionErrorCode,
+    /// Why, in the Server's own words.
+    pub message: String,
+    /// The Capability wanting, where the Server named one this build knows.
+    pub required: Option<PeerCapability>,
+}
+
+impl SessionError {
+    /// The refusal it is, where the Server refused this side for what it may
+    /// not do there. The Pairing stands and the Server answers, so it is worth
+    /// asking again once the Server allows it, and not before.
+    pub fn peer_refusal(&self) -> Option<PeerRefusal> {
+        matches!(
+            self.code,
+            SessionErrorCode::PeerCapabilityRequired | SessionErrorCode::PeerPostureCeilingExceeded
+        )
+        .then(|| PeerRefusal {
+            code: self.code,
+            message: self.message.clone(),
+            required: self.required_capability,
+        })
+    }
+}
+
+/// What a Client waits for a Remote to allow, having been refused by it.
 #[derive(Clone, Copy, Debug, Default, Deserialize, Eq, PartialEq, Serialize)]
-pub struct AwaitGrantQuery {
+pub struct AwaitAllowedQuery {
     /// The Capability it was refused for want of, where the Remote named one
     /// this build knows.
     #[serde(
@@ -302,7 +370,7 @@ pub struct AwaitGrantQuery {
         skip_serializing_if = "Option::is_none",
         deserialize_with = "known_capability"
     )]
-    pub allowing: Option<PeerCapability>,
+    pub wanted: Option<PeerCapability>,
 }
 
 /// Capabilities read off the wire, passing over each this build does not know.
@@ -315,7 +383,7 @@ fn known_capabilities<'de, D: Deserializer<'de>>(
 }
 
 /// [`known_capabilities`], where any are stated at all.
-pub fn known_capabilities_if_stated<'de, D: Deserializer<'de>>(
+pub(crate) fn known_capabilities_if_stated<'de, D: Deserializer<'de>>(
     deserializer: D,
 ) -> Result<Option<Vec<PeerCapability>>, D::Error> {
     let mut capabilities = Option::<Vec<PeerCapability>>::deserialize(deserializer)?;
@@ -471,7 +539,7 @@ mod tests {
     /// Grants writes them, and as one newer than this build may (ADR-0078).
     #[test]
     fn what_grants_added_to_the_wire_is_read_from_an_older_side_and_a_newer_one() {
-        use crate::{Remote, SessionApprovalPosture, SessionError, SessionErrorCode};
+        use crate::{Remote, SessionApprovalPosture};
         use serde_json::json;
 
         let read = |value| serde_json::from_value::<SessionError>(value).expect("read the error");
@@ -553,19 +621,43 @@ mod tests {
 
     #[test]
     fn a_server_stating_no_grant_limits_nothing_and_a_part_unstated_neither() {
-        assert_eq!(PeerGrant::stated(None, None), None);
+        let read = |stated: serde_json::Value| {
+            serde_json::from_value::<StatedGrant>(stated)
+                .expect("read what is stated")
+                .grant()
+        };
+        assert_eq!(read(serde_json::json!({})), None);
         assert_eq!(
-            PeerGrant::stated(Some(&[SessionsRead]), None),
+            read(serde_json::json!({ "capabilities": ["sessions:read"] })),
             Some(PeerGrant::new([SessionsRead], PostureCeiling::Unrestricted))
         );
         assert_eq!(
-            PeerGrant::stated(None, Some(PostureCeiling::Ask)),
+            read(serde_json::json!({ "posture_ceiling": "ask" })),
             Some(PeerGrant::new(PeerCapability::ALL, PostureCeiling::Ask))
         );
         assert_eq!(
-            PeerGrant::stated(Some(&[]), Some(PostureCeiling::Ask)),
+            read(serde_json::json!({ "capabilities": [], "posture_ceiling": "ask" })),
             Some(PeerGrant::new([], PostureCeiling::Ask)),
             "holding nothing is stated, and is no Server older than Grants"
+        );
+    }
+
+    /// What a request names that this build does not know is told from what it
+    /// leaves out, so it can be refused rather than granted in part.
+    #[test]
+    fn a_request_naming_an_unknown_capability_says_so() {
+        let request: UpdatePeerRequest = serde_json::from_value(serde_json::json!({
+            "capabilities": ["sessions:read", "terminal:open"],
+        }))
+        .expect("read the request");
+        assert_eq!(
+            request,
+            UpdatePeerRequest::holding([SessionsRead, PeerCapability::Unknown])
+        );
+        assert_eq!(
+            serde_json::to_value(UpdatePeerRequest::holding([])).unwrap(),
+            serde_json::json!({ "capabilities": [] }),
+            "the two parts stand in the request itself"
         );
     }
 }

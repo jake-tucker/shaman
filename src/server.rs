@@ -3568,18 +3568,18 @@ async fn update_peer(
 /// Answers, with nothing to say, once the Remote `name`, having refused a
 /// Client what it asked for, is worth asking again: kept in view until then
 /// for that Client, which asks nothing of the Remote meanwhile (ADR-0106).
-async fn await_remote_grant(
+async fn await_allowed_at_remote(
     State(state): State<AppState>,
     headers: HeaderMap,
     AxumPath(name): AxumPath<String>,
-    Query(query): Query<crate::protocol::AwaitGrantQuery>,
+    Query(query): Query<crate::protocol::AwaitAllowedQuery>,
 ) -> Response {
     if !is_authenticated(&headers, &state.descriptor.token) {
         return StatusCode::UNAUTHORIZED.into_response();
     }
     let mut stopping = state.shutdown.provider_shutdown.subscribe();
     tokio::select! {
-        () = state.serving.redeemer().allowed_again(&name, query.allowing) => {}
+        () = state.serving.redeemer().allowed_again(&name, query.wanted) => {}
         () = wait_for_shutdown(&mut stopping) => {}
     }
     StatusCode::NO_CONTENT.into_response()
@@ -4134,7 +4134,10 @@ fn served_routes(state: Option<&AppState>) -> Routes<AppState> {
         .get("/v1/pairing/remotes", list_remotes)
         .post("/v1/pairing/remotes", redeem_invite)
         .post("/v1/pairing/remotes/{name}/health", probe_remote)
-        .get("/v1/pairing/remotes/{name}/grant", await_remote_grant)
+        .get(
+            "/v1/pairing/remotes/{name}/await-allowed",
+            await_allowed_at_remote,
+        )
         .post("/v1/pairing/remotes/{name}/icon", set_remote_icon)
         .post("/v1/pairing/remotes/{name}/name", rename_remote)
         .delete("/v1/pairing/remotes/{name}", remove_remote)
@@ -7362,6 +7365,142 @@ mod tests {
             SessionErrorCode::RemoteNotFound,
             "a Client is let through to the Remote it names, there being none"
         );
+
+        server.shutdown().await.expect("shut down the server");
+    }
+
+    /// A spawn let through as its Peer's Agents might still act, and made after
+    /// they might not, is undone: what the Peer owned here had been let go of by
+    /// then, and nothing else would come for it (ADR-0106).
+    #[tokio::test]
+    async fn a_spawn_under_way_as_its_peers_agents_are_stopped_acting_leaves_nothing() {
+        use crate::{
+            pairing::ForwardedPeer,
+            protocol::{
+                AgentSelection, ModelId, PeerCapability, PeerGrantPreset, ProviderId,
+                SpawnBrokeredSubagentRequest,
+            },
+            provider::{
+                ErrandFuture, ProviderErrand, ProviderFuture, ProviderModelDiscovery,
+                ProviderRuntime, ProviderSessionConnection, ProviderSessionRequest,
+            },
+        };
+
+        /// A Provider whose Sessions never come up.
+        struct NeverStarting;
+
+        impl ProviderRuntime for NeverStarting {
+            fn provider_id(&self) -> ProviderId {
+                ProviderId::new("never-starting")
+            }
+
+            fn display_name(&self) -> &str {
+                "Never starting"
+            }
+
+            fn is_enabled(&self, _settings: &crate::protocol::EffectiveSettings) -> bool {
+                true
+            }
+
+            fn list_models(&self) -> ProviderFuture<'_, ProviderModelDiscovery> {
+                Box::pin(async { Ok(ProviderModelDiscovery::new(Vec::new())) })
+            }
+
+            fn start_session(
+                &self,
+                _request: ProviderSessionRequest,
+            ) -> ProviderFuture<'_, ProviderSessionConnection> {
+                Box::pin(std::future::pending())
+            }
+
+            fn run_errand(&self, _errand: ProviderErrand) -> ErrandFuture<'_> {
+                Box::pin(std::future::pending())
+            }
+
+            fn errand_selection(&self) -> Option<AgentSelection> {
+                None
+            }
+
+            fn shutdown(&self) -> ProviderFuture<'_, ()> {
+                Box::pin(async { Ok(()) })
+            }
+        }
+
+        let state_dir = tempfile::tempdir().expect("create state directory");
+        let data_dir = tempfile::tempdir().expect("create data directory");
+        let workspace = tempfile::tempdir().expect("create a Workspace");
+        let server = start(
+            ServerConfig::new(state_dir.path(), "late-spawn")
+                .expect("configure server")
+                .with_data_dir(data_dir.path()),
+            ProviderRegistry::new(vec![Arc::new(NeverStarting)]),
+            ServerTimings {
+                shutdown_grace: Duration::from_millis(5),
+                ..ServerTimings::default()
+            },
+            Arc::new(crate::source_control::GitSourceControl::default()),
+            None,
+        )
+        .await
+        .expect("start the server");
+        let descriptor = server.descriptor().clone();
+        let http = crate::runtime::loopback_http_client();
+
+        // Vouched for as it was when the listener let it through; this Server
+        // lets no Peer's Agents act by the time it is asked.
+        let mut vouched = HeaderMap::new();
+        server.serving.vouch_for(
+            &ForwardedPeer {
+                fingerprint: "ab".repeat(32),
+                name: "laptop".to_owned(),
+                grant: PeerGrantPreset::Full.grant(),
+            },
+            &mut vouched,
+        );
+        let session_id = SessionId::new();
+        let parent = SessionId::new();
+        let refused = http
+            .post(format!("{}/v1/brokered-subagents", descriptor.base_url))
+            .bearer_auth(&descriptor.token)
+            .headers(vouched)
+            .json(&SpawnBrokeredSubagentRequest {
+                session_id,
+                parent_session_id: parent,
+                root_session_id: parent,
+                delegator_name: None,
+                ancestor_depth: 1,
+                origin_max_depth: 4,
+                origin_max_concurrent: 4,
+                selection: AgentSelection {
+                    provider: ProviderId::new("never-starting"),
+                    model: ModelId::new("any"),
+                    options: Vec::new(),
+                },
+                name: "Researcher".to_owned(),
+                description: "Map the seams".to_owned(),
+                delegation: "Map the seams of the storage layer.".to_owned(),
+                directory: workspace.path().to_string_lossy().into_owned(),
+                worktree: None,
+                spawner_posture: None,
+            })
+            .send()
+            .await
+            .expect("ask as the Serving listener carries a Peer's request");
+        assert_eq!(refused.status(), StatusCode::FORBIDDEN);
+        let refused: crate::protocol::SessionError =
+            refused.json().await.expect("decode the refusal");
+        assert_eq!(refused.code, SessionErrorCode::PeerCapabilityRequired);
+        assert_eq!(
+            refused.required_capability,
+            Some(PeerCapability::AgentsRemote)
+        );
+        let left = http
+            .get(format!("{}/v1/sessions/{session_id}", descriptor.base_url))
+            .bearer_auth(&descriptor.token)
+            .send()
+            .await
+            .expect("read what was spawned");
+        assert_eq!(left.status(), StatusCode::NOT_FOUND, "nothing is left");
 
         server.shutdown().await.expect("shut down the server");
     }
