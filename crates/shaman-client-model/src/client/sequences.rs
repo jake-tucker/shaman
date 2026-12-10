@@ -255,7 +255,7 @@ impl ClientModel {
             ),
             // The Session's stream may have heard this Move settle already,
             // whose answer is then old news.
-            MoveOutcome::Pending { session } => session
+            MoveOutcome::Pending { session, .. } => session
                 .session
                 .pending_move
                 .filter(|pending| !self.move_has_settled(pending.activity_id))

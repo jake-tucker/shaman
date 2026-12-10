@@ -369,6 +369,7 @@ impl SessionStore {
                 return Ok((
                     MoveOutcome::Pending {
                         session: session_summary,
+                        not_run: Vec::new(),
                     },
                     MoveAftermath::default(),
                 ));
@@ -377,7 +378,10 @@ impl SessionStore {
                 .record_pending(&mut state, session_id, &read)
                 .map(|session| {
                     (
-                        MoveOutcome::Pending { session },
+                        MoveOutcome::Pending {
+                            session,
+                            not_run: Vec::new(),
+                        },
                         MoveAftermath::giving_up(pending),
                     )
                 })
@@ -409,7 +413,13 @@ impl SessionStore {
         drop(state);
         let (session, mut aftermath) = self.dress_after_standing(stood);
         aftermath.abandoned = abandoned;
-        Ok((MoveOutcome::Moved { session }, aftermath))
+        Ok((
+            MoveOutcome::Moved {
+                session,
+                not_run: Vec::new(),
+            },
+            aftermath,
+        ))
     }
 
     /// Whether `session_id` works in the Worktree rooted at `destination`, or

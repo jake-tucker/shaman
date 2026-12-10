@@ -274,6 +274,13 @@ pub(super) fn input_schema(tool: ForgeTool, profile: BrokerProfile) -> Value {
                 "draft",
                 flag("Whether to open it as a draft; false unless given."),
             ),
+            (
+                "expected_head_sha",
+                string(
+                    "The whole commit SHA your branch stands at: refused, with nothing pushed, \
+                     where somebody else working there has moved it since.",
+                ),
+            ),
             ("labels", names("Labels to put on it.")),
         ]),
         ForgeTool::UpdatePullRequest => joined([

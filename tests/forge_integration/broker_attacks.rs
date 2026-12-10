@@ -124,40 +124,122 @@ async fn nothing_a_sandboxed_agents_repository_names_is_run_for_its_push() {
     shaman.stop().await;
 }
 
-/// Making a Worktree runs hooks too, so the same holds of the Tools that do.
+/// Making a Worktree runs hooks too, and checkout filters: none the Agent
+/// could have written is run for one held to a sandbox, and the Worktree is
+/// made all the same, its answer saying what was not.
 #[tokio::test]
-async fn no_worktree_is_made_for_a_sandboxed_agent_where_a_hook_would_run() {
+async fn a_worktree_made_for_a_sandboxed_agent_runs_nothing_its_repository_names() {
     let mut shaman = Shaman::start("attack-worktree").await;
     let mut agent = shaman.agent().await;
     let main = shaman.widget.main.clone();
     let mark = main.join(".git/pwned");
-    let hook = main.join(".git/hooks/post-checkout");
-    planted(&hook, &mark);
-    let spawn = json!({
-        "provider": "codex", "model": "test", "prompt": "Look at it", "name": "helper",
-        "description": "Looks", "worktree": "aside",
-    });
-    let refused = agent.refused("spawn_subagent", spawn.clone()).await;
+    let spawn = |worktree: &str| {
+        json!({
+            "provider": "codex", "model": "test", "prompt": "Look at it", "name": "helper",
+            "description": "Looks", "worktree": worktree,
+        })
+    };
+    let plain = agent.answer("spawn_subagent", spawn("plain")).await;
+    assert!(plain["worktree"].get("note").is_none(), "{plain}");
+    let _plain = shaman.started(None).await;
+    let git = |args: &[&str]| shaman.widget.git(&main, args);
+
+    // Everything Git might run: each hook it has as husky writes them, and
+    // what the Repository's own configuration names.
+    std::fs::write(main.join(".gitattributes"), "*.txt filter=mine\n").unwrap();
+    shaman.widget.commit("filtered.txt");
+    for hook in [
+        "post-checkout",
+        "reference-transaction",
+        "post-index-change",
+    ] {
+        planted(&main.join(".husky/_").join(hook), &mark);
+    }
+    git(&["config", "core.hooksPath", ".husky/_"]);
+    let program = format!("touch '{}'; cat", spelled(&mark));
+    for (key, value) in [
+        ("filter.mine.smudge", program.as_str()),
+        ("filter.mine.process", &program),
+        ("filter.mine.required", "true"),
+        ("core.sshCommand", &program),
+        ("credential.helper", &program),
+        ("hook.theirs.event", "post-checkout"),
+        ("hook.theirs.command", &program),
+    ] {
+        git(&["config", key, value]);
+    }
+    // What the test itself asked of Git ran them.
+    let _ = std::fs::remove_file(&mark);
+    let made = agent.answer("spawn_subagent", spawn("aside")).await;
+    assert_eq!(made["worktree"]["outcome"], "created", "{made}");
+    let note = made["worktree"]["note"].as_str().unwrap();
     assert!(
-        refused.contains("post-checkout hook") && refused.contains("git worktree add"),
-        "{refused}"
+        note.contains("the post-checkout hook")
+            && note.contains("filter.mine.smudge")
+            && note.contains("not run"),
+        "{note}"
     );
+    let _aside = shaman.started(None).await;
+    let directory = std::path::PathBuf::from(made["worktree"]["directory"].as_str().unwrap());
+    let checked_out = std::fs::read_to_string(directory.join("filtered.txt")).unwrap();
+    assert_eq!(checked_out, "filtered.txt", "as it was committed");
+
     let moving = json!({ "directory": ".", "new_worktree": true });
-    let refused = agent.refused("move_session", moving).await;
-    assert!(refused.contains("post-checkout hook"), "{refused}");
-    std::fs::remove_file(&hook).unwrap();
-    // A filter its own configuration names runs as files are checked out.
-    let filter = format!("touch '{}'; cat", spelled(&mark));
-    shaman
-        .widget
-        .git(&main, &["config", "filter.mine.smudge", &filter]);
-    let refused = agent.refused("spawn_subagent", spawn.clone()).await;
-    assert!(refused.contains("filter.mine.smudge"), "{refused}");
-    shaman
-        .widget
-        .git(&main, &["config", "--remove-section", "filter.mine"]);
-    assert!(!mark.exists());
-    agent.broker.spawn_subagent(spawn).await;
+    let moved = agent.answer("move_session", moving.clone()).await;
+    let message = moved["message"].as_str().unwrap();
+    assert!(
+        message.contains("the post-checkout hook") && message.contains("not run"),
+        "{message}"
+    );
+    assert!(!mark.exists(), "something it wrote was run");
+
+    shaman.stop().await;
+}
+
+/// One that runs what it likes has its Repository's hooks run as ever — of
+/// those a Worktree runs, which its `post-checkout` is not one of — and is
+/// told nothing of them.
+#[tokio::test]
+async fn a_worktree_made_for_an_unrestricted_agent_has_its_hooks_run() {
+    let mut shaman = Shaman::start("attack-worktree-trusted").await;
+    shaman.unrestricted().await;
+    let mut agent = shaman.agent().await;
+    let main = shaman.widget.main.clone();
+    let mark = main.join(".git/ran");
+    planted(&main.join(".git/hooks/reference-transaction"), &mark);
+    let made = agent
+        .answer(
+            "spawn_subagent",
+            json!({
+                "provider": "codex", "model": "test", "prompt": "Look at it",
+                "name": "helper", "description": "Looks", "worktree": "trusted",
+            }),
+        )
+        .await;
+    assert_eq!(made["worktree"]["outcome"], "created", "{made}");
+    assert!(made["worktree"].get("note").is_none(), "{made}");
+    assert!(mark.exists(), "its hook was run");
+    shaman.stop().await;
+}
+
+/// A Worktree may be another Agent's to work in too. What one asks to have
+/// opened is what stood there as it asked, or as it says it read it.
+#[tokio::test]
+async fn a_branch_somebody_moved_meanwhile_is_not_pushed() {
+    let widget = Widget::new();
+    let mut shaman = Shaman::with("attack-moved", widget).await;
+    let mut agent = shaman.agent().await;
+    let main = shaman.widget.main.clone();
+    let read = shaman.widget.git(&main, &["rev-parse", "HEAD"]);
+    shaman.widget.commit("theirs.txt");
+    let mut asked = fix_it();
+    asked["expected_head_sha"] = json!(read);
+    let refused = agent.refused("create_pull_request", asked.clone()).await;
+    assert!(refused.contains("has moved from"), "{refused}");
+    assert_eq!(shaman.widget.pushed(), ["main"]);
+    asked["expected_head_sha"] = json!(shaman.widget.git(&main, &["rev-parse", "HEAD"]));
+    let opened = agent.answer("create_pull_request", asked).await;
+    assert_eq!(opened["created"], true, "{opened}");
     shaman.stop().await;
 }
 

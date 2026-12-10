@@ -8901,14 +8901,26 @@ pub enum MoveDestination {
 pub enum MoveOutcome {
     /// The Session works in its destination from now on, as its summary
     /// says; its Provider follows at its next Turn.
-    Moved { session: SessionSummary },
+    Moved {
+        session: SessionSummary,
+        /// What the Repository would have had run as the new Worktree it Moved
+        /// into was made and was not, each in words; see
+        /// [`SpawnedWorktree::not_run`] (added at protocol 153).
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        not_run: Vec<String>,
+    },
     /// The Session already works in its destination, and nothing changed.
     AlreadyThere { session: SessionSummary },
     /// The Session's Provider process is at work, on a Turn of its own, a
     /// native Subagent or a Continuation owed, so the Move waits for that to
     /// settle: its summary names the destination, and its Transcript the Move's
     /// Activity, Active until the Move applies or fails.
-    Pending { session: SessionSummary },
+    Pending {
+        session: SessionSummary,
+        /// As [`Self::Moved`] says it (added at protocol 153).
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        not_run: Vec<String>,
+    },
     /// The Session already works in its destination, and the Move pending
     /// to elsewhere is cancelled.
     PendingCancelled { session: SessionSummary },

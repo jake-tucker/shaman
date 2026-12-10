@@ -90,6 +90,9 @@ pub(crate) struct SubagentWorktree<'a> {
     /// one at no branch.
     pub(crate) branch: Option<String>,
     pub(crate) outcome: WorktreeOutcome,
+    /// What the Repository would have had run for it and was not, each in
+    /// words.
+    pub(crate) not_run: Vec<String>,
     _serial: tokio::sync::MutexGuard<'a, ()>,
     _mutation: tokio::sync::OwnedMutexGuard<()>,
 }
@@ -308,50 +311,50 @@ impl SessionOperations {
                 source.display()
             )));
         }
-        let (root, outcome) = match found {
-            NamedCheckout::Reuse(root) => (root, WorktreeOutcome::Reused),
+        let (root, outcome, not_run) = match found {
+            NamedCheckout::Reuse(root) => (root, WorktreeOutcome::Reused, Vec::new()),
             NamedCheckout::Recover { checkout, branch } => {
-                self.source_control
-                    .making_worktree_for_agent(
-                        &source,
-                        unrestricted,
-                        self.source_control.recover_checkout(&repository, &checkout),
-                    )
+                let recovering = self.source_control.recover_checkout(&repository, &checkout);
+                let (recovered, not_run) = self
+                    .source_control
+                    .making_worktree_for_agent(&source, unrestricted, recovering)
                     .await
-                    .and_then(|recovered| recovered)
-                    .map_err(|error| SubagentWorktreeRefusal::NotRecovered {
-                        location: checkout.root.clone(),
-                        branch,
-                        error,
-                    })?;
+                    .unwrap_or_else(|why| (Err(why), Vec::new()));
+                recovered.map_err(|error| SubagentWorktreeRefusal::NotRecovered {
+                    location: checkout.root.clone(),
+                    branch,
+                    error,
+                })?;
                 tracing::info!(
                     destination = %checkout.root.display(),
                     "Worktree recovered for a brokered Subagent"
                 );
-                (checkout.root, WorktreeOutcome::Recovered)
+                (checkout.root, WorktreeOutcome::Recovered, not_run)
             }
             NamedCheckout::Create(plan) => {
                 let mut preparation = *plan;
                 // The Subagent begins there on its Delegation, so no Session
                 // is left owing a first Prompt should this not finish.
                 preparation.begins_no_session = true;
-                let made = async {
-                    self.preparations.save(&preparation)?;
-                    self.source_control
-                        .making_worktree_for_agent(
-                            &source,
-                            unrestricted,
-                            self.create_planned_checkout(&mut preparation),
-                        )
-                        .await??;
-                    preparation.ready = true;
-                    self.preparations.save(&preparation)
-                }
-                .await;
-                if let Err(error) = made {
-                    self.retire_where_nothing_was_made(&preparation).await;
-                    return Err(SubagentWorktreeRefusal::NotMade(error));
-                }
+                let making = async {
+                    let made = async {
+                        self.preparations.save(&preparation)?;
+                        self.create_planned_checkout(&mut preparation).await?;
+                        preparation.ready = true;
+                        self.preparations.save(&preparation)
+                    }
+                    .await;
+                    if made.is_err() {
+                        self.retire_where_nothing_was_made(&preparation).await;
+                    }
+                    made.map(|()| preparation)
+                };
+                let (made, not_run) = self
+                    .source_control
+                    .making_worktree_for_agent(&source, unrestricted, making)
+                    .await
+                    .map_err(SubagentWorktreeRefusal::NotMade)?;
+                let preparation = made.map_err(SubagentWorktreeRefusal::NotMade)?;
                 // The Worktree stands whole, and stays whatever becomes of the
                 // spawn, so nothing of its making is left to resume.
                 if let Err(error) = self.preparations.delete_after_admission(&preparation) {
@@ -364,7 +367,11 @@ impl SessionOperations {
                     destination = %preparation.destination.path.display(),
                     "Managed Worktree made for a brokered Subagent"
                 );
-                (preparation.destination.path, WorktreeOutcome::Created)
+                (
+                    preparation.destination.path,
+                    WorktreeOutcome::Created,
+                    not_run,
+                )
             }
         };
         let resolved = self.source_control.resolve(&root, None).await;
@@ -395,6 +402,7 @@ impl SessionOperations {
             },
             branch,
             outcome,
+            not_run,
             _serial: serial,
             _mutation: mutation,
         })

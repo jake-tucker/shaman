@@ -685,6 +685,7 @@ fn move_under_way_readings_composer_line_answers_failure_stop_and_band_update() 
             session: session.clone(),
             outcome: Box::new(MoveOutcome::Pending {
                 session: pending_summary.clone(),
+                not_run: Vec::new(),
             }),
         },
     );

@@ -802,34 +802,26 @@ impl SourceControlService {
     ) -> Result<Vec<RemoteLeads>, String> {
         self.adapter.remote_leads(directory, names).await
     }
-    /// Makes a Worktree from `root` by `work` for an Agent, unless doing so
-    /// would run anything its Repository names and the Agent is not
-    /// `unrestricted`: what it could have written must not run outside
-    /// whatever holds it (ADR-0112). Why not, then, in words.
+    /// Has `work` make a Worktree from `root` for an Agent, and put away what
+    /// it could not make. Where the Agent is not `unrestricted`, nothing the
+    /// Repository names is run for any of it, since the Agent could have
+    /// written it and it would run outside whatever holds the Agent
+    /// (ADR-0112). Answers what was not run beside what came of the work, each
+    /// in words; where that cannot be read, why, and nothing is made.
     pub(crate) async fn making_worktree_for_agent<T>(
         &self,
         root: &Path,
         unrestricted: bool,
         work: impl Future<Output = T>,
-    ) -> Result<T, String> {
+    ) -> Result<(T, Vec<String>), String> {
         if unrestricted {
-            return Ok(work.await);
+            return Ok((work.await, Vec::new()));
         }
-        let programs = self
+        let not_run = self
             .programs_run_by(root, HookedAct::NewWorktree)
             .await
-            .map_err(|why| {
-                format!("whether making one would run a hook could not be read: {why}")
-            })?;
-        if programs.is_empty() {
-            return Ok(git::unhooked(work).await);
-        }
-        Err(format!(
-            "making one would run {}, which your session does not let you run unasked, so it is \
-             not run for you here; make the worktree yourself, with git worktree add, and name \
-             its directory instead",
-            programs.join(" and ")
-        ))
+            .map_err(|why| format!("which hooks it has could not be read: {why}"))?;
+        Ok((git::quietly(work).await, not_run))
     }
     /// What `act` would run; see [`SourceControl::programs_run_by`].
     pub(crate) async fn programs_run_by(

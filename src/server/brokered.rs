@@ -304,6 +304,7 @@ fn spawned_worktree(name: &str, found: &SubagentWorktree<'_>) -> SpawnedWorktree
         directory: found.location.execution_directory.path.clone(),
         branch: found.branch.clone().unwrap_or_default(),
         outcome: found.outcome.into(),
+        not_run: found.not_run.clone(),
     }
 }
 

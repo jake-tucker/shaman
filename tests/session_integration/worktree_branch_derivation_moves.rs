@@ -26,7 +26,7 @@ fn commit_all(root: &Path, message: &str) {
 }
 
 fn moved_summary(outcome: MoveOutcome) -> SessionSummary {
-    let MoveOutcome::Moved { session } = outcome else {
+    let MoveOutcome::Moved { session, .. } = outcome else {
         panic!("the Move applies at once, not {outcome:?}");
     };
     session
@@ -357,7 +357,10 @@ async fn a_pending_move_makes_its_worktree_at_once_under_its_derived_name() {
     });
     let outcome = outcome.expect("the Move is taken");
 
-    let MoveOutcome::Pending { session: pending } = outcome else {
+    let MoveOutcome::Pending {
+        session: pending, ..
+    } = outcome
+    else {
         panic!("the Move waits for the Turn, not {outcome:?}");
     };
     let worktree = fixture.managed("parser-tables");

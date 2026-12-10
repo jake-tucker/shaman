@@ -336,6 +336,8 @@ fn led_elsewhere(judged: &Path, found: &Path) -> MoveRefusal {
 /// Reclaim from it until the Move stands.
 struct MadeWorktree<'a> {
     preparation: PreparedCheckout,
+    /// What the Repository would have had run for it and was not.
+    not_run: Vec<String>,
     _serial: tokio::sync::MutexGuard<'a, ()>,
     _mutation: tokio::sync::OwnedMutexGuard<()>,
 }
@@ -444,7 +446,14 @@ impl SessionOperations {
             let made = self
                 .make_worktree(session_id, &session, directory, resolved, unrestricted)
                 .await?;
-            self.move_into_made_worktree(session_id, made).await?
+            let passed_over = made.not_run.clone();
+            let (mut outcome, aftermath) = self.move_into_made_worktree(session_id, made).await?;
+            if let MoveOutcome::Moved { not_run, .. } | MoveOutcome::Pending { not_run, .. } =
+                &mut outcome
+            {
+                *not_run = passed_over;
+            }
+            (outcome, aftermath)
         } else {
             let left = self.read_destination_left(session_id, &resolved).await?;
             self.sessions
@@ -455,7 +464,7 @@ impl SessionOperations {
         // it, and is owed a Continuation in the destination once it applies.
         if let MoveAsker::Agent(agent) = asker
             && agent == session_id
-            && let MoveOutcome::Pending { session } = &outcome
+            && let MoveOutcome::Pending { session, .. } = &outcome
             && let Some(pending) = &session.session.pending_move
         {
             self.sessions.agent_asked_pending_move(session_id, pending);
@@ -600,24 +609,26 @@ impl SessionOperations {
             )));
         }
         preparation.begins_no_session = true;
-        let made = async {
-            self.preparations.save(&preparation)?;
-            self.source_control
-                .making_worktree_for_agent(
-                    &source,
-                    unrestricted,
-                    self.create_planned_checkout(&mut preparation),
-                )
-                .await??;
-            preparation.ready = true;
-            preparation.admitted_session = Some(session_id);
-            self.preparations.save(&preparation)
-        }
-        .await;
-        if let Err(error) = made {
-            self.retire_where_nothing_was_made(&preparation).await;
-            return Err(not_made(error));
-        }
+        let making = async {
+            let made = async {
+                self.preparations.save(&preparation)?;
+                self.create_planned_checkout(&mut preparation).await?;
+                preparation.ready = true;
+                preparation.admitted_session = Some(session_id);
+                self.preparations.save(&preparation)
+            }
+            .await;
+            if made.is_err() {
+                self.retire_where_nothing_was_made(&preparation).await;
+            }
+            made.map(|()| preparation)
+        };
+        let (made, not_run) = self
+            .source_control
+            .making_worktree_for_agent(&source, unrestricted, making)
+            .await
+            .map_err(not_made)?;
+        let preparation = made.map_err(not_made)?;
         tracing::info!(
             %session_id,
             source = %source.display(),
@@ -626,6 +637,7 @@ impl SessionOperations {
         );
         Ok(MadeWorktree {
             preparation,
+            not_run,
             _serial: serial,
             _mutation: mutation,
         })
