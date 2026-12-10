@@ -25,6 +25,9 @@ tokio = { version = "1.47.1", features = ["macros", "rt", "sync", "time"] }
 tracing = "0.1"
 uuid = { version = "1.18.1", features = ["v4"] }
 
+# Wipes a personal access token once the request carrying it to the Server is sent.
+zeroize = "1.9.0"
+
 [dev-dependencies]
 # The status a test's stand-in Server refuses with.
 http = "1.5.0"
