@@ -17,13 +17,14 @@ use std::{
 use shaman::{
     managed_client::{ManagedClient, ManagedClientConfig},
     protocol::{
-        AdmitPromptRequest, AgentId, AgentIdentity, AgentSelection, ApprovalId, ApprovalPosture,
-        CreateSessionRequest, Decision, ExecutionDirectory, InitialPrompt, IssueInviteRequest,
-        ModelAvailability, ModelDescriptor, ModelDetails, ModelId, ModelOptionChoice,
-        ModelOptionChoiceId, ModelOptionDescriptor, ModelOptionId, ModelOptionKind,
-        ModelOptionRole, Peer, PeerCapability, PeerGrantPreset, PromptDelivery, PromptId,
-        ProviderId, ProviderKind, QuestionnaireId, QuestionnaireSubmission, RedeemInviteRequest,
-        SessionId, SettingMutation, SkillCatalog, SkillCatalogCapabilities, SkillCatalogStatus,
+        AcpPermissions, AcpProviderPin, AdmitPromptRequest, AgentId, AgentIdentity, AgentSelection,
+        ApprovalId, ApprovalPosture, CreateSessionRequest, Decision, ExecutionDirectory,
+        InitialPrompt, IssueInviteRequest, ModelAvailability, ModelDescriptor, ModelDetails,
+        ModelId, ModelOptionChoice, ModelOptionChoiceId, ModelOptionDescriptor, ModelOptionId,
+        ModelOptionKind, ModelOptionRole, Peer, PeerCapability, PeerGrant, PeerGrantPreset,
+        PromptDelivery, PromptId, ProviderId, ProviderKind, QuestionnaireId,
+        QuestionnaireSubmission, RedeemInviteRequest, SessionId, SettingMutation, SkillCatalog,
+        SkillCatalogCapabilities, SkillCatalogStatus, UpdateApprovalPostureRequest,
         UpdatePeerRequest, Way,
     },
     provider::{
@@ -414,18 +415,76 @@ impl ServingServer {
             .0
     }
 
+    /// An Invite to this Server granting what one does unless its user says
+    /// otherwise.
+    pub async fn invite_as_issued(&self) -> String {
+        let ways = vec![Way::Direct(self.serving_address())];
+        self.client
+            .issue_invite(IssueInviteRequest::offering(ways))
+            .await
+            .expect("issue an Invite")
+            .invite
+            .0
+    }
+
     /// Has the one Peer it Serves hold `capabilities` from now on.
     pub async fn hold(&self, capabilities: &[PeerCapability]) {
         let [peer] = &self.peers().await[..] else {
             panic!("one phone is paired with it");
         };
+        self.edit(
+            peer,
+            UpdatePeerRequest::holding(capabilities.iter().copied()),
+        )
+        .await;
+    }
+
+    /// Has the Peer `fingerprint` names hold `grant` from now on.
+    pub async fn grant(&self, fingerprint: &str, grant: PeerGrant) {
+        let peer = self
+            .peers()
+            .await
+            .into_iter()
+            .find(|peer| peer.fingerprint == fingerprint)
+            .expect("the Peer is paired");
+        let request = UpdatePeerRequest {
+            grant: grant.into(),
+            ..UpdatePeerRequest::default()
+        };
+        self.edit(&peer, request).await;
+    }
+
+    async fn edit(&self, peer: &Peer, request: UpdatePeerRequest) {
         self.client
-            .update_peer(
-                &peer.id,
-                &UpdatePeerRequest::holding(capabilities.iter().copied()),
+            .update_peer(&peer.id, &request)
+            .await
+            .expect("edit what the Peer may do");
+    }
+
+    /// Has every Session of its ACP Provider run unrestricted until told
+    /// otherwise, as a Server whose user pins so does.
+    pub async fn allow_all_by_default(&self) {
+        self.client
+            .mutate_setting(SettingMutation::ProviderAcp {
+                provider: ProviderId::new("none"),
+                pin: AcpProviderPin::Permissions(Some(AcpPermissions::AllowAll)),
+            })
+            .await
+            .expect("have its Sessions run unrestricted");
+    }
+
+    /// Has the Session `session` run under `posture`, as the Server's own
+    /// user would.
+    pub async fn set_posture(&self, session: SessionId, posture: ApprovalPosture) {
+        self.client
+            .update_approval_posture(
+                session,
+                UpdateApprovalPostureRequest {
+                    posture: Some(posture),
+                },
             )
             .await
-            .expect("edit what the phone may do");
+            .expect("set the Session's Approval Posture");
     }
 
     /// Begins a Session in `workspace` with the Prompt `text`, as the

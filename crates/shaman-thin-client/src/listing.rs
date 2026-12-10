@@ -22,6 +22,11 @@
 //! across, stands so too, its row naming the side to update, and is read
 //! again whenever it is told to try now, so updating that side heals it.
 //!
+//! One that answers and does not let this phone read its Sessions, as its
+//! Grant last said, gives no rows but a subdued one saying so, with nothing to
+//! try: its readers wait, asking nothing, and its rows are back as soon as it
+//! allows them again (ADR-0106).
+//!
 //! A change a Remote's catalog sends of a kind this build does not know is
 //! passed over, and the Remote said once to be newer.
 //!
@@ -42,12 +47,14 @@ use shaman_client::{
     NotReached, PairingTransport, RecoveryBackoff, SessionCatalogEvent, SessionCommandTimings,
     SessionCommands, Transport as _, TryNow,
 };
+use shaman_client_model::remote_access::RemoteAccess;
 use shaman_pairing::{Redeemer, StoredRemote};
 use shaman_protocol::{
-    CheckoutKind, CheckoutRevision, CheckoutSummary, NewSessionAgent, ResolveWorkspaceRequest,
-    ResolvedWorkspace, SessionError, SessionErrorCode, SessionId, SessionListItem, SessionStanding,
-    SessionSummary, SessionTimestamp, SourceControlAvailability, StandingReading, Workspace,
-    WorkspaceId, WorkspaceListing, WorkspaceListingRevision, WorkspacePaths,
+    CheckoutKind, CheckoutRevision, CheckoutSummary, NewSessionAgent, PeerCapability, PeerGrant,
+    ResolveWorkspaceRequest, ResolvedWorkspace, SessionError, SessionErrorCode, SessionId,
+    SessionListItem, SessionStanding, SessionSummary, SessionTimestamp, SourceControlAvailability,
+    StandingReading, Workspace, WorkspaceId, WorkspaceListing, WorkspaceListingRevision,
+    WorkspacePaths,
 };
 use tokio::{runtime::Handle, sync::Notify, sync::watch, task::JoinHandle};
 
@@ -97,6 +104,10 @@ pub struct Listing {
     /// A slim row at the foot of the active rows for each Remote in scope
     /// that reads Unreachable, in the order paired, its rows dimmed above.
     pub unreachable: Vec<UnreachableRow>,
+    /// A subdued row at the foot of the active rows, in place of all its
+    /// Sessions, for each Remote in scope that answers and lets this phone
+    /// read none of them, in the order paired. It offers nothing to try.
+    pub withheld: Vec<WithheldRow>,
     /// What the shelf of settled Sessions is headed.
     pub settled_header: String,
     /// The settled Sessions on show, the most recently ended first; none
@@ -112,6 +123,16 @@ pub struct Listing {
     /// answered: that there is no work yet, none where the listing is
     /// narrowed to, or none the search finds.
     pub empty: Option<String>,
+}
+
+/// The subdued row a Remote that lets this phone read none of its Sessions
+/// stands as.
+#[derive(Clone, Debug, PartialEq, Eq, uniffi::Record)]
+pub struct WithheldRow {
+    /// The Remote, by which one such row is told from another.
+    pub remote: String,
+    /// "desk [access paused]", naming the Remote only beside others.
+    pub words: String,
 }
 
 /// The slim row an Unreachable Remote stands as, offering to try it again;
@@ -411,7 +432,8 @@ pub struct ActiveRow {
     pub standing: Option<Standing>,
     /// What the right slot reads.
     pub slot: Slot,
-    /// The swipe that settles it, where it can be settled.
+    /// The swipe that settles it, where it can be settled and its Remote lets
+    /// this phone.
     pub settle: Option<String>,
     /// Whether it is drawn dimmed, as what its Remote last gave while it
     /// reads Unreachable.
@@ -426,8 +448,9 @@ pub struct SettledRow {
     pub title: String,
     /// When its work ended, which the compact time beside it counts from.
     pub ended: SystemTime,
-    /// The swipe that brings it back among the active.
-    pub unsettle: String,
+    /// The swipe that brings it back among the active, where its Remote lets
+    /// this phone.
+    pub unsettle: Option<String>,
     /// Whether it is drawn dimmed, as what its Remote last gave while it
     /// reads Unreachable.
     pub dimmed: bool,
@@ -484,6 +507,9 @@ pub(crate) struct Answered {
     pub name: String,
     /// The fingerprint of its identity key, which its Sessions are known by.
     pub fingerprint: String,
+    /// What it last said this phone may do there, or none where it is too
+    /// old to say and limits nothing.
+    pub grant: Option<PeerGrant>,
     /// How it spells and names its paths.
     pub paths: WorkspacePaths,
     /// Whether it has said how it spells its paths yet, before which
@@ -548,6 +574,22 @@ impl Answered {
         self.unreached.is_some() || self.behind.is_some()
     }
 
+    /// What it lets this phone do, in words that call it by its name where
+    /// the phone names Origins, and otherwise as the one server there is.
+    pub(crate) fn access(&self, origin_named: bool) -> RemoteAccess {
+        let named = if origin_named {
+            self.name.as_str()
+        } else {
+            "the server"
+        };
+        RemoteAccess::new(named, self.grant.clone())
+    }
+
+    /// Whether this phone may work with its Sessions, as far as it last said.
+    fn operates(&self) -> bool {
+        self.access(false).withheld().is_none()
+    }
+
     /// Whether it has said which Workspaces it offers: both those its
     /// Server lists and those its Sessions are in, each of which is read
     /// apart.
@@ -602,7 +644,11 @@ pub(crate) fn present(
     let mut active = Vec::new();
     let mut settled = Vec::new();
     let mut next_settling: Option<SessionTimestamp> = None;
-    let listed = remotes.iter().flat_map(|remote| {
+    // One that lets its Sessions be read no longer gives none, whatever it
+    // gave before.
+    let barred = |remote: &Answered| remote.access(origin_named).barred();
+    let readable = remotes.iter().filter(|remote| barred(remote).is_none());
+    let listed = readable.flat_map(|remote| {
         remote
             .sessions
             .iter()
@@ -634,12 +680,12 @@ pub(crate) fn present(
             .then_with(|| a.id().to_string().cmp(&b.id().to_string()))
     });
     let in_scope = || remotes.iter().filter(|remote| scope.reaches(remote));
-    let answered = in_scope().all(|remote| remote.sessions.is_some());
+    let answered = in_scope().all(|remote| remote.sessions.is_some() && barred(remote).is_none());
     // An Unreachable Remote stands as its own row, rather than as one still
     // being reached, as does one the phone and it no longer work together
     // across.
     let unanswered = in_scope()
-        .filter(|remote| remote.sessions.is_none() && !remote.stale())
+        .filter(|remote| remote.sessions.is_none() && !remote.stale() && barred(remote).is_none())
         .map(|remote| remote.name.as_str())
         .collect::<Vec<_>>();
     let unreachable = in_scope()
@@ -647,6 +693,16 @@ pub(crate) fn present(
             (Some(why), _) => Some(unreachable_row(remote, why, origin_named)),
             (None, Some(behind)) => Some(behind_row(remote, behind, origin_named)),
             (None, None) => None,
+        })
+        .collect::<Vec<_>>();
+    let withheld = in_scope()
+        .filter(|remote| !remote.stale())
+        .filter_map(|remote| {
+            let named = if origin_named { &remote.name } else { "Server" };
+            barred(remote).map(|barred| WithheldRow {
+                remote: remote.fingerprint.clone(),
+                words: format!("{named} {}", barred.marker()),
+            })
         })
         .collect::<Vec<_>>();
     let active = active
@@ -660,7 +716,7 @@ pub(crate) fn present(
             glyph: icon_glyph(session.icon()),
             title: title(session),
             ended: instant(ended),
-            unsettle: "Unsettle".to_owned(),
+            unsettle: remote.operates().then(|| "Unsettle".to_owned()),
             dimmed: remote.stale(),
         })
         .collect::<Vec<_>>();
@@ -697,6 +753,7 @@ pub(crate) fn present(
     let listing = Listing {
         waiting: (!unanswered.is_empty()).then(|| reaching(&unanswered, origin_named)),
         unreachable,
+        withheld,
         title: scope_title(remotes, &scope, origin_named),
         scope: scope.reference(),
         scopes: menu(remotes, &scope, origin_named),
@@ -967,7 +1024,9 @@ fn active_row(remote: &Answered, session: &SessionListItem, origin_named: bool) 
         checkout: summary.and_then(|summary| checkout_line(remote, summary)),
         standing: standing.map(Standing::from),
         slot: slot(session, standing),
-        settle: summary.map(|_| "Settle".to_owned()),
+        settle: summary
+            .filter(|_| remote.operates())
+            .map(|_| "Settle".to_owned()),
         dimmed: remote.stale(),
     }
 }
@@ -1352,9 +1411,10 @@ impl Listings {
             state.remotes = held
                 .iter()
                 .map(|stored| {
-                    if let Some(kept) =
+                    if let Some(mut kept) =
                         kept.remove(&(stored.remote.name.clone(), stored.generation))
                     {
+                        kept.answered.grant = stored.remote.grant();
                         return kept;
                     }
                     let mut read = shared.read(stored);
@@ -1370,6 +1430,7 @@ impl Listings {
                     if let Some(followed) = renamed.and_then(|key| kept.remove(&key)) {
                         read.answered = Answered {
                             name: stored.remote.name.clone(),
+                            grant: stored.remote.grant(),
                             ..followed.answered
                         };
                     }
@@ -1407,9 +1468,9 @@ impl Listings {
         }
     }
 
-    /// Shows every Remote followed again as this phone now stands at the
-    /// Relays it is offered through.
-    pub fn relays_changed(&self) {
+    /// Shows every Remote followed again as its record now says it lets this
+    /// phone do, and as the phone stands at the Relays it is offered through.
+    pub fn records_changed(&self) {
         let followed = self
             .shared
             .lock()
@@ -1418,11 +1479,28 @@ impl Listings {
             .map(|followed| (followed.answered.name.clone(), followed.generation))
             .collect::<Vec<_>>();
         for (name, generation) in followed {
+            let Some(stored) = self.shared.redeemer.stored_remote(&name).ok() else {
+                continue;
+            };
             let (local_only, relay_hint) = self.shared.ways_reading(&name);
+            let mut may_resolve = None;
             self.shared.change(&name, generation, |answered| {
+                let browses = |answered: &Answered| {
+                    answered
+                        .access(false)
+                        .allows(PeerCapability::FilesystemRead)
+                };
+                let was = browses(answered);
                 answered.local_only = local_only;
                 answered.relay_hint = relay_hint;
+                answered.grant = stored.remote.grant();
+                may_resolve = Some(!was && browses(answered));
             });
+            // What was refused while it was not allowed is asked for now: its
+            // catalog, which says when to ask for the rest, never stopped.
+            if may_resolve == Some(true) {
+                self.aim(Some(&name));
+            }
         }
     }
 
@@ -1502,8 +1580,9 @@ impl Listings {
             message: "That session is no longer listed".to_owned(),
         };
         let (fingerprint, session_id) = referenced(reference).ok_or_else(gone)?;
-        let (commands, name, generation, marked) = {
+        let (commands, name, generation, marked, access) = {
             let state = self.shared.lock();
+            let origin_named = state.remotes.len() > 1;
             let followed = state
                 .remotes
                 .iter()
@@ -1521,8 +1600,10 @@ impl Listings {
                 followed.answered.name.clone(),
                 followed.generation,
                 listed.settled_at().is_some(),
+                followed.answered.access(origin_named),
             )
         };
+        let refused = |error| failed(acts::worded(error, &access, None));
         // A Session settled by being left alone is not marked so, so it is
         // marked first and brought back from that, which moves its last
         // activity to now: otherwise it would settle again at once.
@@ -1530,12 +1611,12 @@ impl Listings {
             commands
                 .settle_session(session_id, true)
                 .await
-                .map_err(failed)?;
+                .map_err(refused)?;
         }
         let summary = commands
             .settle_session(session_id, settled)
             .await
-            .map_err(failed)?;
+            .map_err(refused)?;
         self.shared.take_summary(&name, generation, summary);
         Ok(())
     }
@@ -1580,6 +1661,7 @@ impl Listings {
             .lock()
             .remotes
             .iter()
+            .filter(|followed| followed.answered.access(false).barred().is_none())
             .map(|followed| {
                 (
                     followed.answered.name.clone(),
@@ -1721,6 +1803,7 @@ impl Listings {
                 ..crate::beginning::Known::default()
             };
         };
+        let origin_named = state.remotes.len() > 1;
         let listed = workspace.and_then(|path| {
             remote
                 .offered_workspaces()
@@ -1735,7 +1818,8 @@ impl Listings {
                 .filter(|text| !text.trim().is_empty()),
             unreachable: remote.unreached.is_some(),
             behind: remote.behind,
-            origin_named: state.remotes.len() > 1,
+            access: remote.access(origin_named),
+            origin_named,
             agent: remote
                 .agent
                 .as_ref()
@@ -1778,6 +1862,7 @@ impl Listings {
             listed: Listed {
                 remote: remote.name.clone(),
                 origin: origin_named.then(|| remote.name.clone()),
+                access: remote.access(origin_named),
                 paths: remote.paths.clone(),
                 title: item.map(title),
                 workspace: item.and_then(SessionListItem::workspace).map(|workspace| {
@@ -1940,6 +2025,8 @@ pub(crate) struct Listed {
     pub remote: String,
     /// The Remote, where the phone names Origins at all.
     pub origin: Option<String>,
+    /// What its Remote lets this phone do.
+    pub access: RemoteAccess,
     /// How its Remote spells and names its paths.
     pub paths: WorkspacePaths,
     /// Its Title, where it is listed.
@@ -1978,8 +2065,11 @@ impl Listings {
                 ways: Vec::new(),
                 status: shaman_protocol::RemoteStatus::Available,
                 icon: None,
-                capabilities: None,
-                posture_ceiling: None,
+                capabilities: answered
+                    .grant
+                    .as_ref()
+                    .map(|grant| grant.capabilities().to_vec()),
+                posture_ceiling: answered.grant.as_ref().map(PeerGrant::posture_ceiling),
             },
             public_key: answered.fingerprint.as_bytes().to_vec(),
             answered: Vec::new(),
@@ -2171,18 +2261,30 @@ impl Shared {
         let resolution_taker = name.clone();
         let resolving = commands.clone();
         let resolved_paths = landing_paths.clone();
+        let resolvable = Arc::downgrade(self);
+        let resolved_on = name.clone();
         let resolver = self.runtime.spawn(ask_when_wanted(
             resolve_wanted.clone(),
             transport.try_now(),
             self.timings,
             move || {
                 let commands = resolving.clone();
-                let paths = resolved_paths
-                    .lock()
-                    .unwrap_or_else(|poison| poison.into_inner())
-                    .clone();
+                // Nothing is asked of one that does not let its directories
+                // be read, which it would only refuse.
+                let browses = resolvable.upgrade().is_some_and(|shared| {
+                    shared.allows(&resolved_on, PeerCapability::FilesystemRead)
+                });
+                let paths = if browses {
+                    resolved_paths
+                        .lock()
+                        .unwrap_or_else(|poison| poison.into_inner())
+                        .clone()
+                } else {
+                    Vec::new()
+                };
                 async move {
-                    // No Landing wants it any more: nothing is asked.
+                    // No Landing wants it any more, or the Remote does not
+                    // allow it: nothing is asked.
                     if paths.is_empty() {
                         return Ok(None);
                     }
@@ -2251,6 +2353,7 @@ impl Shared {
             answered: Answered {
                 name,
                 fingerprint: stored.remote.fingerprint.clone(),
+                grant: stored.remote.grant(),
                 paths: WorkspacePaths::default(),
                 paths_heard: false,
                 checkouts: Vec::new(),
@@ -2274,6 +2377,15 @@ impl Shared {
             resolve_wanted,
             _readers: Readers(vec![reading, reader, asker, agent_asker, resolver]),
         }
+    }
+
+    /// Whether the Remote `name` last said it allows `capability`.
+    fn allows(&self, name: &str, capability: PeerCapability) -> bool {
+        self.lock()
+            .remotes
+            .iter()
+            .find(|followed| followed.answered.name == name)
+            .is_some_and(|followed| followed.answered.access(false).allows(capability))
     }
 
     /// Changes what the Remote `name`, under the Pairing of `generation`,
@@ -2334,6 +2446,7 @@ impl Shared {
                     changed
                 });
             }
+            let origin_named = answered.len() > 1;
             let pairings = Pairings(
                 answered
                     .iter()
@@ -2342,6 +2455,7 @@ impl Shared {
                         name: remote.name.clone(),
                         paths: remote.paths_heard.then(|| remote.paths.clone()),
                         answers: remote.unreached.is_none() && remote.behind.is_none(),
+                        access: remote.access(origin_named),
                         providers: remote.providers.clone(),
                     })
                     .collect(),
@@ -2538,7 +2652,8 @@ async fn follow_catalog(
                     None
                 }
                 // The Remote answers, and does not let this phone read its
-                // Sessions: the stream stays, asking nothing until it does.
+                // Sessions, which what it last said of it shows: the stream
+                // stays, asking nothing until it does.
                 SessionCatalogEvent::RemoteForbidden(_) => None,
                 // The phone holds the Remote no longer, so the stream ends
                 // and is not opened again: its Pairing has ended here.
@@ -2671,7 +2786,9 @@ async fn ask_when_wanted<T, F>(
 /// nothing is left to take them.
 /// Asked again while an ask is under way, it asks once more after it; an ask
 /// that is not answered is made again on the readers' backoff, or at once
-/// when the transport says to try now or something more moves.
+/// when the transport says to try now or something more moves. One refused for
+/// what this phone may not do there is made no more until its catalog, refused
+/// alike, is read again and wants it.
 async fn ask_for_listings(
     commands: SessionCommands,
     mut try_now: TryNow,
@@ -2691,6 +2808,11 @@ async fn ask_for_listings(
                     if !take(sessions, asked) {
                         return;
                     }
+                    break;
+                }
+                Err(error) if acts::forbidden(&error) => {
+                    tracing::debug!("the listing of {name} is not allowed: {error:#}");
+                    backoff.reset();
                     break;
                 }
                 Err(error) => {
@@ -2719,6 +2841,9 @@ pub(crate) fn failed(error: anyhow::Error) -> ActError {
         };
     };
     let message = refusal.message.clone();
+    if refusal.peer_refusal().is_some() {
+        return ActError::Forbidden { message };
+    }
     if let Some(behind) = Behind::of_code(refusal.code) {
         return ActError::Refused {
             message: behind.refusal(),

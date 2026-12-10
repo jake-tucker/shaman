@@ -1011,6 +1011,7 @@ fn heading_on_gemini(capabilities: shaman_protocol::ProviderCapabilities) -> Pai
     Pairings(vec![Paired {
         paths: None,
         answers: true,
+        access: shaman_client_model::remote_access::RemoteAccess::new("desk", None),
         fingerprint: REMOTE.to_owned(),
         name: "desk".to_owned(),
         providers: Providers::acp("gemini", "Gemini CLI", capabilities),
@@ -1466,4 +1467,51 @@ fn a_session_named_by_a_server_too_old_to_give_its_key_says_to_update_the_server
         },
         "a heading Server the phone holds no Pairing with is named by none"
     );
+}
+
+/// The Server heading the tree, letting this phone do what `grant` says.
+fn heading_granting(grant: shaman_protocol::PeerGrant) -> Pairings {
+    let mut pairings = heading_on_gemini(shaman_protocol::ProviderCapabilities::default());
+    pairings.0[0].access = RemoteAccess::new("desk", Some(grant));
+    pairings
+}
+
+#[test]
+fn a_subagent_where_this_phone_may_only_read_offers_no_stop() {
+    let top = SessionId::new();
+    let mut explorer = entry("Explorer", top, 0, ActivityStatus::Active);
+    explorer.brokered = true;
+    let state = read(tree(top, vec![explorer]));
+    let stop = |grant| {
+        sheet(
+            &state,
+            REMOTE,
+            &reference(REMOTE, top),
+            &heading_granting(grant),
+        )
+        .rows[1]
+            .stop
+            .clone()
+    };
+    use shaman_protocol::PeerGrantPreset::{Observe, Operate};
+    assert_eq!(stop(Operate.grant()).as_deref(), Some(STOP));
+    assert_eq!(stop(Observe.grant()), None);
+}
+
+#[test]
+fn a_tree_not_yet_read_where_none_may_be_says_why_and_one_read_before_stands() {
+    let top = SessionId::new();
+    let paused = heading_granting(shaman_protocol::PeerGrant::new(
+        [],
+        shaman_protocol::PostureCeiling::Ask,
+    ));
+    let open = reference(REMOTE, top);
+    let unread = sheet(&TreeState::default(), REMOTE, &open, &paused);
+    assert_eq!(unread.loading, None);
+    assert_eq!(
+        unread.failed.as_deref(),
+        Some("Access to desk is paused. Its owner can resume it there.")
+    );
+    let stands = sheet(&read(tree(top, Vec::new())), REMOTE, &open, &paused);
+    assert_eq!((stands.failed, stands.rows.len()), (None, 1));
 }

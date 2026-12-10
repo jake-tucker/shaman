@@ -83,11 +83,12 @@ fn read_as(items: &[ConversationItem]) -> Vec<String> {
                 may_have_begun,
                 try_again,
             } => format!(
-                "{}: {words} [{try_again}]",
-                if *may_have_begun { "maybe" } else { "refused" }
+                "{}: {words} [{}]",
+                if *may_have_begun { "maybe" } else { "refused" },
+                try_again.as_deref().unwrap_or("nothing to try")
             ),
             ItemKind::Loading { .. } => "loading".to_owned(),
-            ItemKind::Unread { words } => format!("unread: {words}"),
+            ItemKind::Unread { words, .. } => format!("unread: {words}"),
             ItemKind::Delegation { .. } => "delegation".to_owned(),
             ItemKind::AgentBlock { .. } => "agent".to_owned(),
             ItemKind::Turn { .. } => "card".to_owned(),

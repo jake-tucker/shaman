@@ -86,7 +86,7 @@ fn read_as(items: &[ConversationItem]) -> Vec<String> {
         .iter()
         .map(|item| match &item.kind {
             ItemKind::Loading { .. } => "loading".to_owned(),
-            ItemKind::Unread { words } => format!("unread: {words}"),
+            ItemKind::Unread { words, .. } => format!("unread: {words}"),
             ItemKind::UserMessage { text, .. } => format!("user: {text}"),
             ItemKind::Delegation { text, from } => format!("delegation from {from}: {text}"),
             ItemKind::AgentBlock { markdown, .. } => format!("agent: {markdown}"),
@@ -539,7 +539,10 @@ async fn opening_a_session_turns_the_outlook_toward_its_origin_and_workspace_and
     let holder = tempfile::tempdir().expect("make the Workspaces' directory");
     desk.begin(&workspace(&holder, "shaman"), "Map the workspace")
         .await;
-    let Outlook::Remote { name, begins_in } = phone.outlook().await else {
+    let Outlook::Remote {
+        name, begins_in, ..
+    } = phone.outlook().await
+    else {
         panic!("turned toward a Remote");
     };
     assert_eq!(name, "lab", "the Remote last paired");
@@ -554,7 +557,10 @@ async fn opening_a_session_turns_the_outlook_toward_its_origin_and_workspace_and
     );
     let turned = |outlook: &Outlook| matches!(outlook, Outlook::Remote { begins_in, .. } if begins_in.place == "desk · shaman");
     let outlook = phone.outlook_until(turned).await;
-    let Outlook::Remote { name, begins_in } = outlook else {
+    let Outlook::Remote {
+        name, begins_in, ..
+    } = outlook
+    else {
         unreachable!()
     };
     assert_eq!(name, "desk");

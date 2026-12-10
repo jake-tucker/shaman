@@ -10,7 +10,11 @@ use std::{
     time::{Duration, SystemTime, UNIX_EPOCH},
 };
 
-use shaman_client_model::subagent_picker::queued_words;
+use shaman_client_model::{
+    model_picker::posture_plain_words,
+    remote_access::{self, PastCeiling},
+    subagent_picker::queued_words,
+};
 use shaman_protocol::{
     Activity, ActivityStatus, CheckoutKind, CheckoutRevision, PromptDelivery, PromptId,
     PromptStatus, PromptWithdrawal, SessionId, SessionSnapshot, SessionStatus, SessionTimestamp,
@@ -42,6 +46,11 @@ pub struct SessionFrame {
     /// Where it stands, beneath the Title: "origin · workspace · branch",
     /// the Origin named only where the phone holds more than one Remote.
     pub place: String,
+    /// The quiet tags beside the place: the Approval Posture a Subagent was
+    /// held to, where its Server lowered what its spawner would have it take,
+    /// "Accept edits (capped)"; and what its Remote lets this phone do least
+    /// of, "paused", "read-only", "routine limit", where it limits the phone.
+    pub tags: Vec<String>,
     /// Said where the Session, or the Remote it is on, is gone.
     pub gone: Option<String>,
     /// The bar above the composer, while the Session is Working or
@@ -49,13 +58,20 @@ pub struct SessionFrame {
     /// a Subagent's beneath it waits.
     pub bar: Option<Bar>,
     /// The composer, where the Session takes Prompts from this phone: none
-    /// where it is gone, or is a Subagent's.
+    /// where it is gone, or is a Subagent's, or its Remote does not let this
+    /// phone work with it.
     pub composer: Option<Composer>,
+    /// Said at the foot where its Remote does not let this phone work with
+    /// the Session: in the composer's place, whose draft is kept, that it may
+    /// only be read, or, on any Session already read, that it is kept up to
+    /// date no more.
+    pub withheld: Option<String>,
     /// The Prompts queued for after the working Turn, oldest first, which
     /// stand at the foot of the conversation.
     pub queued: Vec<QueuedPrompt>,
     /// The Session's own Intervention to present as a sheet: the oldest
-    /// pending that this screen has not dismissed, while its Origin answers.
+    /// pending that this screen has not dismissed, while its Origin answers
+    /// and lets this phone answer it.
     pub intervention: Option<Intervention>,
     /// The button in the navigation bar that opens the tree the Session
     /// belongs to, where that tree has Subagents.
@@ -146,10 +162,34 @@ pub struct Composer {
     /// Said beneath the composer after a send went unanswered: its text is
     /// back in the field, and it may have been sent.
     pub note: Option<String>,
+    /// Said above the composer while the Session runs past how far its Remote
+    /// lets this phone's work run on its own, so that nothing is sent to it.
+    pub past_ceiling: Option<CeilingBanner>,
     /// Whether send is offered: not while a Session being begun waits on its
     /// Server, when the composer takes a draft and delivers nothing, nor
-    /// while anything keeps the Session apart.
+    /// while anything keeps the Session apart, nor while it runs past how far
+    /// this phone's work may.
     pub can_send: bool,
+}
+
+/// Why nothing is sent to a Session running past how far its Remote lets this
+/// phone's work run on its own, and the one tap that brings it down.
+#[derive(Clone, Debug, PartialEq, Eq, uniffi::Record)]
+pub struct CeilingBanner {
+    pub words: String,
+    /// "Lower this session to Accept edits", which the core's
+    /// `lower_posture` does, asking nothing first. None where the app is too
+    /// old to know what to lower it to.
+    pub lower: Option<String>,
+}
+
+impl From<PastCeiling> for CeilingBanner {
+    fn from(past: PastCeiling) -> Self {
+        Self {
+            words: past.words,
+            lower: past.lower.map(|lower| lower.label),
+        }
+    }
 }
 
 /// A Prompt queued for after the working Turn: a dashed bubble at the foot.
@@ -351,15 +391,16 @@ pub(crate) fn frame_of(
 ) -> SessionFrame {
     let stepped_back = gone.is_some_and(|gone| gone.stepped_back);
     let gone = gone.map(|gone| gone.why.clone());
-    // An Intervention waits out of sight whatever keeps the Session apart.
     let unreachable = cut.is_some();
     let Some(listed) = listed else {
         return SessionFrame {
             title: String::new(),
             place: String::new(),
+            tags: Vec::new(),
             gone: Some(gone.unwrap_or_else(|| GONE_REMOTE.to_owned())),
             bar: None,
             composer: None,
+            withheld: None,
             queued: Vec::new(),
             intervention: None,
             tree: None,
@@ -426,9 +467,11 @@ pub(crate) fn frame_of(
         return SessionFrame {
             title,
             place,
+            tags: Vec::new(),
             gone,
             bar: None,
             composer: None,
+            withheld: None,
             queued: Vec::new(),
             intervention: None,
             tree: None,
@@ -436,12 +479,15 @@ pub(crate) fn frame_of(
             stepped_back,
         };
     }
+    let withheld = listed.access.withheld();
+    let operates = withheld.is_none();
+    let past = past_ceiling(listed, snapshot).filter(|_| operates && !subagent);
     let working = snapshot.is_some_and(|snapshot| snapshot.working_since().is_some());
     let steers = steers(listed, snapshot);
     // Where the working Turn's Provider takes no steer, send queues, so
     // nothing is offered on holding it.
     let queues = queues(snapshot, steers);
-    let composer = (!subagent).then(|| Composer {
+    let composer = (!subagent && operates).then(|| Composer {
         placeholder: if queues {
             QUEUE_FOR_AFTER
         } else if working {
@@ -453,12 +499,14 @@ pub(crate) fn frame_of(
         queue: (working && !queues).then(|| QUEUE_FOR_AFTER.to_owned()),
         unreachable: cut.map(|cut| cut_line(cut, listed)),
         note: local.note.clone(),
-        can_send: cut.is_none(),
+        can_send: cut.is_none() && past.is_none(),
+        past_ceiling: past.clone().map(CeilingBanner::from),
     });
     let standing = snapshot.map_or(Standing::None, |snapshot| {
-        intervention::standing(snapshot, &local.dismissed, unreachable)
+        // Nor does one present itself where this phone may not answer it.
+        intervention::standing(snapshot, &local.dismissed, unreachable || !operates)
     });
-    let stops_work = !subagent || tree.stoppable;
+    let stops_work = operates && (!subagent || tree.stoppable);
     let bar_of = |snapshot: &SessionSnapshot| bar(snapshot, stops_work);
     // A Subagent's Intervention never presents itself here: it marks the bar,
     // once the Session's own has been answered or swiped away.
@@ -485,20 +533,28 @@ pub(crate) fn frame_of(
     };
     // Delegations queued behind a Subagent's work are said on its bar.
     let delegations = queued_words(snapshot.map_or(0, |snapshot| snapshot.queued_delegations));
-    let bar = bar.map(|bar| match delegations {
-        None => bar,
-        Some(queued) => Bar {
-            words: format!("{} · {queued}", bar.words),
-            ..bar
+    let bar = bar.map(|bar| Bar {
+        words: match &delegations {
+            None => bar.words,
+            Some(queued) => format!("{} · {queued}", bar.words),
         },
+        // Nor are its Watches stopped where it may not be worked with.
+        stop: bar.stop.filter(|_| operates),
+        ..bar
     });
     SessionFrame {
         title,
         place,
+        tags: capped(snapshot)
+            .into_iter()
+            .chain(listed.access.tag())
+            .collect(),
         gone,
         bar,
         composer,
-        queued: queued(snapshot, local, steers),
+        withheld: withheld
+            .and_then(|words| withheld_line(words, listed, snapshot.is_some(), subagent, cut)),
+        queued: queued(snapshot, local, steers && past.is_none(), operates),
         intervention,
         tree: tree.button.clone(),
         waiting: snapshot.map_or_else(Vec::new, |snapshot| {
@@ -509,6 +565,49 @@ pub(crate) fn frame_of(
         }),
         stepped_back: false,
     }
+}
+
+/// How the Session `snapshot` holds runs past how far its Remote, as `listed`
+/// says, lets this phone's work run on its own, where it does. One whose
+/// Server has yet to say what it runs under is left to it to judge.
+pub(crate) fn past_ceiling(
+    listed: &Listed,
+    snapshot: Option<&SessionSnapshot>,
+) -> Option<PastCeiling> {
+    let posture = snapshot?.session.approval_posture.as_ref()?;
+    listed.access.past_ceiling(&posture.value)
+}
+
+/// What stands at the foot of a Session its Remote does not let this phone
+/// work with, as `words` say: that it is kept up to date no more, where it was
+/// `read` and may be no longer; that it may only be read, but for a
+/// `subagent`'s, which takes no Prompt in any case; and, of either, what `cut`
+/// keeps it apart for, as nothing else there would say so. One not read says
+/// why where its conversation would be.
+fn withheld_line(
+    words: String,
+    listed: &Listed,
+    read: bool,
+    subagent: bool,
+    cut: Option<Cut>,
+) -> Option<String> {
+    if let Some(cut) = cut.filter(|_| !subagent) {
+        return Some(cut_line(cut, listed));
+    }
+    let named = listed.origin.as_deref().unwrap_or("the server");
+    match listed.access.barred() {
+        Some(barred) => read.then(|| barred.over_a_transcript(named)),
+        None => (!subagent).then_some(words),
+    }
+}
+
+/// The Approval Posture the Subagent `snapshot` holds was held to, where its
+/// Server lowered what its spawner would have it take.
+fn capped(snapshot: Option<&SessionSnapshot>) -> Option<String> {
+    let posture = snapshot?.session.approval_posture.as_ref()?;
+    posture
+        .clamped
+        .then(|| remote_access::capped(&posture_plain_words(&posture.value)))
 }
 
 /// What a Subagent's header says beneath its Title: its name and Model;
@@ -571,9 +670,12 @@ fn provisional_frame(
     cut: Option<Cut>,
 ) -> SessionFrame {
     let starting = provisional.starting();
+    let withheld = listed.access.withheld();
+    let operates = withheld.is_none();
     SessionFrame {
         title: provisional.title(),
         place: provisional.place.clone(),
+        tags: listed.access.tag().into_iter().collect(),
         gone: None,
         bar: starting.then(|| Bar {
             kind: BarKind::Working,
@@ -583,7 +685,7 @@ fn provisional_frame(
             stop: None,
             review: None,
         }),
-        composer: Some(Composer {
+        composer: operates.then(|| Composer {
             placeholder: if starting {
                 "Message"
             } else {
@@ -593,8 +695,10 @@ fn provisional_frame(
             queue: None,
             unreachable: cut.map(|cut| cut_line(cut, listed)),
             note: local.note.clone(),
+            past_ceiling: None,
             can_send: !starting && cut.is_none(),
         }),
+        withheld: withheld.map(|words| cut.map_or(words, |cut| cut_line(cut, listed))),
         queued: Vec::new(),
         intervention: None,
         waiting: Vec::new(),
@@ -624,16 +728,17 @@ pub(crate) fn provisional_items(provisional: &Provisional) -> Vec<ConversationIt
     }];
     let row = match &provisional.progress {
         Progress::Starting => None,
-        Progress::Refused(why) => Some((beginning::refused_words(why), false)),
-        Progress::MayHaveBegun => Some((beginning::MAYBE_BEGUN.to_owned(), true)),
+        Progress::Refused(why) => Some((beginning::refused_words(why), false, true)),
+        Progress::Forbidden(why) => Some((beginning::refused_words(why), false, false)),
+        Progress::MayHaveBegun => Some((beginning::MAYBE_BEGUN.to_owned(), true, true)),
     };
-    if let Some((words, may_have_begun)) = row {
+    if let Some((words, may_have_begun, again)) = row {
         items.push(ConversationItem {
             id: REFUSED.to_owned(),
             kind: ItemKind::Refused {
                 words,
                 may_have_begun,
-                try_again: "Try again".to_owned(),
+                try_again: again.then(|| "Try again".to_owned()),
             },
         });
     }
@@ -817,8 +922,14 @@ fn watching(watches: &[WatchSummary]) -> Option<String> {
 
 /// The Prompts queued for after the working Turn, oldest first, and then
 /// those this screen is sending to be queued, offered to steer with now
-/// where the Provider, as `steers` says, takes a steer.
-fn queued(snapshot: Option<&SessionSnapshot>, local: &Local, steers: bool) -> Vec<QueuedPrompt> {
+/// where the Provider, as `steers` says, takes a steer, and each to withdraw,
+/// where this phone `operates` the Session at all.
+fn queued(
+    snapshot: Option<&SessionSnapshot>,
+    local: &Local,
+    steers: bool,
+    operates: bool,
+) -> Vec<QueuedPrompt> {
     let mut held = snapshot
         .into_iter()
         .flat_map(|snapshot| &snapshot.prompts)
@@ -835,8 +946,8 @@ fn queued(snapshot: Option<&SessionSnapshot>, local: &Local, steers: bool) -> Ve
             label: "Queued".to_owned(),
             // Steering with it now is never offered where its Provider takes
             // no steer, whether or not a Turn works.
-            steer_now: steers.then(|| "Steer now".to_owned()),
-            cancel: Some("Cancel".to_owned()),
+            steer_now: (steers && operates).then(|| "Steer now".to_owned()),
+            cancel: operates.then(|| "Cancel".to_owned()),
         })
         .chain(
             local
@@ -882,5 +993,7 @@ fn instant(timestamp: SessionTimestamp) -> SystemTime {
     UNIX_EPOCH + Duration::from_millis(timestamp.0)
 }
 
+#[cfg(test)]
+mod access_tests;
 #[cfg(test)]
 mod tests;

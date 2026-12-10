@@ -7,7 +7,8 @@
 //! pending at that moment, for as long as that screen stays open: the bar
 //! turns orange and "Review" brings them back, while one arriving after
 //! presents itself. An Intervention on an Unreachable Origin waits out of
-//! sight, as no answer to it would go anywhere.
+//! sight, as no answer to it would go anywhere, and so does one on an Origin
+//! that does not let this phone operate its Sessions.
 //!
 //! An Approval's sheet says what is asked in the facts the TUI's panel names
 //! them by, and offers all four Decisions, as the TUI does: the wire carries
@@ -382,18 +383,19 @@ pub(crate) enum Standing {
     None,
     /// This one presents itself.
     Presented(Box<Intervention>),
-    /// Those waiting are out of sight: dismissed, or on an Unreachable
-    /// Origin, where `review` says whether the bar may bring them back, and
+    /// Those waiting are out of sight: dismissed, or on an Origin no answer
+    /// would reach or that would take none from this phone, where `review` says whether the bar may bring them back, and
     /// `words` what the bar says of the oldest.
     Waiting { review: bool, words: &'static str },
 }
 
 /// How `snapshot`'s Interventions stand, with `dismissed` swiped away on
-/// this screen and its Origin `unreachable` or not.
+/// this screen, and `unanswerable` where no answer given here would reach its
+/// Origin, or its Origin lets this phone give none.
 pub(crate) fn standing(
     snapshot: &SessionSnapshot,
     dismissed: &HashSet<InterventionId>,
-    unreachable: bool,
+    unanswerable: bool,
 ) -> Standing {
     let pending = pending(snapshot);
     let Some((oldest, _)) = pending.first() else {
@@ -403,7 +405,7 @@ pub(crate) fn standing(
         InterventionId::Approval(_) => APPROVAL_WAITING,
         InterventionId::Questionnaire(_) => QUESTIONNAIRE_WAITING,
     };
-    if unreachable {
+    if unanswerable {
         return Standing::Waiting {
             review: false,
             words,

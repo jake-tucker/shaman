@@ -47,7 +47,9 @@ fn workspace(holder: &tempfile::TempDir, name: &str) -> std::path::PathBuf {
 fn standing(outlook: &Outlook) -> Option<(&str, &str)> {
     match outlook {
         Outlook::Nowhere => None,
-        Outlook::Remote { name, begins_in } => Some((name.as_str(), begins_in.place.as_str())),
+        Outlook::Remote {
+            name, begins_in, ..
+        } => Some((name.as_str(), begins_in.place.as_str())),
     }
 }
 

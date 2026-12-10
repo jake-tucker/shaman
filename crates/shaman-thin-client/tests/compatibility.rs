@@ -249,8 +249,8 @@ async fn a_server_newer_than_the_app_that_still_works_with_it_is_read_as_ever() 
 }
 
 /// A Server newer than the app that lets the phone do less than it could: what
-/// it withholds is refused in its own words, the Server never reading as out
-/// of reach or behind, and is there again the moment it is given back.
+/// it withholds is refused saying so, the Server never reading as out of reach
+/// or behind, and is there again the moment it is given back.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_newer_server_withholding_what_the_phone_may_do_says_so_and_stays_in_reach() {
     let server = ServingServer::start("thin-compat-withheld").await;
@@ -265,10 +265,13 @@ async fn a_newer_server_withholding_what_the_phone_may_do_says_so_and_stays_in_r
 
     server.hold(&[PeerCapability::SessionsRead]).await;
     let refused = phone.core.settle(listing.active[0].session.clone()).await;
-    let Err(ActError::Refused { message }) = refused else {
-        panic!("refused in the Server's words: {refused:?}");
+    let Err(ActError::Forbidden { message }) = refused else {
+        panic!("refused for what the phone may not do: {refused:?}");
     };
-    assert_eq!(message, PeerCapability::SessionsOperate.refusal());
+    assert_eq!(
+        message,
+        "Read-only access on the server — ask its owner to allow operating sessions"
+    );
     assert!(plain(&message));
 
     // Paused, and told nothing of a Session begun meanwhile.
@@ -277,8 +280,10 @@ async fn a_newer_server_withholding_what_the_phone_may_do_says_so_and_stays_in_r
         .begin(&workspace(&holder, "docs"), "Write the guide")
         .await;
     let paused = phone
-        .listing_until(|listing| listing.active.len() == 1)
+        .listing_until(|listing| !listing.withheld.is_empty())
         .await;
+    assert_eq!(paused.withheld[0].words, "Server [access paused]");
+    assert!(paused.active.is_empty());
     assert!(
         paused.unreachable.is_empty(),
         "it answers: {:?}",
@@ -289,7 +294,7 @@ async fn a_newer_server_withholding_what_the_phone_may_do_says_so_and_stays_in_r
     let listing = phone
         .listing_until(|listing| listing.active.len() == 2)
         .await;
-    assert!(listing.unreachable.is_empty());
+    assert!(listing.unreachable.is_empty() && listing.withheld.is_empty());
 
     phone.shutdown();
     server.shutdown().await;
@@ -420,7 +425,7 @@ async fn sessions_and_their_trees_across_the_gap_say_which_side_to_update_and_he
         .await;
     let [
         ConversationItem {
-            kind: ItemKind::Unread { words },
+            kind: ItemKind::Unread { words, .. },
             ..
         },
     ] = unread.items.as_slice()

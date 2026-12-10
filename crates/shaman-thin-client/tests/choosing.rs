@@ -12,7 +12,7 @@ mod support;
 
 use std::path::{Path, PathBuf};
 
-use shaman::protocol::Way;
+use shaman::protocol::{PeerCapability, Way};
 use std::sync::{Arc, Mutex};
 
 use shaman_thin_client::{
@@ -850,4 +850,55 @@ impl shaman_thin_client::LandingListener for Told {
     fn changed(&self, landing: Landing) {
         self.0.send_replace(Some(landing));
     }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_server_whose_directories_the_phone_may_not_read_is_asked_to_resolve_none_until_it_may() {
+    let server = ServingServer::start_offering_a_model("thin-choosing-unbrowsed").await;
+    let phone = Phone::new();
+    pair(&phone, &server, "desk").await;
+    let (_holder, root) = roots();
+    repository(&root, "shaman", "develop");
+    server.set_workspace_roots(&[&root]).await;
+    let browsing = PeerCapability::FilesystemRead;
+    server
+        .hold(&PeerCapability::ALL.map(|held| {
+            if held == browsing {
+                PeerCapability::SessionsRead
+            } else {
+                held
+            }
+        }))
+        .await;
+    let picker = phone
+        .workspaces_until("", |picker| {
+            row(picker, None, "shaman").is_some() && picker.sections[0].note.is_some()
+        })
+        .await;
+    assert_eq!(
+        picker.sections[0].note.as_deref(),
+        Some("Directory browsing is not allowed on the server")
+    );
+
+    let main = |landing: &Landing| {
+        landing
+            .worktree
+            .as_ref()
+            .map(|choice| choice.main.as_str().to_owned())
+    };
+    let landing = choose(&phone, None, "shaman").await;
+    assert_eq!(main(&landing).as_deref(), Some("On the main worktree"));
+    assert!(landing.can_send, "a session may begin there all the same");
+
+    // One Landing up throughout, which names the branch as soon as it may.
+    tokio::join!(
+        phone.landing_until(|landing| main(landing).as_deref() == Some("On develop")),
+        async {
+            tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+            server.hold(&PeerCapability::ALL).await;
+        }
+    );
+
+    server.shutdown().await;
+    phone.shutdown();
 }

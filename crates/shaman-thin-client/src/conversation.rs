@@ -48,10 +48,11 @@ pub enum ItemKind {
     /// Session has been read.
     Loading { words: String },
     /// What stands where the conversation would be while the Session cannot
-    /// be read, its Server and the phone no longer working together: why,
-    /// naming the side to update. The conversation takes its place once it
-    /// is read.
-    Unread { words: String },
+    /// be read, its Server and the phone no longer working together, or, where
+    /// `withheld`, the Server not letting this phone read it: why, naming the
+    /// side to update or whose to allow it is. The conversation takes its
+    /// place once it is read.
+    Unread { words: String, withheld: bool },
     /// A bubble at the right: what the user said.
     UserMessage {
         text: String,
@@ -94,7 +95,9 @@ pub enum ItemKind {
     Refused {
         words: String,
         may_have_begun: bool,
-        try_again: String,
+        /// None where its Server does not let this phone begin it, which
+        /// asking again would not change.
+        try_again: Option<String>,
     },
     /// Where the Agent's memory of the Session was compacted, in the TUI's
     /// words.
@@ -160,18 +163,20 @@ impl From<ActivityStatus> for Tone {
     }
 }
 
-/// The conversation before the Session has been read: the loading mark alone.
 /// What stands where the conversation would be, while the Session cannot
-/// be read: `words` say why.
-pub(crate) fn unread(words: &str) -> Vec<ConversationItem> {
+/// be read: `words` say why, `withheld` where its Remote does not let this
+/// phone.
+pub(crate) fn unread(words: &str, withheld: bool) -> Vec<ConversationItem> {
     vec![ConversationItem {
         id: LOADING.to_owned(),
         kind: ItemKind::Unread {
             words: words.to_owned(),
+            withheld,
         },
     }]
 }
 
+/// The conversation before the Session has been read: the loading mark alone.
 pub(crate) fn loading() -> Vec<ConversationItem> {
     vec![ConversationItem {
         id: LOADING.to_owned(),

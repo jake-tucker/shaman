@@ -18,6 +18,7 @@ use std::{
     },
 };
 
+use shaman_client_model::remote_access::RemoteAccess;
 use shaman_pairing::{Redeemer, StoredRemote, WayStanding, canonical_relay, relay::undiallable};
 use shaman_protocol::{Remote, Way};
 use tokio::sync::watch;
@@ -47,6 +48,9 @@ pub struct ServerRow {
     pub name: String,
     /// The fingerprint of its identity key, whole.
     pub fingerprint: String,
+    /// What it lets this phone do, in a few words, as it last said: "Full",
+    /// "Operate · routine", "Paused". None where its Shaman is too old to say.
+    pub access: Option<String>,
     /// Its ways, in the order they are dialled in.
     pub ways: Vec<WayRow>,
     /// What removing it asks before it is done.
@@ -111,7 +115,7 @@ pub enum Outlook {
     Remote {
         /// The name this phone knows the Remote by.
         name: String,
-        /// Where a Session begun now would begin.
+        /// Where a Session begun now would begin, or that none may there.
         begins_in: BeginsIn,
     },
 }
@@ -124,6 +128,10 @@ pub struct BeginsIn {
     pub lead: String,
     pub place: String,
     pub said: String,
+    /// Whether any Remote held lets this phone begin a Session, so the
+    /// new-session screen is worth opening: where the Outlook's does not, it
+    /// says why, and offers the others' Workspaces.
+    pub can_begin: bool,
 }
 
 impl BeginsIn {
@@ -139,6 +147,23 @@ impl BeginsIn {
             lead: lead.to_owned(),
             said: format!("{lead} {place}"),
             place,
+            can_begin: true,
+        }
+    }
+
+    /// No Session beginning on the Remote `remote`, which `tag` says why of,
+    /// as its Grant last said, though one may elsewhere where `can_begin`.
+    fn nowhere_on(remote: &str, tag: Option<&str>, can_begin: bool) -> Self {
+        let lead = "No new sessions on";
+        let place = std::iter::once(remote)
+            .chain(tag)
+            .collect::<Vec<_>>()
+            .join(" · ");
+        Self {
+            lead: lead.to_owned(),
+            said: format!("{lead} {place}"),
+            place,
+            can_begin,
         }
     }
 }
@@ -389,17 +414,35 @@ impl Remotes {
     /// where a new window's Outlook would stand.
     pub fn phone_outlook(&self) -> Outlook {
         let phone = self.lock_turned();
-        Self::outlook_of(Self::stands(&self.held(), &phone, &phone))
+        let held = self.held();
+        Self::outlook_of(&held, Self::stands(&held, &phone, &phone))
     }
 
-    /// The Outlook standing at `standing`, or nowhere.
-    fn outlook_of(standing: Option<(String, Option<RememberedWorkspace>)>) -> Outlook {
-        standing.map_or(Outlook::Nowhere, |(name, workspace)| Outlook::Remote {
-            begins_in: BeginsIn::remote(
-                &name,
-                workspace.as_ref().map(|workspace| workspace.name.as_str()),
-            ),
-            name,
+    /// The Outlook standing at `standing` among the Remotes `held`, or
+    /// nowhere.
+    fn outlook_of(
+        held: &[StoredRemote],
+        standing: Option<(String, Option<RememberedWorkspace>)>,
+    ) -> Outlook {
+        let begins = |stored: &StoredRemote| RemoteAccess::of(&stored.remote).withheld().is_none();
+        standing.map_or(Outlook::Nowhere, |(name, workspace)| {
+            let withholding = held
+                .iter()
+                .find(|stored| stored.remote.name == name && !begins(stored));
+            Outlook::Remote {
+                begins_in: match withholding {
+                    Some(stored) => BeginsIn::nowhere_on(
+                        &name,
+                        RemoteAccess::of(&stored.remote).tag().as_deref(),
+                        held.iter().any(begins),
+                    ),
+                    None => BeginsIn::remote(
+                        &name,
+                        workspace.as_ref().map(|workspace| workspace.name.as_str()),
+                    ),
+                },
+                name,
+            }
         })
     }
 
@@ -560,7 +603,7 @@ impl Remotes {
             }
             Self::stands(held, &own, phone)
         };
-        let outlook = Self::outlook_of(standing);
+        let outlook = Self::outlook_of(held, standing);
         window.shown.send_if_modified(|shown| {
             let changed = *shown != outlook;
             *shown = outlook;
@@ -864,6 +907,7 @@ fn row(remote: &Remote, standings: Option<&Standings>, relays: &Relays) -> Serve
         remote: remote.fingerprint.clone(),
         name: remote.name.clone(),
         fingerprint: remote.fingerprint.clone(),
+        access: RemoteAccess::of(remote).summary(),
         ways,
         removal: format!(
             "This phone removes {name}, with what it was writing there, and asks {name} to \

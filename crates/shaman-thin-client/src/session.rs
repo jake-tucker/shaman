@@ -25,6 +25,12 @@
 //! whether a Subagent's bar offers Stop — and fills the sheet while it is up;
 //! a working Subagent is stopped from there.
 //!
+//! Where its Remote does not let this phone read it, its reading waits,
+//! asking nothing, until it does, what was read standing meanwhile; and where
+//! the phone may only read it, it offers no act. One running past how far the
+//! phone's work may run on its own takes no Prompt until it is lowered, which
+//! is an act of its own (ADR-0106, ADR-0107).
+//!
 //! Closing it stops the reading and cancels nothing on the Server.
 
 use std::{
@@ -37,11 +43,14 @@ use std::{
 };
 
 use shaman_client::{
-    RecoveryBackoff, SessionCommands, SessionEvent, SessionStreamError, SessionSubscription, TryNow,
+    Parking, RecoveryBackoff, SessionCommands, SessionEvent, SessionStreamError,
+    SessionSubscription, TryNow,
 };
+use shaman_client_model::remote_access::RemoteAccess;
 use shaman_protocol::{
-    AdmitPromptRequest, InitialPrompt, InterruptOutcome, PromptDelivery, PromptId,
-    QuestionnaireSubmission, SessionId, SessionSnapshot,
+    AdmitPromptRequest, ApprovalPosture, InitialPrompt, InterruptOutcome, PeerRefusal,
+    PromptDelivery, PromptId, QuestionnaireSubmission, SessionError, SessionId, SessionSnapshot,
+    UpdateApprovalPostureRequest,
 };
 use tokio::{runtime::Handle, sync::watch, task::JoinHandle};
 
@@ -118,6 +127,9 @@ pub(crate) struct Acting {
     /// from the Session and what its Remote's catalog says of its Provider:
     /// as a steer until then.
     pub delivery: watch::Receiver<PromptDelivery>,
+    /// The Approval Posture the Session runs under, as the reader last read
+    /// it, where it says one.
+    pub posture: watch::Receiver<Option<ApprovalPosture>>,
 }
 
 #[uniffi::export]
@@ -309,6 +321,15 @@ impl OpenSession {
         let acting = self.acting.clone();
         self.act(async move { acting.cancel_queued(&prompt).await })
             .await
+    }
+
+    /// Lowers the Session's Approval Posture to the highest its Remote lets
+    /// this phone's work run under, as the banner over its composer offers,
+    /// answering once its Server has; the composer takes Prompts again as the
+    /// Session is seen lowered. One not past that is left as it stands.
+    pub async fn lower_posture(&self) -> Result<(), ActError> {
+        let acting = self.acting.clone();
+        self.act(async move { acting.lower_posture().await }).await
     }
 
     /// Stops the Session's work: its Turn, or its Watches while it is
@@ -828,6 +849,7 @@ fn opened(
     ));
     let local = Arc::new(watch::Sender::new(held));
     let (delivering, delivery) = watch::channel(PromptDelivery::Steer);
+    let (running_under, posture) = watch::channel(None);
     let reading = Arc::new(AtomicBool::new(true));
     let attached = Arc::new(if opening.is_some() {
         Attachments::default()
@@ -867,6 +889,8 @@ fn opened(
             frame,
             conversation,
             delivering,
+            running_under,
+            parked: None,
             pacing,
         };
         runtime.spawn(reader.read())
@@ -886,6 +910,7 @@ fn opened(
             local,
             landing_note: asked.landing_note,
             delivery,
+            posture,
         },
         attached,
         tree: tree_seen,
@@ -959,10 +984,42 @@ impl Acting {
     where
         F: Future<Output = anyhow::Result<T>>,
     {
-        let mut ask = ask;
+        self.deliver_to(opening, None, ask).await
+    }
+
+    /// [`Self::deliver`], for work asked of the Session, which its Server
+    /// refuses where the Session runs past how far this phone's work may: the
+    /// refusal says so by the posture the Session was last read under.
+    async fn deliver_work<T, F>(
+        &self,
+        opening: &mut crate::listing::Opening,
+        ask: impl FnMut(SessionCommands, SessionId) -> F,
+    ) -> Result<T, Unanswered>
+    where
+        F: Future<Output = anyhow::Result<T>>,
+    {
+        let held = self.posture.borrow().clone();
+        self.deliver_to(opening, held.as_ref(), ask).await
+    }
+
+    async fn deliver_to<T, F>(
+        &self,
+        opening: &mut crate::listing::Opening,
+        held: Option<&ApprovalPosture>,
+        mut ask: impl FnMut(SessionCommands, SessionId) -> F,
+    ) -> Result<T, Unanswered>
+    where
+        F: Future<Output = anyhow::Result<T>>,
+    {
         let (commands, session_id) = (opening.commands.clone(), opening.session_id);
+        let access = &opening.listed.access;
         acts::deliver(self.asking, &mut opening.try_now, || {
-            ask(commands.clone(), session_id)
+            let asked = ask(commands.clone(), session_id);
+            async move {
+                asked
+                    .await
+                    .map_err(|error| acts::worded(error, access, held))
+            }
         })
         .await
     }
@@ -1045,7 +1102,8 @@ impl Acting {
             Ok(opening) => {
                 let commands = opening.commands;
                 let mut try_now = opening.try_now;
-                if let Err(refused) = self.prepare(&commands, &mut try_now).await {
+                let access = &opening.listed.access;
+                if let Err(refused) = self.prepare(&commands, &mut try_now, access).await {
                     self.stand(Err(refused));
                     return;
                 }
@@ -1060,7 +1118,10 @@ impl Acting {
                 };
                 let created = acts::deliver_again(self.asking, &mut try_now, || {
                     let (commands, request) = (commands.clone(), request.clone());
-                    async move { commands.create_session(request).await }
+                    async move {
+                        let created = commands.create_session(request).await;
+                        created.map_err(|error| acts::worded(error, access, None))
+                    }
                 })
                 .await;
                 match created {
@@ -1094,9 +1155,7 @@ impl Acting {
                             {
                                 Err(Progress::MayHaveBegun)
                             }
-                            (None, Unanswered::NotDone(refused)) => {
-                                Err(Progress::Refused(refused.to_string()))
-                            }
+                            (None, Unanswered::NotDone(refused)) => Err(refused_for(&refused)),
                         }
                     }
                 }
@@ -1117,6 +1176,7 @@ impl Acting {
         &self,
         commands: &SessionCommands,
         try_now: &mut TryNow,
+        access: &RemoteAccess,
     ) -> Result<(), Progress> {
         if !self
             .local
@@ -1144,7 +1204,7 @@ impl Acting {
                 })
                 .await
                 .map_err(|unanswered| match unanswered {
-                    Unanswered::NotDone(refused) => Progress::Refused(refused.to_string()),
+                    Unanswered::NotDone(refused) => refused_for(&refused),
                     Unanswered::MaybeDone => {
                         Progress::Refused(beginning::PREPARATION_UNANSWERED.to_owned())
                     }
@@ -1164,11 +1224,14 @@ impl Acting {
         };
         let prepared = acts::deliver_again(self.asking, try_now, || {
             let (commands, request) = (commands.clone(), request.clone());
-            async move { commands.prepare_checkout(request).await }
+            async move {
+                let prepared = commands.prepare_checkout(request).await;
+                prepared.map_err(|error| acts::worded(error, access, None))
+            }
         })
         .await
         .map_err(|unanswered| match unanswered {
-            Unanswered::NotDone(refused) => Progress::Refused(refused.to_string()),
+            Unanswered::NotDone(refused) => refused_for(&refused),
             Unanswered::MaybeDone => {
                 Progress::Refused(beginning::PREPARATION_UNANSWERED.to_owned())
             }
@@ -1223,7 +1286,9 @@ impl Acting {
                 Err(standing) => {
                     match standing {
                         Progress::MayHaveBegun => provisional.may_have_reached = true,
-                        Progress::Refused(_) if !provisional.may_have_reached => {
+                        Progress::Refused(_) | Progress::Forbidden(_)
+                            if !provisional.may_have_reached =>
+                        {
                             refused = provisional.sent;
                         }
                         _ => {}
@@ -1334,7 +1399,7 @@ impl Acting {
             delivery,
         };
         let admitted = self
-            .deliver(&mut opening, |commands, session_id| {
+            .deliver_work(&mut opening, |commands, session_id| {
                 let request = request.clone();
                 async move { commands.admit_prompt(session_id, request).await }
             })
@@ -1369,7 +1434,7 @@ impl Acting {
         self.begun()?;
         let prompt = queued_prompt(prompt)?;
         let mut opening = self.opening()?;
-        self.deliver(&mut opening, |commands, session_id| async move {
+        self.deliver_work(&mut opening, |commands, session_id| async move {
             commands.promote_prompt(session_id, prompt).await
         })
         .await
@@ -1395,6 +1460,33 @@ impl Acting {
             said(
                 unanswered,
                 "The server did not answer, so the prompt may have been cancelled",
+            )
+        })
+    }
+
+    async fn lower_posture(&self) -> Result<(), ActError> {
+        self.begun()?;
+        let mut opening = self.opening()?;
+        let held = self.posture.borrow().clone();
+        let Some(lower) = held
+            .and_then(|held| opening.listed.access.past_ceiling(&held))
+            .and_then(|past| past.lower)
+        else {
+            return Ok(());
+        };
+        let request = UpdateApprovalPostureRequest {
+            posture: Some(lower.posture),
+        };
+        self.deliver(&mut opening, |commands, session_id| {
+            let request = request.clone();
+            async move { commands.update_approval_posture(session_id, request).await }
+        })
+        .await
+        .map(drop)
+        .map_err(|unanswered| {
+            said(
+                unanswered,
+                "The server did not answer, so the session may have been lowered",
             )
         })
     }
@@ -1530,6 +1622,14 @@ fn holds(snapshot: &SessionSnapshot, provisional: &Provisional) -> bool {
         .any(|prompt| prompt.id == provisional.prompt.id)
 }
 
+/// How a beginning its Server did not make stands, `refused` as it says.
+fn refused_for(refused: &ActError) -> Progress {
+    match refused {
+        ActError::Forbidden { message } => Progress::Forbidden(message.clone()),
+        refused => Progress::Refused(refused.to_string()),
+    }
+}
+
 /// The queued Prompt `reference` names.
 fn queued_prompt(reference: &str) -> Result<PromptId, ActError> {
     // The Session stands; only the Prompt is no longer there to act on.
@@ -1623,6 +1723,11 @@ struct Reader {
     conversation: watch::Sender<Shown>,
     /// How a Prompt sent now is delivered, which its acts read.
     delivering: watch::Sender<PromptDelivery>,
+    /// The Approval Posture the Session runs under, which its acts read.
+    running_under: watch::Sender<Option<ApprovalPosture>>,
+    /// Why its Remote refused to have it read, while its reading waits to be
+    /// allowed it.
+    parked: Option<String>,
     pacing: Pacing,
 }
 
@@ -1654,6 +1759,8 @@ enum Relisted {
 fn refusal(refused: &SessionStreamError, ended: bool, other_key: impl FnOnce() -> String) -> Ended {
     if refused.deleted_session().is_some() {
         Ended::Gone(GONE_SESSION.to_owned())
+    } else if let Some(refusal) = refused.forbidden() {
+        Ended::Forbidden(refusal.clone())
     } else if refused.remote_status() == Some(shaman_protocol::RemoteStatus::Revoked) {
         Ended::Gone(if ended {
             GONE_REMOTE.to_owned()
@@ -1677,6 +1784,9 @@ enum Ended {
     Gone(String),
     /// Its stream dropped, and is to be opened again.
     Dropped,
+    /// Its Remote does not let this phone read it, and is asked for it again
+    /// once it does.
+    Forbidden(PeerRefusal),
 }
 
 impl Reader {
@@ -1700,10 +1810,12 @@ impl Reader {
         }
         let mut backoff =
             RecoveryBackoff::new(self.pacing.initial_backoff, self.pacing.max_backoff);
+        let mut parking = Parking::default();
         loop {
             let attached = self.attach(&mut local, &mut attaching).await;
             let ended = match attached {
                 Ok(subscription) => {
+                    parking.allowed();
                     backoff.reset();
                     self.follow(subscription, &mut listing, &mut local, &mut attaching)
                         .await
@@ -1737,13 +1849,21 @@ impl Reader {
                     }
                 },
             };
-            if let Ended::Gone(why) = ended {
-                return self.show_gone(why, local, attaching).await;
-            }
-            if let Err(why) = self
-                .back_off(backoff.next(), &mut listing, &mut local, &mut attaching)
-                .await
-            {
+            let waited = match ended {
+                Ended::Gone(why) => Err(why),
+                Ended::Dropped => {
+                    self.back_off(backoff.next(), &mut listing, &mut local, &mut attaching)
+                        .await
+                }
+                Ended::Forbidden(refusal) => {
+                    let allowed_by = self.commands.clone();
+                    let allowed =
+                        parking.wait(allowed_by.allowed_again(refusal.required), &mut backoff);
+                    self.park(&refusal, allowed, &mut listing, &mut local, &mut attaching)
+                        .await
+                }
+            };
+            if let Err(why) = waited {
                 return self.show_gone(why, local, attaching).await;
             }
         }
@@ -1913,6 +2033,46 @@ impl Reader {
         }
     }
 
+    /// Waits out `allowed`, which says the Session's Remote, having refused
+    /// it with `refusal`, is worth asking for it again: what was read of it
+    /// stands meanwhile, and where nothing was, why stands in its place.
+    /// Fails with why where its Remote is no longer held.
+    async fn park(
+        &mut self,
+        refusal: &PeerRefusal,
+        allowed: impl Future<Output = ()>,
+        listing: &mut watch::Receiver<u64>,
+        local: &mut watch::Receiver<Local>,
+        attaching: &mut watch::Receiver<u64>,
+    ) -> Result<(), String> {
+        let refused = SessionError {
+            required_capability: refusal.required,
+            ..SessionError::new(refusal.code, refusal.message.clone())
+        };
+        self.parked = Some(self.listed.access.refusal(&refused, None));
+        self.show();
+        tokio::pin!(allowed);
+        let waited = loop {
+            tokio::select! {
+                () = &mut allowed => break Ok(()),
+                Ok(()) = listing.changed() => match self.relist() {
+                    Relisted::Gone => break Err(GONE_REMOTE.to_owned()),
+                    // Asked under its new name from now on.
+                    Relisted::Renamed => break Ok(()),
+                    Relisted::Changed | Relisted::Same => {}
+                },
+                Ok(()) = local.changed() => self.show(),
+                Ok(()) = attaching.changed() => self.fill_attached(),
+                Ok(()) = self.pairings.changed() => self.take_pairings(),
+                Ok(()) = self.unreachable.changed() => self.show_frame(),
+                Ok(()) = self.tree_seen.changed() => self.show_frame(),
+                Ok(()) = self.behind.changed() => self.show(),
+            }
+        };
+        self.parked = None;
+        waited
+    }
+
     /// Reads `subscription` until it ends, the frame following the listing
     /// as it changes meanwhile.
     async fn follow(
@@ -2040,8 +2200,14 @@ impl Reader {
             self.unreachable = opening.unreachable;
             self.behind = opening.behind;
         }
+        let allowed_otherwise = opening.listed.access != self.listed.access;
         self.listed = opening.listed;
-        self.show_frame();
+        if allowed_otherwise {
+            // What stands where an unread conversation would be says why.
+            self.show();
+        } else {
+            self.show_frame();
+        }
         if renamed {
             Relisted::Renamed
         } else {
@@ -2082,9 +2248,10 @@ impl Reader {
                 (None, Some(provisional)) => frame::provisional_items(provisional),
                 // Not read, and not to be until the side behind is updated:
                 // why stands where the conversation would.
-                (None, None) => match self.behind_words() {
-                    Some(words) => conversation::unread(&words),
-                    None => conversation::loading(),
+                (None, None) => match (self.behind_words(), self.withheld_words()) {
+                    (Some(words), _) => conversation::unread(&words, false),
+                    (None, Some(words)) => conversation::unread(&words, true),
+                    (None, None) => conversation::loading(),
                 },
             },
             &local,
@@ -2142,7 +2309,18 @@ impl Reader {
             return work::NOTHING_YET.to_owned();
         }
         self.behind_words()
+            .or_else(|| self.withheld_words())
             .unwrap_or_else(|| work::LOADING.to_owned())
+    }
+
+    /// Why the Session is not to be read until its Remote lets this phone,
+    /// where it does not.
+    fn withheld_words(&self) -> Option<String> {
+        let access = &self.listed.access;
+        access
+            .barred()
+            .and(access.withheld())
+            .or_else(|| self.parked.clone())
     }
 
     /// Why the Session is not to be read until the side behind is updated,
@@ -2174,6 +2352,12 @@ impl Reader {
         let delivery = frame::delivery(&self.listed, self.snapshot.as_ref());
         self.delivering
             .send_if_modified(|current| std::mem::replace(current, delivery) != delivery);
+        self.running_under.send_replace(
+            self.snapshot
+                .as_ref()
+                .and_then(|snapshot| snapshot.session.approval_posture.as_ref())
+                .map(|posture| posture.value.clone()),
+        );
         let frame = frame_of(
             Reaching {
                 remote: &self.remote,
@@ -2248,7 +2432,7 @@ mod tests {
     use std::sync::Arc;
 
     use shaman_client::{SessionCommandTimings, Transport as _, testing::ScriptedTransport};
-    use shaman_protocol::{SessionError, SessionErrorCode, TurnId};
+    use shaman_protocol::{PeerCapability, SessionErrorCode, TurnId};
 
     use super::*;
     use crate::{
@@ -2321,6 +2505,8 @@ mod tests {
             frame,
             conversation,
             delivering: watch::channel(PromptDelivery::Steer).0,
+            running_under: watch::channel(None).0,
+            parked: None,
             pacing: Pacing {
                 initial_backoff: backoff,
                 max_backoff: backoff,
@@ -2398,6 +2584,73 @@ mod tests {
              nothing is read from it",
             "a key other than the Pairing's ends no Pairing"
         );
+    }
+
+    #[test]
+    fn a_session_its_server_does_not_let_this_phone_read_waits_asking_nothing_until_it_does() {
+        for (refusal, words) in [
+            (
+                SessionError::capability_required(PeerCapability::SessionsRead),
+                "Reading sessions is not allowed on the server. Its owner can allow it there.",
+            ),
+            // One wanting what only a newer Server knows says so itself.
+            (
+                SessionError::new(
+                    SessionErrorCode::PeerCapabilityRequired,
+                    "Archives are kept there",
+                ),
+                "Archives are kept there",
+            ),
+        ] {
+            let runtime = tokio::runtime::Runtime::new().unwrap();
+            let (listings, _directory) = listings(&runtime);
+            let (desk, reference) = listed_on("desk", "Map the workspace");
+            listings.hold(desk);
+            let refused = || {
+                Ok(shaman_client::testing::refusal(
+                    http::StatusCode::FORBIDDEN,
+                    &refusal,
+                ))
+            };
+            let transport = Arc::new(ScriptedTransport::new(vec![refused(), refused()]));
+            let attached = Arc::new(Attachments::default());
+            let (_, mut filled) = attached.attach(Target::Work(None));
+            let (_reader, frame) = reading(
+                &runtime,
+                &listings,
+                &reference,
+                transport.clone(),
+                Duration::from_millis(1),
+                attached,
+            );
+            runtime.block_on(async {
+                tokio::time::timeout(
+                    SHOWN_WITHIN,
+                    filled.wait_for(|filled| {
+                        matches!(filled, Some(Filled::Work(work)) if work.empty.as_deref() == Some(words))
+                    }),
+                )
+                .await
+                .expect("it says why in time")
+                .expect("it is filled");
+                tokio::time::sleep(Duration::from_millis(50)).await;
+            });
+            assert_eq!(transport.asked(), 1, "no backoff asks for it again");
+            assert_eq!(transport.waited_for(), [refusal.required_capability]);
+            assert_eq!(frame.borrow().gone, None, "it is not gone");
+
+            transport.say_allowed();
+            runtime.block_on(async {
+                tokio::time::timeout(SHOWN_WITHIN, async {
+                    while transport.waited_for().len() < 2 {
+                        tokio::time::sleep(Duration::from_millis(1)).await;
+                    }
+                })
+                .await
+                .expect("asked for again once it is allowed");
+            });
+            assert_eq!(transport.asked(), 2);
+        }
     }
 
     #[test]

@@ -12,6 +12,8 @@
 
 use std::path::Path;
 
+use shaman_protocol::PeerCapability;
+
 use crate::listing::{Answered, Scope, icon_glyph};
 
 /// What the picker's navigation bar reads.
@@ -52,6 +54,9 @@ pub struct WorkspaceSection {
     /// place where there is none.
     pub unreachable: Option<String>,
     pub rows: Vec<WorkspaceRow>,
+    /// Said beneath its rows where the Remote does not let this phone read
+    /// its directories, so that it says no more of a Workspace than it lists.
+    pub note: Option<String>,
     /// Said where the Remote has no rows to show: its Workspaces have yet to
     /// be listed, or it lists none.
     pub line: Option<String>,
@@ -120,11 +125,15 @@ pub(crate) fn present(
                 .collect::<Vec<_>>();
             // A search goes on saying which Remotes have yet to list theirs,
             // so it says it found nothing only once every one has.
-            let loading = remote.workspaces.is_none();
+            let access = remote.access(origin_named);
+            let barred = access.barred().and(access.withheld());
+            let loading = remote.workspaces.is_none() && barred.is_none();
             if searching && rows.is_empty() && !loading {
                 return None;
             }
-            let line = if loading && (rows.is_empty() || searching) {
+            let line = if rows.is_empty() && barred.is_some() {
+                barred.clone()
+            } else if loading && (rows.is_empty() || searching) {
                 Some(LOADING.to_owned())
             } else {
                 rows.is_empty().then(|| NONE.to_owned())
@@ -140,6 +149,9 @@ pub(crate) fn present(
                     .to_owned()
                 }),
                 rows,
+                note: access
+                    .wants(PeerCapability::FilesystemRead)
+                    .filter(|_| barred.is_none()),
                 line,
             })
         })
@@ -328,5 +340,37 @@ mod tests {
             found.sections[1].line.as_deref(),
             Some("Loading workspaces…")
         );
+    }
+
+    #[test]
+    fn a_remote_whose_directories_may_not_be_read_says_so_beneath_its_workspaces() {
+        use shaman_protocol::{PeerGrant, PeerGrantPreset, PostureCeiling};
+
+        let mut desk = listing("desk", vec![listed("shaman")]);
+        desk.grant = Some(PeerGrantPreset::Observe.grant());
+        let picker = present(std::slice::from_ref(&desk), None, "");
+        assert_eq!(
+            names(&picker.sections[0]),
+            ["shaman"],
+            "it still lists them"
+        );
+        assert_eq!(
+            picker.sections[0].note.as_deref(),
+            Some("Directory browsing is not allowed on the server")
+        );
+
+        desk.grant = Some(PeerGrantPreset::Operate.grant());
+        assert_eq!(present(&[desk], None, "").sections[0].note, None);
+
+        let mut paused = listing("lab", Vec::new());
+        paused.workspaces = None;
+        paused.grant = Some(PeerGrant::new([], PostureCeiling::Ask));
+        let section = &present(&[paused], None, "").sections[0];
+        assert_eq!(
+            section.line.as_deref(),
+            Some("Access to the server is paused. Its owner can resume it there."),
+            "rather than loading what it does not list"
+        );
+        assert_eq!(section.note, None);
     }
 }

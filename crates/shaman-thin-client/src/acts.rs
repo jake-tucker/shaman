@@ -16,7 +16,8 @@ use std::{
 };
 
 use shaman_client::{NotReached, RecoveryBackoff, TryNow};
-use shaman_protocol::{SessionError, SessionErrorCode};
+use shaman_client_model::remote_access::RemoteAccess;
+use shaman_protocol::{ApprovalPosture, SessionError, SessionErrorCode};
 use tokio::sync::watch;
 
 use crate::ActError;
@@ -150,6 +151,32 @@ fn reached(error: &anyhow::Error) -> Reached {
 /// asking again would only have refused again.
 pub(crate) fn refused(error: &anyhow::Error) -> bool {
     matches!(reached(error), Reached::Refused)
+}
+
+/// Whether `error` is a Server's refusal for what this phone may not do
+/// there, which stands until the Server allows it.
+pub(crate) fn forbidden(error: &anyhow::Error) -> bool {
+    error
+        .downcast_ref::<SessionError>()
+        .is_some_and(|refusal| refusal.peer_refusal().is_some())
+}
+
+/// `error` in the words the phone says it in: a Server's refusal for what
+/// this phone may not do there as `access` says it, `held` being the Approval
+/// Posture last read of the Session whose work was asked for, where any was;
+/// and anything else as it came.
+pub(crate) fn worded(
+    error: anyhow::Error,
+    access: &RemoteAccess,
+    held: Option<&ApprovalPosture>,
+) -> anyhow::Error {
+    match error.downcast::<SessionError>() {
+        Ok(refusal) => {
+            let message = access.refusal(&refusal, held);
+            SessionError { message, ..refusal }.into()
+        }
+        Err(error) => error,
+    }
 }
 
 /// What a request said no Server reached, as the banner says it.

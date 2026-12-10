@@ -34,6 +34,7 @@
 
 use std::path::PathBuf;
 
+use shaman_client_model::remote_access::RemoteAccess;
 use shaman_protocol::{
     AgentSelection, CheckoutKind, CheckoutRevision, CheckoutSummary, CreateSessionRequest,
     ExecutionDirectory, ExecutionDirectoryStatus, Health, InitialPrompt, ModelOptionKind,
@@ -105,6 +106,14 @@ pub struct Landing {
     /// Said beneath the composer where a Session begun from here may have
     /// begun though its Server never answered, its Prompt back in the field.
     pub note: Option<String>,
+    /// What its Remote lets this phone do least of, as a quiet tag beside
+    /// where it begins: "read-only", "routine limit". None where Sessions
+    /// there may be worked with to no limit.
+    pub tag: Option<String>,
+    /// Why no Session may begin here, where the Remote does not let this
+    /// phone begin one: it stands in the composer's place, and what the
+    /// composer held is kept.
+    pub withheld: Option<String>,
     /// What the empty composer says.
     pub placeholder: String,
     /// Whether send is offered: only where a Workspace is remembered and its
@@ -144,7 +153,7 @@ pub struct LandingWorkspace {
 
 /// What the listing knows of the Workspace the Outlook stands in on its
 /// Remote, which the Landing is drawn from.
-#[derive(Clone, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct Known {
     /// The glyph of its Icon, where its Remote lists one this build knows.
     pub glyph: Option<String>,
@@ -155,6 +164,8 @@ pub(crate) struct Known {
     /// The side too old for the other, where its Remote and the phone can no
     /// longer work together.
     pub behind: Option<Behind>,
+    /// What its Remote lets this phone do.
+    pub access: RemoteAccess,
     /// Whether the phone holds more than one Remote, and so names Origins.
     pub origin_named: bool,
     /// The Agent a Session begun there would get, as the Landing shows it.
@@ -164,6 +175,23 @@ pub(crate) struct Known {
     pub offer: Option<Offer>,
     /// What it may begin on there.
     pub worktrees: Worktrees,
+}
+
+impl Default for Known {
+    /// Nothing known of a Remote, which is taken to limit nothing.
+    fn default() -> Self {
+        Self {
+            glyph: None,
+            description: None,
+            unreachable: false,
+            behind: None,
+            access: RemoteAccess::new("the server", None),
+            origin_named: false,
+            agent: None,
+            offer: None,
+            worktrees: Worktrees::default(),
+        }
+    }
 }
 
 /// The Agent a Session begun somewhere would get, as the Landing shows it:
@@ -292,6 +320,8 @@ pub(crate) fn landing(
             provider_glyph: None,
             unreachable: None,
             note,
+            tag: None,
+            withheld: None,
             placeholder: PLACEHOLDER.to_owned(),
             can_send: false,
             draft: LANDING_DRAFT.to_owned(),
@@ -316,6 +346,12 @@ pub(crate) fn landing(
         ))
     } else {
         known.behind.map(|behind| behind.landing_line(&named))
+    };
+    // Where no Session may begin, what keeps the Remote apart is said in the
+    // composer's place too, being the nearer reason.
+    let (withheld, unreachable) = match known.access.withheld() {
+        Some(withheld) => (Some(unreachable.unwrap_or(withheld)), None),
+        None => (None, unreachable),
     };
     let (worktree, working_copy) = match (workspace, &known.worktrees) {
         (None, _) | (_, Worktrees::Directory) => (None, None),
@@ -347,11 +383,16 @@ pub(crate) fn landing(
         models: known.offer.as_ref().map(|offer| offer.selector(choosing)),
         agent: shown.map(|agent| agent.words.clone()),
         provider_glyph: shown.and_then(|agent| agent.glyph.clone()),
-        can_send: workspace.is_some() && unreachable.is_none() && working_copy.is_none(),
+        can_send: workspace.is_some()
+            && unreachable.is_none()
+            && withheld.is_none()
+            && working_copy.is_none(),
         worktree,
         working_copy,
         unreachable,
         note,
+        tag: known.access.tag(),
+        withheld,
         placeholder: PLACEHOLDER.to_owned(),
         draft: LANDING_DRAFT.to_owned(),
     }
@@ -456,6 +497,9 @@ pub(crate) enum Progress {
     Starting,
     /// Its Server refused it, as it says, and holds no Session of it.
     Refused(String),
+    /// Its Server does not let this phone begin it, as it says, so asking
+    /// again is not offered.
+    Forbidden(String),
     /// Its Server never answered, so it may have begun: the screen watches
     /// for the Session, and never says it was refused.
     MayHaveBegun,
@@ -797,6 +841,7 @@ mod tests {
             description: Some("A terminal client for coding agents".to_owned()),
             unreachable: false,
             behind: None,
+            access: RemoteAccess::new("desk", None),
             origin_named: true,
             agent: None,
             offer: None,
@@ -1038,6 +1083,52 @@ mod tests {
             unreachable(false).unreachable.as_deref(),
             Some("The server is unreachable. Nothing begins there until it answers.")
         );
+    }
+
+    #[test]
+    fn where_no_session_may_be_begun_the_landing_says_why_in_its_composers_place() {
+        use shaman_protocol::{PeerGrant, PeerGrantPreset, PostureCeiling};
+
+        let workspace = remembered("shaman");
+        let at = |grant, unreachable| {
+            landing(
+                Some(("desk", Some(&workspace))),
+                &Known {
+                    access: RemoteAccess::new("desk", Some(grant)),
+                    unreachable,
+                    origin_named: true,
+                    ..Known::default()
+                },
+                None,
+            )
+        };
+        let reading = at(PeerGrantPreset::Observe.grant(), false);
+        assert_eq!(
+            reading.withheld.as_deref(),
+            Some("Read-only access on desk — ask its owner to allow operating sessions")
+        );
+        assert_eq!(reading.tag.as_deref(), Some("read-only"));
+        assert!(!reading.can_send);
+        assert!(reading.workspace.is_some(), "it still says where");
+        assert!(reading.elsewhere.is_some(), "and offers another server's");
+
+        let paused = at(PeerGrant::new([], PostureCeiling::Ask), false);
+        assert_eq!(
+            paused.withheld.as_deref(),
+            Some("Access to desk is paused. Its owner can resume it there.")
+        );
+
+        let apart = at(PeerGrantPreset::Observe.grant(), true);
+        assert_eq!(
+            apart.withheld.as_deref(),
+            Some("desk is unreachable. Nothing begins there until it answers.")
+        );
+        assert_eq!(apart.unreachable, None, "said once");
+
+        let limited = at(PeerGrantPreset::Operate.grant(), false);
+        assert_eq!(limited.withheld, None);
+        assert_eq!(limited.tag.as_deref(), Some("routine limit"));
+        assert!(limited.can_send, "what it begins is held to the limit");
     }
 
     #[test]

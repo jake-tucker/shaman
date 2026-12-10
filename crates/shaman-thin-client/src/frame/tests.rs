@@ -9,13 +9,16 @@ use shaman_protocol::{
     Turn, TurnStatus, WorkspacePaths,
 };
 
+use shaman_client_model::remote_access::RemoteAccess;
+
 use super::*;
 use crate::tree::{SubagentName, fixtures::desk_and_lab};
 
-fn listed(origin: Option<&str>) -> Listed {
+pub(super) fn listed(origin: Option<&str>) -> Listed {
     Listed {
         remote: "desk".to_owned(),
         origin: origin.map(str::to_owned),
+        access: RemoteAccess::new(origin.unwrap_or("the server"), None),
         paths: WorkspacePaths::default(),
         title: Some("Tidy the build".to_owned()),
         workspace: None,
@@ -25,18 +28,18 @@ fn listed(origin: Option<&str>) -> Listed {
     }
 }
 
-fn snapshot() -> SessionSnapshot {
+pub(super) fn snapshot() -> SessionSnapshot {
     shaman_client::testing::session_snapshot(SessionId::new(), 1)
 }
 
-fn working() -> SessionSnapshot {
+pub(super) fn working() -> SessionSnapshot {
     let mut snapshot = snapshot();
     snapshot.session.status = SessionStatus::Active;
     snapshot.session.working_since = Some(SessionTimestamp(90_000));
     snapshot
 }
 
-fn prompt(text: &str, delivery: PromptDelivery, order: u64) -> Prompt {
+pub(super) fn prompt(text: &str, delivery: PromptDelivery, order: u64) -> Prompt {
     Prompt {
         id: PromptId::new(),
         text: text.to_owned(),
@@ -88,6 +91,7 @@ fn a_working_session_has_a_bar_saying_so_since_it_began_with_stop_and_a_composer
             queue: Some("Queue for after this turn".to_owned()),
             unreachable: None,
             note: None,
+            past_ceiling: None,
             can_send: true,
         })
     );
@@ -164,6 +168,7 @@ fn a_turn_working_on_a_provider_that_takes_no_steer_queues_what_is_sent_and_offe
             queue: None,
             unreachable: None,
             note: None,
+            past_ceiling: None,
             can_send: true,
         }),
         "send itself queues, so holding it offers nothing"
@@ -434,7 +439,7 @@ fn a_send_that_went_unanswered_leaves_a_note_beneath_the_composer() {
 }
 
 /// A working Session whose Turn waits on the Approval `id` names.
-fn approving(id: ApprovalId) -> SessionSnapshot {
+pub(super) fn approving(id: ApprovalId) -> SessionSnapshot {
     let mut snapshot = working();
     let mut turn = Turn::unprompted(None);
     turn.status = TurnStatus::Active;
@@ -1102,7 +1107,7 @@ fn a_refused_beginning_stands_without_a_bar_and_its_composer_replaces_the_prompt
             ItemKind::Refused {
                 words: "Could not create session: the workspace's directory is gone".to_owned(),
                 may_have_begun: false,
-                try_again: "Try again".to_owned(),
+                try_again: Some("Try again".to_owned()),
             },
         ]
     );
@@ -1145,7 +1150,7 @@ fn a_beginning_never_answered_says_it_may_have_begun_and_never_that_it_was_refus
         ItemKind::Refused {
             words: "The server did not answer, so the session may have begun".to_owned(),
             may_have_begun: true,
-            try_again: "Try again".to_owned(),
+            try_again: Some("Try again".to_owned()),
         }
     );
     assert!(matches!(

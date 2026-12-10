@@ -9,8 +9,8 @@ use std::{
 
 use shaman_protocol::{
     ApprovalId, CheckoutAssociation, CheckoutId, CheckoutKind, CheckoutRevision, CheckoutSummary,
-    LatestTurnStatus, QuestionnaireId, RepositoryId, Session, SessionListItem, SessionStanding,
-    SessionSummary, SessionTimestamp, SourceControlAvailability, TurnStatus,
+    LatestTurnStatus, PostureCeiling, QuestionnaireId, RepositoryId, Session, SessionListItem,
+    SessionStanding, SessionSummary, SessionTimestamp, SourceControlAvailability, TurnStatus,
     UnreadableSessionSummary, Waiting, Workspace, WorkspaceId, WorkspacePaths,
 };
 
@@ -62,6 +62,7 @@ pub(crate) fn remote(name: &str, sessions: Vec<SessionSummary>) -> Answered {
     Answered {
         name: name.to_owned(),
         fingerprint: format!("{name}-key"),
+        grant: None,
         paths: WorkspacePaths::default(),
         paths_heard: false,
         checkouts: Vec::new(),
@@ -176,7 +177,7 @@ fn the_shelf_stands_most_recently_ended_first_as_slim_rows() {
     let row = &listing.settled[0];
     assert_eq!(row.ended, instant(SessionTimestamp(NOW.0 - DAY)));
     assert_eq!(row.glyph.as_deref(), Some("\u{f06a9}"));
-    assert_eq!(row.unsettle, "Unsettle");
+    assert_eq!(row.unsettle.as_deref(), Some("Unsettle"));
     assert_eq!(
         listing.settled[2].ended,
         instant(SessionTimestamp(NOW.0 - 4 * DAY)),
@@ -677,6 +678,90 @@ fn a_listing_not_answered_is_asked_for_again_on_the_readers_backoff() {
         .expect("answered in the end");
     assert_eq!(taken.len(), 1);
     assert_eq!(transport.asked(), 3);
+}
+
+#[test]
+fn a_listing_refused_for_what_this_phone_may_not_do_is_asked_for_no_more_until_wanted() {
+    let refusal = SessionError::capability_required(PeerCapability::SessionsRead);
+    let runtime = tokio::runtime::Runtime::new().unwrap();
+    let transport = Arc::new(shaman_client::testing::ScriptedTransport::new(vec![
+        Ok(shaman_client::testing::refusal(
+            http::StatusCode::FORBIDDEN,
+            &refusal,
+        )),
+        Ok(answered(&[recent("Mine", 1)])),
+    ]));
+    let (wanted, heard) = asking(&runtime, transport.clone(), Duration::from_millis(1));
+    wanted.notify_one();
+    assert!(heard.recv_timeout(Duration::from_millis(100)).is_err());
+    assert_eq!(transport.asked(), 1, "no backoff asks it again");
+
+    // As its catalog does, read again once the Remote allows it.
+    wanted.notify_one();
+    let taken = heard
+        .recv_timeout(Duration::from_secs(5))
+        .expect("answered once allowed");
+    assert_eq!(taken.len(), 1);
+    assert_eq!(transport.asked(), 2);
+}
+
+/// `remote`, letting this phone do what `grant` says.
+fn granting(mut remote: Answered, grant: PeerGrant) -> Answered {
+    remote.grant = Some(grant);
+    remote
+}
+
+#[test]
+fn a_remote_that_lets_none_of_its_sessions_be_read_gives_one_subdued_row_and_nothing_to_try() {
+    let paused = || PeerGrant::new([], PostureCeiling::Ask);
+    let mut settled = recent("Set aside", 30);
+    settled.settled_at = Some(SessionTimestamp(NOW.0 - 5));
+    let desk = granting(remote("desk", vec![recent("Mine", 20), settled]), paused());
+    let lab = remote("lab", vec![recent("Theirs", 10)]);
+    let listing = read(&[desk.clone(), lab.clone()]);
+    assert_eq!(titles(&listing.active), ["Theirs"]);
+    assert!(listing.settled.is_empty());
+    assert_eq!(
+        listing.withheld,
+        [WithheldRow {
+            remote: "desk-key".to_owned(),
+            words: "desk [access paused]".to_owned(),
+        }]
+    );
+    assert!(listing.unreachable.is_empty(), "it answers");
+    assert_eq!(listing.waiting, None);
+
+    // Alone and never read, it is neither being reached nor said to be empty.
+    let mut unread = desk.clone();
+    unread.sessions = None;
+    unread.grant = Some(PeerGrant::new(
+        [PeerCapability::UsageRead],
+        PostureCeiling::Ask,
+    ));
+    let alone = read(std::slice::from_ref(&unread));
+    assert_eq!(alone.withheld[0].words, "Server [sessions not allowed]");
+    assert_eq!((alone.waiting, alone.empty), (None, None));
+
+    // Out of reach, that is what is said of it.
+    let mut apart = desk;
+    apart.unreached = Some(Unreached::NoWay);
+    let listing = read(&[apart, lab]);
+    assert_eq!(listing.unreachable.len(), 1);
+    assert!(listing.withheld.is_empty());
+    assert_eq!(titles(&listing.active), ["Theirs"]);
+}
+
+#[test]
+fn the_rows_of_a_remote_that_may_only_be_read_stand_and_settle_nothing() {
+    let mut settled = recent("Set aside", 30);
+    settled.settled_at = Some(SessionTimestamp(NOW.0 - 5));
+    let listing = read(&[granting(
+        remote("desk", vec![recent("Mine", 20), settled]),
+        shaman_protocol::PeerGrantPreset::Observe.grant(),
+    )]);
+    assert_eq!(listing.active[0].settle, None);
+    assert_eq!(listing.settled[0].unsettle, None);
+    assert!(listing.withheld.is_empty());
 }
 
 #[test]

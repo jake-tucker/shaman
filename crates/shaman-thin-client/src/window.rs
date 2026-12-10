@@ -467,6 +467,9 @@ impl ThinClientWindow {
             .collect::<Vec<_>>()
             .join(" · ");
         let landing = inner.landing(&self.window);
+        if let Some(withheld) = landing.withheld {
+            return Err(ActError::Forbidden { message: withheld });
+        }
         if let Some(working_copy) = landing.working_copy {
             return Err(ActError::Invalid {
                 message: working_copy,

@@ -66,7 +66,9 @@ pub use conversation::{
 pub use device::ThisDevice;
 use device::{DeviceRecord, Records};
 pub use drafts::{Draft, GivenBack};
-pub use frame::{Bar, BarKind, Composer, QueuedPrompt, Review, ReviewOpens, SessionFrame};
+pub use frame::{
+    Bar, BarKind, CeilingBanner, Composer, QueuedPrompt, Review, ReviewOpens, SessionFrame,
+};
 pub use identity::{KeySigner, SignError};
 pub use intervention::{
     AnswerField, ChoiceCard, DecisionKind, DecisionOffer, GivenAnswer, Intervention,
@@ -75,7 +77,7 @@ pub use intervention::{
 use listing::Listings;
 pub use listing::{
     ActiveRow, CheckoutLine, FoundRow, Listing, ScopeChoice, ScopeKind, ScopeSection, SettledRow,
-    Slot, Standing, UnreachableHint, UnreachableRow, UnreachableSheet,
+    Slot, Standing, UnreachableHint, UnreachableRow, UnreachableSheet, WithheldRow,
 };
 pub use models::{
     ModelOptionChoiceRow, ModelOptionControl, ModelOptionRow, ModelRow, ModelSection,
@@ -636,11 +638,11 @@ impl ThinClient {
                     return;
                 };
                 inner.remotes.refresh();
-                inner.listing.relays_changed();
+                inner.listing.records_changed();
             }
         });
-        // Whatever shows a Remote's ways shows them again as what it tells of
-        // the Relays it Serves through changes them: one turned on reads as
+        // Whatever shows what a Remote lets this phone do, or its ways, shows
+        // them again as what it tells of either changes them: one turned on reads as
         // this phone stands there, and is asked whether it answers; one
         // turned off goes, and is dialled no more.
         let mut told = inner.redeemer.told_changes();
@@ -653,7 +655,7 @@ impl ThinClient {
                 };
                 let now = told_ways(&inner.remotes.held());
                 inner.remotes.refresh();
-                inner.listing.relays_changed();
+                inner.listing.records_changed();
                 for (name, ways) in &now {
                     if seen.get(name) != Some(ways) {
                         let inner = inner.clone();
@@ -1396,6 +1398,9 @@ pub enum ActError {
     Unreachable { message: String },
     /// The Server said no, in its own words.
     Refused { message: String },
+    /// The Server does not let this phone do that. The Pairing stands, and
+    /// asking again is refused again until its owner allows it there.
+    Forbidden { message: String },
     /// The Session or Remote no longer exists.
     Gone { message: String },
     /// The core refused the input, shown beside it.
@@ -1415,6 +1420,7 @@ impl ActError {
         match self {
             Self::Unreachable { message }
             | Self::Refused { message }
+            | Self::Forbidden { message }
             | Self::Gone { message }
             | Self::Invalid { message } => message,
         }

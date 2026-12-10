@@ -37,6 +37,7 @@ use std::{
 
 use shaman_client::{SessionCommands, SubagentTreeEvent};
 use shaman_client_model::{
+    remote_access::RemoteAccess,
     subagent_place::any_workspace_name,
     subagent_tree::{differs_from_parent, spans_locations},
 };
@@ -296,6 +297,8 @@ pub(crate) struct Paired {
     /// Whether it answers this phone: it does not read Unreachable, and the
     /// two still work together.
     pub answers: bool,
+    /// What it lets this phone do.
+    pub access: RemoteAccess,
     /// What its Model Catalog says of each Provider it hosts, or nothing
     /// before one is in hand.
     pub providers: Providers,
@@ -436,14 +439,15 @@ impl Pairings {
             .map_or(&UNCATALOGUED, |key| self.providers(key))
     }
 
-    /// Whether this phone's own reach of the Server the Session `named`
-    /// names lives on answers, as far as it knows: not where it reads
-    /// Unreachable, or the two no longer work together.
-    fn answers(&self, named: Naming<'_>) -> bool {
+    /// Whether an act on the Session `named` names would reach the Server it
+    /// lives on and be taken there, as far as this phone knows: not where it
+    /// reads Unreachable, where the two no longer work together, or where it
+    /// does not let this phone work with its Sessions.
+    fn takes_acts(&self, named: Naming<'_>) -> bool {
         named
             .lives_on()
             .and_then(|key| self.by_key(key))
-            .is_none_or(|paired| paired.answers)
+            .is_none_or(|paired| paired.answers && paired.access.withheld().is_none())
     }
 
     /// How the Session `named` names is reached. A Session of a Remote's is
@@ -1057,7 +1061,7 @@ pub(crate) fn in_tree(
                 tree.top_level.model.as_ref(),
             )),
             // A peer-owned Subagent is always a brokered one.
-            stoppable: pairings.answers(Naming::own(heading, tree.top_level.session_id)),
+            stoppable: pairings.takes_acts(Naming::own(heading, tree.top_level.session_id)),
             from: Some(remote_parent.peer_name.clone()),
             ..in_tree
         },
@@ -1148,8 +1152,8 @@ pub(crate) fn located(
 }
 
 /// Whether the Subagent `entry` of the tree headed on `heading` can be
-/// stopped alone from this phone: never while the phone's own reach of the
-/// Server it lives on does not answer; otherwise one Shaman spawned through
+/// stopped alone from this phone: never while the Server it lives on does not
+/// answer this phone, or does not let it work with Sessions; otherwise one Shaman spawned through
 /// the Broker always can — a remote brokered Subagent among them — and a
 /// native one where the Provider its Agent runs on can stop one of its
 /// Subagents alone, as the catalog of the Server it lives on says.
@@ -1171,7 +1175,7 @@ fn stoppable(
     pairings: &Pairings,
 ) -> bool {
     let named = Naming::entry(heading, entry);
-    if !pairings.answers(named) {
+    if !pairings.takes_acts(named) {
         return false;
     }
     if entry.brokered
@@ -1343,6 +1347,16 @@ pub(crate) fn sheet(
         rows: Vec::new(),
     };
     let tree = match &state.reading {
+        // Not being read, and not to be until its Server allows it: why
+        // stands where it would. One read before stands as it was last read.
+        Reading::Loading
+            if let Some(withheld) = pairings
+                .by_key(heading)
+                .filter(|paired| paired.access.barred().is_some())
+                .and_then(|paired| paired.access.withheld()) =>
+        {
+            return empty(None, Some(withheld));
+        }
         Reading::Loading => return empty(Some("Loading"), None),
         Reading::Failed(why) => {
             return empty(None, Some(format!("Could not load subagents: {why}")));
@@ -1636,6 +1650,7 @@ pub(crate) mod fixtures {
                     name: name.to_owned(),
                     paths: None,
                     answers: true,
+                    access: super::RemoteAccess::new(name, None),
                     providers: UNCATALOGUED.clone(),
                 })
                 .collect(),

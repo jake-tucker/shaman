@@ -355,6 +355,7 @@ mod tests {
                 .map(|name| Paired {
                     paths: None,
                     answers: true,
+                    access: shaman_client_model::remote_access::RemoteAccess::new("desk", None),
                     fingerprint: format!("{name}-key"),
                     name: (*name).to_owned(),
                     providers: crate::providers::UNCATALOGUED.clone(),
@@ -478,6 +479,7 @@ mod tests {
                     .map(|name| Paired {
                         paths: None,
                         answers: true,
+                        access: shaman_client_model::remote_access::RemoteAccess::new("desk", None),
                         fingerprint: format!("{}-key", name.split('=').next().unwrap()),
                         name: name.split('=').next_back().unwrap().to_owned(),
                         providers: crate::providers::UNCATALOGUED.clone(),

@@ -174,7 +174,7 @@ async fn settling_puts_a_row_on_the_shelf_and_unsettling_brings_it_back() {
     let shelved = &listing.settled[0];
     assert_eq!(shelved.title, "Map the workspace");
     assert_eq!(shelved.session, mapped.session);
-    assert_eq!(shelved.unsettle, "Unsettle");
+    assert_eq!(shelved.unsettle.as_deref(), Some("Unsettle"));
     assert_eq!(listing.show_more, None);
 
     // Another reader of the Server sees it set aside too.
