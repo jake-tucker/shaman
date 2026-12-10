@@ -6,8 +6,9 @@
 //! own Server turned toward an Outlook, and the [`PairingTransport`] a Remote
 //! over its Pairing alone, with no Server of the reader's own. Over one, the readers follow a Session
 //! ([`SessionSubscription`]), the Session catalog
-//! ([`SessionCatalogSubscription`]) and a Subagent tree
-//! ([`SubagentTreeSubscription`]), each reconnecting on the
+//! ([`SessionCatalogSubscription`]), a Subagent tree
+//! ([`SubagentTreeSubscription`]) and a stacked git action
+//! ([`GitActionSubscription`]), each reconnecting on the
 //! [`RecoveryBackoff`] it is given and trying again at once when its
 //! transport says to ([`TryNow`]); and [`SessionCommands`] asks exactly what
 //! a Peer may ask of a Serving Server.
@@ -18,6 +19,7 @@
 //! of what a Server answers.
 
 mod backoff;
+mod git_action_stream;
 mod pairing_transport;
 mod remote_connection;
 mod session_catalog_stream;
@@ -31,6 +33,7 @@ mod transport;
 use shaman_protocol as protocol;
 
 pub use backoff::RecoveryBackoff;
+pub use git_action_stream::GitActionSubscription;
 pub use pairing_transport::PairingTransport;
 pub use remote_connection::Parking;
 pub use session_catalog_stream::{

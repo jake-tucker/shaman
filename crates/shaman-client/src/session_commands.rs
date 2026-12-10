@@ -504,6 +504,157 @@ impl SessionCommands {
         decode_api_response(response, "issue unlink").await
     }
 
+    /// How the branch a directory's Worktree has checked out stands, and what
+    /// is changed there.
+    pub async fn working_tree_status(
+        &self,
+        request: &crate::protocol::WorkingTreeStatusRequest,
+    ) -> Result<crate::protocol::WorkingTreeStatus> {
+        self.post_json(
+            crate::protocol::GIT_WORKING_TREE_STATUS_PATH,
+            request,
+            "working tree status",
+        )
+        .await
+    }
+
+    /// Which pull request a branch has.
+    pub async fn branch_pull_request_status(
+        &self,
+        request: &crate::protocol::BranchPullRequestStatusRequest,
+    ) -> Result<crate::protocol::BranchPullRequestStatus> {
+        self.post_json(
+            crate::protocol::GIT_BRANCH_PR_STATUS_PATH,
+            request,
+            "branch pull request status",
+        )
+        .await
+    }
+
+    /// The pull request a person wrote of.
+    pub async fn resolve_pull_request(
+        &self,
+        request: &crate::protocol::ResolvePullRequestRequest,
+    ) -> Result<crate::protocol::ResolvedPullRequest> {
+        self.post_json(
+            crate::protocol::GIT_RESOLVE_PR_PATH,
+            request,
+            "pull request",
+        )
+        .await
+    }
+
+    /// Checks a pull request out to work on.
+    pub async fn check_out_pull_request(
+        &self,
+        request: &crate::protocol::CheckoutPullRequestRequest,
+    ) -> Result<crate::protocol::PullRequestCheckout> {
+        self.post_json(
+            crate::protocol::GIT_CHECKOUT_PR_PATH,
+            request,
+            "pull request checkout",
+        )
+        .await
+    }
+
+    /// Writes a commit message for what a Worktree has changed.
+    pub async fn generate_commit_message(
+        &self,
+        request: &crate::protocol::GenerateCommitMessageRequest,
+    ) -> Result<crate::protocol::GeneratedCommitMessage> {
+        self.post_json(
+            crate::protocol::GIT_GENERATE_COMMIT_MESSAGE_PATH,
+            request,
+            "commit message",
+        )
+        .await
+    }
+
+    /// Writes a pull request's title and description.
+    pub async fn generate_pull_request_draft(
+        &self,
+        request: &crate::protocol::GeneratePullRequestDraftRequest,
+    ) -> Result<crate::protocol::GeneratedPullRequestDraft> {
+        self.post_json(
+            crate::protocol::GIT_GENERATE_PR_DRAFT_PATH,
+            request,
+            "pull request draft",
+        )
+        .await
+    }
+
+    /// Begins a stacked git action, answering which it is once its Server has
+    /// found nothing against it.
+    pub async fn begin_git_action(
+        &self,
+        request: &crate::protocol::StackedGitActionRequest,
+    ) -> Result<crate::protocol::GitActionId> {
+        self.post_json::<crate::protocol::StackedGitActionStarted>(
+            crate::protocol::GIT_STACKED_ACTIONS_PATH,
+            request,
+            "git action",
+        )
+        .await
+        .map(|started| started.action_id)
+    }
+
+    /// Follows a stacked git action from its first event to its last, taken up
+    /// again past the last one heard whenever the stream is lost.
+    pub fn follow_git_action(
+        &self,
+        action_id: crate::protocol::GitActionId,
+    ) -> crate::GitActionSubscription {
+        crate::GitActionSubscription::open(
+            self.transport.clone(),
+            action_id,
+            self.timings.initial_recovery_backoff,
+            self.timings.max_recovery_backoff,
+        )
+    }
+
+    /// Asks a stacked git action to stop. What it did already stands.
+    pub async fn cancel_git_action(&self, action_id: crate::protocol::GitActionId) -> Result<()> {
+        let path = crate::protocol::git_stacked_action_cancel_path(action_id);
+        let response = self
+            .send(
+                bodiless(Method::POST, &path)?,
+                "git action cancellation command",
+            )
+            .await?;
+        decode_empty_api_response(response, "git action cancellation").await
+    }
+
+    /// Links a pull request to a top-level Session, answering its links after.
+    pub async fn link_pull_request(
+        &self,
+        session_id: SessionId,
+        request: &crate::protocol::LinkPullRequestRequest,
+    ) -> Result<crate::protocol::SessionPullRequestLinks> {
+        self.post_json(
+            &session_path(session_id, "/pull-requests"),
+            request,
+            "pull request link",
+        )
+        .await
+    }
+
+    /// Takes a pull request's link from a Session, its Watch with it,
+    /// answering its links after.
+    pub async fn unlink_pull_request(
+        &self,
+        session_id: SessionId,
+        request: &crate::protocol::UnlinkPullRequestRequest,
+    ) -> Result<crate::protocol::SessionPullRequestLinks> {
+        let path = session_path(session_id, "/pull-requests");
+        let response = self
+            .send(
+                json(Method::DELETE, &path, request)?,
+                "pull request unlink command",
+            )
+            .await?;
+        decode_api_response(response, "pull request unlink").await
+    }
+
     /// Has a top-level Session watch a pull request, or changes until when it
     /// does, answering its links after.
     pub async fn watch_pull_request(

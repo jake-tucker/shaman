@@ -16,23 +16,27 @@ use crate::{
     SessionCommandTimings, SessionCommands,
     protocol::{
         AdmitPromptRequest, AgentSelection, AgentSelectionOperationId, ApprovalId, AttachmentId,
-        CheckoutAssociation, CheckoutBranchOutcome, CheckoutId, CheckoutKind,
-        CheckoutRemovalInspection, CheckoutRemovalPreview, CheckoutRemovalTarget, CheckoutSummary,
-        CommentOnIssueRequest, CompactSessionRequest, CreateIssueRequest, CreateSessionRequest,
-        Decision, ExecutionDirectory, ForgeKind, InitialPrompt, InsightsQuery,
-        IssueCandidatesRequest, IssueCommentsRequest, IssueDetailRequest, IssueLinkRequest,
-        IssueLinkSource, IssueLinkedSessionsRequest, IssueReactionKind, IssueReactionRequest,
-        IssueRef, IssueSavedViewInput, IssueStatusesRequest, IssueTemplatesRequest,
-        IssueTrackerKind, LinkSessionIssueRequest, ListDirectoryRequest, ModelId, MoveDestination,
-        MoveSessionRequest, PeerCapability, PreparationId, PrepareCheckoutRequest, PromptDelivery,
-        PromptId, ProviderId, PullRequestRef, PullRequestStatusesRequest, QuestionnaireId,
-        QuestionnaireSubmission, RemoveCheckoutRequest, Repository, RepositoryId,
-        RepositoryLocation, ResolveWorkspaceRequest, SessionError, SessionId, SessionTimestamp,
-        SetIssueStateRequest, SkillCatalogRequest, SourceControlAvailability,
-        SourceControlCapabilities, UnlinkSessionIssueRequest, UnwatchPullRequestRequest,
+        BranchPullRequestStatusRequest, CheckoutAssociation, CheckoutBranchOutcome, CheckoutId,
+        CheckoutKind, CheckoutPullRequestRequest, CheckoutRemovalInspection,
+        CheckoutRemovalPreview, CheckoutRemovalTarget, CheckoutSummary, CommentOnIssueRequest,
+        CompactSessionRequest, CreateIssueRequest, CreateSessionRequest, Decision,
+        ExecutionDirectory, ForgeKind, GenerateCommitMessageRequest,
+        GeneratePullRequestDraftRequest, GitActionId, GitStackedAction, InitialPrompt,
+        InsightsQuery, IssueCandidatesRequest, IssueCommentsRequest, IssueDetailRequest,
+        IssueLinkRequest, IssueLinkSource, IssueLinkedSessionsRequest, IssueReactionKind,
+        IssueReactionRequest, IssueRef, IssueSavedViewInput, IssueStatusesRequest,
+        IssueTemplatesRequest, IssueTrackerKind, LinkPullRequestRequest, LinkSessionIssueRequest,
+        ListDirectoryRequest, ModelId, MoveDestination, MoveSessionRequest, PeerCapability,
+        PreparationId, PrepareCheckoutRequest, PromptDelivery, PromptId, ProviderId,
+        PullRequestCheckoutMode, PullRequestLinkSource, PullRequestRef, PullRequestStatusesRequest,
+        QuestionnaireId, QuestionnaireSubmission, RemoveCheckoutRequest, Repository, RepositoryId,
+        RepositoryLocation, ResolvePullRequestRequest, ResolveWorkspaceRequest, SessionError,
+        SessionId, SessionTimestamp, SetIssueStateRequest, SkillCatalogRequest,
+        SourceControlAvailability, SourceControlCapabilities, StackedGitActionRequest,
+        UnlinkPullRequestRequest, UnlinkSessionIssueRequest, UnwatchPullRequestRequest,
         UpdateAgentSelectionRequest, UpdateApprovalPostureRequest, UpdateIssueRequest,
         UsageMetricsBreakdown, UsageMetricsInterval, UsageMetricsQuery, ViewSessionOperationId,
-        ViewSessionRequest, WatchPullRequestRequest, WorkspaceId,
+        ViewSessionRequest, WatchPullRequestRequest, WorkingTreeStatusRequest, WorkspaceId,
     },
     transport::{Transport, TransportResponse, TryNow, full_body},
 };
@@ -353,6 +357,72 @@ pub async fn walk_every_command(judge: impl Fn(&'static str, Vec<(Method, http::
         "unlink_session_issue" => commands.unlink_session_issue(
             session,
             &UnlinkSessionIssueRequest { issue: issue.clone() },
+        ).await,
+        "working_tree_status" => commands
+            .working_tree_status(&WorkingTreeStatusRequest {
+                directory: root.clone(),
+            })
+            .await,
+        "branch_pull_request_status" => commands
+            .branch_pull_request_status(&BranchPullRequestStatusRequest {
+                directory: root.clone(),
+                branch: None,
+                refresh: false,
+            })
+            .await,
+        "resolve_pull_request" => commands
+            .resolve_pull_request(&ResolvePullRequestRequest {
+                directory: root.clone(),
+                reference: "#1".to_owned(),
+            })
+            .await,
+        "check_out_pull_request" => commands
+            .check_out_pull_request(&CheckoutPullRequestRequest {
+                directory: root.clone(),
+                reference: "#1".to_owned(),
+                mode: PullRequestCheckoutMode::Worktree,
+            })
+            .await,
+        "generate_commit_message" => commands
+            .generate_commit_message(&GenerateCommitMessageRequest {
+                directory: root.clone(),
+                session_id: Some(session),
+                file_paths: None,
+                feature_branch: false,
+            })
+            .await,
+        "generate_pull_request_draft" => commands
+            .generate_pull_request_draft(&GeneratePullRequestDraftRequest {
+                directory: root.clone(),
+                session_id: Some(session),
+                base_branch: None,
+            })
+            .await,
+        "begin_git_action" => commands.begin_git_action(&StackedGitActionRequest {
+            directory: root.clone(),
+            action: GitStackedAction::Push,
+            session_id: Some(session),
+            feature_branch: false,
+            file_paths: None,
+            draft: false,
+            base_branch: None,
+            commit_message: None,
+            pr_title: None,
+            pr_body: None,
+        }).await,
+        "follow_git_action" => {
+            let _action = commands.follow_git_action(GitActionId::default());
+            recorder.asked_something().await;
+        },
+        "cancel_git_action" => commands.cancel_git_action(GitActionId::default()).await,
+        "link_pull_request" => commands.link_pull_request(session, &LinkPullRequestRequest {
+            pull_request: pull_request.clone(),
+            url: None,
+            source: PullRequestLinkSource::Manual,
+        }).await,
+        "unlink_pull_request" => commands.unlink_pull_request(
+            session,
+            &UnlinkPullRequestRequest { pull_request: pull_request.clone() },
         ).await,
         "watch_pull_request" => commands.watch_pull_request(session, &WatchPullRequestRequest {
             pull_request: pull_request.clone(),
