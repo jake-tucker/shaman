@@ -204,7 +204,10 @@ impl GhCli {
             Ok(_) => self.token_ttl,
             Err(failure) => failure.remembered_for(self.missing_ttl),
         };
-        lock(&self.tokens).insert(key, answer.clone(), after(now, ttl), now);
+        // Remembered from when `gh` answered, or was given up on: never from
+        // when it was asked, which a slow `gh` may leave behind already.
+        let answered = self.clock.now();
+        lock(&self.tokens).insert(key, answer.clone(), after(answered, ttl), answered);
         answer
     }
 
@@ -249,7 +252,8 @@ impl GhCli {
             Ok(_) => self.token_ttl,
             Err(_) => self.missing_ttl,
         };
-        lock(&self.accounts).insert((), answer.clone(), after(now, ttl), now);
+        let answered = self.clock.now();
+        lock(&self.accounts).insert((), answer.clone(), after(answered, ttl), answered);
         answer
     }
 
