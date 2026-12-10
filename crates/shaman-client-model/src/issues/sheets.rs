@@ -83,13 +83,13 @@ impl IssuesSheet {
         }
     }
 
-    /// Whether it holds words typed for what `other` does too.
+    /// Whether it holds words typed for what `other` does too: no two issues
+    /// being filed are one, so each is kept.
     pub(super) fn is_for_the_same(&self, other: &Self) -> bool {
         match (self, other) {
             (Self::Comment(_), Self::Comment(_)) | (Self::Edit(_), Self::Edit(_)) => {
                 self.at() == other.at()
             }
-            (Self::Create(_), Self::Create(_)) => true,
             _ => false,
         }
     }
@@ -901,7 +901,52 @@ impl IssuesBrowser {
         true
     }
 
+    /// Opens again what was written of the selected issue, where it was kept
+    /// and may no longer be sent: to be read and copied, saying why.
+    fn open_kept(&mut self, change: &IssueChange) -> bool {
+        let Some(why) = self.withheld(change) else {
+            return false;
+        };
+        let Some(at) = self.selected() else {
+            return false;
+        };
+        let kept = |sheet: &IssuesSheet| match change {
+            IssueChange::Comment => matches!(sheet, IssuesSheet::Comment(_)),
+            _ => matches!(sheet, IssuesSheet::Edit(_)),
+        };
+        if !self
+            .given_back
+            .iter()
+            .any(|sheet| kept(sheet) && sheet.at() == Some(&at))
+        {
+            return false;
+        }
+        self.opening = None;
+        self.notice = None;
+        self.stay();
+        self.set_aside_writing();
+        self.open_given_back(|sheet| kept(sheet) && sheet.at() == Some(&at));
+        if let Some(sheet) = &mut self.sheet {
+            sheet.fail(format!("{why}. What you wrote is kept here to copy"));
+        }
+        true
+    }
+
+    /// Why the open comment or edit may not be sent now.
+    fn refuse_writing(&mut self, change: &IssueChange) -> bool {
+        let Some(why) = self.withheld(change) else {
+            return false;
+        };
+        if let Some(sheet) = &mut self.sheet {
+            sheet.fail(why);
+        }
+        true
+    }
+
     pub fn open_comment_sheet(&mut self) {
+        if self.open_kept(&IssueChange::Comment) {
+            return;
+        }
         if let Some(at) = self.open_to(&IssueChange::Comment) {
             self.set_aside_writing();
             if self.open_given_back(
@@ -935,6 +980,9 @@ impl IssuesBrowser {
     }
 
     pub fn open_edit_sheet(&mut self) {
+        if self.open_kept(&IssueChange::Edit) {
+            return;
+        }
         let at = self.open_to(&IssueChange::Edit);
         if at.is_some() {
             self.set_aside_writing();
@@ -1594,6 +1642,16 @@ impl IssuesBrowser {
     pub fn sheet_submit(&mut self) {
         if self.choices().is_some() {
             self.confirm_choices();
+            return;
+        }
+        let writes = match &self.sheet {
+            Some(IssuesSheet::Comment(sheet)) if sheet.saving.is_none() => {
+                Some(IssueChange::Comment)
+            }
+            Some(IssuesSheet::Edit(sheet)) if sheet.saving.is_none() => Some(IssueChange::Edit),
+            _ => None,
+        };
+        if writes.is_some_and(|change| self.refuse_writing(&change)) {
             return;
         }
         match &mut self.sheet {

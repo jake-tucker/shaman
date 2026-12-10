@@ -2006,7 +2006,7 @@ fn a_comment_left_as_it_is_sent_comes_back_should_it_fail() {
     );
     assert!(
         desk.notice()
-            .ends_with("What you wrote is kept — comment on it again to go on with it"),
+            .ends_with("What you wrote is kept — comment on #12 again to go on with it"),
         "{}",
         desk.notice()
     );
@@ -2433,4 +2433,110 @@ fn a_run_that_ended_leaves_nothing_under_way_and_gives_back_what_was_written() {
     assert_eq!(comment_written(&desk), "On its way");
     desk.issues.sheet_submit();
     desk.change_ask();
+}
+
+#[test]
+fn what_was_written_for_an_issue_now_read_only_is_given_back_to_copy() {
+    let mut desk = on_an_issue();
+    typed(&mut desk, "Worth keeping");
+    desk.issues.sheet_submit();
+    let ask = desk.change_ask();
+    desk.issues.sheet_back();
+    desk.settle(&ask, Err(failure(IssueErrorKind::ReadOnly, "read-only")));
+    assert!(
+        desk.notice()
+            .ends_with("What you wrote is kept — comment on #12 again to copy it"),
+        "{}",
+        desk.notice()
+    );
+    desk.issues.open_comment_sheet();
+    assert_eq!(
+        desk.issues.text_field(),
+        Some((TextField::Comment, "Worth keeping"))
+    );
+    assert!(
+        desk.sheet_failure()
+            .unwrap()
+            .ends_with("What you wrote is kept here to copy")
+    );
+    desk.gather();
+    desk.asked.clear();
+    desk.issues.sheet_submit();
+    desk.gather();
+    assert!(desk.asked.is_empty(), "it cannot be sent");
+    assert!(desk.sheet_failure().is_some());
+    // With nothing kept, nothing is written of it.
+    desk.issues.sheet_back();
+    desk.issues.sheet_back();
+    desk.issues.open_comment_sheet();
+    assert_eq!(desk.issues.sheet(), None);
+}
+
+#[test]
+fn a_failure_landing_while_the_reader_is_away_is_said_as_they_come_back() {
+    let mut desk = on_an_issue();
+    typed(&mut desk, "Long thoughts");
+    desk.issues.sheet_submit();
+    let comment = desk.change_ask();
+    desk.issues.sheet_back();
+    desk.issues.leave();
+    desk.settle(
+        &comment,
+        Err(failure(IssueErrorKind::UpstreamUnavailable, "down")),
+    );
+    desk.issues.say("Filed #13", StatusRole::Success);
+    desk.issues
+        .say("Couldn't file the issue", StatusRole::Error);
+    desk.issues.arrive([]);
+    let said = desk.notice().to_owned();
+    assert!(said.starts_with("Couldn't add the comment: "), "{said}");
+    assert!(said.contains("comment on #12 again"), "{said}");
+    assert!(said.ends_with("Couldn't file the issue"), "{said}");
+    desk.issues.dismiss_notice();
+    desk.issues.leave();
+    desk.issues.arrive([]);
+    assert_eq!(desk.notice(), "", "once seen it is not said again");
+}
+
+#[test]
+fn two_issues_that_could_not_be_filed_are_both_kept() {
+    let mut desk = Desk::arrive(&[]);
+    desk.holds(&Outlook::Local, &[("widgets", &["acme/widgets"])]);
+    desk.lists(&Outlook::Local, Vec::new());
+    let mut filed = Vec::new();
+    for title in ["The first", "The second"] {
+        desk.issues.open_create(None);
+        let ask = desk.expect("its templates", |ask| {
+            matches!(ask.request, IssuesRequest::Templates(_))
+        });
+        desk.settle(&ask, Err(failure(IssueErrorKind::NotFound, "none")));
+        desk.issues.sheet_activate();
+        desk.issues.set_text(title.to_owned());
+        desk.issues.sheet_submit();
+        filed.push(desk.expect("the issue filed", |ask| {
+            matches!(ask.request, IssuesRequest::Create(_))
+        }));
+        desk.issues.sheet_back();
+    }
+    for ask in &filed {
+        desk.settle(
+            ask,
+            Err(failure(IssueErrorKind::UpstreamUnavailable, "down")),
+        );
+    }
+    for title in ["The first", "The second"] {
+        desk.issues.open_create(None);
+        assert_eq!(
+            desk.issues.text_field(),
+            Some((TextField::CreateTitle, title))
+        );
+        desk.issues.sheet_submit();
+        let ask = desk.expect("the issue filed", |ask| {
+            matches!(ask.request, IssuesRequest::Create(_))
+        });
+        desk.answer(
+            &ask,
+            IssuesResponse::Detail(Box::new(detail(summary("acme/widgets", title, 900)))),
+        );
+    }
 }

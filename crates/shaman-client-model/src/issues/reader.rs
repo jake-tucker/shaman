@@ -558,12 +558,19 @@ impl IssuesBrowser {
     /// made now would be judged against what that one is changing.
     pub(super) fn busy(&self, at: &IssueAt) -> Option<String> {
         self.changing.get(at).map(|_| {
-            let key = self.summary_of(at).map_or_else(
-                || plain::one_line(&at.issue.key),
-                |summary| summary.display_key.clone(),
-            );
-            format!("Another change to {key} isn't finished yet — try again once it is")
+            format!(
+                "Another change to {} isn't finished yet — try again once it is",
+                self.called(at)
+            )
         })
+    }
+
+    /// What `at` is called, as its tracker writes it: "#12".
+    fn called(&self, at: &IssueAt) -> String {
+        self.summary_of(at).map_or_else(
+            || plain::one_line(&at.issue.key),
+            |summary| summary.display_key.clone(),
+        )
     }
 
     /// Asks for `change` to `at`, as `request` makes it, or says why not now.
@@ -717,18 +724,29 @@ impl IssuesBrowser {
             self.say(why, role);
             return;
         };
-        let again = match &sheet {
-            IssuesSheet::Comment(_) => "comment on it again",
-            IssuesSheet::Edit(_) => "edit it again",
-            _ => "begin a new issue",
+        let named = sheet.at().map(|at| self.called(at)).unwrap_or_default();
+        let sendable = sheet
+            .at()
+            .is_none_or(|at| self.summary_of(at).is_none_or(|summary| summary.writable));
+        let kept = match (&sheet, sendable) {
+            (IssuesSheet::Comment(_), true) => {
+                format!("What you wrote is kept — comment on {named} again to go on with it")
+            }
+            (IssuesSheet::Comment(_), false) => {
+                format!("What you wrote is kept — comment on {named} again to copy it")
+            }
+            (IssuesSheet::Edit(_), true) => {
+                format!("What you wrote is kept — edit {named} again to go on with it")
+            }
+            (IssuesSheet::Edit(_), false) => {
+                format!("What you wrote is kept — edit {named} again to copy it")
+            }
+            _ => "What you wrote is kept — begin a new issue to go on with it".to_owned(),
         };
         sheet.fail(why.clone());
         self.given_back.retain(|held| !held.is_for_the_same(&sheet));
         self.given_back.push(sheet);
-        self.say(
-            format!("{why}. What you wrote is kept — {again} to go on with it"),
-            role,
-        );
+        self.say(format!("{why}. {kept}"), role);
     }
 
     /// The page the selected issue has on its tracker.
