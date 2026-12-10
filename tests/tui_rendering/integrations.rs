@@ -15,7 +15,7 @@ use shaman::{
         SemanticCommandId,
     },
 };
-use shaman_client_model::integrations::{ForgeFailure, TokenText};
+use shaman_client_model::integrations::{ForgeFailure, HostAct, TokenText};
 
 use crate::tui_rendering::support::{
     buffer_rows, connected_application, rendered_application_buffer, workspace_dir,
@@ -37,6 +37,7 @@ fn host(name: &str) -> ForgeHostDiagnostics {
             rate_limited_until: None,
         },
         configured: false,
+        discovered: true,
         config: ForgeHostConfig::default(),
         auth_source: None,
         environment_variable: None,
@@ -69,6 +70,7 @@ fn with_token(
 fn custom(name: &str, login: &str) -> ForgeHostDiagnostics {
     ForgeHostDiagnostics {
         configured: true,
+        discovered: false,
         ..signed_in(name, login, ForgeAuthSource::GhCli)
     }
 }
@@ -78,6 +80,35 @@ fn gh(version: &str, upgrade_suggested: bool) -> GhDiagnostics {
         installed: true,
         version: Some(version.to_owned()),
         upgrade_suggested,
+    }
+}
+
+/// The answer the runtime gives `ask`, which carries no token.
+fn host_answer(
+    ask: &ForgeAsk,
+    result: Result<Box<ForgeHostDiagnostics>, ForgeFailure>,
+) -> ForgeAnswer {
+    let (host, act) = match ask {
+        ForgeAsk::Recheck { host } => (host, HostAct::Recheck),
+        ForgeAsk::PutHost { host, .. } => (host, HostAct::Put),
+        ForgeAsk::SaveToken { host, .. } => (host, HostAct::SaveToken),
+        other => panic!("{other:?} is answered with no host"),
+    };
+    ForgeAnswer::Host {
+        host: host.clone(),
+        act,
+        result,
+    }
+}
+
+fn check_answer(ask: &ForgeAsk, result: Result<ForgeTokenCheck, ForgeFailure>) -> ForgeAnswer {
+    let ForgeAsk::CheckToken { host, check, .. } = ask else {
+        panic!("{ask:?} checks no token");
+    };
+    ForgeAnswer::TokenChecked {
+        host: host.clone(),
+        check: *check,
+        result,
     }
 }
 
@@ -268,18 +299,19 @@ fn the_token_subview_masks_the_token_and_checks_it_before_saving() {
         [ForgeAsk::CheckToken {
             host: "github.com".to_owned(),
             token: TokenText::new("ghp_secret"),
+            check: 1,
         }]
     );
     assert!(joined(&application, WIDE).contains("Checking the token…"));
     answer(
         &mut application,
-        ForgeAnswer::TokenChecked {
-            ask: asked[0].clone(),
-            result: Err(ForgeFailure::new(
+        check_answer(
+            &asked[0].clone(),
+            Err(ForgeFailure::new(
                 Some(ForgeErrorKind::Unauthenticated),
                 "Bad credentials",
             )),
-        },
+        ),
     );
     let text = joined(&application, WIDE);
     assert!(text.contains("didn't accept this token"), "{text}");
@@ -290,12 +322,12 @@ fn the_token_subview_masks_the_token_and_checks_it_before_saving() {
     let asked = application.take_forge_asks();
     answer(
         &mut application,
-        ForgeAnswer::TokenChecked {
-            ask: asked[0].clone(),
-            result: Ok(ForgeTokenCheck {
+        check_answer(
+            &asked[0].clone(),
+            Ok(ForgeTokenCheck {
                 login: "octocat".to_owned(),
             }),
-        },
+        ),
     );
     let text = joined(&application, WIDE);
     assert!(
@@ -315,13 +347,13 @@ fn the_token_subview_masks_the_token_and_checks_it_before_saving() {
     );
     answer(
         &mut application,
-        ForgeAnswer::Host {
-            ask: asked[0].clone(),
-            result: Ok(Box::new(with_token(
+        host_answer(
+            &asked[0].clone(),
+            Ok(Box::new(with_token(
                 signed_in("github.com", "octocat", ForgeAuthSource::Settings),
                 ForgeStorageTier::PrivateFile,
             ))),
-        },
+        ),
     );
     let text = joined(&application, WIDE);
     assert!(
@@ -425,10 +457,7 @@ fn ssh_aliases_are_edited_in_the_list_editor_and_saved_through_the_host() {
     diagnostics.config.ssh_aliases = vec!["corp".to_owned(), "gh-work".to_owned()];
     answer(
         &mut application,
-        ForgeAnswer::Host {
-            ask: asked[0].clone(),
-            result: Ok(Box::new(diagnostics)),
-        },
+        host_answer(&asked[0].clone(), Ok(Box::new(diagnostics))),
     );
     let text = joined(&application, WIDE);
     assert!(text.contains("corp, gh-work"), "{text}");
@@ -554,4 +583,126 @@ fn the_tab_reads_in_sentence_case() {
             "{capitalised:?} is drawn:\n{drawn}"
         );
     }
+}
+
+/// Where `needle` is drawn at `size`, which a click lands on.
+fn position(application: &Application, size: (u16, u16), needle: &str) -> (u16, u16) {
+    crate::tui_rendering::support::text_position(
+        &rendered_application_buffer(application, size.0, size.1),
+        needle,
+    )
+}
+
+/// Clicks where `needle` is drawn on a frame of `size`, which is the frame
+/// the click resolves against.
+fn click_on(application: &mut Application, size: (u16, u16), needle: &str) {
+    let (column, row) = position(application, size, needle);
+    crate::tui_rendering::support::click_mouse(
+        application,
+        crossterm::event::MouseEvent {
+            kind: crossterm::event::MouseEventKind::Down(crossterm::event::MouseButton::Left),
+            column,
+            row,
+            modifiers: KeyModifiers::NONE,
+        },
+    )
+    .expect("handle a click");
+}
+
+/// A host's row, the row adding one, and a host's item each take the focus
+/// when pointed at, as the arrows would give it, and a click never acts.
+#[test]
+fn rows_and_items_take_the_focus_when_clicked() {
+    for size in [WIDE, NARROW] {
+        let mut application = integrations_showing(two_hosts(), gh("2.81.0", false));
+        click_on(&mut application, size, "ghe.example.com");
+        let text = joined(&application, size);
+        assert!(
+            text.contains("› ● ghe.example.com"),
+            "{size:?}:
+{text}"
+        );
+        assert!(
+            application.take_forge_asks().is_empty(),
+            "pointing at a host acts on nothing"
+        );
+
+        click_on(&mut application, size, "+ Add GitHub host…");
+        assert!(
+            joined(&application, size).contains("› + Add GitHub host…"),
+            "{size:?}"
+        );
+    }
+
+    let mut application = integrations_showing(two_hosts(), gh("2.81.0", false));
+    click_on(&mut application, WIDE, "SSH aliases");
+    let text = joined(&application, WIDE);
+    assert!(text.contains("› SSH aliases"), "{text}");
+    assert!(
+        text.contains("Esc back"),
+        "the keys are on the host's items"
+    );
+    assert!(application.take_forge_asks().is_empty());
+    press(&mut application, KeyCode::Enter);
+    assert!(
+        joined(&application, WIDE).contains("Add an alias"),
+        "Enter opens the item clicked"
+    );
+}
+
+/// A host paused for its rate limit keeps the run loop ticking while the tab
+/// shows it, so its countdown runs down; nothing else on the tab does.
+#[test]
+fn a_rate_limit_shown_keeps_the_tick_armed() {
+    let mut limited = signed_in("github.com", "octocat", ForgeAuthSource::GhCli);
+    limited.problem = Some(ForgeErrorKind::RateLimited {
+        retry_at: Some(shaman::protocol::SessionTimestamp(
+            shaman::protocol::SessionTimestamp::now().0 + 4 * 60_000,
+        )),
+        secondary: false,
+    });
+    let mut application = integrations_showing(vec![limited], gh("2.81.0", false));
+    assert!(application.wants_spinner());
+    let text = joined(&application, WIDE);
+    assert!(
+        text.contains("GitHub rate limit reached — resuming in 4m"),
+        "{text}"
+    );
+
+    press(&mut application, KeyCode::Esc);
+    application.take_forge_asks();
+    assert!(
+        !application.wants_spinner(),
+        "a closed panel counts nothing down"
+    );
+
+    let quiet = integrations_showing(two_hosts(), gh("2.81.0", false));
+    assert!(!quiet.wants_spinner());
+}
+
+/// Before the Server has answered, github.com is listed but offers nothing
+/// it is configured by, so Space puts no default configuration over the one
+/// the Server keeps.
+#[test]
+fn github_com_unread_offers_nothing_it_is_configured_by() {
+    let workspace = workspace_dir();
+    let mut application = connected_application(workspace.path());
+    application
+        .handle_event(ApplicationEvent::Command(CommandId::InvokeSemantic(
+            SemanticCommandId::SettingsIntegrationsOpen,
+        )))
+        .expect("open Integrations settings");
+    assert_eq!(application.take_forge_asks(), [ForgeAsk::Administration]);
+    press(&mut application, KeyCode::Char(' '));
+    assert!(application.take_forge_asks().is_empty());
+    press(&mut application, KeyCode::Enter);
+    let text = joined(&application, WIDE);
+    assert!(
+        text.contains("Re-check") && text.contains("Set token…"),
+        "{text}"
+    );
+    assert!(
+        !text.contains("Enabled") && !text.contains("SSH aliases"),
+        "{text}"
+    );
 }

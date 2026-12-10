@@ -13,9 +13,9 @@ use ratatui::{
     widgets::Paragraph,
 };
 use shaman_client_model::integrations::{
-    ADD_GITHUB_HOST, HostItemReading, HostReading, HostStanding, IntegrationsEntry,
-    IntegrationsLevel, IntegrationsRow, IntegrationsSettings, IntegrationsSheet, TOKEN_SCOPES,
-    TokenCheck, TokenFocus, TokenSheet,
+    ADD_GITHUB_HOST, BACK_TO_GITHUB_HOSTS, HostItemReading, HostReading, HostStanding,
+    IntegrationsEntry, IntegrationsLevel, IntegrationsRow, IntegrationsSettings, IntegrationsSheet,
+    SAVING, TOKEN_SCOPES, TokenCheck, TokenFocus, TokenSheet,
 };
 use shaman_client_model::status::StatusRole;
 use unicode_width::UnicodeWidthStr;
@@ -28,8 +28,8 @@ use super::{
 use crate::{
     theme::Theme,
     tui::{
-        selection::SelectionSurface, settings_panel::PanelLayout, slots::truncate_to_width,
-        state::TuiState, wrapped_text::WrappedText,
+        integrations::IntegrationsTarget, selection::SelectionSurface, settings_panel::PanelLayout,
+        slots::truncate_to_width, state::TuiState, wrapped_text::WrappedText,
     },
 };
 
@@ -48,6 +48,7 @@ pub(super) fn render_integrations_panel(
     theme: &Theme,
 ) {
     let tab = state.model.integrations();
+    state.integrations_targets.forget();
     if SplitBox::fits(main) {
         render_split(frame, state, tab, main, theme);
     } else {
@@ -77,13 +78,18 @@ fn render_split(
     };
     let split = SplitBox::new(area, body, SETTINGS_PANEL_SPLIT_LIST);
     let level = tab.level();
-    let list = host_list(tab, usize::from(split.list.width), level, theme);
+    let (list, list_targets) = host_list(tab, usize::from(split.list.width), level, theme);
+    record(state, split.list, &list_targets);
     let pane_content = split.pane_content();
     let width = usize::from(pane_content.width);
     let pane = match tab.sheet() {
         Some(sheet) => sheet_lines(tab, sheet, width, theme),
         None => match tab.selected_host() {
-            Some(host) => host_lines(tab, &host, width, level, theme),
+            Some(host) => {
+                let (lines, targets) = host_lines(tab, &host, width, level, theme);
+                record(state, pane_content, &targets);
+                lines
+            }
             None => add_host_lines(tab, width, theme),
         },
     };
@@ -129,18 +135,19 @@ fn render_narrow(
     let width = main.width.saturating_sub(4).min(76);
     let content_width = usize::from(width.saturating_sub(2));
     let level = tab.level();
-    let body = match (tab.sheet(), tab.selected_host()) {
-        (Some(sheet), _) => sheet_lines(tab, sheet, content_width, theme),
+    let (body, targets) = match (tab.sheet(), tab.selected_host()) {
+        (Some(sheet), _) => (sheet_lines(tab, sheet, content_width, theme), Vec::new()),
         (None, Some(host)) if level == IntegrationsLevel::Host => {
             let mut lines = vec![Line::styled(
-                truncate_to_width("← GitHub hosts", content_width),
+                truncate_to_width(BACK_TO_GITHUB_HOSTS, content_width),
                 theme.text.subdued,
             )];
-            lines.extend(host_lines(tab, &host, content_width, level, theme));
-            lines
+            let (host_lines, targets) = host_lines(tab, &host, content_width, level, theme);
+            lines.extend(host_lines);
+            (lines, shifted(targets, 1))
         }
         _ => {
-            let mut lines = host_list(tab, content_width, level, theme);
+            let (mut lines, mut targets) = host_list(tab, content_width, level, theme);
             if let Some((said, role)) = headline(tab) {
                 lines.insert(
                     0,
@@ -149,8 +156,9 @@ fn render_narrow(
                         feedback_style(role, theme),
                     ),
                 );
+                targets = shifted(targets, 1);
             }
-            lines
+            (lines, targets)
         }
     };
     // Two borders around the tab bar, the body and the controls.
@@ -167,6 +175,14 @@ fn render_narrow(
     });
     let footer_rows = usize::from(content_height >= 3);
     let room = content_height.saturating_sub(lines.len() + footer_rows);
+    let body_area = Rect {
+        y: inner
+            .y
+            .saturating_add(u16::try_from(lines.len()).unwrap_or(u16::MAX)),
+        height: u16::try_from(room).unwrap_or(u16::MAX),
+        ..inner
+    };
+    record(state, body_area, &targets);
     lines.extend(body.into_iter().take(room));
     if footer_rows > 0 && lines.len() < content_height {
         lines.push(footer(tab, content_width, theme));
@@ -203,7 +219,7 @@ fn host_list(
     width: usize,
     level: IntegrationsLevel,
     theme: &Theme,
-) -> Vec<Line<'static>> {
+) -> (Vec<Line<'static>>, Targets) {
     let selection = tab.selection();
     let holds_keys = level == IntegrationsLevel::Hosts;
     let focused_style = if holds_keys {
@@ -211,7 +227,19 @@ fn host_list(
     } else {
         theme.text.primary.add_modifier(Modifier::DIM)
     };
-    tab.entries()
+    let entries = tab.entries();
+    let targets = entries
+        .iter()
+        .enumerate()
+        .filter_map(|(row, entry)| match entry {
+            IntegrationsEntry::Host(host) => {
+                Some((row, IntegrationsTarget::Host(host.host.clone())))
+            }
+            IntegrationsEntry::AddHost => Some((row, IntegrationsTarget::AddHost)),
+            IntegrationsEntry::Heading(_) => None,
+        })
+        .collect();
+    let lines = entries
         .into_iter()
         .map(|entry| match entry {
             IntegrationsEntry::Heading(heading) => Line::styled(
@@ -255,7 +283,33 @@ fn host_list(
                 )
             }
         })
+        .collect();
+    (lines, targets)
+}
+
+/// What a pointer may focus among lines drawn, by the line each is on.
+type Targets = Vec<(usize, IntegrationsTarget)>;
+
+/// `targets` on lines `by` further down.
+fn shifted(targets: Targets, by: usize) -> Targets {
+    targets
+        .into_iter()
+        .map(|(row, target)| (row + by, target))
         .collect()
+}
+
+/// Records `targets`, drawn from the top of `area` down, where `area` had
+/// room for them.
+fn record(state: &TuiState, area: Rect, targets: &Targets) {
+    for (row, target) in targets {
+        if let Ok(row) = u16::try_from(*row)
+            && row < area.height
+        {
+            state
+                .integrations_targets
+                .record_row(area, area.y + row, target.clone());
+        }
+    }
 }
 
 /// `text` wrapped to `width`, each line in `style`.
@@ -273,7 +327,7 @@ fn host_lines(
     width: usize,
     level: IntegrationsLevel,
     theme: &Theme,
-) -> Vec<Line<'static>> {
+) -> (Vec<Line<'static>>, Targets) {
     let mut lines = vec![Line::styled(
         truncate_to_width(&host.host, width),
         theme.text.primary.add_modifier(Modifier::BOLD),
@@ -298,7 +352,9 @@ fn host_lines(
     }
     lines.push(Line::default());
     let items = tab.items();
+    let mut targets = Vec::new();
     for item in &items {
+        targets.push((lines.len(), IntegrationsTarget::Item(item.item)));
         lines.push(item_line(
             item,
             width,
@@ -320,7 +376,7 @@ fn host_lines(
             feedback_style(notice.role, theme),
         ));
     }
-    lines
+    (lines, targets)
 }
 
 fn item_line(
@@ -374,7 +430,7 @@ fn sheet_lines(
             lines.push(field_line("Host", &add.draft, true, width, theme));
             if let Some(refusal) = add.refusal.as_deref().or(add.failure.as_deref()) {
                 lines.extend(wrapped(refusal, width, theme.feedback.error));
-            } else if add.adding {
+            } else if add.adding.is_some() {
                 lines.push(Line::styled("Adding…", theme.text.subdued));
             }
             lines.push(Line::default());
@@ -385,7 +441,7 @@ fn sheet_lines(
             if let Some(failure) = &user.failure {
                 lines.extend(wrapped(failure, width, theme.feedback.error));
             } else if user.saving {
-                lines.push(Line::styled("Saving…", theme.text.subdued));
+                lines.push(Line::styled(SAVING, theme.text.subdued));
             }
             lines.push(Line::default());
             lines.extend(wrapped(
@@ -396,10 +452,15 @@ fn sheet_lines(
             ));
         }
         IntegrationsSheet::SshAliases(aliases) => {
-            if let Some(refusal) = &aliases.refusal {
-                lines.extend(wrapped(&refusal.reason, width, theme.feedback.error));
+            let said = aliases
+                .refusal
+                .as_ref()
+                .map(|refusal| refusal.reason.as_str())
+                .or(aliases.failure.as_deref());
+            if let Some(said) = said {
+                lines.extend(wrapped(said, width, theme.feedback.error));
             } else if aliases.saving {
-                lines.push(Line::styled("Saving…", theme.text.subdued));
+                lines.push(Line::styled(SAVING, theme.text.subdued));
             }
             lines.extend(wrapped(
                 "The SSH host aliases a remote may name this host by, as your SSH config's Host \
@@ -454,7 +515,9 @@ fn token_lines(
     )];
     match &sheet.check {
         TokenCheck::Unchecked => {}
-        TokenCheck::Checking => lines.push(Line::styled("Checking the token…", theme.text.subdued)),
+        TokenCheck::Checking { .. } => {
+            lines.push(Line::styled("Checking the token…", theme.text.subdued))
+        }
         TokenCheck::Valid { login } => lines.extend(wrapped(
             &if sheet.saving {
                 format!("Signed in as @{login} — saving…")

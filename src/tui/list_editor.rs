@@ -193,6 +193,12 @@ impl ListEditor {
         self.error = Some(reason);
     }
 
+    /// Says why the draft was not saved, of no one entry, focus staying
+    /// where it is.
+    pub(super) fn report(&mut self, reason: String) {
+        self.error = Some(reason);
+    }
+
     /// Takes away whatever was said of the draft.
     pub(super) fn clear_error(&mut self) {
         self.error = None;
