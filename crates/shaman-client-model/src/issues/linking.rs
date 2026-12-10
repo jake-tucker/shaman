@@ -28,6 +28,10 @@ impl LinkedSessions {
     pub(super) fn make_stale(&mut self) {
         self.fresh = false;
     }
+
+    pub(super) fn forget_owed(&mut self) {
+        self.reading = None;
+    }
 }
 
 /// One Server's top-level Sessions, as the link sheet offers them.
@@ -183,6 +187,7 @@ impl IssuesBrowser {
         self.stay();
         self.opening = None;
         self.notice = None;
+        self.set_aside_writing();
         self.sheet = Some(IssuesSheet::Link(LinkSheet {
             at,
             query: String::new(),

@@ -112,6 +112,7 @@ impl ClientModel {
         self.note_own_server_lost();
         self.submissions.cut_off_creation();
         self.integrations.note_run_ended();
+        self.issues.note_run_ended();
     }
 
     /// A Server answers again, as another instance than the one that went

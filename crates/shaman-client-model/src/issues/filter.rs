@@ -249,6 +249,44 @@ impl InboxFilter {
     }
 }
 
+/// One filter set to a value outright, as a Client whose controls show every
+/// value sets it.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub enum FilterChoice {
+    State(IssueListState),
+    Involvement(Involvement),
+    Sort(IssueListSort),
+    /// The labels an issue carries, parted by commas.
+    Labels(String),
+    /// Whom issues are assigned to, or nobody where blank.
+    Assignee(String),
+    /// Whether one Workspace's issues are shown.
+    Workspace {
+        origin: Outlook,
+        id: WorkspaceId,
+        shown: bool,
+    },
+}
+
+impl InboxFilter {
+    pub(super) fn choose(&mut self, choice: FilterChoice) {
+        match choice {
+            FilterChoice::State(state) => self.wire.state = state,
+            FilterChoice::Involvement(involvement) => self.set_involvement(involvement),
+            FilterChoice::Sort(sort) => self.wire.sort = sort,
+            FilterChoice::Labels(labels) => self.set_labels(&labels),
+            FilterChoice::Assignee(login) => self.set_assignee(&login),
+            FilterChoice::Workspace { origin, id, shown } => {
+                if shown {
+                    self.hide_workspaces.remove(&(origin, id));
+                } else {
+                    self.hide_workspaces.insert((origin, id));
+                }
+            }
+        }
+    }
+}
+
 /// A view every Client offers and no Server keeps.
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
 pub enum Preset {

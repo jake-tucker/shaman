@@ -397,6 +397,10 @@ fn every_window_chord_matches_the_specs_table_on_every_platform() {
                 Chord::new(Key::Char('b'), primary | Modifiers::SHIFT),
             ),
             (
+                SemanticCommandId::IssuesToggle,
+                Chord::new(Key::Char('i'), primary | Modifiers::SHIFT),
+            ),
+            (
                 SemanticCommandId::SessionNew,
                 Chord::new(Key::Char('n'), primary),
             ),
@@ -608,7 +612,6 @@ fn client_only_commands_declare_their_client() {
         SemanticCommandId::ServeOpen,
         SemanticCommandId::RelayOpen,
         SemanticCommandId::ThemeList,
-        SemanticCommandId::IssuesToggle,
     ]
     .into_iter()
     .collect();

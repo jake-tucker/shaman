@@ -2202,3 +2202,235 @@ fn a_workspace_stood_in_before_it_is_listed_is_where_its_issues_begin() {
     };
     assert_eq!(start.workspace, Some(workspace("widgets")));
 }
+
+fn typed(desk: &mut Desk, words: &str) {
+    desk.issues.open_comment_sheet();
+    desk.issues.type_into(TextField::Comment, words.to_owned());
+}
+
+fn comment_written(desk: &Desk) -> &str {
+    desk.issues
+        .comment_written()
+        .map_or("", |sheet| sheet.draft.as_str())
+}
+
+#[test]
+fn a_comment_stands_where_it_was_written_whatever_opens_over_it() {
+    let mut desk = on_an_issue();
+    typed(&mut desk, "Half a thought");
+    for open in [
+        IssuesBrowser::open_labels_sheet as fn(&mut IssuesBrowser),
+        IssuesBrowser::open_state_sheet,
+        IssuesBrowser::open_link_sheet,
+        IssuesBrowser::open_views_sheet,
+        IssuesBrowser::open_edit_sheet,
+    ] {
+        open(&mut desk.issues);
+        assert_eq!(comment_written(&desk), "Half a thought");
+        desk.issues.sheet_back();
+    }
+    desk.issues.open_create(None);
+    desk.issues.sheet_back();
+    desk.issues.open_comment_sheet();
+    assert_eq!(
+        desk.issues.text_field(),
+        Some((TextField::Comment, "Half a thought")),
+        "and is gone on with as it was"
+    );
+}
+
+#[test]
+fn what_is_written_of_one_issue_is_never_shown_of_another() {
+    let mut desk = Desk::arrive(&[]);
+    desk.lists(
+        &Outlook::Local,
+        vec![
+            summary("acme/widgets", "12", 500),
+            summary("acme/widgets", "11", 400),
+        ],
+    );
+    desk.reads(detail(summary("acme/widgets", "12", 500)));
+    typed(&mut desk, "Of twelve");
+    let rows = desk.issues.rows();
+    desk.issues.select(&rows[1].at);
+    desk.issues.settle_writing();
+    assert!(desk.issues.sheet().is_none());
+    assert_eq!(comment_written(&desk), "");
+    desk.issues.select(&rows[0].at);
+    assert_eq!(comment_written(&desk), "Of twelve");
+}
+
+#[test]
+fn an_edit_set_aside_is_drawn_until_it_is_discarded() {
+    let mut desk = on_an_issue();
+    desk.issues.open_edit_sheet();
+    desk.issues
+        .type_into(TextField::EditBody, "A better body".to_owned());
+    desk.issues
+        .type_into(TextField::EditTitle, "A better title".to_owned());
+    desk.issues.open_labels_sheet();
+    desk.issues.sheet_back();
+    let edit = desk.issues.edit_written().expect("the edit stands");
+    assert_eq!(
+        (edit.title.as_str(), edit.body.as_str()),
+        ("A better title", "A better body")
+    );
+    desk.issues.discard_edit();
+    assert!(desk.issues.edit_written().is_none());
+}
+
+#[test]
+fn a_reaction_pressed_is_given_at_once_and_a_second_waits_aloud() {
+    let mut desk = on_an_issue();
+    desk.issues.react(None, IssueReactionKind::Heart);
+    let IssuesRequest::React(request) = desk.change_ask().request else {
+        panic!("a reaction is asked for");
+    };
+    assert_eq!(
+        (request.comment_id, request.reaction, request.add),
+        (None, IssueReactionKind::Heart, true)
+    );
+    desk.issues.react(None, IssueReactionKind::Eyes);
+    assert_eq!(
+        desk.notice(),
+        "Another change to #12 isn't finished yet — try again once it is"
+    );
+}
+
+#[test]
+fn a_filter_chosen_outright_is_shown_at_once() {
+    let mut desk = Desk::arrive(&[]);
+    desk.holds(
+        &Outlook::Local,
+        &[("widgets", &["acme/widgets"]), ("gears", &["acme/gears"])],
+    );
+    desk.lists(&Outlook::Local, vec![summary("acme/widgets", "12", 500)]);
+    let hidden = desk.issues.workspace_filters()[1].clone();
+    assert_eq!((hidden.label.as_str(), hidden.shown), ("gears", true));
+    for choice in [
+        FilterChoice::State(IssueListState::Closed),
+        FilterChoice::Involvement(Involvement::MentioningMe),
+        FilterChoice::Sort(IssueListSort::Created),
+        FilterChoice::Labels("bug, help wanted".to_owned()),
+        FilterChoice::Assignee("@lin".to_owned()),
+        FilterChoice::Workspace {
+            origin: hidden.origin,
+            id: hidden.id.clone(),
+            shown: false,
+        },
+    ] {
+        desk.issues.choose_filter(choice);
+    }
+    assert_eq!(desk.issues.filter().active(), 6);
+    assert!(!desk.issues.workspace_filters()[1].shown);
+    desk.gather();
+    let last = desk
+        .asked
+        .iter()
+        .rev()
+        .find_map(|ask| match &ask.request {
+            IssuesRequest::List(request) => Some(request.clone()),
+            _ => None,
+        })
+        .expect("the filter is asked for");
+    assert_eq!(last.filter.state, IssueListState::Closed);
+    assert_eq!(last.filter.labels, ["bug", "help wanted"]);
+    assert_eq!(last.filter.assignee.as_deref(), Some("lin"));
+    assert_eq!(last.filter.mentions.as_deref(), Some("@me"));
+    assert_eq!(last.hide_workspaces, [hidden.id]);
+    desk.issues.reset_filters();
+    assert_eq!(desk.issues.filter().active(), 0);
+}
+
+#[test]
+fn a_saved_view_keeps_the_filters_shown_once_told_to() {
+    let mut desk = Desk::arrive(&[]);
+    let views = desk.expect("the views", |ask| ask.request == IssuesRequest::SavedViews);
+    desk.answer(
+        &views,
+        IssuesResponse::SavedViews(IssueSavedViews {
+            views: vec![IssueSavedView {
+                id: "v1".to_owned(),
+                name: "Triage".to_owned(),
+                filter: IssueFilter::default(),
+                hide_workspaces: Vec::new(),
+                created_at: SessionTimestamp(1),
+                updated_at: SessionTimestamp(1),
+            }],
+        }),
+    );
+    desk.issues.apply_view(&ViewId::Saved("v1".to_owned()));
+    assert!(!desk.issues.may_refilter_view());
+    desk.issues
+        .choose_filter(FilterChoice::State(IssueListState::All));
+    assert!(desk.issues.may_refilter_view());
+    desk.issues.refilter_view();
+    let ask = desk.expect("the view", |ask| {
+        matches!(ask.request, IssuesRequest::ReplaceView { .. })
+    });
+    let IssuesRequest::ReplaceView { view_id, input } = &ask.request else {
+        unreachable!()
+    };
+    assert_eq!((view_id.as_str(), input.name.as_str()), ("v1", "Triage"));
+    assert_eq!(input.filter.state, IssueListState::All);
+    let kept = IssueSavedView {
+        id: "v1".to_owned(),
+        name: input.name.clone(),
+        filter: input.filter.clone(),
+        hide_workspaces: Vec::new(),
+        created_at: SessionTimestamp(1),
+        updated_at: SessionTimestamp(2),
+    };
+    desk.answer(&ask, IssuesResponse::SavedView(Box::new(kept)));
+    assert!(!desk.issues.may_refilter_view());
+}
+
+#[test]
+fn a_repository_is_chosen_to_file_in_outright() {
+    let mut desk = Desk::arrive(&[]);
+    desk.holds(
+        &Outlook::Local,
+        &[("widgets", &["acme/widgets"]), ("gears", &["acme/gears"])],
+    );
+    desk.issues.open_create(None);
+    let gears = desk.issues.create_targets()[1].clone();
+    desk.issues.choose_create_target(&gears);
+    let Some(IssuesSheet::Create(sheet)) = desk.issues.sheet() else {
+        panic!("the form is open");
+    };
+    assert_eq!(sheet.target.as_ref(), Some(&gears));
+    desk.gather();
+    assert!(desk.asked.iter().any(|ask| matches!(
+        &ask.request,
+        IssuesRequest::Templates(request) if request.scope.scope == "acme/gears"
+    )));
+}
+
+#[test]
+fn a_run_that_ended_leaves_nothing_under_way_and_gives_back_what_was_written() {
+    let mut desk = on_an_issue();
+    typed(&mut desk, "On its way");
+    desk.issues.sheet_submit();
+    let sent = desk.change_ask();
+    desk.issues.note_run_ended();
+    let written = desk.issues.comment_written().expect("the comment is kept");
+    assert_eq!(written.draft, "On its way");
+    assert!(!written.is_saving());
+    assert!(
+        written
+            .failure
+            .as_deref()
+            .is_some_and(|why| why.contains("the connection to the server was lost"))
+    );
+    assert!(desk.issues.reading().unwrap().changing.is_none());
+    assert!(desk.issues.take_asks().is_empty(), "nobody carries one out");
+    // The next run reads it all afresh, and the old one's answer is nothing.
+    desk.asked.clear();
+    desk.issues.reread();
+    desk.answer(&sent, IssuesResponse::ViewRemoved);
+    desk.lists(&Outlook::Local, vec![summary("acme/widgets", "12", 500)]);
+    desk.reads(detail(summary("acme/widgets", "12", 500)));
+    assert_eq!(comment_written(&desk), "On its way");
+    desk.issues.sheet_submit();
+    desk.change_ask();
+}

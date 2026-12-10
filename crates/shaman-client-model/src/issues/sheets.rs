@@ -15,9 +15,9 @@ use shaman_protocol::{
 };
 
 use super::{
-    CreateSheet, InboxFilter, IssueAt, IssueChange, IssueFailure, IssuesBrowser, IssuesOutcome,
-    IssuesRequest, IssuesResponse, LinkSheet, Pending, ViewsSheet, creating::CreateField, plain,
-    reaction_glyph,
+    CreateSheet, FilterChoice, InboxFilter, IssueAt, IssueChange, IssueFailure, IssuesBrowser,
+    IssuesOutcome, IssuesRequest, IssuesResponse, LinkSheet, Pending, ViewsSheet,
+    creating::CreateField, plain, reaction_glyph,
 };
 use crate::{
     checkouts_and_paths::workspace_name, forge_guidance::MutationGuard, status::StatusRole,
@@ -352,7 +352,7 @@ impl ReactionsSheet {
 }
 
 /// Every reaction offered, in order.
-pub(super) const REACTIONS: [IssueReactionKind; 8] = [
+pub const REACTIONS: [IssueReactionKind; 8] = [
     IssueReactionKind::ThumbsUp,
     IssueReactionKind::ThumbsDown,
     IssueReactionKind::Laugh,
@@ -378,6 +378,11 @@ pub struct CommentSheet {
 }
 
 impl CommentSheet {
+    /// The issue it is written for.
+    pub const fn at(&self) -> &IssueAt {
+        &self.at
+    }
+
     pub const fn is_saving(&self) -> bool {
         self.saving.is_some()
     }
@@ -400,8 +405,19 @@ pub struct EditSheet {
 }
 
 impl EditSheet {
+    /// The issue it edits.
+    pub const fn at(&self) -> &IssueAt {
+        &self.at
+    }
+
     pub const fn is_saving(&self) -> bool {
         self.saving.is_some()
+    }
+
+    /// Whether letting go of what was typed was asked for once, and is asked
+    /// again.
+    pub const fn is_discarding(&self) -> bool {
+        self.discarding
     }
 
     fn is_changed(&self) -> bool {
@@ -426,6 +442,16 @@ pub struct FilterRow {
     pub label: String,
     pub value: String,
     pub focused: bool,
+}
+
+/// A Workspace the inbox may leave out.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct WorkspaceFilter {
+    pub origin: Outlook,
+    pub id: WorkspaceId,
+    /// Its name, and its Server's where that is a Remote.
+    pub label: String,
+    pub shown: bool,
 }
 
 /// What a row of the filters sheet sets.
@@ -490,6 +516,7 @@ impl IssuesBrowser {
             && let Some(detail) = self.details.get(&at).and_then(|held| held.detail())
         {
             let states = detail.states.clone();
+            self.set_aside_writing();
             self.sheet = Some(IssuesSheet::State(StateSheet {
                 cursor: states.iter().position(|state| state.current).unwrap_or(0),
                 at,
@@ -544,6 +571,7 @@ impl IssuesBrowser {
                 Some(at),
                 held,
             );
+            self.set_aside_writing();
             self.sheet = Some(IssuesSheet::Choices(sheet));
             self.read_candidates();
         }
@@ -645,10 +673,17 @@ impl IssuesBrowser {
     }
 
     pub fn open_reactions_sheet(&mut self) {
+        self.open_reactions_on(None);
+    }
+
+    /// Opens the reactions the selected issue may be given, or its comment
+    /// `comment` where one is named.
+    pub fn open_reactions_on(&mut self, comment: Option<String>) {
         if let Some(at) = self.open_to(&IssueChange::Reaction(None)) {
+            self.set_aside_writing();
             self.sheet = Some(IssuesSheet::Reactions(ReactionsSheet {
                 at,
-                comment: None,
+                comment,
                 cursor: 0,
                 saving: None,
                 failure: None,
@@ -662,20 +697,7 @@ impl IssuesBrowser {
         let Some(IssuesSheet::Reactions(sheet)) = &self.sheet else {
             return Vec::new();
         };
-        let given = self
-            .details
-            .get(&sheet.at)
-            .and_then(|held| held.detail())
-            .map(|detail| match &sheet.comment {
-                None => detail.reactions.as_slice(),
-                Some(id) => detail
-                    .comments
-                    .iter()
-                    .find(|comment| comment.id == *id)
-                    .map(|comment| comment.reactions.as_slice())
-                    .unwrap_or_default(),
-            })
-            .unwrap_or_default();
+        let given = self.reactions_of(&sheet.at, sheet.comment.as_deref());
         REACTIONS
             .into_iter()
             .enumerate()
@@ -710,6 +732,165 @@ impl IssuesBrowser {
         Some(format!("{author}: {opening}"))
     }
 
+    /// Gives `kind` to the selected issue, or to its comment `comment` where
+    /// one is named, or takes back one the viewer gave: at once, over no
+    /// sheet, why not said aloud.
+    pub fn react(&mut self, comment: Option<String>, kind: IssueReactionKind) {
+        let Some(at) = self.open_to(&IssueChange::Reaction(comment.clone())) else {
+            return;
+        };
+        if reaction_glyph(kind).is_none() {
+            return;
+        }
+        let given = self
+            .reactions_of(&at, comment.as_deref())
+            .iter()
+            .any(|group| group.kind == kind && group.viewer_reacted);
+        let asked = self.change(
+            &at,
+            IssueChange::Reaction(comment.clone()),
+            IssuesRequest::React(IssueReactionRequest {
+                issue: at.issue.clone(),
+                comment_id: comment,
+                reaction: kind,
+                add: !given,
+            }),
+        );
+        if let Err(why) = asked {
+            self.say(why, StatusRole::Warning);
+        }
+    }
+
+    /// The reactions given to `at`, or to its comment `comment`.
+    fn reactions_of(
+        &self,
+        at: &IssueAt,
+        comment: Option<&str>,
+    ) -> &[shaman_protocol::IssueReactionGroup] {
+        self.details
+            .get(at)
+            .and_then(|held| held.detail())
+            .map(|detail| match comment {
+                None => detail.reactions.as_slice(),
+                Some(id) => detail
+                    .comments
+                    .iter()
+                    .find(|comment| comment.id == id)
+                    .map(|comment| comment.reactions.as_slice())
+                    .unwrap_or_default(),
+            })
+            .unwrap_or_default()
+    }
+
+    /// Keeps what a comment or an edit holds as another sheet opens over it,
+    /// or as another issue is turned to: one sent goes on, and one not is
+    /// opened again as it was when its writer comes back to it.
+    pub fn set_aside_writing(&mut self) {
+        let Some(sheet) = self
+            .sheet
+            .take_if(|sheet| matches!(sheet, IssuesSheet::Comment(_) | IssuesSheet::Edit(_)))
+        else {
+            return;
+        };
+        if let Some(id) = sheet.sends() {
+            self.sent.insert(id, sheet);
+            return;
+        }
+        let written = match &sheet {
+            IssuesSheet::Comment(sheet) => !sheet.draft.trim().is_empty(),
+            IssuesSheet::Edit(sheet) => sheet.is_changed(),
+            _ => false,
+        };
+        if written {
+            let mut sheet = sheet;
+            match &mut sheet {
+                IssuesSheet::Comment(sheet) => sheet.disarm(),
+                IssuesSheet::Edit(sheet) => sheet.disarm(),
+                _ => {}
+            }
+            self.given_back.retain(|held| !held.is_for_the_same(&sheet));
+            self.given_back.push(sheet);
+        }
+    }
+
+    /// Has a comment or an edit of an issue no longer the one shown set
+    /// aside, as [`Self::set_aside_writing`] does.
+    pub fn settle_writing(&mut self) {
+        let selected = self.selected();
+        if self
+            .sheet
+            .as_ref()
+            .and_then(IssuesSheet::at)
+            .is_some_and(|at| Some(at) != selected.as_ref())
+        {
+            self.set_aside_writing();
+        }
+    }
+
+    /// Every sheet writing of the selected issue, as it stands: open, set
+    /// aside, or on its way.
+    fn writing(&self) -> impl Iterator<Item = &IssuesSheet> {
+        let selected = self.selected();
+        self.sheet
+            .iter()
+            .chain(&self.given_back)
+            .chain(self.sent.values())
+            .filter(move |sheet| sheet.at().is_some() && sheet.at() == selected.as_ref())
+    }
+
+    /// The comment written for the selected issue, wherever it is held: a
+    /// Client drawing its field beneath the thread shows it there whether or
+    /// not it holds the keys.
+    pub fn comment_written(&self) -> Option<&CommentSheet> {
+        self.writing().find_map(|sheet| match sheet {
+            IssuesSheet::Comment(sheet) => Some(sheet),
+            _ => None,
+        })
+    }
+
+    /// The edit made of the selected issue, as [`Self::comment_written`] has
+    /// its comment.
+    pub fn edit_written(&self) -> Option<&EditSheet> {
+        self.writing().find_map(|sheet| match sheet {
+            IssuesSheet::Edit(sheet) => Some(sheet),
+            _ => None,
+        })
+    }
+
+    /// Lets go of the selected issue's edit, as its writer says to: one on
+    /// its way goes on.
+    pub fn discard_edit(&mut self) {
+        let Some(at) = self.selected() else {
+            return;
+        };
+        let dropped = |sheet: &IssuesSheet| {
+            sheet.sends().is_none()
+                && matches!(sheet, IssuesSheet::Edit(_))
+                && sheet.at() == Some(&at)
+        };
+        self.sheet.take_if(|sheet| dropped(sheet));
+        self.given_back.retain(|sheet| !dropped(sheet));
+    }
+
+    /// Types `text` into `field` of the open sheet, focus moving to it: what
+    /// a Client showing every field of a sheet at once does.
+    pub fn type_into(&mut self, field: TextField, text: String) {
+        match (&mut self.sheet, field) {
+            (Some(IssuesSheet::Edit(sheet)), TextField::EditTitle) => sheet.on_body = false,
+            (Some(IssuesSheet::Edit(sheet)), TextField::EditBody) => sheet.on_body = true,
+            (Some(IssuesSheet::Create(sheet)), TextField::CreateTitle) => {
+                sheet.field = CreateField::Title;
+            }
+            (Some(IssuesSheet::Create(sheet)), TextField::CreateBody) => {
+                sheet.field = CreateField::Body;
+            }
+            _ => {}
+        }
+        if self.text_field().is_some_and(|(takes, _)| takes == field) {
+            self.set_text(text);
+        }
+    }
+
     /// Opens again a sheet given back that `is` picks out, answering whether
     /// there was one.
     pub(super) fn open_given_back(&mut self, is: impl Fn(&IssuesSheet) -> bool) -> bool {
@@ -722,6 +903,7 @@ impl IssuesBrowser {
 
     pub fn open_comment_sheet(&mut self) {
         if let Some(at) = self.open_to(&IssueChange::Comment) {
+            self.set_aside_writing();
             if self.open_given_back(
                 |sheet| matches!(sheet, IssuesSheet::Comment(sheet) if sheet.at == at),
             ) {
@@ -753,7 +935,11 @@ impl IssuesBrowser {
     }
 
     pub fn open_edit_sheet(&mut self) {
-        if let Some(at) = self.open_to(&IssueChange::Edit)
+        let at = self.open_to(&IssueChange::Edit);
+        if at.is_some() {
+            self.set_aside_writing();
+        }
+        if let Some(at) = at
             && !self.open_given_back(
                 |sheet| matches!(sheet, IssuesSheet::Edit(sheet) if sheet.at == at),
             )
@@ -788,6 +974,7 @@ impl IssuesBrowser {
     pub fn open_filters_sheet(&mut self) {
         self.opening = None;
         self.notice = None;
+        self.set_aside_writing();
         self.sheet = Some(IssuesSheet::Filters(FiltersSheet {
             draft: self.filter.clone(),
             scope: self.scope.clone(),
@@ -842,34 +1029,13 @@ impl IssuesBrowser {
                 draft.sort_label().to_owned(),
             ),
         ];
-        for (origin, server) in &self.servers {
-            let mut listed = BTreeSet::new();
-            for entry in server.scopes.iter().flat_map(|scopes| &scopes.scopes) {
-                let Some(workspace) = server
-                    .workspace(&entry.workspace_id)
-                    .filter(|workspace| listed.insert(workspace.id.clone()))
-                else {
-                    continue;
-                };
-                let name = workspace_name(&workspace.path);
-                rows.push((
-                    FilterKind::Workspace(origin.clone(), workspace.id.clone()),
-                    match origin.remote_name() {
-                        Some(remote) => format!("{name} on {remote}"),
-                        None => name,
-                    },
-                    if draft
-                        .hide_workspaces
-                        .contains(&(origin.clone(), workspace.id.clone()))
-                    {
-                        "Hidden"
-                    } else {
-                        "Shown"
-                    }
-                    .to_owned(),
-                ));
-            }
-        }
+        rows.extend(self.workspaces_under(draft).into_iter().map(|workspace| {
+            (
+                FilterKind::Workspace(workspace.origin, workspace.id),
+                workspace.label,
+                if workspace.shown { "Shown" } else { "Hidden" }.to_owned(),
+            )
+        }));
         let focused = sheet.cursor.min(rows.len() - 1);
         rows.into_iter()
             .enumerate()
@@ -880,6 +1046,57 @@ impl IssuesBrowser {
                 value,
             })
             .collect()
+    }
+
+    /// Every Workspace of every Server with an Issue Scope, and whether the
+    /// inbox shows its issues.
+    pub fn workspace_filters(&self) -> Vec<WorkspaceFilter> {
+        self.workspaces_under(&self.filter)
+    }
+
+    fn workspaces_under(&self, filter: &InboxFilter) -> Vec<WorkspaceFilter> {
+        let mut rows = Vec::new();
+        for (origin, server) in &self.servers {
+            let mut listed = BTreeSet::new();
+            for entry in server.scopes.iter().flat_map(|scopes| &scopes.scopes) {
+                let Some(workspace) = server
+                    .workspace(&entry.workspace_id)
+                    .filter(|workspace| listed.insert(workspace.id.clone()))
+                else {
+                    continue;
+                };
+                let name = workspace_name(&workspace.path);
+                rows.push(WorkspaceFilter {
+                    label: match origin.remote_name() {
+                        Some(remote) => format!("{name} on {remote}"),
+                        None => name,
+                    },
+                    shown: !filter
+                        .hide_workspaces
+                        .contains(&(origin.clone(), workspace.id.clone())),
+                    origin: origin.clone(),
+                    id: workspace.id.clone(),
+                });
+            }
+        }
+        rows
+    }
+
+    /// Sets one filter outright, and shows what the inbox then holds.
+    pub fn choose_filter(&mut self, choice: FilterChoice) {
+        let mut filter = self.filter.clone();
+        filter.choose(choice);
+        self.notice = None;
+        self.set_filter(filter);
+    }
+
+    /// Takes every filter off what the inbox shows, the words searched for
+    /// and the Servers read standing.
+    pub fn reset_filters(&mut self) {
+        let mut filter = InboxFilter::default();
+        filter.wire.text.clone_from(&self.filter.wire.text);
+        self.notice = None;
+        self.set_filter(filter);
     }
 
     /// Sets the filter focused to its next value.

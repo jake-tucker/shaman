@@ -78,6 +78,17 @@ impl ServerIssues {
         }
     }
 
+    /// Lets go of what was being read, every answer to it lost: it is read
+    /// again when next asked for.
+    pub(super) fn forget_owed(&mut self) {
+        self.listing.reading = None;
+        self.listing.reading_more = None;
+        self.listing.request = None;
+        if matches!(self.speaks, Speaks::Asking(_)) {
+            self.speaks = Speaks::Unknown;
+        }
+    }
+
     /// Shows `summary` where `at` is listed.
     pub(super) fn show(&mut self, at: &IssueAt, summary: &IssueSummary) {
         for entry in &mut self.listing.entries {

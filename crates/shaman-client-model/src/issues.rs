@@ -70,7 +70,9 @@ pub use asks::{
 pub use creating::{
     ActiveSession, CreateField, CreateSheet, CreateStep, CreateTarget, TemplateRow,
 };
-pub use filter::{InboxFilter, Involvement, OriginScope, Preset, ViewId, ViewReading};
+pub use filter::{
+    FilterChoice, InboxFilter, Involvement, OriginScope, Preset, ViewId, ViewReading,
+};
 pub use inbox::{InboxRow, InboxStanding, IssuesBanner};
 pub use linking::{LinkRow, LinkSheet, LinkedSessionReading};
 pub use reader::{
@@ -79,7 +81,7 @@ pub use reader::{
 };
 pub use sheets::{
     ChoiceRow, ChoicesSheet, CommentSheet, EditSheet, FilterKind, FilterRow, FiltersSheet,
-    IssuesSheet, PickerKind, ReactionsSheet, StateSheet, TextField,
+    IssuesSheet, PickerKind, REACTIONS, ReactionsSheet, StateSheet, TextField, WorkspaceFilter,
 };
 pub use views::{Naming, ViewRow, ViewsSheet};
 
@@ -94,6 +96,8 @@ pub const THIS_MACHINE: &str = "This machine";
 pub const READING: &str = "Reading…";
 /// What an issue read in the inbox and not yet whole says meanwhile.
 pub const READING_ISSUE: &str = "Reading this issue…";
+/// What an ask comes to whose answer can no longer come.
+const RUN_ENDED: &str = "the connection to the server was lost";
 /// The act beginning a Session from an issue.
 pub const START_A_SESSION: &str = "Start a session";
 /// The act opening the Sessions an issue may be linked to.
@@ -314,6 +318,12 @@ impl IssuesBrowser {
         self.focus = IssuesFocus::Inbox;
         self.drilled = false;
         self.notice = None;
+        self.reread();
+    }
+
+    /// Reads everything shown and the Saved Views afresh, the reader left
+    /// where they stand, as a run begun in an ended one's place does.
+    pub fn reread(&mut self) {
         self.read_views();
         self.refresh();
     }
@@ -563,6 +573,11 @@ impl IssuesBrowser {
 
     /// Takes in what a Server answered.
     pub fn take_answer(&mut self, answer: IssuesAnswer) {
+        self.settle_answer(answer);
+        self.read_what_is_shown();
+    }
+
+    fn settle_answer(&mut self, answer: IssuesAnswer) {
         let IssuesAnswer { id, result } = answer;
         let Some(pending) = self.pending.remove(&id) else {
             return;
@@ -586,7 +601,31 @@ impl IssuesBrowser {
             Pending::Views => self.take_views(id, result),
             Pending::View => self.take_view(id, result),
         }
-        self.read_what_is_shown();
+    }
+
+    /// The run carrying out what was asked ended, and with it every answer
+    /// still owed. Each ask fails as one its Server never answered, so a
+    /// change under way is let go of and what was typed for it given back;
+    /// what was read stays, to be read again as [`Self::refresh`] has it.
+    pub fn note_run_ended(&mut self) {
+        self.asks.clear();
+        for id in self.pending.keys().copied().collect::<Vec<_>>() {
+            self.settle_answer(IssuesAnswer {
+                id,
+                result: Err(IssueFailure::new(None, RUN_ENDED)),
+            });
+        }
+        // Settling one may have asked for another, which nobody carries out.
+        self.asks.clear();
+        self.pending.clear();
+        self.opening = None;
+        for server in self.servers.values_mut() {
+            server.forget_owed();
+        }
+        for held in self.details.values_mut() {
+            held.forget_owed();
+        }
+        self.views.forget_owed();
     }
 
     /// Takes `detail` as what a change answered of `at`: the truth over any

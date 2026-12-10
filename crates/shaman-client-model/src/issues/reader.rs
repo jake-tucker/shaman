@@ -72,6 +72,17 @@ impl HeldIssue {
         }
     }
 
+    /// Lets go of what was being read, every answer to it lost, to be read
+    /// again when next shown.
+    pub(super) fn forget_owed(&mut self) {
+        self.reading = None;
+        self.older = None;
+        for linked in self.linked.values_mut() {
+            linked.forget_owed();
+        }
+        self.make_stale();
+    }
+
     /// Holds `detail`, newly read, keeping the older comments already read
     /// ahead of its own.
     fn hold(&mut self, mut detail: IssueDetail, now: u64) {
