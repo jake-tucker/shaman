@@ -72,6 +72,7 @@ pub(crate) fn listed(session: &Session, title: &str) -> SessionListItem {
 pub(crate) fn listed_at(session: &Session, title: &str, now: SessionTimestamp) -> SessionListItem {
     SessionListItem::Readable(Box::new(SessionSummary {
         linked_issues: Vec::new(),
+        linked_pull_requests: Vec::new(),
         checkout_state: None,
         session: session.clone(),
         title: title.to_owned(),
@@ -178,6 +179,7 @@ pub(crate) fn unreadable(session: &Session, title: &str, now: SessionTimestamp) 
 pub(crate) fn snapshot(session: &Session, title: &str) -> SessionSnapshot {
     SessionSnapshot {
         linked_issues: Vec::new(),
+        linked_pull_requests: Vec::new(),
         title: title.to_owned(),
         title_pending: false,
         icon: None,

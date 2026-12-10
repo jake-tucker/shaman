@@ -20,7 +20,7 @@ pub(crate) use directory_listing::{
 pub use git::GitSourceControl;
 pub(crate) use preparation::PreparationStore;
 pub use pull_requests::{
-    CommitSummary, GitRemote, LocalWorkingTreeStatus, PullRequestCheckedOut,
+    CheckedOutPullRequest, CommitSummary, GitRemote, LocalWorkingTreeStatus, PullRequestCheckedOut,
     PullRequestCheckoutPlace, PullRequestCheckoutPlan, PullRequestCheckoutRefusal, PullRequestPush,
     pull_request_branch, remote_repository, sibling_repository_url,
 };
@@ -548,6 +548,15 @@ pub trait SourceControl: Send + Sync {
             "Pull request checkout is unsupported".to_owned(),
         ))
     }
+    /// The pull request `branch` of the Repository `directory` is in was
+    /// checked out for, where [`Self::checkout_pull_request`] checked it out.
+    async fn checked_out_pull_request(
+        &self,
+        _directory: &Path,
+        _branch: &str,
+    ) -> Result<Option<CheckedOutPullRequest>, String> {
+        Ok(None)
+    }
     /// The diff of `directory`'s Worktree — committed and not — against
     /// where its branch left `base`, cut to `max_bytes`.
     async fn diff_against(
@@ -741,16 +750,27 @@ impl SourceControlService {
     ) -> Result<LocalWorkingTreeStatus, String> {
         self.adapter.working_tree_status(directory).await
     }
+    /// The pull request `branch` was checked out for; see
+    /// [`SourceControl::checked_out_pull_request`].
+    pub(crate) async fn checked_out_pull_request(
+        &self,
+        directory: &Path,
+        branch: &str,
+    ) -> Result<Option<CheckedOutPullRequest>, String> {
+        self.adapter
+            .checked_out_pull_request(directory, branch)
+            .await
+    }
     /// Checks a pull request out as [`SourceControl::checkout_pull_request`]
-    /// does, under `repository`'s mutation guard, since it moves its refs
-    /// and Worktrees.
+    /// does. It moves the Repository's refs and Worktrees, so its caller
+    /// holds `repository`'s mutation guard, under which it also judged
+    /// whether the Worktree may be switched at all.
     pub(crate) async fn checkout_pull_request(
         &self,
         repository: &Repository,
         directory: &Path,
         plan: &PullRequestCheckoutPlan,
     ) -> Result<PullRequestCheckedOut, PullRequestCheckoutRefusal> {
-        let _guard = self.mutation_guard(&repository.id).await;
         self.adapter
             .checkout_pull_request(repository, directory, plan)
             .await

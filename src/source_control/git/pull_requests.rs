@@ -5,7 +5,7 @@
 //! caller holds.
 use super::*;
 use crate::source_control::{
-    CommitSummary, GitRemote, LocalWorkingTreeStatus, PullRequestCheckedOut,
+    CheckedOutPullRequest, CommitSummary, GitRemote, LocalWorkingTreeStatus, PullRequestCheckedOut,
     PullRequestCheckoutPlace, PullRequestCheckoutPlan, PullRequestCheckoutRefusal, PullRequestPush,
     naming, pull_request_branch,
 };
@@ -346,6 +346,61 @@ impl GitSourceControl {
             .await
     }
 
+    /// Fetches `refspec` from `remote`, asking no one anything — as a Clone
+    /// does — so a credential it cannot find fails it at once.
+    async fn fetch(&self, directory: &Path, remote: &str, refspec: &str) -> Result<(), String> {
+        let ssh = self.unasking_ssh(directory).await;
+        let output = self
+            .run(
+                directory,
+                &["fetch", "--no-tags", "--quiet", remote, refspec],
+                self.mutation_timeout,
+                None,
+                &cloning::unasking_environment(ssh.as_deref()),
+            )
+            .await
+            .map_err(String::from)?;
+        if output.status.success() {
+            return Ok(());
+        }
+        // Git may name the remote's URL, credential and all.
+        Err(String::from_utf8_lossy(&output.stderr)
+            .split_whitespace()
+            .map(|word| crate::source_control::without_credentials(word).into_owned())
+            .collect::<Vec<_>>()
+            .join(" "))
+    }
+
+    /// The pull request `branch` was checked out for, where it was.
+    pub(super) async fn pinned(
+        &self,
+        directory: &Path,
+        branch: &str,
+    ) -> Result<Option<CheckedOutPullRequest>, String> {
+        let read = |name: &str| format!("branch.{branch}.{name}");
+        let number = self
+            .text(
+                directory,
+                &["config", "--local", "--get", &read("shaman-pull-request")],
+            )
+            .await?
+            .and_then(|number| number.parse().ok());
+        let remote = self
+            .text(
+                directory,
+                &[
+                    "config",
+                    "--local",
+                    "--get",
+                    &read("shaman-pull-request-remote"),
+                ],
+            )
+            .await?;
+        Ok(number
+            .zip(remote)
+            .map(|(number, remote)| CheckedOutPullRequest { remote, number }))
+    }
+
     pub(super) async fn check_out_pull_request(
         &self,
         repository: &Repository,
@@ -353,21 +408,35 @@ impl GitSourceControl {
         plan: &PullRequestCheckoutPlan,
     ) -> Result<PullRequestCheckedOut, PullRequestCheckoutRefusal> {
         let failed = PullRequestCheckoutRefusal::Failed;
+        // Whoever opened the pull request named its branches, so neither may
+        // read as an option of a Git command it is an argument of.
+        for branch in [&plan.head_branch, &plan.base_branch] {
+            let sound = !branch.starts_with('-')
+                && self
+                    .command(
+                        directory,
+                        &["check-ref-format", &format!("refs/heads/{branch}")],
+                    )
+                    .await
+                    .map_err(failed)?
+                    .status
+                    .success();
+            if !sound {
+                return Err(failed(format!(
+                    "The pull request's branch {branch:?} is none Git can check out"
+                )));
+            }
+        }
         if let PullRequestCheckoutPlace::Local { root } = &plan.place
             && self.has_tracked_changes(root).await.map_err(failed)?
         {
             return Err(PullRequestCheckoutRefusal::TrackedChanges);
         }
         let fetched = fetched_ref(plan.number);
-        self.mutate(
+        self.fetch(
             directory,
-            &[
-                "fetch",
-                "--no-tags",
-                "--quiet",
-                &plan.base_remote,
-                &format!("+refs/pull/{}/head:{fetched}", plan.number),
-            ],
+            &plan.base_remote,
+            &format!("+refs/pull/{}/head:{fetched}", plan.number),
         )
         .await
         .map_err(|why| failed(format!("Git could not fetch the pull request: {why}")))?;
@@ -379,34 +448,24 @@ impl GitSourceControl {
         if let PullRequestPush::Remote { remote } = &plan.push {
             // Its head branch, tracked as its own, where it still stands.
             let _ = self
-                .mutate(
+                .fetch(
                     directory,
-                    &[
-                        "fetch",
-                        "--no-tags",
-                        "--quiet",
-                        remote,
-                        &format!(
-                            "+refs/heads/{0}:refs/remotes/{remote}/{0}",
-                            plan.head_branch
-                        ),
-                    ],
+                    remote,
+                    &format!(
+                        "+refs/heads/{0}:refs/remotes/{remote}/{0}",
+                        plan.head_branch
+                    ),
                 )
                 .await;
         }
         let existing = self.branch_names(directory).await.map_err(failed)?;
         let owned = self
-            .text(
-                directory,
-                &[
-                    "config",
-                    "--local",
-                    &format!("branch.{}.shaman-pull-request", plan.head_branch),
-                ],
-            )
+            .pinned(directory, &plan.head_branch)
             .await
             .map_err(failed)?
-            .is_some_and(|number| number == plan.number.to_string());
+            .is_some_and(|pinned| {
+                pinned.number == plan.number && pinned.remote == plan.base_remote
+            });
         let branch = pull_request_branch(
             plan.number,
             &plan.head_branch,
@@ -414,7 +473,7 @@ impl GitSourceControl {
             &existing,
             |_| owned,
         );
-        let exists = existing.iter().any(|name| *name == branch);
+        let exists = existing.contains(&branch);
         let checked_out = match &plan.place {
             PullRequestCheckoutPlace::Local { root } => {
                 self.switch_locally(root, &branch, &head, exists).await?
@@ -612,6 +671,12 @@ impl GitSourceControl {
             directory,
             &key("shaman-pull-request"),
             &plan.number.to_string(),
+        )
+        .await?;
+        self.configure(
+            directory,
+            &key("shaman-pull-request-remote"),
+            &plan.base_remote,
         )
         .await?;
         self.configure(directory, &key("shaman-base-branch"), &plan.base_branch)

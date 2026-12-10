@@ -923,6 +923,14 @@ impl SourceControl for GitSourceControl {
             .await
     }
 
+    async fn checked_out_pull_request(
+        &self,
+        directory: &Path,
+        branch: &str,
+    ) -> Result<Option<super::CheckedOutPullRequest>, String> {
+        self.pinned(directory, branch).await
+    }
+
     async fn diff_against(
         &self,
         directory: &Path,

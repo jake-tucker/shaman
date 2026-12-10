@@ -110,6 +110,15 @@ pub struct PullRequestCheckedOut {
     pub reused_worktree: bool,
 }
 
+/// The pull request a local branch was checked out for: the remote naming
+/// its base repository, and its number there. A fork's branch is found by
+/// nothing else, since neither its name here nor `origin` says whose it is.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct CheckedOutPullRequest {
+    pub remote: String,
+    pub number: u64,
+}
+
 /// Why a pull request was not checked out.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum PullRequestCheckoutRefusal {

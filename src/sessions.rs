@@ -316,10 +316,11 @@ struct SessionStoreState {
     /// is for, whose Agent the orchestrator then delivers it to (see
     /// [`SessionStore::announce_held_reports_to`]).
     report_notices: Option<mpsc::UnboundedSender<SessionId>>,
-    /// Where the store tells of every Worktree whose reading moved, once a
-    /// listener asked to hear of it: what keeps a branch's pull request read
-    /// again as its ref moves (see [`SessionStore::hear_checkout_moves`]).
-    checkout_moves: Option<mpsc::UnboundedSender<crate::protocol::CheckoutSummary>>,
+    /// Where the store tells of every Worktree whose branch may have moved,
+    /// once a listener asked to hear of it: what keeps a branch's pull
+    /// request read again as its ref moves (see
+    /// [`SessionStore::hear_checkout_moves`]).
+    checkout_moves: Option<mpsc::UnboundedSender<crate::protocol::CheckoutAssociation>>,
     /// Where the store finds the prices a Lapse Penalty is forecast at, once
     /// Provider orchestration has said it answers them (see
     /// [`SessionStore::forecast_lapse_penalties_through`]).
@@ -1346,12 +1347,27 @@ impl SessionStoreState {
         if moved {
             self.registry_changed();
         }
-        if let SessionCatalogChange::CheckoutStateChanged {
-            checkout_state: Some(reading),
-            ..
-        } = &change
-            && let Some(moves) = &self.checkout_moves
-            && moves.send(reading.clone()).is_err()
+        // A Worktree's reading moved, or a Turn that may have moved its
+        // branch settled: observation may not have read it since, and reads
+        // nothing at all while no client is there.
+        let maybe_moved = match &change {
+            SessionCatalogChange::CheckoutStateChanged {
+                checkout_state: Some(reading),
+                ..
+            } => Some(reading.association.clone()),
+            SessionCatalogChange::StandingInputsChanged { session_id, inputs }
+                if inputs
+                    .latest_turn
+                    .is_some_and(|turn| turn.status.is_terminal()) =>
+            {
+                self.sessions
+                    .get(session_id)
+                    .and_then(|record| record.summary.session.checkout.clone())
+            }
+            _ => None,
+        };
+        if let (Some(checkout), Some(moves)) = (maybe_moved, &self.checkout_moves)
+            && moves.send(checkout).is_err()
         {
             self.checkout_moves = None;
         }

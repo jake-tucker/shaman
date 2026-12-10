@@ -240,7 +240,15 @@ impl Served {
         repositories: &Repositories,
         clock: ServerClock,
     ) -> (Self, ControlledProvider) {
-        let access: ForgeAccess = access_to(fake, &[("GH_TOKEN", "ghp_pullrequests0123456789")]);
+        let access = access_to(fake, &[("GH_TOKEN", "ghp_pullrequests0123456789")]);
+        Self::reaching(access, repositories, clock).await
+    }
+
+    async fn reaching(
+        access: ForgeAccess,
+        repositories: &Repositories,
+        clock: ServerClock,
+    ) -> (Self, ControlledProvider) {
         let state = tempfile::tempdir().unwrap();
         let config_root = tempfile::tempdir().unwrap();
         let config = ServerConfig::new(state.path(), "pull-requests".to_owned())
@@ -248,6 +256,7 @@ impl Served {
             .with_config_dir(config_root.path());
         let timings = ServerTimings {
             shutdown_grace: Duration::from_millis(5),
+            pull_request_context_timeout: Duration::from_secs(1),
             clock,
             ..ServerTimings::default()
         }
@@ -384,7 +393,7 @@ async fn a_branch_s_pull_request_is_kept_as_long_as_its_state_says_and_announced
     });
     let (clock, hand) = ServerClock::manual();
     let (served, _provider) = Served::start(&fake, &repositories, clock).await;
-    let mut catalog = open_catalog_stream(&served.server.descriptor()).await;
+    let mut catalog = open_catalog_stream(served.server.descriptor()).await;
     let directory = main.to_string_lossy().into_owned();
     let ask = |refresh: bool| json!({"directory": directory, "refresh": refresh});
     let reads = || fake.graphql_requests().len();
@@ -633,6 +642,31 @@ async fn a_session_begun_on_a_checked_out_pull_request_is_told_of_it_once() {
     let error: SessionError = refused.json().await.unwrap();
     assert_eq!(error.code, SessionErrorCode::WorkingSession);
 
+    // The Turn commits and ends: the branch of a Worktree someone looked at
+    // is read again then, though no client's catalog is open to observe it.
+    let _: WorkingTreeStatus = served
+        .answer("/v1/git/working-tree-status", json!({"directory": root}))
+        .await;
+    let branch_reads = || {
+        fake.graphql_requests()
+            .iter()
+            .filter(|request| request.query.contains("headRefName:"))
+            .count()
+    };
+    assert_eq!(branch_reads(), 0);
+    std::fs::write(root.join("more.txt"), "more\n").unwrap();
+    repositories.git(&root, &["add", "more.txt"]);
+    repositories.git(&root, &["commit", "--quiet", "-m", "more"]);
+    turn.succeed();
+    session.emit(shaman::provider::ProviderEvent::TurnCompleted);
+    timeout(PROGRESS_DEADLINE, async {
+        while branch_reads() == 0 {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    })
+    .await
+    .expect("the branch is read again as the Turn ends");
+
     // The Session links it, and lists it as linked.
     let linked: shaman::protocol::PullRequestLinkedSessionsAnswer = served
         .answer(
@@ -641,5 +675,123 @@ async fn a_session_begun_on_a_checked_out_pull_request_is_told_of_it_once() {
         )
         .await;
     assert_eq!(linked.pull_requests[0].session_ids, [snapshot.session.id]);
+    served.server.shutdown().await.unwrap();
+}
+
+#[tokio::test]
+async fn a_fork_s_branch_keeps_the_pull_request_it_was_checked_out_for() {
+    let fake = FakeGithub::start(Flavor::DotCom).await;
+    let repositories = Repositories::new();
+    let head = repositories.head.clone();
+    let title = Arc::new(Mutex::new("Fix it"));
+    let answering = Arc::clone(&title);
+    fake.on_graphql_field("repository", move |field, variables| {
+        let (repository, number, _) = asked(field, variables);
+        if let (Some(7), "acme/widget") = (number, repository.as_str()) {
+            let mut fork = pull_request("acme/widget", 7, "OPEN", &head, "forker");
+            fork["isCrossRepository"] = json!(true);
+            fork["maintainerCanModify"] = json!(true);
+            fork["title"] = json!(*answering.lock().unwrap());
+            json!({"pullRequest": fork})
+        } else {
+            json!({"pullRequest": null, "pullRequests": {"nodes": []}})
+        }
+    });
+    let (clock, hand) = ServerClock::manual();
+    let (served, _provider) = Served::start(&fake, &repositories, clock).await;
+    let checkout: PullRequestCheckout = served
+        .answer(
+            "/v1/git/checkout-pr",
+            json!({"directory": repositories.main, "reference": "7", "mode": "worktree"}),
+        )
+        .await;
+    assert!(checkout.pushable);
+    assert_eq!(
+        repositories.git(
+            &repositories.main,
+            &["config", "--local", "branch.fix.pushRemote"]
+        ),
+        "https://github.com/forker/widget.git"
+    );
+    // Neither its name nor `origin` says whose it is, and it is still found
+    // once it falls due.
+    *title.lock().unwrap() = "Fix it well";
+    hand.advance(Duration::from_secs(60));
+    let status: BranchPullRequestStatus = served
+        .answer(
+            "/v1/git/branch-pr-status",
+            json!({"directory": checkout.execution_directory.path, "refresh": true}),
+        )
+        .await;
+    let found = status
+        .pull_request
+        .expect("the branch keeps its pull request");
+    assert_eq!(found.pull_request.number, 7);
+    assert_eq!(found.snapshot.title, "Fix it well");
+    served.server.shutdown().await.unwrap();
+}
+
+#[tokio::test]
+async fn a_session_begins_on_what_its_link_says_where_the_host_is_silent() {
+    // Accepts every connection, and answers none.
+    let silent = tokio::net::TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, 0))
+        .await
+        .unwrap();
+    let origin = format!("http://{}", silent.local_addr().unwrap());
+    let repositories = Repositories::new();
+    let access = ForgeAccess::default()
+        .for_loopback_fixtures()
+        .with_origin("api.github.com", &origin)
+        .with_environment([("GH_TOKEN", "ghp_pullrequests0123456789")])
+        .with_gh_program(super::fixture::missing_gh())
+        .with_timings(shaman::forge::ForgeTimings {
+            request_timeout: PROGRESS_DEADLINE,
+            ..super::fixture::quick()
+        });
+    let (served, mut provider) =
+        Served::reaching(access, &repositories, ServerClock::default()).await;
+    let begun: SessionSnapshot = timeout(
+        PROGRESS_DEADLINE / 2,
+        served.answer(
+            "/v1/sessions",
+            json!({
+                "agent_selection": null,
+                "execution_directory": {"path": repositories.main},
+                "prompt": {"id": PromptId::new(), "text": "Go", "skill_invocations": []},
+                "linked_pull_requests": [{
+                    "pull_request": {
+                        "forge": "github", "host": "github.com",
+                        "repository": "acme/widget", "number": 7
+                    },
+                    "source": "checkout",
+                    "linked_at": 1,
+                    "snapshot": {
+                        "state": "open", "title": "As linked", "head_branch": "fix",
+                        "base_branch": "main", "checks_state": "pending",
+                        "review_decision": "none", "mergeability": "mergeable",
+                        "updated_at": 1, "synced_at": 1
+                    }
+                }]
+            }),
+        ),
+    )
+    .await
+    .expect("the Session begins without its host");
+    assert_eq!(begun.linked_pull_requests.len(), 1);
+    let mut session = timeout(PROGRESS_DEADLINE, provider.next_start())
+        .await
+        .unwrap()
+        .succeed(AgentIdentity {
+            agent: AgentId::new("pull-requests"),
+            selection: AgentSelection {
+                provider: ProviderId::new("controlled"),
+                model: ModelId::new("test"),
+                options: vec![],
+            },
+        });
+    let turn = timeout(PROGRESS_DEADLINE, session.next_turn())
+        .await
+        .unwrap();
+    assert!(turn.reports()[0].to_string().contains("As linked"));
     served.server.shutdown().await.unwrap();
 }
