@@ -5,6 +5,8 @@
 //! its images are proxied, and what of it crosses a Pairing.
 
 mod batching;
+mod broker;
+mod broker_remotes;
 mod conditional;
 mod credentials;
 pub(crate) mod fixture;
