@@ -26,6 +26,8 @@ use super::{
     pointer_targets::PointerTargets,
     state::{Application, ApplicationTransition, CommandId},
 };
+use zeroize::Zeroizing;
+
 use crate::protocol::SessionTimestamp;
 
 /// What the row a new SSH alias is added at reads.
@@ -56,7 +58,7 @@ pub enum IntegrationsInputCommand {
     Toggle,
     /// Re-checks the focused host.
     Recheck,
-    Insert(String),
+    Insert(TypedText),
     DeleteBackward,
     /// Moves the subview's focus to its next field.
     SheetFocusNext,
@@ -92,7 +94,7 @@ pub(super) fn command_for_integrations_event(
         }
         InputEvent::Paste(text) if level == IntegrationsLevel::Sheet => {
             return Some(CommandId::Integrations(IntegrationsInputCommand::Insert(
-                text,
+                TypedText::new(text),
             )));
         }
         InputEvent::Key(key) if key.kind == KeyEventKind::Press => key,
@@ -123,7 +125,9 @@ fn command_for_key(key: KeyEvent, level: IntegrationsLevel) -> Option<Keyed> {
             (KeyCode::Tab | KeyCode::BackTab | KeyCode::Up | KeyCode::Down, _) => {
                 Command::SheetFocusNext
             }
-            (KeyCode::Char(character), _) if plain => Command::Insert(character.to_string()),
+            (KeyCode::Char(character), _) if plain => {
+                Command::Insert(TypedText::new(character.to_string()))
+            }
             _ => return None,
         },
         IntegrationsLevel::Host | IntegrationsLevel::Hosts => {
@@ -157,16 +161,37 @@ fn command_for_key(key: KeyEvent, level: IntegrationsLevel) -> Option<Keyed> {
     Some(Keyed::Integrations(command))
 }
 
-/// Whether the tab, shown, counts down to a moment yet to come, so the
-/// run loop's tick keeps telling the model the time.
-pub(super) fn counts_down(state: &super::state::TuiState) -> bool {
-    state.settings_panel.shows_integrations() && state.model.integrations().counts_down()
+/// The next moment the countdown the last frame drew on the tab reads
+/// differently, and how long until then on the Session clock: none where the
+/// frame drew none, so a countdown nobody can see wakes nothing.
+pub(super) fn countdown_due(
+    state: &super::state::TuiState,
+) -> Option<(SessionTimestamp, std::time::Duration)> {
+    if !state.settings_panel.shows_integrations() || !state.integrations_countdown_drawn.get() {
+        return None;
+    }
+    let changes_at = state.model.integrations().countdown_changes_at()?;
+    let ahead = changes_at
+        .0
+        .checked_sub(state.session_now().0)
+        .filter(|ahead| *ahead > 0)?;
+    Some((changes_at, std::time::Duration::from_millis(ahead)))
 }
 
-/// Tells the model the time on the tick, while the tab is shown.
-pub(super) fn tick(state: &mut super::state::TuiState) {
-    if state.settings_panel.shows_integrations() {
-        state.model.integrations_mut().tick(SessionTimestamp::now());
+/// Text the reader typed or pasted into a subview, which may be a token: its
+/// `Debug` shows none of it, and it is wiped once dropped.
+#[derive(Clone, Eq, PartialEq)]
+pub struct TypedText(Zeroizing<String>);
+
+impl TypedText {
+    pub fn new(text: impl Into<String>) -> Self {
+        Self(Zeroizing::new(text.into()))
+    }
+}
+
+impl std::fmt::Debug for TypedText {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter.write_str("TypedText(<redacted>)")
     }
 }
 
@@ -181,13 +206,24 @@ impl Application {
             self.state.integrations_shown = shown;
             let tab = self.state.model.integrations_mut();
             if shown {
-                tab.tick(SessionTimestamp::now());
                 tab.arrive();
             } else {
                 tab.leave();
             }
         }
-        self.state.model.integrations_mut().take_asks()
+        // Told the time before every frame, so a countdown is drawn as it
+        // stands whatever woke the loop.
+        let tab = self.state.model.integrations_mut();
+        if shown {
+            tab.tick(SessionTimestamp::now());
+        }
+        tab.take_asks()
+    }
+
+    /// How long until the countdown the last frame drew on Integrations next
+    /// reads differently, where it drew one.
+    pub fn integrations_wakeup(&self) -> Option<std::time::Duration> {
+        countdown_due(&self.state).map(|(_, wait)| wait)
     }
 
     /// Takes what a Forge answered into the shared state, closing the SSH
@@ -296,7 +332,7 @@ impl Application {
                     tab.recheck(&host.host);
                 }
             }
-            Command::Insert(text) => tab.insert(&text),
+            Command::Insert(TypedText(text)) => tab.insert(&text),
             Command::DeleteBackward => tab.delete_backward(),
             Command::SheetFocusNext => tab.sheet_focus_next(),
             Command::Point(IntegrationsTarget::Host(host)) => {

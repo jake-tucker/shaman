@@ -690,6 +690,9 @@ pub struct TuiState {
     /// were last drained, so arriving on the tab and leaving it are each
     /// noticed once.
     pub(super) integrations_shown: bool,
+    /// Whether the last frame drew the focused GitHub host's countdown, so
+    /// the run loop wakes when it next reads differently.
+    pub(super) integrations_countdown_drawn: Cell<bool>,
     /// What the last frame drew on the Integrations tab that a pointer may
     /// focus.
     pub(super) integrations_targets:
@@ -837,6 +840,7 @@ impl TuiState {
             update: super::update::UpdateSurface::default(),
             wsl: super::wsl::WslSurface::default(),
             integrations_shown: false,
+            integrations_countdown_drawn: Cell::new(false),
             integrations_targets: super::pointer_targets::PointerTargets::default(),
             platform: shaman_client_model::chord::Platform::current(),
             update_handoff: None,
@@ -5176,6 +5180,18 @@ impl Application {
     /// lay the line out, so a line nobody can see wakes nothing.
     pub fn composer_top_wakeup(&self) -> Option<Duration> {
         self.composer_top_due().map(|(_, wait)| wait)
+    }
+
+    /// The next moment anything a frame drew changes of its own accord, and
+    /// how long until then: the line above the composer, or a countdown on
+    /// Settings → Integrations, whichever comes first.
+    pub(super) fn presentation_change_due(
+        &self,
+    ) -> Option<(crate::protocol::SessionTimestamp, Duration)> {
+        self.composer_top_due()
+            .into_iter()
+            .chain(super::integrations::countdown_due(&self.state))
+            .min_by_key(|(moment, _)| *moment)
     }
 
     /// Whether `moment` has come on the Session clock.
@@ -14023,8 +14039,6 @@ impl Application {
                 .view()
                 .is_some_and(|dialog| dialog.deriving)
             || self.transcript_drag_scroll().is_some()
-            // And a GitHub host's rate limit counting down on Integrations.
-            || super::integrations::counts_down(&self.state)
     }
 
     /// Advances presentation animation one frame. Called from the run loop's
@@ -14038,7 +14052,6 @@ impl Application {
         }
         let moment = self.state.moment();
         self.state.apply_event(ClientEvent::Tick(moment));
-        super::integrations::tick(&mut self.state);
         self.state.spinner_frame = self.state.spinner_frame.wrapping_add(1);
     }
 }

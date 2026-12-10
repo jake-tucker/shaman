@@ -650,10 +650,11 @@ fn rows_and_items_take_the_focus_when_clicked() {
     );
 }
 
-/// A host paused for its rate limit keeps the run loop ticking while the tab
-/// shows it, so its countdown runs down; nothing else on the tab does.
+/// A host paused for its rate limit wakes the run loop only when the
+/// countdown drawn next reads differently, and only while one is drawn: the
+/// presentation tick is never armed for it.
 #[test]
-fn a_rate_limit_shown_keeps_the_tick_armed() {
+fn a_rate_limit_drawn_wakes_the_loop_when_its_countdown_changes() {
     let mut limited = signed_in("github.com", "octocat", ForgeAuthSource::GhCli);
     limited.problem = Some(ForgeErrorKind::RateLimited {
         retry_at: Some(shaman::protocol::SessionTimestamp(
@@ -662,22 +663,39 @@ fn a_rate_limit_shown_keeps_the_tick_armed() {
         secondary: false,
     });
     let mut application = integrations_showing(vec![limited], gh("2.81.0", false));
-    assert!(application.wants_spinner());
     let text = joined(&application, WIDE);
     assert!(
         text.contains("GitHub rate limit reached — resuming in 4m"),
         "{text}"
     );
+    assert!(!application.wants_spinner(), "no tick runs for a countdown");
+    let wait = application
+        .integrations_wakeup()
+        .expect("the countdown drawn wakes the loop");
+    assert!(
+        wait <= std::time::Duration::from_secs(60),
+        "it next reads differently within the minute: {wait:?}"
+    );
+
+    // A narrow panel listing the hosts draws no countdown, and so wakes
+    // nothing for one.
+    joined(&application, NARROW);
+    assert_eq!(application.integrations_wakeup(), None);
 
     press(&mut application, KeyCode::Esc);
     application.take_forge_asks();
-    assert!(
-        !application.wants_spinner(),
-        "a closed panel counts nothing down"
-    );
+    joined(&application, WIDE);
+    assert_eq!(application.integrations_wakeup(), None, "a closed panel");
+}
 
-    let quiet = integrations_showing(two_hosts(), gh("2.81.0", false));
-    assert!(!quiet.wants_spinner());
+/// What the reader types into a subview, a token above all, never shows in
+/// a command's `Debug`.
+#[test]
+fn typed_text_is_never_logged() {
+    let typed = CommandId::Integrations(shaman::tui::IntegrationsInputCommand::Insert(
+        shaman::tui::TypedText::new("ghp_typed_secret"),
+    ));
+    assert!(!format!("{typed:?}").contains("ghp_typed_secret"));
 }
 
 /// Before the Server has answered, github.com is listed but offers nothing

@@ -149,7 +149,8 @@ struct RunLoop {
     /// nothing (ADR 0075).
     caret_blink: Option<(Instant, Pin<Box<tokio::time::Sleep>>)>,
     /// The wakeup at the next moment the line above the open Session's
-    /// composer changes of its own accord, paired with that moment: once when
+    /// composer, or a countdown on Settings → Integrations, changes of its
+    /// own accord, paired with that moment. For the line: once when
     /// a countdown comes to stand, once a second while it counts, and once
     /// when what it counts to arrives; one wakeup before each countdown
     /// stands and none once the last has ended. The once-a-second wakeups
@@ -971,7 +972,7 @@ impl RunLoop {
         if self.application.has_passed_on_session_clock(armed)
             || self
                 .application
-                .composer_top_due()
+                .presentation_change_due()
                 .map(|(moment, _)| moment)
                 != Some(armed)
         {
@@ -988,7 +989,7 @@ impl RunLoop {
     /// length: any event after a resume puts it right. A Turn that moves the
     /// lapse moves the wakeup with it, so the countdown starts afresh.
     fn sync_composer_top_change(&mut self) {
-        let Some((moment, wait)) = self.application.composer_top_due() else {
+        let Some((moment, wait)) = self.application.presentation_change_due() else {
             self.composer_top_change = None;
             return;
         };

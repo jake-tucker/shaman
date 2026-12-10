@@ -49,6 +49,7 @@ pub(super) fn render_integrations_panel(
 ) {
     let tab = state.model.integrations();
     state.integrations_targets.forget();
+    state.integrations_countdown_drawn.set(false);
     if SplitBox::fits(main) {
         render_split(frame, state, tab, main, theme);
     } else {
@@ -88,6 +89,9 @@ fn render_split(
             Some(host) => {
                 let (lines, targets) = host_lines(tab, &host, width, level, theme);
                 record(state, pane_content, &targets);
+                state
+                    .integrations_countdown_drawn
+                    .set(host.problem.is_some());
                 lines
             }
             None => add_host_lines(tab, width, theme),
@@ -144,6 +148,9 @@ fn render_narrow(
             )];
             let (host_lines, targets) = host_lines(tab, &host, content_width, level, theme);
             lines.extend(host_lines);
+            state
+                .integrations_countdown_drawn
+                .set(host.problem.is_some());
             (lines, shifted(targets, 1))
         }
         _ => {
