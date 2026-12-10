@@ -87,7 +87,7 @@ pub(crate) const fn again_key(pull_request: bool) -> &'static str {
 }
 
 /// What tells one plan from another, for what is drawn of it.
-fn identity(plan: &ActionPlan) -> u64 {
+pub(crate) fn identity(plan: &ActionPlan) -> u64 {
     let mut hasher = std::hash::DefaultHasher::new();
     format!("{plan:?}").hash(&mut hasher);
     hasher.finish()
@@ -605,7 +605,7 @@ fn planned(
         facts
             .key(format!("git-plan-{:x}", identity(plan)))
             .on_intersection(
-                IntersectionSpec::new().threshold(0.999),
+                IntersectionSpec::new().thresholds(&[0.0, 0.999]),
                 move |window: &mut Window, seeing, _| {
                     window.plan_seen(&seen, seeing.intersection_ratio >= 0.999);
                 },
@@ -613,13 +613,13 @@ fn planned(
     )
 }
 
-/// Whether the window has room for a foot saying all of the plan `named`: where one that was drawn was measured to need
-/// more than there is.
-fn has_room(window: &Window, named: u64) -> bool {
+/// Whether the window has room for a foot saying all of `plan`, by what one drawn of it was measured to need: none
+/// where none has been drawn at this width yet, which has one drawn to be measured.
+pub(crate) fn has_room(window: &Window, plan: &ActionPlan) -> Option<bool> {
     let [width, height] = window.viewport;
-    window.pr.foot.is_none_or(|(of, at, needs)| {
-        of != named || at != width || needs + HEAD + LEAST_BODY + 2.0 * MARGIN <= height
-    })
+    let (of, at, needs) = window.pr.foot?;
+    (of == identity(plan) && at == width)
+        .then_some(needs + HEAD + LEAST_BODY + 2.0 * MARGIN <= height)
 }
 
 /// The foot: `plan` whole, the room kept for what an act came to, and `acts`; or, in a window with no room for the
@@ -642,9 +642,7 @@ fn foot(
         .gap(8.0)
         .border_sides([1.0, 0.0, 0.0, 0.0], kit.c.border_base);
     let named = plan.map(|plan| identity(plan));
-    if let Some(named) = named
-        && !has_room(window, named)
-    {
+    if plan.is_some_and(|plan| has_room(window, plan) == Some(false)) {
         return built
             .key("git-foot-small")
             .child(said::said(StatusRole::Warning, TOO_SMALL, kit).key(TOO_SMALL_KEY));

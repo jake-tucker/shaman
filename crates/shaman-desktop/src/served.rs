@@ -44,6 +44,7 @@ use crate::window::Window;
 
 mod access;
 mod issues;
+mod pull_requests;
 mod updates;
 
 /// The marker `src/main.rs` gives Shaman's executable, so the Server this test runs in process identifies its

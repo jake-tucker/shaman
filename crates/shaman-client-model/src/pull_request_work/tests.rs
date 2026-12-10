@@ -453,6 +453,18 @@ fn how_a_pull_request_is_watched_is_said_no_more_exactly_than_it_is_known() {
             "Not watched",
         ]
     );
+    let standing = cards
+        .iter()
+        .map(|card| card.watch.standing.as_str())
+        .collect::<Vec<_>>();
+    assert_eq!(
+        standing,
+        [
+            "Holding · 2m",
+            "Quiet · checked within the last 5m",
+            "Not watched",
+        ]
+    );
     assert!(cards[0].focused, "the one the session is told by");
     // It is drawn again only as a minute comes round, not before.
     let next = work.changes_at(Some(&links)).expect("an age moves");

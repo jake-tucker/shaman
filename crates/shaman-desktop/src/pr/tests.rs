@@ -1,1 +1,1354 @@
-//! The work on pull requests as a reader meets it in the window.
+//! The work on pull requests as a reader meets it: the window as the executable opens it, driven by what is pressed and
+//! typed, answered as [`World`] says its Servers would, and read by what it draws.
+
+use std::cell::Cell;
+use std::rc::Rc;
+
+use rune::{Key, KeyEvent, Mods, Runtime};
+use shaman_client_model::commands::SemanticCommandId;
+use shaman_client_model::pull_request_work::{
+    CONFIRMS_AFTER_MS, WorkAnswer, WorkAsk, WorkFailure, WorkRequest, WorkResponse,
+};
+use shaman_client_runtime::{Replies, RuntimeEvent, RuntimeRequest};
+use shaman_protocol::{
+    GitActionError, GitActionErrorKind, GitActionEventKind as Heard, GitActionOutcome,
+    GitActionPhase, GitCommitOutcome, GitHookStream, GitStackedAction, PullRequestCheckoutMode,
+    PullRequestChecksState, PullRequestReviewDecision, PullRequestState, PullRequestWatchUntil,
+    SessionTimestamp, SidebarRowDensity, StackedGitActionRequest,
+};
+
+use super::{actions, band, checkout, links};
+use crate::fixtures::pr::{NUMBER, World, issue_link, link, named, read, watched};
+use crate::os::Recorded;
+use crate::platform::Platform;
+use crate::run::{Ask, Desktop};
+use crate::scenes::{pose_pull_requests, pose_pull_requests_beside};
+use crate::testing::{
+    NOW, Opening, a11y_node, asked, element, find, hand, opens_at_home, press, rect, running,
+    text_of, within,
+};
+use crate::window::{SessionClock, Window};
+
+/// A window with a Session open on a branch, and whoever answers it.
+struct Desk {
+    rt: Runtime<Window>,
+    replies: Replies<Desktop>,
+    recorded: Recorded,
+    world: World,
+    clock: Rc<Cell<u64>>,
+    /// Everything asked of the work's Servers.
+    work: Vec<WorkAsk>,
+    others: Vec<RuntimeRequest>,
+}
+
+impl Desk {
+    fn open() -> Desk {
+        Desk::at(SidebarRowDensity::Detailed)
+    }
+
+    fn at(density: SidebarRowDensity) -> Desk {
+        Desk::posed(move |window| pose_pull_requests(window, density))
+    }
+
+    fn posed(pose: impl FnOnce(&mut Window) -> World + 'static) -> Desk {
+        let opened = Opening::new().open();
+        let mut rt = opened.rt;
+        let replies = running(&mut rt);
+        opens_at_home(&mut rt);
+        let clock = Rc::new(Cell::new(NOW));
+        let at = Rc::clone(&clock);
+        let world = Rc::new(Cell::new(None));
+        let posed = Rc::clone(&world);
+        rt.update(move |window, _| {
+            window.session_clock = SessionClock::at(at);
+            posed.set(Some(pose(window)));
+        });
+        let mut desk = Desk {
+            rt,
+            replies,
+            recorded: opened.recorded,
+            world: world.take().expect("it was posed"),
+            clock,
+            work: Vec::new(),
+            others: Vec::new(),
+        };
+        desk.settle();
+        desk.work.clear();
+        desk.others.clear();
+        desk
+    }
+
+    /// One whose branch has no pull request, the git actions open on all three steps and its words written.
+    fn acting() -> Desk {
+        let mut desk = Desk::open();
+        desk.world.branch = None;
+        desk.command(SemanticCommandId::GitCommitPushPullRequest);
+        assert!(desk.shows(actions::DIALOG_KEY));
+        desk
+    }
+
+    /// Has the open Session link `pull_requests`, and its issue where `issue`, as its own stream says.
+    fn links(&mut self, pull_requests: Vec<shaman_protocol::SessionPullRequestLink>, issue: bool) {
+        let issues = if issue {
+            vec![issue_link(SessionTimestamp(NOW))]
+        } else {
+            Vec::new()
+        };
+        self.rt.update(move |window, _| {
+            let snapshot = window.model.open().snapshot().expect("it is open").clone();
+            crate::fixtures::pr::open(window, snapshot, pull_requests, issues);
+        });
+        self.settle();
+    }
+
+    /// Answers what the window asks, until it asks nothing it is answered.
+    fn settle(&mut self) {
+        self.rt.frame(0.0);
+        for _ in 0..20 {
+            let asks = self.gather();
+            let mut answered = false;
+            for ask in asks {
+                if let Some(result) = self.world.answer(&ask) {
+                    self.answer(&ask, result);
+                    answered = true;
+                }
+            }
+            if !answered {
+                break;
+            }
+        }
+        for _ in 0..2 {
+            self.rt.frame(0.5);
+        }
+    }
+
+    fn gather(&mut self) -> Vec<WorkAsk> {
+        let mut asks = Vec::new();
+        for ask in asked(&mut self.replies) {
+            match ask {
+                Ask::Runtime(RuntimeRequest::Work(ask)) => asks.push(*ask),
+                Ask::Runtime(other) => self.others.push(other),
+                _ => {}
+            }
+        }
+        self.work.extend(asks.iter().cloned());
+        asks
+    }
+
+    fn answer(&mut self, ask: &WorkAsk, result: Result<WorkResponse, WorkFailure>) {
+        hand(
+            &mut self.rt,
+            RuntimeEvent::Work(Box::new(WorkAnswer { id: ask.id, result })),
+        );
+    }
+
+    /// Time goes on by `by` milliseconds.
+    fn wait(&mut self, by: u64) {
+        self.clock.set(self.clock.get() + by);
+        self.rt.frame(by.min(1_000) as f64 / 1000.0);
+        self.settle();
+    }
+
+    fn command(&mut self, id: SemanticCommandId) {
+        self.rt.update(move |window, tx| {
+            window.run_command(id, tx);
+        });
+        self.settle();
+    }
+
+    fn press(&mut self, key: &str) {
+        assert!(self.shows(key), "{key:?} is drawn to be pressed");
+        let shown = key.to_owned();
+        self.rt.update(move |_, tx| tx.scroll_into_view(shown));
+        for _ in 0..2 {
+            self.rt.frame(0.5);
+        }
+        press(&mut self.rt, key);
+        self.settle();
+    }
+
+    fn key(&mut self, key: Key) {
+        self.rt.key(KeyEvent {
+            key,
+            mods: Mods::default(),
+        });
+        self.settle();
+    }
+
+    /// The chord that carries a dialog out on this platform.
+    fn send(&mut self) {
+        let mac = Platform::current() == Platform::Mac;
+        self.rt.key(KeyEvent {
+            key: Key::Enter,
+            mods: Mods {
+                cmd: mac,
+                ctrl: !mac,
+                ..Mods::default()
+            },
+        });
+        self.settle();
+    }
+
+    fn write(&mut self, words: &str) {
+        for character in words.chars() {
+            self.rt.key(KeyEvent {
+                key: Key::Text(character.to_string()),
+                mods: Mods::default(),
+            });
+            self.rt.frame(0.0);
+        }
+        self.settle();
+    }
+
+    fn shows(&self, key: &str) -> bool {
+        find(&self.rt, key).is_some()
+    }
+
+    fn text(&self, key: &str) -> String {
+        text_of(&self.rt, key)
+    }
+
+    /// Everything said within `key`, a line apart.
+    fn said(&self, key: &str) -> String {
+        within(&self.rt, key)
+            .into_iter()
+            .filter_map(|element| element.text)
+            .collect::<Vec<_>>()
+            .join("\n")
+    }
+
+    fn label(&self, key: &str) -> String {
+        element(&self.rt, key).label.unwrap_or_default()
+    }
+
+    /// Whether what is keyed `key` cannot be pressed, as a screen reader is told.
+    fn dimmed(&self, key: &str) -> bool {
+        let tree = self.rt.accessibility_json();
+        let node = a11y_node(&tree, key).unwrap_or_else(|| panic!("no {key:?} to be told of"));
+        crate::testing::a11y_states(node).contains(&"disabled")
+    }
+
+    fn focused(&self) -> String {
+        self.rt
+            .elements()
+            .into_iter()
+            .find(|element| element.focused)
+            .map(|element| element.path)
+            .unwrap_or_default()
+    }
+
+    fn resize(&mut self, width: f32, height: f32) {
+        self.rt.set_viewport((width, height), 2.0);
+        self.settle();
+        self.settle();
+    }
+
+    /// The last ask `of` makes something of.
+    fn last<T>(&self, of: impl Fn(&WorkRequest) -> Option<T>) -> T {
+        self.work
+            .iter()
+            .rev()
+            .find_map(|ask| of(&ask.request))
+            .expect("it was asked")
+    }
+
+    /// What was asked to be begun, each in turn.
+    fn begun(&self) -> Vec<StackedGitActionRequest> {
+        self.work
+            .iter()
+            .filter_map(|ask| match &ask.request {
+                WorkRequest::BeginAction(request) => Some((**request).clone()),
+                _ => None,
+            })
+            .collect()
+    }
+
+    /// Says `heard` of the action followed, in turn after what was said of it before.
+    fn hear(&mut self, from: u64, heard: Vec<Heard>) {
+        let followed = self
+            .work
+            .iter()
+            .rev()
+            .find(|ask| matches!(ask.request, WorkRequest::FollowAction { .. }))
+            .expect("what began is followed")
+            .clone();
+        for (at, heard) in heard.into_iter().enumerate() {
+            self.answer(
+                &followed,
+                Ok(crate::fixtures::pr::event(from + at as u64, heard)),
+            );
+        }
+        self.settle();
+    }
+}
+
+fn card(number: u64, what: &str) -> String {
+    links::pull_request_key(&named(number), what)
+}
+
+fn row_of(desk: &Desk, place: usize) -> String {
+    let rows = desk
+        .rt
+        .elements()
+        .into_iter()
+        .filter_map(|element| element.key)
+        .filter(|key| key.starts_with("session-") && key.len() == "session-".len() + 36)
+        .collect::<Vec<_>>();
+    rows[place].clone()
+}
+
+// ---- The Sidebar ----
+
+#[test]
+fn a_row_of_three_lines_says_its_pull_request_its_checks_and_its_watch_beside_the_branch() {
+    let desk = Desk::open();
+    let open = row_of(&desk, 0);
+    assert_eq!(desk.text(&format!("{open}-badge-number")), "#142");
+    assert_eq!(
+        desk.label(&format!("{open}-badge-checks")),
+        "checks running"
+    );
+    assert_eq!(
+        desk.label(&format!("{open}-badge-watch")),
+        "Watching until checks, holding"
+    );
+    let (branch, badge) = (
+        rect(&desk.rt, &format!("{open}-checkout")),
+        rect(&desk.rt, &format!("{open}-badge")),
+    );
+    assert!(branch.right() <= badge.x && (branch.y - badge.y).abs() < 4.0);
+    let quiet = row_of(&desk, 1);
+    assert_eq!(
+        desk.label(&format!("{quiet}-badge-watch")),
+        "Watching until merged, quiet"
+    );
+    let closed = row_of(&desk, 3);
+    assert_eq!(desk.text(&format!("{closed}-badge-number")), "#88");
+    assert!(
+        !desk.shows(&format!("{closed}-badge-checks")),
+        "the checks of one closed matter no more"
+    );
+    assert!(!desk.shows(&format!("{}-badge", row_of(&desk, 4))));
+    let tree = desk.rt.accessibility_json();
+    let node = a11y_node(&tree, &open).expect("the row");
+    assert_eq!(
+        node["description"].as_str(),
+        Some("Pull request #142, open, checks running, watching until checks, holding")
+    );
+}
+
+#[test]
+fn a_branch_with_no_pull_request_says_how_many_commits_nobody_else_has() {
+    let mut desk = Desk::open();
+    let open = row_of(&desk, 0);
+    desk.world.tree.ahead_count = 3;
+    desk.links(Vec::new(), false);
+    desk.rt.update(|window, _| {
+        let mut items = Vec::new();
+        for listed in window
+            .model
+            .sidebar()
+            .listing()
+            .sessions_for(&shaman_protocol::Outlook::Local)
+        {
+            let mut summary = listed.readable().expect("it is readable").clone();
+            summary.linked_pull_requests.clear();
+            items.push(shaman_protocol::SessionListItem::Readable(Box::new(
+                summary,
+            )));
+        }
+        crate::fixtures::listing(window, items);
+        let place = window.model.workplace().expect("it is in a Worktree");
+        window.model.work_mut().read_tree(&place.at, place.root);
+    });
+    desk.settle();
+    assert_eq!(desk.text(&format!("{open}-badge")), "↑3");
+    assert_eq!(desk.label(&format!("{open}-badge")), "3 commits not pushed");
+}
+
+#[test]
+fn a_row_of_two_lines_says_it_with_no_box_on_the_second() {
+    let desk = Desk::at(SidebarRowDensity::Balanced);
+    let quiet = row_of(&desk, 1);
+    assert_eq!(desk.text(&format!("{quiet}-badge-number")), "#150");
+    for part in ["checks", "watch"] {
+        assert!(desk.shows(&format!("{quiet}-badge-{part}")), "{part}");
+    }
+    let badge = element(&desk.rt, &format!("{quiet}-badge"));
+    assert_eq!(badge.fill.a, 0.0, "no box");
+    let place = rect(&desk.rt, &format!("{quiet}-place"));
+    assert!((place.y - badge.rect[1]).abs() < 4.0, "on the second line");
+}
+
+#[test]
+fn a_row_of_one_line_says_the_least_of_it_and_its_card_the_rest() {
+    let mut desk = Desk::at(SidebarRowDensity::Compact);
+    let (open, quiet) = (row_of(&desk, 0), row_of(&desk, 1));
+    assert!(desk.shows(&format!("{open}-badge-watch")));
+    assert!(
+        desk.shows(&format!("{quiet}-badge-checks"))
+            && !desk.shows(&format!("{quiet}-badge-watch")),
+        "a quiet watch is the card's to say"
+    );
+    let badge = rect(&desk.rt, &format!("{open}-badge"));
+    assert!(badge.right() <= rect(&desk.rt, &format!("{open}-slot")).x);
+
+    let (x, y) = desk.rt.find(&quiet).expect("the row");
+    desk.rt.pointer_move(x, y);
+    desk.settle();
+    let said = desk.said("session-card-pull-request");
+    for words in [
+        "Draft",
+        "#150",
+        "checks passing",
+        "Measure the band in every theme",
+        "Watching · quiet (until: merged)",
+    ] {
+        assert!(said.contains(words), "{words}: {said}");
+    }
+}
+
+#[test]
+fn a_settled_row_says_the_number_alone_beside_its_age() {
+    for density in [
+        SidebarRowDensity::Detailed,
+        SidebarRowDensity::Balanced,
+        SidebarRowDensity::Compact,
+    ] {
+        let desk = Desk::at(density);
+        let settled = row_of(&desk, 5);
+        assert_eq!(desk.text(&format!("{settled}-badge-number")), "#97");
+        assert!(!desk.shows(&format!("{settled}-badge-checks")));
+        assert!(
+            rect(&desk.rt, &format!("{settled}-badge")).right()
+                <= rect(&desk.rt, &format!("{settled}-slot")).x
+        );
+    }
+}
+
+// ---- The band, and the Aside left as it is ----
+
+#[test]
+fn the_aside_holds_nothing_of_it_and_hiding_it_hides_nothing_of_it() {
+    let mut desk = Desk::open();
+    let held = |desk: &Desk| {
+        within(&desk.rt, "aside")
+            .into_iter()
+            .filter_map(|element| element.key)
+            .collect::<Vec<_>>()
+    };
+    let linking = held(&desk);
+    desk.links(Vec::new(), false);
+    assert_eq!(held(&desk), linking, "the aside is the same either way");
+    desk.links(vec![link(NUMBER, "Steady", SessionTimestamp(NOW))], false);
+    desk.press("aside-toggle");
+    for key in [band::LINKS_KEY, band::GIT_KEY] {
+        assert!(desk.shows(key), "{key}");
+    }
+    let header = rect(&desk.rt, "band-header");
+    let order = [
+        band::LINKS_KEY,
+        band::GIT_KEY,
+        crate::palette::PALETTE_BUTTON_KEY,
+        "aside-toggle",
+    ];
+    let mut before = header.right();
+    for key in order {
+        let at = rect(&desk.rt, key);
+        assert!(before <= at.x, "{key} stands after what is before it");
+        before = at.right();
+    }
+}
+
+#[test]
+fn the_band_says_what_the_session_links_only_where_it_links_anything() {
+    let mut desk = Desk::open();
+    assert_eq!(desk.text("band-links-number"), "#142");
+    assert_eq!(desk.text("band-links-until"), "checks");
+    assert_eq!(desk.text("band-links-more"), "+3");
+    assert_eq!(
+        desk.label(band::LINKS_KEY),
+        "Pull request #142, open, checks running, watching until checks, holding, and 3 more"
+    );
+    desk.links(Vec::new(), true);
+    assert_eq!(desk.text("band-links-number"), "#128");
+    assert!(!desk.shows("band-links-more"));
+    assert_eq!(desk.label(band::LINKS_KEY), "Issue #128");
+    desk.links(Vec::new(), false);
+    assert!(!desk.shows(band::LINKS_KEY));
+
+    // What links something to it is in the menu beside, and in the palette.
+    desk.press(band::GIT_MENU_KEY);
+    for id in [
+        SemanticCommandId::GitCommitPushPullRequest,
+        SemanticCommandId::GitCommitPush,
+        SemanticCommandId::GitCommit,
+        SemanticCommandId::GitPush,
+        SemanticCommandId::GitPullRequest,
+        SemanticCommandId::LinkAdd,
+        SemanticCommandId::PullRequestCheckout,
+    ] {
+        assert!(desk.shows(&band::entry_key(id)), "{id:?}");
+        assert!(
+            desk.rt
+                .state
+                .command_palette_rows()
+                .iter()
+                .any(|row| matches!(
+                    row,
+                    shaman_client_model::palette::PaletteRow::Command(command)
+                        if command.id == id && !command.is_dimmed()
+                )),
+            "{id:?} in the palette"
+        );
+    }
+    desk.press(&band::entry_key(SemanticCommandId::LinkAdd));
+    assert!(desk.shows(links::REFERENCE_KEY) && !desk.rt.state.pr.menu_open);
+    assert!(desk.focused().contains(links::REFERENCE_KEY));
+    // Asked for with no list behind it, it is stepped back to no list.
+    desk.key(Key::Escape);
+    assert!(!desk.rt.state.work_open());
+    assert!(desk.focused().contains("composer"), "{}", desk.focused());
+}
+
+#[test]
+fn the_git_button_says_what_the_branch_most_wants_and_gives_up_its_words_before_the_title_does() {
+    let mut desk = Desk::open();
+    assert_eq!(desk.text("band-git-words"), "Commit & push");
+    for (changed, ahead, open, says) in [
+        (true, 0, false, "Commit, push & PR"),
+        (false, 2, true, "Push"),
+        (false, 0, false, "Create PR"),
+        (false, 0, true, "Git actions"),
+    ] {
+        let now = SessionTimestamp(desk.world.now.0 + 1);
+        desk.world.now = now;
+        desk.world.tree.unstaged = if changed {
+            crate::fixtures::pr::changed(&["src/menu.rs"])
+        } else {
+            Vec::new()
+        };
+        desk.world.tree.untracked.clear();
+        desk.world.tree.ahead_count = ahead;
+        desk.world.branch = open.then(|| crate::fixtures::pr::snapshot("Steady", now));
+        desk.command(SemanticCommandId::GitActionsToggle);
+        desk.key(Key::Escape);
+        assert_eq!(desk.text("band-git-words"), says);
+    }
+    desk.resize(760.0, 640.0);
+    assert!(!desk.shows("band-git-words") && desk.shows(band::GIT_ACT_KEY));
+    assert_eq!(desk.label(band::GIT_ACT_KEY), "Git actions");
+    assert!(rect(&desk.rt, "band-title").w > 100.0);
+}
+
+// ---- Links and watches ----
+
+#[test]
+fn the_links_drop_beneath_the_band_and_say_which_watch_holds() {
+    let mut desk = Desk::open();
+    desk.press(band::LINKS_KEY);
+    let (pill, popover) = (
+        rect(&desk.rt, band::LINKS_KEY),
+        rect(&desk.rt, links::POPOVER_KEY),
+    );
+    assert!(popover.y >= pill.bottom() && (popover.right() - pill.right()).abs() < 1.0);
+    assert!(
+        desk.said(&card(NUMBER, "standing"))
+            .contains("Holding · 4m")
+    );
+    assert!(
+        desk.said(&card(150, "standing"))
+            .contains("Quiet · checked within the last 2m")
+    );
+    let (holding, quiet) = (
+        element(&desk.rt, &card(NUMBER, "standing")).fill,
+        element(&desk.rt, &card(150, "standing")).fill,
+    );
+    assert!(holding.a > 0.0 && quiet.a == 0.0);
+    assert!(
+        !desk.shows(&card(97, "watch-bar")),
+        "nothing is left to watch of one merged"
+    );
+    let facts = desk.said(&links::card_key(&named(150)));
+    for words in ["checks passing", "approved", "mergeable"] {
+        assert!(facts.contains(words), "{words}: {facts}");
+    }
+    // The age it says goes on, and a minute wakes the window for it.
+    desk.wait(60_000);
+    assert!(
+        desk.said(&card(NUMBER, "standing"))
+            .contains("Holding · 5m")
+    );
+    desk.key(Key::Escape);
+    assert!(!desk.shows(links::POPOVER_KEY));
+    assert!(desk.focused().contains("composer"));
+}
+
+#[test]
+fn a_watch_is_turned_stopped_and_begun_from_its_card() {
+    let mut desk = Desk::open();
+    desk.press(band::LINKS_KEY);
+    let until = |desk: &Desk| {
+        desk.last(|request| match request {
+            WorkRequest::Watch { request, .. } => {
+                Some((request.pull_request.number, request.until))
+            }
+            _ => None,
+        })
+    };
+    desk.press(&card(NUMBER, "until-checks"));
+    assert!(
+        !desk
+            .work
+            .iter()
+            .any(|ask| matches!(ask.request, WorkRequest::Watch { .. })),
+        "it is watched until that already"
+    );
+    desk.press(&card(NUMBER, "until-merged"));
+    assert_eq!(until(&desk), (NUMBER, Some(PullRequestWatchUntil::Merged)));
+    assert_eq!(
+        desk.said(links::NOTICE_KEY),
+        "Watching #142 until it's merged"
+    );
+    desk.press(&card(NUMBER, "watch"));
+    assert!(matches!(
+        desk.work.last().expect("it asked").request,
+        WorkRequest::Unwatch { .. }
+    ));
+    let mut links = desk.world.links.clone();
+    links[0].watch = None;
+    desk.links(links, false);
+    assert!(
+        desk.said(&card(NUMBER, "watch-bar"))
+            .contains("Not watched")
+    );
+    desk.press(&card(NUMBER, "watch"));
+    assert_eq!(until(&desk), (NUMBER, Some(PullRequestWatchUntil::Checks)));
+}
+
+#[test]
+fn the_checks_open_by_name_and_are_read_again_only_while_they_are_shown() {
+    let mut desk = Desk::open();
+    desk.press(band::LINKS_KEY);
+    assert!(!desk.shows(&card(NUMBER, "checks-list")));
+    desk.press(&card(NUMBER, "checks"));
+    let said = desk.said(&card(NUMBER, "checks-list"));
+    for words in ["tests (windows)", "failed", "tests (linux)", "running"] {
+        assert!(said.contains(words), "{words}: {said}");
+    }
+    let reads = |desk: &Desk| {
+        desk.work
+            .iter()
+            .filter(|ask| matches!(ask.request, WorkRequest::Checks { .. }))
+            .count()
+    };
+    assert_eq!(reads(&desk), 1);
+    desk.wait(16_000);
+    assert_eq!(reads(&desk), 2, "one of them still runs");
+    desk.key(Key::Escape);
+    desk.wait(16_000);
+    desk.wait(120_000);
+    assert_eq!(reads(&desk), 2, "nobody looks at them");
+}
+
+#[test]
+fn a_link_is_opened_let_go_of_and_an_issue_turned_to_in_the_browser() {
+    let mut desk = Desk::open();
+    desk.press(band::LINKS_KEY);
+    desk.press(&card(NUMBER, "open"));
+    assert_eq!(
+        *desk.recorded.opened.borrow(),
+        ["https://github.com/acme/widgets/pull/142"]
+    );
+    desk.press(&card(NUMBER, "unlink"));
+    assert!(matches!(
+        &desk.work.last().expect("it asked").request,
+        WorkRequest::UnlinkPullRequest { request, .. } if request.pull_request == named(NUMBER)
+    ));
+    let issue = issue_link(SessionTimestamp(NOW)).issue;
+    desk.press(&links::issue_key(&issue, "open"));
+    assert!(!desk.rt.state.work_open() && desk.rt.state.issues_open());
+    assert_eq!(
+        desk.rt
+            .state
+            .model
+            .issues()
+            .selected()
+            .map(|at| at.issue.key),
+        Some("128".to_owned())
+    );
+}
+
+#[test]
+fn a_links_address_that_is_no_web_page_is_not_opened() {
+    let mut desk = Desk::open();
+    let mut bad = link(NUMBER, "Steady", SessionTimestamp(NOW));
+    bad.url = Some("javascript:alert(1)".to_owned());
+    desk.links(vec![bad], false);
+    desk.press(band::LINKS_KEY);
+    desk.press(&card(NUMBER, "open"));
+    assert_eq!(
+        *desk.recorded.opened.borrow(),
+        ["https://github.com/acme/widgets/pull/142"],
+        "its own page stands in"
+    );
+}
+
+#[test]
+fn something_more_is_linked_by_its_number_or_its_address() {
+    let mut desk = Desk::open();
+    desk.press(band::LINKS_KEY);
+    desk.press(links::ADD_KEY);
+    assert!(!desk.shows(links::POPOVER_KEY), "one stands at a time");
+    desk.press(links::LINK_KEY);
+    assert!(
+        desk.said(links::PROBLEM_KEY)
+            .contains("Write which one to link first")
+    );
+    desk.write("#159");
+    assert!(!desk.shows(links::PROBLEM_KEY));
+    desk.key(Key::Enter);
+    assert_eq!(
+        desk.last(|request| match request {
+            WorkRequest::LinkPullRequest { request, .. } => Some(request.pull_request.number),
+            _ => None,
+        }),
+        159
+    );
+    assert!(desk.shows(links::POPOVER_KEY), "what was linked is listed");
+    assert_eq!(desk.said(links::NOTICE_KEY), "Linked to this session");
+    desk.press(links::ADD_KEY);
+    desk.write("https://github.com/acme/widgets/issues/9");
+    let tree = desk.rt.accessibility_json();
+    let chosen = a11y_node(
+        &tree,
+        links::kind_key(shaman_client_model::pull_request_work::LinkKind::Issue),
+    )
+    .expect("the choice");
+    assert!(
+        crate::testing::a11y_states(chosen).contains(&"checked"),
+        "an address says itself which kind it is of: {chosen}"
+    );
+    desk.key(Key::Escape);
+    assert!(desk.shows(links::POPOVER_KEY), "stepped back to the list");
+}
+
+// ---- The git actions ----
+
+#[test]
+fn the_foot_says_all_of_what_is_begun_and_it_is_begun_as_it_says() {
+    let mut desk = Desk::acting();
+    let plan = desk.said(actions::PLAN_KEY);
+    for words in [
+        "This commits 4 files to steady-menu, pushes it and opens a pull request",
+        "origin/steady-menu",
+        "fix(menu): keep the scope menu clear of the band",
+        "Keep the scope menu clear of the band",
+        "main",
+    ] {
+        assert!(plan.contains(words), "{words}: {plan}");
+    }
+    assert_eq!(
+        desk.text(actions::TEMPLATE_KEY),
+        crate::fixtures::pr::TEMPLATE
+    );
+    desk.press(actions::DRAFT_KEY);
+    desk.press(actions::BASE_KEY);
+    desk.write("release");
+    let plan = desk.said(actions::PLAN_KEY);
+    assert!(
+        plan.contains("opens a draft pull request into release")
+            && plan.contains("into release · draft"),
+        "{plan}"
+    );
+    desk.wait(CONFIRMS_AFTER_MS);
+    desk.press(actions::SUBMIT_KEY);
+    let begun = desk.begun();
+    assert_eq!(begun.len(), 1);
+    assert_eq!(begun[0].action, GitStackedAction::CommitPushPr);
+    assert!(begun[0].draft && !begun[0].feature_branch);
+    assert_eq!(begun[0].base_branch.as_deref(), Some("release"));
+    assert_eq!(begun[0].file_paths, None);
+    assert!(
+        begun[0]
+            .commit_message
+            .as_deref()
+            .is_some_and(|message| message.starts_with("fix(menu): keep"))
+    );
+}
+
+#[test]
+fn a_press_too_soon_begins_nothing_says_so_and_leaves_the_plan_whole() {
+    let mut desk = Desk::acting();
+    let foot = rect(&desk.rt, actions::FOOT_KEY);
+    let plan = rect(&desk.rt, actions::PLAN_KEY);
+    // The reader has it before them, and presses at once.
+    desk.press(actions::SUBMIT_KEY);
+    assert_eq!(desk.begun().len(), 0);
+    assert_eq!(
+        desk.said(actions::NOTICE_KEY),
+        "Press once more to commit, push & PR"
+    );
+    assert_eq!(
+        (
+            rect(&desk.rt, actions::FOOT_KEY),
+            rect(&desk.rt, actions::PLAN_KEY)
+        ),
+        (foot, plan),
+        "what is said takes room the foot keeps"
+    );
+    // Once more at once is as soon.
+    desk.press(actions::SUBMIT_KEY);
+    assert_eq!(desk.begun().len(), 0);
+    desk.wait(CONFIRMS_AFTER_MS);
+    desk.send();
+    assert_eq!(desk.begun().len(), 1);
+}
+
+#[test]
+fn what_moved_since_it_was_shown_is_shown_again_before_it_is_begun() {
+    let mut desk = Desk::acting();
+    desk.wait(CONFIRMS_AFTER_MS);
+    desk.world.tree.untracked.push("secrets.env".to_owned());
+    desk.rt.update(|window, _| {
+        let place = window.model.workplace().expect("it is in a Worktree");
+        window.model.work_mut().read_tree(&place.at, place.root);
+    });
+    desk.settle();
+    assert!(desk.said(actions::PLAN_KEY).contains("commits 5 files"));
+    desk.wait(CONFIRMS_AFTER_MS);
+    desk.press(actions::SUBMIT_KEY);
+    assert_eq!(desk.begun().len(), 0);
+    assert!(
+        desk.said(actions::NOTICE_KEY)
+            .starts_with("What's here has changed since it was shown"),
+        "{}",
+        desk.said(actions::NOTICE_KEY)
+    );
+    // Looked over, it is begun: the plan was told of again after that refusal, with nothing drawn anew.
+    desk.wait(CONFIRMS_AFTER_MS);
+    desk.press(actions::SUBMIT_KEY);
+    assert_eq!(desk.begun().len(), 1);
+}
+
+#[test]
+fn a_window_too_small_for_the_plan_says_so_and_begins_nothing_until_it_is_larger() {
+    let mut desk = Desk::acting();
+    desk.resize(900.0, 260.0);
+    assert!(desk.shows(actions::TOO_SMALL_KEY));
+    assert!(!desk.shows(actions::SUBMIT_KEY) && !desk.shows(actions::PLAN_KEY));
+    let said = rect(&desk.rt, actions::TOO_SMALL_KEY);
+    assert!(said.y >= 0.0 && said.bottom() <= 260.0, "{said:?}");
+    // What was shown whole before does not stand for what cannot be read now.
+    desk.wait(CONFIRMS_AFTER_MS);
+    desk.send();
+    assert_eq!(desk.begun().len(), 0);
+    desk.resize(900.0, 700.0);
+    assert!(!desk.shows(actions::TOO_SMALL_KEY) && desk.shows(actions::PLAN_KEY));
+    desk.wait(CONFIRMS_AFTER_MS);
+    desk.press(actions::SUBMIT_KEY);
+    assert_eq!(desk.begun().len(), 1);
+}
+
+#[test]
+fn one_opened_in_a_window_too_small_for_it_is_never_begun_by_its_chord() {
+    let mut desk = Desk::open();
+    desk.world.branch = None;
+    desk.resize(900.0, 260.0);
+    desk.command(SemanticCommandId::GitCommitPushPullRequest);
+    for _ in 0..3 {
+        desk.wait(CONFIRMS_AFTER_MS);
+        desk.send();
+    }
+    assert_eq!(desk.begun().len(), 0);
+    assert!(desk.shows(actions::TOO_SMALL_KEY));
+}
+
+#[test]
+fn another_session_working_there_refuses_a_commit_by_name_and_no_push() {
+    let mut desk =
+        Desk::posed(|window| pose_pull_requests_beside(window, SidebarRowDensity::Detailed, true));
+    desk.command(SemanticCommandId::GitCommitPush);
+    assert!(
+        desk.said(actions::REFUSAL_KEY)
+            .contains("“Port the keymap to chords” is working in this worktree")
+    );
+    assert!(desk.dimmed(actions::SUBMIT_KEY) && !desk.shows(actions::PLAN_KEY));
+    desk.press(&actions::action_key(GitStackedAction::Push));
+    assert!(!desk.shows(actions::REFUSAL_KEY));
+    assert!(!desk.dimmed(actions::SUBMIT_KEY));
+    desk.wait(CONFIRMS_AFTER_MS);
+    desk.press(actions::SUBMIT_KEY);
+    assert_eq!(desk.begun()[0].action, GitStackedAction::Push);
+}
+
+#[test]
+fn only_the_files_chosen_are_committed_and_a_branch_made_for_them() {
+    let mut desk = Desk::acting();
+    assert_eq!(desk.text(actions::ALL_FILES_KEY), "All changes (4)");
+    desk.press(actions::CHOSEN_FILES_KEY);
+    assert_eq!(desk.text(actions::CHOSEN_FILES_KEY), "Selected (4/4)");
+    desk.press(&actions::file_key("src/window.rs"));
+    desk.press(&actions::file_key("tests/menu.rs"));
+    assert_eq!(desk.text(actions::CHOSEN_FILES_KEY), "Selected (2/4)");
+    desk.press(actions::BRANCH_KEY);
+    let plan = desk.said(actions::PLAN_KEY);
+    assert!(plan.contains("commits 2 files to a new branch"), "{plan}");
+    assert!(desk.said(actions::PHASES_KEY).starts_with("Branch"));
+    desk.wait(CONFIRMS_AFTER_MS);
+    desk.press(actions::SUBMIT_KEY);
+    let begun = &desk.begun()[0];
+    assert!(begun.feature_branch);
+    assert_eq!(
+        begun.file_paths.as_deref(),
+        Some(&["src/band.rs".to_owned(), "src/menu.rs".to_owned()][..])
+    );
+}
+
+#[test]
+fn words_no_agent_wrote_say_so_quietly_and_those_a_reader_wrote_are_kept() {
+    let mut desk = Desk::open();
+    desk.world.branch = None;
+    desk.world.fallback = Some("the agent took too long".to_owned());
+    desk.command(SemanticCommandId::GitCommit);
+    assert_eq!(
+        desk.said("git-message-note"),
+        "This says only what Git does of the change: the agent took too long"
+    );
+    assert!(!desk.dimmed(actions::SUBMIT_KEY), "it stops nothing");
+    desk.press(actions::MESSAGE_KEY);
+    desk.write("WIP ");
+    assert!(desk.said(actions::DIALOG_KEY).contains("(yours)"));
+    desk.press(actions::again_key(false));
+    assert!(
+        desk.said(actions::NOTICE_KEY)
+            .starts_with("Kept the message you wrote"),
+        "{}",
+        desk.said(actions::NOTICE_KEY)
+    );
+    // What was written stands through the dialog's closing.
+    desk.key(Key::Escape);
+    assert!(!desk.shows(actions::DIALOG_KEY));
+    desk.command(SemanticCommandId::GitCommit);
+    assert!(desk.rt.state.pr.fields.message.text.contains("WIP "));
+}
+
+fn wrote(text: &str) -> Heard {
+    Heard::HookOutput {
+        stream: GitHookStream::Stdout,
+        text: text.to_owned(),
+    }
+}
+
+fn committed(index_problem: Option<&str>) -> Option<GitCommitOutcome> {
+    Some(GitCommitOutcome {
+        sha: "9a4f1c2d".to_owned(),
+        subject: "fix(menu): keep it clear".to_owned(),
+        copy: None,
+        index_problem: index_problem.map(str::to_owned),
+    })
+}
+
+fn came_to(commit: Option<GitCommitOutcome>, failed: Option<GitActionPhase>) -> GitActionOutcome {
+    GitActionOutcome {
+        branch: None,
+        commit,
+        push: None,
+        pr: None,
+        failed_phase: failed,
+        error: failed.map(|_| {
+            GitActionError::new(
+                GitActionErrorKind::HookFailed,
+                "the pre-push hook failed with code 1",
+            )
+        }),
+    }
+}
+
+/// One begun, its commit made and its push under way.
+fn pushing() -> Desk {
+    let mut desk = Desk::acting();
+    desk.wait(CONFIRMS_AFTER_MS);
+    desk.press(actions::SUBMIT_KEY);
+    desk.hear(
+        1,
+        vec![
+            Heard::PhaseStarted {
+                phase: GitActionPhase::Commit,
+            },
+            wrote("\u{1b}[31mlinting\u{1b}[0m the menu"),
+            Heard::PhaseStarted {
+                phase: GitActionPhase::Push,
+            },
+        ],
+    );
+    desk
+}
+
+fn phase(desk: &Desk, phase: GitActionPhase) -> String {
+    desk.label(&format!("git-phase-{phase:?}"))
+}
+
+#[test]
+fn an_action_says_its_phases_and_its_hooks_words_and_goes_on_hidden() {
+    let mut desk = pushing();
+    assert_eq!(phase(&desk, GitActionPhase::Commit), "Commit, done");
+    assert_eq!(phase(&desk, GitActionPhase::Push), "Push, running");
+    assert_eq!(phase(&desk, GitActionPhase::Pr), "Create PR, waiting");
+    let output = desk.said(actions::OUTPUT_KEY);
+    assert!(
+        output.contains("linting the menu") && !output.contains('\u{1b}'),
+        "{output:?}"
+    );
+    // Closing it leaves it running, as the band goes on saying.
+    desk.key(Key::Escape);
+    assert!(!desk.shows(actions::DIALOG_KEY));
+    assert!(
+        !desk
+            .work
+            .iter()
+            .any(|ask| matches!(ask.request, WorkRequest::CancelAction { .. }))
+    );
+    assert_eq!(desk.text("band-git-words"), "Push…");
+    desk.press(band::GIT_ACT_KEY);
+    assert!(desk.shows(actions::OUTPUT_KEY));
+    desk.press(actions::STOP_KEY);
+    assert!(matches!(
+        desk.work.last().expect("it asked").request,
+        WorkRequest::CancelAction { .. }
+    ));
+    assert!(desk.dimmed(actions::STOP_KEY));
+}
+
+#[test]
+fn one_that_stopped_is_tried_again_from_there_with_what_it_did_left_alone() {
+    let mut desk = pushing();
+    // The commit is made, so nothing is changed any more.
+    desk.world.tree.unstaged.clear();
+    desk.world.tree.untracked.clear();
+    desk.world.tree.ahead_count = 1;
+    desk.hear(
+        4,
+        vec![Heard::ActionFailed {
+            outcome: Box::new(came_to(
+                committed(Some(
+                    "what you had staged could not be put back — run `git reset`",
+                )),
+                Some(GitActionPhase::Push),
+            )),
+        }],
+    );
+    assert_eq!(
+        desk.said(actions::ERROR_KEY),
+        "The pre-push hook failed with code 1"
+    );
+    let outcome = desk.said(actions::OUTCOME_KEY);
+    assert!(
+        outcome.contains("Committed 9a4f1c2") && outcome.contains("run `git reset`"),
+        "{outcome}"
+    );
+    assert!(
+        !desk.shows(actions::MESSAGE_KEY) && desk.shows(actions::TITLE_KEY),
+        "only words still to be used are there to put right"
+    );
+    assert_eq!(desk.text(actions::RETRY_KEY), "Retry from Push");
+    let plan = desk.said(actions::PLAN_KEY);
+    assert!(plan.starts_with("This opens a pull request"), "{plan}");
+    desk.press(actions::RETRY_KEY);
+    assert_eq!(desk.begun().len(), 1, "too soon after it was shown");
+    desk.wait(CONFIRMS_AFTER_MS);
+    desk.press(actions::RETRY_KEY);
+    let begun = desk.begun();
+    assert_eq!(begun.len(), 2);
+    assert_eq!(begun[1].action, GitStackedAction::CreatePr);
+    assert_eq!(begun[1].commit_message, None, "nothing is committed twice");
+}
+
+#[test]
+fn what_became_of_one_nobody_heard_the_end_of_is_asked_again_with_no_plan_to_show() {
+    let mut desk = pushing();
+    let followed = desk
+        .work
+        .iter()
+        .rev()
+        .find(|ask| matches!(ask.request, WorkRequest::FollowAction { .. }))
+        .unwrap()
+        .clone();
+    desk.answer(
+        &followed,
+        Err(WorkFailure {
+            unanswered: true,
+            ..WorkFailure::said("the connection was lost")
+        }),
+    );
+    desk.settle();
+    assert!(!desk.shows(actions::PLAN_KEY));
+    assert_eq!(desk.text(actions::RETRY_KEY), "Ask again what became of it");
+    assert!(!desk.dimmed(actions::RETRY_KEY));
+    let followed = |desk: &Desk| {
+        desk.work
+            .iter()
+            .filter(|ask| matches!(ask.request, WorkRequest::FollowAction { .. }))
+            .count()
+    };
+    let before = followed(&desk);
+    desk.press(actions::RETRY_KEY);
+    assert_eq!(followed(&desk), before + 1);
+    assert_eq!(desk.begun().len(), 1);
+}
+
+#[test]
+fn the_pull_request_it_opened_is_a_press_away() {
+    let mut desk = pushing();
+    desk.hear(
+        4,
+        vec![Heard::ActionFinished {
+            outcome: Box::new(GitActionOutcome {
+                pr: Some(shaman_protocol::GitPullRequestOutcome {
+                    pull_request: named(170),
+                    url: named(170).page(),
+                    title: "Keep it clear".to_owned(),
+                    base_branch: "main".to_owned(),
+                    is_draft: false,
+                    already_open: false,
+                    linked: true,
+                    copy: None,
+                }),
+                ..came_to(committed(None), None)
+            }),
+        }],
+    );
+    assert!(desk.said(actions::OUTCOME_KEY).contains("Opened #170"));
+    desk.press(actions::OPEN_KEY);
+    assert_eq!(*desk.recorded.opened.borrow(), [named(170).page()]);
+    desk.press(actions::DONE_KEY);
+    assert!(!desk.rt.state.work_open());
+    assert!(desk.focused().contains("composer"));
+}
+
+// ---- Checking one out ----
+
+#[test]
+fn a_pull_request_is_found_said_to_be_a_forks_and_checked_out_onto_a_clean_landing() {
+    let mut desk = Desk::open();
+    desk.command(SemanticCommandId::PullRequestCheckout);
+    assert!(desk.focused().contains(checkout::REFERENCE_KEY));
+    assert_eq!(desk.text(checkout::SUBMIT_KEY), "Find");
+    desk.write("#159");
+    desk.key(Key::Enter);
+    let found = desk.said(checkout::FOUND_KEY);
+    for words in [
+        "Open",
+        "acme/widgets#159",
+        "proxy-bypass → main",
+        "by @mira-chen",
+        "checks passing",
+    ] {
+        assert!(found.contains(words), "{words}: {found}");
+    }
+    assert_eq!(
+        desk.said(checkout::FORK_KEY),
+        "Fork\nFrom mira-chen/widgets · maintainers may push to its branch"
+    );
+    let into = checkout::destination_key;
+    use shaman_client_model::pull_request_work::CheckoutDestination as Into;
+    assert!(desk.shows(into(Into::NewWorktree)) && !desk.shows(into(Into::ReuseWorktree)));
+    assert!(
+        desk.said(into(Into::Local))
+            .contains("It has uncommitted changes")
+    );
+    desk.press(checkout::SUBMIT_KEY);
+    assert_eq!(
+        desk.last(|request| match request {
+            WorkRequest::CheckOut(request) => Some(request.mode),
+            _ => None,
+        }),
+        PullRequestCheckoutMode::Worktree
+    );
+    // The Landing, standing where it was checked out, with the pull request on it and nothing explained.
+    assert!(!desk.rt.state.work_open());
+    assert_eq!(desk.text("band-title"), crate::band::NEW_SESSION);
+    assert_eq!(desk.text("landing-pull-request-words"), "#159 · checkout");
+    let column = rect(&desk.rt, "landing-column");
+    let pill = rect(&desk.rt, crate::landing::PULL_REQUEST_KEY);
+    let composer = rect(&desk.rt, "composer-box");
+    assert!(
+        pill.y >= column.y && composer.y - pill.bottom() < 24.0,
+        "nothing stands between them"
+    );
+    assert!(!desk.shows(crate::landing::PULL_REQUEST_NOTE_KEY));
+    assert!(desk.focused().contains("composer"));
+    let tree = desk.rt.accessibility_json();
+    assert_eq!(
+        a11y_node(&tree, "composer").expect("the composer")["placeholder"].as_str(),
+        Some("Work on PR #159: Fix the outbound proxy bypass for self-hosted hosts")
+    );
+    assert!(desk.others.iter().any(
+        |ask| matches!(ask, RuntimeRequest::ResolveWorkspace { request, .. }
+            if request.path.ends_with("pr-159-proxy-bypass"))
+    ));
+    desk.press(crate::landing::DETACH_PULL_REQUEST_KEY);
+    assert!(!desk.shows(crate::landing::PULL_REQUEST_KEY));
+}
+
+#[test]
+fn a_fork_nobody_may_push_to_says_so_and_a_worktree_there_is_is_used_again() {
+    let mut desk = Desk::open();
+    desk.world.found.as_mut().unwrap().maintainer_can_modify = false;
+    desk.world.has_worktree = true;
+    desk.rt.update(|window, tx| {
+        window.execute_slash_command(
+            SemanticCommandId::PullRequestCheckout,
+            Some("gh pr checkout 159".to_owned()),
+            tx,
+        );
+    });
+    desk.settle();
+    assert!(
+        desk.said(checkout::FORK_KEY).contains("read-only"),
+        "found at once"
+    );
+    use shaman_client_model::pull_request_work::CheckoutDestination as Into;
+    assert!(
+        desk.said(checkout::destination_key(Into::ReuseWorktree))
+            .contains("Reuse its worktree")
+    );
+    desk.press(checkout::SUBMIT_KEY);
+    assert!(
+        desk.said(crate::landing::PULL_REQUEST_NOTE_KEY)
+            .contains("Read-only")
+    );
+}
+
+#[test]
+fn one_that_is_not_found_says_why_and_may_be_written_again() {
+    let mut desk = Desk::open();
+    desk.world.found = Err(WorkFailure {
+        forge: Some(shaman_protocol::ForgeErrorKind::NotConfigured),
+        ..WorkFailure::said("not signed in")
+    });
+    desk.command(SemanticCommandId::PullRequestCheckout);
+    desk.write("7");
+    desk.key(Key::Enter);
+    assert!(desk.shows(checkout::PROBLEM_KEY) && !desk.shows(checkout::FOUND_KEY));
+    desk.press(&format!("{}-act", checkout::PROBLEM_KEY));
+    assert!(!desk.rt.state.work_open() && desk.rt.state.settings.is_open());
+}
+
+#[test]
+fn the_worktree_selector_checks_one_out_beneath_the_new_worktree() {
+    let mut desk = Desk::open();
+    desk.rt.update(|window, _| {
+        window.leave_session();
+        crate::fixtures::landing_in_repository(window);
+        window.open_worktree_picker();
+        let workspace = crate::fixtures::workspace();
+        window
+            .model
+            .worktree_picker_mut()
+            .load(crate::fixtures::in_a_repository(
+                &workspace, &workspace, "main",
+            ));
+    });
+    desk.settle();
+    let (new, row) = (
+        rect(&desk.rt, "worktree-picker-new"),
+        rect(&desk.rt, "worktree-picker-pull-request"),
+    );
+    assert!(new.bottom() <= row.y && row.y - new.bottom() < 8.0);
+    assert_eq!(
+        desk.text("worktree-picker-pull-request-label"),
+        "Checkout pull request…"
+    );
+    desk.press("worktree-picker-pull-request");
+    assert!(desk.shows(checkout::DIALOG_KEY) && !desk.shows("worktree-picker-dialog"));
+    assert!(desk.focused().contains(checkout::REFERENCE_KEY));
+}
+
+// ---- Coming and going ----
+
+#[test]
+fn watching_by_its_command_says_what_it_takes_and_keeps_a_draft_it_refused() {
+    let mut desk = Desk::open();
+    desk.rt.update(|window, tx| {
+        window.execute_slash_command(
+            SemanticCommandId::PullRequestWatch,
+            Some("merged".to_owned()),
+            tx,
+        );
+    });
+    desk.settle();
+    assert_eq!(
+        desk.last(|request| match request {
+            WorkRequest::Watch { request, .. } => request.until,
+            _ => None,
+        }),
+        PullRequestWatchUntil::Merged
+    );
+    // Two are watched, so which is to be left is asked.
+    desk.command(SemanticCommandId::PullRequestUnwatch);
+    assert!(desk.shows(links::POPOVER_KEY));
+}
+
+#[test]
+fn turning_to_another_session_shuts_what_was_of_the_one_left() {
+    let mut desk = Desk::open();
+    desk.press(band::LINKS_KEY);
+    let other = row_of(&desk, 1);
+    let reference = desk
+        .rt
+        .state
+        .model
+        .sidebar()
+        .listing()
+        .sessions_for(&shaman_protocol::Outlook::Local)
+        .iter()
+        .map(|listed| listed.reference().clone())
+        .find(|reference| crate::sessions::key_of(reference) == other)
+        .expect("it is listed");
+    desk.rt
+        .update(move |window, _| window.open_session(reference));
+    desk.settle();
+    assert!(!desk.shows(links::POPOVER_KEY) && !desk.rt.state.work_open());
+}
+
+#[test]
+fn a_chord_does_nothing_beneath_a_dialog_and_the_keys_never_rest_behind_it() {
+    let mut desk = Desk::acting();
+    assert!(desk.rt.state.overlay_open() && desk.rt.state.window_covered());
+    let mac = Platform::current() == Platform::Mac;
+    let sidebar = desk.rt.state.panes.sidebar.is_open();
+    desk.rt.key(KeyEvent {
+        key: Key::Text("b".to_owned()),
+        mods: Mods {
+            cmd: mac,
+            ctrl: !mac,
+            ..Mods::default()
+        },
+    });
+    desk.settle();
+    assert_eq!(desk.rt.state.panes.sidebar.is_open(), sidebar);
+    assert!(desk.focused().contains("git-actions"), "{}", desk.focused());
+}
+
+#[test]
+fn what_a_title_hides_is_not_drawn() {
+    let mut desk = Desk::open();
+    let now = SessionTimestamp(NOW);
+    let sly = read(link(NUMBER, "x", now), |read| {
+        read.title = "Fine\u{202e}gnp.exe\n\u{7}title".to_owned();
+        read.checks_state = PullRequestChecksState::None;
+        read.review_decision = PullRequestReviewDecision::None;
+        read.state = PullRequestState::Open;
+    });
+    desk.links(
+        vec![watched(sly, PullRequestWatchUntil::Checks, false, now)],
+        false,
+    );
+    desk.press(band::LINKS_KEY);
+    let title = desk.text(&card(NUMBER, "title"));
+    assert!(
+        !title.contains(['\u{202e}', '\n', '\u{7}']),
+        "{title:?} is drawn as it was written"
+    );
+}

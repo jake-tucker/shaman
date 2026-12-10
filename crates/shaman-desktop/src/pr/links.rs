@@ -598,7 +598,9 @@ fn link_form(window: &Window, form: &LinkForm, kit: &Kit, layer: &mut Vec<El>) {
             .disabled(form.is_under_way())
             .on_press(does(WorkAct::Submit))
             .build(kit)
-            .key(LINK_KEY),
+            .key(LINK_KEY)
+            // What was written may have to be put right.
+            .preserve_focus_on_press(true),
         );
     Sheet {
         prefix: "link",

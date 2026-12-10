@@ -1302,12 +1302,12 @@ async fn a_sidekick_is_held_to_its_peers_ceilings_by_the_next_process_too() {
     drop(store.hydrate(session_id).await.unwrap());
 
     assert!(sidekick_sends(&store, sidekick, session_id).is_err());
-    store.hydrate(sidekick).await.unwrap();
+    drop(store.hydrate(sidekick).await.unwrap());
     assert!(sidekick_sends(&store, sidekick, session_id).is_err());
     assert!(sidekick_sends(&store, users, session_id).is_ok());
 
     // And one heard from now is stored with the rest.
-    store.hydrate(users).await.unwrap();
+    drop(store.hydrate(users).await.unwrap());
     store.note_heard(users, "phone");
     store.note_heard(sidekick, "phone");
     writer.shutdown().await.unwrap();
