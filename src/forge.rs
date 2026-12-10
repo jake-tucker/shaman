@@ -430,6 +430,20 @@ impl Forge {
         ordered
     }
 
+    /// Whether Shaman finds `host` for itself, whatever Settings say: it is
+    /// `github.com`, the host `GH_HOST` names, or one `gh` is signed in to.
+    async fn discovered(&self, host: &ForgeHost) -> bool {
+        *host == ForgeHost::github()
+            || self.inner.credentials.gh_host().as_ref() == Some(host)
+            || self
+                .inner
+                .credentials
+                .gh
+                .accounts()
+                .await
+                .is_ok_and(|accounts| accounts.hosts.iter().any(|(known, _)| known == host))
+    }
+
     /// How `host` stands, redacted, and the credential found for it, where
     /// one was, and why it cannot be used, where it cannot.
     async fn host_standing(
@@ -537,9 +551,11 @@ impl Forge {
                 storage_tier: record.tier.into(),
                 login: record.login,
             });
+        let discovered = self.discovered(host).await;
         ForgeHostDiagnostics {
             status,
             configured: config.is_some(),
+            discovered,
             config: config.unwrap_or_default(),
             environment_variable: credential
                 .as_ref()

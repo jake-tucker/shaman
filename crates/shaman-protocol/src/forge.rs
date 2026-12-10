@@ -292,15 +292,18 @@ pub enum ForgeStorageTier {
 pub struct ForgeHostDiagnostics {
     #[serde(flatten)]
     pub status: ForgeHostStatus,
-    /// Whether `shaman.jsonc` names the host, rather than Shaman having found
-    /// it for itself.
+    /// Whether `shaman.jsonc` names the host.
     pub configured: bool,
+    /// Whether Shaman finds the host for itself — `github.com`, the host
+    /// `GH_HOST` names, or one `gh` is signed in to — so it stays listed
+    /// whatever Settings say, and removing it from them would not take it
+    /// away.
+    pub discovered: bool,
     pub config: ForgeHostConfig,
     /// Where the credential in use came from, where one is.
     pub auth_source: Option<ForgeAuthSource>,
     /// The variable of the Server's environment the credential in use was
     /// read from — `GH_TOKEN`, say — where it came from there.
-    #[serde(default)]
     pub environment_variable: Option<String>,
     /// Whether a personal access token is saved for the host, and where it
     /// is kept.
@@ -345,6 +348,12 @@ pub struct ForgeAdministration {
 #[derive(Clone, Deserialize, Eq, PartialEq, Serialize)]
 pub struct ForgeTokenRequest {
     pub token: String,
+}
+
+impl zeroize::Zeroize for ForgeTokenRequest {
+    fn zeroize(&mut self) {
+        self.token.zeroize();
+    }
 }
 
 impl std::fmt::Debug for ForgeTokenRequest {

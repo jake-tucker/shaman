@@ -781,29 +781,15 @@ impl Administration {
         host: &str,
         config: &ForgeHostConfig,
     ) -> Result<ForgeHostDiagnostics> {
-        let response = self
-            .send(
-                reqwest::Method::PUT,
-                &["forge", "hosts", host],
-                Some(config),
-            )
+        self.put(&["forge", "hosts", host], config, "Forge host update")
             .await
-            .context("send Forge host update")?;
-        decode_api_response(response, "Forge host update").await
     }
 
     /// Takes `host` out of this Server's Settings and forgets the token saved
     /// for it (`DELETE /v1/forge/hosts/{host}`).
     pub async fn forge_remove_host(&self, host: &str) -> Result<()> {
-        let response = self
-            .send(
-                reqwest::Method::DELETE,
-                &["forge", "hosts", host],
-                None::<&()>,
-            )
+        self.delete(&["forge", "hosts", host], "Forge host removal")
             .await
-            .context("send Forge host removal")?;
-        decode_empty_api_response(response, "Forge host removal").await
     }
 
     /// Whom `token` speaks for on `host`, as the host says live, saving
@@ -828,29 +814,19 @@ impl Administration {
         host: &str,
         token: &ForgeTokenRequest,
     ) -> Result<ForgeHostDiagnostics> {
-        let response = self
-            .send(
-                reqwest::Method::PUT,
-                &["forge", "hosts", host, "token"],
-                Some(token),
-            )
-            .await
-            .context("send Forge token save")?;
-        decode_api_response(response, "Forge token save").await
+        self.put(
+            &["forge", "hosts", host, "token"],
+            token,
+            "Forge token save",
+        )
+        .await
     }
 
     /// Forgets the token saved for `host`
     /// (`DELETE /v1/forge/hosts/{host}/token`).
     pub async fn forge_remove_token(&self, host: &str) -> Result<()> {
-        let response = self
-            .send(
-                reqwest::Method::DELETE,
-                &["forge", "hosts", host, "token"],
-                None::<&()>,
-            )
+        self.delete(&["forge", "hosts", host, "token"], "Forge token removal")
             .await
-            .context("send Forge token removal")?;
-        decode_empty_api_response(response, "Forge token removal").await
     }
 
     /// Asks the updater `method` `segments`, with `body` where there is one. A refusal is answered as the
@@ -934,6 +910,29 @@ impl Administration {
             .await
             .with_context(|| format!("send {operation}"))?;
         decode_api_response(response, answered(operation)).await
+    }
+
+    /// Puts `body`, answering what the Server answers.
+    async fn put<T: DeserializeOwned>(
+        &self,
+        segments: &[&str],
+        body: &(impl Serialize + ?Sized),
+        operation: &str,
+    ) -> Result<T> {
+        let response = self
+            .send(reqwest::Method::PUT, segments, Some(body))
+            .await
+            .with_context(|| format!("send {operation}"))?;
+        decode_api_response(response, operation).await
+    }
+
+    /// Deletes what `segments` name, answering nothing.
+    async fn delete(&self, segments: &[&str], operation: &str) -> Result<()> {
+        let response = self
+            .send(reqwest::Method::DELETE, segments, None::<&()>)
+            .await
+            .with_context(|| format!("send {operation}"))?;
+        decode_empty_api_response(response, operation).await
     }
 
     async fn post_answering_nothing(
