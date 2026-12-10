@@ -7,7 +7,7 @@
 //! what each of its phases did stands whatever became of those after, so one
 //! that stopped part way is tried again from where it stopped.
 
-use std::collections::BTreeSet;
+use std::{collections::BTreeSet, sync::Arc};
 
 use shaman_protocol::{
     GenerateCommitMessageRequest, GeneratePullRequestDraftRequest, GitActionPhase,
@@ -27,7 +27,7 @@ use run::fallback_words;
 
 use super::{
     Pending, PullRequestWork, WorkFailure, WorkField, WorkOutcome, WorkRequest, WorkResponse,
-    WorkSheet, Workplace, WorktreeAt, changed_files,
+    WorkSheet, Workplace, WorktreeAt, branches::ChangedFile,
 };
 use crate::{issues::plain, status::StatusRole};
 
@@ -144,7 +144,7 @@ pub(super) struct Draft {
     /// from.
     base: String,
     /// The only files to commit, where not everything changed.
-    only: Option<BTreeSet<String>>,
+    only: Option<Arc<BTreeSet<String>>>,
     message: String,
     message_copy: Wording,
     title: String,
@@ -238,10 +238,54 @@ pub struct FileRow {
 pub struct FilesReading {
     pub total: usize,
     /// Everything changed, by what was done to it.
-    pub changed: Vec<super::ChangedFile>,
-    /// The files to choose among, and how many are chosen, where not all are
-    /// committed.
-    pub chosen: Option<(usize, Vec<FileRow>)>,
+    pub changed: Arc<[ChangedFile]>,
+    /// The files to choose among, where not all are committed.
+    pub chosen: Option<ChosenFiles>,
+}
+
+/// The files to choose among, and which are chosen: shared with what holds
+/// them, so a Client draws of however many only those it shows.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct ChosenFiles {
+    files: Arc<[ChangedFile]>,
+    only: Arc<BTreeSet<String>>,
+    focused: usize,
+    /// How many are chosen.
+    pub count: usize,
+}
+
+impl ChosenFiles {
+    /// The row `at` this place in the list.
+    pub fn row(&self, at: usize) -> Option<FileRow> {
+        let file = self.files.get(at)?;
+        Some(FileRow {
+            path: file.path.clone(),
+            shown: file.shown(),
+            change: file.change,
+            selected: self.only.contains(&file.path),
+            focused: at == self.focused,
+        })
+    }
+
+    /// Which file stands `at` this place in the list.
+    pub fn path(&self, at: usize) -> Option<&str> {
+        self.files.get(at).map(|file| file.path.as_str())
+    }
+
+    pub fn rows(&self) -> impl Iterator<Item = FileRow> + '_ {
+        (0..self.files.len()).filter_map(|at| self.row(at))
+    }
+}
+
+/// How many of `files` are to be committed, `only` those or, with none named,
+/// all.
+fn count_chosen(files: &[ChangedFile], only: Option<&BTreeSet<String>>) -> usize {
+    only.map_or(files.len(), |only| {
+        files
+            .iter()
+            .filter(|file| only.contains(&file.path))
+            .count()
+    })
 }
 
 /// Words written for an action.
@@ -402,8 +446,9 @@ impl PullRequestWork {
     fn message_basis(&self, at: &WorktreeAt) -> Option<String> {
         let tree = self.tree(at)?;
         let draft = self.drafts.get(at)?;
-        let files = changed_files(tree)
-            .into_iter()
+        let files = self
+            .files(at)
+            .iter()
             .filter(|file| {
                 draft
                     .only
@@ -420,8 +465,9 @@ impl PullRequestWork {
     fn pull_request_basis(&self, at: &WorktreeAt) -> Option<String> {
         let tree = self.tree(at)?;
         let draft = self.drafts.get(at)?;
-        let files = changed_files(tree)
-            .into_iter()
+        let files = self
+            .files(at)
+            .iter()
             .map(|file| format!("{:?} {}", file.change, file.path))
             .collect::<Vec<_>>();
         if files.is_empty() && tree.ahead_of_default_count == 0 {
@@ -705,7 +751,7 @@ impl PullRequestWork {
                 .then_some(draft.base.as_str()),
             files: tree
                 .filter(|_| draft.action.commits())
-                .map(|tree| self.files_reading(sheet, draft, tree)),
+                .map(|_| self.files_reading(sheet, draft)),
             message: draft.action.commits().then(|| {
                 (
                     copy(&draft.message, WorkField::CommitMessage),
@@ -745,47 +791,32 @@ impl PullRequestWork {
         })
     }
 
-    fn files_reading(
-        &self,
-        sheet: &ActionsSheet,
-        draft: &Draft,
-        tree: &shaman_protocol::WorkingTreeStatus,
-    ) -> FilesReading {
-        let files = changed_files(tree);
-        let focused = sheet
-            .file
-            .as_ref()
-            .and_then(|path| files.iter().position(|file| file.path == *path))
-            .unwrap_or(0);
+    fn files_reading(&self, sheet: &ActionsSheet, draft: &Draft) -> FilesReading {
+        let files = self.files(&sheet.place.at);
         FilesReading {
             total: files.len(),
-            changed: files.clone(),
-            chosen: draft.only.as_ref().map(|only| {
-                let rows = files
-                    .into_iter()
-                    .enumerate()
-                    .map(|(at, file)| FileRow {
-                        shown: file.shown(),
-                        selected: only.contains(&file.path),
-                        focused: at == focused,
-                        change: file.change,
-                        path: file.path,
-                    })
-                    .collect::<Vec<_>>();
-                (rows.iter().filter(|row| row.selected).count(), rows)
+            chosen: draft.only.as_ref().map(|only| ChosenFiles {
+                count: count_chosen(&files, Some(only)),
+                focused: sheet
+                    .file
+                    .as_ref()
+                    .and_then(|path| files.iter().position(|file| file.path == *path))
+                    .unwrap_or(0),
+                files: files.clone(),
+                only: only.clone(),
             }),
+            changed: files,
         }
     }
 
     /// The files chosen that are still changed, where not all are committed.
     fn chosen_files(&self, at: &WorktreeAt) -> Option<Vec<String>> {
         let only = self.drafts.get(at)?.only.as_ref()?;
-        let files = changed_files(self.tree(at)?);
         Some(
-            files
-                .into_iter()
+            self.files(at)
+                .iter()
                 .filter(|file| only.contains(&file.path))
-                .map(|file| file.path)
+                .map(|file| file.path.clone())
                 .collect(),
         )
     }
@@ -838,13 +869,11 @@ impl PullRequestWork {
             });
         }
         if draft.action.commits() {
-            if changed_files(tree).is_empty() {
+            let files = self.files(at);
+            if files.is_empty() {
                 return Some(NOTHING_CHANGED.to_owned());
             }
-            if self
-                .chosen_files(at)
-                .is_some_and(|chosen| chosen.is_empty())
-            {
+            if count_chosen(&files, draft.only.as_deref()) == 0 {
                 return Some("Choose at least one file to commit".to_owned());
             }
         }
@@ -935,7 +964,7 @@ impl PullRequestWork {
         let Some(at) = self.open_place().map(|place| place.at) else {
             return;
         };
-        let files = self.tree(&at).map(changed_files).unwrap_or_default();
+        let files = self.files(&at);
         let Some(draft) = self.draft_to_change() else {
             return;
         };
@@ -945,7 +974,9 @@ impl PullRequestWork {
         }
         draft.only = match draft.only.take() {
             Some(_) => None,
-            None => Some(files.into_iter().map(|file| file.path).collect()),
+            None => Some(Arc::new(
+                files.iter().map(|file| file.path.clone()).collect(),
+            )),
         };
     }
 
@@ -953,7 +984,7 @@ impl PullRequestWork {
         let Some(at) = self.open_place().map(|place| place.at) else {
             return;
         };
-        let files = self.tree(&at).map(changed_files).unwrap_or_default();
+        let files = self.files(&at);
         if self
             .drafts
             .get(&at)
@@ -980,7 +1011,7 @@ impl PullRequestWork {
         let Some(place) = self.open_place() else {
             return;
         };
-        let files = self.tree(&place.at).map(changed_files).unwrap_or_default();
+        let files = self.files(&place.at);
         let named = path.map(str::to_owned).or_else(|| match &self.sheet {
             Some(WorkSheet::Actions(sheet)) => sheet
                 .file
@@ -992,10 +1023,11 @@ impl PullRequestWork {
         let Some(named) = named else {
             return;
         };
-        if let Some(only) = self.draft_to_change().and_then(|draft| draft.only.as_mut())
-            && !only.remove(&named)
-        {
-            only.insert(named.clone());
+        if let Some(only) = self.draft_to_change().and_then(|draft| draft.only.as_mut()) {
+            let only = Arc::make_mut(only);
+            if !only.remove(&named) {
+                only.insert(named.clone());
+            }
         }
         if let Some(sheet) = self.actions_sheet() {
             sheet.file = Some(named);
@@ -1170,7 +1202,7 @@ impl PullRequestWork {
     }
 
     /// What the action set out for `place` asks for: the words shown, and
-    /// none where none are.
+    /// none where none are. Which files it commits is the plan's to say.
     fn request_of(&self, place: &Workplace) -> Option<StackedGitActionRequest> {
         let draft = self.drafts.get(&place.at)?;
         let said = |text: &str| Some(text.trim().to_owned()).filter(|text| !text.is_empty());
@@ -1181,7 +1213,7 @@ impl PullRequestWork {
             action: draft.action,
             session_id: place.session,
             feature_branch: draft.makes_branch(),
-            file_paths: self.chosen_files(&place.at).filter(|_| commits),
+            file_paths: None,
             draft: draft.draft && opens,
             base_branch: draft.named_base().filter(|_| opens),
             commit_message: said(&draft.message).filter(|_| commits),

@@ -1,7 +1,7 @@
 //! Beginning a git action, following it, stopping it, and trying again what
 //! stopped part way.
 
-use shaman_protocol::{GitActionError, GitActionErrorKind};
+use shaman_protocol::{GitActionError, GitActionErrorKind, StackedGitActionRequest};
 
 use super::*;
 
@@ -25,10 +25,11 @@ impl PullRequestWork {
             draft.message_copy.writing = None;
             draft.pull_request_copy.writing = None;
         }
-        self.begin_run(ActionRun::of(place, plan.request, plan.stands));
+        let request = plan.request();
+        self.begin_run(ActionRun::of(place, plan), request);
     }
 
-    fn begin_run(&mut self, mut run: ActionRun) {
+    fn begin_run(&mut self, mut run: ActionRun, request: StackedGitActionRequest) {
         let at = run.place().at.clone();
         run.standing = RunStanding::Starting;
         run.id = None;
@@ -36,7 +37,7 @@ impl PullRequestWork {
         run.ask = self.ask(
             &at.origin,
             Pending::BeginAction(at.clone()),
-            WorkRequest::BeginAction(Box::new(run.request.clone())),
+            WorkRequest::BeginAction(Box::new(request)),
         );
         self.runs.insert(at, run);
     }
@@ -68,7 +69,9 @@ impl PullRequestWork {
             return;
         };
         let from = run.retries_from();
+        let request = plan.request();
         run.request = plan.request;
+        run.only = plan.only;
         run.began = plan.stands;
         for step in &mut run.phases {
             if step.standing != PhaseStanding::Done {
@@ -81,7 +84,7 @@ impl PullRequestWork {
                 &format!("Trying again from {}", phase_label(phase)),
             );
         }
-        self.begin_run(run);
+        self.begin_run(run, request);
     }
 
     /// Follows the action in `at` once more, from the last of it heard: its

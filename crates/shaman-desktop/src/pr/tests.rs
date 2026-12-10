@@ -1018,11 +1018,6 @@ const OVERLAYS: &[Over] = &[
         |w, tx| w.focus_changed(true, tx),
     ),
     (
-        "another window, which covers it",
-        |w, tx| w.visibility_changed(false, tx),
-        |w, tx| w.visibility_changed(true, tx),
-    ),
-    (
         "a state of the whole window",
         |w, _| {
             w.server = crate::whole_window::ServerStanding::WholeWindow(
@@ -1080,6 +1075,21 @@ fn begins_only_uncovered(overlays: &[Over]) {
     }
     desk.command(SemanticCommandId::GitCommitPushPullRequest);
     desk.wait(CONFIRMS_AFTER_MS);
+    desk.press(actions::SUBMIT_KEY);
+    assert_eq!(desk.begun().len(), 1);
+}
+
+#[test]
+fn a_plan_is_shown_to_nobody_off_the_screen_and_is_again_once_the_window_is_back() {
+    let mut desk = Desk::acting();
+    desk.rt.update(|window, _| {
+        assert!(window.git_actions_uncovered());
+        window.pr.occluded = true;
+        assert!(!window.git_actions_uncovered());
+    });
+    // Nothing is heard of its coming back: where it stands is read as the plan is noted.
+    desk.wait(CONFIRMS_AFTER_MS);
+    assert!(desk.rt.state.git_actions_uncovered());
     desk.press(actions::SUBMIT_KEY);
     assert_eq!(desk.begun().len(), 1);
 }
@@ -1194,6 +1204,32 @@ fn every_file_to_be_committed_is_read_however_many_there_are_and_may_be_left_out
         .expect("only those chosen");
     assert_eq!(chosen.len(), 1_201);
     assert!(!chosen.iter().any(|path| path.contains("part_1199")));
+}
+
+#[test]
+fn no_file_is_taken_for_the_line_of_another() {
+    let mut desk = Desk::open();
+    desk.world.branch = None;
+    desk.world.tree.unstaged = crate::fixtures::pr::changed(&["a", "a-line", "s-all"]);
+    desk.world.tree.untracked.clear();
+    desk.command(SemanticCommandId::GitCommitPushPullRequest);
+    desk.press(actions::CHOSEN_FILES_KEY);
+    let mut keys = within(&desk.rt, actions::DIALOG_KEY)
+        .into_iter()
+        .filter_map(|element| element.key)
+        .filter(|key| key.starts_with("git-"))
+        .collect::<Vec<_>>();
+    let all = keys.len();
+    keys.sort_unstable();
+    keys.dedup();
+    assert_eq!(keys.len(), all, "each key is one thing's alone");
+    desk.press(&actions::file_key("a-line"));
+    desk.wait(CONFIRMS_AFTER_MS);
+    desk.press(actions::SUBMIT_KEY);
+    assert_eq!(
+        desk.begun()[0].file_paths.as_deref(),
+        Some(["a".to_owned(), "s-all".to_owned()].as_slice())
+    );
 }
 
 #[test]

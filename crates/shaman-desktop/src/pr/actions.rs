@@ -7,12 +7,12 @@
 //! so saying it never pushes the plan out of sight.
 
 use std::borrow::Cow;
-use std::rc::Rc;
+use std::sync::Arc;
 
 use rune::{El, GrowthSpec, IntersectionSpec, ScrollSpec, col, el, icon, row, text};
 use rune_kit::{Button, ButtonVariant, Checkbox, ControlSize, Kit, Spinner, TextArea, TextInput};
 use shaman_client_model::pull_request_work::{
-    ACTIONS, ActionRun, ActionsReading, ChangedFile, CopyStanding, FileRow, FilesReading,
+    ACTIONS, ActionRun, ActionsReading, ChangedFile, ChosenFiles, CopyStanding, FilesReading,
     GIT_ACTIONS, NextTry, OutputKind, PhaseStanding, RunStanding, WRITING, WRITTEN_AS_IT_RUNS,
     WorkField, WorkSheet, WorktreeAt, action_label, phase_label,
 };
@@ -325,7 +325,7 @@ fn file_list(
         .scroll(ScrollSpec::default())
         .child(
             col()
-                .key("git-files-all")
+                .key("git-files-list")
                 .w_full()
                 .min_w(0.0)
                 .growth(GrowthSpec::default())
@@ -343,9 +343,8 @@ fn file_row() -> El {
 }
 
 /// `files`, every one of them committed.
-fn listed(files: Vec<ChangedFile>, kit: &Kit) -> El {
-    let files = Rc::new(files);
-    let (named, drawn) = (Rc::clone(&files), kit.clone());
+fn listed(files: Arc<[ChangedFile]>, kit: &Kit) -> El {
+    let (named, drawn) = (Arc::clone(&files), kit.clone());
     file_list(
         files.len(),
         // By its path as it is, which is all its own: two may be drawn alike.
@@ -358,15 +357,21 @@ fn listed(files: Vec<ChangedFile>, kit: &Kit) -> El {
     )
 }
 
-/// `rows`, each committed only where it is chosen.
-fn choosable(rows: Vec<FileRow>, kit: &Kit) -> El {
-    let rows = Rc::new(rows);
-    let (named, drawn) = (Rc::clone(&rows), theme::checkbox_kit(kit));
+/// The key of the line what chooses the file `path` stands on.
+pub(crate) fn line_key(path: &str) -> String {
+    format!("git-line-{path}")
+}
+
+/// `total` files, each committed only where it is one of those `chosen`.
+fn choosable(chosen: ChosenFiles, total: usize, kit: &Kit) -> El {
+    let (named, drawn) = (chosen.clone(), theme::checkbox_kit(kit));
     file_list(
-        rows.len(),
-        move |at| format!("{}-line", file_key(&named[at].path)),
+        total,
+        move |at| line_key(named.path(at).unwrap_or_default()),
         move |at| {
-            let file = &rows[at];
+            let Some(file) = chosen.row(at) else {
+                return file_row();
+            };
             file_row()
                 .child(
                     Checkbox::new(file.selected)
@@ -407,14 +412,14 @@ fn files_to_commit(files: &FilesReading, kit: &Kit) -> El {
         ))
         .child(turn(
             match chosen {
-                Some((count, _)) => format!("Selected ({count}/{})", files.total),
+                Some(chosen) => format!("Selected ({}/{})", chosen.count, files.total),
                 None => "Selected…".to_owned(),
             },
             chosen.is_some(),
             CHOSEN_FILES_KEY,
         ));
     let list = match chosen {
-        Some((_, rows)) => choosable(rows.clone(), kit),
+        Some(chosen) => choosable(chosen.clone(), files.total, kit),
         None => listed(files.changed.clone(), kit),
     };
     let mut built = col().w_full().min_w(0.0).gap(6.0).child(head);
@@ -621,8 +626,8 @@ fn planned(held: &DrawnPlan, kit: &Kit) -> El {
     el().key(PLAN_KEY).w_full().min_w(0.0).child(
         steps.key(format!("git-plan-{number}")).on_intersection(
             IntersectionSpec::new().thresholds(&[0.0, 0.999]),
-            move |window: &mut Window, seeing, _| {
-                window.plan_seen(number, seeing.intersection_ratio >= 0.999);
+            move |window: &mut Window, seeing, tx| {
+                window.plan_seen(number, seeing.intersection_ratio >= 0.999, tx);
             },
         ),
     )

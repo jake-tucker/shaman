@@ -965,8 +965,8 @@ fn actions_sheet(
     }
     if let Some(files) = &reading.files {
         let (words, style) = match &files.chosen {
-            Some((chosen, _)) => (
-                format!("Files: selected ({chosen}/{})", files.total),
+            Some(chosen) => (
+                format!("Files: selected ({}/{})", chosen.count, files.total),
                 theme.feedback.info,
             ),
             None => (
@@ -1024,12 +1024,12 @@ fn actions_sheet(
         drawn.extend(suggested_bases(reading, width, theme));
         drawn.push(Row::default());
     }
-    if let Some((_, files)) = reading
+    if let Some(files) = reading
         .files
         .as_ref()
         .and_then(|files| files.chosen.as_ref())
     {
-        for file in files {
+        for file in files.rows() {
             if file.focused && field.is_none() {
                 focus = Some((drawn.len(), drawn.len()));
             }

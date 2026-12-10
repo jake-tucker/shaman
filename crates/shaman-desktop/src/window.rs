@@ -506,8 +506,7 @@ pub(crate) fn app(window: Window) -> App<Window> {
     };
     let app = App::new(spec)
         .init(move || window)
-        .on_focus(Window::focus_changed)
-        .on_visibility(Window::visibility_changed);
+        .on_focus(Window::focus_changed);
     // Where no frame of the system's stands above the band, Rune keeps the window's own controls over it.
     if Platform::current().keeps_system_frame() {
         app

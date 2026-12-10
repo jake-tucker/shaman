@@ -3,6 +3,7 @@
 //! branch has.
 
 use std::path::PathBuf;
+use std::sync::Arc;
 
 use shaman_protocol::{
     BranchPullRequestStatus, BranchPullRequestStatusRequest, CheckoutId, GitStackedAction, Outlook,
@@ -44,6 +45,9 @@ impl Workplace {
 #[derive(Clone, Debug, Default)]
 pub(super) struct HeldTree {
     status: Option<WorkingTreeStatus>,
+    /// Everything changed in it, listed once as it is read: what reads it
+    /// shares this list, however many files there are.
+    files: Arc<[ChangedFile]>,
     /// The ask under way, and whether another is owed once it is answered:
     /// something happened since that it may not have seen.
     reading: Option<u64>,
@@ -203,6 +207,7 @@ impl PullRequestWork {
             Ok(WorkResponse::WorkingTree(status)) => {
                 let known = status.pull_request.clone();
                 held.failure = None;
+                held.files = changed_files(&status).into();
                 held.status = Some(*status);
                 if let Some(known) = known {
                     self.take_branch_status(&at.origin, known);
@@ -240,6 +245,15 @@ impl PullRequestWork {
     /// How the Worktree `at` stands, as last read.
     pub fn tree(&self, at: &WorktreeAt) -> Option<&WorkingTreeStatus> {
         self.trees.get(at)?.status.as_ref()
+    }
+
+    /// Everything changed in the Worktree `at`, as last read: nothing where it
+    /// has not been.
+    pub(super) fn files(&self, at: &WorktreeAt) -> Arc<[ChangedFile]> {
+        self.trees
+            .get(at)
+            .map(|held| held.files.clone())
+            .unwrap_or_default()
     }
 
     /// Why it could not be read, where it last could not.
