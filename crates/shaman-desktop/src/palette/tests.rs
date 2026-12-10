@@ -406,7 +406,7 @@ fn query_matches_aliases_omits_headers_and_shows_seven_tui_commands_last_and_dim
         "Move session"
     );
 
-    // Close and re-open to test each of the six TUI commands on a match.
+    // Close and re-open to test each of the five TUI commands on a match.
     send_key(&mut rt, RuneKey::Escape, BARE);
     let tui_queries = [
         ("connect", SemanticCommandId::ConnectOpen),
@@ -414,7 +414,6 @@ fn query_matches_aliases_omits_headers_and_shows_seven_tui_commands_last_and_dim
         ("serve", SemanticCommandId::ServeOpen),
         ("relay", SemanticCommandId::RelayOpen),
         ("themes", SemanticCommandId::ThemeList),
-        ("issues", SemanticCommandId::IssuesToggle),
     ];
     assert_eq!(tui_queries.len(), tui_slash_commands().count());
 
