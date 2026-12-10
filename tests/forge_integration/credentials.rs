@@ -69,6 +69,7 @@ async fn a_saved_token_outranks_the_environment_which_outranks_gh() {
         .await
         .unwrap();
     assert_eq!(credential.source(), ForgeAuthSource::Environment);
+    assert_eq!(credential.environment_variable(), Some("GH_TOKEN"));
     ask_user(&fixture).await;
     assert_eq!(last_token(&fake).as_deref(), Some("ghp_from_env"));
     assert!(gh.calls().is_empty(), "gh was asked: {:?}", gh.calls());
@@ -98,6 +99,11 @@ async fn github_token_stands_in_for_an_unset_gh_token_on_github_s_own_hosts() {
         assert_eq!(
             credential.source(),
             ForgeAuthSource::Environment,
+            "{flavor:?}"
+        );
+        assert_eq!(
+            credential.environment_variable(),
+            Some("GITHUB_TOKEN"),
             "{flavor:?}"
         );
         fixture
@@ -161,6 +167,10 @@ async fn an_enterprise_token_reaches_only_the_host_gh_host_names() {
         .await
         .unwrap();
     assert_eq!(credential.source(), ForgeAuthSource::Environment);
+    assert_eq!(
+        credential.environment_variable(),
+        Some("GITHUB_ENTERPRISE_TOKEN")
+    );
     fixture
         .forge
         .call(ApiRequest::get(host("ghe.example.test"), "/user"))

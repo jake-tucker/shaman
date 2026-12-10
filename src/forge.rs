@@ -541,6 +541,10 @@ impl Forge {
             status,
             configured: config.is_some(),
             config: config.unwrap_or_default(),
+            environment_variable: credential
+                .as_ref()
+                .and_then(ForgeCredential::environment_variable)
+                .map(str::to_owned),
             auth_source: credential.map(|credential| credential.source()),
             saved_token,
             problem,

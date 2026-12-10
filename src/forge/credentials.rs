@@ -62,6 +62,8 @@ struct Inner {
     host: ForgeHost,
     token: Zeroizing<String>,
     source: ForgeAuthSource,
+    /// The environment variable the token was read from, where it was.
+    variable: Option<&'static str>,
     scope: TokenScope,
     fingerprint: String,
 }
@@ -74,6 +76,20 @@ impl ForgeCredential {
             host,
             token,
             source,
+            variable: None,
+            scope,
+        }))
+    }
+
+    /// A credential read from the environment variable `variable`.
+    fn from_environment(host: ForgeHost, token: Zeroizing<String>, variable: &'static str) -> Self {
+        let scope = TokenScope::of(&host, &token);
+        Self(Arc::new(Inner {
+            fingerprint: scope.to_string(),
+            host,
+            token,
+            source: ForgeAuthSource::Environment,
+            variable: Some(variable),
             scope,
         }))
     }
@@ -84,6 +100,11 @@ impl ForgeCredential {
 
     pub fn source(&self) -> ForgeAuthSource {
         self.0.source
+    }
+
+    /// The environment variable the token was read from, where it was.
+    pub fn environment_variable(&self) -> Option<&'static str> {
+        self.0.variable
     }
 
     /// What names the credential in caches and rate limits.
@@ -195,11 +216,11 @@ impl Credentials {
                 tracing::warn!("the token saved for {host} could not be read: {unavailable:#}");
             }
         }
-        if let Some(token) = self.environment_token(host) {
-            return Ok(ForgeCredential::new(
+        if let Some((variable, token)) = self.environment_token(host) {
+            return Ok(ForgeCredential::from_environment(
                 host.clone(),
                 token,
-                ForgeAuthSource::Environment,
+                variable,
             ));
         }
         let user = config.and_then(|config: &ForgeHostConfig| config.preferred_user.as_deref());
@@ -239,20 +260,18 @@ impl Credentials {
     /// `GITHUB_TOKEN`, for GitHub's own hosts; `GH_ENTERPRISE_TOKEN`, then
     /// `GITHUB_ENTERPRISE_TOKEN`, only for the host `GH_HOST` names, so no
     /// remote's host can draw an enterprise token to itself.
-    fn environment_token(&self, host: &ForgeHost) -> Option<Zeroizing<String>> {
-        let names: &[&str] = if host.is_github_cloud() {
+    fn environment_token(&self, host: &ForgeHost) -> Option<(&'static str, Zeroizing<String>)> {
+        let names: &[&'static str] = if host.is_github_cloud() {
             &["GH_TOKEN", "GITHUB_TOKEN"]
         } else if self.gh_host().as_ref() == Some(host) {
             &["GH_ENTERPRISE_TOKEN", "GITHUB_ENTERPRISE_TOKEN"]
         } else {
             &[]
         };
-        names
-            .iter()
-            .filter_map(|name| self.environment.var(name))
-            .map(|token| token.trim().to_owned())
-            .find(|token| !token.is_empty())
-            .map(Zeroizing::new)
+        names.iter().find_map(|name| {
+            let token = self.environment.var(name)?.trim().to_owned();
+            (!token.is_empty()).then(|| (*name, Zeroizing::new(token)))
+        })
     }
 }
 
