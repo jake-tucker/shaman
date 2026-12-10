@@ -281,6 +281,8 @@ pub enum RuntimeEvent {
     /// What one of the model's asks of this machine's WSL2 administration
     /// routes came to.
     Wsl(shaman_client_model::wsl::WslAnswer),
+    /// What one of the model's asks of a Forge came to.
+    Forge(shaman_client_model::integrations::ForgeAnswer),
     UsageMetricsRead {
         request_id: uuid::Uuid,
         result: Result<Box<UsageMetricsReport>, MetricsReadRefusal>,

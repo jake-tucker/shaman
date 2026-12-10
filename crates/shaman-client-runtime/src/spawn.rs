@@ -1758,6 +1758,111 @@ pub(crate) fn spawn_wsl_ask(
     });
 }
 
+/// Carries out one ask of a Forge: this machine's local Server's
+/// administration of its Forge Hosts (`/v1/forge/hosts/...`), or, through
+/// `status`, the redacted `GET /v1/forge/status` of the Server an Outlook
+/// names.
+pub(crate) fn spawn_forge_ask(
+    commands: Administration,
+    status: Option<SessionCommands>,
+    ask: shaman_client_model::integrations::ForgeAsk,
+    arrivals: UnboundedSender<Arrival>,
+) {
+    use shaman_client_model::integrations::{ForgeAnswer, ForgeAsk};
+    use shaman_protocol::ForgeTokenRequest;
+    tokio::spawn(async move {
+        let token = |token: &shaman_client_model::integrations::TokenText| ForgeTokenRequest {
+            token: token.expose().to_owned(),
+        };
+        let answer = match ask.clone() {
+            ForgeAsk::Administration => ForgeAnswer::Administration(
+                commands
+                    .forge_hosts()
+                    .await
+                    .map(Box::new)
+                    .map_err(forge_failure),
+            ),
+            ForgeAsk::Recheck { host } => ForgeAnswer::Host {
+                ask,
+                result: commands
+                    .forge_recheck_host(&host)
+                    .await
+                    .map(Box::new)
+                    .map_err(forge_failure),
+            },
+            ForgeAsk::PutHost { host, config } => ForgeAnswer::Host {
+                ask,
+                result: commands
+                    .forge_put_host(&host, &config)
+                    .await
+                    .map(Box::new)
+                    .map_err(forge_failure),
+            },
+            ForgeAsk::SaveToken {
+                host,
+                token: ref typed,
+            } => ForgeAnswer::Host {
+                result: commands
+                    .forge_save_token(&host, &token(typed))
+                    .await
+                    .map(Box::new)
+                    .map_err(forge_failure),
+                ask,
+            },
+            ForgeAsk::CheckToken {
+                host,
+                token: ref typed,
+            } => ForgeAnswer::TokenChecked {
+                result: commands
+                    .forge_check_token(&host, &token(typed))
+                    .await
+                    .map_err(forge_failure),
+                ask,
+            },
+            ForgeAsk::RemoveHost { host } => ForgeAnswer::Removed {
+                ask,
+                result: commands
+                    .forge_remove_host(&host)
+                    .await
+                    .map_err(forge_failure),
+            },
+            ForgeAsk::RemoveToken { host } => ForgeAnswer::Removed {
+                ask,
+                result: commands
+                    .forge_remove_token(&host)
+                    .await
+                    .map_err(forge_failure),
+            },
+            ForgeAsk::Status { origin } => ForgeAnswer::Status {
+                result: match status {
+                    Some(commands) => commands.forge_status().await.map_err(forge_failure),
+                    None => Err(shaman_client_model::integrations::ForgeFailure::new(
+                        None,
+                        "no Server was named to read",
+                    )),
+                },
+                origin,
+            },
+        };
+        let _ = arrivals.send(Arrival::Answer(RuntimeEvent::Forge(answer)));
+    });
+}
+
+/// `error` as a Forge ask failed: the kind the Forge said, where the Server
+/// answered with one, beside its words.
+pub(crate) fn forge_failure(
+    error: anyhow::Error,
+) -> shaman_client_model::integrations::ForgeFailure {
+    let kind = error
+        .downcast_ref::<SessionError>()
+        .and_then(|refusal| refusal.forge.as_deref().copied());
+    let message = match error.downcast_ref::<SessionError>() {
+        Some(refusal) => refusal.message.clone(),
+        None => format!("{error:#}"),
+    };
+    shaman_client_model::integrations::ForgeFailure::new(kind, message)
+}
+
 /// Spawns, with `spawn`, the apply helper the Server handed this Client to spawn, where it handed one: it names the
 /// helper and its handoff only where the Client asked to spawn it.
 fn spawn_handed_helper(
