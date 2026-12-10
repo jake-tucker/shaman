@@ -10,7 +10,7 @@ use shaman_protocol::{
 
 use super::{
     IssueAt, IssueFailure, IssuesBrowser, IssuesOutcome, IssuesRequest, IssuesResponse,
-    IssuesSheet, Pending, StartFromIssue, canonical, expect, plain,
+    IssuesSheet, Pending, StartFromIssue, canonical, plain,
 };
 use crate::status::StatusRole;
 
@@ -50,8 +50,10 @@ pub struct LinkedSessionReading {
 }
 
 /// The Sessions the selected issue may be linked to.
-#[derive(Clone, Debug, Default, Eq, PartialEq)]
+#[derive(Clone, Debug, Eq, PartialEq)]
 pub struct LinkSheet {
+    /// The issue to link.
+    pub(super) at: IssueAt,
     pub query: String,
     pub cursor: usize,
     /// Why the last link was not changed.
@@ -144,7 +146,13 @@ impl IssuesBrowser {
     /// The Sessions linking the selected issue, this machine's first and the
     /// latest linked first on each.
     pub fn linked_sessions(&self) -> Vec<LinkedSessionReading> {
-        let Some(held) = self.selected().and_then(|at| self.details.get(&at)) else {
+        self.selected()
+            .map(|at| self.sessions_linking(&at))
+            .unwrap_or_default()
+    }
+
+    fn sessions_linking(&self, at: &IssueAt) -> Vec<LinkedSessionReading> {
+        let Some(held) = self.details.get(at) else {
             return Vec::new();
         };
         held.linked
@@ -169,12 +177,18 @@ impl IssuesBrowser {
     /// Opens the Sessions the selected issue may be linked to, read afresh
     /// from every Server.
     pub fn open_link_sheet(&mut self) {
-        if self.selected().is_none() {
+        let Some(at) = self.selected() else {
             return;
-        }
+        };
         self.stay();
+        self.opening = None;
         self.notice = None;
-        self.sheet = Some(IssuesSheet::Link(LinkSheet::default()));
+        self.sheet = Some(IssuesSheet::Link(LinkSheet {
+            at,
+            query: String::new(),
+            cursor: 0,
+            failure: None,
+        }));
         for server in self.origins.clone() {
             let id = self.ask(
                 &server,
@@ -202,10 +216,7 @@ impl IssuesBrowser {
             return;
         };
         sessions.reading = None;
-        match expect(result, |response| match response {
-            IssuesResponse::Sessions(read) => Some(read),
-            _ => None,
-        }) {
+        match answered!(result, Sessions) {
             Ok(read) => {
                 // An Issue Link belongs to a top-level Session.
                 sessions.sessions = read
@@ -245,7 +256,7 @@ impl IssuesBrowser {
         };
         let query = sheet.query.trim().to_lowercase();
         let linked = self
-            .linked_sessions()
+            .sessions_linking(&sheet.at)
             .into_iter()
             .map(|linked| linked.session)
             .collect::<Vec<_>>();
@@ -281,11 +292,15 @@ impl IssuesBrowser {
     /// Links the Session focused in the link sheet to the issue, or takes
     /// its link away.
     pub(super) fn toggle_link(&mut self) {
+        let Some(IssuesSheet::Link(sheet)) = &self.sheet else {
+            return;
+        };
+        let at = sheet.at.clone();
         if let Some(row) = self.link_rows().into_iter().find(|row| row.focused) {
             let result = if row.linked {
-                self.unlink(&row.session)
+                self.unlink_from(at, &row.session)
             } else {
-                self.link(&row.session)
+                self.link(at, &row.session)
             };
             if let Some(IssuesSheet::Link(sheet)) = &mut self.sheet {
                 sheet.failure = result.err();
@@ -293,19 +308,18 @@ impl IssuesBrowser {
         }
     }
 
-    fn free_to_link(&self, session: &SessionReference) -> Result<IssueAt, String> {
+    fn free_to_link(&self, session: &SessionReference) -> Result<(), String> {
         if self.linking.contains_key(session) {
             return Err(
                 "Another change to that session's links isn't finished yet — try again once it is"
                     .to_owned(),
             );
         }
-        self.selected()
-            .ok_or_else(|| "Select an issue first".to_owned())
+        Ok(())
     }
 
-    fn link(&mut self, session: &SessionReference) -> Result<(), String> {
-        let at = self.free_to_link(session)?;
+    fn link(&mut self, at: IssueAt, session: &SessionReference) -> Result<(), String> {
+        self.free_to_link(session)?;
         let request = LinkSessionIssueRequest {
             link: self.link_request(&at),
             source: IssueLinkSource::Manual,
@@ -323,7 +337,14 @@ impl IssuesBrowser {
 
     /// Takes the selected issue's link from `session`, or says why not now.
     pub fn unlink(&mut self, session: &SessionReference) -> Result<(), String> {
-        let at = self.free_to_link(session)?;
+        let at = self
+            .selected()
+            .ok_or_else(|| "Select an issue first".to_owned())?;
+        self.unlink_from(at, session)
+    }
+
+    fn unlink_from(&mut self, at: IssueAt, session: &SessionReference) -> Result<(), String> {
+        self.free_to_link(session)?;
         let request = UnlinkSessionIssueRequest {
             issue: at.issue.clone(),
         };
@@ -381,10 +402,7 @@ impl IssuesBrowser {
             })
             .map(|summary| summary.title.clone());
         let through = self.asked;
-        match expect(result, |response| match response {
-            IssuesResponse::Links(links) => Some(links),
-            _ => None,
-        }) {
+        match answered!(result, Links) {
             Ok(links) => {
                 let link = links
                     .links
@@ -425,7 +443,8 @@ impl IssuesBrowser {
                     linked.make_stale();
                 }
                 match &mut self.sheet {
-                    Some(IssuesSheet::Link(sheet)) => sheet.failure = Some(why),
+                    // Another issue's links are no concern of this one's.
+                    Some(IssuesSheet::Link(sheet)) if sheet.at == *at => sheet.failure = Some(why),
                     _ => self.say(why, guidance.role),
                 }
             }

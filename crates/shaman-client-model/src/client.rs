@@ -1331,6 +1331,8 @@ impl ClientModel {
     /// Opens the Issues browser, reading the Remotes paired as they now are.
     pub fn arrive_at_issues(&mut self) {
         let remotes = self.paired_remotes();
+        self.issues
+            .stand_in(self.outlook.clone(), self.landing.workspace().clone());
         self.issues.arrive(remotes);
     }
 

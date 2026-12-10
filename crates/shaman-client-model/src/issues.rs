@@ -31,14 +31,28 @@
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 
 use shaman_protocol::{
-    IssueDetail, IssueLinkRequest, IssueRef, IssueScopeRef, IssueSummary, Outlook,
-    SessionReference, SessionTimestamp, Workspace,
+    IssueDetail, IssueLinkRequest, IssueRef, IssueScopeRef, IssueSummary, IssueTrackerKind,
+    Outlook, SessionReference, SessionTimestamp, Workspace,
 };
 
 use crate::{
     forge_guidance::{Guidance, GuidanceAction, countdown_changes_at},
     status::StatusRole,
 };
+
+/// What `$result` answered as the kind of response `$kind` names, or the
+/// failure of a Server answering something else.
+macro_rules! answered {
+    ($result:expr, $kind:ident) => {
+        $result.and_then(|response| match response {
+            $crate::issues::IssuesResponse::$kind(answer) => Ok(answer),
+            _ => Err($crate::issues::IssueFailure::new(
+                None,
+                "the server answered something else",
+            )),
+        })
+    };
+}
 
 mod asks;
 mod creating;
@@ -98,6 +112,14 @@ const CHANGES_KEPT: usize = 256;
 /// The least time between two readings of a listing the browser makes of its
 /// own accord once a rate limit has run out.
 const RESUME_EVERY_MS: u64 = 30_000;
+
+/// What `tracker` is called, where this build knows it.
+pub const fn tracker_name(tracker: IssueTrackerKind) -> &'static str {
+    match tracker {
+        IssueTrackerKind::GitHub => "GitHub",
+        IssueTrackerKind::Unknown => "its tracker",
+    }
+}
 
 /// An issue as the Server `origin` names reaches it.
 #[derive(Clone, Debug, Eq, Hash, Ord, PartialEq, PartialOrd)]
@@ -196,6 +218,8 @@ enum Pending {
     Listing(Outlook),
     MoreListing(Outlook),
     Url(Outlook),
+    /// Which protocol a Remote speaks.
+    Speaks(Outlook),
     Detail(IssueAt),
     OlderComments(IssueAt),
     /// The Sessions of one Server linking an issue.
@@ -219,6 +243,7 @@ impl Pending {
             | Self::Listing(origin)
             | Self::MoreListing(origin)
             | Self::Url(origin)
+            | Self::Speaks(origin)
             | Self::Linked(_, origin) => Some(origin),
             Self::Detail(at) | Self::OlderComments(at) | Self::Change(at, _) => Some(&at.origin),
             Self::Templates(target) | Self::Create(target) => Some(&target.origin),
@@ -245,6 +270,9 @@ pub struct IssuesBrowser {
     /// The search being typed, where one is.
     search: Option<String>,
     views: views::Views,
+    /// The ask naming the issue whose address the reader gave, until they
+    /// turn to something else.
+    opening: Option<u64>,
     selected: Option<IssueAt>,
     /// The issue the reader last stood on, so one turned back to is read
     /// again where it was read a while ago, and one stayed on is not.
@@ -263,6 +291,12 @@ pub struct IssuesBrowser {
     sessions: BTreeMap<Outlook, linking::ServerSessions>,
     timeline_hidden: bool,
     sheet: Option<IssuesSheet>,
+    /// Sheets closed as what they asked was under way, by the ask: what was
+    /// typed is given back should it fail.
+    sent: BTreeMap<u64, IssuesSheet>,
+    /// Sheets whose ask failed once they were closed, to be opened again as
+    /// they were.
+    given_back: Vec<IssuesSheet>,
     notice: Option<IssuesNotice>,
 }
 
@@ -288,6 +322,7 @@ impl IssuesBrowser {
     /// read and typed is kept for their coming back.
     pub fn leave(&mut self) {
         self.open = false;
+        self.opening = None;
         self.search = None;
         self.notice = None;
     }
@@ -313,6 +348,9 @@ impl IssuesBrowser {
         self.changing.retain(|at, _| kept(&at.origin));
         self.changed.retain(|at, _| kept(&at.origin));
         self.linking.retain(|session, _| kept(&session.origin));
+        self.sent.retain(|_, sheet| sheet.origin().is_none_or(kept));
+        self.given_back
+            .retain(|sheet| sheet.origin().is_none_or(kept));
         // What one no longer paired answers is of nothing held any longer.
         self.pending
             .retain(|_, pending| pending.origin().is_none_or(kept));
@@ -390,6 +428,25 @@ impl IssuesBrowser {
         ] {
             self.ask(origin, pending, request);
         }
+        // This machine's own Server speaks as this Client does.
+        if matches!(origin, Outlook::Remote(_)) {
+            let id = self.ask(
+                origin,
+                Pending::Speaks(origin.clone()),
+                IssuesRequest::Speaks,
+            );
+            self.servers
+                .entry(origin.clone())
+                .or_default()
+                .ask_what_it_speaks(id);
+        }
+    }
+
+    /// The Client stands in `workspace` on `origin`'s Server, which lists a
+    /// Workspace only once something was done there: it is known by this
+    /// until then.
+    pub fn stand_in(&mut self, origin: Outlook, workspace: Workspace) {
+        self.servers.entry(origin).or_default().stood_in = Some(workspace);
     }
 
     /// Reads what the parts now show and does not yet hold: the listings the
@@ -453,6 +510,7 @@ impl IssuesBrowser {
     }
 
     pub fn set_focus(&mut self, focus: IssuesFocus) {
+        self.opening = None;
         if focus != IssuesFocus::Inbox {
             self.stay();
         }
@@ -487,6 +545,15 @@ impl IssuesBrowser {
         });
     }
 
+    /// What the first thing said to be wrong offers to do about it, which a
+    /// key carries out where no pointer does.
+    pub fn offered_action(&self) -> Option<GuidanceAction> {
+        self.banners()
+            .into_iter()
+            .find_map(|banner| banner.guidance.action)
+            .or_else(|| self.reading()?.problem?.action)
+    }
+
     /// Carries out what an error's guidance offers.
     pub fn act_on(&self, action: GuidanceAction) -> IssuesOutcome {
         match action {
@@ -507,6 +574,7 @@ impl IssuesBrowser {
             Pending::Listing(origin) => self.take_listing(id, &origin, result),
             Pending::MoreListing(origin) => self.take_more(id, &origin, result),
             Pending::Url(origin) => self.take_url(id, origin, result),
+            Pending::Speaks(origin) => self.take_what_it_speaks(id, &origin, result),
             Pending::Detail(at) => self.take_detail(id, &at, result),
             Pending::OlderComments(at) => self.take_older_comments(id, &at, result),
             Pending::Linked(at, server) => self.take_linked(id, &at, &server, result),
@@ -557,15 +625,4 @@ impl IssuesBrowser {
             self.changed.remove(&oldest);
         }
     }
-}
-
-/// `response` as what was asked for, or the failure of a Server answering
-/// something else.
-fn expect<T>(
-    result: Result<IssuesResponse, IssueFailure>,
-    take: impl FnOnce(IssuesResponse) -> Option<T>,
-) -> Result<T, IssueFailure> {
-    result.and_then(|response| {
-        take(response).ok_or_else(|| IssueFailure::new(None, "the server answered something else"))
-    })
 }

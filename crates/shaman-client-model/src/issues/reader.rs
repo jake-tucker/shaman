@@ -13,7 +13,7 @@ use shaman_protocol::{
 use super::{
     DETAILS_AT_ONCE, DETAILS_KEPT, IssueAt, IssueFailure, IssuesBrowser, IssuesOutcome,
     IssuesRequest, IssuesResponse, IssuesSheet, Pending, REREAD_AFTER_MS, RESUME_EVERY_MS, asks,
-    expect, linking::LinkedSessions, plain,
+    linking::LinkedSessions, plain,
 };
 use crate::{
     forge_guidance::{ErrorGuidance, Guidance, MutationGuard},
@@ -355,10 +355,7 @@ impl IssuesBrowser {
             return;
         }
         held.reading = None;
-        let result = expect(result, |response| match response {
-            IssuesResponse::Detail(detail) => Some(detail),
-            _ => None,
-        });
+        let result = answered!(result, Detail);
         // One begun before a change was answered may have been made before
         // the change: it is asked again, and what the change answered stands.
         if held.written_through >= id {
@@ -496,10 +493,7 @@ impl IssuesBrowser {
             return;
         }
         held.older = None;
-        let result = expect(result, |response| match response {
-            IssuesResponse::OlderComments(page) => Some(page),
-            _ => None,
-        });
+        let result = answered!(result, OlderComments);
         match (result, &mut held.detail) {
             (Ok(mut page), Some(detail)) => {
                 page.comments.iter_mut().for_each(plain::comment);
@@ -554,7 +548,7 @@ impl IssuesBrowser {
     pub(super) fn busy(&self, at: &IssueAt) -> Option<String> {
         self.changing.get(at).map(|_| {
             let key = self.summary_of(at).map_or_else(
-                || at.issue.key.clone(),
+                || plain::one_line(&at.issue.key),
                 |summary| summary.display_key.clone(),
             );
             format!("Another change to {key} isn't finished yet — try again once it is")
@@ -642,6 +636,7 @@ impl IssuesBrowser {
                 return;
             }
         }
+        self.sent.remove(&id);
         if self.sheet.as_ref().is_some_and(|sheet| sheet.awaits(id)) {
             self.sheet = None;
         }
@@ -698,8 +693,31 @@ impl IssuesBrowser {
                 }
                 sheet.fail(why);
             }
-            _ => self.say(why, guidance.role),
+            _ => self.give_back(id, why, guidance.role),
         }
+    }
+
+    /// Says `why` what the ask numbered `id` asked was not done, its sheet
+    /// closed since: what was typed in it is opened again where the reader is
+    /// still there to see it, and otherwise when they next come to write the
+    /// same.
+    pub(super) fn give_back(&mut self, id: u64, why: String, role: StatusRole) {
+        let Some(mut sheet) = self.sent.remove(&id) else {
+            self.say(why, role);
+            return;
+        };
+        sheet.fail(why.clone());
+        let here = match sheet.at() {
+            Some(at) => self.selected().as_ref() == Some(at),
+            None => true,
+        };
+        if self.open && self.sheet.is_none() && here {
+            self.sheet = Some(sheet);
+            return;
+        }
+        self.given_back.retain(|held| !held.is_for_the_same(&sheet));
+        self.given_back.push(sheet);
+        self.say(format!("{why}. What you wrote is kept"), role);
     }
 
     /// The page the selected issue has on its tracker.

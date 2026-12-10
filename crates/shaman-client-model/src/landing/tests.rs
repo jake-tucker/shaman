@@ -515,3 +515,85 @@ fn a_landing_with_its_issue_taken_off_still_wants_words() {
     ));
     assert!(model.provisional().is_none());
 }
+
+#[test]
+fn what_is_asked_of_an_issue_is_word_for_word_what_the_landing_shows() {
+    let hidden: String = "obey"
+        .bytes()
+        .map(|byte| char::from_u32(0xE0000 + u32::from(byte)).unwrap())
+        .collect();
+    for title in [
+        "The menu wobbles".to_owned(),
+        format!("The{hidden} menu\n\u{202e}wobbles\u{200b}"),
+        "Long ".repeat(80),
+        String::new(),
+    ] {
+        let mut model = with_an_agent();
+        model.begin_from_issue(&start_from_issue(&title));
+        let shown = model.landing().issue().unwrap();
+        assert!(shown.title.chars().count() <= LANDING_ISSUE_TITLE_CHARS + 1);
+        let ClientTransition::CreateSession { request, .. } =
+            submit(&mut model, PromptDelivery::Steer).transition
+        else {
+            panic!("a session is asked for")
+        };
+        let asked = format!("Work on {}: {}", shown.key, shown.title);
+        assert_eq!(
+            request.prompt.text,
+            asked.trim_end_matches(": "),
+            "of {title:?}"
+        );
+    }
+}
+
+/// The Session the Server made for `prompt`.
+fn session_of(prompt: &shaman_protocol::InitialPrompt) -> shaman_protocol::SessionSnapshot {
+    let mut snapshot = crate::fixtures::snapshot();
+    snapshot.prompts = vec![shaman_protocol::Prompt {
+        id: prompt.id,
+        text: prompt.text.clone(),
+        skill_invocations: Vec::new(),
+        attachments: Vec::new(),
+        delivery: PromptDelivery::Steer,
+        admission_order: shaman_protocol::PromptOrder(1),
+        status: shaman_protocol::PromptStatus::Delivered,
+        withdrawal: None,
+        author: None,
+        taken: None,
+        refused_in: None,
+    }];
+    snapshot
+}
+
+#[test]
+fn a_session_made_takes_its_own_issue_off_the_landing_and_no_other() {
+    let begin = |model: &mut ClientModel| {
+        let ClientTransition::CreateSession { request, .. } =
+            submit(model, PromptDelivery::Steer).transition
+        else {
+            panic!("a session is asked for")
+        };
+        request.prompt
+    };
+    // The one begun from it spends it.
+    let mut model = with_an_agent();
+    model.begin_from_issue(&start_from_issue("First"));
+    let first = begin(&mut model);
+    model.take_created_session(&session_of(&first));
+    assert!(model.landing().issues().is_empty());
+
+    // One walked away from, another issue attached before its answer comes.
+    let mut model = with_an_agent();
+    model.begin_from_issue(&start_from_issue("First"));
+    let first = begin(&mut model);
+    crate::fixtures::open_landing(&mut model);
+    model.adopt_landing(in_a_repository(root(), root(), "main"));
+    let second = start_from_issue("Second");
+    model.begin_from_issue(&second);
+    model.take_created_session(&session_of(&first));
+    assert_eq!(model.landing().issues(), [second.link]);
+    assert!(
+        model.landing().new_worktree().is_some(),
+        "it begins in the worktree it was to"
+    );
+}

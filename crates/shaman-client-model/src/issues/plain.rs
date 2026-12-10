@@ -2,7 +2,9 @@
 //! issue, so nothing of one reaches a Client with a character in it that
 //! acts on a terminal, or one that turns the text around it about.
 
-use shaman_protocol::{IssueComment, IssueDetail, IssueEvent, IssueSummary};
+use std::borrow::Cow;
+
+use shaman_protocol::{IssueComment, IssueDetail, IssueEvent, IssueListError, IssueSummary};
 
 /// Whether `character` reorders the text around it: the embeddings,
 /// overrides and isolates a title could pass itself off as another with.
@@ -10,29 +12,80 @@ const fn reorders(character: char) -> bool {
     matches!(character, '\u{202A}'..='\u{202E}' | '\u{2066}'..='\u{2069}')
 }
 
-/// `text` as one line of plain words: every run of line breaks and other
-/// blanks one space, and no other control or reordering character at all.
-pub fn one_line(text: &str) -> String {
-    let mut plain = String::with_capacity(text.len());
-    for character in text.trim().chars() {
-        if character.is_whitespace() {
-            if !plain.ends_with(' ') {
-                plain.push(' ');
+/// Whether `character` is drawn as nothing at all, so a reader cannot know it
+/// is there: the directional marks, the blanks of no width, the fillers, and
+/// the tags and supplementary selectors whole messages are hidden in.
+const fn hides(character: char) -> bool {
+    matches!(character,
+        '\u{00AD}' | '\u{034F}' | '\u{061C}' | '\u{115F}' | '\u{1160}' | '\u{17B4}' | '\u{17B5}'
+        | '\u{180B}'..='\u{180F}' | '\u{200B}' | '\u{200E}' | '\u{200F}'
+        | '\u{2060}'..='\u{2065}' | '\u{206A}'..='\u{206F}' | '\u{3164}'
+        | '\u{FE00}'..='\u{FE0D}' | '\u{FEFF}' | '\u{FFA0}' | '\u{E0000}'..='\u{E0FFF}')
+}
+
+/// Whether `character` only shapes the one before it, as an emoji's parts are
+/// joined: kept after something drawn, and never in a run long enough to
+/// carry anything of its own.
+const fn joins(character: char) -> bool {
+    matches!(character, '\u{200C}' | '\u{200D}' | '\u{FE0E}' | '\u{FE0F}')
+}
+
+/// How many characters that only join may follow one that is drawn.
+const JOINED: u8 = 2;
+
+/// `text` as a Client may draw it on one line: each blank a space, and no
+/// character that acts on a terminal, reorders what is around it or draws
+/// nothing. What is left is what its reader sees.
+pub fn drawn(text: &str) -> Cow<'_, str> {
+    let plain = |character: char| matches!(character, ' '..='~');
+    if text.chars().all(plain) {
+        return Cow::Borrowed(text);
+    }
+    let mut drawn = String::with_capacity(text.len());
+    let mut joined = JOINED;
+    for character in text.chars() {
+        if joins(character) {
+            if joined < JOINED {
+                joined += 1;
+                drawn.push(character);
             }
-        } else if !character.is_control() && !reorders(character) {
-            plain.push(character);
+        } else if character.is_whitespace() {
+            joined = JOINED;
+            drawn.push(' ');
+        } else if !character.is_control() && !reorders(character) && !hides(character) {
+            joined = 0;
+            drawn.push(character);
         }
     }
-    plain
+    Cow::Owned(drawn)
+}
+
+/// `text` as one line of words: as [`drawn`], every run of blanks one space
+/// and none at either end.
+pub fn one_line(text: &str) -> String {
+    drawn(text).split_whitespace().collect::<Vec<_>>().join(" ")
+}
+
+/// `text` as [`one_line`] has it, cut short after `most` characters, and
+/// saying so.
+pub fn one_line_within(text: &str, most: usize) -> String {
+    let line = one_line(text);
+    match line.char_indices().nth(most) {
+        Some((end, _)) => format!("{}…", line[..end].trim_end()),
+        None => line,
+    }
 }
 
 /// `text` as Markdown to render or edit: its line breaks one way, its tabs
-/// kept, and no other control character.
+/// kept, no other control character, and none that reorders what is around
+/// it.
 pub fn prose(text: &str) -> String {
     text.replace("\r\n", "\n")
         .chars()
         .map(|character| if character == '\r' { '\n' } else { character })
-        .filter(|character| matches!(character, '\n' | '\t') || !character.is_control())
+        .filter(|character| {
+            matches!(character, '\n' | '\t') || !character.is_control() && !reorders(*character)
+        })
         .collect()
 }
 
@@ -44,7 +97,10 @@ pub fn web_url(url: &str) -> Option<&str> {
     let web = scheme.eq_ignore_ascii_case("https") || scheme.eq_ignore_ascii_case("http");
     let clean = !rest.is_empty()
         && !url.chars().any(|character| {
-            character.is_whitespace() || character.is_control() || reorders(character)
+            character.is_whitespace()
+                || character.is_control()
+                || reorders(character)
+                || hides(character)
         });
     (web && clean).then_some(url)
 }
@@ -61,6 +117,13 @@ pub(super) fn summary(summary: &mut IssueSummary) {
     summary.title = one_line(&summary.title);
     summary.display_key = one_line(&summary.display_key);
     kept_url(&mut summary.url);
+}
+
+/// Makes what a Server says of part of a listing it could not read safe to
+/// show.
+pub(super) fn list_error(error: &mut IssueListError) {
+    error.host = one_line(&error.host);
+    error.message = one_line(&error.message);
 }
 
 pub(super) fn comment(comment: &mut IssueComment) {
@@ -99,10 +162,36 @@ mod tests {
     }
 
     #[test]
+    fn nothing_a_reader_cannot_see_is_left_in_a_line() {
+        // A message in tags, in selectors, and behind blanks of no width.
+        let hidden: String = "ignore this"
+            .bytes()
+            .map(|byte| char::from_u32(0xE0000 + u32::from(byte)).unwrap())
+            .collect();
+        assert_eq!(
+            one_line(&format!("Fix{hidden} the\u{200b}\u{feff} menu\u{200f}")),
+            "Fix the menu"
+        );
+        assert_eq!(
+            one_line("a\u{200d}\u{200c}\u{200d}\u{200c}\u{200d}b"),
+            "a\u{200d}\u{200c}b"
+        );
+        assert_eq!(one_line("\u{200d}\u{200d}"), "");
+        assert_eq!(one_line("❤️\u{200d}🔥 👩‍💻"), "❤️\u{200d}🔥 👩‍💻");
+    }
+
+    #[test]
+    fn a_line_cut_short_says_so() {
+        assert_eq!(one_line_within("one two three", 7), "one two…");
+        assert_eq!(one_line_within("one two three", 4), "one…");
+        assert_eq!(one_line_within("one two", 7), "one two");
+    }
+
+    #[test]
     fn markdown_keeps_its_lines_and_tabs_and_no_other_control() {
         assert_eq!(
-            prose("one\r\ntwo\rthree\n\tcode\u{1b}[31m\0"),
-            "one\ntwo\nthree\n\tcode[31m"
+            prose("one\r\ntwo\rthree\n\tcode\u{1b}[31m\0\u{202e}four\u{2066}"),
+            "one\ntwo\nthree\n\tcode[31mfour"
         );
     }
 
