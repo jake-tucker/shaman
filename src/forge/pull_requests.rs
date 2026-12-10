@@ -5,8 +5,10 @@
 
 use serde_json::Value;
 
+use reqwest::Method;
+
 use super::{
-    BatchNode, BatchPolicy, Cached, Forge, ForgeError, ForgeHost, Priority, cache::ttl,
+    ApiRequest, BatchNode, BatchPolicy, Cached, Forge, ForgeError, ForgeHost, Priority, cache::ttl,
     is_repository_word,
 };
 use crate::protocol::{
@@ -352,6 +354,116 @@ impl Forge {
         )?;
         let repository = super::repository_path(url)?;
         Some((host, repository))
+    }
+}
+
+/// A pull request to open in the repository it merges into.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct PullRequestToOpen {
+    pub title: String,
+    pub body: String,
+    /// The branch it merges into.
+    pub base_branch: String,
+    /// The repository its commits are in, as `owner/name`, and their branch
+    /// there.
+    pub head_repository: String,
+    pub head_branch: String,
+    pub draft: bool,
+}
+
+/// What came of asking a Forge Host to open a pull request.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum OpenedPullRequest {
+    Opened(Box<PullRequestDetail>),
+    /// The host would not, as it says.
+    Refused(String),
+}
+
+impl Forge {
+    /// Opens `asked` in `repository` on `host`, as a person waits on it.
+    pub async fn open_pull_request(
+        &self,
+        host: &ForgeHost,
+        repository: &str,
+        asked: &PullRequestToOpen,
+    ) -> Result<OpenedPullRequest, ForgeError> {
+        let (owner, _) = owner_and_name(repository)?;
+        let (head_owner, head_name) = owner_and_name(&asked.head_repository)?;
+        let crosses = !asked.head_repository.eq_ignore_ascii_case(repository);
+        let mut body = serde_json::json!({
+            "title": asked.title,
+            "body": asked.body,
+            "base": asked.base_branch,
+            "head": if crosses {
+                format!("{head_owner}:{}", asked.head_branch)
+            } else {
+                asked.head_branch.clone()
+            },
+            "draft": asked.draft,
+        });
+        // The owner alone does not say which of its repositories is meant.
+        if crosses && head_owner.eq_ignore_ascii_case(owner) {
+            body["head_repo"] = Value::String(head_name.to_owned());
+        }
+        let answer = self
+            .call(ApiRequest::send(
+                host.clone(),
+                Method::POST,
+                &format!("/repos/{repository}/pulls"),
+                Some(body),
+            ))
+            .await?;
+        let said: Value = answer.json()?;
+        if !(200..300).contains(&answer.status) {
+            return Ok(OpenedPullRequest::Refused(refusal_words(&said)));
+        }
+        let of = |pointer: &str| said.pointer(pointer).cloned().unwrap_or_default();
+        // The same facts GraphQL gives of one, under the names it gives them.
+        let node = serde_json::json!({
+            "number": of("/number"),
+            "url": of("/html_url"),
+            "title": of("/title"),
+            "body": of("/body"),
+            "state": "OPEN",
+            "isDraft": of("/draft"),
+            "headRefName": of("/head/ref"),
+            "baseRefName": of("/base/ref"),
+            "headRefOid": of("/head/sha"),
+            "additions": of("/additions"),
+            "deletions": of("/deletions"),
+            "changedFiles": of("/changed_files"),
+            "updatedAt": of("/updated_at"),
+            "isCrossRepository": crosses,
+            "maintainerCanModify": of("/maintainer_can_modify"),
+            "author": { "login": of("/user/login") },
+            "headRepository": { "nameWithOwner": of("/head/repo/full_name") },
+            "headRepositoryOwner": { "login": of("/head/repo/owner/login") },
+        });
+        detail_of(&node, host, repository, answer.read_at)
+            .map(|detail| OpenedPullRequest::Opened(Box::new(detail)))
+    }
+}
+
+/// Why a host refused what was asked, as it answers one: its own message, and
+/// that of each error beneath it.
+fn refusal_words(said: &Value) -> String {
+    let words = said
+        .pointer("/message")
+        .into_iter()
+        .chain(
+            said.get("errors")
+                .and_then(Value::as_array)
+                .into_iter()
+                .flatten()
+                .filter_map(|error| error.get("message")),
+        )
+        .filter_map(Value::as_str)
+        .collect::<Vec<_>>()
+        .join(": ");
+    if words.is_empty() {
+        "it did not say why".to_owned()
+    } else {
+        words.chars().take(500).collect()
     }
 }
 

@@ -25,7 +25,7 @@ use crate::protocol::{ExecutionDirectory, QuestionnaireId, SessionId};
 mod issues;
 mod pull_request_watch;
 mod pull_requests;
-mod quoted;
+pub(super) mod quoted;
 mod sidekick;
 mod snippet;
 

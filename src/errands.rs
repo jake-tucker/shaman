@@ -6,9 +6,10 @@
 //! Errand — which runtime runs it, how long it may take, that a server
 //! shutting down abandons it, and that each one reaching a Provider is
 //! recorded with the Usage and Cost it consumed — and nothing about what any
-//! particular Errand is for beyond naming its purpose. Deriving Titles and
-//! Workspace Descriptions are the only callers today; compaction and
-//! summarization are meant to arrive here unchanged (ADR 0011, ADR 0057).
+//! particular Errand is for beyond naming its purpose. Titles, Worktree names
+//! and Workspace Descriptions are derived through it, and commit messages and
+//! pull requests written; compaction and summarization are meant to arrive here
+//! unchanged (ADR 0011, ADR 0057).
 
 use std::sync::Arc;
 
@@ -18,7 +19,8 @@ use tokio::{sync::watch, time::Duration};
 
 use crate::{
     clock::ServerClock,
-    protocol::{ModelId, ProviderId, SessionTimestamp, SettingsSnapshot, Usage},
+    model_catalog::ModelCatalogService,
+    protocol::{AgentSelection, ModelId, ProviderId, SessionTimestamp, SettingsSnapshot, Usage},
     provider::{
         ErrandConsumption, ErrandCost, ProviderErrand, ProviderRegistry, wait_for_shutdown,
     },
@@ -81,6 +83,11 @@ pub(crate) enum ErrandPurpose {
     WorktreeName,
     /// A Workspace's Description, derived with its Icon.
     WorkspaceDescription,
+    /// A commit's message, with a name for a new branch to hold it where one
+    /// was asked for.
+    CommitMessage,
+    /// A pull request's title and description.
+    PullRequestDraft,
 }
 
 /// How an Errand that reached its Provider ended. Storage spells it as serde
@@ -119,6 +126,40 @@ pub(crate) struct ErrandRecord {
     pub(crate) outcome: ErrandOutcome,
     pub(crate) usage: Option<Usage>,
     pub(crate) cost: Option<ErrandCost>,
+}
+
+/// What an Errand is to run at: a Provider whose own
+/// declaration decides the Model, or a whole Selection the user pinned. Both
+/// are resolved against the live catalog by the same rules when the Errand
+/// runs; the difference is only whose choice is being resolved.
+pub(crate) enum ErrandAt {
+    Provider(ProviderId),
+    Selection(AgentSelection),
+}
+
+impl ErrandAt {
+    /// The Selection `errand`, run for `on_behalf_of`, runs at as the catalog
+    /// stands now; `None`, saying so in the Log, where its Provider offers no
+    /// Model to run one at.
+    pub(crate) async fn selection(
+        &self,
+        models: &ModelCatalogService,
+        on_behalf_of: &str,
+        errand: &str,
+    ) -> Option<AgentSelection> {
+        let (provider, pinned) = match self {
+            Self::Provider(provider) => (provider, None),
+            Self::Selection(selection) => (&selection.provider, Some(selection)),
+        };
+        let selection = models.resolved_errand_selection(provider, pinned).await;
+        if selection.is_none() {
+            tracing::info!(
+                on_behalf_of,
+                "no {errand}: `{provider}` offers no Model to run one at"
+            );
+        }
+        selection
+    }
 }
 
 /// Where the runner keeps its Errand records. Taking a record never waits for

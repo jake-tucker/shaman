@@ -46,7 +46,10 @@ pub(crate) use host::is_repository_word;
 pub use host::{ForgeHost, remote_forge_host, repository_path};
 pub use media::{MEDIA_BYTES, MediaAnswer, MediaFailure};
 pub use pr_watch::PullRequestWatchTimings;
-pub use pull_requests::{PullRequestDetail, PullRequestReference, parse_pull_request_reference};
+pub use pull_requests::{
+    OpenedPullRequest, PullRequestDetail, PullRequestReference, PullRequestToOpen,
+    parse_pull_request_reference,
+};
 pub use rate_limit::{Priority, RESERVE_RATIO};
 pub use transport::{API_SLOTS, ApiAnswer, ApiRequest, FRESHNESS_CEILING};
 

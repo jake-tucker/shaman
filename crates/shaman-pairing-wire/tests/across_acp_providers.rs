@@ -71,6 +71,7 @@ fn catalog_since() -> Value {
 fn a_command_sent_back_unread_is_refused_in_words_naming_the_side_to_update() {
     let refusal = serde_json::to_value(SessionError {
         issue: None,
+        git_action: None,
         code: SessionErrorCode::ClientTooOld,
         message: CLIENT_TOO_OLD_FOR_THIS_POSTURE.to_owned(),
         unreachable: None,

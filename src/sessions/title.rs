@@ -77,13 +77,12 @@ use serde_json::{Value, json};
 use tokio::{sync::watch, time::Duration};
 
 use crate::{
-    errands::{ErrandPurpose, ErrandRunner},
+    errands::{ErrandAt, ErrandPurpose, ErrandRunner},
     model_catalog::ModelCatalogService,
     protocol::{
-        AgentSelection, AttachmentBinding, DerivationErrand, MAX_TITLE_CHARS, PreparationPrompt,
-        Prompt, PromptStatus, ProviderId, SessionCatalogChange, SessionChange, SessionId,
-        SessionSnapshot, SessionSummary, SettingsSnapshot, SkillInvocation, Workspace,
-        one_line_title,
+        AttachmentBinding, DerivationErrand, MAX_TITLE_CHARS, PreparationPrompt, Prompt,
+        PromptStatus, ProviderId, SessionCatalogChange, SessionChange, SessionId, SessionSnapshot,
+        SessionSummary, SettingsSnapshot, SkillInvocation, Workspace, one_line_title,
     },
     provider::ProviderErrand,
     source_control::naming,
@@ -669,40 +668,6 @@ async fn derive_workspace(
     }
 }
 
-/// What one derivation was told to run its Errand at: a Provider whose own
-/// declaration decides the Model, or a whole Selection the user pinned. Both
-/// are resolved against the live catalog by the same rules when the Errand
-/// runs; the difference is only whose choice is being resolved.
-enum ErrandAt {
-    Provider(ProviderId),
-    Selection(AgentSelection),
-}
-
-impl ErrandAt {
-    /// The Selection `errand`, run for `on_behalf_of`, runs at as the catalog
-    /// stands now; `None`, saying so in the Log, where its Provider offers no
-    /// Model to run one at.
-    async fn selection(
-        &self,
-        models: &ModelCatalogService,
-        on_behalf_of: &str,
-        errand: &str,
-    ) -> Option<AgentSelection> {
-        let (provider, pinned) = match self {
-            Self::Provider(provider) => (provider, None),
-            Self::Selection(selection) => (&selection.provider, Some(selection)),
-        };
-        let selection = models.resolved_errand_selection(provider, pinned).await;
-        if selection.is_none() {
-            tracing::info!(
-                on_behalf_of,
-                "no {errand}: `{provider}` offers no Model to run one at"
-            );
-        }
-        selection
-    }
-}
-
 /// A Title as a derivation finds it: what it reads, and how many times the
 /// Session had been renamed. A derivation replaces only the Title standing
 /// as it found it, so a rename in between — even to the same words — stands.
@@ -1086,6 +1051,12 @@ fn admitted_prompts(snapshot: &SessionSnapshot) -> Vec<&Prompt> {
         .iter()
         .filter(|prompt| prompt.status != PromptStatus::Cancelled)
         .collect()
+}
+
+/// What was asked for in `snapshot`'s Session so far, as an Errand writing of
+/// its work carries it.
+pub(crate) fn requests_so_far(snapshot: &SessionSnapshot) -> String {
+    carried_requests(&admitted_prompts(snapshot))
 }
 
 /// A Session's Prompts so far, as an Errand carries them to write about, within

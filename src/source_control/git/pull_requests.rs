@@ -110,7 +110,7 @@ enum EntryKind {
 }
 
 /// The change `letter` says, or none where it says there is none.
-fn change_of(letter: char) -> Option<WorkingTreeChange> {
+pub(super) fn change_of(letter: char) -> Option<WorkingTreeChange> {
     Some(match letter {
         '.' => return None,
         'M' => WorkingTreeChange::Modified,
@@ -125,11 +125,11 @@ fn change_of(letter: char) -> Option<WorkingTreeChange> {
 }
 
 /// One ref as `for-each-ref` lists it.
-struct ListedRef {
+pub(super) struct ListedRef {
     /// Whether the Worktree listing it has it checked out.
-    checked_out: bool,
-    name: String,
-    commit: String,
+    pub(super) checked_out: bool,
+    pub(super) name: String,
+    pub(super) commit: String,
     upstream: Option<String>,
     /// The ref it points to, where it is symbolic.
     points_to: Option<String>,
@@ -154,14 +154,14 @@ fn listed_refs(listed: &str) -> Vec<ListedRef> {
 
 /// The branch `default`, a Repository's default branch as
 /// [`default_branch`] names it, is called in its own repository.
-fn short_name(default: &str) -> &str {
+pub(super) fn short_name(default: &str) -> &str {
     default.split_once('/').map_or(default, |(_, short)| short)
 }
 
 /// The Repository's default branch, from its remote-tracking and local refs:
 /// `upstream`'s — the branch its `HEAD` names, else its `main` or `master` —
 /// else `origin`'s alike, else a local `main` or `master`.
-fn default_branch(refs: &[ListedRef]) -> Option<String> {
+pub(super) fn default_branch(refs: &[ListedRef]) -> Option<String> {
     let has = |name: &str| refs.iter().any(|reference| reference.name == name);
     for remote in ["upstream", "origin"] {
         let head = format!("refs/remotes/{remote}/HEAD");
@@ -187,7 +187,11 @@ fn default_branch(refs: &[ListedRef]) -> Option<String> {
 
 impl GitSourceControl {
     /// What `args` printed, or what Git said refusing them.
-    async fn output_of(&self, directory: &Path, args: &[&str]) -> Result<String, String> {
+    pub(super) async fn output_of(
+        &self,
+        directory: &Path,
+        args: &[&str],
+    ) -> Result<String, String> {
         let output = self
             .command_with_timeout(directory, args, self.mutation_timeout)
             .await?;
@@ -281,7 +285,7 @@ impl GitSourceControl {
     }
 
     /// Every local and remote-tracking branch.
-    async fn listed_refs(&self, directory: &Path) -> Result<Vec<ListedRef>, String> {
+    pub(super) async fn listed_refs(&self, directory: &Path) -> Result<Vec<ListedRef>, String> {
         Ok(listed_refs(
             &self
                 .output_of(
@@ -373,7 +377,7 @@ impl GitSourceControl {
     /// The commit `base`, a revision its caller names, stands for: refused
     /// where Git would read it as an option or knows none by it, so only a
     /// commit's own name goes on to any other command.
-    async fn base_commit(&self, directory: &Path, base: &str) -> Result<String, String> {
+    pub(super) async fn base_commit(&self, directory: &Path, base: &str) -> Result<String, String> {
         let commit = if no_option(base) {
             self.commit_of(directory, base).await?
         } else {
@@ -383,7 +387,11 @@ impl GitSourceControl {
     }
 
     /// The commit `reference` names, or none where it names none.
-    async fn commit_of(&self, directory: &Path, reference: &str) -> Result<Option<String>, String> {
+    pub(super) async fn commit_of(
+        &self,
+        directory: &Path,
+        reference: &str,
+    ) -> Result<Option<String>, String> {
         self.text(
             directory,
             &[
@@ -427,7 +435,12 @@ impl GitSourceControl {
     }
 
     /// Sets `key` to `value` in the Repository's own configuration.
-    async fn configure(&self, directory: &Path, key: &str, value: &str) -> Result<(), String> {
+    pub(super) async fn configure(
+        &self,
+        directory: &Path,
+        key: &str,
+        value: &str,
+    ) -> Result<(), String> {
         self.mutate(directory, &["config", "--local", key, value])
             .await
     }
@@ -435,19 +448,19 @@ impl GitSourceControl {
 
 /// Whether Git may take `name` — a remote's, or one a pull request's author
 /// chose — as an argument of its own, and not as an option.
-fn no_option(name: &str) -> bool {
+pub(super) fn no_option(name: &str) -> bool {
     !name.is_empty() && !name.starts_with('-')
 }
 
 /// What Git's configuration says of one local branch, as far as a pull
 /// request checked out on it is concerned.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
-struct BranchSettings {
-    remote: Option<String>,
-    push_remote: Option<String>,
-    merge: Option<String>,
-    base_branch: Option<String>,
-    pull_request: Option<u64>,
+pub(super) struct BranchSettings {
+    pub(super) remote: Option<String>,
+    pub(super) push_remote: Option<String>,
+    pub(super) merge: Option<String>,
+    pub(super) base_branch: Option<String>,
+    pub(super) pull_request: Option<u64>,
     pull_request_remote: Option<String>,
     /// Where the pull request's head stood when the branch was last moved to
     /// it.
@@ -457,7 +470,7 @@ struct BranchSettings {
 const REMOTE: &str = "remote";
 const PUSH_REMOTE: &str = "pushRemote";
 const MERGE: &str = "merge";
-const BASE_BRANCH: &str = "shaman-base-branch";
+pub(super) const BASE_BRANCH: &str = "shaman-base-branch";
 const PULL_REQUEST: &str = "shaman-pull-request";
 const PULL_REQUEST_REMOTE: &str = "shaman-pull-request-remote";
 const PULL_REQUEST_HEAD: &str = "shaman-pull-request-head";
@@ -619,7 +632,7 @@ impl GitSourceControl {
     }
 
     /// What the Repository's own configuration says of each of its branches.
-    async fn branch_settings(
+    pub(super) async fn branch_settings(
         &self,
         directory: &Path,
     ) -> Result<HashMap<String, BranchSettings>, String> {

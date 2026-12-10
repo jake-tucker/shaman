@@ -198,9 +198,35 @@ fn workspaces(wire: &mut WireSchema) {
     wire.api(&format!("POST {PULL_REQUEST_STATUSES_PATH}"))
         .body::<PullRequestStatusesRequest>()
         .answer::<PullRequestStatuses>();
+    git_actions(wire);
     // What a Remote of the Serving Server is asked, carried on to it: the
     // same routes again.
     wire.api("ANY /v1/remotes/{name}/{*path}");
+}
+
+/// Copy written for a Worktree's changes, and a commit, push and pull request
+/// stacked into one action, followed as it runs (ADR-0109).
+fn git_actions(wire: &mut WireSchema) {
+    use shaman_protocol::{
+        GIT_ACTION_EVENT, GIT_GENERATE_COMMIT_MESSAGE_PATH, GIT_GENERATE_PR_DRAFT_PATH,
+        GIT_STACKED_ACTION_CANCEL_PATH, GIT_STACKED_ACTION_EVENTS_PATH, GIT_STACKED_ACTIONS_PATH,
+        GenerateCommitMessageRequest, GeneratePullRequestDraftRequest, GeneratedCommitMessage,
+        GeneratedPullRequestDraft, GitActionEvent, GitActionEventsQuery, StackedGitActionRequest,
+        StackedGitActionStarted,
+    };
+    wire.api(&format!("POST {GIT_GENERATE_COMMIT_MESSAGE_PATH}"))
+        .body::<GenerateCommitMessageRequest>()
+        .answer::<GeneratedCommitMessage>();
+    wire.api(&format!("POST {GIT_GENERATE_PR_DRAFT_PATH}"))
+        .body::<GeneratePullRequestDraftRequest>()
+        .answer::<GeneratedPullRequestDraft>();
+    wire.api(&format!("POST {GIT_STACKED_ACTIONS_PATH}"))
+        .body::<StackedGitActionRequest>()
+        .answer::<StackedGitActionStarted>();
+    wire.api(&format!("GET {GIT_STACKED_ACTION_EVENTS_PATH}"))
+        .query::<GitActionEventsQuery>()
+        .event::<GitActionEvent>(GIT_ACTION_EVENT);
+    wire.api(&format!("POST {GIT_STACKED_ACTION_CANCEL_PATH}"));
 }
 
 /// The Issue Trackers a Server reaches through its own Forge Hosts, its

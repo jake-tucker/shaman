@@ -10,9 +10,12 @@ use std::{
     time::{Duration, Instant},
 };
 use tokio::process::Command;
+mod actions;
 mod branches;
+mod changes;
 mod cloning;
 mod executable;
+mod hooked;
 mod named;
 mod on_disk;
 mod planning;
@@ -383,7 +386,7 @@ impl GitSourceControl {
         timeout: Duration,
         input: Option<&str>,
     ) -> Result<Output, String> {
-        self.run(directory, args, timeout, input, &[])
+        self.run(directory, args, timeout, input.map(str::as_bytes), &[])
             .await
             .map_err(String::from)
     }
@@ -395,47 +398,10 @@ impl GitSourceControl {
         directory: &Path,
         args: &[&str],
         timeout: Duration,
-        input: Option<&str>,
+        input: Option<&[u8]>,
         environment: &[(&str, &str)],
     ) -> Result<Output, Unrun> {
-        use std::io::Write;
-        let stdin = if let Some(input) = input {
-            use std::io::{Seek, SeekFrom};
-            let unwritten = |error: std::io::Error| Unrun::Failed(error.to_string());
-            let mut file = tempfile::tempfile().map_err(unwritten)?;
-            file.write_all(input.as_bytes()).map_err(unwritten)?;
-            file.seek(SeekFrom::Start(0)).map_err(unwritten)?;
-            Stdio::from(file)
-        } else {
-            Stdio::null()
-        };
-        let executable = self
-            .executable
-            .get_or_init(|| executable::on_path(self.timeout))
-            .await;
-        let mut command = Command::new(&executable.program);
-        command.arg("-C").arg(directory).args(args).stdin(stdin);
-        for (name, value) in &executable.environment {
-            command.env(name, value);
-        }
-        command.envs(self.environment.iter().map(|(name, value)| (name, value)));
-        // Ambient Git overrides must not redirect discovery into another checkout.
-        for name in [
-            "GIT_DIR",
-            "GIT_WORK_TREE",
-            "GIT_COMMON_DIR",
-            "GIT_INDEX_FILE",
-            "GIT_OBJECT_DIRECTORY",
-            "GIT_ALTERNATE_OBJECT_DIRECTORIES",
-        ] {
-            command.env_remove(name);
-        }
-        if let Some(path) = &self.configuration_file {
-            command.env("GIT_CONFIG_GLOBAL", path);
-        }
-        command
-            .env("GIT_OPTIONAL_LOCKS", "0")
-            .env("GIT_TERMINAL_PROMPT", "0");
+        let mut command = self.git_command(directory, args, input).await?;
         command.envs(environment.iter().copied());
         // A Repository URL may carry a credential, which the Log never does.
         let args = Shown(args);
@@ -476,6 +442,54 @@ impl GitSourceControl {
                 format!("Git could not run: {error}")
             })
         })
+    }
+    /// Git, to be run in `directory` with `args` and `input` on its standard
+    /// input, in the environment every Git command is run in.
+    async fn git_command(
+        &self,
+        directory: &Path,
+        args: &[&str],
+        input: Option<&[u8]>,
+    ) -> Result<Command, Unrun> {
+        use std::io::Write;
+        let stdin = if let Some(input) = input {
+            use std::io::{Seek, SeekFrom};
+            let unwritten = |error: std::io::Error| Unrun::Failed(error.to_string());
+            let mut file = tempfile::tempfile().map_err(unwritten)?;
+            file.write_all(input).map_err(unwritten)?;
+            file.seek(SeekFrom::Start(0)).map_err(unwritten)?;
+            Stdio::from(file)
+        } else {
+            Stdio::null()
+        };
+        let executable = self
+            .executable
+            .get_or_init(|| executable::on_path(self.timeout))
+            .await;
+        let mut command = Command::new(&executable.program);
+        command.arg("-C").arg(directory).args(args).stdin(stdin);
+        for (name, value) in &executable.environment {
+            command.env(name, value);
+        }
+        command.envs(self.environment.iter().map(|(name, value)| (name, value)));
+        // Ambient Git overrides must not redirect discovery into another checkout.
+        for name in [
+            "GIT_DIR",
+            "GIT_WORK_TREE",
+            "GIT_COMMON_DIR",
+            "GIT_INDEX_FILE",
+            "GIT_OBJECT_DIRECTORY",
+            "GIT_ALTERNATE_OBJECT_DIRECTORIES",
+        ] {
+            command.env_remove(name);
+        }
+        if let Some(path) = &self.configuration_file {
+            command.env("GIT_CONFIG_GLOBAL", path);
+        }
+        command
+            .env("GIT_OPTIONAL_LOCKS", "0")
+            .env("GIT_TERMINAL_PROMPT", "0");
+        Ok(command)
     }
     async fn mutate(&self, directory: &Path, args: &[&str]) -> Result<(), String> {
         let output = self
@@ -961,6 +975,87 @@ impl SourceControl for GitSourceControl {
         max: usize,
     ) -> Result<Vec<super::CommitSummary>, String> {
         self.commits_since(directory, base, max).await
+    }
+
+    async fn action_standing(&self, root: &Path) -> Result<super::ActionStanding, GitActionError> {
+        self.action_standing_of(root).await
+    }
+
+    async fn changes_to_commit(
+        &self,
+        root: &Path,
+        paths: Option<&[String]>,
+        budget: super::ChangeBudget,
+    ) -> Result<super::CommitChanges, GitActionError> {
+        self.changes_to_commit_in(root, paths, budget).await
+    }
+
+    async fn make_branch(
+        &self,
+        root: &Path,
+        standing: &super::ActionStanding,
+        fragment: &str,
+        base: Option<&str>,
+    ) -> Result<String, GitActionError> {
+        self.make_branch_at(root, standing, fragment, base).await
+    }
+
+    async fn stage_for_commit(
+        &self,
+        root: &Path,
+        standing: &super::ActionStanding,
+        paths: Option<&[String]>,
+    ) -> Result<super::StagedCommit, GitActionError> {
+        self.stage_what_is_committed(root, standing, paths).await
+    }
+
+    async fn commit(
+        &self,
+        root: &Path,
+        staged: super::StagedCommit,
+        message: &str,
+        watch: &super::HookWatch<'_>,
+    ) -> Result<super::MadeCommit, GitActionError> {
+        self.commit_staged(root, staged, message, watch).await
+    }
+
+    async fn push_route(
+        &self,
+        root: &Path,
+        branch: &str,
+    ) -> Result<super::PushRoute, GitActionError> {
+        self.push_route_of(root, branch).await
+    }
+
+    async fn push(
+        &self,
+        root: &Path,
+        branch: &str,
+        route: &super::PushRoute,
+        watch: &super::HookWatch<'_>,
+    ) -> Result<super::MadePush, GitActionError> {
+        self.push_branch(root, branch, route, watch).await
+    }
+
+    async fn branch_changes(
+        &self,
+        root: &Path,
+        base: &str,
+        budget: super::ChangeBudget,
+    ) -> Result<super::BranchChanges, GitActionError> {
+        self.branch_changes_since(root, base, budget).await
+    }
+
+    async fn recent_subjects(&self, root: &Path, most: usize) -> Result<Vec<String>, String> {
+        self.recent_subjects_of(root, most).await
+    }
+
+    async fn pull_request_template(
+        &self,
+        root: &Path,
+        base: Option<&str>,
+    ) -> Option<super::PullRequestTemplate> {
+        self.template_for(root, base).await
     }
 
     /// A registration that cannot be read proves nothing, and the next pass

@@ -1,5 +1,5 @@
 {
-  "protocol_version": 149,
+  "protocol_version": 150,
   "protocol_floor": 136,
   "headers": {
     "accept-encoding": {
@@ -213,6 +213,18 @@
       "answer": {
         "json": {
           "$ref": "#/$defs/ForgeStatus"
+        }
+      }
+    },
+    "GET /v1/git/stacked-actions/{action_id}/events": {
+      "query": {
+        "$ref": "#/$defs/GitActionEventsQuery"
+      },
+      "answer": {
+        "events": {
+          "git_action": {
+            "$ref": "#/$defs/GitActionEvent"
+          }
         }
       }
     },
@@ -474,6 +486,30 @@
         }
       }
     },
+    "POST /v1/git/generate-commit-message": {
+      "body": {
+        "json": {
+          "$ref": "#/$defs/GenerateCommitMessageRequest"
+        }
+      },
+      "answer": {
+        "json": {
+          "$ref": "#/$defs/GeneratedCommitMessage"
+        }
+      }
+    },
+    "POST /v1/git/generate-pr-draft": {
+      "body": {
+        "json": {
+          "$ref": "#/$defs/GeneratePullRequestDraftRequest"
+        }
+      },
+      "answer": {
+        "json": {
+          "$ref": "#/$defs/GeneratedPullRequestDraft"
+        }
+      }
+    },
     "POST /v1/git/resolve-pr": {
       "body": {
         "json": {
@@ -486,6 +522,19 @@
         }
       }
     },
+    "POST /v1/git/stacked-actions": {
+      "body": {
+        "json": {
+          "$ref": "#/$defs/StackedGitActionRequest"
+        }
+      },
+      "answer": {
+        "json": {
+          "$ref": "#/$defs/StackedGitActionStarted"
+        }
+      }
+    },
+    "POST /v1/git/stacked-actions/{action_id}/cancel": {},
     "POST /v1/git/working-tree-status": {
       "body": {
         "json": {
@@ -4094,6 +4143,23 @@
       ],
       "x-unknown-kinds": "tolerated"
     },
+    "CopyProvenance": {
+      "type": "object",
+      "properties": {
+        "generated_by_errand": {
+          "type": "boolean"
+        },
+        "fallback_reason": {
+          "type": [
+            "string",
+            "null"
+          ]
+        }
+      },
+      "required": [
+        "generated_by_errand"
+      ]
+    },
     "Cost": {
       "type": "number",
       "format": "double"
@@ -5167,6 +5233,665 @@
         "compactions",
         "average_millionths"
       ]
+    },
+    "GenerateCommitMessageRequest": {
+      "type": "object",
+      "properties": {
+        "directory": {
+          "type": "string"
+        },
+        "session_id": {
+          "type": [
+            "string",
+            "null"
+          ],
+          "format": "uuid"
+        },
+        "file_paths": {
+          "type": [
+            "array",
+            "null"
+          ],
+          "items": {
+            "type": "string"
+          }
+        },
+        "feature_branch": {
+          "type": "boolean",
+          "default": false
+        }
+      },
+      "required": [
+        "directory"
+      ],
+      "x-always-written": [
+        "directory",
+        "feature_branch"
+      ]
+    },
+    "GeneratePullRequestDraftRequest": {
+      "type": "object",
+      "properties": {
+        "directory": {
+          "type": "string"
+        },
+        "session_id": {
+          "type": [
+            "string",
+            "null"
+          ],
+          "format": "uuid"
+        },
+        "base_branch": {
+          "type": [
+            "string",
+            "null"
+          ]
+        }
+      },
+      "required": [
+        "directory"
+      ]
+    },
+    "GeneratedCommitMessage": {
+      "type": "object",
+      "properties": {
+        "subject": {
+          "type": "string"
+        },
+        "body": {
+          "type": "string",
+          "default": ""
+        },
+        "branch": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "generated_by_errand": {
+          "type": "boolean"
+        },
+        "fallback_reason": {
+          "type": [
+            "string",
+            "null"
+          ]
+        }
+      },
+      "required": [
+        "subject",
+        "generated_by_errand"
+      ],
+      "x-always-written": [
+        "subject",
+        "body",
+        "generated_by_errand"
+      ]
+    },
+    "GeneratedPullRequestDraft": {
+      "type": "object",
+      "properties": {
+        "title": {
+          "type": "string"
+        },
+        "body": {
+          "type": "string",
+          "default": ""
+        },
+        "base_branch": {
+          "type": "string"
+        },
+        "template": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "generated_by_errand": {
+          "type": "boolean"
+        },
+        "fallback_reason": {
+          "type": [
+            "string",
+            "null"
+          ]
+        }
+      },
+      "required": [
+        "title",
+        "base_branch",
+        "generated_by_errand"
+      ],
+      "x-always-written": [
+        "title",
+        "body",
+        "base_branch",
+        "generated_by_errand"
+      ]
+    },
+    "GitActionError": {
+      "type": "object",
+      "properties": {
+        "kind": {
+          "$ref": "#/$defs/GitActionErrorKind"
+        },
+        "message": {
+          "type": "string"
+        },
+        "working_sessions": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/WorkingWorktreeSession"
+          }
+        }
+      },
+      "required": [
+        "kind",
+        "message"
+      ]
+    },
+    "GitActionErrorKind": {
+      "oneOf": [
+        {
+          "type": "string",
+          "enum": [
+            "timed_out",
+            "cancelled"
+          ]
+        },
+        {
+          "type": "string",
+          "const": "action_already_running"
+        },
+        {
+          "type": "string",
+          "const": "sessions_working"
+        },
+        {
+          "type": "string",
+          "const": "invalid_request"
+        },
+        {
+          "type": "string",
+          "const": "no_worktree"
+        },
+        {
+          "type": "string",
+          "const": "nothing_to_commit"
+        },
+        {
+          "type": "string",
+          "const": "conflicted"
+        },
+        {
+          "type": "string",
+          "const": "detached_head"
+        },
+        {
+          "type": "string",
+          "const": "on_base_branch"
+        },
+        {
+          "type": "string",
+          "const": "worktree_moved"
+        },
+        {
+          "type": "string",
+          "const": "hook_failed"
+        },
+        {
+          "type": "string",
+          "const": "push_rejected"
+        },
+        {
+          "type": "string",
+          "const": "not_pushable"
+        },
+        {
+          "type": "string",
+          "const": "forge_refused"
+        },
+        {
+          "type": "string",
+          "const": "git_failed"
+        },
+        {
+          "type": "string",
+          "const": "action_not_found"
+        },
+        {
+          "type": "string",
+          "const": "unknown"
+        }
+      ],
+      "x-unknown-kinds": "tolerated"
+    },
+    "GitActionEvent": {
+      "type": "object",
+      "properties": {
+        "seq": {
+          "type": "integer",
+          "format": "uint64",
+          "minimum": 0
+        },
+        "at": {
+          "$ref": "#/$defs/SessionTimestamp"
+        },
+        "event": {
+          "$ref": "#/$defs/GitActionEventKind"
+        }
+      },
+      "required": [
+        "seq",
+        "at",
+        "event"
+      ]
+    },
+    "GitActionEventKind": {
+      "oneOf": [
+        {
+          "type": "object",
+          "properties": {
+            "action": {
+              "$ref": "#/$defs/GitStackedAction"
+            },
+            "phases": {
+              "type": "array",
+              "items": {
+                "$ref": "#/$defs/GitActionPhase"
+              }
+            },
+            "kind": {
+              "type": "string",
+              "const": "action_started"
+            }
+          },
+          "required": [
+            "kind",
+            "action",
+            "phases"
+          ]
+        },
+        {
+          "type": "object",
+          "properties": {
+            "phase": {
+              "$ref": "#/$defs/GitActionPhase"
+            },
+            "kind": {
+              "type": "string",
+              "const": "phase_started"
+            }
+          },
+          "required": [
+            "kind",
+            "phase"
+          ]
+        },
+        {
+          "type": "object",
+          "properties": {
+            "hook": {
+              "type": "string"
+            },
+            "kind": {
+              "type": "string",
+              "const": "hook_started"
+            }
+          },
+          "required": [
+            "kind",
+            "hook"
+          ]
+        },
+        {
+          "type": "object",
+          "properties": {
+            "stream": {
+              "$ref": "#/$defs/GitHookStream"
+            },
+            "text": {
+              "type": "string"
+            },
+            "kind": {
+              "type": "string",
+              "const": "hook_output"
+            }
+          },
+          "required": [
+            "kind",
+            "stream",
+            "text"
+          ]
+        },
+        {
+          "type": "object",
+          "properties": {
+            "hook": {
+              "type": "string"
+            },
+            "exit_code": {
+              "type": "integer",
+              "format": "int64"
+            },
+            "kind": {
+              "type": "string",
+              "const": "hook_finished"
+            }
+          },
+          "required": [
+            "kind",
+            "hook",
+            "exit_code"
+          ]
+        },
+        {
+          "type": "object",
+          "properties": {
+            "outcome": {
+              "$ref": "#/$defs/GitActionOutcome"
+            },
+            "kind": {
+              "type": "string",
+              "const": "action_finished"
+            }
+          },
+          "required": [
+            "kind",
+            "outcome"
+          ]
+        },
+        {
+          "type": "object",
+          "properties": {
+            "outcome": {
+              "$ref": "#/$defs/GitActionOutcome"
+            },
+            "kind": {
+              "type": "string",
+              "const": "action_failed"
+            }
+          },
+          "required": [
+            "kind",
+            "outcome"
+          ]
+        },
+        {
+          "type": "object",
+          "properties": {
+            "kind": {
+              "type": "string",
+              "const": "unknown"
+            }
+          },
+          "required": [
+            "kind"
+          ]
+        }
+      ],
+      "x-unknown-kinds": "tolerated"
+    },
+    "GitActionEventsQuery": {
+      "type": "object",
+      "properties": {
+        "after_seq": {
+          "type": [
+            "integer",
+            "null"
+          ],
+          "format": "uint64",
+          "minimum": 0
+        }
+      }
+    },
+    "GitActionId": {
+      "type": "string",
+      "format": "uuid"
+    },
+    "GitActionOutcome": {
+      "type": "object",
+      "properties": {
+        "branch": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/GitBranchOutcome"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "commit": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/GitCommitOutcome"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "push": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/GitPushOutcome"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "pr": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/GitPullRequestOutcome"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "failed_phase": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/GitActionPhase"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "error": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/GitActionError"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        }
+      }
+    },
+    "GitActionPhase": {
+      "oneOf": [
+        {
+          "type": "string",
+          "enum": [
+            "commit",
+            "push",
+            "pr"
+          ]
+        },
+        {
+          "type": "string",
+          "const": "branch"
+        },
+        {
+          "type": "string",
+          "const": "unknown"
+        }
+      ],
+      "x-unknown-kinds": "tolerated"
+    },
+    "GitBranchOutcome": {
+      "type": "object",
+      "properties": {
+        "name": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "name"
+      ]
+    },
+    "GitCommitOutcome": {
+      "type": "object",
+      "properties": {
+        "sha": {
+          "type": "string"
+        },
+        "subject": {
+          "type": "string"
+        },
+        "copy": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/CopyProvenance"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        }
+      },
+      "required": [
+        "sha",
+        "subject"
+      ]
+    },
+    "GitHookStream": {
+      "oneOf": [
+        {
+          "type": "string",
+          "enum": [
+            "stdout",
+            "stderr"
+          ]
+        },
+        {
+          "type": "string",
+          "const": "unknown"
+        }
+      ],
+      "x-unknown-kinds": "tolerated"
+    },
+    "GitPullRequestOutcome": {
+      "type": "object",
+      "properties": {
+        "pull_request": {
+          "$ref": "#/$defs/PullRequestRef"
+        },
+        "url": {
+          "type": "string"
+        },
+        "title": {
+          "type": "string"
+        },
+        "base_branch": {
+          "type": "string"
+        },
+        "is_draft": {
+          "type": "boolean",
+          "default": false
+        },
+        "already_open": {
+          "type": "boolean",
+          "default": false
+        },
+        "linked": {
+          "type": "boolean",
+          "default": false
+        },
+        "copy": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/CopyProvenance"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        }
+      },
+      "required": [
+        "pull_request",
+        "url",
+        "title",
+        "base_branch"
+      ],
+      "x-always-written": [
+        "pull_request",
+        "url",
+        "title",
+        "base_branch",
+        "is_draft",
+        "already_open",
+        "linked"
+      ]
+    },
+    "GitPushOutcome": {
+      "type": "object",
+      "properties": {
+        "remote": {
+          "type": "string"
+        },
+        "branch": {
+          "type": "string"
+        },
+        "sha": {
+          "type": "string"
+        },
+        "up_to_date": {
+          "type": "boolean",
+          "default": false
+        }
+      },
+      "required": [
+        "remote",
+        "branch",
+        "sha"
+      ],
+      "x-always-written": [
+        "remote",
+        "branch",
+        "sha",
+        "up_to_date"
+      ]
+    },
+    "GitStackedAction": {
+      "oneOf": [
+        {
+          "type": "string",
+          "enum": [
+            "commit",
+            "push",
+            "commit_push",
+            "commit_push_pr"
+          ]
+        },
+        {
+          "type": "string",
+          "const": "create_pr"
+        },
+        {
+          "type": "string",
+          "const": "unknown"
+        }
+      ],
+      "x-unknown-kinds": "tolerated"
     },
     "Health": {
       "type": "object",
@@ -13669,6 +14394,16 @@
               "type": "null"
             }
           ]
+        },
+        "git_action": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/GitActionError"
+            },
+            {
+              "type": "null"
+            }
+          ]
         }
       },
       "required": [
@@ -13972,6 +14707,10 @@
         {
           "type": "string",
           "const": "pull_request_checkout_refused"
+        },
+        {
+          "type": "string",
+          "const": "git_action_refused"
         },
         {
           "type": "string",
@@ -15531,6 +16270,86 @@
         "directory",
         "branch",
         "outcome"
+      ]
+    },
+    "StackedGitActionRequest": {
+      "type": "object",
+      "properties": {
+        "directory": {
+          "type": "string"
+        },
+        "action": {
+          "$ref": "#/$defs/GitStackedAction"
+        },
+        "session_id": {
+          "type": [
+            "string",
+            "null"
+          ],
+          "format": "uuid"
+        },
+        "feature_branch": {
+          "type": "boolean",
+          "default": false
+        },
+        "file_paths": {
+          "type": [
+            "array",
+            "null"
+          ],
+          "items": {
+            "type": "string"
+          }
+        },
+        "draft": {
+          "type": "boolean",
+          "default": false
+        },
+        "base_branch": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "commit_message": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "pr_title": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "pr_body": {
+          "type": [
+            "string",
+            "null"
+          ]
+        }
+      },
+      "required": [
+        "directory",
+        "action"
+      ],
+      "x-always-written": [
+        "directory",
+        "action",
+        "feature_branch",
+        "draft"
+      ]
+    },
+    "StackedGitActionStarted": {
+      "type": "object",
+      "properties": {
+        "action_id": {
+          "$ref": "#/$defs/GitActionId"
+        }
+      },
+      "required": [
+        "action_id"
       ]
     },
     "SubagentInterventions": {
@@ -17945,6 +18764,22 @@
       },
       "required": [
         "directory"
+      ]
+    },
+    "WorkingWorktreeSession": {
+      "type": "object",
+      "properties": {
+        "session_id": {
+          "type": "string",
+          "format": "uuid"
+        },
+        "title": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "session_id",
+        "title"
       ]
     },
     "Workspace": {

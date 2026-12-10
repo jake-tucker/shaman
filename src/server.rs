@@ -77,6 +77,7 @@ mod connections;
 mod cutoff;
 mod election;
 mod forge;
+mod git_actions;
 mod identity;
 mod issues;
 mod older_peers;
@@ -492,6 +493,9 @@ pub struct ServerTimings {
     /// an Agent that could not be woken to hear of one is tried again
     /// (ADR-0111).
     pub pull_request_watches: crate::forge::PullRequestWatchTimings,
+    /// The longest a commit or a push of a stacked git action may take, the
+    /// user's own hooks among it, before it is stopped.
+    pub git_hook_timeout: Duration,
     /// How long a Session begun on a pull request waits for what it is told
     /// of it to be read afresh, before it begins on what its link says.
     pub pull_request_read_budget: Duration,
@@ -588,6 +592,7 @@ impl Default for ServerTimings {
             forge: crate::forge::ForgeAccess::default(),
             branch_statuses: crate::forge::BranchStatusTimings::default(),
             pull_request_watches: crate::forge::PullRequestWatchTimings::default(),
+            git_hook_timeout: Duration::from_secs(5 * 60),
             pull_request_read_budget: Duration::from_secs(5),
             updates: crate::updater::UpdaterAccess::default(),
             build_identity: None,
@@ -1926,6 +1931,8 @@ struct ServerParts {
     saved_views: crate::storage::SavedViews,
     /// The pull requests it reads and checks out, and which each branch has.
     pull_requests: pull_requests::PullRequests,
+    /// The stacked git actions it runs.
+    git_actions: git_actions::GitActions,
 }
 
 /// What every way of spawning a Server answers: a launch that, once polled,
@@ -2528,15 +2535,16 @@ async fn started(
     // shutting-down server never waits on one and never resumes one. Each one
     // that reaches a Provider is recorded through the storage writer, timed
     // by the Server's clock (ADR 0057).
+    let errands = ErrandRunner::new(
+        registry.clone(),
+        provider_shutdown_rx.clone(),
+        settings.subscribe(),
+        errand_ledger,
+    )
+    .with_timeout(timings.errand_timeout)
+    .with_clock(timings.clock.clone());
     let derivation = Derivation::new(
-        ErrandRunner::new(
-            registry.clone(),
-            provider_shutdown_rx.clone(),
-            settings.subscribe(),
-            errand_ledger,
-        )
-        .with_timeout(timings.errand_timeout)
-        .with_clock(timings.clock.clone()),
+        errands.clone(),
         model_catalog.clone(),
         sessions.clone(),
         settings.subscribe(),
@@ -2712,6 +2720,7 @@ async fn started(
     // performs.
     let wsl_shutdown = provider_shutdown_rx.clone();
     let update_shutdown = provider_shutdown_rx.clone();
+    let git_action_shutdown = provider_shutdown_rx.clone();
     let broker_routes = broker::router(
         broker_access,
         BrokerTools::new(
@@ -2778,6 +2787,29 @@ async fn started(
         timings: timings.pull_request_watches,
     }
     .spawn(shutdown.provider_shutdown.subscribe());
+    let git_actions = git_actions::GitActions::new(git_actions::GitActionParts {
+        pull_requests: pull_requests.clone(),
+        source_control: source_control.clone(),
+        sessions: sessions.clone(),
+        copy: crate::git_actions::CopyWriter::new(
+            errands,
+            model_catalog.clone(),
+            sessions.clone(),
+            settings.subscribe(),
+            source_control.clone(),
+            {
+                let operations = operations.clone();
+                Arc::new(move || {
+                    operations
+                        .landing_selection()
+                        .map(|selection| selection.provider)
+                })
+            },
+        ),
+        clock: timings.clock.clone(),
+        hook_timeout: timings.git_hook_timeout,
+        shutdown: git_action_shutdown,
+    });
     let state = AppState(Arc::new(ServerParts {
         channel: Arc::<str>::from(config.channel()),
         preparations,
@@ -2821,6 +2853,7 @@ async fn started(
         issues,
         saved_views,
         pull_requests,
+        git_actions,
     }));
     let outlines_served = state.outlines_served.clone();
     tokio::spawn(brokered::forget_gone_peers(
@@ -4370,6 +4403,7 @@ fn served_routes(state: Option<&AppState>) -> Routes<AppState> {
         .merge(forge::routes())
         .merge(issues::routes())
         .merge(pull_requests::routes())
+        .merge(git_actions::routes())
 }
 
 async fn health(State(state): State<AppState>, headers: HeaderMap) -> impl IntoResponse {
