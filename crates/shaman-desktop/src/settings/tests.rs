@@ -388,16 +388,16 @@ fn schema_driven_filtering_shows_test_only_settings_with_right_controls_and_omit
     assert_eq!(modes["value"], "Alpha mode, 1 of 3");
 }
 
-// ---- Criterion 2: All 7 groups, all Fixed Server Settings, no TUI-only Settings, no foot note ----
+// ---- Criterion 2: All 8 groups, all Fixed Server Settings, no TUI-only Settings, no foot note ----
 
 #[test]
-fn real_schema_lists_all_seven_groups_and_all_desktop_fixed_client_and_server_settings() {
+fn real_schema_lists_all_eight_groups_and_all_desktop_fixed_client_and_server_settings() {
     let (mut rt, mut replies) = attached_window(Platform::Mac);
     rt.update(|window, tx| window.open_settings(tx));
     rt.frame(0.0);
     let _ = asked(&mut replies);
 
-    // All 7 groups appear in the category rail in PANEL_GROUPS order with sentence-cased labels.
+    // All 8 groups appear in the category rail in PANEL_GROUPS order with sentence-cased labels.
     let rail_labels: Vec<String> = PANEL_GROUPS
         .iter()
         .map(|&group| text_of(&rt, &nav_key(group)))
@@ -407,6 +407,7 @@ fn real_schema_lists_all_seven_groups_and_all_desktop_fixed_client_and_server_se
         vec![
             "General",
             "Providers",
+            "Integrations",
             "Appearance",
             "Transcript",
             "Source control",
@@ -415,7 +416,8 @@ fn real_schema_lists_all_seven_groups_and_all_desktop_fixed_client_and_server_se
         ]
     );
 
-    // Every non-Providers group lists its Fixed Client & Server Settings and omits the bottom footer bar.
+    // Every non-Providers group lists its Fixed Client & Server Settings and omits the bottom footer bar, Integrations
+    // listing none: its one Setting, `forge.hosts`, has no control here and is edited in a Config Document.
     let mut all_seen = std::collections::BTreeSet::new();
     for &group in &PANEL_GROUPS {
         if group == SettingGroup::Providers {
@@ -428,9 +430,10 @@ fn real_schema_lists_all_seven_groups_and_all_desktop_fixed_client_and_server_se
             "non-Providers group {group:?} must omit the footer bar"
         );
         let expected = group_rows(SCHEMA, group);
-        assert!(
-            !expected.is_empty(),
-            "every non-Providers group has at least one Fixed Setting: {group:?}"
+        assert_eq!(
+            expected.is_empty(),
+            group == SettingGroup::Integrations,
+            "every non-Providers group but Integrations has at least one Fixed Setting: {group:?}"
         );
         for descriptor in &expected {
             assert!(
@@ -1828,7 +1831,13 @@ fn category_rail_supports_selection_follows_focus_arrows_home_end_enter_ctrl_tab
     );
     let _ = asked(&mut replies);
 
-    // → also steps in vertical rail (Providers -> Appearance).
+    // → also steps in vertical rail (Providers -> Integrations -> Appearance).
+    send_key(&mut rt, Key::Right, BARE);
+    assert_eq!(rt.state.settings.group, SettingGroup::Integrations);
+    assert_eq!(
+        focused(&rt).as_deref(),
+        Some(nav_key(SettingGroup::Integrations).as_str())
+    );
     send_key(&mut rt, Key::Right, BARE);
     assert_eq!(rt.state.settings.group, SettingGroup::Appearance);
     assert_eq!(
@@ -1863,7 +1872,9 @@ fn category_rail_supports_selection_follows_focus_arrows_home_end_enter_ctrl_tab
     };
     send_key(&mut rt, Key::Tab, ctrl); // General -> Providers
     assert_eq!(rt.state.settings.group, SettingGroup::Providers);
-    send_key(&mut rt, Key::Tab, ctrl); // Providers -> Appearance
+    send_key(&mut rt, Key::Tab, ctrl); // Providers -> Integrations
+    assert_eq!(rt.state.settings.group, SettingGroup::Integrations);
+    send_key(&mut rt, Key::Tab, ctrl); // Integrations -> Appearance
     assert_eq!(rt.state.settings.group, SettingGroup::Appearance);
     assert_eq!(
         focused(&rt).as_deref(),
@@ -1877,9 +1888,12 @@ fn category_rail_supports_selection_follows_focus_arrows_home_end_enter_ctrl_tab
         Some(row_key("transcript.groups").as_str())
     );
 
-    // Ctrl+Shift+Tab cycles backward: Transcript -> Appearance -> Providers -> General (restores row 2!).
+    // Ctrl+Shift+Tab cycles backward: Transcript -> Appearance -> Integrations -> Providers -> General (restores row
+    // 2!).
     send_key(&mut rt, Key::Tab, ctrl_shift);
     assert_eq!(rt.state.settings.group, SettingGroup::Appearance);
+    send_key(&mut rt, Key::Tab, ctrl_shift);
+    assert_eq!(rt.state.settings.group, SettingGroup::Integrations);
     send_key(&mut rt, Key::Tab, ctrl_shift);
     assert_eq!(rt.state.settings.group, SettingGroup::Providers);
     send_key(&mut rt, Key::Tab, ctrl_shift);
@@ -4972,7 +4986,7 @@ fn debug_scene_settings_orchestration_renders_numeric_bind_address_and_relays() 
 }
 
 #[test]
-fn all_forty_in_scope_schema_settings_render_across_all_seven_groups_with_no_duplicates_or_tui_only()
+fn all_forty_in_scope_schema_settings_render_across_all_eight_groups_with_no_duplicates_or_tui_only()
  {
     use shaman_protocol::{ClientKind, ProviderId, settings::keys};
 
@@ -4994,7 +5008,7 @@ fn all_forty_in_scope_schema_settings_render_across_all_seven_groups_with_no_dup
     assert_eq!(expected_in_scope.len(), 40);
     assert_eq!(
         expected_unlisted,
-        std::collections::BTreeSet::from([keys::SERVER_DESCRIPTION])
+        std::collections::BTreeSet::from([keys::FORGE_HOSTS, keys::SERVER_DESCRIPTION])
     );
     assert_eq!(expected_tui_only.len(), 8);
 
@@ -5145,7 +5159,7 @@ fn all_forty_in_scope_schema_settings_render_across_all_seven_groups_with_no_dup
 
     assert_eq!(
         updates_mode_total_rows, 1,
-        "updates.mode must render exactly once across all 7 groups"
+        "updates.mode must render exactly once across all 8 groups"
     );
     assert_eq!(
         seen_across_groups, expected_in_scope,
