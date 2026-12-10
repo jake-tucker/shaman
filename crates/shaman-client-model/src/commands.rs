@@ -154,6 +154,33 @@ pub enum SemanticCommandId {
     IssuesToggle,
     /// Takes the issue the next Session would begin from off the Landing.
     LandingIssueDetach,
+    /// Takes the pull request the next Session would begin to work on off the
+    /// Landing, which stays where it is checked out.
+    LandingPullRequestDetach,
+    /// Opens the list of what the open Session links, with how each pull
+    /// request is watched, or closes it.
+    LinksToggle,
+    /// Watches the open Session's pull request until its checks finish, or
+    /// until it is merged where `/watch merged` says so.
+    PullRequestWatch,
+    /// Watches the open Session's pull request no more.
+    PullRequestUnwatch,
+    /// Opens the stacked git actions on what the branch most wants, or closes
+    /// them, what is under way going on.
+    GitActionsToggle,
+    /// Opens the stacked git actions on a commit.
+    GitCommit,
+    /// Opens the stacked git actions on a push.
+    GitPush,
+    /// Opens the stacked git actions on opening a pull request.
+    GitPullRequest,
+    /// Opens the stacked git actions on a commit and a push.
+    GitCommitPush,
+    /// Opens the stacked git actions on a commit, a push and a pull request.
+    GitCommitPushPullRequest,
+    /// Opens the checking out of a pull request to begin a Session on, the one
+    /// `/checkout-pr <reference>` names found at once.
+    PullRequestCheckout,
     /// Reads the Usage Metrics view's figures again.
     MetricsRefresh,
     /// Closes the Usage Metrics view, back to whatever it covered.
@@ -877,6 +904,17 @@ impl SemanticCommandId {
             Self::MetricsShow => "metrics.show",
             Self::IssuesToggle => "issues.toggle",
             Self::LandingIssueDetach => "landing.issue.detach",
+            Self::LandingPullRequestDetach => "landing.pull_request.detach",
+            Self::LinksToggle => "links.toggle",
+            Self::PullRequestWatch => "pull_request.watch",
+            Self::PullRequestUnwatch => "pull_request.unwatch",
+            Self::GitActionsToggle => "git.actions.toggle",
+            Self::GitCommit => "git.commit",
+            Self::GitPush => "git.push",
+            Self::GitPullRequest => "git.pull_request",
+            Self::GitCommitPush => "git.commit_push",
+            Self::GitCommitPushPullRequest => "git.commit_push_pull_request",
+            Self::PullRequestCheckout => "pull_request.checkout",
             Self::MetricsRefresh => "metrics.refresh",
             Self::MetricsClose => "metrics.close",
             Self::MetricsRangeSelect(range) => match range {

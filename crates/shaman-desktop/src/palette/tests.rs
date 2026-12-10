@@ -375,7 +375,7 @@ fn empty_query_shows_headers_passed_over_by_list_keys_and_row_layout_with_chords
             );
         }
 
-        // Neither CommandPaletteOpen nor any of the seven TUI commands appear when query is empty.
+        // Neither CommandPaletteOpen nor any of the TUI's own commands appear when query is empty.
         assert!(!rows.iter().any(|r| matches!(
             r,
             PaletteRow::Command(c) if c.id == SemanticCommandId::CommandPaletteOpen || c.tui_only
@@ -384,7 +384,7 @@ fn empty_query_shows_headers_passed_over_by_list_keys_and_row_layout_with_chords
 }
 
 #[test]
-fn query_matches_aliases_omits_headers_and_shows_seven_tui_commands_last_and_dimmed() {
+fn query_matches_aliases_omits_headers_and_shows_the_tuis_commands_last_and_dimmed() {
     let (mut rt, _) = attached_window(Platform::Mac);
     let session = fixtures::session();
     let snap = fixtures::snapshot(&session, "Feature work");
@@ -406,7 +406,7 @@ fn query_matches_aliases_omits_headers_and_shows_seven_tui_commands_last_and_dim
         "Move session"
     );
 
-    // Close and re-open to test each of the five TUI commands on a match.
+    // Close and re-open to test each of the TUI's own commands on a match.
     send_key(&mut rt, RuneKey::Escape, BARE);
     let tui_queries = [
         ("connect", SemanticCommandId::ConnectOpen),
@@ -414,6 +414,18 @@ fn query_matches_aliases_omits_headers_and_shows_seven_tui_commands_last_and_dim
         ("serve", SemanticCommandId::ServeOpen),
         ("relay", SemanticCommandId::RelayOpen),
         ("themes", SemanticCommandId::ThemeList),
+        ("links", SemanticCommandId::LinksToggle),
+        ("watch", SemanticCommandId::PullRequestWatch),
+        ("unwatch", SemanticCommandId::PullRequestUnwatch),
+        ("commit", SemanticCommandId::GitCommit),
+        ("push", SemanticCommandId::GitPush),
+        ("pr", SemanticCommandId::GitPullRequest),
+        ("commit-push", SemanticCommandId::GitCommitPush),
+        (
+            "commit-push-pr",
+            SemanticCommandId::GitCommitPushPullRequest,
+        ),
+        ("checkout-pr", SemanticCommandId::PullRequestCheckout),
     ];
     assert_eq!(tui_queries.len(), tui_slash_commands().count());
 

@@ -5030,7 +5030,7 @@ mod tests {
                 .unwrap_or_else(|| panic!("{method} {path} is not served"));
             let (method, asked_path) = asked(route);
             assert!(
-                peer_route_class(&method, &asked_path) == PeerRouteClass::Api,
+                matches!(peer_route_class(&method, &asked_path), PeerRouteClass::Api(_)),
                 "{method} {path}"
             );
             assert!(held.contains(&route.named()), "{route:?}");

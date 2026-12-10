@@ -483,6 +483,16 @@ impl ClientModel {
                     CommandAvailability::Available
                 }
             }
+            SemanticCommandId::LinksToggle
+            | SemanticCommandId::PullRequestWatch
+            | SemanticCommandId::PullRequestUnwatch => unless(self.links_refusal()),
+            SemanticCommandId::GitActionsToggle
+            | SemanticCommandId::GitCommit
+            | SemanticCommandId::GitPush
+            | SemanticCommandId::GitPullRequest
+            | SemanticCommandId::GitCommitPush
+            | SemanticCommandId::GitCommitPushPullRequest
+            | SemanticCommandId::PullRequestCheckout => unless(self.git_refusal()),
             SemanticCommandId::WorktreeList => {
                 if self.open.reference().is_some() {
                     CommandAvailability::Unavailable(
@@ -649,6 +659,14 @@ impl ClientModel {
     }
 }
 
+/// What a command is refused with `refusal`, where there is one, comes to.
+fn unless(refusal: Option<String>) -> CommandAvailability {
+    refusal.map_or(
+        CommandAvailability::Available,
+        CommandAvailability::Unavailable,
+    )
+}
+
 /// Why reasoning effort cannot be cycled for `model` under `current`, or
 /// `None` when an alternate available choice exists.
 /// Whether `id` acts on the open Session, so its work travels to the Server
@@ -680,6 +698,16 @@ const fn acts_on_open_session(id: SemanticCommandId) -> bool {
             | SemanticCommandId::SessionIconChoose
             | SemanticCommandId::SessionRename
             | SemanticCommandId::SessionMove
+            | SemanticCommandId::LinksToggle
+            | SemanticCommandId::PullRequestWatch
+            | SemanticCommandId::PullRequestUnwatch
+            | SemanticCommandId::GitActionsToggle
+            | SemanticCommandId::GitCommit
+            | SemanticCommandId::GitPush
+            | SemanticCommandId::GitPullRequest
+            | SemanticCommandId::GitCommitPush
+            | SemanticCommandId::GitCommitPushPullRequest
+            | SemanticCommandId::PullRequestCheckout
             | SemanticCommandId::RenameDerive
             | SemanticCommandId::RenameSave
             | SemanticCommandId::IconPickerChoose

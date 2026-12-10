@@ -38,6 +38,8 @@ pub enum WorktreeChoice {
 #[derive(Clone, Debug)]
 pub enum WorktreePickerRow {
     Worktree(WorktreeChoice),
+    /// Opens the checking out of a pull request to begin a Session on.
+    PullRequest,
     /// Opens the Workspace Picker, in the Move picker.
     AnotherWorkspace,
     /// Opens the Directory Browser, in the Move picker.
@@ -66,6 +68,7 @@ pub enum WorktreeRowReading {
         available: bool,
         label: String,
     },
+    PullRequest,
     Checkout {
         checkout_id: CheckoutId,
         current: bool,
@@ -179,6 +182,8 @@ pub struct WorktreePicker {
     pub context: Option<ResolvedWorkspace>,
     pub error: Option<String>,
     stepped_aside: bool,
+    /// Whether the Client has somewhere to check a pull request out from.
+    checks_out_pull_requests: bool,
     asked_over: Option<Box<WorktreePicker>>,
 }
 
@@ -192,6 +197,28 @@ impl WorktreePicker {
             loading: true,
             ..Default::default()
         };
+    }
+
+    /// Offers to check a pull request out, beneath the new Worktree, where the
+    /// picker chooses where the next Session begins.
+    pub fn offer_pull_requests(&mut self) {
+        self.checks_out_pull_requests = true;
+    }
+
+    /// Whether a row of it checks a pull request out: it is of a Repository,
+    /// to begin a Session in.
+    pub fn offers_pull_requests(&self) -> bool {
+        self.checks_out_pull_requests
+            && !self.is_moving()
+            && self
+                .context
+                .as_ref()
+                .is_some_and(|context| context.workspace.repository.is_some())
+    }
+
+    /// How many rows stand above the Worktrees there are.
+    fn leading_rows(&self) -> usize {
+        1 + usize::from(self.offers_pull_requests())
     }
 
     pub fn purpose(&self) -> Option<&DestinationPurpose> {
@@ -336,7 +363,7 @@ impl WorktreePicker {
         }
         self.context
             .as_ref()
-            .map_or(1, |context| context.checkouts.len() + 1)
+            .map_or(1, |context| context.checkouts.len() + self.leading_rows())
     }
 
     pub fn is_moving(&self) -> bool {
@@ -366,6 +393,9 @@ impl WorktreePicker {
             return None;
         }
         match self.selected.checked_sub(self.worktree_rows()) {
+            None if self.selected == 1 && self.offers_pull_requests() => {
+                Some(WorktreePickerRow::PullRequest)
+            }
             None => self.choice().map(WorktreePickerRow::Worktree),
             Some(0) if self.offers_elsewhere() => Some(WorktreePickerRow::AnotherWorkspace),
             Some(1) if self.offers_elsewhere() => Some(WorktreePickerRow::Browse),
@@ -383,7 +413,7 @@ impl WorktreePicker {
         } else {
             context
                 .checkouts
-                .get(self.selected - 1)
+                .get(self.selected.checked_sub(self.leading_rows())?)
                 .map(|checkout| WorktreeChoice::Checkout(Box::new(checkout.clone())))
         }
     }
@@ -488,6 +518,9 @@ impl WorktreePicker {
                 }
             };
             rows.push(WorktreeRowReading::New { available, label });
+            if self.offers_pull_requests() {
+                rows.push(WorktreeRowReading::PullRequest);
+            }
             for checkout in &context.checkouts {
                 let current = self.current_checkout() == Some(&checkout.association.id);
                 let location =
@@ -743,6 +776,38 @@ mod tests {
             checkouts,
         });
         picker
+    }
+
+    #[test]
+    fn a_pull_request_is_offered_beneath_the_new_worktree_where_its_client_asks_for_it() {
+        let mut picker = loaded();
+        assert!(!picker.offers_pull_requests());
+        picker.offer_pull_requests();
+        assert_eq!(picker.row_count(), 4);
+        picker.move_by(1);
+        assert!(matches!(
+            picker.selected_row(),
+            Some(WorktreePickerRow::PullRequest)
+        ));
+        assert!(picker.choice().is_none(), "it is no worktree to choose");
+        picker.move_by(1);
+        assert!(matches!(
+            picker.choice(),
+            Some(WorktreeChoice::Checkout(c)) if c.association.root == root("main")
+        ));
+        picker.move_by(2);
+        assert_eq!(picker.selected, 0);
+
+        // Outside source control there is nothing to check one out of.
+        picker.context.as_mut().unwrap().workspace.repository = None;
+        assert!(!picker.offers_pull_requests());
+        // And a Session on its way elsewhere is not begun.
+        let mut moving = loaded();
+        moving.purpose = Some(DestinationPurpose::Move {
+            session: SessionReference::new(Outlook::Local, SessionId::new()),
+        });
+        moving.offer_pull_requests();
+        assert!(!moving.offers_pull_requests());
     }
 
     #[test]

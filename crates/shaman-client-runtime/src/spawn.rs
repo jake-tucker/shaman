@@ -16,6 +16,7 @@ use shaman_client_model::{
     listing::SessionListRequest,
     metrics::MetricsReadRefusal,
     model_picker::ModelListRequest,
+    pull_request_work::{WorkAnswer, WorkAsk, WorkFailure, WorkRequest, WorkResponse},
     session::AttachFailure,
     submission::{CreationAttempt, PreparationAttempt, PreparationFailure},
     workspaces::{WorkspaceListRequest, WorkspaceResolutionSurface},
@@ -93,6 +94,11 @@ impl Arrivals {
 
     fn is_closed(&self) -> bool {
         self.sender.is_closed()
+    }
+
+    /// Waits until the run has ended, and nothing sent would be taken.
+    pub(crate) async fn closed(&self) {
+        self.sender.closed().await;
     }
 
     /// How a refusal is said, which follows what is known as it comes to be.
@@ -2034,6 +2040,154 @@ pub(crate) fn spawn_pull_request_statuses(
             ),
         )));
     });
+}
+
+/// Carries out one ask of the work on pull requests on the Server `commands`
+/// reach, each apart from every other.
+pub(crate) fn spawn_work_ask(
+    commands: SessionCommands,
+    ask: WorkAsk,
+    arrivals: Arrivals,
+) {
+    let WorkAsk { id, request, .. } = ask;
+    let answer = move |arrivals: &Arrivals, result| {
+        arrivals
+            .send(Arrival::Answer(RuntimeEvent::Work(Box::new(WorkAnswer {
+                id,
+                result,
+            }))))
+            .is_ok()
+    };
+    if let WorkRequest::FollowAction { action_id } = request {
+        tokio::spawn(async move {
+            let mut action = commands.follow_git_action(action_id);
+            loop {
+                let heard = tokio::select! {
+                    // Nobody is left to tell: the action goes on without.
+                    () = arrivals.closed() => return,
+                    heard = action.next() => heard,
+                };
+                let Some(heard) = heard else {
+                    return;
+                };
+                let result = heard
+                    .map(|event| WorkResponse::ActionEvent(Box::new(event)))
+                    .map_err(WorkFailure::said);
+                if !answer(&arrivals, result) {
+                    return;
+                }
+            }
+        });
+        return;
+    }
+    tokio::spawn(async move {
+        let result = carry_out_work(&commands, request)
+            .await
+            .map_err(work_failure);
+        answer(&arrivals, result);
+    });
+}
+
+async fn carry_out_work(
+    commands: &SessionCommands,
+    request: WorkRequest,
+) -> anyhow::Result<WorkResponse> {
+    use {WorkRequest as Request, WorkResponse as Response};
+    Ok(match request {
+        Request::WorkingTree { directory } => Response::WorkingTree(Box::new(
+            commands
+                .working_tree_status(&shaman_protocol::WorkingTreeStatusRequest { directory })
+                .await?,
+        )),
+        Request::BranchPullRequest(request) => Response::BranchPullRequest(Box::new(
+            commands.branch_pull_request_status(&request).await?,
+        )),
+        Request::Checks { pull_requests } => Response::Checks(
+            commands
+                .pull_request_statuses(&shaman_protocol::PullRequestStatusesRequest {
+                    pull_requests,
+                    include_checks: true,
+                })
+                .await?,
+        ),
+        Request::IssueStatuses(request) => {
+            Response::IssueStatuses(commands.issue_statuses(&request).await?)
+        }
+        Request::IssueScopes => Response::IssueScopes(commands.issue_scopes().await?),
+        Request::ResolveIssueUrl(url) => {
+            Response::IssueUrl(Box::new(commands.resolve_issue_url(&url).await?))
+        }
+        Request::LinkIssue {
+            session_id,
+            request,
+        } => Response::IssueLinks(commands.link_session_issue(session_id, &request).await?),
+        Request::UnlinkIssue {
+            session_id,
+            request,
+        } => Response::IssueLinks(commands.unlink_session_issue(session_id, &request).await?),
+        Request::ResolvePullRequest(request) => {
+            Response::PullRequest(Box::new(commands.resolve_pull_request(&request).await?))
+        }
+        Request::LinkPullRequest {
+            session_id,
+            request,
+        } => Response::PullRequestLinks(commands.link_pull_request(session_id, &request).await?),
+        Request::UnlinkPullRequest {
+            session_id,
+            request,
+        } => Response::PullRequestLinks(commands.unlink_pull_request(session_id, &request).await?),
+        Request::Watch {
+            session_id,
+            request,
+        } => Response::Watched(Box::new(
+            commands.watch_pull_request(session_id, &request).await?,
+        )),
+        Request::Unwatch {
+            session_id,
+            request,
+        } => Response::PullRequestLinks(commands.unwatch_pull_request(session_id, &request).await?),
+        Request::WriteCommitMessage(request) => {
+            Response::CommitMessage(Box::new(commands.generate_commit_message(&request).await?))
+        }
+        Request::WritePullRequest(request) => Response::PullRequestDraft(Box::new(
+            commands.generate_pull_request_draft(&request).await?,
+        )),
+        Request::BeginAction(request) => {
+            Response::ActionBegun(commands.begin_git_action(&request).await?)
+        }
+        Request::FollowAction { .. } => {
+            anyhow::bail!("a git action is followed, and not asked for once")
+        }
+        Request::CancelAction { action_id } => {
+            commands.cancel_git_action(action_id).await?;
+            Response::ActionCancelled
+        }
+        Request::Worktrees(request) => {
+            Response::Worktrees(Box::new(commands.resolve_workspace(request).await?))
+        }
+        Request::CheckOut(request) => {
+            Response::CheckedOut(Box::new(commands.check_out_pull_request(&request).await?))
+        }
+    })
+}
+
+/// `error` as an ask of the work on pull requests failed: each kind the
+/// Server said, beside its words, and whether any Server answered at all.
+fn work_failure(error: anyhow::Error) -> WorkFailure {
+    let Some(refusal) = error.downcast_ref::<SessionError>() else {
+        return WorkFailure {
+            unanswered: true,
+            ..WorkFailure::said(format!("{error:#}"))
+        };
+    };
+    WorkFailure {
+        forge: refusal.forge.as_deref().copied(),
+        issue: refusal.issue.as_deref().cloned(),
+        git: refusal.git_action.clone(),
+        // A Remote lost on the way may have done what it was asked.
+        unanswered: refusal.code == SessionErrorCode::PairingConnectionFailed,
+        ..WorkFailure::said(&refusal.message)
+    }
 }
 
 async fn carry_out_issues_request(

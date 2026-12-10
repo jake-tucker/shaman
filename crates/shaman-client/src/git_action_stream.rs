@@ -87,6 +87,9 @@ async fn run(
                     | RemoteConnectionFailure::Rejected(message)
                     | RemoteConnectionFailure::Removed(message)
                     | RemoteConnectionFailure::Missing(message) => message,
+                    // A Server that no longer lets this side follow what it
+                    // began says why, and it is followed no further.
+                    RemoteConnectionFailure::Forbidden(refusal) => refusal.message,
                     RemoteConnectionFailure::Replaced | RemoteConnectionFailure::Transient(_) => {
                         REPLACED.to_owned()
                     }
@@ -263,6 +266,8 @@ mod tests {
                     message: "this server keeps no such git action".to_owned(),
                     unreachable: None,
                     identity_problem: None,
+                    required_capability: None,
+                    posture_ceiling: None,
                     forge: None,
                     issue: None,
                     git_action: None,

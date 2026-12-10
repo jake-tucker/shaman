@@ -193,7 +193,7 @@ pub(crate) fn composer(window: &Window, kit: &Kit) -> El {
     let draft_key = window.model.draft_in_view();
     // From an issue, the Landing's composer left empty asks for the issue in these very words.
     let issue_prompt = (draft_key == DraftKey::Landing && window.model.provisional().is_none())
-        .then(|| window.model.landing().issue_prompt())
+        .then(|| window.model.landing().beginning_prompt())
         .flatten();
     let issue_pills: HashSet<String> = window
         .model

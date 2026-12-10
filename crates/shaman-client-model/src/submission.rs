@@ -27,8 +27,8 @@ use std::{
 use shaman_protocol::{
     ApprovalPosture, CreateSessionRequest, ExecutionDirectory, ExecutionDirectoryStatus,
     InitialPrompt, IssueLinkRequest, Outlook, PreparationId, PrepareCheckoutRequest, Prompt,
-    PromptDelivery, PromptId, PromptStatus, PromptWithdrawal, SessionId, SessionReference,
-    SessionSnapshot,
+    PromptDelivery, PromptId, PromptStatus, PromptWithdrawal, SessionId, SessionPullRequestLink,
+    SessionReference, SessionSnapshot,
 };
 
 use crate::draft::DraftKey;
@@ -128,6 +128,8 @@ pub struct ProvisionalSession {
     /// The issues the Session is begun from, which it is linked to as it is
     /// created.
     linked_issues: Vec<IssueLinkRequest>,
+    /// The pull requests it is begun from, linked to it likewise.
+    linked_pull_requests: Vec<SessionPullRequestLink>,
     state: ClaimState,
     phase: ProvisionalSessionPhase,
     /// Whether the Client has already automatically retried this beginning once
@@ -207,6 +209,11 @@ impl ProvisionalSession {
     /// The issues the Session is begun from.
     pub fn linked_issues(&self) -> &[IssueLinkRequest] {
         &self.linked_issues
+    }
+
+    /// The pull requests the Session is begun from.
+    pub fn linked_pull_requests(&self) -> &[SessionPullRequestLink] {
+        &self.linked_pull_requests
     }
 
     /// Where the claim is.
@@ -839,6 +846,7 @@ impl Submissions {
         preparing: bool,
         approval_posture: Option<ApprovalPosture>,
         linked_issues: Vec<IssueLinkRequest>,
+        linked_pull_requests: Vec<SessionPullRequestLink>,
     ) {
         self.pending_remote_retry = None;
         self.provisional = Some(ProvisionalSession {
@@ -847,6 +855,7 @@ impl Submissions {
             prepared: None,
             approval_posture,
             linked_issues,
+            linked_pull_requests,
             phase: if preparing {
                 ProvisionalSessionPhase::PreparingWorktree
             } else {

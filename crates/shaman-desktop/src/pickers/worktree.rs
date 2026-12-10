@@ -290,6 +290,8 @@ pub(super) fn view(window: &Window, kit: &Kit, layer: &mut Vec<El>) {
         for (index, item) in rows.into_iter().enumerate() {
             let selected = index == picker.selected;
             match item {
+                // Offered only where its Client asks for it, as the TUI does.
+                WorktreeRowReading::PullRequest => {}
                 WorktreeRowReading::New { available, label } => {
                     let mut line = row()
                         .key("worktree-picker-new")
@@ -599,7 +601,7 @@ impl Window {
             Some(WorktreePickerRow::Browse) => {
                 self.open_directory_browser(DirectoryBrowserProvenance::FromMovePicker(purpose));
             }
-            None => {}
+            Some(WorktreePickerRow::PullRequest) | None => {}
         }
     }
 
