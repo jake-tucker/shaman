@@ -585,7 +585,9 @@ impl SettingAccount {
         }
         let accepts = match descriptor.values {
             SettingValues::Fixed(_) => None,
-            SettingValues::Open { accepts, .. } => Some(format!("or {accepts}")),
+            SettingValues::Open { .. } => descriptor
+                .accepts_unnamed()
+                .map(|accepts| format!("or {accepts}")),
         };
         let sidekicks = descriptor.sidekick.words();
         Self {

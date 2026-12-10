@@ -6080,7 +6080,7 @@ fn a_fact_or_a_value_copies_with_its_label_whether_or_not_it_wraps() {
     focus_setting(&mut application, "worktree.autoReclaim");
 
     assert_eq!(
-        copy_across(&mut application, "Applies", "on the server"),
+        copy_across(&mut application, "Applies    on", "on the server"),
         ApplicationTransition::CopyToClipboard("Applies    on the server".into()),
         "a fact on one row copies with its label"
     );
@@ -6665,13 +6665,21 @@ fn the_writing_instructions_are_always_shown_and_say_where_they_have_no_effect()
         "Be brief. … ●",
         "what they say is kept and shown while another style is in force"
     );
-    assert!(
-        !screen(&application).contains(INSTRUCTIONS_INACTIVE),
-        "it is said of the row focus stands on"
+    assert_eq!(
+        row_index(&rows, INSTRUCTIONS_INACTIVE),
+        row_index(&rows, "Writing instructions") + 1,
+        "it is said wherever focus stands: {rows:?}"
     );
     focus_setting(&mut application, "sourceControl.writingStyleInstructions");
     let focused = screen(&application);
     assert!(focused.contains(INSTRUCTIONS_INACTIVE), "{focused}");
+    press(&mut application, KeyCode::Down, KeyModifiers::NONE);
+    assert_ne!(
+        focused_key(&application),
+        "sourceControl.writingStyleInstructions",
+        "focus passes over it"
+    );
+    focus_setting(&mut application, "sourceControl.writingStyleInstructions");
     assert!(focused.contains("Enter choose"), "{focused}");
 
     press(&mut application, KeyCode::Enter, KeyModifiers::NONE);

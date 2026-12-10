@@ -69,6 +69,9 @@ struct Root {
     child: Child,
     containment: Containment,
     descendants: Descendants,
+    /// Whether the tree has been asked to end, and so goes down whole whether or not its root
+    /// ends first.
+    asked: bool,
 }
 
 impl ProcessTree {
@@ -99,6 +102,7 @@ impl ProcessTree {
             child,
             containment,
             descendants,
+            asked: false,
         };
         (
             Self {
@@ -117,6 +121,28 @@ impl ProcessTree {
     /// the tree has been dealt with as its [`Descendants`] say.
     pub(crate) fn terminate(&self) -> io::Result<()> {
         lock(&self.root).terminate()
+    }
+
+    /// Asks every process in the tree to end, as its user would from a terminal, so each may put
+    /// away what it has begun: with SIGTERM on Unix, and with Ctrl-C on Windows, where Git puts
+    /// its lock files away on that and not on Ctrl-Break. Fails where nothing could be asked. A
+    /// program of the shell Git for Windows runs its hooks in hears neither there, and is asked
+    /// in that shell's own way by whoever knows it.
+    ///
+    /// Whoever asks waits as long as it will for [`ProcessTree::root_has_ended`] and then takes
+    /// down what is left with [`ProcessTree::terminate`], which a tree once asked is as it is
+    /// dropped too, whatever its [`Descendants`] say and though its root has ended.
+    pub(crate) async fn ask_to_end(&self) -> io::Result<()> {
+        let asking = lock(&self.root).ask_tree()?;
+        asking.await
+    }
+
+    /// Whether the root has ended. It is reaped if it has, and the tree still held.
+    pub(crate) fn root_has_ended(&self) -> bool {
+        lock(&self.root)
+            .child
+            .try_wait()
+            .is_ok_and(|status| status.is_some())
     }
 
     /// A handle that takes this tree down from elsewhere for as long as it is held.
@@ -237,9 +263,9 @@ impl Root {
     ///
     /// Either way the check below only keeps a tree whose descendants
     /// [`Descendants::MayOutliveRoot`] from taking down what its root left running once the root
-    /// has exited and been waited on.
+    /// has exited and been waited on. A tree asked to end is to leave nothing running.
     fn terminate(&mut self) -> io::Result<()> {
-        if self.child.id().is_none() {
+        if self.child.id().is_none() && !self.asked {
             return Ok(());
         }
         self.kill_tree()
@@ -266,7 +292,7 @@ impl Root {
 
 impl Drop for Root {
     fn drop(&mut self) {
-        if self.child.id().is_some() {
+        if self.child.id().is_some() || self.asked {
             if let Err(error) = self.kill_tree() {
                 tracing::debug!(%error, "could not take down an abandoned process tree");
             }
@@ -486,9 +512,32 @@ impl Root {
 }
 
 #[cfg(unix)]
+impl Root {
+    /// Signals every process in the tree's group to end; see [`ProcessTree::ask_to_end`]. The
+    /// anchor ignores it, and so goes on holding the group.
+    fn ask_tree(&mut self) -> io::Result<std::future::Ready<io::Result<()>>> {
+        self.asked = true;
+        let asked = self.containment.signal_group(libc::SIGTERM);
+        if let Some(id) = self
+            .child
+            .id()
+            .and_then(|id| libc::pid_t::try_from(id).ok())
+        {
+            // Directly as well, in case it left its group. It is unreaped, and so its ID its own.
+            unsafe { libc::kill(id, libc::SIGTERM) };
+        }
+        Ok(std::future::ready(asked))
+    }
+}
+
+#[cfg(unix)]
 impl Containment {
     /// Kills every process in the group the anchor leads, unless the group has been let go of.
     fn kill_group(&self) -> io::Result<()> {
+        self.signal_group(libc::SIGKILL)
+    }
+
+    fn signal_group(&self, signal: libc::c_int) -> io::Result<()> {
         if self.let_go {
             return Ok(());
         }
@@ -501,7 +550,7 @@ impl Containment {
         else {
             return Ok(());
         };
-        if unsafe { libc::killpg(process_group_id, libc::SIGKILL) } == -1 {
+        if unsafe { libc::killpg(process_group_id, signal) } == -1 {
             let error = io::Error::last_os_error();
             // The group is empty: everything in it has exited, the anchor included.
             if error.raw_os_error() != Some(libc::ESRCH) {
@@ -679,6 +728,167 @@ impl Root {
     }
 }
 
+#[cfg(windows)]
+impl Root {
+    /// Sends the tree Ctrl-C; see [`ProcessTree::ask_to_end`].
+    fn ask_tree(&mut self) -> io::Result<impl Future<Output = io::Result<()>> + use<>> {
+        self.asked = true;
+        let root = self
+            .child
+            .id()
+            .ok_or_else(|| io::Error::other("the tree's root has ended"))?;
+        Ok(async move {
+            // Waited on for the event to arrive, so on a thread that may wait.
+            tokio::task::spawn_blocking(move || console::interrupt(root))
+                .await
+                .map_err(io::Error::other)?
+        })
+    }
+}
+
+#[cfg(windows)]
+impl ProcessTree {
+    /// Ends the root alone, leaving what it started to be asked in a way of its own.
+    pub(crate) fn end_root(&self) -> io::Result<()> {
+        lock(&self.root).child.start_kill()
+    }
+
+    /// The process ID of every process in the tree: no more of them than a tree has any use for.
+    pub(crate) fn members(&self) -> io::Result<Vec<u32>> {
+        use std::{os::windows::io::AsRawHandle, ptr};
+        use windows_sys::Win32::System::JobObjects::{
+            JobObjectBasicProcessIdList, QueryInformationJobObject,
+        };
+
+        /// `JOBOBJECT_BASIC_PROCESS_ID_LIST`, with room for more than its one.
+        #[repr(C)]
+        struct ProcessIds {
+            assigned: u32,
+            listed: u32,
+            ids: [usize; 256],
+        }
+
+        let mut list = ProcessIds {
+            assigned: 0,
+            listed: 0,
+            ids: [0; 256],
+        };
+        let root = lock(&self.root);
+        let queried = unsafe {
+            QueryInformationJobObject(
+                root.containment.job.as_raw_handle(),
+                JobObjectBasicProcessIdList,
+                ptr::addr_of_mut!(list).cast(),
+                size_of::<ProcessIds>() as u32,
+                ptr::null_mut(),
+            )
+        };
+        // Fails where there are more than there is room for, having listed those there is.
+        if queried == 0 && list.listed == 0 {
+            return Err(io::Error::last_os_error());
+        }
+        Ok(list.ids[..list.listed as usize]
+            .iter()
+            .map(|&id| id as u32)
+            .collect())
+    }
+}
+
+/// Reaching the console a tree has to itself. `CREATE_NO_WINDOW` gives each tree's root one
+/// nobody sees, which everything it starts shares unless it asks otherwise, so Ctrl-C sent there
+/// reaches the tree and nothing else.
+#[cfg(windows)]
+pub(crate) mod console {
+    use std::{
+        io,
+        sync::{
+            Mutex, PoisonError,
+            atomic::{AtomicBool, Ordering},
+        },
+        time::{Duration, Instant},
+    };
+
+    use windows_sys::Win32::System::Console::{
+        AttachConsole, CTRL_C_EVENT, FreeConsole, GenerateConsoleCtrlEvent, GetConsoleProcessList,
+        GetStdHandle, STD_ERROR_HANDLE, STD_INPUT_HANDLE, STD_OUTPUT_HANDLE, SetConsoleCtrlHandler,
+        SetStdHandle,
+    };
+
+    /// How long the event is waited for here, where it is heard as it is in the tree, before the
+    /// console is let go of: one that goes first takes the event with it.
+    const HEARD_WITHIN: Duration = Duration::from_millis(500);
+
+    /// Held by the one interrupt under way: a process has one console at a time.
+    static INTERRUPTING: Mutex<()> = Mutex::new(());
+    static HEARD: AtomicBool = AtomicBool::new(false);
+
+    /// Takes the event for this process, which shares the tree's console as it is sent, so
+    /// nothing of Shaman's own takes it for a request to stop. The last handler added is the
+    /// first asked.
+    unsafe extern "system" fn swallow(event: u32) -> windows_sys::core::BOOL {
+        if event != CTRL_C_EVENT {
+            return 0;
+        }
+        HEARD.store(true, Ordering::Release);
+        1
+    }
+
+    /// Whether this process has a console of its own, as one run in a terminal does and a
+    /// Server in the background does not.
+    pub(crate) fn has_one() -> bool {
+        let mut first = 0;
+        unsafe { GetConsoleProcessList(&raw mut first, 1) != 0 }
+    }
+
+    /// Has what this process launches from here on heed Ctrl-C. A process launched at the head
+    /// of a group of its own, as a Server is, ignores it, and so does everything it launches.
+    /// One with a console keeps to what its terminal was told.
+    pub(crate) fn let_children_heed_interrupts() {
+        if !has_one() {
+            unsafe { SetConsoleCtrlHandler(None, 0) };
+        }
+    }
+
+    /// Sends Ctrl-C to every process sharing the console of `process`. A process has one console
+    /// at most, so one that has its own cannot reach another's, and is refused.
+    pub(super) fn interrupt(process: u32) -> io::Result<()> {
+        let _one = INTERRUPTING.lock().unwrap_or_else(PoisonError::into_inner);
+        if has_one() {
+            return Err(io::Error::other("this process has a console of its own"));
+        }
+        let kinds = [STD_INPUT_HANDLE, STD_OUTPUT_HANDLE, STD_ERROR_HANDLE];
+        // Attaching may point these at the console, which is then gone.
+        let handles = kinds.map(|kind| unsafe { GetStdHandle(kind) });
+        if unsafe { AttachConsole(process) } == 0 {
+            return Err(io::Error::last_os_error());
+        }
+        HEARD.store(false, Ordering::Release);
+        let added = unsafe { SetConsoleCtrlHandler(Some(swallow), 1) } != 0;
+        let sent = if added {
+            match unsafe { GenerateConsoleCtrlEvent(CTRL_C_EVENT, 0) } {
+                0 => Err(io::Error::last_os_error()),
+                _ => Ok(()),
+            }
+        } else {
+            Err(io::Error::last_os_error())
+        };
+        let until = Instant::now() + HEARD_WITHIN;
+        while sent.is_ok() && !HEARD.load(Ordering::Acquire) && Instant::now() < until {
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        unsafe {
+            FreeConsole();
+            if added {
+                SetConsoleCtrlHandler(Some(swallow), 0);
+            }
+            for (kind, handle) in kinds.into_iter().zip(handles) {
+                SetStdHandle(kind, handle);
+            }
+        }
+        sent
+    }
+}
+
 #[cfg(not(any(unix, windows)))]
 struct Containment;
 
@@ -694,6 +904,11 @@ async fn spawn_contained(
 impl Root {
     fn kill_tree(&mut self) -> io::Result<()> {
         self.child.start_kill()
+    }
+
+    fn ask_tree(&mut self) -> io::Result<std::future::Ready<io::Result<()>>> {
+        self.asked = true;
+        Err(io::Error::other("a tree cannot be asked to end here"))
     }
 }
 
@@ -1407,25 +1622,20 @@ mod tests {
 #[cfg(all(test, windows))]
 mod windows_tests {
     use std::{
-        io,
         os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle},
         process::Stdio,
-        ptr,
         time::{Duration, Instant},
     };
 
     use windows_sys::Win32::{
         Foundation::WAIT_OBJECT_0,
-        System::{
-            JobObjects::{JobObjectBasicProcessIdList, QueryInformationJobObject},
-            Threading::{
-                OpenProcess, PROCESS_NAME_WIN32, PROCESS_QUERY_LIMITED_INFORMATION,
-                PROCESS_SYNCHRONIZE, QueryFullProcessImageNameW, WaitForSingleObject,
-            },
+        System::Threading::{
+            OpenProcess, PROCESS_NAME_WIN32, PROCESS_QUERY_LIMITED_INFORMATION,
+            PROCESS_SYNCHRONIZE, QueryFullProcessImageNameW, WaitForSingleObject,
         },
     };
 
-    use super::{Descendants, ProcessTree, lock};
+    use super::{Descendants, ProcessTree};
 
     /// Bounds only a failure: the shim starts its grandchildren, and a killed process is gone,
     /// in milliseconds.
@@ -1436,41 +1646,8 @@ mod windows_tests {
     const SHIM: &str =
         "@echo off\r\nstart \"\" /b ping -n 600 127.0.0.1\r\nping -n 600 127.0.0.1\r\n";
 
-    /// `JOBOBJECT_BASIC_PROCESS_ID_LIST`, with room for more than the one ID it declares.
-    #[repr(C)]
-    struct ProcessIds {
-        assigned: u32,
-        listed: u32,
-        ids: [usize; 64],
-    }
-
-    /// The process ID of every process in `tree`'s Job Object.
     fn processes_in(tree: &ProcessTree) -> Vec<u32> {
-        let mut list = ProcessIds {
-            assigned: 0,
-            listed: 0,
-            ids: [0; 64],
-        };
-        let root = lock(&tree.root);
-        let queried = unsafe {
-            QueryInformationJobObject(
-                root.containment.job.as_raw_handle(),
-                JobObjectBasicProcessIdList,
-                ptr::addr_of_mut!(list).cast(),
-                size_of::<ProcessIds>() as u32,
-                ptr::null_mut(),
-            )
-        };
-        assert_ne!(
-            queried,
-            0,
-            "read the tree's job: {}",
-            io::Error::last_os_error()
-        );
-        list.ids[..list.listed as usize]
-            .iter()
-            .map(|&id| id as u32)
-            .collect()
+        tree.members().expect("read the tree's job")
     }
 
     /// A handle to the running process `id`, which waits on it and reads what it runs; none

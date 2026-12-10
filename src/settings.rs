@@ -63,7 +63,7 @@ use crate::protocol::{
     SettingsSnapshot, holdable_relay_addresses,
     settings::{
         MINIMUM_BROKER_CAP, MINIMUM_SIDE_COLUMN_WIDTH, SERVING_RELAYS_LIST, SettingChoice,
-        SettingDescriptor, SettingValues, TextListSettingChoice, WORKSPACE_ROOTS_LIST,
+        SettingDescriptor, TextListSettingChoice, WORKSPACE_ROOTS_LIST,
         WRITING_STYLE_INSTRUCTIONS_TEXT, keys::*,
     },
 };
@@ -651,9 +651,7 @@ impl ServerSide for SettingDescriptor {
 
     fn expected(&self) -> String {
         let mut values = self.values.named().iter().map(spelled).collect::<Vec<_>>();
-        if let SettingValues::Open { accepts, .. } = self.values {
-            values.push(accepts.to_owned());
-        }
+        values.extend(self.accepts_unnamed().map(Cow::into_owned));
         match values.split_last() {
             None => "a value this setting accepts".to_owned(),
             Some((last, [])) => last.clone(),
@@ -1878,7 +1876,7 @@ mod tests {
     use crate::protocol::{
         ClientKind, CommandAutoExpand, FoldPosture, SessionContentWidth, SettingScope,
         TranscriptSettings,
-        settings::{RefusedEntry, SettingChoiceSurface},
+        settings::{RefusedEntry, SettingChoiceSurface, SettingValues},
     };
     use serde_json::json;
 

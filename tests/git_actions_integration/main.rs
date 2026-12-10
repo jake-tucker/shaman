@@ -6,3 +6,4 @@ mod actions;
 mod copy;
 mod fixture;
 mod paired;
+mod safety;

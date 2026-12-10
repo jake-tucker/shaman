@@ -457,14 +457,15 @@ impl TextSettingChoice {
         )
     }
 
+    /// The most the text may run to, in words: `2,000 characters`.
+    pub fn most(self) -> String {
+        format!("{} characters", grouped(self.max_chars))
+    }
+
     /// Why the Setting refuses `text`, where it does.
     pub fn refusal(self, text: &str) -> Option<String> {
-        (self.normalized(text).chars().count() > self.max_chars).then(|| {
-            format!(
-                "it may run to {} characters at most",
-                grouped(self.max_chars)
-            )
-        })
+        (self.normalized(text).chars().count() > self.max_chars)
+            .then(|| format!("it may run to {} at most", self.most()))
     }
 
     /// The one mutation pinning `text`, or why the Setting refuses it.
@@ -1049,6 +1050,21 @@ impl SettingDescriptor {
             None => 0,
         };
         named.get(index)
+    }
+
+    /// What the values the schema does not name are, phrased to stand last in
+    /// a list of accepted ones, with the length text is held to where they
+    /// are text; nothing for a Setting whose every value is named.
+    pub fn accepts_unnamed(&self) -> Option<Cow<'static, str>> {
+        let SettingValues::Open { accepts, .. } = self.values else {
+            return None;
+        };
+        Some(match self.chosen_at() {
+            Some(SettingChoiceSurface::Text(text)) => {
+                Cow::Owned(format!("{accepts} of at most {}", text.most()))
+            }
+            _ => Cow::Borrowed(accepts),
+        })
     }
 
     /// The surface this Setting's unnamed values are chosen at, which is what a
@@ -2062,7 +2078,7 @@ pub const SCHEMA: &[SettingDescriptor] = &[
         sidekick: WRITING_STYLE_ACCESS,
         values: SettingValues::Open {
             named: &[],
-            accepts: "text of at most 2,000 characters",
+            accepts: "text",
             spell: |settings| {
                 let text = settings.source_control.writing_style_instructions.trim();
                 let mut lines = text.lines();

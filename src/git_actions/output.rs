@@ -1,8 +1,8 @@
-//! What a Git hook or Git itself wrote, as it is shown to anyone: with no
-//! control sequence a terminal would act on, nothing that turns text around,
-//! and no credential in it. A hook's output goes to every Client following an
-//! action, a Peer's among them, so it is cleaned as it is read, before it is
-//! kept.
+//! What a Git hook or Git itself wrote, as it is shown to anyone, and what a
+//! Repository holds, as a Provider is sent it to write from: with no control
+//! sequence a terminal would act on, nothing that turns text around, and no
+//! credential in it. A hook's output goes to every Client following an action,
+//! a Peer's among them, so it is cleaned as it is read, before it is kept.
 
 /// What stands where a credential was.
 const REDACTED: &str = "***";
@@ -74,7 +74,29 @@ impl Secrets {
 
     /// `text` as anyone may be shown it.
     pub(crate) fn clean(&self, text: &str) -> String {
-        let mut text = plain(text);
+        let mut within_key = false;
+        let mut cleaned = text
+            .lines()
+            .map(|line| self.clean_line(line, &mut within_key))
+            .collect::<Vec<_>>()
+            .join("\n");
+        if text.ends_with('\n') {
+            cleaned.push('\n');
+        }
+        cleaned
+    }
+
+    /// One `line` of text as anyone may be shown it. `within_key` is kept from
+    /// each line to the next, and says whether a private key has begun and not
+    /// ended: no line of one shows what it is.
+    pub(crate) fn clean_line(&self, line: &str, within_key: &mut bool) -> String {
+        let mut text = plain(line);
+        let marks_key = text.contains("PRIVATE KEY") && text.contains("-----");
+        if marks_key || *within_key {
+            *within_key =
+                !text.contains("-----END") && (*within_key || text.contains("-----BEGIN"));
+            return REDACTED.to_owned();
+        }
         for secret in &self.0 {
             if text.contains(secret.as_str()) {
                 text = text.replace(secret.as_str(), REDACTED);
@@ -191,10 +213,18 @@ fn redacted(text: &str) -> String {
             _ => (None, said),
         };
         let named = owed || name.is_some_and(names_secret);
-        if is_token(value) || (named && looks_secret(value)) {
-            redacted.push_str(&said[..said.len() - value.len()]);
+        let from = said.len() - value.len();
+        if named && looks_secret(value) {
+            redacted.push_str(&said[..from]);
             redacted.push_str(REDACTED);
             owed = false;
+        } else if let Some(at) = token_in(said) {
+            redacted.push_str(&said[..at]);
+            redacted.push_str(REDACTED);
+            owed = false;
+        } else if said.bytes().all(|byte| byte == b'=') {
+            // `KEY = value`: what is said of the value still holds.
+            redacted.push_str(said);
         } else {
             redacted.push_str(said);
             let lowered = said.trim_end_matches('=').to_ascii_lowercase();
@@ -244,8 +274,19 @@ fn looks_secret(value: &str) -> bool {
         && value.bytes().any(|byte| byte.is_ascii_alphabetic())
 }
 
-/// Whether `word` is a token of a service known by how its tokens begin, or a
-/// signed one that says what it is.
+/// Where in `word` a token of a service known by how its tokens begin stands,
+/// or a signed one that says what it is: at its start, or past whatever no
+/// token holds — a diff's mark, a path's slash, a name's equals sign.
+fn token_in(word: &str) -> Option<usize> {
+    let starts = std::iter::once(0).chain(
+        word.char_indices()
+            .filter(|(_, character)| matches!(character, '+' | '/' | '=' | '.' | '-'))
+            .map(|(at, character)| at + character.len_utf8()),
+    );
+    starts.into_iter().find(|at| is_token(&word[*at..]))
+}
+
+/// Whether `word` begins with such a token.
 fn is_token(word: &str) -> bool {
     let known = TOKENS.iter().any(|(begins, fewest)| {
         word.strip_prefix(begins).is_some_and(|rest| {
@@ -310,6 +351,13 @@ mod tests {
             ("password: \"abcdef0123456789\"", "password: \"***\""),
             ("--token abcdef0123456789", "--token ***"),
             ("leaks hunter2hunter2!", "leaks ***!"),
+            ("+ghp_0123456789abcdefghij", "+***"),
+            ("+DB_PASSWORD = correct1horse", "+DB_PASSWORD = ***"),
+            (
+                "-  \"apiToken\": \"abcdef0123456789\",",
+                "-  \"apiToken\": \"***\",",
+            ),
+            ("let total = count + 10;", "let total = count + 10;"),
             ("in /home/somebody/x", "in /home/somebody/x"),
             (
                 "unexpected token: identifier",
@@ -325,5 +373,29 @@ mod tests {
         ] {
             assert_eq!(secrets.clean(written), shown, "{written:?}");
         }
+    }
+
+    #[test]
+    fn a_private_key_is_put_out_of_sight_whole_and_what_follows_it_is_not() {
+        let key = "\
++before
++-----BEGIN OPENSSH PRIVATE KEY-----
++b3BlbnNzaC1rZXktdjEAAAAABG5vbmUAAAAEbm9uZQ
++c2hvcnQ=
++-----END OPENSSH PRIVATE KEY-----
++after
+";
+        assert_eq!(
+            Secrets::default().clean(key),
+            "+before\n***\n***\n***\n***\n+after\n"
+        );
+        assert_eq!(
+            Secrets::default().clean("a key cut short\n-----BEGIN RSA PRIVATE KEY-----\nMIIE"),
+            "a key cut short\n***\n***"
+        );
+        assert_eq!(
+            Secrets::default().clean("-----BEGIN CERTIFICATE-----\nMIIE"),
+            "-----BEGIN CERTIFICATE-----\nMIIE"
+        );
     }
 }

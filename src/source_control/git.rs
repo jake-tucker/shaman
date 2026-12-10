@@ -977,85 +977,8 @@ impl SourceControl for GitSourceControl {
         self.commits_since(directory, base, max).await
     }
 
-    async fn action_standing(&self, root: &Path) -> Result<super::ActionStanding, GitActionError> {
-        self.action_standing_of(root).await
-    }
-
-    async fn changes_to_commit(
-        &self,
-        root: &Path,
-        paths: Option<&[String]>,
-        budget: super::ChangeBudget,
-    ) -> Result<super::CommitChanges, GitActionError> {
-        self.changes_to_commit_in(root, paths, budget).await
-    }
-
-    async fn make_branch(
-        &self,
-        root: &Path,
-        standing: &super::ActionStanding,
-        fragment: &str,
-        base: Option<&str>,
-    ) -> Result<String, GitActionError> {
-        self.make_branch_at(root, standing, fragment, base).await
-    }
-
-    async fn stage_for_commit(
-        &self,
-        root: &Path,
-        standing: &super::ActionStanding,
-        paths: Option<&[String]>,
-    ) -> Result<super::StagedCommit, GitActionError> {
-        self.stage_what_is_committed(root, standing, paths).await
-    }
-
-    async fn commit(
-        &self,
-        root: &Path,
-        staged: super::StagedCommit,
-        message: &str,
-        watch: &super::HookWatch<'_>,
-    ) -> Result<super::MadeCommit, GitActionError> {
-        self.commit_staged(root, staged, message, watch).await
-    }
-
-    async fn push_route(
-        &self,
-        root: &Path,
-        branch: &str,
-    ) -> Result<super::PushRoute, GitActionError> {
-        self.push_route_of(root, branch).await
-    }
-
-    async fn push(
-        &self,
-        root: &Path,
-        branch: &str,
-        route: &super::PushRoute,
-        watch: &super::HookWatch<'_>,
-    ) -> Result<super::MadePush, GitActionError> {
-        self.push_branch(root, branch, route, watch).await
-    }
-
-    async fn branch_changes(
-        &self,
-        root: &Path,
-        base: &str,
-        budget: super::ChangeBudget,
-    ) -> Result<super::BranchChanges, GitActionError> {
-        self.branch_changes_since(root, base, budget).await
-    }
-
-    async fn recent_subjects(&self, root: &Path, most: usize) -> Result<Vec<String>, String> {
-        self.recent_subjects_of(root, most).await
-    }
-
-    async fn pull_request_template(
-        &self,
-        root: &Path,
-        base: Option<&str>,
-    ) -> Option<super::PullRequestTemplate> {
-        self.template_for(root, base).await
+    fn branch_actions(&self) -> Option<&dyn super::BranchActions> {
+        Some(self)
     }
 
     /// A registration that cannot be read proves nothing, and the next pass

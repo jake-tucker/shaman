@@ -18,8 +18,8 @@ use shaman::{
         AgentId, AgentIdentity, AgentSelection, CreateSessionRequest, ExecutionDirectory,
         GIT_ACTION_EVENT, GIT_STACKED_ACTIONS_PATH, GitActionError, GitActionEvent,
         GitActionEventKind, GitActionId, GitActionOutcome, GitActionPhase, InitialPrompt,
-        ModelAvailability, ModelDescriptor, ModelId, PromptId, ProviderId, SessionError,
-        SessionErrorCode, SessionId, SessionSnapshot, StackedGitActionStarted,
+        ModelAvailability, ModelDescriptor, ModelId, PromptId, ProviderId, ProviderUnavailability,
+        SessionError, SessionErrorCode, SessionId, SessionSnapshot, StackedGitActionStarted,
         git_stacked_action_cancel_path, git_stacked_action_events_path,
     },
     provider::ProviderEvent,
@@ -155,6 +155,26 @@ impl UserClone {
         }
     }
 
+    /// Has `hook` run `body` in the shell Git runs its hooks in.
+    pub fn sh_hook(&self, hook: &str, body: &str) {
+        let path = self.hooks.hooks_path().join(hook);
+        std::fs::write(
+            &path,
+            format!(
+                "#!/bin/sh
+{body}
+"
+            ),
+        )
+        .unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt as _;
+
+            std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).unwrap();
+        }
+    }
+
     pub fn write(&self, file: &str, contents: &str) {
         let path = self.main.join(file);
         std::fs::create_dir_all(path.parent().unwrap()).unwrap();
@@ -246,7 +266,10 @@ pub struct Setup {
     /// Its Config Document, beside the Providers it turns on.
     pub settings: Value,
     pub hook_timeout: Duration,
+    pub hook_grace: Duration,
     pub errand_timeout: Duration,
+    /// Why Codex cannot be used, where it cannot.
+    pub codex: Option<ProviderUnavailability>,
 }
 
 impl Default for Setup {
@@ -256,7 +279,9 @@ impl Default for Setup {
             // one the test asked for.
             settings: json!({ "derivation": { "errand": "off" } }),
             hook_timeout: PROGRESS_DEADLINE,
+            hook_grace: Duration::from_millis(200),
             errand_timeout: PROGRESS_DEADLINE,
+            codex: None,
         }
     }
 }
@@ -286,6 +311,7 @@ impl Served {
         let timings = ServerTimings {
             shutdown_grace: Duration::from_millis(5),
             git_hook_timeout: setup.hook_timeout,
+            git_hook_grace: setup.hook_grace,
             errand_timeout: setup.errand_timeout,
             ..ServerTimings::default()
         }
@@ -300,6 +326,7 @@ impl Served {
             (runtime, double)
         };
         let (codex_runtime, codex) = double("codex");
+        codex_runtime.set_unavailable(setup.codex);
         let (claude_runtime, claude) = double("claude");
         let source_control =
             Arc::new(GitSourceControl::default().with_configuration_file(&clone.config));

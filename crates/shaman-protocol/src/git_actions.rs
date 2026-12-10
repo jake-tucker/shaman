@@ -225,7 +225,9 @@ pub struct StackedGitActionRequest {
     /// one.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub session_id: Option<SessionId>,
-    /// Whether to make a new branch for the commit first.
+    /// Whether to make a new branch for the commit first. It is made where the
+    /// Worktree stands, with nothing checked out, so no `post-checkout` hook
+    /// runs.
     #[serde(default)]
     pub feature_branch: bool,
     /// The only files to commit, each by its path from the Worktree's root;
@@ -292,6 +294,10 @@ pub struct GitCommitOutcome {
     /// How its message was come by, where the request gave none.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub copy: Option<CopyProvenance>,
+    /// Why what is staged was not brought up to the commit, where it was not,
+    /// and what to run to bring it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub index_problem: Option<String>,
 }
 
 /// Where a stacked git action pushed the branch.

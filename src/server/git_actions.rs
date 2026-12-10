@@ -17,7 +17,10 @@ use std::{
     collections::{HashMap, VecDeque},
     future::Future,
     path::PathBuf,
-    sync::{Arc, Mutex, MutexGuard, PoisonError},
+    sync::{
+        Arc, Mutex, MutexGuard, PoisonError,
+        atomic::{AtomicBool, Ordering},
+    },
     time::Duration,
 };
 
@@ -53,11 +56,13 @@ use crate::{
     provider::wait_for_shutdown,
     sessions::SessionStore,
     source_control::{
-        ActionStanding, BranchChanges, Cancellation, Canceller, CommitChanges, HookEvent,
-        HookWatch, PushRoute, SourceControl, SourceControlService, naming, without_credentials,
+        ActionStanding, BranchActions, BranchChanges, Cancellation, Canceller, CommitChanges,
+        HookEvent, HookWatch, PushRoute, SourceControlService, naming, without_credentials,
     },
 };
 
+/// How long past its grace an action being stopped takes to have ended.
+const SETTLES_WITHIN: Duration = Duration::from_secs(1);
 /// How many actions that have ended are kept for a Client to read again.
 const ENDED_KEPT: usize = 32;
 
@@ -83,6 +88,9 @@ pub(super) struct GitActionParts {
     pub(super) clock: ServerClock,
     /// The longest a commit or a push, its hooks among it, may take.
     pub(super) hook_timeout: Duration,
+    /// How long either is given to end once it is asked to.
+    pub(super) hook_grace: Duration,
+    pub(super) secrets: Arc<Secrets>,
     pub(super) shutdown: watch::Receiver<bool>,
 }
 
@@ -90,20 +98,21 @@ pub(super) struct GitActionParts {
 #[derive(Clone)]
 pub(super) struct GitActions {
     parts: Arc<GitActionParts>,
-    secrets: Arc<Secrets>,
     actions: Arc<Mutex<Actions>>,
+    /// How many of them run, for a stopping Server to wait on.
+    running: Arc<watch::Sender<usize>>,
 }
 
 #[derive(Default)]
 struct Actions {
     /// Every action kept, the oldest first.
-    kept: VecDeque<(GitActionId, Arc<Kept>)>,
+    kept: VecDeque<(GitActionId, Arc<KeptAction>)>,
     /// The action running in each Worktree.
     running: HashMap<CheckoutId, GitActionId>,
 }
 
 /// One action, for whoever follows or cancels it.
-struct Kept {
+struct KeptAction {
     log: Arc<ActionLog>,
     canceller: Canceller,
 }
@@ -112,12 +121,14 @@ struct Kept {
 /// action ends.
 struct Claim {
     actions: Arc<Mutex<Actions>>,
+    running: Arc<watch::Sender<usize>>,
     checkout: CheckoutId,
 }
 
 impl Drop for Claim {
     fn drop(&mut self) {
         held(&self.actions).running.remove(&self.checkout);
+        self.running.send_modify(|running| *running -= 1);
     }
 }
 
@@ -200,20 +211,20 @@ impl GitActions {
     pub(super) fn new(parts: GitActionParts) -> Self {
         Self {
             parts: Arc::new(parts),
-            secrets: Arc::new(Secrets::of_environment()),
             actions: Arc::default(),
+            running: Arc::new(watch::Sender::new(0)),
         }
     }
 
-    fn git(&self) -> &dyn SourceControl {
-        self.parts.source_control.adapter()
+    fn git(&self) -> Result<&dyn BranchActions, GitActionError> {
+        self.parts.source_control.branch_actions()
     }
 
     /// `error` as anyone may be shown it: Git's own words among it may name a
     /// remote with its credential.
     fn shown(&self, error: GitActionError) -> GitActionError {
         GitActionError {
-            message: self.secrets.clean(&error.message),
+            message: self.parts.secrets.clean(&error.message),
             ..error
         }
     }
@@ -272,7 +283,8 @@ impl GitActions {
             )
         })?;
         let remotes = self
-            .git()
+            .parts
+            .source_control
             .remotes(&place.checkout.root)
             .await
             .unwrap_or_default();
@@ -282,7 +294,13 @@ impl GitActions {
                 .any(|named| named.name == remote)
                 .then(|| branch.to_owned())
         });
-        Ok(bare.unwrap_or(base))
+        let base = bare.unwrap_or(base);
+        // It is written into the Repository's configuration, and sent to its
+        // Forge Host, so it is a branch's name or nothing.
+        self.git()?
+            .check_branch_name(&place.checkout.root, &base)
+            .await?;
+        Ok(base)
     }
 
     /// Begins what `request` asks for, answering its id once it is known to
@@ -295,11 +313,10 @@ impl GitActions {
         if asked.action.commits() {
             self.refuse_working(&place)?;
         }
-        let standing = self.git().action_standing(&place.checkout.root).await?;
-        let base = if asked.action.creates_pull_request() {
-            Some(self.base(&place, &standing, asked.base.as_deref()).await?)
-        } else {
-            standing.base(asked.base.as_deref())
+        let standing = self.git()?.action_standing(&place.checkout.root).await?;
+        let base = match standing.base(asked.base.as_deref()) {
+            None if !asked.action.creates_pull_request() => None,
+            _ => Some(self.base(&place, &standing, asked.base.as_deref()).await?),
         };
         self.refuse_unready(&place, &asked, &standing, base.as_deref())
             .await?;
@@ -308,7 +325,7 @@ impl GitActions {
         let log = ActionLog::new(self.parts.clock.clone());
         self.keep(
             id,
-            Kept {
+            KeptAction {
                 log: log.clone(),
                 canceller,
             },
@@ -325,6 +342,7 @@ impl GitActions {
             base,
             log: log.clone(),
             cancellation,
+            within_key: AtomicBool::new(false),
             outcome: GitActionOutcome {
                 branch: None,
                 commit: None,
@@ -419,7 +437,8 @@ impl GitActions {
         }
         if asked.files.is_none() && !standing.concluding {
             let status = self
-                .git()
+                .parts
+                .source_control
                 .working_tree_status(&place.checkout.root)
                 .await
                 .map_err(|why| refused(GitActionErrorKind::GitFailed, why))?;
@@ -428,6 +447,18 @@ impl GitActions {
             }
         }
         Ok(())
+    }
+
+    /// Waits until no action runs: what a stopping Server, which has had each
+    /// cancelled, gives their hooks to put away what they have begun. Not past
+    /// what they are given, and a moment to be ended in.
+    pub(super) async fn settle(&self) {
+        let mut running = self.running.subscribe();
+        let within = self.parts.hook_grace + SETTLES_WITHIN;
+        let settled = running.wait_for(|running| *running == 0);
+        if tokio::time::timeout(within, settled).await.is_err() {
+            tracing::warn!("a git action was still running as the server stopped");
+        }
     }
 
     fn claim(&self, checkout: &CheckoutId, id: GitActionId) -> Result<Claim, GitActionError> {
@@ -439,13 +470,15 @@ impl GitActions {
             ));
         }
         actions.running.insert(checkout.clone(), id);
+        self.running.send_modify(|running| *running += 1);
         Ok(Claim {
             actions: self.actions.clone(),
+            running: self.running.clone(),
             checkout: checkout.clone(),
         })
     }
 
-    fn keep(&self, id: GitActionId, kept: Kept) {
+    fn keep(&self, id: GitActionId, kept: KeptAction) {
         let mut actions = held(&self.actions);
         let ended = actions
             .kept
@@ -463,7 +496,7 @@ impl GitActions {
         actions.kept.push_back((id, Arc::new(kept)));
     }
 
-    fn kept(&self, id: GitActionId) -> Result<Arc<Kept>, GitActionError> {
+    fn kept(&self, id: GitActionId) -> Result<Arc<KeptAction>, GitActionError> {
         held(&self.actions)
             .kept
             .iter()
@@ -514,7 +547,7 @@ impl GitActions {
         files: Option<&[String]>,
     ) -> Result<CommitChanges, GitActionError> {
         let changes = self
-            .git()
+            .git()?
             .changes_to_commit(root, files, CHANGE_BUDGET)
             .await?;
         if changes.files.is_empty() {
@@ -528,12 +561,12 @@ impl GitActions {
         root: &std::path::Path,
         base: &str,
     ) -> Result<BranchChanges, GitActionError> {
-        let changes = self.git().branch_changes(root, base, CHANGE_BUDGET).await?;
+        let changes = self
+            .git()?
+            .branch_changes(root, base, CHANGE_BUDGET)
+            .await?;
         if changes.commits.is_empty() {
-            return Err(refused(
-                GitActionErrorKind::InvalidRequest,
-                format!("the branch has no commit that {base} does not"),
-            ));
+            return Err(no_commits(base));
         }
         Ok(changes)
     }
@@ -544,11 +577,33 @@ impl GitActions {
     ) -> Result<GeneratedPullRequestDraft, GitActionError> {
         let place = self.place(&request.directory).await?;
         let root = &place.checkout.root;
-        let standing = self.git().action_standing(root).await?;
+        let standing = self.git()?.action_standing(root).await?;
         let base = self
             .base(&place, &standing, request.base_branch.as_deref())
             .await?;
-        let changes = self.branch_changes(root, &base).await?;
+        let changes = match self
+            .git()?
+            .branch_changes(root, &base, CHANGE_BUDGET)
+            .await?
+        {
+            // What is changed is what it would be of, once committed.
+            changes if changes.commits.is_empty() => {
+                let changes = self
+                    .git()?
+                    .changes_to_commit(root, None, CHANGE_BUDGET)
+                    .await?;
+                if changes.files.is_empty() {
+                    return Err(no_commits(&base));
+                }
+                BranchChanges {
+                    commits: Vec::new(),
+                    files: changes.files,
+                    summary: changes.summary,
+                    patch: changes.patch,
+                }
+            }
+            changes => changes,
+        };
         let copy = self
             .parts
             .copy
@@ -570,6 +625,13 @@ impl GitActions {
     }
 }
 
+fn no_commits(base: &str) -> GitActionError {
+    refused(
+        GitActionErrorKind::InvalidRequest,
+        format!("the branch has nothing that {base} does not"),
+    )
+}
+
 fn nothing_to_commit() -> GitActionError {
     refused(
         GitActionErrorKind::NothingToCommit,
@@ -587,6 +649,8 @@ struct Run {
     base: Option<String>,
     log: Arc<ActionLog>,
     cancellation: Cancellation,
+    /// Whether a hook is part way through writing out a private key.
+    within_key: AtomicBool,
     outcome: GitActionOutcome,
 }
 
@@ -627,7 +691,11 @@ impl Run {
         }
         let branch = self.standing.branch.clone().unwrap_or_default();
         let route = self
-            .unless_cancelled(self.git().push_route(&self.place.checkout.root, &branch))
+            .unless_cancelled(async {
+                self.git()?
+                    .push_route(&self.place.checkout.root, &branch)
+                    .await
+            })
             .await
             .map_err(|error| (Push, error))?;
         if action.pushes() || route.known_at.is_none() || route.known_at != self.standing.head {
@@ -654,7 +722,7 @@ impl Run {
         Ok(())
     }
 
-    fn git(&self) -> &dyn SourceControl {
+    fn git(&self) -> Result<&dyn BranchActions, GitActionError> {
         self.actions.git()
     }
 
@@ -738,7 +806,7 @@ impl Run {
         let (message, fragment) = self.message(true).await?;
         let guard = self.guarded().await?;
         let name = self
-            .git()
+            .git()?
             .make_branch(
                 &self.place.checkout.root,
                 &self.standing,
@@ -761,21 +829,44 @@ impl Run {
         let root = &self.place.checkout.root;
         let guard = self.guarded().await?;
         let staged = self
-            .git()
+            .git()?
             .stage_for_commit(root, &self.standing, self.asked.files.as_deref())
             .await?;
         drop(guard);
         self.actions.refuse_working(&self.place)?;
         let tell = |event| self.tell(event);
         let made = self
-            .git()
-            .commit(root, staged, &message.text, &self.watch(&tell))
+            .git()?
+            .commit(root, &staged, &message.text, &self.watch(&tell))
             .await?;
         self.standing.head = Some(made.sha.clone());
+        // Until the Repository's own index follows it, the commit reads as
+        // though it were undone, so this is seen through whoever works or
+        // cancels meanwhile.
+        let followed = {
+            let _guard = self
+                .actions
+                .parts
+                .source_control
+                .mutation_guard(&self.place.repository)
+                .await;
+            self.git()?.follow_commit(root, &staged, &made).await
+        };
+        let index_problem = followed.err().map(|why| {
+            let why = self.actions.parts.secrets.clean(&why);
+            tracing::warn!("the index was not brought up to a commit: {why}");
+            format!(
+                "the commit was made, but what is staged could not be brought up to it ({why}), \
+                 so its changes read as though they were undone: run `git reset` in {}, which \
+                 changes none of your files, before you commit again",
+                root.display()
+            )
+        });
         self.outcome.commit = Some(GitCommitOutcome {
-            subject: self.actions.secrets.clean(&made.subject),
+            subject: self.actions.parts.secrets.clean(&made.subject),
             sha: made.sha,
             copy: message.provenance,
+            index_problem,
         });
         Ok(())
     }
@@ -783,6 +874,7 @@ impl Run {
     fn watch<'a>(&self, tell: &'a (dyn Fn(HookEvent) + Send + Sync)) -> HookWatch<'a> {
         HookWatch {
             timeout: self.actions.parts.hook_timeout,
+            grace: self.actions.parts.hook_grace,
             cancellation: self.cancellation.clone(),
             tell,
         }
@@ -791,10 +883,16 @@ impl Run {
     fn tell(&self, event: HookEvent) {
         self.log.tell(match event {
             HookEvent::Started { hook } => GitActionEventKind::HookStarted { hook },
-            HookEvent::Output { stream, line } => GitActionEventKind::HookOutput {
-                stream,
-                text: self.actions.secrets.clean(&line),
-            },
+            HookEvent::Output { stream, line } => {
+                let mut within_key = self.within_key.load(Ordering::Relaxed);
+                let text = self
+                    .actions
+                    .parts
+                    .secrets
+                    .clean_line(&line, &mut within_key);
+                self.within_key.store(within_key, Ordering::Relaxed);
+                GitActionEventKind::HookOutput { stream, text }
+            }
             HookEvent::Finished { hook, exit_code } => {
                 GitActionEventKind::HookFinished { hook, exit_code }
             }
@@ -805,7 +903,7 @@ impl Run {
         let root = &self.place.checkout.root;
         let tell = |event| self.tell(event);
         let made = self
-            .git()
+            .git()?
             .push(root, branch, route, &self.watch(&tell))
             .await?;
         self.actions
@@ -888,7 +986,18 @@ impl Run {
                     .await?
             }
         };
-        let linked = self.link(&opened).await;
+        // One that was open already was opened by somebody else: the Session
+        // is told of it, as a person would have it be.
+        let linked = self
+            .link(
+                &opened,
+                if already_open {
+                    PullRequestLinkSource::Manual
+                } else {
+                    PullRequestLinkSource::Created
+                },
+            )
+            .await;
         self.outcome.pr = Some(GitPullRequestOutcome {
             title: opened.snapshot.title.clone(),
             base_branch: opened.snapshot.base_branch.clone(),
@@ -903,8 +1012,9 @@ impl Run {
     }
 
     /// Links `opened` to the Session the action was asked from, where that is
-    /// one that links pull requests: a top-level one.
-    async fn link(&self, opened: &BranchPullRequest) -> bool {
+    /// one that links pull requests: a top-level one. One it links already
+    /// goes on saying what first linked it.
+    async fn link(&self, opened: &BranchPullRequest, source: PullRequestLinkSource) -> bool {
         let Some(session) = self.asked.session else {
             return false;
         };
@@ -919,7 +1029,7 @@ impl Run {
                 SessionPullRequestLink {
                     pull_request: opened.pull_request.clone(),
                     url: Some(opened.url.clone()),
-                    source: PullRequestLinkSource::Created,
+                    source,
                     linked_at: SessionTimestamp(0),
                     snapshot: Some(opened.snapshot.clone()),
                     watch: None,

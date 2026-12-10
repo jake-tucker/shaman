@@ -23,14 +23,14 @@ pub(crate) const OUTPUT_LINES: usize = 512;
 pub(crate) const OUTPUT_BYTES: usize = 256 * 1024;
 
 pub(crate) struct ActionLog {
-    kept: Mutex<Kept>,
+    kept: Mutex<Told>,
     /// The number of the last event told, for a follower to wait on.
     last: watch::Sender<u64>,
     clock: ServerClock,
 }
 
 #[derive(Default)]
-struct Kept {
+struct Told {
     events: VecDeque<GitActionEvent>,
     last: u64,
     output_lines: usize,
@@ -56,7 +56,7 @@ impl ActionLog {
         })
     }
 
-    fn kept(&self) -> MutexGuard<'_, Kept> {
+    fn kept(&self) -> MutexGuard<'_, Told> {
         self.kept.lock().unwrap_or_else(PoisonError::into_inner)
     }
 

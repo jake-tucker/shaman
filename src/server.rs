@@ -501,6 +501,9 @@ pub struct ServerTimings {
     /// The longest a commit or a push of a stacked git action may take, the
     /// user's own hooks among it, before it is stopped.
     pub git_hook_timeout: Duration,
+    /// How long a commit or a push to be stopped, its hooks and all they
+    /// started are given to end once asked to, before they are ended.
+    pub git_hook_grace: Duration,
     /// How long a Session begun on a pull request waits for what it is told
     /// of it to be read afresh, before it begins on what its link says.
     pub pull_request_read_budget: Duration,
@@ -599,6 +602,7 @@ impl Default for ServerTimings {
             branch_statuses: crate::forge::BranchStatusTimings::default(),
             pull_request_watches: crate::forge::PullRequestWatchTimings::default(),
             git_hook_timeout: Duration::from_secs(5 * 60),
+            git_hook_grace: Duration::from_secs(2),
             pull_request_read_budget: Duration::from_secs(5),
             updates: crate::updater::UpdaterAccess::default(),
             build_identity: None,
@@ -2794,6 +2798,8 @@ async fn started(
         timings: timings.pull_request_watches,
     }
     .spawn(shutdown.provider_shutdown.subscribe());
+    // Looked for in whatever a hook writes or a Provider is sent.
+    let git_secrets = Arc::new(crate::git_actions::Secrets::of_environment());
     let git_actions = git_actions::GitActions::new(git_actions::GitActionParts {
         pull_requests: pull_requests.clone(),
         source_control: source_control.clone(),
@@ -2812,9 +2818,12 @@ async fn started(
                         .map(|selection| selection.provider)
                 })
             },
+            git_secrets.clone(),
         ),
         clock: timings.clock.clone(),
         hook_timeout: timings.git_hook_timeout,
+        hook_grace: timings.git_hook_grace,
+        secrets: git_secrets.clone(),
         shutdown: git_action_shutdown,
     });
     let state = AppState(Arc::new(ServerParts {
@@ -2860,7 +2869,7 @@ async fn started(
         issues,
         saved_views,
         pull_requests,
-        git_actions,
+        git_actions: git_actions.clone(),
     }));
     let outlines_served = state.outlines_served.clone();
     tokio::spawn(brokered::forget_gone_peers(
@@ -2900,6 +2909,7 @@ async fn started(
     let serving_for_shutdown = serving.clone();
     let wsl_for_shutdown = wsl.clone();
     let relays_for_shutdown = relays.clone();
+    let git_actions_for_shutdown = git_actions;
     let providers_for_take_down = providers.clone();
     let connections = Arc::new(crate::serving::RevocableConnections::default());
     let listener = connections::LoopbackListener::new(listener, connections.clone());
@@ -2949,6 +2959,7 @@ async fn started(
                 let providers_stopped = provider_shutdown_task
                     .await
                     .context("Provider shutdown task panicked");
+                git_actions_for_shutdown.settle().await;
                 // A Clone the requests just drained left landing, or
                 // removing what it made, is seen through a while yet — once
                 // every Clone run apart for a Peer, stopped as the stop
