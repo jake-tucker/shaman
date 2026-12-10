@@ -449,16 +449,17 @@ fn real_schema_lists_all_eight_groups_and_all_desktop_fixed_client_and_server_se
         }
     }
 
-    // Total non-Providers listed Settings offered to Desktop: 34 (22 Fixed + 4 pure Numeric + 3 hybrid Numeric +
+    // Total non-Providers listed Settings offered to Desktop: 35 (23 Fixed + 4 pure Numeric + 3 hybrid Numeric +
     // serving.bindAddress + 2 TextList + 1 Text + 1 AgentSelection).
-    assert_eq!(all_seen.len(), 34);
+    assert_eq!(all_seen.len(), 35);
 
-    // All 7 Fixed Server Settings plus the 4 pure Numeric, 3 hybrid Numeric, serving.bindAddress, 2 TextList, and
+    // All 8 Fixed Server Settings plus the 4 pure Numeric, 3 hybrid Numeric, serving.bindAddress, 2 TextList, and
     // AgentSelection Open Settings are present.
     for expected_key in [
         "derivation.errand",
         "broker.enabled",
         "broker.crossWorkspaceSubagents",
+        "broker.forgeWrites",
         "broker.maxDepth",
         "broker.maxConcurrentSubagents",
         "serving.enabled",
@@ -3137,6 +3138,8 @@ fn text_list_workspace_roots_and_serving_relays_add_remove_validate_announce_and
         );
     });
     rt.frame(0.0);
+    // The entry just added stands above it, and may have moved it out of view.
+    scroll_list_to(&mut rt, &row_list_add_key(relays_key));
     press(&mut rt, &row_list_add_key(relays_key));
     assert!(setting_mutations(&mut replies).is_empty());
     assert_eq!(
@@ -4997,7 +5000,7 @@ fn debug_scene_settings_orchestration_renders_numeric_bind_address_and_relays() 
 }
 
 #[test]
-fn all_forty_in_scope_schema_settings_render_across_all_eight_groups_with_no_duplicates_or_tui_only()
+fn all_forty_three_in_scope_schema_settings_render_across_all_eight_groups_with_no_duplicates_or_tui_only()
  {
     use shaman_protocol::{ClientKind, ProviderId, settings::keys};
 
@@ -5016,7 +5019,7 @@ fn all_forty_in_scope_schema_settings_render_across_all_eight_groups_with_no_dup
         .filter(|d| !d.scope.offered_to(ClientKind::Desktop))
         .map(|d| d.key)
         .collect();
-    assert_eq!(expected_in_scope.len(), 42);
+    assert_eq!(expected_in_scope.len(), 43);
     assert_eq!(
         expected_unlisted,
         std::collections::BTreeSet::from([keys::FORGE_HOSTS, keys::SERVER_DESCRIPTION])

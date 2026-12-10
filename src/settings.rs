@@ -56,11 +56,11 @@ mod acp_providers;
 /// rendering tests name them here.
 pub use crate::protocol::settings::{SCHEMA, SettingGroup, SidekickAccess};
 use crate::protocol::{
-    AcpProviderPin, AgentSelection, ClaudePermissionMode, CodexApprovalPolicy, CodexSandboxMode,
-    CopilotPermissions, DerivationErrand, EffectiveSettings, ModelId, ModelOptionChoiceId,
-    ModelOptionId, ModelOptionSelection, ModelOptionValue, NATIVE_PROVIDER_IDS, ProviderId,
-    SettingMutation, SettingScope, SettingsDiagnostic, SettingsDiagnosticSeverity,
-    SettingsSnapshot, holdable_relay_addresses,
+    AcpProviderPin, AgentSelection, BrokerForgeWrites, ClaudePermissionMode, CodexApprovalPolicy,
+    CodexSandboxMode, CopilotPermissions, DerivationErrand, EffectiveSettings, ModelId,
+    ModelOptionChoiceId, ModelOptionId, ModelOptionSelection, ModelOptionValue,
+    NATIVE_PROVIDER_IDS, ProviderId, SettingMutation, SettingScope, SettingsDiagnostic,
+    SettingsDiagnosticSeverity, SettingsSnapshot, holdable_relay_addresses,
     settings::{
         MINIMUM_BROKER_CAP, MINIMUM_SIDE_COLUMN_WIDTH, SERVING_RELAYS_LIST, SettingChoice,
         SettingDescriptor, TextListSettingChoice, WORKSPACE_ROOTS_LIST,
@@ -536,6 +536,25 @@ fn server_declaration(setting: &SettingDescriptor) -> ServerDeclaration {
                 apply_value(value, |enabled| {
                     settings.broker.cross_workspace_subagents = enabled;
                 })
+            },
+        },
+        SettingMutation::BrokerForgeWrites { .. } => ServerDeclaration {
+            outside_edit: OutsideEdit::AtNextStart,
+            // Whoever pins it means to hold Agents to something, so a value
+            // misspelled holds them to the least rather than to nothing.
+            apply: |settings, value| match serde_json::from_value(value.clone()) {
+                Ok(writes) => {
+                    settings.broker.forge_writes = writes;
+                    Applied::Whole
+                }
+                Err(_) => {
+                    settings.broker.forge_writes = BrokerForgeWrites::ReadOnly;
+                    Applied::Partly(vec![
+                        "read as readOnly because its value is not \"full\", \
+                         \"noMergeOrApprove\", or \"readOnly\""
+                            .to_owned(),
+                    ])
+                }
             },
         },
         SettingMutation::BrokerMaxDepth { .. } => ServerDeclaration {
@@ -1366,6 +1385,7 @@ fn pin_for(mutation: &SettingMutation) -> (Cow<'static, str>, Option<Value>) {
         SettingMutation::BrokerCrossWorkspaceSubagents { value } => {
             (BROKER_CROSS_WORKSPACE_SUBAGENTS, pinned(value))
         }
+        SettingMutation::BrokerForgeWrites { value } => (BROKER_FORGE_WRITES, pinned(value)),
         SettingMutation::BrokerMaxDepth { value } => (BROKER_MAX_DEPTH, pinned(value)),
         SettingMutation::BrokerMaxConcurrentSubagents { value } => {
             (BROKER_MAX_CONCURRENT_SUBAGENTS, pinned(value))
@@ -2278,6 +2298,7 @@ mod tests {
                 "one of true or false".to_owned(),
                 // A Broker cap names both ends of what it takes, the upper one
                 // being the most the count it is kept in can hold.
+                "one of \"full\", \"noMergeOrApprove\", or \"readOnly\"".to_owned(),
                 "an integer from 1 to 4294967295".to_owned(),
                 "an integer from 1 to 4294967295".to_owned(),
                 "one of false or true".to_owned(),
@@ -3061,6 +3082,7 @@ mod tests {
                 "provider.copilot.permissions",
                 "provider.claude.permissionMode",
                 "broker.crossWorkspaceSubagents",
+                "broker.forgeWrites",
                 "forge.hosts",
                 "provider.copilot.fusionTiers",
                 "compaction.scheduled.enabled",
@@ -3071,7 +3093,7 @@ mod tests {
         );
         assert_eq!(
             declaring(|access| access == SidekickAccess::ReadAndChange).len(),
-            SCHEMA.len() - 20
+            SCHEMA.len() - 21
         );
         for descriptor in SCHEMA {
             if let SidekickAccess::ReadOnly { why } = descriptor.sidekick {

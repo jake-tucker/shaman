@@ -8,9 +8,9 @@ use shaman::{
     managed_client::{ManagedClient, ManagedClientConfig, ManagedEvent},
     protocol::{
         AcpPermissions, AcpProviderPin, AgentSelection, AppearanceMode, AsideVisibility,
-        AutoReclaim, AutoSettle, ClaudePermissionMode, CodexApprovalPolicy, CodexSandboxMode,
-        CommandAutoExpand, CopilotPermissions, DerivationErrand, FoldPosture, GroupPosture,
-        ModelId, NotificationEvents, PenaltyThreshold, ProviderId, ProviderSource,
+        AutoReclaim, AutoSettle, BrokerForgeWrites, ClaudePermissionMode, CodexApprovalPolicy,
+        CodexSandboxMode, CommandAutoExpand, CopilotPermissions, DerivationErrand, FoldPosture,
+        GroupPosture, ModelId, NotificationEvents, PenaltyThreshold, ProviderId, ProviderSource,
         ReasoningSummaryDetail, ReasoningVisibility, ScheduledCompactionSessions,
         SessionContentWidth, SettingMutation, SettingsDiagnosticSeverity, SettingsSnapshot,
         SidebarRowDensity, SidebarScope, SidebarVisibility, ToolCallVisibility,
@@ -2932,6 +2932,63 @@ async fn broker_cross_workspace_subagents_defaults_on_pins_through_the_config_do
         .unwrap();
     assert!(reset.settings.broker.cross_workspace_subagents);
     assert_eq!(reset.pinned_keys(), [] as [String; 0]);
+    drop(client);
+    server.shutdown().await.unwrap();
+}
+
+/// What Agents may change on a Forge is everything until the user says
+/// otherwise, pinned like any other Setting; and a document misspelling it
+/// holds Agents to the least, never to nothing, saying so.
+#[tokio::test]
+async fn broker_forge_writes_is_full_pins_and_is_read_only_where_it_is_misspelled() {
+    let state_dir = tempfile::tempdir().unwrap();
+    let config_dir = tempfile::tempdir().unwrap();
+    let spawn = || {
+        server::spawn(
+            ServerConfig::new(state_dir.path(), "settings-broker-forge-writes")
+                .unwrap()
+                .with_config_dir(config_dir.path()),
+        )
+    };
+    let server = spawn().await.unwrap();
+    let (client, initial) = attach(state_dir.path(), "settings-broker-forge-writes").await;
+    assert_eq!(
+        initial.settings.broker.forge_writes,
+        BrokerForgeWrites::Full
+    );
+    let pinned = client
+        .mutate_setting(SettingMutation::BrokerForgeWrites {
+            value: Some(BrokerForgeWrites::NoMergeOrApprove),
+        })
+        .await
+        .unwrap();
+    assert_eq!(
+        pinned.settings.broker.forge_writes,
+        BrokerForgeWrites::NoMergeOrApprove
+    );
+    assert!(config_document(config_dir.path()).contains("\"forgeWrites\": \"noMergeOrApprove\""));
+    drop(client);
+    server.shutdown().await.unwrap();
+
+    std::fs::write(
+        config_dir.path().join("shaman.jsonc"),
+        r#"{ "broker": { "forgeWrites": "readonly" } }"#,
+    )
+    .unwrap();
+    let server = spawn().await.unwrap();
+    let (client, misspelled) = attach(state_dir.path(), "settings-broker-forge-writes").await;
+    assert_eq!(
+        misspelled.settings.broker.forge_writes,
+        BrokerForgeWrites::ReadOnly
+    );
+    assert!(
+        misspelled
+            .diagnostics
+            .iter()
+            .any(|said| said.key.as_deref() == Some("broker.forgeWrites")),
+        "{:?}",
+        misspelled.diagnostics
+    );
     drop(client);
     server.shutdown().await.unwrap();
 }
