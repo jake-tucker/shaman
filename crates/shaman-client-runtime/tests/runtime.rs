@@ -5,6 +5,10 @@
 //! cut needs: list Sessions, open one, read it live as a Turn runs, send a
 //! Prompt, and stay in it when its Server is replaced.
 
+/// The fake GitHub Shaman's own suites drive its Forge transport with.
+#[path = "../../../tests/support/fake_github.rs"]
+#[allow(dead_code)]
+mod fake_github;
 mod support;
 
 use shaman::provider::ProviderEvent;
@@ -984,6 +988,260 @@ async fn a_client_reads_a_paired_remote_s_redacted_forge_standing() {
                 Some(RemoteForgeStatus::Failed(_))
             )
             .then_some(())
+        })
+        .await;
+    client.stop().await;
+}
+
+/// Has `github` hold the issues `numbers` of `repository`, updated the later
+/// the higher, and take a comment on any.
+fn holding_issues(
+    github: &fake_github::FakeGithub,
+    repository: &'static str,
+    numbers: &'static [u64],
+) {
+    use fake_github::FakeResponse;
+    use serde_json::json;
+    let node = move |number: u64| {
+        json!({
+            "__typename": "Issue",
+            "id": format!("I_{number}"),
+            "number": number,
+            "title": format!("Issue {number}"),
+            "body": format!("The body of issue {number}."),
+            "state": "OPEN",
+            "stateReason": null,
+            "url": format!("https://github.com/{repository}/issues/{number}"),
+            "createdAt": "2026-01-01T00:00:00Z",
+            "updatedAt": format!("2026-01-01T00:00:{number:02}Z"),
+            "viewerCanUpdate": true,
+            "viewerCanReact": true,
+            "author": { "login": "octocat", "id": "U_1" },
+            "repository": { "nameWithOwner": repository },
+            "labels": { "pageInfo": { "hasNextPage": false }, "nodes": [] },
+            "assignees": { "pageInfo": { "hasNextPage": false }, "nodes": [] },
+            "comments": {
+                "totalCount": 0,
+                "pageInfo": { "hasPreviousPage": false },
+                "nodes": [],
+            },
+        })
+    };
+    github
+        .on_graphql_request(move |request| {
+            if request.query.contains("query IssueSearch(") {
+                return Some(FakeResponse::graphql_data(json!({
+                    "viewer": { "login": "octocat" },
+                    "search": {
+                        "pageInfo": { "hasNextPage": false },
+                        "nodes": numbers.iter().copied().map(node).collect::<Vec<_>>(),
+                    },
+                })));
+            }
+            let number = request.variables["number"].as_u64()?;
+            if request.query.contains("query IssueDetail(") {
+                return Some(FakeResponse::graphql_data(json!({
+                    "repository": { "viewerPermission": "WRITE", "issue": node(number) },
+                })));
+            }
+            request.query.contains("query IssueNodeKind(").then(|| {
+                FakeResponse::graphql_data(json!({ "repository": { "issueOrPullRequest": {
+                    "__typename": "Issue",
+                    "id": format!("I_{number}"),
+                    "repository": { "nameWithOwner": repository },
+                } } }))
+            })
+        })
+        .on_graphql_field("repository", |_, _| json!({ "hasIssuesEnabled": true }));
+    for number in numbers {
+        github.on(
+            axum::http::Method::POST,
+            &format!("/repos/{repository}/issues/{number}/comments"),
+            FakeResponse::status(201).with_json(json!({
+                "node_id": "IC_1",
+                "body": "On it",
+                "user": { "login": "octocat", "node_id": "U_1" },
+                "created_at": "2026-01-02T00:00:00Z",
+            })),
+        );
+    }
+}
+
+/// A Repository named `name` beneath `holder`, cloned from `remote` as far as
+/// its remotes say.
+fn cloned(holder: &tempfile::TempDir, name: &str, remote: &str) -> std::path::PathBuf {
+    let path = holder.path().join(name);
+    std::fs::create_dir_all(&path).expect("make the Repository's directory");
+    for arguments in [
+        &["init", "--quiet"][..],
+        &["remote", "add", "origin", remote][..],
+    ] {
+        let status = std::process::Command::new("git")
+            .args(arguments)
+            .current_dir(&path)
+            .status()
+            .expect("run git");
+        assert!(status.success());
+    }
+    path
+}
+
+/// The Issues browser reads every paired Server's issues at once, each
+/// Server's with its own sign-in, shows an issue both list once, changes one
+/// on the Server it is reached through, links it to a Session there, and
+/// keeps its views on the Client's own Server.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_client_browses_and_changes_issues_everywhere_through_the_runtime() {
+    use shaman_client_model::issues::{InspectorItem, IssuesSheet};
+    use shaman_protocol::Outlook;
+
+    let here = fake_github::FakeGithub::start(fake_github::Flavor::DotCom).await;
+    holding_issues(&here, "acme/widgets", &[7]);
+    let there = fake_github::FakeGithub::start(fake_github::Flavor::DotCom).await;
+    holding_issues(&there, "acme/gears", &[9, 8]);
+    let studio = TestServer::start_reaching(
+        "runtime-issues-studio",
+        reaching(there.origin(), &[("GH_TOKEN", "ghp_studio")]),
+    )
+    .await;
+    let local = TestServer::start_reaching(
+        "runtime-issues-local",
+        reaching(here.origin(), &[("GH_TOKEN", "ghp_local")]),
+    )
+    .await;
+    local.pair_with(&studio, "studio").await;
+    let holder = tempfile::tempdir().expect("make the Workspaces' directory");
+    let widgets = cloned(&holder, "widgets", "https://github.com/acme/widgets");
+    let gears = cloned(&holder, "gears", "https://github.com/acme/gears");
+    local.begin(&widgets, "Look at the widgets").await;
+    let session = studio.begin(&gears, "Look at the gears").await;
+
+    let client = TestClient::start(local.connect().await, &workspace(&holder));
+    client
+        .act(|held| held.issues(|issues| issues.arrive(["studio".to_owned()])))
+        .await;
+    let rows = client
+        .until("both servers' issues are listed", |held| {
+            let rows = held.model.issues().rows();
+            (rows.len() == 3).then_some(rows)
+        })
+        .await;
+    assert_eq!(
+        rows.iter()
+            .map(|row| (
+                row.summary.display_key.as_str(),
+                row.place.as_str(),
+                row.at.origin.clone()
+            ))
+            .collect::<Vec<_>>(),
+        [
+            ("#9", "gears", Outlook::Remote("studio".to_owned())),
+            ("#8", "gears", Outlook::Remote("studio".to_owned())),
+            ("#7", "widgets", Outlook::Local),
+        ]
+    );
+    client
+        .until("the first is read whole", |held| {
+            held.model
+                .issues()
+                .reading()
+                .and_then(|reading| reading.detail)
+                .filter(|detail| detail.body == "The body of issue 9.")
+                .map(|_| ())
+        })
+        .await;
+
+    client
+        .act(|held| {
+            held.issues(|issues| {
+                issues.open_comment_sheet();
+                issues.set_text("On it".to_owned());
+                issues.sheet_submit();
+            })
+        })
+        .await;
+    client
+        .until("the comment is added", |held| {
+            let issues = held.model.issues();
+            (issues.sheet().is_none() && issues.thread().len() == 1).then_some(())
+        })
+        .await;
+    assert!(
+        there
+            .authorizations()
+            .iter()
+            .flatten()
+            .all(|sent| sent.contains("ghp_studio")),
+        "the Remote asks with its own sign-in"
+    );
+    assert_eq!(
+        here.rest_calls_to(
+            axum::http::Method::POST,
+            "/repos/acme/gears/issues/9/comments"
+        ),
+        0
+    );
+
+    client
+        .act(|held| held.issues(|issues| issues.open_link_sheet()))
+        .await;
+    client
+        .until("the Remote's Session is offered", move |held| {
+            held.model
+                .issues()
+                .link_rows()
+                .iter()
+                .position(|row| row.session.session_id == session)
+        })
+        .await;
+    client
+        .act(move |held| {
+            held.issues(|issues| {
+                let place = issues
+                    .link_rows()
+                    .iter()
+                    .position(|row| row.session.session_id == session)
+                    .expect("the Session is offered");
+                issues.sheet_point(place);
+                issues.sheet_toggle();
+            })
+        })
+        .await;
+    client
+        .until("the Session links the issue", move |held| {
+            held.model
+                .issues()
+                .inspector_items()
+                .iter()
+                .any(|item| {
+                    matches!(item, InspectorItem::Session(linked) if linked.session_id == session)
+                })
+                .then_some(())
+        })
+        .await;
+
+    client
+        .act(|held| {
+            held.issues(|issues| {
+                issues.open_views_sheet();
+                issues.name_new_view();
+                issues.set_text("Everything".to_owned());
+                issues.sheet_activate();
+            })
+        })
+        .await;
+    client
+        .until("the view is kept", |held| {
+            matches!(
+                held.model.issues().sheet(),
+                Some(IssuesSheet::Views(sheet)) if sheet.naming.is_none()
+            )
+            .then_some(())
+        })
+        .await;
+    client
+        .until("the view is the one shown", |held| {
+            (held.model.issues().view_label() == ("Everything".to_owned(), false)).then_some(())
         })
         .await;
     client.stop().await;

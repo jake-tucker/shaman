@@ -559,6 +559,12 @@ impl Window {
                 self.land_forge_media(request, result);
                 return Vec::new();
             }
+            // The shared Issues state takes what its Servers answer; the
+            // desktop app has yet to draw it, so it asks for nothing.
+            RuntimeEvent::Issues(answer) => {
+                self.model.issues_mut().take_answer(*answer);
+                return Vec::new();
+            }
             RuntimeEvent::InsightsRead { request_id, result } => {
                 self.take_insights_read(request_id, result.map(|r| *r));
                 return Vec::new();

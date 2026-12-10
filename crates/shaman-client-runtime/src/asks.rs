@@ -316,6 +316,9 @@ pub enum RuntimeRequest {
         request: ForgeMediaRequest,
         media: ForgeMedia,
     },
+    /// Carry out what the Issues browser asks of the Server the ask names,
+    /// answering with [`crate::RuntimeEvent::Issues`] under its number.
+    Issues(shaman_client_model::issues::IssuesAsk),
     /// List Sessions as `request` asks, superseding the listing in flight for
     /// its surface and Origin.
     ListSessions(SessionListRequest),

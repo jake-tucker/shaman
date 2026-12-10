@@ -609,6 +609,12 @@ impl Held {
                 self.media.push((request, result));
                 return Vec::new();
             }
+            // What a Server answered the Issues browser is its to take, on the
+            // same terms.
+            RuntimeEvent::Issues(answer) => {
+                self.model.issues_mut().take_answer(*answer);
+                return self.issues_asks();
+            }
             // The Server's own Session catalog rides on its lifecycle stream, and keeps the listing true.
             RuntimeEvent::Lifecycle(event) => {
                 self.listing
@@ -669,6 +675,25 @@ impl Held {
                 repo: None,
             },
         })]
+    }
+
+    /// Does `act` to the Issues browser, as a reader in it would, asking what
+    /// it queued.
+    pub fn issues(
+        &mut self,
+        act: impl FnOnce(&mut shaman_client_model::issues::IssuesBrowser),
+    ) -> Vec<TestAsk> {
+        act(self.model.issues_mut());
+        self.issues_asks()
+    }
+
+    fn issues_asks(&mut self) -> Vec<TestAsk> {
+        self.model
+            .issues_mut()
+            .take_asks()
+            .into_iter()
+            .map(|ask| Ask::Runtime(RuntimeRequest::Issues(ask)))
+            .collect()
     }
 
     fn forge_asks(&mut self) -> Vec<TestAsk> {
