@@ -23,7 +23,7 @@ pub use pull_requests::{
     BranchStanding, CheckedOutPullRequest, CommitSummary, FetchedPullRequest, GitRemote,
     LocalWorkingTreeStatus, PullRequestCheckedOut, PullRequestCheckoutPlace,
     PullRequestCheckoutPlan, PullRequestCheckoutRefusal, PullRequestPush, WorkingIn,
-    remote_repository, sibling_repository_url,
+    sibling_repository_url,
 };
 
 /// Shape the durable recovery reading for the branch fate Git actually uses.

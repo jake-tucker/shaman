@@ -108,7 +108,6 @@ pub(crate) fn readers() -> Vec<Reader> {
         IssueEventKind,
         IssueLinkSource,
         IssueListState,
-        IssuePullRequestState,
         IssueReactionKind,
         IssueStateCategory,
         IssueTrackerKind,

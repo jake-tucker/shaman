@@ -13,8 +13,8 @@ use shaman::{
     issues::IssueTrackerService,
     protocol::{
         CommentOnIssueRequest, CreateIssueRequest, IssueErrorKind, IssueEventKind,
-        IssuePullRequestState, IssueReactionKind, IssueReactionRequest, IssueStateCategory,
-        IssueViewerPermissions, SetIssueStateRequest, UpdateIssueRequest,
+        IssueReactionKind, IssueReactionRequest, IssueStateCategory, IssueViewerPermissions,
+        PullRequestState, SetIssueStateRequest, UpdateIssueRequest,
     },
     server::ServerClock,
 };
@@ -122,9 +122,9 @@ async fn labels_assignees_and_closing_pulls_are_read_to_the_end() {
     assert_eq!(
         pulls,
         [
-            ("#10", true, IssuePullRequestState::Merged),
-            ("#11", true, IssuePullRequestState::Merged),
-            ("other/fork#3", false, IssuePullRequestState::Merged),
+            ("#10", true, PullRequestState::Merged),
+            ("#11", true, PullRequestState::Merged),
+            ("other/fork#3", false, PullRequestState::Merged),
         ]
     );
     assert_eq!(detail.summary.display_key, "#7");

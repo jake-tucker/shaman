@@ -5,7 +5,10 @@
 
 use serde_json::Value;
 
-use super::{BatchNode, BatchPolicy, Cached, Forge, ForgeError, ForgeHost, Priority, cache::ttl};
+use super::{
+    BatchNode, BatchPolicy, Cached, Forge, ForgeError, ForgeHost, Priority, cache::ttl,
+    is_repository_word,
+};
 use crate::protocol::{
     ForgeErrorKind, ForgeKind, PULL_REQUEST_CONTEXT_BODY_BYTES, PullRequestChecksState,
     PullRequestMergeability, PullRequestRef, PullRequestReviewDecision, PullRequestSnapshot,
@@ -51,6 +54,16 @@ fn moment(text: &str) -> Option<SessionTimestamp> {
         .map(SessionTimestamp)
 }
 
+/// How a pull request whose GraphQL `state` is `value` stands.
+pub(crate) fn pull_request_state(value: &Value) -> PullRequestState {
+    match value.as_str() {
+        Some("OPEN") => PullRequestState::Open,
+        Some("CLOSED") => PullRequestState::Closed,
+        Some("MERGED") => PullRequestState::Merged,
+        _ => PullRequestState::Unknown,
+    }
+}
+
 fn string(node: &Value, field: &str) -> Option<String> {
     node.get(field).and_then(Value::as_str).map(str::to_owned)
 }
@@ -77,12 +90,7 @@ pub(crate) fn detail_of(
         .get("number")
         .and_then(Value::as_u64)
         .ok_or_else(unreadable)?;
-    let state = match node.get("state").and_then(Value::as_str) {
-        Some("OPEN") => PullRequestState::Open,
-        Some("CLOSED") => PullRequestState::Closed,
-        Some("MERGED") => PullRequestState::Merged,
-        _ => PullRequestState::Unknown,
-    };
+    let state = pull_request_state(&node["state"]);
     let checks_state = match node
         .pointer("/commits/nodes/0/commit/statusCheckRollup/state")
         .and_then(Value::as_str)
@@ -342,7 +350,7 @@ impl Forge {
                 .iter()
                 .map(|(host, config)| (host.as_str(), config)),
         )?;
-        let repository = crate::source_control::remote_repository(url)?;
+        let repository = super::repository_path(url)?;
         Some((host, repository))
     }
 }
@@ -380,8 +388,8 @@ pub fn parse_pull_request_reference(text: &str) -> Option<PullRequestReference> 
         let rest = rest.split(['?', '#']).next()?;
         let mut parts = rest.split('/');
         let host = crate::protocol::forge_host_name(parts.next()?)?;
-        let owner = parts.next().filter(|part| !part.is_empty())?;
-        let name = parts.next().filter(|part| !part.is_empty())?;
+        let owner = parts.next().filter(|part| is_repository_word(part))?;
+        let name = parts.next().filter(|part| is_repository_word(part))?;
         if parts.next()? != "pull" {
             return None;
         }
@@ -400,13 +408,7 @@ pub fn parse_pull_request_reference(text: &str) -> Option<PullRequestReference> 
     }
     if let Some((repository, digits)) = text.split_once('#') {
         let (owner, name) = repository.split_once('/')?;
-        let part = |part: &str| {
-            !part.is_empty()
-                && part
-                    .bytes()
-                    .all(|byte| byte.is_ascii_alphanumeric() || b"-_.".contains(&byte))
-        };
-        if !part(owner) || !part(name) {
+        if !is_repository_word(owner) || !is_repository_word(name) {
             return None;
         }
         return Some(PullRequestReference {

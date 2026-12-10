@@ -225,24 +225,6 @@ pub fn sibling_repository_url(url: &str, from: &str, to: &str) -> Option<String>
     Some(format!("{}{to}{suffix}", &stem[..cut]))
 }
 
-/// The `owner/name` a remote's URL names, read from its path, without
-/// `.git`: `git@github.com:o/r.git`, `https://github.com/o/r`, and
-/// `ssh://git@host/o/r` alike.
-pub fn remote_repository(url: &str) -> Option<String> {
-    let url = url.trim().trim_end_matches('/');
-    let path = if let Some((_, rest)) = url.split_once("://") {
-        rest.split_once('/')?.1
-    } else {
-        url.split_once(':')?.1
-    };
-    let path = path.split(['?', '#']).next()?;
-    let path = path.strip_suffix(".git").unwrap_or(path);
-    let mut parts = path.rsplit('/');
-    let name = parts.next()?;
-    let owner = parts.next()?;
-    (!owner.is_empty() && !name.is_empty()).then(|| format!("{owner}/{name}"))
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -270,20 +252,6 @@ mod tests {
                 expected,
                 "{url}"
             );
-        }
-    }
-
-    #[test]
-    fn a_remote_names_its_repository_by_its_path() {
-        for (url, expected) in [
-            ("git@github.com:o/r.git", Some("o/r")),
-            ("https://github.com/o/r", Some("o/r")),
-            ("https://x:y@github.com/o/r.git/", Some("o/r")),
-            ("ssh://git@ghe.example:22/team/o/r.git", Some("o/r")),
-            ("https://github.com/o", None),
-            ("/srv/repo.git", None),
-        ] {
-            assert_eq!(remote_repository(url).as_deref(), expected, "{url}");
         }
     }
 }

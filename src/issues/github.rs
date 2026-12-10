@@ -49,7 +49,6 @@ mod search;
 mod templates;
 mod writes;
 
-pub use scopes::repository_path;
 pub use search::{CHUNK_REPOSITORIES, search_query};
 pub use templates::flatten_form;
 
@@ -323,7 +322,7 @@ fn repository_of(scope: &IssueScopeRef) -> Result<(ForgeHost, String, String), I
         .trim()
         .split_once('/')
         .filter(|(owner, name)| {
-            search::is_repository_word(owner) && search::is_repository_word(name)
+            crate::forge::is_repository_word(owner) && crate::forge::is_repository_word(name)
         })
         .ok_or_else(|| {
             IssueError::new(

@@ -46,6 +46,8 @@ mod followed_work;
 mod hydration;
 mod issue_links;
 pub(crate) use issue_links::IssueLinkError;
+mod links;
+pub(crate) use links::HoldsNoLinks;
 mod message_pictures;
 mod outline;
 mod output;

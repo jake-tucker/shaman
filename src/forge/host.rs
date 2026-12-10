@@ -106,6 +106,37 @@ pub fn remote_forge_host<'a>(
     ForgeHost::parse(host)
 }
 
+/// The repository, `owner/name` lower-cased, a remote's `url` names: an
+/// HTTPS or SSH URL, or scp-like `[user@]host:owner/name`, `.git` or not.
+pub fn repository_path(url: &str) -> Option<String> {
+    let url = url.trim();
+    let path = if let Some((_, rest)) = url.split_once("://") {
+        rest.split_once('/')?.1
+    } else {
+        let (host, path) = url.split_once(':')?;
+        if host.contains('/') || host.contains('\\') || host.len() == 1 {
+            return None;
+        }
+        path
+    };
+    let path = path.split(['?', '#']).next()?.trim_matches('/');
+    let path = path.strip_suffix(".git").unwrap_or(path);
+    let (owner, name) = path.split_once('/')?;
+    (is_repository_word(owner) && is_repository_word(name))
+        .then(|| format!("{owner}/{name}").to_ascii_lowercase())
+}
+
+/// Whether `word` may stand in a repository's `owner/name` as GitHub allows
+/// either: letters, digits, `-`, `_` and `.`.
+pub(crate) fn is_repository_word(word: &str) -> bool {
+    !word.is_empty()
+        && word != "."
+        && word != ".."
+        && word
+            .bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_' | b'.'))
+}
+
 /// The host a remote URL names, and whether it is reached over SSH: an
 /// `ssh://` URL, or scp-like `[user@]host:path`.
 fn remote_host(remote: &str) -> Option<(&str, bool)> {

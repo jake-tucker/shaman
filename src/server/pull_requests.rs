@@ -49,7 +49,7 @@ use crate::{
         WorkingTreeStatus, WorkingTreeStatusRequest,
     },
     provider::{PullRequestContext, PullRequestDescription},
-    sessions::{CheckoutMove, PullRequestLinkError, SessionStore},
+    sessions::{CheckoutMove, HoldsNoLinks, PullRequestLinkError, SessionStore},
     source_control::{
         BranchStanding, LocalWorkingTreeStatus, PullRequestCheckoutPlace, PullRequestCheckoutPlan,
         PullRequestCheckoutRefusal, PullRequestPush, SourceControlService, naming,
@@ -1044,37 +1044,22 @@ async fn pull_request_statuses(State(state): State<AppState>, request: Request) 
     Json(state.pull_requests.statuses(request.pull_requests).await).into_response()
 }
 
-/// Why a link of `session_id` is refused before the store is asked: a
-/// Session not here, a Subagent's, or a Sidekick's own.
-#[allow(clippy::result_large_err)]
-fn linkable(state: &AppState, session_id: SessionId) -> Result<(), Response> {
-    let Some(session) = state.sessions.session(session_id) else {
-        return Err(link_refusal(PullRequestLinkError::SessionNotFound));
-    };
-    if session.is_subagent() {
-        return Err(link_refusal(PullRequestLinkError::SubagentSession));
-    }
-    if state.sidekick_workspace.is_sidekicks(&session) {
-        return Err(session_error_response(
-            StatusCode::CONFLICT,
-            SessionErrorCode::SidekickWorkspaceSession,
-            "a sidekick's own session links no pull request",
-        ));
-    }
-    Ok(())
-}
-
 fn link_refusal(error: PullRequestLinkError) -> Response {
     match error {
-        PullRequestLinkError::SessionNotFound => session_error_response(
+        PullRequestLinkError::HoldsNone(HoldsNoLinks::SessionNotFound) => session_error_response(
             StatusCode::NOT_FOUND,
             SessionErrorCode::SessionNotFound,
             "the session does not exist on this server",
         ),
-        PullRequestLinkError::SubagentSession => session_error_response(
+        PullRequestLinkError::HoldsNone(HoldsNoLinks::Subagent) => session_error_response(
             StatusCode::CONFLICT,
             SessionErrorCode::SubagentSession,
             "a subagent's session links no pull request; its top-level session does",
+        ),
+        PullRequestLinkError::HoldsNone(HoldsNoLinks::Sidekick) => session_error_response(
+            StatusCode::CONFLICT,
+            SessionErrorCode::SidekickWorkspaceSession,
+            "a sidekick's own session links no pull request",
         ),
         PullRequestLinkError::InvalidPullRequest => session_error_response(
             StatusCode::BAD_REQUEST,
@@ -1100,9 +1085,6 @@ async fn link_pull_request(
         Ok(request) => request,
         Err(response) => return response,
     };
-    if let Err(response) = linkable(&state, session_id) {
-        return response;
-    }
     if request.source == PullRequestLinkSource::Unknown {
         return session_error_response(
             StatusCode::BAD_REQUEST,
@@ -1146,9 +1128,6 @@ async fn unlink_pull_request(
         Ok(request) => request,
         Err(response) => return response,
     };
-    if let Err(response) = linkable(&state, session_id) {
-        return response;
-    }
     match state
         .sessions
         .unlink_pull_request(session_id, &request.pull_request)

@@ -18,7 +18,7 @@ use std::collections::BTreeMap;
 
 use serde::{Deserialize, Deserializer, Serialize};
 
-use crate::{SessionId, SessionTimestamp, WorkspaceId};
+use crate::{PullRequestState, SessionId, SessionTimestamp, WorkspaceId};
 
 /// The Issue Scopes a Server's Workspaces derive, and the URLs its trackers
 /// recognise.
@@ -360,21 +360,6 @@ pub struct IssueSummary {
     pub writable: bool,
 }
 
-/// How a pull request an issue names stands.
-#[derive(Clone, Copy, Debug, Deserialize, Eq, Hash, PartialEq, Serialize)]
-#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
-#[cfg_attr(feature = "schema", schemars(extend("x-unknown-kinds" = "tolerated")))]
-#[serde(rename_all = "snake_case")]
-pub enum IssuePullRequestState {
-    Open,
-    Closed,
-    Merged,
-    /// A state this build does not know, from a side newer than it, or one
-    /// its Forge named that Shaman does not.
-    #[serde(other)]
-    Unknown,
-}
-
 /// A pull request an issue names: one that closes it where merged, or one
 /// that only mentions it.
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
@@ -384,7 +369,7 @@ pub struct IssueLinkedPullRequest {
     /// `owner/repo#123`, or `#123` within the issue's own scope.
     pub display_key: String,
     pub title: String,
-    pub state: IssuePullRequestState,
+    pub state: PullRequestState,
     /// Whether merging it closes the issue, rather than only mentioning it.
     pub closes_issue: bool,
 }

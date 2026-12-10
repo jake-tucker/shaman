@@ -734,7 +734,7 @@ impl StoredRows {
             .collect::<Result<Vec<_>, _>>()?;
         let linked_issues = (whole || unsaved.links)
             .then(|| super::issue_tables::IssueLinkRow::of_session(&id, &snapshot.linked_issues));
-        let linked_pull_requests = (whole || unsaved.pull_request_links).then(|| {
+        let linked_pull_requests = (whole || unsaved.links).then(|| {
             super::pull_request_link_table::PullRequestLinkRow::of_session(
                 &id,
                 &snapshot.linked_pull_requests,
@@ -886,26 +886,23 @@ impl SessionRow {
         )
     }
 
-    /// What the Session's Agent is owed of the issues it was started from;
-    /// none where that no longer decodes, which is said in the Log rather
-    /// than keeping the Session from being read.
+    /// What the Session's Agent is owed of the issues it was started from.
     pub(super) fn issue_context(&self) -> Option<crate::provider::IssueContext> {
-        let stored = self.issue_context.as_deref()?;
-        serde_json::from_str(stored)
-            .inspect_err(|error| {
-                tracing::warn!(session = %self.id, "a Session's issue context no longer decodes: {error}");
-            })
-            .ok()
+        self.owed(self.issue_context.as_deref(), "issue context")
     }
 
-    /// What the Session's Agent is owed of the pull request it was begun on;
-    /// none where that no longer decodes, which is said in the Log rather
-    /// than keeping the Session from being read.
+    /// What the Session's Agent is owed of the pull request it was begun on.
     pub(super) fn pull_request_context(&self) -> Option<crate::provider::PullRequestContext> {
-        let stored = self.pull_request_context.as_deref()?;
-        serde_json::from_str(stored)
+        self.owed(self.pull_request_context.as_deref(), "pull request context")
+    }
+
+    /// `stored`, a `kind` the Session's first Turn is owed; none where that
+    /// no longer decodes, which is said in the Log rather than keeping the
+    /// Session from being read.
+    fn owed<T: serde::de::DeserializeOwned>(&self, stored: Option<&str>, kind: &str) -> Option<T> {
+        serde_json::from_str(stored?)
             .inspect_err(|error| {
-                tracing::warn!(session = %self.id, "a Session's pull request context no longer decodes: {error}");
+                tracing::warn!(session = %self.id, "a Session's {kind} no longer decodes: {error}");
             })
             .ok()
     }

@@ -383,11 +383,9 @@ pub(super) struct UnsavedRows {
     /// new to storage or not: a File Change's diffs are written whole,
     /// wherever its row stands.
     pub(super) file_diffs: HashSet<ActivityId>,
-    /// Whether the Session's Issue Links changed since storage took them.
+    /// Whether the Session's links, to issues or pull requests, or what was
+    /// last read of a pull request changed since storage took them.
     pub(super) links: bool,
-    /// Whether the pull requests the Session links, or what was last read of
-    /// one, changed since storage took them.
-    pub(super) pull_request_links: bool,
 }
 
 impl UnsavedRows {
@@ -402,7 +400,6 @@ impl UnsavedRows {
             activities: BTreeSet::new(),
             file_diffs: HashSet::new(),
             links: false,
-            pull_request_links: false,
         }
     }
 
@@ -417,7 +414,6 @@ impl UnsavedRows {
             activities: BTreeSet::new(),
             file_diffs: HashSet::new(),
             links: false,
-            pull_request_links: false,
         }
     }
 
@@ -456,9 +452,13 @@ impl UnsavedRows {
             return;
         }
         debug_assert_eq!(changes.len(), landed.len());
-        self.links |= changes
-            .iter()
-            .any(|change| matches!(change, SessionChange::LinkedIssuesChanged { .. }));
+        self.links |= changes.iter().any(|change| {
+            matches!(
+                change,
+                SessionChange::LinkedIssuesChanged { .. }
+                    | SessionChange::LinkedPullRequestsChanged { .. }
+            )
+        });
         self.file_diffs
             .extend(changes.iter().filter_map(|change| match change {
                 SessionChange::FileChangeDiffSummaryChanged { activity_id, .. } => {
@@ -466,9 +466,6 @@ impl UnsavedRows {
                 }
                 _ => None,
             }));
-        self.pull_request_links |= changes
-            .iter()
-            .any(|change| matches!(change, SessionChange::LinkedPullRequestsChanged { .. }));
         for (change, &position) in changes.iter().zip(landed) {
             let (Some(position), Some(table)) = (position, moved_row(change)) else {
                 continue;
@@ -562,6 +559,7 @@ fn moved_row(change: &SessionChange) -> Option<Table> {
         | SessionChange::AgentSelectionAvailabilityChanged { .. }
         | SessionChange::ApprovalPostureChanged { .. }
         | SessionChange::LinkedIssuesChanged { .. }
+        | SessionChange::LinkedPullRequestsChanged { .. }
         | SessionChange::AttachmentsDescribed { .. }
         | SessionChange::SubagentInterventionsChanged { .. }
         | SessionChange::SubagentUsageChanged { .. }
@@ -573,9 +571,6 @@ fn moved_row(change: &SessionChange) -> Option<Table> {
         | SessionChange::CurrentModelChanged { .. }
         | SessionChange::SessionStatusChanged { .. }
         | SessionChange::QueuedDelegationsChanged { .. }
-        // A Session's pull request links are a table of their own, noted
-        // apart.
-        | SessionChange::LinkedPullRequestsChanged { .. }
         | SessionChange::Unknown => None,
     }
 }

@@ -37,17 +37,6 @@ const SEARCH_QUERY: &str = "query IssueSearch($query: String!, $first: Int!, $af
      pageInfo { hasNextPage endCursor } \
      nodes { __typename ... on Issue { SUMMARY } } } }";
 
-/// Whether `word` may stand in a repository's `owner/name` as GitHub allows
-/// either: letters, digits, `-`, `_` and `.`.
-pub(crate) fn is_repository_word(word: &str) -> bool {
-    !word.is_empty()
-        && word != "."
-        && word != ".."
-        && word
-            .bytes()
-            .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_' | b'.'))
-}
-
 /// `value` as a quoted search term: GitHub's search has no escape for a
 /// double quote, so one is let go.
 fn quoted(value: &str) -> String {
@@ -87,7 +76,8 @@ pub fn search_query(repositories: &[&str], filter: &IssueFilter) -> String {
             .iter()
             .filter(|repository| {
                 repository.split_once('/').is_some_and(|(owner, name)| {
-                    is_repository_word(owner) && is_repository_word(name)
+                    crate::forge::is_repository_word(owner)
+                        && crate::forge::is_repository_word(name)
                 })
             })
             .map(|repository| format!("repo:{repository}")),

@@ -10,14 +10,13 @@ use crate::protocol::{
     SessionChange, SessionId, SessionPullRequestLink,
 };
 
-use super::SessionStore;
+use super::{HoldsNoLinks, SessionStore};
 
 /// Why a Session could not link, or unlink, a pull request.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(crate) enum PullRequestLinkError {
-    SessionNotFound,
-    /// A Subagent's Session links nothing: its top-level Session does.
-    SubagentSession,
+    /// The Session holds no links of any kind.
+    HoldsNone(HoldsNoLinks),
     /// The pull request is named by no host and `owner/name` a link may
     /// hold.
     InvalidPullRequest,
@@ -99,13 +98,7 @@ impl SessionStore {
             .lock()
             .expect("Session store lock is not poisoned");
         let now = state.next_timestamp();
-        let held = match state.sessions.get(&session_id) {
-            None => return Err(PullRequestLinkError::SessionNotFound),
-            Some(record) if record.snapshot.session.is_subagent() => {
-                return Err(PullRequestLinkError::SubagentSession);
-            }
-            Some(record) => record.snapshot.linked_pull_requests.clone(),
-        };
+        let held = state.linked_pull_requests(session_id)?;
         link.linked_at = now;
         let links = with_link(held.clone(), link)?;
         if links == held {
@@ -125,13 +118,7 @@ impl SessionStore {
             .state
             .lock()
             .expect("Session store lock is not poisoned");
-        let held = match state.sessions.get(&session_id) {
-            None => return Err(PullRequestLinkError::SessionNotFound),
-            Some(record) if record.snapshot.session.is_subagent() => {
-                return Err(PullRequestLinkError::SubagentSession);
-            }
-            Some(record) => record.snapshot.linked_pull_requests.clone(),
-        };
+        let held = state.linked_pull_requests(session_id)?;
         let links = held
             .iter()
             .filter(|link| !link.pull_request.same_as(pull_request))
@@ -272,6 +259,20 @@ impl SessionStore {
 }
 
 impl super::SessionStoreState {
+    /// The pull requests `session_id` links, where it may link any.
+    fn linked_pull_requests(
+        &self,
+        session_id: SessionId,
+    ) -> Result<Vec<SessionPullRequestLink>, PullRequestLinkError> {
+        self.may_hold_links(session_id)
+            .map_err(PullRequestLinkError::HoldsNone)?;
+        Ok(self
+            .sessions
+            .get(&session_id)
+            .map(|record| record.snapshot.linked_pull_requests.clone())
+            .unwrap_or_default())
+    }
+
     /// Has `session_id` link `links`, in place of what it linked: committed
     /// as the Session's own change, saved with it, and announced to every
     /// reader listing it.
@@ -281,28 +282,25 @@ impl super::SessionStoreState {
         session_id: SessionId,
         links: Vec<SessionPullRequestLink>,
     ) -> Result<Vec<SessionPullRequestLink>, PullRequestLinkError> {
-        let deferred = self.is_deferred(session_id);
-        let record = self
-            .sessions
-            .get_mut(&session_id)
-            .ok_or(PullRequestLinkError::SessionNotFound)?;
-        record
-            .commit_derived(
-                storage,
+        self.commit_links(
+            storage,
+            session_id,
+            SessionChange::LinkedPullRequestsChanged {
+                linked_pull_requests: links.clone(),
+            },
+            SessionCatalogChange::LinkedPullRequestsChanged {
                 session_id,
-                vec![SessionChange::LinkedPullRequestsChanged {
-                    linked_pull_requests: links.clone(),
-                }],
-            )
-            .map_err(|_| PullRequestLinkError::Storage)?;
+                linked_pull_requests: links.clone(),
+            },
+        )
+        .map_err(|error| {
+            tracing::warn!(%session_id, "pull request links could not be recorded: {error:#}");
+            PullRequestLinkError::Storage
+        })?;
         // One whose history waits in storage owes no save to land them with.
-        if deferred {
+        if self.is_deferred(session_id) {
             storage.save_pull_request_links(session_id, links.clone());
         }
-        self.publish_catalog_change(SessionCatalogChange::LinkedPullRequestsChanged {
-            session_id,
-            linked_pull_requests: links.clone(),
-        });
         Ok(links)
     }
 }
@@ -314,11 +312,14 @@ mod tests {
     use super::*;
     use crate::{
         protocol::{
-            CreateSessionRequest, ExecutionDirectory, ForgeKind, InitialPrompt, PromptId,
-            PullRequestChecksState, PullRequestLinkSource, PullRequestMergeability,
-            PullRequestReviewDecision, PullRequestState, ResolvedWorkspace, SessionTimestamp,
+            CreateSessionRequest, ExecutionDirectory, ForgeKind, InitialPrompt, IssueLinkRequest,
+            IssueRef, IssueTrackerKind, PromptId, PullRequestChecksState, PullRequestLinkSource,
+            PullRequestMergeability, PullRequestReviewDecision, PullRequestState,
+            ResolvedWorkspace, SessionTimestamp,
         },
-        provider::{PullRequestContext, PullRequestDescription, Report},
+        provider::{
+            IssueAccount, IssueContext, PullRequestContext, PullRequestDescription, Report,
+        },
         sessions::{DeliveredTurnStatus, ProviderTurnOutcome, StoreOutcome},
         storage::{StorageRepository, StorageWriter},
     };
@@ -399,8 +400,18 @@ mod tests {
         directory: &Path,
         linked_pull_requests: Vec<SessionPullRequestLink>,
     ) -> SessionId {
+        begin_from(store, directory, Vec::new(), linked_pull_requests)
+    }
+
+    fn begin_from(
+        store: &SessionStore,
+        directory: &Path,
+        linked_issues: Vec<IssueLinkRequest>,
+        linked_pull_requests: Vec<SessionPullRequestLink>,
+    ) -> SessionId {
         let StoreOutcome::Created(snapshot) = store
             .create(CreateSessionRequest {
+                linked_issues,
                 linked_pull_requests,
                 session_id: None,
                 preparation_id: None,
@@ -630,7 +641,9 @@ mod tests {
                 SessionId::new(),
                 link("a/b", 7, PullRequestLinkSource::Manual)
             ),
-            Err(PullRequestLinkError::SessionNotFound)
+            Err(PullRequestLinkError::HoldsNone(
+                HoldsNoLinks::SessionNotFound
+            ))
         );
         let linked = store
             .link_pull_request(session_id, link("a/b", 7, PullRequestLinkSource::Manual))
@@ -707,6 +720,94 @@ mod tests {
         .await
         .expect("the Session is stored");
         assert_eq!(stored.snapshot.linked_pull_requests.len(), 1);
+        writer.shutdown().await.unwrap();
+    }
+
+    /// A Session's issues and pull requests are linked apart, though one save
+    /// lands both: neither's change loses the other, and its first Turn is
+    /// told of each.
+    #[tokio::test]
+    async fn issues_and_pull_requests_are_linked_and_told_of_side_by_side() {
+        let data_dir = tempfile::tempdir().unwrap();
+        let origin = tempfile::tempdir().unwrap();
+        let issue = |key: &str| IssueRef {
+            tracker: IssueTrackerKind::GitHub,
+            host: "github.com".into(),
+            site: String::new(),
+            scope: "acme/widget".into(),
+            key: key.into(),
+            connection_id: None,
+        };
+        let mut checked_out = link("acme/widget", 7, PullRequestLinkSource::Checkout);
+        checked_out.snapshot = Some(snapshot("Fix it", 1));
+        let issues = IssueContext {
+            issues: vec![IssueAccount {
+                display_key: "#3".into(),
+                title: "It wobbles".into(),
+                url: String::new(),
+                read: None,
+            }],
+            broker: false,
+        };
+        let pull_request = PullRequestContext::of_link(&checked_out, None).unwrap();
+        let (_repository, writer, first) = store(data_dir.path()).await;
+        let asked = IssueLinkRequest {
+            issue: issue("3"),
+            display_key: None,
+            title: None,
+            url: None,
+        };
+        let session_id = begin_from(
+            &first,
+            origin.path(),
+            vec![asked],
+            vec![checked_out.clone()],
+        );
+        first.owe_issue_context(session_id, issues.clone());
+        first.owe_pull_request_context(session_id, pull_request.clone());
+        writer.shutdown().await.unwrap();
+        drop(first);
+
+        let (_repository, writer, second) = store(data_dir.path()).await;
+        second.hydrate(session_id).await.unwrap();
+        assert_eq!(
+            second.take_turn_head(session_id),
+            [Report::from(issues), Report::from(pull_request)]
+        );
+        let held = |store: &SessionStore| {
+            let summary = store.session_summary(session_id).unwrap();
+            let issues = summary.linked_issues.into_iter().map(|link| link.issue.key);
+            let pull_requests = summary.linked_pull_requests.into_iter();
+            (
+                issues.collect::<Vec<_>>(),
+                pull_requests
+                    .map(|link| link.pull_request.number)
+                    .collect::<Vec<_>>(),
+            )
+        };
+        assert_eq!(held(&second), (vec!["3".to_owned()], vec![7]));
+        second
+            .unlink_pull_request(session_id, &checked_out.pull_request)
+            .unwrap();
+        writer.shutdown().await.unwrap();
+        drop(second);
+
+        let (_repository, writer, third) = store(data_dir.path()).await;
+        assert_eq!(held(&third), (vec!["3".to_owned()], Vec::new()));
+        third.hydrate(session_id).await.unwrap();
+        assert!(third.take_turn_head(session_id).is_empty());
+        third
+            .link_pull_request(
+                session_id,
+                link("acme/widget", 8, PullRequestLinkSource::Manual),
+            )
+            .unwrap();
+        third.unlink_issue(session_id, &issue("3")).unwrap();
+        writer.shutdown().await.unwrap();
+        drop(third);
+
+        let (_repository, writer, fourth) = store(data_dir.path()).await;
+        assert_eq!(held(&fourth), (Vec::new(), vec![8]));
         writer.shutdown().await.unwrap();
     }
 

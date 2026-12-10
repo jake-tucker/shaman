@@ -33,6 +33,11 @@ pub(crate) fn written_by_others(kind: &str, written: &str) -> String {
     )
 }
 
+/// The most of `text` within `bytes`, ending on a character's boundary.
+pub(crate) fn within(text: &str, bytes: usize) -> &str {
+    &text[..text.floor_char_boundary(bytes)]
+}
+
 impl fmt::Display for Quoted<'_> {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
         let Self { kind, text } = self;

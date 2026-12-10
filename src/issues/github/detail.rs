@@ -181,7 +181,7 @@ fn pull_request(node: &Value, scope: &str, closes_issue: bool) -> Option<IssueLi
             format!("{repository}#{number}")
         },
         title: parse::text(&node["title"]),
-        state: parse::pull_request_state(&node["state"]),
+        state: crate::forge::pull_requests::pull_request_state(&node["state"]),
         closes_issue,
     })
 }
