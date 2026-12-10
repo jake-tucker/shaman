@@ -11,7 +11,7 @@ use std::{
     time::Duration,
 };
 
-use shared::{HOOK_SCENARIO, count_running, from_one_line};
+use shared::{GH_CLEARED_ENV, HOOK_SCENARIO, count_running, from_one_line};
 
 // What the stub and these fixtures agree on.
 #[allow(dead_code)]
@@ -20,11 +20,6 @@ pub mod shared;
 
 /// The stub, as Cargo built it for this test binary.
 pub const TEST_STUB: &str = env!("CARGO_BIN_EXE_shaman-test-stub");
-
-/// The variables a `gh` subprocess must not carry: one would print its
-/// traffic, and the others would answer for a host they were never meant
-/// for.
-pub const GH_CLEARED_ENV: &[&str] = &["GH_DEBUG", "GH_ENTERPRISE_TOKEN", "GITHUB_ENTERPRISE_TOKEN"];
 
 /// A fake `gh`: a copy of the stub named `gh` in a directory of its own,
 /// which is also its scenario.
@@ -193,7 +188,7 @@ impl GhCall {
     }
 
     /// How the call's environment differs from the one Shaman runs `gh` in
-    /// (ADR-0109): prompts disabled, the variables of [`GH_CLEARED_ENV`]
+    /// (ADR-0109): prompts disabled, the variables of [`shared::GH_CLEARED_ENV`]
     /// unset, and on Linux, where `bus` says the session has no bus of its
     /// own, the D-Bus session bus disabled so `gh` cannot reach a keyring
     /// through a leaked address.
@@ -235,7 +230,7 @@ pub enum SessionBus {
 }
 
 /// `command`, with the environment Shaman runs `gh` in (ADR-0109): prompts
-/// disabled, the variables of [`GH_CLEARED_ENV`] unset, and the D-Bus
+/// disabled, the variables of [`shared::GH_CLEARED_ENV`] unset, and the D-Bus
 /// session bus disabled.
 pub fn sandboxed(command: &mut Command) -> &mut Command {
     command
