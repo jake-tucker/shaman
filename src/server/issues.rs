@@ -90,6 +90,7 @@ fn issue_error_response(state: &AppState, error: &IssueError) -> Response {
         status,
         SessionError {
             issue: Some(Box::new(error.kind.clone())),
+            git_action: None,
             code: SessionErrorCode::IssueRefused,
             message: error.message.clone(),
             unreachable: None,

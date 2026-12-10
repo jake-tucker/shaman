@@ -102,6 +102,7 @@ use super::{
         TranscriptViewport, TuiState,
     },
     subagent_place::Separator,
+    text_editor::TextEditor,
     text_layout::{TextLayout, draw_row, drawn_character},
     theme_picker::ThemePickerRow,
     transcript::{TranscriptModelNames, TranscriptView, client_error_lines, model_display_name},
@@ -485,6 +486,9 @@ fn render_overlays(
         }
         if state.settings_panel.list_editor_is_open() {
             render_list_editor(frame, state, main, theme);
+        }
+        if let Some(editor) = state.settings_panel.text_editor() {
+            render_text_editor(frame, state, editor, main, theme);
         }
         if state.manual_form.is_open() {
             render_manual_form(frame, state, main, theme);
@@ -2802,6 +2806,76 @@ fn render_list_editor(frame: &mut Frame<'_>, state: &TuiState, main: Rect, theme
         " List ",
         theme,
     );
+}
+
+/// The text editor over the settings panel: what the text is and how long it
+/// runs against the most it may, the text itself with the caret in view, why
+/// the last save pinned nothing or why the text has no effect, and the keys.
+fn render_text_editor(
+    frame: &mut Frame<'_>,
+    state: &TuiState,
+    editor: &TextEditor,
+    main: Rect,
+    theme: &Theme,
+) {
+    let area = centered_rect(
+        main,
+        main.width.saturating_sub(4).min(76),
+        main.height.saturating_sub(2).min(16),
+    );
+    let inner = area.inner(ratatui::layout::Margin::new(1, 1));
+    let width = usize::from(inner.width);
+    let counter = editor.counter();
+    let label = truncate_to_width(editor.label(), width.saturating_sub(counter.width() + 1));
+    let gap = width.saturating_sub(label.width() + counter.width());
+    let mut lines = vec![Line::from(vec![
+        Span::styled(label, theme.text.subdued),
+        Span::raw(" ".repeat(gap)),
+        Span::styled(
+            counter,
+            if editor.is_too_long() {
+                theme.feedback.error
+            } else {
+                theme.text.subdued
+            },
+        ),
+    ])];
+    let room = inner.height.saturating_sub(3);
+    let rows = editor.rows(inner.width, room, theme);
+    let caret = Position::new(
+        inner
+            .x
+            .saturating_add(rows.caret.1.min(inner.width.saturating_sub(1))),
+        inner.y.saturating_add(1).saturating_add(rows.caret.0),
+    );
+    lines.extend(rows.lines);
+    lines.resize(usize::from(room) + 1, Line::default());
+    let (said, style) = match (editor.error(), editor.inactive()) {
+        (Some(error), _) => (error, theme.feedback.error),
+        (None, Some(inactive)) => (inactive, theme.text.subdued),
+        (None, None) => ("", theme.text.subdued),
+    };
+    lines.push(Line::styled(truncate_to_width(said, width), style));
+    lines.push(Line::styled(
+        truncate_to_width(
+            "Enter save · Shift+Enter or Ctrl+J new line · Esc cancel",
+            width,
+        ),
+        theme.text.subdued,
+    ));
+    render_overlay_box(
+        frame,
+        state,
+        SelectionSurface::TextEditor,
+        area,
+        lines,
+        " Text ",
+        theme,
+    );
+    if room > 0 {
+        frame.set_cursor_position(caret);
+        state.caret.place(caret);
+    }
 }
 
 /// The ACP Registry browser: a search line, a banner where the catalog is

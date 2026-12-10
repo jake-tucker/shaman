@@ -100,6 +100,7 @@ fn failure_of(error: SessionError, server_error: bool) -> RemoteConnectionFailur
 pub(crate) fn too_old_for_this() -> SessionError {
     SessionError {
         issue: None,
+        git_action: None,
         code: SessionErrorCode::ServerTooOld,
         message: crate::protocol::TOO_OLD_FOR_THIS.to_owned(),
         unreachable: None,
@@ -165,6 +166,7 @@ mod tests {
     async fn a_remote_no_longer_held_is_refused_however_the_failure_came_back() {
         let error = || SessionError {
             issue: None,
+            git_action: None,
             code: SessionErrorCode::RemoteNotFound,
             message: "Remote not found".to_owned(),
             unreachable: None,
@@ -201,6 +203,7 @@ mod tests {
         let message = "Update Shaman on this client to change this provider's approval posture.";
         let error = || SessionError {
             issue: None,
+            git_action: None,
             code: SessionErrorCode::ClientTooOld,
             message: message.to_owned(),
             unreachable: None,
@@ -293,6 +296,7 @@ mod tests {
 
         let replaced = classify(Err(SessionError {
             issue: None,
+            git_action: None,
             code: SessionErrorCode::ServerReplaced,
             message: "replaced".to_owned(),
             unreachable: None,

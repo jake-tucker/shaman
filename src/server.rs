@@ -3993,6 +3993,7 @@ fn pairing_error_response(error: crate::pairing::PairingFailure) -> Response {
         status,
         SessionError {
             issue: None,
+            git_action: None,
             forge: None,
             code: error.code,
             message: error.message,
@@ -6716,6 +6717,7 @@ pub(crate) fn session_error_response(
         status,
         SessionError {
             issue: None,
+            git_action: None,
             code,
             message: message.into(),
             unreachable: None,

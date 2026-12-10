@@ -706,6 +706,14 @@ fn rows_of(
                 entries
             }
         }
+        Some(SettingChoiceSurface::Text(text)) => {
+            let held = text.seed(settings);
+            if held.trim().is_empty() {
+                vec![spelling.to_owned()]
+            } else {
+                held.lines().map(str::to_owned).collect()
+            }
+        }
         _ => vec![spelling.to_owned()],
     }
 }

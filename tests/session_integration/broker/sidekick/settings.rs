@@ -1360,6 +1360,8 @@ async fn a_sidekick_reads_the_workspace_roots_but_is_refused_changing_them() {
             json!({ "key": "worktree.autoReclaim", "value": 14, "governs": "server" }),
             json!({ "key": "worktree.afterCreation", "value": "return", "governs": "every_client" }),
             json!({ "key": "workspace.roots", "value": ["~/src", UNPLUGGED_ROOT], "governs": "server" }),
+            json!({ "key": "sourceControl.writingStyle", "value": "repositoryConventions", "governs": "server" }),
+            json!({ "key": "sourceControl.writingStyleInstructions", "value": "", "governs": "server" }),
         ],
         "the Roots are listed as the user named them, whether or not anything is there"
     );

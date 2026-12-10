@@ -87,6 +87,7 @@ impl Transport for LoopbackTransport {
         if self.replaced(&descriptor) {
             return Err(SessionError {
                 issue: None,
+                git_action: None,
                 code: SessionErrorCode::ServerReplaced,
                 message: "The local server this stream was opened against has been replaced"
                     .to_owned(),
@@ -141,6 +142,7 @@ fn with_causes(error: &(dyn std::error::Error + 'static)) -> String {
 fn unreachable(message: String) -> SessionError {
     SessionError {
         issue: None,
+        git_action: None,
         code: SessionErrorCode::ServerUnreachable,
         message,
         unreachable: None,

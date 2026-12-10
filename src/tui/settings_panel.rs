@@ -71,7 +71,8 @@ use crate::protocol::{
     RegistryCatalog, SettingMutation,
     settings::{
         AcpProviderSetting, NumericSettingChoice, SCHEMA, SettingChoiceSurface, SettingDescriptor,
-        SettingGroup, TextListSettingChoice, keys, provider_enablement, provider_settings,
+        SettingGroup, TextListSettingChoice, TextSettingChoice, keys, provider_enablement,
+        provider_settings,
     },
 };
 
@@ -87,6 +88,7 @@ use super::{
     provider_management::{
         InventoryHold, ProviderAsk, ProviderFailure, ProviderManaged, ProviderRequest,
     },
+    text_editor::TextEditor,
 };
 
 /// What a row reports about a Provider the read in force asked about and the
@@ -244,6 +246,7 @@ pub(super) struct SettingsPanel {
     layout: RefCell<PanelLayout>,
     numeric_editor: Option<NumericEditor>,
     list_editor: Option<ListEditor>,
+    text_editor: Option<TextEditor>,
 }
 
 /// One act on a Provider asked from the panel, under `request`.
@@ -1211,6 +1214,35 @@ impl SettingsPanel {
         self.list_editor = None;
     }
 
+    pub(super) fn open_text_editor(
+        &mut self,
+        choice: TextSettingChoice,
+        settings: &EffectiveSettings,
+    ) {
+        self.text_editor = Some(TextEditor::open(choice, settings));
+    }
+
+    pub(super) fn text_editor(&self) -> Option<&TextEditor> {
+        self.text_editor.as_ref()
+    }
+
+    /// The open text editor, for an edit of the draft it holds.
+    pub(super) fn edit_text(&mut self) -> Option<&mut TextEditor> {
+        self.text_editor.as_mut()
+    }
+
+    /// Saves the open text editor's draft as one mutation, closing it, or
+    /// leaves it open saying why the Setting refuses it.
+    pub(super) fn save_text_edit(&mut self) -> Option<SettingMutation> {
+        let mutation = self.text_editor.as_mut()?.save()?;
+        self.text_editor = None;
+        Some(mutation)
+    }
+
+    pub(super) fn cancel_text_edit(&mut self) {
+        self.text_editor = None;
+    }
+
     /// Takes the reason an edit never landed, so the reader learns the Config
     /// Document did not change rather than watching a row silently refuse.
     pub(super) fn report_failure(&mut self, error: String) {
@@ -1609,6 +1641,14 @@ impl SettingsPanel {
                 self.updates
                     .question(&listed.entry)
                     .map(|question| Cow::Owned(question.sentence(again)))
+            }
+            (_, Selected::Row(PanelEntry::Setting(descriptor))) if self.note.is_none() => {
+                match descriptor.chosen_at() {
+                    Some(SettingChoiceSurface::Text(text)) => {
+                        text.inactive(settings).map(Cow::Borrowed)
+                    }
+                    _ => None,
+                }
             }
             _ => self.note.as_deref().map(Cow::Borrowed),
         };

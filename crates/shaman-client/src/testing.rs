@@ -167,6 +167,7 @@ pub fn refusal(status: http::StatusCode, error: &SessionError) -> TransportRespo
 pub fn unreachable() -> SessionError {
     SessionError {
         issue: None,
+        git_action: None,
         code: crate::protocol::SessionErrorCode::ServerUnreachable,
         message: "nothing answered".to_owned(),
         unreachable: None,

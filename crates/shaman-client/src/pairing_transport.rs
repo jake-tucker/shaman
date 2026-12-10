@@ -98,6 +98,7 @@ fn too_large(upload: bool) -> TransportResponse {
     let body = if upload {
         let refusal = SessionError {
             issue: None,
+            git_action: None,
             code: SessionErrorCode::AttachmentTooLarge,
             message: format!(
                 "An image may be at most {} MiB",
@@ -122,6 +123,7 @@ fn too_large(upload: bool) -> TransportResponse {
 fn unreached(failure: PairingFailure) -> SessionError {
     SessionError {
         issue: None,
+        git_action: None,
         code: failure.code,
         message: failure.message,
         unreachable: failure.unreachable,
@@ -163,6 +165,7 @@ mod tests {
             unreached(failure),
             SessionError {
                 issue: None,
+                git_action: None,
                 code: SessionErrorCode::PairingConnectionFailed,
                 message: "no way to the Remote answered".to_owned(),
                 unreachable: Some(UnreachableReason::RelayLoginNeeded {

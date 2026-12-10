@@ -634,6 +634,7 @@ mod tests {
             Ok(snapshot_stream(session_id, 3)),
             Err(SessionError {
                 issue: None,
+                git_action: None,
                 code: SessionErrorCode::ServerReplaced,
                 message: "replaced".to_owned(),
                 unreachable: None,
@@ -711,6 +712,7 @@ mod tests {
                 http::StatusCode::NOT_FOUND,
                 &SessionError {
                     issue: None,
+                    git_action: None,
                     code: SessionErrorCode::SessionNotFound,
                     message: "Session does not exist on this server instance".to_owned(),
                     unreachable: None,
@@ -808,6 +810,7 @@ mod tests {
                 http::StatusCode::NOT_FOUND,
                 &SessionError {
                     issue: None,
+                    git_action: None,
                     code: SessionErrorCode::RemoteNotFound,
                     message: "Remote not found".to_owned(),
                     unreachable: None,

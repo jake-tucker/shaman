@@ -847,6 +847,7 @@ async fn a_session_whose_tree_could_not_be_read_joins_it_once_another_reads_it()
                 http::StatusCode::NOT_FOUND,
                 &shaman_protocol::SessionError {
                     issue: None,
+                    git_action: None,
                     code: shaman_protocol::SessionErrorCode::SessionNotFound,
                     message: "No such session".to_owned(),
                     unreachable: None,

@@ -227,6 +227,7 @@ fn failure_response(failure: RelayFailure) -> Response {
         status,
         crate::protocol::SessionError {
             issue: None,
+            git_action: None,
             forge: None,
             code: failure.code,
             message: failure.message,

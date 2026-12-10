@@ -63,7 +63,8 @@ use crate::protocol::{
     SettingsSnapshot, holdable_relay_addresses,
     settings::{
         MINIMUM_BROKER_CAP, MINIMUM_SIDE_COLUMN_WIDTH, SERVING_RELAYS_LIST, SettingChoice,
-        SettingDescriptor, SettingValues, TextListSettingChoice, WORKSPACE_ROOTS_LIST, keys::*,
+        SettingDescriptor, SettingValues, TextListSettingChoice, WORKSPACE_ROOTS_LIST,
+        WRITING_STYLE_INSTRUCTIONS_TEXT, keys::*,
     },
 };
 pub use acp_providers::AcpProviderEntry;
@@ -354,6 +355,25 @@ fn server_declaration(setting: &SettingDescriptor) -> ServerDeclaration {
                 apply_value(value, |after_creation| {
                     settings.worktree.after_creation = after_creation;
                 })
+            },
+        },
+        SettingMutation::SourceControlWritingStyle { .. } => ServerDeclaration {
+            outside_edit: OutsideEdit::AtNextStart,
+            apply: |settings, value| {
+                apply_value(value, |style| {
+                    settings.source_control.writing_style = style;
+                })
+            },
+        },
+        SettingMutation::SourceControlWritingStyleInstructions { .. } => ServerDeclaration {
+            outside_edit: OutsideEdit::AtNextStart,
+            apply: |settings, value| match value.as_str() {
+                Some(text) if WRITING_STYLE_INSTRUCTIONS_TEXT.refusal(text).is_none() => {
+                    settings.source_control.writing_style_instructions =
+                        WRITING_STYLE_INSTRUCTIONS_TEXT.normalized(text);
+                    Applied::Whole
+                }
+                _ => Applied::Refused,
             },
         },
         SettingMutation::WorkspaceRoots { .. } => ServerDeclaration {
@@ -1012,7 +1032,12 @@ impl ConfigDocuments {
     /// says, where it would: it pins what the loader would not read back. So
     /// a change of several Settings can refuse whole before it writes any.
     pub fn refusal(mutation: &SettingMutation) -> Option<SettingsMutationError> {
-        let reason = acp_providers::refusal(mutation)?;
+        let reason = match mutation {
+            SettingMutation::SourceControlWritingStyleInstructions { value: Some(text) } => {
+                WRITING_STYLE_INSTRUCTIONS_TEXT.refusal(text)
+            }
+            mutation => acp_providers::refusal(mutation),
+        }?;
         Some(SettingsMutationError::Refused {
             key: pin_for(mutation).0.into_owned(),
             reason,
@@ -1299,6 +1324,12 @@ fn pin_for(mutation: &SettingMutation) -> (Cow<'static, str>, Option<Value>) {
         SettingMutation::WorktreeAutoReclaim { value } => (WORKTREE_AUTO_RECLAIM, pinned(value)),
         SettingMutation::WorktreeAfterCreation { value } => {
             (WORKTREE_AFTER_CREATION, pinned(value))
+        }
+        SettingMutation::SourceControlWritingStyle { value } => {
+            (SOURCE_CONTROL_WRITING_STYLE, pinned(value))
+        }
+        SettingMutation::SourceControlWritingStyleInstructions { value } => {
+            (SOURCE_CONTROL_WRITING_STYLE_INSTRUCTIONS, pinned(value))
         }
         SettingMutation::WorkspaceRoots { value } => (WORKSPACE_ROOTS, pinned(value)),
         SettingMutation::ProviderCodexEnabled { value } => (PROVIDER_CODEX_ENABLED, pinned(value)),
@@ -2233,6 +2264,9 @@ mod tests {
                 "one of \"return\" or \"stay\"".to_owned(),
                 // A list names what each of its entries must be.
                 "a list of absolute paths or paths beginning with ~".to_owned(),
+                "one of \"repositoryConventions\", \"conventionalCommits\", or \"customInstructions\""
+                    .to_owned(),
+                "text of at most 2,000 characters".to_owned(),
                 "one of true or false".to_owned(),
                 "one of \"auto\", \"concise\", \"detailed\", or \"none\"".to_owned(),
                 "one of \"untrusted\", \"on-request\", or \"never\"".to_owned(),
@@ -3022,6 +3056,8 @@ mod tests {
             [
                 "worktree.autoReclaim",
                 "workspace.roots",
+                "sourceControl.writingStyle",
+                "sourceControl.writingStyleInstructions",
                 "provider.codex.approvalPolicy",
                 "provider.codex.sandboxMode",
                 "provider.copilot.permissions",
@@ -3037,7 +3073,7 @@ mod tests {
         );
         assert_eq!(
             declaring(|access| access == SidekickAccess::ReadAndChange).len(),
-            SCHEMA.len() - 18
+            SCHEMA.len() - 20
         );
         for descriptor in SCHEMA {
             if let SidekickAccess::ReadOnly { why } = descriptor.sidekick {
@@ -3244,6 +3280,46 @@ mod tests {
         );
     }
 
+    /// Writing instructions longer than they may run are refused as they are
+    /// pinned, and ignored with a diagnostic where a document holds them.
+    #[test]
+    fn writing_instructions_too_long_are_refused_and_never_take_effect() {
+        let root = tempfile::tempdir().expect("create a config root");
+        let documents = ConfigDocuments::new(Some(root.path()));
+        let pin = |text: String| SettingMutation::SourceControlWritingStyleInstructions {
+            value: Some(text),
+        };
+        let pinned = documents
+            .mutate(&pin("Be brief.\nNo emoji.".into()), &documents.load())
+            .expect("pin instructions");
+        assert_eq!(
+            pinned.settings.source_control.writing_style_instructions,
+            "Be brief.\nNo emoji."
+        );
+        let refused = documents
+            .mutate(&pin("x".repeat(2_001)), &pinned)
+            .expect_err("they are too long");
+        assert_eq!(
+            refused.to_string(),
+            "sourceControl.writingStyleInstructions was not changed, because it may run to \
+             2,000 characters at most"
+        );
+        fs::write(
+            root.path().join(PRIMARY_CONFIG_FILE),
+            serde_json::json!({
+                "sourceControl": { "writingStyleInstructions": "x".repeat(2_001) }
+            })
+            .to_string(),
+        )
+        .expect("write a document");
+        let loaded = documents.load();
+        assert_eq!(
+            loaded.settings.source_control.writing_style_instructions,
+            ""
+        );
+        assert_eq!(loaded.diagnostics.len(), 1, "{:?}", loaded.diagnostics);
+    }
+
     #[test]
     fn resetting_a_setting_unpins_the_key_that_setting_owns() {
         for descriptor in every_setting() {
@@ -3343,6 +3419,9 @@ mod tests {
                 .into_iter()
                 .find_map(|entry| list.accept(vec![entry.to_owned()]).ok())
                 .expect("a list takes one of the test's entries"),
+            SettingChoiceSurface::Text(text) => text
+                .accept("a few words of the test's")
+                .expect("a text editor admits a few words"),
             SettingChoiceSurface::Theme { pin, .. } => pin("a-theme-of-the-tests".to_owned()),
             SettingChoiceSurface::AgentSelection { pin, .. } => pin(AgentSelection {
                 provider: ProviderId::new("codex"),

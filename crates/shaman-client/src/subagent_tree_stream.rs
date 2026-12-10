@@ -361,6 +361,7 @@ mod tests {
             http::StatusCode::NOT_FOUND,
             &SessionError {
                 issue: None,
+                git_action: None,
                 code: SessionErrorCode::SessionNotFound,
                 message: "Session does not exist on this server instance".to_owned(),
                 unreachable: None,

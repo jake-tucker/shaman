@@ -3060,6 +3060,7 @@ mod tests {
         };
         let mismatch = serde_json::to_vec(&SessionError {
             issue: None,
+            git_action: None,
             code: SessionErrorCode::PairingPeerBehind,
             message: "Update Shaman here".to_owned(),
             unreachable: None,
@@ -3204,6 +3205,7 @@ mod tests {
                                             "application/json",
                                             serde_json::to_vec(&SessionError {
                                                 issue: None,
+                                                git_action: None,
                                                 code: SessionErrorCode::PairingServerBehind,
                                                 message: "Update Shaman on this Server".to_owned(),
                                                 unreachable: None,

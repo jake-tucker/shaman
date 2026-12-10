@@ -1153,6 +1153,7 @@ mod tests {
         let transport = Arc::new(ScriptedTransport::new(vec![Err(
             crate::protocol::SessionError {
                 issue: None,
+                git_action: None,
                 code: crate::protocol::SessionErrorCode::PairingAuthenticationFailed,
                 message: "refused".to_owned(),
                 unreachable: None,
@@ -1190,6 +1191,7 @@ mod tests {
         let transport = Arc::new(ScriptedTransport::new(vec![Err(
             crate::protocol::SessionError {
                 issue: None,
+                git_action: None,
                 code: crate::protocol::SessionErrorCode::RemoteNotFound,
                 message: "Remote not found".to_owned(),
                 unreachable: None,

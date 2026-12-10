@@ -102,6 +102,7 @@ impl WslServiceError {
     pub fn into_session_error(self) -> SessionError {
         SessionError {
             issue: None,
+            git_action: None,
             forge: None,
             code: self.code,
             message: self.message,

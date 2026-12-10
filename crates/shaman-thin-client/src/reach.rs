@@ -295,6 +295,7 @@ impl Transport for Reaching {
             self.reach.unreached(Unreached::NoNetwork);
             return Err(SessionError {
                 issue: None,
+                git_action: None,
                 code: SessionErrorCode::PairingConnectionFailed,
                 message: NO_NETWORK.to_owned(),
                 unreachable: None,
@@ -445,6 +446,7 @@ mod tests {
     async fn what_each_request_finds_is_noted_in_the_remotes_reading() {
         let refused = SessionError {
             issue: None,
+            git_action: None,
             code: SessionErrorCode::PairingAuthenticationFailed,
             message: "unknown peer".to_owned(),
             unreachable: None,
@@ -453,6 +455,7 @@ mod tests {
         };
         let undelivered = SessionError {
             issue: None,
+            git_action: None,
             code: SessionErrorCode::PairingConnectionFailed,
             message: "could not reach Remote at any paired address".to_owned(),
             unreachable: None,

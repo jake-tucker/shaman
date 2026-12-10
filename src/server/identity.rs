@@ -137,6 +137,7 @@ fn failure_response(state: &AppState, failed: &anyhow::Error) -> Response {
             StatusCode::SERVICE_UNAVAILABLE,
             SessionError {
                 issue: None,
+                git_action: None,
                 forge: None,
                 code: SessionErrorCode::IdentityKeyUnavailable,
                 message: unavailable.to_string(),
@@ -159,6 +160,7 @@ fn failure_response(state: &AppState, failed: &anyhow::Error) -> Response {
         status,
         SessionError {
             issue: None,
+            git_action: None,
             forge: None,
             code,
             message: format!("{failed:#}"),

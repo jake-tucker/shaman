@@ -449,9 +449,9 @@ fn real_schema_lists_all_eight_groups_and_all_desktop_fixed_client_and_server_se
         }
     }
 
-    // Total non-Providers listed Settings offered to Desktop: 32 (21 Fixed + 4 pure Numeric + 3 hybrid Numeric +
-    // serving.bindAddress + 2 TextList + 1 AgentSelection).
-    assert_eq!(all_seen.len(), 32);
+    // Total non-Providers listed Settings offered to Desktop: 34 (22 Fixed + 4 pure Numeric + 3 hybrid Numeric +
+    // serving.bindAddress + 2 TextList + 1 Text + 1 AgentSelection).
+    assert_eq!(all_seen.len(), 34);
 
     // All 7 Fixed Server Settings plus the 4 pure Numeric, 3 hybrid Numeric, serving.bindAddress, 2 TextList, and
     // AgentSelection Open Settings are present.
@@ -1175,6 +1175,7 @@ fn accessibility_tree_exposes_each_row_as_one_item_with_role_label_value_descrip
                 | RowControl::PureNumeric { .. }
                 | RowControl::HybridNumeric { .. }
                 | RowControl::TextList { .. }
+                | RowControl::Text { .. }
                 | RowControl::AgentSelection { .. }
                 | RowControl::OpenNamed { .. } => "list-box-option",
             };
@@ -1225,6 +1226,9 @@ fn accessibility_tree_exposes_each_row_as_one_item_with_role_label_value_descrip
                 RowControl::TextList { choice } => {
                     text_list_accessible_value(choice, choice.seed(&effective).len())
                 }
+                RowControl::Text { choice } => {
+                    text_setting::text_accessible_value(choice, &choice.seed(&effective))
+                }
                 RowControl::AgentSelection { named, choice } => {
                     if let Some(selection) = (choice.current)(&effective) {
                         format_pinned_agent_selection(rt.state.model.model_picker(), &selection).0
@@ -1273,7 +1277,9 @@ fn accessibility_tree_exposes_each_row_as_one_item_with_role_label_value_descrip
             let actions = a11y_actions(node);
             if matches!(
                 control,
-                RowControl::PureNumeric { .. } | RowControl::TextList { .. }
+                RowControl::PureNumeric { .. }
+                    | RowControl::TextList { .. }
+                    | RowControl::Text { .. }
             ) {
                 assert!(
                     !actions.contains(&"increment") && !actions.contains(&"decrement"),
@@ -1291,17 +1297,18 @@ fn accessibility_tree_exposes_each_row_as_one_item_with_role_label_value_descrip
             // Fixed, OpenNamed, and unselected Open rows keep inner controls hidden from the accessibility tree.
             let is_selected = row_idx == rt.state.settings.selected_row(group);
             let exposes_inner = is_selected
-                && (matches!(control, RowControl::TextList { .. })
-                    || matches!(
-                        control,
-                        RowControl::AgentSelection { choice, .. }
-                            if (choice.current)(&effective).is_some()
-                    )
-                    || rt
-                        .state
-                        .settings
-                        .row_has_active_numeric_input(descriptor, &effective)
-                        .is_some());
+                && (matches!(
+                    control,
+                    RowControl::TextList { .. } | RowControl::Text { .. }
+                ) || matches!(
+                    control,
+                    RowControl::AgentSelection { choice, .. }
+                        if (choice.current)(&effective).is_some()
+                ) || rt
+                    .state
+                    .settings
+                    .row_has_active_numeric_input(descriptor, &effective)
+                    .is_some());
             if !exposes_inner {
                 assert!(
                     node.get("children").is_none(),
@@ -2991,6 +2998,8 @@ fn text_list_workspace_roots_and_serving_relays_add_remove_validate_announce_and
         }),
     );
 
+    // The row grows by the entry on a spring, and the rows beneath it move down with it.
+    rt.frame(1.0);
     // Duplicate entry is refused inline (assertive) with zero mutation.
     rt.update(|w, _| {
         sync_edit(w.settings.list_input_mut(roots_key), "~/Projects");
@@ -3262,6 +3271,8 @@ fn text_list_directory_browser_targets_local_under_remote_outlook_commits_refuse
         "confirming Directory Browser must restore focus to Browse…"
     );
 
+    // The row grows by the entry on a spring, and the rows beneath it move down with it.
+    rt.frame(1.0);
     // Reopen Browse… and choose the SAME already-listed directory -> refused inline, zero mutation, focus on Browse….
     press(&mut rt, &row_list_browse_key(roots_key));
     let dup_listing_id = asked(&mut replies)
@@ -5005,7 +5016,7 @@ fn all_forty_in_scope_schema_settings_render_across_all_eight_groups_with_no_dup
         .filter(|d| !d.scope.offered_to(ClientKind::Desktop))
         .map(|d| d.key)
         .collect();
-    assert_eq!(expected_in_scope.len(), 40);
+    assert_eq!(expected_in_scope.len(), 42);
     assert_eq!(
         expected_unlisted,
         std::collections::BTreeSet::from([keys::FORGE_HOSTS, keys::SERVER_DESCRIPTION])
@@ -5403,5 +5414,162 @@ fn open_control_families_compose_with_inline_diagnostics_and_info_disclosures_ac
                 "{key} @ {expected_sheet_w}pt: a11y description missing diagnostic/expanded: {desc:?}"
             );
         }
+    }
+}
+
+// ---- #1097: multi-line text Open Settings ----
+
+/// The writing instructions stand beneath the writing style whichever is in force, and say quietly where they have no
+/// effect. What is written there is a draft until it is saved, counted as it is typed, kept where a save fails, and
+/// given up with `Esc`.
+#[test]
+fn writing_instructions_are_always_shown_counted_saved_kept_on_failure_and_reset() {
+    use super::text_setting::{
+        row_text_counter_key, row_text_input_key, row_text_note_key, row_text_save_key,
+    };
+    use shaman_protocol::WritingStyle;
+
+    let key = shaman_protocol::settings::keys::SOURCE_CONTROL_WRITING_STYLE_INSTRUCTIONS;
+    let pins = |text: &str| SettingMutation::SourceControlWritingStyleInstructions {
+        value: Some(text.to_owned()),
+    };
+    let (mut rt, mut replies) = attached_window(Platform::Mac);
+    rt.update(|window, tx| window.open_settings(tx));
+    rt.frame(0.0);
+    press(&mut rt, &nav_key(SettingGroup::SourceControl));
+    let _ = asked(&mut replies);
+    let rows = group_rows(SCHEMA, SettingGroup::SourceControl);
+    let index = rows
+        .iter()
+        .position(|d| d.key == key)
+        .expect("it is listed");
+    assert_eq!(
+        rows[index - 1].key,
+        shaman_protocol::settings::keys::SOURCE_CONTROL_WRITING_STYLE
+    );
+
+    assert_eq!(text_of(&rt, &row_text_counter_key(key)), "0 / 2,000");
+    assert_eq!(
+        text_of(&rt, &row_text_note_key(key)),
+        "Applies when writing style is Custom instructions"
+    );
+    assert!(find(&rt, &row_reset_key(key)).is_none());
+
+    // Return on the row puts the keys in the field, where it breaks a line.
+    rt.update(move |w, tx| w.focus_setting_row(index, true, tx));
+    rt.frame(0.0);
+    send_key(&mut rt, Key::Enter, BARE);
+    assert_eq!(focused(&rt), Some(row_text_input_key(key)));
+    press(&mut rt, &row_text_save_key(key));
+    assert!(
+        setting_mutations(&mut replies).is_empty(),
+        "there is nothing to save yet"
+    );
+    rt.update(move |w, tx| w.focus_setting_row(index, true, tx));
+    rt.frame(0.0);
+    send_key(&mut rt, Key::Enter, BARE);
+    send_text(&mut rt, "Be brief.");
+    send_key(&mut rt, Key::Enter, BARE);
+    send_text(&mut rt, "No emoji.");
+    assert_eq!(text_of(&rt, &row_text_counter_key(key)), "19 / 2,000");
+    assert!(setting_mutations(&mut replies).is_empty());
+
+    // A save the Server does not answer leaves what was written to save again.
+    press(&mut rt, &row_text_save_key(key));
+    let [(failed, pinned)] = &setting_mutations(&mut replies)[..] else {
+        panic!("one save");
+    };
+    assert_eq!(*pinned, pins("Be brief.\nNo emoji."));
+    let failed = *failed;
+    rt.update(move |w, tx| w.handle_setting_mutation_failed(tx, failed));
+    rt.frame(0.0);
+    assert_eq!(text_of(&rt, &row_error_key(key)), SAVE_FAILED_MESSAGE);
+    assert_eq!(
+        rt.state.settings.text_draft(key).map(|draft| &*draft.text),
+        Some("Be brief.\nNo emoji.")
+    );
+    press(&mut rt, &row_text_save_key(key));
+    let [(saved, _)] = &setting_mutations(&mut replies)[..] else {
+        panic!("one more save");
+    };
+
+    // Under its own style it has effect, and says nothing.
+    let mut snapshot = SettingsSnapshot::default();
+    snapshot.settings.source_control.writing_style = WritingStyle::CustomInstructions;
+    snapshot.settings.source_control.writing_style_instructions = "Be brief.\nNo emoji.".into();
+    snapshot
+        .pinned
+        .insert(key.to_owned(), std::path::PathBuf::from("shaman.jsonc"));
+    land(
+        &mut rt,
+        handed(RuntimeEvent::SettingMutated {
+            request_id: *saved,
+            snapshot: Box::new(snapshot),
+        }),
+    );
+    assert!(find(&rt, &row_text_note_key(key)).is_none());
+    assert!(find(&rt, &row_error_key(key)).is_none());
+    assert!(
+        find(&rt, &row_dot_key(key)).is_some(),
+        "it is marked pinned"
+    );
+
+    // Too long to save, it says so as it is written, and is not cut.
+    rt.update(move |w, _| sync_edit(w.settings.text_draft_mut(key, ""), &"x".repeat(2_001)));
+    rt.frame(0.0);
+    assert_eq!(text_of(&rt, &row_text_counter_key(key)), "2,001 / 2,000");
+    press(&mut rt, &row_text_save_key(key));
+    assert!(setting_mutations(&mut replies).is_empty());
+
+    // Esc gives the draft up and hands the keys back to the row, the sheet still open.
+    rt.update(move |w, tx| w.focus_setting_row(index, true, tx));
+    rt.frame(0.0);
+    send_key(&mut rt, Key::Enter, BARE);
+    send_key(&mut rt, Key::Escape, BARE);
+    assert_eq!(focused(&rt), Some(row_key(key)));
+    assert!(rt.state.settings.is_open());
+    assert_eq!(text_of(&rt, &row_text_counter_key(key)), "19 / 2,000");
+
+    press(&mut rt, &row_reset_key(key));
+    let [(_, reset)] = &setting_mutations(&mut replies)[..] else {
+        panic!("one reset");
+    };
+    assert_eq!(
+        *reset,
+        SettingMutation::SourceControlWritingStyleInstructions { value: None }
+    );
+    assert_eq!(text_of(&rt, &row_text_counter_key(key)), "0 / 2,000");
+}
+
+/// The platform's primary modifier with Return saves from within the field.
+#[test]
+fn writing_instructions_are_saved_from_the_field() {
+    let key = shaman_protocol::settings::keys::SOURCE_CONTROL_WRITING_STYLE_INSTRUCTIONS;
+    for (platform, mods) in [
+        (Platform::Mac, Mods { cmd: true, ..BARE }),
+        (Platform::Windows, Mods { ctrl: true, ..BARE }),
+    ] {
+        let (mut rt, mut replies) = attached_window(platform);
+        rt.update(|window, tx| window.open_settings(tx));
+        rt.frame(0.0);
+        press(&mut rt, &nav_key(SettingGroup::SourceControl));
+        let _ = asked(&mut replies);
+        let index = group_rows(SCHEMA, SettingGroup::SourceControl)
+            .iter()
+            .position(|d| d.key == key)
+            .unwrap();
+        rt.update(move |w, tx| w.focus_setting_row(index, true, tx));
+        rt.frame(0.0);
+        send_key(&mut rt, Key::Enter, BARE);
+        send_text(&mut rt, "Rhyme");
+        send_key(&mut rt, Key::Enter, mods);
+        let saved = setting_mutations(&mut replies);
+        assert_eq!(saved.len(), 1, "{platform:?}");
+        assert_eq!(
+            saved[0].1,
+            SettingMutation::SourceControlWritingStyleInstructions {
+                value: Some("Rhyme".into())
+            }
+        );
     }
 }

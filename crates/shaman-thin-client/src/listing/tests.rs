@@ -1493,6 +1493,7 @@ fn fable() -> shaman_protocol::AgentSelection {
 fn refusal(message: &str) -> anyhow::Error {
     anyhow::Error::new(SessionError {
         issue: None,
+        git_action: None,
         code: SessionErrorCode::InvalidWorkspace,
         message: message.to_owned(),
         unreachable: None,
@@ -1703,6 +1704,7 @@ fn an_act_a_server_refuses_as_from_an_app_too_old_for_it_is_refused_in_the_serve
     let message = "Update Shaman on this client to change this provider's approval posture.";
     let body = serde_json::to_vec(&SessionError {
         issue: None,
+        git_action: None,
         code: SessionErrorCode::ClientTooOld,
         message: message.to_owned(),
         unreachable: None,

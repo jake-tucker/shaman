@@ -225,6 +225,7 @@ fn serving_not_adopted_response(state: &AppState, not_adopted: ServingNotAdopted
         StatusCode::CONFLICT,
         crate::protocol::SessionError {
             issue: None,
+            git_action: None,
             forge: None,
             code: SessionErrorCode::ServingListenerFailed,
             message: not_adopted.detail(),

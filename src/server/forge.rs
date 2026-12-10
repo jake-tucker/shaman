@@ -129,6 +129,7 @@ pub(super) fn forge_error_response(state: &AppState, error: &ForgeError) -> Resp
         status,
         SessionError {
             issue: None,
+            git_action: None,
             code: SessionErrorCode::ForgeUnavailable,
             message: error.message.clone(),
             unreachable: None,

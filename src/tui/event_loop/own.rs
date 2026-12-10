@@ -1673,6 +1673,7 @@ mod redemption_refusal_tests {
         let refused = |code, unreachable| {
             anyhow::Error::new(SessionError {
                 issue: None,
+                git_action: None,
                 code,
                 message: format!("this server holds no login at the relay at {RELAY}"),
                 unreachable,
@@ -1776,6 +1777,7 @@ mod relay_notice_tests {
         let refused = |code| {
             Err::<bool, _>(anyhow::Error::new(SessionError {
                 issue: None,
+                git_action: None,
                 code,
                 message: "the server's own words".to_owned(),
                 unreachable: None,
