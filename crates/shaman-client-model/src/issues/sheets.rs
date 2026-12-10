@@ -56,6 +56,19 @@ impl IssuesSheet {
         saving == Some(id)
     }
 
+    /// The Server it changes something on, where it is open on one.
+    pub(super) fn origin(&self) -> Option<&Outlook> {
+        match self {
+            Self::State(sheet) => Some(&sheet.at.origin),
+            Self::Choices(sheet) => Some(&sheet.origin),
+            Self::Reactions(sheet) => Some(&sheet.at.origin),
+            Self::Comment(sheet) => Some(&sheet.at.origin),
+            Self::Edit(sheet) => Some(&sheet.at.origin),
+            Self::Create(sheet) => sheet.target.as_ref().map(|target| &target.origin),
+            Self::Views(_) | Self::Filters(_) | Self::Link(_) => None,
+        }
+    }
+
     /// Says why what it asked was not done, what was typed kept.
     pub(super) fn fail(&mut self, why: String) {
         let (saving, failure) = match self {

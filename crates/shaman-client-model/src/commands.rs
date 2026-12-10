@@ -149,6 +149,11 @@ pub enum SemanticCommandId {
     /// Opens the Usage Metrics view over the whole frame and reads the
     /// Usage Metrics of the Server the Outlook is turned toward.
     MetricsShow,
+    /// Opens the Issues browser over the columns and the main view, or
+    /// leaves it for what it covered.
+    IssuesToggle,
+    /// Takes the issue the next Session would begin from off the Landing.
+    LandingIssueDetach,
     /// Reads the Usage Metrics view's figures again.
     MetricsRefresh,
     /// Closes the Usage Metrics view, back to whatever it covered.
@@ -857,6 +862,8 @@ impl SemanticCommandId {
             Self::ContextPageDown => "context.page-down",
             Self::ContextClose => "context.close",
             Self::MetricsShow => "metrics.show",
+            Self::IssuesToggle => "issues.toggle",
+            Self::LandingIssueDetach => "landing.issue.detach",
             Self::MetricsRefresh => "metrics.refresh",
             Self::MetricsClose => "metrics.close",
             Self::MetricsRangeSelect(range) => match range {

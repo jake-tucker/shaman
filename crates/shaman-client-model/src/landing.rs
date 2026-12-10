@@ -26,8 +26,9 @@ use std::{
 
 use shaman_protocol::{
     AfterWorktreeCreation, ApprovalPosture, CheckoutAssociation, CheckoutSummary,
-    ExecutionDirectory, ExecutionDirectoryStatus, Outlook, PrepareCheckoutRequest,
-    PrepareCheckoutResult, ResolveWorkspaceRequest, ResolvedWorkspace, Workspace, WorkspaceId,
+    ExecutionDirectory, ExecutionDirectoryStatus, IssueLinkRequest, Outlook,
+    PrepareCheckoutRequest, PrepareCheckoutResult, ResolveWorkspaceRequest, ResolvedWorkspace,
+    Workspace, WorkspaceId,
 };
 
 use crate::{
@@ -35,6 +36,7 @@ use crate::{
     client::ClientModel,
     commands::SemanticCommandId,
     entrance::Applied,
+    issues::plain::one_line,
     submission::{LandingPlace, PreparationAttempt, Prepared, ProvisionalSession},
 };
 
@@ -122,6 +124,14 @@ pub struct Landing {
     /// cleared when the Provider changes, when the reader follows the Setting,
     /// or when the Server answers with the created Session; never persisted.
     approval_postures: HashMap<Outlook, ApprovalPosture>,
+    /// The issues the next Session begins from, linked to it as it is
+    /// created: kept wherever the Landing goes until the Server answers with
+    /// the Session or the reader takes them off.
+    issues: Vec<IssueLinkRequest>,
+    /// Whether the next Session, begun from an issue, is to begin in a new
+    /// Worktree wherever the Landing comes to stand in a Repository: until
+    /// the reader says where it begins.
+    worktree_for_issue: bool,
 }
 
 impl Landing {
@@ -139,7 +149,45 @@ impl Landing {
             remembered: HashMap::new(),
             checkouts: HashMap::new(),
             approval_postures: HashMap::new(),
+            issues: Vec::new(),
+            worktree_for_issue: false,
         }
+    }
+
+    /// The issues the next Session begins from.
+    pub fn issues(&self) -> &[IssueLinkRequest] {
+        &self.issues
+    }
+
+    /// Has the next Session begin from the issue `link` names, and from no
+    /// other, in a new Worktree where it can.
+    pub(crate) fn attach_issue(&mut self, link: IssueLinkRequest) {
+        self.issues = vec![link];
+        self.worktree_for_issue = true;
+    }
+
+    /// Has the next Session begin from no issue. Where it begins stands.
+    pub fn detach_issues(&mut self) {
+        self.issues.clear();
+        self.worktree_for_issue = false;
+    }
+
+    /// What a Session begun from an issue is asked where the reader writes
+    /// nothing: "Work on #123: The menu wobbles".
+    pub fn issue_prompt(&self) -> Option<String> {
+        let issue = self.issues.first()?;
+        let key = issue
+            .display_key
+            .as_deref()
+            .map(one_line)
+            .filter(|key| !key.is_empty())
+            .unwrap_or_else(|| one_line(&issue.issue.key));
+        let title = issue.title.as_deref().map(one_line).unwrap_or_default();
+        Some(if title.is_empty() {
+            format!("Work on {key}")
+        } else {
+            format!("Work on {key}: {title}")
+        })
     }
 
     /// The Workspace a Session begun here works in.
@@ -172,11 +220,13 @@ impl Landing {
     /// Intends the next Session to begin in a Worktree made as `intent` asks,
     /// or no longer does.
     pub fn set_new_worktree(&mut self, intent: Option<PrepareCheckoutRequest>) {
+        self.worktree_for_issue &= intent.is_some();
         self.new_worktree = intent;
     }
 
     /// Gives up the Worktree intent, answering it where there was one.
     pub fn take_new_worktree(&mut self) -> Option<PrepareCheckoutRequest> {
+        self.worktree_for_issue = false;
         self.new_worktree.take()
     }
 
@@ -641,7 +691,12 @@ impl ClientModel {
     /// from. Answers the claim let go of.
     pub fn adopt_landing(&mut self, context: ResolvedWorkspace) -> Option<ProvisionalSession> {
         let released = if self.landing.leaves_intent(&context) {
-            self.landing.take_new_worktree();
+            // Moving within the Workspace is choosing where in it to work;
+            // moving to another leaves what was wanted to be had there.
+            if self.landing.workspace.id == context.workspace.id {
+                self.landing.worktree_for_issue = false;
+            }
+            self.landing.new_worktree = None;
             let released = self.leave_worktree_intent();
             if released.is_some() {
                 self.return_landing();
@@ -651,7 +706,33 @@ impl ClientModel {
             None
         };
         self.stand_landing_in(context);
+        self.intend_worktree_for_issue();
         released
+    }
+
+    /// Intends a new Worktree for the Session to begin from an issue, where
+    /// one is wanted and the Landing stands in a Repository to make it in.
+    /// One wanted before the Landing stands anywhere known waits for it.
+    pub(crate) fn intend_worktree_for_issue(&mut self) {
+        let landing = &self.landing;
+        if !landing.worktree_for_issue
+            || landing.new_worktree.is_some()
+            || landing.workspace.repository.is_none()
+        {
+            return;
+        }
+        let Some(provider) = self.worktree_provider() else {
+            return;
+        };
+        self.landing.new_worktree = Some(PrepareCheckoutRequest {
+            id: Default::default(),
+            source: ExecutionDirectory {
+                path: self.landing.source_directory(),
+            },
+            prompt: Default::default(),
+            provider,
+            intended_session: None,
+        });
     }
 
     /// Stands the Landing back where it was before it moved into a Worktree

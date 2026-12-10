@@ -1865,3 +1865,26 @@ fn a_remote_no_longer_paired_takes_its_issues_along() {
     assert_eq!(desk.keys(), ["#1"]);
     desk.listing_ask(&Outlook::Remote("attic".to_owned()));
 }
+
+#[test]
+fn a_sheet_open_on_a_remote_no_longer_paired_closes_and_says_so() {
+    let mut desk = Desk::arrive(&["studio"]);
+    desk.lists(&Outlook::Local, Vec::new());
+    desk.lists(&studio(), vec![summary("acme/gears", "2", 20)]);
+    desk.reads(detail(summary("acme/gears", "2", 20)));
+    desk.issues.open_comment_sheet();
+    desk.issues.set_text("On it".to_owned());
+    desk.issues.sheet_submit();
+    let comment_ask = desk.change_ask();
+    desk.issues.set_remotes([]);
+    assert_eq!(desk.issues.sheet(), None);
+    assert_eq!(
+        desk.notice(),
+        "studio is no longer paired with this machine"
+    );
+    desk.answer(
+        &comment_ask,
+        IssuesResponse::Comment(Box::new(comment("c1", 700))),
+    );
+    assert!(desk.issues.selected().is_none());
+}

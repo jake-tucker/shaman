@@ -172,7 +172,12 @@ impl ClientModel {
             return nothing;
         }
         let key = self.draft_in_view();
-        if self.drafts.text(&key).trim().is_empty() {
+        // A Session begun from an issue needs no words of the reader's own.
+        let unwritten = self.drafts.text(&key).trim().is_empty();
+        let from_issue = (unwritten && key == DraftKey::Landing)
+            .then(|| self.landing.issue_prompt())
+            .flatten();
+        if unwritten && from_issue.is_none() {
             self.say("Prompt must contain non-whitespace text");
             return nothing;
         }
@@ -210,7 +215,10 @@ impl ClientModel {
             self.say(format!("Execution directory unavailable: {reason}"));
             return nothing;
         }
-        let prompt = self.drafts.begin_submission(key.clone());
+        let mut prompt = self.drafts.begin_submission(key.clone());
+        if let Some(from_issue) = from_issue {
+            prompt.text = from_issue;
+        }
         self.clear_composer_line();
         if let DraftKey::Session(session) = &key {
             // A Provider taking no steer has its working Turn's Prompts wait
@@ -265,6 +273,7 @@ impl ClientModel {
             prompt.clone(),
             landing.new_worktree.is_some(),
             chosen_posture,
+            self.landing.issues().to_vec(),
         );
         self.renew_transcript();
         self.creation(prompt, landing)
@@ -379,7 +388,7 @@ impl ClientModel {
             .cloned();
         if let Some(prepared) = prepared {
             let (attempt, request) = self.ask_creation(CreateSessionRequest {
-                linked_issues: Vec::new(),
+                linked_issues: self.claimed_issues(),
                 linked_pull_requests: Vec::new(),
                 session_id: self.claimed_session_id(),
                 preparation_id: Some(prepared.id),
@@ -397,7 +406,7 @@ impl ClientModel {
             // The owning Server names the Worktree from the Prompt as bound,
             // leaving out its Skill markers and Attachment labels itself.
             request.prompt = PreparationPrompt {
-                linked_issues: Vec::new(),
+                linked_issues: self.claimed_issues(),
                 text: prompt.text.clone(),
                 skill_invocations: prompt.skill_invocations.clone(),
                 attachments: prompt.attachments.clone(),
@@ -421,7 +430,7 @@ impl ClientModel {
             return ClientTransition::Continue;
         };
         let (attempt, request) = self.ask_creation(CreateSessionRequest {
-            linked_issues: Vec::new(),
+            linked_issues: self.claimed_issues(),
             linked_pull_requests: Vec::new(),
             session_id: self.claimed_session_id(),
             preparation_id: None,
@@ -440,6 +449,14 @@ impl ClientModel {
         self.provisional()
             .and_then(ProvisionalSession::approval_posture)
             .or_else(|| self.landing_approval_posture())
+    }
+
+    /// The issues the claim begins its Session from, as they were attached
+    /// when it was made, so every retry links the same.
+    fn claimed_issues(&self) -> Vec<shaman_protocol::IssueLinkRequest> {
+        self.provisional()
+            .map(|claim| claim.linked_issues().to_vec())
+            .unwrap_or_default()
     }
 
     /// Asks for the Session `request` asks for, of the Server the Client is
@@ -500,7 +517,7 @@ impl ClientModel {
             .clone();
         self.submissions.begin_creating();
         let (attempt, request) = self.ask_creation(CreateSessionRequest {
-            linked_issues: Vec::new(),
+            linked_issues: self.claimed_issues(),
             linked_pull_requests: Vec::new(),
             session_id: self.claimed_session_id(),
             preparation_id: Some(id),
@@ -805,6 +822,8 @@ impl ClientModel {
         // The Landing's one-Session posture override is spent only now that the
         // Server has answered with the Session.
         self.landing.clear_approval_posture(&self.outlook);
+        // As are the issues it was begun from, which the Session now holds.
+        self.landing.detach_issues();
         // Without a claim, the only creation this client could have walked away
         // from is the submission still waiting on an answer. A Session arriving
         // for anything else — a client that never drew a claim for it — is
