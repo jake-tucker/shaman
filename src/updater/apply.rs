@@ -34,6 +34,8 @@ mod journal;
 mod os;
 mod swap;
 
+pub(crate) use disk::as_the_os_said;
+
 use std::{
     ffi::OsString,
     path::{Path, PathBuf},
@@ -52,7 +54,7 @@ use uuid::Uuid;
 
 use self::{
     desktop::{DesktopApp, DesktopWaits},
-    disk::{ApplyFs, OsFs},
+    disk::{ApplyFs, OsFs, retrying},
     journal::{ApplyLock, BACKUP_DIR, Journal, Recovery},
     swap::{ApplyFailure, Staged, SwapPlan, Swapped},
 };
@@ -869,7 +871,9 @@ impl<'a> Apply<'a> {
             },
             None => self.rollback_notice(reason),
         };
-        if let Err(error) = journal::record_rollback(&self.store, &self.journal.entry, &notice) {
+        if let Err(error) = retrying(self.disk, Platform::this(), || {
+            journal::record_rollback(&self.store, &self.journal.entry, &notice)
+        }) {
             tracing::error!("could not record the rollback: {error}");
         }
     }

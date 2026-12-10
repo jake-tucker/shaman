@@ -69,7 +69,7 @@ impl ApplyFs for OsFs {
     }
 
     fn write_private(&self, path: &Path, bytes: &[u8]) -> io::Result<()> {
-        crate::runtime::replace_private_file(path, bytes).map_err(io::Error::other)
+        crate::runtime::replace_private_file(path, bytes).map_err(|error| as_the_os_said(&error))
     }
 
     fn remove(&self, path: &Path) -> io::Result<()> {
@@ -130,6 +130,18 @@ impl ApplyFs for OsFs {
     fn pause(&self, moment: Duration) {
         std::thread::sleep(moment);
     }
+}
+
+/// `error` as the OS gave it, where it did, so a file held for a moment is known for one, and otherwise in its own
+/// words.
+pub(crate) fn as_the_os_said(error: &anyhow::Error) -> io::Error {
+    error
+        .chain()
+        .find_map(|cause| cause.downcast_ref::<io::Error>()?.raw_os_error())
+        .map_or_else(
+            || io::Error::other(format!("{error:#}")),
+            io::Error::from_raw_os_error,
+        )
 }
 
 /// Copies `from` to `to` as [`ApplyFs::copy_tree`] does.
