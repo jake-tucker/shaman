@@ -754,6 +754,11 @@ impl ErrandRequest {
             .unwrap_or_else(|_| panic!("Provider Errand response remains connected"));
     }
 
+    /// Waits until whoever asked for the Errand has given up on it.
+    pub async fn abandoned(&mut self) {
+        self.response.closed().await;
+    }
+
     pub fn fail(self, message: impl Into<String>) {
         self.fail_consuming(message, ErrandConsumption::default());
     }

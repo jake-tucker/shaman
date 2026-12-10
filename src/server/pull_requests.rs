@@ -30,29 +30,29 @@ use super::{
 };
 use crate::{
     forge::{
-        BatchPolicy, BranchKey, BranchStatuses, Forge, ForgeError, ForgeHost, Priority,
-        PullRequestDetail, parse_pull_request_reference,
+        BatchPolicy, BranchKey, BranchStatuses, Forge, ForgeError, ForgeHost, OpenedPullRequest,
+        Priority, PullRequestDetail, PullRequestToOpen, parse_pull_request_reference,
     },
     protocol::{
         BranchPullRequest, BranchPullRequestStatus, BranchPullRequestStatusRequest,
         CheckoutAssociation, CheckoutId, CheckoutKind, CheckoutPullRequestRequest,
         CheckoutRevision, ExecutionDirectory, ForgeErrorKind, ForgeKind, GIT_BRANCH_PR_STATUS_PATH,
-        GIT_CHECKOUT_PR_PATH, GIT_RESOLVE_PR_PATH, GIT_WORKING_TREE_STATUS_PATH,
-        LinkPullRequestRequest, PULL_REQUEST_LINKED_SESSIONS_PATH, PULL_REQUEST_STATUSES_PATH,
-        PullRequestCheckout, PullRequestCheckoutMode, PullRequestChecksState,
-        PullRequestLinkSource, PullRequestLinkedSessions, PullRequestLinkedSessionsAnswer,
-        PullRequestLinkedSessionsRequest, PullRequestRef, PullRequestState, PullRequestStatus,
-        PullRequestStatuses, PullRequestStatusesRequest, PullRequestWatchUntil, Repository,
-        RepositoryId, ResolvePullRequestRequest, ResolvedPullRequest,
-        SESSION_PULL_REQUEST_WATCH_PATH, SessionErrorCode, SessionId, SessionPullRequestLink,
-        SessionPullRequestLinks, UnlinkPullRequestRequest, UnwatchPullRequestRequest,
-        WatchPullRequestAnswer, WatchPullRequestRequest, WorkingTreeStatus,
-        WorkingTreeStatusRequest,
+        GIT_CHECKOUT_PR_PATH, GIT_RESOLVE_PR_PATH, GIT_WORKING_TREE_STATUS_PATH, GitActionError,
+        GitActionErrorKind, LinkPullRequestRequest, PULL_REQUEST_LINKED_SESSIONS_PATH,
+        PULL_REQUEST_STATUSES_PATH, PullRequestCheckout, PullRequestCheckoutMode,
+        PullRequestChecksState, PullRequestLinkSource, PullRequestLinkedSessions,
+        PullRequestLinkedSessionsAnswer, PullRequestLinkedSessionsRequest, PullRequestRef,
+        PullRequestState, PullRequestStatus, PullRequestStatuses, PullRequestStatusesRequest,
+        PullRequestWatchUntil, Repository, RepositoryId, ResolvePullRequestRequest,
+        ResolvedPullRequest, SESSION_PULL_REQUEST_WATCH_PATH, SessionErrorCode, SessionId,
+        SessionPullRequestLink, SessionPullRequestLinks, UnlinkPullRequestRequest,
+        UnwatchPullRequestRequest, WatchPullRequestAnswer, WatchPullRequestRequest,
+        WorkingTreeStatus, WorkingTreeStatusRequest,
     },
     sessions::{CheckoutMove, HoldsNoLinks, PullRequestLinkError, SessionStore},
     source_control::{
         BranchStanding, LocalWorkingTreeStatus, PullRequestCheckoutPlace, PullRequestCheckoutPlan,
-        PullRequestCheckoutRefusal, PullRequestPush, SourceControlService, naming,
+        PullRequestCheckoutRefusal, PullRequestPush, PushRoute, SourceControlService, naming,
         sibling_repository_url,
     },
 };
@@ -116,6 +116,16 @@ enum Failure {
 }
 
 impl Failure {
+    /// Why, in words alone.
+    fn words(self) -> String {
+        match self {
+            Self::Invalid(why) | Self::Workspace(why) | Self::Refused(why) | Self::Working(why) => {
+                why
+            }
+            Self::Forge(error) => error.message,
+        }
+    }
+
     fn response(self, state: &AppState) -> Response {
         match self {
             Self::Invalid(why) => session_error_response(
@@ -261,6 +271,39 @@ pub(super) struct PullRequests {
     /// The commit each branch stood at as its pull request was last read, so
     /// it is read again only where the branch moved since.
     read_at: Arc<Mutex<HashMap<BranchKey, String>>>,
+    /// How many pull requests this Server has opened of each branch, so a
+    /// read that began before one, and found none, is not believed after it.
+    opened: Arc<Mutex<HashMap<BranchKey, u64>>>,
+}
+
+/// A branch a stacked git action has just pushed.
+#[derive(Clone, Copy, Debug)]
+pub(super) struct PushedBranch<'a> {
+    pub(super) repository: &'a RepositoryId,
+    /// The Worktree it was pushed from.
+    pub(super) root: &'a Path,
+    pub(super) branch: &'a str,
+    /// Where it went.
+    pub(super) route: &'a PushRoute,
+    /// The commit it was pushed at.
+    pub(super) head: &'a str,
+}
+
+/// A pull request to open of a branch just pushed.
+#[derive(Clone, Copy, Debug)]
+pub(super) struct NewPullRequest<'a> {
+    pub(super) repository: &'a RepositoryId,
+    pub(super) root: &'a Path,
+    pub(super) branch: &'a str,
+    pub(super) route: &'a PushRoute,
+    pub(super) base: &'a str,
+    pub(super) title: &'a str,
+    pub(super) body: &'a str,
+    pub(super) draft: bool,
+}
+
+fn forge_refused(why: String) -> GitActionError {
+    GitActionError::new(GitActionErrorKind::ForgeRefused, why)
 }
 
 impl PullRequests {
@@ -277,6 +320,7 @@ impl PullRequests {
             branches,
             refreshing: Arc::default(),
             read_at: Arc::default(),
+            opened: Arc::default(),
         }
     }
 
@@ -340,6 +384,137 @@ impl PullRequests {
                 }
             }
         });
+    }
+
+    /// Takes word that a stacked git action has pushed a branch: the one
+    /// place whatever waits on a push hears of it as soon as it is done,
+    /// rather than at its next look. Which pull request the branch has is read
+    /// again behind it, its checks and its head having moved.
+    pub(super) fn branch_pushed(&self, pushed: PushedBranch<'_>) {
+        tracing::debug!(
+            branch = pushed.branch,
+            to = pushed.route.branch,
+            head = pushed.head,
+            "a branch was pushed"
+        );
+        self.refresh_behind(
+            pushed.root.to_owned(),
+            BranchKey::new(pushed.repository, pushed.branch),
+        );
+    }
+
+    /// The open pull request the branch checked out at `root` has, as its
+    /// Forge says now.
+    pub(super) async fn open_pull_request_of(
+        &self,
+        repository: &RepositoryId,
+        root: &Path,
+        branch: &str,
+    ) -> Result<Option<BranchPullRequest>, GitActionError> {
+        let status = self
+            .read_branch(
+                root,
+                &BranchKey::new(repository, branch),
+                Priority::Interactive,
+            )
+            .await
+            .map_err(|failure| forge_refused(failure.words()))?;
+        if let Some(problem) = status.problem {
+            return Err(forge_refused(format!(
+                "whether the branch has a pull request could not be read: {}",
+                problem.words()
+            )));
+        }
+        Ok(status
+            .pull_request
+            .filter(|read| read.snapshot.state == PullRequestState::Open))
+    }
+
+    /// Opens the pull request `asked` in the repository `upstream` names, or
+    /// else `origin`, keeps it as the branch's, and reads it again behind,
+    /// once the host has worked out its checks.
+    pub(super) async fn open_new_pull_request(
+        &self,
+        asked: NewPullRequest<'_>,
+    ) -> Result<BranchPullRequest, GitActionError> {
+        let remotes = self
+            .forge_remotes(asked.root)
+            .await
+            .map_err(|failure| forge_refused(failure.words()))?;
+        let base = remotes.first().ok_or_else(|| {
+            forge_refused("no remote of the repository names a GitHub repository".to_owned())
+        })?;
+        let head = remotes
+            .iter()
+            .find(|remote| remote.name == asked.route.remote)
+            .map(|remote| (remote.host.clone(), remote.repository.clone()))
+            .or_else(|| self.forge.remote_target(&asked.route.remote))
+            .filter(|(host, _)| *host == base.host)
+            .ok_or_else(|| {
+                forge_refused(format!(
+                    "the branch was pushed somewhere {} does not hold",
+                    base.host.as_str()
+                ))
+            })?;
+        let opened = self
+            .forge
+            .open_pull_request(
+                &base.host,
+                &base.repository,
+                &PullRequestToOpen {
+                    title: asked.title.to_owned(),
+                    body: asked.body.to_owned(),
+                    base_branch: asked.base.to_owned(),
+                    head_repository: head.1,
+                    head_branch: asked.route.branch.clone(),
+                    draft: asked.draft,
+                },
+            )
+            .await
+            .map_err(|error| forge_refused(error.message))?;
+        let detail = match opened {
+            OpenedPullRequest::Opened(detail) => *detail,
+            OpenedPullRequest::Refused(why) => {
+                return Err(forge_refused(format!(
+                    "{} did not open the pull request: {why}",
+                    base.host.as_str()
+                )));
+            }
+        };
+        let opened = branch_pull_request(&detail);
+        let key = BranchKey::new(asked.repository, asked.branch);
+        *held(&self.opened).entry(key.clone()).or_default() += 1;
+        let keep = move |this: &Self, read: &PullRequestDetail| {
+            let (status, changed) = this
+                .branches
+                .record_read(&key, Some(branch_pull_request(read)));
+            if changed {
+                this.sessions.publish_branch_pull_request(status);
+            }
+            this.sessions.record_pull_request_snapshot(
+                &read.pull_request,
+                Some(&read.url),
+                &read.snapshot,
+            );
+        };
+        keep(self, &detail);
+        let this = self.clone();
+        tokio::spawn(async move {
+            // Asked by its number: the host may be a moment finding it by its
+            // branch.
+            if let Ok(read) = this
+                .forge
+                .refresh_pull_request(
+                    &detail.pull_request,
+                    Priority::Background,
+                    BatchPolicy::BACKGROUND,
+                )
+                .await
+            {
+                keep(&this, &read.into_value());
+            }
+        });
+        Ok(opened)
     }
 
     /// Whether a Session works in the Worktree of `repository` at `root`.
@@ -710,6 +885,7 @@ impl PullRequests {
         key: &BranchKey,
         priority: Priority,
     ) -> Result<BranchPullRequestStatus, Failure> {
+        let opened_before = held(&self.opened).get(key).copied();
         let remotes = self.forge_remotes(directory).await?;
         if remotes.is_empty() {
             return Err(Failure::Workspace(
@@ -815,6 +991,12 @@ impl PullRequests {
                 .refresh_pull_request(&pull_request, priority, policy)
                 .await
                 .map(|read| Some(read.into_value()));
+        }
+        if matches!(found, Ok(None))
+            && held(&self.opened).get(key).copied() != opened_before
+            && let Some(opened) = self.branches.cached(key)
+        {
+            return Ok(opened);
         }
         let (status, changed) = match &found {
             Ok(detail) => {

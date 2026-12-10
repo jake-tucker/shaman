@@ -5005,6 +5005,38 @@ mod tests {
         }
     }
 
+    /// Every route of stacked git actions, and of the copy written for them,
+    /// is the Session API a Peer asks as its own Client does, served and held
+    /// to the Pairing wire's schema.
+    #[test]
+    fn a_peer_asks_for_git_actions_as_its_own_client_does() {
+        use crate::protocol::{
+            GIT_GENERATE_COMMIT_MESSAGE_PATH, GIT_GENERATE_PR_DRAFT_PATH,
+            GIT_STACKED_ACTION_CANCEL_PATH, GIT_STACKED_ACTION_EVENTS_PATH,
+            GIT_STACKED_ACTIONS_PATH,
+        };
+        let held = schema_routes("api");
+        let served = crate::server::served_api_routes();
+        for (method, path) in [
+            (Method::POST, GIT_GENERATE_COMMIT_MESSAGE_PATH),
+            (Method::POST, GIT_GENERATE_PR_DRAFT_PATH),
+            (Method::POST, GIT_STACKED_ACTIONS_PATH),
+            (Method::GET, GIT_STACKED_ACTION_EVENTS_PATH),
+            (Method::POST, GIT_STACKED_ACTION_CANCEL_PATH),
+        ] {
+            let route = served
+                .iter()
+                .find(|route| route.path == path && asked(route).0 == method)
+                .unwrap_or_else(|| panic!("{method} {path} is not served"));
+            let (method, asked_path) = asked(route);
+            assert!(
+                peer_route_class(&method, &asked_path) == PeerRouteClass::Api,
+                "{method} {path}"
+            );
+            assert!(held.contains(&route.named()), "{route:?}");
+        }
+    }
+
     /// The five routes a Peer drives the remote brokered Subagents it owns
     /// here by (ADR-0095) are the Session API a Peer may ask: each is served,
     /// let through to a Peer, and held to the Pairing wire's schema.

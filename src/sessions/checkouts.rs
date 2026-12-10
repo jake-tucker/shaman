@@ -40,6 +40,42 @@ impl CheckoutActivity {
 }
 
 impl SessionStore {
+    /// The Sessions Working in the Worktree `checkout`, as a reader knows
+    /// them: a Subagent's only where no top-level one works there too, since
+    /// that one is what the reader sees at work.
+    pub(crate) fn working_in_checkout(
+        &self,
+        checkout: &crate::protocol::CheckoutId,
+    ) -> Vec<crate::protocol::WorkingWorktreeSession> {
+        let state = self.state.lock().unwrap();
+        let working = state
+            .sessions
+            .iter()
+            .filter(|(session_id, record)| {
+                let session = &record.summary.session;
+                session.working_since.is_some()
+                    && session
+                        .checkout
+                        .as_ref()
+                        .is_some_and(|association| association.id == *checkout)
+                    && !state.left_behind_in(**session_id, checkout)
+            })
+            .collect::<Vec<_>>();
+        let top_level = working
+            .iter()
+            .any(|(_, record)| !record.summary.session.is_subagent());
+        working
+            .into_iter()
+            .filter(|(_, record)| !top_level || !record.summary.session.is_subagent())
+            .map(
+                |(session_id, record)| crate::protocol::WorkingWorktreeSession {
+                    session_id: *session_id,
+                    title: record.summary.title.clone(),
+                },
+            )
+            .collect()
+    }
+
     /// What references the checkout, and how. A native Subagent's Session
     /// left there by a Move of the Session whose Provider process it rides
     /// references nothing (see [`SessionStoreState::left_behind_in`]). A

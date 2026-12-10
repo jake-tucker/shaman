@@ -556,6 +556,20 @@ impl ModelCatalogService {
         catalog.resolved_errand_selection(pinned).await
     }
 
+    /// The Agent Selection an Errand belonging to no Session runs under where
+    /// the Landing has none to go by: that of the first Provider, in their
+    /// fixed order, that is turned on and offers a Model, each asked for its
+    /// Models where it has yet to be.
+    pub(crate) async fn first_errand_selection(&self) -> Option<AgentSelection> {
+        let catalogs = self.reconcile_and_begin_discovery();
+        for catalog in catalogs.iter().filter(|catalog| catalog.is_enabled()) {
+            if let Some(selection) = catalog.resolved_errand_selection(None).await {
+                return Some(selection);
+            }
+        }
+        None
+    }
+
     pub(crate) fn normalize_selection(
         &self,
         selection: &AgentSelection,

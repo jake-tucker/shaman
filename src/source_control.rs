@@ -1,7 +1,7 @@
 //! Owning-Server source control discovery, with no Agent Provider dependencies.
 use crate::protocol::{
-    Repository, RepositoryId, RepositoryLocation, ResolvedWorkspace, SourceControlAvailability,
-    Workspace,
+    GitActionError, GitActionErrorKind, Repository, RepositoryId, RepositoryLocation,
+    ResolvedWorkspace, SourceControlAvailability, Workspace,
 };
 use async_trait::async_trait;
 use std::{
@@ -9,11 +9,16 @@ use std::{
     path::{Path, PathBuf},
     sync::{Arc, Mutex},
 };
+mod actions;
 mod directory_listing;
 mod git;
 pub mod naming;
 mod preparation;
 mod pull_requests;
+pub use actions::{
+    ActionStanding, BranchChanges, Cancellation, Canceller, ChangeBudget, CommitChanges, HookEvent,
+    HookWatch, MadeCommit, MadePush, PullRequestTemplate, PushRoute, StagedCommit,
+};
 pub(crate) use directory_listing::{
     is_directory, is_hidden, list_directory, readable_directory, written_path,
 };
@@ -599,6 +604,101 @@ pub trait SourceControl: Send + Sync {
     ) -> Result<Vec<CommitSummary>, String> {
         Err("Logs are unsupported".to_owned())
     }
+    /// Where the Worktree rooted at `root` stands, for a stacked git action.
+    async fn action_standing(&self, _root: &Path) -> Result<ActionStanding, GitActionError> {
+        Err(git_actions_unsupported())
+    }
+    /// What a commit of everything changed at `root`, or of `paths` alone,
+    /// would hold, each part of it cut to `budget`. Nothing is staged where
+    /// anyone else looks.
+    async fn changes_to_commit(
+        &self,
+        _root: &Path,
+        _paths: Option<&[String]>,
+        _budget: ChangeBudget,
+    ) -> Result<CommitChanges, GitActionError> {
+        Err(git_actions_unsupported())
+    }
+    /// Makes a branch named from `fragment`, as a Managed Worktree's is, where
+    /// the Worktree stands, and has the Worktree on it with everything changed
+    /// there as it was, recording `base` as the branch it was made from.
+    /// Answers its name. Asked under the Repository's mutation guard; refused
+    /// where the Worktree no longer stands as `standing` says.
+    async fn make_branch(
+        &self,
+        _root: &Path,
+        _standing: &ActionStanding,
+        _fragment: &str,
+        _base: Option<&str>,
+    ) -> Result<String, GitActionError> {
+        Err(git_actions_unsupported())
+    }
+    /// Stages everything changed at `root`, or `paths` alone, apart from
+    /// whatever is staged already, which stays so. Asked under the
+    /// Repository's mutation guard; refused where the Worktree no longer
+    /// stands as `standing` says, or where there is nothing to commit.
+    async fn stage_for_commit(
+        &self,
+        _root: &Path,
+        _standing: &ActionStanding,
+        _paths: Option<&[String]>,
+    ) -> Result<StagedCommit, GitActionError> {
+        Err(git_actions_unsupported())
+    }
+    /// Commits `staged` with `message`, running the Repository's hooks, which
+    /// `watch` watches. Asked outside the mutation guard, however long they
+    /// take. A commit made stands, and is answered, whatever stopped its
+    /// hooks after.
+    async fn commit(
+        &self,
+        _root: &Path,
+        _staged: StagedCommit,
+        _message: &str,
+        _watch: &HookWatch<'_>,
+    ) -> Result<MadeCommit, GitActionError> {
+        Err(git_actions_unsupported())
+    }
+    /// Where a push from `branch` goes: where it, or the pull request it was
+    /// checked out for, is configured to, or else a branch of its own name on
+    /// `origin`.
+    async fn push_route(&self, _root: &Path, _branch: &str) -> Result<PushRoute, GitActionError> {
+        Err(git_actions_unsupported())
+    }
+    /// Pushes `branch` along `route`, never forcing it, running the
+    /// Repository's hooks, which `watch` watches. Asked outside the mutation
+    /// guard, however long the remote takes.
+    async fn push(
+        &self,
+        _root: &Path,
+        _branch: &str,
+        _route: &PushRoute,
+        _watch: &HookWatch<'_>,
+    ) -> Result<MadePush, GitActionError> {
+        Err(git_actions_unsupported())
+    }
+    /// What the branch checked out at `root` commits that the branch `base`
+    /// does not have, each part of it cut to `budget`.
+    async fn branch_changes(
+        &self,
+        _root: &Path,
+        _base: &str,
+        _budget: ChangeBudget,
+    ) -> Result<BranchChanges, GitActionError> {
+        Err(git_actions_unsupported())
+    }
+    /// The subjects of the last `most` commits at `root`, newest first.
+    async fn recent_subjects(&self, _root: &Path, _most: usize) -> Result<Vec<String>, String> {
+        Err("Logs are unsupported".to_owned())
+    }
+    /// The Repository's pull request template, as the branch `base` has it,
+    /// or else as the Worktree does.
+    async fn pull_request_template(
+        &self,
+        _root: &Path,
+        _base: Option<&str>,
+    ) -> Option<PullRequestTemplate> {
+        None
+    }
     /// Reuse a reading within one discovery batch only when the adapter can
     /// establish that this directory has the same nearest checkout.
     fn reuse_discovery(
@@ -608,6 +708,14 @@ pub trait SourceControl: Send + Sync {
     ) -> Option<ResolvedWorkspace> {
         None
     }
+}
+
+/// What an adapter that acts on no branch answers being asked to.
+fn git_actions_unsupported() -> GitActionError {
+    GitActionError::new(
+        GitActionErrorKind::NoWorktree,
+        "Git actions are unsupported here",
+    )
 }
 
 #[derive(Clone)]
@@ -766,6 +874,12 @@ impl SourceControlService {
     /// [`SourceControl::remotes`].
     pub(crate) async fn remotes(&self, directory: &Path) -> Result<Vec<GitRemote>, String> {
         self.adapter.remotes(directory).await
+    }
+    /// The adapter itself, for a stacked git action and the copy written for
+    /// one, which ask it under [`Self::mutation_guard`] where its own words
+    /// say to.
+    pub(crate) fn adapter(&self) -> &dyn SourceControl {
+        self.adapter.as_ref()
     }
     /// The local status of `directory`'s Worktree; see
     /// [`SourceControl::working_tree_status`].
