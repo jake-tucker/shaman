@@ -102,6 +102,7 @@ impl SessionStore {
             match report {
                 Report::Move(note) => record.owe_move_note(note.from),
                 Report::IssueContext(context) => record.owe_issue_context(context),
+                Report::PullRequest(context) => record.owe_pull_request_context(context),
                 report => record.held_reports.push_front(report),
             }
         }
@@ -226,8 +227,13 @@ impl SessionRecord {
             self.unsaved.note_summary();
             Report::from(context)
         });
+        let pull_request = self.pull_request_context.take().map(|context| {
+            self.unsaved.note_summary();
+            Report::from(context)
+        });
         note.into_iter()
             .chain(issues)
+            .chain(pull_request)
             .chain(self.held_reports.drain(..))
             .collect()
     }
@@ -236,6 +242,16 @@ impl SessionRecord {
     /// storage too, with the Session's next save.
     pub(super) fn owe_issue_context(&mut self, context: crate::provider::IssueContext) {
         self.issue_context = Some(context);
+        self.unsaved.note_summary();
+    }
+
+    /// Owes this Session's Agent `context` at the head of its first Turn, and
+    /// storage too, with the Session's next save.
+    pub(super) fn owe_pull_request_context(
+        &mut self,
+        context: crate::provider::PullRequestContext,
+    ) {
+        self.pull_request_context = Some(context);
         self.unsaved.note_summary();
     }
 

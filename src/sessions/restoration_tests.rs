@@ -1065,6 +1065,7 @@ pub(crate) fn persisted(workspace: &Path, parent: Option<SessionId>) -> Persiste
         subagent_identity: None,
         brokered: false,
         moved_from: None,
+        pull_request_context: None,
     }
 }
 

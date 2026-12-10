@@ -20,9 +20,10 @@ pub(crate) use directory_listing::{
 pub use git::GitSourceControl;
 pub(crate) use preparation::PreparationStore;
 pub use pull_requests::{
-    CheckedOutPullRequest, CommitSummary, GitRemote, LocalWorkingTreeStatus, PullRequestCheckedOut,
-    PullRequestCheckoutPlace, PullRequestCheckoutPlan, PullRequestCheckoutRefusal, PullRequestPush,
-    pull_request_branch, remote_repository, sibling_repository_url,
+    BranchStanding, CheckedOutPullRequest, CommitSummary, FetchedPullRequest, GitRemote,
+    LocalWorkingTreeStatus, PullRequestCheckedOut, PullRequestCheckoutPlace,
+    PullRequestCheckoutPlan, PullRequestCheckoutRefusal, PullRequestPush, WorkingIn,
+    remote_repository, sibling_repository_url,
 };
 
 /// Shape the durable recovery reading for the branch fate Git actually uses.
@@ -533,16 +534,37 @@ pub trait SourceControl: Send + Sync {
     ) -> Result<LocalWorkingTreeStatus, String> {
         Err("Working-tree status is unsupported".to_owned())
     }
-    /// Fetches pull request `plan.number`'s head from its base remote and
-    /// checks it out as `plan` says, in `repository`, which `directory` is
-    /// in. A local checkout refuses a Worktree with tracked changes; a
-    /// Managed Worktree's reuses the linked Worktree that has the branch
-    /// already, moving it to the head only where nothing would be lost.
+    /// What the Worktree `directory` is in stands on, read without looking
+    /// at its files.
+    async fn branch_standing(&self, _directory: &Path) -> Result<BranchStanding, String> {
+        Err("Branch standing is unsupported".to_owned())
+    }
+    /// Fetches the head of the pull request `plan` checks out into the
+    /// Repository `directory` is in. Nothing any Worktree stands on moves, so
+    /// it is asked outside the Repository's mutation guard, however long its
+    /// remote takes.
+    async fn fetch_pull_request(
+        &self,
+        _directory: &Path,
+        _plan: &PullRequestCheckoutPlan,
+    ) -> Result<FetchedPullRequest, PullRequestCheckoutRefusal> {
+        Err(PullRequestCheckoutRefusal::Failed(
+            "Pull request checkout is unsupported".to_owned(),
+        ))
+    }
+    /// Checks `fetched` out as `plan` says, in `repository`, which
+    /// `directory` is in, under its mutation guard. A local checkout refuses a
+    /// Worktree with tracked changes, or one `working_in` says a Session
+    /// works in; a Managed Worktree's reuses the linked Worktree that has the
+    /// branch already, moving it to the head only where nothing would be lost
+    /// and no Session works there. One that fails leaves nothing it made.
     async fn checkout_pull_request(
         &self,
         _repository: &Repository,
         _directory: &Path,
         _plan: &PullRequestCheckoutPlan,
+        _fetched: &FetchedPullRequest,
+        _working_in: &WorkingIn<'_>,
     ) -> Result<PullRequestCheckedOut, PullRequestCheckoutRefusal> {
         Err(PullRequestCheckoutRefusal::Failed(
             "Pull request checkout is unsupported".to_owned(),
@@ -596,6 +618,8 @@ pub(crate) struct SourceControlService {
     /// `repositories` is held as the change left it.
     repository_changes: crate::change_count::ChangeCount,
     mutations: Arc<Mutex<HashMap<RepositoryId, Arc<tokio::sync::Mutex<()>>>>>,
+    /// The fetches of pull requests' heads, one a Repository at once.
+    fetches: Arc<Mutex<HashMap<RepositoryId, Arc<tokio::sync::Mutex<()>>>>>,
     incarnations: Arc<Mutex<HashMap<crate::protocol::CheckoutId, u64>>>,
     /// The directory Shaman owns outside source control, which is a directory
     /// Workspace of its own whatever Repository encloses it.
@@ -618,6 +642,7 @@ impl SourceControlService {
             repositories: Default::default(),
             repository_changes: Default::default(),
             mutations: Default::default(),
+            fetches: Default::default(),
             incarnations: Default::default(),
             sidekick: None,
             clone_staging: CloneStaging::in_memory(),
@@ -761,18 +786,43 @@ impl SourceControlService {
             .checked_out_pull_request(directory, branch)
             .await
     }
-    /// Checks a pull request out as [`SourceControl::checkout_pull_request`]
-    /// does. It moves the Repository's refs and Worktrees, so its caller
-    /// holds `repository`'s mutation guard, under which it also judged
-    /// whether the Worktree may be switched at all.
+    /// What `directory`'s Worktree stands on; see
+    /// [`SourceControl::branch_standing`].
+    pub(crate) async fn branch_standing(&self, directory: &Path) -> Result<BranchStanding, String> {
+        self.adapter.branch_standing(directory).await
+    }
+    /// Fetches a pull request's head; see
+    /// [`SourceControl::fetch_pull_request`]. One fetch of `repository` is
+    /// under way at once, since two of one ref would fail each other.
+    pub(crate) async fn fetch_pull_request(
+        &self,
+        repository: &RepositoryId,
+        directory: &Path,
+        plan: &PullRequestCheckoutPlan,
+    ) -> Result<FetchedPullRequest, PullRequestCheckoutRefusal> {
+        let turn = self
+            .fetches
+            .lock()
+            .unwrap()
+            .entry(repository.clone())
+            .or_default()
+            .clone();
+        let _turn = turn.lock().await;
+        self.adapter.fetch_pull_request(directory, plan).await
+    }
+    /// Checks a fetched pull request out as
+    /// [`SourceControl::checkout_pull_request`] does, its caller holding
+    /// `repository`'s mutation guard.
     pub(crate) async fn checkout_pull_request(
         &self,
         repository: &Repository,
         directory: &Path,
         plan: &PullRequestCheckoutPlan,
+        fetched: &FetchedPullRequest,
+        working_in: &WorkingIn<'_>,
     ) -> Result<PullRequestCheckedOut, PullRequestCheckoutRefusal> {
         self.adapter
-            .checkout_pull_request(repository, directory, plan)
+            .checkout_pull_request(repository, directory, plan, fetched, working_in)
             .await
     }
     pub(crate) fn try_mutation_guard(

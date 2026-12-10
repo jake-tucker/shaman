@@ -53,7 +53,21 @@ impl Default for BranchStatusTimings {
     }
 }
 
-type BranchKey = (RepositoryId, String);
+/// One branch of one Repository.
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+pub struct BranchKey {
+    pub repository: RepositoryId,
+    pub branch: String,
+}
+
+impl BranchKey {
+    pub fn new(repository: &RepositoryId, branch: &str) -> Self {
+        Self {
+            repository: repository.clone(),
+            branch: branch.to_owned(),
+        }
+    }
+}
 
 struct Entry {
     status: BranchPullRequestStatus,
@@ -101,37 +115,31 @@ impl BranchStatuses {
         }
     }
 
-    /// What was last read of `branch` of `repository`.
-    pub fn cached(
-        &self,
-        repository: &RepositoryId,
-        branch: &str,
-    ) -> Option<BranchPullRequestStatus> {
+    /// What was last read of `branch`.
+    pub fn cached(&self, branch: &BranchKey) -> Option<BranchPullRequestStatus> {
         lock(&self.state)
             .branches
-            .get(&(repository.clone(), branch.to_owned()))
+            .get(branch)
             .map(|entry| entry.status.clone())
     }
 
-    /// Whether `branch` of `repository` is due to be read again: never read,
-    /// or past the time its last read set.
-    pub fn is_due(&self, repository: &RepositoryId, branch: &str) -> bool {
+    /// Whether `branch` is due to be read again: never read, or past the
+    /// time its last read set.
+    pub fn is_due(&self, branch: &BranchKey) -> bool {
         let now = self.clock.now();
         lock(&self.state)
             .branches
-            .get(&(repository.clone(), branch.to_owned()))
+            .get(branch)
             .is_none_or(|entry| entry.due_at <= now)
     }
 
-    /// Records that `branch` of `repository` has `pull_request`, as just
-    /// read, answering its status and whether a reader sees it changed.
+    /// Records that `branch` has `pull_request`, as just read, answering its
+    /// status and whether a reader sees it changed.
     pub fn record_read(
         &self,
-        repository: &RepositoryId,
-        branch: &str,
+        branch: &BranchKey,
         pull_request: Option<BranchPullRequest>,
     ) -> (BranchPullRequestStatus, bool) {
-        let now = self.clock.now();
         let fresh_for = match pull_request
             .as_ref()
             .map(|pull_request| pull_request.snapshot.state)
@@ -141,29 +149,22 @@ impl BranchStatuses {
                 self.timings.settled
             }
         };
-        let status = BranchPullRequestStatus {
-            repository_id: repository.clone(),
-            branch: branch.to_owned(),
-            pull_request,
-            checked_at: now,
-            problem: None,
-        };
-        self.record(status, later(now, fresh_for), 0)
+        let now = self.clock.now();
+        self.record(branch, pull_request, None, now, later(now, fresh_for), 0)
     }
 
-    /// Records that a read of `branch` of `repository` failed as `error`
-    /// says, keeping what was last read of its pull request, answering its
-    /// status and whether a reader sees it changed.
+    /// Records that a read of `branch` failed as `error` says, keeping what
+    /// was last read of its pull request, answering its status and whether a
+    /// reader sees it changed.
     pub fn record_failure(
         &self,
-        repository: &RepositoryId,
-        branch: &str,
+        branch: &BranchKey,
         error: &ForgeError,
     ) -> (BranchPullRequestStatus, bool) {
         let now = self.clock.now();
         let (previous, failures) = lock(&self.state)
             .branches
-            .get(&(repository.clone(), branch.to_owned()))
+            .get(branch)
             .map_or((None, 0), |entry| {
                 (entry.status.pull_request.clone(), entry.failures)
             });
@@ -180,36 +181,33 @@ impl BranchStatuses {
         {
             due_at = due_at.max(retry_at);
         }
-        let status = BranchPullRequestStatus {
-            repository_id: repository.clone(),
-            branch: branch.to_owned(),
-            pull_request: previous,
-            checked_at: now,
-            problem: Some(Box::new(error.kind)),
-        };
-        self.record(status, due_at, failures.saturating_add(1))
+        let failures = failures.saturating_add(1);
+        self.record(branch, previous, Some(error.kind), now, due_at, failures)
     }
 
     fn record(
         &self,
-        status: BranchPullRequestStatus,
+        branch: &BranchKey,
+        pull_request: Option<BranchPullRequest>,
+        problem: Option<ForgeErrorKind>,
+        now: SessionTimestamp,
         due_at: SessionTimestamp,
         failures: u32,
     ) -> (BranchPullRequestStatus, bool) {
-        let mut state = lock(&self.state);
-        let key = (status.repository_id.clone(), status.branch.clone());
-        let changed = state
-            .branches
-            .get(&key)
-            .is_none_or(|entry| differs(&entry.status, &status));
-        state.branches.insert(
-            key,
-            Entry {
-                status: status.clone(),
-                due_at,
-                failures,
-            },
-        );
+        let status = BranchPullRequestStatus {
+            repository_id: branch.repository.clone(),
+            branch: branch.branch.clone(),
+            pull_request,
+            checked_at: now,
+            problem: problem.map(Box::new),
+        };
+        let entry = Entry {
+            status: status.clone(),
+            due_at,
+            failures,
+        };
+        let before = lock(&self.state).branches.insert(branch.clone(), entry);
+        let changed = before.is_none_or(|before| differs(&before.status, &status));
         (status, changed)
     }
 
@@ -270,32 +268,29 @@ mod tests {
     fn an_open_pull_request_is_read_again_after_a_minute_and_none_after_five() {
         let (clock, manual) = ServerClock::manual();
         let statuses = BranchStatuses::new(clock, BranchStatusTimings::default());
-        let repository = RepositoryId("r".into());
-        assert!(statuses.is_due(&repository, "open"));
+        let branch = |name| BranchKey::new(&RepositoryId("r".into()), name);
+        assert!(statuses.is_due(&branch("open")));
         let (_, changed) = statuses.record_read(
-            &repository,
-            "open",
+            &branch("open"),
             Some(pull_request(PullRequestState::Open, 1)),
         );
         assert!(changed);
-        statuses.record_read(&repository, "none", None);
+        statuses.record_read(&branch("none"), None);
         manual.advance(Duration::from_secs(59));
-        assert!(!statuses.is_due(&repository, "open"));
+        assert!(!statuses.is_due(&branch("open")));
         manual.advance(Duration::from_secs(1));
-        assert!(statuses.is_due(&repository, "open"));
-        assert!(!statuses.is_due(&repository, "none"));
+        assert!(statuses.is_due(&branch("open")));
+        assert!(!statuses.is_due(&branch("none")));
         manual.advance(Duration::from_secs(4 * 60));
-        assert!(statuses.is_due(&repository, "none"));
+        assert!(statuses.is_due(&branch("none")));
         // Read again, saying the same but for when: nothing to announce.
         let (_, changed) = statuses.record_read(
-            &repository,
-            "open",
+            &branch("open"),
             Some(pull_request(PullRequestState::Open, 2)),
         );
         assert!(!changed);
         let (_, changed) = statuses.record_read(
-            &repository,
-            "open",
+            &branch("open"),
             Some(pull_request(PullRequestState::Merged, 3)),
         );
         assert!(changed);
@@ -305,23 +300,19 @@ mod tests {
     fn a_failed_read_keeps_what_was_read_and_backs_off() {
         let (clock, manual) = ServerClock::manual();
         let statuses = BranchStatuses::new(clock, BranchStatusTimings::default());
-        let repository = RepositoryId("r".into());
-        statuses.record_read(
-            &repository,
-            "b",
-            Some(pull_request(PullRequestState::Open, 1)),
-        );
+        let branch = |name| BranchKey::new(&RepositoryId("r".into()), name);
+        statuses.record_read(&branch("b"), Some(pull_request(PullRequestState::Open, 1)));
         let silent = ForgeError::new(ForgeErrorKind::UpstreamUnavailable, "silent");
-        let (status, changed) = statuses.record_failure(&repository, "b", &silent);
+        let (status, changed) = statuses.record_failure(&branch("b"), &silent);
         assert!(changed);
         assert!(status.pull_request.is_some());
         manual.advance(Duration::from_secs(30));
-        assert!(statuses.is_due(&repository, "b"));
-        statuses.record_failure(&repository, "b", &silent);
+        assert!(statuses.is_due(&branch("b")));
+        statuses.record_failure(&branch("b"), &silent);
         manual.advance(Duration::from_secs(30));
-        assert!(!statuses.is_due(&repository, "b"));
+        assert!(!statuses.is_due(&branch("b")));
         manual.advance(Duration::from_secs(30));
-        assert!(statuses.is_due(&repository, "b"));
+        assert!(statuses.is_due(&branch("b")));
     }
 
     #[test]

@@ -37,7 +37,7 @@ mod tokens;
 pub mod transport;
 
 pub use batch::{BatchNode, BatchPolicy};
-pub use branch_status::{BranchStatusTimings, BranchStatuses};
+pub use branch_status::{BranchKey, BranchStatusTimings, BranchStatuses};
 pub use cache::{Cached, ReadCache};
 pub use credentials::{ForgeCredential, TokenScope, fingerprint};
 pub use gh::GH_PROCESS_CONCURRENCY;

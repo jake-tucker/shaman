@@ -16,9 +16,17 @@ CREATE TABLE session_pr_links (
     linked_at BIGINT NOT NULL,
     -- What was last read of the pull request, as JSON, where anything was.
     snapshot TEXT,
+    -- Where the link stands among its Session's, oldest first.
+    position INTEGER NOT NULL,
     PRIMARY KEY (session_id, forge, host, repository, number)
 );
 
 -- Which Sessions link a pull request.
 CREATE INDEX session_pr_links_by_pull_request
     ON session_pr_links (forge, host, repository, number);
+
+-- What a Session begun on a pull request still owes its Agent of it, at the
+-- head of its first Turn, as JSON of a PullRequestContext: as its Forge told
+-- it when the Session began, so a restart before that Turn still owes it.
+-- Cleared as the Turn carrying it begins.
+ALTER TABLE sessions ADD COLUMN pull_request_context TEXT;

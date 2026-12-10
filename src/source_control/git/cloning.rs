@@ -58,7 +58,7 @@ const RESERVATIONS: usize = 8;
 /// The configuration a Clone's Git is run with whatever the user's says: no
 /// `ext::` transport, which runs a command a Repository URL spells out, for
 /// a URL a Sidekick was handed.
-const NO_COMMAND_TRANSPORT: [&str; 2] = ["-c", "protocol.ext.allow=never"];
+pub(super) const NO_COMMAND_TRANSPORT: [&str; 2] = ["-c", "protocol.ext.allow=never"];
 
 /// The transports a Clone's Git may use, whatever the environment it was
 /// started in allows: `GIT_ALLOW_PROTOCOL` stands over every

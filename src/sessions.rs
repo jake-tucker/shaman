@@ -198,6 +198,16 @@ pub(crate) enum StoreOutcome<T> {
     Existing(T),
 }
 
+/// A Worktree whose branch may have moved.
+#[derive(Debug)]
+pub(crate) enum CheckoutMove {
+    /// Its reading moved, to this.
+    Read(crate::protocol::CheckoutSummary),
+    /// A Turn settled in it, which may have moved its branch, or pushed it,
+    /// without its reading saying so.
+    TurnSettled(crate::protocol::CheckoutAssociation),
+}
+
 struct SessionStoreState {
     sessions: HashMap<SessionId, SessionRecord>,
     unreadable_sessions: HashMap<SessionId, UnreadableStoredSession>,
@@ -303,7 +313,7 @@ struct SessionStoreState {
     /// once a listener asked to hear of it: what keeps a branch's pull
     /// request read again as its ref moves (see
     /// [`SessionStore::hear_checkout_moves`]).
-    checkout_moves: Option<mpsc::UnboundedSender<crate::protocol::CheckoutAssociation>>,
+    checkout_moves: Option<mpsc::UnboundedSender<CheckoutMove>>,
     /// Where the store finds the prices a Lapse Penalty is forecast at, once
     /// Provider orchestration has said it answers them (see
     /// [`SessionStore::forecast_lapse_penalties_through`]).
@@ -468,6 +478,10 @@ struct SessionRecord {
     /// Two Moves before that Turn owe one note, from here to where the
     /// Session stands then; a Move back here owes none.
     moved_from: Option<ExecutionDirectory>,
+    /// What the Session's Agent is owed of the pull request it was begun on,
+    /// at the head of its first Turn alone; stored with the Session, so a
+    /// restart before that Turn begins still owes it.
+    pull_request_context: Option<crate::provider::PullRequestContext>,
     /// What this Session owes storage: which of its rows moved since its
     /// last save, and the acts of Sidekicks on it that land in the same
     /// transaction as the changes they follow. A save is encoded from this
@@ -1337,7 +1351,7 @@ impl SessionStoreState {
             SessionCatalogChange::CheckoutStateChanged {
                 checkout_state: Some(reading),
                 ..
-            } => Some(reading.association.clone()),
+            } => Some(CheckoutMove::Read(reading.clone())),
             SessionCatalogChange::StandingInputsChanged { session_id, inputs }
                 if inputs
                     .latest_turn
@@ -1346,6 +1360,7 @@ impl SessionStoreState {
                 self.sessions
                     .get(session_id)
                     .and_then(|record| record.summary.session.checkout.clone())
+                    .map(CheckoutMove::TurnSettled)
             }
             _ => None,
         };

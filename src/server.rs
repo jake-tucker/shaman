@@ -4571,7 +4571,7 @@ async fn create_session(State(state): State<AppState>, request: Request) -> Resp
     // the head of its first Turn, unseen in its Transcript.
     let first_turn = state
         .pull_requests
-        .first_turn_report(&mut request.linked_pull_requests)
+        .first_turn_context(&mut request.linked_pull_requests)
         .await;
     match state.operations.begin_session(request, first_turn).await {
         Ok(StoreOutcome::Created(snapshot)) => {

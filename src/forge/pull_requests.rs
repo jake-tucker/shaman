@@ -37,6 +37,8 @@ pub struct PullRequestDetail {
     pub maintainer_can_modify: bool,
     /// Its description, cut to [`PULL_REQUEST_CONTEXT_BODY_BYTES`].
     pub body: String,
+    /// How many bytes the whole description runs to.
+    pub body_bytes: usize,
 }
 
 /// `text`, an RFC 3339 moment as GitHub writes one, in milliseconds since
@@ -55,19 +57,6 @@ fn string(node: &Value, field: &str) -> Option<String> {
 
 fn count(node: &Value, field: &str) -> u64 {
     node.get(field).and_then(Value::as_u64).unwrap_or_default()
-}
-
-/// `body` cut to at most [`PULL_REQUEST_CONTEXT_BODY_BYTES`] at a character
-/// boundary.
-fn bounded(body: &str) -> String {
-    if body.len() <= PULL_REQUEST_CONTEXT_BODY_BYTES {
-        return body.to_owned();
-    }
-    let mut end = PULL_REQUEST_CONTEXT_BODY_BYTES;
-    while !body.is_char_boundary(end) {
-        end -= 1;
-    }
-    body[..end].to_owned()
 }
 
 /// A GraphQL `PullRequest` node, read on `host` of `repository`, as what
@@ -117,6 +106,9 @@ pub(crate) fn detail_of(
         Some("UNKNOWN") | None => PullRequestMergeability::Computing,
         Some(_) => PullRequestMergeability::Unknown,
     };
+    let mut body = string(node, "body").unwrap_or_default();
+    let body_bytes = body.len();
+    body.truncate(body.floor_char_boundary(PULL_REQUEST_CONTEXT_BODY_BYTES));
     let snapshot = PullRequestSnapshot {
         state,
         is_draft: node
@@ -169,7 +161,8 @@ pub(crate) fn detail_of(
             .get("maintainerCanModify")
             .and_then(Value::as_bool)
             .unwrap_or_default(),
-        body: bounded(&string(node, "body").unwrap_or_default()),
+        body,
+        body_bytes,
     })
 }
 
@@ -224,7 +217,7 @@ impl Forge {
         let host = ForgeHost::parse(&key.host).ok_or_else(|| {
             ForgeError::new(
                 ForgeErrorKind::NotConfigured,
-                "the pull request's host is no Forge Host",
+                "the pull request's host is none a name can reach",
             )
         })?;
         let forge = self.clone();
@@ -524,7 +517,11 @@ mod tests {
         assert_eq!(detail.snapshot.synced_at, SessionTimestamp(9));
         assert_eq!(detail.head_repository.as_deref(), Some("forker/widget"));
         assert!(detail.is_cross_repository && detail.maintainer_can_modify);
-        let long = "é".repeat(PULL_REQUEST_CONTEXT_BODY_BYTES);
-        assert!(bounded(&long).len() <= PULL_REQUEST_CONTEXT_BODY_BYTES);
+        assert_eq!((detail.body.as_str(), detail.body_bytes), ("Why", 3));
+        let mut long = node;
+        long["body"] = "é".repeat(PULL_REQUEST_CONTEXT_BODY_BYTES).into();
+        let cut = detail_of(&long, &ForgeHost::github(), "a/b", SessionTimestamp(9)).unwrap();
+        assert_eq!(cut.body.len(), PULL_REQUEST_CONTEXT_BODY_BYTES);
+        assert_eq!(cut.body_bytes, PULL_REQUEST_CONTEXT_BODY_BYTES * 2);
     }
 }

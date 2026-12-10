@@ -963,6 +963,7 @@ impl SessionRecord {
             brokered: self.brokered,
             moved_from: self.moved_from.as_ref(),
             issue_context: self.issue_context.as_ref(),
+            pull_request_context: self.pull_request_context.as_ref(),
             file_diffs: &self.file_diffs,
         })?;
         if let Some(save) = &save {

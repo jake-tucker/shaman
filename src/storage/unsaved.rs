@@ -52,6 +52,8 @@ pub(crate) struct SessionRows<'a> {
     pub(crate) moved_from: Option<&'a crate::protocol::ExecutionDirectory>,
     /// What its Agent is owed of the issues it was started from (ADR-0110).
     pub(crate) issue_context: Option<&'a crate::provider::IssueContext>,
+    /// What its Agent is owed of the pull request it was begun on.
+    pub(crate) pull_request_context: Option<&'a crate::provider::PullRequestContext>,
     /// The diffs of its File Changes it holds, by their Activities
     /// (ADR-0085).
     pub(crate) file_diffs: &'a HashMap<ActivityId, HeldDiffs>,
@@ -381,6 +383,9 @@ pub(super) struct UnsavedRows {
     pub(super) file_diffs: HashSet<ActivityId>,
     /// Whether the Session's Issue Links changed since storage took them.
     pub(super) links: bool,
+    /// Whether the pull requests the Session links, or what was last read of
+    /// one, changed since storage took them.
+    pub(super) pull_request_links: bool,
 }
 
 impl UnsavedRows {
@@ -395,6 +400,7 @@ impl UnsavedRows {
             activities: BTreeSet::new(),
             file_diffs: HashSet::new(),
             links: false,
+            pull_request_links: false,
         }
     }
 
@@ -409,6 +415,7 @@ impl UnsavedRows {
             activities: BTreeSet::new(),
             file_diffs: HashSet::new(),
             links: false,
+            pull_request_links: false,
         }
     }
 
@@ -457,6 +464,9 @@ impl UnsavedRows {
                 }
                 _ => None,
             }));
+        self.pull_request_links |= changes
+            .iter()
+            .any(|change| matches!(change, SessionChange::LinkedPullRequestsChanged { .. }));
         for (change, &position) in changes.iter().zip(landed) {
             let (Some(position), Some(table)) = (position, moved_row(change)) else {
                 continue;
@@ -561,8 +571,8 @@ fn moved_row(change: &SessionChange) -> Option<Table> {
         | SessionChange::CurrentModelChanged { .. }
         | SessionChange::SessionStatusChanged { .. }
         | SessionChange::QueuedDelegationsChanged { .. }
-        // A Session's Pull Request Links are a table of their own, written
-        // behind its save as they change.
+        // A Session's pull request links are a table of their own, noted
+        // apart.
         | SessionChange::LinkedPullRequestsChanged { .. }
         | SessionChange::Unknown => None,
     }

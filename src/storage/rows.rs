@@ -272,6 +272,7 @@ pub(super) struct SessionRow {
     remote_parent: Option<String>,
     prompt_cache: Option<String>,
     issue_context: Option<String>,
+    pull_request_context: Option<String>,
 }
 
 #[derive(Insertable, Queryable, Selectable)]
@@ -463,6 +464,10 @@ pub(super) struct StoredRows {
     /// Message keeps its Pictures once it has stopped being written, and a
     /// Tool Call as it completes, each of which moves its row.
     pub(super) attachment_ids: Vec<String>,
+    /// Every pull request the Session links, replacing those storage holds
+    /// of it, where the save writes it whole or they changed since.
+    pub(super) linked_pull_requests:
+        Option<Vec<super::pull_request_link_table::PullRequestLinkRow>>,
     /// The diffs of each File Change whose diffs were replaced, or of every
     /// one the Session holds where it is written whole, each written in place
     /// of what storage holds of it.
@@ -528,6 +533,7 @@ impl StoredRows {
             brokered,
             moved_from,
             issue_context,
+            pull_request_context,
             file_diffs,
         } = *session;
         let whole = unsaved.is_whole();
@@ -537,6 +543,9 @@ impl StoredRows {
         let mut session = SessionRow::from_parts(summary, snapshot.revision, brokered, moved_from)?;
         session.issue_context = issue_context
             .map(|context| encode(session_id, "issue context", context))
+            .transpose()?;
+        session.pull_request_context = pull_request_context
+            .map(|context| encode(session_id, "pull request context", context))
             .transpose()?;
         let new_prompts = unstored(&snapshot.prompts, stored.prompts);
         let new_turns = unstored(&snapshot.turns, stored.turns);
@@ -717,8 +726,15 @@ impl StoredRows {
             .collect::<Result<Vec<_>, _>>()?;
         let linked_issues = (whole || unsaved.links)
             .then(|| super::issue_tables::IssueLinkRow::of_session(&id, &snapshot.linked_issues));
+        let linked_pull_requests = (whole || unsaved.pull_request_links).then(|| {
+            super::pull_request_link_table::PullRequestLinkRow::of_session(
+                &id,
+                &snapshot.linked_pull_requests,
+            )
+        });
         Ok(Self {
             linked_issues,
+            linked_pull_requests,
             session_id,
             whole,
             session,
@@ -818,6 +834,7 @@ impl SessionRow {
                 .as_ref()
                 .map(|cache| encode(session_id, "Prompt Cache", &StoredPromptCache::from(cache)))
                 .transpose()?,
+            pull_request_context: None,
         })
     }
 
@@ -856,6 +873,18 @@ impl SessionRow {
         serde_json::from_str(stored)
             .inspect_err(|error| {
                 tracing::warn!(session = %self.id, "a Session's issue context no longer decodes: {error}");
+            })
+            .ok()
+    }
+
+    /// What the Session's Agent is owed of the pull request it was begun on;
+    /// none where that no longer decodes, which is said in the Log rather
+    /// than keeping the Session from being read.
+    pub(super) fn pull_request_context(&self) -> Option<crate::provider::PullRequestContext> {
+        let stored = self.pull_request_context.as_deref()?;
+        serde_json::from_str(stored)
+            .inspect_err(|error| {
+                tracing::warn!(session = %self.id, "a Session's pull request context no longer decodes: {error}");
             })
             .ok()
     }

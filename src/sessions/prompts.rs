@@ -632,7 +632,7 @@ impl SessionStore {
         let (updates, _) = broadcast::channel(SESSION_UPDATE_CAPACITY);
         let summary = SessionSummary {
             linked_issues,
-            linked_pull_requests: linked_pull_requests.clone(),
+            linked_pull_requests,
             checkout_state: None,
             session: snapshot.session.clone(),
             title,
@@ -696,6 +696,7 @@ impl SessionStore {
                 held_reports: Default::default(),
                 issue_context: None,
                 moved_from: None,
+                pull_request_context: None,
                 // Storage has never held it, so its first save writes it
                 // whole.
                 unsaved: crate::storage::Unsaved::created(),
@@ -709,15 +710,6 @@ impl SessionStore {
                 queued_delegations: Default::default(),
             },
         );
-        // Its links are recorded with it, behind the save that first writes
-        // it.
-        if !linked_pull_requests.is_empty()
-            && let Some(record) = state.sessions.get_mut(&session_id)
-        {
-            let save = record.take_save().ok().flatten();
-            self.storage
-                .save_pull_request_links(save, session_id, linked_pull_requests);
-        }
         state.publish_catalog_change(SessionCatalogChange::Created { session_id });
         drop(state);
         if inherited {

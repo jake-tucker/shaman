@@ -74,6 +74,16 @@ pub enum PullRequestPush {
     ReadOnly,
 }
 
+impl PullRequestPush {
+    /// The named remote a push goes to, where it goes to one.
+    pub fn remote(&self) -> Option<&String> {
+        match self {
+            Self::Remote { remote } => Some(remote),
+            Self::Url { .. } | Self::ReadOnly => None,
+        }
+    }
+}
+
 /// A pull request to check out: which, fetched from where, onto which local
 /// branch, and where pushes from that branch go.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -86,8 +96,6 @@ pub struct PullRequestCheckoutPlan {
     pub base_branch: String,
     /// The pull request's head branch, as named in its head repository.
     pub head_branch: String,
-    /// The commit its head stood at as it was resolved.
-    pub head_sha: String,
     /// Whether its head is in its base repository, so its head branch is
     /// the base repository's own.
     pub same_repository: bool,
@@ -102,12 +110,34 @@ pub struct PullRequestCheckedOut {
     pub root: PathBuf,
     /// The local branch it is on.
     pub branch: String,
-    /// The commit its head was fetched at.
-    pub head_sha: String,
     /// Whether the branch stands at it.
     pub is_on_pr_head: bool,
     /// Whether a linked Worktree that had the branch already was reused.
     pub reused_worktree: bool,
+    /// Whether what is pushed from the branch, as it is configured, goes to
+    /// the pull request's head: not from one found here that tracks another.
+    pub pushable: bool,
+}
+
+/// A pull request's head, fetched and not yet checked out.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct FetchedPullRequest {
+    /// The commit its head stands at.
+    pub head_sha: String,
+    /// Where its head stood as it was fetched or pushed here before, so
+    /// commits its author has since rewritten are known to have been its own.
+    pub published: Vec<String>,
+}
+
+/// What a Worktree stands on, read from its Repository's refs alone.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct BranchStanding {
+    /// The branch checked out, or none where `HEAD` is detached.
+    pub branch: Option<String>,
+    pub head_sha: Option<String>,
+    /// The upstream the branch tracks, as `origin/feature`.
+    pub upstream_ref: Option<String>,
+    pub is_default_branch: bool,
 }
 
 /// The pull request a local branch was checked out for: the remote naming
@@ -119,9 +149,15 @@ pub struct CheckedOutPullRequest {
     pub number: u64,
 }
 
+/// Says whether a Session works in the Worktree at a root, asked under its
+/// Repository's mutation guard.
+pub type WorkingIn<'a> = dyn Fn(&std::path::Path) -> bool + Send + Sync + 'a;
+
 /// Why a pull request was not checked out.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum PullRequestCheckoutRefusal {
+    /// A Session works in the Worktree to switch.
+    Working,
     /// The Worktree to switch has tracked changes, staged or not.
     TrackedChanges,
     /// Untracked files stand where the pull request has files of its own.
@@ -136,8 +172,12 @@ pub enum PullRequestCheckoutRefusal {
 impl std::fmt::Display for PullRequestCheckoutRefusal {
     fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
+            Self::Working => formatter.write_str(
+                "a session is working in this worktree; check the pull request out in a worktree \
+                 of its own, or wait for it to finish",
+            ),
             Self::TrackedChanges => formatter.write_str(
-                "the Worktree has uncommitted changes to tracked files; commit or stash them first",
+                "the worktree has uncommitted changes to tracked files; commit or stash them first",
             ),
             Self::UntrackedCollision(why) => write!(
                 formatter,
@@ -145,7 +185,7 @@ impl std::fmt::Display for PullRequestCheckoutRefusal {
             ),
             Self::CheckedOutInMain { root } => write!(
                 formatter,
-                "the pull request's branch is checked out in the main Worktree at {}; check it \
+                "the pull request's branch is checked out in the main worktree at {}; check it \
                  out locally there instead",
                 root.display()
             ),
@@ -154,34 +194,13 @@ impl std::fmt::Display for PullRequestCheckoutRefusal {
     }
 }
 
-/// One commit, as a log of a branch's own commits lists it.
+/// One commit, as a log of a branch's own commits lists it: what a pull
+/// request's title and description are drafted from.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct CommitSummary {
     pub sha: String,
     pub subject: String,
     pub body: String,
-}
-
-/// The local branch a pull request is checked out onto, beside the
-/// `existing` branches: its head branch's own name for a head in the base
-/// repository, which is that very branch, and for a fork's where no other
-/// branch holds it or the one that does is this pull request's already
-/// (`owned`); otherwise `pr/<number>-<head branch>`.
-pub fn pull_request_branch(
-    number: u64,
-    head_branch: &str,
-    same_repository: bool,
-    existing: &[String],
-    owned: impl Fn(&str) -> bool,
-) -> String {
-    let taken = existing
-        .iter()
-        .any(|branch| branch.eq_ignore_ascii_case(head_branch));
-    if same_repository || !taken || owned(head_branch) {
-        head_branch.to_owned()
-    } else {
-        format!("pr/{number}-{head_branch}")
-    }
 }
 
 /// `url`, a remote's URL naming the repository `from` (`owner/name`), with
@@ -227,27 +246,6 @@ pub fn remote_repository(url: &str) -> Option<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn a_fork_s_branch_takes_its_own_name_unless_another_holds_it() {
-        let existing = ["main".to_owned(), "feature".to_owned()];
-        assert_eq!(
-            pull_request_branch(7, "fix", false, &existing, |_| false),
-            "fix"
-        );
-        assert_eq!(
-            pull_request_branch(7, "main", false, &existing, |_| false),
-            "pr/7-main"
-        );
-        assert_eq!(
-            pull_request_branch(7, "Feature", false, &existing, |branch| branch == "Feature"),
-            "Feature"
-        );
-        assert_eq!(
-            pull_request_branch(7, "feature", true, &existing, |_| false),
-            "feature"
-        );
-    }
 
     #[test]
     fn a_fork_is_reached_as_its_base_is() {
