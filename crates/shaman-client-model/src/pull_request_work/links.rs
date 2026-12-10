@@ -292,6 +292,9 @@ pub struct PullRequestCard {
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct WatchReading {
     pub words: String,
+    /// The same beside what says already that it is watched: "Holding · 4m",
+    /// "Quiet · checked within the last 3m".
+    pub standing: String,
     /// Until when it is watched, where it is.
     pub until: Option<PullRequestWatchUntil>,
     /// Whether the Watch holds the Session Monitoring.
@@ -318,6 +321,7 @@ impl WatchReading {
         let Some(watch) = link.watch else {
             return Self {
                 words: "Not watched".to_owned(),
+                standing: "Not watched".to_owned(),
                 until: None,
                 holding: false,
                 changes_at: None,
@@ -325,31 +329,43 @@ impl WatchReading {
         };
         // How long it has held is counted from when it last began to, which a
         // push begins again; the Watch may be far older.
-        let (words, changes_at) = if watch.holding {
+        let (words, standing, changes_at) = if watch.holding {
             let since = watch.holding_since;
-            let words = since.map_or_else(
-                || "Watching · holding".to_owned(),
-                |since| format!("Watching · holding {}", working_minutes(since, now)),
-            );
-            (words, since.map(|since| duration_changes_at(since, now)))
+            let (words, standing) = match since.map(|since| working_minutes(since, now)) {
+                Some(held) => (
+                    format!("Watching · holding {held}"),
+                    format!("Holding · {held}"),
+                ),
+                None => ("Watching · holding".to_owned(), "Holding".to_owned()),
+            };
+            (
+                words,
+                standing,
+                since.map(|since| duration_changes_at(since, now)),
+            )
         } else {
             // The Server tells of a check that moved nothing only every few
             // minutes, so the Forge may have answered since: no later than
             // this is all that is known.
-            let words = match watch.last_checked_at {
+            let checked = match watch.last_checked_at {
                 Some(checked) => match compact_age(checked, now.0) {
-                    Age::Now => "Watching · quiet · checked just now".to_owned(),
-                    age => format!("Watching · quiet · checked within the last {age}"),
+                    Age::Now => "checked just now".to_owned(),
+                    age => format!("checked within the last {age}"),
                 },
-                None => "Watching · quiet · not checked yet".to_owned(),
+                None => "not checked yet".to_owned(),
             };
             let changes_at = watch
                 .last_checked_at
                 .map(|checked| age_changes_at(checked, now));
-            (words, changes_at)
+            (
+                format!("Watching · quiet · {checked}"),
+                format!("Quiet · {checked}"),
+                changes_at,
+            )
         };
         Self {
             words,
+            standing,
             until: Some(watch.until),
             holding: watch.holding,
             changes_at,

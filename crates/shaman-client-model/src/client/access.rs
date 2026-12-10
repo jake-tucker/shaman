@@ -354,7 +354,8 @@ const fn needed_by(id: SemanticCommandId) -> Option<PeerCapability> {
         | Id::GitPullRequest
         | Id::GitCommitPush
         | Id::GitCommitPushPullRequest
-        | Id::PullRequestCheckout => Some(PeerCapability::SessionsOperate),
+        | Id::PullRequestCheckout
+        | Id::LinkAdd => Some(PeerCapability::SessionsOperate),
         // What reads, moves about or is this machine's own. A picker choosing
         // for a Session or a Workspace is let go of, and not refused here, as
         // its Remote stops allowing the change.

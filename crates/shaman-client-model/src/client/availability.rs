@@ -484,6 +484,7 @@ impl ClientModel {
                 }
             }
             SemanticCommandId::LinksToggle
+            | SemanticCommandId::LinkAdd
             | SemanticCommandId::PullRequestWatch
             | SemanticCommandId::PullRequestUnwatch => unless(self.links_refusal()),
             SemanticCommandId::GitActionsToggle
@@ -699,6 +700,7 @@ const fn acts_on_open_session(id: SemanticCommandId) -> bool {
             | SemanticCommandId::SessionRename
             | SemanticCommandId::SessionMove
             | SemanticCommandId::LinksToggle
+            | SemanticCommandId::LinkAdd
             | SemanticCommandId::PullRequestWatch
             | SemanticCommandId::PullRequestUnwatch
             | SemanticCommandId::GitActionsToggle

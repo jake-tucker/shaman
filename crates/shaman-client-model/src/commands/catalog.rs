@@ -24,6 +24,10 @@ pub(crate) const LISTED_ORDER: &[SemanticCommandId] = &[
     SemanticCommandId::SessionDelete,
     SemanticCommandId::SessionCompact,
     SemanticCommandId::SessionContext,
+    SemanticCommandId::LinksToggle,
+    SemanticCommandId::LinkAdd,
+    SemanticCommandId::PullRequestWatch,
+    SemanticCommandId::PullRequestUnwatch,
     SemanticCommandId::QueuedPromptsOpen,
     SemanticCommandId::ApprovalOpen,
     SemanticCommandId::SubagentBrowse,
@@ -31,6 +35,13 @@ pub(crate) const LISTED_ORDER: &[SemanticCommandId] = &[
     SemanticCommandId::WorkspaceList,
     SemanticCommandId::WorkspaceBrowse,
     SemanticCommandId::WorktreeList,
+    SemanticCommandId::GitActionsToggle,
+    SemanticCommandId::GitCommitPushPullRequest,
+    SemanticCommandId::GitCommitPush,
+    SemanticCommandId::GitCommit,
+    SemanticCommandId::GitPush,
+    SemanticCommandId::GitPullRequest,
+    SemanticCommandId::PullRequestCheckout,
     // Agent
     SemanticCommandId::ModelList,
     SemanticCommandId::ModelOptionReasoningCycle,
@@ -1395,7 +1406,7 @@ pub(crate) const SEMANTIC_COMMANDS: &[SemanticCommandDescriptor] = &[
         title: "Detach pull request",
         reach: SemanticReach::Client,
         description: "Begin the next session without the pull request attached to it",
-        only: Some(ClientKind::Tui),
+        only: None,
         listed: None,
         slash: None,
         terminal: None,
@@ -1407,8 +1418,12 @@ pub(crate) const SEMANTIC_COMMANDS: &[SemanticCommandDescriptor] = &[
         title: "Links and watches",
         reach: SemanticReach::Origin,
         description: "See the pull requests and issues this session links, and watch them",
-        only: Some(ClientKind::Tui),
-        listed: None,
+        only: None,
+        listed: Some(
+            ListedCommand::in_group(CommandGroup::Session)
+                .opens_picker()
+                .search_aliases(&["linked", "pull requests"]),
+        ),
         slash: Some(SlashCommand {
             name: "links",
             aliases: &[],
@@ -1418,13 +1433,28 @@ pub(crate) const SEMANTIC_COMMANDS: &[SemanticCommandDescriptor] = &[
         window: None,
     },
     SemanticCommandDescriptor {
+        id: SemanticCommandId::LinkAdd,
+        over_issues: OverIssues::Leaves,
+        title: "Link pull request or issue",
+        reach: SemanticReach::Origin,
+        description: "Link a pull request or an issue to this session by its number or address",
+        // The terminal's list of links takes one by a key of its own.
+        only: Some(ClientKind::Desktop),
+        listed: Some(ListedCommand::in_group(CommandGroup::Session).opens_picker()),
+        slash: None,
+        terminal: None,
+        window: None,
+    },
+    SemanticCommandDescriptor {
         id: SemanticCommandId::PullRequestWatch,
         over_issues: OverIssues::Leaves,
         title: "Watch pull request",
         reach: SemanticReach::Origin,
         description: "Wake the agent as a pull request's checks finish, or once it's merged",
-        only: Some(ClientKind::Tui),
-        listed: None,
+        only: None,
+        listed: Some(
+            ListedCommand::in_group(CommandGroup::Session).search_aliases(&["watch pr", "monitor"]),
+        ),
         slash: Some(SlashCommand {
             name: "watch",
             aliases: &[],
@@ -1439,8 +1469,10 @@ pub(crate) const SEMANTIC_COMMANDS: &[SemanticCommandDescriptor] = &[
         title: "Stop watching pull request",
         reach: SemanticReach::Origin,
         description: "Leave the pull request linked, and stop waking the agent on it",
-        only: Some(ClientKind::Tui),
-        listed: None,
+        only: None,
+        listed: Some(
+            ListedCommand::in_group(CommandGroup::Session).search_aliases(&["unwatch pr"]),
+        ),
         slash: Some(SlashCommand {
             name: "unwatch",
             aliases: &[],
@@ -1455,8 +1487,8 @@ pub(crate) const SEMANTIC_COMMANDS: &[SemanticCommandDescriptor] = &[
         title: "Git actions",
         reach: SemanticReach::Origin,
         description: "Commit, push or open a pull request from this worktree",
-        only: Some(ClientKind::Tui),
-        listed: None,
+        only: None,
+        listed: Some(ListedCommand::in_group(CommandGroup::Workspace).opens_picker()),
         slash: None,
         terminal: Some(TerminalBinding::after_leader(Chord::plain('c'), "Ctrl+X C")),
         window: None,
@@ -1467,8 +1499,8 @@ pub(crate) const SEMANTIC_COMMANDS: &[SemanticCommandDescriptor] = &[
         title: "Commit",
         reach: SemanticReach::Origin,
         description: "Commit what's changed in this worktree",
-        only: Some(ClientKind::Tui),
-        listed: None,
+        only: None,
+        listed: Some(ListedCommand::in_group(CommandGroup::Workspace).opens_picker()),
         slash: Some(SlashCommand {
             name: "commit",
             aliases: &[],
@@ -1483,8 +1515,8 @@ pub(crate) const SEMANTIC_COMMANDS: &[SemanticCommandDescriptor] = &[
         title: "Push",
         reach: SemanticReach::Origin,
         description: "Push this worktree's branch",
-        only: Some(ClientKind::Tui),
-        listed: None,
+        only: None,
+        listed: Some(ListedCommand::in_group(CommandGroup::Workspace).opens_picker()),
         slash: Some(SlashCommand {
             name: "push",
             aliases: &[],
@@ -1499,8 +1531,12 @@ pub(crate) const SEMANTIC_COMMANDS: &[SemanticCommandDescriptor] = &[
         title: "Create pull request",
         reach: SemanticReach::Origin,
         description: "Open a pull request of this worktree's branch",
-        only: Some(ClientKind::Tui),
-        listed: None,
+        only: None,
+        listed: Some(
+            ListedCommand::in_group(CommandGroup::Workspace)
+                .opens_picker()
+                .search_aliases(&["create pr", "open pr"]),
+        ),
         slash: Some(SlashCommand {
             name: "pr",
             aliases: &[],
@@ -1515,8 +1551,8 @@ pub(crate) const SEMANTIC_COMMANDS: &[SemanticCommandDescriptor] = &[
         title: "Commit and push",
         reach: SemanticReach::Origin,
         description: "Commit what's changed and push it",
-        only: Some(ClientKind::Tui),
-        listed: None,
+        only: None,
+        listed: Some(ListedCommand::in_group(CommandGroup::Workspace).opens_picker()),
         slash: Some(SlashCommand {
             name: "commit-push",
             aliases: &[],
@@ -1531,8 +1567,12 @@ pub(crate) const SEMANTIC_COMMANDS: &[SemanticCommandDescriptor] = &[
         title: "Commit, push and create pull request",
         reach: SemanticReach::Origin,
         description: "Commit what's changed, push it and open a pull request",
-        only: Some(ClientKind::Tui),
-        listed: None,
+        only: None,
+        listed: Some(
+            ListedCommand::in_group(CommandGroup::Workspace)
+                .opens_picker()
+                .search_aliases(&["create pr", "open pr"]),
+        ),
         slash: Some(SlashCommand {
             name: "commit-push-pr",
             aliases: &[],
@@ -1547,8 +1587,12 @@ pub(crate) const SEMANTIC_COMMANDS: &[SemanticCommandDescriptor] = &[
         title: "Check out pull request",
         reach: SemanticReach::Origin,
         description: "Begin a session on a pull request, checked out to work on",
-        only: Some(ClientKind::Tui),
-        listed: None,
+        only: None,
+        listed: Some(
+            ListedCommand::in_group(CommandGroup::Workspace)
+                .opens_picker()
+                .search_aliases(&["checkout pr"]),
+        ),
         slash: Some(SlashCommand {
             name: "checkout-pr",
             aliases: &[],

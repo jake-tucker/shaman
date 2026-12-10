@@ -3,8 +3,8 @@
 //! Worktree it is of, and what a header and a listed Session's row say of it.
 
 use shaman_protocol::{
-    CheckoutAssociation, GitStackedAction, Outlook, PullRequestWatchUntil, SessionReference,
-    SessionSummary, SessionTimestamp,
+    CheckoutAssociation, GitStackedAction, Outlook, PullRequestWatchUntil, SessionPullRequestLink,
+    SessionReference, SessionSummary, SessionTimestamp,
     settings::{SCHEMA, keys},
 };
 
@@ -67,6 +67,11 @@ pub enum RowBadge {
     PullRequest {
         number: u64,
         look: PullRequestLook,
+        /// How its checks stand, while it is still open.
+        checks: Option<(&'static str, StatusRole)>,
+        /// Until when it is watched, where it is, and whether that holds the
+        /// Session Monitoring.
+        watch: Option<(PullRequestWatchUntil, bool)>,
     },
     /// Of a Session linking none: how many commits its branch holds that
     /// nobody else has.
@@ -538,9 +543,15 @@ impl ClientModel {
     /// of its work, where it says anything.
     pub fn row_badge(&self, origin: &Outlook, summary: &SessionSummary) -> Option<RowBadge> {
         if let Some(primary) = primary_pull_request(&summary.linked_pull_requests) {
+            let snapshot = primary.snapshot.as_ref();
+            let look = PullRequestLook::of(snapshot);
             return Some(RowBadge::PullRequest {
                 number: primary.pull_request.number,
-                look: PullRequestLook::of(primary.snapshot.as_ref()),
+                look,
+                checks: snapshot
+                    .filter(|_| matches!(look, PullRequestLook::Open | PullRequestLook::Draft))
+                    .and_then(|snapshot| checks_words(snapshot.checks_state)),
+                watch: primary.watch.map(|watch| (watch.until, watch.holding)),
             });
         }
         let checkout = summary.session.checkout.as_ref()?;
@@ -565,8 +576,20 @@ impl ClientModel {
                 primary_pull_request(&held.linked_pull_requests)?
             }
         };
+        Some(RowPullRequest::of(primary))
+    }
+}
+
+impl RowPullRequest {
+    /// The pull request the Session `summary` is of is told by, where it links
+    /// one.
+    pub fn listed(summary: &SessionSummary) -> Option<Self> {
+        primary_pull_request(&summary.linked_pull_requests).map(Self::of)
+    }
+
+    fn of(primary: &SessionPullRequestLink) -> Self {
         let snapshot = primary.snapshot.as_ref();
-        Some(RowPullRequest {
+        Self {
             number: primary.pull_request.number,
             look: PullRequestLook::of(snapshot),
             title: snapshot
@@ -575,6 +598,6 @@ impl ClientModel {
             checks: snapshot.and_then(|snapshot| checks_words(snapshot.checks_state)),
             watch: WatchReading::briefly(primary.watch.as_ref()),
             holding: primary.watch.is_some_and(|watch| watch.holding),
-        })
+        }
     }
 }

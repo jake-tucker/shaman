@@ -497,7 +497,7 @@ fn every_window_chord_matches_the_specs_table_on_every_platform() {
 #[test]
 fn every_listed_command_declares_its_group_and_matches_the_specs_table_order() {
     let expected = [
-        // Session (12)
+        // Session (16)
         (SemanticCommandId::SessionNew, CommandGroup::Session),
         (SemanticCommandId::SessionSidekick, CommandGroup::Session),
         (SemanticCommandId::SessionList, CommandGroup::Session),
@@ -507,13 +507,30 @@ fn every_listed_command_declares_its_group_and_matches_the_specs_table_order() {
         (SemanticCommandId::SessionDelete, CommandGroup::Session),
         (SemanticCommandId::SessionCompact, CommandGroup::Session),
         (SemanticCommandId::SessionContext, CommandGroup::Session),
+        (SemanticCommandId::LinksToggle, CommandGroup::Session),
+        (SemanticCommandId::LinkAdd, CommandGroup::Session),
+        (SemanticCommandId::PullRequestWatch, CommandGroup::Session),
+        (SemanticCommandId::PullRequestUnwatch, CommandGroup::Session),
         (SemanticCommandId::QueuedPromptsOpen, CommandGroup::Session),
         (SemanticCommandId::ApprovalOpen, CommandGroup::Session),
         (SemanticCommandId::SubagentBrowse, CommandGroup::Session),
-        // Workspace (3)
+        // Workspace (10)
         (SemanticCommandId::WorkspaceList, CommandGroup::Workspace),
         (SemanticCommandId::WorkspaceBrowse, CommandGroup::Workspace),
         (SemanticCommandId::WorktreeList, CommandGroup::Workspace),
+        (SemanticCommandId::GitActionsToggle, CommandGroup::Workspace),
+        (
+            SemanticCommandId::GitCommitPushPullRequest,
+            CommandGroup::Workspace,
+        ),
+        (SemanticCommandId::GitCommitPush, CommandGroup::Workspace),
+        (SemanticCommandId::GitCommit, CommandGroup::Workspace),
+        (SemanticCommandId::GitPush, CommandGroup::Workspace),
+        (SemanticCommandId::GitPullRequest, CommandGroup::Workspace),
+        (
+            SemanticCommandId::PullRequestCheckout,
+            CommandGroup::Workspace,
+        ),
         // Agent (3)
         (SemanticCommandId::ModelList, CommandGroup::Agent),
         (
@@ -652,16 +669,6 @@ fn client_only_commands_declare_their_client() {
         SemanticCommandId::ServeOpen,
         SemanticCommandId::RelayOpen,
         SemanticCommandId::ThemeList,
-        // The desktop app's surfaces for these are yet to come.
-        SemanticCommandId::LinksToggle,
-        SemanticCommandId::PullRequestWatch,
-        SemanticCommandId::PullRequestUnwatch,
-        SemanticCommandId::GitCommit,
-        SemanticCommandId::GitPush,
-        SemanticCommandId::GitPullRequest,
-        SemanticCommandId::GitCommitPush,
-        SemanticCommandId::GitCommitPushPullRequest,
-        SemanticCommandId::PullRequestCheckout,
     ]
     .into_iter()
     .collect();
@@ -704,6 +711,7 @@ fn client_only_commands_declare_their_client() {
         SemanticCommandId::CommandPaletteOpen,
         SemanticCommandId::SidebarScopeChoose,
         SemanticCommandId::ServerRestart,
+        SemanticCommandId::LinkAdd,
         SemanticCommandId::TranscriptFocus,
         SemanticCommandId::SettingsRowDetailsToggle,
         SemanticCommandId::SettingsRowKeyCopy,

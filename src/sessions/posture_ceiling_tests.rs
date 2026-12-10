@@ -861,7 +861,7 @@ async fn a_peers_subagent_read_back_by_the_next_process_is_held_to_the_ceiling_i
     ceilings.set(PEER, PostureCeiling::Contained);
     let store = store.with_peer_ceilings(Arc::new(ceilings));
 
-    store.hydrate(session_id).await.unwrap();
+    drop(store.hydrate(session_id).await.unwrap());
     assert_eq!(
         store.snapshot(session_id).unwrap().session.approval_posture,
         Some(SessionApprovalPosture {
@@ -1299,7 +1299,7 @@ async fn a_sidekick_is_held_to_its_peers_ceilings_by_the_next_process_too() {
     let ceilings = Ceilings::default();
     ceilings.set(PEER, PostureCeiling::Contained);
     let store = store.with_peer_ceilings(Arc::new(ceilings));
-    store.hydrate(session_id).await.unwrap();
+    drop(store.hydrate(session_id).await.unwrap());
 
     assert!(sidekick_sends(&store, sidekick, session_id).is_err());
     store.hydrate(sidekick).await.unwrap();

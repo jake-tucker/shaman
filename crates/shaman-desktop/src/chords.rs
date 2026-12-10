@@ -16,6 +16,7 @@ use shaman_client_model::destination::DestinationPurpose;
 use shaman_client_model::directory_browser::DirectoryBrowserProvenance;
 use shaman_client_model::entrance::{ClientEvent, ReaderAct, SemanticSessionCommand};
 use shaman_client_model::keys::KeySurface;
+use shaman_protocol::GitStackedAction;
 
 use crate::composer::{bare, keys_of};
 use crate::platform::Platform;
@@ -413,6 +414,42 @@ impl Window {
             }
             SemanticCommandId::LandingIssueDetach => {
                 self.model.landing_mut().detach_issues();
+                true
+            }
+            SemanticCommandId::LandingPullRequestDetach => {
+                self.model.landing_mut().detach_pull_request();
+                true
+            }
+            SemanticCommandId::LinksToggle => {
+                self.toggle_links(tx);
+                true
+            }
+            SemanticCommandId::LinkAdd => {
+                self.open_link_form();
+                true
+            }
+            SemanticCommandId::PullRequestWatch => self.watch_pull_request(None),
+            SemanticCommandId::PullRequestUnwatch => self.unwatch_pull_request(),
+            SemanticCommandId::GitActionsToggle
+            | SemanticCommandId::GitCommit
+            | SemanticCommandId::GitPush
+            | SemanticCommandId::GitPullRequest
+            | SemanticCommandId::GitCommitPush
+            | SemanticCommandId::GitCommitPushPullRequest => {
+                self.open_git_actions(match id {
+                    SemanticCommandId::GitCommit => Some(GitStackedAction::Commit),
+                    SemanticCommandId::GitPush => Some(GitStackedAction::Push),
+                    SemanticCommandId::GitPullRequest => Some(GitStackedAction::CreatePr),
+                    SemanticCommandId::GitCommitPush => Some(GitStackedAction::CommitPush),
+                    SemanticCommandId::GitCommitPushPullRequest => {
+                        Some(GitStackedAction::CommitPushPr)
+                    }
+                    _ => None,
+                });
+                true
+            }
+            SemanticCommandId::PullRequestCheckout => {
+                self.open_pull_request_checkout(None);
                 true
             }
             SemanticCommandId::CommandPaletteOpen => {

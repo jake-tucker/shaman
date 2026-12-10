@@ -414,18 +414,6 @@ fn query_matches_aliases_omits_headers_and_shows_the_tuis_commands_last_and_dimm
         ("serve", SemanticCommandId::ServeOpen),
         ("relay", SemanticCommandId::RelayOpen),
         ("themes", SemanticCommandId::ThemeList),
-        ("links", SemanticCommandId::LinksToggle),
-        ("watch", SemanticCommandId::PullRequestWatch),
-        ("unwatch", SemanticCommandId::PullRequestUnwatch),
-        ("commit", SemanticCommandId::GitCommit),
-        ("push", SemanticCommandId::GitPush),
-        ("pr", SemanticCommandId::GitPullRequest),
-        ("commit-push", SemanticCommandId::GitCommitPush),
-        (
-            "commit-push-pr",
-            SemanticCommandId::GitCommitPushPullRequest,
-        ),
-        ("checkout-pr", SemanticCommandId::PullRequestCheckout),
     ];
     assert_eq!(tui_queries.len(), tui_slash_commands().count());
 

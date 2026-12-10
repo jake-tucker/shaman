@@ -413,6 +413,7 @@ pub(crate) fn view(window: &Window, kit: &Kit) -> El {
                 .max_w(WIDTH)
                 .min_w(0.0)
                 .gap(10.0)
+                .children(pull_request_pill(window, kit))
                 .children(issue_pill(window, kit))
                 .child(composer::composer(window, kit))
                 // With no Session to begin, where one would begin says nothing.
@@ -473,6 +474,85 @@ fn issue_pill(window: &Window, kit: &Kit) -> Option<El> {
         );
     // As wide as what it says, at the composer's leading edge.
     Some(row().w_full().min_w(0.0).child(pill.shrink()))
+}
+
+/// Element keys of the pull request the next Session begins to work on, of what its reader is told of where it is checked
+/// out, and of what lets go of it.
+pub(crate) const PULL_REQUEST_KEY: &str = "landing-pull-request";
+pub(crate) const PULL_REQUEST_NOTE_KEY: &str = "landing-pull-request-note";
+pub(crate) const DETACH_PULL_REQUEST_KEY: &str = "landing-pull-request-detach";
+
+/// The pull request the next Session begins to work on, over the composer, with what lets go of it; and beneath it what
+/// its reader is told of the branch, where pushing or where it stands is not what they would take it for.
+fn pull_request_pill(window: &Window, kit: &Kit) -> Option<El> {
+    let pull_request = window.model.landing().pull_request()?;
+    let number = pull_request.number;
+    let ink = crate::theme::PullRequestInks::of(kit).look(pull_request.look);
+    let title = pull_request.title;
+    let pill = row()
+        .key(PULL_REQUEST_KEY)
+        .role("group")
+        .label(format!(
+            "Starting from pull request #{number}, checked out: {title}"
+        ))
+        .max_w(WIDTH)
+        .min_w(0.0)
+        .gap(7.0)
+        .pl(10.0)
+        .pr(3.0)
+        .py(3.0)
+        .center_y()
+        .radius(999.0)
+        .fill(kit.c.layer_02)
+        .border(1.0, kit.c.border_base)
+        .child(
+            icon(crate::pr::parts::look_icon(pull_request.look), 13.0)
+                .color(ink)
+                .a11y_hidden(),
+        )
+        .child(
+            text(format!("#{number} · checkout"))
+                .key("landing-pull-request-words")
+                .font(kit.ty.small_medium)
+                .color(ink),
+        )
+        .child(
+            text(title)
+                .key("landing-pull-request-title")
+                .font(kit.ty.small)
+                .color(kit.c.text_base)
+                .truncate()
+                .min_w(0.0)
+                .shrink(),
+        )
+        .child(
+            IconButton::new(kit.glyph.close)
+                .variant(IconButtonVariant::GhostMuted)
+                .control_size(ControlSize::Small)
+                .label(format!("Detach #{number}"))
+                .help("Detach pull request")
+                .on_press(|window: &mut Window, tx: &mut Tx| {
+                    let _ = window.run_command(SemanticCommandId::LandingPullRequestDetach, tx);
+                })
+                .build(kit)
+                .key(DETACH_PULL_REQUEST_KEY)
+                .preserve_focus_on_press(true),
+        );
+    Some(
+        col()
+            .w_full()
+            .min_w(0.0)
+            .gap(6.0)
+            .child(row().w_full().min_w(0.0).child(pill.shrink()))
+            .children(pull_request.note.map(|note| {
+                crate::issues::parts::said(
+                    shaman_client_model::status::StatusRole::Warning,
+                    note,
+                    kit,
+                )
+                .key(PULL_REQUEST_NOTE_KEY)
+            })),
+    )
 }
 
 /// The readings, one line beneath the composer, each led by its glyph and parted from the next by a dot.

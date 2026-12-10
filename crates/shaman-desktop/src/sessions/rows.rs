@@ -9,6 +9,10 @@
 //!   the scope ranges past one, then a duration or an age; the card says the rest.
 //!
 //! Detailed and Balanced keep the Rail, and the Standing's word in its colour. The open Session's row is filled.
+//! A row says the pull request its Session is told by beside its Checkout State, in the pull request's own ink: boxed
+//! where there are three lines, and not where there are two or one; a settled row gives its number alone. The card says
+//! the rest of it.
+//!
 //! `[unreadable]` follows a Title and is never cut: the Title is cut instead.
 
 use rune::{
@@ -19,6 +23,7 @@ use rune_kit::{Kit, Loader, Spinner};
 use shaman_client_model::checkouts_and_paths::{
     CheckoutStateForm, CheckoutStateLabel, CheckoutStateReading,
 };
+use shaman_client_model::client::{RowBadge, RowPullRequest};
 use shaman_client_model::header::INITIALISING_TITLE;
 use shaman_client_model::keys::KeySurface;
 use shaman_client_model::listing::ListedSession;
@@ -39,7 +44,8 @@ use super::{
     unreachable_reason_key, unreachable_retry_key, withheld_key,
 };
 use crate::icons;
-use crate::theme;
+use crate::pr::parts as pr;
+use crate::theme::{self, PullRequestInks};
 use crate::unreachable::{COPY_LOGIN_COMMAND, LOGIN_NEEDED, TRYING};
 use crate::window::Window;
 
@@ -84,10 +90,11 @@ pub(super) struct Drawing<'w> {
     hovered: Option<&'w SessionReference>,
     ranges_past_one: bool,
     everywhere: bool,
+    inks: PullRequestInks,
 }
 
 impl<'w> Drawing<'w> {
-    pub(super) fn of(window: &'w Window, settlement: Settlement) -> Drawing<'w> {
+    pub(super) fn of(window: &'w Window, settlement: Settlement, kit: &Kit) -> Drawing<'w> {
         let scope = window.model.sidebar().scope();
         Drawing {
             window,
@@ -101,6 +108,7 @@ impl<'w> Drawing<'w> {
             hovered: window.sidebar.resting_on.as_ref(),
             ranges_past_one: !matches!(scope, SidebarListingScope::Workspace(_)),
             everywhere: *scope == SidebarListingScope::Everywhere,
+            inks: PullRequestInks::of(kit),
         }
     }
 }
@@ -130,6 +138,8 @@ struct Said {
     moved: words::Age,
     settled: bool,
     hovered: bool,
+    /// What the row says of its Session's work on pull requests.
+    badge: Option<RowBadge>,
 }
 
 impl Said {
@@ -204,6 +214,12 @@ impl Said {
             hovered: drawing
                 .hovered
                 .is_some_and(|hovered| hovered == session.reference()),
+            badge: summary.and_then(|summary| {
+                drawing
+                    .window
+                    .model
+                    .row_badge(&session.reference().origin, summary)
+            }),
         }
     }
 
@@ -252,6 +268,112 @@ impl Said {
             RowSays::Nothing
         };
         words::row_name(self.display_title(), says)
+    }
+
+    /// What a screen reader is told of the Session's work on pull requests, in the words its marks are called by.
+    fn badge_spoken(&self) -> Option<String> {
+        match self.badge? {
+            RowBadge::PullRequest {
+                number,
+                look,
+                checks,
+                watch,
+            } => {
+                let mut said = vec![
+                    format!("Pull request #{number}"),
+                    look.word().to_lowercase(),
+                ];
+                said.extend(checks.map(|(words, _)| words.to_owned()));
+                said.extend(
+                    watch.map(|(until, holding)| pr::watch_words(until, holding).to_lowercase()),
+                );
+                Some(said.join(", "))
+            }
+            // A settled row has no room for it.
+            RowBadge::Unpushed(_) if self.settled => None,
+            RowBadge::Unpushed(commits) => Some(unpushed_words(commits)),
+        }
+    }
+}
+
+fn unpushed_words(commits: u64) -> String {
+    if commits == 1 {
+        "1 commit not pushed".to_owned()
+    } else {
+        format!("{commits} commits not pushed")
+    }
+}
+
+/// How much room a row has for its badge.
+#[derive(Clone, Copy, PartialEq)]
+enum BadgeRoom {
+    /// A box of its own, as a row of three lines has.
+    Boxed,
+    /// The same with no box, and no mark before the number.
+    Inline,
+    /// The number, its checks, and a Watch only where it holds its Session monitoring.
+    Least,
+    /// The number alone.
+    Number,
+}
+
+/// The pull request the row's Session is told by, or how many commits of its branch nobody else has.
+fn badge(said: &Said, drawing: &Drawing<'_>, room: BadgeRoom, kit: &Kit) -> Option<El> {
+    let key = format!("{}-badge", said.key);
+    match said.badge? {
+        RowBadge::PullRequest {
+            number,
+            look,
+            checks,
+            watch,
+        } => {
+            let ink = drawing.inks.look(look);
+            let mut line = row().key(key.clone()).gap(4.0).center_y();
+            if room == BadgeRoom::Boxed {
+                line = line.child(
+                    rune::icon(pr::look_icon(look), 10.5)
+                        .color(ink)
+                        .a11y_hidden(),
+                );
+            }
+            line = line.child(
+                text(format!("#{number}"))
+                    .key(format!("{key}-number"))
+                    .font(kit.ty.small_medium)
+                    .color(ink),
+            );
+            if room != BadgeRoom::Number {
+                line =
+                    line.children(checks.map(|checks| {
+                        pr::checks_mark(checks, 5.5, kit).key(format!("{key}-checks"))
+                    }));
+                line = line.children(
+                    watch
+                        .filter(|(_, holding)| *holding || room != BadgeRoom::Least)
+                        .map(|(until, holding)| {
+                            pr::watch_mark(until, holding, 12.0, kit).key(format!("{key}-watch"))
+                        }),
+                );
+            }
+            Some(if room == BadgeRoom::Boxed {
+                line.px(5.0)
+                    .radius(kit.radius.sm)
+                    .fill(ink.alpha(PullRequestInks::TINT))
+            } else {
+                line
+            })
+        }
+        RowBadge::Unpushed(commits) if matches!(room, BadgeRoom::Boxed | BadgeRoom::Inline) => {
+            Some(
+                text(format!("↑{commits}"))
+                    .key(key)
+                    .font(kit.ty.small)
+                    .color(kit.c.text_muted)
+                    .label(unpushed_words(commits))
+                    .help(unpushed_words(commits)),
+            )
+        }
+        RowBadge::Unpushed(_) => None,
     }
 }
 
@@ -398,14 +520,14 @@ fn slotted(said: &Said, kit: &Kit) -> El {
 pub(super) fn active(drawing: &Drawing<'_>, row: &ListedSession, kit: &Kit) -> El {
     let said = Said::of(drawing, row, true);
     match drawing.density {
-        SidebarRowDensity::Detailed => detailed(&said, kit),
-        SidebarRowDensity::Balanced => balanced(&said, kit),
+        SidebarRowDensity::Detailed => detailed(drawing, &said, kit),
+        SidebarRowDensity::Balanced => balanced(drawing, &said, kit),
         SidebarRowDensity::Compact => compact(drawing, &said, kit),
     }
 }
 
 /// Three lines behind the Rail: the Workspace and the right slot, the Icon and Title, the Checkout State.
-fn detailed(said: &Said, kit: &Kit) -> El {
+fn detailed(drawing: &Drawing<'_>, said: &Said, kit: &Kit) -> El {
     let first = row()
         .gap(8.0)
         .center_y()
@@ -424,13 +546,21 @@ fn detailed(said: &Said, kit: &Kit) -> El {
             .gap(2.0)
             .child(first)
             .child(second)
-            .child(checked_out(said, kit)),
+            .child(
+                row()
+                    .w_full()
+                    .min_w(0.0)
+                    .gap(7.0)
+                    .center_y()
+                    .child(checked_out(said, kit))
+                    .children(badge(said, drawing, BadgeRoom::Boxed, kit)),
+            ),
         kit,
     )
 }
 
 /// Two lines behind the Rail: the Icon and Title, then the Workspace, the Checkout State and the right slot.
-fn balanced(said: &Said, kit: &Kit) -> El {
+fn balanced(drawing: &Drawing<'_>, said: &Said, kit: &Kit) -> El {
     let top = row()
         .gap(6.0)
         .center_y()
@@ -442,7 +572,8 @@ fn balanced(said: &Said, kit: &Kit) -> El {
         .gap(8.0)
         .center_y()
         .child(placed(said, kit))
-        .children(said.checkout.is_some().then(|| checked_out(said, kit)));
+        .children(said.checkout.is_some().then(|| checked_out(said, kit)))
+        .children(badge(said, drawing, BadgeRoom::Inline, kit));
     let under = row()
         .gap(8.0)
         .center_y()
@@ -558,7 +689,9 @@ fn compact(drawing: &Drawing<'_>, said: &Said, kit: &Kit) -> El {
     } else {
         after.key(format!("{}-slot", said.key)).font(kit.ty.small)
     };
-    built = built.child(slot);
+    built = built
+        .children(badge(said, drawing, BadgeRoom::Least, kit))
+        .child(slot);
     pressed(said, built, kit)
 }
 
@@ -586,7 +719,9 @@ pub(super) fn settled(drawing: &Drawing<'_>, row_: &ListedSession, kit: &Kit) ->
                 .color(kit.c.text_faint),
         );
     }
-    built = built.child(slotted(&said, kit));
+    built = built
+        .children(badge(&said, drawing, BadgeRoom::Number, kit))
+        .child(slotted(&said, kit));
     pressed(&said, built, kit)
 }
 
@@ -849,6 +984,9 @@ pub(super) fn withheld(window: &Window, outlook: &Outlook, kit: &Kit) -> El {
 /// a secondary press. A row the Client could not read opens nothing.
 fn pressed(said: &Said, built: El, kit: &Kit) -> El {
     let mut built = built.key(said.key.clone()).label(said.spoken());
+    if let Some(badge) = said.badge_spoken() {
+        built = built.description(badge);
+    }
     if said.open {
         built = built.fill(kit.c.layer_03);
     }
@@ -1023,6 +1161,9 @@ pub(super) fn card(drawing: &Drawing<'_>, body: &[Entry<'_>], kit: &Kit) -> Opti
     if said.checkout.is_some() {
         card = card.child(checked_out(&said, kit).key("session-card-checkout"));
     }
+    if let Some(pull_request) = resting_row.readable().and_then(RowPullRequest::listed) {
+        card = card.child(pull_request_section(&pull_request, &drawing.inks, kit));
+    }
     Some(
         card.child(
             text(said.moved.last_moved())
@@ -1030,5 +1171,62 @@ pub(super) fn card(drawing: &Drawing<'_>, body: &[Entry<'_>], kit: &Kit) -> Opti
                 .font(kit.ty.small)
                 .color(c.text_faint),
         ),
+    )
+}
+
+/// The card's part on the pull request its Session is told by: how it stands, its whole title, its checks, and how it
+/// is watched.
+fn pull_request_section(pull_request: &RowPullRequest, inks: &PullRequestInks, kit: &Kit) -> El {
+    let c = &kit.c;
+    let mut head = row()
+        .w_full()
+        .gap(7.0)
+        .center_y()
+        .child(pr::look_pill(pull_request.look, inks, kit))
+        .child(
+            text(format!("#{}", pull_request.number))
+                .key("session-card-pull-request-number")
+                .font(kit.ty.small_medium)
+                .color(c.text_base)
+                .grow(1.0),
+        );
+    if let Some(checks) = pull_request.checks {
+        head = head
+            .child(pr::checks_mark(checks, 6.0, kit).a11y_hidden())
+            .child(
+                text(checks.0)
+                    .key("session-card-checks")
+                    .font(kit.ty.small)
+                    .color(c.text_base),
+            );
+    }
+    let mut section = col()
+        .key("session-card-pull-request")
+        .w_full()
+        .min_w(0.0)
+        .mt(4.0)
+        .pt(8.0)
+        .gap(5.0)
+        .border_sides([1.0, 0.0, 0.0, 0.0], c.border_muted)
+        .child(head);
+    if !pull_request.title.is_empty() {
+        section = section.child(
+            text(pull_request.title.clone())
+                .key("session-card-pull-request-title")
+                .font(kit.ty.small)
+                .color(c.text_base)
+                .wrap()
+                .min_w(0.0),
+        );
+    }
+    section.child(
+        text(pull_request.watch.clone())
+            .key("session-card-watch")
+            .font(kit.ty.small)
+            .color(if pull_request.holding {
+                c.info.fg
+            } else {
+                c.text_muted
+            }),
     )
 }
