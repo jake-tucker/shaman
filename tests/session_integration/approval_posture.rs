@@ -459,6 +459,7 @@ async fn approval_posture_pins_resets_follows_settings_and_reaches_session_and_t
             value: default.clone(),
             pinned: false,
             application: shaman::protocol::ApprovalPostureApplication::Applied,
+            clamped: false,
         }),
         "native Provider selection publishes its effective posture before the Turn"
     );
@@ -484,6 +485,7 @@ async fn approval_posture_pins_resets_follows_settings_and_reaches_session_and_t
             value: pinned.clone(),
             pinned: true,
             application: shaman::protocol::ApprovalPostureApplication::Applied,
+            clamped: false,
         }
     );
     client
@@ -509,6 +511,7 @@ async fn approval_posture_pins_resets_follows_settings_and_reaches_session_and_t
             value: pinned.clone(),
             pinned: true,
             application: shaman::protocol::ApprovalPostureApplication::Applied,
+            clamped: false,
         })
     );
 
@@ -548,6 +551,7 @@ async fn approval_posture_pins_resets_follows_settings_and_reaches_session_and_t
             value: followed.clone(),
             pinned: false,
             application: shaman::protocol::ApprovalPostureApplication::Applied,
+            clamped: false,
         }
     );
     drop(native);
@@ -572,6 +576,7 @@ async fn approval_posture_pins_resets_follows_settings_and_reaches_session_and_t
             value: followed,
             pinned: false,
             application: shaman::protocol::ApprovalPostureApplication::Applied,
+            clamped: false,
         })
     );
     restarted.shutdown().await.unwrap();
@@ -711,6 +716,7 @@ async fn a_pinned_approval_posture_survives_server_restart() {
             value: pinned,
             pinned: true,
             application: shaman::protocol::ApprovalPostureApplication::Applied,
+            clamped: false,
         })
     );
     restarted.shutdown().await.unwrap();
@@ -806,6 +812,7 @@ async fn subagent_posture_is_inherited_and_cannot_be_independently_mutated() {
             value: pinned.clone(),
             pinned: true,
             application: shaman::protocol::ApprovalPostureApplication::Applied,
+            clamped: false,
         })
     );
     let error = client
@@ -849,6 +856,7 @@ async fn subagent_posture_is_inherited_and_cannot_be_independently_mutated() {
             value: pinned,
             pinned: true,
             application: shaman::protocol::ApprovalPostureApplication::Applied,
+            clamped: false,
         }),
         "global Settings do not overwrite a native posture inherited from a pinned parent"
     );
@@ -874,6 +882,7 @@ async fn subagent_posture_is_inherited_and_cannot_be_independently_mutated() {
             value: followed,
             pinned: false,
             application: shaman::protocol::ApprovalPostureApplication::Applied,
+            clamped: false,
         }),
         "resetting the owning Session refreshes every child's inherited reading"
     );
@@ -1034,6 +1043,7 @@ async fn a_session_begun_under_an_approval_posture_pins_it_before_opening_and_su
             value: pinned.clone(),
             pinned: true,
             application: ApprovalPostureApplication::Applied,
+            clamped: false,
         }),
         "the Session holds the posture as a pinned override from its first moment"
     );
@@ -1075,6 +1085,7 @@ async fn a_session_begun_under_an_approval_posture_pins_it_before_opening_and_su
             value: pinned.clone(),
             pinned: true,
             application: ApprovalPostureApplication::Applied,
+            clamped: false,
         })
     );
     server.shutdown().await.unwrap();
@@ -1106,6 +1117,7 @@ async fn a_session_begun_under_an_approval_posture_pins_it_before_opening_and_su
             value: pinned.clone(),
             pinned: true,
             application: ApprovalPostureApplication::Applied,
+            clamped: false,
         }),
         "the override survives Server restart"
     );
@@ -1156,6 +1168,7 @@ async fn a_session_begun_under_an_approval_posture_pins_it_before_opening_and_su
             },
             pinned: false,
             application: ApprovalPostureApplication::Applied,
+            clamped: false,
         }
     );
     restarted.shutdown().await.unwrap();
@@ -1321,6 +1334,7 @@ async fn beginning_a_session_with_unknown_or_mismatched_posture_is_refused_and_m
             value: matching,
             pinned: true,
             application: ApprovalPostureApplication::Applied,
+            clamped: false,
         })
     );
     server.shutdown().await.unwrap();
@@ -1389,6 +1403,7 @@ async fn retrying_a_session_beginning_under_a_posture_answers_with_the_existing_
             value: initial_posture,
             pinned: true,
             application: ApprovalPostureApplication::Applied,
+            clamped: false,
         })
     );
     let mut native = provider.next_start().await.succeed(AgentIdentity {

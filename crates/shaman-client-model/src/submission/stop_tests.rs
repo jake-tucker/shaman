@@ -917,6 +917,8 @@ fn under_everywhere_a_remote_turned_away_from_is_judged_by_its_own_stream() {
                 ways: Vec::new(),
                 status: shaman_protocol::RemoteStatus::Available,
                 icon: None,
+                capabilities: None,
+                posture_ceiling: None,
             }],
         )
         .expect("the answer is the one awaited");

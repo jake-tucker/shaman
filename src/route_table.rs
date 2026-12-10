@@ -24,33 +24,11 @@ pub(crate) struct Served {
 }
 
 impl Served {
-    /// Whether this route answers `method` at `path`, a path as a request
-    /// spells it: each `{name}` of the route's taking one segment, a closing
-    /// `{*name}` the rest, and a `GET` route a `HEAD` too, as axum answers
-    /// one.
+    /// Whether this route answers `method` at `path`, as [`route_answers`]
+    /// says.
+    #[cfg(test)]
     pub(crate) fn answers(&self, method: &Method, path: &str) -> bool {
-        let method_matches = self.method == "ANY"
-            || self.method == method.as_str()
-            || (self.method == "GET" && *method == Method::HEAD);
-        if !method_matches {
-            return false;
-        }
-        let mut asked = path.trim_start_matches('/').split('/');
-        for segment in self.path.trim_start_matches('/').split('/') {
-            if segment.starts_with("{*") {
-                return asked.next().is_some_and(|rest| !rest.is_empty());
-            }
-            match asked.next() {
-                Some(given) if segment.starts_with('{') => {
-                    if given.is_empty() {
-                        return false;
-                    }
-                }
-                Some(given) if given == segment => {}
-                _ => return false,
-            }
-        }
-        asked.next().is_none()
+        route_answers(&self.method, self.path, method, path)
     }
 
     /// The route as the Pairing wire's schema names it: `METHOD /path`.
@@ -58,6 +36,36 @@ impl Served {
     pub(crate) fn named(&self) -> String {
         format!("{} {}", self.method, self.path)
     }
+}
+
+/// Whether the route answering `answered`, or every method where that is
+/// `ANY`, at the template `route` answers `method` at `path`, a path as a
+/// request spells it: each `{name}` of the route's taking one segment, a
+/// closing `{*name}` the rest, and a `GET` route a `HEAD` too, as axum answers
+/// one.
+pub(crate) fn route_answers(answered: &str, route: &str, method: &Method, path: &str) -> bool {
+    let method_matches = answered == "ANY"
+        || answered == method.as_str()
+        || (answered == "GET" && *method == Method::HEAD);
+    if !method_matches {
+        return false;
+    }
+    let mut asked = path.trim_start_matches('/').split('/');
+    for segment in route.trim_start_matches('/').split('/') {
+        if segment.starts_with("{*") {
+            return asked.next().is_some_and(|rest| !rest.is_empty());
+        }
+        match asked.next() {
+            Some(given) if segment.starts_with('{') => {
+                if given.is_empty() {
+                    return false;
+                }
+            }
+            Some(given) if given == segment => {}
+            _ => return false,
+        }
+    }
+    asked.next().is_none()
 }
 
 /// A [`Router`] with the list of the routes it serves.
@@ -88,6 +96,14 @@ impl<S: Clone + Send + Sync + 'static> Routes<S> {
 
     pub(crate) fn put<H: Handler<T, S>, T: 'static>(self, path: &'static str, handler: H) -> Self {
         self.on(Method::PUT, path, handler)
+    }
+
+    pub(crate) fn patch<H: Handler<T, S>, T: 'static>(
+        self,
+        path: &'static str,
+        handler: H,
+    ) -> Self {
+        self.on(Method::PATCH, path, handler)
     }
 
     pub(crate) fn delete<H: Handler<T, S>, T: 'static>(

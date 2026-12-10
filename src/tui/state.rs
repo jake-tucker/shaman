@@ -1785,7 +1785,7 @@ impl TuiState {
         }
         self.adopt_workspace_paths(outlook, &event);
         self.reconcile_questionnaire_catalog(outlook, &event);
-        // The two events that say nothing but reachability, which the model
+        // The events that say nothing but reachability, which the model
         // has taken, are answered here in full for the listings, so the local
         // Server's own recovery arm can never be reached by a Remote's loss.
         if let ManagedEvent::Recovering(_) = &event {
@@ -1795,7 +1795,12 @@ impl TuiState {
             self.session_picker.mark_origin_recovering(outlook.clone());
             return;
         }
-        if matches!(&event, ManagedEvent::RemoteRemoved) {
+        // A Remote refusing this side its Sessions answers, so what was read of
+        // it stands by no loss.
+        if matches!(
+            &event,
+            ManagedEvent::RemoteRemoved | ManagedEvent::RemoteForbidden { .. }
+        ) {
             self.sidebar
                 .end_origin_recovery(self.model.sidebar_mut(), outlook);
             self.session_picker.end_origin_recovery(outlook);
@@ -2414,7 +2419,11 @@ impl TuiState {
                 };
                 self.load_skill_catalog(request, catalog);
             }
-            ManagedEvent::Recovering(_) | ManagedEvent::RemoteRecovered => {}
+            // The local Server refuses its own Clients nothing so; a Remote's
+            // refusal is taken in `apply_origin_catalog`.
+            ManagedEvent::Recovering(_)
+            | ManagedEvent::RemoteRecovered
+            | ManagedEvent::RemoteForbidden { .. } => {}
             // The local Server is never newer than this Client, whose wire to
             // it matches exactly, so its catalog has nothing to pass over.
             ManagedEvent::ChangeSkipped => {}
@@ -9955,6 +9964,7 @@ impl Application {
                     event,
                     ManagedEvent::Recovering(_)
                         | ManagedEvent::RemoteRecovered
+                        | ManagedEvent::RemoteForbidden { .. }
                         | ManagedEvent::RemoteRemoved
                 ))
     }

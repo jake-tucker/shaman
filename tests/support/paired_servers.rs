@@ -22,7 +22,8 @@ use std::time::Duration;
 use reqwest::Method;
 use shaman::protocol::{
     IssueInviteRequest, IssuedInvite, ModelAvailability, ModelDescriptor, ModelId, Peer,
-    ProviderId, RedeemInviteRequest, Remote, RuntimeDescriptor, SettingMutation, Way,
+    PeerGrantPreset, ProviderId, RedeemInviteRequest, Remote, RuntimeDescriptor, SettingMutation,
+    Way,
 };
 
 use super::enabled_server::{PairingProtocol, RunningServer, ServerConfig, ServerTimings};
@@ -194,14 +195,16 @@ impl HostedServer {
         }
     }
 
-    /// An Invite to it, offering its route.
+    /// An Invite to it, offering its route and granting all there is to: what
+    /// a Peer is refused has tests of its own.
     pub async fn invite(&self) -> String {
         let invite: IssuedInvite = super::loopback_client()
             .post(format!("{}/v1/pairing/invites", self.descriptor().base_url))
             .bearer_auth(&self.descriptor().token)
-            .json(&IssueInviteRequest {
-                ways: vec![Way::Direct(self.route().address)],
-            })
+            .json(
+                &IssueInviteRequest::offering(vec![Way::Direct(self.route().address)])
+                    .granting(&PeerGrantPreset::Full.grant()),
+            )
             .send()
             .await
             .expect("ask for an Invite")

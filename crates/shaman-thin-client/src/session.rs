@@ -2364,12 +2364,10 @@ mod tests {
             let (fingerprint, _) = reference.split_once('/').unwrap();
             listings.downgrade().pairing_ended(fingerprint, 0);
         }
-        let revoked = SessionError {
-            code: SessionErrorCode::PairingAuthenticationFailed,
-            message: "unknown peer".to_owned(),
-            unreachable: None,
-            identity_problem: None,
-        };
+        let revoked = SessionError::new(
+            SessionErrorCode::PairingAuthenticationFailed,
+            "unknown peer",
+        );
         let transport = Arc::new(ScriptedTransport::new(vec![Ok(
             shaman_client::testing::refusal(http::StatusCode::FORBIDDEN, &revoked),
         )]));
@@ -2412,12 +2410,7 @@ mod tests {
             let (listings, _directory) = listings(&runtime);
             let (desk, reference) = listed_on("desk", "Map the workspace");
             listings.hold(desk);
-            let behind = SessionError {
-                code,
-                message: "update Shaman somewhere".to_owned(),
-                unreachable: None,
-                identity_problem: None,
-            };
+            let behind = SessionError::new(code, "update Shaman somewhere");
             let transport = Arc::new(ScriptedTransport::new(vec![
                 Ok(shaman_client::testing::refusal(
                     http::StatusCode::CONFLICT,
@@ -3273,12 +3266,7 @@ mod tests {
                 Box::pin(async {
                     Ok(shaman_client::testing::refusal(
                         http::StatusCode::NOT_FOUND,
-                        &SessionError {
-                            code: SessionErrorCode::SessionNotFound,
-                            message: "No such session".to_owned(),
-                            unreachable: None,
-                            identity_problem: None,
-                        },
+                        &SessionError::new(SessionErrorCode::SessionNotFound, "No such session"),
                     ))
                 })
             },
@@ -3302,12 +3290,10 @@ mod tests {
                     return Box::pin(async {
                         Ok(shaman_client::testing::refusal(
                             http::StatusCode::CONFLICT,
-                            &SessionError {
-                                code: SessionErrorCode::SubagentStopUnsupported,
-                                message: "This provider cannot stop one subagent alone".to_owned(),
-                                unreachable: None,
-                                identity_problem: None,
-                            },
+                            &SessionError::new(
+                                SessionErrorCode::SubagentStopUnsupported,
+                                "This provider cannot stop one subagent alone",
+                            ),
                         ))
                     });
                 }
@@ -3424,13 +3410,10 @@ mod tests {
                 if method == http::Method::POST && path.ends_with("/decision") {
                     counted.fetch_add(1, Ordering::AcqRel);
                     return Box::pin(async {
-                        Err(SessionError {
-                            code: SessionErrorCode::PairingOutcomeUnknown,
-                            message: "Remote API request was delivered, and its answer was lost"
-                                .to_owned(),
-                            unreachable: None,
-                            identity_problem: None,
-                        })
+                        Err(SessionError::new(
+                            SessionErrorCode::PairingOutcomeUnknown,
+                            "Remote API request was delivered, and its answer was lost",
+                        ))
                     });
                 }
                 if path.ends_with("/events")

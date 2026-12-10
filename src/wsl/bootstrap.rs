@@ -101,10 +101,8 @@ impl WslServiceError {
 
     pub fn into_session_error(self) -> SessionError {
         SessionError {
-            code: self.code,
-            message: self.message,
-            unreachable: None,
             identity_problem: self.identity_problem,
+            ..SessionError::new(self.code, self.message)
         }
     }
 }
@@ -2183,9 +2181,9 @@ impl WslService {
         let issued = self
             .inner
             .serving
-            .issue_invite(IssueInviteRequest {
-                ways: vec![Way::Wsl { port: win_port }],
-            })
+            .issue_invite(IssueInviteRequest::offering(vec![Way::Wsl {
+                port: win_port,
+            }]))
             .await
             .map_err(|failure| WslServiceError {
                 code: failure.code,
@@ -2226,6 +2224,8 @@ impl WslService {
             ways: vec![Way::Wsl { port: win_port }],
             status: RemoteStatus::Available,
             icon: None,
+            capabilities: None,
+            posture_ceiling: None,
         });
         Ok(remote.name)
     }

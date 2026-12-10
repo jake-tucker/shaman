@@ -136,14 +136,15 @@ fn failure_response(state: &AppState, failed: &anyhow::Error) -> Response {
         return error_response(
             StatusCode::SERVICE_UNAVAILABLE,
             SessionError {
-                code: SessionErrorCode::IdentityKeyUnavailable,
-                message: unavailable.to_string(),
-                unreachable: None,
                 identity_problem: Some(
                     state
                         .identity
                         .for_own_clients(Box::new(unavailable.problem())),
                 ),
+                ..SessionError::new(
+                    SessionErrorCode::IdentityKeyUnavailable,
+                    unavailable.to_string(),
+                )
             },
         );
     } else {
@@ -156,10 +157,8 @@ fn failure_response(state: &AppState, failed: &anyhow::Error) -> Response {
     error_response(
         status,
         SessionError {
-            code,
-            message: format!("{failed:#}"),
-            unreachable: None,
             identity_problem,
+            ..SessionError::new(code, format!("{failed:#}"))
         },
     )
 }

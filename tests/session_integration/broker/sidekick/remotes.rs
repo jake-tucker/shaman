@@ -25,8 +25,8 @@ use shaman::{
     protocol::{
         CheckoutAssociation, CheckoutBranchOutcome, CheckoutRecovery, CheckoutRemovalInspection,
         CheckoutRemovalTarget, CheckoutSummary, IssueInviteRequest, IssuedInvite, PROTOCOL_FLOOR,
-        PROTOCOL_VERSION, PreparationId, PreparedCheckout, RedeemInviteRequest, Remote, Repository,
-        ResolvedWorkspace, Way,
+        PROTOCOL_VERSION, PeerGrantPreset, PreparationId, PreparedCheckout, RedeemInviteRequest,
+        Remote, Repository, ResolvedWorkspace, Way,
     },
     provider::{ProviderActivityId, ProviderCommandStatus},
     server::PairingProtocol,
@@ -38,6 +38,12 @@ use super::*;
 use crate::support::observed_tcp_proxy::ObservedTcpProxy;
 
 mod acts;
+
+/// An Invite offering `ways` to a Server whose Sidekicks may act here, as one
+/// grants only where its user says so.
+fn letting_agents_act(ways: Vec<Way>) -> IssueInviteRequest {
+    IssueInviteRequest::offering(ways).granting(&PeerGrantPreset::Full.grant())
+}
 mod clones;
 mod kept_apart;
 mod moves;
@@ -237,9 +243,7 @@ impl Serving {
         let invite: IssuedInvite = posted(
             &self.descriptor(),
             "/v1/pairing/invites",
-            &IssueInviteRequest {
-                ways: vec![Way::Direct(self.route.address)],
-            },
+            &letting_agents_act(vec![Way::Direct(self.route.address)]),
         )
         .await;
         invite.invite.0
@@ -889,9 +893,7 @@ async fn paired_through_relay(channel: &str, timings: ServerTimings) -> (Paired,
     let invite: IssuedInvite = posted(
         &remote.descriptor(),
         "/v1/pairing/invites",
-        &IssueInviteRequest {
-            ways: vec![Way::Relay(relay.address())],
-        },
+        &letting_agents_act(vec![Way::Relay(relay.address())]),
     )
     .await;
     let redeemed: Remote = posted(

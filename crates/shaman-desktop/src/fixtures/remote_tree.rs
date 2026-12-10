@@ -293,6 +293,7 @@ pub(crate) fn r_snapshot(tree: &Tree, now: SessionTimestamp) -> SessionSnapshot 
         value: r_posture(),
         pinned: false,
         application: shaman_protocol::ApprovalPostureApplication::Applied,
+        clamped: false,
     });
     snapshot
 }

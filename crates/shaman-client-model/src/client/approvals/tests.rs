@@ -460,6 +460,8 @@ fn remote_entry(name: &str, fingerprint: &str) -> Remote {
         ways: Vec::new(),
         status: RemoteStatus::Available,
         icon: None,
+        capabilities: None,
+        posture_ceiling: None,
     }
 }
 

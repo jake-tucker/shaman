@@ -1672,10 +1672,11 @@ mod redemption_refusal_tests {
     fn a_redemption_refused_for_want_of_a_login_names_the_relay_by_its_typed_reason_alone() {
         let refused = |code, unreachable| {
             anyhow::Error::new(SessionError {
-                code,
-                message: format!("this server holds no login at the relay at {RELAY}"),
                 unreachable,
-                identity_problem: None,
+                ..SessionError::new(
+                    code,
+                    format!("this server holds no login at the relay at {RELAY}"),
+                )
             })
         };
         assert_eq!(
@@ -1772,12 +1773,10 @@ mod relay_notice_tests {
     #[test]
     fn only_a_relay_gone_ends_the_telling_without_the_server_hearing() {
         let refused = |code| {
-            Err::<bool, _>(anyhow::Error::new(SessionError {
+            Err::<bool, _>(anyhow::Error::new(SessionError::new(
                 code,
-                message: "the server's own words".to_owned(),
-                unreachable: None,
-                identity_problem: None,
-            }))
+                "the server's own words",
+            )))
         };
         assert_eq!(
             Told::of(&refused(SessionErrorCode::RelayNotFound)),

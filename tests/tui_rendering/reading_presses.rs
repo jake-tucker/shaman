@@ -369,6 +369,8 @@ fn a_listing_of_the_remotes_says_which_icon_each_is_drawn_beside() {
                 ways: Vec::new(),
                 status: shaman::protocol::RemoteStatus::Available,
                 icon: Some("md-bug".to_owned()),
+                capabilities: None,
+                posture_ceiling: None,
             },
         ])))
         .expect("learn the remotes");

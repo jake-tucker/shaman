@@ -1,15 +1,14 @@
 //! What this Server holds for a Peer whose Pairing ends — revoked by this
-//! Server's user, or withdrawn by the Peer — let go of (ADR-0095): every
+//! Server's user, or withdrawn by the Peer — or that may have Agents act here
+//! no longer (ADR-0106), let go of (ADR-0095): every
 //! remote brokered Subagent the Peer owned here is stopped and deleted with
 //! its tree, so none is left working, or lying on this Server's disk, with
 //! no Peer to follow, delegate to or delete it.
 //!
-//! Each Pairing ending is told as it ends, and the Subagents of that Peer
+//! Each such Peer is told of as that comes, and its Subagents
 //! deleted then. Nothing that tells it is relied on alone: as the Server
 //! starts, as a telling is missed, and a while after a deletion fails, every
-//! Subagent whose Peer this Server no longer serves is deleted.
-
-use std::collections::HashSet;
+//! Subagent whose Peer may own none here is deleted.
 
 use tokio::sync::broadcast;
 
@@ -51,16 +50,23 @@ pub(in crate::server) async fn forget_gone_peers(
     }
 }
 
-/// Deletes every remote brokered Subagent owned by a Peer this Server no
-/// longer serves, answering whether each was.
+/// Deletes every remote brokered Subagent owned by a Peer that may own none
+/// here, answering whether each was: one this Server no longer serves, or
+/// whose Agents may no longer act here.
 async fn forget_unserved_peers(state: &AppState) -> bool {
-    let served = state
-        .serving
-        .list_peers()
-        .into_iter()
-        .map(|peer| peer.fingerprint)
-        .collect::<HashSet<_>>();
+    let served = state.serving.peers_with_agents();
     forget(state, |owner| !served.contains(owner)).await
+}
+
+/// Deletes every remote brokered Subagent the Peer `peer` owns here, where it
+/// may own none, answering whether it may not: what a spawn under way as that
+/// came may have made after the rest were let go of.
+pub(super) async fn forget_if_unserved(state: &AppState, peer: &str) -> bool {
+    let unserved = !state.serving.peers_with_agents().contains(peer);
+    if unserved {
+        forget(state, |owner| owner == peer).await;
+    }
+    unserved
 }
 
 /// Deletes every remote brokered Subagent owned by a Peer `gone` says has

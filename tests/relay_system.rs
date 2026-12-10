@@ -280,9 +280,9 @@ async fn reach_the_relays(proxy: std::net::TcpListener, trust: TrustedCertificat
     ));
     let serving_key = URL_SAFE_NO_PAD.encode(identity.subject_public_key_info());
     let issued = client
-        .issue_invite(IssueInviteRequest {
-            ways: vec![Way::Relay(address.clone())],
-        })
+        .issue_invite(IssueInviteRequest::offering(vec![Way::Relay(
+            address.clone(),
+        )]))
         .await
         .unwrap();
     let live = issued.short_code.expect("the Invite offers a Relay").code;

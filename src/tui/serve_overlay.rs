@@ -984,7 +984,7 @@ impl ServeOverlay {
         let choice = std::mem::take(choice);
         let request = self.issue();
         self.state = ServeOverlayState::Issuing { request, choice };
-        Some((request, IssueInviteRequest { ways: chosen }))
+        Some((request, IssueInviteRequest::offering(chosen)))
     }
 
     /// Shows the Invite the Server issued for the request awaited.

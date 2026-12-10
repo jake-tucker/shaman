@@ -1978,6 +1978,8 @@ impl Listings {
                 ways: Vec::new(),
                 status: shaman_protocol::RemoteStatus::Available,
                 icon: None,
+                capabilities: None,
+                posture_ceiling: None,
             },
             public_key: answered.fingerprint.as_bytes().to_vec(),
             answered: Vec::new(),
@@ -2535,6 +2537,9 @@ async fn follow_catalog(
                     };
                     None
                 }
+                // The Remote answers, and does not let this phone read its
+                // Sessions: the stream stays, asking nothing until it does.
+                SessionCatalogEvent::RemoteForbidden { .. } => None,
                 // The phone holds the Remote no longer, so the stream ends
                 // and is not opened again: its Pairing has ended here.
                 SessionCatalogEvent::RemoteRemoved => None,

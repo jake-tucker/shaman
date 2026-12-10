@@ -749,6 +749,8 @@ fn everything_else_stays_live_while_a_relay_needs_a_login_or_is_unreachable() {
                 ways: vec![shaman::protocol::Way::Relay(COMPANY.to_owned())],
                 status: shaman::protocol::RemoteStatus::Available,
                 icon: None,
+                capabilities: None,
+                posture_ceiling: None,
             },
         ]))
         .expect("list the paired remotes");

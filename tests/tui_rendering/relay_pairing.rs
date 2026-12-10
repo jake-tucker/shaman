@@ -351,9 +351,7 @@ fn serve_offers_each_relay_served_through_and_logged_in_at_and_the_invite_carrie
     let (request, issuance) = issuance(press(&mut application, KeyCode::Enter));
     assert_eq!(
         issuance,
-        IssueInviteRequest {
-            ways: vec![Way::Relay(COMPANY.to_owned())],
-        }
+        IssueInviteRequest::offering(vec![Way::Relay(COMPANY.to_owned())])
     );
     application
         .handle_event(ApplicationEvent::InviteIssued {
@@ -3741,6 +3739,8 @@ fn redeemed(application: &mut Application, request: ConnectRequest) {
                 ways: vec![Way::Relay(COMPANY.to_owned())],
                 status: RemoteStatus::Available,
                 icon: None,
+                capabilities: None,
+                posture_ceiling: None,
             },
         })
         .expect("take the remote redeemed");

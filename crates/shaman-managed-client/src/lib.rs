@@ -760,6 +760,14 @@ impl ManagedClient {
             .await
     }
 
+    pub async fn update_peer(
+        &self,
+        peer_id: &str,
+        request: &crate::protocol::UpdatePeerRequest,
+    ) -> Result<Peer> {
+        self.administration().update_peer(peer_id, request).await
+    }
+
     pub async fn remove_peer(&self, peer_id: &str) -> Result<()> {
         self.administration().remove_peer(peer_id).await
     }

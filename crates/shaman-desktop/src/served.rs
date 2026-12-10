@@ -276,9 +276,9 @@ impl TestServer {
         use shaman::protocol::{IssueInviteRequest, RedeemInviteRequest, Way};
         let invite = serving
             .user
-            .issue_invite(IssueInviteRequest {
-                ways: vec![Way::Direct(serving_address)],
-            })
+            .issue_invite(IssueInviteRequest::offering(vec![Way::Direct(
+                serving_address,
+            )]))
             .await
             .expect("issue Invite from serving Server");
         self.user

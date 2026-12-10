@@ -10,8 +10,8 @@ use tokio::sync::watch;
 
 use crate::{
     protocol::{
-        ExecutionDirectory, ModelAvailability, Session, SessionError, SessionId, SessionRevision,
-        SessionSnapshot, SessionStatus, Workspace,
+        ExecutionDirectory, ModelAvailability, PeerCapability, Session, SessionError, SessionId,
+        SessionRevision, SessionSnapshot, SessionStatus, Workspace,
     },
     transport::{self, Transport, TransportResponse, TryNow},
 };
@@ -53,11 +53,13 @@ pub fn open_stream_of(events: &[(&str, Option<u64>, String)]) -> TransportRespon
 
 /// A transport answering each request with the next of its scripted answers,
 /// and failing to reach the Server once they run out. It says to try now
-/// whenever its test does.
+/// whenever its test does, and to have allowed again what it refused likewise.
 pub struct ScriptedTransport {
     answers: Mutex<VecDeque<Result<TransportResponse, SessionError>>>,
     asked: Mutex<Vec<String>>,
     try_now: watch::Sender<()>,
+    allowed: watch::Sender<()>,
+    waited_for: Mutex<Vec<Option<PeerCapability>>>,
 }
 
 impl ScriptedTransport {
@@ -66,7 +68,19 @@ impl ScriptedTransport {
             answers: Mutex::new(answers.into()),
             asked: Mutex::new(Vec::new()),
             try_now: watch::Sender::new(()),
+            allowed: watch::Sender::new(()),
+            waited_for: Mutex::new(Vec::new()),
         }
+    }
+
+    /// Says to every reader it refused that what it refused is allowed now.
+    pub fn say_allowed(&self) {
+        self.allowed.send_replace(());
+    }
+
+    /// What each reader that waited to be allowed again waited for.
+    pub fn waited_for(&self) -> Vec<Option<PeerCapability>> {
+        self.waited_for.lock().expect("the script lock").clone()
     }
 
     /// Says to every reader of it to try now.
@@ -96,6 +110,15 @@ impl Transport for ScriptedTransport {
 
     fn try_now(&self) -> TryNow {
         TryNow::watching(self.try_now.subscribe())
+    }
+
+    async fn allowed_again(&self, wanted: Option<PeerCapability>) {
+        let mut allowed = self.allowed.subscribe();
+        self.waited_for
+            .lock()
+            .expect("the script lock")
+            .push(wanted);
+        let _ = allowed.changed().await;
     }
 
     fn attached(self: std::sync::Arc<Self>) -> std::sync::Arc<dyn Transport> {
@@ -135,6 +158,10 @@ impl Transport for Answering {
         TryNow::never()
     }
 
+    async fn allowed_again(&self, _wanted: Option<PeerCapability>) {
+        std::future::pending().await
+    }
+
     fn attached(self: std::sync::Arc<Self>) -> std::sync::Arc<dyn Transport> {
         self
     }
@@ -165,12 +192,10 @@ pub fn refusal(status: http::StatusCode, error: &SessionError) -> TransportRespo
 
 /// The failure a transport answers when it cannot reach its Server.
 pub fn unreachable() -> SessionError {
-    SessionError {
-        code: crate::protocol::SessionErrorCode::ServerUnreachable,
-        message: "nothing answered".to_owned(),
-        unreachable: None,
-        identity_problem: None,
-    }
+    SessionError::new(
+        crate::protocol::SessionErrorCode::ServerUnreachable,
+        "nothing answered",
+    )
 }
 
 /// The snapshot of an idle Session `session_id` with nothing in it yet, at

@@ -742,6 +742,7 @@ fn worktree_model_reasoning_and_posture_availability_cases() {
         },
         pinned: false,
         application: shaman_protocol::ApprovalPostureApplication::Applied,
+        clamped: false,
     });
     assert_eq!(
         open_on(&with_posture)

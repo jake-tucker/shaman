@@ -69,12 +69,10 @@ fn catalog_since() -> Value {
 
 #[test]
 fn a_command_sent_back_unread_is_refused_in_words_naming_the_side_to_update() {
-    let refusal = serde_json::to_value(SessionError {
-        code: SessionErrorCode::ClientTooOld,
-        message: CLIENT_TOO_OLD_FOR_THIS_POSTURE.to_owned(),
-        unreachable: None,
-        identity_problem: None,
-    })
+    let refusal = serde_json::to_value(SessionError::new(
+        SessionErrorCode::ClientTooOld,
+        CLIENT_TOO_OLD_FOR_THIS_POSTURE.to_owned(),
+    ))
     .unwrap();
     let read: SessionError = serde_json::from_value(refusal).expect("the refusal reads");
     assert_eq!(read.code, SessionErrorCode::ClientTooOld);

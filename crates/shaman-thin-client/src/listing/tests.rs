@@ -1489,12 +1489,10 @@ fn fable() -> shaman_protocol::AgentSelection {
 
 /// A Server's refusal, in its own words.
 fn refusal(message: &str) -> anyhow::Error {
-    anyhow::Error::new(SessionError {
-        code: SessionErrorCode::InvalidWorkspace,
-        message: message.to_owned(),
-        unreachable: None,
-        identity_problem: None,
-    })
+    anyhow::Error::new(SessionError::new(
+        SessionErrorCode::InvalidWorkspace,
+        message.to_owned(),
+    ))
 }
 
 #[tokio::test]
@@ -1697,12 +1695,10 @@ fn an_act_a_server_refuses_as_from_an_app_too_old_for_it_is_refused_in_the_serve
     let desk = remote("desk", vec![session("Mine", "shaman", 1, NOW.0)]);
     let reference = reference(&desk.fingerprint, desk.sessions.as_ref().unwrap()[0].id());
     let message = "Update Shaman on this client to change this provider's approval posture.";
-    let body = serde_json::to_vec(&SessionError {
-        code: SessionErrorCode::ClientTooOld,
-        message: message.to_owned(),
-        unreachable: None,
-        identity_problem: None,
-    })
+    let body = serde_json::to_vec(&SessionError::new(
+        SessionErrorCode::ClientTooOld,
+        message.to_owned(),
+    ))
     .unwrap();
     let mut refused = http::Response::new(shaman_client::full_body(body));
     *refused.status_mut() = http::StatusCode::BAD_REQUEST;
@@ -1823,6 +1819,8 @@ fn a_pairing_ended_is_ended_for_its_own_generation_alone() {
                         ways: Vec::new(),
                         status: shaman_protocol::RemoteStatus::Available,
                         icon: None,
+                        capabilities: None,
+                        posture_ceiling: None,
                     },
                     public_key: b"desk-key".to_vec(),
                     answered: Vec::new(),

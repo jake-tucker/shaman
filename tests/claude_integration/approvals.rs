@@ -1914,6 +1914,7 @@ async fn beginning_a_claude_session_under_a_posture_launches_with_it_and_survive
             value: pinned.clone(),
             pinned: true,
             application: ApprovalPostureApplication::Applied,
+            clamped: false,
         })
     );
     let session_id = created.session.id;
@@ -1954,6 +1955,7 @@ async fn beginning_a_claude_session_under_a_posture_launches_with_it_and_survive
             value: pinned,
             pinned: true,
             application: ApprovalPostureApplication::Applied,
+            clamped: false,
         })
     );
     client
@@ -1992,6 +1994,7 @@ async fn beginning_a_claude_session_under_a_posture_launches_with_it_and_survive
             },
             pinned: false,
             application: ApprovalPostureApplication::Applied,
+            clamped: false,
         }
     );
     restarted.shutdown().await.unwrap();

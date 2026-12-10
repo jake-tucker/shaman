@@ -86,8 +86,9 @@ use crate::{
     protocol::{
         ACT_HEADER, AUTHOR_HEADER, ActId, Author, DeliveredInvite, FetchShortInviteRequest,
         INVITE_OPENING, InvitePreview, InviteStanding, InviteState, IssueInviteRequest,
-        IssuedInvite, IssuedShortCode, ListenerState, Peer, ServingSettings, SessionErrorCode,
-        ShortCodeStanding, Way,
+        IssuedInvite, IssuedShortCode, ListenerState, Peer, PeerCapability, PeerGrant,
+        PeerGrantPreset, PostureCeiling, ServingSettings, SessionError, SessionErrorCode,
+        ShortCodeStanding, UpdatePeerRequest, Way,
     },
 };
 
@@ -106,12 +107,14 @@ mod identity_store;
 #[cfg(any(windows, target_os = "linux", test))]
 mod p256_der;
 mod pair_back;
+mod peer_access;
 #[cfg(test)]
 mod session_resumption;
 mod short_invite;
 pub(crate) mod wsl;
 
 use pair_back::{OFFER_PATH, PairBack, StoredHeldOffer, take_offer_word};
+use peer_access::{PeerAccess, PeerRouteClass, lacking, peer_route_class, takes_an_author};
 use short_invite::{Attempt, Dead, Opening, Parties, RefusedAtOnce, ShortCodes};
 pub(crate) use wsl::{WslListenerState, WslPortScope, WslServingState};
 
@@ -238,8 +241,9 @@ pub(crate) struct ServingController {
     /// reported to Peers on health probes when non-empty.
     description: Arc<StdMutex<String>>,
     /// Tells the fingerprint of each Peer whose Pairing ended here — revoked
-    /// by this Server's user, or withdrawn by the Peer — so what this Server
-    /// holds for it is let go (ADR-0095).
+    /// by this Server's user, or withdrawn by the Peer — or that may have
+    /// Agents act here no longer, so what this Server holds for it is let go
+    /// (ADR-0095).
     gone_peers: broadcast::Sender<String>,
 }
 
@@ -258,14 +262,41 @@ struct PeerRecords {
 }
 
 impl PeerRecords {
-    /// The Peer enrolled with `public_key`, by its key fingerprint and the
-    /// name it is known by, where one is: the one way a key is judged one of
-    /// the Peers', compared in constant time.
-    fn enrolled(&self, public_key: &[u8]) -> Option<(String, String)> {
+    /// The Peer enrolled with `public_key`, by its key fingerprint, the name
+    /// it is known by and what it may do, where one is: the one way a key is
+    /// judged one of the Peers', compared in constant time.
+    fn enrolled(&self, public_key: &[u8]) -> Option<ForwardedPeer> {
+        self.find(public_key, |peer| ForwardedPeer {
+            fingerprint: peer.id.clone(),
+            name: peer.name(),
+            grant: peer.grant(),
+        })
+    }
+
+    fn find<T>(&self, public_key: &[u8], read: impl FnOnce(&StoredPeer) -> T) -> Option<T> {
         self.read()
             .iter()
             .find(|peer| bool::from(peer.public_key.as_slice().ct_eq(public_key)))
-            .map(|peer| (peer.id.clone(), peer.name()))
+            .map(read)
+    }
+
+    /// What resolves once the Peer enrolled with `public_key` no longer holds
+    /// `capability`, or is enrolled no longer.
+    fn disallowed(
+        &self,
+        public_key: Vec<u8>,
+        capability: PeerCapability,
+    ) -> impl Future<Output = ()> + Send + 'static {
+        let peers = self.clone();
+        // Listening from before it is first judged, so no change is missed.
+        let mut changes = self.changes.subscribe();
+        async move {
+            while peers.find(&public_key, |peer| peer.grant().allows(capability)) == Some(true) {
+                if changes.changed().await.is_err() {
+                    std::future::pending::<()>().await;
+                }
+            }
+        }
     }
 
     fn read(&self) -> std::sync::RwLockReadGuard<'_, Vec<StoredPeer>> {
@@ -608,6 +639,8 @@ struct IssuedToken {
     /// back: shown nowhere, so it stands outside superseding altogether
     /// (ADR-0066).
     bound_to: Option<Vec<u8>>,
+    /// What whoever redeems it may do here.
+    grant: PeerGrant,
 }
 
 impl IssuedToken {
@@ -656,9 +689,79 @@ struct StoredPeer {
     /// `Offer to pair back` automatically includes `Way::Wsl` for it.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     arrived_via_wsl: bool,
+    /// The Capabilities it holds here, named one by one and never as all there
+    /// are, so one added later is held by no Peer until it is given. A Peer
+    /// enrolled before there were any held everything, so it holds the ones
+    /// there were then.
+    #[serde(default = "capabilities_before_grants")]
+    capabilities: Vec<PeerCapability>,
+    /// How far its work here may run on its own.
+    #[serde(default = "ceiling_before_grants")]
+    posture_ceiling: PostureCeiling,
+    /// How many times its Grant was edited since this Server started, so it is
+    /// told each time, however soon after another that leaves it as it was.
+    #[serde(skip)]
+    grant_edits: u64,
+}
+
+/// What a Peer enrolled before Grants holds: written out, as what
+/// [`PeerGrantPreset::Full`](crate::protocol::PeerGrantPreset::Full) gives may
+/// grow.
+fn capabilities_before_grants() -> Vec<PeerCapability> {
+    vec![
+        PeerCapability::SessionsRead,
+        PeerCapability::SessionsOperate,
+        PeerCapability::FilesystemRead,
+        PeerCapability::UsageRead,
+        PeerCapability::AgentsRemote,
+    ]
+}
+
+fn ceiling_before_grants() -> PostureCeiling {
+    PostureCeiling::Unrestricted
+}
+
+/// The Peers' records in `file`, each enrolled before Grants given its own,
+/// stored there and then rather than whenever they next change.
+fn read_peers(file: &std::path::Path) -> Result<Vec<StoredPeer>> {
+    let peers: Vec<StoredPeer> = read_records(file)?;
+    let before_grants = read_records::<Vec<serde_json::Value>>(file)?
+        .iter()
+        .any(|peer| peer.get("capabilities").is_none() || peer.get("posture_ceiling").is_none());
+    if before_grants {
+        write_private_json(file, &peers)?;
+    }
+    Ok(peers)
 }
 
 impl StoredPeer {
+    /// What it may do here.
+    fn grant(&self) -> PeerGrant {
+        PeerGrant::new(self.capabilities.iter().copied(), self.posture_ceiling)
+    }
+
+    /// Has it hold `grant` from now on.
+    fn hold(&mut self, grant: &PeerGrant) {
+        if self.grant() != *grant {
+            self.grant_edits += 1;
+        }
+        self.capabilities = grant.capabilities().to_vec();
+        self.posture_ceiling = grant.posture_ceiling();
+    }
+
+    /// The Peer as this Server's own Clients are told of it, `behind` as it
+    /// was last found.
+    fn listed(&self, behind: bool) -> Peer {
+        Peer {
+            id: self.id.clone(),
+            fingerprint: self.id.clone(),
+            name: self.name(),
+            behind,
+            capabilities: Some(self.grant().capabilities().to_vec()),
+            posture_ceiling: Some(self.posture_ceiling),
+        }
+    }
+
     /// The name the Peer is known by here: the one it was given at
     /// enrollment (see [`peer_name`]), or one of its fingerprint where it was
     /// given none.
@@ -871,7 +974,7 @@ impl ServingController {
     ) -> Result<Self> {
         let redeemer = redeemer(Arc::new(identity.clone()))?;
         let data_dir = redeemer.data_dir().to_path_buf();
-        let mut peers: Vec<StoredPeer> = read_records(&data_dir.join(PEERS_FILE))?;
+        let mut peers = read_peers(&data_dir.join(PEERS_FILE))?;
         pair_back::take_back_redemptions_caught_midway(&data_dir, &mut peers, &redeemer)?;
         let mut revocations = peers
             .iter()
@@ -1232,6 +1335,11 @@ impl ServingController {
         &self,
         request: IssueInviteRequest,
     ) -> std::result::Result<IssuedInvite, PairingFailure> {
+        let grant = granted(
+            PeerGrantPreset::Operate.grant(),
+            request.capabilities.as_deref(),
+            request.posture_ceiling,
+        )?;
         {
             let mut active = self.active.lock().await;
             if active.is_none() {
@@ -1289,6 +1397,7 @@ impl ServingController {
                 expires_at,
                 state: TokenState::Outstanding,
                 bound_to: None,
+                grant,
             });
             (short_code, invites.issuing(expires_at))
         };
@@ -1498,12 +1607,7 @@ impl ServingController {
         self.peers
             .read()
             .iter()
-            .map(|peer| Peer {
-                id: peer.id.clone(),
-                fingerprint: peer.id.clone(),
-                name: peer.name(),
-                behind: self.peers.is_behind(&peer.id),
-            })
+            .map(|peer| peer.listed(self.peers.is_behind(&peer.id)))
             .collect()
     }
 
@@ -1533,8 +1637,66 @@ impl ServingController {
         Ok(())
     }
 
-    /// Hears the fingerprint of each Peer whose Pairing ends here from now
-    /// on, revoked or withdrawn.
+    /// Changes what the Peer `id` may do here as `request` says, whole or not
+    /// at all, its Pairing standing: answering the Peer as it then is. It
+    /// holds at once — what the Peer follows that it may no longer ask ends,
+    /// the remote brokered Subagents it owns here go with
+    /// [`PeerCapability::AgentsRemote`] (ADR-0095) — and the Peer is told.
+    pub(crate) fn update_peer(
+        &self,
+        id: &str,
+        request: &UpdatePeerRequest,
+    ) -> std::result::Result<Peer, PairingFailure> {
+        if request.capabilities.is_none() && request.posture_ceiling.is_none() {
+            return Err(PairingFailure::new(
+                SessionErrorCode::InvalidCommand,
+                "Name the capabilities or the posture ceiling to change",
+            ));
+        }
+        let (before, after, peer) = self.change_peers(|peers| {
+            let Some(peer) = peers.iter_mut().find(|peer| peer.id == id) else {
+                return Err(PairingFailure::new(
+                    SessionErrorCode::PeerNotFound,
+                    "Peer not found",
+                ));
+            };
+            let before = peer.grant();
+            let after = granted(
+                before.clone(),
+                request.capabilities.as_deref(),
+                request.posture_ceiling,
+            )?;
+            peer.hold(&after);
+            Ok((before, after, peer.listed(self.peers.is_behind(id))))
+        })?;
+        self.grant_replaced(id, &before, &after);
+        Ok(peer)
+    }
+
+    /// Takes that the Peer `id`, holding `before`, holds `after` now: where it
+    /// may have Agents act here no longer, what its Agents own here goes as it
+    /// does when its Pairing ends (ADR-0095).
+    fn grant_replaced(&self, id: &str, before: &PeerGrant, after: &PeerGrant) {
+        let agents = PeerCapability::AgentsRemote;
+        if before.allows(agents) && !after.allows(agents) {
+            let _ = self.gone_peers.send(id.to_owned());
+        }
+    }
+
+    /// The fingerprints of the Peers that may have Agents act here, whose
+    /// remote brokered Subagents this Server holds.
+    pub(crate) fn peers_with_agents(&self) -> HashSet<String> {
+        self.peers
+            .read()
+            .iter()
+            .filter(|peer| peer.grant().allows(PeerCapability::AgentsRemote))
+            .map(|peer| peer.id.clone())
+            .collect()
+    }
+
+    /// Hears the fingerprint of each Peer whose remote brokered Subagents are
+    /// to go from now on: its Pairing ended here, revoked or withdrawn, or it
+    /// may have Agents act here no longer.
     pub(crate) fn gone_peers(&self) -> broadcast::Receiver<String> {
         self.gone_peers.subscribe()
     }
@@ -2001,7 +2163,7 @@ impl ServingController {
     }
 
     /// The Peer enrolled with `public_key`, as [`PeerRecords::enrolled`] says.
-    fn enrolled_peer(&self, public_key: &[u8]) -> Option<(String, String)> {
+    fn enrolled_peer(&self, public_key: &[u8]) -> Option<ForwardedPeer> {
         self.peers.enrolled(public_key)
     }
 
@@ -2098,7 +2260,7 @@ impl ServingController {
         request: EnrollmentRequest,
         public_key: Vec<u8>,
         arrived_via_wsl: bool,
-    ) -> std::result::Result<(), PairingFailure> {
+    ) -> std::result::Result<PeerGrant, PairingFailure> {
         if !self.protocol.speaks_with(request.protocol_version) {
             return Err(Behind::Peer.pairing_refused());
         }
@@ -2147,11 +2309,12 @@ impl ServingController {
         }
 
         if matches!(request.phase, EnrollmentPhase::Prepare) {
-            return Ok(());
+            return Ok(issued.grant.clone());
         }
 
+        let grant = issued.grant.clone();
         let id = fingerprint(&public_key);
-        let paired = self.change_peers(|peers| {
+        let (paired, held_before) = self.change_peers(|peers| {
             let others = peers
                 .iter()
                 .filter(|peer| peer.id != id)
@@ -2164,33 +2327,36 @@ impl ServingController {
             );
             // Enrolling again is another ceremony, and another Pairing: whatever
             // offer the last made gives way to what this one makes, if anything.
-            let paired = Peer {
+            let held_before = peers.iter().find(|peer| peer.id == id).cloned();
+            let mut enrolled = StoredPeer {
                 id: id.clone(),
-                fingerprint: id.clone(),
-                name: name.clone(),
-                behind: false,
+                public_key: public_key.clone(),
+                name,
+                offer,
+                arrived_via_wsl,
+                capabilities: Vec::new(),
+                posture_ceiling: PostureCeiling::Ask,
+                grant_edits: 0,
             };
-            if let Some(existing) = peers.iter_mut().find(|peer| peer.id == id) {
-                existing.public_key = public_key.clone();
-                existing.name = name;
-                existing.offer = offer;
-                existing.arrived_via_wsl = arrived_via_wsl;
-            } else {
-                peers.push(StoredPeer {
-                    id: id.clone(),
-                    public_key: public_key.clone(),
-                    name,
-                    offer,
-                    arrived_via_wsl,
-                });
+            // What it held before goes with the rest of what the last made:
+            // it holds what this Invite grants, and is told so.
+            enrolled.hold(&grant);
+            enrolled.grant_edits += held_before.as_ref().map_or(0, |peer| peer.grant_edits);
+            let paired = enrolled.listed(false);
+            match peers.iter_mut().find(|peer| peer.id == id) {
+                Some(existing) => *existing = enrolled,
+                None => peers.push(enrolled),
             }
-            Ok(paired)
+            Ok((paired, held_before.map(|peer| peer.grant())))
         })?;
         if arrived_via_wsl {
             self.wsl_peers
                 .lock()
                 .expect("WSL peers lock is not poisoned")
                 .insert(public_key.clone());
+        }
+        if let Some(held_before) = held_before {
+            self.grant_replaced(&id, &held_before, &grant);
         }
         // It enrolled speaking with this Server, so it is behind no longer.
         self.peers.note_behind(&id, false);
@@ -2234,8 +2400,36 @@ impl ServingController {
             self.short_codes.redeemed(&issued.token);
             invites.redeemed(paired);
         }
-        Ok(())
+        Ok(grant)
     }
+}
+
+/// The Grant `held` becomes where `capabilities` and `posture_ceiling` say
+/// otherwise of it, refused where either names what this Server does not
+/// know: a Grant is never given for less, or more, than was asked.
+fn granted(
+    held: PeerGrant,
+    capabilities: Option<&[PeerCapability]>,
+    posture_ceiling: Option<PostureCeiling>,
+) -> std::result::Result<PeerGrant, PairingFailure> {
+    let unknown = |what: &str| {
+        PairingFailure::new(
+            SessionErrorCode::InvalidCommand,
+            format!("This server knows no such {what}, so nothing was changed"),
+        )
+    };
+    let capabilities = capabilities.unwrap_or(held.capabilities());
+    if capabilities.contains(&PeerCapability::Unknown) {
+        return Err(unknown("capability"));
+    }
+    let posture_ceiling = posture_ceiling.unwrap_or(held.posture_ceiling());
+    if posture_ceiling == PostureCeiling::Unknown {
+        return Err(unknown("posture ceiling"));
+    }
+    Ok(PeerGrant::new(
+        capabilities.iter().copied(),
+        posture_ceiling,
+    ))
 }
 
 /// The Invite a short code delivered, where its key is the one listed for the
@@ -2565,16 +2759,15 @@ async fn forward_peer_api(
     AxumPath(_path): AxumPath<String>,
     mut request: Request<Body>,
 ) -> Response {
-    let Some((fingerprint, peer)) = connection
-        .peer_key
-        .as_deref()
-        .and_then(|key| state.controller.enrolled_peer(key))
-    else {
+    let Some((peer_key, peer)) = connection.peer_key.and_then(|key| {
+        let peer = state.controller.enrolled_peer(&key)?;
+        Some((key, peer))
+    }) else {
         return StatusCode::UNAUTHORIZED.into_response();
     };
     if let Err(refusal) = state
         .controller
-        .peer_speaks(&fingerprint, request.headers())
+        .peer_speaks(&peer.fingerprint, request.headers())
     {
         return failure_response(refusal);
     }
@@ -2595,20 +2788,17 @@ async fn forward_peer_api(
     let Some(canonical_path) = canonical_forward_path(request.uri()) else {
         return StatusCode::BAD_REQUEST.into_response();
     };
-    match peer_route_class(request.method(), &canonical_path) {
-        PeerRouteClass::Api => {}
+    let access = match peer_route_class(request.method(), &canonical_path) {
+        PeerRouteClass::Api(access) => access,
         PeerRouteClass::Administration => return StatusCode::FORBIDDEN.into_response(),
-        PeerRouteClass::LoopbackOnly => return StatusCode::NOT_FOUND.into_response(),
-    }
-    // Only a route this Server's own API serves through its route table is
-    // carried on: one served past it was never held to the Pairing wire's
-    // schema, so it is no Peer's to ask, and reads as a route this Server
-    // lacks, as a route an older Server lacks does.
-    if !crate::server::served_api_routes()
-        .iter()
-        .any(|route| route.answers(request.method(), &canonical_path))
-    {
-        return StatusCode::NOT_FOUND.into_response();
+        PeerRouteClass::LoopbackOnly | PeerRouteClass::Unserved => {
+            return StatusCode::NOT_FOUND.into_response();
+        }
+    };
+    let takes_an_author = takes_an_author(request.method(), &canonical_path);
+    let as_sidekick = takes_an_author && request.headers().contains_key(AUTHOR_HEADER);
+    if let Some(capability) = lacking(&peer.grant, access, as_sidekick) {
+        return capability_refusal(capability);
     }
     // A Sidekick on the Peer performs the act: whatever the Peer said of the
     // Sidekick's own Session is nothing this Server can follow back to, so it
@@ -2620,7 +2810,6 @@ async fn forward_peer_api(
     // names in `Connection`, gone — and only then are the author and the
     // proof this listener vouches for added, after every header of the
     // Peer's, so nothing it sent can remove or shadow them.
-    let takes_an_author = takes_an_author(request.method(), &canonical_path);
     // The version the Peer stated, which this listener judged it speaks
     // with, rides on to this Server's own API, where a command is refused as
     // the Peer's to update when it sends back what it could not have read.
@@ -2651,14 +2840,9 @@ async fn forward_peer_api(
     }
     // Whichever route it asks, the Peer asking is named, and proven so, for
     // the routes only the Peer owning a remote brokered Subagent may ask of
-    // it, and those any Peer but not it alone may (ADR-0095).
-    state.controller.vouch_for(
-        &ForwardedPeer {
-            fingerprint: fingerprint.clone(),
-            name: peer.clone(),
-        },
-        &mut vouched,
-    );
+    // it, and those any Peer but not it alone may (ADR-0095); and what it may
+    // do, for what a route judges of it past whether it may ask at all.
+    state.controller.vouch_for(&peer, &mut vouched);
     if let Some(claimed) = claimed {
         // Only an act whose operation judges its author takes one: the
         // Sidekick Workspace's refusal stands where every such act passes,
@@ -2678,13 +2862,19 @@ async fn forward_peer_api(
         vouched.insert(
             AUTHOR_HEADER,
             author_header(&Author::PeerSidekick {
-                peer,
-                fingerprint,
+                peer: peer.name,
+                fingerprint: peer.fingerprint,
                 act,
             }),
         );
     }
-    match forward_to_local_api(local_api, request, vouched, gzip).await {
+    let disallowed = match access {
+        PeerAccess::Enrolled => None,
+        PeerAccess::Requires(capability) => {
+            Some(state.controller.peers.disallowed(peer_key, capability))
+        }
+    };
+    match forward_to_local_api(local_api, request, vouched, gzip, disallowed).await {
         Ok(response) => response,
         Err(error) => failure_response(error),
     }
@@ -2702,130 +2892,7 @@ fn canonical_forward_path(uri: &axum::http::Uri) -> Option<String> {
 #[cfg(test)]
 pub(crate) fn a_peer_may_ask(method: &Method, uri: &axum::http::Uri) -> bool {
     canonical_forward_path(uri)
-        .is_some_and(|path| peer_route_class(method, &path) == PeerRouteClass::Api)
-}
-
-#[derive(Clone, Copy, Eq, PartialEq)]
-enum PeerRouteClass {
-    Api,
-    Administration,
-    /// Served on the loopback listener alone, and to a Peer not at all: the
-    /// Broker, whose tokens name this machine's own Provider Sessions.
-    LoopbackOnly,
-}
-
-/// Whether the Session API's route `method` `path` is an act a Sidekick may
-/// perform on the user's behalf, whose operation judges its author: admitting
-/// a Prompt, interrupting, settling or unsettling, Moving, answering a
-/// Questionnaire, setting a Workspace's Description, or Cloning a Repository
-/// URL into a Workspace Root.
-fn takes_an_author(method: &Method, path: &str) -> bool {
-    if *method != Method::POST {
-        return false;
-    }
-    let segments = path.trim_matches('/').split('/').collect::<Vec<_>>();
-    matches!(
-        segments.as_slice(),
-        ["v1", "workspaces", "description" | "clone"]
-            | [
-                "v1",
-                "sessions",
-                _,
-                "prompts" | "interrupt" | "settlement" | "move"
-            ]
-            | ["v1", "sessions", _, "questionnaires", _]
-    )
-}
-
-/// How many times a path is percent decoded to see what it means.
-const MOST_ROUTE_DECODES: usize = 3;
-
-/// `path` as a router might be taken to mean it, however it is spelled: percent
-/// decoded until it no longer changes, in lower case, with empty and dot segments
-/// resolved. The guard judges this rather than the spelling, so what it refuses
-/// does not rest on the router declining to read `%70airing`, `/V1/` or `//`; a
-/// Session API route it lets through is still asked for as it was spelled. None
-/// where it is still encoded past [`MOST_ROUTE_DECODES`]: decoding on would cost
-/// a pass of the whole path for each layer, which no route needs.
-fn route_as_meant(path: &str) -> Option<String> {
-    let mut decoded = path.to_owned();
-    for _ in 0..MOST_ROUTE_DECODES {
-        decoded = percent_decoded(&decoded);
-    }
-    if percent_decoded(&decoded) != decoded {
-        return None;
-    }
-    let lowered = decoded.to_lowercase();
-    let mut segments = Vec::new();
-    for segment in lowered.split(['/', '\\']) {
-        match segment {
-            "" | "." => {}
-            ".." => {
-                segments.pop();
-            }
-            segment => segments.push(segment),
-        }
-    }
-    Some(format!("/{}", segments.join("/")))
-}
-
-/// `text` with each `%XX` read as the byte it says, as text.
-fn percent_decoded(text: &str) -> String {
-    String::from_utf8_lossy(&crate::paths::percent_decoded(text)).into_owned()
-}
-
-fn peer_route_class(method: &Method, path: &str) -> PeerRouteClass {
-    let Some(path) = route_as_meant(path) else {
-        return PeerRouteClass::Administration;
-    };
-    let path = path.as_str();
-    let settings_mutation = *method == Method::POST && path == "/v1/settings";
-    let stop = *method == Method::POST && path == "/v1/server/stop";
-    let pairing_management = path == "/v1/pairing" || path.starts_with("/v1/pairing/");
-    // A Pairing reaches this Server's own work and never its Remotes, which
-    // paired with it and not with the Peer (ADR-0105).
-    let own_remotes = path == "/v1/remotes" || path.starts_with("/v1/remotes/");
-    let relay_management = path == "/v1/relays" || path.starts_with("/v1/relays/");
-    // Which key a Server proves itself by is for its own machine alone to
-    // say (ADR-0096).
-    let identity_management =
-        path == "/v1/server/identity" || path.starts_with("/v1/server/identity/");
-    // Which Providers a Server hosts, and how each is launched, is set up on
-    // that Server alone (ADR-0091): a Peer uses what it hosts.
-    let provider_management = path == "/v1/providers" || path.starts_with("/v1/providers/");
-    // The Server's own event stream tells its Clients of its Settings and its
-    // Relays, which are its administration.
-    let own_events = path == "/v1/events";
-    // Only a Client's own Server is onboarded; a Remote's is its own affair.
-    let onboarding = path == "/v1/onboarded";
-    // An update replaces this machine's Shaman alone: a Remote is never
-    // updated over a Pairing (ADR-0099).
-    let update_management = path == "/v1/update" || path.starts_with("/v1/update/");
-    // Only a Client's own Server says where a Client with no directory of
-    // its own opens; the Outlook is never turned toward a Remote then.
-    let recent_workspace = path == "/v1/workspaces/recent";
-    // WSL2 discovery, bootstrap, and lifecycle are this Windows Server's own
-    // administration: a Peer never drives them over a Pairing.
-    let wsl_management = path == "/v1/wsl" || path.starts_with("/v1/wsl/");
-    if crate::broker::is_broker_path(path) {
-        PeerRouteClass::LoopbackOnly
-    } else if settings_mutation
-        || stop
-        || pairing_management
-        || own_remotes
-        || relay_management
-        || identity_management
-        || provider_management
-        || own_events
-        || onboarding
-        || update_management
-        || recent_workspace
-        || wsl_management
-    {
-        PeerRouteClass::Administration
-    } else {
-        PeerRouteClass::Api
-    }
+        .is_some_and(|path| matches!(peer_route_class(method, &path), PeerRouteClass::Api(_)))
 }
 
 /// Every route the Serving listener answers a Peer on: the ceremony that
@@ -2845,12 +2912,15 @@ fn listener_routes() -> Routes<ServingState> {
 
 /// Carries a Peer's `request` on to this Server's own Session API, with
 /// `added` set after all it carries, and passes back what it answers:
-/// gzipped where `gzip` holds and the answer is JSON or an event stream.
+/// gzipped where `gzip` holds and the answer is JSON or an event stream. An
+/// event stream ends where it stands once `disallowed` resolves: the Peer may no
+/// longer ask for it, though its connection and all else it carries go on.
 async fn forward_to_local_api(
     api: &LocalApi,
     request: Request<Body>,
     added: HeaderMap,
     gzip: bool,
+    disallowed: Option<impl Future<Output = ()> + Send + 'static>,
 ) -> std::result::Result<Response, PairingFailure> {
     let (parts, body) = passed_on(request, added).into_parts();
     let target = format!(
@@ -2869,12 +2939,19 @@ async fn forward_to_local_api(
         .map_err(|error| undelivered_or_lost(error.is_connect()))?;
     let status = response.status();
     let mut headers = response.headers().clone();
+    let follows = streams_events(&headers);
     let compressing = if gzip {
         compression::compressing(&method, status, &headers)
     } else {
         None
     };
-    let body = response.bytes_stream();
+    let ends = async move {
+        match disallowed.filter(|_| follows) {
+            Some(disallowed) => disallowed.await,
+            None => std::future::pending().await,
+        }
+    };
+    let body = response.bytes_stream().take_until(Box::pin(ends));
     Ok(match compressing {
         Some(compressing) => {
             let body = compression::compressed(compressing, &mut headers, body);
@@ -2882,6 +2959,23 @@ async fn forward_to_local_api(
         }
         None => passed_back(status, headers, body),
     })
+}
+
+/// Whether an answer carrying `headers` is an event stream.
+fn streams_events(headers: &HeaderMap) -> bool {
+    headers
+        .get(header::CONTENT_TYPE)
+        .and_then(|kind| kind.to_str().ok())
+        .is_some_and(|kind| kind.starts_with("text/event-stream"))
+}
+
+/// What a Peer that does not hold `capability` is refused with, asking for
+/// what takes it.
+pub(crate) fn capability_refusal(capability: PeerCapability) -> Response {
+    crate::server::error_response(
+        StatusCode::FORBIDDEN,
+        SessionError::capability_required(capability),
+    )
 }
 
 /// The answer to a carried request, passed back as it came, hop-by-hop
@@ -3006,19 +3100,21 @@ async fn serving_health(
     ConnectInfo(connection): ConnectInfo<ServingConnectionInfo>,
     headers: HeaderMap,
 ) -> Response {
-    let Some((id, _)) = connection
+    let Some(peer) = connection
         .peer_key
         .as_deref()
         .and_then(|key| state.controller.enrolled_peer(key))
     else {
         return StatusCode::UNAUTHORIZED.into_response();
     };
-    if let Err(refusal) = state.controller.peer_speaks(&id, &headers) {
+    if let Err(refusal) = state.controller.peer_speaks(&peer.fingerprint, &headers) {
         return failure_response(refusal);
     }
     Json(PairingHealth {
         protocol_version: state.protocol.version,
         host: Some(state.controller.host_info()),
+        capabilities: Some(peer.grant.capabilities().to_vec()),
+        posture_ceiling: Some(peer.grant.posture_ceiling()),
     })
     .into_response()
 }
@@ -3104,9 +3200,11 @@ async fn enroll_peer(
         .controller
         .enroll(request, public_key, connection.arrived_via_wsl)
     {
-        Ok(()) => Json(EnrollmentResponse {
+        Ok(grant) => Json(EnrollmentResponse {
             hostname: state.hostname,
             protocol_version: state.protocol.version,
+            capabilities: Some(grant.capabilities().to_vec()),
+            posture_ceiling: Some(grant.posture_ceiling()),
         })
         .into_response(),
         Err(error) => failure_response(error),
@@ -3132,10 +3230,12 @@ async fn withdraw_peer(
     }
 }
 
-/// A Peer asking which Relays this Server Serves through: told at once, and
-/// again each time that changes, a line of the answer each time, for as long
-/// as the Peer holds the answer open and stays enrolled. Only Relays are
-/// told — which of its addresses to disclose stays the Serving user's choice
+/// A Peer asking which Relays this Server Serves through, and what it may do
+/// here: told at once, and again each time either changes, a line of the
+/// answer each time, for as long
+/// as the Peer holds the answer open and stays enrolled — one that is paused
+/// as any other, so it hears it may go on. Of how this Server is reached only
+/// Relays are told — which of its addresses to disclose stays the Serving user's choice
 /// as they issue each Invite — and only over the pinned-key TLS, which is
 /// what has a Peer believe what it is told.
 async fn tell_offered_relays(
@@ -3144,7 +3244,7 @@ async fn tell_offered_relays(
     headers: HeaderMap,
 ) -> Response {
     let Some((peer_key, id)) = connection.peer_key.and_then(|key| {
-        let (id, _) = state.controller.enrolled_peer(&key)?;
+        let id = state.controller.enrolled_peer(&key)?.fingerprint;
         Some((key, id))
     }) else {
         return StatusCode::UNAUTHORIZED.into_response();
@@ -3154,34 +3254,43 @@ async fn tell_offered_relays(
     }
     let offered = state.controller.offered_relays.subscribe();
     let offers = state.controller.pair_back.tellings();
+    let peers = state.controller.peer_changes();
     let telling = stream::unfold(
-        (offered, offers, state.controller, peer_key, None),
-        |(mut offered, mut offers, controller, peer_key, mut last)| async move {
+        (offered, offers, peers, state.controller, peer_key, None),
+        |(mut offered, mut offers, mut peers, controller, peer_key, mut last)| async move {
             loop {
                 if last.is_some() {
                     tokio::select! {
                         changed = offered.changed() => changed.ok()?,
                         changed = offers.changed() => changed.ok()?,
+                        changed = peers.changed() => changed.ok()?,
                     }
                 }
+                peers.borrow_and_update();
                 // A Peer removed or withdrawn since is told nothing more.
-                if !controller.is_enrolled_peer(&peer_key) {
-                    return None;
-                }
+                let (grant, grant_edits) = controller
+                    .peers
+                    .find(&peer_key, |peer| (peer.grant(), peer.grant_edits))?;
                 let telling = OfferedRelays {
                     relays: offered.borrow_and_update().clone(),
                     offer: controller.pair_back.told_offer(&peer_key),
+                    capabilities: Some(grant.capabilities().to_vec()),
+                    posture_ceiling: Some(grant.posture_ceiling()),
                 };
                 offers.borrow_and_update();
                 let said = serde_json::to_vec(&telling).expect("Relays told always encode");
-                if last.as_ref() == Some(&said) {
+                // An edit that leaves its Grant as it was last told may follow
+                // one it was never told of and was refused under, so it is
+                // told again.
+                let saying = Some((said.clone(), grant_edits));
+                if last == saying {
                     continue;
                 }
-                last = Some(said.clone());
+                last = saying;
                 let mut told = said;
                 told.push(b'\n');
                 let told = Ok::<_, std::convert::Infallible>(Bytes::from(told));
-                return Some((told, (offered, offers, controller, peer_key, last)));
+                return Some((told, (offered, offers, peers, controller, peer_key, last)));
             }
         },
     );
@@ -3918,11 +4027,26 @@ mod tests {
 
     use hyper::client::conn::http2;
 
-    use super::*;
+    use super::{peer_access::MOST_ROUTE_DECODES, *};
     use crate::{
         pairing::validate_remote_name,
         protocol::{RedeemInviteRequest, RemoteStatus},
     };
+
+    /// A Peer enrolled with `public_key`, holding all there is to hold.
+    fn enrolled(id: &str, public_key: &[u8], name: &str) -> StoredPeer {
+        let grant = PeerGrantPreset::Full.grant();
+        StoredPeer {
+            id: id.to_owned(),
+            public_key: public_key.to_vec(),
+            name: name.to_owned(),
+            offer: None,
+            arrived_via_wsl: false,
+            capabilities: grant.capabilities().to_vec(),
+            posture_ceiling: grant.posture_ceiling(),
+            grant_edits: 0,
+        }
+    }
 
     /// A transport that, once shut, takes nothing in and gives nothing out,
     /// though it stays open — as a Relay or a proxy that stops reading while
@@ -4442,22 +4566,17 @@ mod tests {
         }
     }
 
-    /// A Peer reads what a Client of this Server could, short of its
-    /// administration: a Remote's Usage Metrics and Insights are read
-    /// through the Pairing, by whichever way it was reached, as its Sessions
-    /// are.
+    /// What a Remote's Usage Metrics and Insights take is their own to be
+    /// given, apart from its Sessions, and neither is a Sidekick's act.
     #[test]
-    fn a_peer_reads_usage_metrics_as_it_reads_sessions() {
-        for (method, path) in [
-            (Method::GET, "/v1/sessions"),
-            (Method::POST, "/v1/usage-metrics"),
-            (Method::POST, "/v1/usage-metrics/insights"),
-        ] {
-            assert!(
-                peer_route_class(&method, path) == PeerRouteClass::Api,
-                "{method} {path}"
+    fn a_peer_reads_usage_metrics_by_a_capability_of_their_own() {
+        for path in ["/v1/usage-metrics", "/v1/usage-metrics/insights"] {
+            assert_eq!(
+                peer_route_class(&Method::POST, path),
+                PeerRouteClass::Api(PeerAccess::Requires(PeerCapability::UsageRead)),
+                "{path}"
             );
-            assert!(!takes_an_author(&method, path), "{method} {path}");
+            assert!(!takes_an_author(&Method::POST, path), "{path}");
         }
     }
 
@@ -4506,30 +4625,27 @@ mod tests {
                 "{method} {spelled}"
             );
         }
+        // What neither administers the Server nor is named for a Peer is no
+        // route of its own, however it is spelled.
         for (method, route) in [
-            (Method::GET, "/health"),
-            (Method::GET, "/v1/session-events"),
             (Method::GET, "/v1/settings"),
-            (Method::GET, "/v1/models"),
-            (Method::GET, "/v1/workspaces"),
-            (Method::GET, "/v1/workspaces/directory"),
-            (Method::POST, "/v1/sessions"),
-            (Method::POST, "/v1/checkouts/prepare"),
-            (Method::POST, "/v1/brokered-subagents"),
-            (Method::GET, "/v1/sessions/abc/brokered-reading"),
-            (Method::POST, "/v1/sessions/abc/delegations"),
-            (Method::PUT, "/v1/sessions/abc/remote-parent-posture"),
-            (Method::GET, "/v1/sessions/abc/brokered-events"),
-            (Method::GET, "/v1/sessions/Session%20One/subagents"),
-            (Method::POST, "/v1/sessions/abc/prompts"),
-            (Method::POST, "/v1/attachments"),
-            (Method::GET, "/v1/attachments/abc"),
+            (Method::DELETE, "/v1/sessions"),
+            (Method::GET, "/v1/sessions/abc/subagents"),
+            (Method::GET, "/V1/sessions"),
+            (Method::GET, "/v1/%73essions"),
+            (Method::GET, "/v1/a-route-added-since"),
         ] {
-            assert!(
-                peer_route_class(&method, route) == PeerRouteClass::Api,
+            assert_eq!(
+                peer_route_class(&method, route),
+                PeerRouteClass::Unserved,
                 "{method} {route}"
             );
         }
+        // A segment naming a value is whatever it names.
+        assert_eq!(
+            peer_route_class(&Method::HEAD, "/v1/sessions/Session%20One/events"),
+            PeerRouteClass::Api(PeerAccess::Requires(PeerCapability::SessionsRead)),
+        );
     }
 
     /// `route` as a Peer would ask it, each segment that names a value given
@@ -4561,33 +4677,77 @@ mod tests {
             .collect()
     }
 
-    /// The schema the Pairing wire is held to names exactly the routes of
-    /// this Server's API a Peer may ask: every one `peer_route_class` lets
-    /// through, and none of its administration or what only loopback may ask.
+    /// Every route this Server's API serves is classed one way: named for a
+    /// Peer with the Capability it takes, which the Pairing wire's schema then
+    /// holds, or its administration. One added and left out of both fails
+    /// here, and reads to a Peer as no route at all.
     #[test]
-    fn the_pairing_wire_schema_holds_every_route_a_peer_may_ask_and_no_other() {
-        let served = crate::server::served_api_routes();
-        let asked: std::collections::BTreeSet<String> = served
+    fn every_route_served_is_a_peers_by_a_capability_on_the_pairing_wire_or_administration() {
+        use std::collections::BTreeSet;
+
+        let named: BTreeSet<String> = peer_access::PEER_ROUTES
             .iter()
-            .filter(|route| {
-                let (method, path) = asked(route);
-                peer_route_class(&method, &path) == PeerRouteClass::Api
-            })
-            .map(crate::route_table::Served::named)
+            .map(|(method, path, _)| format!("{method} {path}"))
             .collect();
-        assert!(asked.len() > 40, "{asked:?}");
-        let held = schema_routes("api");
-        let unheld: Vec<_> = asked.difference(&held).collect();
-        assert!(
-            unheld.is_empty(),
-            "a Peer may ask {unheld:?}, which the Pairing wire's schema does not hold; give each \
-             its entry in crates/shaman-pairing-wire/src/pairing.rs"
+        assert_eq!(named.len(), 55, "each route is named once");
+
+        let mut asked_by_peers = BTreeSet::new();
+        for route in crate::server::served_api_routes() {
+            let (method, path) = asked(route);
+            match peer_route_class(&method, &path) {
+                PeerRouteClass::Api(access) => {
+                    let own = peer_access::PEER_ROUTES
+                        .iter()
+                        .find(|(method, path, _)| format!("{method} {path}") == route.named());
+                    assert_eq!(
+                        own.map(|(_, _, access)| *access),
+                        Some(access),
+                        "{} is judged as itself, and as no other route",
+                        route.named()
+                    );
+                    asked_by_peers.insert(route.named());
+                }
+                PeerRouteClass::Administration => {}
+                class @ (PeerRouteClass::LoopbackOnly | PeerRouteClass::Unserved) => panic!(
+                    "{} is {class:?}: name it in src/serving/peer_access.rs with the Capability \
+                     it takes of a Peer, or as this Server's administration",
+                    route.named()
+                ),
+            }
+        }
+        assert_eq!(asked_by_peers, named, "the Server serves what is named");
+        assert_eq!(
+            schema_routes("api"),
+            named,
+            "the Pairing wire's schema holds each; give one added its entry in \
+             crates/shaman-pairing-wire/src/pairing.rs"
         );
-        let unasked: Vec<_> = held.difference(&asked).collect();
-        assert!(
-            unasked.is_empty(),
-            "the Pairing wire's schema holds {unasked:?}, which this Server does not serve a Peer"
-        );
+    }
+
+    /// How many routes each Capability lets a Peer ask, as ADR-0106 counts
+    /// them.
+    #[test]
+    fn each_capability_lets_a_peer_ask_the_routes_it_is_known_by() {
+        let count = |access| {
+            peer_access::PEER_ROUTES
+                .iter()
+                .filter(|(_, _, takes)| *takes == access)
+                .count()
+        };
+        assert_eq!(count(PeerAccess::Enrolled), 1);
+        for (capability, routes) in [
+            (PeerCapability::SessionsRead, 16),
+            (PeerCapability::FilesystemRead, 2),
+            (PeerCapability::UsageRead, 2),
+            (PeerCapability::SessionsOperate, 28),
+            (PeerCapability::AgentsRemote, 6),
+        ] {
+            assert_eq!(
+                count(PeerAccess::Requires(capability)),
+                routes,
+                "{capability:?}"
+            );
+        }
     }
 
     /// The five routes a Peer drives the remote brokered Subagents it owns
@@ -4619,8 +4779,9 @@ mod tests {
                 "{named} is held in crates/shaman-pairing-wire/src/pairing.rs"
             );
             let (method, path) = asked(route);
-            assert!(
-                peer_route_class(&method, &path) == PeerRouteClass::Api,
+            assert_eq!(
+                peer_route_class(&method, &path),
+                PeerRouteClass::Api(PeerAccess::Requires(PeerCapability::AgentsRemote)),
                 "{method} {path}"
             );
         }
@@ -4802,8 +4963,8 @@ mod tests {
         let allowed = "/v1/workspace%73";
         assert!(
             peer_route_class(&Method::GET, &encoded(allowed, MOST_ROUTE_DECODES - 1))
-                == PeerRouteClass::Api,
-            "as far as a few passes go, it means what it means"
+                == PeerRouteClass::Unserved,
+            "as far as a few passes go, it means no administration"
         );
         assert!(
             peer_route_class(&Method::GET, &encoded(allowed, MOST_ROUTE_DECODES))
@@ -4917,13 +5078,10 @@ mod tests {
         let controller =
             ServingController::for_tests(data.path(), IdentityKey::new(data.path()), base_url);
         let public_key = b"the peer's public key".to_vec();
-        controller.peers.write().push(StoredPeer {
-            id: "ab12cd34ef567890".to_owned(),
-            public_key: public_key.clone(),
-            name: "laptop".to_owned(),
-            offer: None,
-            arrived_via_wsl: false,
-        });
+        controller
+            .peers
+            .write()
+            .push(enrolled("ab12cd34ef567890", &public_key, "laptop"));
         let state = ServingState {
             controller,
             hostname: "workstation".to_owned(),
@@ -5057,13 +5215,10 @@ mod tests {
             b"enrolled".to_vec(),
         ];
         for key in &keys {
-            controller.peers.write().push(StoredPeer {
-                id: fingerprint(key),
-                public_key: key.clone(),
-                name: String::new(),
-                offer: None,
-                arrived_via_wsl: false,
-            });
+            controller
+                .peers
+                .write()
+                .push(enrolled(&fingerprint(key), key, ""));
             let refused = controller
                 .peer_speaks(&fingerprint(key), &older)
                 .expect_err("an older Peer is refused");
@@ -5088,6 +5243,7 @@ mod tests {
                 expires_at: tokio::time::Instant::now() + tokio::time::Duration::from_secs(60),
                 state: TokenState::Outstanding,
                 bound_to: None,
+                grant: PeerGrantPreset::Operate.grant(),
             });
         controller
             .enroll(
@@ -5129,13 +5285,10 @@ mod tests {
         let controller =
             ServingController::for_tests(data.path(), IdentityKey::new(data.path()), base_url);
         let public_key = b"the peer's public key".to_vec();
-        controller.peers.write().push(StoredPeer {
-            id: "ab12cd34ef567890".to_owned(),
-            public_key: public_key.clone(),
-            name: "laptop".to_owned(),
-            offer: None,
-            arrived_via_wsl: false,
-        });
+        controller
+            .peers
+            .write()
+            .push(enrolled("ab12cd34ef567890", &public_key, "laptop"));
         let state = ServingState {
             controller: controller.clone(),
             hostname: "workstation".to_owned(),
@@ -5197,6 +5350,70 @@ mod tests {
     /// it, rides on to the Session API, which refuses a posture an older Peer
     /// sent back unread as that Peer's to update: one stated version, the
     /// Peer's, whatever else the Peer sent.
+    /// An edit undone before a Peer was told of either is told it all the same:
+    /// refused in between, it waits to hear that it may ask again, and would
+    /// hear nothing of a Grant that stands as it was last told.
+    #[tokio::test]
+    async fn a_peer_is_told_again_of_a_grant_edited_and_put_back_before_it_heard() {
+        let directory = tempfile::tempdir().expect("create a data directory");
+        let controller = ServingController::for_tests(
+            directory.path(),
+            IdentityKey::new(directory.path()),
+            "http://127.0.0.1:9",
+        );
+        let key = b"the laptop's key".to_vec();
+        let id = fingerprint(&key);
+        controller.peers.write().push(enrolled(&id, &key, "laptop"));
+        let mut headers = HeaderMap::new();
+        headers.insert(
+            PAIRING_PROTOCOL_HEADER,
+            PairingProtocol::CURRENT.header_value(),
+        );
+        let telling = tell_offered_relays(
+            State(ServingState {
+                controller: controller.clone(),
+                hostname: "workstation".to_owned(),
+                protocol: PairingProtocol::CURRENT,
+            }),
+            ConnectInfo(ServingConnectionInfo {
+                peer_key: Some(key),
+                arrived_via_wsl: false,
+            }),
+            headers,
+        )
+        .await;
+        let mut telling = telling.into_body().into_data_stream();
+        let first = telling.next().await.expect("told at once").unwrap();
+
+        for capabilities in [Vec::new(), PeerCapability::ALL.to_vec()] {
+            let edited = controller.update_peer(
+                &id,
+                &UpdatePeerRequest {
+                    capabilities: Some(capabilities),
+                    posture_ceiling: None,
+                },
+            );
+            assert!(edited.is_ok());
+        }
+        let again = tokio::time::timeout(tokio::time::Duration::from_secs(10), telling.next())
+            .await
+            .expect("told again in time")
+            .expect("the telling goes on")
+            .unwrap();
+        assert_eq!(again, first, "its Grant stands as it did");
+
+        // An edit that changes nothing says nothing.
+        let unedited = controller.update_peer(
+            &id,
+            &UpdatePeerRequest {
+                capabilities: Some(PeerCapability::ALL.to_vec()),
+                posture_ceiling: None,
+            },
+        );
+        assert!(unedited.is_ok());
+        assert!(telling.next().now_or_never().is_none());
+    }
+
     #[tokio::test]
     async fn a_peers_stated_version_reaches_the_session_api() {
         let data = tempfile::tempdir().expect("create a data directory");
@@ -5204,13 +5421,10 @@ mod tests {
         let controller =
             ServingController::for_tests(data.path(), IdentityKey::new(data.path()), base_url);
         let public_key = b"the peer's public key".to_vec();
-        controller.peers.write().push(StoredPeer {
-            id: "ab12cd34ef567890".to_owned(),
-            public_key: public_key.clone(),
-            name: "laptop".to_owned(),
-            offer: None,
-            arrived_via_wsl: false,
-        });
+        controller
+            .peers
+            .write()
+            .push(enrolled("ab12cd34ef567890", &public_key, "laptop"));
         let state = ServingState {
             controller,
             hostname: "workstation".to_owned(),
@@ -5261,13 +5475,10 @@ mod tests {
         let controller =
             ServingController::for_tests(data.path(), IdentityKey::new(data.path()), base_url);
         let public_key = b"the peer's public key".to_vec();
-        controller.peers.write().push(StoredPeer {
-            id: "ab12cd34ef567890".to_owned(),
-            public_key: public_key.clone(),
-            name: "laptop".to_owned(),
-            offer: None,
-            arrived_via_wsl: false,
-        });
+        controller
+            .peers
+            .write()
+            .push(enrolled("ab12cd34ef567890", &public_key, "laptop"));
         let state = ServingState {
             controller,
             hostname: "workstation".to_owned(),
@@ -5362,9 +5573,9 @@ mod tests {
             .expect_err("nothing Serves without the identity key");
 
         let Err(refused) = serving
-            .issue_invite(IssueInviteRequest {
-                ways: vec![Way::Direct("127.0.0.1:1".parse().unwrap())],
-            })
+            .issue_invite(IssueInviteRequest::offering(vec![Way::Direct(
+                "127.0.0.1:1".parse().unwrap(),
+            )]))
             .await
         else {
             panic!("no Invite is issued without the identity key");
@@ -5431,9 +5642,9 @@ mod tests {
         assert_eq!(reason, not_serving.to_string());
         assert!(reason.contains("platform credential store"), "{reason}");
         let ask = || {
-            serving.issue_invite(IssueInviteRequest {
-                ways: vec![Way::Direct("127.0.0.1:1".parse().unwrap())],
-            })
+            serving.issue_invite(IssueInviteRequest::offering(vec![Way::Direct(
+                "127.0.0.1:1".parse().unwrap(),
+            )]))
         };
         let Err(refused) = ask().await else {
             panic!("no Invite is issued without Serving");
@@ -5546,9 +5757,9 @@ mod tests {
         );
         serving.adopt(settings.clone()).await.unwrap();
         let invite = serving
-            .issue_invite(IssueInviteRequest {
-                ways: vec![Way::Direct(serving.address().unwrap())],
-            })
+            .issue_invite(IssueInviteRequest::offering(vec![Way::Direct(
+                serving.address().unwrap(),
+            )]))
             .await
             .unwrap_or_else(|failure| panic!("{}", failure.message))
             .invite;
@@ -5660,9 +5871,9 @@ mod tests {
             .await
             .unwrap();
         let invite = serving
-            .issue_invite(IssueInviteRequest {
-                ways: vec![Way::Direct(serving.address().unwrap())],
-            })
+            .issue_invite(IssueInviteRequest::offering(vec![Way::Direct(
+                serving.address().unwrap(),
+            )]))
             .await
             .unwrap_or_else(|failure| panic!("{}", failure.message))
             .invite;
@@ -5749,9 +5960,9 @@ mod tests {
             .await
             .unwrap();
         let invite = serving
-            .issue_invite(IssueInviteRequest {
-                ways: vec![Way::Direct(serving.address().unwrap())],
-            })
+            .issue_invite(IssueInviteRequest::offering(vec![Way::Direct(
+                serving.address().unwrap(),
+            )]))
             .await
             .unwrap_or_else(|failure| panic!("{}", failure.message))
             .invite;

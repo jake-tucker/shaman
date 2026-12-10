@@ -21,9 +21,10 @@ use shaman::{
         CreateSessionRequest, Decision, ExecutionDirectory, InitialPrompt, IssueInviteRequest,
         ModelAvailability, ModelDescriptor, ModelDetails, ModelId, ModelOptionChoice,
         ModelOptionChoiceId, ModelOptionDescriptor, ModelOptionId, ModelOptionKind,
-        ModelOptionRole, Peer, PromptDelivery, PromptId, ProviderId, ProviderKind, QuestionnaireId,
-        QuestionnaireSubmission, RedeemInviteRequest, SessionId, SettingMutation, SkillCatalog,
-        SkillCatalogCapabilities, SkillCatalogStatus, Way,
+        ModelOptionRole, Peer, PeerCapability, PeerGrantPreset, PromptDelivery, PromptId,
+        ProviderId, ProviderKind, QuestionnaireId, QuestionnaireSubmission, RedeemInviteRequest,
+        SessionId, SettingMutation, SkillCatalog, SkillCatalogCapabilities, SkillCatalogStatus,
+        UpdatePeerRequest, Way,
     },
     provider::{
         AttributedProviderEvent, BrokerHandoff, ErrandFuture, ProviderDecisionDelivery,
@@ -299,11 +300,20 @@ impl ServingServer {
     /// Pairs this Server with `other`, as [`Self::pair_with`] does, reaching
     /// it at `way` alone: a [`Gate`] to it, say, which the test may cut.
     pub async fn pair_with_through(&self, other: &ServingServer, name: &str, way: SocketAddr) {
-        let invite = other.invite(vec![Way::Direct(way)]).await;
+        // Its Agents may act there, as they do where its user says so.
+        let invite = other
+            .client
+            .issue_invite(
+                IssueInviteRequest::offering(vec![Way::Direct(way)])
+                    .granting(&PeerGrantPreset::Full.grant()),
+            )
+            .await
+            .expect("issue an Invite")
+            .invite;
         let remote = self
             .client
             .redeem_invite(RedeemInviteRequest {
-                invite: invite.into(),
+                invite,
                 name: Some(name.to_owned()),
                 ways: Vec::new(),
                 pair_back: false,
@@ -394,11 +404,28 @@ impl ServingServer {
     /// An Invite to this Server offering `ways`.
     pub async fn invite(&self, ways: Vec<Way>) -> String {
         self.client
-            .issue_invite(IssueInviteRequest { ways })
+            .issue_invite(IssueInviteRequest::offering(ways))
             .await
             .expect("issue an Invite")
             .invite
             .0
+    }
+
+    /// Has the one Peer it Serves hold `capabilities` from now on.
+    pub async fn hold(&self, capabilities: &[PeerCapability]) {
+        let [peer] = &self.peers().await[..] else {
+            panic!("one phone is paired with it");
+        };
+        self.client
+            .update_peer(
+                &peer.id,
+                &UpdatePeerRequest {
+                    capabilities: Some(capabilities.to_vec()),
+                    posture_ceiling: None,
+                },
+            )
+            .await
+            .expect("edit what the phone may do");
     }
 
     /// Begins a Session in `workspace` with the Prompt `text`, as the

@@ -13,7 +13,8 @@ mod support;
 
 use shaman::{
     protocol::{
-        Activity, PROTOCOL_FLOOR, PROTOCOL_VERSION, PromptDelivery, PromptStatus, SessionId, Way,
+        Activity, PROTOCOL_FLOOR, PROTOCOL_VERSION, PeerCapability, PromptDelivery, PromptStatus,
+        SessionId, Way,
     },
     provider::{ProviderActivityId, ProviderEvent},
     server::PairingProtocol,
@@ -241,6 +242,53 @@ async fn a_server_newer_than_the_app_that_still_works_with_it_is_read_as_ever() 
         .await;
 
     let listing = phone.listing_until(healed).await;
+    assert!(listing.unreachable.is_empty());
+
+    phone.shutdown();
+    server.shutdown().await;
+}
+
+/// A Server newer than the app that lets the phone do less than it could: what
+/// it withholds is refused in its own words, the Server never reading as out
+/// of reach or behind, and is there again the moment it is given back.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_newer_server_withholding_what_the_phone_may_do_says_so_and_stays_in_reach() {
+    let server = ServingServer::start("thin-compat-withheld").await;
+    let phone = Phone::new();
+    pair(&phone, &server, "desk").await;
+    let server = server.restarted_speaking(NEWER_SPEAKING).await;
+    let holder = tempfile::tempdir().expect("make the Workspaces' directory");
+    server
+        .begin(&workspace(&holder, "shaman"), "Map the workspace")
+        .await;
+    let listing = phone.listing_until(healed).await;
+
+    server.hold(&[PeerCapability::SessionsRead]).await;
+    let refused = phone.core.settle(listing.active[0].session.clone()).await;
+    let Err(ActError::Refused { message }) = refused else {
+        panic!("refused in the Server's words: {refused:?}");
+    };
+    assert_eq!(message, PeerCapability::SessionsOperate.refusal());
+    assert!(plain(&message));
+
+    // Paused, and told nothing of a Session begun meanwhile.
+    server.hold(&[]).await;
+    server
+        .begin(&workspace(&holder, "docs"), "Write the guide")
+        .await;
+    let paused = phone
+        .listing_until(|listing| listing.active.len() == 1)
+        .await;
+    assert!(
+        paused.unreachable.is_empty(),
+        "it answers: {:?}",
+        paused.unreachable
+    );
+
+    server.hold(&[PeerCapability::SessionsRead]).await;
+    let listing = phone
+        .listing_until(|listing| listing.active.len() == 2)
+        .await;
     assert!(listing.unreachable.is_empty());
 
     phone.shutdown();

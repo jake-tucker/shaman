@@ -49,7 +49,8 @@ use shaman_text::shown_text;
 
 use crate::{
     protocol::{
-        InviteText, OfferHeldUp, RelayAddressError, SessionErrorCode, UnreachableReason, Way,
+        InviteText, OfferHeldUp, PeerCapability, PeerGrant, PostureCeiling, RelayAddressError,
+        SessionErrorCode, UnreachableReason, Way,
     },
     signer::IdentitySigner,
 };
@@ -401,6 +402,17 @@ pub enum EnrollmentPhase {
 pub struct EnrollmentResponse {
     pub hostname: String,
     pub protocol_version: u32,
+    /// The Capabilities the Peer asking holds there, none where it is paused;
+    /// unsaid by a Serving Server older than Grants (ADR-0106).
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "shaman_protocol::known_capabilities_if_stated"
+    )]
+    pub capabilities: Option<Vec<PeerCapability>>,
+    /// How far the Peer's work there may run on its own, unsaid as they are.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub posture_ceiling: Option<PostureCeiling>,
 }
 
 /// What a Serving Server answers a Peer asking whether it answers: the
@@ -412,10 +424,23 @@ pub struct PairingHealth {
     pub protocol_version: u32,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub host: Option<shaman_protocol::RemoteHostInfo>,
+    /// The Capabilities the Peer asking holds there, none where it is paused;
+    /// unsaid by a Serving Server older than Grants (ADR-0106).
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "shaman_protocol::known_capabilities_if_stated"
+    )]
+    pub capabilities: Option<Vec<PeerCapability>>,
+    /// How far the Peer's work there may run on its own, unsaid as they are.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub posture_ceiling: Option<PostureCeiling>,
 }
 
-/// What a Serving Server tells a Peer of the Relays it Serves through, a
-/// line of the answer each time it tells it: the whole of them each time.
+/// What a Serving Server tells a Peer of the Relays it Serves through, and of
+/// what the Peer may do there, a line of the answer each time it tells it:
+/// the whole of both each time, and again whenever the Peer's Grant is
+/// edited, so a Peer refused something hears it may ask again.
 #[derive(Deserialize, Serialize)]
 #[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 pub struct OfferedRelays {
@@ -424,6 +449,17 @@ pub struct OfferedRelays {
     /// one. Nothing is told here of any other Peer's.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub offer: Option<ToldOffer>,
+    /// The Capabilities the Peer asking holds there, none where it is paused;
+    /// unsaid by a Serving Server older than Grants (ADR-0106).
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "shaman_protocol::known_capabilities_if_stated"
+    )]
+    pub capabilities: Option<Vec<PeerCapability>>,
+    /// How far the Peer's work there may run on its own, unsaid as they are.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub posture_ceiling: Option<PostureCeiling>,
 }
 
 /// How a Peer's own offer to pair back stands, as the Server it made it to
@@ -514,11 +550,13 @@ pub const FORWARDED_AUTHOR_PROOF_HEADER: &str = "x-shaman-forwarded-author-proof
 pub const FORWARDED_PEER_HEADER: &str = "x-shaman-forwarded-peer";
 
 /// The Peer a Serving listener authenticated, as [`FORWARDED_PEER_HEADER`]
-/// names it: by its key fingerprint, and the name this Server knows it by.
+/// names it: by its key fingerprint, the name this Server knows it by, and
+/// what it may do here as its request was carried.
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
 pub struct ForwardedPeer {
     pub fingerprint: String,
     pub name: String,
+    pub grant: PeerGrant,
 }
 
 impl ForwardedPeer {
@@ -1467,11 +1505,63 @@ mod tests {
         assert_eq!(told.relays, ["https://relay.example.com"]);
     }
 
+    /// What each answer says of a Peer's Grant: nothing, from a Server older
+    /// than Grants, and from one newer than this build what it knows of it.
+    #[test]
+    fn every_answer_naming_a_grant_is_read_from_an_older_side_and_a_newer_one() {
+        fn stated<T: DeserializeOwned>(
+            mut answer: serde_json::Value,
+            grant: serde_json::Value,
+            read: impl Fn(&T) -> Option<PeerGrant>,
+        ) -> Option<PeerGrant> {
+            answer
+                .as_object_mut()
+                .unwrap()
+                .extend(grant.as_object().unwrap().clone());
+            read(&serde_json::from_value(answer).expect("the answer is read"))
+        }
+        let each = |grant: serde_json::Value| {
+            [
+                stated::<EnrollmentResponse>(
+                    serde_json::json!({ "hostname": "workstation", "protocol_version": 900 }),
+                    grant.clone(),
+                    |said| PeerGrant::stated(said.capabilities.as_deref(), said.posture_ceiling),
+                ),
+                stated::<PairingHealth>(
+                    serde_json::json!({ "protocol_version": 900 }),
+                    grant.clone(),
+                    |said| PeerGrant::stated(said.capabilities.as_deref(), said.posture_ceiling),
+                ),
+                stated::<OfferedRelays>(serde_json::json!({ "relays": [] }), grant, |said| {
+                    PeerGrant::stated(said.capabilities.as_deref(), said.posture_ceiling)
+                }),
+            ]
+        };
+
+        assert_eq!(each(serde_json::json!({})), [None, None, None]);
+        let known = PeerGrant::new([PeerCapability::SessionsRead], PostureCeiling::Unknown);
+        assert_eq!(
+            each(serde_json::json!({
+                "capabilities": ["terminal:open", "sessions:read"],
+                "posture_ceiling": "supervised",
+            })),
+            [Some(known.clone()), Some(known.clone()), Some(known)]
+        );
+        let paused = PeerGrant::new([], PostureCeiling::Ask);
+        assert_eq!(
+            each(serde_json::json!({ "capabilities": [], "posture_ceiling": "ask" })),
+            [Some(paused.clone()), Some(paused.clone()), Some(paused)],
+            "paused is not unsaid"
+        );
+    }
+
     #[tokio::test]
     async fn a_small_answer_is_read_no_further_than_the_budget() {
         let health = serde_json::to_vec(&PairingHealth {
             protocol_version: 7,
             host: None,
+            capabilities: None,
+            posture_ceiling: None,
         })
         .expect("encode a health answer");
         assert!(

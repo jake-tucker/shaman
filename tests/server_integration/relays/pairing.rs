@@ -49,7 +49,7 @@ impl TestServer {
     /// An Invite to this Server offering `ways`.
     pub(super) async fn invite(&self, ways: Vec<Way>) -> String {
         self.client
-            .issue_invite(IssueInviteRequest { ways })
+            .issue_invite(IssueInviteRequest::offering(ways))
             .await
             .expect("issue an Invite")
             .invite
@@ -205,9 +205,7 @@ async fn a_relay_the_server_serves_through_is_offered_by_an_invite_and_redeemed_
 
     let refused = workstation
         .client
-        .issue_invite(IssueInviteRequest {
-            ways: vec![through.clone()],
-        })
+        .issue_invite(IssueInviteRequest::offering(vec![through.clone()]))
         .await
         .expect_err("a Relay the Server does not Serve through is no way an Invite offers");
     assert_eq!(error_code(&refused), SessionErrorCode::InvalidInviteWays);
@@ -220,9 +218,10 @@ async fn a_relay_the_server_serves_through_is_offered_by_an_invite_and_redeemed_
     workstation.waiting_at(&relay, &laptop).await;
     let issued = workstation
         .client
-        .issue_invite(IssueInviteRequest {
-            ways: vec![Way::Relay(format!("{}/", relay.address().to_uppercase()))],
-        })
+        .issue_invite(IssueInviteRequest::offering(vec![Way::Relay(format!(
+            "{}/",
+            relay.address().to_uppercase()
+        ))]))
         .await
         .expect("a Relay the Server Serves through is a way an Invite offers");
     assert_eq!(
@@ -315,9 +314,10 @@ async fn a_server_serving_with_its_listener_off_is_paired_and_reached_through_it
     let through = Way::Relay(relay.address());
     let refused = workstation
         .client
-        .issue_invite(IssueInviteRequest {
-            ways: vec![Way::Direct(unheld), through.clone()],
-        })
+        .issue_invite(IssueInviteRequest::offering(vec![
+            Way::Direct(unheld),
+            through.clone(),
+        ]))
         .await
         .expect_err("an Invite offers no address of a Server that listens at none");
     assert_eq!(error_code(&refused), SessionErrorCode::InvalidInviteWays);
@@ -1880,9 +1880,7 @@ async fn an_invite_offers_no_relay_whose_login_there_needs_renewing() {
         assert_eq!(error_code(&refused), SessionErrorCode::InvalidInviteWays);
         assert!(error_message(&refused).contains(&address), "{refused:#}");
     };
-    let relay_way = IssueInviteRequest {
-        ways: vec![Way::Relay(address.clone())],
-    };
+    let relay_way = IssueInviteRequest::offering(vec![Way::Relay(address.clone())]);
     refused_ways(workstation.client.issue_invite(relay_way.clone()).await);
 
     // The Relay then stops answering. Nothing has proven the Login stands

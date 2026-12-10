@@ -558,6 +558,8 @@ fn dismiss_keeps_draft_and_unreachable_remote_holds_and_restores_draft() {
                 ways: Vec::new(),
                 status: RemoteStatus::Available,
                 icon: None,
+                capabilities: None,
+                posture_ceiling: None,
             }])),
             moment: t0,
         })

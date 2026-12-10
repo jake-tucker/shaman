@@ -397,6 +397,8 @@ fn a_remote_outlook_keeps_reading_the_clients_config_root() {
             )],
             status: RemoteStatus::Available,
             icon: None,
+            capabilities: None,
+            posture_ceiling: None,
         }]))
         .expect("list remotes");
     application

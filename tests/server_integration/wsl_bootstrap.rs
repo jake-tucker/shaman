@@ -1005,9 +1005,9 @@ async fn unsupported_host_disables_wsl_routes_and_peers_are_refused() {
     let addr = srv.serving_address().unwrap();
     let invite = client
         .administration()
-        .issue_invite(shaman::protocol::IssueInviteRequest {
-            ways: vec![Way::Direct(addr)],
-        })
+        .issue_invite(shaman::protocol::IssueInviteRequest::offering(vec![
+            Way::Direct(addr),
+        ]))
         .await
         .unwrap();
     peer_client

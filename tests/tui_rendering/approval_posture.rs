@@ -32,6 +32,7 @@ fn cycle_and_picker_use_the_typed_approval_posture_without_losing_the_draft() {
         },
         pinned: true,
         application: shaman::protocol::ApprovalPostureApplication::Applied,
+        clamped: false,
     });
     application
         .handle_event(ApplicationEvent::SessionAttached(snapshot))
@@ -137,6 +138,7 @@ fn a_subagents_inherited_posture_has_no_independent_controls() {
         },
         pinned: true,
         application: shaman::protocol::ApprovalPostureApplication::Applied,
+        clamped: false,
     });
     application
         .handle_event(ApplicationEvent::SessionAttached(snapshot))
@@ -183,6 +185,7 @@ fn codex_posture_delay_is_absent_from_the_composer() {
         },
         pinned: true,
         application: shaman::protocol::ApprovalPostureApplication::NextTurn,
+        clamped: false,
     });
     application
         .handle_event(ApplicationEvent::SessionAttached(snapshot))
@@ -212,6 +215,7 @@ fn outstanding_native_posture_application_is_absent_from_the_composer() {
         },
         pinned: true,
         application: shaman::protocol::ApprovalPostureApplication::Applying,
+        clamped: false,
     });
     application
         .handle_event(ApplicationEvent::SessionAttached(snapshot))
@@ -242,6 +246,7 @@ fn the_pointer_focuses_a_posture_and_pressing_one_chooses_it() {
         },
         pinned: true,
         application: shaman::protocol::ApprovalPostureApplication::Applied,
+        clamped: false,
     });
     application
         .handle_event(ApplicationEvent::SessionAttached(snapshot))

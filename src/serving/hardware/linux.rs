@@ -2735,9 +2735,9 @@ mod tests {
             serving: &ServingController,
         ) -> (ServingController, tempfile::TempDir, Remote) {
             let invite = serving
-                .issue_invite(IssueInviteRequest {
-                    ways: vec![Way::Direct(serving.address().unwrap())],
-                })
+                .issue_invite(IssueInviteRequest::offering(vec![Way::Direct(
+                    serving.address().unwrap(),
+                )]))
                 .await
                 .unwrap_or_else(|failure| panic!("{}", failure.message))
                 .invite;

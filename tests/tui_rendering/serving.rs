@@ -82,6 +82,8 @@ fn serving_shows_a_fresh_copyable_invite_and_removes_enrolled_peers() {
                 fingerprint: "laptop-fingerprint".to_owned(),
                 name: "laptop".to_owned(),
                 behind: false,
+                capabilities: None,
+                posture_ceiling: None,
             }],
         })
         .expect("show fresh invite and peers");
@@ -235,12 +237,10 @@ fn serve_enables_serving_and_invites_only_the_selected_candidate_ways() {
     };
     assert_eq!(
         issuance,
-        IssueInviteRequest {
-            ways: vec![Way::Direct(SocketAddr::from((
-                Ipv4Addr::new(192, 168, 1, 24),
-                7443
-            )))],
-        }
+        IssueInviteRequest::offering(vec![Way::Direct(SocketAddr::from((
+            Ipv4Addr::new(192, 168, 1, 24),
+            7443
+        )))])
     );
 }
 
@@ -289,6 +289,8 @@ fn serve_lists_scroll_to_keep_the_focused_candidate_and_peer_fully_visible() {
             fingerprint: format!("{index:02}{}", "f".repeat(62)),
             name: format!("machine-{index}"),
             behind: false,
+            capabilities: None,
+            posture_ceiling: None,
         })
         .collect::<Vec<_>>();
     let long_invite = format!("shaman-v1-{}", "a".repeat(150));
@@ -554,6 +556,8 @@ fn n_with_a_removal_armed_cancels_the_removal_and_keeps_the_code() {
             fingerprint: "laptop-fingerprint".to_owned(),
             name: "laptop".to_owned(),
             behind: false,
+            capabilities: None,
+            posture_ceiling: None,
         }],
     );
     press(&mut application, KeyCode::Char('x'));
@@ -941,6 +945,8 @@ fn a_peer_refused_as_too_old_is_listed_as_the_side_to_update() {
         fingerprint: format!("{name}-fingerprint"),
         name: name.to_owned(),
         behind,
+        capabilities: None,
+        posture_ceiling: None,
     };
     let application = showing_a_code_beside(
         "K7QF-2MXP",
@@ -1030,6 +1036,8 @@ fn peer(name: &str) -> Peer {
         fingerprint: format!("{name}-fingerprint"),
         name: name.to_owned(),
         behind: false,
+        capabilities: None,
+        posture_ceiling: None,
     }
 }
 

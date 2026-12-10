@@ -18,6 +18,7 @@ fn claude_posture(permission_mode: ClaudePermissionMode) -> SessionApprovalPostu
         value: ApprovalPosture::Claude { permission_mode },
         pinned: false,
         application: ApprovalPostureApplication::Applied,
+        clamped: false,
     }
 }
 
@@ -231,6 +232,7 @@ fn brokered(
         value: posture,
         pinned: false,
         application: ApprovalPostureApplication::Applying,
+        clamped: false,
     });
     record.summary.session = record.snapshot.session.clone();
     record
@@ -287,6 +289,7 @@ async fn a_brokered_subagent_read_back_by_the_next_process_keeps_its_own_actor_a
         ),
         pinned: false,
         application: ApprovalPostureApplication::Applied,
+        clamped: false,
     };
     assert_eq!(
         snapshot(&store, child_id).session.approval_posture,
@@ -316,6 +319,7 @@ async fn each_level_of_a_tree_derives_from_the_level_above_it() {
         },
         pinned: true,
         application: ApprovalPostureApplication::Applied,
+        clamped: false,
     });
     root.summary.session = root.snapshot.session.clone();
     let root_id = root.snapshot.session.id;
@@ -352,6 +356,7 @@ async fn each_level_of_a_tree_derives_from_the_level_above_it() {
             value,
             pinned,
             application: ApprovalPostureApplication::Applied,
+            clamped: false,
         })
     };
     assert_eq!(
@@ -440,6 +445,7 @@ async fn a_settings_change_rederives_a_brokered_subagent_and_owes_its_own_actor_
             value: unrestricted,
             pinned: false,
             application: ApprovalPostureApplication::Applying,
+            clamped: false,
         })
     );
     let update = updates
@@ -471,6 +477,7 @@ fn a_brokered_subagents_posture_is_its_spawners_on_its_provider_and_the_tables_o
         },
         pinned: true,
         application: ApprovalPostureApplication::Applying,
+        clamped: false,
     };
     let mut settings = EffectiveSettings::default();
     settings.provider.codex.approval_policy = CodexApprovalPolicy::Untrusted;
@@ -497,6 +504,7 @@ fn a_brokered_subagents_posture_is_its_spawners_on_its_provider_and_the_tables_o
             ),
             pinned: true,
             application: ApprovalPostureApplication::Applied,
+            clamped: false,
         }),
         "on Codex it is Codex's value at auto's level rather than Codex's own Setting"
     );
@@ -514,6 +522,7 @@ fn a_brokered_subagents_posture_is_its_spawners_on_its_provider_and_the_tables_o
             },
             pinned: true,
             application: ApprovalPostureApplication::Applied,
+            clamped: false,
         }),
         "on an ACP Provider it is the ACP column's value at auto's level"
     );
@@ -536,6 +545,7 @@ fn an_acp_posture_naming_a_native_provider_is_not_inherited_verbatim() {
         },
         pinned: true,
         application: ApprovalPostureApplication::Applied,
+        clamped: false,
     };
     assert_eq!(
         super::posture::brokered_subagent_posture(
@@ -553,6 +563,7 @@ fn an_acp_posture_naming_a_native_provider_is_not_inherited_verbatim() {
             },
             pinned: true,
             application: ApprovalPostureApplication::Applied,
+            clamped: false,
         }),
     );
 }

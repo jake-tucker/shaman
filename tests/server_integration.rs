@@ -682,9 +682,9 @@ async fn serving_starts_and_stops_a_second_mtls_listener_without_disturbing_loca
     );
     let first_public_key = public_key_from_certificate(&first_certificate);
     let invite = local_client
-        .issue_invite(IssueInviteRequest {
-            ways: vec![Way::Direct(first_address)],
-        })
+        .issue_invite(IssueInviteRequest::offering(vec![Way::Direct(
+            first_address,
+        )]))
         .await
         .expect("issue Invite without logging its credentials");
     let (uninvited_peer, _) = dial_with_unknown_certificate(first_address).await;
@@ -837,9 +837,7 @@ async fn a_serving_server_issues_a_one_line_invite_with_its_chosen_ways() {
     let address = server.serving_address().expect("Serving listener is ready");
 
     let invite = client
-        .issue_invite(IssueInviteRequest {
-            ways: vec![Way::Direct(address)],
-        })
+        .issue_invite(IssueInviteRequest::offering(vec![Way::Direct(address)]))
         .await
         .expect("issue Invite through the Server's local interface");
 
@@ -919,12 +917,10 @@ async fn two_servers_form_a_pairing_and_reconnect_using_only_their_keys() {
     let unavailable_address = unavailable.local_addr().unwrap();
     drop(unavailable);
     let invite = serving_client
-        .issue_invite(IssueInviteRequest {
-            ways: vec![
-                Way::Direct(unavailable_address),
-                Way::Direct(serving_address),
-            ],
-        })
+        .issue_invite(IssueInviteRequest::offering(vec![
+            Way::Direct(unavailable_address),
+            Way::Direct(serving_address),
+        ]))
         .await
         .expect("issue Invite");
     let preview = connecting_client
@@ -978,9 +974,9 @@ async fn two_servers_form_a_pairing_and_reconnect_using_only_their_keys() {
     );
 
     let default_name_invite = serving_client
-        .issue_invite(IssueInviteRequest {
-            ways: vec![Way::Direct(serving_address)],
-        })
+        .issue_invite(IssueInviteRequest::offering(vec![Way::Direct(
+            serving_address,
+        )]))
         .await
         .unwrap();
     let default_named = connecting_client
@@ -994,9 +990,9 @@ async fn two_servers_form_a_pairing_and_reconnect_using_only_their_keys() {
         .expect("default the Remote name from the Serving hostname");
     assert!(!default_named.name.is_empty());
     let duplicate_name_invite = serving_client
-        .issue_invite(IssueInviteRequest {
-            ways: vec![Way::Direct(serving_address)],
-        })
+        .issue_invite(IssueInviteRequest::offering(vec![Way::Direct(
+            serving_address,
+        )]))
         .await
         .unwrap();
     let reusable_invite = duplicate_name_invite.invite.clone();
@@ -1292,12 +1288,12 @@ async fn paired_servers_with(name: &str, options: PairOptions<'_>) -> PairedServ
         .expect("attach connecting Client");
     receive_initial_state(&mut connecting_client).await;
     let invite = serving_client
-        .issue_invite(IssueInviteRequest {
-            ways: std::iter::once(wire.address)
+        .issue_invite(IssueInviteRequest::offering(
+            std::iter::once(wire.address)
                 .chain(alternate_wire.as_ref().map(|wire| wire.address))
                 .map(Way::Direct)
                 .collect(),
-        })
+        ))
         .await
         .expect("issue Invite");
     connecting_client
@@ -1626,13 +1622,10 @@ async fn remote_proxy_uploads_fetches_and_binds_attachments_on_the_serving_serve
         .expect("decode the Remote's refusal");
     assert_eq!(
         refusal,
-        SessionError {
-            code: SessionErrorCode::InvalidCommand,
-            message: "Prompt admission command is 97 KiB; the most a command may be is 64 KiB"
-                .to_owned(),
-            unreachable: None,
-            identity_problem: None,
-        }
+        SessionError::new(
+            SessionErrorCode::InvalidCommand,
+            "Prompt admission command is 97 KiB; the most a command may be is 64 KiB"
+        )
     );
 
     pair.shutdown().await;
@@ -2346,9 +2339,9 @@ async fn catalog_subscriptions_hold_independent_interest_in_two_remotes() {
     )
     .await;
     let invite = laptop_client
-        .issue_invite(IssueInviteRequest {
-            ways: vec![Way::Direct(laptop_wire.address)],
-        })
+        .issue_invite(IssueInviteRequest::offering(vec![Way::Direct(
+            laptop_wire.address,
+        )]))
         .await
         .expect("issue laptop Invite");
     pair.connecting_client
@@ -3144,7 +3137,7 @@ async fn refuses_server_administration_to_peers(
     let invites = http
         .post(format!("{remote_api}/v1/pairing/invites"))
         .bearer_auth(token)
-        .json(&IssueInviteRequest { ways: Vec::new() })
+        .json(&IssueInviteRequest::offering(Vec::new()))
         .send()
         .await
         .expect("attempt Remote Invite issuance");
@@ -3403,9 +3396,9 @@ async fn a_serving_server_that_no_longer_speaks_with_its_peer_is_status_and_refu
     .expect("attach connecting Client");
     receive_initial_state(&mut connecting_client).await;
     let invite = serving_client
-        .issue_invite(IssueInviteRequest {
-            ways: vec![Way::Direct(serving_address)],
-        })
+        .issue_invite(IssueInviteRequest::offering(vec![Way::Direct(
+            serving_address,
+        )]))
         .await
         .expect("issue Invite");
     connecting_client
@@ -3584,15 +3577,11 @@ async fn malformed_foreign_superseded_spent_and_expired_invites_have_precise_err
     }
 
     let superseded = serving_client
-        .issue_invite(IssueInviteRequest {
-            ways: vec![Way::Direct(address)],
-        })
+        .issue_invite(IssueInviteRequest::offering(vec![Way::Direct(address)]))
         .await
         .unwrap();
     let live = serving_client
-        .issue_invite(IssueInviteRequest {
-            ways: vec![Way::Direct(address)],
-        })
+        .issue_invite(IssueInviteRequest::offering(vec![Way::Direct(address)]))
         .await
         .unwrap();
     let error = connecting_client
@@ -3689,9 +3678,9 @@ async fn malformed_foreign_superseded_spent_and_expired_invites_have_precise_err
         .await
         .unwrap();
     let expired = expiring_client
-        .issue_invite(IssueInviteRequest {
-            ways: vec![Way::Direct(expiring.serving_address().unwrap())],
-        })
+        .issue_invite(IssueInviteRequest::offering(vec![Way::Direct(
+            expiring.serving_address().unwrap(),
+        )]))
         .await
         .unwrap();
     tokio::time::sleep(Duration::from_millis(25)).await;
@@ -3707,9 +3696,7 @@ async fn malformed_foreign_superseded_spent_and_expired_invites_have_precise_err
     assert_eq!(pairing_error_code(&error), SessionErrorCode::InviteExpired);
 
     let incompatible = serving_client
-        .issue_invite(IssueInviteRequest {
-            ways: vec![Way::Direct(address)],
-        })
+        .issue_invite(IssueInviteRequest::offering(vec![Way::Direct(address)]))
         .await
         .unwrap();
     let incompatible_state = tempfile::tempdir().unwrap();
@@ -3805,7 +3792,7 @@ async fn an_invite_offering_no_address_or_one_twice_is_refused_in_the_words_it_a
 
     let error = pair
         .serving_client
-        .issue_invite(IssueInviteRequest { ways: Vec::new() })
+        .issue_invite(IssueInviteRequest::offering(Vec::new()))
         .await
         .expect_err("an Invite offering nothing is not issued");
     assert_eq!(
@@ -3819,9 +3806,9 @@ async fn an_invite_offering_no_address_or_one_twice_is_refused_in_the_words_it_a
 
     let invite = pair
         .serving_client
-        .issue_invite(IssueInviteRequest {
-            ways: vec![Way::Direct(pair.wire.address)],
-        })
+        .issue_invite(IssueInviteRequest::offering(vec![Way::Direct(
+            pair.wire.address,
+        )]))
         .await
         .expect("issue Invite")
         .invite;
@@ -3925,9 +3912,7 @@ async fn serving_persistence_failure_does_not_leave_an_authorized_peer() {
     receive_initial_state(&mut connecting_client).await;
 
     let invite = serving_client
-        .issue_invite(IssueInviteRequest {
-            ways: vec![Way::Direct(address)],
-        })
+        .issue_invite(IssueInviteRequest::offering(vec![Way::Direct(address)]))
         .await
         .unwrap();
     std::fs::create_dir(
@@ -3997,9 +3982,7 @@ async fn removing_a_peer_closes_the_connection_that_enrolled_it() {
         .unwrap();
     let address = serving.serving_address().unwrap();
     let invite = serving_client
-        .issue_invite(IssueInviteRequest {
-            ways: vec![Way::Direct(address)],
-        })
+        .issue_invite(IssueInviteRequest::offering(vec![Way::Direct(address)]))
         .await
         .unwrap();
 
@@ -4086,9 +4069,9 @@ async fn removing_a_peer_that_withdrew_and_paired_again_closes_what_it_kept_open
     assert!(pair.serving_client.list_peers().await.unwrap().is_empty());
     let invite = pair
         .serving_client
-        .issue_invite(IssueInviteRequest {
-            ways: vec![Way::Direct(pair.wire.address)],
-        })
+        .issue_invite(IssueInviteRequest::offering(vec![Way::Direct(
+            pair.wire.address,
+        )]))
         .await
         .unwrap();
     pair.connecting_client
@@ -4137,9 +4120,9 @@ async fn removing_a_peer_paired_again_closes_what_it_opened_while_it_was_removed
 
     let invite = pair
         .serving_client
-        .issue_invite(IssueInviteRequest {
-            ways: vec![Way::Direct(pair.wire.address)],
-        })
+        .issue_invite(IssueInviteRequest::offering(vec![Way::Direct(
+            pair.wire.address,
+        )]))
         .await
         .unwrap();
     pair.connecting_client
@@ -4179,9 +4162,9 @@ async fn remove_the_peer(pair: &PairedServers) {
 async fn pair_again(pair: &PairedServers, name: &str) {
     let invite = pair
         .serving_client
-        .issue_invite(IssueInviteRequest {
-            ways: vec![Way::Direct(pair.wire.address)],
-        })
+        .issue_invite(IssueInviteRequest::offering(vec![Way::Direct(
+            pair.wire.address,
+        )]))
         .await
         .unwrap();
     pair.connecting_client
@@ -4320,9 +4303,7 @@ async fn pairing_records_survive_restart_and_removing_the_peer_ends_the_pairing(
     receive_initial_state(&mut connecting_client).await;
 
     let invite = serving_client
-        .issue_invite(IssueInviteRequest {
-            ways: vec![Way::Direct(address)],
-        })
+        .issue_invite(IssueInviteRequest::offering(vec![Way::Direct(address)]))
         .await
         .unwrap();
     connecting_client
@@ -4881,9 +4862,9 @@ async fn an_invite_address_presenting_the_wrong_server_key_fails_closed() {
     receive_initial_state(&mut connector_client).await;
 
     let invite = inviter_client
-        .issue_invite(IssueInviteRequest {
-            ways: vec![Way::Direct(impostor_address)],
-        })
+        .issue_invite(IssueInviteRequest::offering(vec![Way::Direct(
+            impostor_address,
+        )]))
         .await
         .unwrap();
     let error = connector_client

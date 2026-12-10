@@ -130,9 +130,9 @@ impl TestServer {
     async fn pair(&self, redeeming: &TestServer) {
         let invite = self
             .client
-            .issue_invite(IssueInviteRequest {
-                ways: vec![Way::Direct(self.serving_address())],
-            })
+            .issue_invite(IssueInviteRequest::offering(vec![Way::Direct(
+                self.serving_address(),
+            )]))
             .await
             .expect("issue an Invite");
         redeeming
@@ -300,6 +300,23 @@ impl Multiplexed {
             let _ = connection.await;
         });
         Ok(Self { sender, running })
+    }
+
+    /// Asks `request` of the Serving Server, answering what it goes on saying
+    /// for as long as it does.
+    pub(super) async fn open(
+        &mut self,
+        request: hyper::Request<Full<axum::body::Bytes>>,
+    ) -> hyper::body::Incoming {
+        let asking = async {
+            self.sender.ready().await.unwrap();
+            self.sender.send_request(request).await.unwrap()
+        };
+        let answer = timeout(PROGRESS_DEADLINE, asking)
+            .await
+            .expect("the Serving Server answers in time");
+        assert_eq!(answer.status(), StatusCode::OK);
+        answer.into_body()
     }
 
     /// Asks `request` of the Serving Server: the status it answers, and the
@@ -685,9 +702,9 @@ async fn a_carried_connection_meets_the_acceptor_the_listener_feeds() {
     let invite = serving
         .workstation
         .client
-        .issue_invite(IssueInviteRequest {
-            ways: vec![Way::Direct(serving.workstation.serving_address())],
-        })
+        .issue_invite(IssueInviteRequest::offering(vec![Way::Direct(
+            serving.workstation.serving_address(),
+        )]))
         .await
         .unwrap();
     let token = invite_token(&invite.invite);
@@ -1263,9 +1280,7 @@ async fn turning_the_listener_off_and_on_closes_what_was_dialled_and_leaves_what
     let invite = serving
         .workstation
         .client
-        .issue_invite(IssueInviteRequest {
-            ways: vec![Way::Direct(listened)],
-        })
+        .issue_invite(IssueInviteRequest::offering(vec![Way::Direct(listened)]))
         .await
         .expect_err("an Invite offers no address the listener could not open at");
     assert_eq!(

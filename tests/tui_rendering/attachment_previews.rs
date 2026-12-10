@@ -1231,6 +1231,8 @@ fn turn_to_studio(application: &mut Application) {
                 )],
                 status: shaman::protocol::RemoteStatus::Available,
                 icon: None,
+                capabilities: None,
+                posture_ceiling: None,
             },
         ]))
         .expect("list the paired remotes");

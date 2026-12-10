@@ -1069,6 +1069,8 @@ pub fn application_looking_at_studio() -> Application {
                 )],
                 status: shaman::protocol::RemoteStatus::Available,
                 icon: None,
+                capabilities: None,
+                posture_ceiling: None,
             },
         ]))
         .expect("list the paired remotes");

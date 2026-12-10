@@ -845,12 +845,10 @@ async fn a_session_whose_tree_could_not_be_read_joins_it_once_another_reads_it()
         Arc::new(shaman_client::testing::ScriptedTransport::new(vec![Ok(
             shaman_client::testing::refusal(
                 http::StatusCode::NOT_FOUND,
-                &shaman_protocol::SessionError {
-                    code: shaman_protocol::SessionErrorCode::SessionNotFound,
-                    message: "No such session".to_owned(),
-                    unreachable: None,
-                    identity_problem: None,
-                },
+                &shaman_protocol::SessionError::new(
+                    shaman_protocol::SessionErrorCode::SessionNotFound,
+                    "No such session",
+                ),
             ),
         )])),
         SessionCommandTimings {

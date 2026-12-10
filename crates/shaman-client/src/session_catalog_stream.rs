@@ -13,13 +13,14 @@ use tokio::{
 };
 
 use crate::protocol::{
-    CheckoutStateChanged, CheckoutSummary, MODEL_CATALOG_EVENT, ModelCatalog, RemoteStatus,
-    SESSION_CATALOG_SNAPSHOT_EVENT, SESSION_CATALOG_UPDATED_EVENT, SKILL_CATALOG_UPDATED_EVENT,
-    SessionCatalogChange, SessionCatalogRevision, SessionCatalogSnapshot, SessionCatalogUpdate,
-    SessionCreated, SessionDeleted, SessionId, SessionMonitoringChanged, SessionSettlementChanged,
-    SessionStandingInputsChanged, SessionTitleChanged, SessionTitlePendingChanged,
-    SessionUsageChanged, SessionWorkingChanged, SkillCatalog, UnreachableReason,
-    WORKSPACE_LISTING_EVENT, WorkspaceDescriptionChanged, WorkspaceIconChanged, WorkspaceListing,
+    CheckoutStateChanged, CheckoutSummary, MODEL_CATALOG_EVENT, ModelCatalog, PeerCapability,
+    RemoteStatus, SESSION_CATALOG_SNAPSHOT_EVENT, SESSION_CATALOG_UPDATED_EVENT,
+    SKILL_CATALOG_UPDATED_EVENT, SessionCatalogChange, SessionCatalogRevision,
+    SessionCatalogSnapshot, SessionCatalogUpdate, SessionCreated, SessionDeleted, SessionErrorCode,
+    SessionId, SessionMonitoringChanged, SessionSettlementChanged, SessionStandingInputsChanged,
+    SessionTitleChanged, SessionTitlePendingChanged, SessionUsageChanged, SessionWorkingChanged,
+    SkillCatalog, UnreachableReason, WORKSPACE_LISTING_EVENT, WorkspaceDescriptionChanged,
+    WorkspaceIconChanged, WorkspaceListing,
 };
 
 // What the managed Client hands a Client of a catalog's events, which the conversion below is the managed Client's
@@ -28,7 +29,7 @@ use shaman_client_model::events::ManagedEvent;
 
 use crate::{
     RecoveryBackoff, RecoveryStatus,
-    remote_connection::{self, RemoteConnectionFailure},
+    remote_connection::{self, Parking, RemoteConnectionFailure},
     transport::{self, Transport, TransportResponse, TryNow},
 };
 
@@ -54,6 +55,17 @@ pub enum SessionCatalogEvent {
     RemoteFailed {
         status: RemoteStatus,
         message: String,
+    },
+    /// The Remote does not let this side read its catalog, though its Pairing
+    /// stands and it answers: nothing more is heard, and nothing asked,
+    /// until it does, when [`Self::SessionCatalogReconciled`] says the
+    /// catalog stands again. Told once, however long that takes.
+    RemoteForbidden {
+        code: SessionErrorCode,
+        message: String,
+        /// The Capability wanting, where the Remote named one this build
+        /// knows.
+        required: Option<PeerCapability>,
     },
     /// The local Server no longer holds the Remote: removed or renamed by
     /// whichever Client or command. This ends the reading, which is not
@@ -104,6 +116,15 @@ impl From<SessionCatalogEvent> for ManagedEvent {
             SessionCatalogEvent::RemoteFailed { status, message } => {
                 ManagedEvent::RemoteFailed { status, message }
             }
+            SessionCatalogEvent::RemoteForbidden {
+                code,
+                message,
+                required,
+            } => ManagedEvent::RemoteForbidden {
+                code,
+                message,
+                required,
+            },
             SessionCatalogEvent::RemoteRemoved => ManagedEvent::RemoteRemoved,
             SessionCatalogEvent::SessionCreated(created) => ManagedEvent::SessionCreated(created),
             SessionCatalogEvent::SessionCatalogInvalidated { session_id } => {
@@ -267,6 +288,7 @@ async fn run_attached(
     // refreshes any listing it took while the stream was opening.
     let mut known_session_ids = Some(HashSet::new());
     let mut recovery = RemoteRecovery::new(backoff);
+    let mut parking = Parking::default();
     loop {
         if events.is_closed() {
             return;
@@ -279,6 +301,27 @@ async fn run_attached(
                     .send(SessionCatalogEvent::RemoteFailed { status, message })
                     .await;
                 return;
+            }
+            // Parked, it is recovering from nothing: the Remote answers, and
+            // is asked nothing more until it allows what was asked.
+            Err(RemoteConnectionFailure::Forbidden {
+                code,
+                message,
+                required,
+            }) => {
+                recovery.active = false;
+                let forbidden = SessionCatalogEvent::RemoteForbidden {
+                    code,
+                    message,
+                    required,
+                };
+                if !parking.refused_before() && events.send(forbidden).await.is_err() {
+                    return;
+                }
+                parking
+                    .wait(transport.as_ref(), required, &mut recovery.backoff)
+                    .await;
+                continue;
             }
             // A Remote no longer held is reached by no retry: once removed it
             // is gone, and renamed it is read under its new name.
@@ -319,11 +362,13 @@ async fn run_attached(
         let outcome = tokio::select! {
             biased;
             outcome = &mut consumption => {
-                if (&mut hydration).await.is_ok()
-                    && recovery.hydrated()
-                    && events.send(SessionCatalogEvent::RemoteRecovered).await.is_err()
-                {
-                    return;
+                if (&mut hydration).await.is_ok() {
+                    parking.allowed();
+                    if recovery.hydrated()
+                        && events.send(SessionCatalogEvent::RemoteRecovered).await.is_err()
+                    {
+                        return;
+                    }
                 }
                 outcome
             }
@@ -331,6 +376,7 @@ async fn run_attached(
                 if hydrated.is_err() {
                     return;
                 }
+                parking.allowed();
                 if recovery.hydrated()
                     && events.send(SessionCatalogEvent::RemoteRecovered).await.is_err()
                 {
@@ -1039,6 +1085,113 @@ mod tests {
         Ok(open_stream_of(&events))
     }
 
+    fn catalog_at(revision: u64, open: bool) -> TransportResponse {
+        let snapshot = SessionCatalogSnapshot {
+            workspace_paths: Default::default(),
+            revision: SessionCatalogRevision(revision),
+            session_ids: Vec::new(),
+            checkout_states: Vec::new(),
+        };
+        let events = [(
+            SESSION_CATALOG_SNAPSHOT_EVENT,
+            Some(revision),
+            serde_json::to_string(&snapshot).expect("encode the snapshot"),
+        )];
+        if open {
+            open_stream_of(&events)
+        } else {
+            stream_of(&events)
+        }
+    }
+
+    fn withheld() -> TransportResponse {
+        crate::testing::refusal(
+            http::StatusCode::FORBIDDEN,
+            &crate::protocol::SessionError::capability_required(PeerCapability::SessionsRead),
+        )
+    }
+
+    /// A catalog withheld is said to be once, and asked for again only once it
+    /// is said to be allowed: the hour its reader would wait between tries is
+    /// never waited, since nothing is tried. It reads on with no word of a
+    /// recovery, as it was never out of reach.
+    #[tokio::test(start_paused = true)]
+    async fn a_catalog_withheld_is_asked_for_again_only_once_it_is_allowed() {
+        let transport = Arc::new(ScriptedTransport::new(vec![
+            Ok(withheld()),
+            Ok(catalog_at(2, true)),
+        ]));
+        let backoff = Duration::from_millis(5);
+        let mut subscription =
+            SessionCatalogSubscription::open_attached(transport.clone(), backoff, backoff);
+
+        assert_eq!(
+            subscription.next().await,
+            Some(SessionCatalogEvent::RemoteForbidden {
+                code: SessionErrorCode::PeerCapabilityRequired,
+                message: PeerCapability::SessionsRead.refusal().to_owned(),
+                required: Some(PeerCapability::SessionsRead),
+            })
+        );
+        let silent = tokio::time::timeout(Duration::from_secs(86_400), subscription.next()).await;
+        assert!(silent.is_err(), "nothing more is said in a day: {silent:?}");
+        // Told to try now, as a new network path tells every reader, it still
+        // has nothing to ask.
+        transport.say_try_now();
+        tokio::time::sleep(Duration::from_secs(3600)).await;
+        assert_eq!(transport.asked(), 1, "and nothing more asked");
+        assert_eq!(
+            transport.waited_for(),
+            [Some(PeerCapability::SessionsRead)],
+            "it waits for what it was refused for want of"
+        );
+
+        transport.say_allowed();
+        assert!(matches!(
+            subscription.next().await,
+            Some(SessionCatalogEvent::SessionCatalogReconciled(_))
+        ));
+        assert_eq!(transport.asked(), 2);
+    }
+
+    /// A Server that says a catalog is allowed and refuses it all the same is
+    /// asked no faster than one failing is.
+    #[tokio::test(start_paused = true)]
+    async fn a_catalog_refused_though_said_to_be_allowed_waits_out_its_backoff() {
+        let transport = Arc::new(ScriptedTransport::new(vec![
+            Ok(withheld()),
+            Ok(withheld()),
+            Ok(catalog_at(2, true)),
+        ]));
+        let hour = Duration::from_secs(3600);
+        let mut subscription =
+            SessionCatalogSubscription::open_attached(transport.clone(), hour, hour);
+        let until_waiting = async |times: usize| {
+            while transport.waited_for().len() < times {
+                tokio::time::sleep(Duration::from_secs(1)).await;
+            }
+        };
+        until_waiting(1).await;
+        let begun = tokio::time::Instant::now();
+        transport.say_allowed();
+        until_waiting(2).await;
+        assert!(begun.elapsed() >= hour, "{:?}", begun.elapsed());
+        assert_eq!(transport.asked(), 2);
+        transport.say_allowed();
+
+        assert!(matches!(
+            subscription.next().await,
+            Some(SessionCatalogEvent::RemoteForbidden { .. })
+        ));
+        assert!(
+            matches!(
+                subscription.next().await,
+                Some(SessionCatalogEvent::SessionCatalogReconciled(_))
+            ),
+            "it is said to be withheld once"
+        );
+    }
+
     #[tokio::test]
     async fn a_gap_in_the_catalog_is_recovered_by_a_fresh_snapshot_that_reports_what_went_missing()
     {
@@ -1102,12 +1255,10 @@ mod tests {
     #[tokio::test]
     async fn a_catalog_whose_pairing_is_refused_fails_without_trying_again() {
         let transport = Arc::new(ScriptedTransport::new(vec![Err(
-            crate::protocol::SessionError {
-                code: crate::protocol::SessionErrorCode::PairingAuthenticationFailed,
-                message: "refused".to_owned(),
-                unreachable: None,
-                identity_problem: None,
-            },
+            crate::protocol::SessionError::new(
+                crate::protocol::SessionErrorCode::PairingAuthenticationFailed,
+                "refused",
+            ),
         )]));
         let backoff = Duration::from_millis(1);
         let mut subscription =
@@ -1137,12 +1288,10 @@ mod tests {
     #[tokio::test]
     async fn a_catalog_whose_remote_is_not_found_ends_as_removed_without_recovering() {
         let transport = Arc::new(ScriptedTransport::new(vec![Err(
-            crate::protocol::SessionError {
-                code: crate::protocol::SessionErrorCode::RemoteNotFound,
-                message: "Remote not found".to_owned(),
-                unreachable: None,
-                identity_problem: None,
-            },
+            crate::protocol::SessionError::new(
+                crate::protocol::SessionErrorCode::RemoteNotFound,
+                "Remote not found",
+            ),
         )]));
         let backoff = Duration::from_millis(1);
         let mut subscription =

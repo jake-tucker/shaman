@@ -163,6 +163,8 @@ fn open_connect(application: &mut Application) {
                 ways: vec![Way::Direct("10.0.0.8:7777".parse().unwrap())],
                 status: RemoteStatus::Available,
                 icon: None,
+                capabilities: None,
+                posture_ceiling: None,
             },
         ]))
         .unwrap();

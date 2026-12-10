@@ -1219,6 +1219,7 @@ impl ClientModel {
                         value,
                         pinned: true,
                         application: ApprovalPostureApplication::Applied,
+                        clamped: false,
                     }
                 }),
                 status: shaman_protocol::SessionStatus::Active,

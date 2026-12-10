@@ -4,7 +4,10 @@
 //! It keeps each Remote's record in `remotes.json`, asks each through the
 //! pinned-key client by whichever of its ways answers, and keeps its Relay
 //! ways up with what it tells of the Relays it Serves through, its direct
-//! ways staying as its Invite gave them. A Relay way is dialled only at a
+//! ways staying as its Invite gave them. Beside them it keeps what the Remote
+//! last said this Server may do there (ADR-0106), from every answer that says
+//! so, and lets what the Remote refused wait, asking nothing, until it says
+//! otherwise ([`Redeemer::allowed_again`]). A Relay way is dialled only at a
 //! Relay this Server's user has chosen by adding it; one at any other is
 //! listed with the Remote and nothing more.
 //!
@@ -38,9 +41,9 @@ use super::{
     PairingHealth, PairingProtocol, ParsedInvite, RelayWays, STREAMS_AT_ONCE, ToldOffer,
     WslTransport, author_header, canonical_relay,
     client::{
-        Answer, AnswerBody, CheckedConnection, DirectProxies, NoAnswer, PairingHttpClient,
-        PinnedTls, RequestBody, StrongClient, Unanswered, WayAttempt, WayDialer, dial_enrollment,
-        first_answer,
+        Answer, AnswerBody, CheckedConnection, DirectProxies, Following, NoAnswer,
+        PairingHttpClient, PinnedTls, RequestBody, StrongClient, Unanswered, WayAttempt, WayDialer,
+        dial_enrollment, first_answer,
     },
     compression::{self, Gunzipped},
     fingerprint, internal_pairing_failure, machine_hostname, parse_invite, passed_on,
@@ -48,9 +51,9 @@ use super::{
     undelivered_or_lost, validate_remote_name, write_private_json,
 };
 use crate::protocol::{
-    AUTHOR_HEADER, Author, MAX_TOLD_RELAY_LEN, MAX_TOLD_RELAYS, RedeemInviteRequest, Remote,
-    RemoteHealth, RemoteRemoval, RemoteStatus, SessionError, SessionErrorCode, SessionTimestamp,
-    Way,
+    AUTHOR_HEADER, Author, MAX_TOLD_RELAY_LEN, MAX_TOLD_RELAYS, PeerCapability, PeerGrant,
+    RedeemInviteRequest, Remote, RemoteHealth, RemoteRemoval, RemoteStatus, SessionError,
+    SessionErrorCode, SessionTimestamp, Way,
 };
 
 /// The file under its directory a redeemer keeps its Remotes' records in.
@@ -214,8 +217,12 @@ pub struct Redeemer {
     /// hears at once that it may no longer stand.
     pairing_changes: Arc<watch::Sender<u64>>,
     /// Moves on each time what a Remote told of the Relays it Serves through
-    /// changes its ways, so what shows them shows them anew.
+    /// changes its ways, or what it lets this Server do changes, so what shows
+    /// either shows it anew.
     told_changes: Arc<watch::Sender<u64>>,
+    /// Moves on each time a Remote says what this Server may do there, whether
+    /// or not that changes what it last said.
+    grants_said: Arc<watch::Sender<u64>>,
     /// Moves on with every change to what the Remotes' records hold — one
     /// paired, renamed, removed, its Icon chosen, its status or its ways
     /// changed — so what lists them to a reader lists them anew.
@@ -271,6 +278,7 @@ impl Redeemer {
             remotes: Arc::new(RwLock::new(remotes)),
             pairing_changes: Arc::new(watch::channel(0).0),
             told_changes: Arc::new(watch::channel(0).0),
+            grants_said: Arc::new(watch::channel(0).0),
             listing_changes: Arc::new(watch::channel(0).0),
             pairings_made: Arc::default(),
             identity_epoch: Arc::default(),
@@ -438,16 +446,20 @@ impl Redeemer {
         if !self.protocol.speaks_with(enrolled.protocol_version) {
             return Err(Behind::Server.pairing_refused());
         }
+        let grant = PeerGrant::stated(enrolled.capabilities.as_deref(), enrolled.posture_ceiling);
         let name = request.name.unwrap_or(enrolled.hostname).trim().to_owned();
         validate_remote_name(&name)?;
         self.ensure_remote_name_free(&name, replaced)?;
-        let remote = Remote {
+        let mut remote = Remote {
             name: name.clone(),
             fingerprint: fingerprint(&invite.server_key),
             ways,
             status: RemoteStatus::Available,
             icon: None,
+            capabilities: None,
+            posture_ceiling: None,
         };
+        remote.hear_grant(grant);
         // Stored ahead of the commit that makes it, so a crash can leave this
         // Server an offer the other does not hold, and never the reverse. It
         // is marked uncommitted until the commit lands, and whatever it
@@ -464,7 +476,7 @@ impl Redeemer {
             hostname: Some(redemption.peer_name.unwrap_or_else(machine_hostname)),
             offer: offer_id,
         };
-        if let Err(error) = dial_enrollment(
+        let enrolled = match dial_enrollment(
             &remote.ways,
             &invite.server_key,
             &identity,
@@ -474,13 +486,18 @@ impl Redeemer {
         )
         .await
         {
-            self.rollback_remote(generation);
-            return Err(error);
-        }
+            Ok(enrolled) => enrolled,
+            Err(error) => {
+                self.rollback_remote(generation);
+                return Err(error);
+            }
+        };
+        let grant = PeerGrant::stated(enrolled.capabilities.as_deref(), enrolled.posture_ceiling);
+        remote.hear_grant(grant.clone());
         // The Pairing is made: whatever its records say from here on, it
         // stands, and is answered as made — unless the key it was made under
         // was given up meanwhile, which took its record with it.
-        let replaced = self.committed(generation, replaced, epoch)?;
+        let replaced = self.committed(generation, replaced, epoch, grant)?;
         self.keep_only_offer(&invite.server_key, offer_id);
         for replaced in &replaced {
             self.forget_client(&replaced.remote.name);
@@ -1232,7 +1249,7 @@ impl Redeemer {
     /// at once where it has answered meanwhile.
     fn keep_up_with(&self, remote: &StoredRemote, client: &Arc<PairingHttpClient>) {
         client.answers.fetch_add(1, Ordering::SeqCst);
-        if client.keeping_up.swap(true, Ordering::SeqCst) {
+        if !client.begin_following() {
             return;
         }
         tokio::spawn(self.clone().keep_up(remote.clone(), client.clone()));
@@ -1248,18 +1265,22 @@ impl Redeemer {
                 .follow_told(&mut remote, client, &held, &mut interest)
                 .await
             {
-                Followed::LetGo | Followed::Refused => return,
+                Followed::LetGo => return,
+                Followed::Refused => {
+                    if let Some(client) = held.upgrade() {
+                        client.following.send_replace(Following::Refused);
+                    }
+                    return;
+                }
                 Followed::Lost => {}
             }
             let Some(client) = held.upgrade() else {
                 return;
             };
-            client.keeping_up.store(false, Ordering::SeqCst);
+            client.following.send_replace(Following::Unfollowed);
             // Followed again at once where the Remote has answered meanwhile,
             // unless what noted that answer follows it already.
-            if client.answers.load(Ordering::SeqCst) != answers
-                && !client.keeping_up.swap(true, Ordering::SeqCst)
-            {
+            if client.answers.load(Ordering::SeqCst) != answers && client.begin_following() {
                 asking = Some(client);
             }
         }
@@ -1322,7 +1343,7 @@ impl Redeemer {
             Ok(Err(followed)) => return followed,
             Err(_) => return Followed::Lost,
         };
-        if !self.take_up_told(remote, held, &said.relays) {
+        if !self.take_up_told(remote, held, &said) {
             return Followed::LetGo;
         }
         self.hooked(|hooks| hooks.told(self, &*remote, &client, said.offer));
@@ -1338,7 +1359,7 @@ impl Redeemer {
                     }
                 }
                 said = told.next() => match said {
-                    Ok(said) if self.take_up_told(remote, held, &said.relays) => {
+                    Ok(said) if self.take_up_told(remote, held, &said) => {
                         if let Some(client) = held.upgrade() {
                             self.hooked(|hooks| hooks.told(self, &*remote, &client, said.offer));
                         }
@@ -1350,11 +1371,12 @@ impl Redeemer {
         }
     }
 
-    /// Takes up `relays` as the Relays the Remote `followed` Serves through,
-    /// as it told over `client`: its Relay ways come to be those — each it
+    /// Takes up what the Remote `followed` `said`, as it told over `client`:
+    /// its Relay ways come to be those it Serves through — each it
     /// had already where it was, and the rest after them — its direct ways
-    /// stay as its Invite gave them, and the ways that last answered are
-    /// those of them that still stand. Taken up only while `client` is the
+    /// stay as its Invite gave them, the ways that last answered are
+    /// those of them that still stand, and this Server may do there what it
+    /// says it may. Taken up only while `client` is the
     /// one this Server asks the Remote through and the Remote's Pairing
     /// stands as it did, answering whether they do: what was told over an
     /// earlier client, or under an earlier Pairing, is never taken up after
@@ -1365,7 +1387,7 @@ impl Redeemer {
         &self,
         followed: &mut StoredRemote,
         client: &Weak<PairingHttpClient>,
-        relays: &[String],
+        said: &OfferedRelays,
     ) -> bool {
         let clients = self
             .remote_clients
@@ -1378,18 +1400,133 @@ impl Redeemer {
         let Some(index) = renamed_followed_at(&clients, &remotes, followed, client) else {
             return false;
         };
-        let ways = kept_up(&remotes[index].remote.ways, relays);
-        if ways == remotes[index].remote.ways {
+        let stored = &mut remotes[index];
+        let before = stored.remote.clone();
+        stored.remote.ways = kept_up(&before.ways, &said.relays);
+        stored.remote.hear_grant(PeerGrant::stated(
+            said.capabilities.as_deref(),
+            said.posture_ceiling,
+        ));
+        let StoredRemote {
+            remote, answered, ..
+        } = stored;
+        answered.retain(|way| remote.ways.contains(way));
+        let changed = *remote != before;
+        drop((remotes, clients));
+        self.note_grant_said();
+        if !changed {
             return true;
         }
-        remotes[index].answered.retain(|way| ways.contains(way));
-        remotes[index].remote.ways = ways;
-        drop((remotes, clients));
         self.told_changes
             .send_modify(|changes| *changes = changes.wrapping_add(1));
         self.note_listing_change();
         self.store_told_soon();
         true
+    }
+
+    /// Takes up what the Remote `remote` said, answering a probe, of what this
+    /// Server may do there — of the Pairing it was asked under alone.
+    fn take_up_grant(&self, remote: &StoredRemote, grant: Option<PeerGrant>) {
+        let mut heard = remote.remote.clone();
+        heard.hear_grant(grant.clone());
+        let unchanged = self
+            .remotes
+            .read()
+            .expect("Remote record lock is not poisoned")
+            .iter()
+            .find(|stored| same_pairing(stored, remote))
+            .is_none_or(|stored| {
+                stored.remote.capabilities == heard.capabilities
+                    && stored.remote.posture_ceiling == heard.posture_ceiling
+            });
+        if !unchanged {
+            let changed = self.change_remotes_done(|remotes| {
+                if let Some(stored) = remotes
+                    .iter_mut()
+                    .find(|stored| same_pairing(stored, remote))
+                {
+                    stored.remote.hear_grant(grant);
+                }
+            });
+            if changed {
+                self.told_changes
+                    .send_modify(|changes| *changes = changes.wrapping_add(1));
+            }
+        }
+        self.note_grant_said();
+    }
+
+    /// Tells whatever waits on one that a Remote said what this Server may do
+    /// there.
+    fn note_grant_said(&self) {
+        self.grants_said
+            .send_modify(|said| *said = said.wrapping_add(1));
+    }
+
+    /// Waits until the Remote `name`, having refused what was asked of it for
+    /// want of `wanted` — or of nothing this build can name, where none — is
+    /// worth asking again, asking nothing it refused meanwhile. It is kept in
+    /// view until then, which nothing asking it any longer would otherwise
+    /// end, and asked once how it stands, so what it says of itself since it
+    /// refused is what is gone by.
+    ///
+    /// Answers as soon as it says this Server may do what `wanted` allows; and
+    /// as soon as it is no longer refusing but something else — out of reach,
+    /// ending the Pairing, updated past this side, renamed or removed here —
+    /// or no longer saying what it allows, which whoever asks it again is
+    /// told of as ever.
+    pub async fn allowed_again(&self, name: &str, wanted: Option<PeerCapability>) {
+        // Listening from before it is asked, so nothing it says after its
+        // answer is missed.
+        let mut said = self.grants_said.subscribe();
+        let Ok(remote) = self.stored_remote(name) else {
+            return;
+        };
+        let Ok(client) = self.pairing_client(&remote).await else {
+            return;
+        };
+        match self.probe_remote_connection(&remote).await {
+            Ok(health) if health.status == RemoteStatus::Available => {}
+            _ => return,
+        }
+        // Following is begun as the probe's answer is taken, so only its end
+        // from here on is news.
+        let mut following = client.following.subscribe();
+        let mut pairings = self.pairing_changes();
+        let Some(refused_under) = self.grant_held(&remote) else {
+            return;
+        };
+        loop {
+            let Some(held) = self.grant_held(&remote) else {
+                return;
+            };
+            let allowed = match wanted {
+                Some(wanted) => held.is_none_or(|grant| grant.allows(wanted)),
+                // What it was refused for want of is not known, so whatever
+                // moves may be it.
+                None => held != refused_under,
+            };
+            if allowed {
+                return;
+            }
+            tokio::select! {
+                _ = said.changed() => {}
+                _ = pairings.changed() => {}
+                _ = following.wait_for(|following| *following != Following::Followed) => return,
+            }
+        }
+    }
+
+    /// What the Remote `remote` last said this Server may do there, `None`
+    /// within where it says nothing of it; and none at all where the Pairing
+    /// it was read under no longer stands, under the name it had.
+    fn grant_held(&self, remote: &StoredRemote) -> Option<Option<PeerGrant>> {
+        self.remotes
+            .read()
+            .expect("Remote record lock is not poisoned")
+            .iter()
+            .find(|stored| same_pairing(stored, remote))
+            .map(|stored| stored.remote.grant())
     }
 
     /// Has the Remotes' records stored once the store interval has passed,
@@ -1528,16 +1665,24 @@ impl Redeemer {
                     match small_answer::<PairingHealth>(response).await {
                         // Judged against this side's floor, as the Remote
                         // judged this side against its own in answering.
-                        Some(health) => WayAttempt::Answered(RemoteHealth {
-                            protocol_version: Some(health.protocol_version),
-                            status: if protocol.speaks_with(health.protocol_version) {
+                        Some(health) => {
+                            let status = if protocol.speaks_with(health.protocol_version) {
+                                let grant = PeerGrant::stated(
+                                    health.capabilities.as_deref(),
+                                    health.posture_ceiling,
+                                );
+                                self.take_up_grant(remote, grant);
                                 RemoteStatus::Available
                             } else {
                                 RemoteStatus::Behind
-                            },
-                            unreachable: None,
-                            host: health.host,
-                        }),
+                            };
+                            WayAttempt::Answered(RemoteHealth {
+                                protocol_version: Some(health.protocol_version),
+                                status,
+                                unreachable: None,
+                                host: health.host,
+                            })
+                        }
                         None => WayAttempt::Rejected(PairingFailure::new(
                             SessionErrorCode::PairingConnectionFailed,
                             "Remote returned an invalid health response",
@@ -1771,14 +1916,15 @@ impl Redeemer {
         Ok(generation)
     }
 
-    /// Marks the Remote stored under `generation` committed, and drops every
-    /// other Remote of the key `replaced`, where it is given: what was
-    /// dropped.
+    /// Marks the Remote stored under `generation` committed, this Server
+    /// holding `grant` there, and drops every other Remote of the key
+    /// `replaced`, where it is given: what was dropped.
     fn committed(
         &self,
         generation: u64,
         replaced: Option<&[u8]>,
         epoch: u64,
+        grant: Option<PeerGrant>,
     ) -> std::result::Result<Vec<StoredRemote>, PairingFailure> {
         let mut dropped = Vec::new();
         let mut given_up = false;
@@ -1802,6 +1948,7 @@ impl Redeemer {
                 .find(|known| known.generation == generation)
             {
                 made.uncommitted = false;
+                made.remote.hear_grant(grant);
             }
         });
         if given_up {
@@ -2548,6 +2695,8 @@ mod tests {
                 ways: vec![Way::Direct(SocketAddr::from(([192, 0, 2, 1], 7000)))],
                 status: RemoteStatus::Available,
                 icon: None,
+                capabilities: None,
+                posture_ceiling: None,
             },
             public_key: key.to_vec(),
             answered: Vec::new(),
@@ -2834,6 +2983,8 @@ mod tests {
                 ways: vec![Way::Direct(SocketAddr::from(([192, 0, 2, 1], 7000)))],
                 status: RemoteStatus::Available,
                 icon: None,
+                capabilities: None,
+                posture_ceiling: None,
             },
             public_key: status.as_bytes().to_vec(),
             answered: Vec::new(),
@@ -3057,12 +3208,10 @@ mod tests {
                 .body(RemoteBody::whole(Bytes::from(body)))
                 .expect("a conflict")
         };
-        let mismatch = serde_json::to_vec(&SessionError {
-            code: SessionErrorCode::PairingPeerBehind,
-            message: "Update Shaman here".to_owned(),
-            unreachable: None,
-            identity_problem: None,
-        })
+        let mismatch = serde_json::to_vec(&SessionError::new(
+            SessionErrorCode::PairingPeerBehind,
+            "Update Shaman here",
+        ))
         .expect("encode a refusal");
         let remote = StoredRemote {
             remote: Remote {
@@ -3071,6 +3220,8 @@ mod tests {
                 ways: vec![way.clone()],
                 status: RemoteStatus::Available,
                 icon: None,
+                capabilities: None,
+                posture_ceiling: None,
             },
             public_key: Vec::new(),
             answered: Vec::new(),
@@ -3199,12 +3350,10 @@ mod tests {
                                         "/v1/behind" => (
                                             StatusCode::CONFLICT,
                                             "application/json",
-                                            serde_json::to_vec(&SessionError {
-                                                code: SessionErrorCode::PairingServerBehind,
-                                                message: "Update Shaman on this Server".to_owned(),
-                                                unreachable: None,
-                                                identity_problem: None,
-                                            })
+                                            serde_json::to_vec(&SessionError::new(
+                                                SessionErrorCode::PairingServerBehind,
+                                                "Update Shaman on this Server",
+                                            ))
                                             .unwrap(),
                                         ),
                                         _ => (StatusCode::OK, "image/png", b"\x89PNG".repeat(64)),
@@ -3314,6 +3463,8 @@ mod tests {
                         ways: vec![way],
                         status: RemoteStatus::Available,
                         icon: None,
+                        capabilities: None,
+                        posture_ceiling: None,
                     },
                     public_key: key,
                     answered: Vec::new(),
@@ -3471,6 +3622,8 @@ mod tests {
                         ways: vec![way],
                         status: RemoteStatus::Available,
                         icon: None,
+                        capabilities: None,
+                        posture_ceiling: None,
                     },
                     public_key: key,
                     answered: Vec::new(),

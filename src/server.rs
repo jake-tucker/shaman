@@ -3543,6 +3543,48 @@ async fn list_peers(State(state): State<AppState>, headers: HeaderMap) -> Respon
     Json::<Vec<Peer>>(state.serving.list_peers()).into_response()
 }
 
+/// Changes what one of this Server's Peers may do here, its Pairing standing.
+async fn update_peer(
+    State(state): State<AppState>,
+    AxumPath(peer_id): AxumPath<String>,
+    request: Request,
+) -> Response {
+    let request = match decode_session_command::<crate::protocol::UpdatePeerRequest>(
+        &state,
+        request,
+        "Peer update",
+    )
+    .await
+    {
+        Ok(request) => request,
+        Err(response) => return response,
+    };
+    match state.serving.update_peer(&peer_id, &request) {
+        Ok(peer) => Json(peer).into_response(),
+        Err(error) => pairing_error_response(error),
+    }
+}
+
+/// Answers, with nothing to say, once the Remote `name`, having refused a
+/// Client what it asked for, is worth asking again: kept in view until then
+/// for that Client, which asks nothing of the Remote meanwhile (ADR-0106).
+async fn await_remote_grant(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    AxumPath(name): AxumPath<String>,
+    Query(query): Query<crate::protocol::AwaitGrantQuery>,
+) -> Response {
+    if !is_authenticated(&headers, &state.descriptor.token) {
+        return StatusCode::UNAUTHORIZED.into_response();
+    }
+    let mut stopping = state.shutdown.provider_shutdown.subscribe();
+    tokio::select! {
+        () = state.serving.redeemer().allowed_again(&name, query.allowing) => {}
+        () = wait_for_shutdown(&mut stopping) => {}
+    }
+    StatusCode::NO_CONTENT.into_response()
+}
+
 async fn list_remotes(State(state): State<AppState>, headers: HeaderMap) -> Response {
     if !is_authenticated(&headers, &state.descriptor.token) {
         return StatusCode::UNAUTHORIZED.into_response();
@@ -3854,10 +3896,9 @@ fn pairing_error_response(error: crate::pairing::PairingFailure) -> Response {
     error_response(
         status,
         SessionError {
-            code: error.code,
-            message: error.message,
             unreachable: error.unreachable,
             identity_problem: error.identity_problem,
+            ..SessionError::new(error.code, error.message)
         },
     )
 }
@@ -4068,6 +4109,7 @@ impl Routes<AppState> {
 
 /// Every route this Server's own API serves, the Broker's aside, as
 /// [`served_routes`] lists them.
+#[cfg(test)]
 pub(crate) fn served_api_routes() -> &'static [crate::route_table::Served] {
     static SERVED: std::sync::LazyLock<Vec<crate::route_table::Served>> =
         std::sync::LazyLock::new(|| served_routes(None).into_parts().1);
@@ -4092,6 +4134,7 @@ fn served_routes(state: Option<&AppState>) -> Routes<AppState> {
         .get("/v1/pairing/remotes", list_remotes)
         .post("/v1/pairing/remotes", redeem_invite)
         .post("/v1/pairing/remotes/{name}/health", probe_remote)
+        .get("/v1/pairing/remotes/{name}/grant", await_remote_grant)
         .post("/v1/pairing/remotes/{name}/icon", set_remote_icon)
         .post("/v1/pairing/remotes/{name}/name", rename_remote)
         .delete("/v1/pairing/remotes/{name}", remove_remote)
@@ -4101,6 +4144,7 @@ fn served_routes(state: Option<&AppState>) -> Routes<AppState> {
         .post("/v1/pairing/offers/{id}/answer", answer_offer)
         .post("/v1/pairing/offers/{id}/notice", claim_offer_notice)
         .get("/v1/pairing/peers", list_peers)
+        .patch("/v1/pairing/peers/{peer_id}", update_peer)
         .delete("/v1/pairing/peers/{peer_id}", remove_peer)
         .get("/v1/models", list_models)
         .post("/v1/models/refresh", refresh_models)
@@ -6535,19 +6579,11 @@ pub(crate) fn session_error_response(
     code: SessionErrorCode,
     message: impl Into<String>,
 ) -> Response {
-    error_response(
-        status,
-        SessionError {
-            code,
-            message: message.into(),
-            unreachable: None,
-            identity_problem: None,
-        },
-    )
+    error_response(status, SessionError::new(code, message))
 }
 
 /// `error` answered as [`session_error_response`] answers a Session error.
-fn error_response(status: StatusCode, error: SessionError) -> Response {
+pub(crate) fn error_response(status: StatusCode, error: SessionError) -> Response {
     let code_header = HeaderValue::from_str(&error.code.wire_name())
         .expect("a Session error code's wire name is a valid header value");
     (
@@ -7283,6 +7319,7 @@ mod tests {
         let peer = crate::pairing::ForwardedPeer {
             fingerprint: "ab".repeat(32),
             name: "laptop".to_owned(),
+            grant: crate::protocol::PeerGrantPreset::Full.grant(),
         };
         let mut vouched = HeaderMap::new();
         server.serving.vouch_for(&peer, &mut vouched);

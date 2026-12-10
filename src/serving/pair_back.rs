@@ -881,6 +881,9 @@ impl PairBack {
                 expires_at: tokio::time::Instant::now() + self.invite_ttl,
                 state: TokenState::Outstanding,
                 bound_to: Some(key.to_vec()),
+                // As much as an Invite grants where nothing is said of it: the
+                // reader accepted being reached, and was asked nothing more.
+                grant: crate::protocol::PeerGrantPreset::Operate.grant(),
             });
         }
         // A withdrawal stores itself and then ends what is out, so one that
@@ -1381,7 +1384,7 @@ pub(super) async fn take_offer_word(
     Json(word): Json<OfferWord>,
 ) -> Response {
     let Some((key, id)) = connection.peer_key.and_then(|key| {
-        let (id, _) = state.controller.enrolled_peer(&key)?;
+        let id = state.controller.enrolled_peer(&key)?.fingerprint;
         Some((key, id))
     }) else {
         return StatusCode::UNAUTHORIZED.into_response();
@@ -1556,6 +1559,8 @@ mod tests {
                 ways: Vec::new(),
                 status: crate::protocol::RemoteStatus::Available,
                 icon: None,
+                capabilities: None,
+                posture_ceiling: None,
             },
             public_key: key.to_vec(),
             answered: Vec::new(),
@@ -1622,9 +1627,7 @@ mod tests {
 
         // Another key, already this Server's Peer, passes the handshake.
         let shown = a
-            .issue_invite(IssueInviteRequest {
-                ways: vec![way.clone()],
-            })
+            .issue_invite(IssueInviteRequest::offering(vec![way.clone()]))
             .await
             .unwrap_or_else(|failure| panic!("{}", failure.message));
         peer.redeemer()
@@ -1696,11 +1699,11 @@ mod tests {
         a.reach_relays_through(std::sync::Arc::new(OneRelay));
         let b_key = b.identity_key().public_key().await.unwrap();
         let id = offered_to(&a, &b_key);
-        let offering = |way: &Way| IssueInviteRequest {
-            ways: vec![
+        let offering = |way: &Way| {
+            IssueInviteRequest::offering(vec![
                 way.clone(),
                 Way::Relay("https://relay.example.com".to_owned()),
-            ],
+            ])
         };
 
         let earlier = a
@@ -1744,9 +1747,7 @@ mod tests {
 
         // A later /serve Invite leaves it good.
         let later = a
-            .issue_invite(IssueInviteRequest {
-                ways: vec![way.clone()],
-            })
+            .issue_invite(IssueInviteRequest::offering(vec![way.clone()]))
             .await
             .unwrap_or_else(|failure| panic!("{}", failure.message));
         b.redeemer()

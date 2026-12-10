@@ -178,9 +178,9 @@ impl Serving {
     async fn invites(&self) -> String {
         let invite = self
             .controller
-            .issue_invite(IssueInviteRequest {
-                ways: vec![Way::Direct(self.controller.address().unwrap())],
-            })
+            .issue_invite(IssueInviteRequest::offering(vec![Way::Direct(
+                self.controller.address().unwrap(),
+            )]))
             .await
             .unwrap_or_else(|failure| panic!("{}", failure.message))
             .invite;

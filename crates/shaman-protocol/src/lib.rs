@@ -94,7 +94,7 @@ pub use workspace_paths::{MANAGED_WORKTREE_DIRECTORY, PathStyle, WorkspacePaths}
 /// The protocol version this build speaks: stated on every request a Peer
 /// makes of a Serving Server and on every answer that Server gives, and
 /// moved with every change to the wire (ADR-0078).
-pub const PROTOCOL_VERSION: u32 = 144;
+pub const PROTOCOL_VERSION: u32 = 145;
 
 /// The oldest protocol version this build still speaks with across a
 /// Pairing: a Peer or a Serving Server stating one at or above it is
@@ -116,6 +116,7 @@ mod acp_registry;
 mod attachment;
 mod brokered;
 mod divided_usage;
+mod grant;
 mod pair_back;
 mod pictures;
 mod provider_inventory;
@@ -136,6 +137,10 @@ pub use attachment::*;
 pub use brokered::*;
 pub use divided_usage::DividedUsage;
 pub use file_change_diffs::*;
+pub use grant::{
+    AwaitGrantQuery, PeerCapability, PeerGrant, PeerGrantPreset, PostureCeiling, UpdatePeerRequest,
+    known_capabilities_if_stated,
+};
 pub use identity::*;
 pub use pair_back::*;
 pub use pictures::*;
@@ -3008,6 +3013,35 @@ impl PartialEq<&str> for InviteText {
 #[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 pub struct IssueInviteRequest {
     pub ways: Vec<Way>,
+    /// The Capabilities whoever redeems it is to hold: those of
+    /// [`PeerGrantPreset::Operate`] where none are said, and none at all where
+    /// none are listed, which enrolls it paused.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub capabilities: Option<Vec<PeerCapability>>,
+    /// How far its work here may run on its own: as far as
+    /// [`PeerGrantPreset::Operate`] lets it where nothing is said.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub posture_ceiling: Option<PostureCeiling>,
+}
+
+impl IssueInviteRequest {
+    /// An Invite offering `ways`, whoever redeems it holding what a Peer
+    /// does where nothing is said of it.
+    pub fn offering(ways: Vec<Way>) -> Self {
+        Self {
+            ways,
+            capabilities: None,
+            posture_ceiling: None,
+        }
+    }
+
+    /// This Invite, whoever redeems it holding `grant`.
+    #[must_use]
+    pub fn granting(mut self, grant: &PeerGrant) -> Self {
+        self.capabilities = Some(grant.capabilities().to_vec());
+        self.posture_ceiling = Some(grant.posture_ceiling());
+        self
+    }
 }
 
 /// The pasteable Invite together with the ways it offers, returned by the
@@ -3299,6 +3333,41 @@ pub struct Remote {
     /// chosen, and a Remote with none is drawn beside the plain monitor.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub icon: Option<String>,
+    /// The Capabilities the Remote last said this Server holds there, none of
+    /// them where it is paused. `None` where it says nothing of them, being
+    /// older than Grants, and limits nothing. It says nothing of how the
+    /// Remote stands: one that paused this Server is still
+    /// [`RemoteStatus::Available`] (ADR-0106).
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "known_capabilities_if_stated"
+    )]
+    pub capabilities: Option<Vec<PeerCapability>>,
+    /// How far the Remote last said this Server's work there may run on its
+    /// own, `None` as [`Self::capabilities`] is.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub posture_ceiling: Option<PostureCeiling>,
+}
+
+impl Remote {
+    /// What the Remote last said this Server may do there, or `None` where it
+    /// says nothing of it and limits nothing.
+    pub fn grant(&self) -> Option<PeerGrant> {
+        PeerGrant::stated(self.capabilities.as_deref(), self.posture_ceiling)
+    }
+
+    /// Takes what the Remote says this Server may do there.
+    pub fn hear_grant(&mut self, grant: Option<PeerGrant>) {
+        self.posture_ceiling = grant.as_ref().map(PeerGrant::posture_ceiling);
+        self.capabilities = grant.map(|grant| grant.capabilities().to_vec());
+    }
+
+    /// Whether the Remote, as it last said, lets this Server do what
+    /// `capability` allows.
+    pub fn allows(&self, capability: PeerCapability) -> bool {
+        self.grant().is_none_or(|grant| grant.allows(capability))
+    }
 }
 
 /// The Icon a user chose for one of the Remotes this Server is paired with,
@@ -3370,6 +3439,23 @@ pub struct Peer {
     /// Pairing stands meanwhile, so updating it heals the Pairing.
     #[serde(default)]
     pub behind: bool,
+    /// The Capabilities it holds here; none where it is paused.
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "known_capabilities_if_stated"
+    )]
+    pub capabilities: Option<Vec<PeerCapability>>,
+    /// How far its work here may run on its own.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub posture_ceiling: Option<PostureCeiling>,
+}
+
+impl Peer {
+    /// What the Peer may do here, where the Server says.
+    pub fn grant(&self) -> Option<PeerGrant> {
+        PeerGrant::stated(self.capabilities.as_deref(), self.posture_ceiling)
+    }
 }
 
 /// Whether a Remote can serve this Server's protocol. Kept on the successful
@@ -3830,6 +3916,10 @@ pub struct SessionApprovalPosture {
     pub value: ApprovalPosture,
     pub pinned: bool,
     pub application: ApprovalPostureApplication,
+    /// Whether it is lower than the one its spawner would have it take,
+    /// held there by the Posture Ceiling of the Peer owning it (ADR-0107).
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub clamped: bool,
 }
 
 /// How the effective posture has reached the Provider connection that owns
@@ -9133,6 +9223,16 @@ pub enum SessionErrorCode {
     /// the side to update; the Pairing stands, and everything else the
     /// Client asks is answered (ADR-0091).
     ClientTooOld,
+    /// The Peer asking does not hold the Capability what it asked takes:
+    /// `required_capability` names it. The Pairing stands, and asking again
+    /// is refused again until this Server's user gives it the Capability
+    /// (ADR-0106).
+    PeerCapabilityRequired,
+    /// What the Peer asked would run past how far its work may run on its
+    /// own here: `posture_ceiling` says how far that is. The Pairing stands,
+    /// and asking again is refused again until it asks for less, or this
+    /// Server's user raises it (ADR-0107).
+    PeerPostureCeilingExceeded,
     /// A code this reader does not know, from a Server newer than it: what
     /// went wrong is whatever the message beside it says (ADR-0078). No
     /// Server sends it; a reader reads every code it was built without as
@@ -9166,6 +9266,45 @@ pub struct SessionError {
         deserialize_with = "readable_identity_problem"
     )]
     pub identity_problem: Option<Box<IdentityKeyProblem>>,
+    /// The Capability the Peer asking was refused for want of. One this
+    /// reader does not know reads as none, its message standing for it
+    /// (ADR-0078).
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "grant::known_capability"
+    )]
+    pub required_capability: Option<PeerCapability>,
+    /// How far the Peer asking may have its work run on its own, where it was
+    /// refused for asking past it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub posture_ceiling: Option<PostureCeiling>,
+}
+
+impl SessionError {
+    /// The error `message` says under `code`, and nothing more.
+    pub fn new(code: SessionErrorCode, message: impl Into<String>) -> Self {
+        Self {
+            code,
+            message: message.into(),
+            unreachable: None,
+            identity_problem: None,
+            required_capability: None,
+            posture_ceiling: None,
+        }
+    }
+
+    /// What a Peer that does not hold `capability` is refused with, asking
+    /// for what takes it.
+    pub fn capability_required(capability: PeerCapability) -> Self {
+        Self {
+            required_capability: Some(capability),
+            ..Self::new(
+                SessionErrorCode::PeerCapabilityRequired,
+                capability.refusal(),
+            )
+        }
+    }
 }
 
 /// An [`IdentityKeyProblem`] where this reader can read it, and `None` where

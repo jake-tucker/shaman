@@ -1,0 +1,766 @@
+//! What a Peer may do on a Serving Server is what its Grant there allows, and
+//! nothing else (ADR-0106): each route takes the Capability it is known by,
+//! an Invite and an edit say which a Peer holds, an edit holds at once on
+//! what is already open, and neither side's Pairing is touched by any of it.
+
+use std::{collections::BTreeSet, time::Duration};
+
+use http_body_util::{BodyExt as _, Full};
+use hyper::{Method, Request, StatusCode};
+use serde_json::{Value, json};
+use shaman::protocol::{
+    AUTHOR_HEADER, Author, IssueInviteRequest, Outlook, PROTOCOL_VERSION, Peer, PeerCapability,
+    PeerGrant, PeerGrantPreset, PostureCeiling, RemoteStatus, SessionError, SessionErrorCode,
+    SessionId, UpdatePeerRequest,
+};
+use shaman_pairing::PairingProtocol;
+use tokio::time::timeout;
+
+use shaman::managed_client::ManagedEvent;
+
+use super::{
+    NEWER_SPEAKING, TestServer, error_code,
+    pair_back::{hostile, serving_directly},
+    pairing::{REMOTE, RemoteApi, next_catalog_event},
+    relay_timings,
+};
+use crate::support::PROGRESS_DEADLINE;
+
+const READ: &str = "sessions:read";
+const OPERATE: &str = "sessions:operate";
+const FILES: &str = "filesystem:read";
+const USAGE: &str = "usage:read";
+const AGENTS: &str = "agents:remote";
+
+/// Every route a Peer may ask past the one any may, and the Capability it
+/// takes, as the decision that gave them says (ADR-0106).
+const ROUTES: [(&str, &[&str]); 5] = [
+    (
+        READ,
+        &[
+            "GET /v1/session-events",
+            "GET /v1/models",
+            "POST /v1/skills",
+            "GET /v1/workspaces",
+            "GET /v1/attachments/{attachment_id}",
+            "HEAD /v1/attachments/{attachment_id}",
+            "GET /v1/sessions",
+            "GET /v1/sessions/{session_id}",
+            "GET /v1/sessions/{session_id}/with-summary",
+            "GET /v1/sessions/{session_id}/outline",
+            "GET /v1/sessions/{session_id}/reading",
+            "GET /v1/sessions/{session_id}/events",
+            "GET /v1/sessions/{session_id}/subagent-tree",
+            "GET /v1/sessions/{session_id}/title/proposal",
+            "GET /v1/sessions/{session_id}/context",
+            "GET /v1/sessions/{session_id}/activities/{activity_id}/diffs",
+        ],
+    ),
+    (
+        FILES,
+        &[
+            "GET /v1/workspaces/directory",
+            "POST /v1/workspaces/resolve",
+        ],
+    ),
+    (
+        USAGE,
+        &["POST /v1/usage-metrics", "POST /v1/usage-metrics/insights"],
+    ),
+    (
+        OPERATE,
+        &[
+            "POST /v1/sessions",
+            "DELETE /v1/sessions/{session_id}",
+            "POST /v1/sessions/{session_id}/agent-selection",
+            "POST /v1/sessions/{session_id}/approval-posture",
+            "POST /v1/sessions/{session_id}/settlement",
+            "POST /v1/sessions/{session_id}/icon",
+            "POST /v1/sessions/{session_id}/title",
+            "POST /v1/sessions/{session_id}/move",
+            "POST /v1/sessions/{session_id}/prompts",
+            "POST /v1/sessions/{session_id}/compact",
+            "POST /v1/sessions/{session_id}/interrupt",
+            "POST /v1/sessions/{session_id}/viewed",
+            "POST /v1/sessions/{session_id}/title/proposal",
+            "POST /v1/sessions/{session_id}/prompts/{prompt_id}/promote",
+            "POST /v1/sessions/{session_id}/prompts/{prompt_id}/cancel",
+            "POST /v1/sessions/{session_id}/questionnaires/{id}",
+            "POST /v1/sessions/{session_id}/approvals/{id}/decision",
+            "POST /v1/attachments",
+            "POST /v1/workspaces/icon",
+            "POST /v1/workspaces/description",
+            "POST /v1/workspaces/sidekick",
+            "POST /v1/checkouts/prepare",
+            "POST /v1/checkouts/removal-preview",
+            "POST /v1/checkouts/remove",
+            "PUT /v1/landing-agent-selection",
+            "POST /v1/models/refresh",
+            "POST /v1/models/warm",
+            "POST /v1/skills/refresh",
+        ],
+    ),
+    (
+        AGENTS,
+        &[
+            "POST /v1/workspaces/clone",
+            "POST /v1/brokered-subagents",
+            "GET /v1/sessions/{session_id}/brokered-reading",
+            "POST /v1/sessions/{session_id}/delegations",
+            "PUT /v1/sessions/{session_id}/remote-parent-posture",
+            "GET /v1/sessions/{session_id}/brokered-events",
+        ],
+    ),
+];
+
+/// A request of `route`, each segment naming a value given one, as a Peer
+/// asks it over its Pairing.
+fn asking(route: &str) -> Request<Full<axum::body::Bytes>> {
+    let (method, path) = route.split_once(' ').expect("a route names its method");
+    let path = path
+        .split('/')
+        .map(|segment| match segment {
+            segment if segment.starts_with('{') => "019a2b3c-4d5e-7f60-8192-a3b4c5d6e7f8",
+            segment => segment,
+        })
+        .collect::<Vec<_>>()
+        .join("/");
+    Request::builder()
+        .method(Method::from_bytes(method.as_bytes()).unwrap())
+        .uri(format!("/v1/pairing/proxy{path}"))
+        .header("x-shaman-protocol-version", PROTOCOL_VERSION)
+        .body(Full::default())
+        .unwrap()
+}
+
+/// `route`, asked in the name of a Sidekick on the Peer.
+fn asking_as_a_sidekick(route: &str) -> Request<Full<axum::body::Bytes>> {
+    let mut request = asking(route);
+    request.headers_mut().insert(
+        AUTHOR_HEADER,
+        shaman_pairing::author_header(&Author::Sidekick {
+            session_id: SessionId::new(),
+            title: "Keep the suite green".to_owned(),
+        }),
+    );
+    request
+}
+
+/// That `answer` refuses a Peer for want of the Capability `required`.
+fn refused_for(route: &str, (status, body): (StatusCode, axum::body::Bytes), required: &str) {
+    assert_eq!(status, StatusCode::FORBIDDEN, "{route}");
+    if route.starts_with("HEAD ") {
+        assert!(body.is_empty(), "a HEAD is answered with no body");
+        return;
+    }
+    let refusal: Value = serde_json::from_slice(&body)
+        .unwrap_or_else(|error| panic!("{route} is refused in words: {error}: {body:?}"));
+    assert_eq!(refusal["code"], "peer_capability_required", "{route}");
+    assert_eq!(refusal["required_capability"], required, "{route}");
+    let said = refusal["message"].as_str().expect("it says why");
+    assert!(said.contains("not allowed on that server") || said.contains("not allowed to act"));
+}
+
+/// Whether `answer` refuses a Peer for want of any Capability.
+fn refused_for_any((status, body): &(StatusCode, axum::body::Bytes)) -> bool {
+    *status == StatusCode::FORBIDDEN
+        && serde_json::from_slice::<Value>(body)
+            .is_ok_and(|refusal| refusal["code"] == "peer_capability_required")
+}
+
+/// A workstation Serving directly and a laptop paired with it, holding what
+/// its Invite granted.
+struct Granted {
+    workstation: TestServer,
+    laptop: TestServer,
+}
+
+impl Granted {
+    async fn holding(channel: &str, grant: &PeerGrant) -> Self {
+        let servers = Self::unpaired(channel).await;
+        servers.pair(grant).await;
+        servers
+    }
+
+    async fn unpaired(channel: &str) -> Self {
+        let workstation = TestServer::start(&format!("{channel}-workstation")).await;
+        workstation.serve().await;
+        let laptop = TestServer::start(&format!("{channel}-laptop")).await;
+        laptop.make_identity_key().await;
+        Self {
+            workstation,
+            laptop,
+        }
+    }
+
+    /// Pairs the laptop by an Invite granting `grant`.
+    async fn pair(&self, grant: &PeerGrant) {
+        let invite = self
+            .workstation
+            .client
+            .issue_invite(
+                IssueInviteRequest::offering(vec![self.workstation.way()]).granting(grant),
+            )
+            .await
+            .expect("issue an Invite")
+            .invite;
+        self.laptop.redeem_as(invite, REMOTE).await.expect("pair");
+    }
+
+    /// The laptop, as the workstation lists its Peers.
+    async fn peer(&self) -> Peer {
+        let mut peers = self.workstation.client.list_peers().await.unwrap();
+        assert_eq!(peers.len(), 1, "{peers:?}");
+        peers.remove(0)
+    }
+
+    async fn update(&self, update: UpdatePeerRequest) -> anyhow::Result<Peer> {
+        let peer = self.peer().await;
+        self.workstation.client.update_peer(&peer.id, &update).await
+    }
+
+    async fn hold(&self, capabilities: &[PeerCapability]) {
+        self.update(UpdatePeerRequest {
+            capabilities: Some(capabilities.to_vec()),
+            posture_ceiling: None,
+        })
+        .await
+        .expect("edit the Peer's Grant");
+    }
+
+    /// What the laptop was last told it may do, as it lists the workstation.
+    async fn held_by_the_laptop(&self) -> Option<PeerGrant> {
+        let mut remotes = self.laptop.client.list_remotes().await.unwrap();
+        assert_eq!(remotes.len(), 1);
+        remotes.remove(0).grant()
+    }
+
+    async fn until_the_laptop_holds(&self, grant: &PeerGrant) {
+        timeout(PROGRESS_DEADLINE, async {
+            while self.held_by_the_laptop().await.as_ref() != Some(grant) {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        })
+        .await
+        .unwrap_or_else(|_| panic!("the laptop never heard it holds {grant:?}"));
+    }
+
+    async fn shutdown(self) {
+        self.laptop.shutdown().await;
+        self.workstation.shutdown().await;
+    }
+}
+
+fn operate() -> PeerGrant {
+    PeerGrantPreset::Operate.grant()
+}
+
+fn full() -> PeerGrant {
+    PeerGrantPreset::Full.grant()
+}
+
+fn paused() -> PeerGrant {
+    PeerGrant::new([], PostureCeiling::Routine)
+}
+
+#[tokio::test]
+async fn a_paused_peer_is_refused_every_route_naming_what_it_takes_and_its_pairing_stands() {
+    let named: BTreeSet<&str> = ROUTES
+        .iter()
+        .flat_map(|(_, routes)| routes.iter().copied())
+        .chain(["GET /health"])
+        .collect();
+    let wire = shaman_pairing_wire_routes();
+    assert_eq!(
+        named.iter().copied().collect::<Vec<_>>(),
+        wire.iter().map(String::as_str).collect::<Vec<_>>(),
+        "every route on the Pairing wire is swept"
+    );
+    assert_eq!(named.len(), 55);
+
+    let servers = Granted::holding("grants-paused", &paused()).await;
+    let mut peer = hostile(&servers.laptop, &servers.workstation).await;
+    for (capability, routes) in ROUTES {
+        for route in routes {
+            let answer = peer.ask(asking(route)).await.unwrap();
+            refused_for(route, answer, capability);
+        }
+    }
+
+    // What its Pairing is kept by answers it as ever.
+    assert_eq!(peer.health().await.unwrap(), StatusCode::OK);
+    let (status, _) = peer.ask(asking("GET /health")).await.unwrap();
+    assert_eq!(status, StatusCode::OK);
+    let (status, told) = peer.ask_first_line(offered_relays()).await;
+    assert_eq!(status, StatusCode::OK);
+    let told: Value = serde_json::from_slice(&told).unwrap();
+    assert_eq!(told["capabilities"], json!([]));
+    assert_eq!(told["posture_ceiling"], "routine");
+    // Administration is refused it as it is every Peer, with nothing said.
+    let (status, body) = peer.ask(asking("GET /v1/pairing/peers")).await.unwrap();
+    assert_eq!((status, body.len()), (StatusCode::FORBIDDEN, 0));
+
+    let health = servers.laptop.client.probe_remote(REMOTE).await.unwrap();
+    assert_eq!(
+        health.status,
+        RemoteStatus::Available,
+        "paused is no way a Remote stands"
+    );
+    servers.shutdown().await;
+}
+
+/// The routes of the Session API on the Pairing wire, as its schema holds them.
+fn shaman_pairing_wire_routes() -> BTreeSet<String> {
+    let schema = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("crates/shaman-pairing-wire/pairing-wire.json");
+    let wire: Value =
+        serde_json::from_str(&std::fs::read_to_string(schema).expect("read the schema")).unwrap();
+    wire["api"].as_object().unwrap().keys().cloned().collect()
+}
+
+fn offered_relays() -> Request<Full<axum::body::Bytes>> {
+    Request::builder()
+        .uri("/v1/pairing/offered-relays")
+        .header("x-shaman-protocol-version", PROTOCOL_VERSION)
+        .body(Full::default())
+        .unwrap()
+}
+
+#[tokio::test]
+async fn each_capability_allows_what_takes_it_and_nothing_that_takes_another() {
+    let servers = Granted::holding("grants-each", &paused()).await;
+    let mut peer = hostile(&servers.laptop, &servers.workstation).await;
+    for capability in PeerCapability::ALL {
+        servers.hold(&[capability]).await;
+        for (takes, routes) in ROUTES {
+            // One of each is enough: the sweep above asks every route.
+            let route = routes[0];
+            // Answered as an event stream, it goes on until it is let go.
+            let request = if route.ends_with("/session-events") {
+                asking(routes[1])
+            } else {
+                asking(route)
+            };
+            let answer = peer.ask(request).await.unwrap();
+            if takes == capability.wire_name() {
+                assert!(!refused_for_any(&answer), "{capability:?} allows {route}");
+            } else {
+                refused_for(route, answer, takes);
+            }
+        }
+    }
+    servers.shutdown().await;
+}
+
+#[tokio::test]
+async fn a_peers_sidekick_acts_only_where_the_peer_may_operate_and_its_agents_may_act() {
+    use PeerCapability::{AgentsRemote, SessionsOperate, SessionsRead};
+
+    const SHARED: [&str; 6] = [
+        "POST /v1/sessions/{session_id}/prompts",
+        "POST /v1/sessions/{session_id}/interrupt",
+        "POST /v1/sessions/{session_id}/settlement",
+        "POST /v1/sessions/{session_id}/move",
+        "POST /v1/sessions/{session_id}/questionnaires/{id}",
+        "POST /v1/workspaces/description",
+    ];
+    let servers = Granted::holding("grants-sidekick", &paused()).await;
+    let mut peer = hostile(&servers.laptop, &servers.workstation).await;
+
+    servers.hold(&[SessionsRead, SessionsOperate]).await;
+    for route in SHARED {
+        let as_user = peer.ask(asking(route)).await.unwrap();
+        assert!(!refused_for_any(&as_user), "its user may {route}");
+        let as_sidekick = peer.ask(asking_as_a_sidekick(route)).await.unwrap();
+        refused_for(route, as_sidekick, AGENTS);
+    }
+
+    servers.hold(&[SessionsRead, AgentsRemote]).await;
+    for route in SHARED {
+        let as_sidekick = peer.ask(asking_as_a_sidekick(route)).await.unwrap();
+        refused_for(route, as_sidekick, OPERATE);
+    }
+
+    servers.hold(&[SessionsOperate, AgentsRemote]).await;
+    for route in SHARED {
+        let as_sidekick = peer.ask(asking_as_a_sidekick(route)).await.unwrap();
+        assert!(!refused_for_any(&as_sidekick), "its Sidekick may {route}");
+    }
+    servers.shutdown().await;
+}
+
+#[tokio::test]
+async fn an_invite_grants_what_it_says_and_operating_where_it_says_nothing() {
+    let servers = Granted::unpaired("grants-invite").await;
+    let invite = servers.workstation.invite(vec![servers.workstation.way()]);
+    servers
+        .laptop
+        .redeem_as(invite.await, REMOTE)
+        .await
+        .expect("pair");
+    assert_eq!(servers.peer().await.grant(), Some(operate()));
+    assert_eq!(
+        servers.held_by_the_laptop().await,
+        Some(operate()),
+        "the laptop is told as it enrolls"
+    );
+
+    // Enrolled again by another Invite, it holds what that one grants, wider
+    // and then narrower.
+    for grant in [full(), PeerGrantPreset::Observe.grant()] {
+        let invite = servers
+            .workstation
+            .client
+            .issue_invite(
+                IssueInviteRequest::offering(vec![servers.workstation.way()]).granting(&grant),
+            )
+            .await
+            .expect("issue an Invite")
+            .invite;
+        servers
+            .laptop
+            .redeem_as(invite, &format!("{REMOTE}-{}", grant.summary().len()))
+            .await
+            .expect("pair again");
+        assert_eq!(servers.peer().await.grant(), Some(grant));
+    }
+
+    // What this build knows nothing of is granted to no one.
+    for request in [
+        json!({ "ways": [servers.workstation.way()], "capabilities": ["terminal:open"] }),
+        json!({ "ways": [servers.workstation.way()], "posture_ceiling": "supervised" }),
+    ] {
+        let descriptor = servers
+            .workstation
+            .server
+            .as_ref()
+            .unwrap()
+            .descriptor()
+            .clone();
+        let refused = crate::support::loopback_client()
+            .post(format!("{}/v1/pairing/invites", descriptor.base_url))
+            .bearer_auth(&descriptor.token)
+            .json(&request)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(refused.status(), StatusCode::BAD_REQUEST, "{request}");
+        let refused: SessionError = refused.json().await.unwrap();
+        assert_eq!(refused.code, SessionErrorCode::InvalidCommand);
+    }
+    servers.shutdown().await;
+}
+
+#[tokio::test]
+async fn a_grant_is_edited_whole_or_not_at_all_told_the_peer_and_kept_by_both() {
+    let mut servers = Granted::holding("grants-edit", &operate()).await;
+    // Held in view by a Client of the laptop's reading it, the workstation
+    // tells the laptop of each edit as it is made.
+    let mut catalog = servers
+        .laptop
+        .client
+        .outlook(Outlook::Remote(REMOTE.to_owned()))
+        .subscribe_catalog();
+    next_catalog_event(&mut catalog).await;
+
+    let lowered = servers
+        .update(UpdatePeerRequest {
+            capabilities: None,
+            posture_ceiling: Some(PostureCeiling::Ask),
+        })
+        .await
+        .expect("lower the ceiling alone");
+    let expected = PeerGrant::new(
+        operate().capabilities().iter().copied(),
+        PostureCeiling::Ask,
+    );
+    assert_eq!(lowered.grant(), Some(expected.clone()));
+    servers.until_the_laptop_holds(&expected).await;
+
+    let nothing = servers.update(UpdatePeerRequest::default()).await;
+    assert_eq!(
+        error_code(&nothing.expect_err("an edit says what to change")),
+        SessionErrorCode::InvalidCommand
+    );
+    let unknown = servers
+        .update(UpdatePeerRequest {
+            capabilities: Some(vec![PeerCapability::SessionsRead, PeerCapability::Unknown]),
+            posture_ceiling: Some(PostureCeiling::Unrestricted),
+        })
+        .await;
+    assert_eq!(
+        error_code(&unknown.expect_err("no Capability goes by that name")),
+        SessionErrorCode::InvalidCommand
+    );
+    assert_eq!(
+        servers.peer().await.grant(),
+        Some(expected.clone()),
+        "nothing of a refused edit is made"
+    );
+    let missing = servers
+        .workstation
+        .client
+        .update_peer(
+            "0000",
+            &UpdatePeerRequest {
+                capabilities: Some(Vec::new()),
+                posture_ceiling: None,
+            },
+        )
+        .await;
+    assert_eq!(
+        error_code(&missing.expect_err("no such Peer")),
+        SessionErrorCode::PeerNotFound
+    );
+
+    // Each side keeps it: the workstation what it granted, and the laptop what
+    // it was last told, read before anything is asked of the workstation.
+    drop(catalog);
+    servers.workstation.restart().await;
+    assert_eq!(servers.peer().await.grant(), Some(expected.clone()));
+    servers.laptop.restart().await;
+    assert_eq!(servers.held_by_the_laptop().await, Some(expected));
+    servers.shutdown().await;
+}
+
+/// Peers enrolled before there were Grants held all there was, and hold it
+/// still, by name.
+#[tokio::test]
+async fn a_peer_enrolled_before_grants_holds_everything_written_out() {
+    let mut servers = Granted::holding("grants-upgrade", &operate()).await;
+    servers
+        .workstation
+        .restart_having_stored("peers.json", |stored| {
+            for peer in stored.as_array_mut().unwrap() {
+                let peer = peer.as_object_mut().unwrap();
+                peer.remove("capabilities").expect("it was stored");
+                peer.remove("posture_ceiling").expect("it was stored");
+            }
+        })
+        .await;
+
+    assert_eq!(servers.peer().await.grant(), Some(full()));
+    let stored: Value = serde_json::from_slice(
+        &std::fs::read(servers.workstation.config.data_dir().join("peers.json")).unwrap(),
+    )
+    .unwrap();
+    assert_eq!(
+        stored[0]["capabilities"],
+        json!([READ, OPERATE, FILES, USAGE, AGENTS]),
+        "so a Capability added later is not among them"
+    );
+    assert_eq!(stored[0]["posture_ceiling"], "unrestricted");
+    servers.shutdown().await;
+}
+
+#[tokio::test]
+async fn a_server_paired_back_may_operate_whatever_the_first_pairing_granted() {
+    let (workstation, laptop) = serving_directly("grants-pair-back").await;
+    let servers = Granted {
+        workstation,
+        laptop,
+    };
+    let invite = servers
+        .workstation
+        .client
+        .issue_invite(
+            IssueInviteRequest::offering(vec![servers.workstation.way()]).granting(&full()),
+        )
+        .await
+        .unwrap()
+        .invite;
+    servers
+        .laptop
+        .redeem_offering(invite)
+        .await
+        .expect("pair, offering to pair back");
+    servers.workstation.accept_offer().await;
+    servers
+        .laptop
+        .wait_for_remote(RemoteStatus::Available)
+        .await;
+
+    let enrolled = timeout(PROGRESS_DEADLINE, async {
+        loop {
+            if let Some(peer) = servers.laptop.client.list_peers().await.unwrap().pop() {
+                return peer;
+            }
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    })
+    .await
+    .expect("the workstation pairs back");
+    assert_eq!(enrolled.grant(), Some(operate()));
+    assert_eq!(servers.peer().await.grant(), Some(full()));
+    servers.shutdown().await;
+}
+
+/// What an open stream brings next: whether it ended, past whatever it said
+/// before.
+async fn ends(mut body: hyper::body::Incoming) {
+    timeout(PROGRESS_DEADLINE, async {
+        while let Some(frame) = body.frame().await {
+            frame.expect("the stream ends as one that has no more to say");
+        }
+    })
+    .await
+    .expect("the stream ends as what it takes is taken away");
+}
+
+#[tokio::test]
+async fn losing_a_capability_ends_the_streams_that_take_it_and_nothing_else() {
+    let servers = Granted::holding("grants-teardown", &full()).await;
+    let api = RemoteApi::of(&servers.laptop);
+    let mut peer = hostile(&servers.laptop, &servers.workstation).await;
+    let catalog = peer.open(asking("GET /v1/session-events")).await;
+    let mut telling = peer.open(offered_relays()).await;
+    let mut told = async || -> Value {
+        let mut line = Vec::new();
+        while !line.ends_with(b"\n") {
+            let frame = timeout(PROGRESS_DEADLINE, telling.frame())
+                .await
+                .expect("told in time")
+                .expect("the telling goes on")
+                .expect("over the connection as it stands");
+            line.extend_from_slice(&frame.into_data().unwrap());
+        }
+        serde_json::from_slice(&line).unwrap()
+    };
+    assert_eq!(told().await["capabilities"].as_array().unwrap().len(), 5);
+
+    // One that takes something else goes on past an edit, which is told.
+    servers
+        .hold(&[PeerCapability::SessionsRead, PeerCapability::UsageRead])
+        .await;
+    assert_eq!(told().await["capabilities"], json!([READ, USAGE]));
+
+    servers.hold(&[PeerCapability::UsageRead]).await;
+    ends(catalog).await;
+    assert_eq!(
+        told().await["capabilities"],
+        json!([USAGE]),
+        "over the very connection the stream ended on"
+    );
+    let refused = api.get("/v1/sessions").send().await.unwrap();
+    assert_eq!(refused.status(), StatusCode::FORBIDDEN);
+
+    // Given back within a moment of being taken, it is told all the same: the
+    // laptop may have been refused between the two.
+    servers.hold(&[]).await;
+    servers.hold(&[PeerCapability::UsageRead]).await;
+    let mut after = told().await;
+    if after["capabilities"] == json!([]) {
+        after = told().await;
+    }
+    assert_eq!(after["capabilities"], json!([USAGE]));
+    servers.shutdown().await;
+}
+
+/// A Client of the laptop's reading the workstation through the laptop's own
+/// Server: refused its Sessions it hears so once, the workstation never
+/// reading as out of reach, and reads on as soon as they are allowed, told of
+/// no recovery.
+#[tokio::test]
+async fn a_client_refused_a_remotes_sessions_waits_in_silence_and_reads_on_once_allowed() {
+    let servers = Granted::holding("grants-parked", &full()).await;
+    let mut catalog = servers
+        .laptop
+        .client
+        .outlook(Outlook::Remote(REMOTE.to_owned()))
+        .subscribe_catalog();
+    assert!(matches!(
+        next_catalog_event(&mut catalog).await,
+        Some(ManagedEvent::SessionCatalogReconciled(_))
+    ));
+
+    for round in ["once", "and again"] {
+        servers.hold(&[PeerCapability::SessionsOperate]).await;
+        let forbidden = loop {
+            match next_catalog_event(&mut catalog).await {
+                // The stream ending is a drop until the workstation says why.
+                Some(ManagedEvent::Recovering(_)) => {}
+                event => break event,
+            }
+        };
+        let Some(ManagedEvent::RemoteForbidden {
+            code,
+            message,
+            required,
+        }) = forbidden
+        else {
+            panic!("the Client is told it may not, {round}: {forbidden:?}");
+        };
+        assert_eq!(code, SessionErrorCode::PeerCapabilityRequired);
+        assert_eq!(required, Some(PeerCapability::SessionsRead));
+        assert_eq!(message, PeerCapability::SessionsRead.refusal());
+
+        // An edit that still withholds them wakes nothing.
+        servers
+            .hold(&[PeerCapability::SessionsOperate, PeerCapability::UsageRead])
+            .await;
+        assert!(
+            timeout(Duration::from_millis(250), catalog.next())
+                .await
+                .is_err(),
+            "nothing more is said of it, {round}"
+        );
+        let remote = servers
+            .laptop
+            .client
+            .list_remotes()
+            .await
+            .unwrap()
+            .remove(0);
+        assert_eq!(remote.status, RemoteStatus::Available);
+        assert!(!remote.allows(PeerCapability::SessionsRead));
+
+        servers.hold(full().capabilities()).await;
+        let resumed = next_catalog_event(&mut catalog).await;
+        assert!(
+            matches!(resumed, Some(ManagedEvent::SessionCatalogReconciled(_))),
+            "it reads on, {round}: {resumed:?}"
+        );
+    }
+    drop(catalog);
+    servers.shutdown().await;
+}
+
+/// A Serving Server of a release before Grants says nothing of them, and one
+/// newer than this build may grant what it does not know: either is worked
+/// with, and neither says which release it is (ADR-0078).
+#[tokio::test]
+async fn a_newer_side_still_speaking_is_told_its_grant_and_refused_by_it() {
+    let workstation = TestServer::with_timings(
+        "grants-newer-workstation",
+        shaman::server::ServerTimings {
+            pairing_protocol: NEWER_SPEAKING,
+            ..relay_timings()
+        },
+    )
+    .await;
+    workstation.serve().await;
+    let laptop = TestServer::start("grants-newer-laptop").await;
+    assert_eq!(laptop.timings.pairing_protocol, PairingProtocol::CURRENT);
+    let servers = Granted {
+        workstation,
+        laptop,
+    };
+    servers.pair(&PeerGrantPreset::Observe.grant()).await;
+
+    assert_eq!(
+        servers.held_by_the_laptop().await,
+        Some(PeerGrantPreset::Observe.grant())
+    );
+    let refused = RemoteApi::of(&servers.laptop)
+        .post("/v1/usage-metrics")
+        .json(&json!({}))
+        .send()
+        .await
+        .unwrap();
+    let refused: SessionError = refused.json().await.expect("decode the refusal");
+    assert_eq!(refused.required_capability, Some(PeerCapability::UsageRead));
+    for word in ["version", "floor"] {
+        assert!(!refused.message.contains(word), "{}", refused.message);
+    }
+    servers.shutdown().await;
+}

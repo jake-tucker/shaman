@@ -1,30 +1,74 @@
-use std::collections::HashSet;
+use std::{collections::HashSet, sync::Arc};
 
+use shaman_client::testing::{ScriptedTransport, open_stream_of, refusal, session_snapshot};
 use shaman_client_model::{
     attachments::{ClipboardRead, ThumbnailRequest},
     context::ContextBreakdownRefusal,
     metrics::MetricsReadRefusal,
 };
-use shaman_managed_client::{ManagedClient, SessionCommands, SessionStreamError};
+use shaman_managed_client::{
+    ManagedClient, SessionCommandTimings, SessionCommands, SessionStreamError,
+};
 use shaman_protocol::{
-    AttachmentId, CompactSessionRequest, InsightsQuery, Outlook, RemoteStatus, SessionError,
-    SessionErrorCode, SessionId, SessionReference, SessionTimestamp, UsageMetricsInterval,
+    AttachmentId, CompactSessionRequest, InsightsQuery, Outlook, PeerCapability, RemoteStatus,
+    SESSION_SNAPSHOT_EVENT, SessionError, SessionErrorCode, SessionId, SessionReference,
+    SessionTimestamp, UsageMetricsInterval,
 };
 
 use super::{
-    SubmissionResult, compaction_refusal, context_breakdown_refusal, interrupt_result,
-    remote_failure_from_session_error, session_listing_failure_reason, thumbnail_answer,
-    upload_failure_reason, usage_metrics_refusal, workspace_listing_failure_reason,
+    Arrival, SubmissionResult, compaction_refusal, context_breakdown_refusal, interrupt_result,
+    remote_failure_from_session_error, session_listing_failure_reason, spawn_session_subscription,
+    thumbnail_answer, upload_failure_reason, usage_metrics_refusal,
+    workspace_listing_failure_reason,
 };
 use crate::{Client, OwnRequestContext, tasks::SessionTasks};
 
 fn refused(code: SessionErrorCode) -> anyhow::Error {
-    anyhow::Error::new(SessionError {
-        code,
-        message: "the server's own words".to_owned(),
-        unreachable: None,
-        identity_problem: None,
-    })
+    anyhow::Error::new(SessionError::new(code, "the server's own words"))
+}
+
+/// A Session its Remote withholds is asked for again only once the Remote
+/// lets it be read, and is then read with nothing asked of its reader.
+#[tokio::test(start_paused = true)]
+async fn a_session_withheld_is_subscribed_to_once_it_is_allowed() {
+    let session_id = SessionId::new();
+    let snapshot = serde_json::to_string(&session_snapshot(session_id, 3)).unwrap();
+    let transport = Arc::new(ScriptedTransport::new(vec![
+        Ok(refusal(
+            http::StatusCode::FORBIDDEN,
+            &SessionError::capability_required(PeerCapability::SessionsRead),
+        )),
+        Ok(open_stream_of(&[(
+            SESSION_SNAPSHOT_EVENT,
+            Some(3),
+            snapshot,
+        )])),
+    ]));
+    let backoff = std::time::Duration::from_millis(5);
+    let commands = SessionCommands::new(
+        transport.clone(),
+        SessionCommandTimings {
+            initial_recovery_backoff: backoff,
+            max_recovery_backoff: backoff,
+            attachment_fetch_timeout: backoff,
+        },
+    );
+    let (arrivals, mut arrived) = tokio::sync::mpsc::unbounded_channel();
+    let reference = SessionReference::new(Outlook::Remote("desk".to_owned()), session_id);
+    let subscribing = spawn_session_subscription(commands, reference.clone(), arrivals);
+
+    tokio::time::sleep(std::time::Duration::from_secs(86_400)).await;
+    assert_eq!(transport.asked(), 1, "nothing more is asked in a day");
+    assert_eq!(transport.waited_for(), [Some(PeerCapability::SessionsRead)]);
+
+    transport.say_allowed();
+    assert!(matches!(
+        arrived.recv().await,
+        Some(Arrival::Connected { reference: connected, .. }) if connected == reference
+    ));
+    subscribing
+        .await
+        .expect("the task ends, its stream handed over");
 }
 
 /// An interrupt finding nothing left to stop raises no error, the work it
@@ -76,12 +120,10 @@ fn each_typed_refusal_of_a_compaction_is_explained_and_anything_else_said_as_it_
 
 #[tokio::test]
 async fn a_refused_upload_is_worded_as_the_server_refused_it_and_any_other_failure_plainly() {
-    let refused = anyhow::Error::new(SessionError {
-        code: SessionErrorCode::UnsupportedAttachment,
-        message: "Only PNG, JPEG, GIF, and WebP images can be attached".to_owned(),
-        unreachable: None,
-        identity_problem: None,
-    })
+    let refused = anyhow::Error::new(SessionError::new(
+        SessionErrorCode::UnsupportedAttachment,
+        "Only PNG, JPEG, GIF, and WebP images can be attached",
+    ))
     .context("Attachment upload");
     assert_eq!(
         upload_failure_reason(&refused),
@@ -192,12 +234,10 @@ async fn a_context_breakdown_that_reaches_no_server_says_why_it_failed() {
 
 #[test]
 fn an_unavailable_context_breakdown_maps_to_unavailable_not_failed() {
-    let error = anyhow::Error::new(shaman_protocol::SessionError {
-        code: shaman_protocol::SessionErrorCode::ContextBreakdownUnavailable,
-        message: "This session's provider is not running".to_owned(),
-        unreachable: None,
-        identity_problem: None,
-    });
+    let error = anyhow::Error::new(shaman_protocol::SessionError::new(
+        shaman_protocol::SessionErrorCode::ContextBreakdownUnavailable,
+        "This session's provider is not running",
+    ));
     assert_eq!(
         context_breakdown_refusal(&error),
         ContextBreakdownRefusal::Unavailable("This session's provider is not running".to_owned())
@@ -349,14 +389,11 @@ async fn a_refused_promotion_says_why() {
             Answering::new(move |_| async move {
                 Ok(refusal(
                     http::StatusCode::CONFLICT,
-                    &SessionError {
+                    &SessionError::new(
                         code,
-                        message: "Claude does not support Skill Invocations for Steer Prompts; \
-                                  queue this Prompt instead"
-                            .to_owned(),
-                        unreachable: None,
-                        identity_problem: None,
-                    },
+                        "Claude does not support Skill Invocations for Steer Prompts; \
+                                  queue this Prompt instead",
+                    ),
                 ))
             }),
             shaman_client::SessionCommandTimings {

@@ -1,5 +1,5 @@
 {
-  "protocol_version": 144,
+  "protocol_version": 145,
   "protocol_floor": 144,
   "headers": {
     "accept-encoding": {
@@ -4091,6 +4091,25 @@
           "type": "integer",
           "format": "uint32",
           "minimum": 0
+        },
+        "capabilities": {
+          "type": [
+            "array",
+            "null"
+          ],
+          "items": {
+            "$ref": "#/$defs/PeerCapability"
+          }
+        },
+        "posture_ceiling": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/PostureCeiling"
+            },
+            {
+              "type": "null"
+            }
+          ]
         }
       },
       "required": [
@@ -6034,6 +6053,25 @@
               "type": "null"
             }
           ]
+        },
+        "capabilities": {
+          "type": [
+            "array",
+            "null"
+          ],
+          "items": {
+            "$ref": "#/$defs/PeerCapability"
+          }
+        },
+        "posture_ceiling": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/PostureCeiling"
+            },
+            {
+              "type": "null"
+            }
+          ]
         }
       },
       "required": [
@@ -6057,6 +6095,25 @@
               "type": "null"
             }
           ]
+        },
+        "capabilities": {
+          "type": [
+            "array",
+            "null"
+          ],
+          "items": {
+            "$ref": "#/$defs/PeerCapability"
+          }
+        },
+        "posture_ceiling": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/PostureCeiling"
+            },
+            {
+              "type": "null"
+            }
+          ]
         }
       },
       "required": [
@@ -6075,6 +6132,35 @@
         {
           "type": "string",
           "const": "unknown"
+        }
+      ],
+      "x-unknown-kinds": "tolerated"
+    },
+    "PeerCapability": {
+      "oneOf": [
+        {
+          "type": "string",
+          "const": "sessions:read"
+        },
+        {
+          "type": "string",
+          "const": "sessions:operate"
+        },
+        {
+          "type": "string",
+          "const": "filesystem:read"
+        },
+        {
+          "type": "string",
+          "const": "usage:read"
+        },
+        {
+          "type": "string",
+          "const": "agents:remote"
+        },
+        {
+          "type": "string",
+          "const": "Unknown"
         }
       ],
       "x-unknown-kinds": "tolerated"
@@ -6178,6 +6264,24 @@
     },
     "Position": {
       "type": "string"
+    },
+    "PostureCeiling": {
+      "oneOf": [
+        {
+          "type": "string",
+          "enum": [
+            "ask",
+            "routine",
+            "contained",
+            "unrestricted"
+          ]
+        },
+        {
+          "type": "string",
+          "const": "unknown"
+        }
+      ],
+      "x-unknown-kinds": "tolerated"
     },
     "PreparationId": {
       "type": "string",
@@ -8239,6 +8343,9 @@
         },
         "application": {
           "$ref": "#/$defs/ApprovalPostureApplication"
+        },
+        "clamped": {
+          "type": "boolean"
         }
       },
       "required": [
@@ -10428,6 +10535,26 @@
               "type": "null"
             }
           ]
+        },
+        "required_capability": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/PeerCapability"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "posture_ceiling": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/PostureCeiling"
+            },
+            {
+              "type": "null"
+            }
+          ]
         }
       },
       "required": [
@@ -10707,6 +10834,14 @@
         {
           "type": "string",
           "const": "client_too_old"
+        },
+        {
+          "type": "string",
+          "const": "peer_capability_required"
+        },
+        {
+          "type": "string",
+          "const": "peer_posture_ceiling_exceeded"
         },
         {
           "type": "string",

@@ -17,7 +17,10 @@
 //! is, and reads what the Sidekick's Provider double is handed.
 
 use reqwest::StatusCode;
-use shaman::protocol::{AgentId, Approval, ApprovalId, ApprovalSubject, MessageRole};
+use shaman::protocol::{
+    AgentId, Approval, ApprovalId, ApprovalSubject, MessageRole, PeerCapability, RemoteStatus,
+    UpdatePeerRequest,
+};
 use shaman::provider::{ProviderEventAttribution, ProviderSubagentId, Report};
 
 use super::*;
@@ -842,6 +845,74 @@ async fn a_remote_that_stops_answering_while_a_report_is_owed_is_reported_once_a
     fixes(&remote, prompted, &prompted_provider).await;
     owed.steered_with_nothing("nothing is owed of the Remote past the Report that it stopped")
         .await;
+
+    owed.shutdown().await;
+}
+
+/// A Remote that stops letting this Server read its Sessions answers, so it is
+/// never said to have stopped: what it is owed there stands, nothing it
+/// refuses is asked of it again, and what moved meanwhile is told the moment
+/// it lets them be read.
+#[tokio::test]
+async fn a_remote_withholding_its_sessions_still_owes_a_report_told_once_it_gives_them_back() {
+    let mut owed = owed("sidekick-remote-report-withheld", timings()).await;
+    let remote = owed.remote();
+    let (begun, begun_provider) = owed.begin().await;
+    let hold = async |capabilities: &[PeerCapability]| {
+        let peer = acts::the_peer(&remote).await;
+        crate::support::loopback_client()
+            .patch(format!("{}/v1/pairing/peers/{}", remote.base_url, peer.id))
+            .bearer_auth(&remote.token)
+            .json(&UpdatePeerRequest {
+                capabilities: Some(capabilities.to_vec()),
+                posture_ceiling: None,
+            })
+            .send()
+            .await
+            .expect("edit what this Server may do there")
+            .error_for_status()
+            .expect("the edit is made");
+    };
+
+    hold(&[
+        PeerCapability::SessionsOperate,
+        PeerCapability::AgentsRemote,
+    ])
+    .await;
+    fixes(&remote, begun, &begun_provider).await;
+    owed.steered_with_nothing("it is neither told of the Turn nor that the Remote stopped")
+        .await;
+    let answered: Vec<Remote> = crate::support::loopback_client()
+        .get(format!("{}/v1/pairing/remotes", owed.own.base_url))
+        .bearer_auth(&owed.own.token)
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(answered[0].status, RemoteStatus::Available);
+    // It is asked nothing meanwhile, trying again being many times as often;
+    // and it is kept in view, so what it says of itself is heard.
+    owed.pair
+        .remote
+        .route
+        .wait_until_answers_stop(Duration::from_millis(500))
+        .await;
+    owed.pair
+        .remote
+        .route
+        .wait_for_connections_at_least(1)
+        .await;
+
+    hold(&PeerCapability::ALL).await;
+    let report = owed
+        .steered("the Turn is told of once the Remote's Sessions may be read")
+        .await;
+    assert_eq!(
+        untimed_sidekick_report(&report),
+        settled_there(begun, ASKED, "completed", FIXED)
+    );
 
     owed.shutdown().await;
 }

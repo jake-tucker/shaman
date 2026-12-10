@@ -671,6 +671,8 @@ mod tests {
                 ways: Vec::new(),
                 status: RemoteStatus::Available,
                 icon: None,
+                capabilities: None,
+                posture_ceiling: None,
             }])),
             moment: Instant::now(),
         });
@@ -1165,6 +1167,7 @@ mod tests {
             value: posture.clone(),
             pinned: false,
             application: shaman_protocol::ApprovalPostureApplication::Applied,
+            clamped: false,
         });
         open_attached(
             &mut model,

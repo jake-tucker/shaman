@@ -42,6 +42,7 @@ fn assert_default_codex_posture(update: &SessionUpdate, revision: SessionRevisio
                 },
                 pinned: false,
                 application: ApprovalPostureApplication::Applying,
+                clamped: false,
             }),
         }]
     );

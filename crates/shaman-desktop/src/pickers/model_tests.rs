@@ -344,6 +344,7 @@ fn posture_rows_read_from_schema_descriptors_with_override_fill_setting_tick_and
             },
             pinned: false,
             application: ApprovalPostureApplication::Applied,
+            clamped: false,
         }),
     );
     let _ = asked(&mut replies);
@@ -432,6 +433,7 @@ fn posture_rows_read_from_schema_descriptors_with_override_fill_setting_tick_and
             },
             pinned: true,
             application: ApprovalPostureApplication::Applied,
+            clamped: false,
         }),
     );
     let _ = asked(&mut replies);
@@ -477,6 +479,7 @@ fn posture_rows_read_from_schema_descriptors_with_override_fill_setting_tick_and
             },
             pinned: false,
             application: ApprovalPostureApplication::Applied,
+            clamped: false,
         }),
     );
     assert_eq!(
@@ -704,6 +707,7 @@ fn posture_application_statuses_applying_next_turn_and_failed_with_try_again() {
             },
             pinned: false,
             application: ApprovalPostureApplication::Applied,
+            clamped: false,
         }),
     );
     let _ = asked(&mut replies);
@@ -748,6 +752,7 @@ fn posture_application_statuses_applying_next_turn_and_failed_with_try_again() {
         },
         pinned: true,
         application: ApprovalPostureApplication::NextTurn,
+        clamped: false,
     };
     hand(
         &mut rt,
@@ -796,6 +801,7 @@ fn unknown_posture_reads_unknown_and_lists_known_values_unticked_over_update_not
                 value: unknown.clone(),
                 pinned: true,
                 application: ApprovalPostureApplication::Applied,
+                clamped: false,
             }),
         );
         let _ = asked(&mut replies);
@@ -877,6 +883,7 @@ fn chords_slash_commands_reasoning_and_posture_cycles_and_unreachable_remote() {
                 },
                 pinned: false,
                 application: ApprovalPostureApplication::Applied,
+                clamped: false,
             }),
         );
         let _ = asked(&mut replies);
@@ -991,6 +998,7 @@ fn keyboard_navigation_tab_order_arrows_return_is_use_and_esc_discards() {
                 },
                 pinned: false,
                 application: ApprovalPostureApplication::Applied,
+                clamped: false,
             }),
         );
         let _ = asked(&mut replies);
@@ -1180,6 +1188,7 @@ fn keyboard_navigation_tab_order_arrows_return_is_use_and_esc_discards() {
                 },
                 pinned: false,
                 application: ApprovalPostureApplication::Applied,
+                clamped: false,
             }),
         );
         send_chord(&mut rt, platform, 'm', true);
@@ -1318,6 +1327,7 @@ fn routing_tier_reroute_actual_model_and_catalog_loading_or_failed_match_tui_wor
             },
             pinned: false,
             application: ApprovalPostureApplication::Applied,
+            clamped: false,
         }),
     );
 
@@ -1755,6 +1765,7 @@ fn posture_only_use_succeeds_while_catalog_is_loading_in_open_session() {
             },
             pinned: false,
             application: ApprovalPostureApplication::Applied,
+            clamped: false,
         }),
     );
     let _ = asked(&mut replies);
@@ -1919,6 +1930,7 @@ fn landing_posture_pins_setting_value_follows_setting_and_spends_on_session_crea
         value: pinned_setting_value,
         pinned: true,
         application: ApprovalPostureApplication::Applied,
+        clamped: false,
     });
     hand(&mut rt, RuntimeEvent::SessionCreated(Box::new(created)));
     settled(&mut rt);
@@ -2165,6 +2177,7 @@ fn landing_posture_provisional_reading_non_interactive_and_cycle_chord() {
             value: accept_edits,
             pinned: true,
             application: ApprovalPostureApplication::Applied,
+            clamped: false,
         });
         hand(&mut rt, RuntimeEvent::SessionCreated(Box::new(created)));
         settled(&mut rt);

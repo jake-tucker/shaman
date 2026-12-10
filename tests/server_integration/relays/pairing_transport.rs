@@ -12,10 +12,10 @@ use rcgen::PublicKeyData as _;
 use shaman::protocol::{
     Activity, AdmitPromptRequest, AgentId, AgentIdentity, AgentSelection, Approval, ApprovalId,
     ApprovalSubject, CreateSessionRequest, Decision, ExecutionDirectory, InitialPrompt,
-    ModelAvailability, ModelDescriptor, ModelId, Outlook, PROTOCOL_VERSION, Prompt, PromptDelivery,
-    PromptId, ProviderId, RedeemInviteRequest, RelayLoginOutcome, Remote, RemoteStatus,
-    SessionChange, SessionCreated, SessionDeleted, SessionError, SessionErrorCode, SessionId,
-    SessionSnapshot, UPLOAD_BODY_LIMIT, Way,
+    ModelAvailability, ModelDescriptor, ModelId, Outlook, PROTOCOL_VERSION, PeerCapability, Prompt,
+    PromptDelivery, PromptId, ProviderId, RedeemInviteRequest, RelayLoginOutcome, Remote,
+    RemoteStatus, SessionChange, SessionCreated, SessionDeleted, SessionError, SessionErrorCode,
+    SessionId, SessionSnapshot, UPLOAD_BODY_LIMIT, UpdatePeerRequest, Way,
 };
 use shaman::provider::ProviderEvent;
 use shaman_client::{
@@ -785,6 +785,96 @@ async fn a_stream_over_a_pairing_ends_as_revoked_once_its_peer_is_removed() {
         SessionErrorCode::PairingAuthenticationFailed
     );
 
+    paired.shutdown().await;
+}
+
+/// What a Client reads of a Remote that stops letting it read Sessions stays
+/// as it stood, and goes on by a snapshot once the Remote lets it again: it is
+/// neither ended nor tried meanwhile.
+#[tokio::test]
+async fn a_stream_over_a_pairing_stands_through_its_sessions_being_withheld() {
+    let paired = PairedDirectly::start("thin-pairing-withheld").await;
+    let workspace = tempfile::tempdir().expect("create a Workspace on the Serving Server");
+    let commands = commands_over(paired.transport.clone(), QUICK);
+    let session_id = paired.begin_session(&commands, workspace.path()).await;
+    let mut stream = commands
+        .attach_session(session_id)
+        .await
+        .expect("read the Session live");
+    snapshot_until(&mut stream).await;
+    let mut tree = commands.subscribe_subagent_tree(session_id);
+    timeout(PROGRESS_DEADLINE, tree.next())
+        .await
+        .expect("the tree opens with its snapshot");
+    let mut catalog = commands.subscribe_catalog();
+    assert!(matches!(
+        next_catalog_event(&mut catalog).await,
+        SessionCatalogEvent::SessionCatalogReconciled(_)
+    ));
+    let hold = async |capabilities: &[PeerCapability]| {
+        paired
+            .workstation
+            .client
+            .update_peer(
+                &paired.client.fingerprint(),
+                &UpdatePeerRequest {
+                    capabilities: Some(capabilities.to_vec()),
+                    posture_ceiling: None,
+                },
+            )
+            .await
+            .expect("edit what the Client may do");
+    };
+
+    hold(&[]).await;
+    assert!(matches!(
+        catalog_until(&mut catalog, "it may not read", |event| !matches!(
+            event,
+            SessionCatalogEvent::Recovering(_)
+        ))
+        .await,
+        SessionCatalogEvent::RemoteForbidden {
+            required: Some(PeerCapability::SessionsRead),
+            ..
+        }
+    ));
+    let refused = commands
+        .attach_session(session_id)
+        .await
+        .err()
+        .expect("no Session is read afresh");
+    assert_eq!(
+        refused
+            .downcast_ref::<shaman_client::SessionStreamError>()
+            .and_then(shaman_client::SessionStreamError::forbidden)
+            .and_then(|refused| refused.required),
+        Some(PeerCapability::SessionsRead)
+    );
+    for ended in [
+        timeout(Duration::from_millis(200), stream.next())
+            .await
+            .is_ok(),
+        timeout(Duration::from_millis(200), tree.next())
+            .await
+            .is_ok(),
+    ] {
+        assert!(!ended, "what was read of it stands");
+    }
+
+    hold(&[PeerCapability::SessionsRead]).await;
+    assert_eq!(snapshot_until(&mut stream).await.session.id, session_id);
+    assert!(matches!(
+        timeout(PROGRESS_DEADLINE, tree.next())
+            .await
+            .expect("the tree is read on in time"),
+        Some(shaman_client::SubagentTreeEvent::Snapshot(_))
+    ));
+    assert!(matches!(
+        next_catalog_event(&mut catalog).await,
+        SessionCatalogEvent::SessionCatalogReconciled(_)
+    ));
+
+    drop((stream, tree, catalog));
     paired.shutdown().await;
 }
 

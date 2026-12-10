@@ -1302,6 +1302,8 @@ fn a_sidekick_on_a_peer_is_named_by_the_peer_alone() {
         fingerprint: "ab12".to_owned(),
         name: "laptop".to_owned(),
         behind: true,
+        capabilities: None,
+        posture_ceiling: None,
     };
     assert_eq!(
         serde_json::to_value(&peer).expect("encode a Peer"),
@@ -3349,12 +3351,10 @@ fn session_delta_status_and_error_contracts_use_stable_provider_neutral_shapes()
         })
     );
     assert_eq!(
-        serde_json::to_value(SessionError {
-            code: SessionErrorCode::InvalidWorkspace,
-            message: "Workspace must be an existing local directory".to_owned(),
-            unreachable: None,
-            identity_problem: None,
-        })
+        serde_json::to_value(SessionError::new(
+            SessionErrorCode::InvalidWorkspace,
+            "Workspace must be an existing local directory"
+        ))
         .expect("encode Session error"),
         json!({
             "code": "invalid_workspace",
@@ -4134,12 +4134,10 @@ fn an_unreachable_reason_a_newer_server_added_reads_as_none_and_keeps_its_error(
 
     assert_eq!(
         error,
-        SessionError {
-            code: SessionErrorCode::PairingConnectionFailed,
-            message: "The Remote could not be reached".to_owned(),
-            unreachable: None,
-            identity_problem: None,
-        }
+        SessionError::new(
+            SessionErrorCode::PairingConnectionFailed,
+            "The Remote could not be reached"
+        )
     );
 }
 

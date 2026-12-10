@@ -35,6 +35,8 @@ fn choosing_a_remote_names_it_beside_the_workspace_on_landing_and_in_the_session
             ways: vec![Way::Direct("10.0.0.8:7777".parse().unwrap())],
             status: RemoteStatus::Available,
             icon: None,
+            capabilities: None,
+            posture_ceiling: None,
         }]))
         .unwrap();
     application
@@ -218,6 +220,8 @@ fn choosing_local_again_restores_the_local_outlook_and_workspace() {
             ways: vec![Way::Direct("10.0.0.8:7777".parse().unwrap())],
             status: RemoteStatus::Available,
             icon: None,
+            capabilities: None,
+            posture_ceiling: None,
         }]))
         .unwrap();
     application
@@ -243,6 +247,8 @@ fn choosing_local_again_restores_the_local_outlook_and_workspace() {
             ways: vec![Way::Direct("10.0.0.8:7777".parse().unwrap())],
             status: RemoteStatus::Available,
             icon: None,
+            capabilities: None,
+            posture_ceiling: None,
         }]))
         .unwrap();
     application
@@ -427,6 +433,8 @@ fn choosing_the_current_outlook_only_closes_the_picker() {
             ways: vec![Way::Direct("10.0.0.8:7777".parse().unwrap())],
             status: RemoteStatus::Available,
             icon: None,
+            capabilities: None,
+            posture_ceiling: None,
         }]))
         .unwrap();
 
@@ -608,6 +616,8 @@ fn a_remote_session_row_carries_its_origin_into_its_attach() {
             ways: vec![Way::Direct("10.0.0.8:7777".parse().unwrap())],
             status: RemoteStatus::Available,
             icon: None,
+            capabilities: None,
+            posture_ceiling: None,
         }]))
         .unwrap();
     application
@@ -690,6 +700,8 @@ fn a_remote_workspace_pick_is_validated_by_that_remote() {
             ways: vec![Way::Direct("10.0.0.8:7777".parse().unwrap())],
             status: RemoteStatus::Available,
             icon: None,
+            capabilities: None,
+            posture_ceiling: None,
         }]))
         .unwrap();
     application
@@ -783,6 +795,8 @@ fn studio_remote() -> Remote {
         ways: vec![Way::Direct("10.0.0.8:7777".parse().unwrap())],
         status: RemoteStatus::Available,
         icon: None,
+        capabilities: None,
+        posture_ceiling: None,
     }
 }
 
@@ -831,6 +845,8 @@ fn paired_remote_picker_shows_each_pairing_status() {
         ways: vec![Way::Direct("10.0.0.8:7777".parse().unwrap())],
         status: RemoteStatus::Available,
         icon: None,
+        capabilities: None,
+        posture_ceiling: None,
     };
     application
         .handle_event(ApplicationEvent::RemotesListed(vec![
@@ -938,6 +954,8 @@ fn a_remote_its_relay_joins_nothing_more_for_names_the_cap_on_its_row_and_says_w
                 ways: vec![Way::Relay("https://relay.company.example".to_owned())],
                 status: RemoteStatus::Available,
                 icon: None,
+                capabilities: None,
+                posture_ceiling: None,
             }]))
             .unwrap();
         application
@@ -995,6 +1013,8 @@ fn a_remote_its_relay_joins_under_another_account_says_so_on_its_row_and_why_ben
                 ways: vec![Way::Relay("https://relay.company.example".to_owned())],
                 status: RemoteStatus::Available,
                 icon: None,
+                capabilities: None,
+                posture_ceiling: None,
             }]))
             .unwrap();
         application
@@ -1095,6 +1115,8 @@ fn the_selected_remote_lists_its_relays_whole_saying_which_this_server_uses() {
                 ],
                 status: RemoteStatus::Available,
                 icon: None,
+                capabilities: None,
+                posture_ceiling: None,
             }]))
             .unwrap();
         application
@@ -1183,6 +1205,8 @@ fn pairing_another_remote_refuses_a_duplicate_prefilled_name_in_the_draft() {
             ways: vec![Way::Direct("10.0.0.4:7777".parse().unwrap())],
             status: RemoteStatus::Available,
             icon: None,
+            capabilities: None,
+            posture_ceiling: None,
         }]))
         .unwrap();
 
@@ -1413,6 +1437,8 @@ fn successful_redemption_opens_the_paired_remote_picker() {
                 ways: vec![Way::Direct("10.0.0.8:7777".parse().unwrap())],
                 status: RemoteStatus::Available,
                 icon: None,
+                capabilities: None,
+                posture_ceiling: None,
             },
         })
         .unwrap();
@@ -1434,6 +1460,8 @@ fn pairing_another_remote_keeps_every_paired_remote_in_the_picker() {
             ways: vec![Way::Direct("10.0.0.4:7777".parse().unwrap())],
             status: RemoteStatus::Available,
             icon: None,
+            capabilities: None,
+            posture_ceiling: None,
         }]))
         .unwrap();
     press(&mut application, KeyCode::Char('a'));
@@ -1468,6 +1496,8 @@ fn pairing_another_remote_keeps_every_paired_remote_in_the_picker() {
                 ways: vec![Way::Direct("10.0.0.8:7777".parse().unwrap())],
                 status: RemoteStatus::Available,
                 icon: None,
+                capabilities: None,
+                posture_ceiling: None,
             },
         })
         .unwrap();
@@ -2327,6 +2357,8 @@ fn an_open_connect_overlay_refreshes_when_remotes_change() {
         ways: Vec::new(),
         status: RemoteStatus::Available,
         icon: None,
+        capabilities: None,
+        posture_ceiling: None,
     };
     hear_remotes(&mut application, vec![desk.clone(), laptop.clone()]);
     let picker = rendered_application_rows(&application).join("\n");
@@ -2391,6 +2423,8 @@ fn coalesced_remove_and_rename_onto_the_removed_name_keeps_the_surviving_remote_
         ways: Vec::new(),
         status: RemoteStatus::Available,
         icon: None,
+        capabilities: None,
+        posture_ceiling: None,
     };
 
     // Case 1: Outlook on `laptop` (fp-2) with an open hydrated Session + draft.

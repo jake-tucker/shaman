@@ -9,7 +9,7 @@ use super::*;
 use crate::session_integration::subagent_tree::{changes_until, open_tree};
 
 /// Reads `session_id` on `server` until it is gone.
-async fn until_gone(server: &HostedServer, session_id: SessionId, what: &str) {
+pub(super) async fn until_gone(server: &HostedServer, session_id: SessionId, what: &str) {
     timeout(PROGRESS_DEADLINE, async {
         loop {
             let response = server

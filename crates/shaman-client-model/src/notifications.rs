@@ -617,7 +617,9 @@ impl Notifications {
                         .retain(|session, _| session.origin != *origin);
                 }
             }
-            ManagedEvent::Recovering(_) | ManagedEvent::ServerShutdown(_) => {
+            ManagedEvent::Recovering(_)
+            | ManagedEvent::RemoteForbidden { .. }
+            | ManagedEvent::ServerShutdown(_) => {
                 if let Some(sync) = self.origin_sync.get_mut(origin)
                     && *sync == OriginSync::Live
                 {

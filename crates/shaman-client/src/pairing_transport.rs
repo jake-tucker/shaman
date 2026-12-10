@@ -23,7 +23,9 @@ use shaman_pairing::{Carried, PairingFailure, Redeemer};
 use tokio::sync::watch;
 
 use crate::{
-    protocol::{MAX_ATTACHMENT_BYTES, SessionError, SessionErrorCode, UPLOAD_BODY_LIMIT},
+    protocol::{
+        MAX_ATTACHMENT_BYTES, PeerCapability, SessionError, SessionErrorCode, UPLOAD_BODY_LIMIT,
+    },
     transport::{self, Transport, TransportResponse, TryNow},
 };
 
@@ -84,6 +86,11 @@ impl Transport for PairingTransport {
         TryNow::watching(self.try_now.subscribe())
     }
 
+    /// As the Remote says over its Pairing, which is kept in view for it.
+    async fn allowed_again(&self, wanted: Option<PeerCapability>) {
+        self.redeemer.allowed_again(&self.remote, wanted).await;
+    }
+
     /// Itself: a Pairing cannot tell one start of the Serving Server from the
     /// next, so a stream over it resumes by snapshot across a restart there.
     fn attached(self: Arc<Self>) -> Arc<dyn Transport> {
@@ -96,15 +103,13 @@ impl Transport for PairingTransport {
 /// and any other's with the status alone.
 fn too_large(upload: bool) -> TransportResponse {
     let body = if upload {
-        let refusal = SessionError {
-            code: SessionErrorCode::AttachmentTooLarge,
-            message: format!(
+        let refusal = SessionError::new(
+            SessionErrorCode::AttachmentTooLarge,
+            format!(
                 "An image may be at most {} MiB",
                 MAX_ATTACHMENT_BYTES / (1024 * 1024)
             ),
-            unreachable: None,
-            identity_problem: None,
-        };
+        );
         transport::full_body(serde_json::to_vec(&refusal).expect("a Session error encodes"))
     } else {
         transport::full_body(Bytes::new())
@@ -119,10 +124,9 @@ fn too_large(upload: bool) -> TransportResponse {
 /// where its user can do something about it.
 fn unreached(failure: PairingFailure) -> SessionError {
     SessionError {
-        code: failure.code,
-        message: failure.message,
         unreachable: failure.unreachable,
         identity_problem: failure.identity_problem,
+        ..SessionError::new(failure.code, failure.message)
     }
 }
 
@@ -158,12 +162,13 @@ mod tests {
         assert_eq!(
             unreached(failure),
             SessionError {
-                code: SessionErrorCode::PairingConnectionFailed,
-                message: "no way to the Remote answered".to_owned(),
                 unreachable: Some(UnreachableReason::RelayLoginNeeded {
                     relay: "https://relay.example.com".to_owned(),
                 }),
-                identity_problem: None,
+                ..SessionError::new(
+                    SessionErrorCode::PairingConnectionFailed,
+                    "no way to the Remote answered"
+                )
             }
         );
     }

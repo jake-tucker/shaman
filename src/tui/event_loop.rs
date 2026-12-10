@@ -2521,6 +2521,8 @@ mod tests {
                     ways: Vec::new(),
                     status: RemoteStatus::Available,
                     icon: None,
+                    capabilities: None,
+                    posture_ceiling: None,
                 }],
             })
             .expect("discover the remote");

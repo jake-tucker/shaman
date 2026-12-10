@@ -30,19 +30,21 @@ use axum::{
     response::{IntoResponse, Response},
 };
 
+use cleanup::forget_if_unserved;
+
 use super::{
     AppState, decode_session_command, is_authenticated, session_error_response, too_old_for_this,
 };
 use crate::pairing::ForwardedPeer;
 use crate::protocol::{
-    BrokeredDelegationDelivery, BrokeredDelegationOutcome, InheritedApprovalPosture, RemoteParent,
-    SendBrokeredDelegationRequest, SendBrokeredDelegationResponse, SessionErrorCode, SessionId,
-    SpawnBrokeredSubagentRequest, SpawnBrokeredSubagentResponse, SpawnedWorktree,
-    UpdateRemoteParentPostureRequest,
+    BrokeredDelegationDelivery, BrokeredDelegationOutcome, InheritedApprovalPosture,
+    PeerCapability, RemoteParent, SendBrokeredDelegationRequest, SendBrokeredDelegationResponse,
+    SessionErrorCode, SessionId, SpawnBrokeredSubagentRequest, SpawnBrokeredSubagentResponse,
+    SpawnedWorktree, UpdateRemoteParentPostureRequest,
 };
 use crate::provider::{BrokeredSendRefusal, BrokeredSpawnRefusal, DeliveryMode, DeliveryOutcome};
 use crate::server::operations::SubagentWorktree;
-use crate::serving::ForgedAuthor;
+use crate::serving::{ForgedAuthor, capability_refusal};
 use crate::sessions::{
     ActClaim, ActReservation, MAX_PEER_DELEGATORS_PER_SUBAGENT, PeerAct, PeerAnswer,
     PeerDelegatorRefusal, PeerSpawn, PeerSpawnRefusal,
@@ -71,6 +73,22 @@ pub(super) fn asking_peer(
                  server's request is named so, by the server it reaches this one through.",
             )
         })
+}
+
+/// The Peer whose Agents a request is made for, where it is one that may have
+/// them act here; refused for anyone else, as a request to `what`. The Serving
+/// listener lets no other Peer's through, and it is refused here all the same.
+#[allow(clippy::result_large_err)]
+fn peer_with_agents(
+    state: &AppState,
+    headers: &HeaderMap,
+    what: &str,
+) -> Result<ForwardedPeer, Response> {
+    let peer = asking_peer(state, headers)?.ok_or_else(|| not_owning_peer(what))?;
+    if !peer.grant.allows(PeerCapability::AgentsRemote) {
+        return Err(capability_refusal(PeerCapability::AgentsRemote));
+    }
+    Ok(peer)
 }
 
 /// What a request only the Peer owning a remote brokered Subagent may make
@@ -141,9 +159,8 @@ pub(super) async fn spawn_brokered_subagent(
     State(state): State<AppState>,
     request: Request,
 ) -> Response {
-    let peer = match asking_peer(&state, request.headers()) {
-        Ok(Some(peer)) => peer,
-        Ok(None) => return not_owning_peer("spawn it"),
+    let peer = match peer_with_agents(&state, request.headers(), "spawn it") {
+        Ok(peer) => peer,
         Err(response) => return response,
     };
     let spawn = match decode_session_command::<SpawnBrokeredSubagentRequest>(
@@ -271,6 +288,11 @@ pub(super) async fn spawn_brokered_subagent(
             }
         }
     };
+    // The Peer's Agents may have been stopped acting here while this was under
+    // way, after what they own here was let go of.
+    if forget_if_unserved(&state, &peer.fingerprint).await {
+        return capability_refusal(PeerCapability::AgentsRemote);
+    }
     let Some(session) = state.sessions.session(spawn.session_id) else {
         return session_not_found();
     };
@@ -350,7 +372,7 @@ pub(super) async fn owner_asks(
     session_id: SessionId,
     what: &str,
 ) -> Result<ForwardedPeer, Response> {
-    let peer = asking_peer(state, headers)?.ok_or_else(|| not_owning_peer(what))?;
+    let peer = peer_with_agents(state, headers, what)?;
     if let Err(error) = state.sessions.prepare_subagent_tree(session_id).await {
         tracing::warn!("Session hydration failed: {error}");
         return Err(StatusCode::INTERNAL_SERVER_ERROR.into_response());

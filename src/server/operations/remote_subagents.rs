@@ -63,7 +63,7 @@ use crate::protocol::{
     ActId, BROKERED_DELEGATIONS_PATH, BROKERED_EVENTS_PATH, BROKERED_READING_PATH,
     BROKERED_SUBAGENT_EVENT, BROKERED_SUBAGENT_SNAPSHOT_EVENT, BROKERED_SUBAGENTS_PATH,
     BrokeredDelegationDelivery, BrokeredDelegationOutcome, BrokeredEventsQuery,
-    BrokeredSubagentEvent, BrokeredSubagentReading, BrokeredSubagentSnapshotEvent,
+    BrokeredSubagentEvent, BrokeredSubagentReading, BrokeredSubagentSnapshotEvent, PeerCapability,
     REMOTE_PARENT_POSTURE_PATH, SendBrokeredDelegationRequest, SendBrokeredDelegationResponse,
     SequencedBrokeredEvent, SessionErrorCode, SessionId, SessionTimestamp,
     SpawnBrokeredSubagentRequest, SpawnBrokeredSubagentResponse, UpdateRemoteParentPostureRequest,
@@ -742,7 +742,15 @@ impl SessionOperations {
             .await
         {
             Ok(_) => true,
-            Err(refusal) => refusal.is_session_not_found(),
+            // Refused, it is gone all the same where no Agent here may act
+            // there, as the Remote let go of it then.
+            Err(refusal) => {
+                refusal.is_session_not_found()
+                    || (refusal.is_forbidden()
+                        && !self
+                            .remotes
+                            .lets(&row.remote_name, PeerCapability::AgentsRemote))
+            }
         };
         if deleted {
             self.remote_subagents.orphans().remove(&row.session_id);
@@ -789,6 +797,12 @@ impl SessionOperations {
                 .remote_subagents
                 .orphans()
                 .values()
+                // A Remote that lets this Server change no Session there is
+                // asked once it does.
+                .filter(|row| {
+                    let lets = |capability| operations.remotes.lets(&row.remote_name, capability);
+                    lets(PeerCapability::SessionsOperate) || !lets(PeerCapability::AgentsRemote)
+                })
                 .cloned()
                 .collect::<Vec<_>>();
             let stops = operations.sessions.remote_stops_owed();
@@ -970,6 +984,14 @@ impl SessionOperations {
             Ok(events) => events,
             Err(OriginRefusal::Silent(silent)) if silent.is_revoked() => {
                 return Followed::Gone(RemoteEnding::PairingEnded);
+            }
+            // A Remote that lets no Agent here act there holds no Subagent of
+            // this Server's either: it let go of each as it stopped letting
+            // them.
+            Err(OriginRefusal::Silent(silent))
+                if silent.forbidden_for() == Some(Some(PeerCapability::AgentsRemote)) =>
+            {
+                return Followed::Gone(RemoteEnding::Disallowed);
             }
             Err(OriginRefusal::Silent(silent)) if silent.holds_no_such_session() => {
                 return Followed::Gone(RemoteEnding::Gone);

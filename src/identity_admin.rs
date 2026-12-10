@@ -838,10 +838,15 @@ mod tests {
         /// two Relays, one logged in at `logged_in_relay` and Served through,
         /// its Login lapsed, the other never logged in at.
         fn pair(&self, remote_way: std::net::SocketAddr, logged_in_relay: &str) {
-            self.write(
-                "peers.json",
-                &json!([{"id": "one", "public_key": [1]}, {"id": "two", "public_key": [2]}]),
-            );
+            let peer = |id: &str, key: u8| {
+                json!({
+                    "id": id,
+                    "public_key": [key],
+                    "capabilities": ["sessions:read"],
+                    "posture_ceiling": "ask",
+                })
+            };
+            self.write("peers.json", &json!([peer("one", 1), peer("two", 2)]));
             self.write("revoked-peers.json", &json!(["gone"]));
             let remote = StoredRemote {
                 remote: Remote {
@@ -850,6 +855,8 @@ mod tests {
                     ways: vec![crate::protocol::Way::Direct(remote_way)],
                     status: RemoteStatus::Available,
                     icon: None,
+                    capabilities: None,
+                    posture_ceiling: None,
                 },
                 public_key: vec![3],
                 answered: Vec::new(),

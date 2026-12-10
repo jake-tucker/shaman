@@ -183,6 +183,18 @@ pub enum ManagedEvent {
         status: shaman_protocol::RemoteStatus,
         message: String,
     },
+    /// The Remote does not let this side read its Sessions, though its Pairing
+    /// stands and it answers, so it is neither out of reach nor recovering:
+    /// its catalog says nothing more until it allows it, and then is read
+    /// afresh, as [`Self::SessionCatalogReconciled`] says (ADR-0106).
+    RemoteForbidden {
+        code: shaman_protocol::SessionErrorCode,
+        /// Why, in the Remote's own words.
+        message: String,
+        /// The Capability wanting, where the Remote named one this build
+        /// knows.
+        required: Option<shaman_protocol::PeerCapability>,
+    },
     /// The local Server no longer holds the Remote whose catalog this is: one
     /// removed, or renamed, by whichever Client or command. The stream ends
     /// here and is not tried again, a Remote no longer held being reached by

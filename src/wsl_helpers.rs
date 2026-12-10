@@ -306,10 +306,11 @@ async fn run_wsl_enable_serving_io(
             ..
         } => {
             return Err(crate::protocol::SessionError {
-                code: crate::protocol::SessionErrorCode::ServingListenerFailed,
-                message,
-                unreachable: None,
                 identity_problem: Some(problem),
+                ..crate::protocol::SessionError::new(
+                    crate::protocol::SessionErrorCode::ServingListenerFailed,
+                    message,
+                )
             }
             .into());
         }
@@ -676,6 +677,8 @@ mod tests {
             ways: vec![Way::Wsl { port: 0x5349_0001 }],
             status: RemoteStatus::Available,
             icon: None,
+            capabilities: None,
+            posture_ceiling: None,
         };
         let same_fp = "fp-windows-host";
         let other_fp = "fp-other-host";

@@ -33,12 +33,7 @@ mod tests {
     use super::*;
 
     fn refused(code: SessionErrorCode, message: &str) -> SessionError {
-        SessionError {
-            code,
-            message: message.to_owned(),
-            unreachable: None,
-            identity_problem: None,
-        }
+        SessionError::new(code, message.to_owned())
     }
 
     #[test]

@@ -226,10 +226,8 @@ fn failure_response(failure: RelayFailure) -> Response {
     super::error_response(
         status,
         crate::protocol::SessionError {
-            code: failure.code,
-            message: failure.message,
-            unreachable: None,
             identity_problem: failure.identity_problem,
+            ..crate::protocol::SessionError::new(failure.code, failure.message)
         },
     )
 }

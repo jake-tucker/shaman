@@ -3787,6 +3787,7 @@ fn pose_model_picker_session(window: &mut Window, narrow: bool, unknown_posture:
         },
         pinned: unknown_posture,
         application: ApprovalPostureApplication::Applied,
+        clamped: false,
     });
     fixtures::settled_conversation(&mut snapshot, 1);
     fixtures::open(window, snapshot);

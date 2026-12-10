@@ -595,6 +595,7 @@ impl SessionStore {
                         value,
                         pinned: true,
                         application: ApprovalPostureApplication::Applied,
+                        clamped: false,
                     }
                 }),
                 status: SessionStatus::Active,

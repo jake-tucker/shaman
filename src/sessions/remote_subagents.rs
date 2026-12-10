@@ -443,6 +443,9 @@ pub(crate) enum RemoteEnding {
     PairingEnded,
     /// Its Remote holds it no longer.
     Gone,
+    /// Its Remote no longer lets Agents here act there, so it stopped and
+    /// deleted it (ADR-0106).
+    Disallowed,
 }
 
 impl RemoteEnding {
@@ -453,6 +456,10 @@ impl RemoteEnding {
                 "the pairing with the remote it worked on ended, so Shaman can no longer reach it"
             }
             Self::Gone => "the remote it worked on no longer holds it",
+            Self::Disallowed => {
+                "the remote it worked on no longer allows agents here to act there, so it was \
+                 stopped"
+            }
         }
     }
 }

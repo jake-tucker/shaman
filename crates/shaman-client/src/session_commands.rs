@@ -61,6 +61,12 @@ impl SessionCommands {
         )
     }
 
+    /// Waits until the Server, having refused what takes `wanted`, is worth
+    /// asking for it again, as [`Transport::allowed_again`] says.
+    pub async fn allowed_again(&self, wanted: Option<crate::protocol::PeerCapability>) {
+        self.transport.allowed_again(wanted).await;
+    }
+
     pub fn subscribe_catalog(&self) -> SessionCatalogSubscription {
         SessionCatalogSubscription::open_attached(
             self.transport.clone(),

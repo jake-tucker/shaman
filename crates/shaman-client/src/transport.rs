@@ -15,7 +15,7 @@ use bytes::Bytes;
 use http_body_util::{BodyExt, combinators::UnsyncBoxBody};
 use tokio::sync::watch;
 
-use crate::protocol::SessionError;
+use crate::protocol::{PeerCapability, SessionError};
 
 /// What fails while an answer's body is read.
 pub type BodyError = Box<dyn std::error::Error + Send + Sync>;
@@ -40,6 +40,13 @@ pub trait Transport: Send + Sync {
     /// a reader's backoff next comes round: a new one has been found, say.
     /// Each call answers a signal of its own, for one reader to wait on.
     fn try_now(&self) -> TryNow;
+
+    /// Waits until the Server, having refused a reader for want of `wanted` —
+    /// or of something this build cannot name, where none — is worth asking
+    /// again: it says it allows that now, or it can no longer be told what it
+    /// allows, which asking it finds out. Nothing it refused is asked of it
+    /// meanwhile (ADR-0106).
+    async fn allowed_again(&self, wanted: Option<PeerCapability>);
 
     /// The transport a stream attached to one Session runs over: one bound
     /// to the Server this transport reaches as it stands, where it can tell

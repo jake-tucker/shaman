@@ -1231,6 +1231,7 @@ pub(crate) fn spawn_session_subscription(
         let session_id = reference.session_id;
         let (initial_backoff, max_backoff) = commands.recovery_backoff();
         let mut backoff = RecoveryBackoff::new(initial_backoff, max_backoff);
+        let mut parked = false;
         loop {
             if arrivals.is_closed() {
                 return;
@@ -1243,18 +1244,25 @@ pub(crate) fn spawn_session_subscription(
                     });
                     return;
                 }
-                Err(error)
-                    if error
-                        .downcast_ref::<SessionStreamError>()
-                        .is_some_and(|error| {
-                            error.remote_status().is_some() || error.is_remote_removed()
-                        }) =>
-                {
-                    return;
-                }
-                Err(_) => {
-                    let retry_in = backoff.next();
-                    tokio::time::sleep(retry_in).await;
+                Err(error) => {
+                    let failed = error.downcast_ref::<SessionStreamError>();
+                    if failed.is_some_and(|error| {
+                        error.remote_status().is_some() || error.is_remote_removed()
+                    }) {
+                        return;
+                    }
+                    // Asked nothing more until its Remote lets the Session be
+                    // read, and then on a fresh schedule; one refusing it all
+                    // the same is asked as one failing is.
+                    let forbidden = failed.and_then(SessionStreamError::forbidden);
+                    if let Some(refused) = forbidden.filter(|_| !parked) {
+                        commands.allowed_again(refused.required).await;
+                        backoff.reset();
+                        parked = true;
+                        continue;
+                    }
+                    parked = false;
+                    tokio::time::sleep(backoff.next()).await;
                 }
             }
         }

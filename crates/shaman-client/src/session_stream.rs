@@ -9,13 +9,13 @@ use http_body_util::BodyExt;
 use tokio::{sync::mpsc, task::JoinHandle};
 
 use crate::protocol::{
-    RemoteStatus, SESSION_SNAPSHOT_EVENT, SESSION_UPDATED_EVENT, SessionId, SessionSnapshot,
-    SessionUpdate,
+    PeerCapability, RemoteStatus, SESSION_SNAPSHOT_EVENT, SESSION_UPDATED_EVENT, SessionErrorCode,
+    SessionId, SessionSnapshot, SessionUpdate,
 };
 
 use crate::{
     RecoveryBackoff, SessionEvent,
-    remote_connection::{self, RemoteConnectionFailure},
+    remote_connection::{self, Parking, RemoteConnectionFailure},
     transport::{self, BodyError, Transport, TransportResponse, TryNow},
 };
 
@@ -35,6 +35,16 @@ enum SessionStreamErrorKind {
     RemoteRemoved,
     /// The Server holds no such Session.
     Missing(SessionId),
+    /// The Remote does not let this side read it.
+    Forbidden(Refused),
+}
+
+/// What a Remote refused a reader for what it may not do there under.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct Refused {
+    pub code: SessionErrorCode,
+    /// The Capability wanting, where the Remote named one this build knows.
+    pub required: Option<PeerCapability>,
 }
 
 impl SessionStreamError {
@@ -116,7 +126,18 @@ impl SessionStreamError {
             SessionStreamErrorKind::Transport
             | SessionStreamErrorKind::Protocol
             | SessionStreamErrorKind::RemoteRemoved
+            | SessionStreamErrorKind::Forbidden(_)
             | SessionStreamErrorKind::Missing(_) => None,
+        }
+    }
+
+    /// What the Remote refused this stream under, where it does not let this
+    /// side read the Session. The Pairing stands and the Session may too, so
+    /// it is worth opening again once the Remote allows it, and not before.
+    pub fn forbidden(&self) -> Option<Refused> {
+        match self.kind {
+            SessionStreamErrorKind::Forbidden(refused) => Some(refused),
+            _ => None,
         }
     }
 
@@ -130,6 +151,7 @@ impl SessionStreamError {
             SessionStreamErrorKind::Transport
             | SessionStreamErrorKind::Protocol
             | SessionStreamErrorKind::Remote(_)
+            | SessionStreamErrorKind::Forbidden(_)
             | SessionStreamErrorKind::RemoteRemoved => None,
         }
     }
@@ -257,6 +279,14 @@ async fn open_response(
             RemoteConnectionFailure::Removed(message) => {
                 Some(SessionStreamError::remote_removed(message))
             }
+            RemoteConnectionFailure::Forbidden {
+                code,
+                message,
+                required,
+            } => Some(SessionStreamError {
+                kind: SessionStreamErrorKind::Forbidden(Refused { code, required }),
+                message,
+            }),
             // Whatever its code, a code this build does not know among
             // them, the refusal says why in its own words.
             RemoteConnectionFailure::Rejected(message) => {
@@ -302,6 +332,7 @@ async fn run_attached(
     mut backoff: RecoveryBackoff,
 ) {
     let mut response = Some(initial_response);
+    let mut parking = Parking::default();
     loop {
         let next_response = match response.take() {
             Some(response) => Ok(response),
@@ -312,6 +343,17 @@ async fn run_attached(
             // The transport will not open it again: the stream ends, and its
             // reader attaches afresh.
             Err(None) => return,
+            // What was read of the Session stands, and its reader hears of it
+            // again once the Remote lets it be read.
+            Err(Some(SessionStreamError {
+                kind: SessionStreamErrorKind::Forbidden(refused),
+                ..
+            })) => {
+                parking
+                    .wait(transport.as_ref(), refused.required, &mut backoff)
+                    .await;
+                continue;
+            }
             Err(Some(error)) if !error.is_recoverable() => {
                 let _ = events.send(Err(error)).await;
                 return;
@@ -331,6 +373,7 @@ async fn run_attached(
             }
         };
         if hydrated {
+            parking.allowed();
             backoff.reset();
         }
         try_now.or_after(backoff.next()).await;
@@ -446,7 +489,7 @@ fn decode_event(
 mod tests {
     use super::*;
     use crate::{
-        protocol::{SessionChange, SessionError, SessionErrorCode, SessionRevision},
+        protocol::{SessionChange, SessionError, SessionRevision},
         testing::{ScriptedTransport, session_snapshot as snapshot, stream_of, unreachable},
     };
 
@@ -632,12 +675,10 @@ mod tests {
         let session_id = SessionId::new();
         let transport = Arc::new(ScriptedTransport::new(vec![
             Ok(snapshot_stream(session_id, 3)),
-            Err(SessionError {
-                code: SessionErrorCode::ServerReplaced,
-                message: "replaced".to_owned(),
-                unreachable: None,
-                identity_problem: None,
-            }),
+            Err(SessionError::new(
+                SessionErrorCode::ServerReplaced,
+                "replaced",
+            )),
         ]));
         let backoff = Duration::from_millis(1);
         let mut subscription =
@@ -700,6 +741,69 @@ mod tests {
         assert_eq!(transport.asked(), 1, "nothing reopens a broken stream");
     }
 
+    /// A Session withheld partway stands as it was read, and is read on once
+    /// its Remote lets it be: the stream neither fails nor asks meanwhile.
+    #[tokio::test(start_paused = true)]
+    async fn a_session_withheld_on_reopening_is_read_on_once_it_is_allowed() {
+        let session_id = SessionId::new();
+        let withheld = || {
+            Ok(crate::testing::refusal(
+                http::StatusCode::FORBIDDEN,
+                &SessionError::capability_required(PeerCapability::SessionsRead),
+            ))
+        };
+        let transport = Arc::new(ScriptedTransport::new(vec![
+            Ok(snapshot_stream(session_id, 3)),
+            withheld(),
+            Ok(snapshot_stream(session_id, 4)),
+            withheld(),
+        ]));
+        let backoff = Duration::from_millis(1);
+        let mut subscription =
+            SessionSubscription::open_attached(transport.clone(), session_id, backoff, backoff)
+                .await
+                .expect("the stream opens");
+        assert!(matches!(
+            subscription.next().await,
+            Some(Ok(SessionEvent::Snapshot(_)))
+        ));
+
+        let silent = tokio::time::timeout(Duration::from_secs(86_400), subscription.next()).await;
+        assert!(silent.is_err(), "{silent:?}");
+        assert_eq!(transport.asked(), 2);
+        assert_eq!(transport.waited_for(), [Some(PeerCapability::SessionsRead)]);
+
+        transport.say_allowed();
+        let Some(Ok(SessionEvent::Snapshot(resumed))) = subscription.next().await else {
+            panic!("the Session is read on");
+        };
+        assert_eq!(resumed.revision, SessionRevision(4));
+
+        // One never read says why it may not be, for its reader to open again
+        // once it may.
+        let refused = SessionSubscription::open_attached(
+            Arc::new(ScriptedTransport::new(vec![withheld()])),
+            session_id,
+            backoff,
+            backoff,
+        )
+        .await
+        .err()
+        .expect("nothing was read of it to stand");
+        let refused = refused
+            .downcast_ref::<SessionStreamError>()
+            .expect("in the stream's own terms");
+        assert_eq!(
+            refused.forbidden(),
+            Some(Refused {
+                code: SessionErrorCode::PeerCapabilityRequired,
+                required: Some(PeerCapability::SessionsRead),
+            })
+        );
+        assert!(!refused.is_recoverable());
+        assert_eq!(refused.remote_status(), None, "its Remote answers");
+    }
+
     #[tokio::test]
     async fn a_session_not_found_on_reopening_reads_as_deleted() {
         let session_id = SessionId::new();
@@ -707,12 +811,10 @@ mod tests {
             Ok(snapshot_stream(session_id, 3)),
             Ok(crate::testing::refusal(
                 http::StatusCode::NOT_FOUND,
-                &SessionError {
-                    code: SessionErrorCode::SessionNotFound,
-                    message: "Session does not exist on this server instance".to_owned(),
-                    unreachable: None,
-                    identity_problem: None,
-                },
+                &SessionError::new(
+                    SessionErrorCode::SessionNotFound,
+                    "Session does not exist on this server instance",
+                ),
             )),
         ]));
         let backoff = Duration::from_millis(1);
@@ -802,12 +904,7 @@ mod tests {
             )])),
             Ok(crate::testing::refusal(
                 http::StatusCode::NOT_FOUND,
-                &SessionError {
-                    code: SessionErrorCode::RemoteNotFound,
-                    message: "Remote not found".to_owned(),
-                    unreachable: None,
-                    identity_problem: None,
-                },
+                &SessionError::new(SessionErrorCode::RemoteNotFound, "Remote not found"),
             )),
         ]));
         let backoff = Duration::from_millis(1);

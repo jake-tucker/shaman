@@ -280,12 +280,10 @@ async fn an_upload_of_another_format_or_over_five_mebibytes_is_refused_with_a_re
     assert_eq!(status, StatusCode::UNSUPPORTED_MEDIA_TYPE);
     assert_eq!(
         error,
-        SessionError {
-            code: SessionErrorCode::UnsupportedAttachment,
-            message: "Only PNG, JPEG, GIF, and WebP images can be attached".to_owned(),
-            unreachable: None,
-            identity_problem: None,
-        }
+        SessionError::new(
+            SessionErrorCode::UnsupportedAttachment,
+            "Only PNG, JPEG, GIF, and WebP images can be attached"
+        )
     );
 
     let mut oversized = png(8000, 6000);
@@ -294,12 +292,10 @@ async fn an_upload_of_another_format_or_over_five_mebibytes_is_refused_with_a_re
     assert_eq!(status, StatusCode::PAYLOAD_TOO_LARGE);
     assert_eq!(
         error,
-        SessionError {
-            code: SessionErrorCode::AttachmentTooLarge,
-            message: "An image may be at most 5 MiB, and this one is 5.1 MiB".to_owned(),
-            unreachable: None,
-            identity_problem: None,
-        }
+        SessionError::new(
+            SessionErrorCode::AttachmentTooLarge,
+            "An image may be at most 5 MiB, and this one is 5.1 MiB"
+        )
     );
 
     for refused in [&bitmap, &oversized] {

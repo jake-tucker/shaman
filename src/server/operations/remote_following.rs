@@ -29,7 +29,9 @@
 //! whether it answers; it is tried again after the retry interval for as
 //! long as anything is owed there. A Remote that stops answering so, or
 //! whose Pairing ends, while Reports are owed from it through that Pairing
-//! tells each Sidekick owed them so, once.
+//! tells each Sidekick owed them so, once. A Remote that answers and does not
+//! let this Server read its Sessions is neither: what is owed there stands,
+//! and nothing more is asked of it until it does (ADR-0106).
 
 use std::{
     collections::HashMap,
@@ -48,10 +50,11 @@ use super::{
     origins::{Paired, RemoteReadFailure, SESSIONS_PATH},
 };
 use crate::protocol::{
-    SESSION_CATALOG_SNAPSHOT_EVENT, SESSION_CATALOG_UPDATED_EVENT, SUBAGENT_TREE_SNAPSHOT_EVENT,
-    SUBAGENT_TREE_UPDATED_EVENT, SessionCatalogChange, SessionCatalogRevision,
-    SessionCatalogSnapshot, SessionCatalogUpdate, SessionId, SessionTreeOutline,
-    SnapshotWithSummary, SubagentTreeChange, SubagentTreeRevision, SubagentTreeUpdate,
+    PeerCapability, SESSION_CATALOG_SNAPSHOT_EVENT, SESSION_CATALOG_UPDATED_EVENT,
+    SUBAGENT_TREE_SNAPSHOT_EVENT, SUBAGENT_TREE_UPDATED_EVENT, SessionCatalogChange,
+    SessionCatalogRevision, SessionCatalogSnapshot, SessionCatalogUpdate, SessionId,
+    SessionTreeOutline, SnapshotWithSummary, SubagentTreeChange, SubagentTreeRevision,
+    SubagentTreeUpdate,
 };
 use crate::provider::SidekickOriginLoss;
 use crate::server::RemoteFollowLimits;
@@ -148,6 +151,9 @@ enum Followed {
     /// Its catalog stopped, or could not be opened, though it answers when
     /// asked after: followed afresh after the retry interval.
     Faltered,
+    /// It answers, and does not let this Server read its Sessions, for want of
+    /// the Capability it named.
+    Forbidden(Option<PeerCapability>),
     /// Its Pairing has ended.
     Unpaired,
     /// Its name was paired anew, to another key, while it was followed, so
@@ -202,7 +208,9 @@ impl From<OriginRefusal> for Followed {
         match refusal {
             OriginRefusal::UnknownRemote(_) => Self::Unpaired,
             OriginRefusal::Silent(silent) if silent.is_repaired() => Self::Repaired,
-            OriginRefusal::Silent(_) => Self::Silent,
+            OriginRefusal::Silent(silent) => {
+                silent.forbidden_for().map_or(Self::Silent, Self::Forbidden)
+            }
         }
     }
 }
@@ -255,6 +263,9 @@ impl SessionOperations {
     /// each Sidekick owed Reports there so, once, and owes them nothing more.
     async fn keep_in_view(self, remote: String, asked: Arc<Asked>) {
         let mut last_paired = None;
+        // Whether it refused this Server its Sessions the last time it was
+        // followed too, though it had said it would not.
+        let mut refused_before = false;
         loop {
             // Only what was owed through the Pairing that was followed — or,
             // where none stood, through any made before it was looked for —
@@ -262,6 +273,10 @@ impl SessionOperations {
             // the name meanwhile, even to the same key, is the next
             // following's.
             let (followed, ended) = self.follow(&remote, &asked, &mut last_paired).await;
+            let refused_again = std::mem::replace(
+                &mut refused_before,
+                matches!(followed, Followed::Forbidden(_)),
+            );
             match followed {
                 // What it said under its old Pairing goes with that Pairing;
                 // where the name is paired anew, it is followed afresh under
@@ -296,6 +311,24 @@ impl SessionOperations {
                     tokio::select! {
                         () = tokio::time::sleep(self.remote_following.retry) => {}
                         () = asked.reread.notified() => {}
+                    }
+                }
+                // Nothing is asked of it until it says this Server may, and
+                // nothing it is owed is lost meanwhile: the moment it does,
+                // what moved there is read.
+                Followed::Forbidden(wanted) => {
+                    if self.let_go_unless_owed(&remote) {
+                        return;
+                    }
+                    if refused_again {
+                        tokio::time::sleep(self.remote_following.retry).await;
+                    }
+                    let Some(paired) = last_paired.clone() else {
+                        continue;
+                    };
+                    tokio::select! {
+                        () = self.remotes.allowed_again(&remote, wanted) => {}
+                        _ = self.stopping(&paired) => {}
                     }
                 }
                 Followed::NothingOwed => {
@@ -906,6 +939,7 @@ impl SessionOperations {
 fn ended_by(refusal: OriginRefusal) -> Option<Followed> {
     match Followed::from(refusal) {
         Followed::Silent => None,
+        // Refused its listing, it is refused its catalog too, which says so.
         ended => Some(ended),
     }
 }

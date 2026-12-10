@@ -39,7 +39,9 @@ pub use session_commands::{
     NotReached, SessionCommandTimings, SessionCommands, decode_api_error, decode_api_response,
     decode_empty_api_response,
 };
-pub use session_stream::{SESSION_EVENT_CAPACITY, SessionStreamError, SessionSubscription};
+pub use session_stream::{
+    Refused, SESSION_EVENT_CAPACITY, SessionStreamError, SessionSubscription,
+};
 pub use subagent_tree_stream::SubagentTreeSubscription;
 // What the readers hand their reader — how a reader recovering a Server stands, and the events of a Session's stream
 // and of a Subagent tree — is the model's input, defined beneath every reader so the model takes it without naming a

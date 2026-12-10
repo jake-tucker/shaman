@@ -931,6 +931,7 @@ async fn beginning_a_copilot_session_under_allow_all_approves_from_first_turn_an
             value: pinned.clone(),
             pinned: true,
             application: ApprovalPostureApplication::Applied,
+            clamped: false,
         })
     );
     let session_id = created.session.id;
@@ -970,6 +971,7 @@ async fn beginning_a_copilot_session_under_allow_all_approves_from_first_turn_an
             value: pinned,
             pinned: true,
             application: ApprovalPostureApplication::Applied,
+            clamped: false,
         })
     );
     client
@@ -1006,6 +1008,7 @@ async fn beginning_a_copilot_session_under_allow_all_approves_from_first_turn_an
             },
             pinned: false,
             application: ApprovalPostureApplication::Applied,
+            clamped: false,
         }
     );
     client

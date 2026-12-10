@@ -224,12 +224,13 @@ fn serving_not_adopted_response(state: &AppState, not_adopted: ServingNotAdopted
     super::error_response(
         StatusCode::CONFLICT,
         crate::protocol::SessionError {
-            code: SessionErrorCode::ServingListenerFailed,
-            message: not_adopted.detail(),
-            unreachable: None,
             identity_problem: not_adopted
                 .identity_problem()
                 .map(|problem| state.identity.for_own_clients(Box::new(problem))),
+            ..crate::protocol::SessionError::new(
+                SessionErrorCode::ServingListenerFailed,
+                not_adopted.detail(),
+            )
         },
     )
 }
@@ -484,7 +485,7 @@ async fn offer_invite(State(state): State<AppState>, request: Request) -> Respon
     answer(
         match state
             .serving
-            .issue_invite(IssueInviteRequest { ways })
+            .issue_invite(IssueInviteRequest::offering(ways))
             .await
         {
             Ok(issued) => InviteOfferAnswer::Issued(Box::new(OfferedInvite {

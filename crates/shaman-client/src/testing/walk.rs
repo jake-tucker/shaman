@@ -20,13 +20,13 @@ use crate::{
         CheckoutRemovalInspection, CheckoutRemovalPreview, CheckoutRemovalTarget, CheckoutSummary,
         CompactSessionRequest, CreateSessionRequest, Decision, ExecutionDirectory, InitialPrompt,
         InsightsQuery, ListDirectoryRequest, ModelId, MoveDestination, MoveSessionRequest,
-        PreparationId, PrepareCheckoutRequest, PromptDelivery, PromptId, ProviderId,
-        QuestionnaireId, QuestionnaireSubmission, RemoveCheckoutRequest, Repository, RepositoryId,
-        RepositoryLocation, ResolveWorkspaceRequest, SessionError, SessionId, SessionTimestamp,
-        SkillCatalogRequest, SourceControlAvailability, SourceControlCapabilities,
-        UpdateAgentSelectionRequest, UpdateApprovalPostureRequest, UsageMetricsBreakdown,
-        UsageMetricsInterval, UsageMetricsQuery, ViewSessionOperationId, ViewSessionRequest,
-        WorkspaceId,
+        PeerCapability, PreparationId, PrepareCheckoutRequest, PromptDelivery, PromptId,
+        ProviderId, QuestionnaireId, QuestionnaireSubmission, RemoveCheckoutRequest, Repository,
+        RepositoryId, RepositoryLocation, ResolveWorkspaceRequest, SessionError, SessionId,
+        SessionTimestamp, SkillCatalogRequest, SourceControlAvailability,
+        SourceControlCapabilities, UpdateAgentSelectionRequest, UpdateApprovalPostureRequest,
+        UsageMetricsBreakdown, UsageMetricsInterval, UsageMetricsQuery, ViewSessionOperationId,
+        ViewSessionRequest, WorkspaceId,
     },
     transport::{Transport, TransportResponse, TryNow, full_body},
 };
@@ -86,6 +86,10 @@ impl Transport for Recorder {
 
     fn try_now(&self) -> TryNow {
         TryNow::never()
+    }
+
+    async fn allowed_again(&self, _wanted: Option<PeerCapability>) {
+        std::future::pending().await
     }
 
     fn attached(self: Arc<Self>) -> Arc<dyn Transport> {
@@ -310,7 +314,7 @@ pub async fn walk_every_command(judge: impl Fn(&'static str, Vec<(Method, http::
 /// What [`SessionCommands`] offers that asks its Server nothing, and so is
 /// not walked.
 #[cfg(test)]
-const ASKING_NOTHING: &[&str] = &["new", "recovery_backoff"];
+const ASKING_NOTHING: &[&str] = &["new", "recovery_backoff", "allowed_again"];
 
 #[cfg(test)]
 mod tests {

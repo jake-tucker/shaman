@@ -1056,12 +1056,10 @@ async fn an_act_whose_answer_is_lost_once_the_remote_took_it_is_neither_denied_n
     let invite: IssuedInvite = posted(
         &remote.descriptor(),
         "/v1/pairing/invites",
-        &IssueInviteRequest {
-            ways: vec![
-                Way::Direct(remote.route.address),
-                Way::Direct(second_route.address),
-            ],
-        },
+        &letting_agents_act(vec![
+            Way::Direct(remote.route.address),
+            Way::Direct(second_route.address),
+        ]),
     )
     .await;
     crate::support::loopback_client()

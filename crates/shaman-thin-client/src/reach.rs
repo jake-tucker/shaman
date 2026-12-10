@@ -27,7 +27,9 @@ use std::{
 use bytes::Bytes;
 use shaman_client::{PairingTransport, Transport, TransportResponse, TryNow};
 use shaman_pairing::{ConnectionsChecked, Redeemer};
-use shaman_protocol::{SESSION_ERROR_CODE_HEADER, SessionError, SessionErrorCode, Way};
+use shaman_protocol::{
+    PeerCapability, SESSION_ERROR_CODE_HEADER, SessionError, SessionErrorCode, Way,
+};
 use tokio::{
     runtime::Handle,
     sync::{Notify, watch},
@@ -293,12 +295,10 @@ impl Transport for Reaching {
     async fn send(&self, request: http::Request<Bytes>) -> Result<TransportResponse, SessionError> {
         if !self.network.has_path() {
             self.reach.unreached(Unreached::NoNetwork);
-            return Err(SessionError {
-                code: SessionErrorCode::PairingConnectionFailed,
-                message: NO_NETWORK.to_owned(),
-                unreachable: None,
-                identity_problem: None,
-            });
+            return Err(SessionError::new(
+                SessionErrorCode::PairingConnectionFailed,
+                NO_NETWORK.to_owned(),
+            ));
         }
         let sent = self.reach.sent();
         let answered = self.transport.send(request).await;
@@ -340,6 +340,10 @@ impl Transport for Reaching {
 
     fn try_now(&self) -> TryNow {
         self.transport.try_now()
+    }
+
+    async fn allowed_again(&self, wanted: Option<PeerCapability>) {
+        self.transport.allowed_again(wanted).await;
     }
 
     /// Itself: a Pairing's transport attaches as itself, and a stream over
@@ -441,18 +445,14 @@ mod tests {
 
     #[tokio::test]
     async fn what_each_request_finds_is_noted_in_the_remotes_reading() {
-        let refused = SessionError {
-            code: SessionErrorCode::PairingAuthenticationFailed,
-            message: "unknown peer".to_owned(),
-            unreachable: None,
-            identity_problem: None,
-        };
-        let undelivered = SessionError {
-            code: SessionErrorCode::PairingConnectionFailed,
-            message: "could not reach Remote at any paired address".to_owned(),
-            unreachable: None,
-            identity_problem: None,
-        };
+        let refused = SessionError::new(
+            SessionErrorCode::PairingAuthenticationFailed,
+            "unknown peer",
+        );
+        let undelivered = SessionError::new(
+            SessionErrorCode::PairingConnectionFailed,
+            "could not reach Remote at any paired address",
+        );
         let network = Network::default();
         let reach = reach(&network);
         let reaching = Arc::new(Reaching::new(
@@ -585,6 +585,10 @@ mod tests {
 
         fn try_now(&self) -> TryNow {
             TryNow::never()
+        }
+
+        async fn allowed_again(&self, _wanted: Option<PeerCapability>) {
+            std::future::pending().await
         }
 
         fn attached(self: Arc<Self>) -> Arc<dyn Transport> {

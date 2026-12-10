@@ -158,9 +158,9 @@ impl TestServer {
         timeout(PROGRESS_DEADLINE, async {
             while self
                 .client
-                .issue_invite(IssueInviteRequest {
-                    ways: vec![Way::Relay(relay.address())],
-                })
+                .issue_invite(IssueInviteRequest::offering(vec![Way::Relay(
+                    relay.address(),
+                )]))
                 .await
                 .is_err()
             {
@@ -564,9 +564,7 @@ async fn issuing_for_it_leaves_an_outstanding_invite_good_and_its_short_code_alo
     let third = TestServer::with_timings("outstanding-third", timings()).await;
     let shown = laptop
         .client
-        .issue_invite(IssueInviteRequest {
-            ways: vec![laptop.way()],
-        })
+        .issue_invite(IssueInviteRequest::offering(vec![laptop.way()]))
         .await
         .expect("issue an Invite from /serve");
 
@@ -836,7 +834,11 @@ async fn a_peer_says_nothing_of_another_peers_offer_and_hears_nothing_of_one() {
     assert_eq!(status, StatusCode::OK);
     assert_eq!(
         serde_json::from_slice::<serde_json::Value>(&told).unwrap(),
-        serde_json::json!({ "relays": [] }),
+        serde_json::json!({
+            "relays": [],
+            "capabilities": ["sessions:read", "sessions:operate", "filesystem:read", "usage:read"],
+            "posture_ceiling": "routine",
+        }),
         "told nothing of the laptop's"
     );
 

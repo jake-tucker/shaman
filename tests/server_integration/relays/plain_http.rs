@@ -77,7 +77,7 @@ impl PlainElsewhere {
 impl TestServer {
     /// Stops the Server, has `edit` write what it stored as `file` again, as
     /// an earlier Shaman would have left it, and starts it.
-    async fn restart_having_stored(
+    pub(super) async fn restart_having_stored(
         &mut self,
         file: &str,
         edit: impl FnOnce(&mut serde_json::Value),
@@ -159,9 +159,9 @@ async fn a_stored_plain_relay_elsewhere_is_kept_undialled_and_offered_to_nobody_
     // others alone.
     workstation
         .client
-        .issue_invite(IssueInviteRequest {
-            ways: vec![Way::Relay(plain.clone())],
-        })
+        .issue_invite(IssueInviteRequest::offering(vec![Way::Relay(
+            plain.clone(),
+        )]))
         .await
         .expect_err("an Invite offers no such Relay");
     // Read as the workstation says it, since a Peer of this build would pass
@@ -179,7 +179,11 @@ async fn a_stored_plain_relay_elsewhere_is_kept_undialled_and_offered_to_nobody_
     assert_eq!(status, StatusCode::OK);
     assert_eq!(
         serde_json::from_slice::<serde_json::Value>(&told).unwrap(),
-        json!({ "relays": [relay.address()] })
+        json!({
+            "relays": [relay.address()],
+            "capabilities": ["sessions:read", "sessions:operate", "filesystem:read", "usage:read"],
+            "posture_ceiling": "routine",
+        })
     );
     laptop.wait_for_remote(RemoteStatus::Available).await;
     elsewhere.assert_never_dialled().await;

@@ -1,8 +1,13 @@
 //! Classification shared by every stream a reader opens over a transport.
 
-use crate::protocol::{RemoteStatus, SessionError, SessionErrorCode, UnreachableReason};
+use crate::protocol::{
+    PeerCapability, RemoteStatus, SessionError, SessionErrorCode, UnreachableReason,
+};
 
-use crate::transport::{self, TransportResponse};
+use crate::{
+    RecoveryBackoff,
+    transport::{self, Transport, TransportResponse},
+};
 
 pub(crate) enum RemoteConnectionFailure {
     /// The Remote could not be reached just now, and is tried again later;
@@ -13,6 +18,16 @@ pub(crate) enum RemoteConnectionFailure {
         message: String,
     },
     Rejected(String),
+    /// The Server refused this side for what it may not do there: `required`
+    /// where it named the Capability wanting, and this build knows it. The
+    /// Pairing stands and the Server answers, so it is neither out of reach
+    /// nor tried again: the reader is parked until the Server allows it
+    /// ([`Parking`]).
+    Forbidden {
+        code: SessionErrorCode,
+        message: String,
+        required: Option<PeerCapability>,
+    },
     /// The asking side holds no such Remote: one removed or renamed is never
     /// reached by asking again.
     Removed(String),
@@ -23,6 +38,43 @@ pub(crate) enum RemoteConnectionFailure {
     /// The Server the transport was bound to has been replaced, so the
     /// reading ends without complaint, for its reader to open afresh.
     Replaced,
+}
+
+/// Where a reader a Server refused for what it may not do there waits, asking
+/// nothing, until the Server allows it (ADR-0106).
+#[derive(Default)]
+pub(crate) struct Parking {
+    /// Whether the last thing asked was refused so too, though it was said to
+    /// be allowed: a Server that says one thing and does another.
+    refused_before: bool,
+}
+
+impl Parking {
+    /// Waits until the Server `transport` reaches is worth asking again for
+    /// what takes `wanted`. Refused again the moment it was said to be
+    /// allowed, a reader waits out `backoff` first, so no such Server is asked
+    /// without end.
+    pub(crate) async fn wait(
+        &mut self,
+        transport: &dyn Transport,
+        wanted: Option<PeerCapability>,
+        backoff: &mut RecoveryBackoff,
+    ) {
+        if std::mem::replace(&mut self.refused_before, true) {
+            tokio::time::sleep(backoff.next()).await;
+        }
+        transport.allowed_again(wanted).await;
+    }
+
+    /// Whether the last thing asked was refused so too.
+    pub(crate) fn refused_before(&self) -> bool {
+        self.refused_before
+    }
+
+    /// The Server answered what was asked.
+    pub(crate) fn allowed(&mut self) {
+        self.refused_before = false;
+    }
 }
 
 /// What came of a request a reader sent: the answer to read on, or what
@@ -66,6 +118,13 @@ fn failure_of(error: SessionError, server_error: bool) -> RemoteConnectionFailur
             status: RemoteStatus::Revoked,
             message: "Remote revoked this pairing".to_owned(),
         },
+        SessionErrorCode::PeerCapabilityRequired | SessionErrorCode::PeerPostureCeilingExceeded => {
+            RemoteConnectionFailure::Forbidden {
+                code: error.code,
+                message: error.message,
+                required: error.required_capability,
+            }
+        }
         // The Pairing stands, so nothing is tried again until the side
         // behind is updated.
         SessionErrorCode::PairingPeerBehind => RemoteConnectionFailure::Terminal {
@@ -98,12 +157,10 @@ fn failure_of(error: SessionError, server_error: bool) -> RemoteConnectionFailur
 /// what was asked of it, which knows no such route, since a Server that has
 /// the route says in a Session error what it did not find (ADR-0078).
 pub(crate) fn too_old_for_this() -> SessionError {
-    SessionError {
-        code: SessionErrorCode::ServerTooOld,
-        message: crate::protocol::TOO_OLD_FOR_THIS.to_owned(),
-        unreachable: None,
-        identity_problem: None,
-    }
+    SessionError::new(
+        SessionErrorCode::ServerTooOld,
+        crate::protocol::TOO_OLD_FOR_THIS.to_owned(),
+    )
 }
 
 #[cfg(test)]
@@ -161,12 +218,7 @@ mod tests {
     /// it ends rather than trying a Remote that is gone again and again.
     #[tokio::test]
     async fn a_remote_no_longer_held_is_refused_however_the_failure_came_back() {
-        let error = || SessionError {
-            code: SessionErrorCode::RemoteNotFound,
-            message: "Remote not found".to_owned(),
-            unreachable: None,
-            identity_problem: None,
-        };
+        let error = || SessionError::new(SessionErrorCode::RemoteNotFound, "Remote not found");
         let through_the_proxy = classify(answered(
             404,
             serde_json::to_value(error()).expect("encode the refusal"),
@@ -195,12 +247,7 @@ mod tests {
     #[tokio::test]
     async fn a_client_too_old_for_one_command_is_refused_it_alone_in_the_servers_words() {
         let message = "Update Shaman on this client to change this provider's approval posture.";
-        let error = || SessionError {
-            code: SessionErrorCode::ClientTooOld,
-            message: message.to_owned(),
-            unreachable: None,
-            identity_problem: None,
-        };
+        let error = || SessionError::new(SessionErrorCode::ClientTooOld, message.to_owned());
         let through_the_proxy = classify(answered(
             400,
             serde_json::to_value(error()).expect("encode the refusal"),
@@ -219,6 +266,49 @@ mod tests {
                 ),
                 "{way}, the command is refused in the Server's words, and nothing more"
             );
+        }
+    }
+
+    /// A Remote refusing this side what it may not do there answers, so it is
+    /// neither out of reach nor tried again; what it names that this build
+    /// does not know leaves its words to say why (ADR-0078).
+    #[tokio::test]
+    async fn a_refusal_of_what_this_side_may_not_do_is_neither_transient_nor_terminal() {
+        let said = "Reading sessions is not allowed on that server.";
+        for (code, named, expected) in [
+            (
+                "peer_capability_required",
+                serde_json::json!({ "required_capability": "sessions:read" }),
+                Some(PeerCapability::SessionsRead),
+            ),
+            (
+                "peer_capability_required",
+                serde_json::json!({ "required_capability": "terminal:open" }),
+                None,
+            ),
+            ("peer_capability_required", serde_json::json!({}), None),
+            (
+                "peer_posture_ceiling_exceeded",
+                serde_json::json!({ "posture_ceiling": "supervised" }),
+                None,
+            ),
+        ] {
+            let mut body = serde_json::json!({ "code": code, "message": said });
+            body.as_object_mut()
+                .unwrap()
+                .extend(named.as_object().unwrap().clone());
+            let refused = classify(answered(403, body.clone())).await;
+            let Err(RemoteConnectionFailure::Forbidden {
+                code: refused_under,
+                message,
+                required,
+            }) = refused
+            else {
+                panic!("{body} is a refusal to park on");
+            };
+            assert_eq!(refused_under.wire_name(), code);
+            assert_eq!(message, said);
+            assert_eq!(required, expected, "{body}");
         }
     }
 
@@ -285,12 +375,10 @@ mod tests {
             "a Server's answer under that code is a refusal like any other"
         );
 
-        let replaced = classify(Err(SessionError {
-            code: SessionErrorCode::ServerReplaced,
-            message: "replaced".to_owned(),
-            unreachable: None,
-            identity_problem: None,
-        }))
+        let replaced = classify(Err(SessionError::new(
+            SessionErrorCode::ServerReplaced,
+            "replaced",
+        )))
         .await;
         assert!(matches!(replaced, Err(RemoteConnectionFailure::Replaced)));
     }

@@ -74,6 +74,7 @@ fn applied(value: ApprovalPosture, pinned: bool) -> Option<SessionApprovalPostur
         value,
         pinned,
         application: ApprovalPostureApplication::Applied,
+        clamped: false,
     })
 }
 

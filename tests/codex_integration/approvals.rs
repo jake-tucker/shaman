@@ -693,6 +693,7 @@ done
             value: pinned.clone(),
             pinned: true,
             application: ApprovalPostureApplication::Applied,
+            clamped: false,
         })
     );
     let session_id = created.session.id;
@@ -755,6 +756,7 @@ done
             value: pinned,
             pinned: true,
             application: ApprovalPostureApplication::Applied,
+            clamped: false,
         })
     );
     client
@@ -806,6 +808,7 @@ done
             },
             pinned: false,
             application: ApprovalPostureApplication::Applied,
+            clamped: false,
         }
     );
     restarted.shutdown().await.unwrap();

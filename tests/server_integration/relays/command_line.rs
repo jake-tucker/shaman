@@ -1854,7 +1854,7 @@ async fn a_client_is_told_of_an_invite_replaced_or_expired_by_any_hand() {
     .await;
     server.serve().await;
     let at = Way::Direct(server.listening_at().expect("the listener is open"));
-    let issue = |ways: Vec<Way>| IssueInviteRequest { ways };
+    let issue = |ways: Vec<Way>| IssueInviteRequest::offering(ways);
 
     let first = server
         .client
@@ -1900,9 +1900,7 @@ async fn a_client_is_told_of_an_invite_spent_or_discarded() {
 
     let issued = workstation
         .client
-        .issue_invite(IssueInviteRequest {
-            ways: vec![at.clone()],
-        })
+        .issue_invite(IssueInviteRequest::offering(vec![at.clone()]))
         .await
         .unwrap();
     laptop
@@ -1930,7 +1928,7 @@ async fn a_client_is_told_of_an_invite_spent_or_discarded() {
 
     let issued = workstation
         .client
-        .issue_invite(IssueInviteRequest { ways: vec![at] })
+        .issue_invite(IssueInviteRequest::offering(vec![at]))
         .await
         .unwrap();
     workstation

@@ -223,7 +223,10 @@ impl Connection {
     pub(crate) fn take_origin_reachability(&mut self, origin: &Outlook, event: &ManagedEvent) {
         match event {
             ManagedEvent::Recovering(status) => self.begin_recovery(origin.clone(), status.clone()),
-            ManagedEvent::RemoteRecovered | ManagedEvent::SessionCatalogReconciled(_) => {
+            // A Remote refusing this side what it may not do there answers.
+            ManagedEvent::RemoteRecovered
+            | ManagedEvent::SessionCatalogReconciled(_)
+            | ManagedEvent::RemoteForbidden { .. } => {
                 self.end_recovery(origin);
             }
             _ => {}

@@ -1,0 +1,571 @@
+//! What a Serving Server lets one of its Peers do: the [`PeerGrant`] it holds
+//! for each, of [`PeerCapability`]s and a [`PostureCeiling`], and the
+//! [`PeerGrantPreset`]s a user picks one by (ADR-0106, ADR-0107).
+//!
+//! On the wire a Grant is always its two parts side by side, `capabilities`
+//! and `posture_ceiling`, each left out by a Server older than Grants, which
+//! limits its Peers in nothing.
+
+use serde::{Deserialize, Deserializer, Serialize};
+
+/// One thing a Peer may be allowed to do on a Serving Server.
+#[derive(Clone, Copy, Debug, Deserialize, Eq, Hash, Ord, PartialEq, PartialOrd, Serialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
+#[cfg_attr(feature = "schema", schemars(extend("x-unknown-kinds" = "tolerated")))]
+pub enum PeerCapability {
+    /// Reading and following Sessions, and the Models, Skills, Workspaces and
+    /// Attachments they name.
+    #[serde(rename = "sessions:read")]
+    SessionsRead,
+    /// Beginning, prompting, interrupting and changing Sessions, answering
+    /// their Approvals and Questionnaires among it.
+    #[serde(rename = "sessions:operate")]
+    SessionsOperate,
+    /// Listing the Server's directories.
+    #[serde(rename = "filesystem:read")]
+    FilesystemRead,
+    /// Reading Usage Metrics and Insights.
+    #[serde(rename = "usage:read")]
+    UsageRead,
+    /// Having Agents on the Peer act on the Server: its Sidekicks' acts, and
+    /// the remote brokered Subagents it spawns there.
+    #[serde(rename = "agents:remote")]
+    AgentsRemote,
+    /// One this build does not know, from a side newer than it. No Grant
+    /// holds it: a list read off the wire passes over it.
+    #[serde(other)]
+    Unknown,
+}
+
+impl PeerCapability {
+    /// Every Capability this build knows.
+    pub const ALL: [Self; 5] = [
+        Self::SessionsRead,
+        Self::SessionsOperate,
+        Self::FilesystemRead,
+        Self::UsageRead,
+        Self::AgentsRemote,
+    ];
+
+    /// The name it travels under, as a user types it.
+    pub const fn wire_name(self) -> &'static str {
+        match self {
+            Self::SessionsRead => "sessions:read",
+            Self::SessionsOperate => "sessions:operate",
+            Self::FilesystemRead => "filesystem:read",
+            Self::UsageRead => "usage:read",
+            Self::AgentsRemote => "agents:remote",
+            Self::Unknown => "unknown",
+        }
+    }
+
+    /// What a Peer that does not hold it is told, in a Server's refusal of
+    /// what it asked.
+    pub const fn refusal(self) -> &'static str {
+        match self {
+            Self::SessionsRead => {
+                "Reading sessions is not allowed on that server. Its owner can allow it there."
+            }
+            Self::SessionsOperate => {
+                "Operating sessions is not allowed on that server. Its owner can allow it there."
+            }
+            Self::FilesystemRead => {
+                "Directory browsing is not allowed on that server. Its owner can allow it there."
+            }
+            Self::UsageRead => {
+                "Usage metrics are not allowed on that server. Its owner can allow them there."
+            }
+            Self::AgentsRemote => {
+                "Agents here are not allowed to act on that server. Its owner can allow it there."
+            }
+            Self::Unknown => "That is not allowed on that server. Its owner can allow it there.",
+        }
+    }
+
+    /// The Capability that goes by `name`, where one does.
+    pub fn named(name: &str) -> Option<Self> {
+        Self::ALL
+            .into_iter()
+            .find(|capability| capability.wire_name() == name)
+    }
+}
+
+/// How far a Peer may have an Agent on a Serving Server run on its own: the
+/// highest Approval Posture its work there takes, from asking for everything
+/// to running unrestricted.
+#[derive(Clone, Copy, Debug, Deserialize, Eq, Hash, PartialEq, Serialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
+#[cfg_attr(feature = "schema", schemars(extend("x-unknown-kinds" = "tolerated")))]
+#[serde(rename_all = "snake_case")]
+pub enum PostureCeiling {
+    Ask,
+    Routine,
+    Contained,
+    Unrestricted,
+    /// One this build does not know, from a side newer than it: a limit, of
+    /// which nothing more is known.
+    #[serde(other)]
+    Unknown,
+}
+
+impl PostureCeiling {
+    /// Every ceiling this build knows, the lowest first.
+    pub const ALL: [Self; 4] = [
+        Self::Ask,
+        Self::Routine,
+        Self::Contained,
+        Self::Unrestricted,
+    ];
+
+    /// The name it travels under, as a user types it.
+    pub const fn wire_name(self) -> &'static str {
+        match self {
+            Self::Ask => "ask",
+            Self::Routine => "routine",
+            Self::Contained => "contained",
+            Self::Unrestricted => "unrestricted",
+            Self::Unknown => "unknown",
+        }
+    }
+
+    /// The ceiling that goes by `name`, where one does.
+    pub fn named(name: &str) -> Option<Self> {
+        Self::ALL
+            .into_iter()
+            .find(|ceiling| ceiling.wire_name() == name)
+    }
+}
+
+/// What one Peer may do on a Serving Server: the Capabilities it holds, and
+/// how far its work there may run on its own. One holding no Capability is
+/// paused: its Pairing stands, and it may do nothing until it is given some.
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+pub struct PeerGrant {
+    /// Each once, in the order of [`PeerCapability::ALL`], and none unknown.
+    #[serde(deserialize_with = "known_capabilities")]
+    capabilities: Vec<PeerCapability>,
+    posture_ceiling: PostureCeiling,
+}
+
+impl PeerGrant {
+    /// The Grant of `capabilities`, however they are ordered or repeated, up
+    /// to `posture_ceiling`.
+    pub fn new(
+        capabilities: impl IntoIterator<Item = PeerCapability>,
+        posture_ceiling: PostureCeiling,
+    ) -> Self {
+        let given = capabilities.into_iter().collect::<Vec<_>>();
+        Self {
+            capabilities: PeerCapability::ALL
+                .into_iter()
+                .filter(|capability| given.contains(capability))
+                .collect(),
+            posture_ceiling,
+        }
+    }
+
+    /// The Grant a Server states as its two parts, or `None` where it states
+    /// neither, being older than Grants and limiting its Peers in nothing. A
+    /// part left out beside the other limits nothing either.
+    pub fn stated(
+        capabilities: Option<&[PeerCapability]>,
+        posture_ceiling: Option<PostureCeiling>,
+    ) -> Option<Self> {
+        if capabilities.is_none() && posture_ceiling.is_none() {
+            return None;
+        }
+        Some(Self::new(
+            capabilities.unwrap_or(&PeerCapability::ALL).iter().copied(),
+            posture_ceiling.unwrap_or(PostureCeiling::Unrestricted),
+        ))
+    }
+
+    pub fn capabilities(&self) -> &[PeerCapability] {
+        &self.capabilities
+    }
+
+    pub const fn posture_ceiling(&self) -> PostureCeiling {
+        self.posture_ceiling
+    }
+
+    /// Whether the Peer holding it may do what `capability` allows.
+    pub fn allows(&self, capability: PeerCapability) -> bool {
+        self.capabilities.contains(&capability)
+    }
+
+    /// The Preset whose Capabilities these are, whatever the ceiling.
+    pub fn preset(&self) -> Option<PeerGrantPreset> {
+        PeerGrantPreset::ALL
+            .into_iter()
+            .find(|preset| preset.capabilities() == self.capabilities)
+    }
+
+    /// The Grant in a few words, as every surface showing one says it: the
+    /// Preset it matches and how far its work may run, or that the Peer is
+    /// paused.
+    pub fn summary(&self) -> String {
+        if self.capabilities.is_empty() {
+            return "Paused".to_owned();
+        }
+        let preset = self.preset();
+        let named = preset.map_or("Custom", PeerGrantPreset::label);
+        match self.posture_ceiling {
+            PostureCeiling::Unrestricted if preset == Some(PeerGrantPreset::Full) => {
+                named.to_owned()
+            }
+            PostureCeiling::Unknown => format!("{named} · unknown limit"),
+            ceiling => format!("{named} · {}", ceiling.wire_name()),
+        }
+    }
+}
+
+/// A Grant a user picks by name. It stands for the Capabilities and ceiling
+/// it gives as it is picked and is stored as those, never by its name, so a
+/// Capability added later widens no Peer already enrolled.
+#[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
+pub enum PeerGrantPreset {
+    /// Reads Sessions, and does nothing to them.
+    Observe,
+    /// Works with Sessions as a user does, without Agents acting on their own.
+    Operate,
+    /// Everything there is to allow.
+    Full,
+}
+
+impl PeerGrantPreset {
+    pub const ALL: [Self; 3] = [Self::Observe, Self::Operate, Self::Full];
+
+    /// The Capabilities it gives.
+    pub const fn capabilities(self) -> &'static [PeerCapability] {
+        match self {
+            Self::Observe => &[PeerCapability::SessionsRead],
+            Self::Operate => &[
+                PeerCapability::SessionsRead,
+                PeerCapability::SessionsOperate,
+                PeerCapability::FilesystemRead,
+                PeerCapability::UsageRead,
+            ],
+            Self::Full => &PeerCapability::ALL,
+        }
+    }
+
+    /// How far it lets a Peer's work run on its own.
+    pub const fn posture_ceiling(self) -> PostureCeiling {
+        match self {
+            Self::Observe => PostureCeiling::Ask,
+            Self::Operate => PostureCeiling::Routine,
+            Self::Full => PostureCeiling::Unrestricted,
+        }
+    }
+
+    /// The Grant it stands for.
+    pub fn grant(self) -> PeerGrant {
+        PeerGrant::new(self.capabilities().iter().copied(), self.posture_ceiling())
+    }
+
+    /// Its name, as a user reads it.
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::Observe => "Observe",
+            Self::Operate => "Operate",
+            Self::Full => "Full",
+        }
+    }
+
+    /// The Preset that goes by `name`, whatever its case, where one does.
+    pub fn named(name: &str) -> Option<Self> {
+        Self::ALL
+            .into_iter()
+            .find(|preset| preset.label().eq_ignore_ascii_case(name))
+    }
+}
+
+/// What to change of an enrolled Peer's Grant, the rest of it staying as it
+/// is: whole, or not at all.
+#[derive(Clone, Debug, Default, Deserialize, Eq, PartialEq, Serialize)]
+pub struct UpdatePeerRequest {
+    /// The Capabilities it is to hold from now on, in place of those it held;
+    /// none pauses it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub capabilities: Option<Vec<PeerCapability>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub posture_ceiling: Option<PostureCeiling>,
+}
+
+/// What a Client waits on a Remote for, having been refused by it.
+#[derive(Clone, Copy, Debug, Default, Deserialize, Eq, PartialEq, Serialize)]
+pub struct AwaitGrantQuery {
+    /// The Capability it was refused for want of, where the Remote named one
+    /// this build knows.
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "known_capability"
+    )]
+    pub allowing: Option<PeerCapability>,
+}
+
+/// Capabilities read off the wire, passing over each this build does not know.
+fn known_capabilities<'de, D: Deserializer<'de>>(
+    deserializer: D,
+) -> Result<Vec<PeerCapability>, D::Error> {
+    let mut capabilities = Vec::<PeerCapability>::deserialize(deserializer)?;
+    capabilities.retain(|capability| *capability != PeerCapability::Unknown);
+    Ok(capabilities)
+}
+
+/// [`known_capabilities`], where any are stated at all.
+pub fn known_capabilities_if_stated<'de, D: Deserializer<'de>>(
+    deserializer: D,
+) -> Result<Option<Vec<PeerCapability>>, D::Error> {
+    let mut capabilities = Option::<Vec<PeerCapability>>::deserialize(deserializer)?;
+    if let Some(capabilities) = &mut capabilities {
+        capabilities.retain(|capability| *capability != PeerCapability::Unknown);
+    }
+    Ok(capabilities)
+}
+
+/// A [`PeerCapability`] this build knows, and `None` where a newer Server
+/// named one it does not.
+pub(crate) fn known_capability<'de, D: Deserializer<'de>>(
+    deserializer: D,
+) -> Result<Option<PeerCapability>, D::Error> {
+    Ok(Option::<PeerCapability>::deserialize(deserializer)?
+        .filter(|capability| *capability != PeerCapability::Unknown))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use PeerCapability::{AgentsRemote, SessionsOperate, SessionsRead, UsageRead};
+
+    #[test]
+    fn a_grant_is_summed_up_by_its_preset_and_its_ceiling() {
+        let summary = |preset: PeerGrantPreset, ceiling| {
+            PeerGrant::new(preset.capabilities().iter().copied(), ceiling).summary()
+        };
+        use PeerGrantPreset::{Full, Observe, Operate};
+        use PostureCeiling::{Ask, Contained, Routine, Unknown, Unrestricted};
+
+        for (said, expected) in [
+            (summary(Full, Unrestricted), "Full"),
+            (summary(Full, Contained), "Full · contained"),
+            (summary(Full, Ask), "Full · ask"),
+            (summary(Full, Unknown), "Full · unknown limit"),
+            (summary(Operate, Routine), "Operate · routine"),
+            (summary(Operate, Unrestricted), "Operate · unrestricted"),
+            (summary(Operate, Unknown), "Operate · unknown limit"),
+            (summary(Observe, Ask), "Observe · ask"),
+            (
+                PeerGrant::new([SessionsRead, UsageRead], Routine).summary(),
+                "Custom · routine",
+            ),
+            (
+                PeerGrant::new([SessionsRead, AgentsRemote], Unrestricted).summary(),
+                "Custom · unrestricted",
+            ),
+            (
+                PeerGrant::new([UsageRead], Unknown).summary(),
+                "Custom · unknown limit",
+            ),
+            (PeerGrant::new([], Routine).summary(), "Paused"),
+            (PeerGrant::new([], Unknown).summary(), "Paused"),
+        ] {
+            assert_eq!(said, expected);
+        }
+    }
+
+    #[test]
+    fn each_preset_stands_for_the_capabilities_and_ceiling_it_is_known_by() {
+        for (preset, capabilities, ceiling) in [
+            (
+                PeerGrantPreset::Observe,
+                serde_json::json!(["sessions:read"]),
+                "ask",
+            ),
+            (
+                PeerGrantPreset::Operate,
+                serde_json::json!([
+                    "sessions:read",
+                    "sessions:operate",
+                    "filesystem:read",
+                    "usage:read"
+                ]),
+                "routine",
+            ),
+            (
+                PeerGrantPreset::Full,
+                serde_json::json!([
+                    "sessions:read",
+                    "sessions:operate",
+                    "filesystem:read",
+                    "usage:read",
+                    "agents:remote"
+                ]),
+                "unrestricted",
+            ),
+        ] {
+            assert_eq!(
+                serde_json::to_value(preset.grant()).unwrap(),
+                serde_json::json!({
+                    "capabilities": capabilities,
+                    "posture_ceiling": ceiling,
+                })
+            );
+            assert_eq!(preset.grant().preset(), Some(preset));
+        }
+    }
+
+    #[test]
+    fn a_grant_holds_each_capability_once_however_it_is_given() {
+        assert_eq!(
+            PeerGrant::new(
+                [SessionsOperate, SessionsRead, SessionsOperate],
+                PostureCeiling::Ask
+            ),
+            PeerGrant::new([SessionsRead, SessionsOperate], PostureCeiling::Ask)
+        );
+    }
+
+    #[test]
+    fn every_name_a_user_types_is_the_one_it_travels_under() {
+        for capability in PeerCapability::ALL {
+            assert_eq!(
+                serde_json::to_value(capability).unwrap(),
+                capability.wire_name()
+            );
+            assert_eq!(
+                PeerCapability::named(capability.wire_name()),
+                Some(capability)
+            );
+        }
+        for ceiling in PostureCeiling::ALL {
+            assert_eq!(serde_json::to_value(ceiling).unwrap(), ceiling.wire_name());
+            assert_eq!(PostureCeiling::named(ceiling.wire_name()), Some(ceiling));
+        }
+        assert_eq!(PeerCapability::named("unknown"), None);
+        assert_eq!(PostureCeiling::named("unknown"), None);
+        assert_eq!(
+            PeerGrantPreset::named("operate"),
+            Some(PeerGrantPreset::Operate)
+        );
+    }
+
+    /// What a newer Server grants beyond what this build knows is passed
+    /// over, and a limit it does not know stays a limit.
+    #[test]
+    fn a_grant_of_a_newer_server_is_read_for_what_is_known_of_it() {
+        let grant: PeerGrant = serde_json::from_value(serde_json::json!({
+            "capabilities": ["sessions:read", "terminal:open"],
+            "posture_ceiling": "supervised",
+        }))
+        .expect("read a newer Server's Grant");
+
+        assert_eq!(
+            grant,
+            PeerGrant::new([SessionsRead], PostureCeiling::Unknown)
+        );
+    }
+
+    /// A Session error, a Remote and an Approval Posture as a side older than
+    /// Grants writes them, and as one newer than this build may (ADR-0078).
+    #[test]
+    fn what_grants_added_to_the_wire_is_read_from_an_older_side_and_a_newer_one() {
+        use crate::{Remote, SessionApprovalPosture, SessionError, SessionErrorCode};
+        use serde_json::json;
+
+        let read = |value| serde_json::from_value::<SessionError>(value).expect("read the error");
+        let older = read(json!({ "code": "session_not_found", "message": "gone" }));
+        assert_eq!(
+            older,
+            SessionError::new(SessionErrorCode::SessionNotFound, "gone")
+        );
+        assert_eq!(
+            serde_json::to_value(&older).unwrap(),
+            json!({ "code": "session_not_found", "message": "gone" }),
+            "what an older side does not know is not said where there is none"
+        );
+        assert_eq!(
+            serde_json::to_value(SessionError::capability_required(AgentsRemote)).unwrap(),
+            json!({
+                "code": "peer_capability_required",
+                "message": AgentsRemote.refusal(),
+                "required_capability": "agents:remote",
+            })
+        );
+        let newer = read(json!({
+            "code": "peer_capability_required",
+            "message": "Opening terminals is not allowed on that server.",
+            "required_capability": "terminal:open",
+            "posture_ceiling": "supervised",
+        }));
+        assert_eq!(newer.code, SessionErrorCode::PeerCapabilityRequired);
+        assert_eq!(newer.required_capability, None, "its message stands for it");
+        assert_eq!(newer.posture_ceiling, Some(PostureCeiling::Unknown));
+        let newest = read(json!({ "code": "peer_out_of_hours", "message": "Come back at nine." }));
+        assert_eq!(newest.code, SessionErrorCode::Other);
+        assert_eq!(newest.message, "Come back at nine.");
+
+        let remote = |grant: serde_json::Value| {
+            let mut remote = json!({
+                "name": "desk",
+                "fingerprint": "ab",
+                "ways": [],
+                "status": "available",
+            });
+            remote
+                .as_object_mut()
+                .unwrap()
+                .extend(grant.as_object().unwrap().clone());
+            serde_json::from_value::<Remote>(remote).expect("read the Remote")
+        };
+        let uncapped = remote(json!({}));
+        assert_eq!(uncapped.grant(), None);
+        assert!(
+            uncapped.allows(AgentsRemote),
+            "an older Server limits nothing"
+        );
+        let newer = remote(json!({
+            "capabilities": ["terminal:open", "sessions:read"],
+            "posture_ceiling": "supervised",
+        }));
+        assert_eq!(newer.capabilities, Some(vec![SessionsRead]));
+        assert_eq!(
+            newer.grant().map(|grant| grant.summary()),
+            Some("Observe · unknown limit".to_owned())
+        );
+        assert!(!newer.allows(SessionsOperate));
+
+        let posture: SessionApprovalPosture = serde_json::from_value(json!({
+            "value": { "provider": "copilot", "permissions": "ask" },
+            "pinned": false,
+            "application": "applied",
+        }))
+        .expect("read the posture");
+        assert!(!posture.clamped, "an older Server clamps nothing");
+        assert!(
+            serde_json::to_value(&posture)
+                .unwrap()
+                .get("clamped")
+                .is_none()
+        );
+    }
+
+    #[test]
+    fn a_server_stating_no_grant_limits_nothing_and_a_part_unstated_neither() {
+        assert_eq!(PeerGrant::stated(None, None), None);
+        assert_eq!(
+            PeerGrant::stated(Some(&[SessionsRead]), None),
+            Some(PeerGrant::new([SessionsRead], PostureCeiling::Unrestricted))
+        );
+        assert_eq!(
+            PeerGrant::stated(None, Some(PostureCeiling::Ask)),
+            Some(PeerGrant::new(PeerCapability::ALL, PostureCeiling::Ask))
+        );
+        assert_eq!(
+            PeerGrant::stated(Some(&[]), Some(PostureCeiling::Ask)),
+            Some(PeerGrant::new([], PostureCeiling::Ask)),
+            "holding nothing is stated, and is no Server older than Grants"
+        );
+    }
+}

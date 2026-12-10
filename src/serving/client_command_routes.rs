@@ -12,7 +12,7 @@ use crate::{
     protocol::{
         AnswerOfferRequest, FetchShortInviteRequest, InviteRelays, InviteText, IssueInviteRequest,
         OfferInviteRequest, PROTOCOL_VERSION, RecentWorkspaceRequest, RedeemInviteRequest,
-        RuntimeDescriptor, ServerIdentity, SettingMutation, ShortCode,
+        RuntimeDescriptor, ServerIdentity, SettingMutation, ShortCode, UpdatePeerRequest,
     },
 };
 
@@ -98,7 +98,7 @@ async fn no_administration_command_asks_what_a_peer_may_ask() {
             fallback: std::path::PathBuf::from("home"),
         }).await,
         "issue_invite" => {
-            administration.issue_invite(IssueInviteRequest { ways: Vec::new() }).await
+            administration.issue_invite(IssueInviteRequest::offering(Vec::new())).await
         },
         "prepare_serving" => administration.prepare_serving().await,
         "serving_standing" => administration.serving_standing().await,
@@ -123,6 +123,9 @@ async fn no_administration_command_asks_what_a_peer_may_ask() {
         "list_peers" => administration.list_peers().await,
         "list_remotes" => administration.list_remotes().await,
         "probe_remote" => administration.probe_remote("lab/east").await,
+        "update_peer" => {
+            administration.update_peer("peer", &UpdatePeerRequest::default()).await
+        },
         "remove_peer" => administration.remove_peer("peer").await,
         "remove_remote" => administration.remove_remote("lab/east").await,
         "set_remote_icon" => administration.set_remote_icon("lab/east", "star").await,

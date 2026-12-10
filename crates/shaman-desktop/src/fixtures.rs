@@ -728,6 +728,8 @@ pub(crate) fn remote(
         ways: Vec::new(),
         status,
         icon: None,
+        capabilities: None,
+        posture_ceiling: None,
     }
 }
 

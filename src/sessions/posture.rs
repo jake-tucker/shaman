@@ -82,6 +82,7 @@ impl SessionStore {
             value: desired.clone(),
             pinned,
             application,
+            clamped: false,
         };
         if state.sessions[&session_id]
             .snapshot
@@ -359,6 +360,7 @@ pub(super) fn peer_spawners_posture(
         value: posture.value,
         pinned: posture.pinned,
         application: ApprovalPostureApplication::Applied,
+        clamped: false,
     }
 }
 
@@ -456,6 +458,7 @@ impl HeldPosture {
             value: self.value,
             pinned: self.pinned,
             application,
+            clamped: false,
         }
     }
 }

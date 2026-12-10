@@ -14,7 +14,7 @@ use std::{
     pin::Pin,
     sync::{
         Arc, Mutex as StdMutex, Weak,
-        atomic::{AtomicBool, AtomicU64, Ordering},
+        atomic::{AtomicU64, Ordering},
     },
     task::{Context as TaskContext, Poll},
 };
@@ -377,9 +377,10 @@ pub struct PairingHttpClient {
     pub interest: watch::Sender<()>,
     /// How the direct ways are being tried again in the background.
     pub direct_retry: Arc<StdMutex<DirectRetry>>,
-    /// Whether what the Serving Server tells of the Relays it Serves through
-    /// is followed through this client.
-    pub keeping_up: AtomicBool,
+    /// Whether what the Serving Server tells of the Relays it Serves through,
+    /// and of what this Server may do there, is followed through this client:
+    /// watched by what waits to be told, which hears nothing once it is not.
+    pub following: watch::Sender<Following>,
     /// How many times the Serving Server has answered, as one paired with
     /// this Server does, what was asked through this client: so following
     /// what it tells, once that ends, can say whether it has answered since.
@@ -389,7 +390,30 @@ pub struct PairingHttpClient {
     pub generation: u64,
 }
 
+/// Whether what a Serving Server tells its Peer is followed through a client.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum Following {
+    /// Not just now: it is once the Serving Server next answers.
+    Unfollowed,
+    Followed,
+    /// The Serving Server would not tell, or told what none does: it is not
+    /// asked again through this client.
+    Refused,
+}
+
 impl PairingHttpClient {
+    /// Takes up following what the Serving Server tells, answering whether
+    /// nothing did so already.
+    pub fn begin_following(&self) -> bool {
+        self.following.send_if_modified(|following| {
+            let begun = *following == Following::Unfollowed;
+            if begun {
+                *following = Following::Followed;
+            }
+            begun
+        })
+    }
+
     /// Whether this client was made for the Pairing of `server_key` made
     /// `generation`th: it pins that key, and was made for that very Pairing.
     pub fn pins(&self, server_key: &[u8], generation: u64) -> bool {
@@ -1307,7 +1331,7 @@ impl PairingHttpClient {
             server_key_rejections: tls.server_key_rejections,
             interest: watch::Sender::new(()),
             direct_retry: Arc::default(),
-            keeping_up: AtomicBool::default(),
+            following: watch::Sender::new(Following::Unfollowed),
             answers: AtomicU64::default(),
             generation: 0,
         }
@@ -1366,6 +1390,8 @@ pub async fn decode_pairing_response(response: Answer) -> PairingFailure {
 
 #[cfg(test)]
 mod tests {
+    use std::sync::atomic::AtomicBool;
+
     use http_body_util::BodyExt;
     use rustls::ServerConfig;
     use tokio::net::TcpListener;

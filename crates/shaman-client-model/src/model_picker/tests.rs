@@ -275,6 +275,7 @@ fn picker_stages_edits_until_use_and_discards_on_close() {
         },
         pinned: false,
         application: ApprovalPostureApplication::Applied,
+        clamped: false,
     };
 
     let _req = picker.open(
@@ -362,6 +363,7 @@ fn unknown_posture_lists_known_values_with_none_ticked_over_update_notice() {
         },
         pinned: true,
         application: ApprovalPostureApplication::Applied,
+        clamped: false,
     };
 
     let _req = picker.open(
@@ -446,6 +448,7 @@ fn composer_reading_tracks_next_turn_and_posture_application_states() {
         },
         pinned: true,
         application: ApprovalPostureApplication::Applying,
+        clamped: false,
     });
     snapshot.session.status = SessionStatus::Active;
     snapshot.session.working_since = Some(SessionTimestamp(1_000));
@@ -563,6 +566,7 @@ fn step_posture_walks_every_row_both_directions_from_follow_setting_without_trap
         },
         pinned: false,
         application: ApprovalPostureApplication::Applied,
+        clamped: false,
     };
     let _ = picker.open(
         Some(&current),
@@ -652,6 +656,7 @@ fn step_posture_walks_every_row_both_directions_from_follow_setting_without_trap
         },
         pinned: false,
         application: ApprovalPostureApplication::Applied,
+        clamped: false,
     };
     let _ = codex_picker.open(
         Some(&codex_sel),
@@ -775,6 +780,7 @@ fn remote_pinned_session_reads_setting_posture_from_catalog() {
         },
         pinned: true,
         application: ApprovalPostureApplication::Applied,
+        clamped: false,
     };
     let _ = picker.open(
         Some(&current),
@@ -831,6 +837,7 @@ fn open_session_can_apply_posture_alone_without_selected_model() {
         },
         pinned: false,
         application: ApprovalPostureApplication::Applied,
+        clamped: false,
     };
     let _ = picker.open(
         Some(&current),
@@ -1248,6 +1255,8 @@ fn landing_posture_lifecycle_across_location_outlook_rename_quit_and_creation() 
                 ways: Vec::new(),
                 status: RemoteStatus::Available,
                 icon: None,
+                capabilities: None,
+                posture_ceiling: None,
             }])),
             moment: fixtures::moment(),
         },
@@ -1316,6 +1325,8 @@ fn landing_posture_lifecycle_across_location_outlook_rename_quit_and_creation() 
                 ways: Vec::new(),
                 status: RemoteStatus::Available,
                 icon: None,
+                capabilities: None,
+                posture_ceiling: None,
             }])),
             moment: fixtures::moment(),
         },
@@ -1439,6 +1450,7 @@ fn landing_posture_lifecycle_across_location_outlook_rename_quit_and_creation() 
         value: accept_edits,
         pinned: true,
         application: ApprovalPostureApplication::Applied,
+        clamped: false,
     });
     let _ = fixtures::apply(
         &mut model,
@@ -1681,6 +1693,7 @@ fn cycle_approval_posture_lives_in_model_for_landing_and_open_session() {
         },
         pinned: false,
         application: ApprovalPostureApplication::Applied,
+        clamped: false,
     });
     let mut open = fixtures::open_on(&snap);
     let request = open
@@ -1793,6 +1806,7 @@ fn an_acp_providers_posture_is_one_group_of_its_three_values() {
             value: acp_posture(AcpPermissions::DontAsk),
             pinned: false,
             application: ApprovalPostureApplication::Applied,
+            clamped: false,
         }),
         true,
     );
@@ -1839,6 +1853,7 @@ fn cycling_an_open_sessions_acp_posture_asks_for_the_next_value() {
             value: acp_posture(from),
             pinned: false,
             application: ApprovalPostureApplication::Applied,
+            clamped: false,
         });
         let mut open = fixtures::open_on(&snap);
         let (_, request) = open

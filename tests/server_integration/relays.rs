@@ -40,6 +40,8 @@ mod compatibility;
 mod dialling;
 #[path = "relays/finding.rs"]
 mod finding;
+#[path = "relays/grants.rs"]
+mod grants;
 #[path = "relays/hop_denial.rs"]
 mod hop_denial;
 #[path = "relays/intake.rs"]

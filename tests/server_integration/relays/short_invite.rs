@@ -54,7 +54,7 @@ impl TestServer {
     async fn invite_with_code(&self, ways: Vec<Way>) -> (IssuedInvite, ShortCode) {
         let issued = self
             .client
-            .issue_invite(IssueInviteRequest { ways })
+            .issue_invite(IssueInviteRequest::offering(ways))
             .await
             .expect("issue an Invite");
         let code = issued
@@ -394,9 +394,9 @@ async fn an_invite_of_direct_ways_alone_shows_the_long_string_alone() {
     let (workstation, laptop) = pair_of(&relay, "short-invite-direct-alone").await;
     let issued = workstation
         .client
-        .issue_invite(IssueInviteRequest {
-            ways: vec![Way::Direct(workstation.serving_address())],
-        })
+        .issue_invite(IssueInviteRequest::offering(vec![Way::Direct(
+            workstation.serving_address(),
+        )]))
         .await
         .unwrap();
     assert!(issued.short_code.is_none());

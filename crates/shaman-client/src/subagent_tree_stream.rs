@@ -16,7 +16,7 @@ use crate::protocol::{
 
 use crate::{
     RecoveryBackoff, SubagentTreeEvent,
-    remote_connection::{self, RemoteConnectionFailure},
+    remote_connection::{self, Parking, RemoteConnectionFailure},
     transport::{self, Transport, TransportResponse},
 };
 
@@ -71,6 +71,7 @@ async fn run(
     // missing on a later connection was deleted while this one was away;
     // missing from the first, it was never there to subscribe to.
     let mut heard = false;
+    let mut parking = Parking::default();
     loop {
         if events.is_closed() {
             return;
@@ -80,11 +81,20 @@ async fn run(
                 StreamOutcome::Ended => return,
                 StreamOutcome::Disconnected { hydrated } => {
                     if hydrated {
+                        parking.allowed();
                         heard = true;
                         backoff.reset();
                     }
                 }
             },
+            // What the reader holds of the tree stands, and is read afresh
+            // once the Remote lets it be.
+            Err(RemoteConnectionFailure::Forbidden { required, .. }) => {
+                parking
+                    .wait(transport.as_ref(), required, &mut backoff)
+                    .await;
+                continue;
+            }
             Err(RemoteConnectionFailure::Missing(_)) if heard => {
                 let _ = events.send(SubagentTreeEvent::Deleted).await;
                 return;
@@ -359,12 +369,10 @@ mod tests {
     fn not_found() -> Result<TransportResponse, SessionError> {
         Ok(refusal(
             http::StatusCode::NOT_FOUND,
-            &SessionError {
-                code: SessionErrorCode::SessionNotFound,
-                message: "Session does not exist on this server instance".to_owned(),
-                unreachable: None,
-                identity_problem: None,
-            },
+            &SessionError::new(
+                SessionErrorCode::SessionNotFound,
+                "Session does not exist on this server instance",
+            ),
         ))
     }
 
@@ -440,6 +448,35 @@ mod tests {
              snapshot carries the settle it missed"
         );
         assert_eq!(transport.asked(), 2);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_tree_withheld_stands_and_is_read_afresh_once_it_is_allowed() {
+        let (before, _) = working_tree(1);
+        let (after, _) = working_tree(1);
+        let transport = Arc::new(ScriptedTransport::new(vec![
+            tree_stream(&before, &[], false),
+            Ok(refusal(
+                http::StatusCode::FORBIDDEN,
+                &SessionError::capability_required(crate::protocol::PeerCapability::SessionsRead),
+            )),
+            tree_stream(&after, &[], true),
+        ]));
+        let mut subscription = subscribe(&transport);
+        assert_eq!(
+            subscription.next().await,
+            Some(SubagentTreeEvent::Snapshot(before))
+        );
+
+        let silent = tokio::time::timeout(Duration::from_secs(86_400), subscription.next()).await;
+        assert!(silent.is_err(), "{silent:?}");
+        assert_eq!(transport.asked(), 2, "nothing is asked of it meanwhile");
+
+        transport.say_allowed();
+        assert_eq!(
+            subscription.next().await,
+            Some(SubagentTreeEvent::Snapshot(after))
+        );
     }
 
     #[tokio::test]

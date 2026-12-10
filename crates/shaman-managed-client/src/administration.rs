@@ -14,7 +14,7 @@ use crate::protocol::{
     RedeemInviteRequest, RegistryCatalog, RegistryCatalogQuery, RegistryInstall,
     RegistryInstallRequest, RegistryUpdate, Relay, RelayListing, RelayLogin, RelayMachines,
     RelayRemoval, RelayServeThroughRequest, Remote, RemoteHealth, RemoteRemoval, RuntimeDescriptor,
-    SetRemoteIconRequest, SettingMutation, SettingsSnapshot,
+    SetRemoteIconRequest, SettingMutation, SettingsSnapshot, UpdatePeerRequest,
 };
 
 use crate::protocol::update::{
@@ -182,6 +182,20 @@ impl Administration {
             .await
             .context("send Remote probe command")?;
         decode_api_response(response, "Remote probe command").await
+    }
+
+    /// Changes what the Peer `peer_id` may do on this Server, its Pairing
+    /// standing.
+    pub async fn update_peer(&self, peer_id: &str, request: &UpdatePeerRequest) -> Result<Peer> {
+        let response = self
+            .send(
+                reqwest::Method::PATCH,
+                &["pairing", "peers", peer_id],
+                Some(request),
+            )
+            .await
+            .context("send Peer update")?;
+        decode_api_response(response, "Peer update").await
     }
 
     pub async fn remove_peer(&self, peer_id: &str) -> Result<()> {

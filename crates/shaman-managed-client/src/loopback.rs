@@ -7,7 +7,9 @@ use http_body_util::BodyExt;
 use shaman_client::{Transport, TransportResponse, TryNow};
 use tokio::sync::watch;
 
-use crate::protocol::{Outlook, RuntimeDescriptor, SessionError, SessionErrorCode};
+use crate::protocol::{
+    AwaitGrantQuery, Outlook, PeerCapability, RuntimeDescriptor, SessionError, SessionErrorCode,
+};
 
 /// Reaches one Outlook's work through the local Server the descriptor names
 /// at the moment each request is sent, with that Server's token.
@@ -85,13 +87,10 @@ impl Transport for LoopbackTransport {
     async fn send(&self, request: http::Request<Bytes>) -> Result<TransportResponse, SessionError> {
         let descriptor = self.descriptor.borrow().clone();
         if self.replaced(&descriptor) {
-            return Err(SessionError {
-                code: SessionErrorCode::ServerReplaced,
-                message: "The local server this stream was opened against has been replaced"
-                    .to_owned(),
-                unreachable: None,
-                identity_problem: None,
-            });
+            return Err(SessionError::new(
+                SessionErrorCode::ServerReplaced,
+                "The local server this stream was opened against has been replaced",
+            ));
         }
         let (parts, body) = request.into_parts();
         let url = self.url(&descriptor.base_url, &parts.uri)?;
@@ -110,6 +109,34 @@ impl Transport for LoopbackTransport {
     /// Given whenever a new local Server is found.
     fn try_now(&self) -> TryNow {
         TryNow::watching(self.descriptor.clone())
+    }
+
+    /// As the local Server hears of the Remote, which it keeps in view for as
+    /// long as this waits on its answer. The local Server refuses its own
+    /// Clients nothing for want of a Capability, so waited for nothing but a
+    /// new one.
+    async fn allowed_again(&self, wanted: Option<PeerCapability>) {
+        let descriptor = self.descriptor.borrow().clone();
+        let Outlook::Remote(name) = &self.outlook else {
+            return self.try_now().heard().await;
+        };
+        let Ok(mut url) = reqwest::Url::parse(&descriptor.base_url) else {
+            return;
+        };
+        if let Ok(mut segments) = url.path_segments_mut() {
+            segments
+                .clear()
+                .extend(["v1", "pairing", "remotes", name, "grant"]);
+        }
+        // However it is answered, asking the Remote again finds out how it
+        // stands.
+        let _ = self
+            .http
+            .get(url)
+            .query(&AwaitGrantQuery { allowing: wanted })
+            .bearer_auth(&descriptor.token)
+            .send()
+            .await;
     }
 
     /// Pinned to the local Server as it stands.
@@ -137,12 +164,7 @@ fn with_causes(error: &(dyn std::error::Error + 'static)) -> String {
 }
 
 fn unreachable(message: String) -> SessionError {
-    SessionError {
-        code: SessionErrorCode::ServerUnreachable,
-        message,
-        unreachable: None,
-        identity_problem: None,
-    }
+    SessionError::new(SessionErrorCode::ServerUnreachable, message)
 }
 
 #[cfg(test)]
