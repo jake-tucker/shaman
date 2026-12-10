@@ -12,17 +12,21 @@ use std::{
     time::Duration,
 };
 
+use eventsource_stream::Eventsource;
+use futures_util::StreamExt as _;
 use reqwest::{Method, StatusCode};
 use serde_json::{Value, json};
 use shaman::{
     managed_client::{ManagedClient, ManagedClientConfig},
     protocol::{
-        Activity, AgentId, AgentIdentity, AgentSelection, ModelId, PromptId, ProviderId,
-        PullRequestRef, PullRequestState, PullRequestWatchSummary, PullRequestWatchUntil,
-        SessionError, SessionErrorCode, SessionId, SessionListItem, SessionListing,
-        SessionPullRequestLink, SessionPullRequestLinks, SessionSnapshot, SessionSummary,
-        SettingMutation, TurnStatus, UnwatchPullRequestRequest, WatchKind, WatchOutcomeStatus,
-        WatchPullRequestAnswer, WatchPullRequestRequest,
+        Activity, AgentId, AgentIdentity, AgentSelection, GIT_ACTION_EVENT,
+        GIT_STACKED_ACTIONS_PATH, GitActionEvent, GitActionEventKind, ModelId, PromptId,
+        ProviderId, PullRequestRef, PullRequestState, PullRequestWatchSummary,
+        PullRequestWatchUntil, SessionError, SessionErrorCode, SessionId, SessionListItem,
+        SessionListing, SessionPullRequestLink, SessionPullRequestLinks, SessionSnapshot,
+        SessionSummary, SettingMutation, StackedGitActionStarted, TurnStatus,
+        UnwatchPullRequestRequest, WatchKind, WatchOutcomeStatus, WatchPullRequestAnswer,
+        WatchPullRequestRequest, git_stacked_action_events_path,
     },
     provider::{
         ProviderCommandStatus, ProviderEvent, ProviderResumeState, ProviderSubagentId,
@@ -38,7 +42,7 @@ use crate::support::{
     PROGRESS_DEADLINE, begin_sidekick,
     enabled_server::spawn_with_source_control,
     fake_github::{FakeGithub, FakeResponse, Flavor},
-    loopback_client, mark_managed,
+    loopback_client, mark_managed, named_events,
     provider::{ControlledProvider, ControlledProviderSession, TurnStart},
 };
 
@@ -157,9 +161,10 @@ impl Widget {
         let standing = Arc::new(Mutex::new(Standing::default()));
         let answering = Arc::clone(&standing);
         fake.on_graphql_field("repository", move |field, variables| {
-            let number = variables[format!("{}_number", field.key())]
-                .as_u64()
-                .unwrap();
+            // One asked for by its branch is looked for, and none is found.
+            let Some(number) = variables[format!("{}_number", field.key())].as_u64() else {
+                return json!({ "pullRequests": { "nodes": [] } });
+            };
             answering.lock().unwrap().answer(number)
         });
         let answering = Arc::clone(&standing);
@@ -503,6 +508,38 @@ impl Watching {
         )
         .await
         .status()
+    }
+
+    /// Pushes the branch checked out in `directory` to `fix` by a stacked git
+    /// action, answering whether that moved it there.
+    async fn push(&self, directory: &Path) -> bool {
+        let begun: StackedGitActionStarted = self
+            .answer(
+                Method::POST,
+                GIT_STACKED_ACTIONS_PATH,
+                Some(json!({ "directory": directory, "action": "push" })),
+            )
+            .await;
+        // Told to its end, which is when the events end.
+        let path = git_stacked_action_events_path(begun.action_id);
+        let told = self.ask(Method::GET, &path, None).await;
+        let events = Eventsource::eventsource(told.bytes_stream());
+        let mut events = named_events::<_, GitActionEvent>(
+            Box::pin(events.map(|event| event.expect("read the event stream"))),
+            GIT_ACTION_EVENT,
+        );
+        while let Some(event) = timeout(PROGRESS_DEADLINE, events.next()).await.unwrap() {
+            match event.event {
+                GitActionEventKind::ActionFinished { outcome } => {
+                    let push = outcome.push.expect("it pushed");
+                    assert_eq!(push.branch, "fix");
+                    return !push.up_to_date;
+                }
+                GitActionEventKind::ActionFailed { outcome } => panic!("{outcome:?}"),
+                _ => {}
+            }
+        }
+        panic!("the push never finished");
     }
 
     /// Moves time on to the next sweep and waits for it to have asked.
@@ -1636,5 +1673,77 @@ async fn a_worktree_s_branch_is_followed_and_its_worktree_brought_back() {
         .expect("the Agent is woken");
     assert_eq!(start.execution_directory(), managed);
     assert!(managed.is_dir(), "its Worktree is back before it is");
+    watching.stop().await;
+}
+
+/// A stacked git action's push has the pull request its branch is the head of
+/// read at once, by the name the branch has on GitHub, with no sweep come due
+/// and no Turn ended; one that moves nothing there leaves its Watch alone.
+#[tokio::test]
+async fn a_stacked_push_has_its_pull_request_read_at_once() {
+    let mut watching = Watching::start(|timings| timings).await;
+    let root = shaman::paths::canonical(watching.directory.path()).unwrap();
+    let (origin, main) = (root.join("origin.git"), root.join("main"));
+    std::fs::create_dir(&main).unwrap();
+    git(&root, &["init", "--quiet", "--bare", "origin.git"]);
+    git(&main, &["init", "--quiet", "-b", "main"]);
+    let commit = |subject| {
+        git(
+            &main,
+            &["commit", "--quiet", "--allow-empty", "-m", subject],
+        );
+    };
+    commit("begin");
+    let github = "https://github.com/acme/widget.git";
+    let origin = origin.to_str().unwrap().replace('\\', "/");
+    git(
+        &main,
+        &["config", &format!("url.{origin}.insteadOf"), github],
+    );
+    git(&main, &["remote", "add", "origin", github]);
+    // As a pull request is checked out: under a name of its own here.
+    git(&main, &["switch", "--quiet", "-c", "pr/7-fix"]);
+    for (key, value) in [
+        ("remote", "origin"),
+        ("merge", "refs/heads/fix"),
+        ("shaman-pull-request", "7"),
+    ] {
+        git(&main, &["config", &format!("branch.pr/7-fix.{key}"), value]);
+    }
+    assert!(watching.push(&main).await, "the branch is new there");
+
+    watching.widget.checks(Some("SUCCESS"));
+    let session_id = watching.begin(&main).await;
+    let (connected, turn) = watching.woken().await;
+    watching.finish(session_id, &connected, turn).await;
+    watching.watch(session_id, 7).await;
+    let read = watching
+        .listed_where(session_id, "the Watch reads its baseline", |summary| {
+            watched(&summary.linked_pull_requests)
+                .is_some_and(|watch| watch.checks_pending == Some(false))
+                && summary.session.monitoring_since.is_none()
+        })
+        .await;
+
+    watching.widget.checks(None);
+    assert!(!watching.push(&main).await, "nothing is new there");
+    let left = watching.listed(session_id).await;
+    assert_eq!(
+        watched(&left.linked_pull_requests),
+        watched(&read.linked_pull_requests)
+    );
+    assert_eq!(left.session.monitoring_since, None);
+
+    commit("fix it");
+    let head = git(&main, &["rev-parse", "HEAD"]);
+    watching.widget.stands(|standing| standing.head = head);
+    assert!(watching.push(&main).await);
+    let held = watching
+        .listed_where(session_id, "the new head's checks hold it", |summary| {
+            watched(&summary.linked_pull_requests)
+                .is_some_and(|watch| watch.checks_pending == Some(true))
+        })
+        .await;
+    assert!(held.session.monitoring_since.is_some());
     watching.stop().await;
 }

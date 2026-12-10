@@ -915,6 +915,7 @@ impl Run {
                 branch,
                 route,
                 head: &made.sha,
+                up_to_date: made.up_to_date,
             });
         self.outcome.push = Some(GitPushOutcome {
             remote: without_credentials(&route.remote).into_owned(),
