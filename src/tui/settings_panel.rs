@@ -112,6 +112,7 @@ pub(super) enum SettingsTab {
     Appearance,
     Transcript,
     Providers,
+    Integrations,
     SourceControl,
     Orchestration,
     Experimental,
@@ -128,6 +129,7 @@ impl SettingsTab {
         Self::from_group(PANEL_GROUPS[4]),
         Self::from_group(PANEL_GROUPS[5]),
         Self::from_group(PANEL_GROUPS[6]),
+        Self::from_group(PANEL_GROUPS[7]),
     ];
 
     const fn from_group(group: SettingGroup) -> Self {
@@ -136,6 +138,7 @@ impl SettingsTab {
             SettingGroup::Appearance => Self::Appearance,
             SettingGroup::Transcript => Self::Transcript,
             SettingGroup::Providers => Self::Providers,
+            SettingGroup::Integrations => Self::Integrations,
             SettingGroup::SourceControl => Self::SourceControl,
             SettingGroup::Orchestration => Self::Orchestration,
             SettingGroup::Experimental => Self::Experimental,
@@ -153,6 +156,7 @@ impl SettingsTab {
             Self::Appearance => SettingGroup::Appearance,
             Self::Transcript => SettingGroup::Transcript,
             Self::Providers => SettingGroup::Providers,
+            Self::Integrations => SettingGroup::Integrations,
             Self::SourceControl => SettingGroup::SourceControl,
             Self::Orchestration => SettingGroup::Orchestration,
             Self::Experimental => SettingGroup::Experimental,
@@ -2164,6 +2168,7 @@ impl SettingsPanel {
             SettingsTab::General
             | SettingsTab::Appearance
             | SettingsTab::Transcript
+            | SettingsTab::Integrations
             | SettingsTab::SourceControl
             | SettingsTab::Orchestration
             | SettingsTab::Experimental => {

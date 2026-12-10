@@ -1,0 +1,630 @@
+//! The Forges a Server reaches on its user's behalf — GitHub first, on
+//! `github.com`, `*.ghe.com` and GitHub Enterprise Server hosts (ADR-0109).
+//!
+//! Every API call goes over direct HTTP ([`Forge::call`]), with the
+//! credential the four steps of [`credentials`] resolve for its host, within
+//! one budget of [`transport::API_SLOTS`] requests at once and each host's
+//! rate limits ([`rate_limit`]), revalidated with `If-None-Match` where asked,
+//! and batched as aliased GraphQL where many nodes are read at once
+//! ([`batch`]). Reads a caller keeps are kept in memory alone ([`cache`]).
+//! `gh` is asked only for the tokens it keeps, and only once needed ([`gh`]).
+//! Each Server owns its Forge Hosts: what it tells a Peer of them is
+//! redacted ([`Forge::status`]), and their administration is its own
+//! Clients' alone ([`Forge::administration`]).
+
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    fmt,
+    path::{Path, PathBuf},
+    sync::{Arc, Mutex, MutexGuard},
+    time::Duration,
+};
+
+use tokio::sync::{OnceCell, Semaphore};
+use zeroize::Zeroizing;
+
+pub mod batch;
+pub mod cache;
+mod credentials;
+pub(crate) mod gh;
+pub mod host;
+pub(crate) mod media;
+pub mod rate_limit;
+mod tokens;
+pub mod transport;
+
+pub use batch::BatchPolicy;
+pub use cache::{Cached, ReadCache};
+pub use credentials::{ForgeCredential, fingerprint};
+pub use gh::GH_PROCESS_CONCURRENCY;
+pub use host::{ForgeHost, remote_forge_host};
+pub use media::{MEDIA_BYTES, MediaAnswer, MediaFailure};
+pub use rate_limit::{Priority, RESERVE_RATIO};
+pub use transport::{API_SLOTS, ApiAnswer, ApiRequest};
+
+use crate::{
+    clock::ServerClock,
+    protocol::{
+        ForgeAdministration, ForgeErrorKind, ForgeHostConfig, ForgeHostDiagnostics,
+        ForgeHostStatus, ForgeKind, ForgeSavedToken, ForgeSettings, ForgeStatus, GhDiagnostics,
+        SessionTimestamp,
+    },
+};
+
+/// Why a Forge Host could not do what was asked of it: its kind, and a
+/// sentence a person can read, which names no token.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ForgeError {
+    pub kind: ForgeErrorKind,
+    pub message: String,
+}
+
+impl ForgeError {
+    pub fn new(kind: ForgeErrorKind, message: impl Into<String>) -> Self {
+        Self {
+            kind,
+            message: message.into(),
+        }
+    }
+}
+
+impl fmt::Display for ForgeError {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter.write_str(&self.message)
+    }
+}
+
+impl std::error::Error for ForgeError {}
+
+/// Where a Server reads the variables a credential may come from.
+#[derive(Clone, Debug, Default)]
+pub enum ForgeEnvironment {
+    /// The Server's own environment, read as each credential is resolved.
+    #[default]
+    Process,
+    /// These variables alone, as a test fixes them.
+    Fixed(Arc<BTreeMap<String, String>>),
+}
+
+impl ForgeEnvironment {
+    pub(crate) fn var(&self, name: &str) -> Option<String> {
+        match self {
+            Self::Process => std::env::var(name).ok(),
+            Self::Fixed(fixed) => fixed.get(name).cloned(),
+        }
+    }
+}
+
+/// How long a Server waits on what it asks of a Forge and remembers what it
+/// was told, each injectable so a test sees them pass in milliseconds.
+#[derive(Clone, Debug)]
+pub struct ForgeTimings {
+    /// How long an API request may take, its whole answer read.
+    pub request_timeout: Duration,
+    /// How long a request for a diff or a log may take.
+    pub long_request_timeout: Duration,
+    /// How long `gh` may take to answer.
+    pub gh_timeout: Duration,
+    /// How long a token `gh` gave is used before it is asked again.
+    pub gh_token_ttl: Duration,
+    /// How long `gh` missing or logged out is believed.
+    pub gh_missing_ttl: Duration,
+    /// The shortest and longest a host is paused for its rate limit where it
+    /// does not say for how long.
+    pub pause_shortest: Duration,
+    pub pause_longest: Duration,
+    /// How long an answer kept to revalidate is kept since it was last used.
+    pub etag_ttl: Duration,
+    /// How long whom a token speaks for is remembered.
+    pub viewer_ttl: Duration,
+    /// How long a signed URL GitHub gave for an image behind single sign-on
+    /// is used, short of the five minutes it is good for.
+    pub signed_url_ttl: Duration,
+    /// How long the platform credential store may take to answer.
+    pub secret_store_timeout: Duration,
+}
+
+impl Default for ForgeTimings {
+    fn default() -> Self {
+        Self {
+            request_timeout: Duration::from_secs(30),
+            long_request_timeout: Duration::from_secs(60),
+            gh_timeout: Duration::from_secs(10),
+            gh_token_ttl: Duration::from_secs(5 * 60),
+            gh_missing_ttl: Duration::from_secs(10),
+            pause_shortest: Duration::from_secs(30),
+            pause_longest: Duration::from_secs(15 * 60),
+            etag_ttl: Duration::from_secs(60 * 60),
+            viewer_ttl: Duration::from_secs(10 * 60),
+            signed_url_ttl: Duration::from_secs(4 * 60),
+            secret_store_timeout: Duration::from_secs(10),
+        }
+    }
+}
+
+/// Where a Server's Forge Hosts are reached and how long it waits on them:
+/// all injectable, so a test stands a fake GitHub and a fake `gh` in for the
+/// real ones.
+#[derive(Clone, Debug, Default)]
+pub struct ForgeAccess {
+    /// The origin each host — `api.github.com`, `raw.githubusercontent.com`
+    /// — is reached at in place of its own, where a test stands one in.
+    origins: BTreeMap<String, String>,
+    loopback_fixtures: bool,
+    gh_program: Option<PathBuf>,
+    environment: ForgeEnvironment,
+    user_runtime_dir: Option<PathBuf>,
+    pub timings: ForgeTimings,
+}
+
+impl ForgeAccess {
+    /// Reaches `host` — an authority, `host[:port]`, as a URL names it — at
+    /// `origin`, `scheme://host:port`, in its place.
+    pub fn with_origin(mut self, host: &str, origin: &str) -> Self {
+        self.origins.insert(
+            host.to_ascii_lowercase(),
+            origin.trim_end_matches('/').to_owned(),
+        );
+        self
+    }
+
+    /// Reaches plain HTTP on loopback too, skipping the system's proxies,
+    /// for a test's fake GitHub.
+    pub fn for_loopback_fixtures(mut self) -> Self {
+        self.loopback_fixtures = true;
+        self
+    }
+
+    /// Runs `program` as `gh`.
+    pub fn with_gh_program(mut self, program: impl Into<PathBuf>) -> Self {
+        self.gh_program = Some(program.into());
+        self
+    }
+
+    /// Reads credentials from `variables` alone, rather than the Server's
+    /// environment.
+    pub fn with_environment<K: Into<String>, V: Into<String>>(
+        mut self,
+        variables: impl IntoIterator<Item = (K, V)>,
+    ) -> Self {
+        self.environment = ForgeEnvironment::Fixed(Arc::new(
+            variables
+                .into_iter()
+                .map(|(name, value)| (name.into(), value.into()))
+                .collect(),
+        ));
+        self
+    }
+
+    /// Looks for the session's own D-Bus in `directory` rather than the
+    /// user's `/run/user/<uid>`.
+    pub fn with_user_runtime_dir(mut self, directory: impl Into<PathBuf>) -> Self {
+        self.user_runtime_dir = Some(directory.into());
+        self
+    }
+
+    pub fn with_timings(mut self, timings: ForgeTimings) -> Self {
+        self.timings = timings;
+        self
+    }
+}
+
+/// What a Server remembers of whom a token speaks for.
+struct Viewer {
+    login: Option<String>,
+    until: SessionTimestamp,
+}
+
+/// A Server's Forges.
+#[derive(Clone)]
+pub struct Forge {
+    inner: Arc<Inner>,
+}
+
+struct Inner {
+    access: ForgeAccess,
+    clock: ServerClock,
+    settings: Box<dyn Fn() -> ForgeSettings + Send + Sync>,
+    credentials: credentials::Credentials,
+    client: OnceCell<reqwest::Client>,
+    slots: Semaphore,
+    limits: Arc<rate_limit::RateLimits>,
+    etags: transport::Etags,
+    batches: batch::Batcher,
+    viewers: Mutex<BTreeMap<String, Viewer>>,
+    /// The hosts `gh` last said it is logged in to.
+    gh_hosts: Mutex<BTreeSet<ForgeHost>>,
+    media: media::SignedUrls,
+}
+
+fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
+    mutex
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+}
+
+impl Forge {
+    /// The Forges of a Server keeping its data in `data_dir`, reached as
+    /// `access` says, reading time from `clock` and its Forge Settings from
+    /// `settings` as each is needed.
+    pub fn new(
+        access: ForgeAccess,
+        clock: ServerClock,
+        data_dir: &Path,
+        settings: impl Fn() -> ForgeSettings + Send + Sync + 'static,
+    ) -> Self {
+        let timings = access.timings.clone();
+        let gh = Arc::new(gh::GhCli::new(gh::GhSettings {
+            program: access
+                .gh_program
+                .clone()
+                .unwrap_or_else(|| PathBuf::from("gh")),
+            environment: access.environment.clone(),
+            user_runtime_dir: access.user_runtime_dir.clone(),
+            timeout: timings.gh_timeout,
+            token_ttl: timings.gh_token_ttl,
+            missing_ttl: timings.gh_missing_ttl,
+            clock: clock.clone(),
+        }));
+        let credentials = credentials::Credentials {
+            environment: access.environment.clone(),
+            saved: Arc::new(tokens::SavedTokens::new(
+                data_dir,
+                timings.secret_store_timeout,
+            )),
+            gh,
+        };
+        Self {
+            inner: Arc::new(Inner {
+                limits: rate_limit::RateLimits::new(
+                    clock.clone(),
+                    timings.pause_shortest,
+                    timings.pause_longest,
+                ),
+                etags: transport::Etags::new(timings.etag_ttl),
+                media: media::SignedUrls::new(timings.signed_url_ttl),
+                access,
+                clock,
+                settings: Box::new(settings),
+                credentials,
+                client: OnceCell::new(),
+                slots: Semaphore::new(API_SLOTS),
+                batches: batch::Batcher::default(),
+                viewers: Mutex::default(),
+                gh_hosts: Mutex::default(),
+            }),
+        }
+    }
+
+    /// The one HTTP client every request is made with, built the first time
+    /// one is: building it reads the system's proxy settings, which can take
+    /// most of a second, so it is never built where no Forge is used. It
+    /// speaks HTTPS alone but for a test's loopback fixtures, and follows no
+    /// redirect by itself.
+    pub(crate) async fn client(&self) -> Result<&reqwest::Client, ForgeError> {
+        let loopback = self.inner.access.loopback_fixtures;
+        self.inner
+            .client
+            .get_or_try_init(|| async move {
+                tokio::task::spawn_blocking(move || {
+                    let builder = reqwest::Client::builder()
+                        .redirect(reqwest::redirect::Policy::none())
+                        .use_preconfigured_tls(crate::outbound_tls::platform_tls_config("GitHub"));
+                    let builder = if loopback {
+                        builder.no_proxy()
+                    } else {
+                        builder.https_only(true)
+                    };
+                    builder.build()
+                })
+                .await
+                .ok()
+                .and_then(Result::ok)
+                .ok_or_else(|| {
+                    ForgeError::new(
+                        ForgeErrorKind::UpstreamUnavailable,
+                        "no HTTP client could be built",
+                    )
+                })
+            })
+            .await
+    }
+
+    fn settings(&self) -> ForgeSettings {
+        (self.inner.settings)()
+    }
+
+    /// The credential that speaks for the user on `host` now, or `pinned`
+    /// where a multi-step operation holds one: what every request is made
+    /// with.
+    pub async fn credential(
+        &self,
+        host: &ForgeHost,
+        pinned: Option<&ForgeCredential>,
+    ) -> Result<ForgeCredential, ForgeError> {
+        let settings = self.settings();
+        let gh_hosts = lock(&self.inner.gh_hosts).clone();
+        self.inner
+            .credentials
+            .resolve(host, pinned, &settings, |host| gh_hosts.contains(host))
+            .await
+    }
+
+    /// Forgets what made `credential`, which its host refused: `gh`'s
+    /// token, and whom it was thought to speak for.
+    fn refused(&self, credential: &ForgeCredential) {
+        self.inner.credentials.gh.forget(credential.host());
+        lock(&self.inner.viewers).remove(credential.fingerprint());
+        self.inner.etags.forget_scope(credential.fingerprint());
+    }
+
+    /// Until when `host` is paused for its rate limit for the credential
+    /// that speaks for the user there now, where it is.
+    pub async fn rate_limited_until(&self, host: &ForgeHost) -> Option<SessionTimestamp> {
+        let credential = self.credential(host, None).await.ok()?;
+        self.inner.limits.pauses.paused_until(
+            ForgeKind::GitHub,
+            host.as_str(),
+            credential.fingerprint(),
+        )
+    }
+
+    /// Whom `credential` speaks for, as `GET /user` says, remembered for a
+    /// while.
+    async fn viewer(
+        &self,
+        credential: &ForgeCredential,
+        priority: Priority,
+    ) -> Result<Option<String>, ForgeError> {
+        let now = self.inner.clock.now();
+        if let Some(viewer) = lock(&self.inner.viewers).get(credential.fingerprint())
+            && viewer.until > now
+        {
+            return Ok(viewer.login.clone());
+        }
+        let answer = self
+            .call(
+                ApiRequest::get(credential.host().clone(), "/user")
+                    .priority(priority)
+                    .pinned(credential.clone()),
+            )
+            .await?;
+        let login = answer
+            .json::<serde_json::Value>()?
+            .get("login")
+            .and_then(|login| login.as_str())
+            .map(str::to_owned);
+        let ttl = u64::try_from(self.inner.access.timings.viewer_ttl.as_millis()).unwrap_or(0);
+        lock(&self.inner.viewers).insert(
+            credential.fingerprint().to_owned(),
+            Viewer {
+                login: login.clone(),
+                until: SessionTimestamp(now.0 + ttl),
+            },
+        );
+        Ok(login)
+    }
+
+    /// Every Forge Host this Server knows of: `github.com`; those its
+    /// Settings name, or keep a token for; the one `GH_HOST` names; and,
+    /// where `gh` is asked, those it is logged in to.
+    async fn known_hosts(&self, ask_gh: bool) -> Vec<ForgeHost> {
+        let settings = self.settings();
+        let mut hosts = BTreeSet::from([ForgeHost::github()]);
+        hosts.extend(
+            settings
+                .hosts
+                .keys()
+                .filter_map(|host| ForgeHost::parse(host)),
+        );
+        hosts.extend(self.inner.credentials.saved.hosts());
+        hosts.extend(self.inner.credentials.gh_host());
+        if ask_gh && let Ok(accounts) = self.inner.credentials.gh.accounts().await {
+            let reported = accounts
+                .hosts
+                .into_iter()
+                .map(|(host, _)| host)
+                .collect::<BTreeSet<_>>();
+            hosts.extend(reported.iter().cloned());
+            *lock(&self.inner.gh_hosts) = reported;
+        }
+        // `github.com` first, the rest by name.
+        let mut ordered = vec![ForgeHost::github()];
+        ordered.extend(
+            hosts
+                .into_iter()
+                .filter(|host| *host != ForgeHost::github()),
+        );
+        ordered
+    }
+
+    /// How `host` stands, redacted, and the credential found for it, where
+    /// one was, and why it cannot be used, where it cannot.
+    async fn host_standing(
+        &self,
+        host: &ForgeHost,
+        priority: Priority,
+    ) -> (
+        ForgeHostStatus,
+        Option<ForgeCredential>,
+        Option<ForgeErrorKind>,
+    ) {
+        let enabled = self
+            .settings()
+            .hosts
+            .get(host.as_str())
+            .is_none_or(|config| config.enabled);
+        let mut status = ForgeHostStatus {
+            kind: ForgeKind::GitHub,
+            host: host.as_str().to_owned(),
+            enabled,
+            authenticated: false,
+            viewer_login: None,
+            rate_limited_until: None,
+        };
+        let credential = match self.credential(host, None).await {
+            Ok(credential) => credential,
+            Err(error) => return (status, None, Some(error.kind)),
+        };
+        status.rate_limited_until = self.inner.limits.pauses.paused_until(
+            ForgeKind::GitHub,
+            host.as_str(),
+            credential.fingerprint(),
+        );
+        let problem = match self.viewer(&credential, priority).await {
+            Ok(login) => {
+                status.authenticated = true;
+                status.viewer_login = login;
+                None
+            }
+            Err(error) => {
+                if let ForgeErrorKind::RateLimited { retry_at, .. } = error.kind {
+                    status.rate_limited_until = retry_at.or(status.rate_limited_until);
+                }
+                Some(error.kind)
+            }
+        };
+        (status, Some(credential), problem)
+    }
+
+    /// How every Forge Host this Server knows of stands, redacted to what
+    /// any reader may know — a Peer as much as its own Client: never where a
+    /// credential came from, nor anything of it. A status sweep, so it
+    /// spends none of the share of a quota kept for people.
+    pub async fn status(&self) -> ForgeStatus {
+        let hosts = self.known_hosts(true).await;
+        let mut statuses = Vec::with_capacity(hosts.len());
+        for host in hosts {
+            statuses.push(self.host_standing(&host, Priority::Background).await.0);
+        }
+        ForgeStatus { hosts: statuses }
+    }
+
+    /// How every Forge Host stands, as this Server's own Client administers
+    /// them, and how `gh` stands.
+    pub async fn administration(&self) -> ForgeAdministration {
+        let hosts = self.known_hosts(true).await;
+        let mut diagnostics = Vec::with_capacity(hosts.len());
+        for host in hosts {
+            diagnostics.push(self.diagnostics(&host).await);
+        }
+        let standing = self.inner.credentials.gh.standing().await;
+        ForgeAdministration {
+            hosts: diagnostics,
+            gh: GhDiagnostics {
+                installed: standing.installed.unwrap_or(false),
+                upgrade_suggested: standing.upgrade_suggested(),
+                version: standing.version,
+            },
+        }
+    }
+
+    /// How `host` stands, as this Server's own Client administers it.
+    pub async fn diagnostics(&self, host: &ForgeHost) -> ForgeHostDiagnostics {
+        let settings = self.settings();
+        let config = settings.hosts.get(host.as_str()).cloned();
+        let (status, credential, problem) = self.host_standing(host, Priority::Interactive).await;
+        let saved_token = self
+            .inner
+            .credentials
+            .saved
+            .record(host)
+            .map(|record| ForgeSavedToken {
+                hint: record.hint,
+                storage_tier: record.tier.into(),
+                login: record.login,
+            });
+        ForgeHostDiagnostics {
+            status,
+            configured: config.is_some(),
+            config: config.unwrap_or_default(),
+            auth_source: credential.map(|credential| credential.source()),
+            saved_token,
+            problem,
+        }
+    }
+
+    /// Whom `token` speaks for on `host`, as the host says live: what a
+    /// token is checked by before it is saved.
+    pub async fn check_token(
+        &self,
+        host: &ForgeHost,
+        token: Zeroizing<String>,
+    ) -> Result<String, ForgeError> {
+        let credential = ForgeCredential::new(
+            host.clone(),
+            token,
+            crate::protocol::ForgeAuthSource::Settings,
+        );
+        match self.viewer(&credential, Priority::Interactive).await? {
+            Some(login) => Ok(login),
+            None => Err(ForgeError::new(
+                ForgeErrorKind::Unauthenticated,
+                format!("{host} did not say whom the token speaks for"),
+            )),
+        }
+    }
+
+    /// Checks `token` against `host`, and saves it for the host once the
+    /// host takes it: never one it refuses.
+    pub async fn save_token(
+        &self,
+        host: &ForgeHost,
+        token: Zeroizing<String>,
+    ) -> Result<ForgeHostDiagnostics, ForgeError> {
+        let login = self.check_token(host, token.clone()).await?;
+        self.inner
+            .credentials
+            .saved
+            .save(host, token, Some(login))
+            .await
+            .map_err(|error| {
+                ForgeError::new(
+                    ForgeErrorKind::UpstreamUnavailable,
+                    format!("the token could not be saved: {error:#}"),
+                )
+            })?;
+        Ok(self.diagnostics(host).await)
+    }
+
+    /// Forgets the token saved for `host`.
+    pub async fn remove_token(&self, host: &ForgeHost) -> Result<(), ForgeError> {
+        self.inner
+            .credentials
+            .saved
+            .remove(host)
+            .await
+            .map_err(|error| {
+                ForgeError::new(
+                    ForgeErrorKind::UpstreamUnavailable,
+                    format!("the token could not be forgotten: {error:#}"),
+                )
+            })
+    }
+
+    /// Forgets everything remembered of `host`'s credentials — what `gh`
+    /// said, whom each token speaks for — and reads how it stands afresh.
+    pub async fn recheck(&self, host: &ForgeHost) -> ForgeHostDiagnostics {
+        self.inner.credentials.gh.forget_all();
+        lock(&self.inner.viewers)
+            .retain(|fingerprint, _| !fingerprint.starts_with(&format!("{host}:")));
+        self.known_hosts(true).await;
+        self.diagnostics(host).await
+    }
+}
+
+impl fmt::Debug for Forge {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter.debug_struct("Forge").finish_non_exhaustive()
+    }
+}
+
+/// The configuration `settings` give `host`, its default where they give
+/// none.
+pub fn host_config(settings: &ForgeSettings, host: &ForgeHost) -> ForgeHostConfig {
+    settings
+        .hosts
+        .get(host.as_str())
+        .cloned()
+        .unwrap_or_default()
+}

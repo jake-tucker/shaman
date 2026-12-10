@@ -196,6 +196,12 @@ fn is_administration(method: &Method, path: &str) -> bool {
         // WSL2 discovery, bootstrap, and lifecycle are this Windows Server's
         // own administration: a Peer never drives them over a Pairing.
         || beneath("/v1/wsl")
+        // A Forge Host's configuration, its saved token, and how it is
+        // authenticated are this Server's own: a Peer reads only how each host
+        // stands, redacted, and the images it serves (ADR-0109).
+        || (beneath("/v1/forge")
+            && path != crate::protocol::FORGE_STATUS_PATH
+            && path != crate::protocol::FORGE_MEDIA_PATH)
 }
 
 /// The Capability a Peer holding `grant` lacks for what it asks, where it

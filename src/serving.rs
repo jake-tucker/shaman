@@ -5148,6 +5148,54 @@ mod tests {
         );
     }
 
+    /// A Peer reads how this Server's Forge Hosts stand, redacted, and the
+    /// images they serve, with this Server's own credentials; everything of
+    /// their configuration and credentials is this Server's administration,
+    /// refused to a Peer however it is spelled, and none of it is on the
+    /// Pairing wire (ADR-0109).
+    #[test]
+    fn a_peer_reads_forge_status_and_media_and_never_administers_a_forge_host() {
+        let held = schema_routes("api");
+        let forge: Vec<_> = crate::server::served_api_routes()
+            .iter()
+            .filter(|route| route.path.starts_with("/v1/forge"))
+            .collect();
+        let mut administered = 0;
+        for route in &forge {
+            let (method, path) = asked(route);
+            let api = route.path == crate::protocol::FORGE_STATUS_PATH
+                || route.path == crate::protocol::FORGE_MEDIA_PATH;
+            if api {
+                assert!(
+                    matches!(peer_route_class(&method, &path), PeerRouteClass::Api(_)),
+                    "{method} {path}"
+                );
+                assert!(held.contains(&route.named()), "{route:?}");
+            } else {
+                administered += 1;
+                assert!(
+                    peer_route_class(&method, &path) == PeerRouteClass::Administration,
+                    "{method} {path}"
+                );
+                assert!(!held.contains(&route.named()), "{route:?}");
+            }
+        }
+        assert_eq!(forge.len(), 9, "{forge:?}");
+        assert_eq!(administered, 7);
+        for (method, spelled) in [
+            (Method::GET, "/v1/%66orge/hosts"),
+            (Method::PUT, "/V1/FORGE/HOSTS/github.com/token"),
+            (Method::GET, "/v1/forge/status/../hosts"),
+            (Method::POST, "/v1/forge//hosts/github.com/recheck"),
+            (Method::GET, "/v1/forge"),
+        ] {
+            assert!(
+                peer_route_class(&method, spelled) == PeerRouteClass::Administration,
+                "{method} {spelled}"
+            );
+        }
+    }
+
     /// The schema names exactly the routes the Serving listener answers.
     #[test]
     fn the_pairing_wire_schema_holds_every_route_of_the_serving_listener() {

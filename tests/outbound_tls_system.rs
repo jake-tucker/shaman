@@ -41,8 +41,7 @@ use trusted_certificate::TrustedCertificate;
 fn outbound_https_honours_the_operating_systems_trust_store() {
     // The machine's own CA, as a corporate one would be: its certificate names loopback,
     // which the ACP Registry and pricing are served on, and the test's GHES.
-    let trust =
-        TrustedCertificate::mint_naming("Outbound TLS test authority", &[GHES_HOST]);
+    let trust = TrustedCertificate::mint_naming("Outbound TLS test authority", &[GHES_HOST]);
     // SAFETY: nothing else in this process reads or writes the environment while it changes:
     // the binary holds this one test, and no runtime has started yet.
     unsafe {

@@ -10,6 +10,7 @@ pub mod cli;
 mod clock;
 mod errands;
 mod file_diffs;
+pub mod forge;
 mod identity_admin;
 mod invite_qr;
 pub mod logging;

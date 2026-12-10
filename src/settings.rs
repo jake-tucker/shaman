@@ -483,6 +483,10 @@ fn server_declaration(setting: &SettingDescriptor) -> ServerDeclaration {
                 })
             },
         },
+        SettingMutation::ForgeHosts { .. } => ServerDeclaration {
+            outside_edit: OutsideEdit::AtNextStart,
+            apply: |settings, value| apply_forge_hosts(value, &mut settings.forge.hosts),
+        },
         SettingMutation::ServerDescription { .. } => ServerDeclaration {
             outside_edit: OutsideEdit::Followed,
             apply: |settings, value| match value.as_str() {
@@ -785,6 +789,51 @@ fn apply_list(
         })
         .collect();
     write(taken);
+    if ignored.is_empty() {
+        Applied::Whole
+    } else {
+        Applied::Partly(ignored)
+    }
+}
+
+/// Takes the Forge Hosts a Config Document names, each by its host's name,
+/// ignoring alone each entry whose name is no bare host name or whose value is
+/// no host's configuration: a token among them, say, which is never kept there.
+fn apply_forge_hosts(
+    value: &Value,
+    hosts: &mut std::collections::BTreeMap<String, crate::protocol::ForgeHostConfig>,
+) -> Applied {
+    let Value::Object(entries) = value else {
+        return Applied::Refused;
+    };
+    let mut ignored = Vec::new();
+    let mut taken = std::collections::BTreeMap::new();
+    for (name, entry) in entries {
+        let Some(host) = crate::protocol::forge_host_name(name) else {
+            ignored.push(format!(
+                "ignored {name:?} because it is not a bare host name"
+            ));
+            continue;
+        };
+        match serde_json::from_value::<crate::protocol::ForgeHostConfig>(entry.clone()) {
+            Ok(config)
+                if config
+                    .ssh_aliases
+                    .iter()
+                    .all(|alias| crate::protocol::forge_host_name(alias).is_some())
+                    && config
+                        .preferred_user
+                        .as_deref()
+                        .is_none_or(|user| !user.trim().is_empty()) =>
+            {
+                taken.insert(host, config);
+            }
+            _ => ignored.push(format!(
+                "ignored {name:?} because it is not a host's enabled, preferredUser and sshAliases"
+            )),
+        }
+    }
+    *hosts = taken;
     if ignored.is_empty() {
         Applied::Whole
     } else {
@@ -1276,6 +1325,7 @@ fn pin_for(mutation: &SettingMutation) -> (Cow<'static, str>, Option<Value>) {
         SettingMutation::ServingPort { value } => (SERVING_PORT, pinned(value)),
         SettingMutation::ServingBindAddress { value } => (SERVING_BIND_ADDRESS, pinned(value)),
         SettingMutation::ServingRelays { value } => (SERVING_RELAYS, pinned(value)),
+        SettingMutation::ForgeHosts { value } => (FORGE_HOSTS, pinned(value)),
         SettingMutation::ServerDescription { value } => (SERVER_DESCRIPTION, pinned(value)),
         SettingMutation::BrokerEnabled { value } => (BROKER_ENABLED, pinned(value)),
         SettingMutation::BrokerCrossWorkspaceSubagents { value } => {
@@ -2171,6 +2221,9 @@ mod tests {
                 "a list of https:// addresses each naming a relay's host, or http:// ones on this \
                  machine's loopback"
                     .to_owned(),
+                // An object-valued Setting says what each of its entries holds.
+                "an object naming each host, with its enabled, preferredUser and sshAliases"
+                    .to_owned(),
                 "a short one-line description (at most 300 characters), or an empty string to clear".to_owned(),
                 "one of false or true".to_owned(),
                 "one of false or true".to_owned(),
@@ -2942,6 +2995,7 @@ mod tests {
                 "provider.copilot.permissions",
                 "provider.claude.permissionMode",
                 "broker.crossWorkspaceSubagents",
+                "forge.hosts",
                 "provider.copilot.fusionTiers",
                 "compaction.scheduled.enabled",
                 "compaction.scheduled.minimumPenalty",
@@ -2951,7 +3005,7 @@ mod tests {
         );
         assert_eq!(
             declaring(|access| access == SidekickAccess::ReadAndChange).len(),
-            SCHEMA.len() - 17
+            SCHEMA.len() - 18
         );
         for descriptor in SCHEMA {
             if let SidekickAccess::ReadOnly { why } = descriptor.sidekick {
@@ -3202,6 +3256,14 @@ mod tests {
                 .collect::<Vec<_>>();
             if pins.is_empty()
                 && let Some(pin) = descriptor.pin(&Value::String("a test description".to_owned()))
+                && pin != default
+            {
+                pins.push(pin);
+            }
+            // An object-valued Setting, the Forge Hosts', takes an object.
+            if pins.is_empty()
+                && let Some(pin) =
+                    descriptor.pin(&serde_json::json!({ "ghe.example.test": { "enabled": false } }))
                 && pin != default
             {
                 pins.push(pin);

@@ -53,6 +53,15 @@ impl TrustedCertificate {
         }
     }
 
+    /// The CA's certificate, to trust beside the machine's trust store.
+    #[allow(dead_code)]
+    pub(crate) fn authority(&self) -> rustls::pki_types::CertificateDer<'static> {
+        self.chain
+            .last()
+            .expect("the chain ends with its CA")
+            .clone()
+    }
+
     /// Writes the certificate's chain and its key to `directory`, in PEM, as
     /// a Relay serving HTTPS itself reads them: the files they are in.
     #[allow(dead_code)]

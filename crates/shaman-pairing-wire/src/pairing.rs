@@ -21,29 +21,34 @@ use shaman_protocol::{
     BROKERED_SUBAGENTS_PATH, BrokeredEventsQuery, BrokeredSubagentReading,
     BrokeredSubagentSnapshotEvent, CheckoutRemovalPreview, CheckoutRemovalTarget,
     CloneWorkspaceRequest, ClonedWorkspace, CompactSessionRequest, ContextBreakdown,
-    CreateSessionRequest, Decision, DirectoryListing, FILE_CHANGE_DIFFS_PATH, FileChangeDiffs,
-    Health, InsightsQuery, InsightsReport, InterruptOutcome, ListDirectoryRequest,
-    ListSessionsQuery, MODEL_CATALOG_EVENT, ModelCatalog, MoveOutcome, MoveSessionRequest,
-    PROMPT_ADMISSION_HEADER, PROTOCOL_FLOOR, PROTOCOL_VERSION, PrepareCheckoutRequest,
-    PrepareCheckoutResult, Prompt, PromptAdmission, QuestionnaireSubmission,
-    REMOTE_PARENT_POSTURE_PATH, RemoveCheckoutRequest, RemoveCheckoutResult,
-    ResolveWorkspaceRequest, ResolvedWorkspace, SESSION_CATALOG_SNAPSHOT_EVENT,
-    SESSION_CATALOG_UPDATED_EVENT, SESSION_ERROR_CODE_HEADER, SESSION_READING_PATH,
-    SESSION_SNAPSHOT_EVENT, SESSION_UPDATED_EVENT, SKILL_CATALOG_UPDATED_EVENT,
-    SUBAGENT_TREE_SNAPSHOT_EVENT, SUBAGENT_TREE_UPDATED_EVENT, SendBrokeredDelegationRequest,
-    SendBrokeredDelegationResponse, SequencedBrokeredEvent, SessionApprovalPosture,
-    SessionCatalogQuery, SessionCatalogSnapshot, SessionCatalogUpdate, SessionError,
-    SessionErrorCode, SessionListing, SessionReadingAnswer, SessionReadingQuery, SessionSnapshot,
-    SessionSummary, SessionTitleProposal, SessionTitleProposalOffer, SessionTreeOutline,
-    SessionUpdate, SetSessionIconRequest, SetSessionTitleRequest, SetWorkspaceDescriptionRequest,
-    SetWorkspaceIconRequest, SettleSessionRequest, SkillCatalog, SkillCatalogRequest,
-    SnapshotWithSummary, SpawnBrokeredSubagentRequest, SpawnBrokeredSubagentResponse,
-    SubagentTreeSnapshot, SubagentTreeUpdate, UpdateAgentSelectionRequest,
-    UpdateApprovalPostureRequest, UpdateRemoteParentPostureRequest, UsageMetricsQuery,
-    UsageMetricsReport, ViewSessionRequest, WORKSPACE_LISTING_EVENT, WorkspaceListing,
+    CreateSessionRequest, Decision, DirectoryListing, FILE_CHANGE_DIFFS_PATH, FORGE_MEDIA_PATH,
+    FORGE_STATUS_PATH, FileChangeDiffs, ForgeMediaQuery, ForgeStatus, Health, InsightsQuery,
+    InsightsReport, InterruptOutcome, ListDirectoryRequest, ListSessionsQuery, MODEL_CATALOG_EVENT,
+    ModelCatalog, MoveOutcome, MoveSessionRequest, PROMPT_ADMISSION_HEADER, PROTOCOL_FLOOR,
+    PROTOCOL_VERSION, PrepareCheckoutRequest, PrepareCheckoutResult, Prompt, PromptAdmission,
+    QuestionnaireSubmission, REMOTE_PARENT_POSTURE_PATH, RemoveCheckoutRequest,
+    RemoveCheckoutResult, ResolveWorkspaceRequest, ResolvedWorkspace,
+    SESSION_CATALOG_SNAPSHOT_EVENT, SESSION_CATALOG_UPDATED_EVENT, SESSION_ERROR_CODE_HEADER,
+    SESSION_READING_PATH, SESSION_SNAPSHOT_EVENT, SESSION_UPDATED_EVENT,
+    SKILL_CATALOG_UPDATED_EVENT, SUBAGENT_TREE_SNAPSHOT_EVENT, SUBAGENT_TREE_UPDATED_EVENT,
+    SendBrokeredDelegationRequest, SendBrokeredDelegationResponse, SequencedBrokeredEvent,
+    SessionApprovalPosture, SessionCatalogQuery, SessionCatalogSnapshot, SessionCatalogUpdate,
+    SessionError, SessionErrorCode, SessionListing, SessionReadingAnswer, SessionReadingQuery,
+    SessionSnapshot, SessionSummary, SessionTitleProposal, SessionTitleProposalOffer,
+    SessionTreeOutline, SessionUpdate, SetSessionIconRequest, SetSessionTitleRequest,
+    SetWorkspaceDescriptionRequest, SetWorkspaceIconRequest, SettleSessionRequest, SkillCatalog,
+    SkillCatalogRequest, SnapshotWithSummary, SpawnBrokeredSubagentRequest,
+    SpawnBrokeredSubagentResponse, SubagentTreeSnapshot, SubagentTreeUpdate,
+    UpdateAgentSelectionRequest, UpdateApprovalPostureRequest, UpdateRemoteParentPostureRequest,
+    UsageMetricsQuery, UsageMetricsReport, ViewSessionRequest, WORKSPACE_LISTING_EVENT,
+    WorkspaceListing,
 };
 
 use crate::{HeaderEncoding, HeaderSent, WireSchema};
+
+/// What `GET /v1/forge/media` answers an image as: the four formats Shaman
+/// shows, by what the image's own bytes say.
+const FORGE_MEDIA_CONTENT_TYPES: [&str; 4] = ["image/png", "image/jpeg", "image/gif", "image/webp"];
 
 /// Where the schema of the Pairing wire is written down, beside this crate.
 pub const SCHEMA_FILE: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/pairing-wire.json");
@@ -155,6 +160,13 @@ fn workspaces(wire: &mut WireSchema) {
     wire.api("POST /v1/usage-metrics/insights")
         .body::<InsightsQuery>()
         .answer::<InsightsReport>();
+    // Its Forge Hosts, as they stand redacted, and the images they serve,
+    // fetched with its own credentials (ADR-0109).
+    wire.api(&format!("GET {FORGE_STATUS_PATH}"))
+        .answer::<ForgeStatus>();
+    wire.api(&format!("GET {FORGE_MEDIA_PATH}"))
+        .query::<ForgeMediaQuery>()
+        .bytes_answer(&FORGE_MEDIA_CONTENT_TYPES);
 }
 
 /// The Sessions a Server holds, listed and begun.

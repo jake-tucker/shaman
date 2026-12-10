@@ -116,6 +116,7 @@ mod acp_registry;
 mod attachment;
 mod brokered;
 mod divided_usage;
+mod forge;
 mod grant;
 mod pair_back;
 mod pictures;
@@ -138,6 +139,7 @@ pub use attachment::*;
 pub use brokered::*;
 pub use divided_usage::DividedUsage;
 pub use file_change_diffs::*;
+pub use forge::*;
 pub use grant::{
     AwaitAllowedQuery, PeerCapability, PeerGrant, PeerGrantPreset, PeerRefusal, PostureCeiling,
     StatedGrant, UpdatePeerRequest,
@@ -3735,6 +3737,9 @@ pub struct EffectiveSettings {
     pub broker: BrokerSettings,
     pub compaction: CompactionSettings,
     pub updates: UpdateSettings,
+    /// The Forge Hosts this Server reaches, and how (ADR-0109).
+    #[serde(default)]
+    pub forge: ForgeSettings,
 }
 
 /// The Provider-native controls that govern which tool uses require an
@@ -4094,6 +4099,11 @@ pub enum SettingMutation {
     /// Pins the whole list of Relay addresses at once.
     ServingRelays {
         value: Option<Vec<String>>,
+    },
+    /// Pins every Forge Host's configuration at once, by the host's name
+    /// (ADR-0109).
+    ForgeHosts {
+        value: Option<BTreeMap<String, ForgeHostConfig>>,
     },
     ProviderCodexEnabled {
         value: Option<bool>,
@@ -9256,6 +9266,14 @@ pub enum SessionErrorCode {
     /// and asking again is refused again until it asks for less, or this
     /// Server's user raises it (ADR-0107).
     PeerPostureCeilingExceeded,
+    /// A Forge Host could not do what was asked of it: the error's `forge`
+    /// says why (ADR-0109).
+    ForgeUnavailable,
+    /// A Forge's image could not be proxied: its URL is none the Server
+    /// fetches, it is not one of the image formats Shaman shows, or it is
+    /// larger than one may be. Nothing was asked of the host, or what it
+    /// answered was not passed on.
+    ForgeMediaRefused,
     /// A code this reader does not know, from a Server newer than it: what
     /// went wrong is whatever the message beside it says (ADR-0078). No
     /// Server sends it; a reader reads every code it was built without as
@@ -9289,6 +9307,15 @@ pub struct SessionError {
         deserialize_with = "readable_identity_problem"
     )]
     pub identity_problem: Option<Box<IdentityKeyProblem>>,
+    /// Why a Forge Host could not do what was asked of it, where that is why
+    /// the request failed (ADR-0109). One this reader cannot read reads as
+    /// none, so the error is still read and its message shown (ADR-0078).
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "forge::readable_forge_error"
+    )]
+    pub forge: Option<Box<ForgeErrorKind>>,
     /// The Capability the Peer asking was refused for want of. One this
     /// reader does not know reads as none, its message standing for it
     /// (ADR-0078).
@@ -9314,6 +9341,7 @@ impl SessionError {
             identity_problem: None,
             required_capability: None,
             posture_ceiling: None,
+            forge: None,
         }
     }
 

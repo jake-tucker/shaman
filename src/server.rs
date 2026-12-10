@@ -77,6 +77,7 @@ mod brokered;
 mod connections;
 mod cutoff;
 mod election;
+mod forge;
 mod identity;
 mod older_peers;
 pub(crate) mod operations;
@@ -477,6 +478,11 @@ pub struct ServerTimings {
     /// downloads may take; injectable so a test stands a fixture server in
     /// for it at millisecond scale.
     pub acp_registry: crate::provider::AcpRegistryAccess,
+    /// Where the Forge Hosts are reached, which `gh` is run, the environment
+    /// credentials are read from, and how long each wait lasts; injectable so
+    /// a test stands a fake GitHub and a fake `gh` in at millisecond scale
+    /// (ADR-0109).
+    pub forge: crate::forge::ForgeAccess,
     /// Where updates come from, if anywhere, what is installed, and how often
     /// the updater checks; injectable so a test stands a release server in
     /// for GitHub's, poses its install, and checks at millisecond scale.
@@ -567,6 +573,7 @@ impl Default for ServerTimings {
             remote_subagent_retry_max: Duration::from_secs(60),
             clock: ServerClock::default(),
             acp_registry: crate::provider::AcpRegistryAccess::default(),
+            forge: crate::forge::ForgeAccess::default(),
             updates: crate::updater::UpdaterAccess::default(),
             build_identity: None,
             wsl_transport: None,
@@ -897,6 +904,12 @@ impl ServerTimings {
     /// waiting out the default.
     pub fn with_direct_retry_interval(mut self, interval: Duration) -> Self {
         self.direct_retry_interval = interval;
+        self
+    }
+
+    /// Reaches the Forge Hosts, and runs `gh`, as `access` says.
+    pub fn with_forge(mut self, access: crate::forge::ForgeAccess) -> Self {
+        self.forge = access;
         self
     }
 
@@ -1868,6 +1881,8 @@ struct AppState {
     cache_rates: crate::provider::HostedCacheRates,
     /// The updater, the one live owner of update activity for the Channel.
     updates: updates::UpdateService,
+    /// The Forge Hosts this Server reaches (ADR-0109).
+    forge: crate::forge::Forge,
 }
 
 /// What every way of spawning a Server answers: a launch that, once polled,
@@ -2646,6 +2661,15 @@ async fn start(
         wsl_env_binary,
     );
     wsl_service.spawn_background(wsl_shutdown, updates.committed_self_update_on_start());
+    let forge = {
+        let settings = settings.subscribe();
+        crate::forge::Forge::new(
+            timings.forge.clone(),
+            timings.clock.clone(),
+            config.data_dir(),
+            move || settings.borrow().settings.forge.clone(),
+        )
+    };
     let state = AppState {
         channel: Arc::<str>::from(config.channel()),
         preparations,
@@ -2685,6 +2709,7 @@ async fn start(
         outlines_served: Arc::default(),
         cache_rates: crate::provider::HostedCacheRates::new(registry.clone()),
         updates,
+        forge,
     };
     let outlines_served = state.outlines_served.clone();
     tokio::spawn(brokered::forget_gone_peers(
@@ -4356,6 +4381,7 @@ fn served_routes(state: Option<&AppState>) -> Routes<AppState> {
         .merge(providers::routes())
         .merge(serve::routes())
         .merge(wsl::routes())
+        .merge(forge::routes())
 }
 
 async fn health(State(state): State<AppState>, headers: HeaderMap) -> impl IntoResponse {
