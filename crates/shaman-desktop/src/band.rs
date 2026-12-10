@@ -81,6 +81,7 @@ pub(crate) fn view(window: &Window, kit: &Kit, controls: Controls) -> Toolbar {
     }
     let mut toolbar = Toolbar::new().leading(header(window, kit));
     if !window.metrics.is_open()
+        && !window.issues_open()
         && let Some(pill) = crate::aside::context::band_fallback_pill(window, kit)
     {
         toolbar = toolbar.trailing(pill);
@@ -95,6 +96,9 @@ pub(crate) fn view(window: &Window, kit: &Kit, controls: Controls) -> Toolbar {
         // The caption buttons Rune draws over the band's trailing end on Windows, kept clear of.
         .trailing(el().key("band-clear").w(controls.trailing).a11y_hidden())
 }
+
+/// Element key of the way back to the Sessions while the Sidebar that holds it is shut.
+pub(crate) const BAND_SESSIONS_KEY: &str = "band-issues-back";
 
 /// The open Session's header, or what the band says on the Landing.
 fn header(window: &Window, kit: &Kit) -> El {
@@ -113,6 +117,20 @@ fn header(window: &Window, kit: &Kit) -> El {
                 .truncate()
                 .min_w(0.0),
         );
+    }
+    if window.issues_open() {
+        let line = if window.panes.sidebar.is_open() {
+            line
+        } else {
+            line.child(crate::issues::parts::act(
+                crate::issues::inbox::SESSIONS,
+                rune_kit::ButtonVariant::Ghost,
+                BAND_SESSIONS_KEY,
+                crate::issues::IssuesAct::Close,
+                kit,
+            ))
+        };
+        return line.child(title(shaman_client_model::issues::ISSUES.to_owned(), kit));
     }
     let open = window.model.open();
     if open.route().is_none() {

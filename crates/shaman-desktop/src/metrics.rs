@@ -689,6 +689,7 @@ impl Window {
     /// Opens the Metrics view for the active Outlook, reveals the Aside inspector pane, and asks
     /// the Server for both the Usage Metrics report and the Insights + Workspaces reports.
     pub(crate) fn open_metrics(&mut self) {
+        self.close_issues_quietly();
         if !self.metrics.open {
             self.metrics.aside_before_open = Some(self.panes.aside.is_open());
         }

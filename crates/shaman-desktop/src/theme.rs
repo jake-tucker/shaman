@@ -282,6 +282,16 @@ pub(crate) fn role(kit: &Kit, role: StatusRole) -> Color {
     role_tone(kit, role).icon
 }
 
+/// The colour a tracker gives a label, six hex digits, where `hex` is one: a dot's alone, beside the label's name in the
+/// kit's own ink, since whoever named it may have chosen any.
+pub(crate) fn label_dot(hex: &str) -> Option<Color> {
+    let digits = u32::from_str_radix(hex, 16)
+        .ok()
+        .filter(|_| hex.len() == 6)?;
+    let [_, red, green, blue] = digits.to_be_bytes();
+    Some(srgb(red, green, blue))
+}
+
 /// The palette tone a status role paints a box in: its fill, border, ink and icon.
 pub(crate) fn role_tone(kit: &Kit, role: StatusRole) -> &StateColors {
     let c = &kit.c;

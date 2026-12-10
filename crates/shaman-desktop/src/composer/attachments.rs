@@ -463,7 +463,8 @@ impl Window {
     /// drops (every attached view except a Subagent's Session or a standing
     /// Intervention covering the composer).
     pub(crate) fn composer_accepts_drops(&self) -> bool {
-        !self.model.is_subagent_session()
+        !self.issues_open()
+            && !self.model.is_subagent_session()
             && !self.model.has_open_intervention()
             && self.model.subagent_bar().is_none()
     }

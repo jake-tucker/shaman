@@ -44,6 +44,7 @@ use rune_kit::{
     Button, ButtonVariant, ControlSize, Kit, ScrollBar, ScrollBarStyle, TextAreaMetrics,
 };
 use shaman_client_model::commands::SemanticCommandId;
+use shaman_client_model::draft::DraftKey;
 use shaman_client_model::entrance::{ClientEvent, ReaderAct};
 use shaman_client_model::keys::{ComposerAct, ComposerMode, FocusedSurface};
 use shaman_client_model::model_picker::{FROM_NEXT_TURN, PostureStatus};
@@ -176,6 +177,10 @@ pub(crate) fn bound_pill(kit: &Kit) -> PillStyle {
 pub(crate) fn composer(window: &Window, kit: &Kit) -> El {
     let completion_open = window.composer_completion.is_visible();
     let draft_key = window.model.draft_in_view();
+    // From an issue, the Landing's composer left empty asks for the issue in these very words.
+    let issue_prompt = (draft_key == DraftKey::Landing && window.model.provisional().is_none())
+        .then(|| window.model.landing().issue_prompt())
+        .flatten();
     let issue_pills: HashSet<String> = window
         .model
         .drafts()
@@ -217,7 +222,17 @@ pub(crate) fn composer(window: &Window, kit: &Kit) -> El {
     let mut field = text_input(&window.composer, area_metrics.style)
         .key("composer")
         .label("Prompt")
-        .placeholder(PLACEHOLDER, kit.c.text_faint)
+        .placeholder(
+            issue_prompt
+                .clone()
+                .unwrap_or_else(|| PLACEHOLDER.to_owned()),
+            // What would be sent is there to be read, not only to hint.
+            if issue_prompt.is_some() {
+                kit.c.text_muted
+            } else {
+                kit.c.text_faint
+            },
+        )
         .color(kit.c.text_base)
         .caret(kit.c.text_base, kit.selection())
         .w_full()

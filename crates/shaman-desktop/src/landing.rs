@@ -27,7 +27,7 @@
 use std::collections::HashMap;
 
 use rune::{Cursor, El, ScrollSpec, Tx, col, icon, row, text};
-use rune_kit::{Button, ButtonVariant, Kit, Spinner};
+use rune_kit::{Button, ButtonVariant, ControlSize, IconButton, IconButtonVariant, Kit, Spinner};
 use shaman_client_model::checkouts_and_paths::{
     CheckoutStateForm, CheckoutStateLabel, workspace_icon,
 };
@@ -365,6 +365,10 @@ pub(crate) fn readings(window: &Window) -> Vec<Reading> {
         .collect()
 }
 
+/// Element keys of the issue the next Session begins from, and of what lets go of it.
+pub(crate) const ISSUE_KEY: &str = "landing-issue";
+pub(crate) const DETACH_ISSUE_KEY: &str = "landing-issue-detach";
+
 /// The Landing: the composer in the middle of the main view, the readings in one line beneath it.
 pub(crate) fn view(window: &Window, kit: &Kit) -> El {
     col()
@@ -382,9 +386,59 @@ pub(crate) fn view(window: &Window, kit: &Kit) -> El {
                 .max_w(WIDTH)
                 .min_w(0.0)
                 .gap(10.0)
+                .children(issue_pill(window, kit))
                 .child(composer::composer(window, kit))
                 .child(readings_line(window, kit)),
         )
+}
+
+/// The issue the next Session begins from, over the composer, and what lets go of it.
+fn issue_pill(window: &Window, kit: &Kit) -> Option<El> {
+    let issue = window.model.landing().issue()?;
+    let called = if issue.title.is_empty() {
+        issue.key.clone()
+    } else {
+        format!("{} {}", issue.key, issue.title)
+    };
+    Some(
+        row()
+            .key(ISSUE_KEY)
+            .role("group")
+            .label(format!("Starting from {called}"))
+            .max_w(WIDTH)
+            .min_w(0.0)
+            .gap(7.0)
+            .pl(10.0)
+            .pr(3.0)
+            .py(3.0)
+            .center_y()
+            .radius(999.0)
+            .fill(kit.c.layer_02)
+            .border(1.0, kit.c.border_base)
+            .child(rune::icon(&crate::issues::ISSUES_ICON, 13.0).color(kit.c.icon_base))
+            .child(
+                text(called)
+                    .key("landing-issue-words")
+                    .font(kit.ty.small)
+                    .color(kit.c.text_base)
+                    .truncate()
+                    .min_w(0.0)
+                    .shrink(),
+            )
+            .child(
+                IconButton::new(kit.glyph.close)
+                    .variant(IconButtonVariant::GhostMuted)
+                    .control_size(ControlSize::Small)
+                    .label(format!("Detach {}", issue.key))
+                    .help("Detach issue")
+                    .on_press(|window: &mut Window, tx: &mut Tx| {
+                        let _ = window.run_command(SemanticCommandId::LandingIssueDetach, tx);
+                    })
+                    .build(kit)
+                    .key(DETACH_ISSUE_KEY)
+                    .preserve_focus_on_press(true),
+            ),
+    )
 }
 
 /// The readings, one line beneath the composer, each led by its glyph and parted from the next by a dot.
@@ -635,6 +689,7 @@ impl Window {
     /// main view held, a claim standing given up.
     pub(crate) fn new_session(&mut self) {
         self.close_metrics_quietly();
+        self.close_issues_quietly();
         self.leave_aside();
         self.model.close_subagent_picker();
         let mut asks = self.cancel_route_resolutions();

@@ -7,6 +7,10 @@
 use std::path::PathBuf;
 
 use shaman_client_model::entrance::ClientEvent;
+use shaman_client_model::forge_media::ForgeMedia;
+use shaman_client_model::issues::{
+    FilterChoice, IssueFailure, IssuesAnswer, IssuesRequest, StartFromIssue, TextField,
+};
 use shaman_managed_client::{AnotherRelease, StartupFailure};
 use shaman_protocol::{
     AppearanceMode, AsideVisibility, CheckoutKind, Outlook, SessionReference, SessionStanding,
@@ -15,6 +19,7 @@ use shaman_protocol::{
 
 use crate::fixtures;
 use crate::lasting::DoesNotLast;
+use crate::layout::Size;
 use crate::platform::Platform;
 use crate::start::{Cause, StartFailure};
 use crate::whole_window::{ServerStanding, StartFailed, Starting, WholeWindow};
@@ -1783,6 +1788,160 @@ pub(crate) const SCENES: &[Scene] = &[
     ("metrics-error", |w| {
         pose_metrics(w, MetricsPose::Error);
     }),
+    // The Issues browser: the inbox in the Sidebar's place, an issue whole in the main view with its image, and the
+    // inspector in the Aside's.
+    ("issues-browser", |w| {
+        pose_issues(w, |_| {});
+    }),
+    // The same in a window with room for the reader alone: "Sessions" in the band and "Start a session" in its head.
+    ("issues-browser-narrow", |w| {
+        w.size = Size {
+            width: 720.0,
+            height: 760.0,
+        };
+        pose_issues(w, |_| {});
+        w.panes.sidebar.set_open(false);
+        w.panes.aside.set_open(false);
+        w.panes.settle();
+    }),
+    // Filing an issue, its first step: a fork that takes none, the templates, and one that opens in a browser.
+    ("issues-create-template", |w| {
+        let mut world = pose_issues(w, |_| {});
+        w.model.issues_mut().open_create(None);
+        world.settle(w);
+    }),
+    // Its second step, the form begun from a template.
+    ("issues-create-form", |w| {
+        let mut world = pose_issues(w, |_| {});
+        w.model
+            .issues_mut()
+            .open_create(Some(shaman_client_model::issues::ActiveSession {
+                session: SessionReference::new(Outlook::Local, shaman_protocol::SessionId::new()),
+                title: "Clamp the scope menu".to_owned(),
+            }));
+        world.settle(w);
+        let _ = w.model.issues_mut().sheet_activate();
+        w.settle_issues();
+    }),
+    // GitHub's rate limit reached, what was last read still shown beneath, and `studio` signed in to no GitHub.
+    ("issues-rate-limited", |w| {
+        pose_issues(w, |world| {
+            let retry_at = world.now + 4 * 60_000;
+            world.errors.insert(
+                Outlook::Local,
+                vec![fixtures::issues::rate_limited(retry_at)],
+            );
+            world.errors.insert(
+                fixtures::issues::studio(),
+                vec![fixtures::issues::signed_out()],
+            );
+        });
+    }),
+    // The inbox's filters open over its rows, some of them on.
+    ("issues-filters", |w| {
+        let mut world = pose_issues(w, |_| {});
+        w.issues.filters_open = true;
+        w.model
+            .issues_mut()
+            .choose_filter(FilterChoice::Labels("bug".to_owned()));
+        let hidden = w.model.issues().workspace_filters().remove(1);
+        w.model.issues_mut().choose_filter(FilterChoice::Workspace {
+            origin: hidden.origin,
+            id: hidden.id,
+            shown: false,
+        });
+        world.settle(w);
+        w.settle_issues();
+    }),
+    // The labels' picker by the inspector.
+    ("issues-labels", |w| {
+        let mut world = pose_issues(w, |_| {});
+        w.model.issues_mut().open_labels_sheet();
+        world.settle(w);
+    }),
+    // The views' menu, a saved one asked after before it is removed.
+    ("issues-views", |w| {
+        let mut world = pose_issues(w, |_| {});
+        let browser = w.model.issues_mut();
+        browser.open_views_sheet();
+        browser.sheet_point(3);
+        browser.remove_view();
+        world.settle(w);
+    }),
+    // An issue being edited in its own place, letting go of what was typed asked after.
+    ("issues-edit", |w| {
+        pose_issues(w, |_| {});
+        let browser = w.model.issues_mut();
+        browser.open_edit_sheet();
+        browser.type_into(
+            TextField::EditTitle,
+            "The scope menu opens over the band".to_owned(),
+        );
+        browser.sheet_back();
+        w.settle_issues();
+    }),
+    // An issue outside the reader's Workspaces: read, and changed nowhere.
+    ("issues-read-only", |w| {
+        let mut world = pose_issues(w, |_| {});
+        let at = w
+            .model
+            .issues()
+            .rows()
+            .into_iter()
+            .find(|row| !row.summary.writable)
+            .map(|row| row.at)
+            .expect("one is read-only");
+        w.model.issues_mut().select(&at);
+        world.settle(w);
+        w.settle_issues();
+    }),
+    // A comment that could not be sent, kept where it was written with why.
+    ("issues-comment-failed", |w| {
+        let mut world = pose_issues(w, |world| {
+            let whole = world
+                .issue(&Outlook::Local, "128")
+                .expect("the first issue");
+            whole.body = "It opens over the band.".to_owned();
+            whole.timeline.truncate(1);
+        });
+        let browser = w.model.issues_mut();
+        browser.open_comment_sheet();
+        browser.type_into(
+            TextField::Comment,
+            "The filters' menu does it too, at `720x600`.".to_owned(),
+        );
+        browser.sheet_submit();
+        for ask in browser.take_asks() {
+            let refused = matches!(ask.request, IssuesRequest::Comment(_));
+            let result = if refused {
+                Err(IssueFailure::new(
+                    Some(shaman_protocol::IssueErrorKind::UpstreamUnavailable),
+                    "bad gateway",
+                ))
+            } else {
+                world.answer(&ask.origin, &ask.request)
+            };
+            browser.take_answer(IssuesAnswer { id: ask.id, result });
+        }
+        world.settle(w);
+        w.settle_issues();
+    }),
+    // A Landing begun from an issue: its pill, a new Worktree, and the words it would be begun with.
+    ("landing-issue", |w| {
+        attached(w, Platform::current());
+        listed(w);
+        fixtures::landing_in_repository(w);
+        w.model.begin_from_issue(&StartFromIssue {
+            origin: Outlook::Local,
+            link: shaman_protocol::IssueLinkRequest {
+                issue: fixtures::issues::scope("acme/widgets").issue("128"),
+                display_key: Some("#128".to_owned()),
+                title: Some("The scope menu opens over the band and can't be pressed".to_owned()),
+                url: None,
+            },
+            workspace: None,
+        });
+    }),
     // Windows Sidebar "Look into" menu with zero paired WSL remotes: active "Set up WSL…" directly above dimmed PAIR_HINT.
     ("wsl-look-into-setup", |w| {
         pose_wsl_look_into(w, false);
@@ -2554,6 +2713,32 @@ fn listed(window: &mut Window) -> shaman_protocol::Session {
             .collect(),
     );
     sessions[0].clone()
+}
+
+/// The Issues browser over fixtures' issues as `adjust` leaves them, the first read whole with its image and linked to
+/// the first Session listed, and the world that answers what is asked next.
+pub(crate) fn pose_issues(
+    w: &mut Window,
+    adjust: impl FnOnce(&mut fixtures::issues::World),
+) -> fixtures::issues::World {
+    attached(w, Platform::current());
+    let session = listed(w);
+    w.composer.focused = false;
+    let now = w.session_clock.now();
+    let mut world = fixtures::issues::World::new(now);
+    world.linked = vec![fixtures::issues::linked(session.id, TITLES[0], now.0)];
+    adjust(&mut world);
+    w.forge_media.pose(
+        ForgeMedia {
+            origin: Outlook::Local,
+            url: fixtures::issues::SHOT.to_owned(),
+            repo: Some("acme/widgets".to_owned()),
+        },
+        crate::pictures::assets::solid_png(640, 280, [74, 112, 176]),
+        now,
+    );
+    fixtures::issues::open(w, &mut world);
+    world
 }
 
 /// The Sessions a Sidebar scene lists among the active: each Title, and the Standing it stands in.

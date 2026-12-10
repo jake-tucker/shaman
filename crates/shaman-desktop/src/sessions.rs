@@ -36,7 +36,7 @@ mod rows;
 #[cfg(test)]
 mod tests;
 
-pub(crate) use foot::window_title;
+pub(crate) use foot::{view as foot, window_title};
 
 /// What the window holds of its Sidebar beside what the model lists: the reader's look at it.
 #[derive(Clone, Debug)]

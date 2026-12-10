@@ -225,6 +225,27 @@ impl Panes {
         self.fitted = Some(Fitted::of(self, width));
     }
 
+    /// Whether the Aside shows, or would were there room for it.
+    pub(crate) fn aside_wanted(&self) -> bool {
+        self.aside.is_open() || self.aside_gave_way
+    }
+
+    /// Has the Aside show where `wanted` and the window has room for it, as the window itself asks: one it has no room
+    /// for gives way as any other, where one the reader opens stands whatever the room. The Sidebar stands as it did.
+    pub(crate) fn want_aside(&mut self, wanted: bool) {
+        let beside = if self.sidebar.is_open() {
+            self.sidebar.width()
+        } else {
+            0.0
+        };
+        let fits = self
+            .width
+            .is_none_or(|width| has_room(width, beside + self.aside.width()));
+        self.aside.set_open(wanted && fits);
+        self.aside_gave_way = wanted && !fits;
+        self.fitted = self.width.map(|width| Fitted::of(self, width));
+    }
+
     /// Shows the Sidebar where it is hidden and hides it where it shows, as the reader asks with its toggle or chord:
     /// a pane the reader has turned is theirs, whatever the window did with it before.
     pub(crate) fn toggle_sidebar(&mut self) {

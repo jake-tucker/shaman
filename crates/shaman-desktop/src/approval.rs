@@ -549,6 +549,8 @@ impl Window {
     pub(crate) fn approval_presentation_blocked(&self) -> bool {
         !matches!(self.server, ServerStanding::Attached)
             || self.overlay_open()
+            // One panel over another view would take the keys from what is being written there.
+            || self.issues_open()
             || self.model.subagent_picker().is_open()
             || self.model.focused_surface() != FocusedSurface::Main
             || self.aside_focused

@@ -1,0 +1,1395 @@
+use std::cell::Cell;
+use std::rc::Rc;
+use std::sync::Arc;
+
+use rune::{Color, Key, KeyEvent, Mods, Runtime};
+use shaman_client_model::forge_media::ForgeMediaBytes;
+use shaman_client_model::issues::{IssuesAsk, IssuesRequest};
+use shaman_client_runtime::{Replies, RuntimeEvent};
+use shaman_protocol::{
+    IssueErrorKind, IssueListSort, IssueListState, Outlook, SessionId, SessionReference,
+};
+
+use super::*;
+use crate::fixtures;
+use crate::fixtures::issues::{World, studio};
+use crate::os::Recorded;
+use crate::platform::Platform;
+use crate::run::Desktop;
+use crate::testing::{
+    NOW, Opened, Opening, a11y_node, asked, element, find, hand, opens_in, pose, press, rect,
+    running, text_of, within,
+};
+use crate::theme::{Form, Theme};
+use crate::window::SessionClock;
+
+/// A window whose Servers answer the browser from a [`World`], opened on the browser as its reader would.
+struct Desk {
+    rt: Runtime<Window>,
+    replies: Replies<Desktop>,
+    recorded: Recorded,
+    world: World,
+    clock: Rc<Cell<u64>>,
+    /// The browser's asks so far, and everything else the window asked.
+    issues: Vec<IssuesAsk>,
+    others: Vec<RuntimeRequest>,
+}
+
+impl Desk {
+    fn open() -> Desk {
+        Desk::over(|_| {})
+    }
+
+    /// The browser open over the fixtures' issues as `adjust` leaves them, everything it asked answered.
+    fn over(adjust: impl FnOnce(&mut World)) -> Desk {
+        let mut desk = Desk::beside(adjust);
+        desk.press(ISSUES_BUTTON_KEY);
+        desk
+    }
+
+    /// The same before the browser is opened.
+    fn beside(adjust: impl FnOnce(&mut World)) -> Desk {
+        let Opened {
+            mut rt, recorded, ..
+        } = Opening::new().open();
+        let clock = Rc::new(Cell::new(NOW));
+        let replies = running(&mut rt);
+        let root = fixtures::workspace();
+        opens_in(&mut rt, fixtures::in_a_repository(&root, &root, "main"));
+        let at = clock.clone();
+        rt.update(move |window, _| {
+            window.session_clock = SessionClock::at(at);
+            fixtures::remotes(
+                window,
+                vec![fixtures::remote(
+                    "studio",
+                    "aa:bb",
+                    shaman_protocol::RemoteStatus::Available,
+                )],
+            );
+        });
+        let mut world = World::new(shaman_protocol::SessionTimestamp(NOW));
+        adjust(&mut world);
+        let mut desk = Desk {
+            rt,
+            replies,
+            recorded,
+            world,
+            clock,
+            issues: Vec::new(),
+            others: Vec::new(),
+        };
+        desk.settle();
+        desk
+    }
+
+    /// Answers what the window asks of the browser's Servers, until it asks nothing; notes the rest.
+    fn settle(&mut self) {
+        self.rt.frame(0.0);
+        loop {
+            let asks = self.gather();
+            if asks.is_empty() {
+                break;
+            }
+            for ask in asks {
+                let result = self.world.answer(&ask.origin, &ask.request);
+                self.answer(&ask, result);
+            }
+        }
+        for _ in 0..2 {
+            self.rt.frame(0.5);
+        }
+        assert!(self.gather().is_empty(), "nothing more is asked of them");
+    }
+
+    /// What the window asked since this was last called: the browser's answered, the rest kept.
+    fn gather(&mut self) -> Vec<IssuesAsk> {
+        let mut asks = Vec::new();
+        for ask in asked(&mut self.replies) {
+            match ask {
+                Ask::Runtime(RuntimeRequest::Issues(ask)) => asks.push(ask),
+                Ask::Runtime(other) => self.others.push(other),
+                _ => {}
+            }
+        }
+        self.issues.extend(asks.iter().cloned());
+        asks
+    }
+
+    fn answer(
+        &mut self,
+        ask: &IssuesAsk,
+        result: Result<
+            shaman_client_model::issues::IssuesResponse,
+            shaman_client_model::issues::IssueFailure,
+        >,
+    ) {
+        hand(
+            &mut self.rt,
+            RuntimeEvent::Issues(Box::new(IssuesAnswer { id: ask.id, result })),
+        );
+    }
+
+    /// Presses what is keyed `key`, what it asks left unanswered.
+    fn tap(&mut self, key: &str) {
+        assert!(self.shows(key), "{key:?} is drawn to be pressed");
+        self.rt.update({
+            let key = key.to_owned();
+            move |_, tx| tx.scroll_into_view(key)
+        });
+        for _ in 0..2 {
+            self.rt.frame(0.5);
+        }
+        press(&mut self.rt, key);
+    }
+
+    fn press(&mut self, key: &str) {
+        self.tap(key);
+        self.settle();
+    }
+
+    fn key(&mut self, key: Key) {
+        self.chord(key, Mods::default());
+    }
+
+    fn chord(&mut self, key: Key, mods: Mods) {
+        self.rt.key(KeyEvent { key, mods });
+        self.settle();
+    }
+
+    /// The chord that sends on this platform.
+    fn send(&mut self) {
+        let mac = Platform::current() == Platform::Mac;
+        self.chord(
+            Key::Enter,
+            Mods {
+                cmd: mac,
+                ctrl: !mac,
+                ..Mods::default()
+            },
+        );
+    }
+
+    fn type_in(&mut self, key: &str, words: &str) {
+        self.press(key);
+        self.write(words);
+        self.settle();
+    }
+
+    /// Types `words` where the keys are, a character at a time.
+    fn write(&mut self, words: &str) {
+        for character in words.chars() {
+            self.rt.key(KeyEvent {
+                key: Key::Text(character.to_string()),
+                mods: Mods::default(),
+            });
+            self.rt.frame(0.0);
+        }
+    }
+
+    /// What the composer says while nothing is written in it.
+    fn unwritten(&self) -> String {
+        let tree = self.rt.accessibility_json();
+        a11y_node(&tree, "composer").expect("the composer")["placeholder"]
+            .as_str()
+            .unwrap_or_default()
+            .to_owned()
+    }
+
+    fn shows(&self, key: &str) -> bool {
+        find(&self.rt, key).is_some()
+    }
+
+    fn text(&self, key: &str) -> String {
+        text_of(&self.rt, key)
+    }
+
+    /// Everything said within `key`, a line apart.
+    fn said(&self, key: &str) -> String {
+        within(&self.rt, key)
+            .into_iter()
+            .filter_map(|element| element.text)
+            .collect::<Vec<_>>()
+            .join("\n")
+    }
+
+    fn focused(&self) -> String {
+        self.rt
+            .elements()
+            .into_iter()
+            .find(|element| element.focused)
+            .map(|element| element.path)
+            .unwrap_or_default()
+    }
+
+    fn listed(&self) -> Vec<String> {
+        self.rt
+            .state
+            .model
+            .issues()
+            .rows()
+            .into_iter()
+            .map(|row| row.summary.display_key)
+            .filter(|_| self.shows(inbox::ROWS_KEY))
+            .collect()
+    }
+
+    fn row(&self, key: &str) -> String {
+        self.rt
+            .state
+            .model
+            .issues()
+            .rows()
+            .into_iter()
+            .find(|row| row.summary.issue.key == key)
+            .map(|row| inbox::row_key(&row.at))
+            .unwrap_or_else(|| panic!("{key} is listed"))
+    }
+
+    /// The last ask `is` picks out.
+    fn last(&self, is: impl Fn(&IssuesRequest) -> bool) -> &IssuesRequest {
+        self.issues
+            .iter()
+            .rev()
+            .map(|ask| &ask.request)
+            .find(|request| is(request))
+            .expect("it was asked")
+    }
+
+    fn resize(&mut self, width: f32, height: f32) {
+        self.rt.set_viewport((width, height), 2.0);
+        self.settle();
+        self.settle();
+    }
+}
+
+fn down(key: &str) -> String {
+    format!("{key}-words")
+}
+
+// ---- Coming and going ----
+
+#[test]
+fn the_foots_button_turns_the_panes_to_the_issues_and_back() {
+    let mut desk = Desk::beside(|_| {});
+    let button = element(&desk.rt, ISSUES_BUTTON_KEY);
+    assert_eq!(
+        (button.role, button.label.as_deref()),
+        ("button", Some("Show issues"))
+    );
+    assert!(desk.shows("sessions"));
+    desk.press(ISSUES_BUTTON_KEY);
+    for part in [
+        inbox::INBOX_KEY,
+        reader::READER_KEY,
+        inspector::INSPECTOR_KEY,
+        "sidebar-foot",
+    ] {
+        assert!(desk.shows(part), "{part}");
+    }
+    assert!(!desk.shows("sessions") && !desk.shows("composer"));
+    assert_eq!(desk.text("band-title"), "Issues");
+    assert_eq!(
+        element(&desk.rt, ISSUES_BUTTON_KEY).label.as_deref(),
+        Some("Close issues")
+    );
+    assert!(desk.focused().contains(inbox::SEARCH_KEY));
+    desk.press(ISSUES_BUTTON_KEY);
+    assert!(desk.shows("sessions") && desk.shows("composer"));
+    assert!(desk.focused().contains("composer"), "{}", desk.focused());
+    for back in [inbox::BACK_KEY, "escape"] {
+        desk.press(ISSUES_BUTTON_KEY);
+        if back == "escape" {
+            desk.key(Key::Escape);
+        } else {
+            desk.press(back);
+        }
+        assert!(desk.shows("sessions"), "{back}");
+    }
+}
+
+#[test]
+fn the_command_its_chord_and_its_slash_open_it_and_metrics_takes_its_place() {
+    let mut desk = Desk::beside(|_| {});
+    desk.rt.update(|window, tx| {
+        window.run_command(SemanticCommandId::IssuesToggle, tx);
+    });
+    desk.settle();
+    assert!(desk.shows(inbox::INBOX_KEY));
+    desk.press(crate::metrics::METRICS_BUTTON_KEY);
+    assert!(!desk.shows(inbox::INBOX_KEY) && desk.rt.state.metrics.is_open());
+    desk.press(ISSUES_BUTTON_KEY);
+    assert!(desk.shows(inbox::INBOX_KEY) && !desk.rt.state.metrics.is_open());
+    let platform = Platform::current();
+    let mods = Mods {
+        cmd: platform == Platform::Mac,
+        ctrl: platform != Platform::Mac,
+        shift: true,
+        ..Mods::default()
+    };
+    desk.chord(Key::Command('i'), mods);
+    assert!(!desk.shows(inbox::INBOX_KEY), "its chord leaves it");
+    desk.chord(Key::Command('i'), mods);
+    assert!(desk.shows(inbox::INBOX_KEY), "and opens it");
+    desk.press(ISSUES_BUTTON_KEY);
+    desk.write("/issues");
+    desk.settle();
+    desk.key(Key::Enter);
+    if !desk.shows(inbox::INBOX_KEY) {
+        // The first Return takes the completion, the second sends it.
+        desk.key(Key::Enter);
+    }
+    assert!(desk.shows(inbox::INBOX_KEY));
+}
+
+#[test]
+fn what_acts_on_the_sessions_leaves_the_issues_first() {
+    let mut desk = Desk::open();
+    desk.rt.update(|window, tx| {
+        window.run_command(SemanticCommandId::SessionList, tx);
+    });
+    desk.settle();
+    assert!(desk.shows("sessions") && !desk.shows(inbox::INBOX_KEY));
+    assert!(desk.focused().contains("sidebar-search"));
+}
+
+#[test]
+fn a_run_that_ends_leaves_nothing_under_way_and_the_next_reads_it_all_again() {
+    let mut desk = Desk::open();
+    desk.type_in(reader::COMMENT_KEY, "Nearly sent");
+    desk.tap(reader::SEND_KEY);
+    desk.gather();
+    desk.rt.update(|window, _| window.end_run());
+    desk.rt.frame(0.0);
+    desk.replies = running(&mut desk.rt);
+    desk.settle();
+    assert!(desk.shows(inbox::INBOX_KEY));
+    assert_eq!(desk.rt.state.issues.fields.comment.text, "Nearly sent");
+    assert!(
+        desk.said(reader::READER_KEY)
+            .contains("Couldn't add the comment")
+    );
+    let before = desk.issues.len();
+    assert!(
+        desk.issues[..before]
+            .iter()
+            .filter(|ask| matches!(ask.request, IssuesRequest::SavedViews))
+            .count()
+            >= 2
+    );
+    desk.press(reader::SEND_KEY);
+    assert_eq!(desk.rt.state.issues.fields.comment.text, "");
+}
+
+// ---- The inbox ----
+
+#[test]
+fn the_inbox_lists_every_servers_issues_and_says_what_each_is() {
+    let mut desk = Desk::open();
+    assert_eq!(desk.listed(), ["#128", "#121", "#9", "#6021", "#44"]);
+    let first = element(&desk.rt, &desk.row("128"));
+    assert_eq!(first.role, "option");
+    assert_eq!(
+        first.label.as_deref(),
+        Some("#128 The scope menu opens over the band and can't be pressed")
+    );
+    assert!(desk.said(&desk.row("9")).contains("studio"));
+    assert!(desk.said(&desk.row("6021")).contains("Read-only"));
+    desk.press(&desk.row("9"));
+    assert_eq!(
+        desk.text(reader::TITLE_KEY),
+        "The render queue stalls overnight"
+    );
+    assert_eq!(desk.said("issue-origin"), "studio");
+    desk.key(Key::Up);
+    assert!(
+        desk.text(reader::TITLE_KEY)
+            .starts_with("Keep the composer's")
+    );
+    desk.press(inbox::MORE_KEY);
+    assert!(matches!(
+        desk.last(|request| matches!(request, IssuesRequest::List(_))),
+        IssuesRequest::List(request) if !request.cursors.is_empty()
+    ));
+    assert!(!desk.shows(inbox::MORE_KEY), "nothing stands past it");
+}
+
+#[test]
+fn the_search_narrows_as_it_is_typed_searches_on_return_and_is_cleared() {
+    let mut desk = Desk::open();
+    desk.type_in(inbox::SEARCH_KEY, "render");
+    assert_eq!(desk.listed(), ["#9"]);
+    let asked = desk.issues.len();
+    desk.key(Key::Enter);
+    assert!(matches!(
+        desk.last(|request| matches!(request, IssuesRequest::List(_))),
+        IssuesRequest::List(request) if request.filter.text == "render"
+    ));
+    assert!(desk.issues.len() > asked);
+    desk.key(Key::Escape);
+    assert_eq!(desk.listed().len(), 5, "Esc clears it");
+    assert!(desk.shows(inbox::INBOX_KEY), "and leaves the browser open");
+    desk.key(Key::Down);
+    assert!(
+        desk.text(reader::TITLE_KEY)
+            .starts_with("Keep the composer's")
+    );
+}
+
+#[test]
+fn a_late_answer_to_another_filter_moves_nothing() {
+    let mut desk = Desk::open();
+    desk.tap(inbox::FILTERS_KEY);
+    desk.settle();
+    desk.rt.update(|window, tx| {
+        window.run_issues(
+            IssuesAct::Filter(FilterChoice::State(IssueListState::Closed)),
+            tx,
+        );
+    });
+    let late = desk.gather();
+    desk.rt.update(|window, tx| {
+        window.run_issues(
+            IssuesAct::Filter(FilterChoice::State(IssueListState::All)),
+            tx,
+        );
+    });
+    desk.settle();
+    let standing = (desk.listed(), desk.text(reader::TITLE_KEY), desk.focused());
+    for ask in late {
+        let result = desk.world.answer(&ask.origin, &ask.request);
+        desk.answer(&ask, result);
+    }
+    desk.settle();
+    assert_eq!(
+        (desk.listed(), desk.text(reader::TITLE_KEY), desk.focused()),
+        standing
+    );
+}
+
+#[test]
+fn the_filters_show_every_value_and_take_each_at_once() {
+    let mut desk = Desk::open();
+    assert_eq!(desk.text(&down(inbox::FILTERS_KEY)), "Filters");
+    desk.press(inbox::FILTERS_KEY);
+    assert!(desk.shows(inbox::FILTERS_PANEL_KEY));
+    desk.press(&format!("{}-1", inbox::INVOLVEMENT_KEY));
+    assert!(matches!(
+        desk.last(|request| matches!(request, IssuesRequest::List(_))),
+        IssuesRequest::List(request) if request.filter.assignee.as_deref() == Some("@me")
+    ));
+    desk.press(&format!("{}-0", inbox::INVOLVEMENT_KEY));
+    desk.type_in(inbox::LABELS_KEY, "bug");
+    desk.key(Key::Enter);
+    assert_eq!(desk.listed(), ["#128", "#9"]);
+    desk.press(&inbox::workspace_key(2));
+    assert_eq!(
+        desk.listed(),
+        ["#128"],
+        "the Remote's Workspace is left out"
+    );
+    assert_eq!(desk.text(&down(inbox::FILTERS_KEY)), "Filters · 2");
+    assert_eq!(
+        element(&desk.rt, inbox::FILTERS_KEY).label.as_deref(),
+        Some("Filters, 2 on")
+    );
+    desk.press(inbox::RESET_KEY);
+    assert_eq!(desk.listed().len(), 5);
+    assert_eq!(desk.rt.state.issues.fields.labels.text, "");
+    desk.rt.update(|window, tx| {
+        window.run_issues(
+            IssuesAct::Filter(FilterChoice::Sort(IssueListSort::Created)),
+            tx,
+        );
+    });
+    desk.settle();
+    desk.key(Key::Escape);
+    assert!(!desk.shows(inbox::FILTERS_PANEL_KEY));
+    assert!(desk.focused().contains(inbox::FILTERS_KEY));
+}
+
+#[test]
+fn the_servers_read_are_chosen_from_a_menu() {
+    let mut desk = Desk::open();
+    assert_eq!(desk.text(&down(inbox::ORIGINS_KEY)), "Everywhere");
+    desk.press(inbox::ORIGINS_KEY);
+    desk.press(&inbox::origin_key(&OriginScope::One(studio())));
+    assert_eq!(desk.listed(), ["#9"]);
+    assert_eq!(desk.text(&down(inbox::ORIGINS_KEY)), "studio");
+    desk.press(inbox::ORIGINS_KEY);
+    desk.press(&inbox::origin_key(&OriginScope::One(Outlook::Local)));
+    assert_eq!(desk.listed(), ["#128", "#121", "#6021", "#44"]);
+}
+
+#[test]
+fn views_are_turned_to_saved_renamed_updated_and_removed_once_asked() {
+    let mut desk = Desk::open();
+    desk.press(inbox::VIEWS_KEY);
+    assert_eq!(
+        element(&desk.rt, &popovers::row_key(0)).label.as_deref(),
+        Some("All open")
+    );
+    desk.press(&popovers::row_key(1));
+    assert_eq!(desk.text(&down(inbox::VIEWS_KEY)), "Assigned to me");
+    assert!(!desk.shows(popovers::POPOVER_KEY), "choosing one closes it");
+    assert!(desk.focused().contains(inbox::VIEWS_KEY));
+    // Kept under a name of the reader's own.
+    desk.press(inbox::VIEWS_KEY);
+    desk.press(popovers::NEW_VIEW_KEY);
+    assert!(desk.focused().contains(popovers::VIEW_NAME_KEY));
+    desk.write("Mine");
+    desk.key(Key::Enter);
+    assert_eq!(desk.world.views.last().unwrap().name, "Mine");
+    desk.press(&popovers::rename_key(4));
+    assert_eq!(desk.rt.state.issues.fields.view_name.text, "Mine");
+    desk.write("!");
+    desk.press(popovers::VIEW_SAVE_KEY);
+    assert_eq!(desk.world.views.last().unwrap().name, "Mine!");
+    desk.key(Key::Escape);
+    // Its filters moved on, it keeps them once told to.
+    desk.rt.update(|window, tx| {
+        window.run_issues(
+            IssuesAct::Filter(FilterChoice::State(IssueListState::All)),
+            tx,
+        );
+    });
+    desk.settle();
+    assert_eq!(desk.text(&down(inbox::VIEWS_KEY)), "Mine! · edited");
+    desk.press(inbox::VIEWS_KEY);
+    desk.press(popovers::REFILTER_KEY);
+    assert_eq!(
+        desk.world.views.last().unwrap().filter.state,
+        IssueListState::All
+    );
+    desk.press(&popovers::remove_key(4));
+    assert_eq!(desk.world.views.len(), 2, "it is asked after first");
+    desk.press(popovers::VIEW_REMOVE_KEY);
+    assert_eq!(desk.world.views.len(), 1);
+}
+
+// ---- The reader ----
+
+#[test]
+fn an_issue_is_read_whole_with_its_thread_and_what_happened_to_it() {
+    let mut desk = Desk::open();
+    assert_eq!(desk.text(reader::PLACE_KEY), "acme/widgets · #128");
+    assert_eq!(desk.said(reader::STATE_KEY), "Open");
+    assert!(
+        desk.said(reader::BODY_KEY)
+            .contains("Make the window short")
+    );
+    let said = desk.said(reader::READER_KEY);
+    for words in [
+        "@lin renamed this from “Menu broken” to “The scope menu opens over the band and can't be pressed”",
+        "@lin added the label bug",
+        "@lin assigned @lin",
+        "@lin mentioned this in “Clamp a menu to the panes”",
+        "I can reproduce it at",
+    ] {
+        assert!(said.contains(words), "{words}: {said}");
+    }
+    desk.press(reader::TIMELINE_KEY);
+    assert!(!desk.said(reader::READER_KEY).contains("added the label"));
+    assert_eq!(desk.text(reader::OLDER_KEY), "Load 12 older comments");
+    desk.press(reader::OLDER_KEY);
+    assert!(
+        desk.said(&reader::comment_body_key("c0"))
+            .contains("last release")
+    );
+    assert!(!desk.shows(reader::OLDER_KEY));
+    desk.press(reader::OPEN_KEY);
+    assert_eq!(
+        *desk.recorded.opened.borrow(),
+        ["https://github.com/acme/widgets/issues/128"]
+    );
+}
+
+#[test]
+fn what_a_tracker_plans_an_issue_as_is_what_its_pill_and_its_picker_say() {
+    let mut desk = Desk::over(|world| {
+        let issue = world.issue(&Outlook::Local, "121").unwrap();
+        let option = |name: &str, current| shaman_protocol::IssueStateOption {
+            name: name.to_owned(),
+            category: shaman_protocol::IssueStateCategory::Open,
+            close_reason: None,
+            current,
+        };
+        issue.states.insert(0, option("Todo", false));
+        issue.states.insert(1, option("In progress", true));
+    });
+    desk.press(&desk.row("121"));
+    assert_eq!(desk.said(reader::STATE_KEY), "In progress");
+    desk.press(&inspector::item_key(&InspectorItem::State));
+    assert_eq!(
+        element(&desk.rt, &popovers::row_key(0)).label.as_deref(),
+        Some("Todo")
+    );
+    assert!(
+        desk.focused().contains(&popovers::row_key(1)),
+        "{}",
+        desk.focused()
+    );
+    desk.key(Key::Up);
+    desk.key(Key::Enter);
+    assert_eq!(desk.said(reader::STATE_KEY), "Todo");
+    assert!(!desk.shows(popovers::POPOVER_KEY));
+    assert!(
+        desk.focused()
+            .contains(&inspector::item_key(&InspectorItem::State))
+    );
+}
+
+#[test]
+fn an_issues_image_is_fetched_as_it_nears_view_drawn_and_opened_whole() {
+    let mut desk = Desk::open();
+    let media = |desk: &Desk| {
+        desk.others
+            .iter()
+            .filter_map(|other| match other {
+                RuntimeRequest::FetchForgeMedia { request, media } => {
+                    Some((*request, media.clone()))
+                }
+                _ => None,
+            })
+            .collect::<Vec<_>>()
+    };
+    let fetched = media(&desk);
+    let [(request, shot)] = fetched.as_slice() else {
+        panic!("the issue's one image is asked for once: {fetched:?}");
+    };
+    assert_eq!(shot.url, fixtures::issues::SHOT);
+    assert_eq!(shot.repo.as_deref(), Some("acme/widgets"));
+    let key = format!("{}-image-0", reader::BODY_KEY);
+    assert_eq!(
+        element(&desk.rt, &key).label.as_deref(),
+        Some(fixtures::issues::SHOT_ALT)
+    );
+    let png = crate::pictures::assets::solid_png(64, 32, [1, 2, 3]);
+    hand(
+        &mut desk.rt,
+        RuntimeEvent::ForgeMediaFetched {
+            request: *request,
+            result: Ok(ForgeMediaBytes(Arc::from(png))),
+        },
+    );
+    let decoded = std::time::Instant::now();
+    while element(&desk.rt, &key).role != "image" || rect(&desk.rt, &key).w != 64.0 {
+        assert!(decoded.elapsed().as_secs() < 10, "the image is decoded");
+        std::thread::yield_now();
+        desk.rt.frame(0.01);
+    }
+    desk.press(&key);
+    assert!(desk.rt.state.forge_media.lightbox_open());
+    assert!(desk.shows(crate::forge_media::LIGHTBOX_IMAGE_KEY));
+    desk.key(Key::Escape);
+    assert!(!desk.rt.state.forge_media.lightbox_open());
+    assert!(desk.shows(inbox::INBOX_KEY), "only the lightbox is left");
+    // Another issue's images are another's, and leaving the browser shows none.
+    desk.press(&desk.row("121"));
+    assert!(desk.rt.state.issues.shown.is_empty());
+    desk.press(&desk.row("128"));
+    assert_eq!(desk.rt.state.issues.shown.len(), 1);
+    desk.press(ISSUES_BUTTON_KEY);
+    assert!(desk.rt.state.issues.shown.is_empty());
+}
+
+#[test]
+fn an_image_that_cannot_be_drawn_is_a_link_and_one_nowhere_is_its_name() {
+    let mut desk = Desk::over(|world| {
+        world.issue(&Outlook::Local, "128").unwrap().body = "\
+![A film](https://github.com/user-attachments/assets/film.mp4)\n\n![Passwords](file:///etc/passwd)\n"
+            .to_owned();
+    });
+    let fetched = desk
+        .others
+        .iter()
+        .filter_map(|other| match other {
+            RuntimeRequest::FetchForgeMedia { request, media } => {
+                Some((*request, media.url.clone()))
+            }
+            _ => None,
+        })
+        .collect::<Vec<_>>();
+    assert_eq!(fetched.len(), 1, "only the web's is asked for: {fetched:?}");
+    hand(
+        &mut desk.rt,
+        RuntimeEvent::ForgeMediaFetched {
+            request: fetched[0].0,
+            result: Err(shaman_client_model::forge_media::ForgeMediaFailure::Refused),
+        },
+    );
+    desk.settle();
+    desk.press(&format!("{}-image-0", reader::BODY_KEY));
+    assert_eq!(
+        *desk.recorded.opened.borrow(),
+        ["https://github.com/user-attachments/assets/film.mp4"]
+    );
+    assert_eq!(
+        desk.text(&format!("{}-image-1", reader::BODY_KEY)),
+        "Passwords"
+    );
+}
+
+#[test]
+fn reactions_are_given_and_taken_back_where_they_stand() {
+    let mut desk = Desk::open();
+    let thumbs = reader::reaction_key(None, IssueReactionKind::ThumbsUp);
+    assert_eq!(
+        element(&desk.rt, &thumbs).label.as_deref(),
+        Some("Thumbs up, 4")
+    );
+    desk.press(&thumbs);
+    assert!(matches!(
+        desk.last(|request| matches!(request, IssuesRequest::React(_))),
+        IssuesRequest::React(request) if !request.add && request.comment_id.is_none()
+    ));
+    desk.press(&reader::react_key(Some("c1")));
+    desk.press(&popovers::row_key(5));
+    assert!(matches!(
+        desk.last(|request| matches!(request, IssuesRequest::React(_))),
+        IssuesRequest::React(request)
+            if request.add
+                && request.comment_id.as_deref() == Some("c1")
+                && request.reaction == IssueReactionKind::Heart
+    ));
+    assert!(desk.shows(&reader::reaction_key(Some("c1"), IssueReactionKind::Heart)));
+    assert!(!desk.shows(popovers::POPOVER_KEY));
+}
+
+#[test]
+fn an_issue_is_edited_in_its_own_place_and_let_go_of_only_once_asked() {
+    let mut desk = Desk::open();
+    desk.press(reader::EDIT_KEY);
+    assert!(desk.focused().contains(reader::EDIT_TITLE_KEY));
+    assert!(!desk.shows(reader::TITLE_KEY) && !desk.shows(reader::EDIT_KEY));
+    desk.write("!");
+    desk.press(reader::CANCEL_EDIT_KEY);
+    assert!(desk.shows(reader::DISCARD_EDIT_KEY));
+    desk.press(reader::KEEP_EDITING_KEY);
+    // A label changed meanwhile loses nothing of it.
+    desk.press(&inspector::item_key(&InspectorItem::Labels));
+    desk.press(&popovers::row_key(3));
+    desk.press(popovers::SAVE_KEY);
+    assert!(desk.rt.state.issues.fields.edit_title.text.ends_with('!'));
+    desk.press(reader::SAVE_EDIT_KEY);
+    assert!(desk.text(reader::TITLE_KEY).ends_with("pressed!"));
+    let IssuesRequest::Update(request) = desk
+        .last(|request| matches!(request, IssuesRequest::Update(update) if update.title.is_some()))
+    else {
+        unreachable!()
+    };
+    assert_eq!(request.body, None, "only what changed is sent");
+    desk.press(reader::EDIT_KEY);
+    desk.write("?");
+    desk.press(reader::CANCEL_EDIT_KEY);
+    desk.press(reader::DISCARD_EDIT_KEY);
+    assert!(desk.text(reader::TITLE_KEY).ends_with("pressed!"));
+}
+
+#[test]
+fn a_comment_stands_until_it_is_sent_and_is_sent_as_it_is_shown() {
+    let mut desk = Desk::open();
+    desk.type_in(reader::COMMENT_KEY, "Seen\u{202e} here too");
+    assert_eq!(
+        desk.rt.state.issues.fields.comment.text, "Seen here too",
+        "nothing turns it about"
+    );
+    // It is its own issue's alone, and waits for its writer.
+    desk.press(&desk.row("121"));
+    assert_eq!(desk.rt.state.issues.fields.comment.text, "");
+    desk.press(&desk.row("128"));
+    assert_eq!(desk.rt.state.issues.fields.comment.text, "Seen here too");
+    // So does it through a search.
+    desk.type_in(inbox::SEARCH_KEY, "scope");
+    assert_eq!(desk.rt.state.issues.fields.comment.text, "Seen here too");
+    desk.key(Key::Escape);
+    desk.press(&desk.row("128"));
+    desk.press(reader::COMMENT_KEY);
+    desk.send();
+    assert!(matches!(
+        desk.last(|request| matches!(request, IssuesRequest::Comment(_))),
+        IssuesRequest::Comment(request) if request.body == "Seen here too"
+    ));
+    assert_eq!(desk.rt.state.issues.fields.comment.text, "");
+    assert!(
+        desk.said(&reader::comment_body_key("c9"))
+            .contains("Seen here too")
+    );
+}
+
+#[test]
+fn a_comment_that_fails_is_kept_with_why_where_it_was_written() {
+    let mut desk = Desk::open();
+    desk.type_in(reader::COMMENT_KEY, "Worth keeping");
+    desk.tap(reader::SEND_KEY);
+    let sent = desk.gather();
+    let comment = sent
+        .iter()
+        .find(|ask| matches!(ask.request, IssuesRequest::Comment(_)))
+        .expect("it is sent");
+    desk.world
+        .issue(&Outlook::Local, "128")
+        .unwrap()
+        .summary
+        .writable = false;
+    desk.answer(
+        comment,
+        Err(shaman_client_model::issues::IssueFailure::new(
+            Some(IssueErrorKind::ReadOnly),
+            "read-only",
+        )),
+    );
+    desk.settle();
+    // Now it may not be sent at all, it is there to be copied.
+    assert!(desk.said(reader::KEPT_KEY).contains("Worth keeping"));
+    assert!(!desk.shows(reader::COMMENT_KEY));
+}
+
+#[test]
+fn an_issue_outside_the_workspaces_is_read_and_changed_nowhere() {
+    let mut desk = Desk::open();
+    desk.press(&desk.row("6021"));
+    assert_eq!(
+        desk.said(reader::READ_ONLY_KEY),
+        "Read-only · outside local workspaces"
+    );
+    for withheld in [
+        reader::EDIT_KEY.to_owned(),
+        reader::COMMENT_KEY.to_owned(),
+        reader::react_key(None),
+        inspector::item_key(&InspectorItem::State),
+        inspector::item_key(&InspectorItem::Labels),
+        inspector::item_key(&InspectorItem::Assignees),
+    ] {
+        assert!(!desk.shows(&withheld), "{withheld}");
+    }
+    assert!(desk.shows(reader::WITHHELD_KEY));
+    assert!(desk.shows(&inspector::item_key(&InspectorItem::Start)));
+}
+
+#[test]
+fn a_rate_limit_counts_down_over_what_was_read_waking_only_as_it_changes() {
+    let mut desk = Desk::over(|world| {
+        world.errors.insert(
+            Outlook::Local,
+            vec![fixtures::issues::rate_limited(NOW + 4 * 60_000)],
+        );
+        world
+            .errors
+            .insert(studio(), vec![fixtures::issues::signed_out()]);
+    });
+    let banner = |desk: &Desk| desk.said(&reader::banner_key(0));
+    assert!(banner(&desk).contains("GitHub rate limit reached — resuming in 4m"));
+    assert!(banner(&desk).contains("Showing cached data"));
+    assert!(
+        desk.said(&reader::banner_key(1))
+            .contains("GitHub isn't signed in on studio — sign in with gh")
+    );
+    assert_eq!(desk.listed().len(), 5, "what was read stands beneath");
+    let due = desk
+        .rt
+        .state
+        .model
+        .issues()
+        .countdown_changes_at()
+        .expect("a countdown runs");
+    desk.clock.set(due.0);
+    desk.rt.frame(0.0);
+    desk.rt.frame(0.0);
+    assert!(
+        banner(&desk).contains("resuming in 3m"),
+        "{}",
+        banner(&desk)
+    );
+    // Run out, it is read again of its own accord.
+    desk.world.errors.clear();
+    desk.clock.set(NOW + 5 * 60_000);
+    desk.rt.update(|_, tx| tx.request_poll());
+    desk.settle();
+    assert!(!desk.said(reader::READER_KEY).contains("rate limit"));
+}
+
+#[test]
+fn this_machines_missing_sign_in_opens_its_settings() {
+    let mut desk = Desk::over(|world| {
+        world
+            .errors
+            .insert(Outlook::Local, vec![fixtures::issues::signed_out()]);
+    });
+    desk.press(&format!("{}-act", reader::banner_key(0)));
+    assert!(desk.rt.state.settings.is_open());
+    assert!(desk.shows(crate::settings::integrations::INTEGRATIONS_KEY));
+}
+
+// ---- The inspector ----
+
+#[test]
+fn labels_and_assignees_are_chosen_and_saved_over_what_the_issue_holds() {
+    let mut desk = Desk::open();
+    desk.press(&inspector::item_key(&InspectorItem::Labels));
+    assert!(desk.focused().contains(popovers::QUERY_KEY));
+    desk.write("good");
+    desk.settle();
+    desk.key(Key::Enter);
+    desk.send();
+    let IssuesRequest::Update(request) =
+        desk.last(|request| matches!(request, IssuesRequest::Update(_)))
+    else {
+        unreachable!()
+    };
+    assert_eq!(
+        request.labels.as_deref(),
+        Some(
+            [
+                "bug".to_owned(),
+                "desktop".to_owned(),
+                "good first issue".to_owned()
+            ]
+            .as_slice()
+        )
+    );
+    assert!(!desk.shows(popovers::POPOVER_KEY));
+    assert!(
+        desk.focused()
+            .contains(&inspector::item_key(&InspectorItem::Labels))
+    );
+    desk.press(&inspector::item_key(&InspectorItem::Assignees));
+    desk.press(&popovers::row_key(0));
+    desk.press(popovers::SAVE_KEY);
+    assert!(matches!(
+        desk.last(|request| matches!(request, IssuesRequest::Update(_))),
+        IssuesRequest::Update(request) if request.assignees.as_deref() == Some(&[])
+    ));
+}
+
+#[test]
+fn a_linked_session_is_turned_to_and_its_link_taken_away() {
+    let session = SessionId::new();
+    let mut desk = Desk::over(|world| {
+        world.linked = vec![fixtures::issues::linked(session, "Clamp the menu", NOW)];
+    });
+    let reference = SessionReference::new(Outlook::Local, session);
+    let card = inspector::item_key(&InspectorItem::Session(reference.clone()));
+    assert_eq!(
+        element(&desk.rt, &card).label.as_deref(),
+        Some("Open Clamp the menu")
+    );
+    let unlink = format!("{card}-unlink");
+    assert_eq!(
+        element(&desk.rt, &unlink).label.as_deref(),
+        Some("Unlink Clamp the menu")
+    );
+    desk.press(&unlink);
+    assert!(!desk.shows(&card));
+    desk.world.linked = vec![fixtures::issues::linked(session, "Clamp the menu", NOW)];
+    desk.press(inbox::REFRESH_KEY);
+    desk.press(&card);
+    assert!(!desk.shows(inbox::INBOX_KEY));
+    assert_eq!(desk.rt.state.model.open().route(), Some(&reference));
+}
+
+#[test]
+fn pull_requests_say_whether_they_close_the_issue_and_open_in_the_browser() {
+    let mut desk = Desk::open();
+    let item = |url: &str| {
+        inspector::item_key(&InspectorItem::PullRequest(format!(
+            "https://github.com/acme/widgets/pull/{url}"
+        )))
+    };
+    assert!(desk.said(&item("131")).contains("Closes this issue · open"));
+    assert!(
+        desk.said(&item("97"))
+            .contains("Mentions this issue · merged")
+    );
+    desk.press(&item("131"));
+    assert_eq!(
+        *desk.recorded.opened.borrow(),
+        ["https://github.com/acme/widgets/pull/131"]
+    );
+}
+
+#[test]
+fn an_issue_is_linked_to_a_top_level_session_from_its_picker() {
+    let session = fixtures::session();
+    let mut desk = Desk::over(|world| {
+        let mut item = fixtures::listed(&session, "Clamp the menu");
+        world.sessions = vec![fixtures::summary_of(&mut item).clone()];
+    });
+    desk.press(&inspector::item_key(&InspectorItem::Link));
+    assert_eq!(
+        element(&desk.rt, &popovers::row_key(0)).label.as_deref(),
+        Some("Clamp the menu")
+    );
+    desk.press(&popovers::row_key(0));
+    assert!(matches!(
+        desk.last(|request| matches!(request, IssuesRequest::Link { .. })),
+        IssuesRequest::Link { session_id, .. } if *session_id == session.id
+    ));
+    desk.key(Key::Escape);
+    assert!(
+        desk.said(inspector::INSPECTOR_KEY)
+            .contains("Clamp the menu")
+    );
+}
+
+// ---- Giving way ----
+
+#[test]
+fn a_narrow_window_promotes_what_each_pane_alone_held_and_keeps_the_keys_in_sight() {
+    let mut desk = Desk::open();
+    assert!(!desk.shows(reader::START_KEY) && !desk.shows(crate::band::BAND_SESSIONS_KEY));
+    desk.press(&inspector::item_key(&InspectorItem::Labels));
+    desk.resize(960.0, 760.0);
+    assert!(!desk.rt.state.panes.aside.is_open() && desk.rt.state.panes.sidebar.is_open());
+    assert!(desk.shows(reader::START_KEY));
+    assert!(
+        !desk.shows(popovers::POPOVER_KEY),
+        "its picker went with it"
+    );
+    assert!(
+        desk.focused().contains(reader::READER_KEY),
+        "{}",
+        desk.focused()
+    );
+    desk.press(inbox::SEARCH_KEY);
+    desk.resize(620.0, 760.0);
+    assert!(!desk.rt.state.panes.sidebar.is_open());
+    assert!(desk.shows(crate::band::BAND_SESSIONS_KEY));
+    assert!(
+        desk.focused().contains(reader::READER_KEY),
+        "{}",
+        desk.focused()
+    );
+    assert_eq!(desk.rt.state.model.issues().focus(), IssuesFocus::Reader);
+    desk.press(crate::band::BAND_SESSIONS_KEY);
+    assert!(!desk.rt.state.issues_open());
+    // Opened where there is no room for the Aside, it opens none, and the Sessions get theirs back with the room.
+    desk.rt.update(|window, tx| window.toggle_issues(tx));
+    desk.settle();
+    assert!(desk.shows(reader::START_KEY));
+    assert!(desk.focused().contains(reader::READER_KEY));
+    desk.rt.update(|window, tx| window.toggle_issues(tx));
+    desk.resize(1280.0, 800.0);
+    assert!(desk.rt.state.panes.aside.is_open());
+}
+
+// ---- Filing one ----
+
+#[test]
+fn an_issue_is_filed_from_a_template_where_its_repository_takes_them() {
+    let mut desk = Desk::open();
+    desk.press(inbox::NEW_KEY);
+    assert!(desk.rt.state.overlay_open());
+    let targets = desk.rt.state.model.issues().create_targets();
+    let fork = targets
+        .iter()
+        .find(|target| !target.enabled)
+        .expect("the fork is offered");
+    let fork_key = create::target_key(fork);
+    assert!(
+        desk.said(&fork_key)
+            .contains("this fork doesn't take issues")
+    );
+    desk.press(&fork_key);
+    assert!(
+        matches!(
+            desk.rt.state.model.issues().sheet(),
+            Some(IssuesSheet::Create(sheet)) if sheet.target.as_ref().is_some_and(|stood| stood.enabled)
+        ),
+        "pressing it chooses nothing"
+    );
+    assert!(
+        desk.said(create::TEMPLATES_KEY)
+            .contains("Report a vulnerability")
+    );
+    desk.press(&create::template_key(2));
+    assert_eq!(
+        *desk.recorded.opened.borrow(),
+        ["https://github.com/acme/widgets/security/advisories/new"]
+    );
+    desk.press(&create::template_key(0));
+    assert!(
+        desk.focused().contains(create::TITLE_KEY),
+        "{}",
+        desk.focused()
+    );
+    assert_eq!(desk.rt.state.issues.fields.create_title.text, "Bug: ");
+    desk.write("the menu wobbles");
+    desk.settle();
+    desk.press(create::ASSIGNEES_KEY);
+    desk.press(&popovers::row_key(0));
+    desk.press(popovers::SAVE_KEY);
+    assert!(desk.said(create::DIALOG_KEY).contains("@ada"));
+    desk.press(create::FILE_KEY);
+    let IssuesRequest::Create(request) =
+        desk.last(|request| matches!(request, IssuesRequest::Create(_)))
+    else {
+        unreachable!()
+    };
+    assert_eq!(request.title, "Bug: the menu wobbles");
+    assert_eq!(request.labels, ["bug"]);
+    assert_eq!(request.assignees, ["ada"]);
+    assert_eq!(request.session_id, None, "no Session is open behind it");
+    assert!(!desk.shows(create::DIALOG_KEY));
+    assert_eq!(desk.text(reader::TITLE_KEY), "Bug: the menu wobbles");
+    assert_eq!(desk.text_notice(), "Filed #140");
+}
+
+impl Desk {
+    fn text_notice(&self) -> String {
+        self.said(reader::NOTICE_WORDS_KEY)
+    }
+}
+
+#[test]
+fn an_issue_filed_is_linked_to_the_session_open_behind_unless_told_not_to() {
+    let mut desk = Desk::beside(|_| {});
+    let session = fixtures::session();
+    let snapshot = fixtures::snapshot(&session, "Clamp the menu");
+    desk.rt
+        .update(move |window, _| fixtures::open(window, snapshot));
+    desk.press(ISSUES_BUTTON_KEY);
+    desk.press(inbox::NEW_KEY);
+    desk.press(&create::template_key(3));
+    assert!(
+        element(&desk.rt, create::LINK_KEY)
+            .label
+            .is_some_and(|label| label.contains("“Clamp the menu”"))
+    );
+    desk.write("Blank");
+    desk.press(create::LINK_KEY);
+    desk.press(create::LINK_KEY);
+    desk.press(create::FILE_KEY);
+    assert!(matches!(
+        desk.last(|request| matches!(request, IssuesRequest::Create(_))),
+        IssuesRequest::Create(request) if request.session_id == Some(session.id)
+    ));
+}
+
+#[test]
+fn what_was_written_of_a_new_issue_is_let_go_of_only_once_asked() {
+    let mut desk = Desk::open();
+    desk.press(inbox::NEW_KEY);
+    desk.press(&create::template_key(3));
+    desk.write("Half");
+    desk.settle();
+    desk.key(Key::Escape);
+    assert!(desk.said(create::DIALOG_KEY).contains("Discard it?"));
+    desk.press("issue-create-keep");
+    assert_eq!(desk.rt.state.issues.fields.create_title.text, "Half");
+    desk.press(create::BACK_KEY);
+    desk.press(create::DISCARD_KEY);
+    assert!(desk.shows(create::TEMPLATES_KEY));
+    desk.press(create::CLOSE_KEY);
+    assert!(!desk.shows(create::DIALOG_KEY));
+    assert!(
+        desk.focused().contains(inbox::NEW_KEY),
+        "{}",
+        desk.focused()
+    );
+}
+
+// ---- Beginning a Session ----
+
+#[test]
+fn a_session_begins_on_a_landing_that_shows_exactly_what_it_sends() {
+    let mut desk = Desk::open();
+    desk.press(&inspector::item_key(&InspectorItem::Start));
+    assert!(!desk.shows(inbox::INBOX_KEY));
+    let (request_id, path) = desk
+        .others
+        .iter()
+        .rev()
+        .find_map(|other| match other {
+            RuntimeRequest::ResolveWorkspace {
+                request_id,
+                request,
+                ..
+            } => Some((*request_id, format!("{request:?}"))),
+            _ => None,
+        })
+        .expect("the issue's Workspace is resolved");
+    assert!(path.contains("widgets"), "{path}");
+    let root = fixtures::issues::path_of("widgets");
+    hand(
+        &mut desk.rt,
+        RuntimeEvent::WorkspaceResolved {
+            outlook: Outlook::Local,
+            surface: shaman_client_model::workspaces::WorkspaceResolutionSurface::WorkspacePicker,
+            request_id,
+            result: Ok(fixtures::in_a_repository(&root, &root, "main")),
+        },
+    );
+    desk.settle();
+    assert_eq!(
+        desk.text("landing-issue-words"),
+        "#128 The scope menu opens over the band and can't be pressed"
+    );
+    let landing = desk.said("landing");
+    assert!(!landing.to_lowercase().contains("context"), "{landing}");
+    let shown = desk
+        .rt
+        .state
+        .model
+        .landing()
+        .issue_prompt()
+        .expect("it begins from the issue");
+    assert_eq!(
+        shown,
+        "Work on #128: The scope menu opens over the band and can't be pressed"
+    );
+    assert_eq!(desk.unwritten(), shown);
+    desk.press(crate::landing::DETACH_ISSUE_KEY);
+    assert!(!desk.shows(crate::landing::ISSUE_KEY));
+    assert_eq!(desk.unwritten(), crate::composer::PLACEHOLDER);
+}
+
+#[test]
+fn an_issue_of_no_workspace_asks_for_one_and_stays_attached() {
+    let mut desk = Desk::open();
+    desk.press(&desk.row("6021"));
+    desk.press(&inspector::item_key(&InspectorItem::Start));
+    assert!(!desk.shows(inbox::INBOX_KEY));
+    assert!(desk.rt.state.has_picker_open());
+    assert!(desk.shows(crate::landing::ISSUE_KEY));
+}
+
+// ---- What it looks and sounds like ----
+
+/// `over` laid on `under` as a display blends them.
+fn laid(over: Color, under: [f64; 3]) -> [f64; 3] {
+    let hex = Color { a: 1.0, ..over }.hex();
+    let channel = |at: usize| f64::from(u8::from_str_radix(&hex[at..at + 2], 16).unwrap()) / 255.0;
+    let alpha = f64::from(over.a);
+    let ink = [channel(1), channel(3), channel(5)];
+    std::array::from_fn(|at| ink[at] * alpha + under[at] * (1.0 - alpha))
+}
+
+fn luminance(colour: [f64; 3]) -> f64 {
+    let linear = |v: f64| {
+        if v <= 0.04045 {
+            v / 12.92
+        } else {
+            ((v + 0.055) / 1.055).powf(2.4)
+        }
+    };
+    0.2126 * linear(colour[0]) + 0.7152 * linear(colour[1]) + 0.0722 * linear(colour[2])
+}
+
+const SCENES: [&str; 11] = [
+    "issues-browser",
+    "issues-browser-narrow",
+    "issues-create-template",
+    "issues-create-form",
+    "issues-rate-limited",
+    "issues-filters",
+    "issues-labels",
+    "issues-views",
+    "issues-edit",
+    "issues-read-only",
+    "issues-comment-failed",
+];
+
+#[test]
+fn every_word_of_the_browsers_reads_against_what_it_stands_on() {
+    let mut low = Vec::new();
+    for form in [Form::Light, Form::Dark] {
+        for scene in SCENES {
+            let mut rt = Opening::new().theme(Theme::NEUTRAL).os(form).open().rt;
+            pose(&mut rt, scene);
+            rt.frame(0.5);
+            let elements = rt.elements();
+            for element in &elements {
+                let Some(ink) = element.text_color.filter(|_| {
+                    element
+                        .text
+                        .as_deref()
+                        .is_some_and(|text| !text.trim().is_empty())
+                }) else {
+                    continue;
+                };
+                let mut over = Vec::new();
+                let mut keys = Vec::new();
+                let mut at = element.parent;
+                let mut faded = element.opacity < 0.99;
+                over.push(element.fill);
+                while let Some(parent) = at {
+                    let parent = &elements[parent];
+                    over.push(parent.fill);
+                    keys.extend(parent.key.clone());
+                    faded |= parent.opacity < 0.99;
+                    at = parent.parent;
+                }
+                // The browser's own words: the Sidebar's foot and the window's band are others', a disabled control's
+                // are dimmed on purpose, and a body's code is the theme's.
+                let ours = keys.iter().any(|key| {
+                    [
+                        inbox::LIST_KEY,
+                        reader::READER_KEY,
+                        inspector::INSPECTOR_KEY,
+                        create::DIALOG_KEY,
+                        popovers::POPOVER_KEY,
+                    ]
+                    .iter()
+                    .any(|part| key.starts_with(part))
+                }) && !faded
+                    && !keys
+                        .iter()
+                        .any(|key| key.ends_with("-body") || key == reader::BODY_KEY);
+                if !ours {
+                    continue;
+                }
+                let ground = over
+                    .iter()
+                    .rev()
+                    .fold([1.0; 3], |under, fill| laid(*fill, under));
+                let (a, b) = (luminance(laid(ink, ground)), luminance(ground));
+                let ratio = (a.max(b) + 0.05) / (a.min(b) + 0.05);
+                if ratio < 4.5 {
+                    low.push(format!(
+                        "{form:?} {scene}: {:?} {ratio:.2} in {:?}",
+                        element.text,
+                        keys.first()
+                    ));
+                }
+            }
+        }
+    }
+    low.sort();
+    low.dedup();
+    assert!(low.is_empty(), "{low:#?}");
+}
+
+#[test]
+fn every_control_has_a_name_and_no_two_of_a_scene_share_one() {
+    for scene in SCENES {
+        let mut rt = Opening::new().open().rt;
+        pose(&mut rt, scene);
+        rt.frame(0.5);
+        let mut names = std::collections::BTreeMap::<String, Vec<String>>::new();
+        let tree = rt.accessibility_json();
+        let mut nodes = vec![&tree];
+        while let Some(node) = nodes.pop() {
+            nodes.extend(node["children"].as_array().into_iter().flatten());
+            let key = node["key"].as_str().unwrap_or_default();
+            let acts = node["actions"]
+                .as_array()
+                .is_some_and(|actions| actions.iter().any(|action| action == "click"));
+            if !acts || !(key.starts_with("issue") || key.starts_with("band-issues")) {
+                continue;
+            }
+            let name = node["name"].as_str().unwrap_or_default().trim();
+            assert!(!name.is_empty(), "{scene}: {key} has no name: {node}");
+            names
+                .entry(name.to_owned())
+                .or_default()
+                .push(key.to_owned());
+        }
+        assert!(names.len() > 5, "{scene}: {names:?}");
+        let shared = names
+            .into_iter()
+            .filter(|(name, keys)| keys.len() > 1 && name != "Add a reaction")
+            .collect::<Vec<_>>();
+        assert!(shared.is_empty(), "{scene}: {shared:?}");
+    }
+}

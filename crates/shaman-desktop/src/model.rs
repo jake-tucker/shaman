@@ -173,6 +173,7 @@ impl Window {
         if self.metrics.is_open() {
             asks.extend(self.ask_metrics_reads(true));
         }
+        self.reread_issues();
         self.collect_visible_picture_asks(&mut asks);
         self.reply(asks);
     }
@@ -229,6 +230,7 @@ impl Window {
         asks.extend(self.update_asks());
         asks.extend(self.wsl_asks());
         asks.extend(self.forge_asks());
+        asks.extend(self.issues_asks());
         let reply = Reply::asking(self.whereabouts(), asks).wanting(self.wants());
         if let Some(replier) = self.replier.as_mut() {
             replier.send(reply);
@@ -268,6 +270,7 @@ impl Window {
         asks.extend(self.update_asks());
         asks.extend(self.wsl_asks());
         asks.extend(self.forge_asks());
+        asks.extend(self.issues_asks());
         self.speak_announcements(tx);
         let reply = Reply::answering(ticket, self.whereabouts(), asks).wanting(self.wants());
         if let Some(replier) = self.replier.as_mut() {
@@ -560,9 +563,9 @@ impl Window {
                 return Vec::new();
             }
             // The shared Issues state takes what its Servers answer; the
-            // desktop app has yet to draw it, so it asks for nothing.
+            // browser draws it.
             RuntimeEvent::Issues(answer) => {
-                self.model.issues_mut().take_answer(*answer);
+                self.take_issues_answer(*answer, tx);
                 return Vec::new();
             }
             RuntimeEvent::InsightsRead { request_id, result } => {
@@ -979,6 +982,7 @@ impl Window {
             && !self.restart_dialog_open()
             && !self.settings.is_open()
             && !self.metrics.is_open()
+            && !self.issues_open()
             && !self.model.wsl().is_open()
         {
             self.composer.focused = true;
@@ -1313,6 +1317,7 @@ impl Window {
         };
         self.withdrawn_on_focus = None;
         self.close_metrics_quietly();
+        self.close_issues_quietly();
         self.leave_aside();
         self.model.close_subagent_picker();
         if self.model.open().settled_route() == Some(&session) {
@@ -1404,6 +1409,7 @@ impl Window {
     pub(crate) fn leave_session(&mut self) {
         self.withdrawn_on_focus = None;
         self.close_metrics_quietly();
+        self.close_issues_quietly();
         self.leave_aside();
         self.model.close_subagent_picker();
         self.dialogs.context.close();
