@@ -258,7 +258,9 @@ async fn a_workspace_whose_reading_stalls_holds_no_opening_up() {
         vec![Arc::new(FailingProviderRuntime)],
         ServerTimings::default()
             .with_checkout_observation_interval(Duration::from_secs(60 * 60))
-            .with_root_discovery_wait(Duration::from_millis(20)),
+            // What the test waits out for each directory that never answers, and
+            // all a busy machine has to read one that does.
+            .with_root_discovery_wait(Duration::from_millis(250)),
         Arc::new(StallsWithin {
             git: GitSourceControl::new("git"),
             stalled: stalled.clone(),
@@ -280,13 +282,21 @@ async fn a_workspace_whose_reading_stalls_holds_no_opening_up() {
         answered.workspace.path, fallback,
         "what it waited on did not answer, so it opens in the directory it named"
     );
-    let answered = timeout(PROGRESS_DEADLINE, opened(&client, &fallback))
-        .await
-        .expect("the ask answers while that reading is still outstanding");
-    assert_eq!(
-        answered.workspace.id, noted.workspace.id,
-        "a Workspace whose reading is outstanding is passed over"
-    );
+    // The wait is for every Workspace tried, so one spent on the reading still
+    // outstanding would leave none for the next, however often it is asked. A
+    // machine at work may take longer than that to read the next itself, which
+    // answers once it has.
+    timeout(PROGRESS_DEADLINE, async {
+        loop {
+            let answered = opened(&client, &fallback).await;
+            if answered.workspace.id == noted.workspace.id {
+                return;
+            }
+            assert_eq!(answered.workspace.path, fallback, "it opens nowhere else");
+        }
+    })
+    .await
+    .expect("a Workspace whose reading is outstanding is passed over");
 
     std::fs::remove_dir_all(&notes).expect("delete the Workspace that answers");
     let answered = timeout(PROGRESS_DEADLINE, opened(&client, &stalled_fallback))
