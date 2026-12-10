@@ -698,26 +698,26 @@ impl IssuesBrowser {
     }
 
     /// Says `why` what the ask numbered `id` asked was not done, its sheet
-    /// closed since: what was typed in it is opened again where the reader is
-    /// still there to see it, and otherwise when they next come to write the
-    /// same.
+    /// closed since. What was typed in it is kept for when the reader next
+    /// comes to write the same, rather than opened over whatever now has
+    /// their keys.
     pub(super) fn give_back(&mut self, id: u64, why: String, role: StatusRole) {
         let Some(mut sheet) = self.sent.remove(&id) else {
             self.say(why, role);
             return;
         };
-        sheet.fail(why.clone());
-        let here = match sheet.at() {
-            Some(at) => self.selected().as_ref() == Some(at),
-            None => true,
+        let again = match &sheet {
+            IssuesSheet::Comment(_) => "comment on it again",
+            IssuesSheet::Edit(_) => "edit it again",
+            _ => "begin a new issue",
         };
-        if self.open && self.sheet.is_none() && here {
-            self.sheet = Some(sheet);
-            return;
-        }
+        sheet.fail(why.clone());
         self.given_back.retain(|held| !held.is_for_the_same(&sheet));
         self.given_back.push(sheet);
-        self.say(format!("{why}. What you wrote is kept"), role);
+        self.say(
+            format!("{why}. What you wrote is kept — {again} to go on with it"),
+            role,
+        );
     }
 
     /// The page the selected issue has on its tracker.

@@ -220,7 +220,10 @@ impl IssuesBrowser {
             // only once it is known to understand it.
             if wanted.filter.mentions.is_some() {
                 if matches!(server.speaks, Speaks::Asking(_)) {
-                    server.listing = Listing::default();
+                    // What already answers it shows meanwhile.
+                    if server.listing.answers.as_ref() != Some(&wanted) {
+                        server.listing = Listing::default();
+                    }
                     continue;
                 }
                 if server.is_behind() {
@@ -286,14 +289,42 @@ impl IssuesBrowser {
     /// What `origin` cannot do of the filter shown for being older than this
     /// machine, and which side updating puts it right.
     fn behind_guidance(&self, origin: &Outlook, server: &ServerIssues) -> Option<Guidance> {
-        let remote = origin.remote_name().filter(|_| server.is_behind())?;
+        let remote = plain::one_line(origin.remote_name()?);
         let wire = &self.filter.wire;
+        let warning = |message, presentation| Guidance {
+            message,
+            role: StatusRole::Warning,
+            presentation,
+            action: None,
+            alternative: None,
+            resumes_at: None,
+            cached_cue: None,
+        };
+        let newest_first = wire.sort == IssueListSort::Created;
+        // One that could not be asked what it speaks, and listed all the
+        // same, may have passed the filter over.
+        if matches!(server.speaks, Speaks::Unknown)
+            && (wire.mentions.is_some() || newest_first)
+            && server.listing.answers.is_some()
+            && server.listing.failure.is_none()
+        {
+            return Some(warning(
+                format!(
+                    "Couldn't check that {remote} understands this filter, so what it lists may \
+                     not match — refresh to check again"
+                ),
+                GuidancePresentation::Strip,
+            ));
+        }
+        if !server.is_behind() {
+            return None;
+        }
         let (what, presentation) = if wire.mentions.is_some() {
             (
                 "can't tell which issues mention you, so none of its are shown",
                 GuidancePresentation::Blocking,
             )
-        } else if wire.sort == IssueListSort::Created {
+        } else if newest_first {
             (
                 "reads its recently updated issues first, so its newest may be missing",
                 GuidancePresentation::Strip,
@@ -301,16 +332,10 @@ impl IssuesBrowser {
         } else {
             return None;
         };
-        let remote = plain::one_line(remote);
-        Some(Guidance {
-            message: format!("{remote} {what} — update Shaman on {remote}"),
-            role: StatusRole::Warning,
+        Some(warning(
+            format!("{remote} {what} — update Shaman on {remote}"),
             presentation,
-            action: None,
-            alternative: None,
-            resumes_at: None,
-            cached_cue: None,
-        })
+        ))
     }
 
     /// Whether more issues may be read past those shown.

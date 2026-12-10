@@ -1012,16 +1012,7 @@ impl IssuesBrowser {
         let text = if field.is_multiline() {
             plain::prose(&text)
         } else {
-            text.chars()
-                .map(|character| {
-                    if character.is_whitespace() {
-                        ' '
-                    } else {
-                        character
-                    }
-                })
-                .filter(|character| !character.is_control())
-                .collect()
+            plain::drawn(&text).into_owned()
         };
         if field == TextField::Search {
             self.set_search(text);

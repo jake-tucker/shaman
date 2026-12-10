@@ -370,3 +370,72 @@ async fn a_peer_reads_writes_and_links_issues_and_shares_saved_views() {
     peer.shutdown().await;
     serving.shutdown().await;
 }
+
+#[tokio::test]
+async fn only_its_own_client_is_told_of_a_repository_no_session_has_worked_in() {
+    let fake = FakeGithub::start(Flavor::DotCom).await;
+    answer_as_github(&fake);
+    let mut serving = HostedServer::start(
+        "issues-opened-serving",
+        timings(access(&fake, &[("GH_TOKEN", SERVING_TOKEN)])),
+    )
+    .await;
+    let [opened, looked_at] = ["widgets", "gears"].map(|name| {
+        let directory = serving.workspace().join(name);
+        let origin = format!("git@github.com:acme/{name}.git");
+        repository(&directory, "unused", &[("origin", &origin)]);
+        directory
+    });
+    serving.serve().await;
+    let nowhere = FakeGithub::unserved(Flavor::DotCom, "http://127.0.0.1:9");
+    let peer = HostedServer::start("issues-opened-peer", timings(access(&nowhere, &[]))).await;
+    peer.pair_with(&serving, REMOTE).await;
+    let ask = Asking(&peer);
+
+    let _: Value = ask
+        .post("/v1/workspaces/resolve", json!({ "path": looked_at }))
+        .await;
+    let resolved = serving
+        .ask(
+            Method::POST,
+            "/v1/workspaces/resolve",
+            Some(&json!({ "path": opened })),
+        )
+        .await;
+    assert_eq!(resolved.status(), StatusCode::OK);
+
+    let own: IssueScopes = serving
+        .ask(Method::GET, ISSUE_SCOPES_PATH, None)
+        .await
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(
+        own.scopes
+            .iter()
+            .map(|entry| &entry.scope)
+            .collect::<Vec<_>>(),
+        [&scope("acme/widgets")],
+        "what its own Client opened, and not what a Peer had read"
+    );
+    let theirs: IssueScopes = ask.answered(Method::GET, ISSUE_SCOPES_PATH, None).await;
+    assert!(theirs.scopes.is_empty(), "{theirs:?}");
+    let listing: IssueListing = ask.post(ISSUE_LIST_PATH, json!({})).await;
+    assert!(listing.entries.is_empty(), "{listing:?}");
+    let (status, refusal) = ask
+        .refused(
+            Method::POST,
+            ISSUE_COMMENTS_PATH,
+            json!({ "issue": issue("acme/widgets", 7), "body": "Hello" }),
+        )
+        .await;
+    assert_eq!(status, StatusCode::FORBIDDEN);
+    assert_eq!(
+        refusal.issue.as_deref(),
+        Some(&IssueErrorKind::ReadOnly),
+        "{refusal:?}"
+    );
+
+    peer.shutdown().await;
+    serving.shutdown().await;
+}

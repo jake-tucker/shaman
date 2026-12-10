@@ -1118,6 +1118,38 @@ fn a_picture_is_a_link_opened_by_a_press_or_a_key() {
 }
 
 #[test]
+fn a_link_is_pressed_where_it_is_drawn_whatever_is_cleaned_before_it() {
+    let mut whole = detail(summary("acme/widgets", "12", "The menu wobbles", 5));
+    whole.body = "日\u{3000}本\u{115F}語\u{3000}\u{200B}[zebra](https://a.test/p) after".to_owned();
+    let mut desk = Desk::reading(whole);
+    let buffer = rendered_application_buffer(&desk.app, WIDE.0, WIDE.1);
+    let (_, row) = text_position(&buffer, "zebra");
+    // By its cells, since what is before it is drawn two to a character.
+    let column = (0..WIDE.0 - 5)
+        .find(|column| {
+            "zebra"
+                .chars()
+                .zip(*column..)
+                .all(|(letter, at)| buffer[(at, row)].symbol() == letter.to_string())
+        })
+        .unwrap();
+    let open = ApplicationTransition::OpenHyperlink("https://a.test/p".to_owned());
+    for (at, opens) in [
+        (column - 1, false),
+        (column, true),
+        (column + 4, true),
+        (column + 5, false),
+    ] {
+        desk.frame(WIDE);
+        assert_eq!(
+            left_click_at(&mut desk.app, (at, row)) == open,
+            opens,
+            "column {at}, of a link at {column}"
+        );
+    }
+}
+
+#[test]
 fn nothing_an_issue_says_reaches_the_terminal_as_a_control() {
     let mut whole = detail(summary(
         "acme/widgets",

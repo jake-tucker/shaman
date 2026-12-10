@@ -8,7 +8,7 @@
 //! tracker keeps — labels, logins, states, scopes — are made plain here, where
 //! they are shown.
 
-use std::{collections::HashMap, rc::Rc};
+use std::{borrow::Cow, collections::HashMap, rc::Rc};
 
 use ratatui::{
     Frame,
@@ -23,8 +23,8 @@ use shaman_client_model::{
         ChoicesSheet, CreateField, CreateSheet, CreateStep, InboxStanding, InspectorItem,
         IssueChange, IssueReading, IssueStanding, IssuesBrowser, IssuesFocus, IssuesSheet,
         LINK_TO_SESSION, PickerKind, READING, READING_ISSUE, START_A_SESSION, TemplateRow,
-        TextField, ThreadItem, event_words, guidance_words, plain::drawn, plain::web_url,
-        reaction_glyph, tracker_name,
+        TextField, ThreadItem, event_words, guidance_words, plain::drawn, plain::drawn_lines,
+        plain::web_url, reaction_glyph, tracker_name,
     },
     sidebar::words::compact_age,
 };
@@ -80,7 +80,15 @@ impl RenderedBodies {
         let (read, lines) = self
             .bodies
             .entry((width, body.to_owned()))
-            .or_insert_with(|| (true, Rc::new(markdown::render_issue(body, theme, width))));
+            .or_insert_with(|| {
+                let mut lines = markdown::render_issue(body, theme, width);
+                for span in lines.iter_mut().flat_map(|line| &mut line.spans) {
+                    if let Cow::Owned(content) = drawn(&span.content) {
+                        span.content = content;
+                    }
+                }
+                (true, Rc::new(lines))
+            });
         *read = true;
         Rc::clone(lines)
     }
@@ -102,9 +110,9 @@ struct Row {
 }
 
 impl Row {
-    fn styled(text: impl Into<String>, style: Style) -> Self {
+    fn styled(text: impl AsRef<str>, style: Style) -> Self {
         Self {
-            line: Line::styled(text.into(), style),
+            line: Line::styled(drawn(text.as_ref()).into_owned(), style),
             ..Self::default()
         }
     }
@@ -123,9 +131,9 @@ struct Chip {
     target: Option<IssuesTarget>,
 }
 
-fn chip(text: impl Into<String>, style: Style) -> Chip {
+fn chip(text: impl AsRef<str>, style: Style) -> Chip {
     Chip {
-        text: text.into(),
+        text: drawn(text.as_ref()).into_owned(),
         style,
         target: None,
     }
@@ -168,7 +176,7 @@ fn chip_rows(chips: Vec<Chip>, between: &str, style: Style, width: usize) -> Vec
 /// named.
 fn wrapped(text: &str, style: Style, width: usize, target: Option<&IssuesTarget>) -> Vec<Row> {
     let width = u16::try_from(width).unwrap_or(u16::MAX);
-    WrappedText::new(text, "", width)
+    WrappedText::new(&drawn_lines(text), "", width)
         .lines(style)
         .map(|line| Row {
             line,
@@ -208,11 +216,12 @@ fn prose(lines: &[StyledLine], lead: &str, lead_style: Style, width: usize) -> V
 
 /// `line` with every character that acts on a terminal, reorders the text
 /// around it or draws nothing taken out: what each row passes through on its
-/// way to a cell, whoever wrote what is in it.
+/// way to a cell, whoever wrote what is in it. What is laid out to columns
+/// was cleaned before it was, so this moves none of it.
 fn cleaned(line: &Line<'static>) -> Line<'static> {
     let mut cleaned = line.clone();
     for span in &mut cleaned.spans {
-        if let std::borrow::Cow::Owned(content) = drawn(&span.content) {
+        if let Cow::Owned(content) = drawn(&span.content) {
             span.content = content.into();
         }
     }
@@ -592,7 +601,7 @@ fn render_rows(
     let first = first_shown(state.issues.first_row.get(), selected, rows.len(), room);
     state.issues.first_row.set(first);
     let held = state.issues.focus(browser) == IssuesFocus::Inbox;
-    let mut drawn = Vec::new();
+    let mut lines = Vec::new();
     for row in rows.iter().skip(first).take(room.max(1)) {
         let summary = &row.summary;
         let style = if row.selected {
@@ -616,7 +625,7 @@ fn render_rows(
         // Workspace's name leaves them.
         let mut marks = String::new();
         if let Some(remote) = row.at.origin.remote_name() {
-            marks.push_str(&format!(" [{}]", remote));
+            marks.push_str(&format!(" [{}]", drawn(remote)));
         }
         if !summary.writable {
             marks.push_str(" read-only");
@@ -626,21 +635,21 @@ fn render_rows(
         spans.push(Span::styled(
             format!(
                 " {}",
-                truncate_to_width(&row.place, width.saturating_sub(taken))
+                truncate_to_width(&drawn(&row.place), width.saturating_sub(taken))
             ),
             theme.text.subdued,
         ));
         spans.push(Span::styled(marks, theme.accent.primary));
         spans.push(Span::styled(aged, theme.text.subdued));
         let target = IssuesTarget::Issue(row.at.clone());
-        drawn.push(
+        lines.push(
             Row {
                 line: Line::from(spans),
                 ..Row::default()
             }
             .acting(target.clone()),
         );
-        drawn.push(
+        lines.push(
             Row::styled(
                 format!(
                     "   {}",
@@ -651,8 +660,8 @@ fn render_rows(
             .acting(target),
         );
     }
-    drawn.extend(foot);
-    draw(frame, state, area, &drawn);
+    lines.extend(foot);
+    draw(frame, state, area, &lines);
 }
 
 fn render_main(
