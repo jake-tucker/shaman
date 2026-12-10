@@ -10,8 +10,7 @@ use shaman_protocol::{
 
 use super::{
     ChoicesSheet, IssueAt, IssueFailure, IssuesBrowser, IssuesFocus, IssuesOutcome, IssuesRequest,
-    IssuesResponse, IssuesSheet, Pending, PickerKind, TextField, canonical_scope, expect, plain,
-    sheets,
+    IssuesResponse, IssuesSheet, Pending, PickerKind, TextField, canonical_scope, plain, sheets,
 };
 use crate::{checkouts_and_paths::workspace_name, status::StatusRole};
 
@@ -201,7 +200,11 @@ impl IssuesBrowser {
     /// the first that takes any; `active` being the top-level Session open
     /// behind the browser.
     pub fn open_create(&mut self, active: Option<ActiveSession>) {
+        self.opening = None;
         self.notice = None;
+        if self.open_given_back(|sheet| matches!(sheet, IssuesSheet::Create(_))) {
+            return;
+        }
         self.sheet = Some(IssuesSheet::Create(Box::new(CreateSheet {
             step: CreateStep::Template,
             target: None,
@@ -282,10 +285,7 @@ impl IssuesBrowser {
             return;
         }
         sheet.reading = None;
-        match expect(result, |response| match response {
-            IssuesResponse::Templates(templates) => Some(templates),
-            _ => None,
-        }) {
+        match answered!(result, Templates) {
             Ok(templates) => {
                 if let Some(target) = &mut sheet.target {
                     target.enabled = templates.issues_enabled;
@@ -498,11 +498,9 @@ impl IssuesBrowser {
         result: Result<IssuesResponse, IssueFailure>,
     ) {
         let awaited = self.sheet.as_ref().is_some_and(|sheet| sheet.awaits(id));
-        match expect(result, |response| match response {
-            IssuesResponse::Detail(detail) => Some(detail),
-            _ => None,
-        }) {
+        match answered!(result, Detail) {
             Ok(detail) => {
+                self.sent.remove(&id);
                 let at = IssueAt::new(target.origin.clone(), &detail.summary.issue);
                 self.take_changed(&at, *detail, true);
                 self.list_filed(&at);
@@ -524,7 +522,7 @@ impl IssuesBrowser {
                 let why = format!("Couldn't file the issue: {}", guidance.message);
                 match &mut self.sheet {
                     Some(sheet) if awaited => sheet.fail(why),
-                    _ => self.say(why, guidance.role),
+                    _ => self.give_back(id, why, guidance.role),
                 }
             }
         }
@@ -539,7 +537,7 @@ impl IssuesBrowser {
         if sheet.picking.take().is_some() {
             return;
         }
-        if sheet.step == CreateStep::Template || sheet.filing.is_some() {
+        if sheet.step == CreateStep::Template {
             self.sheet = None;
             return;
         }

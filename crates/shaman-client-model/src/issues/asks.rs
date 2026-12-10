@@ -34,6 +34,10 @@ pub enum IssuesRequest {
     Scopes,
     /// `GET /v1/workspaces`, which names the Workspaces the scopes are of.
     Workspaces,
+    /// `POST /v1/pairing/remotes/{name}/health` of this machine's Server:
+    /// which protocol the Remote asked speaks, by which what it would not
+    /// understand is known before it is asked.
+    Speaks,
     /// `GET /v1/sessions`, whose top-level Sessions an issue may be linked
     /// to.
     Sessions,
@@ -89,6 +93,8 @@ pub enum IssuesRequest {
 pub enum IssuesResponse {
     Scopes(IssueScopes),
     Workspaces(Vec<Workspace>),
+    /// The protocol the Remote speaks, where it answered.
+    Speaks(Option<u32>),
     /// The Sessions that could be read, top-level and Subagents' alike.
     Sessions(Vec<SessionSummary>),
     List(IssueListing),
@@ -189,12 +195,17 @@ pub(super) fn context<'a>(
     }
 }
 
-/// `guidance` as one line of words: its sentence, the act fixing it and what
-/// else does, and that what is shown is what was last read.
-pub fn guidance_words(guidance: &Guidance) -> String {
+/// `guidance` as one line of words: its sentence, the act fixing it behind
+/// the `key` that carries it out and what else does, and that what is shown
+/// is what was last read.
+pub fn guidance_words(guidance: &Guidance, key: &str) -> String {
     let mut words = guidance.message.clone();
     if let Some(action) = guidance.action {
         words.push_str(" · ");
+        if !key.is_empty() {
+            words.push_str(key);
+            words.push(' ');
+        }
         words.push_str(GuidanceAction::label(action));
     }
     if let Some(alternative) = &guidance.alternative {

@@ -5,19 +5,18 @@
 use std::collections::{BTreeMap, HashMap};
 
 use shaman_protocol::{
-    IssueDetail, IssueErrorKind, IssueListError, IssueListRequest, IssueListSort, IssueListState,
-    IssueRef, IssueScopes, IssueStateCategory, IssueSummary, Outlook, ResolvedIssueUrl,
-    SessionTimestamp, Workspace, WorkspaceId,
+    ISSUE_MENTIONS_AND_SORT_SINCE, IssueDetail, IssueErrorKind, IssueListError, IssueListRequest,
+    IssueListSort, IssueListState, IssueRef, IssueScopes, IssueStateCategory, IssueSummary,
+    Outlook, ResolvedIssueUrl, SessionTimestamp, Workspace, WorkspaceId,
 };
 
 use super::{
     Changed, InboxFilter, IssueAt, IssueFailure, IssuesBrowser, IssuesFocus, IssuesRequest,
-    IssuesResponse, OriginScope, Pending, RESUME_EVERY_MS, asks, canonical, canonical_scope,
-    expect, plain,
+    IssuesResponse, OriginScope, Pending, RESUME_EVERY_MS, asks, canonical, canonical_scope, plain,
 };
 use crate::{
     checkouts_and_paths::workspace_name,
-    forge_guidance::{ErrorGuidance, Guidance},
+    forge_guidance::{ErrorGuidance, Guidance, GuidancePresentation},
     status::StatusRole,
 };
 
@@ -26,10 +25,28 @@ use crate::{
 pub(super) struct ServerIssues {
     pub(super) scopes: Option<IssueScopes>,
     pub(super) workspaces: Vec<Workspace>,
+    /// The Workspace the Client stands in here, listed or not.
+    pub(super) stood_in: Option<Workspace>,
+    /// Which protocol a Remote speaks: this machine's Server's own is this
+    /// Client's, and never asked.
+    speaks: Speaks,
     listing: Listing,
     /// When a listing a rate limit held back was last read again of the
     /// browser's own accord.
     resumed: u64,
+}
+
+/// Which protocol a Server speaks, as far as is known.
+#[derive(Clone, Debug, Default)]
+enum Speaks {
+    /// Nothing was asked: it is this machine's own.
+    #[default]
+    AsThisClientDoes,
+    Asking(u64),
+    Known(u32),
+    /// It could not be asked, which the listing finds out and says for
+    /// itself.
+    Unknown,
 }
 
 #[derive(Clone, Debug, Default)]
@@ -86,7 +103,21 @@ impl ServerIssues {
     }
 
     pub(super) fn workspace(&self, id: &WorkspaceId) -> Option<&Workspace> {
-        self.workspaces.iter().find(|workspace| workspace.id == *id)
+        self.workspaces
+            .iter()
+            .chain(&self.stood_in)
+            .find(|workspace| workspace.id == *id)
+    }
+
+    pub(super) fn ask_what_it_speaks(&mut self, id: u64) {
+        self.speaks = Speaks::Asking(id);
+    }
+
+    /// Whether it speaks a protocol older than the one whose listings find
+    /// who is mentioned and read the newest first, which it would leave out
+    /// and say nothing of.
+    const fn is_behind(&self) -> bool {
+        matches!(self.speaks, Speaks::Known(speaks) if speaks < ISSUE_MENTIONS_AND_SORT_SINCE)
     }
 
     /// When the rate limit holding the listing back runs out, where one is.
@@ -158,6 +189,7 @@ impl IssuesBrowser {
     }
 
     pub fn set_origin_scope(&mut self, scope: OriginScope) {
+        self.opening = None;
         if self.scope != scope {
             self.scope = scope;
             self.selected = None;
@@ -166,6 +198,7 @@ impl IssuesBrowser {
     }
 
     pub(super) fn set_filter(&mut self, filter: InboxFilter) {
+        self.opening = None;
         if self.filter != filter {
             self.filter = filter;
             self.selected = None;
@@ -181,6 +214,23 @@ impl IssuesBrowser {
             let server = self.servers.entry(origin.clone()).or_default();
             if server.listing.request.as_ref() == Some(&wanted) {
                 continue;
+            }
+            // One that would pass the filter over in silence, and list
+            // everyone's issues as though they were the viewer's, is asked
+            // only once it is known to understand it.
+            if wanted.filter.mentions.is_some() {
+                if matches!(server.speaks, Speaks::Asking(_)) {
+                    server.listing = Listing::default();
+                    continue;
+                }
+                if server.is_behind() {
+                    server.listing = Listing {
+                        answers: Some(wanted.clone()),
+                        request: Some(wanted),
+                        ..Listing::default()
+                    };
+                    continue;
+                }
             }
             let id = self.ask(
                 &origin,
@@ -208,7 +258,59 @@ impl IssuesBrowser {
         self.in_scope()
             .iter()
             .filter_map(|origin| self.servers.get(origin))
-            .any(|server| server.listing.reading.is_some())
+            .any(|server| {
+                server.listing.reading.is_some()
+                    || server.listing.request.is_none()
+                        && matches!(server.speaks, Speaks::Asking(_))
+            })
+    }
+
+    pub(super) fn take_what_it_speaks(
+        &mut self,
+        id: u64,
+        origin: &Outlook,
+        result: Result<IssuesResponse, IssueFailure>,
+    ) {
+        if let Some(server) = self
+            .servers
+            .get_mut(origin)
+            .filter(|server| matches!(server.speaks, Speaks::Asking(asking) if asking == id))
+        {
+            server.speaks = match answered!(result, Speaks) {
+                Ok(Some(speaks)) => Speaks::Known(speaks),
+                Ok(None) | Err(_) => Speaks::Unknown,
+            };
+        }
+    }
+
+    /// What `origin` cannot do of the filter shown for being older than this
+    /// machine, and which side updating puts it right.
+    fn behind_guidance(&self, origin: &Outlook, server: &ServerIssues) -> Option<Guidance> {
+        let remote = origin.remote_name().filter(|_| server.is_behind())?;
+        let wire = &self.filter.wire;
+        let (what, presentation) = if wire.mentions.is_some() {
+            (
+                "can't tell which issues mention you, so none of its are shown",
+                GuidancePresentation::Blocking,
+            )
+        } else if wire.sort == IssueListSort::Created {
+            (
+                "reads its recently updated issues first, so its newest may be missing",
+                GuidancePresentation::Strip,
+            )
+        } else {
+            return None;
+        };
+        let remote = plain::one_line(remote);
+        Some(Guidance {
+            message: format!("{remote} {what} — update Shaman on {remote}"),
+            role: StatusRole::Warning,
+            presentation,
+            action: None,
+            alternative: None,
+            resumes_at: None,
+            cached_cue: None,
+        })
     }
 
     /// Whether more issues may be read past those shown.
@@ -367,10 +469,7 @@ impl IssuesBrowser {
         origin: &Outlook,
         result: Result<IssuesResponse, IssueFailure>,
     ) {
-        let result = expect(result, |response| match response {
-            IssuesResponse::List(listing) => Some(listing),
-            _ => None,
-        });
+        let result = answered!(result, List);
         if self
             .servers
             .get(origin)
@@ -379,6 +478,7 @@ impl IssuesBrowser {
             return;
         }
         let result = result.map(|mut read| {
+            read.errors.iter_mut().for_each(plain::list_error);
             read.entries = self.as_changed(id, origin, read.entries);
             let mut filed = self.filed(origin, &read.entries);
             filed.append(&mut read.entries);
@@ -412,10 +512,7 @@ impl IssuesBrowser {
         origin: &Outlook,
         result: Result<IssuesResponse, IssueFailure>,
     ) {
-        let result = expect(result, |response| match response {
-            IssuesResponse::List(listing) => Some(listing),
-            _ => None,
-        });
+        let result = answered!(result, List);
         if self
             .servers
             .get(origin)
@@ -424,6 +521,7 @@ impl IssuesBrowser {
             return;
         }
         let result = result.map(|mut read| {
+            read.errors.iter_mut().for_each(plain::list_error);
             read.entries = self.as_changed(id, origin, read.entries);
             read
         });
@@ -590,7 +688,7 @@ impl IssuesBrowser {
                 .is_some_and(|scopes| scopes.scopes.is_empty())
         });
         InboxStanding::Empty(if scopeless {
-            "None of your workspaces has a repository on GitHub"
+            "None of your workspaces has a repository whose issues can be read here"
         } else {
             "No issues match"
         })
@@ -633,7 +731,8 @@ impl IssuesBrowser {
                 .iter()
                 .chain(&listing.more_failure)
                 .map(|failure| failure.guidance(&origin, None, now, cached));
-            for guidance in errors.chain(failure) {
+            let behind = self.behind_guidance(&origin, server);
+            for guidance in behind.into_iter().chain(errors).chain(failure) {
                 if !banners
                     .iter()
                     .any(|banner| banner.guidance.message == guidance.message)
@@ -704,6 +803,7 @@ impl IssuesBrowser {
 
     /// Selects `at`, where it is listed.
     pub fn select(&mut self, at: &IssueAt) {
+        self.opening = None;
         if self.selected.as_ref() != Some(at)
             && self.merged().iter().any(|(listed, _)| listed == at)
         {
@@ -753,11 +853,12 @@ impl IssuesBrowser {
         let typed = typed.trim().to_owned();
         if let Some(url) = plain::web_url(&typed) {
             let origin = self.server_recognising(url);
-            self.ask(
+            let id = self.ask(
                 &origin,
                 Pending::Url(origin.clone()),
                 IssuesRequest::ResolveUrl(url.to_owned()),
             );
+            self.opening = Some(id);
             self.say("Opening the issue…", StatusRole::Info);
             return;
         }
@@ -810,18 +911,11 @@ impl IssuesBrowser {
         origin: Outlook,
         result: Result<IssuesResponse, IssueFailure>,
     ) {
-        // An address typed since says where the reader now wants to be.
-        if self
-            .pending
-            .iter()
-            .any(|(later, pending)| *later > id && matches!(pending, Pending::Url(_)))
-        {
+        // A reader who has turned to anything else since is left there.
+        if self.opening.take_if(|opening| *opening == id).is_none() || self.sheet.is_some() {
             return;
         }
-        let resolved = expect(result, |response| match response {
-            IssuesResponse::ResolvedUrl(resolved) => Some(resolved),
-            _ => None,
-        });
+        let resolved = answered!(result, ResolvedUrl);
         match resolved {
             Ok(ResolvedIssueUrl { issue, .. }) => {
                 let at = IssueAt::new(origin, &issue);

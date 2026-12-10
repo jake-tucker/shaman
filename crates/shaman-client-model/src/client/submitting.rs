@@ -269,6 +269,7 @@ impl ClientModel {
         self.keys.close();
         self.clear_composer_line();
         let chosen_posture = self.landing_approval_posture();
+        self.landing.sent_issues_with(prompt.id, None);
         self.submissions.claim(
             prompt.clone(),
             landing.new_worktree.is_some(),
@@ -307,6 +308,8 @@ impl ClientModel {
                 .prompt()
                 .clone()
         };
+        let refused = self.provisional().map(|claim| claim.prompt().id);
+        self.landing.sent_issues_with(prompt.id, refused);
         self.submissions.reclaim(prompt.clone());
         self.renew_transcript();
         self.clear_composer_line();
@@ -818,12 +821,10 @@ impl ClientModel {
             return CreationTaken::AnswersAnotherClaim;
         }
         let released = self.release_claim();
-        self.landing.set_new_worktree(None);
+        self.landing.spend_beginning(snapshot);
         // The Landing's one-Session posture override is spent only now that the
         // Server has answered with the Session.
         self.landing.clear_approval_posture(&self.outlook);
-        // As are the issues it was begun from, which the Session now holds.
-        self.landing.detach_issues();
         // Without a claim, the only creation this client could have walked away
         // from is the submission still waiting on an answer. A Session arriving
         // for anything else — a client that never drew a claim for it — is

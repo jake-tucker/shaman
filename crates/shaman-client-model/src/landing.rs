@@ -27,8 +27,8 @@ use std::{
 use shaman_protocol::{
     AfterWorktreeCreation, ApprovalPosture, CheckoutAssociation, CheckoutSummary,
     ExecutionDirectory, ExecutionDirectoryStatus, IssueLinkRequest, Outlook,
-    PrepareCheckoutRequest, PrepareCheckoutResult, ResolveWorkspaceRequest, ResolvedWorkspace,
-    Workspace, WorkspaceId,
+    PrepareCheckoutRequest, PrepareCheckoutResult, PromptId, ResolveWorkspaceRequest,
+    ResolvedWorkspace, SessionSnapshot, Workspace, WorkspaceId,
 };
 
 use crate::{
@@ -36,7 +36,7 @@ use crate::{
     client::ClientModel,
     commands::SemanticCommandId,
     entrance::Applied,
-    issues::plain::one_line,
+    issues::plain::one_line_within,
     submission::{LandingPlace, PreparationAttempt, Prepared, ProvisionalSession},
 };
 
@@ -132,7 +132,26 @@ pub struct Landing {
     /// Worktree wherever the Landing comes to stand in a Repository: until
     /// the reader says where it begins.
     worktree_for_issue: bool,
+    /// The Prompt the issues were last sent with: the Session it begins is
+    /// the one that holds them, and any other leaves them attached.
+    issues_sent_with: Option<PromptId>,
 }
+
+/// The issue the next Session begins from, as its reader sees it: every word
+/// the Session is asked where they write none.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct LandingIssue {
+    /// The key its tracker shows it by: `#123`.
+    pub key: String,
+    /// Its title, plain and no longer than [`LANDING_ISSUE_TITLE_CHARS`].
+    pub title: String,
+}
+
+/// The most of an issue's title a Landing shows, and a Session begun from it
+/// with nothing written is asked.
+pub const LANDING_ISSUE_TITLE_CHARS: usize = 100;
+/// The most of its key.
+const LANDING_ISSUE_KEY_CHARS: usize = 40;
 
 impl Landing {
     /// A Landing standing in the directory `path` on the Client's own Server,
@@ -151,6 +170,7 @@ impl Landing {
             approval_postures: HashMap::new(),
             issues: Vec::new(),
             worktree_for_issue: false,
+            issues_sent_with: None,
         }
     }
 
@@ -163,26 +183,62 @@ impl Landing {
     /// other, in a new Worktree where it can.
     pub(crate) fn attach_issue(&mut self, link: IssueLinkRequest) {
         self.issues = vec![link];
+        self.issues_sent_with = None;
         self.worktree_for_issue = true;
+        // A Worktree intended for what was begun before is that one's.
+        self.new_worktree = None;
+    }
+
+    /// Notes that the issues were sent with the Prompt `prompt_id`, in
+    /// `instead` of one it stands in for where it does.
+    pub(crate) fn sent_issues_with(&mut self, prompt_id: PromptId, instead: Option<PromptId>) {
+        if instead.is_none() || self.issues_sent_with == instead {
+            self.issues_sent_with = Some(prompt_id);
+        }
+    }
+
+    /// The Server made the Session `session`: what the Landing was to begin
+    /// it from is spent, the Worktree intent with it, but not an issue
+    /// attached since for the Session after.
+    pub(crate) fn spend_beginning(&mut self, session: &SessionSnapshot) {
+        let attached_since = !self.issues.is_empty()
+            && self
+                .issues_sent_with
+                .is_none_or(|sent| !session.prompts.iter().any(|prompt| prompt.id == sent));
+        if !attached_since {
+            self.set_new_worktree(None);
+            self.detach_issues();
+        }
     }
 
     /// Has the next Session begin from no issue. Where it begins stands.
     pub fn detach_issues(&mut self) {
         self.issues.clear();
+        self.issues_sent_with = None;
         self.worktree_for_issue = false;
     }
 
-    /// What a Session begun from an issue is asked where the reader writes
-    /// nothing: "Work on #123: The menu wobbles".
-    pub fn issue_prompt(&self) -> Option<String> {
+    /// The issue the next Session begins from, as it is to be shown.
+    pub fn issue(&self) -> Option<LandingIssue> {
         let issue = self.issues.first()?;
         let key = issue
             .display_key
             .as_deref()
-            .map(one_line)
+            .map(|key| one_line_within(key, LANDING_ISSUE_KEY_CHARS))
             .filter(|key| !key.is_empty())
-            .unwrap_or_else(|| one_line(&issue.issue.key));
-        let title = issue.title.as_deref().map(one_line).unwrap_or_default();
+            .unwrap_or_else(|| one_line_within(&issue.issue.key, LANDING_ISSUE_KEY_CHARS));
+        let title = one_line_within(
+            issue.title.as_deref().unwrap_or_default(),
+            LANDING_ISSUE_TITLE_CHARS,
+        );
+        Some(LandingIssue { key, title })
+    }
+
+    /// What a Session begun from an issue is asked where the reader writes
+    /// nothing: "Work on #123: The menu wobbles", in the very words
+    /// [`Self::issue`] has it shown by.
+    pub fn issue_prompt(&self) -> Option<String> {
+        let LandingIssue { key, title } = self.issue()?;
         Some(if title.is_empty() {
             format!("Work on {key}")
         } else {

@@ -6,7 +6,7 @@ use shaman_protocol::{IssueSavedView, IssueSavedViewInput, Outlook};
 
 use super::{
     InboxFilter, IssueFailure, IssuesBrowser, IssuesRequest, IssuesResponse, IssuesSheet, Pending,
-    Preset, ViewId, ViewReading, expect, plain,
+    Preset, ViewId, ViewReading, plain,
 };
 use crate::status::StatusRole;
 
@@ -151,10 +151,7 @@ impl IssuesBrowser {
             self.read_views();
             return;
         }
-        match expect(result, |response| match response {
-            IssuesResponse::SavedViews(read) => Some(read),
-            _ => None,
-        }) {
+        match answered!(result, SavedViews) {
             Ok(read) => {
                 self.views.saved = read.views;
                 self.views.failure = None;
@@ -184,6 +181,7 @@ impl IssuesBrowser {
 
     /// Opens the views, focus on the one shown.
     pub fn open_views_sheet(&mut self) {
+        self.opening = None;
         self.notice = None;
         self.sheet = Some(IssuesSheet::Views(ViewsSheet {
             cursor: self

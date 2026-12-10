@@ -16,8 +16,8 @@ use shaman_protocol::{
 
 use super::{
     CreateSheet, InboxFilter, IssueAt, IssueChange, IssueFailure, IssuesBrowser, IssuesOutcome,
-    IssuesRequest, IssuesResponse, LinkSheet, Pending, ViewsSheet, creating::CreateField, expect,
-    plain, reaction_glyph,
+    IssuesRequest, IssuesResponse, LinkSheet, Pending, ViewsSheet, creating::CreateField, plain,
+    reaction_glyph,
 };
 use crate::{
     checkouts_and_paths::workspace_name, forge_guidance::MutationGuard, status::StatusRole,
@@ -65,7 +65,43 @@ impl IssuesSheet {
             Self::Comment(sheet) => Some(&sheet.at.origin),
             Self::Edit(sheet) => Some(&sheet.at.origin),
             Self::Create(sheet) => sheet.target.as_ref().map(|target| &target.origin),
-            Self::Views(_) | Self::Filters(_) | Self::Link(_) => None,
+            Self::Link(sheet) => Some(&sheet.at.origin),
+            Self::Views(_) | Self::Filters(_) => None,
+        }
+    }
+
+    /// The issue it is of, where it is one's.
+    pub(super) fn at(&self) -> Option<&IssueAt> {
+        match self {
+            Self::State(sheet) => Some(&sheet.at),
+            Self::Choices(sheet) => sheet.at.as_ref(),
+            Self::Reactions(sheet) => Some(&sheet.at),
+            Self::Comment(sheet) => Some(&sheet.at),
+            Self::Edit(sheet) => Some(&sheet.at),
+            Self::Link(sheet) => Some(&sheet.at),
+            Self::Create(_) | Self::Views(_) | Self::Filters(_) => None,
+        }
+    }
+
+    /// Whether it holds words typed for what `other` does too.
+    pub(super) fn is_for_the_same(&self, other: &Self) -> bool {
+        match (self, other) {
+            (Self::Comment(_), Self::Comment(_)) | (Self::Edit(_), Self::Edit(_)) => {
+                self.at() == other.at()
+            }
+            (Self::Create(_), Self::Create(_)) => true,
+            _ => false,
+        }
+    }
+
+    /// The ask it waits on, where what is typed in it would be lost were it
+    /// closed and the ask then failed.
+    pub(super) fn sends(&self) -> Option<u64> {
+        match self {
+            Self::Comment(sheet) => sheet.saving,
+            Self::Edit(sheet) => sheet.saving,
+            Self::Create(sheet) => sheet.filing,
+            _ => None,
         }
     }
 
@@ -435,6 +471,7 @@ impl IssuesBrowser {
     /// The change `change` would make to the issue selected, its sheet to
     /// open, or the reason it may not said aloud.
     fn open_to(&mut self, change: &IssueChange) -> Option<IssueAt> {
+        self.opening = None;
         self.notice = None;
         match self.withheld(change) {
             Some(why) => {
@@ -584,10 +621,7 @@ impl IssuesBrowser {
             return;
         };
         sheet.reading = None;
-        match expect(result, |response| match response {
-            IssuesResponse::Candidates(read) => Some(read),
-            _ => None,
-        }) {
+        match answered!(result, Candidates) {
             Ok(IssueCandidates {
                 assignees,
                 labels,
@@ -676,8 +710,23 @@ impl IssuesBrowser {
         Some(format!("{author}: {opening}"))
     }
 
+    /// Opens again a sheet given back that `is` picks out, answering whether
+    /// there was one.
+    pub(super) fn open_given_back(&mut self, is: impl Fn(&IssuesSheet) -> bool) -> bool {
+        let Some(place) = self.given_back.iter().position(is) else {
+            return false;
+        };
+        self.sheet = Some(self.given_back.remove(place));
+        true
+    }
+
     pub fn open_comment_sheet(&mut self) {
         if let Some(at) = self.open_to(&IssueChange::Comment) {
+            if self.open_given_back(
+                |sheet| matches!(sheet, IssuesSheet::Comment(sheet) if sheet.at == at),
+            ) {
+                return;
+            }
             let audiences = self
                 .details
                 .get(&at)
@@ -705,6 +754,9 @@ impl IssuesBrowser {
 
     pub fn open_edit_sheet(&mut self) {
         if let Some(at) = self.open_to(&IssueChange::Edit)
+            && !self.open_given_back(
+                |sheet| matches!(sheet, IssuesSheet::Edit(sheet) if sheet.at == at),
+            )
             && let Some(detail) = self.details.get(&at).and_then(|held| held.detail())
         {
             let title = detail.summary.title.clone();
@@ -734,6 +786,7 @@ impl IssuesBrowser {
     }
 
     pub fn open_filters_sheet(&mut self) {
+        self.opening = None;
         self.notice = None;
         self.sheet = Some(IssuesSheet::Filters(FiltersSheet {
             draft: self.filter.clone(),
@@ -1416,6 +1469,13 @@ impl IssuesBrowser {
     /// first, and where something typed would be lost, only once asked twice.
     /// Leaving the filters shows them.
     pub fn sheet_back(&mut self) {
+        // What was sent goes on, and is held to be given back should it fail.
+        if let Some(id) = self.sheet.as_ref().and_then(IssuesSheet::sends)
+            && let Some(sheet) = self.sheet.take()
+        {
+            self.sent.insert(id, sheet);
+            return;
+        }
         match &mut self.sheet {
             Some(IssuesSheet::Views(sheet)) if sheet.naming.is_some() => {
                 sheet.naming = None;
