@@ -1,5 +1,7 @@
 //! One stacked git action, as it runs and as it ended.
 
+use std::{collections::BTreeSet, sync::Arc};
+
 use shaman_protocol::{
     GitActionError, GitActionErrorKind, GitActionEvent, GitActionEventKind, GitActionId,
     GitActionOutcome, GitActionPhase, GitHookStream, GitStackedAction, StackedGitActionRequest,
@@ -8,7 +10,7 @@ use shaman_protocol::{
 use super::{
     super::{Workplace, WorktreeAt, asks::capitalized},
     HookOutput, OutputKind, action_label, phase_label, phases_of,
-    plan::Stands,
+    plan::{ActionPlan, Stands},
 };
 use crate::{issues::plain, status::StatusRole};
 
@@ -54,6 +56,8 @@ pub struct ActionRun {
     place: Workplace,
     /// What it was begun with: what remains of it, once it is tried again.
     pub(super) request: StackedGitActionRequest,
+    /// The only files it was to commit, where not everything changed.
+    pub(super) only: Option<Arc<BTreeSet<String>>>,
     /// How its Worktree stood as it was begun, by which a commit nobody heard
     /// of is known not to have been made.
     pub(super) began: Stands,
@@ -76,9 +80,14 @@ pub struct ActionRun {
 }
 
 impl ActionRun {
-    /// The action `request` asks for in `place`, about to be begun there as
-    /// it stands by `began`.
-    pub(super) fn of(place: Workplace, request: StackedGitActionRequest, began: Stands) -> Self {
+    /// The action `plan` is of in `place`, about to be begun there.
+    pub(super) fn of(place: Workplace, plan: ActionPlan) -> Self {
+        let ActionPlan {
+            request,
+            only,
+            stands: began,
+            ..
+        } = plan;
         Self {
             place,
             action: request.action,
@@ -90,6 +99,7 @@ impl ActionRun {
                 })
                 .collect(),
             request,
+            only,
             began,
             unsure: false,
             output: HookOutput::default(),
@@ -436,7 +446,6 @@ impl ActionRun {
                 GitStackedAction::Push
             };
             request.feature_branch = false;
-            request.file_paths = None;
             request.commit_message = None;
         }
         request

@@ -1273,6 +1273,39 @@ fn turning_to_another_action_writes_only_what_it_wants_and_holds_the_choice() {
 }
 
 #[test]
+fn the_files_changed_are_listed_once_and_shared_by_everything_that_reads_them() {
+    let (mut work, place) = open(Some(GitStackedAction::Commit), &["bar.rs", "menu.rs"]);
+    work.take_asks();
+    let held = work.files(&place.at);
+    let read = |work: &PullRequestWork| work.actions_reading().unwrap().files.unwrap();
+    let shared = |files: &std::sync::Arc<[ChangedFile]>| std::sync::Arc::ptr_eq(&held, files);
+    work.edit_field(WorkField::CommitMessage);
+    for words in ["s", "st"] {
+        work.set_text(words.to_owned());
+        assert!(shared(&read(&work).changed));
+        assert!(shared(
+            &work.action_plan().expect("it may be begun").files()
+        ));
+    }
+    work.finish_editing();
+    work.toggle_files();
+    work.toggle_file(Some("bar.rs"));
+    assert!(shared(&read(&work).changed), "whatever is chosen of them");
+    let left = work.action_plan().expect("it may be begun").files();
+    assert_eq!(
+        left.iter()
+            .map(|file| file.path.as_str())
+            .collect::<Vec<_>>(),
+        ["menu.rs"]
+    );
+    // Read again, they are listed again.
+    work.read_tree(&place.at, place.root.clone());
+    reads(&mut work, tree(&["menu.rs", "new.rs"]));
+    assert_eq!(read(&work).total, 2);
+    assert!(!shared(&read(&work).changed));
+}
+
+#[test]
 fn what_is_sent_is_what_is_set_out() {
     let (mut work, place) = open(Some(GitStackedAction::CommitPushPr), &["bar.rs", "menu.rs"]);
     work.take_asks();
@@ -1282,12 +1315,13 @@ fn what_is_sent_is_what_is_set_out() {
     work.move_file_focus(1);
     work.toggle_file(None);
     let reading = work.actions_reading().expect("open");
-    let (chosen, rows) = reading
+    let chosen = reading
         .files
         .expect("it commits")
         .chosen
         .expect("files are chosen");
-    assert_eq!(chosen, 1);
+    assert_eq!(chosen.count, 1);
+    let rows = chosen.rows().collect::<Vec<_>>();
     assert!(rows[1].focused && !rows[1].selected);
     work.edit_field(WorkField::CommitMessage);
     work.set_text("fix: steady\tthe menu\r\n\nIt wobbled.\u{1b}[31m".to_owned());
@@ -1909,7 +1943,7 @@ fn no_action_is_begun_until_what_it_does_was_shown_and_stood() {
         work.tick(SessionTimestamp(work.now().0 + CONFIRMS_AFTER_MS));
         work.activate_actions();
         let begun = asked(&mut work, is_begin);
-        assert_eq!(*begun_with(&begun), plan.request, "{action:?}");
+        assert_eq!(*begun_with(&begun), plan.request(), "{action:?}");
     }
 }
 

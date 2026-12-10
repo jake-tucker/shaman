@@ -234,13 +234,9 @@ impl Window {
             && !self.pr.occluded
     }
 
-    /// The window went off the screen, or came back on it (`App::on_visibility`).
-    pub(crate) fn visibility_changed(&mut self, visible: bool, _tx: &mut Tx) {
-        self.pr.occluded = !visible;
-    }
-
     /// Rune drew all of the plan numbered `number` on the screen, or only some of it.
-    pub(crate) fn plan_seen(&mut self, number: u64, whole: bool) {
+    pub(crate) fn plan_seen(&mut self, number: u64, whole: bool, tx: &mut Tx) {
+        self.pr.occluded = !tx.window_visible();
         // The foot it stands in is laid out for it, and says its size again only where that differs.
         if let Some((of, ..)) = &mut self.pr.foot {
             *of = number;
@@ -359,6 +355,7 @@ impl Window {
         if tx.key_repeat() || !self.model.work().is_open() {
             return;
         }
+        self.pr.occluded = !tx.window_visible();
         self.settle_work();
         // Nothing is carried out that the window says it has no room to show.
         if matches!(act, WorkAct::Submit | WorkAct::Retry)
@@ -560,6 +557,8 @@ impl Window {
     /// sheet whose Session or Worktree was left. Wakes the window as the next of them is due, while a sheet is open
     /// alone.
     pub(crate) fn poll_work(&mut self, tx: &mut Tx) -> bool {
+        // Read each time rather than kept by what is heard of it, which could leave the window taken for hidden for good.
+        self.pr.occluded = !tx.window_visible();
         if !matches!(self.server, ServerStanding::Attached) {
             // The whole view was replaced, the dialog and the plan in it too.
             self.pr.seen = None;

@@ -30,6 +30,8 @@
 //!   [`PullRequestWork::retry_refusal`] says why. [`NextTry::AskAgain`] needs
 //!   no plan.
 
+use std::{collections::BTreeSet, sync::Arc};
+
 use shaman_protocol::{
     GitActionPhase, GitStackedAction, PushTarget, SessionTimestamp, StackedGitActionRequest,
     WorkingTreeStatus,
@@ -57,15 +59,15 @@ const BUSY_RETRY: &str =
 pub(super) struct Stands {
     pub(super) branch: Option<String>,
     pub(super) head: Option<String>,
-    files: Vec<ChangedFile>,
+    files: Arc<[ChangedFile]>,
 }
 
 impl Stands {
-    fn of(tree: &WorkingTreeStatus) -> Self {
+    fn of(tree: &WorkingTreeStatus, files: Arc<[ChangedFile]>) -> Self {
         Self {
             branch: tree.branch.clone(),
             head: tree.head_sha.clone(),
-            files: changed_files(tree),
+            files,
         }
     }
 
@@ -78,7 +80,10 @@ impl Stands {
 /// What an action is to do, as a Client shows it before it is begun.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct ActionPlan {
-    pub(in super::super) request: StackedGitActionRequest,
+    /// What it asks for, but for which files: see [`Self::request`].
+    pub(super) request: StackedGitActionRequest,
+    /// The only files it commits, where not everything changed.
+    pub(super) only: Option<Arc<BTreeSet<String>>>,
     /// Where it goes on from, for one tried again.
     retries: Option<GitActionPhase>,
     pub(super) stands: Stands,
@@ -93,11 +98,13 @@ impl ActionPlan {
     /// of one that stands anywhere else.
     fn of(
         mut request: StackedGitActionRequest,
+        only: Option<Arc<BTreeSet<String>>>,
         retries: Option<GitActionPhase>,
         tree: &WorkingTreeStatus,
+        files: Arc<[ChangedFile]>,
         base: Option<String>,
     ) -> Self {
-        let stands = Stands::of(tree);
+        let stands = Stands::of(tree, files);
         request.expected_branch = stands.branch.clone();
         request.expected_head = stands.head.clone();
         Self {
@@ -106,6 +113,7 @@ impl ActionPlan {
             } else {
                 tree.push_target.clone()
             },
+            only: only.filter(|_| request.action.commits()),
             request,
             retries,
             stands,
@@ -117,18 +125,36 @@ impl ActionPlan {
         self.request.action
     }
 
+    /// What its Server is asked for, the files it commits named where not
+    /// everything changed is.
+    pub(in super::super) fn request(&self) -> StackedGitActionRequest {
+        let mut request = self.request.clone();
+        request.file_paths = self.only.as_ref().map(|only| {
+            self.stands
+                .files
+                .iter()
+                .filter(|file| only.contains(&file.path))
+                .map(|file| file.path.clone())
+                .collect()
+        });
+        request
+    }
+
     /// The files it commits: none where it commits none.
-    pub fn files(&self) -> Vec<ChangedFile> {
+    pub fn files(&self) -> Arc<[ChangedFile]> {
         if !self.request.action.commits() {
-            return Vec::new();
+            return Arc::default();
         }
-        let only = self.request.file_paths.as_ref();
-        self.stands
-            .files
-            .iter()
-            .filter(|file| only.is_none_or(|only| only.contains(&file.path)))
-            .cloned()
-            .collect()
+        match &self.only {
+            None => self.stands.files.clone(),
+            Some(only) => self
+                .stands
+                .files
+                .iter()
+                .filter(|file| only.contains(&file.path))
+                .cloned()
+                .collect(),
+        }
     }
 
     /// What it does, a sentence for each thing that leaves the Worktree as it
@@ -145,7 +171,7 @@ impl ActionPlan {
         };
         let mut steps = Vec::new();
         if action.commits() {
-            let files = match self.files().len() {
+            let files = match count_chosen(&self.stands.files, self.only.as_deref()) {
                 1 => "1 file".to_owned(),
                 files => format!("{files} files"),
             };
@@ -272,14 +298,25 @@ impl PullRequestWork {
                     return None;
                 }
                 let request = self.retry_request(run)?;
-                Some(ActionPlan::of(request, Some(phase), tree, base))
+                let only = run.only.clone();
+                let files = self.files(at);
+                Some(ActionPlan::of(
+                    request,
+                    only,
+                    Some(phase),
+                    tree,
+                    files,
+                    base,
+                ))
             }
             None => {
                 if self.refusal(at).is_some() {
                     return None;
                 }
                 let request = self.request_of(&sheet.place)?;
-                Some(ActionPlan::of(request, None, tree, base))
+                let only = self.drafts.get(at)?.only.clone();
+                let files = self.files(at);
+                Some(ActionPlan::of(request, only, None, tree, files, base))
             }
         }
     }
@@ -408,31 +445,24 @@ impl PullRequestWork {
         if !self.busy.is_empty() {
             return Some(BUSY_RETRY.to_owned());
         }
-        let tree = self.tree(at)?;
-        if changed_files(tree).is_empty() {
+        self.tree(at)?;
+        let files = self.files(at);
+        if files.is_empty() {
             return Some(NOTHING_CHANGED.to_owned());
         }
-        request
-            .file_paths
-            .is_some_and(|paths| paths.is_empty())
-            .then(|| FILES_GONE.to_owned())
+        (count_chosen(&files, run.only.as_deref()) == 0).then(|| FILES_GONE.to_owned())
     }
 
     /// What trying `run` again asks for: what it did already left out, and
     /// its words and its base as its reader has put them right since.
     pub(super) fn retry_request(&self, run: &ActionRun) -> Option<StackedGitActionRequest> {
         let written = self.request_of(run.place())?;
-        let mut request = run.remains(StackedGitActionRequest {
+        Some(run.remains(StackedGitActionRequest {
             commit_message: written.commit_message,
             pr_title: written.pr_title,
             pr_body: written.pr_body,
             base_branch: written.base_branch,
             ..run.request.clone()
-        });
-        if let (Some(paths), Some(tree)) = (&mut request.file_paths, self.tree(&run.place().at)) {
-            let changed = changed_files(tree);
-            paths.retain(|path| changed.iter().any(|file| file.path == *path));
-        }
-        Some(request)
+        }))
     }
 }
