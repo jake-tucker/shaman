@@ -1287,7 +1287,7 @@ fn a_session_begins_on_a_landing_that_shows_exactly_what_it_sends() {
         .state
         .model
         .landing()
-        .issue_prompt()
+        .beginning_prompt()
         .expect("it begins from the issue");
     assert_eq!(
         shown,

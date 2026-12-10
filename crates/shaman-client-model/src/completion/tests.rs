@@ -44,11 +44,14 @@ fn the_slash_list_ranks_as_it_always_has() {
     assert_eq!(
         offered("se"),
         [
-            "serve", "settle", "sessions", "settings", "themes", "models", "unsettle", "browse",
-            "exit", "connect"
+            "serve", "settle", "sessions", "settings", "themes", "models", "links", "unsettle",
+            "browse", "exit"
         ]
     );
-    assert_eq!(offered("comp"), ["compact", "new", "options"]);
+    assert_eq!(
+        offered("comp"),
+        ["compact", "new", "commit-push", "commit-push-pr", "options"]
+    );
     assert_eq!(
         offered("pa"),
         [

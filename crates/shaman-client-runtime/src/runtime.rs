@@ -1538,6 +1538,11 @@ impl<C: Client> Runtime<C> {
                 ask,
                 self.arrivals.clone(),
             ),
+            RuntimeRequest::Work(ask) => crate::spawn::spawn_work_ask(
+                self.commands_for(ask.origin.clone()),
+                *ask,
+                self.arrivals.clone(),
+            ),
             RuntimeRequest::ReadUsageMetrics {
                 origin,
                 request_id,

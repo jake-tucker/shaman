@@ -941,6 +941,21 @@ impl IssuesBrowser {
             .unwrap_or_default()
     }
 
+    /// Turns the reader to the issue `at`, listed or not, as a link to it from
+    /// outside the browser does.
+    pub fn show_issue(&mut self, at: IssueAt) {
+        self.turn_to(at);
+        self.read_what_is_shown();
+    }
+
+    fn turn_to(&mut self, at: IssueAt) {
+        self.details.entry(at.clone()).or_default();
+        self.selected = Some(at);
+        self.notice = None;
+        self.inspected = super::InspectorItem::default();
+        self.set_focus(IssuesFocus::Reader);
+    }
+
     pub(super) fn take_url(
         &mut self,
         id: u64,
@@ -954,12 +969,7 @@ impl IssuesBrowser {
         let resolved = answered!(result, ResolvedUrl);
         match resolved {
             Ok(ResolvedIssueUrl { issue, .. }) => {
-                let at = IssueAt::new(origin, &issue);
-                self.details.entry(at.clone()).or_default();
-                self.selected = Some(at);
-                self.notice = None;
-                self.inspected = super::InspectorItem::default();
-                self.set_focus(IssuesFocus::Reader);
+                self.turn_to(IssueAt::new(origin, &issue));
             }
             Err(failure) => {
                 let guidance = failure.guidance(&origin, None, self.now(), false);

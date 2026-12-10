@@ -547,7 +547,9 @@ fn what_is_asked_of_an_issue_is_word_for_word_what_the_landing_shows() {
 }
 
 /// The Session the Server made for `prompt`.
-fn session_of(prompt: &shaman_protocol::InitialPrompt) -> shaman_protocol::SessionSnapshot {
+pub(crate) fn session_of(
+    prompt: &shaman_protocol::InitialPrompt,
+) -> shaman_protocol::SessionSnapshot {
     let mut snapshot = crate::fixtures::snapshot();
     snapshot.prompts = vec![shaman_protocol::Prompt {
         id: prompt.id,

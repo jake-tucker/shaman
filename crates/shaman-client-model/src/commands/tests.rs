@@ -7,7 +7,7 @@ use crate::chord::Platform;
 /// answered to them (plus `QueuedPromptsOpen`, promoted from a bare leader
 /// binding): the command, whether its key follows the Leader, the key, and how
 /// a reader is told it.
-const TERMINAL_BINDINGS: [(SemanticCommandId, bool, Chord, &str); 22] = [
+const TERMINAL_BINDINGS: [(SemanticCommandId, bool, Chord, &str); 24] = [
     (
         SemanticCommandId::ApprovalPostureCycle,
         false,
@@ -139,6 +139,18 @@ const TERMINAL_BINDINGS: [(SemanticCommandId, bool, Chord, &str); 22] = [
         true,
         Chord::plain('i'),
         "Ctrl+X I",
+    ),
+    (
+        SemanticCommandId::LinksToggle,
+        true,
+        Chord::plain('k'),
+        "Ctrl+X K",
+    ),
+    (
+        SemanticCommandId::GitActionsToggle,
+        true,
+        Chord::plain('c'),
+        "Ctrl+X C",
     ),
 ];
 
@@ -640,6 +652,16 @@ fn client_only_commands_declare_their_client() {
         SemanticCommandId::ServeOpen,
         SemanticCommandId::RelayOpen,
         SemanticCommandId::ThemeList,
+        // The desktop app's surfaces for these are yet to come.
+        SemanticCommandId::LinksToggle,
+        SemanticCommandId::PullRequestWatch,
+        SemanticCommandId::PullRequestUnwatch,
+        SemanticCommandId::GitCommit,
+        SemanticCommandId::GitPush,
+        SemanticCommandId::GitPullRequest,
+        SemanticCommandId::GitCommitPush,
+        SemanticCommandId::GitCommitPushPullRequest,
+        SemanticCommandId::PullRequestCheckout,
     ]
     .into_iter()
     .collect();

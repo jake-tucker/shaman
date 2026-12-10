@@ -294,6 +294,9 @@ pub enum RuntimeEvent {
     Issues(Box<shaman_client_model::issues::IssuesAnswer>),
     /// How the pull requests one ask named stand.
     PullRequestStatuses(Box<shaman_client_model::pull_request_statuses::PullRequestStatusesAnswer>),
+    /// What one of the asks of the work on pull requests came to, or one more
+    /// thing heard of a git action it follows.
+    Work(Box<shaman_client_model::pull_request_work::WorkAnswer>),
     UsageMetricsRead {
         request_id: uuid::Uuid,
         result: Result<Box<UsageMetricsReport>, MetricsReadRefusal>,

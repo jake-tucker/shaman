@@ -28,7 +28,7 @@ use shaman_protocol::{
     AfterWorktreeCreation, ApprovalPosture, CheckoutAssociation, CheckoutSummary,
     ExecutionDirectory, ExecutionDirectoryStatus, IssueLinkRequest, Outlook,
     PrepareCheckoutRequest, PrepareCheckoutResult, PromptId, ResolveWorkspaceRequest,
-    ResolvedWorkspace, SessionSnapshot, Workspace, WorkspaceId,
+    ResolvedWorkspace, SessionPullRequestLink, SessionSnapshot, Workspace, WorkspaceId,
 };
 
 use crate::{
@@ -37,11 +37,12 @@ use crate::{
     commands::SemanticCommandId,
     entrance::Applied,
     issues::plain::one_line_within,
+    pull_request_work::PullRequestLook,
     submission::{LandingPlace, PreparationAttempt, Prepared, ProvisionalSession},
 };
 
 #[cfg(test)]
-mod tests;
+pub(crate) mod tests;
 
 /// An Execution Directory remembered for a Workspace, with whether it could
 /// be worked in as its Server last said.
@@ -130,6 +131,24 @@ pub struct Landing {
     /// The Prompt the issues were last sent with: the Session it begins is
     /// the one that holds them, and any other leaves them attached.
     issues_sent_with: Option<PromptId>,
+    /// The pull request the next Session is begun to work on, checked out
+    /// where the Landing was stood for it, and what its reader is told of
+    /// that checkout: kept as the issues are.
+    pull_request: Option<Box<(SessionPullRequestLink, Option<&'static str>)>>,
+    pull_request_sent_with: Option<PromptId>,
+}
+
+/// The pull request the next Session begins from, as its reader sees it:
+/// every word the Session is asked where they write none.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct LandingPullRequest {
+    pub number: u64,
+    pub look: PullRequestLook,
+    /// Its title, plain and no longer than [`LANDING_ISSUE_TITLE_CHARS`].
+    pub title: String,
+    /// What its reader is told of where it is checked out, where that is not
+    /// what they would take it for.
+    pub note: Option<&'static str>,
 }
 
 /// The issue the next Session begins from, as its reader sees it: every word
@@ -166,6 +185,8 @@ impl Landing {
             issues: Vec::new(),
             worktree_for_issue: false,
             issues_sent_with: None,
+            pull_request: None,
+            pull_request_sent_with: None,
         }
     }
 
@@ -184,11 +205,56 @@ impl Landing {
         self.new_worktree = None;
     }
 
-    /// Notes that the issues were sent with the Prompt `prompt_id`, in
-    /// `instead` of one it stands in for where it does.
-    pub(crate) fn sent_issues_with(&mut self, prompt_id: PromptId, instead: Option<PromptId>) {
-        if instead.is_none() || self.issues_sent_with == instead {
-            self.issues_sent_with = Some(prompt_id);
+    /// Has the next Session begin to work on the pull request `link` names,
+    /// and on no other, where it is checked out: a Worktree intended for what
+    /// was begun before is not where that is.
+    pub(crate) fn attach_pull_request(
+        &mut self,
+        link: SessionPullRequestLink,
+        note: Option<&'static str>,
+    ) {
+        self.pull_request = Some(Box::new((link, note)));
+        self.pull_request_sent_with = None;
+        self.set_new_worktree(None);
+    }
+
+    /// The pull requests the next Session is linked to as it is created.
+    pub fn pull_requests(&self) -> Vec<SessionPullRequestLink> {
+        self.pull_request
+            .iter()
+            .map(|attached| attached.0.clone())
+            .collect()
+    }
+
+    /// Has the next Session begin to work on no pull request. Where it begins
+    /// stands.
+    pub fn detach_pull_request(&mut self) {
+        self.pull_request = None;
+        self.pull_request_sent_with = None;
+    }
+
+    /// The pull request the next Session begins from, as it is to be shown.
+    pub fn pull_request(&self) -> Option<LandingPullRequest> {
+        let (link, note) = self.pull_request.as_deref()?;
+        let snapshot = link.snapshot.as_ref();
+        Some(LandingPullRequest {
+            number: link.pull_request.number,
+            look: PullRequestLook::of(snapshot),
+            title: one_line_within(
+                snapshot.map_or("", |snapshot| &snapshot.title),
+                LANDING_ISSUE_TITLE_CHARS,
+            ),
+            note: *note,
+        })
+    }
+
+    /// Notes that what the next Session begins from was sent with the Prompt
+    /// `prompt_id`, in `instead` of one it stands in for where it does.
+    pub(crate) fn sent_with(&mut self, prompt_id: PromptId, instead: Option<PromptId>) {
+        for sent in [&mut self.issues_sent_with, &mut self.pull_request_sent_with] {
+            if instead.is_none() || *sent == instead {
+                *sent = Some(prompt_id);
+            }
         }
     }
 
@@ -196,13 +262,15 @@ impl Landing {
     /// it from is spent, the Worktree intent with it, but not an issue
     /// attached since for the Session after.
     pub(crate) fn spend_beginning(&mut self, session: &SessionSnapshot) {
-        let attached_since = !self.issues.is_empty()
-            && self
-                .issues_sent_with
-                .is_none_or(|sent| !session.prompts.iter().any(|prompt| prompt.id == sent));
-        if !attached_since {
+        let sent = |with: Option<PromptId>| {
+            with.is_some_and(|sent| session.prompts.iter().any(|prompt| prompt.id == sent))
+        };
+        if self.issues.is_empty() || sent(self.issues_sent_with) {
             self.set_new_worktree(None);
             self.detach_issues();
+        }
+        if sent(self.pull_request_sent_with) {
+            self.detach_pull_request();
         }
     }
 
@@ -229,16 +297,34 @@ impl Landing {
         Some(LandingIssue { key, title })
     }
 
-    /// What a Session begun from an issue is asked where the reader writes
-    /// nothing: "Work on #123: The menu wobbles", in the very words
-    /// [`Self::issue`] has it shown by.
-    pub fn issue_prompt(&self) -> Option<String> {
-        let LandingIssue { key, title } = self.issue()?;
-        Some(if title.is_empty() {
-            format!("Work on {key}")
-        } else {
-            format!("Work on {key}: {title}")
-        })
+    /// What a Session begun from a pull request, an issue or both is asked
+    /// where the reader writes nothing: "Work on #123: The menu wobbles", or
+    /// "Work on PR #142: Steady the menu", in the very words
+    /// [`Self::pull_request`] and [`Self::issue`] have each shown by.
+    pub fn beginning_prompt(&self) -> Option<String> {
+        let named = |name: String, title: String| {
+            if title.is_empty() {
+                name
+            } else {
+                format!("{name}: {title}")
+            }
+        };
+        let pull_request = self
+            .pull_request()
+            .map(|pull_request| named(format!("PR #{}", pull_request.number), pull_request.title));
+        let issue = self.issue().map(|issue| named(issue.key, issue.title));
+        match (pull_request, issue) {
+            (Some(pull_request), Some(issue)) => {
+                Some(format!("Work on {pull_request}, for {issue}"))
+            }
+            (Some(one), None) | (None, Some(one)) => Some(format!("Work on {one}")),
+            (None, None) => None,
+        }
+    }
+
+    /// Whether the next Session begins from anything attached to the Landing.
+    pub fn has_beginning(&self) -> bool {
+        !self.issues.is_empty() || self.pull_request.is_some()
     }
 
     /// The Workspace a Session begun here works in.

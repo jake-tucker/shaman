@@ -323,6 +323,10 @@ pub enum RuntimeRequest {
     /// answering with [`crate::RuntimeEvent::PullRequestStatuses`] under its
     /// number.
     PullRequestStatuses(shaman_client_model::pull_request_statuses::PullRequestStatusesAsk),
+    /// Carry out what the work on pull requests asks of the Server the ask
+    /// names, answering with [`crate::RuntimeEvent::Work`] under its number:
+    /// once, or, of an action followed, once for each thing heard of it.
+    Work(Box<shaman_client_model::pull_request_work::WorkAsk>),
     /// List Sessions as `request` asks, superseding the listing in flight for
     /// its surface and Origin.
     ListSessions(SessionListRequest),

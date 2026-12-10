@@ -1278,3 +1278,142 @@ async fn a_client_browses_and_changes_issues_everywhere_through_the_runtime() {
     );
     client.stop().await;
 }
+
+fn git(directory: &std::path::Path, arguments: &[&str]) -> String {
+    let output = std::process::Command::new("git")
+        .args(arguments)
+        .current_dir(directory)
+        .output()
+        .expect("run git");
+    assert!(
+        output.status.success(),
+        "git {arguments:?}: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    String::from_utf8(output.stdout)
+        .expect("git says text")
+        .trim()
+        .to_owned()
+}
+
+/// The git action running, or that ran, where the Client's reader stands.
+fn the_run(held: &support::Held) -> Option<&shaman_client_model::pull_request_work::ActionRun> {
+    held.model.work().run(&held.model.workplace()?.at)
+}
+
+/// What a Worktree wants done is read from its Server, and an action is
+/// followed there to its end: one that stops part way is tried again from
+/// where it stopped, and what it did already is not done twice.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_client_commits_and_pushes_through_the_runtime_and_tries_a_failed_push_again() {
+    use shaman_client_model::{
+        client::GitPill,
+        pull_request_work::{RunStanding, WorkField},
+    };
+    use shaman_protocol::{GitActionPhase, GitStackedAction};
+
+    let server = TestServer::start("runtime-git-actions").await;
+    let holder = tempfile::tempdir().expect("make the Workspaces' directory");
+    let origin = holder.path().join("origin.git");
+    let clone = cloned(&holder, "scripted", &origin.to_string_lossy());
+    for arguments in [
+        &["config", "user.name", "Test"][..],
+        &["config", "user.email", "test@example.com"],
+        &["config", "commit.gpgsign", "false"],
+        &["checkout", "--quiet", "-b", "feature/fix"],
+        &["commit", "--quiet", "--allow-empty", "--message", "Begin"],
+    ] {
+        git(&clone, arguments);
+    }
+    std::fs::write(clone.join("menu.rs"), "steady").expect("change a file");
+    let session = server.begin(&clone, "Steady the menu").await;
+    say(
+        &server.script_after(0).await,
+        [ProviderEvent::TurnCompleted],
+    );
+    let client = TestClient::start(server.connect().await, &clone);
+    client.act(|held| held.list()).await;
+    client
+        .until("the Session is listed", move |held| {
+            held.listing
+                .sessions()
+                .iter()
+                .any(|listed| listed.reference().session_id == session)
+                .then_some(())
+        })
+        .await;
+    client.act(move |held| held.open(session)).await;
+    client
+        .until("the Session opens, its turn over", move |held| {
+            (held.model.open().projection().is_some() && !held.model.open_session_is_working())
+                .then_some(())
+        })
+        .await;
+
+    client.act(|held| held.work(|_| {})).await;
+    client
+        .until("the Worktree is read", |held| {
+            (held.model.git_pill() == Some(GitPill::Offer(Some(GitStackedAction::CommitPushPr))))
+                .then_some(())
+        })
+        .await;
+    client
+        .act(|held| {
+            held.work(|model| {
+                model.open_git_actions(Some(GitStackedAction::CommitPush));
+                let work = model.work_mut();
+                work.edit_field(WorkField::CommitMessage);
+                work.set_text("fix: steady the menu".to_owned());
+                work.finish_editing();
+            })
+        })
+        .await;
+    client
+        .until("the action may begin", |held| {
+            let reading = held.model.work().actions_reading()?;
+            (reading.refusal.is_none() && reading.files?.total == 1).then_some(())
+        })
+        .await;
+    client
+        .act(|held| {
+            held.work(|model| {
+                model.work_mut().activate_actions();
+            })
+        })
+        .await;
+    // There is nowhere to push to yet.
+    let phase = client
+        .until("the push fails", |held| {
+            let run = the_run(held)?;
+            matches!(run.standing(), RunStanding::Failed(_)).then(|| run.retries_from())
+        })
+        .await;
+    assert_eq!(phase, Some(GitActionPhase::Push));
+    let committed = git(&clone, &["rev-parse", "HEAD"]);
+    assert_eq!(
+        git(&clone, &["log", "-1", "--format=%s"]),
+        "fix: steady the menu"
+    );
+
+    git(
+        holder.path(),
+        &["init", "--quiet", "--bare", &origin.to_string_lossy()],
+    );
+    client
+        .act(|held| held.work(|model| model.work_mut().retry_action()))
+        .await;
+    client
+        .until("it is pushed", |held| {
+            (*the_run(held)?.standing() == RunStanding::Finished).then_some(())
+        })
+        .await;
+    assert_eq!(git(&origin, &["rev-parse", "feature/fix"]), committed);
+    assert_eq!(git(&clone, &["rev-parse", "HEAD"]), committed);
+    client
+        .until("the Worktree is read again", |held| {
+            (held.model.git_pill() != Some(GitPill::Offer(Some(GitStackedAction::CommitPushPr))))
+                .then_some(())
+        })
+        .await;
+    client.stop().await;
+}

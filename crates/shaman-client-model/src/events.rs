@@ -268,12 +268,7 @@ impl ManagedEvent {
         // A total moving draws nothing yet either: no listing surface states
         // one, and the client with the Session open reads its total off the
         // Session's own stream.
-        !matches!(
-            self,
-            Self::SessionCreated(_)
-                | Self::SessionUsageChanged(_)
-                | Self::BranchPullRequestChanged(_)
-        )
+        !matches!(self, Self::SessionCreated(_) | Self::SessionUsageChanged(_))
     }
 
     /// Whether this event reports the body of work moving: a Session made,

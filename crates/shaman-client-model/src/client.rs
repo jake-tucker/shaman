@@ -62,6 +62,7 @@ mod disclosing;
 mod file_diffs;
 mod landing;
 mod losing;
+mod pull_request_work;
 mod questionnaires;
 mod selecting;
 mod sequences;
@@ -75,6 +76,7 @@ mod working;
 
 pub use attaching::{images_held, images_refused};
 pub use availability::{AvailabilityContext, CANNOT_MOVE, CommandAvailability, PaneVisibility};
+pub use pull_request_work::{GitPill, LinksPill, RowBadge, RowPullRequest};
 pub use working::SubagentInterventionCounts;
 
 /// The Remote the Outlook is turned toward while the reader is shown its
@@ -203,8 +205,11 @@ pub struct ClientModel {
     pub(crate) wsl: crate::wsl::WslFlow,
     /// Settings → Integrations, and the standing of Remotes' Forge Hosts.
     pub(crate) integrations: crate::integrations::IntegrationsSettings,
-    pub(crate) issues: crate::issues::IssuesBrowser,
+    /// Boxed, with the work on pull requests: most of a Client's time nothing
+    /// of either is at hand, and a Client builds and moves the rest by value.
+    pub(crate) issues: Box<crate::issues::IssuesBrowser>,
     pub(crate) pull_requests: crate::pull_request_statuses::PullRequestStatuses,
+    pub(crate) pull_request_work: Box<crate::pull_request_work::PullRequestWork>,
     /// Which top-level Sessions call a reader who is not looking, with the
     /// model's whole-Server Session listing(s).
     notifications: Notifications,
@@ -320,8 +325,9 @@ impl ClientModel {
             update: crate::update::UpdateStanding::default(),
             wsl: crate::wsl::WslFlow::default(),
             integrations: crate::integrations::IntegrationsSettings::default(),
-            issues: crate::issues::IssuesBrowser::default(),
+            issues: Box::default(),
             pull_requests: crate::pull_request_statuses::PullRequestStatuses::default(),
+            pull_request_work: Box::default(),
             notifications: Notifications::new(current_workspace),
             announcements: OpenSessionAnnouncements::default(),
             local_onboarded: None,
@@ -839,6 +845,7 @@ impl ClientModel {
     /// Forgets where `origin`'s Sessions work, as its Pairing ends.
     pub(crate) fn forget_checkouts_and_paths(&mut self, origin: &Outlook) {
         self.checkouts_and_paths.forget(origin);
+        self.pull_request_work.keep_origins(|held| held != origin);
     }
 
     /// The Remotes the Client's own Server last said it is paired with.
@@ -1198,6 +1205,7 @@ impl ClientModel {
         self.moves.rename_origins(renames);
         renames.rekey_origin_set(&mut self.remotes_followed);
         self.checkouts_and_paths.rename_origins(renames);
+        self.pull_request_work.rename_origins(renames);
         self.rename_own_loss_origins(renames);
         self.landing.rename_origins(renames);
         self.file_diffs.rename_origins(renames);
@@ -1375,11 +1383,12 @@ impl ClientModel {
     /// Has the Issues browser read the Remotes now paired, and no other.
     pub fn reconcile_issues(&mut self) {
         let remotes = self.paired_remotes();
-        self.pull_requests.keep_origins(|origin| {
+        let paired = |origin: &Outlook| {
             origin
                 .remote_name()
                 .is_none_or(|name| remotes.iter().any(|remote| remote == name))
-        });
+        };
+        self.pull_requests.keep_origins(paired);
         self.issues.set_remotes(remotes);
     }
 

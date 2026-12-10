@@ -958,6 +958,7 @@ impl ClientModel {
                 self.take_checkouts_and_paths(&Outlook::Local, &event);
                 self.take_workspace_news(&Outlook::Local, &event);
                 self.take_issue_links(&Outlook::Local, &event);
+                self.take_work_news(&Outlook::Local, &event);
                 let news = self.take_lifecycle_event(&event, moment);
                 self.settle_composer_mode(moment);
                 self.reconcile_interventions();
@@ -971,6 +972,7 @@ impl ClientModel {
                 self.take_checkouts_and_paths(&origin, &event);
                 self.take_workspace_news(&origin, &event);
                 self.take_issue_links(&origin, &event);
+                self.take_work_news(&origin, &event);
                 let news = self.take_catalog_event(&origin, &event, moment);
                 self.settle_composer_mode(moment);
                 self.reconcile_interventions();

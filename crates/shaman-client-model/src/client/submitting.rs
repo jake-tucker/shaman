@@ -165,7 +165,7 @@ impl ClientModel {
         // A Session begun from an issue needs no words of the reader's own.
         let unwritten = self.drafts.text(&key).trim().is_empty();
         let from_issue = (unwritten && key == DraftKey::Landing)
-            .then(|| self.landing.issue_prompt())
+            .then(|| self.landing.beginning_prompt())
             .flatten();
         if unwritten && from_issue.is_none() {
             self.say("Prompt must contain non-whitespace text");
@@ -259,12 +259,13 @@ impl ClientModel {
         self.keys.close();
         self.clear_composer_line();
         let chosen_posture = self.landing_approval_posture();
-        self.landing.sent_issues_with(prompt.id, None);
+        self.landing.sent_with(prompt.id, None);
         self.submissions.claim(
             prompt.clone(),
             landing.new_worktree.is_some(),
             chosen_posture,
             self.landing.issues().to_vec(),
+            self.landing.pull_requests(),
         );
         self.renew_transcript();
         self.creation(prompt, landing)
@@ -299,7 +300,7 @@ impl ClientModel {
                 .clone()
         };
         let refused = self.provisional().map(|claim| claim.prompt().id);
-        self.landing.sent_issues_with(prompt.id, refused);
+        self.landing.sent_with(prompt.id, refused);
         self.submissions.reclaim(prompt.clone());
         self.renew_transcript();
         self.clear_composer_line();
@@ -369,7 +370,7 @@ impl ClientModel {
         if let Some(prepared) = prepared {
             let (attempt, request) = self.ask_creation(CreateSessionRequest {
                 linked_issues: self.claimed_issues(),
-                linked_pull_requests: Vec::new(),
+                linked_pull_requests: self.claimed_pull_requests(),
                 session_id: self.claimed_session_id(),
                 preparation_id: Some(prepared.id),
                 agent_selection: self.landing_agent_selection().cloned(),
@@ -411,7 +412,7 @@ impl ClientModel {
         };
         let (attempt, request) = self.ask_creation(CreateSessionRequest {
             linked_issues: self.claimed_issues(),
-            linked_pull_requests: Vec::new(),
+            linked_pull_requests: self.claimed_pull_requests(),
             session_id: self.claimed_session_id(),
             preparation_id: None,
             agent_selection: self.landing_agent_selection().cloned(),
@@ -436,6 +437,14 @@ impl ClientModel {
     fn claimed_issues(&self) -> Vec<shaman_protocol::IssueLinkRequest> {
         self.provisional()
             .map(|claim| claim.linked_issues().to_vec())
+            .unwrap_or_default()
+    }
+
+    /// The pull requests the claim begins its Session from, as
+    /// [`Self::claimed_issues`] has its issues.
+    fn claimed_pull_requests(&self) -> Vec<shaman_protocol::SessionPullRequestLink> {
+        self.provisional()
+            .map(|claim| claim.linked_pull_requests().to_vec())
             .unwrap_or_default()
     }
 
@@ -498,7 +507,7 @@ impl ClientModel {
         self.submissions.begin_creating();
         let (attempt, request) = self.ask_creation(CreateSessionRequest {
             linked_issues: self.claimed_issues(),
-            linked_pull_requests: Vec::new(),
+            linked_pull_requests: self.claimed_pull_requests(),
             session_id: self.claimed_session_id(),
             preparation_id: Some(id),
             agent_selection: self.landing_agent_selection().cloned(),

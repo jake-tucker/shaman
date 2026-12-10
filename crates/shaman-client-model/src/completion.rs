@@ -38,7 +38,7 @@ pub fn command_matches(query: &str) -> Vec<SemanticCommandId> {
 
 /// The commands a slash command's completion offers for `query` in `client`,
 /// best first and at most [`AUTOCOMPLETE_LIMIT`] of them: leaves out commands
-/// belonging solely to the other Client (such as the seven TUI commands in the
+/// belonging solely to the other Client (such as the TUI's own commands in the
 /// desktop app) and commands gated to another platform.
 pub fn command_matches_for(client: ClientKind, query: &str) -> Vec<SemanticCommandId> {
     command_matches_for_on(client, crate::chord::Platform::current(), query)
@@ -81,7 +81,8 @@ pub fn command_matches_for_on(
     // and `/move`, asked of a Session now and then with a path in hand.
     // Each command moves to just after the one it follows, in this order, so
     // `/options` is followed by `/connect`, `/pair`, `/onboarding`,
-    // `/metrics` and `/move`, the first two inside the window.
+    // `/metrics`, `/move` and what is done with issues and pull requests, the
+    // first two inside the window.
     if query.is_empty() {
         for (id, follows) in [
             (
@@ -104,6 +105,39 @@ pub fn command_matches_for_on(
             (
                 SemanticCommandId::IssuesToggle,
                 SemanticCommandId::SessionMove,
+            ),
+            (
+                SemanticCommandId::LinksToggle,
+                SemanticCommandId::IssuesToggle,
+            ),
+            (
+                SemanticCommandId::PullRequestWatch,
+                SemanticCommandId::LinksToggle,
+            ),
+            (
+                SemanticCommandId::PullRequestUnwatch,
+                SemanticCommandId::PullRequestWatch,
+            ),
+            (
+                SemanticCommandId::GitCommit,
+                SemanticCommandId::PullRequestUnwatch,
+            ),
+            (SemanticCommandId::GitPush, SemanticCommandId::GitCommit),
+            (
+                SemanticCommandId::GitPullRequest,
+                SemanticCommandId::GitPush,
+            ),
+            (
+                SemanticCommandId::GitCommitPush,
+                SemanticCommandId::GitPullRequest,
+            ),
+            (
+                SemanticCommandId::GitCommitPushPullRequest,
+                SemanticCommandId::GitCommitPush,
+            ),
+            (
+                SemanticCommandId::PullRequestCheckout,
+                SemanticCommandId::GitCommitPushPullRequest,
             ),
         ] {
             let Some(position) = matches.iter().position(|(_, _, _, held)| *held == id) else {

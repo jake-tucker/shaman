@@ -619,6 +619,10 @@ impl Held {
                 self.model.issues_mut().take_answer(*answer);
                 return self.issues_asks();
             }
+            RuntimeEvent::Work(answer) => {
+                self.model.take_work_answer(*answer);
+                return self.work_asks();
+            }
             // The Server's own Session catalog rides on its lifecycle stream, and keeps the listing true.
             RuntimeEvent::Lifecycle(event) => {
                 self.listing
@@ -689,6 +693,26 @@ impl Held {
     ) -> Vec<TestAsk> {
         act(self.model.issues_mut());
         self.issues_asks()
+    }
+
+    /// Does `act` to the work on pull requests, as a reader of it would,
+    /// asking what it queued.
+    pub fn work(
+        &mut self,
+        act: impl FnOnce(&mut shaman_client_model::client::ClientModel),
+    ) -> Vec<TestAsk> {
+        act(&mut self.model);
+        self.work_asks()
+    }
+
+    fn work_asks(&mut self) -> Vec<TestAsk> {
+        self.model
+            .settle_work(shaman::protocol::SessionTimestamp(1_000_000));
+        self.model
+            .take_work_asks()
+            .into_iter()
+            .map(|ask| Ask::Runtime(RuntimeRequest::Work(Box::new(ask))))
+            .collect()
     }
 
     fn issues_asks(&mut self) -> Vec<TestAsk> {
