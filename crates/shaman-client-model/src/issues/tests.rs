@@ -1753,7 +1753,7 @@ fn an_issue_is_filed_from_a_template_and_linked_to_the_session_behind() {
     desk.issues.sheet_activate();
     assert_eq!(
         desk.issues.text_field(),
-        Some((TextField::CreateTitle, "[bug]"))
+        Some((TextField::CreateTitle, "[bug] "))
     );
     desk.issues.set_text("[bug] Menu wobbles".to_owned());
     desk.issues.sheet_activate();
