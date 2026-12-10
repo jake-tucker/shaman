@@ -183,12 +183,19 @@ impl PostureCeiling {
         }
     }
 
+    /// Whether it limits nothing: what is asked for may run however it says,
+    /// its sandbox away and an ACP Provider's mode chosen among it. One this
+    /// build does not know is a limit all the same.
+    pub const fn is_unrestricted(self) -> bool {
+        matches!(self.in_force(), Self::Unrestricted)
+    }
+
     /// Whether it allows `posture`. One that takes the sandbox away, or that
     /// this build cannot read in full, is allowed by `unrestricted` alone,
     /// whatever level it otherwise sits at: the level says how much is asked
     /// first, and neither says what may be reached unasked.
     pub fn allows(self, posture: &ApprovalPosture) -> bool {
-        if self == Self::Unrestricted {
+        if self.is_unrestricted() {
             return true;
         }
         posture.is_known()
@@ -597,6 +604,15 @@ mod tests {
                 assert!(!ceiling.allows(&posture), "{ceiling:?} over {posture:?}");
             }
             assert!(PostureCeiling::Unrestricted.allows(&posture));
+        }
+        for ceiling in PostureCeiling::ALL
+            .into_iter()
+            .chain([PostureCeiling::Unknown])
+        {
+            assert_eq!(
+                ceiling.is_unrestricted(),
+                ceiling == PostureCeiling::Unrestricted
+            );
         }
     }
 

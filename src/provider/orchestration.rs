@@ -4414,8 +4414,7 @@ async fn run_provider_session(
                 .expect("Provider connection exists before Prompt delivery")
                 .session
                 .clone();
-            let posture =
-                effective_approval_posture(&sessions, session_id, &settings, &provider_id);
+            let posture = record_running_posture(&sessions, session_id, &settings, &provider_id);
             let posture_update = posture.as_ref().and_then(|posture| {
                 sessions
                     .current_approval_posture_update(session_id)
@@ -5588,8 +5587,7 @@ impl ProviderConnector<'_> {
         } = self;
         let execution_directory = snapshot.session.execution_directory.path.clone();
         let session_id = *session_id;
-        let session_posture =
-            effective_approval_posture(sessions, session_id, settings, provider_id);
+        let session_posture = record_running_posture(sessions, session_id, settings, provider_id);
         // Every start — the first and each relaunch — is handed a token of
         // its own, retired when this grant is dropped: with the connection it
         // opens, or here if the start fails. What the Session's Agent is to
@@ -5765,7 +5763,7 @@ async fn begin_requested_compaction(
             .map(|agent| agent.selection.clone())
             .or_else(|| snapshot.session.agent_selection.clone())
             .unwrap_or_else(|| connected.identity.selection.clone()),
-        approval_posture: effective_approval_posture(sessions, session_id, settings, provider_id),
+        approval_posture: record_running_posture(sessions, session_id, settings, provider_id),
         instructions: instructions.clone(),
     };
     let provider_session = connected.session.clone();
@@ -5887,7 +5885,7 @@ async fn begin_delegated_turn(
         agent: connected.identity.agent.clone(),
         selection,
     };
-    let posture = effective_approval_posture(sessions, session_id, settings, provider_id);
+    let posture = record_running_posture(sessions, session_id, settings, provider_id);
     let posture_update = posture.as_ref().and_then(|posture| {
         sessions
             .current_approval_posture_update(session_id)
@@ -6078,7 +6076,7 @@ async fn wake_idle_agent(
             return AgentWake::Waiting;
         }
     };
-    let posture = effective_approval_posture(sessions, session_id, settings, provider_id);
+    let posture = record_running_posture(sessions, session_id, settings, provider_id);
     let posture_update = posture.as_ref().and_then(|posture| {
         sessions
             .current_approval_posture_update(session_id)
@@ -6722,13 +6720,16 @@ fn provider_turn_start(
     )
 }
 
-/// The posture a Provider start or Turn of `session_id` carries, as the store
-/// says it runs under now ([`SessionStore::posture_to_run_under`]). A
-/// top-level Session acts under its pin, or else under the live reading of its
-/// Provider's Setting. A Subagent's Session never reads the Settings itself:
-/// what it holds is its spawner's posture, inherited or derived through
-/// ADR 0036's table and pinned or not, so that is what it acts under.
-fn effective_approval_posture(
+/// The posture a Provider start or Turn of `session_id` carries, recorded as
+/// the one it runs under from here
+/// ([`SessionStore::record_running_posture`]), so it is asked only of what is
+/// about to be handed the Provider.
+///
+/// A top-level Session acts under its pin, or else under the live reading of
+/// its Provider's Setting. A Subagent's Session never reads the Settings
+/// itself: what it holds is its spawner's posture, inherited or derived
+/// through ADR 0036's table and pinned or not, so that is what it acts under.
+fn record_running_posture(
     sessions: &SessionStore,
     session_id: SessionId,
     settings: &watch::Receiver<SettingsSnapshot>,
@@ -6736,7 +6737,7 @@ fn effective_approval_posture(
 ) -> Option<crate::protocol::ApprovalPosture> {
     // Cloned out first, in the lock order `SessionStore` states.
     let settings = settings.borrow().settings.clone();
-    sessions.posture_to_run_under(session_id, provider, &settings)
+    sessions.record_running_posture(session_id, provider, &settings)
 }
 
 fn record_posture_application(

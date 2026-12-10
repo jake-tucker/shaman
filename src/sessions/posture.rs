@@ -396,10 +396,11 @@ pub(crate) trait ProviderKinds: Send + Sync {
 }
 
 /// The Approval Posture a brokered Subagent on `provider` acts under from its
-/// spawn: [`derived_posture`] read from its spawner's, where `own` is what its
-/// Provider's Setting gives it and `ceiling` what the Peer whose tree it
-/// stands in is held to, where one heads it, recorded as applied, since no Provider runs
-/// for the child yet and whatever Provider starts for it starts under it.
+/// spawn, read from its spawner's as [`derived_posture`] reads it. `own` is
+/// what its Provider's Setting gives it, and `ceiling` that of the Peer
+/// heading the tree it stands in, where one does. It is recorded as applied,
+/// since no Provider runs for the child yet and whatever Provider starts for
+/// it starts under it.
 pub(super) fn brokered_subagent_posture(
     spawner: Option<SessionApprovalPosture>,
     provider: &ProviderId,
@@ -467,13 +468,13 @@ fn derived_posture(
     )
 }
 
-/// A posture a Session is to hold, as far as its value, whether it is pinned
-/// and whether a Peer's ceiling holds it lower than it would be go: how far it has reached the Provider it governs is the Session's
-/// own reading to say.
+/// A posture a Session is to hold. How far it has reached the Session's
+/// Provider is not said here: the Session's own reading says that.
 #[derive(Clone)]
 struct HeldPosture {
     value: ApprovalPosture,
     pinned: bool,
+    /// Whether a Peer's ceiling holds it lower than it would otherwise be.
     clamped: bool,
 }
 

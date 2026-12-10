@@ -371,7 +371,7 @@ impl SessionStore {
         described: Vec<AttachmentDescriptor>,
         author: Option<Author>,
     ) -> Result<StoreOutcome<PromptAdmission>, AdmitPromptError> {
-        self.admit_asked_by(None, session_id, request, described, author)
+        self.admit_asked_by(session_id, request, described, author, None)
     }
 
     /// [`Self::promote_asked_by`], asked by no Peer.
@@ -382,7 +382,7 @@ impl SessionStore {
         prompt_id: PromptId,
         steering: SteerSupport,
     ) -> Result<Promotion, PromptMutationError> {
-        self.promote_asked_by(None, session_id, prompt_id, steering)
+        self.promote_asked_by(session_id, prompt_id, steering, None)
     }
 
     /// Finds the Session an already admitted creation request made. This is
@@ -499,8 +499,8 @@ impl SessionStore {
     /// binding the Prompt carries. A Session a Worktree preparation intended
     /// takes the identity it was intended under. `author` names who began it
     /// on the user's behalf, where the user did not: its first Prompt, and
-    /// the Message that Prompt becomes, name it as their author. `peer` says
-    /// what a Peer beginning it is held to, where one is: see
+    /// the Message that Prompt becomes, name it as their author.
+    /// `beginning` says what a Peer asks to begin, where one does: see
     /// [`super::SessionStoreState::opening_posture`].
     // Each is something different its one caller holds apart.
     #[allow(clippy::too_many_arguments)]
@@ -512,7 +512,7 @@ impl SessionStore {
         intended_session: Option<SessionId>,
         author: Option<Author>,
         title_pending: bool,
-        peer: Option<PeerBeginning<'_>>,
+        beginning: Option<PeerBeginning<'_>>,
     ) -> Result<StoreOutcome<SessionSnapshot>, CreateSessionError> {
         if request.prompt.text.trim().is_empty() {
             return Err(CreateSessionError::EmptyPrompt);
@@ -535,7 +535,8 @@ impl SessionStore {
             return Err(CreateSessionError::InvalidWorkspace);
         }
 
-        let peer = peer.map(|peer| (peer, self.settings.borrow().settings.clone()));
+        let beginning =
+            beginning.map(|beginning| (beginning, self.settings.borrow().settings.clone()));
         let mut state = self
             .state
             .lock()
@@ -548,7 +549,7 @@ impl SessionStore {
         }
         // Before anything is made for it. What its retry is matched by stays
         // what was asked, whatever it is held to.
-        let opening_posture = match &peer {
+        let opening_posture = match &beginning {
             Some((beginning, settings)) => state
                 .opening_posture(request.approval_posture.as_ref(), beginning, settings)
                 .map_err(CreateSessionError::PastCeiling)?,
@@ -764,11 +765,11 @@ impl SessionStore {
     /// its ceiling (ADR-0107).
     pub(crate) fn admit_asked_by(
         &self,
-        peer: Option<&str>,
         session_id: SessionId,
         request: AdmitPromptRequest,
         described: Vec<AttachmentDescriptor>,
         author: Option<Author>,
+        peer: Option<&str>,
     ) -> Result<StoreOutcome<PromptAdmission>, AdmitPromptError> {
         if request.prompt.text.trim().is_empty() {
             return Err(AdmitPromptError::EmptyPrompt);
@@ -1307,7 +1308,8 @@ impl SessionStore {
 
     /// How a promotion ("Steer now") of `prompt_id` would be judged were it
     /// carried out now, read without changing anything, so the checks an
-    /// admission makes of a steer can be made before [`Self::promote_asked_by`] is.
+    /// admission makes of a steer can be made before it is
+    /// ([`Self::promote_asked_by`]).
     pub(crate) fn promotion_candidate(
         &self,
         session_id: SessionId,
@@ -1352,10 +1354,10 @@ impl SessionStore {
     /// refused as [`Self::admit_asked_by`] refuses it.
     pub(crate) fn promote_asked_by(
         &self,
-        peer: Option<&str>,
         session_id: SessionId,
         prompt_id: PromptId,
         steering: SteerSupport,
+        peer: Option<&str>,
     ) -> Result<Promotion, PromptMutationError> {
         let asking = self.asking(peer);
         let mut state = self

@@ -48,7 +48,7 @@ use crate::memories::MemoryStore;
 use crate::model_catalog::ModelCatalogService;
 use crate::protocol::{
     Activity, AdmitPromptRequest, AgentSelection, AttachmentDescriptor, Author,
-    CreateSessionRequest, InitialPrompt, InterruptOutcome, PostureCeiling, PrepareCheckoutRequest,
+    CreateSessionRequest, InitialPrompt, InterruptOutcome, PrepareCheckoutRequest,
     PrepareCheckoutResult, Prompt, PromptAdmission, PromptId, ProviderId, Questionnaire,
     QuestionnaireId, QuestionnaireOutcome, QuestionnaireSubmission, SessionId, SessionSnapshot,
     SessionSummary, SettingsSnapshot, SkillCatalogRequest, SkillCatalogStatus, SkillPromptDelivery,
@@ -646,7 +646,7 @@ impl SessionOperations {
             );
         } else if let Some(landing) = self.landing_selection() {
             let selection = match peer.map(|peer| self.sessions.ceiling_of(peer)) {
-                Some(ceiling) if ceiling != PostureCeiling::Unrestricted => {
+                Some(ceiling) if !ceiling.is_unrestricted() => {
                     self.model_catalog.without_mode(landing.clone())
                 }
                 _ => landing.clone(),
@@ -1138,7 +1138,7 @@ impl SessionOperations {
 
         match self
             .sessions
-            .admit_asked_by(peer, session_id, request, described, author)
+            .admit_asked_by(session_id, request, described, author, peer)
         {
             Ok(StoreOutcome::Created(admission)) => {
                 let admitted = AdmittedPrompt {
@@ -1244,7 +1244,7 @@ impl SessionOperations {
 
         let promotion = self
             .sessions
-            .promote_asked_by(peer, session_id, prompt_id, steering)
+            .promote_asked_by(session_id, prompt_id, steering, peer)
             .inspect_err(|error| {
                 if let PromptMutationError::Unrecorded(error) = error {
                     tracing::warn!(%session_id, "a promotion was not recorded: {error}");

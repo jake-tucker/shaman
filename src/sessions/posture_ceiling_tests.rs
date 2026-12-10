@@ -143,7 +143,7 @@ impl Fixture {
 
     fn prompt(&self, session_id: SessionId, peer: Option<&str>) -> Result<(), AdmitPromptError> {
         self.store
-            .admit_asked_by(peer, session_id, follow_up(), Vec::new(), None)
+            .admit_asked_by(session_id, follow_up(), Vec::new(), None, peer)
             .map(|_| ())
     }
 
@@ -388,10 +388,16 @@ async fn a_session_past_the_ceiling_works_for_the_peer_only_once_it_is_lowered()
     let queued = follow_up();
     let prompt_id = queued.prompt.id;
     let first = fixture.store.snapshot(session_id).unwrap().prompts[0].id;
-    fixture
+    let turn = fixture
         .store
         .deliver_prompt(session_id, first, None, DeliveredTurnStatus::Active)
-        .unwrap();
+        .unwrap()
+        .expect("the Prompt begins a Turn")
+        .turn_id;
+    let provider = ProviderId::new("claude");
+    fixture
+        .store
+        .record_running_posture(session_id, &provider, &fixture.in_force());
     fixture
         .store
         .admit(session_id, queued.clone(), Vec::new(), None)
@@ -405,7 +411,7 @@ async fn a_session_past_the_ceiling_works_for_the_peer_only_once_it_is_lowered()
     let promoted =
         fixture
             .store
-            .promote_asked_by(Some(PEER), session_id, prompt_id, SteerSupport::Supported);
+            .promote_asked_by(session_id, prompt_id, SteerSupport::Supported, Some(PEER));
     assert!(matches!(
         promoted.err(),
         Some(PromptMutationError::PastCeiling(_))
@@ -418,7 +424,7 @@ async fn a_session_past_the_ceiling_works_for_the_peer_only_once_it_is_lowered()
         matches!(
             fixture
                 .store
-                .admit_asked_by(Some(PEER), session_id, queued, Vec::new(), None),
+                .admit_asked_by(session_id, queued, Vec::new(), None, Some(PEER)),
             Ok(StoreOutcome::Existing(_))
         ),
         "a Prompt taken already is answered as it was"
@@ -442,16 +448,118 @@ async fn a_session_past_the_ceiling_works_for_the_peer_only_once_it_is_lowered()
             "{past:?}"
         );
     }
-    assert!(set(Some(claude(DontAsk))).is_ok());
-    fixture.prompt(session_id, Some(PEER)).expect("it works on");
-    assert!(
+    // Lowered, its Turn runs on past the ceiling for as long as its Provider
+    // has not taken that: nothing joins it, nor waits behind it.
+    let update = set(Some(claude(DontAsk)))
+        .expect("the Peer may lower it")
+        .update
+        .expect("its Provider is owed it");
+    let promote = || {
         fixture
             .store
-            .promote_asked_by(Some(PEER), session_id, prompt_id, SteerSupport::Supported)
-            .is_ok()
+            .promote_asked_by(session_id, prompt_id, SteerSupport::Supported, Some(PEER))
+    };
+    let steer = || {
+        let request = AdmitPromptRequest {
+            delivery: PromptDelivery::Steer,
+            ..follow_up()
+        };
+        fixture
+            .store
+            .admit_asked_by(session_id, request, Vec::new(), None, Some(PEER))
+    };
+    for application in [
+        ApprovalPostureApplication::Applying,
+        ApprovalPostureApplication::Failed,
+        ApprovalPostureApplication::NextTurn,
+    ] {
+        fixture
+            .store
+            .mark_approval_posture_application(&update, application);
+        assert_eq!(fixture.posture(session_id).application, application);
+        let refused = fixture.prompt(session_id, Some(PEER));
+        let Err(AdmitPromptError::PastCeiling(past)) = refused else {
+            panic!("{application:?}: {refused:?}");
+        };
+        assert!(past.to_string().contains("still working"), "{past}");
+        assert!(matches!(steer(), Err(AdmitPromptError::PastCeiling(_))));
+        assert!(matches!(
+            promote().err(),
+            Some(PromptMutationError::PastCeiling(_))
+        ));
+    }
+
+    // Once that Turn is over, what comes next begins under the lower one, what
+    // was queued before any of this among it.
+    fixture
+        .store
+        .finish_provider_turn(
+            session_id,
+            turn,
+            super::ProviderTurnOutcome::Completed {
+                trailing_output: TrailingCommandOutput::new(),
+            },
+        )
+        .unwrap();
+    fixture.prompt(session_id, Some(PEER)).expect("it works on");
+    assert!(promote().is_ok());
+    assert_eq!(
+        fixture
+            .store
+            .record_running_posture(session_id, &provider, &fixture.in_force()),
+        Some(claude(DontAsk))
     );
     fixture.claude_setting(Ask);
     assert!(set(None).is_ok(), "a Setting it allows may be followed");
+    fixture.close().await;
+}
+
+/// A Provider that takes the lower posture as it works has the Turn at work
+/// within the ceiling at once; a brokered Subagent beneath it may not have, and
+/// its Agent could steer that one with what the Peer sends.
+#[tokio::test]
+async fn a_session_lowered_works_for_the_peer_once_everything_beneath_it_is_down_too() {
+    let fixture = Fixture::holding(PostureCeiling::Contained).await;
+    let session_id = fixture.own(BypassPermissions);
+    let first = fixture.store.snapshot(session_id).unwrap().prompts[0].id;
+    fixture
+        .store
+        .deliver_prompt(session_id, first, None, DeliveredTurnStatus::Active)
+        .unwrap();
+    let child = fixture.beneath(session_id, "codex");
+    for (owner, provider) in [(session_id, "claude"), (child, "codex")] {
+        fixture.store.record_running_posture(
+            owner,
+            &ProviderId::new(provider),
+            &fixture.in_force(),
+        );
+    }
+    let lowered = fixture
+        .store
+        .apply_approval_posture_command(
+            session_id,
+            UpdateApprovalPostureRequest {
+                posture: Some(claude(DontAsk)),
+            },
+            &fixture.in_force(),
+            Some(PEER),
+        )
+        .expect("the Peer may lower it");
+    fixture.store.mark_approval_posture_application(
+        &lowered.update.expect("its Provider is owed it"),
+        ApprovalPostureApplication::Applied,
+    );
+    assert!(matches!(
+        fixture.prompt(session_id, Some(PEER)),
+        Err(AdmitPromptError::PastCeiling(_))
+    ));
+    let [beneath] = lowered.derived.try_into().expect("the child is owed it");
+    fixture
+        .store
+        .mark_approval_posture_application(&beneath, ApprovalPostureApplication::Applied);
+    fixture
+        .prompt(session_id, Some(PEER))
+        .expect("all of it is down");
     fixture.close().await;
 }
 
@@ -660,7 +768,7 @@ async fn work_runs_past_the_ceiling_until_its_provider_takes_the_lower_posture()
     let run = || {
         fixture
             .store
-            .posture_to_run_under(head, &provider, &fixture.in_force())
+            .record_running_posture(head, &provider, &fixture.in_force())
     };
     assert_eq!(run(), Some(claude(BypassPermissions)));
     assert!(past().is_empty());
@@ -685,7 +793,7 @@ async fn work_runs_past_the_ceiling_until_its_provider_takes_the_lower_posture()
     // With its Turn over nothing runs, but for a Watch that would wake it.
     fixture
         .store
-        .posture_to_run_under(head, &provider, &fixture.in_force());
+        .record_running_posture(head, &provider, &fixture.in_force());
     fixture.ceilings.set(PEER, PostureCeiling::Routine);
     assert_eq!(past(), [head]);
     let turn = fixture.store.snapshot(head).unwrap().turns[0].id;

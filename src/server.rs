@@ -7524,6 +7524,52 @@ mod tests {
         server.shutdown().await.expect("shut down the server");
     }
 
+    /// The Provider going by this id, whose Sessions never come up.
+    struct NeverStarting(&'static str);
+
+    impl ProviderRuntime for NeverStarting {
+        fn provider_id(&self) -> crate::protocol::ProviderId {
+            crate::protocol::ProviderId::new(self.0)
+        }
+
+        fn display_name(&self) -> &str {
+            self.0
+        }
+
+        fn is_enabled(&self, _settings: &crate::protocol::EffectiveSettings) -> bool {
+            true
+        }
+
+        fn list_models(
+            &self,
+        ) -> crate::provider::ProviderFuture<'_, crate::provider::ProviderModelDiscovery> {
+            Box::pin(async { Ok(crate::provider::ProviderModelDiscovery::new(Vec::new())) })
+        }
+
+        fn start_session(
+            &self,
+            _request: crate::provider::ProviderSessionRequest,
+        ) -> crate::provider::ProviderFuture<'_, crate::provider::ProviderSessionConnection>
+        {
+            Box::pin(std::future::pending())
+        }
+
+        fn run_errand(
+            &self,
+            _errand: crate::provider::ProviderErrand,
+        ) -> crate::provider::ErrandFuture<'_> {
+            Box::pin(std::future::pending())
+        }
+
+        fn errand_selection(&self) -> Option<crate::protocol::AgentSelection> {
+            None
+        }
+
+        fn shutdown(&self) -> crate::provider::ProviderFuture<'_, ()> {
+            Box::pin(async { Ok(()) })
+        }
+    }
+
     /// A spawn let through as its Peer's Agents might still act, and made after
     /// they might not, is undone: what the Peer owned here had been let go of by
     /// then, and nothing else would come for it (ADR-0106).
@@ -7535,51 +7581,7 @@ mod tests {
                 AgentSelection, ModelId, PeerCapability, PeerGrantPreset, ProviderId,
                 SpawnBrokeredSubagentRequest,
             },
-            provider::{
-                ErrandFuture, ProviderErrand, ProviderFuture, ProviderModelDiscovery,
-                ProviderRuntime, ProviderSessionConnection, ProviderSessionRequest,
-            },
         };
-
-        /// A Provider whose Sessions never come up.
-        struct NeverStarting;
-
-        impl ProviderRuntime for NeverStarting {
-            fn provider_id(&self) -> ProviderId {
-                ProviderId::new("never-starting")
-            }
-
-            fn display_name(&self) -> &str {
-                "Never starting"
-            }
-
-            fn is_enabled(&self, _settings: &crate::protocol::EffectiveSettings) -> bool {
-                true
-            }
-
-            fn list_models(&self) -> ProviderFuture<'_, ProviderModelDiscovery> {
-                Box::pin(async { Ok(ProviderModelDiscovery::new(Vec::new())) })
-            }
-
-            fn start_session(
-                &self,
-                _request: ProviderSessionRequest,
-            ) -> ProviderFuture<'_, ProviderSessionConnection> {
-                Box::pin(std::future::pending())
-            }
-
-            fn run_errand(&self, _errand: ProviderErrand) -> ErrandFuture<'_> {
-                Box::pin(std::future::pending())
-            }
-
-            fn errand_selection(&self) -> Option<AgentSelection> {
-                None
-            }
-
-            fn shutdown(&self) -> ProviderFuture<'_, ()> {
-                Box::pin(async { Ok(()) })
-            }
-        }
 
         let state_dir = tempfile::tempdir().expect("create state directory");
         let data_dir = tempfile::tempdir().expect("create data directory");
@@ -7588,7 +7590,7 @@ mod tests {
             ServerConfig::new(state_dir.path(), "late-spawn")
                 .expect("configure server")
                 .with_data_dir(data_dir.path()),
-            ProviderRegistry::new(vec![Arc::new(NeverStarting)]),
+            ProviderRegistry::new(vec![Arc::new(NeverStarting("never-starting"))]),
             ServerTimings {
                 shutdown_grace: Duration::from_millis(5),
                 ..ServerTimings::default()
@@ -7672,52 +7674,8 @@ mod tests {
                 AgentSelection, ApprovalPosture, ClaudePermissionMode, ModelId, PeerGrantPreset,
                 PostureCeiling, ProviderId, SessionSnapshot, UpdatePeerRequest,
             },
-            provider::{
-                ErrandFuture, ProviderErrand, ProviderFuture, ProviderModelDiscovery,
-                ProviderRuntime, ProviderSessionConnection, ProviderSessionRequest,
-            },
         };
         use ClaudePermissionMode::{BypassPermissions, DontAsk};
-
-        /// Claude, as far as its postures go, whose Sessions never come up.
-        struct ClaudeNeverStarting;
-
-        impl ProviderRuntime for ClaudeNeverStarting {
-            fn provider_id(&self) -> ProviderId {
-                ProviderId::new("claude")
-            }
-
-            fn display_name(&self) -> &str {
-                "Claude"
-            }
-
-            fn is_enabled(&self, _settings: &crate::protocol::EffectiveSettings) -> bool {
-                true
-            }
-
-            fn list_models(&self) -> ProviderFuture<'_, ProviderModelDiscovery> {
-                Box::pin(async { Ok(ProviderModelDiscovery::new(Vec::new())) })
-            }
-
-            fn start_session(
-                &self,
-                _request: ProviderSessionRequest,
-            ) -> ProviderFuture<'_, ProviderSessionConnection> {
-                Box::pin(std::future::pending())
-            }
-
-            fn run_errand(&self, _errand: ProviderErrand) -> ErrandFuture<'_> {
-                Box::pin(std::future::pending())
-            }
-
-            fn errand_selection(&self) -> Option<AgentSelection> {
-                None
-            }
-
-            fn shutdown(&self) -> ProviderFuture<'_, ()> {
-                Box::pin(async { Ok(()) })
-            }
-        }
 
         let state_dir = tempfile::tempdir().expect("create state directory");
         let data_dir = tempfile::tempdir().expect("create data directory");
@@ -7745,7 +7703,7 @@ mod tests {
         .expect("write the Peers");
         let server = start(
             config,
-            ProviderRegistry::new(vec![Arc::new(ClaudeNeverStarting)]),
+            ProviderRegistry::new(vec![Arc::new(NeverStarting("claude"))]),
             ServerTimings {
                 shutdown_grace: Duration::from_millis(5),
                 ..ServerTimings::default()

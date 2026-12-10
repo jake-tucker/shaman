@@ -40,6 +40,9 @@ enum PastCeilingAsk {
     Posture,
     /// Work of a Session that already holds one past the ceiling.
     Work,
+    /// Work of a Session brought down to the ceiling while it, or a Subagent
+    /// beneath it, is at work still under the posture it held before.
+    WorkUnderWay,
     /// A Model Option only a Peer held to nothing may choose, an ACP
     /// Provider's `mode` (ADR-0093).
     Mode,
@@ -65,6 +68,11 @@ impl std::fmt::Display for PastCeiling {
                 formatter,
                 "This session's approval posture is above the `{limit}` limit that server sets \
                  here. Lower it to go on, or have its owner raise the limit there."
+            ),
+            PastCeilingAsk::WorkUnderWay => write!(
+                formatter,
+                "This session is still working under an approval posture above the `{limit}` \
+                 limit that server sets here. Stop it, or wait until it is done, to go on."
             ),
             PastCeilingAsk::Mode => write!(
                 formatter,
@@ -157,9 +165,11 @@ impl SessionStore {
             .refuse_mode_past_ceiling(selection)
     }
 
-    /// The Approval Posture a Turn of `session_id`, which owns its Provider
-    /// actor, is handed `provider` under now, noted as the one it runs under
-    /// until its Provider says it has taken another.
+    /// Records the Approval Posture `session_id`, which owns its Provider
+    /// actor, is to run `provider` under as it stands now, and answers it, for
+    /// the Turn or the start about to be handed it: the one it is held to run
+    /// under until its Provider says it has taken another, or it begins
+    /// another Turn.
     ///
     /// A pinned posture and a Subagent's are the Session's own, where they
     /// are of the Provider it runs on; any other is what `settings` give that
@@ -167,7 +177,7 @@ impl SessionStore {
     /// hosted as Native under an ID an ACP Provider could take acts under
     /// none. What runs for a Peer is held to its ceiling here too, so no Turn
     /// beginning as that is lowered slips past it.
-    pub(crate) fn posture_to_run_under(
+    pub(crate) fn record_running_posture(
         &self,
         session_id: SessionId,
         provider: &ProviderId,
@@ -303,8 +313,8 @@ impl SessionStoreState {
             })
     }
 
-    /// The posture `session_id` runs `provider` under, as
-    /// [`SessionStore::posture_to_run_under`] says.
+    /// The posture `session_id` would run `provider` under were it to begin
+    /// now, as [`SessionStore::record_running_posture`] says.
     fn posture_in_force(
         &self,
         session_id: SessionId,
@@ -332,11 +342,21 @@ impl SessionStoreState {
     }
 
     /// Refuses the Peer `asking`, where one is, having `session_id` work
-    /// while that would run past its ceiling, leaving what the Session holds
-    /// as it is. Judged both by the posture it holds and by the one its next
-    /// Turn would run under, which differ while a change of the Settings is
-    /// being taken up; and refused where Shaman can name neither, since how
-    /// far that runs is not known.
+    /// while any of it would run past its ceiling, leaving what the Session
+    /// holds as it is. The Session is judged by each posture the work might
+    /// come to run under:
+    ///
+    /// - the one it holds;
+    /// - the one its next Turn would begin under, which differs from that
+    ///   while a change of the Settings is being taken up, and which refuses
+    ///   the Peer wherever it cannot be named, as how far it runs is not
+    ///   known then;
+    /// - the one its Provider is at work under, which outlives a lower one
+    ///   until its Provider takes that: from its next Turn alone, as Codex
+    ///   does, or never, where Claude fails to answer. Until then a steer
+    ///   would join work past the ceiling, so nothing is taken behind it
+    ///   either. Nor is it while a Subagent beneath the Session works so,
+    ///   which its Agent could steer in turn.
     pub(in crate::sessions) fn refuse_work_past_ceiling(
         &self,
         session_id: SessionId,
@@ -346,7 +366,7 @@ impl SessionStoreState {
             return Ok(());
         };
         let ceiling = self.ceiling_of(peer);
-        if ceiling == PostureCeiling::Unrestricted {
+        if ceiling.is_unrestricted() {
             return Ok(());
         }
         let Some(session) = self
@@ -361,15 +381,19 @@ impl SessionStoreState {
             Some(selection) => self.posture_in_force(session_id, &selection.provider, settings),
             None => held.cloned(),
         };
-        if held.is_none_or(|held| ceiling.allows(held))
-            && next.is_some_and(|next| ceiling.allows(&next))
+        let asked = if held.is_some_and(|held| !ceiling.allows(held))
+            || next.is_none_or(|next| !ceiling.allows(&next))
         {
+            PastCeilingAsk::Work
+        } else if std::iter::once(session_id)
+            .chain(self.actor_owners_beneath(session_id))
+            .any(|owner| self.works_past(owner, ceiling))
+        {
+            PastCeilingAsk::WorkUnderWay
+        } else {
             return Ok(());
-        }
-        Err(PastCeiling {
-            ceiling,
-            asked: PastCeilingAsk::Work,
-        })
+        };
+        Err(PastCeiling { ceiling, asked })
     }
 
     /// Refuses the Peer `peer`, where one asks, having a Session take
@@ -396,7 +420,7 @@ impl SessionStoreState {
         selection: PeerSelection<'_>,
     ) -> Result<(), PastCeiling> {
         let ceiling = self.ceiling_of(selection.peer);
-        if selection.names_mode && ceiling != PostureCeiling::Unrestricted {
+        if selection.names_mode && !ceiling.is_unrestricted() {
             return Err(PastCeiling {
                 ceiling,
                 asked: PastCeilingAsk::Mode,
@@ -406,8 +430,8 @@ impl SessionStoreState {
     }
 
     /// The posture a Session a Peer asks for is begun under, where it is to be
-    /// an override of its own: `asked`, which is refused past its
-    /// Peer's ceiling; or, with none asked for and its Provider's Setting
+    /// an override of its own: `asked`, which is refused past its Peer's
+    /// ceiling; or, with none asked for and its Provider's Setting
     /// past that, the Setting's held to it. That is pinned as any override
     /// is, so no change of the Settings takes the Session past the ceiling
     /// its Peer began it under.
@@ -430,7 +454,7 @@ impl SessionStoreState {
         let ceiling = self.ceiling_of(peer);
         match self.setting_posture(provider, settings) {
             Some(setting) => Ok(ceiling.clamped(&setting)),
-            None if ceiling == PostureCeiling::Unrestricted => Ok(None),
+            None if ceiling.is_unrestricted() => Ok(None),
             None => Err(PastCeiling {
                 ceiling,
                 asked: PastCeilingAsk::Posture,

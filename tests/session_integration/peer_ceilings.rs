@@ -7,12 +7,12 @@
 use reqwest::{Method, StatusCode};
 use serde_json::{Value, json};
 use shaman::protocol::{
-    AgentId, AgentIdentity, AgentSelection, Approval, ApprovalId, ApprovalPosture, ApprovalSubject,
-    ClaudePermissionMode, ModelDescriptor, ModelId, ModelOptionChoice, ModelOptionChoiceId,
-    ModelOptionDescriptor, ModelOptionId, ModelOptionKind, ModelOptionRole, ModelOptionSelection,
-    ModelOptionValue, PostureCeiling, PromptDelivery, PromptId, PromptStatus, ProviderId,
-    SessionApprovalPosture, SessionError, SessionErrorCode, SessionId, SessionSnapshot,
-    SettingMutation, TurnStatus,
+    AgentId, AgentIdentity, AgentSelection, Approval, ApprovalId, ApprovalPosture,
+    ApprovalPostureApplication, ApprovalSubject, ClaudePermissionMode, ModelDescriptor, ModelId,
+    ModelOptionChoice, ModelOptionChoiceId, ModelOptionDescriptor, ModelOptionId, ModelOptionKind,
+    ModelOptionRole, ModelOptionSelection, ModelOptionValue, PostureCeiling, PromptDelivery,
+    PromptId, PromptStatus, ProviderId, SessionApprovalPosture, SessionError, SessionErrorCode,
+    SessionId, SessionSnapshot, SettingMutation, TurnStatus,
 };
 use shaman::provider::ProviderEvent;
 use shaman::server::ServerTimings;
@@ -382,6 +382,77 @@ async fn a_session_past_a_peers_ceiling_does_nothing_for_it_but_what_asks_no_wor
         .expect("the Prompt reaches the Provider");
     assert_eq!(turn.approval_posture(), Some(&claude(DontAsk)));
     turn.succeed();
+    paired.shutdown().await;
+}
+
+/// A Provider that takes a lower posture only from its next Turn, as Codex
+/// does, works on under the one before: lowering the Session gives the Peer no
+/// way into that Turn, and what it sends once that is over runs under the
+/// lower one.
+#[tokio::test]
+async fn a_peer_joins_no_turn_still_running_past_the_ceiling_it_lowered_the_session_to() {
+    let mut paired = PairedServers::start("peer-ceiling-under-way", ServerTimings::default()).await;
+    let (session_id, mut provider) = users_own(&mut paired, BypassPermissions).await;
+    let queued = prompt("And then the tests.");
+    let admitted = ask_of(
+        &paired,
+        session_id,
+        "/prompts",
+        &json!({ "prompt": queued, "delivery": "queue" }),
+    )
+    .await;
+    assert_eq!(admitted.status(), StatusCode::CREATED);
+    paired.hold(PostureCeiling::Contained).await;
+
+    provider.gate_posture_updates();
+    let lower = json!({ "posture": claude(DontAsk) });
+    let (lowered, ()) = tokio::join!(
+        ask_of(&paired, session_id, "/approval-posture", &lower),
+        async {
+            timeout(PROGRESS_DEADLINE, provider.next_posture_update())
+                .await
+                .expect("its Provider is told")
+                .next_turn();
+        }
+    );
+    assert_eq!(lowered.status(), StatusCode::OK);
+    let send = |delivery: &str| json!({ "prompt": prompt("Do this too."), "delivery": delivery });
+    for delivery in ["steer", "queue"] {
+        refused_past(
+            ask_of(&paired, session_id, "/prompts", &send(delivery)).await,
+            "contained",
+        )
+        .await;
+    }
+    refused_past(
+        ask_of(
+            &paired,
+            session_id,
+            &format!("/prompts/{}/promote", queued["id"].as_str().unwrap()),
+            &json!({}),
+        )
+        .await,
+        "contained",
+    )
+    .await;
+
+    // What was queued behind it begins a Turn of its own, under the lower
+    // posture, and that one the Peer may join.
+    provider
+        .emit_and_wait_until_observed(ProviderEvent::TurnCompleted)
+        .await;
+    let turn = timeout(PROGRESS_DEADLINE, provider.next_turn())
+        .await
+        .expect("the queued Prompt begins a Turn");
+    assert_eq!(turn.approval_posture(), Some(&claude(DontAsk)));
+    turn.succeed();
+    read_until(&paired.serving, session_id, "it works again", |snapshot| {
+        snapshot.turns.len() == 2
+            && held(snapshot).application == ApprovalPostureApplication::Applied
+    })
+    .await;
+    let steered = ask_of(&paired, session_id, "/prompts", &send("steer")).await;
+    assert_eq!(steered.status(), StatusCode::CREATED);
     paired.shutdown().await;
 }
 

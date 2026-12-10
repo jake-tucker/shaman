@@ -96,6 +96,10 @@ use crate::{
 /// is held for them, before the oldest is passed over.
 const GONE_PEERS_HELD: usize = 64;
 
+/// How many Peers whose Posture Ceiling was lowered are held for whoever
+/// brings down to it what they run, before the oldest is passed over.
+const LOWERED_CEILINGS_HELD: usize = 64;
+
 #[cfg(test)]
 mod client_command_routes;
 mod hardware;
@@ -1145,7 +1149,7 @@ impl ServingController {
             description: Arc::new(StdMutex::new(String::new())),
             data_dir,
             gone_peers: broadcast::channel(GONE_PEERS_HELD).0,
-            lowered_ceilings: broadcast::channel(GONE_PEERS_HELD).0,
+            lowered_ceilings: broadcast::channel(LOWERED_CEILINGS_HELD).0,
         };
         controller.attach_pair_back();
         Ok(controller)

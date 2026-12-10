@@ -155,16 +155,16 @@ impl SessionStore {
 
     /// Has `session_id` run under the Selection `request` names, answering
     /// the Prompt its Provider refused the last one for, where one still
-    /// waits to be run again. `peer` is what a Peer asking is held to, where
-    /// one does: it is refused a Mode past its ceiling, and running a waiting
+    /// waits to be run again. `asked` is what a Peer asks for, where one
+    /// does: it is refused a Mode past its ceiling, and running a waiting
     /// Prompt again as it would be sending that Prompt (ADR-0107).
     pub(crate) fn apply_agent_selection_command(
         &self,
         session_id: SessionId,
         request: UpdateAgentSelectionRequest,
-        peer: Option<PeerSelection<'_>>,
+        asked: Option<PeerSelection<'_>>,
     ) -> Result<AgentSelectionMutation, AgentSelectionMutationError> {
-        let asking = self.asking(peer.map(|asked| asked.peer));
+        let asking = self.asking(asked.map(|asked| asked.peer));
         let mut state = self
             .state
             .lock()
@@ -192,7 +192,7 @@ impl SessionStore {
         {
             return Err(AgentSelectionMutationError::ProviderConflict);
         }
-        if let Some(asked) = peer {
+        if let Some(asked) = asked {
             state
                 .refuse_mode_past_ceiling(asked)
                 .and_then(|()| match record.pending_selection_retry_prompt() {

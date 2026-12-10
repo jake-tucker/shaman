@@ -282,8 +282,8 @@ impl SessionStore {
     /// chose, in the directory read for it, titled from its description or
     /// name, and opened with the Turn its Delegation heads, under the
     /// Approval Posture ADR-0036's table derives for its Provider from the
-    /// spawner's, held to the Peer's ceiling (ADR-0107). It heads a tree of its own here, listed nowhere
-    /// (ADR-0095).
+    /// spawner's, held to the Peer's ceiling (ADR-0107). It heads a tree of
+    /// its own here, listed nowhere (ADR-0095).
     ///
     /// Refused where a Session already goes by its id — the caller answers
     /// a retry of a spawn the same Peer already made before asking — and
