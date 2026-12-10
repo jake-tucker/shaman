@@ -3450,6 +3450,7 @@ mod tests {
                 (SettingGroup::General, "General"),
                 (SettingGroup::Transcript, "Transcript"),
                 (SettingGroup::Providers, "Providers"),
+                (SettingGroup::Integrations, "Integrations"),
                 (SettingGroup::SourceControl, "Source control"),
                 (SettingGroup::Orchestration, "Orchestration"),
                 (SettingGroup::Experimental, "Experimental"),

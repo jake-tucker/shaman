@@ -358,7 +358,11 @@ async fn removing_a_pinned_relay_is_refused_saying_where_and_forgets_nothing() {
         .expect_err("a pinned Relay is not removed");
     assert_eq!(error_code(&refused), SessionErrorCode::RelayPinned);
     let said = refused_saying(&refused);
-    assert!(said.contains(&document.display().to_string()), "{said}");
+    // The document as the Server names it, its home abbreviated to `~`: a
+    // temporary directory lies beneath the home on Windows.
+    let named = shaman::paths::workspace_paths_from_home(server.config.home_dir().as_deref())
+        .label(&document);
+    assert!(said.contains(&named), "{said}");
     assert!(said.contains("serving.relays"), "{said}");
     assert!(said.contains("/settings"), "{said}");
     assert!(server.relay(&address).await.is_some());
