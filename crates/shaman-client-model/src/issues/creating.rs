@@ -115,6 +115,12 @@ pub struct CreateSheet {
 }
 
 impl CreateSheet {
+    /// Whether letting go of what was typed was asked for once, and is asked
+    /// again.
+    pub const fn is_discarding(&self) -> bool {
+        self.discarding
+    }
+
     pub const fn is_filing(&self) -> bool {
         self.filing.is_some()
     }
@@ -202,6 +208,7 @@ impl IssuesBrowser {
     pub fn open_create(&mut self, active: Option<ActiveSession>) {
         self.opening = None;
         self.notice = None;
+        self.set_aside_writing();
         if self.open_given_back(|sheet| matches!(sheet, IssuesSheet::Create(_))) {
             return;
         }
@@ -249,6 +256,28 @@ impl IssuesBrowser {
             .cloned();
         if let Some(target) = target {
             self.stand_create_in(target);
+        }
+    }
+
+    /// Has the issue being filed stand in `target`, as choosing it from the
+    /// repositories offered does, at the first step alone.
+    pub fn choose_create_target(&mut self, target: &CreateTarget) {
+        let stands = matches!(
+            &self.sheet,
+            Some(IssuesSheet::Create(sheet))
+                if sheet.step == CreateStep::Template && sheet.target.as_ref() != Some(target)
+        );
+        if stands && self.create_targets().contains(target) {
+            self.stand_create_in(target.clone());
+        }
+    }
+
+    /// Moves focus to `field` of the form, where the form has it.
+    pub fn focus_create_field(&mut self, field: CreateField) {
+        if self.create_fields().contains(&field)
+            && let Some(IssuesSheet::Create(sheet)) = &mut self.sheet
+        {
+            sheet.field = field;
         }
     }
 

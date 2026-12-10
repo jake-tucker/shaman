@@ -27,10 +27,19 @@ pub(super) struct Views {
     written_through: u64,
 }
 
+impl Views {
+    /// Lets go of what was being read, its answer lost.
+    pub(super) fn forget_owed(&mut self) {
+        self.reading = None;
+    }
+}
+
 #[derive(Clone, Debug)]
 enum ViewChange {
     Add,
     Rename(String),
+    /// The filters it keeps, replaced by those shown.
+    Refilter(String),
     Remove(String),
 }
 
@@ -183,6 +192,7 @@ impl IssuesBrowser {
     pub fn open_views_sheet(&mut self) {
         self.opening = None;
         self.notice = None;
+        self.set_aside_writing();
         self.sheet = Some(IssuesSheet::Views(ViewsSheet {
             cursor: self
                 .views()
@@ -280,6 +290,38 @@ impl IssuesBrowser {
         }
     }
 
+    /// Has the Saved View shown keep the filters now shown, its name as it
+    /// was.
+    pub fn refilter_view(&mut self) {
+        let ViewId::Saved(id) = &self.views.active else {
+            self.refuse_view("Only a saved view can be updated");
+            return;
+        };
+        let Some(view) = self.views.saved.iter().find(|view| view.id == *id) else {
+            return;
+        };
+        let request = IssuesRequest::ReplaceView {
+            view_id: id.clone(),
+            input: self.filter.as_view(&view.name),
+        };
+        if let Err(why) = self.change_views(ViewChange::Refilter(id.clone()), request) {
+            self.refuse_view(why);
+        }
+    }
+
+    /// Whether the view shown is a Saved one whose filters were changed
+    /// since, which [`Self::refilter_view`] has it keep.
+    pub fn may_refilter_view(&self) -> bool {
+        matches!(self.views.active, ViewId::Saved(_)) && self.view_label().1
+    }
+
+    /// Takes back a removal asked once.
+    pub fn keep_view(&mut self) {
+        if let Some(IssuesSheet::Views(sheet)) = &mut self.sheet {
+            sheet.removing = None;
+        }
+    }
+
     /// Keeps the name typed.
     pub(super) fn confirm_view_name(&mut self) {
         let Some(IssuesSheet::Views(ViewsSheet {
@@ -368,7 +410,10 @@ impl IssuesBrowser {
                 self.views.saved.push(*view);
                 None
             }
-            (ViewChange::Rename(renamed), Ok(IssuesResponse::SavedView(view))) => {
+            (
+                ViewChange::Rename(renamed) | ViewChange::Refilter(renamed),
+                Ok(IssuesResponse::SavedView(view)),
+            ) => {
                 if let Some(held) = self.views.saved.iter_mut().find(|held| held.id == *renamed) {
                     *held = *view;
                 }
@@ -388,6 +433,7 @@ impl IssuesBrowser {
                 match change {
                     ViewChange::Add => "save the view",
                     ViewChange::Rename(_) => "rename the view",
+                    ViewChange::Refilter(_) => "update the view",
                     ViewChange::Remove(_) => "remove the view",
                 }
             )

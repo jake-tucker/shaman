@@ -1271,7 +1271,7 @@ pub(crate) const SEMANTIC_COMMANDS: &[SemanticCommandDescriptor] = &[
         // reach keeps no reader from the rest.
         reach: SemanticReach::Client,
         description: "Browse the issues of every workspace, or return to your sessions",
-        only: Some(ClientKind::Tui),
+        only: None,
         listed: Some(
             ListedCommand::in_group(CommandGroup::View).search_aliases(&["github", "bugs"]),
         ),
@@ -1281,7 +1281,9 @@ pub(crate) const SEMANTIC_COMMANDS: &[SemanticCommandDescriptor] = &[
             takes_text: false,
         }),
         terminal: Some(TerminalBinding::after_leader(Chord::plain('i'), "Ctrl+X I")),
-        window: None,
+        window: Some(WindowChord::everywhere(
+            Chord::primary('i').with(Modifiers::SHIFT),
+        )),
     },
     SemanticCommandDescriptor {
         id: SemanticCommandId::LandingIssueDetach,
