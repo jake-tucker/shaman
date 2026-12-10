@@ -589,6 +589,7 @@ impl SessionOperations {
         &self,
         mut request: CreateSessionRequest,
         peer: Option<&str>,
+        first_turn: Option<crate::provider::Report>,
     ) -> Result<StoreOutcome<SessionSnapshot>, PromptRefusal> {
         if request
             .approval_posture
@@ -697,6 +698,12 @@ impl SessionOperations {
             .await;
         if location.execution_directory.is_none() {
             return Err(PromptRefusal::RepositoryMetadata);
+        }
+        // A Sidekick's own Session links no pull request.
+        if !request.linked_pull_requests.is_empty()
+            && self.sidekick_workspace.holds(&location.workspace)
+        {
+            return Err(PromptRefusal::SidekickWorkspace);
         }
         if mutation.is_none()
             && !missing_preparation
@@ -863,6 +870,10 @@ impl SessionOperations {
         if let Some(guard) = mutation.take() {
             self.providers
                 .hold_checkout_guard(snapshot.session.id, snapshot.prompts[0].id, guard);
+        }
+        if let Some(report) = first_turn {
+            self.sessions
+                .hold_first_turn_report(snapshot.session.id, report);
         }
         self.providers
             .open_session(snapshot.session.id, snapshot.prompts[0].id);

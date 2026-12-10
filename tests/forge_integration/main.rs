@@ -13,5 +13,6 @@ mod hosts;
 mod last_good;
 mod media;
 mod paired;
+mod pull_requests;
 mod rate_limits;
 mod server;

@@ -1,0 +1,645 @@
+//! A Server's pull request routes against the fake GitHub and real Git: a
+//! number resolved `upstream` first, which pull request a branch has kept
+//! as long as its state says and announced as it changes, a branch merged
+//! from where it stands counted as shipped, many pull requests read in one
+//! batch, and a pull request checked out and a Session begun on it, whose
+//! first Turn alone is told of it.
+
+use std::{
+    path::{Path, PathBuf},
+    process::Command,
+    sync::{Arc, Mutex},
+    time::Duration,
+};
+
+use reqwest::{Method, StatusCode};
+use serde_json::{Value, json};
+use shaman::{
+    forge::ForgeAccess,
+    protocol::{
+        AgentId, AgentIdentity, AgentSelection, BranchPullRequestStatus, CreateSessionRequest,
+        ExecutionDirectory, InitialPrompt, ModelId, PromptId, ProviderId, PullRequestCheckout,
+        PullRequestState, PullRequestStatuses, ResolvedPullRequest, SessionCatalogChange,
+        SessionError, SessionErrorCode, SessionSnapshot, WorkingTreeStatus,
+    },
+    server::{RunningServer, ServerClock, ServerConfig, ServerTimings},
+    source_control::GitSourceControl,
+};
+use tokio::time::timeout;
+
+use super::fixture::access_to;
+use crate::support::{
+    PROGRESS_DEADLINE,
+    enabled_server::spawn_with_source_control,
+    fake_github::{FakeGithub, Flavor, GraphqlField},
+    loopback_client, next_catalog_change_matching, open_catalog_stream,
+    provider::ControlledProvider,
+};
+
+const UPSTREAM_URL: &str = "https://github.com/acme/widget.git";
+const ORIGIN_URL: &str = "https://github.com/me/widget.git";
+
+fn spelled(path: &Path) -> String {
+    path.to_string_lossy().replace('\\', "/")
+}
+
+fn git(config: &Path, directory: &Path, args: &[&str]) -> String {
+    let output = Command::new("git")
+        .arg("-C")
+        .arg(directory)
+        .args(args)
+        .env("GIT_CONFIG_GLOBAL", config)
+        .env("GIT_CONFIG_NOSYSTEM", "1")
+        .env("GIT_TERMINAL_PROMPT", "0")
+        .output()
+        .unwrap();
+    assert!(
+        output.status.success(),
+        "git {args:?}: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    String::from_utf8_lossy(&output.stdout).trim().to_owned()
+}
+
+/// A clone of `origin` (me/widget) with `upstream` (acme/widget) beside it,
+/// both reached by GitHub's URLs, and `upstream` keeping pull request 7 —
+/// `fix`, one commit past `main` — as GitHub does.
+struct Repositories {
+    _temporary: tempfile::TempDir,
+    config: PathBuf,
+    main: PathBuf,
+    /// The commit pull request 7's head stands at.
+    head: String,
+}
+
+impl Repositories {
+    fn new() -> Self {
+        let temporary = tempfile::tempdir().unwrap();
+        let root = shaman::paths::canonical(temporary.path()).unwrap();
+        let config = root.join("gitconfig");
+        std::fs::write(&config, "").unwrap();
+        let file = spelled(&config);
+        for (key, value) in [
+            ("user.name", "Shaman Test"),
+            ("user.email", "shaman@example.invalid"),
+            ("commit.gpgsign", "false"),
+            ("init.defaultBranch", "main"),
+        ] {
+            git(&config, &root, &["config", "--file", &file, key, value]);
+        }
+        let upstream = root.join("upstream.git");
+        let origin = root.join("origin.git");
+        for (path, url) in [(&upstream, UPSTREAM_URL), (&origin, ORIGIN_URL)] {
+            git(
+                &config,
+                &root,
+                &[
+                    "config",
+                    "--file",
+                    &file,
+                    "--add",
+                    &format!("url.{}.insteadOf", spelled(path)),
+                    url,
+                ],
+            );
+        }
+        let seed = root.join("seed");
+        git(
+            &config,
+            &root,
+            &["init", "--quiet", "-b", "main", &spelled(&seed)],
+        );
+        std::fs::write(seed.join("README.md"), "widget\n").unwrap();
+        git(&config, &seed, &["add", "README.md"]);
+        git(&config, &seed, &["commit", "--quiet", "-m", "begin"]);
+        git(
+            &config,
+            &root,
+            &["init", "--quiet", "--bare", &spelled(&upstream)],
+        );
+        git(
+            &config,
+            &seed,
+            &["push", "--quiet", &spelled(&upstream), "main"],
+        );
+        git(
+            &config,
+            &root,
+            &[
+                "clone",
+                "--quiet",
+                "--bare",
+                &spelled(&upstream),
+                &spelled(&origin),
+            ],
+        );
+        git(&config, &seed, &["switch", "--quiet", "-c", "fix"]);
+        std::fs::write(seed.join("fix.txt"), "fixed\n").unwrap();
+        git(&config, &seed, &["add", "fix.txt"]);
+        git(&config, &seed, &["commit", "--quiet", "-m", "fix it"]);
+        git(
+            &config,
+            &seed,
+            &["push", "--quiet", &spelled(&upstream), "fix"],
+        );
+        git(
+            &config,
+            &seed,
+            &[
+                "push",
+                "--quiet",
+                &spelled(&upstream),
+                "fix:refs/pull/7/head",
+            ],
+        );
+        let head = git(&config, &seed, &["rev-parse", "HEAD"]);
+        let main = root.join("main");
+        git(
+            &config,
+            &root,
+            &["clone", "--quiet", ORIGIN_URL, &spelled(&main)],
+        );
+        git(&config, &main, &["remote", "add", "upstream", UPSTREAM_URL]);
+        Self {
+            _temporary: temporary,
+            config,
+            main,
+            head,
+        }
+    }
+
+    fn git(&self, directory: &Path, args: &[&str]) -> String {
+        git(&self.config, directory, args)
+    }
+}
+
+/// A pull request as GitHub's GraphQL answers it.
+fn pull_request(
+    repository: &str,
+    number: u64,
+    state: &str,
+    head_sha: &str,
+    head_owner: &str,
+) -> Value {
+    json!({
+        "number": number,
+        "url": format!("https://github.com/{repository}/pull/{number}"),
+        "title": "Fix it",
+        "body": "Fixes the widget.",
+        "state": state,
+        "isDraft": false,
+        "headRefName": "fix",
+        "baseRefName": "main",
+        "headRefOid": head_sha,
+        "additions": 1,
+        "deletions": 0,
+        "changedFiles": 1,
+        "updatedAt": "2026-12-01T00:00:00Z",
+        "mergeable": "MERGEABLE",
+        "reviewDecision": "REVIEW_REQUIRED",
+        "isCrossRepository": false,
+        "maintainerCanModify": false,
+        "author": {"login": "octo"},
+        "headRepository": {"nameWithOwner": format!("{head_owner}/widget")},
+        "headRepositoryOwner": {"login": head_owner},
+        "commits": {"nodes": [{"commit": {"statusCheckRollup": {"state": "PENDING"}}}]}
+    })
+}
+
+/// What a node of a batch asked: its repository, and its number or branch.
+fn asked(field: &GraphqlField, variables: &Value) -> (String, Option<u64>, Option<String>) {
+    let alias = field.key();
+    let variable = |name: &str| variables.get(format!("{alias}_{name}"));
+    let repository = format!(
+        "{}/{}",
+        variable("owner")
+            .and_then(Value::as_str)
+            .unwrap_or_default(),
+        variable("name").and_then(Value::as_str).unwrap_or_default()
+    );
+    (
+        repository,
+        variable("number").and_then(Value::as_u64),
+        variable("branch")
+            .and_then(Value::as_str)
+            .map(str::to_owned),
+    )
+}
+
+/// A Server reaching the fake GitHub, running Git with the repositories'
+/// configuration, on `clock`.
+struct Served {
+    server: RunningServer,
+    _state: tempfile::TempDir,
+    _config: tempfile::TempDir,
+}
+
+impl Served {
+    async fn start(
+        fake: &FakeGithub,
+        repositories: &Repositories,
+        clock: ServerClock,
+    ) -> (Self, ControlledProvider) {
+        let access: ForgeAccess = access_to(fake, &[("GH_TOKEN", "ghp_pullrequests0123456789")]);
+        let state = tempfile::tempdir().unwrap();
+        let config_root = tempfile::tempdir().unwrap();
+        let config = ServerConfig::new(state.path(), "pull-requests".to_owned())
+            .unwrap()
+            .with_config_dir(config_root.path());
+        let timings = ServerTimings {
+            shutdown_grace: Duration::from_millis(5),
+            clock,
+            ..ServerTimings::default()
+        }
+        .with_forge(access);
+        let (runtime, provider) = ControlledProvider::new();
+        let source_control =
+            Arc::new(GitSourceControl::default().with_configuration_file(&repositories.config));
+        let server = spawn_with_source_control(config, vec![runtime], timings, source_control)
+            .await
+            .expect("spawn the Server");
+        (
+            Self {
+                server,
+                _state: state,
+                _config: config_root,
+            },
+            provider,
+        )
+    }
+
+    async fn ask(&self, method: Method, path: &str, body: Value) -> reqwest::Response {
+        let descriptor = self.server.descriptor();
+        loopback_client()
+            .request(method, format!("{}{path}", descriptor.base_url))
+            .bearer_auth(&descriptor.token)
+            .json(&body)
+            .send()
+            .await
+            .expect("ask the Server")
+    }
+
+    async fn answer<T: serde::de::DeserializeOwned>(&self, path: &str, body: Value) -> T {
+        let response = self.ask(Method::POST, path, body).await;
+        let status = response.status();
+        let text = response.text().await.unwrap();
+        assert!(status.is_success(), "{path}: {status} {text}");
+        serde_json::from_str(&text).unwrap()
+    }
+}
+
+#[tokio::test]
+async fn a_number_alone_is_looked_for_upstream_first_then_in_origin() {
+    let fake = FakeGithub::start(Flavor::DotCom).await;
+    let repositories = Repositories::new();
+    let asked_of = Arc::new(Mutex::new(Vec::new()));
+    let heard = Arc::clone(&asked_of);
+    fake.on_graphql_field("repository", move |field, variables| {
+        let (repository, number, _) = asked(field, variables);
+        heard.lock().unwrap().push(repository.clone());
+        match (repository.as_str(), number) {
+            ("acme/widget", Some(7)) => {
+                json!({"pullRequest": pull_request("acme/widget", 7, "OPEN", "abc", "acme")})
+            }
+            ("me/widget", Some(5)) => {
+                json!({"pullRequest": pull_request("me/widget", 5, "OPEN", "def", "me")})
+            }
+            _ => json!({"pullRequest": null}),
+        }
+    });
+    let (served, _provider) = Served::start(&fake, &repositories, ServerClock::default()).await;
+    let directory = repositories.main.to_string_lossy().into_owned();
+
+    let upstream: ResolvedPullRequest = served
+        .answer(
+            "/v1/git/resolve-pr",
+            json!({"directory": directory, "reference": "gh pr checkout 7"}),
+        )
+        .await;
+    assert_eq!(upstream.pull_request.repository, "acme/widget");
+    assert_eq!(upstream.base_remote.as_deref(), Some("upstream"));
+    assert_eq!(*asked_of.lock().unwrap(), ["acme/widget"]);
+
+    let origin: ResolvedPullRequest = served
+        .answer(
+            "/v1/git/resolve-pr",
+            json!({"directory": directory, "reference": "#5"}),
+        )
+        .await;
+    assert_eq!(origin.pull_request.repository, "me/widget");
+    assert_eq!(origin.base_remote.as_deref(), Some("origin"));
+    assert_eq!(
+        asked_of.lock().unwrap()[1..],
+        ["acme/widget".to_owned(), "me/widget".to_owned()]
+    );
+
+    let named: ResolvedPullRequest = served
+        .answer(
+            "/v1/git/resolve-pr",
+            json!({"directory": directory, "reference": "https://github.com/acme/widget/pull/7"}),
+        )
+        .await;
+    assert_eq!(named.pull_request.number, 7);
+
+    let unread = served
+        .ask(
+            Method::POST,
+            "/v1/git/resolve-pr",
+            json!({"directory": directory, "reference": "seven"}),
+        )
+        .await;
+    assert_eq!(unread.status(), StatusCode::BAD_REQUEST);
+    let missing = served
+        .ask(
+            Method::POST,
+            "/v1/git/resolve-pr",
+            json!({"directory": directory, "reference": "99"}),
+        )
+        .await;
+    assert_eq!(missing.status(), StatusCode::NOT_FOUND);
+    served.server.shutdown().await.unwrap();
+}
+
+#[tokio::test]
+async fn a_branch_s_pull_request_is_kept_as_long_as_its_state_says_and_announced_as_it_changes() {
+    let fake = FakeGithub::start(Flavor::DotCom).await;
+    let repositories = Repositories::new();
+    let main = &repositories.main;
+    repositories.git(main, &["switch", "--quiet", "-c", "fix"]);
+    let state = Arc::new(Mutex::new(Some("OPEN")));
+    let answering = Arc::clone(&state);
+    fake.on_graphql_field("repository", move |field, variables| {
+        let (repository, _, branch) = asked(field, variables);
+        assert_eq!(branch.as_deref(), Some("fix"));
+        let nodes = match (*answering.lock().unwrap(), repository.as_str()) {
+            (Some(state), "acme/widget") => vec![
+                // Another's fork with a branch of the same name is not this
+                // branch's.
+                pull_request("acme/widget", 3, "OPEN", "zzz", "stranger"),
+                pull_request("acme/widget", 7, state, "abc", "me"),
+            ],
+            _ => Vec::new(),
+        };
+        json!({"pullRequests": {"nodes": nodes}})
+    });
+    let (clock, hand) = ServerClock::manual();
+    let (served, _provider) = Served::start(&fake, &repositories, clock).await;
+    let mut catalog = open_catalog_stream(&served.server.descriptor()).await;
+    let directory = main.to_string_lossy().into_owned();
+    let ask = |refresh: bool| json!({"directory": directory, "refresh": refresh});
+    let reads = || fake.graphql_requests().len();
+
+    let open: BranchPullRequestStatus = served.answer("/v1/git/branch-pr-status", ask(false)).await;
+    let found = open
+        .pull_request
+        .as_ref()
+        .expect("the branch has a pull request");
+    assert_eq!(found.pull_request.number, 7);
+    assert_eq!(found.snapshot.state, PullRequestState::Open);
+    assert_eq!(reads(), 1);
+    let announced = next_catalog_change_matching(&mut catalog, |change| {
+        matches!(
+            change,
+            SessionCatalogChange::BranchPullRequestChanged { .. }
+        )
+    })
+    .await;
+    let SessionCatalogChange::BranchPullRequestChanged { status } = announced else {
+        unreachable!()
+    };
+    assert_eq!(status.branch, "fix");
+
+    // An open pull request is believed for a minute.
+    let _: BranchPullRequestStatus = served.answer("/v1/git/branch-pr-status", ask(true)).await;
+    hand.advance(Duration::from_secs(59));
+    let _: BranchPullRequestStatus = served.answer("/v1/git/branch-pr-status", ask(true)).await;
+    assert_eq!(reads(), 1);
+    hand.advance(Duration::from_secs(1));
+    *state.lock().unwrap() = None;
+    let absent: BranchPullRequestStatus =
+        served.answer("/v1/git/branch-pr-status", ask(true)).await;
+    assert!(absent.pull_request.is_none());
+    // Looked for in `upstream`'s repository, then `origin`'s.
+    assert_eq!(reads(), 3);
+    next_catalog_change_matching(&mut catalog, |change| {
+        matches!(change, SessionCatalogChange::BranchPullRequestChanged { status } if status.pull_request.is_none())
+    })
+    .await;
+
+    // None at all is believed for five.
+    *state.lock().unwrap() = Some("MERGED");
+    hand.advance(Duration::from_secs(4 * 60 + 59));
+    let still: BranchPullRequestStatus = served.answer("/v1/git/branch-pr-status", ask(true)).await;
+    assert!(still.pull_request.is_none());
+    assert_eq!(reads(), 3);
+    hand.advance(Duration::from_secs(1));
+    let merged: BranchPullRequestStatus =
+        served.answer("/v1/git/branch-pr-status", ask(true)).await;
+    assert_eq!(
+        merged.pull_request.unwrap().snapshot.state,
+        PullRequestState::Merged
+    );
+    assert_eq!(reads(), 4);
+    served.server.shutdown().await.unwrap();
+}
+
+#[tokio::test]
+async fn a_branch_merged_from_the_commit_it_stands_at_has_shipped() {
+    let fake = FakeGithub::start(Flavor::DotCom).await;
+    let repositories = Repositories::new();
+    let main = &repositories.main;
+    repositories.git(main, &["fetch", "--quiet", "upstream"]);
+    repositories.git(main, &["switch", "--quiet", "-c", "fix", "upstream/fix"]);
+    let head = repositories.head.clone();
+    let merged_at = Arc::new(Mutex::new(head.clone()));
+    let answering = Arc::clone(&merged_at);
+    fake.on_graphql_field("repository", move |field, variables| {
+        let (repository, _, _) = asked(field, variables);
+        let nodes = if repository == "acme/widget" {
+            vec![pull_request(
+                "acme/widget",
+                7,
+                "MERGED",
+                &answering.lock().unwrap(),
+                "acme",
+            )]
+        } else {
+            Vec::new()
+        };
+        json!({"pullRequests": {"nodes": nodes}})
+    });
+    let (served, _provider) = Served::start(&fake, &repositories, ServerClock::default()).await;
+    let directory = main.to_string_lossy().into_owned();
+    let _: BranchPullRequestStatus = served
+        .answer(
+            "/v1/git/branch-pr-status",
+            json!({"directory": directory, "refresh": true}),
+        )
+        .await;
+    let status: WorkingTreeStatus = served
+        .answer(
+            "/v1/git/working-tree-status",
+            json!({"directory": directory}),
+        )
+        .await;
+    assert_eq!(status.branch.as_deref(), Some("fix"));
+    assert_eq!(status.default_base_branch.as_deref(), Some("upstream/main"));
+    assert!(status.shipped_by_merged_pr);
+    assert_eq!(status.ahead_of_default_count, 0);
+    assert!(status.has_upstream);
+
+    // A commit past what was merged has not shipped.
+    std::fs::write(main.join("more.txt"), "more\n").unwrap();
+    repositories.git(main, &["add", "more.txt"]);
+    repositories.git(main, &["commit", "--quiet", "-m", "more"]);
+    let status: WorkingTreeStatus = served
+        .answer(
+            "/v1/git/working-tree-status",
+            json!({"directory": directory}),
+        )
+        .await;
+    assert!(!status.shipped_by_merged_pr);
+    assert_eq!(status.ahead_of_default_count, 2);
+    served.server.shutdown().await.unwrap();
+}
+
+#[tokio::test]
+async fn many_pull_requests_statuses_are_read_in_one_batch() {
+    let fake = FakeGithub::start(Flavor::DotCom).await;
+    let repositories = Repositories::new();
+    fake.on_graphql_field("repository", move |field, variables| {
+        let (repository, number, _) = asked(field, variables);
+        match number {
+            Some(404) => json!({"pullRequest": null}),
+            Some(number) => {
+                json!({"pullRequest": pull_request(&repository, number, "OPEN", "abc", "acme")})
+            }
+            None => Value::Null,
+        }
+    });
+    let (served, _provider) = Served::start(&fake, &repositories, ServerClock::default()).await;
+    let named = |number: u64| json!({"forge": "github", "host": "github.com", "repository": "acme/widget", "number": number});
+    let statuses: PullRequestStatuses = served
+        .answer(
+            "/v1/pull-requests/statuses",
+            json!({"pull_requests": [named(1), named(2), named(404)]}),
+        )
+        .await;
+    assert_eq!(fake.graphql_batch_sizes(), [3]);
+    let numbers = statuses
+        .statuses
+        .iter()
+        .map(|status| status.pull_request.number)
+        .collect::<Vec<_>>();
+    assert_eq!(numbers, [1, 2, 404]);
+    assert!(statuses.statuses[0].snapshot.is_some());
+    assert!(statuses.statuses[2].snapshot.is_none());
+    assert!(statuses.statuses[2].problem.is_some());
+    served.server.shutdown().await.unwrap();
+}
+
+#[tokio::test]
+async fn a_session_begun_on_a_checked_out_pull_request_is_told_of_it_once() {
+    let fake = FakeGithub::start(Flavor::DotCom).await;
+    let repositories = Repositories::new();
+    let head = repositories.head.clone();
+    fake.on_graphql_field("repository", move |field, variables| {
+        let (repository, number, _) = asked(field, variables);
+        match (repository.as_str(), number) {
+            ("acme/widget", Some(7)) => {
+                json!({"pullRequest": pull_request("acme/widget", 7, "OPEN", &head, "acme")})
+            }
+            _ => json!({"pullRequest": null}),
+        }
+    });
+    let (served, mut provider) = Served::start(&fake, &repositories, ServerClock::default()).await;
+    let directory = repositories.main.to_string_lossy().into_owned();
+    let checkout: PullRequestCheckout = served
+        .answer(
+            "/v1/git/checkout-pr",
+            json!({"directory": directory, "reference": "7", "mode": "worktree"}),
+        )
+        .await;
+    let root = checkout.execution_directory.path.clone();
+    assert!(
+        root.ends_with(Path::new(".worktrees").join("pr-7-fix")),
+        "{root:?}"
+    );
+    assert!(checkout.is_on_pr_head);
+    assert!(checkout.pushable);
+    assert_eq!(checkout.branch, "fix");
+    assert_eq!(checkout.suggested_prompt, "Work on PR #7: Fix it");
+    assert_eq!(
+        repositories.git(&root, &["rev-parse", "HEAD"]),
+        repositories.head
+    );
+
+    let request = CreateSessionRequest {
+        linked_pull_requests: vec![checkout.link.clone()],
+        preparation_id: None,
+        agent_selection: None,
+        execution_directory: ExecutionDirectory { path: root.clone() },
+        prompt: InitialPrompt {
+            id: PromptId::new(),
+            text: checkout.suggested_prompt.clone(),
+            skill_invocations: Vec::new(),
+            attachments: Vec::new(),
+        },
+        session_id: None,
+        approval_posture: None,
+    };
+    let snapshot: SessionSnapshot = served
+        .answer("/v1/sessions", serde_json::to_value(&request).unwrap())
+        .await;
+    assert_eq!(snapshot.linked_pull_requests.len(), 1);
+    assert_eq!(snapshot.linked_pull_requests[0].pull_request.number, 7);
+    let mut session = timeout(PROGRESS_DEADLINE, provider.next_start())
+        .await
+        .expect("the Session asks its Provider to start")
+        .succeed(AgentIdentity {
+            agent: AgentId::new("pull-requests"),
+            selection: AgentSelection {
+                provider: ProviderId::new("controlled"),
+                model: ModelId::new("test"),
+                options: vec![],
+            },
+        });
+    let turn = timeout(PROGRESS_DEADLINE, session.next_turn())
+        .await
+        .expect("the first Turn begins");
+    assert_eq!(turn.prompt(), "Work on PR #7: Fix it");
+    let told = turn
+        .reports()
+        .iter()
+        .map(ToString::to_string)
+        .collect::<Vec<_>>();
+    assert_eq!(told.len(), 1, "{told:?}");
+    assert!(
+        told[0].contains("pull request #7 of acme/widget"),
+        "{}",
+        told[0]
+    );
+    assert!(told[0].contains("Fixes the widget."), "{}", told[0]);
+
+    // While it works there, its Worktree is switched to no other branch.
+    let refused = served
+        .ask(
+            Method::POST,
+            "/v1/git/checkout-pr",
+            json!({"directory": root, "reference": "7", "mode": "local"}),
+        )
+        .await;
+    assert_eq!(refused.status(), StatusCode::CONFLICT);
+    let error: SessionError = refused.json().await.unwrap();
+    assert_eq!(error.code, SessionErrorCode::WorkingSession);
+
+    // The Session links it, and lists it as linked.
+    let linked: shaman::protocol::PullRequestLinkedSessionsAnswer = served
+        .answer(
+            "/v1/pull-requests/linked-sessions",
+            json!({"pull_requests": [checkout.link.pull_request]}),
+        )
+        .await;
+    assert_eq!(linked.pull_requests[0].session_ids, [snapshot.session.id]);
+    served.server.shutdown().await.unwrap();
+}

@@ -476,6 +476,7 @@ async fn a_peer_held_to_a_ceiling_chooses_no_mode_of_an_acp_provider() {
                     linked_pull_requests: Vec::new(),
                 },
                 peer,
+                None,
             )
             .await
     };

@@ -9344,6 +9344,12 @@ pub enum SessionErrorCode {
     IssueLinkRefused,
     /// A Saved View named is none the Server keeps.
     SavedViewNotFound,
+    /// A pull request could not be resolved against the Repository named,
+    /// or was not checked out there: no remote names its repository, the
+    /// Worktree has tracked changes or a Session working in it, untracked
+    /// files stand in its way, or its branch is checked out where it may not
+    /// be. The message says which, and what to do.
+    PullRequestCheckoutRefused,
     /// A code this reader does not know, from a Server newer than it: what
     /// went wrong is whatever the message beside it says (ADR-0078). No
     /// Server sends it; a reader reads every code it was built without as

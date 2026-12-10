@@ -88,6 +88,9 @@ pub struct PullRequestCheckoutPlan {
     pub head_branch: String,
     /// The commit its head stood at as it was resolved.
     pub head_sha: String,
+    /// Whether its head is in its base repository, so its head branch is
+    /// the base repository's own.
+    pub same_repository: bool,
     pub push: PullRequestPush,
     pub place: PullRequestCheckoutPlace,
 }
