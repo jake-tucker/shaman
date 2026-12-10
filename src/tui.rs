@@ -21,6 +21,7 @@ mod destination;
 mod directory_browser;
 mod drawn_pane;
 mod event_loop;
+mod field_caret;
 mod found_machines;
 mod fuzzy;
 mod grant_editor;
@@ -44,6 +45,7 @@ mod pair_back;
 mod pointer_targets;
 mod provider_icons;
 mod provider_management;
+mod pull_requests;
 mod questionnaire;
 mod registry_browser;
 mod relay_overlay;
@@ -87,11 +89,12 @@ pub use connect_overlay::ConnectRequest;
 pub use context_overlay::ContextBreakdownRefusal;
 pub use directory_browser::DirectoryListingId;
 pub use event_loop::{HeadlessRun, run};
+pub use field_caret::TextEdit;
 pub use identity_modal::{IdentityAct, IdentityRequest};
 pub use integrations::{
     ForgeAnswer, ForgeAsk, IntegrationsInputCommand, IntegrationsTarget, TypedText,
 };
-pub use issues::{IssuesAnswer, IssuesAsk, IssuesInputCommand, IssuesKey, IssuesTarget, TextEdit};
+pub use issues::{IssuesAnswer, IssuesAsk, IssuesInputCommand, IssuesKey, IssuesTarget};
 pub use keymap::command_for_terminal_event;
 pub use metrics::{
     MetricsReadRefusal, MetricsTab, calendar::MetricsRange, chart::MetricsMeasure,
@@ -100,6 +103,7 @@ pub use metrics::{
 pub use provider_management::{
     ProviderAsk, ProviderFailure, ProviderManaged, ProviderRequest, UpdatesChecked,
 };
+pub use pull_requests::{WorkAnswer, WorkAsk, WorkInputCommand, WorkTarget};
 pub use relay_overlay::{RelayLoginFollow, RelayRequest};
 pub use serve_overlay::ServeRequest;
 pub use shaman_client_model::listing::{

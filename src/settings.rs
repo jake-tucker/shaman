@@ -3114,14 +3114,12 @@ mod tests {
                 "transcript.imagePreviews",
             ]
         );
-        assert_eq!(
-            governing(SettingScope::DESKTOP),
-            ["sidebar.rowDensity", "notifications.events"]
-        );
+        assert_eq!(governing(SettingScope::DESKTOP), ["notifications.events"]);
         for key in [
             "appearance.mode",
             "composer.collapsePastes",
             "sidebar.initialScope",
+            "sidebar.rowDensity",
         ] {
             assert_eq!(setting(key).scope, SettingScope::EVERY_CLIENT, "{key}");
         }

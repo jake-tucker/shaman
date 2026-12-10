@@ -17,6 +17,7 @@ use ratatui::{
 use shaman_client_model::checkouts_and_paths::{
     CheckoutStateForm, CheckoutStateLabel, CheckoutStateReading,
 };
+use shaman_client_model::client::RowBadge;
 use shaman_client_model::header::SessionHeader;
 use shaman_client_model::provider_management::{ManualField, UNVERIFIED_CHECKSUM};
 use shaman_client_model::remote_access::{Barred, RemoteAccess};
@@ -33,7 +34,8 @@ use crate::{
     protocol::{
         Author, CostTotal, LandingPage, LapsePenalty, ListenerState, MAX_TITLE_CHARS,
         MAX_WORKSPACE_DESCRIPTION_CHARS, ModelAvailability, ModelId, PeerGrant, RelayState,
-        ServerIdentity, SessionContentWidth, SessionSnapshot, SessionStatus, SessionTimestamp, Way,
+        ServerIdentity, SessionContentWidth, SessionSnapshot, SessionStatus, SessionTimestamp,
+        SidebarRowDensity, Way,
     },
     shown_text::short_fingerprint,
     theme::Theme,
@@ -86,7 +88,7 @@ use super::{
     shimmer,
     side_column::{self, SideColumn},
     sidebar::{
-        self, NEW_SESSION, SessionStanding, SidebarEntry, SidebarMenuGeometry, SidebarMenuItem,
+        NEW_SESSION, SessionStanding, SidebarEntry, SidebarMenuGeometry, SidebarMenuItem,
         SidebarRow, SidebarScopeEntry, SidebarSelectorView, SidebarShelf, SidebarShowMore,
         SidebarSpan, SidebarTarget, SidebarUnreachable,
     },
@@ -118,6 +120,12 @@ const MINIMUM_TERMINAL_WIDTH: u16 = 28;
 const MINIMUM_TERMINAL_HEIGHT: u16 = 5;
 const LANDING_DETAILS_MINIMUM_HEIGHT: u16 = 9;
 const SESSION_HEADER_TITLE_GAP: usize = 2;
+/// The columns between a Session header's branch and what it says of the
+/// Session's work beside it, the most the branch is kept beside that whatever
+/// the Title wants, and the fewest it is worth drawing in.
+const HEADER_PIECES_GAP: usize = 2;
+const HEADER_BRANCH_KEPT: usize = 16;
+const HEADER_BRANCH_LEAST: usize = 6;
 const LANDING_LOGO: [&str; 7] = [
     "▄▖  ▗█▖  ▗▄",
     "█▙  ▐█▌  ▟█",
@@ -169,6 +177,8 @@ impl ResponsiveDetail {
 
 mod integrations;
 pub(super) mod issues;
+pub(super) mod pull_requests;
+mod rows;
 mod serve;
 mod update;
 mod wsl;
@@ -204,6 +214,8 @@ pub(super) fn render_with_slots(
     // The Issues browser's columns and places as well, and whether the
     // Landing showed the issue attached to it.
     state.issues.forget_frame();
+    // And those of the work on pull requests.
+    state.work.forget_frame();
     // A frame without an editable composer must leave no pointer target.
     state.composer_carets.forget_frame();
     // Strips are reserved, covered, and drawn anew by every frame, and a
@@ -453,6 +465,9 @@ fn render_overlays(
     theme: &Theme,
     truecolor: bool,
 ) {
+    if state.model.work().is_open() && !state.reconnect_overlay_visible() {
+        pull_requests::render_work(frame, state, main, theme);
+    }
     // The Subagent Picker docks over the composer the way the completion list
     // does: it belongs to the composer's place on screen, not to the main
     // view's center.
@@ -609,6 +624,7 @@ fn render_overlays(
         && !state.identity_modal.is_open()
         && !state.update.is_open()
         && !state.wsl_is_open()
+        && !state.model.work().is_open()
         && state.model.update().applying_overlay().is_none()
         && state.composer_focused()
         && matches!(state.model.composer_mode(), ComposerMode::Draft)
@@ -3414,6 +3430,9 @@ fn render_worktree_picker(frame: &mut Frame<'_>, state: &TuiState, main: Rect, t
                         "New worktree unavailable".to_owned()
                     }
                 });
+                if picker.offers_pull_requests() {
+                    rows.push("Checkout pull request…".to_owned());
+                }
                 rows.extend(context.checkouts.iter().map(|checkout| {
                     let marker = if picker.current_checkout() == Some(&checkout.association.id) {
                         "* "
@@ -6497,6 +6516,17 @@ fn render_sidebar(
     let inside = block.inner(column);
     let content = horizontally_inset(inside, 1);
     frame.render_widget(block, column);
+    // What a one-line row has no room for of the open Session's pull request
+    // stands at the column's foot, and the list above it.
+    let card = pull_requests::card_height(state, content.height);
+    let content = Rect {
+        height: content.height - card,
+        ..content
+    };
+    if card > 0 {
+        let area = Rect::new(content.x, content.bottom(), content.width, card);
+        pull_requests::render_card(frame, state, area, theme);
+    }
     let (lines, rows, rails) = sidebar_lines(state, content, theme);
     frame.render_widget(Paragraph::new(lines).style(theme.surface.elevated), content);
     paint_standing_rails(frame, &rails, inside.x, theme, state, truecolor);
@@ -6848,6 +6878,7 @@ fn sidebar_entry_lines(
         SidebarEntry::Scope(scope) => vec![sidebar_scope_line(&scope, width, driving, theme)],
         SidebarEntry::Row(row) => match row.shelf {
             SidebarShelf::Active {
+                density,
                 workspace,
                 updated_at,
                 working_since,
@@ -6875,15 +6906,27 @@ fn sidebar_entry_lines(
                     now,
                 )
                 .to_string(),
-                width,
-                driving,
+                ActiveRowDrawing {
+                    density,
+                    badge: sidebar_row_badge(state, row),
+                    width,
+                    driving,
+                    show_icons: state.settings().appearance.show_icons,
+                },
                 theme,
-                state.settings().appearance.show_icons,
-            )
-            .to_vec(),
+            ),
             SidebarShelf::Settled { ended_at } => {
                 vec![sidebar_settled_row_line(
-                    row, ended_at, width, now, driving, theme,
+                    row,
+                    ended_at,
+                    // What is committed and not pushed is no longer waited on
+                    // once the work is set aside.
+                    sidebar_row_badge(state, row)
+                        .filter(|badge| matches!(badge, RowBadge::PullRequest { .. })),
+                    width,
+                    now,
+                    driving,
+                    theme,
                 )]
             }
         },
@@ -7042,18 +7085,75 @@ struct SidebarLocation {
     remote_glyph: char,
 }
 
-/// One active Session, as three lines: where the work lives beside what its
-/// right slot reads, then what the work is, then its current checkout.
+/// What the row of a listed Session says of its work: the pull request it is
+/// told by, or what its branch holds that nobody else has.
+fn sidebar_row_badge(state: &TuiState, row: SidebarRow<'_>) -> Option<RowBadge> {
+    let listed = state.model.sidebar().listed_session(row.reference)?;
+    state
+        .model
+        .row_badge(&row.reference.origin, listed.readable()?)
+}
+
+/// How an active Session's row is drawn.
+struct ActiveRowDrawing {
+    density: SidebarRowDensity,
+    badge: Option<RowBadge>,
+    width: usize,
+    driving: bool,
+    show_icons: bool,
+}
+
+/// One active Session, over as many lines as its density gives it. Three say
+/// where the work lives beside what its right slot reads, then what the work
+/// is, then its current checkout; two say what it is beside the slot, then its
+/// checkout; and one says what it is beside the slot alone. What is said of
+/// its pull request stands at the right of the last of them.
 fn sidebar_active_row_lines(
     row: SidebarRow<'_>,
     location: SidebarLocation,
     slot: String,
-    width: usize,
-    driving: bool,
+    drawing: ActiveRowDrawing,
     theme: &Theme,
-    show_icons: bool,
-) -> [Line<'static>; sidebar::ACTIVE_ROW_LINES] {
+) -> Vec<Line<'static>> {
+    let ActiveRowDrawing {
+        density,
+        badge,
+        width,
+        driving,
+        show_icons,
+    } = drawing;
     let highlight = sidebar_row_style(row, driving, theme);
+    let marked = density == SidebarRowDensity::Detailed;
+    let badge = badge.map(|badge| pull_requests::row_badge(badge, marked, highlight, theme));
+    let badge_width = badge.as_ref().map_or(0, |badge| badge.width() + 1);
+    let checkout = |badge: Option<Span<'static>>| {
+        let room = width.saturating_sub(badge_width);
+        let mut line = sidebar_plain_line(
+            &sidebar_checkout_label(row.shelf, room, show_icons),
+            room,
+            highlight,
+            theme.text.subdued,
+        );
+        if let Some(badge) = badge {
+            line.push_span(Span::styled(" ", highlight.unwrap_or_default()));
+            line.push_span(badge);
+        }
+        line
+    };
+    match density {
+        SidebarRowDensity::Detailed => {}
+        SidebarRowDensity::Balanced => {
+            return vec![
+                sidebar_slotted_title_line(row, &slot, width, highlight, theme),
+                checkout(badge),
+            ];
+        }
+        SidebarRowDensity::Compact => {
+            return vec![sidebar_badged_title_line(
+                row, badge, &slot, width, highlight, theme,
+            )];
+        }
+    }
     let label_style = highlight.unwrap_or(theme.text.subdued);
     let SidebarLocation {
         workspace,
@@ -7081,7 +7181,7 @@ fn sidebar_active_row_lines(
         .chain((!workspace.is_empty()).then_some(workspace))
         .collect::<Vec<_>>()
         .join(" · ");
-    [
+    vec![
         sidebar_slotted_line(&location, label_style, &slot, width, highlight, theme),
         sidebar_title_line(
             SidebarRow {
@@ -7092,12 +7192,7 @@ fn sidebar_active_row_lines(
             highlight,
             theme,
         ),
-        sidebar_plain_line(
-            &sidebar_checkout_label(row.shelf, width, show_icons),
-            width,
-            highlight,
-            theme.text.subdued,
-        ),
+        checkout(badge),
     ]
 }
 
@@ -7233,6 +7328,7 @@ fn icon_label(show_icons: bool, icon: char, label: &str) -> String {
 fn sidebar_settled_row_line(
     row: SidebarRow<'_>,
     ended_at: SessionTimestamp,
+    badge: Option<RowBadge>,
     width: usize,
     now: u64,
     driving: bool,
@@ -7240,7 +7336,33 @@ fn sidebar_settled_row_line(
 ) -> Line<'static> {
     let highlight = sidebar_row_style(row, driving, theme);
     let slot = sidebar_words::compact_age(ended_at, now).to_string();
-    sidebar_slotted_title_line(row, &slot, width, highlight, theme)
+    let badge = badge.map(|badge| pull_requests::row_badge(badge, false, highlight, theme));
+    sidebar_badged_title_line(row, badge, &slot, width, highlight, theme)
+}
+
+/// A row of one line: its Title, and at the right what is said of its pull
+/// request, where anything is, before its slot.
+fn sidebar_badged_title_line(
+    row: SidebarRow<'_>,
+    badge: Option<Span<'static>>,
+    slot: &str,
+    width: usize,
+    highlight: Option<Style>,
+    theme: &Theme,
+) -> Line<'static> {
+    let Some(badge) = badge else {
+        return sidebar_slotted_title_line(row, slot, width, highlight, theme);
+    };
+    let held = badge.width() + 1 + slot.width();
+    let mut line = sidebar_title_line(row, width.saturating_sub(held + 1), highlight, theme);
+    let gap = width.saturating_sub(line.width() + held);
+    line.push_span(Span::styled(" ".repeat(gap), highlight.unwrap_or_default()));
+    line.push_span(badge);
+    line.push_span(Span::styled(
+        format!(" {slot}"),
+        highlight.unwrap_or(theme.text.subdued),
+    ));
+    line
 }
 
 /// A Sidebar line with a label down its left and its slot's reading in the
@@ -7695,6 +7817,19 @@ fn render_landing(
         });
     state.issues.landing_shown.set(issue.is_some());
     let issue_height = issue.as_ref().map_or(0, |(rows, _)| *rows);
+    let pull_request =
+        pull_requests::landing_rows(state, usize::from(72_u16.min(content.width)), theme)
+            .map(|held| (u16::try_from(held.rows.len()).unwrap_or(u16::MAX), held))
+            .filter(|(rows, _)| {
+                content.height
+                    >= composer_height
+                        .min(3)
+                        .saturating_add(error_height + workspace_height + issue_height)
+                        .saturating_add(*rows)
+            });
+    state.work.landing_shown.set(pull_request.is_some());
+    // Both stand above the composer, and leave it what room there is.
+    let issue_height = issue_height + pull_request.as_ref().map_or(0, |(rows, _)| *rows);
     let composer_height = composer_height.min(
         content
             .height
@@ -7734,6 +7869,20 @@ fn render_landing(
             Rect::new(panel.x, row, panel.width, error_height),
         );
         row = row.saturating_add(error_height);
+    }
+    if let Some((height, held)) = pull_request {
+        let (line, columns) = held.detach;
+        frame.render_widget(
+            Paragraph::new(held.rows),
+            Rect::new(panel.x, row, panel.width, height),
+        );
+        record_readings(
+            state,
+            row.saturating_add(u16::try_from(line).unwrap_or(u16::MAX)),
+            panel.x,
+            vec![(columns, SemanticCommandId::LandingPullRequestDetach.into())],
+        );
+        row = row.saturating_add(height);
     }
     if let Some((height, issue)) = issue {
         frame.render_widget(
@@ -8970,31 +9119,75 @@ fn render_session_header(
     let side_width = (width / 3).max(centered_side);
     let (orientation, orientation_presses) = fit_execution_readings(orientation, side_width);
     record_readings(state, area.y, area.x, orientation_presses);
-    // The branch its Worktree stands on, across from the Workspace: the model
-    // names none where there is no branch to name.
+    // What the Session links and what its branch wants done stand at the
+    // right, the branch its Worktree stands on beside them, giving way to
+    // them: the model names none where there is no branch to name.
+    let pieces = pull_requests::header_pieces(state, width, theme);
+    let pieces_width: usize = pieces.iter().map(|piece| piece.text.width()).sum();
+    // All of it shares the room the side had for the branch alone, so the
+    // Title stands where it did; but a branch worth telling from another is
+    // kept where half the header holds both.
+    let branch_room = if pieces_width == 0 {
+        side_width
+    } else {
+        let held = pieces_width + HEADER_PIECES_GAP;
+        side_width
+            .saturating_sub(held)
+            .max((width / 2).saturating_sub(held).min(HEADER_BRANCH_KEPT))
+    };
     let branch = header
         .checkout
-        .filter(|_| detail.shows_secondary())
-        .map(|reading| reading.context_cut_to(show_icons, side_width))
+        .filter(|_| {
+            detail.shows_secondary() && (pieces_width == 0 || branch_room >= HEADER_BRANCH_LEAST)
+        })
+        .map(|reading| reading.context_cut_to(show_icons, branch_room))
         .unwrap_or_default();
+    let pieces_gap = if branch.is_empty() || pieces_width == 0 {
+        0
+    } else {
+        HEADER_PIECES_GAP
+    };
+    let right_width = branch.width() + pieces_gap + pieces_width;
     // The Title has all the sides leave it, and gives up the center before it
     // gives up any of its text.
-    let side_reach = |side: &str| match side.width() {
+    let side_reach = |drawn_width: usize| match drawn_width {
         0 => 0,
         drawn_width => drawn_width + SESSION_HEADER_TITLE_GAP,
     };
-    let title_start = side_reach(&orientation);
-    let title_room = width.saturating_sub(title_start + side_reach(&branch));
+    let title_start = side_reach(orientation.width());
+    let title_room = width.saturating_sub(title_start + side_reach(right_width));
     let title = truncate_to_width(title, title_room.saturating_sub(icon_width));
-    let spacing = " ".repeat(width.saturating_sub(orientation.width() + branch.width()));
-    frame.render_widget(
-        Paragraph::new(Line::from(vec![
-            Span::styled(orientation, theme.text.subdued),
-            Span::raw(spacing),
-            Span::styled(branch, theme.text.subdued),
-        ])),
-        area,
-    );
+    let mut column = width.saturating_sub(right_width).max(orientation.width());
+    let spacing = " ".repeat(column - orientation.width());
+    let mut spans = vec![
+        Span::styled(orientation, theme.text.subdued),
+        Span::raw(spacing),
+    ];
+    let mut presses = Vec::new();
+    if !branch.is_empty() {
+        let columns = column..column + branch.width();
+        // A Session a Server has made is in a Repository to check a pull
+        // request out of.
+        if state.model.open().projection().is_some() {
+            presses.push((
+                columns.clone(),
+                SemanticCommandId::PullRequestCheckout.into(),
+            ));
+        }
+        column = columns.end + pieces_gap;
+        spans.push(Span::styled(branch, theme.text.subdued));
+        spans.push(Span::raw(" ".repeat(pieces_gap)));
+    }
+    for piece in pieces {
+        let columns = column..column + piece.text.width();
+        if let Some(press) = piece.press {
+            presses.push((columns.clone(), press.into()));
+        }
+        column = columns.end;
+        spans.push(Span::styled(piece.text, piece.style));
+    }
+    record_readings(state, area.y, area.x, presses);
+    frame.render_widget(Paragraph::new(rows::cleaned(&Line::from(spans))), area);
     if !title.is_empty() {
         let drawn_width = icon_width + title.width();
         let title_offset = (width.saturating_sub(drawn_width) / 2).clamp(

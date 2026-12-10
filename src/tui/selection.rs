@@ -193,6 +193,8 @@ pub(super) enum SelectionSurface {
     Update,
     /// The Issues browser, in the place of the columns and the main view.
     Issues,
+    /// A sheet of the work on pull requests, over the main view.
+    Work,
     /// Windows-only `/wsl` overlay, confirmations, identity consent, and handoff.
     Wsl,
 }

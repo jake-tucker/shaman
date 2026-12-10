@@ -705,6 +705,8 @@ pub struct TuiState {
     pub(super) integrations_shown: bool,
     /// The Issues browser's columns, scroll and drawn places.
     pub(super) issues: super::issues::IssuesSurface,
+    /// The caret, scroll and drawn places of the work on pull requests.
+    pub(super) work: super::pull_requests::WorkSurface,
     /// Whether the last frame drew the focused GitHub host's countdown, so
     /// the run loop wakes when it next reads differently.
     pub(super) integrations_countdown_drawn: Cell<bool>,
@@ -865,6 +867,7 @@ impl TuiState {
             wsl: super::wsl::WslSurface::default(),
             integrations_shown: false,
             issues: super::issues::IssuesSurface::default(),
+            work: super::pull_requests::WorkSurface::default(),
             integrations_countdown_drawn: Cell::new(false),
             integrations_targets: super::pointer_targets::PointerTargets::default(),
             platform: shaman_client_model::chord::Platform::current(),
@@ -981,24 +984,42 @@ impl TuiState {
         self.sync_composer_completion();
     }
 
-    /// Whether a Session begun now would be asked the words of the issue
-    /// attached to the Landing, nothing but blanks being written.
-    fn landing_issue_speaks(&self) -> bool {
-        let key = self.composer_key();
-        key == DraftKey::Landing
-            && self.model.provisional().is_none()
-            && !self.model.landing().issues().is_empty()
-            && self.composers().text(key).trim().is_empty()
+    /// Whether a Session begun now would be asked the words of what is
+    /// attached to the Landing, nothing but blanks being written, with any of
+    /// them not drawn whole.
+    fn landing_asks_unseen_words(&self) -> bool {
+        let landing = self.model.landing();
+        self.landing_begins_from_something()
+            && self.composers().text(DraftKey::Landing).trim().is_empty()
+            && (!landing.issues().is_empty() && !self.issues.landing_shown.get()
+                || landing.pull_request().is_some() && !self.work.landing_shown.get())
     }
 
-    /// Whether the Landing is in view with an issue attached and nothing
-    /// written in its composer.
-    fn landing_issue_stands_alone(&self) -> bool {
-        let key = self.composer_key();
-        key == DraftKey::Landing
+    /// Whether the Landing is in view with a pull request or an issue
+    /// attached, for the next Session to begin from.
+    fn landing_begins_from_something(&self) -> bool {
+        self.composer_key() == DraftKey::Landing
             && self.model.provisional().is_none()
-            && !self.model.landing().issues().is_empty()
-            && self.composers().is_empty(key)
+            && self.model.landing().has_beginning()
+    }
+
+    /// Takes the last thing attached to the Landing off it: the pull request
+    /// where there is one, and otherwise the issue.
+    fn detach_from_landing(&mut self) {
+        let landing = self.model.landing_mut();
+        if landing.pull_request().is_some() {
+            landing.detach_pull_request();
+        } else {
+            landing.detach_issues();
+        }
+    }
+
+    /// Whether the keys are the work on pull requests', nothing standing over
+    /// its sheet.
+    pub(super) fn work_holds_keys(&self) -> bool {
+        !self.approval_posture_picker.is_open()
+            && !self.reconnect_overlay_visible()
+            && self.top_selection_overlay() == Some(SelectionSurface::Work)
     }
 
     /// Whether the keys are the Issues browser's, nothing standing over it.
@@ -1397,7 +1418,7 @@ impl TuiState {
             .is_some()
     }
 
-    fn sync_composer_completion(&mut self) {
+    pub(super) fn sync_composer_completion(&mut self) {
         let key = self.composer_key();
         if let DraftKey::Session(reference) = &key
             && let Some(directory) = self
@@ -2641,7 +2662,8 @@ impl TuiState {
             // footer of the Session in view reads its own — so the roll-up
             // the catalog announces moves nothing this client draws.
             ManagedEvent::SessionUsageChanged(_) => {}
-            // No surface here draws a pull request yet.
+            // The model took which pull request a branch has, and both
+            // listings what a Session links.
             ManagedEvent::BranchPullRequestChanged(_)
             | ManagedEvent::SessionLinkedPullRequestsChanged(_) => {}
             ManagedEvent::WorkspaceIconChanged(changed) => {
@@ -3700,6 +3722,8 @@ impl TuiState {
             Some(SelectionSurface::Subagents)
         } else if self.composer_menu.is_open() {
             Some(SelectionSurface::ComposerMenu)
+        } else if self.model.work().is_open() {
+            Some(SelectionSurface::Work)
         } else if self.model.issues().is_open() {
             Some(SelectionSurface::Issues)
         } else if self.composer_completion.is_visible() {
@@ -3752,6 +3776,7 @@ impl TuiState {
             || self.model.directory_browser().is_open()
             || self.model.worktree_picker().open
             || self.subagent_picker.is_open()
+            || self.model.work().is_open()
             || self.model.issues().is_open()
             || self.approvals.is_open(self.model.open().reference())
             || self.questionnaires.is_open(self.model.open().reference())
@@ -4454,6 +4479,8 @@ pub enum ApplicationEvent {
     Forge(super::integrations::ForgeAnswer),
     /// What one of the Issues browser's asks came to.
     Issues(super::issues::IssuesAnswer),
+    /// What one of the asks of the work on pull requests came to.
+    Work(super::pull_requests::WorkAnswer),
     /// How the pull requests one ask named stand.
     PullRequestStatuses(shaman_client_model::pull_request_statuses::PullRequestStatusesAnswer),
     /// The Server answered this Client's claim of the Notice of the offer `id`:
@@ -4708,6 +4735,8 @@ pub enum CommandId {
     Integrations(super::integrations::IntegrationsInputCommand),
     /// An input command scoped to the Issues browser.
     Issues(super::issues::IssuesInputCommand),
+    /// An input command scoped to the work on pull requests.
+    Work(super::pull_requests::WorkInputCommand),
     /// Quiet Windows Onboarding Step 1 escape hatch: marks local onboarding
     /// handled and opens `/wsl`.
     OnboardingSkipToWsl,
@@ -5389,6 +5418,7 @@ impl Application {
             .into_iter()
             .chain(super::integrations::countdown_due(&self.state))
             .chain(super::issues::countdown_due(&self.state))
+            .chain(super::pull_requests::work_due(&self.state))
             .min_by_key(|(moment, _)| *moment)
     }
 
@@ -5666,6 +5696,7 @@ impl Application {
                 self.take_issues_answer(answer);
                 Ok(ApplicationTransition::Continue)
             }
+            ApplicationEvent::Work(answer) => Ok(self.take_work_answer(answer)),
             ApplicationEvent::PullRequestStatuses(answer) => {
                 self.state.model.pull_requests_mut().take_answer(answer);
                 Ok(ApplicationTransition::Continue)
@@ -7005,6 +7036,7 @@ impl Application {
             CommandId::Wsl(command) => Ok(self.handle_wsl_command(command)),
             CommandId::Integrations(command) => Ok(self.handle_integrations_command(command)),
             CommandId::Issues(command) => Ok(self.handle_issues_command(command)),
+            CommandId::Work(command) => Ok(self.handle_work_command(command)),
             CommandId::OnboardingSkipToWsl => {
                 if self.state.onboarding.is_open() && self.state.wsl_escape_hatch() {
                     let transition = self.state.take_onboarding();
@@ -7698,8 +7730,11 @@ impl Application {
                 .edit_composer(|composers, key| composers.insert(key, "\n")),
             // With nothing left in the Landing's composer to delete, what the
             // next Session begins from is what stands before the caret.
-            CommandId::DeleteBackward if self.state.landing_issue_stands_alone() => {
-                self.state.model.landing_mut().detach_issues();
+            CommandId::DeleteBackward
+                if self.state.landing_begins_from_something()
+                    && self.state.composers().is_empty(DraftKey::Landing) =>
+            {
+                self.state.detach_from_landing();
             }
             CommandId::DeleteBackward => self
                 .state
@@ -8139,6 +8174,7 @@ impl Application {
                     .model
                     .worktree_picker_mut()
                     .open(DestinationPurpose::Landing);
+                self.state.model.worktree_picker_mut().offer_pull_requests();
                 self.state.worktree_picker.window.open();
                 self.state.close_composer_mode();
                 let request = self.current_workspace_request();
@@ -8183,6 +8219,9 @@ impl Application {
                 match self.state.model.worktree_picker().selected_row() {
                     Some(WorktreePickerRow::Worktree(choice)) => {
                         return self.conclude(purpose, Destination::Worktree(choice));
+                    }
+                    Some(WorktreePickerRow::PullRequest) => {
+                        self.open_pull_request_checkout(None);
                     }
                     Some(WorktreePickerRow::AnotherWorkspace) => {
                         self.state.model.worktree_picker_mut().step_aside();
@@ -8587,7 +8626,7 @@ impl Application {
     /// way, so the answer is taken as the Workspace Picker's: it fills in the
     /// Landing beneath whatever the reader has begun writing, a refusal is
     /// said there, and a newer route lets go of it.
-    fn land_in_chosen_workspace(
+    pub(super) fn land_in_chosen_workspace(
         &mut self,
         workspace: Workspace,
         request: ResolveWorkspaceRequest,
@@ -9518,11 +9557,11 @@ impl Application {
     }
 
     fn submit_prompt(&mut self, delivery: PromptDelivery) -> ApplicationTransition {
-        // With nothing written, a Session is asked the words of the issue it
+        // With nothing written, a Session is asked the words of what it
         // begins from, which its reader must have been shown.
-        if self.state.landing_issue_speaks() && !self.state.issues.landing_shown.get() {
+        if self.state.landing_asks_unseen_words() {
             self.state.model.say(
-                "The issue this begins from isn't shown in full — write a prompt, or make the \
+                "What this begins from isn't shown in full — write a prompt, or make the \
                  terminal larger",
             );
             return ApplicationTransition::Continue;
@@ -12208,6 +12247,67 @@ impl Application {
                 self.toggle_issues();
                 Ok(ApplicationTransition::Continue)
             }
+            SemanticCommandId::LandingPullRequestDetach => {
+                self.state.model.landing_mut().detach_pull_request();
+                Ok(ApplicationTransition::Continue)
+            }
+            SemanticCommandId::LinksToggle => {
+                if self.refuse_if_unavailable(command) {
+                    return Ok(ApplicationTransition::Continue);
+                }
+                self.toggle_links();
+                Ok(self.spend_slash_command())
+            }
+            SemanticCommandId::PullRequestWatch | SemanticCommandId::PullRequestUnwatch => {
+                if self.refuse_if_unavailable(command) {
+                    return Ok(ApplicationTransition::Continue);
+                }
+                self.begin_work_command();
+                let asked = if command == SemanticCommandId::PullRequestWatch {
+                    let until = match &invocation.subject {
+                        SemanticSubject::Text(text) => Some(text.as_str()),
+                        _ => None,
+                    };
+                    self.state.model.watch_pull_request(until)
+                } else {
+                    self.state.model.unwatch_pull_request()
+                };
+                if asked {
+                    self.spend_slash_command();
+                }
+                Ok(ApplicationTransition::Continue)
+            }
+            SemanticCommandId::GitActionsToggle
+            | SemanticCommandId::GitCommit
+            | SemanticCommandId::GitPush
+            | SemanticCommandId::GitPullRequest
+            | SemanticCommandId::GitCommitPush
+            | SemanticCommandId::GitCommitPushPullRequest => {
+                use crate::protocol::GitStackedAction as Action;
+                if self.refuse_if_unavailable(command) {
+                    return Ok(ApplicationTransition::Continue);
+                }
+                self.toggle_git_actions(match command {
+                    SemanticCommandId::GitCommit => Some(Action::Commit),
+                    SemanticCommandId::GitPush => Some(Action::Push),
+                    SemanticCommandId::GitPullRequest => Some(Action::CreatePr),
+                    SemanticCommandId::GitCommitPush => Some(Action::CommitPush),
+                    SemanticCommandId::GitCommitPushPullRequest => Some(Action::CommitPushPr),
+                    _ => None,
+                });
+                Ok(self.spend_slash_command())
+            }
+            SemanticCommandId::PullRequestCheckout => {
+                if self.refuse_if_unavailable(command) {
+                    return Ok(ApplicationTransition::Continue);
+                }
+                let reference = match invocation.subject {
+                    SemanticSubject::Text(text) => Some(text),
+                    _ => None,
+                };
+                self.open_pull_request_checkout(reference);
+                Ok(self.spend_slash_command())
+            }
             SemanticCommandId::LandingIssueDetach => {
                 self.state.model.landing_mut().detach_issues();
                 Ok(ApplicationTransition::Continue)
@@ -14199,6 +14299,16 @@ impl Application {
                 SelectionSurface::Wsl => {
                     return super::wsl::command_for_wsl_event(event, self.state.model.wsl());
                 }
+                SelectionSurface::Work => {
+                    if matches!(self.state.model.composer_mode(), ComposerMode::Leader) {
+                        return command_for_leader_event(event);
+                    }
+                    return super::pull_requests::command_for_work_event(
+                        event,
+                        self.state.model.work(),
+                        &self.state.work.targets,
+                    );
+                }
                 SelectionSurface::Issues => {
                     if matches!(self.state.model.composer_mode(), ComposerMode::Leader) {
                         return super::issues::command_for_issues_leader_event(event);
@@ -14405,6 +14515,19 @@ impl Application {
                         .is_some()
                 {
                     Some(CommandId::CutSelection)
+                } else if matches!(&event, InputEvent::Key(key)
+                    if key.kind == KeyEventKind::Press
+                        && key.code == KeyCode::Char('d')
+                        && key.modifiers == KeyModifiers::CONTROL)
+                    && self.state.landing_begins_from_something()
+                {
+                    Some(CommandId::InvokeSemantic(
+                        if self.state.model.landing().pull_request().is_some() {
+                            SemanticCommandId::LandingPullRequestDetach
+                        } else {
+                            SemanticCommandId::LandingIssueDetach
+                        },
+                    ))
                 } else {
                     command_for_terminal_event(event)
                 }

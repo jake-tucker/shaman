@@ -2750,7 +2750,7 @@ fn metadata_disclosure_wording_optimistic_pin_a11y_and_close_clears_state() {
         "{density_disc_text}"
     );
     assert!(
-        density_disc_text.contains("Applies: in the desktop app alone"),
+        density_disc_text.contains("Applies: in every client"),
         "{density_disc_text}"
     );
     assert!(

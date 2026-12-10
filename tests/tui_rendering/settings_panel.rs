@@ -592,10 +592,10 @@ fn the_tab_bar_names_the_active_tab_and_left_and_right_switch_between_them_with_
 }
 
 /// A TUI lists and offers only the Settings that govern it: the desktop app's
-/// two stand on no tab, though both are in a group the panel has a tab for,
-/// and each of the eight that govern the TUI alone stands on its own.
+/// own stands on no tab, though it is in a group the panel has a tab for, and
+/// each that governs the TUI stands on its own.
 #[test]
-fn the_panel_lists_no_desktop_setting_and_every_setting_governing_the_tui_alone() {
+fn the_panel_lists_no_desktop_setting_and_every_setting_governing_the_tui() {
     let workspace = workspace_dir();
     let mut application = client_showing(workspace.path(), EffectiveSettings::default(), &[]);
     open_panel(&mut application);
@@ -625,25 +625,22 @@ fn the_panel_lists_no_desktop_setting_and_every_setting_governing_the_tui_alone(
         "textSelection.copy",
         "session.contentWidth",
         "sidebar.initialWidth",
+        "sidebar.rowDensity",
         "aside.initialWidth",
         "transcript.imagePreviews",
     ] {
         assert!(listed.contains(key), "the panel lists {key}: {listed:?}");
     }
-    for (key, label) in [
-        ("sidebar.rowDensity", "Sidebar row density"),
-        ("notifications.events", "Notifications"),
-    ] {
-        let descriptor = shaman::settings::SCHEMA
-            .iter()
-            .find(|descriptor| descriptor.key == key)
-            .expect("the desktop setting is in the schema");
-        assert_eq!(descriptor.group, SettingGroup::General, "{key}");
-        assert!(
-            !listed.contains(key) && !drawn.contains(key) && !drawn.contains(label),
-            "the panel offers no desktop setting: {key}"
-        );
-    }
+    let (key, label) = ("notifications.events", "Notifications");
+    let descriptor = shaman::settings::SCHEMA
+        .iter()
+        .find(|descriptor| descriptor.key == key)
+        .expect("the desktop setting is in the schema");
+    assert_eq!(descriptor.group, SettingGroup::General, "{key}");
+    assert!(
+        !listed.contains(key) && !drawn.contains(key) && !drawn.contains(label),
+        "the panel offers no desktop setting: {key}"
+    );
 }
 
 /// Everything that governs how a Transcript is drawn keeps company on one tab,

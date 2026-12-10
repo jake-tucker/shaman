@@ -244,7 +244,7 @@ async fn list_settings_lists_every_setting_but_servings_by_key_and_value_in_forc
         assert_eq!(governs, &json!(declared), "{}", setting.key);
     }
     for (key, value, governs) in [
-        ("sidebar.rowDensity", json!("detailed"), "desktop"),
+        ("sidebar.rowDensity", json!("detailed"), "every_client"),
         ("notifications.events", json!("all"), "desktop"),
         ("appearance.showIcons", json!(false), "tui"),
         ("appearance.mode", json!("dark"), "every_client"),

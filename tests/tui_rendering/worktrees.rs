@@ -254,7 +254,7 @@ fn landing_worktree_selection_uses_root_and_cancel_ignores_late_server_response(
     let rows = text(&app);
     assert!(rows.contains("Current:"));
     assert!(rows.contains("abcdef0"), "{rows}");
-    key(&mut app, KeyCode::Down);
+    onto_the_first_worktree(&mut app);
     let transition = key(&mut app, KeyCode::Enter);
     let ApplicationTransition::ResolveWorkspace { request, .. } = &transition else {
         panic!("select checkout on server")
@@ -288,25 +288,33 @@ fn the_selector_leads_with_a_new_worktree_and_marks_the_current_one() {
         .lines()
         .skip_while(|row| !row.contains("Current:"))
         .skip(1)
-        .take(3)
+        .take(4)
         .map(|row| row.trim().trim_start_matches('│').trim().to_owned())
         .collect::<Vec<_>>();
     assert!(rows[0].starts_with("› New worktree"), "{rendered}");
-    assert!(rows[1].starts_with("main ·"), "{rendered}");
+    assert!(rows[1].starts_with("Checkout pull request…"), "{rendered}");
+    assert!(rows[2].starts_with("main ·"), "{rendered}");
     assert!(
-        rows[2].starts_with("* detached abcdef01 ·"),
+        rows[3].starts_with("* detached abcdef01 ·"),
         "the worktree in use is marked: {rendered}"
     );
-    assert!(!rows[1].contains('*'), "{rendered}");
+    assert!(!rows[2].contains('*'), "{rendered}");
     // Enter on the marked row is the reader saying they are staying put, so
     // nothing is asked of the owning Server and the selector closes.
-    key(&mut app, KeyCode::Down);
+    onto_the_first_worktree(&mut app);
     key(&mut app, KeyCode::Down);
     assert_eq!(
         key(&mut app, KeyCode::Enter),
         ApplicationTransition::Continue
     );
     assert!(!text(&app).contains(" Worktrees "));
+}
+
+/// Moves from the Selector's first row, the new Worktree, past the checking out
+/// of a pull request onto the first Worktree there is.
+fn onto_the_first_worktree(app: &mut Application) {
+    key(app, KeyCode::Down);
+    key(app, KeyCode::Down);
 }
 
 /// A Selector row is a Worktree the reader is choosing between rather than one
@@ -693,7 +701,7 @@ fn workspace_picker_remembers_exact_directory_and_missing_choice_without_changin
     );
     assert!(text(&app).contains("Keep this draft"));
     open(&mut app, missing);
-    key(&mut app, KeyCode::Down);
+    onto_the_first_worktree(&mut app);
     let transition = key(&mut app, KeyCode::Enter);
     answer(&mut app, transition, layout.at(&layout.main));
     let ApplicationTransition::CreateSession(request) = key(&mut app, KeyCode::Enter) else {
@@ -1315,7 +1323,7 @@ fn unavailable_checkout_refuses_selection_and_keeps_current_directory() {
         reason: "Main checkout is unreadable".to_owned(),
     };
     open(&mut app, context);
-    key(&mut app, KeyCode::Down);
+    onto_the_first_worktree(&mut app);
     assert_eq!(
         key(&mut app, KeyCode::Enter),
         ApplicationTransition::Continue
@@ -1367,7 +1375,7 @@ fn source_skill_binding_is_not_retargeted_to_another_worktree() {
     ))
     .unwrap();
     open(&mut app, layout.context.clone());
-    key(&mut app, KeyCode::Down);
+    onto_the_first_worktree(&mut app);
     let transition = key(&mut app, KeyCode::Enter);
     answer(&mut app, transition, layout.at(&layout.main));
     assert_eq!(
@@ -1465,7 +1473,7 @@ fn same_workspace_identity_on_another_origin_has_independent_execution_memory() 
         layout.main
     );
     answer(&mut app, transition, layout.at(&layout.main));
-    key(&mut app, KeyCode::Down);
+    onto_the_first_worktree(&mut app);
     key(&mut app, KeyCode::Down);
     let transition = key(&mut app, KeyCode::Enter);
     answer(&mut app, transition, layout.at(&layout.linked));
@@ -1527,7 +1535,7 @@ fn bare_landing_offers_working_copies_and_choosing_one_makes_next_prompt_executa
     answer(&mut app, transition, bare.clone());
     assert!(text(&app).contains("Choose a working copy"));
     open(&mut app, bare);
-    key(&mut app, KeyCode::Down);
+    onto_the_first_worktree(&mut app);
     key(&mut app, KeyCode::Down);
     let transition = key(&mut app, KeyCode::Enter);
     answer(&mut app, transition, layout.at(&layout.linked));
@@ -1563,7 +1571,7 @@ fn cancelling_worktree_resolution_does_not_adopt_a_late_destination() {
     let layout = Layout::new();
     let mut app = layout.app();
     open(&mut app, layout.context.clone());
-    key(&mut app, KeyCode::Down);
+    onto_the_first_worktree(&mut app);
     let transition = key(&mut app, KeyCode::Enter);
     assert!(matches!(
         key(&mut app, KeyCode::Esc),
@@ -1596,7 +1604,7 @@ fn worktree_chooser_during_initial_discovery_uses_exact_launch_path_until_server
     );
     assert_eq!(request.path, layout.nested);
     answer(&mut app, transition, layout.context.clone());
-    key(&mut app, KeyCode::Down);
+    onto_the_first_worktree(&mut app);
     let selected = key(&mut app, KeyCode::Enter);
     let ApplicationTransition::ResolveWorkspace { request, .. } = &selected else {
         panic!("select discovered worktree")
@@ -1682,7 +1690,7 @@ fn new_worktree_intent_is_deferred_cancelable_and_first_prompt_automatically_adm
     assert!(!layout.main.join(".worktrees").exists());
     open(&mut app, layout.context.clone());
     // Choosing the Worktree already in use cancels the intention.
-    key(&mut app, KeyCode::Down);
+    onto_the_first_worktree(&mut app);
     key(&mut app, KeyCode::Down);
     key(&mut app, KeyCode::Enter);
     assert!(!text(&app).contains("New worktree on submit"));
@@ -1794,7 +1802,7 @@ fn a_retry_asks_again_for_the_worktree_it_prepared_wherever_the_reader_has_moved
     // The reader moves to the Worktree already in use, then retries the refused
     // Prompt from the claim it is standing in.
     open(&mut app, layout.at(&layout.main));
-    key(&mut app, KeyCode::Down);
+    onto_the_first_worktree(&mut app);
     key(&mut app, KeyCode::Enter);
     let ApplicationTransition::CreateSession(retry) = key(&mut app, KeyCode::Enter) else {
         panic!("a retry must ask for the session, never prepare a second worktree")
@@ -1847,7 +1855,7 @@ fn preparation_failure_preserves_draft_and_id_and_late_results_cannot_replace_de
     assert_eq!(retry.id, request.id);
     assert_ne!(retry_id, prompt_id);
     open(&mut app, layout.at(&layout.main));
-    key(&mut app, KeyCode::Down); // The Worktree in use, which cancels the intention.
+    onto_the_first_worktree(&mut app); // The Worktree in use, which cancels the intention.
     key(&mut app, KeyCode::Enter);
     assert_eq!(
         app.handle_event(ApplicationEvent::CheckoutPrepared {
@@ -2284,8 +2292,8 @@ fn choosing_the_new_worktree_outright_makes_it_where_the_landing_stays() {
     .unwrap();
     context.checkouts = prepared_checkout.checkouts.clone();
     open(&mut app, context);
-    // New Worktree, main, linked, then the prepared one.
-    for _ in 0..3 {
+    // New Worktree, a pull request, main, linked, then the prepared one.
+    for _ in 0..4 {
         key(&mut app, KeyCode::Down);
     }
     let transition = key(&mut app, KeyCode::Enter);
@@ -2348,7 +2356,7 @@ fn a_worktree_chosen_from_a_refused_claim_is_where_the_landing_stays() {
 
     // From the claim, the reader chooses the main Worktree outright.
     open(&mut app, claimed);
-    key(&mut app, KeyCode::Down);
+    onto_the_first_worktree(&mut app);
     let transition = key(&mut app, KeyCode::Enter);
     answer(&mut app, transition, layout.at(&layout.main));
 
@@ -2441,8 +2449,8 @@ fn removing_the_original_worktree_from_a_refused_claim_returns_the_landing_to_it
     let mut app = layout.app();
     let claimed = refused_in_new_worktree(&mut app, &layout);
     open(&mut app, claimed);
-    // Walk past the New Worktree row and the main Worktree onto the linked one.
-    key(&mut app, KeyCode::Down);
+    // Walk past the main Worktree onto the linked one.
+    onto_the_first_worktree(&mut app);
     key(&mut app, KeyCode::Down);
     let ApplicationTransition::PreviewCheckoutRemoval { request_id, target } =
         key(&mut app, KeyCode::Char('d'))
@@ -2772,7 +2780,7 @@ fn a_lost_remote_refuses_a_removal_in_the_selector_and_escape_steps_out() {
     .unwrap();
     let transition = command(&mut app, SemanticCommandId::WorktreeList);
     answer(&mut app, transition, layout.context.clone());
-    key(&mut app, KeyCode::Down);
+    onto_the_first_worktree(&mut app);
     key(&mut app, KeyCode::Down);
     let ApplicationTransition::PreviewCheckoutRemoval { request_id, target } =
         key(&mut app, KeyCode::Char('d'))
@@ -2868,8 +2876,8 @@ fn linked_removal_confirmation_warns_counts_cancel_is_read_only_and_force_is_dis
     let mut app = layout.app();
     let transition = command(&mut app, SemanticCommandId::WorktreeList);
     answer(&mut app, transition, layout.context.clone());
-    // Walk past the New Worktree row and the main Worktree onto the linked one.
-    key(&mut app, KeyCode::Down);
+    // Walk past the main Worktree onto the linked one.
+    onto_the_first_worktree(&mut app);
     key(&mut app, KeyCode::Down);
     let ApplicationTransition::PreviewCheckoutRemoval { request_id, target } =
         key(&mut app, KeyCode::Char('d'))
@@ -2941,7 +2949,7 @@ fn main_removal_unavailable_and_canceled_preview_response_is_ignored() {
     let mut app = layout.app();
     let transition = command(&mut app, SemanticCommandId::WorktreeList);
     answer(&mut app, transition, layout.context.clone());
-    key(&mut app, KeyCode::Down);
+    onto_the_first_worktree(&mut app);
     assert!(matches!(
         key(&mut app, KeyCode::Char('d')),
         ApplicationTransition::Continue
@@ -2989,7 +2997,7 @@ fn a_removal_preview_names_a_pending_move_bound_there_and_refuses_the_removal() 
     let mut app = layout.app();
     let transition = command(&mut app, SemanticCommandId::WorktreeList);
     answer(&mut app, transition, layout.context.clone());
-    key(&mut app, KeyCode::Down);
+    onto_the_first_worktree(&mut app);
     key(&mut app, KeyCode::Down);
     let ApplicationTransition::PreviewCheckoutRemoval { request_id, target } =
         key(&mut app, KeyCode::Char('d'))
@@ -3052,7 +3060,7 @@ fn successful_removal_marks_selected_exact_directory_unavailable_and_keeps_it_se
     let mut app = layout.app();
     let transition = command(&mut app, SemanticCommandId::WorktreeList);
     answer(&mut app, transition, layout.context.clone());
-    key(&mut app, KeyCode::Down);
+    onto_the_first_worktree(&mut app);
     key(&mut app, KeyCode::Down);
     let ApplicationTransition::PreviewCheckoutRemoval { request_id, target } =
         key(&mut app, KeyCode::Char('d'))

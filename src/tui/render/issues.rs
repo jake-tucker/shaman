@@ -23,14 +23,17 @@ use shaman_client_model::{
         ChoicesSheet, CreateField, CreateSheet, CreateStep, InboxStanding, InspectorItem,
         IssueChange, IssueReading, IssueStanding, IssuesBrowser, IssuesFocus, IssuesSheet,
         LINK_TO_SESSION, PickerKind, READING, READING_ISSUE, START_A_SESSION, TemplateRow,
-        TextField, ThreadItem, event_words, guidance_words, plain::drawn, plain::drawn_lines,
-        plain::web_url, reaction_glyph, tracker_name,
+        TextField, ThreadItem, event_words, guidance_words, plain::drawn, plain::web_url,
+        reaction_glyph, tracker_name,
     },
     sidebar::words::compact_age,
 };
 use unicode_width::UnicodeWidthStr;
 
-use super::{centered_rect, clear_over, feedback_style, titled_overlay_block};
+use super::{
+    centered_rect, feedback_style,
+    rows::{self, Field, SheetSurface, bold, chip, chip_rows, foot, wrapped},
+};
 use crate::{
     protocol::{
         IssueCommentAudience, IssueLinkSource, IssueReactionGroup, IssueState, IssueStateCategory,
@@ -38,14 +41,13 @@ use crate::{
     },
     theme::Theme,
     tui::{
-        event_loop::frame_backend::register_hyperlink,
         issues::{INBOX_ROW_HEIGHT, IssuesKey, IssuesTarget, first_shown},
         markdown,
         selection::{SelectionFrame, SelectionSurface},
         side_column::SideColumn,
         slots::truncate_to_width,
         state::{ComposerMode, TuiState},
-        text_layout::{StyledLayout, StyledLine, TextLayout, draw_row},
+        text_layout::{StyledLayout, StyledLine},
         transcript::hyperlink_ranges,
         wrapped_text::WrappedText,
     },
@@ -57,6 +59,10 @@ const DOT: &str = " · ";
 const MOST_BANNER_ROWS: usize = 4;
 /// The widest a sheet stands.
 const SHEET_WIDTH: u16 = 76;
+
+type Row = rows::Row<IssuesTarget>;
+type Chip = rows::Chip<IssuesTarget>;
+type DrawnSheet = rows::DrawnSheet<IssuesTarget>;
 
 /// The lines of one body laid out as Markdown.
 type RenderedBody = Rc<Vec<StyledLine>>;
@@ -100,95 +106,6 @@ impl RenderedBodies {
     }
 }
 
-/// One drawn row, and the columns of it a pointer may act on.
-#[derive(Clone, Debug, Default)]
-struct Row {
-    line: Line<'static>,
-    targets: Vec<(usize, usize, IssuesTarget)>,
-    /// The web pages its columns link to.
-    links: Vec<(usize, usize, String)>,
-}
-
-impl Row {
-    fn styled(text: impl AsRef<str>, style: Style) -> Self {
-        Self {
-            line: Line::styled(drawn(text.as_ref()).into_owned(), style),
-            ..Self::default()
-        }
-    }
-
-    /// The row, all of it acting as `target`.
-    fn acting(mut self, target: IssuesTarget) -> Self {
-        self.targets = vec![(0, usize::MAX, target)];
-        self
-    }
-}
-
-/// One piece of a line, and what pressing it does.
-struct Chip {
-    text: String,
-    style: Style,
-    target: Option<IssuesTarget>,
-}
-
-fn chip(text: impl AsRef<str>, style: Style) -> Chip {
-    Chip {
-        text: drawn(text.as_ref()).into_owned(),
-        style,
-        target: None,
-    }
-}
-
-impl Chip {
-    fn acting(mut self, target: IssuesTarget) -> Self {
-        self.target = Some(target);
-        self
-    }
-}
-
-/// `chips` laid out left to right with `between` them, a chip that does not
-/// fit beginning the next row.
-fn chip_rows(chips: Vec<Chip>, between: &str, style: Style, width: usize) -> Vec<Row> {
-    let mut rows = vec![Row::default()];
-    let mut column = 0;
-    for chip in chips {
-        let text = truncate_to_width(&chip.text, width);
-        let wide = text.width();
-        if column > 0 && column + between.width() + wide > width {
-            rows.push(Row::default());
-            column = 0;
-        }
-        let row = rows.last_mut().expect("a row is always begun");
-        if column > 0 {
-            row.line.push_span(Span::styled(between.to_owned(), style));
-            column += between.width();
-        }
-        row.line.push_span(Span::styled(text, chip.style));
-        if let Some(target) = chip.target {
-            row.targets.push((column, column + wide, target));
-        }
-        column += wide;
-    }
-    rows
-}
-
-/// `text` wrapped over rows of `width`, each acting as `target` where one is
-/// named.
-fn wrapped(text: &str, style: Style, width: usize, target: Option<&IssuesTarget>) -> Vec<Row> {
-    let width = u16::try_from(width).unwrap_or(u16::MAX);
-    WrappedText::new(&drawn_lines(text), "", width)
-        .lines(style)
-        .map(|line| Row {
-            line,
-            targets: target
-                .map(|target| (0, usize::MAX, target.clone()))
-                .into_iter()
-                .collect(),
-            links: Vec::new(),
-        })
-        .collect()
-}
-
 /// `lines` of Markdown wrapped over rows of `width`, behind `lead`.
 fn prose(lines: &[StyledLine], lead: &str, lead_style: Style, width: usize) -> Vec<Row> {
     let room = u16::try_from(width.saturating_sub(lead.width())).unwrap_or(u16::MAX);
@@ -214,58 +131,16 @@ fn prose(lines: &[StyledLine], lead: &str, lead_style: Style, width: usize) -> V
     rows
 }
 
-/// `line` with every character that acts on a terminal, reorders the text
-/// around it or draws nothing taken out: what each row passes through on its
-/// way to a cell, whoever wrote what is in it. What is laid out to columns
-/// was cleaned before it was, so this moves none of it.
-fn cleaned(line: &Line<'static>) -> Line<'static> {
-    let mut cleaned = line.clone();
-    for span in &mut cleaned.spans {
-        if let Cow::Owned(content) = drawn(&span.content) {
-            span.content = content.into();
-        }
-    }
-    cleaned
-}
-
-/// Draws `rows` from the top of `area`, recording what they may be pressed
-/// for. Nothing of the browser's reaches a cell but through here, so nothing
-/// an issue, its tracker or its Server says reaches the terminal as anything
-/// but words.
+/// Draws `rows` from the top of `area`, as [`rows::draw`] does, the web pages
+/// among them kept for a key to open.
 fn draw(frame: &mut Frame<'_>, state: &TuiState, area: Rect, rows: &[Row]) {
     let surface = &state.issues;
-    let cells = |y: u16, from: usize, to: usize| {
-        let left = area
-            .x
-            .saturating_add(u16::try_from(from).unwrap_or(u16::MAX))
-            .min(area.right());
-        let right = area
-            .x
-            .saturating_add(u16::try_from(to).unwrap_or(u16::MAX))
-            .min(area.right());
-        Rect::new(left, y, right - left, 1)
-    };
-    for (place, row) in rows.iter().take(usize::from(area.height)).enumerate() {
-        let y = area.y + u16::try_from(place).unwrap_or(u16::MAX);
-        draw_row(
-            frame.buffer_mut(),
-            area.x,
-            y,
-            area.width,
-            &cleaned(&row.line),
-        );
-        for (from, to, url) in &row.links {
-            let drawn = cells(y, *from, *to);
-            register_hyperlink(frame.buffer_mut(), drawn.x, y, drawn.width, url);
-            surface
-                .targets
-                .record(drawn, IssuesTarget::Link(url.clone()));
-            surface.links.borrow_mut().push(url.clone());
-        }
-        for (from, to, target) in &row.targets {
-            surface.targets.record(cells(y, *from, *to), target.clone());
-        }
-    }
+    rows::draw(frame, &surface.targets, area, rows, |drawn, url| {
+        surface
+            .targets
+            .record(drawn, IssuesTarget::Link(url.to_owned()));
+        surface.links.borrow_mut().push(url.to_owned());
+    });
 }
 
 /// Draws the browser across `area`, answering where a sheet, or anything
@@ -424,10 +299,6 @@ fn age(at: SessionTimestamp, now: SessionTimestamp) -> String {
     compact_age(at, now.0).to_string()
 }
 
-const fn bold(style: Style) -> Style {
-    style.add_modifier(Modifier::BOLD)
-}
-
 fn render_inbox(
     frame: &mut Frame<'_>,
     state: &TuiState,
@@ -557,10 +428,7 @@ fn place_caret_in_search(
 
 /// Shows the caret at `position`, where nothing stands over the browser.
 fn place_caret(frame: &mut Frame<'_>, state: &TuiState, position: Position) {
-    if state.issues_hold_keys() {
-        frame.set_cursor_position(position);
-        state.caret.place(position);
-    }
+    rows::place_caret(frame, state, state.issues_hold_keys(), position);
 }
 
 fn render_rows(
@@ -1383,28 +1251,6 @@ fn render_inspector(
     draw(frame, state, area, &rows[first..]);
 }
 
-/// What a sheet draws: its title, its rows, the row the window follows, and
-/// the keys it answers to at its foot.
-struct DrawnSheet {
-    title: String,
-    /// Rows that stay put above the rest.
-    head: Vec<Row>,
-    rows: Vec<Row>,
-    /// The first and last row kept in view.
-    focus: Option<(usize, usize)>,
-    /// The field typed into: the row it begins on, whether among `head`, and
-    /// how many columns stand before it.
-    field: Option<Field>,
-    foot: Vec<Row>,
-}
-
-struct Field {
-    in_head: bool,
-    row: usize,
-    indent: usize,
-    caret: (usize, usize),
-}
-
 fn sheet_area(browser: &IssuesBrowser, area: Rect) -> Rect {
     let tall = matches!(
         browser.sheet(),
@@ -1426,68 +1272,14 @@ fn draw_sheet(
     sheet: DrawnSheet,
     theme: &Theme,
 ) {
-    clear_over(frame, state, area);
-    let block = titled_overlay_block(cleaned(&Line::raw(format!(" {} ", sheet.title))), theme);
-    let inner = block.inner(area);
-    frame.render_widget(block, area);
-    let foot = u16::try_from(sheet.foot.len()).unwrap_or(u16::MAX);
-    let head = u16::try_from(sheet.head.len()).unwrap_or(u16::MAX);
-    let foot_area = Rect {
-        y: inner.bottom().saturating_sub(foot).max(inner.y),
-        height: foot.min(inner.height),
-        ..inner
+    let surface = SheetSurface {
+        targets: &state.issues.targets,
+        first: &state.issues.sheet_first,
+        itself: IssuesTarget::Sheet,
+        selection: SelectionSurface::Issues,
+        holds_keys: state.issues_hold_keys(),
     };
-    let head_area = Rect {
-        height: head.min(inner.height.saturating_sub(foot)),
-        ..inner
-    };
-    let body = Rect {
-        y: head_area.bottom(),
-        height: foot_area.y.saturating_sub(head_area.bottom()),
-        ..inner
-    };
-    let room = usize::from(body.height).max(1);
-    let (from, to) = sheet
-        .focus
-        .map_or((None, None), |(from, to)| (Some(from), Some(to)));
-    let mut first = first_shown(state.issues.sheet_first.get(), to, sheet.rows.len(), room);
-    // A row taller than the room shows its beginning.
-    first = first_shown(first, from, sheet.rows.len(), room);
-    state.issues.sheet_first.set(first);
-    draw(frame, state, head_area, &sheet.head);
-    draw(
-        frame,
-        state,
-        body,
-        &sheet.rows[first.min(sheet.rows.len())..],
-    );
-    draw(frame, state, foot_area, &sheet.foot);
-    if let Some(field) = sheet.field {
-        let (column, row) = field.caret;
-        let row = field.row + row;
-        let place = if field.in_head {
-            Some(usize::from(head_area.y) + row)
-        } else {
-            row.checked_sub(first)
-                .filter(|row| *row < room)
-                .map(|row| usize::from(body.y) + row)
-        };
-        if let Some(y) = place.and_then(|y| u16::try_from(y).ok()) {
-            let x = usize::from(inner.x) + field.indent + column;
-            place_caret(
-                frame,
-                state,
-                Position::new(
-                    u16::try_from(x)
-                        .unwrap_or(u16::MAX)
-                        .min(inner.right().saturating_sub(1)),
-                    y,
-                ),
-            );
-        }
-    }
-    state.issues.targets.record(area, IssuesTarget::Sheet);
-    super::record_overlay_selection(frame, state, area, SelectionSurface::Issues, true);
+    rows::draw_sheet(frame, state, &surface, area, sheet, theme);
 }
 
 /// A row of a list one of whose rows focus stands on.
@@ -1515,48 +1307,8 @@ fn field_rows(
     width: usize,
     theme: &Theme,
 ) -> (Vec<Row>, (usize, usize)) {
-    let room = u16::try_from(width.saturating_sub(lead.width() + 1))
-        .unwrap_or(u16::MAX)
-        .max(1);
-    state.issues.field_width.set(room);
-    let layout = TextLayout::new(text, room);
-    let rows = layout
-        .rows()
-        .enumerate()
-        .map(|(place, row)| {
-            let lead = if place == 0 {
-                lead.to_owned()
-            } else {
-                " ".repeat(lead.width())
-            };
-            Row::styled(format!("{lead}{}", row.text), theme.form_field.text)
-        })
-        .collect::<Vec<_>>();
-    let (row, column) = layout.cursor_position(state.issues.caret_in(field, text));
-    (rows, (usize::from(column), usize::from(row)))
-}
-
-fn foot(
-    failure: Option<&str>,
-    working: Option<&str>,
-    keys: &str,
-    width: usize,
-    theme: &Theme,
-) -> Vec<Row> {
-    let mut rows = vec![Row::default()];
-    if let Some(failure) = failure {
-        rows.extend(wrapped(failure, theme.feedback.error, width, None));
-    } else if let Some(working) = working {
-        rows.push(Row::styled(
-            truncate_to_width(working, width),
-            theme.feedback.info,
-        ));
-    }
-    rows.push(Row::styled(
-        truncate_to_width(keys, width),
-        theme.text.subdued,
-    ));
-    rows
+    let caret = state.issues.caret_in(field, text);
+    rows::field_rows(text, caret, lead, width, &state.issues.field_width, theme)
 }
 
 fn render_sheet_rows(

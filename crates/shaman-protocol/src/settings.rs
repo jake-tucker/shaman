@@ -1755,7 +1755,7 @@ pub const SCHEMA: &[SettingDescriptor] = &[
         label: "Sidebar row density",
         description: "How many lines an active session's row takes: three, two or one",
         group: SettingGroup::General,
-        scope: SettingScope::DESKTOP,
+        scope: SettingScope::EVERY_CLIENT,
         sidekick: SidekickAccess::ReadAndChange,
         values: SettingValues::Fixed(&[
             SettingChoice {
@@ -3446,16 +3446,21 @@ mod tests {
         );
     }
 
-    /// The two desktop Settings, as a desktop app reads them.
+    /// The Settings the desktop app brought, as each Client reads them: how
+    /// tall a Sidebar row is drawn is the TUI's as well.
     #[test]
     fn the_desktop_settings_start_where_the_spec_has_them() {
-        for (key, default) in [
-            (keys::SIDEBAR_ROW_DENSITY, "detailed"),
-            (keys::NOTIFICATIONS_EVENTS, "all"),
+        for (key, default, in_the_tui) in [
+            (keys::SIDEBAR_ROW_DENSITY, "detailed", true),
+            (keys::NOTIFICATIONS_EVENTS, "all", false),
         ] {
             let setting = setting(key);
             assert!(setting.scope.offered_to(ClientKind::Desktop), "{key}");
-            assert!(!setting.scope.offered_to(ClientKind::Tui), "{key}");
+            assert_eq!(
+                setting.scope.offered_to(ClientKind::Tui),
+                in_the_tui,
+                "{key}"
+            );
             assert_eq!(
                 setting.default_choice().map(|choice| choice.value),
                 Some(default),
