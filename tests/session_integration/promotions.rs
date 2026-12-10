@@ -425,6 +425,7 @@ async fn a_prompt_already_owed_a_turn_promoted_with_no_turn_begins_exactly_one()
     let created = create_session(
         &descriptor,
         &CreateSessionRequest {
+            linked_issues: Vec::new(),
             session_id: None,
             preparation_id: None,
             agent_selection: None,
@@ -601,6 +602,7 @@ async fn a_queued_prompt_owed_no_turn_promoted_on_an_idle_session_begins_one() {
     let created = create_session(
         &descriptor,
         &CreateSessionRequest {
+            linked_issues: Vec::new(),
             session_id: None,
             preparation_id: None,
             agent_selection: Some(selection.clone()),
@@ -713,6 +715,7 @@ async fn a_prompt_owed_a_turn_promoted_under_a_working_turn_steers_it() {
     let created = create_session(
         &descriptor,
         &CreateSessionRequest {
+            linked_issues: Vec::new(),
             session_id: None,
             preparation_id: None,
             agent_selection: None,

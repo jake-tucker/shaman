@@ -22,6 +22,7 @@ fn workspace(name: &str) -> Workspace {
 
 fn summary(session_id: SessionId, title: &str, rooted_in: &str) -> SessionListItem {
     SessionListItem::Readable(Box::new(SessionSummary {
+        linked_issues: Vec::new(),
         checkout_state: None,
         session: Session {
             pending_move: None,

@@ -619,6 +619,7 @@ impl SessionStore {
         let mut attachments = Vec::with_capacity(described.len());
         crate::session_projection::describe_attachments(&mut attachments, described);
         let snapshot = SessionSnapshot {
+            linked_issues: Vec::new(),
             title: title.clone(),
             title_pending,
             // A Session begins with none: the Icon beside its Title arrives
@@ -672,6 +673,7 @@ impl SessionStore {
         };
         let (updates, _) = broadcast::channel(SESSION_UPDATE_CAPACITY);
         let summary = SessionSummary {
+            linked_issues: Vec::new(),
             checkout_state: None,
             session: snapshot.session.clone(),
             title,
@@ -1809,6 +1811,7 @@ mod promotion_tests {
         );
         let StoreOutcome::Created(created) = store
             .create(CreateSessionRequest {
+                linked_issues: Vec::new(),
                 session_id: None,
                 preparation_id: None,
                 agent_selection: None,
@@ -2023,6 +2026,7 @@ mod promotion_tests {
         );
         let StoreOutcome::Created(created) = store
             .create(CreateSessionRequest {
+                linked_issues: Vec::new(),
                 session_id: None,
                 preparation_id: None,
                 agent_selection: None,

@@ -9819,6 +9819,7 @@ mod tests {
         context_fill: Option<crate::protocol::ContextFill>,
     ) -> SessionSnapshot {
         SessionSnapshot {
+            linked_issues: Vec::new(),
             title: String::new(),
             title_pending: false,
             icon: None,
@@ -10209,6 +10210,7 @@ mod tests {
         application
             .handle_event(ApplicationEvent::Session(SessionEvent::snapshot(
                 SessionSnapshot {
+                    linked_issues: Vec::new(),
                     title: String::new(),
                     title_pending: false,
                     icon: None,
@@ -10300,6 +10302,7 @@ mod tests {
         application
             .handle_event(ApplicationEvent::Session(SessionEvent::snapshot(
                 SessionSnapshot {
+                    linked_issues: Vec::new(),
                     title: String::new(),
                     title_pending: false,
                     icon: None,

@@ -574,6 +574,7 @@ fn agent_selection_round_trips_complete_typed_model_options() {
 #[test]
 fn session_summary_round_trips_with_discovery_metadata() {
     let summary = SessionSummary {
+        linked_issues: Vec::new(),
         checkout_state: None,
         session: Session {
             pending_move: None,
@@ -705,6 +706,7 @@ fn session_summary_round_trips_with_discovery_metadata() {
 /// A Session's snapshot with something in most of what it carries.
 fn session_snapshot_fixture() -> SessionSnapshot {
     SessionSnapshot {
+        linked_issues: Vec::new(),
         title: String::new(),
         title_pending: false,
         icon: None,
@@ -2907,6 +2909,7 @@ fn agent_selection_change_is_typed_and_replaceable() {
 #[test]
 fn initial_session_command_round_trips_through_json() {
     let command = CreateSessionRequest {
+        linked_issues: Vec::new(),
         session_id: None,
         preparation_id: None,
         agent_selection: None,
@@ -4076,6 +4079,7 @@ fn a_session_snapshot_from_a_newer_server_is_read_past_every_field_it_adds() {
 #[test]
 fn a_request_from_a_newer_peer_is_read_past_every_field_it_adds() {
     let command = CreateSessionRequest {
+        linked_issues: Vec::new(),
         session_id: Some(SessionId::from_uuid(fixture_id(
             "0198b27e-26ec-7c4c-a83b-a83a4787453f",
         ))),
@@ -4154,6 +4158,7 @@ fn create_session_request_approval_posture_is_optional_on_the_wire() {
     use shaman::protocol::{ApprovalPosture, ClaudePermissionMode};
 
     let without_posture = CreateSessionRequest {
+        linked_issues: Vec::new(),
         session_id: None,
         preparation_id: None,
         agent_selection: None,

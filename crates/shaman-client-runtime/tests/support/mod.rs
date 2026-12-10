@@ -131,9 +131,7 @@ impl TestServer {
         let address = serving.serve().await;
         let invite = serving
             .user
-            .issue_invite(IssueInviteRequest {
-                ways: vec![Way::Direct(address)],
-            })
+            .issue_invite(IssueInviteRequest::offering(vec![Way::Direct(address)]))
             .await
             .expect("an Invite is issued");
         let remote = self
@@ -154,6 +152,7 @@ impl TestServer {
     pub async fn begin(&self, workspace: &Path, text: &str) -> SessionId {
         self.user
             .create_session(CreateSessionRequest {
+                linked_issues: Vec::new(),
                 session_id: None,
                 preparation_id: None,
                 agent_selection: None,

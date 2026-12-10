@@ -85,6 +85,7 @@ async fn create(descriptor: &RuntimeDescriptor, path: &Path) -> SessionSnapshot 
     let created = support::create_session(
         descriptor,
         &CreateSessionRequest {
+            linked_issues: Vec::new(),
             session_id: None,
             preparation_id: None,
             agent_selection: None,
@@ -348,6 +349,7 @@ async fn bare_root_is_grouping_only_while_missing_git_leaves_ordinary_session_cr
     );
     let response = request(server.descriptor(), reqwest::Method::POST, "/v1/sessions")
         .json(&CreateSessionRequest {
+            linked_issues: Vec::new(),
             session_id: None,
             preparation_id: None,
             agent_selection: None,
@@ -590,6 +592,7 @@ async fn session_creation_rejects_execution_directory_that_changed_since_discove
     .unwrap();
     let response = request(server.descriptor(), reqwest::Method::POST, "/v1/sessions")
         .json(&CreateSessionRequest {
+            linked_issues: Vec::new(),
             session_id: None,
             preparation_id: None,
             agent_selection: None,

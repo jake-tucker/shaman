@@ -210,6 +210,7 @@ async fn begin(running: &Running, provider: &str) -> SessionId {
     running
         .client
         .create_session(CreateSessionRequest {
+            linked_issues: Vec::new(),
             session_id: None,
             preparation_id: None,
             agent_selection: Some(selection(provider)),

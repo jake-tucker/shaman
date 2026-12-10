@@ -120,6 +120,7 @@ async fn the_next_turn_adopts_the_sessions_current_permission_posture() {
     let (server, client) = hosting(&copilot, "copilot-next-turn-posture", state.path()).await;
     let created = client
         .create_session(CreateSessionRequest {
+            linked_issues: Vec::new(),
             session_id: None,
             preparation_id: None,
             agent_selection: None,
@@ -909,6 +910,7 @@ async fn beginning_a_copilot_session_under_allow_all_approves_from_first_turn_an
     };
     let created = client
         .create_session(CreateSessionRequest {
+            linked_issues: Vec::new(),
             session_id: None,
             preparation_id: None,
             agent_selection: None,
@@ -1069,6 +1071,7 @@ async fn copilot_server_refuses_mismatched_or_unknown_posture_without_creating_a
             .post(format!("{}/v1/sessions", descriptor.base_url))
             .bearer_auth(&descriptor.token)
             .json(&CreateSessionRequest {
+                linked_issues: Vec::new(),
                 session_id: None,
                 preparation_id: None,
                 agent_selection: selection,
@@ -1547,6 +1550,7 @@ async fn kept_write_approval_is_not_stored_and_asks_again_after_restart() {
 
     let created = client
         .create_session(CreateSessionRequest {
+            linked_issues: Vec::new(),
             session_id: None,
             preparation_id: None,
             agent_selection: None,

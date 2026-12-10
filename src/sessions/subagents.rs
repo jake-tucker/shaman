@@ -576,6 +576,7 @@ impl SessionStoreState {
             parent.agent_selection_availability
         });
         let snapshot = SessionSnapshot {
+            linked_issues: Vec::new(),
             title: child.title.clone(),
             title_pending: false,
             icon: None,
@@ -629,6 +630,7 @@ impl SessionStoreState {
             queued_delegations: 0,
         };
         let summary = SessionSummary {
+            linked_issues: Vec::new(),
             checkout_state: None,
             session: snapshot.session.clone(),
             title: child.title,

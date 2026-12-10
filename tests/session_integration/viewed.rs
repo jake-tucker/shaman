@@ -20,6 +20,7 @@ use tokio::time::{Duration, timeout};
 
 fn create_request(workspace: &std::path::Path) -> CreateSessionRequest {
     CreateSessionRequest {
+        linked_issues: Vec::new(),
         session_id: None,
         preparation_id: None,
         agent_selection: None,

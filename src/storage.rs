@@ -32,6 +32,7 @@ mod attachment_table;
 mod clone_staging_table;
 mod errand_table;
 pub(crate) use errand_table::ErrandReading;
+mod issue_tables;
 mod memory_table;
 mod remote_subagent_table;
 pub(crate) use remote_subagent_table::RemoteSubagentRow;
@@ -461,6 +462,7 @@ pub(crate) enum StorageError {
     WriteMemory(String),
     WriteErrand(String),
     WriteRemoteSubagent(String),
+    WriteSavedView(String),
     BlockingTask {
         operation: &'static str,
         message: String,
@@ -523,6 +525,7 @@ impl fmt::Display for StorageError {
             Self::WriteAttachment(message) => write!(formatter, "save an Attachment: {message}"),
             Self::WriteMemory(message) => write!(formatter, "save a Memory: {message}"),
             Self::WriteErrand(message) => write!(formatter, "record an Errand: {message}"),
+            Self::WriteSavedView(message) => write!(formatter, "save a Saved View: {message}"),
             Self::WriteRemoteSubagent(message) => {
                 write!(formatter, "record a remote brokered subagent: {message}")
             }
@@ -1159,6 +1162,7 @@ fn load_sessions(repository: StorageRepository) -> Result<RestoredSessions, Stor
         .select(TurnRow::as_select())
         .load::<TurnRow>(&mut connection)
         .map_err(|error| StorageError::Read(error.to_string()))?;
+    let mut links = issue_tables::every_sessions_links(&mut connection)?;
     let decode_started = std::time::Instant::now();
     let mut by_session: HashMap<String, Vec<TurnRow>> = HashMap::new();
     for turn in turn_rows {
@@ -1184,6 +1188,7 @@ fn load_sessions(repository: StorageRepository) -> Result<RestoredSessions, Stor
         let parent = row.parent_id().ok().flatten();
         deferred.parents.insert(unreadable.summary.id, parent);
         let turns = by_session.remove(&row.id).unwrap_or_default();
+        let linked_issues = links.remove(&row.id).unwrap_or_default();
         let brokered = row.brokered();
         let moved_from = row.moved_from();
         let heard_peers = row.heard_peers();
@@ -1196,7 +1201,9 @@ fn load_sessions(repository: StorageRepository) -> Result<RestoredSessions, Stor
                 .collect::<Result<Vec<_>, _>>()?;
             summary.standing_inputs.latest_turn =
                 crate::protocol::SessionStandingInputs::from_turns(&turns).latest_turn;
+            summary.linked_issues.clone_from(&linked_issues);
             let snapshot = SessionSnapshot {
+                linked_issues,
                 title: summary.title.clone(),
                 title_pending: false,
                 icon: summary.icon.clone(),
@@ -1358,6 +1365,7 @@ fn load_session(
             .map_err(|error| StorageError::Read(error.to_string()))?
     };
     let snapshot = SessionSnapshot {
+        linked_issues: issue_tables::links_of(connection, &stored_session_id)?,
         title: summary.title.clone(),
         title_pending: false,
         icon: summary.icon.clone(),
@@ -1390,6 +1398,7 @@ fn load_session(
         attachments,
         queued_delegations: 0,
     };
+    summary.linked_issues.clone_from(&snapshot.linked_issues);
     // Working is reconstructed across the complete Session tree after every
     // stored Session has been loaded; one row cannot see that subtree here.
     summary.standing_inputs.latest_turn =
@@ -1471,6 +1480,9 @@ fn save_rows(connection: &mut SqliteConnection, rows: &StoredRows) -> Result<(),
             .do_update()
             .set(&rows.session)
             .execute(connection)?;
+        if let Some(links) = &rows.linked_issues {
+            issue_tables::write_links(connection, session, links)?;
+        }
         if rows.whole {
             diesel::delete(prompts::table.filter(prompts::session_id.eq(session)))
                 .execute(connection)?;

@@ -62,6 +62,7 @@ async fn managed_clients_can_reconnect_to_a_session_that_outlives_its_first_clie
 
     let created = first_client
         .create_session(CreateSessionRequest {
+            linked_issues: Vec::new(),
             session_id: None,
             preparation_id: None,
             agent_selection: None,
@@ -145,6 +146,7 @@ async fn managed_client_can_discover_read_and_attach_to_a_known_session() {
     receive_managed_client_initial_state(&mut client).await;
     let created = client
         .create_session(CreateSessionRequest {
+            linked_issues: Vec::new(),
             session_id: None,
             preparation_id: None,
             agent_selection: None,
@@ -231,6 +233,7 @@ async fn managed_clients_observe_durable_session_deletion() {
 
     let created = deleting_client
         .create_session(CreateSessionRequest {
+            linked_issues: Vec::new(),
             session_id: None,
             preparation_id: None,
             agent_selection: None,
@@ -398,6 +401,7 @@ async fn managed_client_switching_away_does_not_interrupt_an_active_turn() {
 
     let first = client
         .create_session(CreateSessionRequest {
+            linked_issues: Vec::new(),
             session_id: None,
             preparation_id: None,
             agent_selection: None,
@@ -423,6 +427,7 @@ async fn managed_client_switching_away_does_not_interrupt_an_active_turn() {
     .await;
     let second = client
         .create_session(CreateSessionRequest {
+            linked_issues: Vec::new(),
             session_id: None,
             preparation_id: None,
             agent_selection: None,
@@ -577,6 +582,7 @@ async fn two_clients_converge_on_one_session_without_observing_another_session()
 
     let shared = first_client
         .create_session(CreateSessionRequest {
+            linked_issues: Vec::new(),
             session_id: None,
             preparation_id: None,
             agent_selection: None,
@@ -595,6 +601,7 @@ async fn two_clients_converge_on_one_session_without_observing_another_session()
         .expect("create shared Session");
     let isolated = first_client
         .create_session(CreateSessionRequest {
+            linked_issues: Vec::new(),
             session_id: None,
             preparation_id: None,
             agent_selection: None,
@@ -953,6 +960,7 @@ fn failed_session_snapshot(session_id: SessionId, workspace: &std::path::Path) -
     let message_id = MessageId::new();
     let activity_id = ActivityId::new();
     SessionSnapshot {
+        linked_issues: Vec::new(),
         title: String::new(),
         title_pending: false,
         icon: None,

@@ -1020,6 +1020,7 @@ pub(crate) fn persisted(workspace: &Path, parent: Option<SessionId>) -> Persiste
     };
     PersistedSession {
         summary: SessionSummary {
+            linked_issues: Vec::new(),
             checkout_state: None,
             session: session.clone(),
             title: "restoration fixture".into(),
@@ -1033,6 +1034,7 @@ pub(crate) fn persisted(workspace: &Path, parent: Option<SessionId>) -> Persiste
             updated_at: SessionTimestamp(2),
         },
         snapshot: SessionSnapshot {
+            linked_issues: Vec::new(),
             title: "restoration fixture".into(),
             title_pending: false,
             icon: None,

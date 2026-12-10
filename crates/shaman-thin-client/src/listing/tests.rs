@@ -31,6 +31,7 @@ fn root() -> PathBuf {
 /// last moved at `moved`.
 pub(crate) fn session(title: &str, workspace: &str, created: u64, moved: u64) -> SessionSummary {
     SessionSummary {
+        linked_issues: Vec::new(),
         checkout_state: None,
         session: Session::for_tests(Workspace::directory(root().join("work").join(workspace))),
         title: title.to_owned(),

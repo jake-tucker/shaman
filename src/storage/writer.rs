@@ -1288,6 +1288,7 @@ mod tests {
         let settled = turn(Some(prompt.id), TurnStatus::Completed);
         let working = turn(None, TurnStatus::Active);
         let mut snapshot = SessionSnapshot {
+            linked_issues: Vec::new(),
             title: "writer fixture".to_owned(),
             title_pending: false,
             icon: None,
@@ -1366,6 +1367,7 @@ mod tests {
         }
         PersistedSession::created(
             SessionSummary {
+                linked_issues: Vec::new(),
                 checkout_state: None,
                 session,
                 title: snapshot.title.clone(),

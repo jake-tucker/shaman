@@ -31,6 +31,7 @@ fn git(root: &Path, args: &[&str]) {
 async fn create(client: &OutlookClient, path: &Path) -> SessionId {
     client
         .create_session(CreateSessionRequest {
+            linked_issues: Vec::new(),
             session_id: None,
             preparation_id: None,
             agent_selection: None,
@@ -467,6 +468,7 @@ async fn checkout_observation_is_shared_and_stops_when_catalog_interest_ends() {
             .post(format!("{}/v1/sessions", server.descriptor().base_url))
             .bearer_auth(&server.descriptor().token)
             .json(&CreateSessionRequest {
+                linked_issues: Vec::new(),
                 session_id: None,
                 preparation_id: None,
                 agent_selection: None,
@@ -641,6 +643,7 @@ async fn discovery_persists_branch_and_detached_recovery_before_any_catalog_inte
             .post(format!("{}/v1/sessions", server.descriptor().base_url))
             .bearer_auth(&server.descriptor().token)
             .json(&CreateSessionRequest {
+                linked_issues: Vec::new(),
                 session_id: None,
                 preparation_id: None,
                 agent_selection: None,

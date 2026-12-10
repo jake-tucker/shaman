@@ -93,6 +93,7 @@ mod tests {
             spelled
         );
         let beginning = CreateSessionRequest {
+            linked_issues: Vec::new(),
             session_id: None,
             preparation_id: None,
             agent_selection: None,

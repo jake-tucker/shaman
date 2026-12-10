@@ -102,6 +102,7 @@ fn child_session_snapshot(
     let turn_id = TurnId::new();
     let message_id = MessageId::new();
     SessionSnapshot {
+        linked_issues: Vec::new(),
         title: String::new(),
         title_pending: false,
         icon: None,

@@ -1214,6 +1214,7 @@ async fn restart_requires_a_genuinely_reissued_live_request_and_does_not_revive_
     );
     let created = client
         .create_session(CreateSessionRequest {
+            linked_issues: Vec::new(),
             session_id: None,
             preparation_id: None,
             agent_selection: None,

@@ -230,6 +230,7 @@ impl Fixture {
     async fn create(&self, preparation: Option<&PreparedCheckout>, path: &Path) -> SessionSnapshot {
         self.client
             .create_session(CreateSessionRequest {
+                linked_issues: Vec::new(),
                 session_id: None,
                 preparation_id: preparation.map(|preparation| preparation.id),
                 agent_selection: Some(hosted_selection(PROVIDER, MODEL)),

@@ -5604,6 +5604,7 @@ mod tests {
             }
         }
         SessionSnapshot {
+            linked_issues: Vec::new(),
             title: String::new(),
             title_pending: false,
             icon: None,

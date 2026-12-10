@@ -193,6 +193,7 @@ async fn a_session_reopened_after_a_restart_answers_from_its_recorded_breakdown(
         hosting(&copilot, "copilot-context-breakdown-restart", state.path()).await;
     let created = client
         .create_session(CreateSessionRequest {
+            linked_issues: Vec::new(),
             session_id: None,
             preparation_id: None,
             agent_selection: None,

@@ -569,6 +569,7 @@ async fn an_evicted_session_stops_its_claude_and_resumes_under_the_settings_in_f
     let client = connect(state_dir.path(), channel).await;
     let created = client
         .create_session(CreateSessionRequest {
+            linked_issues: Vec::new(),
             session_id: None,
             preparation_id: None,
             agent_selection: None,

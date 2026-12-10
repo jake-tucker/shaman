@@ -237,6 +237,7 @@ pub async fn walk_every_command(judge: impl Fn(&'static str, Vec<(Method, http::
             intended_session: None,
         }).await,
         "create_session" => commands.create_session(CreateSessionRequest {
+            linked_issues: Vec::new(),
             preparation_id: None,
             agent_selection: Some(selection.clone()),
             execution_directory: directory,

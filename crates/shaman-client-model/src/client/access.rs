@@ -601,6 +601,7 @@ const fn needed_by(id: SemanticCommandId) -> Option<PeerCapability> {
         | Id::SettingsListCancel
         | Id::SettingsProvidersBrowseRegistry
         | Id::SettingsProvidersAddManual
+        | Id::SettingsIntegrationsOpen
         | Id::RegistryBrowserPrevious
         | Id::RegistryBrowserNext
         | Id::RegistryBrowserSearchInsert

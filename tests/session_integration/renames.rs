@@ -33,6 +33,7 @@ fn create_request(
     with_provider: bool,
 ) -> CreateSessionRequest {
     CreateSessionRequest {
+        linked_issues: Vec::new(),
         session_id: None,
         preparation_id: None,
         agent_selection: with_provider.then(|| hosted_selection(PROVIDER, MODEL)),

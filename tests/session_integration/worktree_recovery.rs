@@ -98,6 +98,7 @@ async fn open(
     let snapshot = support::create_session(
         server.descriptor(),
         &CreateSessionRequest {
+            linked_issues: Vec::new(),
             session_id: None,
             preparation_id: None,
             agent_selection: None,
@@ -789,6 +790,7 @@ async fn promoting_a_queued_prompt_into_a_worktree_recreated_under_a_working_age
     let snapshot = support::create_session(
         &descriptor,
         &CreateSessionRequest {
+            linked_issues: Vec::new(),
             session_id: None,
             preparation_id: None,
             agent_selection: None,

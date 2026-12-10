@@ -405,6 +405,7 @@ async fn metered_session_with_pricing(
     let client = connect_metered(&client_config).await;
     let created = client
         .create_session(CreateSessionRequest {
+            linked_issues: Vec::new(),
             session_id: None,
             preparation_id: None,
             agent_selection: None,

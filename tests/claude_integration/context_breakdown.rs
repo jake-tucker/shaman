@@ -80,6 +80,7 @@ impl Session {
         .await;
         let created = client
             .create_session(CreateSessionRequest {
+                linked_issues: Vec::new(),
                 preparation_id: None,
                 agent_selection: None,
                 execution_directory: ExecutionDirectory {

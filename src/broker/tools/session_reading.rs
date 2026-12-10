@@ -489,6 +489,7 @@ mod tests {
             Session, SessionStandingInputs, SessionSummary, SessionTimestamp, Workspace,
         };
         let summary = SessionSummary {
+            linked_issues: Vec::new(),
             checkout_state: None,
             session: Session::for_tests(Workspace::directory(std::env::temp_dir().join("atlas"))),
             title: "Survey the seams".to_owned(),

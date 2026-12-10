@@ -715,6 +715,7 @@ impl Provisional {
                 .map(|destination| (worktree.preparation, destination))
         });
         CreateSessionRequest {
+            linked_issues: Vec::new(),
             preparation_id: prepared.map(|(preparation, _)| preparation),
             // The Agent chosen on the Landing, or the Server's own.
             agent_selection: self.agent.clone(),

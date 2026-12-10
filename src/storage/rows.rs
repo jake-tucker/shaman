@@ -469,6 +469,9 @@ pub(super) struct StoredRows {
     pub(super) file_diffs: Vec<FileChangeDiffsRow>,
     /// The File Changes whose diffs [`Self::file_diffs`] writes.
     pub(super) file_diff_activities: Vec<ActivityId>,
+    /// Every Issue Link the Session holds, replacing those storage holds of
+    /// it, where the save writes it whole or its links changed since.
+    pub(super) linked_issues: Option<Vec<super::issue_tables::IssueLinkRow>>,
 }
 
 /// The payloads of rows storage holds whose content has moved, by table.
@@ -715,7 +718,10 @@ impl StoredRows {
                 FileChangeDiffsRow::of(session_id, *activity_id, file_diffs[activity_id].diffs())
             })
             .collect::<Result<Vec<_>, _>>()?;
+        let linked_issues = (whole || unsaved.links)
+            .then(|| super::issue_tables::IssueLinkRow::of_session(&id, &snapshot.linked_issues));
         Ok(Self {
+            linked_issues,
             session_id,
             whole,
             session,
@@ -872,6 +878,7 @@ impl SessionRow {
             .map(AgentSelection::from);
         let approval_posture = metadata.approval_posture;
         let summary = SessionSummary {
+            linked_issues: Vec::new(),
             checkout_state: None,
             session: Session {
                 checkout: metadata.checkout.clone(),

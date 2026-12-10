@@ -1849,7 +1849,7 @@ pub(crate) fn spawn_forge_ask(
     administration: Administration,
     commands: SessionCommands,
     ask: shaman_client_model::integrations::ForgeAsk,
-    arrivals: UnboundedSender<Arrival>,
+    arrivals: Arrivals,
 ) {
     use shaman_client_model::integrations::{ForgeAnswer, ForgeAsk, HostAct, Removal, TokenText};
     use shaman_protocol::ForgeTokenRequest;

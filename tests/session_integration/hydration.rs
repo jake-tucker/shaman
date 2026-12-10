@@ -29,6 +29,7 @@ impl History {
             let created = support::create_session(
                 server.descriptor(),
                 &CreateSessionRequest {
+                    linked_issues: Vec::new(),
                     session_id: None,
                     preparation_id: None,
                     agent_selection: None,
@@ -272,6 +273,7 @@ async fn prompt_identity_in_an_unopened_session_cannot_be_reused_by_creation_or_
     let server = history.start().await;
     let denied = request(server.descriptor(), reqwest::Method::POST, "/v1/sessions")
         .json(&CreateSessionRequest {
+            linked_issues: Vec::new(),
             session_id: None,
             preparation_id: None,
             agent_selection: None,

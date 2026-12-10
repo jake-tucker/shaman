@@ -42,6 +42,7 @@ async fn authenticated_creation_returns_pending_before_async_provider_failure() 
         .post(format!("{}/v1/sessions", descriptor.base_url))
         .bearer_auth(&descriptor.token)
         .json(&CreateSessionRequest {
+            linked_issues: Vec::new(),
             session_id: None,
             preparation_id: None,
             agent_selection: None,
@@ -126,6 +127,7 @@ async fn client_generated_prompt_ids_make_session_creation_retries_idempotent() 
     let client = crate::support::loopback_client();
     let prompt_id = PromptId::new();
     let request = CreateSessionRequest {
+        linked_issues: Vec::new(),
         session_id: None,
         preparation_id: None,
         agent_selection: None,
@@ -175,6 +177,7 @@ async fn client_generated_prompt_ids_make_session_creation_retries_idempotent() 
 
     for conflicting in [
         CreateSessionRequest {
+            linked_issues: Vec::new(),
             session_id: None,
             preparation_id: None,
             agent_selection: None,
@@ -188,6 +191,7 @@ async fn client_generated_prompt_ids_make_session_creation_retries_idempotent() 
             approval_posture: None,
         },
         CreateSessionRequest {
+            linked_issues: Vec::new(),
             session_id: None,
             preparation_id: None,
             agent_selection: None,
@@ -255,6 +259,7 @@ async fn admitted_steers_stream_once_and_exact_retries_do_not_duplicate_them() {
         .post(format!("{}/v1/sessions", descriptor.base_url))
         .bearer_auth(&descriptor.token)
         .json(&CreateSessionRequest {
+            linked_issues: Vec::new(),
             session_id: None,
             preparation_id: None,
             agent_selection: None,
@@ -499,6 +504,7 @@ async fn active_turn_admission_preserves_order_and_safe_steer_delivery() {
 
     let created = client
         .create_session(CreateSessionRequest {
+            linked_issues: Vec::new(),
             session_id: None,
             preparation_id: None,
             agent_selection: None,
@@ -809,6 +815,7 @@ async fn pending_prompt_mutations_and_interruption_converge_across_clients() {
 
     let created = first
         .create_session(CreateSessionRequest {
+            linked_issues: Vec::new(),
             session_id: None,
             preparation_id: None,
             agent_selection: None,
@@ -1104,6 +1111,7 @@ async fn consecutive_prompt_admissions_and_failures_do_not_collapse_revisions() 
         .post(format!("{}/v1/sessions", descriptor.base_url))
         .bearer_auth(&descriptor.token)
         .json(&CreateSessionRequest {
+            linked_issues: Vec::new(),
             session_id: None,
             preparation_id: None,
             agent_selection: None,
@@ -1222,6 +1230,7 @@ async fn invalid_workspace_and_blank_prompt_are_rejected_before_session_creation
     let unauthenticated = client
         .post(format!("{}/v1/sessions", descriptor.base_url))
         .json(&CreateSessionRequest {
+            linked_issues: Vec::new(),
             session_id: None,
             preparation_id: None,
             agent_selection: None,
@@ -1245,6 +1254,7 @@ async fn invalid_workspace_and_blank_prompt_are_rejected_before_session_creation
         .post(format!("{}/v1/sessions", descriptor.base_url))
         .bearer_auth(&descriptor.token)
         .json(&CreateSessionRequest {
+            linked_issues: Vec::new(),
             session_id: None,
             preparation_id: None,
             agent_selection: None,
@@ -1276,6 +1286,7 @@ async fn invalid_workspace_and_blank_prompt_are_rejected_before_session_creation
         .post(format!("{}/v1/sessions", descriptor.base_url))
         .bearer_auth(&descriptor.token)
         .json(&CreateSessionRequest {
+            linked_issues: Vec::new(),
             session_id: None,
             preparation_id: None,
             agent_selection: None,

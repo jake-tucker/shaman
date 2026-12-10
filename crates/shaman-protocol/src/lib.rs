@@ -118,6 +118,7 @@ mod brokered;
 mod divided_usage;
 mod forge;
 mod grant;
+mod issues;
 mod pair_back;
 mod pictures;
 mod posture_level;
@@ -145,6 +146,7 @@ pub use grant::{
     StatedGrant, UpdatePeerRequest,
 };
 pub use identity::*;
+pub use issues::*;
 pub use pair_back::*;
 pub use pictures::*;
 pub use posture_level::{PostureColumn, PostureLevel};
@@ -6433,6 +6435,11 @@ pub struct SessionSummary {
     pub own_cost: Option<CostTotal>,
     pub created_at: SessionTimestamp,
     pub updated_at: SessionTimestamp,
+    /// The issues this Session is about, as its Issue Links recorded them,
+    /// oldest first: none for a Subagent's Session, which holds none
+    /// (ADR-0110).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub linked_issues: Vec<SessionIssueLink>,
 }
 
 /// One Session as a Server's listing gives it. It takes no fallback of its
@@ -8131,6 +8138,10 @@ pub struct SessionSnapshot {
     /// the Server holding it.
     #[serde(default, skip_serializing_if = "is_zero")]
     pub queued_delegations: usize,
+    /// The issues this Session is about; see
+    /// [`SessionSummary::linked_issues`].
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub linked_issues: Vec<SessionIssueLink>,
 }
 
 impl SessionSnapshot {
@@ -8377,6 +8388,11 @@ pub enum SessionChange {
     },
     ApprovalPostureChanged {
         approval_posture: Option<SessionApprovalPosture>,
+    },
+    /// The Session's Issue Links changed: every one it holds now
+    /// (ADR-0110).
+    LinkedIssuesChanged {
+        linked_issues: Vec<SessionIssueLink>,
     },
     /// Descriptors of Attachments a Prompt about to be added binds, carried
     /// ahead of the Prompt so no client ever holds a binding it cannot
@@ -8738,6 +8754,11 @@ pub struct CreateSessionRequest {
     /// begins following its Provider's Setting.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub approval_posture: Option<ApprovalPosture>,
+    /// Issues the Session is started from, linked to it as it is created
+    /// (ADR-0110): its first Turn carries what they say ahead of its Prompt,
+    /// which itself stays as written.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub linked_issues: Vec<IssueLinkRequest>,
 }
 
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
@@ -9273,6 +9294,14 @@ pub enum SessionErrorCode {
     /// larger than one may be. Nothing was asked of the host, or what it
     /// answered was not passed on.
     ForgeMediaRefused,
+    /// An Issue Tracker could not do what was asked of it: the error's
+    /// `issue` says why (ADR-0110).
+    IssueRefused,
+    /// A Session asked to link an issue cannot hold Issue Links: it is a
+    /// Subagent's, or a Sidekick's own (ADR-0110).
+    IssueLinkRefused,
+    /// A Saved View named is none the Server keeps.
+    SavedViewNotFound,
     /// A code this reader does not know, from a Server newer than it: what
     /// went wrong is whatever the message beside it says (ADR-0078). No
     /// Server sends it; a reader reads every code it was built without as
@@ -9315,6 +9344,15 @@ pub struct SessionError {
         deserialize_with = "forge::readable_forge_error"
     )]
     pub forge: Option<Box<ForgeErrorKind>>,
+    /// Why an Issue Tracker could not do what was asked of it, where that is
+    /// why the request failed (ADR-0110). One this reader cannot read reads
+    /// as none, so the error is still read and its message shown (ADR-0078).
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "issues::readable_issue_error"
+    )]
+    pub issue: Option<Box<IssueErrorKind>>,
     /// The Capability the Peer asking was refused for want of. One this
     /// reader does not know reads as none, its message standing for it
     /// (ADR-0078).
@@ -9341,6 +9379,7 @@ impl SessionError {
             required_capability: None,
             posture_ceiling: None,
             forge: None,
+            issue: None,
         }
     }
 

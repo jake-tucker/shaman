@@ -790,6 +790,7 @@ mod tests {
     /// A first Prompt asking `text` of a Session in `workspace`.
     fn beginning(workspace: &Path, text: &str) -> CreateSessionRequest {
         CreateSessionRequest {
+            linked_issues: Vec::new(),
             session_id: None,
             preparation_id: None,
             agent_selection: None,

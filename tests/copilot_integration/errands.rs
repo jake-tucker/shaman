@@ -128,6 +128,7 @@ fn conversation_selection() -> AgentSelection {
 
 fn create_request(workspace: &std::path::Path, prompt: &str) -> CreateSessionRequest {
     CreateSessionRequest {
+        linked_issues: Vec::new(),
         session_id: None,
         preparation_id: None,
         agent_selection: Some(conversation_selection()),

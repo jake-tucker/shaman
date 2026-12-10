@@ -101,6 +101,7 @@ async fn choosing_existing_detached_worktree_starts_multiple_agents_at_root_and_
         let snapshot = support::create_session(
             server.descriptor(),
             &CreateSessionRequest {
+                linked_issues: Vec::new(),
                 session_id: None,
                 preparation_id: None,
                 agent_selection: None,

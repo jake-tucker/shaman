@@ -202,6 +202,7 @@ pub fn unreachable() -> SessionError {
 /// `revision`.
 pub fn session_snapshot(session_id: SessionId, revision: u64) -> SessionSnapshot {
     SessionSnapshot {
+        linked_issues: Vec::new(),
         title: String::new(),
         title_pending: false,
         icon: None,

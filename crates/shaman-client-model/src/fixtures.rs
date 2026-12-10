@@ -14,6 +14,7 @@ pub(crate) fn root() -> &'static Path {
 /// A Session with nothing in it yet, at its first revision.
 pub(crate) fn snapshot() -> SessionSnapshot {
     SessionSnapshot {
+        linked_issues: Vec::new(),
         title: String::new(),
         title_pending: false,
         icon: None,

@@ -393,6 +393,7 @@ fn session_request(
     text: &str,
 ) -> CreateSessionRequest {
     CreateSessionRequest {
+        linked_issues: Vec::new(),
         session_id: None,
         preparation_id: None,
         agent_selection: Some(selection),

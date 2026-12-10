@@ -360,6 +360,7 @@ fn working_session(server: &RunningServer, home: &Home, provider: &str) {
         .operations()
         .session_store()
         .create(CreateSessionRequest {
+            linked_issues: Vec::new(),
             session_id: None,
             preparation_id: None,
             agent_selection: Some(AgentSelection {

@@ -636,6 +636,7 @@ mod tests {
 
     fn blank_snapshot(session_id: SessionId, title: &str) -> SessionSnapshot {
         SessionSnapshot {
+            linked_issues: Vec::new(),
             title: title.to_owned(),
             title_pending: false,
             icon: None,

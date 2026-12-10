@@ -425,6 +425,7 @@ async fn errand_is_read_over_the_api(
         .post(format!("{}/v1/sessions", descriptor.base_url))
         .bearer_auth(&descriptor.token)
         .json(&CreateSessionRequest {
+            linked_issues: Vec::new(),
             session_id: None,
             preparation_id: None,
             agent_selection: Some(hosted_selection("controlled", "controlled-default")),

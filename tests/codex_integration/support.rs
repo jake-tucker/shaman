@@ -145,6 +145,7 @@ pub async fn opened_session_configured(
     receive_initial_state(&mut client).await;
     let created = client
         .create_session(CreateSessionRequest {
+            linked_issues: Vec::new(),
             session_id: None,
             preparation_id: None,
             agent_selection: None,
