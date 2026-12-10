@@ -30,6 +30,12 @@ fn document_of(server: &TestServer) -> PathBuf {
         .join("shaman.jsonc")
 }
 
+/// `document` as `server` names it to its user, its home abbreviated to
+/// `~`: a temporary directory lies beneath the home on Windows.
+fn labelled(server: &TestServer, document: &Path) -> String {
+    shaman::paths::workspace_paths_from_home(server.config.home_dir().as_deref()).label(document)
+}
+
 /// Has `document` say `relays` as `serving.relays`, as a hand or a rollout
 /// edits it.
 fn pin_by_hand(document: &Path, relays: serde_json::Value) {
@@ -109,7 +115,7 @@ async fn an_address_pinned_as_a_server_starts_is_an_entry_needing_a_login_from_t
     assert_eq!(relay.state, RelayState::LoginNeeded);
     assert_eq!(
         relay.pinned_in,
-        Some(document_of(&server).display().to_string())
+        Some(labelled(&server, &document_of(&server)))
     );
     assert_eq!((&relay.account, &relay.login), (&None, &None));
     assert!(
@@ -358,11 +364,7 @@ async fn removing_a_pinned_relay_is_refused_saying_where_and_forgets_nothing() {
         .expect_err("a pinned Relay is not removed");
     assert_eq!(error_code(&refused), SessionErrorCode::RelayPinned);
     let said = refused_saying(&refused);
-    // The document as the Server names it, its home abbreviated to `~`: a
-    // temporary directory lies beneath the home on Windows.
-    let named = shaman::paths::workspace_paths_from_home(server.config.home_dir().as_deref())
-        .label(&document);
-    assert!(said.contains(&named), "{said}");
+    assert!(said.contains(&labelled(&server, &document)), "{said}");
     assert!(said.contains("serving.relays"), "{said}");
     assert!(said.contains("/settings"), "{said}");
     assert!(server.relay(&address).await.is_some());
