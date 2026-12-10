@@ -133,11 +133,12 @@ impl CreateSheet {
             })
     }
 
-    /// Takes `labels` as those its repository has.
+    /// Takes `labels` as some its repository has, beside those already known:
+    /// a search reads only the ones it matches.
     pub(super) fn know_labels(&mut self, labels: &[IssueLabel]) {
-        if !labels.is_empty() {
-            self.known_labels = labels.to_vec();
-        }
+        self.known_labels
+            .retain(|known| !labels.iter().any(|label| label.name == known.name));
+        self.known_labels.extend_from_slice(labels);
     }
 
     /// Whether `id` read those labels, which it no longer does.

@@ -133,8 +133,8 @@ pub(crate) struct Panes {
     sidebar_gave_way: bool,
     /// Whether the window closed the Aside for want of room.
     aside_gave_way: bool,
-    /// Whether the Aside showed, or would have with room for it, before a view was lent it.
-    aside_lent: Option<bool>,
+    /// How the Aside stood before a view was lent it.
+    aside_lent: Option<LentAside>,
     /// The window's width as it was last laid out, in whole points, once it has been.
     width: Option<f32>,
     /// The window and the panes as they were last fitted to each other.
@@ -167,6 +167,15 @@ impl Fitted {
             && (!self.sidebar.1 || now.sidebar.1)
             && (!self.aside.1 || now.aside.1)
     }
+}
+
+/// How the Aside stood as a view was lent it.
+#[derive(Clone, Copy, Debug, PartialEq)]
+struct LentAside {
+    /// Whether it showed, or with one lent it only where there is room, would have with room for it.
+    showed: bool,
+    /// Whether it was lent as a reader opens it, room or none.
+    whatever_the_room: bool,
 }
 
 impl Panes {
@@ -228,17 +237,38 @@ impl Panes {
         self.fitted = Some(Fitted::of(self, width));
     }
 
-    /// Shows the Aside for a view that stands in the panes for a while, remembering whether it showed before.
+    /// Shows the Aside for a view that stands in the panes for a while, where the window has room for it, remembering
+    /// how it stood before.
     pub(crate) fn lend_aside(&mut self) {
-        self.aside_lent
-            .get_or_insert(self.aside.is_open() || self.aside_gave_way);
+        self.aside_lent.get_or_insert(LentAside {
+            showed: self.aside.is_open() || self.aside_gave_way,
+            whatever_the_room: false,
+        });
         self.want_aside(true);
+    }
+
+    /// Shows the Aside for such a view as a reader opening it would: whatever room the window has.
+    pub(crate) fn lend_aside_whatever_the_room(&mut self) {
+        self.aside_lent.get_or_insert(LentAside {
+            showed: self.aside.is_open(),
+            whatever_the_room: true,
+        });
+        self.aside.set_open(true);
+        self.settle();
     }
 
     /// Puts the Aside back as it was before it was [lent](Panes::lend_aside), where it was.
     pub(crate) fn return_aside(&mut self) {
-        if let Some(wanted) = self.aside_lent.take() {
-            self.want_aside(wanted);
+        match self.aside_lent.take() {
+            Some(LentAside {
+                showed,
+                whatever_the_room: true,
+            }) => {
+                self.aside.set_open(showed);
+                self.settle();
+            }
+            Some(LentAside { showed, .. }) => self.want_aside(showed),
+            None => {}
         }
     }
 

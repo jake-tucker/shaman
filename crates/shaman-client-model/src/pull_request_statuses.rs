@@ -9,7 +9,7 @@
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 
 use shaman_protocol::{
-    Outlook, PullRequestChecksState, PullRequestRef, PullRequestSnapshot,
+    ForgeErrorKind, Outlook, PullRequestChecksState, PullRequestRef, PullRequestSnapshot,
     PullRequestStatuses as ReadStatuses,
 };
 
@@ -81,8 +81,9 @@ impl PullRequestStatuses {
         std::mem::take(&mut self.asks)
     }
 
-    /// Takes in what a Server answered. A Server that could not answer, one too old to be asked among them, leaves
-    /// what was last read standing; a pull request it answered it could not read is known no longer.
+    /// Takes in what a Server answered. What was last read of a pull request stands through whatever kept it from being
+    /// read again — its Server not answering, one too old to be asked among them, or its Forge not just then — and goes
+    /// only once its Forge says there is no such pull request.
     pub fn take_answer(&mut self, answer: PullRequestStatusesAnswer) {
         let Some((origin, asked)) = self.pending.remove(&answer.id) else {
             return;
@@ -113,7 +114,9 @@ impl PullRequestStatuses {
                     );
                 }
                 None => {
-                    self.held.remove(&at);
+                    if status.problem.as_deref() == Some(&ForgeErrorKind::NotFound) {
+                        self.held.remove(&at);
+                    }
                 }
             }
         }
@@ -168,8 +171,8 @@ pub const fn checks_words(checks: PullRequestChecksState) -> Option<(&'static st
 #[cfg(test)]
 mod tests {
     use shaman_protocol::{
-        ForgeErrorKind, ForgeKind, PullRequestMergeability, PullRequestReviewDecision,
-        PullRequestState, PullRequestStatus, SessionTimestamp,
+        ForgeKind, PullRequestMergeability, PullRequestReviewDecision, PullRequestState,
+        PullRequestStatus, SessionTimestamp,
     };
 
     use super::*;
@@ -276,6 +279,32 @@ mod tests {
             vec![status(1, Some(PullRequestChecksState::Success))],
         ));
         assert_eq!(checks(&held, 1), None);
+    }
+
+    #[test]
+    fn one_that_could_not_be_read_just_then_is_shown_as_it_last_was() {
+        let mut held = PullRequestStatuses::default();
+        let reads = |held: &mut PullRequestStatuses, status| {
+            held.read(&Outlook::Local, [pull_request(1)]);
+            let id = held.take_asks().remove(0).id;
+            held.take_answer(answer(id, vec![status]));
+        };
+        reads(&mut held, status(1, Some(PullRequestChecksState::Pending)));
+        for problem in [
+            ForgeErrorKind::UpstreamUnavailable,
+            ForgeErrorKind::RateLimited {
+                retry_at: None,
+                secondary: false,
+            },
+        ] {
+            let mut failed = status(1, None);
+            failed.problem = Some(Box::new(problem));
+            reads(&mut held, failed);
+            assert_eq!(checks(&held, 1), Some(PullRequestChecksState::Pending));
+        }
+        // What was running is read again, and said as it came to stand.
+        reads(&mut held, status(1, Some(PullRequestChecksState::Success)));
+        assert_eq!(checks(&held, 1), Some(PullRequestChecksState::Success));
     }
 
     #[test]

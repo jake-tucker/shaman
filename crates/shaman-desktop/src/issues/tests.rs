@@ -1653,3 +1653,38 @@ fn what_acts_on_a_view_is_no_part_of_the_list_of_them() {
     assert!(a11y_node(views, &popovers::rename_key(3)).is_none());
     assert!(a11y_node(&tree, &popovers::rename_key(3)).is_some());
 }
+
+#[test]
+fn a_body_two_issues_share_asks_for_its_image_of_each_ones_own_server() {
+    let shared = "![Shot](https://github.com/user-attachments/assets/shared.png)";
+    let mut desk = Desk::over(|world| {
+        world.issue(&Outlook::Local, "128").unwrap().body = shared.to_owned();
+        world.issue(&studio(), "9").unwrap().body = shared.to_owned();
+    });
+    let asked_of = |desk: &Desk| {
+        desk.others
+            .iter()
+            .filter_map(|other| match other {
+                RuntimeRequest::FetchForgeMedia { media, .. } => Some(media.origin.clone()),
+                _ => None,
+            })
+            .collect::<Vec<_>>()
+    };
+    assert_eq!(asked_of(&desk), [Outlook::Local]);
+    // Neither is here yet, so nothing but whose it is tells the two drawings apart.
+    desk.press(&desk.row("9"));
+    assert_eq!(asked_of(&desk), [Outlook::Local, studio()]);
+    assert_eq!(desk.rt.state.issues.shown[0].origin, studio());
+}
+
+#[test]
+fn what_happened_keeps_its_row_as_older_comments_come_in_above_it() {
+    let mut desk = Desk::open();
+    // Two comments and four events, the last event after the first comment.
+    let mentioned = reader::event_key(3);
+    let said = desk.said(&mentioned);
+    assert!(said.contains("mentioned this in"), "{said}");
+    desk.press(reader::OLDER_KEY);
+    assert!(desk.shows(&reader::comment_key("c0")));
+    assert_eq!(desk.said(&mentioned), said);
+}
