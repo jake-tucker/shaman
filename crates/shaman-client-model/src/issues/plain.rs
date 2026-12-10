@@ -47,20 +47,24 @@ const FLAG: char = '\u{1F3F4}';
 /// The tag a subdivision's flag ends with.
 const FLAG_END: char = '\u{E007F}';
 
+/// The subdivisions with a flag of their own: England, Scotland and Wales,
+/// the only ones Unicode recommends and fonts draw.
+const SUBDIVISIONS: [&str; 3] = ["gbeng", "gbsct", "gbwls"];
+
 /// How many bytes of `text`, which follows a [`FLAG`], are the tags naming a
-/// subdivision: a country's two letters and up to four more letters or
-/// digits, then the end. Anything longer, or not ended, names none, and is
-/// hidden words as any other tags are.
+/// subdivision that has a flag, their end among them. Any others are drawn
+/// as nothing, so they are hidden words as tags after anything else are.
 fn subdivision(text: &str) -> usize {
-    let mut named = 0;
-    for (at, character) in text.char_indices() {
-        match character {
-            FLAG_END if named >= 3 => return at + character.len_utf8(),
-            '\u{E0030}'..='\u{E0039}' | '\u{E0061}'..='\u{E007A}' if named < 6 => named += 1,
-            _ => return 0,
-        }
-    }
-    0
+    SUBDIVISIONS
+        .into_iter()
+        .find_map(|name| {
+            let mut rest = text;
+            for letter in name.chars() {
+                rest = rest.strip_prefix(char::from_u32(0xE0000 + u32::from(letter))?)?;
+            }
+            Some(text.len() - rest.strip_prefix(FLAG_END)?.len())
+        })
+        .unwrap_or(0)
 }
 
 /// `text` as a Client may draw it on one line: each blank as many spaces as
@@ -252,6 +256,12 @@ mod tests {
             assert_eq!(drawn(kept), kept);
         }
         for (hidden, left) in [
+            // Letters, digits or both that name no flag anything draws.
+            (format!("\u{1F3F4}{}\u{E007F}x", tags("usca")), "\u{1F3F4}x"),
+            (
+                format!("\u{1F3F4}{}\u{E007F}x", tags("123456")),
+                "\u{1F3F4}x",
+            ),
             // Not ended, ended too late, and after no flag.
             (format!("\u{1F3F4}{}x", tags("gbsct")), "\u{1F3F4}x"),
             (

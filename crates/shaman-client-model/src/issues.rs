@@ -317,7 +317,6 @@ impl IssuesBrowser {
         self.open = true;
         self.focus = IssuesFocus::Inbox;
         self.drilled = false;
-        self.notice = None;
         self.reread();
     }
 
@@ -548,11 +547,21 @@ impl IssuesBrowser {
         self.notice = None;
     }
 
+    /// Says `text` once. With nobody there to see it, what went wrong is
+    /// said with whatever else does, and never gives way to what went well.
     fn say(&mut self, text: impl Into<String>, role: StatusRole) {
-        self.notice = Some(IssuesNotice {
-            text: text.into(),
-            role,
-        });
+        let mut text = text.into();
+        let wrong = |role| matches!(role, StatusRole::Warning | StatusRole::Error);
+        if !self.open
+            && let Some(unseen) = self.notice.take_if(|notice| wrong(notice.role))
+        {
+            if !wrong(role) || unseen.text == text {
+                self.notice = Some(unseen);
+                return;
+            }
+            text = format!("{}. {text}", unseen.text);
+        }
+        self.notice = Some(IssuesNotice { text, role });
     }
 
     /// What the first thing said to be wrong offers to do about it, which a
