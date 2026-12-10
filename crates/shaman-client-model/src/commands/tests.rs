@@ -512,12 +512,8 @@ fn every_listed_command_declares_its_group_and_matches_the_specs_table_order() {
             CommandGroup::View,
         ),
         (SemanticCommandId::ComposerPasteExpand, CommandGroup::View),
-        // App (9)
+        // App (8)
         (SemanticCommandId::SettingsOpen, CommandGroup::App),
-        (
-            SemanticCommandId::SettingsIntegrationsOpen,
-            CommandGroup::App,
-        ),
         (SemanticCommandId::UpdateOpen, CommandGroup::App),
         (SemanticCommandId::UpdateCheck, CommandGroup::App),
         (SemanticCommandId::WslOpen, CommandGroup::App),
