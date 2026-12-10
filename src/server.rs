@@ -5947,7 +5947,10 @@ async fn delete_session(
             SessionErrorCode::WorkingSession,
             "A Working Session or Subagent cannot be deleted",
         ),
-        Err(DeleteSessionError::Storage(_)) => StatusCode::INTERNAL_SERVER_ERROR.into_response(),
+        Err(DeleteSessionError::Storage(error)) => {
+            tracing::warn!(%session_id, "a Session could not be deleted from storage: {error}");
+            StatusCode::INTERNAL_SERVER_ERROR.into_response()
+        }
     }
 }
 

@@ -1641,13 +1641,19 @@ fn save_rows(connection: &mut SqliteConnection, rows: &StoredRows) -> Result<(),
 /// by. SQLite ends a transaction itself where a statement finds the disk full
 /// or cannot be written, and Diesel then answers only that its own rollback
 /// found no transaction to end, which names nothing anyone can act on.
+///
+/// It holds the database's one place to write from its beginning, waiting for
+/// it as long as any write does. Taken only at its first write, after it had
+/// read, it would be refused outright wherever another connection — a remote
+/// Subagent's record, an upload — landed anything in between: SQLite lets
+/// nothing write over what it read before that, and no wait mends it.
 fn in_transaction<T>(
     connection: &mut SqliteConnection,
     work: impl FnOnce(&mut SqliteConnection) -> QueryResult<T>,
 ) -> Result<T, String> {
     let mut refused = None;
     connection
-        .transaction(|connection| {
+        .immediate_transaction(|connection| {
             work(connection).inspect_err(|error| refused = Some(error.to_string()))
         })
         .map_err(|error: diesel::result::Error| refused.unwrap_or_else(|| error.to_string()))
@@ -1785,6 +1791,34 @@ mod tests {
             .batch_execute("ROLLBACK;")
             .expect("release database lock");
         connect_with_busy_timeout(&path, wait).expect("connect after the lock is released");
+    }
+
+    /// Work that reads before it writes still lands where another connection
+    /// means to write meanwhile: that one waits its turn, rather than land in
+    /// between and leave this one's reading behind, which SQLite refuses to
+    /// write over however long it might wait.
+    #[test]
+    fn work_that_reads_before_it_writes_is_not_overtaken() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("overtaken.db");
+        let mut connection = connect(&path).unwrap();
+        connection
+            .batch_execute("CREATE TABLE fixture (id INTEGER); INSERT INTO fixture VALUES (1);")
+            .unwrap();
+        let mut other = connect_with_busy_timeout(&path, std::time::Duration::ZERO).unwrap();
+        let landed = in_transaction(&mut connection, |connection| {
+            let read = diesel::sql_query("SELECT COUNT(*) AS value FROM fixture")
+                .get_result::<CountRow>(connection)?;
+            assert_eq!(read.value, 1);
+            let overtaking = other.batch_execute("INSERT INTO fixture VALUES (2);");
+            let deleted = diesel::sql_query("DELETE FROM fixture").execute(connection)?;
+            assert!(overtaking.is_err(), "it was let in between");
+            Ok(deleted)
+        });
+        assert_eq!(landed, Ok(1));
+        other
+            .batch_execute("INSERT INTO fixture VALUES (2);")
+            .expect("its turn comes");
     }
 
     #[test]
