@@ -25,6 +25,7 @@ pub mod paths;
 mod pictures;
 pub mod pricing;
 mod process_tree;
+pub mod program;
 pub mod provider;
 mod relay_said;
 mod relays;
