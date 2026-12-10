@@ -959,6 +959,16 @@ impl TuiState {
         self.sync_composer_completion();
     }
 
+    /// Whether a Session begun now would be asked the words of the issue
+    /// attached to the Landing, nothing but blanks being written.
+    fn landing_issue_speaks(&self) -> bool {
+        let key = self.composer_key();
+        key == DraftKey::Landing
+            && self.model.provisional().is_none()
+            && !self.model.landing().issues().is_empty()
+            && self.composers().text(key).trim().is_empty()
+    }
+
     /// Whether the Landing is in view with an issue attached and nothing
     /// written in its composer.
     fn landing_issue_stands_alone(&self) -> bool {
@@ -9200,6 +9210,15 @@ impl Application {
     }
 
     fn submit_prompt(&mut self, delivery: PromptDelivery) -> ApplicationTransition {
+        // With nothing written, a Session is asked the words of the issue it
+        // begins from, which its reader must have been shown.
+        if self.state.landing_issue_speaks() && !self.state.issues.landing_shown.get() {
+            self.state.model.say(
+                "The issue this begins from isn't shown in full — write a prompt, or make the \
+                 terminal larger",
+            );
+            return ApplicationTransition::Continue;
+        }
         // A draft opening with a slash command that takes text — `/compact`,
         // with instructions or without — is that command, never a Prompt for
         // the Agent, wherever it is written. Its draft is spent once the
@@ -13219,6 +13238,9 @@ impl Application {
                     transition: ApplicationTransition::Continue,
                 });
             }
+        }
+        if let InputEvent::Resize(width, _) = &event {
+            self.resize_issues(*width);
         }
         let mut changed = self.note_interaction(&event);
         let interaction = is_reader_interaction(&event);

@@ -100,7 +100,7 @@ pub const PROTOCOL_VERSION: u32 = 148;
 /// [`IssueFilter::mentions`] and [`IssueFilter::sort`]: a Server speaking an
 /// older one passes both over in silence, so a Client reading one leaves out
 /// what it would list in their place.
-pub const ISSUE_MENTIONS_AND_SORT_SINCE: u32 = 147;
+pub const ISSUE_MENTIONS_AND_SORT_SINCE: u32 = 148;
 
 /// The oldest protocol version this build still speaks with across a
 /// Pairing: a Peer or a Serving Server stating one at or above it is

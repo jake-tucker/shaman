@@ -10,10 +10,7 @@ use serde_json::{Value, json};
 use shaman::{
     forge::{ForgeAccess, ForgeTimings},
     managed_client::{ManagedClient, ManagedClientConfig},
-    protocol::{
-        AgentId, AgentIdentity, AgentSelection, CreateSessionRequest, ExecutionDirectory,
-        InitialPrompt, ModelId, PromptId, ProviderId,
-    },
+    protocol::{AgentId, AgentIdentity, AgentSelection, ModelId, ProviderId},
     server::ServerTimings,
     tui::{Application, HeadlessRun, TerminalFacts},
 };
@@ -238,31 +235,16 @@ async fn an_issue_is_listed_read_commented_on_and_a_session_begun_from_it() {
                 .with_startup_timeout(PROGRESS_DEADLINE),
         )
     };
-    let client = connect().await.expect("attach a Client");
-    // A Server lists the Workspaces Sessions work in, so one is begun here
-    // first, which the Landing then begins on the same Agent as.
-    client
-        .create_session(CreateSessionRequest {
-            preparation_id: None,
-            agent_selection: Some(opus()),
-            execution_directory: ExecutionDirectory {
-                path: widgets.clone(),
-            },
-            prompt: InitialPrompt {
-                id: PromptId::new(),
-                text: "Look around".to_owned(),
-                skill_invocations: Vec::new(),
-                attachments: Vec::new(),
-            },
-            session_id: None,
-            approval_posture: None,
-            linked_issues: Vec::new(),
-            linked_pull_requests: Vec::new(),
-        })
+    // The agent new Sessions begin on was chosen here before.
+    connect()
         .await
-        .expect("begin a Session in the Workspace");
+        .expect("attach a Client")
+        .confirm_landing_agent_selection(opus())
+        .await
+        .expect("choose the agent");
     let client = connect().await.expect("attach the Client");
-    let _first = server.provider.next_start().await.succeed(identity());
+    // The Server has seen no Session: the directory the TUI opens in is
+    // enough for its Repository's issues to be listed.
     let application = Application::new(&widgets, TerminalFacts::default());
     let mut reader = Reader(HeadlessRun::new(application, client));
     // A Server nobody has used yet offers Onboarding, which Esc leaves.

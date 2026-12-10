@@ -27,7 +27,7 @@ use shaman_client_model::{
 pub use shaman_client_model::issues::{IssuesAnswer, IssuesAsk};
 
 use super::{
-    commands::SemanticCommandId,
+    commands::{SemanticCommandId, is_leader},
     pointer_targets::PointerTargets,
     side_column::{FrameColumns, Side, SideColumn, lay_out},
     state::{Application, ApplicationTransition, CommandId, TuiState},
@@ -94,6 +94,52 @@ pub enum IssuesKey {
     React,
     Timeline,
     OpenOnTracker,
+    /// More issues, or an issue's older comments.
+    LoadMore,
+    /// Opens this machine's Integrations settings, where what is wrong is
+    /// put right there.
+    Settings,
+}
+
+impl IssuesKey {
+    /// Every act with the letter that stands for it: what the keys answer to
+    /// and what the labels say, in one place.
+    const LETTERS: [(Self, char); 14] = [
+        (Self::Refresh, 'r'),
+        (Self::New, 'n'),
+        (Self::Start, 'S'),
+        (Self::LinkSession, 'K'),
+        (Self::State, 's'),
+        (Self::Labels, 'l'),
+        (Self::Assignees, 'a'),
+        (Self::Edit, 'e'),
+        (Self::Comment, 'c'),
+        (Self::React, 'm'),
+        (Self::Timeline, 't'),
+        (Self::OpenOnTracker, 'o'),
+        (Self::LoadMore, 'L'),
+        (Self::Settings, 'i'),
+    ];
+
+    /// The act `letter` stands for. `+` files an issue too, as the head of
+    /// the inbox marks it.
+    fn of(letter: char) -> Option<Self> {
+        if letter == '+' {
+            return Some(Self::New);
+        }
+        Self::LETTERS
+            .into_iter()
+            .find_map(|(key, stands)| (stands == letter).then_some(key))
+    }
+
+    /// The letter as a label shows it: `[S]`.
+    pub(super) fn hint(self) -> String {
+        let letter = Self::LETTERS
+            .into_iter()
+            .find_map(|(key, letter)| (key == self).then_some(letter))
+            .unwrap_or('?');
+        format!("[{letter}]")
+    }
 }
 
 /// Terminal commands scoped to the Issues browser.
@@ -120,8 +166,6 @@ pub enum IssuesInputCommand {
     /// Takes the issue's link from the Session the inspector's focus stands
     /// on.
     Unlink,
-    /// Loads more issues, or an issue's older comments.
-    LoadMore,
     /// Opens the first picture or page the issue links, the one nearest the
     /// top of what is shown.
     OpenFirstLink,
@@ -171,8 +215,9 @@ pub(super) struct FieldCaret {
 pub(super) struct IssuesSurface {
     pub(super) inbox: SideColumn,
     pub(super) inspector: SideColumn,
-    /// Whether the last frame had room for one part alone.
-    pub(super) single: Cell<bool>,
+    /// How wide the last frame was, or the terminal was last said to be,
+    /// which says what parts there is room for.
+    width: Cell<u16>,
     /// The first of the inbox's rows drawn, and how many rows it had room
     /// for.
     pub(super) first_row: Cell<usize>,
@@ -187,6 +232,8 @@ pub(super) struct IssuesSurface {
     pub(super) links: std::cell::RefCell<Vec<String>>,
     /// Whether the last frame drew a countdown.
     pub(super) countdown_drawn: Cell<bool>,
+    /// Whether the last frame drew the issue attached to the Landing, whole.
+    pub(super) landing_shown: Cell<bool>,
     /// Where the sheet's rows stand drawn from.
     pub(super) sheet_first: Cell<usize>,
     /// How wide the field being typed in was last drawn.
@@ -207,7 +254,7 @@ impl Default for IssuesSurface {
         Self {
             inbox: column(Side::Left, INBOX_WIDTH),
             inspector: column(Side::Right, INSPECTOR_WIDTH),
-            single: Cell::new(false),
+            width: Cell::new(u16::MAX),
             first_row: Cell::new(0),
             scroll: Cell::new(0),
             scrolled: std::cell::RefCell::new(None),
@@ -216,6 +263,7 @@ impl Default for IssuesSurface {
             targets: PointerTargets::default(),
             links: std::cell::RefCell::new(Vec::new()),
             countdown_drawn: Cell::new(false),
+            landing_shown: Cell::new(false),
             sheet_first: Cell::new(0),
             field_width: Cell::new(u16::MAX),
             caret: FieldCaret::default(),
@@ -232,19 +280,46 @@ impl IssuesSurface {
         self.targets.forget();
         self.links.borrow_mut().clear();
         self.countdown_drawn.set(false);
+        self.landing_shown.set(false);
     }
 
     /// Where the parts stand in `area`: the inspector gives way first, then
     /// the inbox, which a frame showing one part alone draws in the main
     /// view's place.
     pub(super) fn columns(&self, area: Rect) -> FrameColumns {
-        let single = area.width < TWO_COLUMNS_FROM;
-        self.single.set(single);
+        self.width.set(area.width);
         lay_out(
             area,
-            (!single).then_some(&self.inbox),
-            (area.width >= THREE_COLUMNS_FROM).then_some(&self.inspector),
+            (!self.is_single()).then_some(&self.inbox),
+            self.has_room_for_inspector().then_some(&self.inspector),
         )
+    }
+
+    /// Whether there is room for one part alone.
+    pub(super) fn is_single(&self) -> bool {
+        self.width.get() < TWO_COLUMNS_FROM
+    }
+
+    fn has_room_for_inspector(&self) -> bool {
+        self.width.get() >= THREE_COLUMNS_FROM
+    }
+
+    /// Whether `part` is on screen, or may be turned to where one is shown
+    /// at a time.
+    fn shows(&self, part: IssuesFocus) -> bool {
+        match part {
+            IssuesFocus::Inbox => self.is_single() || self.inbox.is_revealed(),
+            IssuesFocus::Reader => true,
+            IssuesFocus::Inspector => self.has_room_for_inspector() && self.inspector.is_revealed(),
+        }
+    }
+
+    /// The part holding the keys: the reader, always there, where the one
+    /// given them is not on screen.
+    pub(super) fn focus(&self, browser: &IssuesBrowser) -> IssuesFocus {
+        Some(browser.focus())
+            .filter(|part| self.shows(*part))
+            .unwrap_or(IssuesFocus::Reader)
     }
 
     /// Where the caret stands in `text`, the field `field` holds: at its end
@@ -363,9 +438,11 @@ pub(super) fn command_for_issues_event(
             IssuesInputCommand::Edit(TextEdit::Insert(text))
         }
         InputEvent::Key(key) if key.kind != KeyEventKind::Release => {
+            if is_leader(key) {
+                return Some(CommandId::BeginLeader);
+            }
             if key.modifiers == KeyModifiers::CONTROL {
                 match key.code {
-                    KeyCode::Char('x') => return Some(CommandId::BeginLeader),
                     // What a sheet holds is the reader's to let go of, as Esc
                     // does, before Ctrl+C leaves Shaman.
                     KeyCode::Char('c') if browser.sheet().is_some() => {
@@ -488,7 +565,6 @@ fn command_for_sheet_key(
 
 fn command_for_browser_key(key: KeyEvent, browser: &IssuesBrowser) -> Option<IssuesInputCommand> {
     use IssuesInputCommand as Command;
-    let act = |key| Some(Command::Act(key));
     if key.modifiers == KeyModifiers::CONTROL {
         return match key.code {
             KeyCode::Char('p') => Some(Command::Move(-1)),
@@ -517,21 +593,9 @@ fn command_for_browser_key(key: KeyEvent, browser: &IssuesBrowser) -> Option<Iss
         KeyCode::Char('v') => Some(Command::Views),
         KeyCode::Char('f') => Some(Command::Filters),
         KeyCode::Char('O') => Some(Command::NextOrigin),
-        KeyCode::Char('L') => Some(Command::LoadMore),
         KeyCode::Char('g') => Some(Command::OpenFirstLink),
         KeyCode::Char('x') if browser.focus() == IssuesFocus::Inspector => Some(Command::Unlink),
-        KeyCode::Char('r') => act(IssuesKey::Refresh),
-        KeyCode::Char('n' | '+') => act(IssuesKey::New),
-        KeyCode::Char('S') => act(IssuesKey::Start),
-        KeyCode::Char('K') => act(IssuesKey::LinkSession),
-        KeyCode::Char('s') => act(IssuesKey::State),
-        KeyCode::Char('l') => act(IssuesKey::Labels),
-        KeyCode::Char('a') => act(IssuesKey::Assignees),
-        KeyCode::Char('e') => act(IssuesKey::Edit),
-        KeyCode::Char('c') => act(IssuesKey::Comment),
-        KeyCode::Char('m') => act(IssuesKey::React),
-        KeyCode::Char('t') => act(IssuesKey::Timeline),
-        KeyCode::Char('o') => act(IssuesKey::OpenOnTracker),
+        KeyCode::Char(letter) => IssuesKey::of(letter).map(Command::Act),
         _ => None,
     }
 }
@@ -622,12 +686,27 @@ impl Application {
     /// Aside's own acts do: one shown without the keys takes them first.
     pub(super) fn toggle_issues_column(&mut self, part: IssuesFocus) {
         self.state.close_composer_mode();
-        let focus = self.state.model.issues().focus();
-        let column = match part {
-            IssuesFocus::Inspector => &mut self.state.issues.inspector,
-            _ => &mut self.state.issues.inbox,
-        };
+        self.settle_issues_focus();
+        let surface = &mut self.state.issues;
         let browser = self.state.model.issues_mut();
+        if part == IssuesFocus::Inspector && !surface.has_room_for_inspector() {
+            browser.refuse(format!(
+                "The inspector needs a terminal {THREE_COLUMNS_FROM} columns wide; its keys \
+                 work from here"
+            ));
+            return;
+        }
+        // One part at a time, the inbox is turned to rather than shown
+        // beside another.
+        if part == IssuesFocus::Inbox && surface.is_single() {
+            browser.set_focus(part);
+            return;
+        }
+        let focus = browser.focus();
+        let column = match part {
+            IssuesFocus::Inspector => &mut surface.inspector,
+            _ => &mut surface.inbox,
+        };
         if !column.is_revealed() {
             column.set_revealed(true);
             browser.set_focus(part);
@@ -636,6 +715,25 @@ impl Application {
             browser.set_focus(IssuesFocus::Reader);
         } else {
             browser.set_focus(part);
+        }
+    }
+
+    /// Takes the keys off a part no longer on screen, as one a narrower
+    /// terminal has no room for, before anything is done with them.
+    fn settle_issues_focus(&mut self) {
+        let focus = self.state.issues.focus(self.state.model.issues());
+        let browser = self.state.model.issues_mut();
+        if browser.focus() != focus {
+            browser.set_focus(focus);
+        }
+    }
+
+    /// The terminal is now `width` columns wide, which says what is on screen
+    /// before a frame is drawn at it.
+    pub(super) fn resize_issues(&mut self, width: u16) {
+        self.state.issues.width.set(width);
+        if self.state.model.issues().is_open() {
+            self.settle_issues_focus();
         }
     }
 
@@ -651,11 +749,13 @@ impl Application {
         if !matches!(command, Command::Wheel { .. }) {
             self.state.model.issues_mut().dismiss_notice();
         }
+        self.settle_issues_focus();
         let browser = self.state.model.issues_mut();
         let surface = &mut self.state.issues;
         let outcome = match command {
             Command::Act(key) => return self.act_on_issue(key),
             Command::Search => {
+                surface.inbox.set_revealed(true);
                 browser.begin_search();
                 IssuesOutcome::Nothing
             }
@@ -682,18 +782,14 @@ impl Application {
                 IssuesOutcome::Nothing
             }
             Command::NextPart(forward) => {
-                let parts = [
-                    (IssuesFocus::Inbox, {
-                        surface.single.get() || surface.inbox.is_on_screen()
-                    }),
-                    (IssuesFocus::Reader, true),
-                    (IssuesFocus::Inspector, surface.inspector.is_on_screen()),
-                ];
-                let shown = parts
-                    .into_iter()
-                    .filter(|(_, shown)| *shown)
-                    .map(|(part, _)| part)
-                    .collect::<Vec<_>>();
+                let shown = [
+                    IssuesFocus::Inbox,
+                    IssuesFocus::Reader,
+                    IssuesFocus::Inspector,
+                ]
+                .into_iter()
+                .filter(|part| surface.shows(*part))
+                .collect::<Vec<_>>();
                 let at = shown
                     .iter()
                     .position(|part| *part == browser.focus())
@@ -754,14 +850,8 @@ impl Application {
                 }
             },
             Command::Unlink => {
-                browser.unlink_inspected();
-                IssuesOutcome::Nothing
-            }
-            Command::LoadMore => {
-                if browser.focus() == IssuesFocus::Reader {
-                    browser.load_older_comments();
-                } else {
-                    browser.load_more();
+                if browser.focus() == IssuesFocus::Inspector {
+                    browser.unlink_inspected();
                 }
                 IssuesOutcome::Nothing
             }
@@ -772,7 +862,7 @@ impl Application {
             Command::Back => {
                 if browser.clear_search() {
                     IssuesOutcome::Nothing
-                } else if surface.single.get() && browser.is_drilled() {
+                } else if surface.is_single() && browser.is_drilled() {
                     browser.set_focus(IssuesFocus::Inbox);
                     IssuesOutcome::Nothing
                 } else {
@@ -832,7 +922,7 @@ impl Application {
                 if browser.sheet().is_some() {
                     browser.sheet_move(by.signum());
                 } else if over(&surface.inbox)
-                    || surface.single.get() && browser.focus() == IssuesFocus::Inbox
+                    || surface.is_single() && browser.focus() == IssuesFocus::Inbox
                 {
                     if down {
                         browser.select_next();
@@ -867,6 +957,15 @@ impl Application {
             IssuesKey::React => browser.open_reactions_sheet(),
             IssuesKey::Timeline => browser.toggle_timeline(),
             IssuesKey::OpenOnTracker => outcome = browser.open_on_tracker(),
+            IssuesKey::LoadMore if browser.focus() == IssuesFocus::Reader => {
+                browser.load_older_comments();
+            }
+            IssuesKey::LoadMore => browser.load_more(),
+            IssuesKey::Settings => {
+                if let Some(action) = browser.offered_action() {
+                    outcome = browser.act_on(action);
+                }
+            }
         }
         self.after_issues(outcome)
     }
@@ -888,7 +987,7 @@ impl Application {
             IssuesTarget::Part(part) => {
                 // The main view of a frame showing one part is whichever it
                 // already shows.
-                if !self.state.issues.single.get() {
+                if !self.state.issues.is_single() {
                     browser.set_focus(part);
                 }
                 IssuesOutcome::Nothing
@@ -902,8 +1001,7 @@ impl Application {
                 IssuesOutcome::Nothing
             }
             IssuesTarget::Search => {
-                browser.begin_search();
-                IssuesOutcome::Nothing
+                return self.handle_issues_command(IssuesInputCommand::Search);
             }
             IssuesTarget::Views => {
                 return self.handle_issues_command(IssuesInputCommand::Views);
@@ -920,7 +1018,7 @@ impl Application {
                 let again = browser.selected().as_ref() == Some(&at);
                 browser.set_focus(IssuesFocus::Inbox);
                 browser.select(&at);
-                if again || self.state.issues.single.get() {
+                if again || self.state.issues.is_single() {
                     browser.open_selected();
                 }
                 IssuesOutcome::Nothing
