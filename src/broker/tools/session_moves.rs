@@ -208,9 +208,10 @@ impl MoveAnswer {
         // What a Move only a newer Server knows came to names no directory.
         let nowhere = std::path::PathBuf::new();
         let (outcome, directory, message) = match outcome {
-            MoveOutcome::Moved { session } => {
+            MoveOutcome::Moved { session, not_run } => {
                 let directory = &session.session.execution_directory.path;
-                ("moved", directory, speaker.moved(directory, new_worktree))
+                let moved = speaker.moved(directory, new_worktree);
+                ("moved", directory, with_not_run(moved, not_run))
             }
             MoveOutcome::AlreadyThere { session } => {
                 let directory = &session.session.execution_directory.path;
@@ -235,7 +236,7 @@ impl MoveAnswer {
                     ),
                 )
             }
-            MoveOutcome::Pending { session } => {
+            MoveOutcome::Pending { session, not_run } => {
                 let from = &session.session.execution_directory.path;
                 // A pending Move is what the store just left standing.
                 let directory = session
@@ -246,7 +247,7 @@ impl MoveAnswer {
                 (
                     "pending",
                     directory,
-                    speaker.pending(directory, from, new_worktree),
+                    with_not_run(speaker.pending(directory, from, new_worktree), not_run),
                 )
             }
             MoveOutcome::Unknown => (
@@ -262,6 +263,14 @@ impl MoveAnswer {
             directory: directory.to_owned(),
             message,
         }
+    }
+}
+
+/// `message`, and what was not run as the Worktree it tells of was made.
+fn with_not_run(message: String, not_run: &[String]) -> String {
+    match super::subagent_spawns::not_run_for_you(not_run) {
+        Some(note) => format!("{message} {note}"),
+        None => message,
     }
 }
 

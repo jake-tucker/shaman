@@ -175,6 +175,12 @@ pub struct SpawnedWorktree {
     /// The branch checked out there.
     pub branch: String,
     pub outcome: WorktreeOutcome,
+    /// What its Repository would have had run as it was made and was not, its
+    /// `post-checkout` hook above all, each in words: the Agent that asked for
+    /// it is held to a sandbox or to asking, and could have written it (added
+    /// at protocol 153).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub not_run: Vec<String>,
 }
 
 /// What a spawn found for the Managed Worktree it named.

@@ -5827,6 +5827,12 @@
             "session": {
               "$ref": "#/$defs/SessionSummary"
             },
+            "not_run": {
+              "type": "array",
+              "items": {
+                "type": "string"
+              }
+            },
             "outcome": {
               "type": "string",
               "const": "moved"
@@ -5858,6 +5864,12 @@
           "properties": {
             "session": {
               "$ref": "#/$defs/SessionSummary"
+            },
+            "not_run": {
+              "type": "array",
+              "items": {
+                "type": "string"
+              }
             },
             "outcome": {
               "type": "string",
@@ -12246,6 +12258,12 @@
         },
         "outcome": {
           "$ref": "#/$defs/WorktreeOutcome"
+        },
+        "not_run": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          }
         }
       },
       "required": [

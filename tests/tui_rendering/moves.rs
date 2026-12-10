@@ -247,7 +247,10 @@ fn a_move_reads_as_moving_until_the_server_answers() {
     application
         .handle_event(ApplicationEvent::SessionMoved {
             session: SessionReference::new(Outlook::Local, session_id),
-            outcome: MoveOutcome::Moved { session: *summary },
+            outcome: MoveOutcome::Moved {
+                session: *summary,
+                not_run: Vec::new(),
+            },
         })
         .expect("hear the move answered");
     let screen = rendered_application_rows_at(&application, WIDE, HEIGHT).join("\n");
@@ -462,7 +465,10 @@ fn the_answer_to_a_move_waits_on_the_sessions_stream() {
         application
             .handle_event(ApplicationEvent::SessionMoved {
                 session: SessionReference::new(Outlook::Local, session_id),
-                outcome: MoveOutcome::Moved { session: *summary },
+                outcome: MoveOutcome::Moved {
+                    session: *summary,
+                    not_run: Vec::new()
+                },
             })
             .expect("hear the move answered"),
         ApplicationTransition::Continue
@@ -1704,6 +1710,7 @@ fn a_pending_move_is_acknowledged_saying_when_it_applies() {
                     &directories.alpha,
                     Some(&directories.beta),
                 ),
+                not_run: Vec::new(),
             },
         })
         .expect("hear the move pending");
@@ -1779,7 +1786,10 @@ fn the_answer_that_a_move_is_pending_says_nothing_once_it_has_settled() {
     application
         .handle_event(ApplicationEvent::SessionMoved {
             session: SessionReference::new(Outlook::Local, session_id),
-            outcome: MoveOutcome::Pending { session: answered },
+            outcome: MoveOutcome::Pending {
+                session: answered,
+                not_run: Vec::new(),
+            },
         })
         .expect("hear the answer late");
 
@@ -1805,6 +1815,7 @@ fn the_answer_to_a_move_is_said_only_of_the_session_it_was_asked_of() {
                     &directories.alpha,
                     Some(&directories.beta),
                 ),
+                not_run: Vec::new(),
             },
         })
         .expect("hear another session's answer");
@@ -3226,6 +3237,7 @@ fn a_working_session_is_moved_from_the_picker_and_told_it_is_pending() {
                     &fixture.linked,
                     Some(&fixture.main),
                 ),
+                not_run: Vec::new(),
             },
         })
         .expect("hear the answer");

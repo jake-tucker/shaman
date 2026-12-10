@@ -242,6 +242,7 @@ impl BrokerTools {
         let base = given.branch("base")?;
         let draft = given.flag("draft")?.unwrap_or_default();
         let labels = given.names("labels")?;
+        let expected_head = given.commit("expected_head_sha")?;
         self.may_write(asked, false).await?;
         let stand = self
             .own_stand(asked)?
@@ -276,6 +277,7 @@ impl BrokerTools {
                     body,
                     base,
                     draft,
+                    expected_head,
                 },
             )
             .await

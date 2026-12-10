@@ -23,28 +23,29 @@ use crate::{
 };
 
 tokio::task_local! {
-    /// Whether what runs here is done for such an Agent: see [`unhooked`].
-    static UNHOOKED: ();
+    /// Whether what runs here is done for such an Agent: see [`quietly`].
+    static QUIET: bool;
 }
 
-/// Has every Git command `work` runs run no hook of any Repository: what a
-/// Worktree made for an Agent held to a sandbox is made under, so a hook
-/// written after its Repository was found to have none is none still.
-pub(in crate::source_control) async fn unhooked<T>(work: impl Future<Output = T>) -> T {
-    UNHOOKED.scope((), work).await
+/// Has every Git command `work` runs run nothing its Repository names: no
+/// hook, no filter as files are checked out, no helper as anything is fetched.
+/// What a Worktree is made under for an Agent held to a sandbox, and put away
+/// under where it could not be.
+pub(in crate::source_control) async fn quietly<T>(work: impl Future<Output = T>) -> T {
+    QUIET.scope(true, work).await
 }
 
-/// What [`unhooked`] has Git read over every file of its configuration.
-pub(super) fn unhooked_environment() -> Vec<(String, String)> {
-    if UNHOOKED.try_with(|()| ()).is_err() {
-        return Vec::new();
+/// A path nothing can stand beneath, whoever writes what: where Git is sent to
+/// look for hooks that are to run nowhere.
+fn no_directory() -> String {
+    if cfg!(windows) {
+        // A file, and the Server's own.
+        return std::env::current_exe().map_or_else(
+            |_| "NUL".to_owned(),
+            |program| program.to_string_lossy().into_owned(),
+        );
     }
-    let nowhere = if cfg!(windows) { "NUL" } else { "/dev/null" };
-    let mut settings = vec![("core.hooksPath".to_owned(), nowhere.to_owned())];
-    for event in WORKTREE_EVENTS {
-        settings.push((format!("hook.{event}.enabled"), "false".to_owned()));
-    }
-    settings_environment(&settings)
+    "/dev/null".to_owned()
 }
 
 /// The hooks Git may run as it makes a Worktree.
@@ -107,9 +108,18 @@ fn runs(path: &Path) -> bool {
     is_program(path) || (cfg!(windows) && is_program(&path.with_extension("exe")))
 }
 
-/// The settings of a Repository's own that name a program Git may run as it
-/// checks files out.
-const CHECKOUT_PROGRAMS: &str = r"^(filter\..*\.(smudge|process)|core\.(sshcommand|gitproxy)|credential\..*helper|remote\..*\.(vcs|uploadpack))$";
+/// The settings that name a program Git may run as it checks files out, and
+/// as it fetches what a partial clone left out of them.
+const CHECKOUT_PROGRAMS: &str = r"^(filter\..*\.(clean|smudge|process|required)|credential\..*helper|core\.(sshcommand|alternaterefscommand))$";
+
+/// A setting as Git reads it: which of its files says it, its name, and what
+/// it is.
+struct Setting {
+    /// Whether the Repository itself says it.
+    own: bool,
+    key: String,
+    value: String,
+}
 
 impl GitSourceControl {
     /// What Git would run for `act` in the Worktree at `root` that its
@@ -139,35 +149,26 @@ impl GitSourceControl {
                 programs.push(format!("the {event} hook"));
             }
         }
-        for (key, value) in self
-            .settings_matching(root, r"^hook\..*\.event$", false)
-            .await?
-        {
-            if events.contains(&value.as_str()) {
-                programs.push(format!("the {value} hook {key:?}"));
+        for setting in self.settings(root, r"^hook\..*\.event$").await? {
+            if events.contains(&setting.value.as_str()) {
+                programs.push(format!("the {} hook {:?}", setting.value, setting.key));
             }
         }
         if act == HookedAct::NewWorktree {
-            for (key, value) in self
-                .settings_matching(root, CHECKOUT_PROGRAMS, true)
+            for setting in self
+                .settings(root, r"^filter\..*\.(smudge|process)$")
                 .await?
             {
-                if !value.is_empty() {
-                    programs.push(format!("what {key} names"));
+                if setting.own && !setting.value.is_empty() {
+                    programs.push(format!("the checkout filter {:?}", setting.key));
                 }
             }
         }
         Ok(programs)
     }
 
-    /// The settings whose names match `pattern` and their values, or those of
-    /// the Repository's own files alone.
-    async fn settings_matching(
-        &self,
-        root: &Path,
-        pattern: &str,
-        own: bool,
-    ) -> Result<Vec<(String, String)>, String> {
+    /// The settings whose names match `pattern`, in the order Git reads them.
+    async fn settings(&self, root: &Path, pattern: &str) -> Result<Vec<Setting>, String> {
         let output = self
             .command(
                 root,
@@ -185,13 +186,96 @@ impl GitSourceControl {
         let mut parts = said.split('\0');
         let mut settings = Vec::new();
         while let (Some(scope), Some(setting)) = (parts.next(), parts.next()) {
-            if own && !matches!(scope, "local" | "worktree") {
-                continue;
-            }
             let (key, value) = setting.split_once('\n').unwrap_or((setting, ""));
-            settings.push((key.to_owned(), value.to_owned()));
+            settings.push(Setting {
+                own: matches!(scope, "local" | "worktree"),
+                key: key.to_owned(),
+                value: value.to_owned(),
+            });
         }
         Ok(settings)
+    }
+
+    /// What a Git command run in `directory` under [`quietly`] is run with, so
+    /// that nothing the Repository there names is run: what its user's own
+    /// configuration says stands instead, where that says anything. Read right
+    /// before each command, since the Repository's may be written meanwhile.
+    pub(super) async fn quiet_environment(
+        &self,
+        directory: &Path,
+    ) -> Result<Vec<(String, String)>, String> {
+        if !QUIET.try_with(|quiet| *quiet).unwrap_or_default() {
+            return Ok(Vec::new());
+        }
+        let said = QUIET
+            .scope(false, self.settings(directory, CHECKOUT_PROGRAMS))
+            .await?;
+        let users = |key: &str| {
+            said.iter()
+                .rfind(|setting| !setting.own && setting.key == key)
+                .map(|setting| setting.value.clone())
+        };
+        let mut settings = vec![("core.hooksPath".to_owned(), no_directory())];
+        for event in WORKTREE_EVENTS {
+            settings.push((format!("hook.{event}.enabled"), "false".to_owned()));
+        }
+        let mut filters = Vec::new();
+        for setting in said.iter().filter(|setting| setting.own) {
+            let Some((filter, part)) = setting
+                .key
+                .strip_prefix("filter.")
+                .and_then(|filter| filter.rsplit_once('.'))
+            else {
+                continue;
+            };
+            if part != "required" {
+                settings.push((setting.key.clone(), users(&setting.key).unwrap_or_default()));
+                filters.push(filter);
+            }
+        }
+        // One that runs nothing can be required of no file.
+        for filter in filters {
+            let required = format!("filter.{filter}.required");
+            let value = users(&required).unwrap_or_else(|| "false".to_owned());
+            settings.push((required, value));
+        }
+        let of_credentials = |setting: &&Setting| setting.key.starts_with("credential.");
+        if said
+            .iter()
+            .any(|setting| setting.own && of_credentials(&setting))
+        {
+            // An empty one forgets every one before it.
+            settings.push(("credential.helper".to_owned(), String::new()));
+            settings.extend(
+                said.iter()
+                    .filter(|setting| !setting.own)
+                    .filter(of_credentials)
+                    .map(|setting| (setting.key.clone(), setting.value.clone())),
+            );
+        }
+        let alternates = "core.alternaterefscommand";
+        if said
+            .iter()
+            .any(|setting| setting.own && setting.key == alternates)
+        {
+            settings.push((alternates.to_owned(), users(alternates).unwrap_or_default()));
+        }
+        let mut environment = settings_environment(&settings);
+        environment.extend(
+            cloning::unasking_environment(None)
+                .into_iter()
+                .map(|(name, value)| (name.to_owned(), value.to_owned())),
+        );
+        // Past every transport that runs a program here, or that one of the
+        // Repository's own settings has run one.
+        environment.push(("GIT_ALLOW_PROTOCOL".to_owned(), "https:http:ssh".to_owned()));
+        if std::env::var_os("GIT_SSH_COMMAND").is_none() {
+            environment.push((
+                "GIT_SSH_COMMAND".to_owned(),
+                users("core.sshcommand").unwrap_or_else(|| "ssh".to_owned()),
+            ));
+        }
+        Ok(environment)
     }
 
     /// Pushes `branch` of the Worktree at `root` along `route` to `url` and

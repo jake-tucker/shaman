@@ -213,6 +213,8 @@ pub(crate) struct AgentPullRequest {
     pub(crate) body: String,
     pub(crate) base: Option<String>,
     pub(crate) draft: bool,
+    /// The commit the branch is to stand at, where the Agent said which.
+    pub(crate) expected_head: Option<String>,
 }
 
 /// An action begun for an Agent. One still running when this is dropped is
@@ -509,7 +511,7 @@ impl GitActions {
                 title: Some(asked.title),
                 body: Some(asked.body),
                 expected_branch: None,
-                expected_head: None,
+                expected_head: asked.expected_head,
                 agent: Some(agent),
             };
             self.kept(self.run(place, asked).await?)
@@ -521,7 +523,7 @@ impl GitActions {
     }
 
     /// Begins `asked` at `place`.
-    async fn run(&self, place: Place, asked: Asked) -> Result<GitActionId, GitActionError> {
+    async fn run(&self, place: Place, mut asked: Asked) -> Result<GitActionId, GitActionError> {
         let id = GitActionId::default();
         let claim = self.claim(&place.checkout.id, id)?;
         if asked.action.commits() {
@@ -529,6 +531,12 @@ impl GitActions {
         }
         let standing = self.git()?.action_standing(&place.checkout.root).await?;
         asked.refuse_moved(&standing)?;
+        // Other Agents may work in the same Worktree, and what one asks to
+        // have pushed is what is there as it asks.
+        if asked.agent.is_some() {
+            asked.expected_branch.clone_from(&standing.branch);
+            asked.expected_head.clone_from(&standing.head);
+        }
         let base = match standing.base(asked.base.as_deref()) {
             None if !asked.action.creates_pull_request() => None,
             _ => Some(self.base(&place, &standing, asked.base.as_deref()).await?),
@@ -1081,8 +1089,14 @@ impl Run {
     }
 
     /// Refuses where the Agent's Session may change nothing now, or runs under
-    /// another posture than it did as `stand` was read.
+    /// another posture than it did as `stand` was read, and where its Worktree
+    /// was moved since it asked.
     async fn stands_as(&self, stand: &ForgeStand) -> Result<(), GitActionError> {
+        let root = &self.place.checkout.root;
+        let standing = self
+            .unless_cancelled(async { self.git()?.action_standing(root).await })
+            .await?;
+        self.asked.refuse_moved(&standing)?;
         match self.agent_stands().await? {
             Some(now) if now.unrestricted != stand.unrestricted => Err(refused(
                 GitActionErrorKind::InvalidRequest,

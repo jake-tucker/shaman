@@ -102,7 +102,9 @@ pub(super) fn spawn_subagent_description(profile: BrokerProfile) -> String {
          \"directory\": \"...\", \"branch\": \"...\", \"outcome\": \"...\"}}: \"outcome\" is \
          \"created\", \"reused\" or \"recovered\", and \"branch\" is null where the worktree \
          stands at no branch. If you meant a fresh worktree and \"outcome\" is not \
-         \"created\", the name was taken, so choose another. The subagent stands as a row in \
+         \"created\", the name was taken, so choose another; and where the repository has a \
+         hook or a checkout filter that was not run as the worktree was made, \"note\" says so. \
+         The subagent stands as a row in \
          your transcript while it works and once it settles. A provider that is turned off or \
          cannot be used now, a model it does not offer, or an option value the model does not \
          take is refused, saying what was wrong. So is a spawn that would pass the user's \
@@ -311,6 +313,7 @@ impl BrokerTools {
                 // A Remote names no branch as an empty one.
                 branch: Some(worktree.branch).filter(|branch| !branch.is_empty()),
                 outcome: worktree.outcome,
+                note: not_run_for_you(&worktree.not_run),
             }),
         })
         .expect("a spawn's answer always serializes"))
@@ -373,6 +376,10 @@ struct SpawnedWorktree {
     directory: std::path::PathBuf,
     branch: Option<String>,
     outcome: WorktreeOutcome,
+    /// What its Repository would have had run as it was made and was not,
+    /// where there was any such thing.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    note: Option<String>,
 }
 
 impl SpawnedWorktree {
@@ -382,8 +389,32 @@ impl SpawnedWorktree {
             directory: found.location.execution_directory.path.clone(),
             branch: found.branch.clone(),
             outcome: found.outcome.into(),
+            note: not_run_for_you(&found.not_run),
         }
     }
+}
+
+/// The most of what was not run that an answer names, and the most characters
+/// of each, which may be a name somebody chose, at a Remote too.
+const MOST_NOT_RUN: usize = 10;
+const NOT_RUN_CHARS: usize = 120;
+
+/// What the Agent that asked for a Worktree is told of what its Repository
+/// would have had run as it was made; none where there was nothing.
+pub(super) fn not_run_for_you(not_run: &[String]) -> Option<String> {
+    if not_run.is_empty() {
+        return None;
+    }
+    let named = not_run
+        .iter()
+        .take(MOST_NOT_RUN)
+        .map(|program| crate::forge::hygiene::clean_line(program, NOT_RUN_CHARS))
+        .collect::<Vec<_>>()
+        .join(" and ");
+    Some(format!(
+        "The repository has {named}, not run as this worktree was made. Whatever that sets up is \
+         missing here: run it from the worktree if the work needs it."
+    ))
 }
 
 /// What a spawn refused once its Worktree was found or made tells the

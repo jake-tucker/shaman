@@ -25,7 +25,7 @@ mod preparation;
 mod pull_requests;
 mod recovery;
 mod removal;
-pub(super) use guarded::unhooked;
+pub(super) use guarded::quietly;
 pub(super) use on_disk::listed_source_control;
 use planning::managed_root;
 
@@ -518,7 +518,8 @@ impl GitSourceControl {
             command.env(name, value);
         }
         command.envs(self.environment.iter().map(|(name, value)| (name, value)));
-        command.envs(guarded::unhooked_environment());
+        let quiet = Box::pin(self.quiet_environment(directory)).await;
+        command.envs(quiet.map_err(Unrun::Failed)?);
         // Ambient Git overrides must not redirect discovery into another checkout.
         for name in [
             "GIT_DIR",

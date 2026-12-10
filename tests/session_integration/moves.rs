@@ -89,7 +89,7 @@ fn into_new_worktree(directory: impl Into<PathBuf>) -> MoveSessionRequest {
 }
 
 fn moved(outcome: MoveOutcome) -> SessionSummary {
-    let MoveOutcome::Moved { session } = outcome else {
+    let MoveOutcome::Moved { session, .. } = outcome else {
         panic!("the Move applies at once, not {outcome:?}");
     };
     session
@@ -97,7 +97,7 @@ fn moved(outcome: MoveOutcome) -> SessionSummary {
 
 /// The Session a Move left pending, as the answer to it reads.
 fn pending(outcome: MoveOutcome) -> SessionSummary {
-    let MoveOutcome::Pending { session } = outcome else {
+    let MoveOutcome::Pending { session, .. } = outcome else {
         panic!("the Move waits for the Turn to settle, not {outcome:?}");
     };
     session

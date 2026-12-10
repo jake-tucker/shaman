@@ -2048,7 +2048,7 @@ async fn a_remote_session_is_moved_by_its_owning_server() {
     .await
     .expect("the Remote's Session settles its first Turn");
 
-    let shaman::protocol::MoveOutcome::Moved { session } = remote
+    let shaman::protocol::MoveOutcome::Moved { session, .. } = remote
         .move_session(
             created.session.id,
             &shaman::protocol::MoveSessionRequest {
@@ -2110,7 +2110,7 @@ async fn a_remote_session_is_moved_by_its_owning_server() {
             String::from_utf8_lossy(&output.stderr)
         );
     }
-    let shaman::protocol::MoveOutcome::Moved { session } = remote
+    let shaman::protocol::MoveOutcome::Moved { session, .. } = remote
         .move_session(
             created.session.id,
             &shaman::protocol::MoveSessionRequest {

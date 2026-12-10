@@ -32,7 +32,7 @@ async fn move_session(
         .await
         .unwrap();
     match answer {
-        MoveOutcome::Moved { session } | MoveOutcome::AlreadyThere { session } => session,
+        MoveOutcome::Moved { session, .. } | MoveOutcome::AlreadyThere { session } => session,
         answer => panic!("the Move applies at once, not {answer:?}"),
     }
 }
@@ -1043,7 +1043,7 @@ async fn a_pending_move_replaced_leaves_its_empty_worktree_to_reclaim() {
 
     let answer = move_into_new_worktree(&server, session_id, &layout.main).await;
 
-    let MoveOutcome::Pending { session } = answer else {
+    let MoveOutcome::Pending { session, .. } = answer else {
         panic!("the newer Move waits too, not {answer:?}");
     };
     let bound = session

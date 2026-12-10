@@ -4587,7 +4587,10 @@ fn pose_move_waiting(window: &mut Window) {
     fixtures::open(window, snapshot);
     let _ = window.apply(ClientEvent::SessionMoved {
         session: reference,
-        outcome: Box::new(shaman_protocol::MoveOutcome::Pending { session: summary }),
+        outcome: Box::new(shaman_protocol::MoveOutcome::Pending {
+            session: summary,
+            not_run: Vec::new(),
+        }),
     });
 }
 

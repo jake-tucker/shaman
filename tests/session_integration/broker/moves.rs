@@ -9,7 +9,7 @@ use super::*;
 use crate::session_integration::repositories::git;
 
 async fn move_session(descriptor: &RuntimeDescriptor, session_id: SessionId, path: &Path) {
-    let MoveOutcome::Moved { session } = crate::support::loopback_client()
+    let MoveOutcome::Moved { session, .. } = crate::support::loopback_client()
         .post(format!(
             "{}/v1/sessions/{session_id}/move",
             descriptor.base_url
