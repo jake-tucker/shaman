@@ -58,9 +58,9 @@ use crate::provider::{AcpInstalls, ProviderOrchestrator, ProviderRegistry, Sessi
 use crate::questionnaire::AnswerMismatch;
 use crate::sessions::{
     AdmitPromptError, ApprovalPostureUpdate, CreateSessionError, Derivation, InUse,
-    InterruptSessionError, IssueLinkError, PromotionCandidate, PromptAdmissionDisposition,
-    PromptMutationError, ProposalRefusal, SessionStore, SetTitleError, SettleSessionError,
-    StoreOutcome,
+    InterruptSessionError, IssueLinkError, OwnerInUse, PromotionCandidate,
+    PromptAdmissionDisposition, PromptMutationError, ProposalRefusal, SessionStore, SetTitleError,
+    SettleSessionError, StoreOutcome,
 };
 use crate::sidekick::SidekickWorkspace;
 use crate::skill_catalog::{SkillCatalogError, SkillCatalogService};
@@ -628,9 +628,11 @@ impl SessionOperations {
         } else {
             None
         };
-        if request.preparation_id.is_some() {
-            self.hydrate_prompt_owner(request.prompt.id).await?;
-        }
+        let _prepared_owner_in_use = if request.preparation_id.is_some() {
+            Some(self.hydrate_prompt_owner(request.prompt.id).await?)
+        } else {
+            None
+        };
         let mut missing_preparation = false;
         let mut preparation = match request.preparation_id {
             Some(id) => match self.preparations.load(id) {
@@ -678,7 +680,7 @@ impl SessionOperations {
                 .map_err(invalid_workspace)?;
         }
 
-        self.hydrate_prompt_owner(request.prompt.id).await?;
+        let _owner_in_use = self.hydrate_prompt_owner(request.prompt.id).await?;
 
         if let Some(selection) = request.agent_selection.take() {
             request.agent_selection = Some(
@@ -1103,7 +1105,7 @@ impl SessionOperations {
         }
         self.check_prompt_attachments(&request.prompt).await?;
 
-        self.hydrate_prompt_owner(request.prompt.id).await?;
+        let _owner_in_use = self.hydrate_prompt_owner(request.prompt.id).await?;
 
         // A Subagent's Session takes no Prompt, which the store is about to say;
         // being asked must not bring back a Worktree its parent Moved out of.
@@ -1793,7 +1795,9 @@ impl SessionOperations {
             .inspect_err(|error| tracing::warn!("Session hydration failed: {error}"))
     }
 
-    async fn hydrate_prompt_owner(&self, prompt_id: PromptId) -> Result<(), PromptRefusal> {
+    /// Brings the tree of the Session `prompt_id` is already of into memory,
+    /// kept there for as long as what this answers with is held.
+    async fn hydrate_prompt_owner(&self, prompt_id: PromptId) -> Result<OwnerInUse, PromptRefusal> {
         self.sessions
             .hydrate_prompt_owner(prompt_id)
             .await
