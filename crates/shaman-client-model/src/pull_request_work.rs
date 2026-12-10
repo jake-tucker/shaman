@@ -59,15 +59,16 @@ mod links;
 pub(crate) mod tests;
 
 pub use actions::{
-    ACTIONS, ActionRun, ActionsReading, ActionsSheet, CopyReading, CopyStanding, FileRow,
-    FilesReading, GIT_ACTIONS, HookOutput, OUTPUT_BYTES, OUTPUT_LINES, OutputKind, OutputLine,
-    PhaseStanding, PhaseStep, RunStanding, WRITING, WRITTEN_AS_IT_RUNS, action_label, phase_label,
+    ACTIONS, ActionPlan, ActionRun, ActionsReading, ActionsSheet, CONFIRMS_AFTER_MS, CopyReading,
+    CopyStanding, FileRow, FilesReading, GIT_ACTIONS, HookOutput, NextTry, OUTPUT_BYTES,
+    OUTPUT_LINES, OutputKind, OutputLine, PhaseStanding, PhaseStep, RunStanding, WRITING,
+    WRITTEN_AS_IT_RUNS, action_label, action_verb, phase_label,
 };
 pub use asks::{WorkAnswer, WorkAsk, WorkFailure, WorkRequest, WorkResponse};
 pub use branches::{ChangedFile, Workplace, WorktreeAt, changed_files, smart_action, unpushed};
 pub use checkout::{
     CHECK_OUT_PULL_REQUEST, CheckoutDestination, CheckoutFrom, CheckoutSheet, DestinationRow,
-    ForkReading, FoundPullRequest, REFERENCE_PLACEHOLDER, StartFromPullRequest,
+    ForkReading, FoundPullRequest, LandInCheckout, REFERENCE_PLACEHOLDER, StartFromPullRequest,
 };
 pub use links::{
     CheckRow, ChecksReading, IssueCard, LINKS_AND_WATCHES, LinkAct, LinkChange, LinkForm, LinkKey,
@@ -104,11 +105,19 @@ impl WorkField {
     }
 }
 
-/// What an act came to, said once.
+/// What an act came to, said once in the sheet it is of.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct WorkNotice {
     pub text: String,
     pub role: StatusRole,
+}
+
+/// What something came to that its reader is not looking at, and the Session it
+/// is of, which is named to them where they have another open.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub(crate) struct SaidElsewhere {
+    pub(crate) of: Option<SessionReference>,
+    pub(crate) text: String,
 }
 
 /// What an act asks of its Client, beyond what is done here.
@@ -119,8 +128,9 @@ pub enum WorkOutcome {
     OpenLink(String),
     /// Leave for the Issues browser, on an issue.
     OpenIssue(IssueAt),
-    /// Leave for a Landing ready to begin a Session on a pull request.
-    BeginFromPullRequest(Box<StartFromPullRequest>),
+    /// Leave for the Landing where a pull request was checked out, which is
+    /// attached to it already.
+    Land(Box<LandInCheckout>),
 }
 
 /// What an ask not yet answered is for.
@@ -145,6 +155,8 @@ enum Pending {
     CheckedOut {
         origin: Outlook,
         number: u64,
+        /// The Session it was checked out from, where it was from one.
+        session: Option<SessionReference>,
     },
 }
 
@@ -161,7 +173,7 @@ pub struct PullRequestWork {
     trees: HashMap<WorktreeAt, branches::HeldTree>,
     branches: HashMap<(Outlook, RepositoryId, String), BranchPullRequestStatus>,
     sheet: Option<WorkSheet>,
-    checks: BTreeMap<(Outlook, PullRequestRef), links::HeldChecks>,
+    checks: HashMap<(Outlook, PullRequestRef), links::HeldChecks>,
     issue_states: links::IssueStates,
     /// The Sessions whose links are being changed, one change to each.
     changing: HashMap<SessionReference, (u64, LinkChange)>,
@@ -174,10 +186,12 @@ pub struct PullRequestWork {
     /// The Sessions working in the Worktree the actions are open over, by
     /// title.
     busy: Vec<String>,
+    /// What this machine's Server has words written for its user follow.
+    writing_style: Option<&'static str>,
     /// What is said in the sheet open.
     notice: Option<WorkNotice>,
     /// What is to be said to a reader with no sheet open on what it is of.
-    said: Vec<WorkNotice>,
+    said: Vec<SaidElsewhere>,
 }
 
 impl PullRequestWork {
@@ -209,6 +223,11 @@ impl PullRequestWork {
         SessionTimestamp(self.now)
     }
 
+    /// This machine's Server has the words it writes follow `style`.
+    pub(crate) fn set_writing_style(&mut self, style: Option<&'static str>) {
+        self.writing_style = style;
+    }
+
     /// The next moment anything the sheet open says reads differently of its
     /// own accord: the only moment a Client need draw it again for that.
     pub fn changes_at(&self, links: Option<&SessionLinks>) -> Option<SessionTimestamp> {
@@ -222,6 +241,7 @@ impl PullRequestWork {
                 links
                     .and_then(|links| self.links_change_at(links))
                     .into_iter()
+                    .chain(links.and_then(|links| self.checks_due_at(links)))
                     .chain(self.countdown_at(counted))
                     .min()
             }
@@ -240,7 +260,9 @@ impl PullRequestWork {
         self.notice.as_ref()
     }
 
-    /// Says `text` in the sheet open, or to a reader with none.
+    /// Says `text`, what an act just made came to, in the sheet it was made in,
+    /// or to a reader with none. What an answer says is said of what it is of:
+    /// in that one's sheet, or by [`Self::say_elsewhere`].
     fn say(&mut self, text: impl Into<String>, role: StatusRole) {
         let notice = WorkNotice {
             text: text.into(),
@@ -249,20 +271,24 @@ impl PullRequestWork {
         if self.sheet.is_some() {
             self.notice = Some(notice);
         } else {
-            self.said.push(notice);
+            self.said.push(SaidElsewhere {
+                of: None,
+                text: notice.text,
+            });
         }
     }
 
-    /// Says `text` to a reader who is not looking at what it is of.
-    fn say_elsewhere(&mut self, text: impl Into<String>, role: StatusRole) {
-        self.said.push(WorkNotice {
+    /// Says `text` of the Session `of` to a reader who is not looking at what
+    /// it is of, whatever sheet they have open.
+    fn say_elsewhere(&mut self, of: Option<SessionReference>, text: impl Into<String>) {
+        self.said.push(SaidElsewhere {
+            of,
             text: text.into(),
-            role,
         });
     }
 
     /// What is to be said to a reader outside any sheet, once.
-    pub(crate) fn take_said(&mut self) -> Vec<WorkNotice> {
+    pub(crate) fn take_said(&mut self) -> Vec<SaidElsewhere> {
         std::mem::take(&mut self.said)
     }
 
@@ -287,12 +313,15 @@ impl PullRequestWork {
     }
 
     /// Takes in what a Server answered, `links` being what the Session whose
-    /// links stand open links now.
-    pub fn take_answer(&mut self, answer: WorkAnswer, links: Option<&SessionLinks>) -> WorkOutcome {
+    /// links stand open links now. Answers the pull request a Session is to be
+    /// begun on, where one was checked out for a reader waiting on it.
+    pub fn take_answer(
+        &mut self,
+        answer: WorkAnswer,
+        links: Option<&SessionLinks>,
+    ) -> Option<Box<StartFromPullRequest>> {
         let WorkAnswer { id, result } = answer;
-        let Some(pending) = self.pending.remove(&id) else {
-            return WorkOutcome::Nothing;
-        };
+        let pending = self.pending.remove(&id)?;
         match pending {
             Pending::Tree(at) => self.take_tree(id, &at, result),
             Pending::Branch(origin) => {
@@ -318,11 +347,15 @@ impl PullRequestWork {
             Pending::CancelAction(at) => self.take_cancelled(&at, result),
             Pending::Worktrees => self.take_worktrees(id, result),
             Pending::CheckoutFound => self.take_found(id, result),
-            Pending::CheckedOut { origin, number } => {
-                return self.take_checked_out(id, &origin, number, result);
+            Pending::CheckedOut {
+                origin,
+                number,
+                session,
+            } => {
+                return self.take_checked_out(id, &origin, number, session, result);
             }
         }
-        WorkOutcome::Nothing
+        None
     }
 
     /// The run carrying out what was asked ended, and with it every answer
@@ -435,9 +468,16 @@ impl PullRequestWork {
                 }
                 Pending::Branch(origin)
                 | Pending::IssueStatuses(origin)
-                | Pending::Checks((origin, _))
-                | Pending::CheckedOut { origin, .. } => {
+                | Pending::Checks((origin, _)) => {
                     renames.apply_origin(origin);
+                }
+                Pending::CheckedOut {
+                    origin, session, ..
+                } => {
+                    renames.apply_origin(origin);
+                    if let Some(session) = session {
+                        renames.apply_reference(session);
+                    }
                 }
                 Pending::LinkNamed(session) | Pending::Links(session) => {
                     renames.apply_reference(session);
@@ -475,6 +515,24 @@ impl PullRequestWork {
             Some(WorkSheet::CheckOut(_)) => self.sheet = None,
             None => {}
         }
+    }
+}
+
+/// Lets go of what `held` has beyond `most`, by `age` the oldest first.
+fn evict_oldest<K: Clone + Eq + std::hash::Hash, V, A: Ord>(
+    held: &mut HashMap<K, V>,
+    most: usize,
+    age: impl Fn(&V) -> A,
+) {
+    while held.len() > most {
+        let Some(oldest) = held
+            .iter()
+            .min_by_key(|(_, value)| age(value))
+            .map(|(key, _)| key.clone())
+        else {
+            return;
+        };
+        held.remove(&oldest);
     }
 }
 

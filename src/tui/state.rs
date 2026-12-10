@@ -8620,6 +8620,32 @@ impl Application {
         }
     }
 
+    /// Turns the Client to the Server of `origin`, where it is turned to
+    /// another, and has `land` open the Landing there.
+    pub(super) fn land_on(
+        &mut self,
+        origin: Outlook,
+        land: impl FnOnce(&mut Self) -> ApplicationTransition,
+    ) -> ApplicationTransition {
+        let turned = origin != *self.state.model.outlook();
+        if turned {
+            self.state.turn_outlook_to_land(origin);
+        }
+        match land(self) {
+            ApplicationTransition::DetachSessionAndResolveWorkspace {
+                outlook,
+                request_id,
+                request,
+            } if turned => ApplicationTransition::TurnOutlookAndResolveWorkspace {
+                catalog_origins: self.state.catalog_origins(),
+                outlook,
+                request_id,
+                request,
+            },
+            landed => landed,
+        }
+    }
+
     /// Opens the Landing in `workspace` at once, letting go of whatever the
     /// client was on, and asks the Outlook's Server to resolve `request` for
     /// it. The Workspace Picker and the Directory Browser both choose this

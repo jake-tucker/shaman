@@ -7,12 +7,12 @@ use shaman_protocol::{
     CheckoutKind, CheckoutPullRequestRequest, CheckoutRevision, CheckoutSummary,
     ExecutionDirectory, Outlook, PullRequestCheckout, PullRequestCheckoutMode, PullRequestRef,
     ResolvePullRequestRequest, ResolveWorkspaceRequest, ResolvedPullRequest,
-    SessionPullRequestLink,
+    SessionPullRequestLink, SessionReference, Workspace,
 };
 
 use super::{
-    Pending, PullRequestLook, PullRequestWork, WorkFailure, WorkField, WorkOutcome, WorkRequest,
-    WorkResponse, WorkSheet, Workplace,
+    Pending, PullRequestLook, PullRequestWork, WorkFailure, WorkField, WorkRequest, WorkResponse,
+    WorkSheet, Workplace,
 };
 use crate::{
     forge_guidance::Guidance, issues::plain, pull_request_statuses::checks_words,
@@ -128,6 +128,16 @@ pub struct StartFromPullRequest {
     /// What its reader is told of the branch it is on, where pushing or
     /// where it stands is not what they would take it for.
     pub note: Option<&'static str>,
+}
+
+/// Where a Landing is to stand for a pull request checked out: on the Server of
+/// `origin`, which the Client turns to first where it is turned to another, in
+/// the directory `request` resolves there, known as `workspace` until it has.
+#[derive(Clone, Debug, PartialEq)]
+pub struct LandInCheckout {
+    pub origin: Outlook,
+    pub workspace: Workspace,
+    pub request: ResolveWorkspaceRequest,
 }
 
 impl StartFromPullRequest {
@@ -398,6 +408,7 @@ impl PullRequestWork {
             Pending::CheckedOut {
                 origin: from.origin.clone(),
                 number,
+                session: from.place.as_ref().and_then(Workplace::session_reference),
             },
             WorkRequest::CheckOut(CheckoutPullRequestRequest {
                 directory: from.directory,
@@ -419,26 +430,24 @@ impl PullRequestWork {
         id: u64,
         origin: &Outlook,
         number: u64,
+        session: Option<SessionReference>,
         result: Result<WorkResponse, WorkFailure>,
-    ) -> WorkOutcome {
+    ) -> Option<Box<StartFromPullRequest>> {
         let awaited = self
             .checkout()
             .is_some_and(|sheet| sheet.checking_out == Some(id));
         match answered!(result, CheckedOut) {
             Ok(checked) if awaited => {
                 self.sheet = None;
-                WorkOutcome::BeginFromPullRequest(Box::new(StartFromPullRequest::of(
-                    origin.clone(),
-                    *checked,
-                )))
+                Some(Box::new(StartFromPullRequest::of(origin.clone(), *checked)))
             }
             Ok(checked) => {
                 let root = checked.execution_directory.path.to_string_lossy();
-                self.say(
+                self.say_elsewhere(
+                    session,
                     format!("#{number} is checked out in {}", plain::one_line(&root)),
-                    StatusRole::Success,
                 );
-                WorkOutcome::Nothing
+                None
             }
             Err(failure) => {
                 if awaited {
@@ -448,12 +457,12 @@ impl PullRequestWork {
                     self.fail_checkout(failure);
                 } else {
                     let guidance = failure.guidance(origin, None, self.now());
-                    self.say(
+                    self.say_elsewhere(
+                        session,
                         format!("#{number} wasn't checked out: {}", guidance.message),
-                        guidance.role,
                     );
                 }
-                WorkOutcome::Nothing
+                None
             }
         }
     }

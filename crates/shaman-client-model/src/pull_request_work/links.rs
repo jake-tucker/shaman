@@ -21,7 +21,7 @@ use shaman_protocol::{
 
 use super::{
     Pending, PullRequestWork, WorkFailure, WorkField, WorkOutcome, WorkRequest, WorkResponse,
-    WorkSheet, age_changes_at, duration_changes_at,
+    WorkSheet, age_changes_at, duration_changes_at, evict_oldest,
 };
 use crate::{
     forge_guidance::Guidance,
@@ -33,6 +33,11 @@ use crate::{
 
 /// How many pull requests' checks are held by name to be shown again.
 const CHECKS_KEPT: usize = 64;
+/// How long a Server keeps a pull request's checks before it reads them
+/// afresh, in milliseconds: asked again sooner, it would say the same.
+const CHECKS_FRESH_FOR: u64 = 15_000;
+/// How long until those that could not be read are asked for again.
+const CHECKS_RETRIED_AFTER: u64 = 60_000;
 
 /// What the list of a Session's links is called.
 pub const LINKS_AND_WATCHES: &str = "Links and watches";
@@ -53,9 +58,6 @@ pub struct SessionLinks {
     pub workspace: WorkspaceId,
     pub pull_requests: Vec<SessionPullRequestLink>,
     pub issues: Vec<SessionIssueLink>,
-    /// Since when each pull request's Watch has held the Session Monitoring,
-    /// where the Session's stream says.
-    pub holding_since: BTreeMap<PullRequestRef, SessionTimestamp>,
 }
 
 impl SessionLinks {
@@ -233,7 +235,31 @@ pub(super) struct HeldChecks {
     /// How they stood all together as they were read, by which they are known
     /// to have moved since.
     stood: Option<PullRequestChecksState>,
+    /// When they were last answered for, well or not.
+    read_at: Option<SessionTimestamp>,
     failure: Option<WorkFailure>,
+}
+
+impl HeldChecks {
+    /// When they are to be read again while anyone looks at them: once their
+    /// Server would read them afresh, where one still runs, and more seldom
+    /// where they could not be read.
+    fn due_at(&self) -> Option<SessionTimestamp> {
+        let read_at = self.read_at?;
+        let after = if self.failure.is_some() {
+            CHECKS_RETRIED_AFTER
+        } else if self.checks.iter().flatten().any(|check| {
+            matches!(
+                check.state,
+                PullRequestCheckState::Pending | PullRequestCheckState::ActionRequired
+            )
+        }) {
+            CHECKS_FRESH_FOR
+        } else {
+            return None;
+        };
+        Some(SessionTimestamp(read_at.0.saturating_add(after)))
+    }
 }
 
 /// A linked pull request, as a list shows it.
@@ -283,11 +309,7 @@ impl WatchReading {
         }
     }
 
-    fn of(
-        link: &SessionPullRequestLink,
-        since: Option<SessionTimestamp>,
-        now: SessionTimestamp,
-    ) -> Self {
+    fn of(link: &SessionPullRequestLink, now: SessionTimestamp) -> Self {
         let Some(watch) = link.watch else {
             return Self {
                 words: "Not watched".to_owned(),
@@ -296,9 +318,10 @@ impl WatchReading {
                 changes_at: None,
             };
         };
-        // How long it has held is counted from when its Session says it began
-        // to, which a push begins again; the Watch may be far older.
+        // How long it has held is counted from when it last began to, which a
+        // push begins again; the Watch may be far older.
         let (words, changes_at) = if watch.holding {
+            let since = watch.holding_since;
             let words = since.map_or_else(
                 || "Watching · holding".to_owned(),
                 |since| format!("Watching · holding {}", working_minutes(since, now)),
@@ -578,11 +601,7 @@ impl PullRequestWork {
                     review: under_way.and_then(|snapshot| review_words(snapshot.review_decision)),
                     mergeability: under_way
                         .and_then(|snapshot| mergeability_words(snapshot.mergeability)),
-                    watch: WatchReading::of(
-                        link,
-                        links.holding_since.get(&link.pull_request).copied(),
-                        now,
-                    ),
+                    watch: WatchReading::of(link, now),
                     expanded: shown.then(|| self.checks_reading(links, link)),
                     focused: selected.as_ref() == Some(&key),
                     changing: self.is_changing_link(&links.session, &key),
@@ -665,14 +684,7 @@ impl PullRequestWork {
         links
             .pull_requests
             .iter()
-            .filter_map(|link| {
-                WatchReading::of(
-                    link,
-                    links.holding_since.get(&link.pull_request).copied(),
-                    now,
-                )
-                .changes_at
-            })
+            .filter_map(|link| WatchReading::of(link, now).changes_at)
             .min()
     }
 
@@ -732,27 +744,52 @@ impl PullRequestWork {
     }
 
     /// Reads the checks shown again where their pull request says they have
-    /// moved since they were read.
+    /// moved since they were read, and, while any still runs, once what was
+    /// read of them is no longer fresh: one may finish with the rest of them
+    /// standing, together, as they did.
     pub(crate) fn follow_checks(&mut self, links: &SessionLinks) {
-        let Some(WorkSheet::Links(sheet)) = &self.sheet else {
-            return;
-        };
-        let moved = links
-            .pull_requests
-            .iter()
-            .filter(|link| sheet.expanded.contains(&link.pull_request))
-            .filter(|link| {
-                let at = (links.session.origin.clone(), link.pull_request.clone());
+        let now = self.now();
+        let due = self
+            .checks_shown(links)
+            .filter(|(link, held)| {
                 let stands = link.snapshot.as_ref().map(|snapshot| snapshot.checks_state);
-                self.checks.get(&at).is_some_and(|held| {
-                    held.reading.is_none() && stands.is_some() && held.stood != stands
-                })
+                stands.is_some() && held.stood != stands
+                    || held.due_at().is_some_and(|due| due <= now)
             })
-            .map(|link| link.pull_request.clone())
+            .map(|(link, _)| link.pull_request.clone())
             .collect::<Vec<_>>();
-        for pull_request in moved {
+        for pull_request in due {
             self.read_checks(links, &pull_request);
         }
+    }
+
+    /// When checks shown are next to be read again.
+    pub(super) fn checks_due_at(&self, links: &SessionLinks) -> Option<SessionTimestamp> {
+        self.checks_shown(links)
+            .filter_map(|(_, held)| held.due_at())
+            .min()
+    }
+
+    /// The checks listed by name, of those not being read.
+    fn checks_shown<'a>(
+        &'a self,
+        links: &'a SessionLinks,
+    ) -> impl Iterator<Item = (&'a SessionPullRequestLink, &'a HeldChecks)> {
+        let expanded = match &self.sheet {
+            Some(WorkSheet::Links(sheet)) => Some(&sheet.expanded),
+            _ => None,
+        };
+        links
+            .pull_requests
+            .iter()
+            .filter(move |link| {
+                expanded.is_some_and(|expanded| expanded.contains(&link.pull_request))
+            })
+            .filter_map(|link| {
+                let at = (links.session.origin.clone(), link.pull_request.clone());
+                let held = self.checks.get(&at)?;
+                held.reading.is_none().then_some((link, held))
+            })
     }
 
     fn read_checks(&mut self, links: &SessionLinks, pull_request: &PullRequestRef) {
@@ -776,17 +813,7 @@ impl PullRequestWork {
                 pull_requests: vec![pull_request.clone()],
             },
         );
-        while self.checks.len() > CHECKS_KEPT {
-            let Some(oldest) = self
-                .checks
-                .iter()
-                .min_by_key(|(_, held)| held.asked)
-                .map(|(at, _)| at.clone())
-            else {
-                return;
-            };
-            self.checks.remove(&oldest);
-        }
+        evict_oldest(&mut self.checks, CHECKS_KEPT, |held| held.asked);
     }
 
     pub(super) fn take_checks(
@@ -795,6 +822,7 @@ impl PullRequestWork {
         at: &(shaman_protocol::Outlook, PullRequestRef),
         result: Result<WorkResponse, WorkFailure>,
     ) {
+        let now = self.now();
         let Some(held) = self
             .checks
             .get_mut(at)
@@ -803,6 +831,7 @@ impl PullRequestWork {
             return;
         };
         held.reading = None;
+        held.read_at = Some(now);
         match answered!(result, Checks) {
             Ok(read) => {
                 let status = read.statuses.into_iter().next();
@@ -1152,7 +1181,8 @@ impl PullRequestWork {
                 if linking && let Some(sheet) = self.links_sheet() {
                     sheet.form = None;
                 }
-                self.say_what_links_came_to(&change, &answer);
+                let (text, role) = links_came_to(&change, &answer);
+                self.say_of_links(session, text, role);
             }
             Err(failure) if linking => self.fail_link(failure, None),
             Err(failure) => {
@@ -1163,43 +1193,22 @@ impl PullRequestWork {
                     _ => None,
                 };
                 let guidance = failure.guidance(&session.origin, host.as_deref(), self.now());
-                self.say(guidance.message, guidance.role);
+                self.say_of_links(session, guidance.message, guidance.role);
             }
         }
     }
 
-    fn say_what_links_came_to(&mut self, change: &LinkChange, answer: &WorkResponse) {
-        let said = match (change, answer) {
-            (LinkChange::Watch(named, _), WorkResponse::Watched(watched))
-                if watched.already_ended_state.is_some() =>
-            {
-                let ended = match watched.already_ended_state {
-                    Some(PullRequestState::Merged) => "merged",
-                    _ => "closed",
-                };
-                self.say(
-                    format!(
-                        "#{} is {ended} already, so there's nothing left to watch",
-                        named.number
-                    ),
-                    StatusRole::Info,
-                );
-                return;
-            }
-            (LinkChange::Watch(named, until), _) => match until {
-                Some(PullRequestWatchUntil::Merged) => {
-                    format!("Watching #{} until it's merged", named.number)
-                }
-                _ => format!("Watching #{} until its checks finish", named.number),
-            },
-            (LinkChange::Unwatch(named), _) => format!("Stopped watching #{}", named.number),
-            (LinkChange::Unlink(LinkKey::PullRequest(named)), _) => {
-                format!("Unlinked #{}", named.number)
-            }
-            (LinkChange::Unlink(LinkKey::Issue(_)), _) => "Unlinked the issue".to_owned(),
-            (LinkChange::Link, _) => "Linked to this session".to_owned(),
-        };
-        self.say(said, StatusRole::Success);
+    /// Says what a change of `session`'s links came to: in its list, where
+    /// that stands open, and otherwise by the Session's name.
+    fn say_of_links(&mut self, session: &SessionReference, text: String, role: StatusRole) {
+        if self
+            .links_sheet()
+            .is_some_and(|sheet| sheet.session == *session)
+        {
+            self.say(text, role);
+        } else {
+            self.say_elsewhere(Some(session.clone()), text);
+        }
     }
 
     /// Steps back from the field, or closes the list. A change under way goes
@@ -1227,6 +1236,40 @@ impl PullRequestWork {
             held.reading = None;
         }
     }
+}
+
+/// What `change` of a Session's links, answered with `answer`, came to.
+fn links_came_to(change: &LinkChange, answer: &WorkResponse) -> (String, StatusRole) {
+    let said = match (change, answer) {
+        (LinkChange::Watch(named, _), WorkResponse::Watched(watched))
+            if watched.already_ended_state.is_some() =>
+        {
+            let ended = match watched.already_ended_state {
+                Some(PullRequestState::Merged) => "merged",
+                _ => "closed",
+            };
+            return (
+                format!(
+                    "#{} is {ended} already, so there's nothing left to watch",
+                    named.number
+                ),
+                StatusRole::Info,
+            );
+        }
+        (LinkChange::Watch(named, Some(PullRequestWatchUntil::Merged)), _) => {
+            format!("Watching #{} until it's merged", named.number)
+        }
+        (LinkChange::Watch(named, _), _) => {
+            format!("Watching #{} until its checks finish", named.number)
+        }
+        (LinkChange::Unwatch(named), _) => format!("Stopped watching #{}", named.number),
+        (LinkChange::Unlink(LinkKey::PullRequest(named)), _) => {
+            format!("Unlinked #{}", named.number)
+        }
+        (LinkChange::Unlink(LinkKey::Issue(_)), _) => "Unlinked the issue".to_owned(),
+        (LinkChange::Link, _) => "Linked to this session".to_owned(),
+    };
+    (said, StatusRole::Success)
 }
 
 /// The issue `reference` names by its number among `scopes`: in the

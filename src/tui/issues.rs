@@ -998,24 +998,11 @@ impl Application {
             self.state.asked_again.push(listing);
             return beginning;
         };
-        if turned {
-            self.state.turn_outlook_to_land(start.origin.clone());
-        }
-        let landed = self.land_in_workspace(workspace.clone());
+        let landed = self.land_on(start.origin.clone(), |app| {
+            app.land_in_workspace(workspace.clone())
+        });
         self.state.model.begin_from_issue(start);
-        match landed {
-            ApplicationTransition::DetachSessionAndResolveWorkspace {
-                outlook,
-                request_id,
-                request,
-            } if turned => ApplicationTransition::TurnOutlookAndResolveWorkspace {
-                catalog_origins: self.state.catalog_origins(),
-                outlook,
-                request_id,
-                request,
-            },
-            landed => landed,
-        }
+        landed
     }
 
     /// Leaves the browser for a Session linking an issue, on whichever Server

@@ -4,7 +4,7 @@
 use shaman_protocol::{
     CheckoutKind, CheckoutStateChanged, ClientKind, ExecutionDirectory, PromptDelivery,
     PullRequestState, SessionId, SessionListItem, SessionSnapshot, SessionStatus,
-    SessionWorkingChanged, WatchSummary, WorkingTreeStatus,
+    SessionWorkingChanged, WorkingTreeStatus,
 };
 
 use super::*;
@@ -15,7 +15,9 @@ use crate::{
     fixtures::{act, model, on_branch, open_on, own_lifecycle, root, studio, submit, write},
     pull_request_work::{
         WorkRequest, WorkResponse,
-        tests::{NOW, answer, asked, branch_status, is_tree, issue_link, link, named, tree, watch},
+        tests::{
+            NOW, answer, asked, branch_status, is_tree, issue_link, link, look, named, tree, watch,
+        },
     },
 };
 
@@ -213,6 +215,8 @@ fn a_header_offers_what_the_branch_wants_and_then_what_is_done_of_it() {
     );
 
     model.open_git_actions(Some(GitStackedAction::Push));
+    stands(&mut model, tree(&["menu.rs"]));
+    look(model.work_mut());
     model.work_mut().activate_actions();
     let begin = asked(model.work_mut(), |request| {
         matches!(request, WorkRequest::BeginAction(_))
@@ -390,26 +394,6 @@ fn a_command_watches_no_more_the_one_watched_and_asks_which_of_several() {
 }
 
 #[test]
-fn a_holding_watch_is_dated_unless_two_repositories_share_its_number() {
-    let mut session = linking(vec![link(142)]);
-    session.watches = vec![WatchSummary {
-        description: "Watching pull request #142".to_owned(),
-        started_at: SessionTimestamp(NOW.0 - 120_000),
-        kind: WatchKind::PullRequest,
-    }];
-    let links = open_on(&session).open_links().expect("it links");
-    assert_eq!(
-        links.holding_since.get(&named(142)),
-        Some(&SessionTimestamp(NOW.0 - 120_000))
-    );
-    let mut other = link(142);
-    other.pull_request.repository = "acme/gadgets".to_owned();
-    session.linked_pull_requests.push(other);
-    let links = open_on(&session).open_links().expect("it links");
-    assert!(links.holding_since.is_empty());
-}
-
-#[test]
 fn a_row_says_its_pull_request_or_else_what_nobody_else_has() {
     let mut model = open_on(&session());
     let unlinked = summary(&session());
@@ -517,6 +501,45 @@ fn a_session_begins_from_a_pull_request_by_the_very_words_the_landing_shows() {
         );
         assert_eq!(request.linked_pull_requests, [start.link]);
     }
+}
+
+#[test]
+fn a_pull_request_checked_out_is_attached_and_says_where_to_land() {
+    let mut model = open_on(&session());
+    let mut start = start("Steady the menu");
+    start.origin = studio();
+    let land = model.begin_from_pull_request(&start);
+    assert_eq!(land.origin, studio());
+    assert_eq!(land.request.path, root().join("pr-142"));
+    assert_eq!(land.workspace, session().session.workspace);
+    // Turning there and opening the Landing leave it attached.
+    act(&mut model, ReaderAct::TurnOutlook(studio()));
+    crate::fixtures::open_landing(&mut model);
+    assert_eq!(
+        model.landing().pull_request().map(|it| it.number),
+        Some(142)
+    );
+}
+
+#[test]
+fn what_another_session_came_to_is_said_by_its_name() {
+    let one = linking(vec![link(142)]);
+    let mut model = open_on(&one);
+    list(&mut model, vec![row(&one)]);
+    assert!(model.watch_pull_request(None));
+    let ask = asked(model.work_mut(), |request| {
+        matches!(request, WorkRequest::Watch { .. })
+    });
+    crate::fixtures::open_landing(&mut model);
+    model.take_work_answer(WorkAnswer {
+        id: ask.id,
+        result: Ok(WorkResponse::Watched(Box::default())),
+    });
+    model.settle_work(NOW);
+    assert_eq!(
+        model.composer_line(),
+        Some("“Steady the menu”: Watching #142 until its checks finish")
+    );
 }
 
 #[test]

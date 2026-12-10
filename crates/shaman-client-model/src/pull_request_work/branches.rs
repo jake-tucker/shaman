@@ -6,10 +6,11 @@ use std::path::PathBuf;
 
 use shaman_protocol::{
     BranchPullRequestStatus, BranchPullRequestStatusRequest, CheckoutId, GitStackedAction, Outlook,
-    PullRequestState, RepositoryId, SessionId, WorkingTreeChange, WorkingTreeStatus,
+    PullRequestState, RepositoryId, SessionId, SessionReference, WorkingTreeChange,
+    WorkingTreeStatus,
 };
 
-use super::{Pending, PullRequestWork, WorkFailure, WorkRequest, WorkResponse};
+use super::{Pending, PullRequestWork, WorkFailure, WorkRequest, WorkResponse, evict_oldest};
 
 /// How many Worktrees' statuses are held to be shown again.
 const TREES_KEPT: usize = 64;
@@ -30,6 +31,13 @@ pub struct Workplace {
     pub at: WorktreeAt,
     pub root: PathBuf,
     pub session: Option<SessionId>,
+}
+
+impl Workplace {
+    /// The Session it is asked from, on the Server that Worktree is on.
+    pub(super) fn session_reference(&self) -> Option<SessionReference> {
+        Some(SessionReference::new(self.at.origin.clone(), self.session?))
+    }
 }
 
 /// A Worktree's status, as its Server last read it.
@@ -143,17 +151,7 @@ impl PullRequestWork {
             Pending::Tree(at.clone()),
             WorkRequest::WorkingTree { directory: root },
         );
-        while self.trees.len() > TREES_KEPT {
-            let Some(oldest) = self
-                .trees
-                .iter()
-                .min_by_key(|(_, held)| held.asked)
-                .map(|(at, _)| at.clone())
-            else {
-                return;
-            };
-            self.trees.remove(&oldest);
-        }
+        evict_oldest(&mut self.trees, TREES_KEPT, |held| held.asked);
     }
 
     /// Reads a Worktree again where it is one the reader has stood in, or a
@@ -209,7 +207,7 @@ impl PullRequestWork {
         if let Some(root) = again {
             self.read_tree(at, root);
         }
-        self.settle_drafts(at);
+        self.settle_drafts(id, at);
     }
 
     /// Takes in which pull request a branch of `origin`'s has, as its Server
@@ -228,29 +226,12 @@ impl PullRequestWork {
             return;
         }
         self.branches.insert(key, status);
-        while self.branches.len() > BRANCHES_KEPT {
-            let Some(oldest) = self
-                .branches
-                .iter()
-                .min_by_key(|(_, held)| held.checked_at.0)
-                .map(|(key, _)| key.clone())
-            else {
-                return;
-            };
-            self.branches.remove(&oldest);
-        }
+        evict_oldest(&mut self.branches, BRANCHES_KEPT, |held| held.checked_at.0);
     }
 
     /// How the Worktree `at` stands, as last read.
     pub fn tree(&self, at: &WorktreeAt) -> Option<&WorkingTreeStatus> {
         self.trees.get(at)?.status.as_ref()
-    }
-
-    /// Whether it is being read, nothing having been read of it yet.
-    pub fn is_reading_tree(&self, at: &WorktreeAt) -> bool {
-        self.trees
-            .get(at)
-            .is_some_and(|held| held.status.is_none() && held.reading.is_some())
     }
 
     /// Why it could not be read, where it last could not.
