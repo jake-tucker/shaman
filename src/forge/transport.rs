@@ -1,0 +1,612 @@
+//! Every request a Server makes of a Forge Host's REST and GraphQL APIs,
+//! over one HTTP client trusting what the operating system trusts and going
+//! through the system's proxies (`outbound_tls`), [`API_SLOTS`] at once
+//! across every host, each admitted against its host's quota and pause
+//! first, and each answer read for what it says of them (ADR-0109).
+
+use std::{
+    collections::HashMap,
+    sync::{Mutex, MutexGuard},
+    time::Duration,
+};
+
+use bytes::Bytes;
+use futures_util::StreamExt as _;
+use reqwest::{Method, Url, header::HeaderMap};
+use serde_json::Value;
+
+use super::{
+    ForgeCredential, ForgeError, ForgeHost, Priority,
+    rate_limit::{Quota, Refusal, classify, retry_at_from},
+};
+use crate::protocol::{ForgeErrorKind, ForgeKind, SessionTimestamp};
+
+/// The most requests a Server has under way across every Forge Host at
+/// once, far below GitHub's hundred.
+pub const API_SLOTS: usize = 8;
+/// The most of an answer read, but for a batch's.
+pub const ANSWER_BYTES: usize = 8 * 1024 * 1024;
+/// The most of a batched GraphQL answer read.
+pub const BATCH_ANSWER_BYTES: usize = 16 * 1024 * 1024;
+/// How many conditional answers are kept to revalidate.
+const ETAGS_KEPT: usize = 512;
+
+/// Which of a host's APIs a request is for.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Api {
+    Rest,
+    Graphql,
+}
+
+/// A request of a Forge Host's API.
+#[derive(Clone, Debug)]
+pub struct ApiRequest {
+    pub(crate) host: ForgeHost,
+    pub(crate) method: Method,
+    /// The REST path and query, from `/`, or nothing for GraphQL.
+    pub(crate) path: String,
+    pub(crate) body: Option<Value>,
+    pub(crate) priority: Priority,
+    pub(crate) pinned: Option<ForgeCredential>,
+    pub(crate) conditional: bool,
+    pub(crate) long: bool,
+    pub(crate) max_bytes: usize,
+    api: Api,
+}
+
+impl ApiRequest {
+    fn rest(host: ForgeHost, method: Method, path: &str) -> Self {
+        let path = if path.starts_with('/') {
+            path.to_owned()
+        } else {
+            format!("/{path}")
+        };
+        Self {
+            host,
+            method,
+            path,
+            body: None,
+            priority: Priority::Interactive,
+            pinned: None,
+            conditional: false,
+            long: false,
+            max_bytes: ANSWER_BYTES,
+            api: Api::Rest,
+        }
+    }
+
+    /// `GET` of the REST path `path` on `host`.
+    pub fn get(host: ForgeHost, path: &str) -> Self {
+        Self::rest(host, Method::GET, path)
+    }
+
+    /// `method` of the REST path `path` on `host`, with `body` as JSON.
+    pub fn send(host: ForgeHost, method: Method, path: &str, body: Option<Value>) -> Self {
+        Self {
+            body,
+            ..Self::rest(host, method, path)
+        }
+    }
+
+    /// The GraphQL `query` on `host`, with `variables`.
+    pub fn graphql(host: ForgeHost, query: &str, variables: Value) -> Self {
+        Self {
+            host,
+            method: Method::POST,
+            path: String::new(),
+            body: Some(serde_json::json!({ "query": query, "variables": variables })),
+            priority: Priority::Interactive,
+            pinned: None,
+            conditional: false,
+            long: false,
+            max_bytes: ANSWER_BYTES,
+            api: Api::Graphql,
+        }
+    }
+
+    pub fn priority(mut self, priority: Priority) -> Self {
+        self.priority = priority;
+        self
+    }
+
+    /// Made with `credential`, which a multi-step operation verified and
+    /// holds to across its steps.
+    pub fn pinned(mut self, credential: ForgeCredential) -> Self {
+        self.pinned = Some(credential);
+        self
+    }
+
+    /// Revalidated with `If-None-Match` against the last answer kept for
+    /// it, a `304` answered from that, spending none of the quota.
+    pub fn conditional(mut self) -> Self {
+        self.conditional = true;
+        self
+    }
+
+    /// Given the longer timeout a diff or a log takes.
+    pub fn long(mut self) -> Self {
+        self.long = true;
+        self
+    }
+
+    pub fn max_bytes(mut self, max_bytes: usize) -> Self {
+        self.max_bytes = max_bytes;
+        self
+    }
+
+    /// The rate-limit resource the request spends.
+    fn resource(&self) -> &'static str {
+        match self.api {
+            Api::Graphql => "graphql",
+            Api::Rest if self.path.starts_with("/search/") => "search",
+            Api::Rest => "core",
+        }
+    }
+}
+
+/// What a Forge Host answered.
+#[derive(Clone, Debug)]
+pub struct ApiAnswer {
+    pub status: u16,
+    pub body: Bytes,
+    /// Whether the host answered `304` and this is the answer kept from
+    /// before.
+    pub not_modified: bool,
+    /// The next page's URL, from the answer's `Link` header.
+    pub next_page: Option<String>,
+    /// The credential the request was made with, to pin for the steps that
+    /// follow.
+    pub credential: ForgeCredential,
+}
+
+impl ApiAnswer {
+    pub fn json<T: serde::de::DeserializeOwned>(&self) -> Result<T, ForgeError> {
+        serde_json::from_slice(&self.body).map_err(|error| {
+            ForgeError::new(
+                ForgeErrorKind::UpstreamUnavailable,
+                format!("the host's answer could not be read: {error}"),
+            )
+        })
+    }
+}
+
+/// An answer kept to revalidate with `If-None-Match`.
+struct Kept {
+    etag: String,
+    body: Bytes,
+    next_page: Option<String>,
+    used: SessionTimestamp,
+}
+
+/// The answers kept to revalidate, per `(token, URL)`, each for an hour
+/// since it was last used, the least recently used dropped past
+/// [`ETAGS_KEPT`].
+pub(crate) struct Etags {
+    kept: Mutex<HashMap<(String, String), Kept>>,
+    ttl: Duration,
+}
+
+impl Etags {
+    pub(crate) fn new(ttl: Duration) -> Self {
+        Self {
+            kept: Mutex::default(),
+            ttl,
+        }
+    }
+
+    fn lock(&self) -> MutexGuard<'_, HashMap<(String, String), Kept>> {
+        self.kept
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+    }
+
+    fn etag(&self, key: &(String, String), now: SessionTimestamp) -> Option<String> {
+        let ttl = u64::try_from(self.ttl.as_millis()).unwrap_or(u64::MAX);
+        let mut kept = self.lock();
+        let expired = kept
+            .get(key)
+            .is_some_and(|entry| entry.used.0.saturating_add(ttl) <= now.0);
+        if expired {
+            kept.remove(key);
+        }
+        kept.get(key).map(|entry| entry.etag.clone())
+    }
+
+    /// The answer kept for `key`, used now, so it is kept another hour.
+    fn used(
+        &self,
+        key: &(String, String),
+        now: SessionTimestamp,
+    ) -> Option<(Bytes, Option<String>)> {
+        let mut kept = self.lock();
+        let entry = kept.get_mut(key)?;
+        entry.used = now;
+        Some((entry.body.clone(), entry.next_page.clone()))
+    }
+
+    fn keep(&self, key: (String, String), kept_answer: Kept) {
+        let mut kept = self.lock();
+        kept.insert(key, kept_answer);
+        while kept.len() > ETAGS_KEPT {
+            let Some(oldest) = kept
+                .iter()
+                .min_by_key(|(_, entry)| entry.used)
+                .map(|(key, _)| key.clone())
+            else {
+                break;
+            };
+            kept.remove(&oldest);
+        }
+    }
+
+    pub(crate) fn forget_scope(&self, scope: &str) {
+        self.lock().retain(|(held, _), _| held != scope);
+    }
+}
+
+/// The next page's URL a `Link` header names.
+fn next_page(headers: &HeaderMap) -> Option<String> {
+    let link = headers.get("link")?.to_str().ok()?;
+    link.split(',').find_map(|part| {
+        let (url, params) = part.split_once(';')?;
+        params
+            .split(';')
+            .any(|param| param.trim() == "rel=\"next\"")
+            .then(|| {
+                url.trim()
+                    .trim_start_matches('<')
+                    .trim_end_matches('>')
+                    .to_owned()
+            })
+    })
+}
+
+/// Reads at most `limit` bytes of `response`'s body, failing past it.
+pub(crate) async fn read_capped(
+    response: reqwest::Response,
+    limit: usize,
+) -> Result<Bytes, ForgeError> {
+    if response
+        .content_length()
+        .is_some_and(|length| length > limit as u64)
+    {
+        return Err(too_large(limit));
+    }
+    let mut body = Vec::new();
+    let mut stream = response.bytes_stream();
+    while let Some(chunk) = stream.next().await {
+        let chunk = chunk.map_err(|error| unavailable(&error))?;
+        if body.len() + chunk.len() > limit {
+            return Err(too_large(limit));
+        }
+        body.extend_from_slice(&chunk);
+    }
+    Ok(Bytes::from(body))
+}
+
+fn too_large(limit: usize) -> ForgeError {
+    ForgeError::new(
+        ForgeErrorKind::UpstreamUnavailable,
+        format!(
+            "the host answered with more than {} MiB",
+            limit / (1024 * 1024)
+        ),
+    )
+}
+
+/// The host could not be asked, or its answer could not be read: said
+/// without the URL, which may carry a signature.
+pub(crate) fn unavailable(error: &reqwest::Error) -> ForgeError {
+    let why = if error.is_timeout() {
+        "it took too long to answer"
+    } else if error.is_connect() {
+        "it could not be reached"
+    } else if crate::outbound_tls::untrusted_certificate(error) {
+        "its certificate is not one this machine trusts"
+    } else {
+        "the connection to it failed"
+    };
+    ForgeError::new(ForgeErrorKind::UpstreamUnavailable, why.to_owned())
+}
+
+impl super::Forge {
+    /// Sends `request` to its host: with the credential that speaks for the
+    /// user there, once a slot is free, its quota leaves room for its
+    /// priority and no pause holds it back; reading what the answer says of
+    /// the host's quota and pause; and answering a refusal as what it is.
+    pub async fn call(&self, request: ApiRequest) -> Result<ApiAnswer, ForgeError> {
+        let inner = &self.inner;
+        let credential = self
+            .credential(&request.host, request.pinned.as_ref())
+            .await?;
+        let scope = credential.fingerprint().to_owned();
+        let host = request.host.as_str();
+        let resource = request.resource();
+
+        let _slot = inner
+            .slots
+            .acquire()
+            .await
+            .map_err(|_| ForgeError::new(ForgeErrorKind::UpstreamUnavailable, "stopping"))?;
+        let now = inner.clock.now();
+        if let Err(reset_at) =
+            inner
+                .limits
+                .quotas
+                .admit(host, resource, &scope, request.priority, now)
+        {
+            return Err(ForgeError::new(
+                ForgeErrorKind::RateLimited {
+                    retry_at: Some(reset_at),
+                    secondary: false,
+                },
+                format!("{host}'s rate limit is spent for now"),
+            ));
+        }
+        let lease = inner
+            .limits
+            .pauses
+            .check(ForgeKind::GitHub, host, &scope, request.priority)
+            .map_err(|until| {
+                ForgeError::new(
+                    ForgeErrorKind::RateLimited {
+                        retry_at: Some(until),
+                        secondary: false,
+                    },
+                    format!("{host} asked to be left alone for a while"),
+                )
+            })?;
+
+        let endpoints = request.host.endpoints();
+        let logical = match request.api {
+            Api::Rest => format!("{}{}", endpoints.rest, request.path),
+            Api::Graphql => endpoints.graphql,
+        };
+        let etag_key = (scope.clone(), format!("{} {logical}", request.method));
+        let etag = request
+            .conditional
+            .then(|| inner.etags.etag(&etag_key, now))
+            .flatten();
+
+        let url = self.physical(&logical)?;
+        let client = self.client().await?;
+        let mut sent = client
+            .request(request.method.clone(), url)
+            .bearer_auth(credential.token())
+            .header("accept", "application/vnd.github+json")
+            .header("x-github-api-version", "2022-11-28")
+            .header("user-agent", "shaman");
+        if let Some(body) = &request.body {
+            sent = sent.json(body);
+        }
+        if let Some(etag) = &etag {
+            sent = sent.header("if-none-match", etag);
+        }
+        let timeout = if request.long {
+            inner.access.timings.long_request_timeout
+        } else {
+            inner.access.timings.request_timeout
+        };
+        let answered = tokio::time::timeout(timeout, async {
+            let response = sent.send().await.map_err(|error| unavailable(&error))?;
+            let status = response.status().as_u16();
+            let headers = response.headers().clone();
+            let body = read_capped(response, request.max_bytes).await?;
+            Ok::<_, ForgeError>((status, headers, body))
+        })
+        .await
+        .unwrap_or_else(|_| {
+            Err(ForgeError::new(
+                ForgeErrorKind::UpstreamUnavailable,
+                format!("{host} took too long to answer"),
+            ))
+        });
+        let (status, headers, body) = answered?;
+
+        if let Some((resource, quota)) = Quota::from_headers(&headers) {
+            inner.limits.quotas.observe(host, &resource, &scope, quota);
+        }
+        if let Refusal::RateLimited { secondary } =
+            classify(status, &headers, &body, request.api == Api::Graphql)
+        {
+            let said = retry_at_from(&headers, inner.clock.now());
+            let retry_at =
+                inner
+                    .limits
+                    .pauses
+                    .record_rate_limit(ForgeKind::GitHub, host, &scope, lease, said);
+            return Err(ForgeError::new(
+                ForgeErrorKind::RateLimited {
+                    retry_at: Some(retry_at),
+                    secondary,
+                },
+                format!("{host}'s rate limit is spent for now"),
+            ));
+        }
+        inner
+            .limits
+            .pauses
+            .record_success(ForgeKind::GitHub, host, &scope, lease);
+
+        let next = next_page(&headers);
+        match status {
+            304 if etag.is_some() => {
+                let Some((body, next_page)) = inner.etags.used(&etag_key, inner.clock.now()) else {
+                    return Err(ForgeError::new(
+                        ForgeErrorKind::UpstreamUnavailable,
+                        "the answer to revalidate was no longer kept",
+                    ));
+                };
+                Ok(ApiAnswer {
+                    status: 200,
+                    body,
+                    not_modified: true,
+                    next_page,
+                    credential,
+                })
+            }
+            200..=299 => {
+                if request.conditional
+                    && let Some(etag) = headers.get("etag").and_then(|etag| etag.to_str().ok())
+                {
+                    inner.etags.keep(
+                        etag_key,
+                        Kept {
+                            etag: etag.to_owned(),
+                            body: body.clone(),
+                            next_page: next.clone(),
+                            used: inner.clock.now(),
+                        },
+                    );
+                }
+                Ok(ApiAnswer {
+                    status,
+                    body,
+                    not_modified: false,
+                    next_page: next,
+                    credential,
+                })
+            }
+            401 => {
+                self.refused(&credential);
+                Err(ForgeError::new(
+                    ForgeErrorKind::Unauthenticated,
+                    format!("{host} refused the credential"),
+                ))
+            }
+            403 => Err(ForgeError::new(
+                ForgeErrorKind::Forbidden,
+                format!("{host} does not let the credential do that"),
+            )),
+            404 | 410 => Err(ForgeError::new(
+                ForgeErrorKind::NotFound,
+                format!("{host} has no such thing, or does not show it"),
+            )),
+            500..=599 => Err(ForgeError::new(
+                ForgeErrorKind::UpstreamUnavailable,
+                format!("{host} failed with status {status}"),
+            )),
+            _ => Ok(ApiAnswer {
+                status,
+                body,
+                not_modified: false,
+                next_page: next,
+                credential,
+            }),
+        }
+    }
+
+    /// The GraphQL `query` on `host`, answering its `data`, or why not:
+    /// errors with no data, a field the host does not have, as what each is.
+    pub async fn graphql(&self, request: ApiRequest) -> Result<Value, ForgeError> {
+        let answer = self.call(request).await?;
+        let value: Value = answer.json()?;
+        graphql_data(value)
+    }
+
+    /// `logical`, a URL on a host, as it is reached: at the origin a test
+    /// stands in for that host, where it stands one in.
+    pub(crate) fn physical(&self, logical: &str) -> Result<Url, ForgeError> {
+        let mut url = Url::parse(logical).map_err(|_| {
+            ForgeError::new(ForgeErrorKind::NotConfigured, "the URL could not be read")
+        })?;
+        let authority = match (url.host_str(), url.port()) {
+            (Some(host), Some(port)) => format!("{host}:{port}"),
+            (Some(host), None) => host.to_owned(),
+            _ => return Ok(url),
+        };
+        if let Some(origin) = self.inner.access.origins.get(&authority) {
+            let origin = Url::parse(origin).map_err(|_| {
+                ForgeError::new(ForgeErrorKind::NotConfigured, "an origin could not be read")
+            })?;
+            let _ = url.set_scheme(origin.scheme());
+            let _ = url.set_host(origin.host_str());
+            let _ = url.set_port(origin.port());
+        }
+        Ok(url)
+    }
+}
+
+/// The `data` of a GraphQL answer, or why there is none.
+pub(crate) fn graphql_data(value: Value) -> Result<Value, ForgeError> {
+    let errors = value
+        .get("errors")
+        .and_then(Value::as_array)
+        .cloned()
+        .unwrap_or_default();
+    let data = value.get("data").cloned().unwrap_or(Value::Null);
+    if errors.is_empty() || !data.is_null() {
+        return Ok(data);
+    }
+    Err(graphql_error(&errors))
+}
+
+/// What a GraphQL answer's `errors` say went wrong.
+pub(crate) fn graphql_error(errors: &[Value]) -> ForgeError {
+    let first = errors.first().cloned().unwrap_or(Value::Null);
+    let message = first
+        .get("message")
+        .and_then(Value::as_str)
+        .unwrap_or("the host refused the query")
+        .to_owned();
+    let kind = match (
+        first.get("type").and_then(Value::as_str),
+        first
+            .get("extensions")
+            .and_then(|extensions| extensions.get("code"))
+            .and_then(Value::as_str),
+    ) {
+        (Some("NOT_FOUND"), _) => ForgeErrorKind::NotFound,
+        (Some("FORBIDDEN"), _) => ForgeErrorKind::Forbidden,
+        (_, Some("undefinedField" | "argumentNotAccepted" | "undefinedType")) => {
+            ForgeErrorKind::UnsupportedHostFeature
+        }
+        _ => ForgeErrorKind::UpstreamUnavailable,
+    };
+    ForgeError::new(kind, message)
+}
+
+#[cfg(test)]
+mod tests {
+    use reqwest::header::HeaderValue;
+
+    use super::*;
+
+    #[test]
+    fn the_next_page_is_read_from_the_link_header() {
+        let mut headers = HeaderMap::new();
+        headers.insert(
+            "link",
+            HeaderValue::from_static(
+                "<https://api.github.com/x?page=2>; rel=\"next\", <https://api.github.com/x?page=9>; rel=\"last\"",
+            ),
+        );
+        assert_eq!(
+            next_page(&headers).as_deref(),
+            Some("https://api.github.com/x?page=2")
+        );
+        assert_eq!(next_page(&HeaderMap::new()), None);
+    }
+
+    #[test]
+    fn a_field_the_host_lacks_is_an_unsupported_feature() {
+        let refused = serde_json::json!({
+            "errors": [{
+                "extensions": { "code": "undefinedField", "typeName": "Issue", "fieldName": "planningStatuses" },
+                "message": "Field 'planningStatuses' doesn't exist on type 'Issue'",
+            }],
+        });
+        assert_eq!(
+            graphql_data(refused).unwrap_err().kind,
+            ForgeErrorKind::UnsupportedHostFeature
+        );
+        let partly = serde_json::json!({
+            "data": { "a": null },
+            "errors": [{ "type": "NOT_FOUND", "path": ["a"], "message": "Could not resolve" }],
+        });
+        assert_eq!(
+            graphql_data(partly).unwrap(),
+            serde_json::json!({ "a": null })
+        );
+    }
+}

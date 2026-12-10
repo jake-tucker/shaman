@@ -2355,6 +2355,7 @@ mod tests {
             message: "unknown peer".to_owned(),
             unreachable: None,
             identity_problem: None,
+            forge: None,
         };
         let transport = Arc::new(ScriptedTransport::new(vec![Ok(
             shaman_client::testing::refusal(http::StatusCode::FORBIDDEN, &revoked),
@@ -2403,6 +2404,7 @@ mod tests {
                 message: "update Shaman somewhere".to_owned(),
                 unreachable: None,
                 identity_problem: None,
+                forge: None,
             };
             let transport = Arc::new(ScriptedTransport::new(vec![
                 Ok(shaman_client::testing::refusal(
@@ -3264,6 +3266,7 @@ mod tests {
                             message: "No such session".to_owned(),
                             unreachable: None,
                             identity_problem: None,
+                            forge: None,
                         },
                     ))
                 })
@@ -3293,6 +3296,7 @@ mod tests {
                                 message: "This provider cannot stop one subagent alone".to_owned(),
                                 unreachable: None,
                                 identity_problem: None,
+                                forge: None,
                             },
                         ))
                     });
@@ -3416,6 +3420,7 @@ mod tests {
                                 .to_owned(),
                             unreachable: None,
                             identity_problem: None,
+                            forge: None,
                         })
                     });
                 }

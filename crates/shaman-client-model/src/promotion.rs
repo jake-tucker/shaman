@@ -38,6 +38,7 @@ mod tests {
             message: message.to_owned(),
             unreachable: None,
             identity_problem: None,
+            forge: None,
         }
     }
 

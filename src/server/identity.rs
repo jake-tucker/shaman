@@ -136,6 +136,7 @@ fn failure_response(state: &AppState, failed: &anyhow::Error) -> Response {
         return error_response(
             StatusCode::SERVICE_UNAVAILABLE,
             SessionError {
+                forge: None,
                 code: SessionErrorCode::IdentityKeyUnavailable,
                 message: unavailable.to_string(),
                 unreachable: None,
@@ -156,6 +157,7 @@ fn failure_response(state: &AppState, failed: &anyhow::Error) -> Response {
     error_response(
         status,
         SessionError {
+            forge: None,
             code,
             message: format!("{failed:#}"),
             unreachable: None,

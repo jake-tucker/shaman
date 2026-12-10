@@ -91,6 +91,7 @@ impl Transport for LoopbackTransport {
                     .to_owned(),
                 unreachable: None,
                 identity_problem: None,
+                forge: None,
             });
         }
         let (parts, body) = request.into_parts();
@@ -142,6 +143,7 @@ fn unreachable(message: String) -> SessionError {
         message,
         unreachable: None,
         identity_problem: None,
+        forge: None,
     }
 }
 

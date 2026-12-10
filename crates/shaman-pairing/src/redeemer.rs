@@ -3063,6 +3063,7 @@ mod tests {
             message: "Update Shaman here".to_owned(),
             unreachable: None,
             identity_problem: None,
+            forge: None,
         })
         .expect("encode a refusal");
         let remote = StoredRemote {
@@ -3205,6 +3206,7 @@ mod tests {
                                                 message: "Update Shaman on this Server".to_owned(),
                                                 unreachable: None,
                                                 identity_problem: None,
+                                                forge: None,
                                             })
                                             .unwrap(),
                                         ),

@@ -260,6 +260,54 @@ impl SessionCommands {
     /// 10 MiB a Picture may be is refused as it arrives, rather than read to
     /// its end: nothing the Server keeps is that large, so nothing that large
     /// is taken for either.
+    /// How the Forge Hosts of the Server this transport reaches stand,
+    /// redacted as any reader may know them (ADR-0109).
+    pub async fn forge_status(&self) -> Result<crate::protocol::ForgeStatus> {
+        self.get_json(crate::protocol::FORGE_STATUS_PATH, "Forge status")
+            .await
+    }
+
+    /// An image a Forge serves, fetched by the Server this transport reaches
+    /// with its own credentials: its type, as its own bytes say, and its
+    /// bytes.
+    pub async fn forge_media(
+        &self,
+        query: &crate::protocol::ForgeMediaQuery,
+    ) -> Result<(String, Vec<u8>)> {
+        let path = with_query(crate::protocol::FORGE_MEDIA_PATH, query)?;
+        let response = self
+            .send(bodiless(Method::GET, &path)?, "Forge image fetch")
+            .await?;
+        if !response.status().is_success() {
+            return Err(decode_api_error(response, "Forge image fetch").await);
+        }
+        let mime_type = response
+            .headers()
+            .get(CONTENT_TYPE)
+            .and_then(|value| value.to_str().ok())
+            .ok_or_else(|| anyhow!("Forge image fetch answered without a content type"))?
+            .to_owned();
+        let limit = crate::protocol::FORGE_MEDIA_BYTES;
+        if content_length(&response).is_some_and(|length| length > limit as u64) {
+            bail!("the Forge image is larger than one may be");
+        }
+        let mut body = response.into_body();
+        let mut bytes = Vec::new();
+        while let Some(frame) = body.frame().await {
+            let frame = frame
+                .map_err(|error| anyhow!(error))
+                .context("read the Forge image")?;
+            let Ok(chunk) = frame.into_data() else {
+                continue;
+            };
+            if bytes.len() + chunk.len() > limit {
+                bail!("the Forge image is larger than one may be");
+            }
+            bytes.extend_from_slice(&chunk);
+        }
+        Ok((mime_type, bytes))
+    }
+
     pub async fn fetch_attachment(
         &self,
         attachment_id: &AttachmentId,
@@ -929,6 +977,12 @@ mod tests {
         let _ = commands
             .list_sessions(Some(Path::new("work tree/a&b=c")))
             .await;
+        let _ = commands
+            .forge_media(&crate::protocol::ForgeMediaQuery {
+                url: "https://github.com/a b?c=d&e".to_owned(),
+                repo: Some("o/r".to_owned()),
+            })
+            .await;
 
         let asked: Vec<_> = recorder
             .take()
@@ -940,6 +994,7 @@ mod tests {
             [
                 "GET /v1/attachments/a%2Fb%3Fc%23d",
                 "GET /v1/sessions?workspace=work+tree%2Fa%26b%3Dc",
+                "GET /v1/forge/media?url=https%3A%2F%2Fgithub.com%2Fa+b%3Fc%3Dd%26e&repo=o%2Fr",
             ]
         );
     }

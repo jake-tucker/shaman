@@ -170,6 +170,7 @@ pub fn unreachable() -> SessionError {
         message: "nothing answered".to_owned(),
         unreachable: None,
         identity_problem: None,
+        forge: None,
     }
 }
 

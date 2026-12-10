@@ -94,7 +94,7 @@ pub use workspace_paths::{MANAGED_WORKTREE_DIRECTORY, PathStyle, WorkspacePaths}
 /// The protocol version this build speaks: stated on every request a Peer
 /// makes of a Serving Server and on every answer that Server gives, and
 /// moved with every change to the wire (ADR-0078).
-pub const PROTOCOL_VERSION: u32 = 143;
+pub const PROTOCOL_VERSION: u32 = 144;
 
 /// The oldest protocol version this build still speaks with across a
 /// Pairing: a Peer or a Serving Server stating one at or above it is
@@ -116,6 +116,7 @@ mod acp_registry;
 mod attachment;
 mod brokered;
 mod divided_usage;
+mod forge;
 mod pair_back;
 mod pictures;
 mod provider_inventory;
@@ -136,6 +137,7 @@ pub use attachment::*;
 pub use brokered::*;
 pub use divided_usage::DividedUsage;
 pub use file_change_diffs::*;
+pub use forge::*;
 pub use identity::*;
 pub use pair_back::*;
 pub use pictures::*;
@@ -3623,6 +3625,9 @@ pub struct EffectiveSettings {
     pub broker: BrokerSettings,
     pub compaction: CompactionSettings,
     pub updates: UpdateSettings,
+    /// The Forge Hosts this Server reaches, and how (ADR-0109).
+    #[serde(default)]
+    pub forge: ForgeSettings,
 }
 
 /// The Provider-native controls that govern which tool uses require an
@@ -3978,6 +3983,11 @@ pub enum SettingMutation {
     /// Pins the whole list of Relay addresses at once.
     ServingRelays {
         value: Option<Vec<String>>,
+    },
+    /// Pins every Forge Host's configuration at once, by the host's name
+    /// (ADR-0109).
+    ForgeHosts {
+        value: Option<BTreeMap<String, ForgeHostConfig>>,
     },
     ProviderCodexEnabled {
         value: Option<bool>,
@@ -9130,6 +9140,14 @@ pub enum SessionErrorCode {
     /// the side to update; the Pairing stands, and everything else the
     /// Client asks is answered (ADR-0091).
     ClientTooOld,
+    /// A Forge Host could not do what was asked of it: the error's `forge`
+    /// says why (ADR-0109).
+    ForgeUnavailable,
+    /// A Forge's image could not be proxied: its URL is none the Server
+    /// fetches, it is not one of the image formats Shaman shows, or it is
+    /// larger than one may be. Nothing was asked of the host, or what it
+    /// answered was not passed on.
+    ForgeMediaRefused,
     /// A code this reader does not know, from a Server newer than it: what
     /// went wrong is whatever the message beside it says (ADR-0078). No
     /// Server sends it; a reader reads every code it was built without as
@@ -9163,6 +9181,15 @@ pub struct SessionError {
         deserialize_with = "readable_identity_problem"
     )]
     pub identity_problem: Option<Box<IdentityKeyProblem>>,
+    /// Why a Forge Host could not do what was asked of it, where that is why
+    /// the request failed (ADR-0109). One this reader cannot read reads as
+    /// none, so the error is still read and its message shown (ADR-0078).
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "forge::readable_forge_error"
+    )]
+    pub forge: Option<Box<ForgeErrorKind>>,
 }
 
 /// An [`IdentityKeyProblem`] where this reader can read it, and `None` where

@@ -1,5 +1,5 @@
 {
-  "protocol_version": 143,
+  "protocol_version": 144,
   "protocol_floor": 136,
   "headers": {
     "accept-encoding": {
@@ -157,6 +157,26 @@
           "image/png",
           "image/webp"
         ]
+      }
+    },
+    "GET /v1/forge/media": {
+      "query": {
+        "$ref": "#/$defs/ForgeMediaQuery"
+      },
+      "answer": {
+        "bytes": [
+          "image/gif",
+          "image/jpeg",
+          "image/png",
+          "image/webp"
+        ]
+      }
+    },
+    "GET /v1/forge/status": {
+      "answer": {
+        "json": {
+          "$ref": "#/$defs/ForgeStatus"
+        }
       }
     },
     "GET /v1/models": {
@@ -4389,6 +4409,220 @@
       },
       "required": [
         "path"
+      ]
+    },
+    "ForgeErrorKind": {
+      "oneOf": [
+        {
+          "type": "object",
+          "properties": {
+            "kind": {
+              "type": "string",
+              "const": "not_configured"
+            }
+          },
+          "required": [
+            "kind"
+          ]
+        },
+        {
+          "type": "object",
+          "properties": {
+            "kind": {
+              "type": "string",
+              "const": "host_disabled"
+            }
+          },
+          "required": [
+            "kind"
+          ]
+        },
+        {
+          "type": "object",
+          "properties": {
+            "kind": {
+              "type": "string",
+              "const": "unauthenticated"
+            }
+          },
+          "required": [
+            "kind"
+          ]
+        },
+        {
+          "type": "object",
+          "properties": {
+            "kind": {
+              "type": "string",
+              "const": "forbidden"
+            }
+          },
+          "required": [
+            "kind"
+          ]
+        },
+        {
+          "type": "object",
+          "properties": {
+            "retry_at": {
+              "anyOf": [
+                {
+                  "$ref": "#/$defs/SessionTimestamp"
+                },
+                {
+                  "type": "null"
+                }
+              ]
+            },
+            "secondary": {
+              "type": "boolean",
+              "default": false
+            },
+            "kind": {
+              "type": "string",
+              "const": "rate_limited"
+            }
+          },
+          "required": [
+            "kind"
+          ],
+          "x-always-written": [
+            "kind",
+            "secondary"
+          ]
+        },
+        {
+          "type": "object",
+          "properties": {
+            "kind": {
+              "type": "string",
+              "const": "not_found"
+            }
+          },
+          "required": [
+            "kind"
+          ]
+        },
+        {
+          "type": "object",
+          "properties": {
+            "kind": {
+              "type": "string",
+              "const": "unsupported_host_feature"
+            }
+          },
+          "required": [
+            "kind"
+          ]
+        },
+        {
+          "type": "object",
+          "properties": {
+            "kind": {
+              "type": "string",
+              "const": "upstream_unavailable"
+            }
+          },
+          "required": [
+            "kind"
+          ]
+        },
+        {
+          "type": "object",
+          "properties": {
+            "kind": {
+              "type": "string",
+              "const": "unknown"
+            }
+          },
+          "required": [
+            "kind"
+          ]
+        }
+      ],
+      "x-unknown-kinds": "tolerated"
+    },
+    "ForgeHostStatus": {
+      "type": "object",
+      "properties": {
+        "kind": {
+          "$ref": "#/$defs/ForgeKind"
+        },
+        "host": {
+          "type": "string"
+        },
+        "enabled": {
+          "type": "boolean"
+        },
+        "authenticated": {
+          "type": "boolean"
+        },
+        "viewer_login": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "rate_limited_until": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/SessionTimestamp"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        }
+      },
+      "required": [
+        "kind",
+        "host",
+        "enabled",
+        "authenticated"
+      ]
+    },
+    "ForgeKind": {
+      "oneOf": [
+        {
+          "type": "string",
+          "const": "github"
+        },
+        {
+          "type": "string",
+          "const": "unknown"
+        }
+      ],
+      "x-unknown-kinds": "tolerated"
+    },
+    "ForgeMediaQuery": {
+      "type": "object",
+      "properties": {
+        "url": {
+          "type": "string"
+        },
+        "repo": {
+          "type": [
+            "string",
+            "null"
+          ]
+        }
+      },
+      "required": [
+        "url"
+      ]
+    },
+    "ForgeStatus": {
+      "type": "object",
+      "properties": {
+        "hosts": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/ForgeHostStatus"
+          }
+        }
+      },
+      "required": [
+        "hosts"
       ]
     },
     "FreedShare": {
@@ -10429,6 +10663,16 @@
               "type": "null"
             }
           ]
+        },
+        "forge": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/ForgeErrorKind"
+            },
+            {
+              "type": "null"
+            }
+          ]
         }
       },
       "required": [
@@ -10708,6 +10952,14 @@
         {
           "type": "string",
           "const": "client_too_old"
+        },
+        {
+          "type": "string",
+          "const": "forge_unavailable"
+        },
+        {
+          "type": "string",
+          "const": "forge_media_refused"
         },
         {
           "type": "string",

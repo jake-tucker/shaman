@@ -1494,6 +1494,7 @@ fn refusal(message: &str) -> anyhow::Error {
         message: message.to_owned(),
         unreachable: None,
         identity_problem: None,
+        forge: None,
     })
 }
 
@@ -1702,6 +1703,7 @@ fn an_act_a_server_refuses_as_from_an_app_too_old_for_it_is_refused_in_the_serve
         message: message.to_owned(),
         unreachable: None,
         identity_problem: None,
+        forge: None,
     })
     .unwrap();
     let mut refused = http::Response::new(shaman_client::full_body(body));

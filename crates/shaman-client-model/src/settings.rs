@@ -12,9 +12,10 @@ use shaman_protocol::{
 /// Every Setting group in the order the settings panel's tabs and category
 /// rail present them (`General` first, followed by `Providers`, then the
 /// remaining groups).
-pub const PANEL_GROUPS: [SettingGroup; 7] = [
+pub const PANEL_GROUPS: [SettingGroup; 8] = [
     SettingGroup::General,
     SettingGroup::Providers,
+    SettingGroup::Integrations,
     SettingGroup::Appearance,
     SettingGroup::Transcript,
     SettingGroup::SourceControl,
@@ -271,6 +272,7 @@ mod tests {
             [
                 SettingGroup::General,
                 SettingGroup::Providers,
+                SettingGroup::Integrations,
                 SettingGroup::Appearance,
                 SettingGroup::Transcript,
                 SettingGroup::SourceControl,

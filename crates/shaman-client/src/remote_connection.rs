@@ -103,6 +103,7 @@ pub(crate) fn too_old_for_this() -> SessionError {
         message: crate::protocol::TOO_OLD_FOR_THIS.to_owned(),
         unreachable: None,
         identity_problem: None,
+        forge: None,
     }
 }
 
@@ -166,6 +167,7 @@ mod tests {
             message: "Remote not found".to_owned(),
             unreachable: None,
             identity_problem: None,
+            forge: None,
         };
         let through_the_proxy = classify(answered(
             404,
@@ -200,6 +202,7 @@ mod tests {
             message: message.to_owned(),
             unreachable: None,
             identity_problem: None,
+            forge: None,
         };
         let through_the_proxy = classify(answered(
             400,
@@ -290,6 +293,7 @@ mod tests {
             message: "replaced".to_owned(),
             unreachable: None,
             identity_problem: None,
+            forge: None,
         }))
         .await;
         assert!(matches!(replaced, Err(RemoteConnectionFailure::Replaced)));

@@ -42,17 +42,9 @@ mod credential_manager_store;
 mod login_keychain;
 #[cfg(target_os = "macos")]
 pub(crate) use login_keychain::login_keychain_unlocked;
+pub(crate) mod fallback;
 #[cfg(target_os = "linux")]
 mod secret_service_store;
-// Nothing but tests keeps a Forge token yet: the GitHub Forge does, from #1091.
-#[cfg_attr(
-    not(test),
-    expect(
-        dead_code,
-        reason = "GitHub Forge Hosts keep their tokens here from #1091"
-    )
-)]
-pub(crate) mod fallback;
 
 /// What kind of secret a [`SecretStore`] keeps an item as, which the
 /// platform credential store files it under: the service of a login keychain
@@ -66,13 +58,6 @@ pub(crate) enum SecretNamespace {
     /// one on macOS.
     ServerIdentity,
     /// A personal access token a GitHub Forge Host is reached with.
-    #[cfg_attr(
-        not(test),
-        expect(
-            dead_code,
-            reason = "GitHub Forge Hosts keep their tokens here from #1091"
-        )
-    )]
     GithubToken,
 }
 

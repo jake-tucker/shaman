@@ -101,6 +101,7 @@ impl WslServiceError {
 
     pub fn into_session_error(self) -> SessionError {
         SessionError {
+            forge: None,
             code: self.code,
             message: self.message,
             unreachable: None,

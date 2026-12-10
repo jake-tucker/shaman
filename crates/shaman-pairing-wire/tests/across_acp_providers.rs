@@ -74,6 +74,7 @@ fn a_command_sent_back_unread_is_refused_in_words_naming_the_side_to_update() {
         message: CLIENT_TOO_OLD_FOR_THIS_POSTURE.to_owned(),
         unreachable: None,
         identity_problem: None,
+        forge: None,
     })
     .unwrap();
     let read: SessionError = serde_json::from_value(refusal).expect("the refusal reads");

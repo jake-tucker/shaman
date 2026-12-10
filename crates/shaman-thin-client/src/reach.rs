@@ -298,6 +298,7 @@ impl Transport for Reaching {
                 message: NO_NETWORK.to_owned(),
                 unreachable: None,
                 identity_problem: None,
+                forge: None,
             });
         }
         let sent = self.reach.sent();
@@ -446,12 +447,14 @@ mod tests {
             message: "unknown peer".to_owned(),
             unreachable: None,
             identity_problem: None,
+            forge: None,
         };
         let undelivered = SessionError {
             code: SessionErrorCode::PairingConnectionFailed,
             message: "could not reach Remote at any paired address".to_owned(),
             unreachable: None,
             identity_problem: None,
+            forge: None,
         };
         let network = Network::default();
         let reach = reach(&network);

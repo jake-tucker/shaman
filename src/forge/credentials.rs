@@ -1,0 +1,233 @@
+//! Which credential speaks for the user on a Forge Host (ADR-0109), in four
+//! steps: one a multi-step operation already verified and pinned; a
+//! personal access token saved in Settings; the environment — `GH_TOKEN` or
+//! `GITHUB_TOKEN` for GitHub's own hosts, and an enterprise token only for
+//! the host `GH_HOST` names; and last `gh auth token`. A host none of these
+//! recognise is never sent a credential at all.
+
+use std::{fmt, sync::Arc};
+
+use zeroize::Zeroizing;
+
+use super::{
+    ForgeEnvironment, ForgeError, ForgeHost, gh::GhCli, gh::GhFailure, tokens::SavedTokens,
+};
+use crate::protocol::{ForgeAuthSource, ForgeErrorKind, ForgeHostConfig, ForgeSettings};
+
+/// `<host>:<sha256(token)>`: how a token is named in every cache and rate
+/// limit, so none ever holds the token itself.
+pub fn fingerprint(host: &ForgeHost, token: &str) -> String {
+    let digest = ring::digest::digest(&ring::digest::SHA256, token.as_bytes());
+    let hex = digest
+        .as_ref()
+        .iter()
+        .map(|byte| format!("{byte:02x}"))
+        .collect::<String>();
+    format!("{host}:{hex}")
+}
+
+/// A credential that speaks for the user on one Forge Host. Its `Debug`
+/// shows its host, source and fingerprint, never its token.
+#[derive(Clone)]
+pub struct ForgeCredential(Arc<Inner>);
+
+struct Inner {
+    host: ForgeHost,
+    token: Zeroizing<String>,
+    source: ForgeAuthSource,
+    fingerprint: String,
+}
+
+impl ForgeCredential {
+    pub(crate) fn new(host: ForgeHost, token: Zeroizing<String>, source: ForgeAuthSource) -> Self {
+        let fingerprint = fingerprint(&host, &token);
+        Self(Arc::new(Inner {
+            host,
+            token,
+            source,
+            fingerprint,
+        }))
+    }
+
+    pub fn host(&self) -> &ForgeHost {
+        &self.0.host
+    }
+
+    pub fn source(&self) -> ForgeAuthSource {
+        self.0.source
+    }
+
+    /// `<host>:<sha256(token)>`.
+    pub fn fingerprint(&self) -> &str {
+        &self.0.fingerprint
+    }
+
+    pub(crate) fn token(&self) -> &str {
+        &self.0.token
+    }
+}
+
+impl fmt::Debug for ForgeCredential {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter
+            .debug_struct("ForgeCredential")
+            .field("host", &self.0.host)
+            .field("source", &self.0.source)
+            .field("fingerprint", &self.0.fingerprint)
+            .finish()
+    }
+}
+
+/// What resolves a credential for a Forge Host.
+pub(crate) struct Credentials {
+    pub(crate) environment: ForgeEnvironment,
+    pub(crate) saved: Arc<SavedTokens>,
+    pub(crate) gh: Arc<GhCli>,
+}
+
+impl Credentials {
+    /// The host `GH_HOST` names, where it names one.
+    pub(crate) fn gh_host(&self) -> Option<ForgeHost> {
+        self.environment
+            .var("GH_HOST")
+            .and_then(|host| ForgeHost::parse(&host))
+    }
+
+    /// Whether `host` is one a credential may be sent to without asking
+    /// `gh` of it: one of GitHub's own, one Settings name or keep a token
+    /// for, or the one `GH_HOST` names.
+    pub(crate) fn recognised(&self, host: &ForgeHost, settings: &ForgeSettings) -> bool {
+        host.is_github_cloud()
+            || settings.hosts.contains_key(host.as_str())
+            || self.saved.record(host).is_some()
+            || self.gh_host().as_ref() == Some(host)
+    }
+
+    /// The credential that speaks for the user on `host` now: `pinned`
+    /// where one is, and otherwise the first of the steps that gives one.
+    pub(crate) async fn resolve(
+        &self,
+        host: &ForgeHost,
+        pinned: Option<&ForgeCredential>,
+        settings: &ForgeSettings,
+        gh_accounts_known: impl FnOnce(&ForgeHost) -> bool,
+    ) -> Result<ForgeCredential, ForgeError> {
+        if let Some(pinned) = pinned {
+            return if pinned.host() == host {
+                Ok(pinned.clone())
+            } else {
+                Err(ForgeError::new(
+                    ForgeErrorKind::Unauthenticated,
+                    format!(
+                        "the credential pinned for {} is not {host}'s",
+                        pinned.host()
+                    ),
+                ))
+            };
+        }
+        let config = settings.hosts.get(host.as_str());
+        if config.is_some_and(|config| !config.enabled) {
+            return Err(ForgeError::new(
+                ForgeErrorKind::HostDisabled,
+                format!("{host} is turned off in this server's settings"),
+            ));
+        }
+        if !self.recognised(host, settings) && !gh_accounts_known(host) {
+            return Err(ForgeError::new(
+                ForgeErrorKind::NotConfigured,
+                format!("{host} is no Forge Host this server knows of"),
+            ));
+        }
+        match self.saved.get(host).await {
+            Ok(Some(saved)) => {
+                return Ok(ForgeCredential::new(
+                    host.clone(),
+                    saved.token,
+                    ForgeAuthSource::Settings,
+                ));
+            }
+            Ok(None) => {}
+            Err(unavailable) => {
+                tracing::warn!("the token saved for {host} could not be read: {unavailable:#}");
+            }
+        }
+        if let Some(token) = self.environment_token(host) {
+            return Ok(ForgeCredential::new(
+                host.clone(),
+                token,
+                ForgeAuthSource::Environment,
+            ));
+        }
+        let user = config.and_then(|config: &ForgeHostConfig| config.preferred_user.as_deref());
+        let mut answer = self.gh.token(host, user).await;
+        if user.is_some() && answer == Err(GhFailure::NotSignedIn) {
+            answer = self.gh.token(host, None).await;
+        }
+        match answer {
+            Ok(token) => Ok(ForgeCredential::new(
+                host.clone(),
+                token,
+                ForgeAuthSource::GhCli,
+            )),
+            Err(failure) => Err(ForgeError::new(
+                ForgeErrorKind::NotConfigured,
+                match failure {
+                    GhFailure::Missing => format!(
+                        "no token is saved or set for {host}, and the GitHub CLI is not installed"
+                    ),
+                    GhFailure::NotSignedIn => format!(
+                        "no token is saved or set for {host}, and the GitHub CLI is not logged in \
+                         to it"
+                    ),
+                    GhFailure::TimedOut => format!(
+                        "no token is saved or set for {host}, and the GitHub CLI did not answer \
+                         in time"
+                    ),
+                    GhFailure::Failed(why) => format!(
+                        "no token is saved or set for {host}, and the GitHub CLI failed: {why}"
+                    ),
+                },
+            )),
+        }
+    }
+
+    /// The token the environment holds for `host`: `GH_TOKEN`, then
+    /// `GITHUB_TOKEN`, for GitHub's own hosts; `GH_ENTERPRISE_TOKEN`, then
+    /// `GITHUB_ENTERPRISE_TOKEN`, only for the host `GH_HOST` names, so no
+    /// remote's host can draw an enterprise token to itself.
+    fn environment_token(&self, host: &ForgeHost) -> Option<Zeroizing<String>> {
+        let names: &[&str] = if host.is_github_cloud() {
+            &["GH_TOKEN", "GITHUB_TOKEN"]
+        } else if self.gh_host().as_ref() == Some(host) {
+            &["GH_ENTERPRISE_TOKEN", "GITHUB_ENTERPRISE_TOKEN"]
+        } else {
+            &[]
+        };
+        names
+            .iter()
+            .filter_map(|name| self.environment.var(name))
+            .map(|token| token.trim().to_owned())
+            .find(|token| !token.is_empty())
+            .map(Zeroizing::new)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_fingerprint_names_the_host_and_hashes_the_token() {
+        let host = ForgeHost::github();
+        let fingerprint = fingerprint(&host, "ghp_secret");
+        assert!(fingerprint.starts_with("github.com:"));
+        assert_eq!(fingerprint.len(), "github.com:".len() + 64);
+        assert!(!fingerprint.contains("ghp_secret"));
+        let credential = ForgeCredential::new(
+            host,
+            Zeroizing::new("ghp_secret".to_owned()),
+            ForgeAuthSource::Environment,
+        );
+        assert!(!format!("{credential:?}").contains("ghp_secret"));
+    }
+}

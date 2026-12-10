@@ -364,6 +364,7 @@ mod tests {
                 message: "Session does not exist on this server instance".to_owned(),
                 unreachable: None,
                 identity_problem: None,
+                forge: None,
             },
         ))
     }

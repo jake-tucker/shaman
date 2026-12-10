@@ -850,6 +850,7 @@ async fn a_session_whose_tree_could_not_be_read_joins_it_once_another_reads_it()
                     message: "No such session".to_owned(),
                     unreachable: None,
                     identity_problem: None,
+                    forge: None,
                 },
             ),
         )])),

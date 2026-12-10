@@ -88,6 +88,7 @@ pub mod keys {
     pub const COMPACTION_SCHEDULED_MINIMUM_PENALTY: &str = "compaction.scheduled.minimumPenalty";
     pub const COMPACTION_SCHEDULED_SESSIONS: &str = "compaction.scheduled.sessions";
     pub const UPDATES_MODE: &str = "updates.mode";
+    pub const FORGE_HOSTS: &str = "forge.hosts";
     /// The group every Provider's Settings are keyed under, an ACP
     /// Provider's as `provider.<id>.<name>`.
     pub const PROVIDER: &str = "provider";
@@ -114,6 +115,9 @@ pub enum SettingGroup {
     Providers,
     /// Settings governing source-control behavior owned by the Server.
     SourceControl,
+    /// Settings governing the services beyond Shaman a Server reaches on its
+    /// user's behalf: the Forge Hosts it speaks to (ADR-0109).
+    Integrations,
     /// Settings governing how Agents reach beyond their own Session: the
     /// Broker through which they spawn Subagents, and Serving, through which
     /// this Server is reached by the Servers paired with it.
@@ -127,11 +131,12 @@ pub enum SettingGroup {
 
 impl SettingGroup {
     /// Every group, in the order the schema declares them.
-    pub const ALL: [Self; 7] = [
+    pub const ALL: [Self; 8] = [
         Self::Appearance,
         Self::General,
         Self::Transcript,
         Self::Providers,
+        Self::Integrations,
         Self::SourceControl,
         Self::Orchestration,
         Self::Experimental,
@@ -146,6 +151,7 @@ impl SettingGroup {
             Self::General => "general",
             Self::Transcript => "transcript",
             Self::Providers => "providers",
+            Self::Integrations => "integrations",
             Self::SourceControl => "source_control",
             Self::Orchestration => "orchestration",
             Self::Experimental => "experimental",
@@ -160,6 +166,7 @@ impl SettingGroup {
             Self::General => "General",
             Self::Transcript => "Transcript",
             Self::Providers => "Providers",
+            Self::Integrations => "Integrations",
             Self::SourceControl => "Source control",
             Self::Orchestration => "Orchestration",
             Self::Experimental => "Experimental",
@@ -170,6 +177,37 @@ impl SettingGroup {
     pub fn named(name: &str) -> Option<Self> {
         Self::ALL.into_iter().find(|group| group.name() == name)
     }
+}
+
+/// How the Forge Hosts a Server's Settings name read: each host, and what
+/// its Settings say of it where that is not the default.
+fn spell_forge_hosts(settings: &EffectiveSettings) -> String {
+    if settings.forge.hosts.is_empty() {
+        return "none".to_owned();
+    }
+    settings
+        .forge
+        .hosts
+        .iter()
+        .map(|(host, config)| {
+            let mut said = Vec::new();
+            if !config.enabled {
+                said.push("off".to_owned());
+            }
+            if let Some(user) = &config.preferred_user {
+                said.push(format!("as {user}"));
+            }
+            if !config.ssh_aliases.is_empty() {
+                said.push(format!("aliases {}", config.ssh_aliases.join(" ")));
+            }
+            if said.is_empty() {
+                host.clone()
+            } else {
+                format!("{host} ({})", said.join(", "))
+            }
+        })
+        .collect::<Vec<_>>()
+        .join(", ")
 }
 
 /// What a Sidekick may do with a Setting through its Tools (ADR 0043),
@@ -993,6 +1031,9 @@ fn in_force(mutation: &SettingMutation, settings: &EffectiveSettings) -> Setting
         },
         SettingMutation::ServingRelays { .. } => SettingMutation::ServingRelays {
             value: Some(settings.serving.relays.clone()),
+        },
+        SettingMutation::ForgeHosts { .. } => SettingMutation::ForgeHosts {
+            value: Some(settings.forge.hosts.clone()),
         },
         SettingMutation::ProviderCodexEnabled { .. } => SettingMutation::ProviderCodexEnabled {
             value: Some(settings.provider.codex.enabled),
@@ -2284,6 +2325,23 @@ pub const SCHEMA: &[SettingDescriptor] = &[
         reset: SettingMutation::ServingRelays { value: None },
     },
     SettingDescriptor {
+        key: FORGE_HOSTS,
+        label: "Forge hosts",
+        description: "The GitHub hosts this server reaches, each by its name: whether it is on, the account gh is asked for, and the SSH aliases a remote names it by. Tokens are never kept here",
+        group: SettingGroup::Integrations,
+        scope: SettingScope::Server,
+        sidekick: SidekickAccess::ReadOnly {
+            why: "which hosts an agent's credentials reach is the user's to choose",
+        },
+        values: SettingValues::Open {
+            named: &[],
+            accepts: "an object naming each host, with its enabled, preferredUser and sshAliases",
+            spell: spell_forge_hosts,
+            chosen_at: None,
+        },
+        reset: SettingMutation::ForgeHosts { value: None },
+    },
+    SettingDescriptor {
         key: SERVER_DESCRIPTION,
         label: "Server description",
         description: "A short one-line description of this machine shared with paired peers when this server answers",
@@ -2852,6 +2910,7 @@ mod tests {
                 "general",
                 "transcript",
                 "providers",
+                "integrations",
                 "source_control",
                 "orchestration",
                 "experimental",

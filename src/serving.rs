@@ -2773,6 +2773,12 @@ fn peer_route_class(method: &Method, path: &str) -> PeerRouteClass {
     // WSL2 discovery, bootstrap, and lifecycle are this Windows Server's own
     // administration: a Peer never drives them over a Pairing.
     let wsl_management = path == "/v1/wsl" || path.starts_with("/v1/wsl/");
+    // A Forge Host's configuration, its saved token, and how it is
+    // authenticated are this Server's own: a Peer reads only how each host
+    // stands, redacted, and the images it serves (ADR-0109).
+    let forge_management = (path == "/v1/forge" || path.starts_with("/v1/forge/"))
+        && path != crate::protocol::FORGE_STATUS_PATH
+        && path != crate::protocol::FORGE_MEDIA_PATH;
     if crate::broker::is_broker_path(path) {
         PeerRouteClass::LoopbackOnly
     } else if settings_mutation
@@ -2786,6 +2792,7 @@ fn peer_route_class(method: &Method, path: &str) -> PeerRouteClass {
         || update_management
         || recent_workspace
         || wsl_management
+        || forge_management
     {
         PeerRouteClass::Administration
     } else {
@@ -4707,6 +4714,54 @@ mod tests {
             !held.iter().any(|route| route.contains("/v1/update")),
             "{held:?}"
         );
+    }
+
+    /// A Peer reads how this Server's Forge Hosts stand, redacted, and the
+    /// images they serve, with this Server's own credentials; everything of
+    /// their configuration and credentials is this Server's administration,
+    /// refused to a Peer however it is spelled, and none of it is on the
+    /// Pairing wire (ADR-0109).
+    #[test]
+    fn a_peer_reads_forge_status_and_media_and_never_administers_a_forge_host() {
+        let held = schema_routes("api");
+        let forge: Vec<_> = crate::server::served_api_routes()
+            .iter()
+            .filter(|route| route.path.starts_with("/v1/forge"))
+            .collect();
+        let mut administered = 0;
+        for route in &forge {
+            let (method, path) = asked(route);
+            let api = route.path == crate::protocol::FORGE_STATUS_PATH
+                || route.path == crate::protocol::FORGE_MEDIA_PATH;
+            if api {
+                assert!(
+                    peer_route_class(&method, &path) == PeerRouteClass::Api,
+                    "{method} {path}"
+                );
+                assert!(held.contains(&route.named()), "{route:?}");
+            } else {
+                administered += 1;
+                assert!(
+                    peer_route_class(&method, &path) == PeerRouteClass::Administration,
+                    "{method} {path}"
+                );
+                assert!(!held.contains(&route.named()), "{route:?}");
+            }
+        }
+        assert_eq!(forge.len(), 9, "{forge:?}");
+        assert_eq!(administered, 7);
+        for (method, spelled) in [
+            (Method::GET, "/v1/%66orge/hosts"),
+            (Method::PUT, "/V1/FORGE/HOSTS/github.com/token"),
+            (Method::GET, "/v1/forge/status/../hosts"),
+            (Method::POST, "/v1/forge//hosts/github.com/recheck"),
+            (Method::GET, "/v1/forge"),
+        ] {
+            assert!(
+                peer_route_class(&method, spelled) == PeerRouteClass::Administration,
+                "{method} {spelled}"
+            );
+        }
     }
 
     /// The schema names exactly the routes the Serving listener answers.

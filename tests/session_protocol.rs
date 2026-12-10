@@ -3354,6 +3354,7 @@ fn session_delta_status_and_error_contracts_use_stable_provider_neutral_shapes()
             message: "Workspace must be an existing local directory".to_owned(),
             unreachable: None,
             identity_problem: None,
+            forge: None,
         })
         .expect("encode Session error"),
         json!({
@@ -4139,6 +4140,7 @@ fn an_unreachable_reason_a_newer_server_added_reads_as_none_and_keeps_its_error(
             message: "The Remote could not be reached".to_owned(),
             unreachable: None,
             identity_problem: None,
+            forge: None,
         }
     );
 }

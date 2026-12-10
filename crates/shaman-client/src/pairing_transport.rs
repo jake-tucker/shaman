@@ -104,6 +104,7 @@ fn too_large(upload: bool) -> TransportResponse {
             ),
             unreachable: None,
             identity_problem: None,
+            forge: None,
         };
         transport::full_body(serde_json::to_vec(&refusal).expect("a Session error encodes"))
     } else {
@@ -123,6 +124,7 @@ fn unreached(failure: PairingFailure) -> SessionError {
         message: failure.message,
         unreachable: failure.unreachable,
         identity_problem: failure.identity_problem,
+        forge: None,
     }
 }
 
@@ -164,6 +166,7 @@ mod tests {
                     relay: "https://relay.example.com".to_owned(),
                 }),
                 identity_problem: None,
+                forge: None,
             }
         );
     }
