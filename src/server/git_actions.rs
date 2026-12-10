@@ -887,8 +887,9 @@ impl Run {
             tracing::warn!("the index was not brought up to a commit: {why}");
             format!(
                 "the commit was made, but what is staged could not be brought up to it ({why}), \
-                 so its changes read as though they were undone: run `git reset` in {}, which \
-                 changes none of your files, before you commit again",
+                 so its changes read as though they were undone: before you commit again, run \
+                 `git reset` in {}, which unstages all that is staged and changes no file \
+                 itself",
                 root.display()
             )
         });

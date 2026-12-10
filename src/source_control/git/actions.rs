@@ -47,6 +47,10 @@ const MOVED: &str = "the worktree moved to another commit or branch meanwhile; t
 /// looked for: others may have been made on it since.
 const COMMITS_SINCE: &str = "--max-count=1000";
 
+/// How many commits, from the first made since, are read for whether one
+/// undoes it.
+const COMMITS_JUDGED: usize = 8;
+
 /// Why `watched` was stopped before it ended, where it was, and what it left
 /// in other Gits' way.
 fn stopped(watched: &Watched, doing: &str) -> Option<GitActionError> {
@@ -132,15 +136,21 @@ fn read_commits(told: &str) -> Vec<ReadCommit> {
 }
 
 impl GitSourceControl {
-    /// The files the index `environment` names stages, against `HEAD`, and
-    /// whether those are all of them: there may be more than are read.
+    /// The files the index `environment` names stages, against `HEAD` where
+    /// there is one by now, and whether those are all of them: there may be
+    /// more than are read.
     async fn staged_files(
         &self,
         root: &Path,
         environment: &[(&str, &OsStr)],
+        born: bool,
     ) -> Result<(Vec<Vec<u8>>, bool), String> {
-        let args = ["diff-index", "--cached", "--name-only", "-z", "HEAD", "--"];
-        self.captured(root, &args, None, environment, self.listing_bytes)
+        let args: &[&str] = if born {
+            &["diff-index", "--cached", "--name-only", "-z", "HEAD", "--"]
+        } else {
+            &["ls-files", "--cached", "-z"]
+        };
+        self.captured(root, args, None, environment, self.listing_bytes)
             .await
             .map(|listed| (names_of(listed.whole_fields()), !listed.cut))
     }
@@ -303,7 +313,7 @@ impl GitSourceControl {
         // A hook may have put back all there was to commit.
         let emptied = staged.parent.is_some()
             && self
-                .staged_files(root, &environment)
+                .staged_files(root, &environment, true)
                 .await
                 .is_ok_and(|(files, whole)| files.is_empty() && whole);
         if emptied {
@@ -324,9 +334,9 @@ impl GitSourceControl {
     /// all the same.
     ///
     /// It is the one standing on what it was staged against, whatever stands
-    /// on it since, a commit its own hook made among them. Only where that one
-    /// shows nothing of `staged`, and another does, was it somebody else's,
-    /// made in the moment before Git looked.
+    /// on it since, a commit its own hook made among them. Only where a later
+    /// one undoes that one, or that one shows nothing of `staged` and a later
+    /// one does, was it somebody else's, made in the moment before Git looked.
     async fn made(
         &self,
         root: &Path,
@@ -369,23 +379,80 @@ impl GitSourceControl {
         let on_it = commits
             .iter()
             .position(|commit| commit.parent == staged.parent);
-        let known = on_it.filter(|at| {
-            let commit = &commits[*at];
-            says(commit) || of(&staged.tree, commit) || of(&holds, commit)
-        });
-        let at = known
-            .or_else(|| {
-                commits.iter().rposition(|commit| {
+        let landed = succeeded
+            || commits.iter().enumerate().any(|(at, commit)| {
+                of(&staged.tree, commit) || of(&holds, commit) || Some(at) == on_it && says(commit)
+            });
+        if !landed {
+            return None;
+        }
+        let is = |known: &dyn Fn(&ReadCommit) -> bool| on_it.is_some_and(|at| known(&commits[at]));
+        let mut ours = None;
+        if !is(&|commit| of(&staged.tree, commit) || of(&holds, commit)) {
+            if let Some(at) = on_it {
+                ours = self.undoing(root, staged, &commits, at).await;
+            }
+            if ours.is_none() && !is(&says) {
+                ours = commits.iter().rposition(|commit| {
                     commit.parent != staged.parent
                         && (of(&staged.tree, commit)
                             || says(commit) && (succeeded || of(&holds, commit)))
-                })
-            })
-            .or_else(|| {
-                let landed = succeeded || commits.iter().any(|commit| of(&holds, commit));
-                on_it.filter(|_| landed)
-            })?;
-        Some(commits.swap_remove(at))
+                });
+            }
+        }
+        Some(commits.swap_remove(ours.or(on_it)?))
+    }
+
+    /// Which of `commits`, the newest first, was made of `staged` on top of
+    /// the one `at`, undoing it: none where that one was made of `staged`
+    /// itself, whatever a hook committed on it then.
+    ///
+    /// One made of an index that had not heard of the other has files that
+    /// one changed as they were staged here, while a commit made of the index
+    /// the other left behind keeps them as it has them.
+    async fn undoing(
+        &self,
+        root: &Path,
+        staged: &StagedCommit,
+        commits: &[ReadCommit],
+        at: usize,
+    ) -> Option<usize> {
+        let before = staged.parent.as_deref();
+        let as_staged = staged.tree.as_deref()?;
+        let on_it = &commits[at].sha;
+        let mut later = (0..at).rev().take(COMMITS_JUDGED).peekable();
+        later.peek()?;
+        let mut theirs = Vec::new();
+        self.changed_between(root, before, on_it, &mut theirs)
+            .await
+            .ok()?;
+        let mut unlike = Vec::new();
+        self.changed_between(root, Some(as_staged), on_it, &mut unlike)
+            .await
+            .ok()?;
+        theirs.retain(|file| unlike.contains(file));
+        for at in later {
+            let commit = &commits[at];
+            let mut unlike = Vec::new();
+            let whole = self
+                .changed_between(root, Some(as_staged), &commit.sha, &mut unlike)
+                .await
+                .ok()?;
+            if !whole || theirs.iter().all(|file| unlike.contains(file)) {
+                continue;
+            }
+            // Somebody may have taken back a commit of their own, with nothing
+            // of what is staged here in it.
+            let mut changes = Vec::new();
+            self.changed_between(root, commit.parent.as_deref(), &commit.sha, &mut changes)
+                .await
+                .ok()?;
+            let of_ours = |files: &Vec<Vec<u8>>| files.iter().any(|file| changes.contains(file));
+            if staged.files.as_ref().is_none_or(of_ours) {
+                return Some(at);
+            }
+        }
+        None
     }
 
     /// The tree a commit of what `index` stages would have.
@@ -609,19 +676,15 @@ impl BranchActions for GitSourceControl {
             self.empty_index(root, &index, born).await.map_err(failed)?;
         }
         self.stage(root, &index, paths).await?;
-        let ((files, all_listed), (staged_before, all_before)) = if born {
-            let environment = [("GIT_INDEX_FILE", index.as_os_str())];
-            (
-                self.staged_files(root, &environment)
-                    .await
-                    .map_err(failed)?,
-                self.staged_files(root, &[]).await.map_err(failed)?,
-            )
-        } else {
-            ((Vec::new(), true), (Vec::new(), true))
-        };
+        let environment = [("GIT_INDEX_FILE", index.as_os_str())];
+        let (files, all_listed) = self
+            .staged_files(root, &environment, born)
+            .await
+            .map_err(failed)?;
+        let (staged_before, all_before) =
+            self.staged_files(root, &[], born).await.map_err(failed)?;
         // A merge that changes nothing is concluded all the same.
-        if born && files.is_empty() && all_listed && !standing.concluding {
+        if files.is_empty() && all_listed && !standing.concluding {
             return Err(refused(
                 GitActionErrorKind::NothingToCommit,
                 "there is nothing to commit",
@@ -936,46 +999,184 @@ mod tests {
         assert_eq!(subject_of("Fix\nit\n\nBecause."), "Fix it");
     }
 
-    /// A commit Git made on a branch that had just moved holds none of what
-    /// moved it, and is taken back rather than left to undo it. Git reads where
-    /// the branch stands a moment after it is last looked at here, which
-    /// running the commit alone stands in for.
-    #[tokio::test]
-    async fn a_commit_made_on_a_branch_that_had_just_moved_is_taken_back() {
-        let directory = tempfile::tempdir().unwrap();
-        let root = crate::paths::canonical(directory.path()).unwrap();
-        let configuration = root.join("configuration");
-        std::fs::write(
-            &configuration,
-            "[user]\nname = T\nemail = t@example.invalid\n[core]\nautocrlf = false\n\
-             [commit]\ngpgsign = false\n[init]\ndefaultBranch = main\n",
-        )
-        .unwrap();
-        let main = root.join("main");
-        std::fs::create_dir(&main).unwrap();
-        let git = GitSourceControl::default().with_configuration_file(configuration);
-        let write = |file: &str, text: &str| std::fs::write(main.join(file), text).unwrap();
-        let commit_all = async |subject: &str| {
-            git.mutate(&main, &["add", "--all"]).await.unwrap();
-            git.mutate(&main, &["commit", "--quiet", "-m", subject])
+    /// A Repository of one commit, with hooks of its own.
+    struct Repository {
+        _directory: tempfile::TempDir,
+        hooks: PathBuf,
+        main: PathBuf,
+        git: GitSourceControl,
+    }
+
+    impl Repository {
+        async fn new() -> Self {
+            let directory = tempfile::tempdir().unwrap();
+            let root = crate::paths::canonical(directory.path()).unwrap();
+            let configuration = root.join("configuration");
+            let (hooks, main) = (root.join("hooks"), root.join("main"));
+            std::fs::create_dir(&hooks).unwrap();
+            std::fs::create_dir(&main).unwrap();
+            std::fs::write(
+                &configuration,
+                format!(
+                    "[user]\nname = T\nemail = t@example.invalid\n[core]\nautocrlf = false\n\
+                     hooksPath = \"{}\"\n[commit]\ngpgsign = false\n\
+                     [init]\ndefaultBranch = main\n",
+                    hooks.display().to_string().replace('\\', "/")
+                ),
+            )
+            .unwrap();
+            let repository = Self {
+                _directory: directory,
+                hooks,
+                main,
+                git: GitSourceControl::default().with_configuration_file(configuration),
+            };
+            let main = &repository.main;
+            repository
+                .git
+                .mutate(main, &["init", "--quiet"])
                 .await
                 .unwrap();
-            git.commit_of(&main, "HEAD").await.unwrap().unwrap()
-        };
-        git.mutate(&main, &["init", "--quiet"]).await.unwrap();
-        write("a.txt", "a\n");
-        commit_all("begin").await;
-        write("a.txt", "ours\n");
-        let standing = git.action_standing(&main).await.unwrap();
-        let only = ["a.txt".to_owned()];
-        let staged = git
-            .stage_for_commit(&main, &standing, Some(&only))
-            .await
-            .unwrap();
-        write("a.txt", "a\n");
-        write("b.txt", "theirs\n");
-        let theirs = commit_all("theirs").await;
+            repository.write("a.txt", "a\n");
+            repository.write("both.txt", "both\n");
+            repository.commit_all("begin").await;
+            repository
+        }
 
+        fn write(&self, file: &str, text: &str) {
+            std::fs::write(self.main.join(file), text).unwrap();
+        }
+
+        fn hook(&self, hook: &str, body: &str) {
+            let path = self.hooks.join(hook);
+            std::fs::write(&path, format!("#!/bin/sh\n{body}\n")).unwrap();
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt as _;
+
+                std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).unwrap();
+            }
+        }
+
+        /// Hooks that change both what a commit holds and what it says, and
+        /// so leave it neither the tree nor the subject it was asked with.
+        fn rewrites(&self) {
+            self.hook(
+                "pre-commit",
+                "[ -e .git/noted ] && exit 0\necho tidy >> a.txt\necho made > made.txt\n\
+                 git add a.txt made.txt",
+            );
+            self.hook(
+                "commit-msg",
+                "[ -e .git/noted ] && exit 0\necho 'ABC-1 rewritten' > \"$1\"",
+            );
+        }
+
+        async fn commit_all(&self, subject: &str) -> String {
+            let args = ["add", "--all"];
+            self.git.mutate(&self.main, &args).await.unwrap();
+            let args = ["commit", "--quiet", "-m", subject];
+            self.git.mutate(&self.main, &args).await.unwrap();
+            self.head().await
+        }
+
+        async fn head(&self) -> String {
+            let head = self.git.commit_of(&self.main, "HEAD").await.unwrap();
+            head.unwrap()
+        }
+
+        async fn log(&self) -> String {
+            let args = ["log", "--format=%s"];
+            self.git.text(&self.main, &args).await.unwrap().unwrap()
+        }
+
+        async fn stage(&self, files: &[&str]) -> StagedCommit {
+            let standing = self.git.action_standing(&self.main).await.unwrap();
+            let files = files
+                .iter()
+                .map(|file| (*file).to_owned())
+                .collect::<Vec<_>>();
+            self.git
+                .stage_for_commit(&self.main, &standing, Some(&files))
+                .await
+                .unwrap()
+        }
+
+        /// Commits `staged` as Git does once it was last looked at where the
+        /// branch stands.
+        async fn commit(&self, staged: &StagedCommit) -> Result<MadeCommit, GitActionError> {
+            let (_canceller, cancellation) = crate::source_control::Canceller::new();
+            let watch = HookWatch {
+                timeout: Duration::from_secs(30),
+                grace: Duration::ZERO,
+                cancellation,
+                tell: &|_| {},
+            };
+            self.git
+                .commit_as_it_stands(&self.main, staged, "ours", &watch)
+                .await
+        }
+    }
+
+    /// A commit Git made on a branch that had just moved holds none of what
+    /// moved it, and is taken back rather than left to undo it: whatever its
+    /// hooks made of it, and whatever the one that moved it says or shares
+    /// with it. Git reads where the branch stands a moment after it is last
+    /// looked at here, which running the commit alone stands in for.
+    #[tokio::test]
+    async fn a_commit_made_on_a_branch_that_had_just_moved_is_taken_back() {
+        for rewritten in [false, true] {
+            for (says, theirs) in [
+                ("theirs", &[("b.txt", "theirs\n")][..]),
+                // As ours does.
+                ("ours", &[("b.txt", "theirs\n")]),
+                // A file of ours, otherwise.
+                ("theirs", &[("both.txt", "theirs\n")]),
+                // Some of ours as it is, or as its hooks make it, and more.
+                (
+                    "ours",
+                    &[
+                        ("a.txt", "ours\n"),
+                        ("made.txt", "made\n"),
+                        ("b.txt", "b\n"),
+                    ],
+                ),
+            ] {
+                let repository = Repository::new().await;
+                repository.write("a.txt", "ours\n");
+                repository.write("both.txt", "ours\n");
+                let staged = repository.stage(&["a.txt", "both.txt"]).await;
+                repository.write("a.txt", "a\n");
+                repository.write("both.txt", "both\n");
+                for (file, text) in theirs {
+                    repository.write(file, text);
+                }
+                let moved = repository.commit_all(says).await;
+                if rewritten {
+                    repository.rewrites();
+                }
+
+                let refused = repository.commit(&staged).await;
+
+                let case = format!("{says} {theirs:?}, rewritten: {rewritten}");
+                assert_eq!(
+                    refused.expect_err(&case).kind,
+                    GitActionErrorKind::WorktreeMoved,
+                    "{case}"
+                );
+                assert_eq!(repository.head().await, moved, "{case}");
+            }
+        }
+    }
+
+    /// Seen to have moved, the branch is not committed to at all.
+    #[tokio::test]
+    async fn no_commit_is_made_on_a_branch_seen_to_have_moved() {
+        let repository = Repository::new().await;
+        repository.write("a.txt", "ours\n");
+        let staged = repository.stage(&["a.txt"]).await;
+        repository.write("b.txt", "theirs\n");
+        let moved = repository.commit_all("theirs").await;
         let (_canceller, cancellation) = crate::source_control::Canceller::new();
         let watch = HookWatch {
             timeout: Duration::from_secs(30),
@@ -983,16 +1184,57 @@ mod tests {
             cancellation,
             tell: &|_| {},
         };
-        for refused in [
-            git.commit_as_it_stands(&main, &staged, "ours", &watch)
-                .await,
-            git.commit(&main, &staged, "ours", &watch).await,
-        ] {
-            assert_eq!(refused.unwrap_err().kind, GitActionErrorKind::WorktreeMoved);
-            assert_eq!(
-                git.commit_of(&main, "HEAD").await.unwrap().as_ref(),
-                Some(&theirs)
-            );
+
+        let refused = repository
+            .git
+            .commit(&repository.main, &staged, "ours", &watch)
+            .await;
+
+        assert_eq!(refused.unwrap_err().kind, GitActionErrorKind::WorktreeMoved);
+        assert_eq!(repository.head().await, moved);
+    }
+
+    /// What a hook commits once a commit is made is made of what that one
+    /// left, and keeps it, however the same hooks rewrote it: both stand, and
+    /// the first is the one made.
+    #[tokio::test]
+    async fn a_commit_a_hook_makes_after_is_never_taken_for_ours() {
+        for rewritten in [false, true] {
+            for then in [
+                "echo note > note.txt; git add note.txt",
+                "echo note >> a.txt; git add a.txt",
+                // What the hook before it made, put away again.
+                "git rm --quiet --force --ignore-unmatch made.txt",
+            ] {
+                let repository = Repository::new().await;
+                if rewritten {
+                    repository.rewrites();
+                }
+                repository.hook(
+                    "post-commit",
+                    &format!(
+                        "[ -e .git/noted ] && exit 0\ntouch .git/noted\n{then}\n\
+                         git commit --quiet --allow-empty -m note"
+                    ),
+                );
+                repository.write("a.txt", "ours\n");
+                repository.write("both.txt", "ours\n");
+                let staged = repository.stage(&["a.txt", "both.txt"]).await;
+
+                let made = repository.commit(&staged).await;
+
+                let case = format!("{then}, rewritten: {rewritten}");
+                let made = made.expect(&case);
+                let ours = if rewritten { "ABC-1 rewritten" } else { "ours" };
+                assert_eq!(made.subject, ours, "{case}");
+                assert_eq!(repository.log().await, format!("note\n{ours}\nbegin"));
+                let before = repository
+                    .git
+                    .commit_of(&repository.main, "HEAD~1")
+                    .await
+                    .unwrap();
+                assert_eq!(before, Some(made.sha), "{case}");
+            }
         }
     }
 }
