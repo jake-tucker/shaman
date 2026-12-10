@@ -223,6 +223,10 @@ fn fixture() -> Fixture {
     set("commit.gpgsign", "false");
     set("init.defaultBranch", "main");
     set("protocol.file.allow", "always");
+    // Git for Windows converts line endings by its system configuration, which
+    // the Server's Git reads and the fixture's does not, so each would take the
+    // other's checkout for modified.
+    set("core.autocrlf", "false");
     let upstream = root.join("upstream.git");
     let origin = root.join("origin.git");
     let fork = root.join("fork.git");
