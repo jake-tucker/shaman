@@ -112,9 +112,13 @@ pub(crate) struct KeptSecret {
 /// WSL, a container, a locked keychain, or a build the keychain has never
 /// seen still keeps its tokens, and says where it kept them.
 ///
-/// An item put in a private file is newer than whatever the platform store
-/// keeps as it — a put the platform store takes deletes the file — so a get
-/// reads the file first. An item deleted is taken out of both; where the
+/// A get reads the private file first: an item put in a private file is
+/// newer than whatever the platform store keeps as it, since a put the
+/// platform store takes goes on to delete the file and fails where it
+/// cannot. So once a put answers `Ok`, nothing stale shadows what it kept;
+/// and once one fails — or a crash cuts one short — the item reads as it did
+/// before, the private file it was kept in, replaced whole or not at all,
+/// still read first. An item deleted is taken out of both; where the
 /// platform store does not answer, an item it may keep is left there,
 /// under an id nothing names once its caller forgets it, as it must: a
 /// secret store must not refuse to forget a token on a machine whose
@@ -122,13 +126,17 @@ pub(crate) struct KeptSecret {
 /// new secret is a new [`ItemId`].
 pub(crate) struct FallbackSecretStore {
     platform: Arc<dyn SecretStore>,
-    files: PrivateFileStore,
+    /// The private files: a [`PrivateFileStore`], but in tests.
+    files: Arc<dyn SecretStore>,
 }
 
 impl FallbackSecretStore {
     /// Items kept in `platform` where it answers, and in `files` where not.
     pub(crate) fn new(platform: Arc<dyn SecretStore>, files: PrivateFileStore) -> Self {
-        Self { platform, files }
+        Self {
+            platform,
+            files: Arc::new(files),
+        }
     }
 
     /// The store this build keeps `namespace`'s items in, under `data_dir`:
@@ -151,27 +159,29 @@ impl FallbackSecretStore {
     }
 
     /// Keeps `bytes` as the item `item`, labelled `label`, in the platform
-    /// credential store where it answers and otherwise in a private file:
-    /// which it was kept in. Where neither keeps it, the private file an
-    /// earlier put left is gone, and the item may read as what the platform
-    /// store kept before that.
+    /// credential store where it answers and otherwise in a private file,
+    /// replacing whatever the file held whole or not at all: which it was
+    /// kept in. Where the platform store keeps it, the private file an
+    /// earlier put left is deleted, and the put fails where it cannot be, so
+    /// the file, read first, still holds the item as it was.
     pub(crate) fn put(
         &self,
         item: &ItemId,
         label: &str,
         bytes: &[u8],
     ) -> Result<SecretStorageTier, StoreUnavailable> {
-        // A private file is read before the platform store, so one an
-        // earlier put left would shadow whatever the platform store keeps
-        // from now on: it goes first, and where it cannot go, nothing is put,
-        // so the item stands as it did.
-        self.files.delete(item).map_err(|stuck| {
-            StoreUnavailable(anyhow!(
-                "the private file it was kept in before could not be deleted: {stuck:#}"
-            ))
-        })?;
         match self.platform.put(item, label, bytes) {
-            Ok(()) => Ok(SecretStorageTier::Keychain),
+            Ok(()) => {
+                // A private file is read before the platform store, so one
+                // an earlier put left would shadow what it now keeps.
+                self.files.delete(item).map_err(|stuck| {
+                    StoreUnavailable(anyhow!(
+                        "{PLATFORM_STORE} kept it, but the private file it was kept in before \
+                         could not be deleted, and still holds it as it was: {stuck:#}"
+                    ))
+                })?;
+                Ok(SecretStorageTier::Keychain)
+            }
             Err(unavailable) => {
                 tracing::info!(
                     "kept the item {item} in a private file, as {PLATFORM_STORE} did not keep it: \
@@ -426,28 +436,80 @@ mod tests {
         store.delete(&item).unwrap();
     }
 
-    /// A private file an earlier put left that cannot be taken out of the
-    /// way fails the put before the platform credential store keeps
-    /// anything, so it can never shadow a newer secret kept there.
+    /// Private files that keep and give back as a [`PrivateFileStore`]
+    /// does, and delete nothing, as one in a folder the user cannot write
+    /// to.
+    struct Undeletable(PrivateFileStore);
+
+    impl SecretStore for Undeletable {
+        fn put(&self, item: &ItemId, label: &str, bytes: &[u8]) -> Result<(), StoreUnavailable> {
+            self.0.put(item, label, bytes)
+        }
+
+        fn get(&self, item: &ItemId) -> Result<Stored, StoreUnavailable> {
+            self.0.get(item)
+        }
+
+        fn delete(&self, _item: &ItemId) -> Result<(), StoreUnavailable> {
+            Err(anyhow!("permission denied").into())
+        }
+    }
+
+    /// A put the platform store takes, where the private file an earlier
+    /// put left cannot be deleted, fails, and the item reads as it did: the
+    /// file, read first, never shadows a put that answered `Ok`.
     #[test]
-    fn a_private_file_that_cannot_be_deleted_fails_the_put_and_shadows_nothing() {
+    fn a_put_whose_older_private_file_cannot_be_deleted_fails_and_leaves_the_item_as_it_was() {
         let platform = Arc::new(FakeSecretStore::default());
-        let (data_dir, store) = token_store(platform.clone());
+        let data_dir = tempfile::tempdir().unwrap();
+        let store = FallbackSecretStore {
+            platform: platform.clone(),
+            files: Arc::new(Undeletable(PrivateFileStore::in_data_dir(
+                data_dir.path(),
+                SecretNamespace::GithubToken,
+            ))),
+        };
         let item = ItemId::random();
-        // A folder where the item's file goes, which deleting a file cannot
-        // take away, on any platform.
-        std::fs::create_dir_all(token_file(data_dir.path(), &item).join("stuck")).unwrap();
+        platform.set_available(false);
+        store.put(&item, "GitHub token", b"ghp_older").unwrap();
+        platform.set_available(true);
 
         let error = store.put(&item, "GitHub token", b"ghp_newer").unwrap_err();
         assert!(
             error
                 .to_string()
-                .starts_with("the private file it was kept in before could not be deleted"),
+                .contains("the private file it was kept in before could not be deleted"),
             "{error}"
         );
-        assert!(
-            platform.contents().is_empty(),
-            "the platform store keeps nothing the file could shadow"
+        assert_eq!(
+            kept(&store, &item),
+            Some((b"ghp_older".to_vec(), SecretStorageTier::PrivateFile)),
+            "the item reads as it was"
+        );
+    }
+
+    /// A put falling back to the private file replaces what it held whole:
+    /// the newer secret is read, never a mix, nor the older keychain copy.
+    #[test]
+    fn a_put_falling_back_again_replaces_its_private_file() {
+        let platform = Arc::new(FakeSecretStore::default());
+        let (data_dir, store) = token_store(platform.clone());
+        let item = ItemId::random();
+        store
+            .put(&item, "GitHub token", b"ghp_in_keychain")
+            .unwrap();
+        platform.set_available(false);
+        store.put(&item, "GitHub token", b"ghp_first_file").unwrap();
+        store.put(&item, "GitHub token", b"ghp_second").unwrap();
+        platform.set_available(true);
+
+        assert_eq!(
+            std::fs::read(token_file(data_dir.path(), &item)).unwrap(),
+            b"ghp_second"
+        );
+        assert_eq!(
+            kept(&store, &item),
+            Some((b"ghp_second".to_vec(), SecretStorageTier::PrivateFile))
         );
     }
 }

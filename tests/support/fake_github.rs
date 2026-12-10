@@ -249,7 +249,7 @@ impl FakeResponse {
     /// GraphQL's `200 OK` refusal of a query naming `field`, which `type_name`
     /// does not have on this host: how GitHub Enterprise Server, or a
     /// `github.com` without the preview, refuses `planningStatuses`. This is
-    /// the "FIELD_NOT_FOUND" refusal spec #1089 names, in the shape GitHub
+    /// the "FIELD_NOT_FOUND" refusal issue #1090 names, in the shape GitHub
     /// really answers it: `extensions.code` is `undefinedField`, and there is
     /// no `FIELD_NOT_FOUND` literal on the wire.
     pub fn graphql_field_not_found(type_name: &str, field: &str) -> Self {
