@@ -44,7 +44,7 @@ use crate::{
         PullRequestChecksState, PullRequestLinkSource, PullRequestLinkedSessions,
         PullRequestLinkedSessionsAnswer, PullRequestLinkedSessionsRequest, PullRequestRef,
         PullRequestState, PullRequestStatus, PullRequestStatuses, PullRequestStatusesRequest,
-        PullRequestWatchUntil, Repository, RepositoryId, ResolvePullRequestRequest,
+        PullRequestWatchUntil, PushTarget, Repository, RepositoryId, ResolvePullRequestRequest,
         ResolvedPullRequest, SESSION_PULL_REQUEST_WATCH_PATH, SessionErrorCode, SessionId,
         SessionPullRequestLink, SessionPullRequestLinks, UnlinkPullRequestRequest,
         UnwatchPullRequestRequest, WatchPullRequestAnswer, WatchPullRequestRequest,
@@ -54,7 +54,7 @@ use crate::{
     source_control::{
         BranchStanding, LocalWorkingTreeStatus, PullRequestCheckoutPlace, PullRequestCheckoutPlan,
         PullRequestCheckoutRefusal, PullRequestPush, PushRoute, SourceControlService, naming,
-        sibling_repository_url,
+        sibling_repository_url, without_credentials,
     },
 };
 
@@ -222,6 +222,8 @@ fn working_tree_status_of(
         default_base_branch: status.default_base_branch,
         shipped_by_merged_pr,
         pull_request,
+        push_target: None,
+        new_branch_push_target: None,
     }
 }
 
@@ -836,7 +838,47 @@ impl PullRequests {
             }
             self.branches.cached(&key)
         });
-        Ok(working_tree_status_of(repository.id, local, pull_request))
+        let target = async {
+            match &local.branch {
+                Some(branch) => self.push_target(directory, Some(branch)).await,
+                None => None,
+            }
+        };
+        let (push_target, new_branch_push_target) =
+            tokio::join!(target, self.push_target(directory, None));
+        Ok(WorkingTreeStatus {
+            push_target,
+            new_branch_push_target,
+            ..working_tree_status_of(repository.id, local, pull_request)
+        })
+    }
+
+    /// Where a push of `branch` from `directory` goes, or of a branch made
+    /// there anew where none is named: none where it goes nowhere, which the
+    /// push itself says why of.
+    async fn push_target(&self, directory: &Path, branch: Option<&str>) -> Option<PushTarget> {
+        // No branch may be named so, so nothing is configured of it.
+        const NOT_MADE_YET: &str = ".new";
+        let git = self.source_control.branch_actions().ok()?;
+        let route = git
+            .push_route(directory, branch.unwrap_or(NOT_MADE_YET))
+            .await
+            .ok()?;
+        let url = self
+            .source_control
+            .remotes(directory)
+            .await
+            .ok()?
+            .into_iter()
+            .find(|remote| remote.name == route.remote)
+            .map_or_else(|| route.remote.clone(), |remote| remote.url);
+        let (host, repository) = self.forge.remote_target(&url).unzip();
+        Some(PushTarget {
+            remote: without_credentials(&route.remote).into_owned(),
+            branch: branch.map(|_| route.branch),
+            repository,
+            host: host.map(|host| host.as_str().to_owned()),
+        })
     }
 
     async fn branch_status(

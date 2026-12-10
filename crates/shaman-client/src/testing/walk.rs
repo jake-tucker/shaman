@@ -405,6 +405,8 @@ pub async fn walk_every_command(judge: impl Fn(&'static str, Vec<(Method, http::
             commit_message: None,
             pr_title: None,
             pr_body: None,
+            expected_branch: None,
+            expected_head: None,
         }).await,
         "follow_git_action" => {
             let _action = commands.follow_git_action(GitActionId::default());

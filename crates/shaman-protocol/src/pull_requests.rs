@@ -424,6 +424,30 @@ pub struct WorkingTreeStatus {
     pub shipped_by_merged_pr: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub pull_request: Option<BranchPullRequestStatus>,
+    /// Where a push of the branch checked out goes, and one of a branch made
+    /// here anew: none where it goes nowhere, and from a Server that does not
+    /// say (added at protocol 151).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub push_target: Option<PushTarget>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub new_branch_push_target: Option<PushTarget>,
+}
+
+/// Where a push goes.
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
+pub struct PushTarget {
+    /// The remote's name, or its URL without any credential.
+    pub remote: String,
+    /// The branch there; none of one not made yet, which keeps its own name.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub branch: Option<String>,
+    /// The repository there, as `owner/name`, and its Forge Host, where it is
+    /// on one.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub repository: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub host: Option<String>,
 }
 
 /// What `POST /v1/git/branch-pr-status` is asked: the branch a directory's

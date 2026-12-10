@@ -10695,6 +10695,35 @@
       ],
       "x-unknown-kinds": "tolerated"
     },
+    "PushTarget": {
+      "type": "object",
+      "properties": {
+        "remote": {
+          "type": "string"
+        },
+        "branch": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "repository": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "host": {
+          "type": [
+            "string",
+            "null"
+          ]
+        }
+      },
+      "required": [
+        "remote"
+      ]
+    },
     "QuarterHourTurns": {
       "type": "object",
       "properties": {
@@ -16415,6 +16444,18 @@
             "string",
             "null"
           ]
+        },
+        "expected_branch": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "expected_head": {
+          "type": [
+            "string",
+            "null"
+          ]
         }
       },
       "required": [
@@ -18817,6 +18858,26 @@
           "anyOf": [
             {
               "$ref": "#/$defs/BranchPullRequestStatus"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "push_target": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/PushTarget"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "new_branch_push_target": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/PushTarget"
             },
             {
               "type": "null"

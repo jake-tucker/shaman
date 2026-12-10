@@ -597,6 +597,25 @@ async fn a_branch_merged_from_the_commit_it_stands_at_has_shipped() {
     assert!(status.shipped_by_merged_pr);
     assert_eq!(status.ahead_of_default_count, 0);
     assert!(status.has_upstream);
+    // Where each push goes is said, a new branch's where nothing says
+    // otherwise.
+    let to = |target: &Option<shaman::protocol::PushTarget>| {
+        let target = target.as_ref().expect("it goes somewhere");
+        (
+            target.remote.clone(),
+            target.branch.clone(),
+            target.repository.clone(),
+        )
+    };
+    let named = |text: &str| Some(text.to_owned());
+    assert_eq!(
+        to(&status.push_target),
+        ("upstream".to_owned(), named("fix"), named("acme/widget"))
+    );
+    assert_eq!(
+        to(&status.new_branch_push_target),
+        ("origin".to_owned(), None, named("me/widget"))
+    );
 
     // A commit past what was merged has not shipped.
     std::fs::write(main.join("more.txt"), "more\n").unwrap();

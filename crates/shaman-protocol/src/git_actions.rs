@@ -143,7 +143,8 @@ pub enum GitActionErrorKind {
     DetachedHead,
     /// A pull request was asked for of the very branch it would merge into.
     OnBaseBranch,
-    /// The Worktree was moved by something else while the action ran.
+    /// The Worktree was moved by something else while the action ran, or stands
+    /// elsewhere than whoever asked for it expected.
     WorktreeMoved,
     /// A Git hook refused, as its output says.
     HookFailed,
@@ -247,6 +248,14 @@ pub struct StackedGitActionRequest {
     pub pr_title: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub pr_body: Option<String>,
+    /// The branch checked out, and the commit it stood at, as whoever asks was
+    /// shown them: an action asked of any other is refused as
+    /// [`GitActionErrorKind::WorktreeMoved`] before anything is done. Neither
+    /// is looked at where absent (added at protocol 151).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub expected_branch: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub expected_head: Option<String>,
 }
 
 /// What `POST /v1/git/stacked-actions` answers: the action now under way, to
