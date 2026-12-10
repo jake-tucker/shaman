@@ -134,17 +134,20 @@ pub(super) async fn shutdown_registered_instance(
         Err(error) => return Err(error),
     }
 
+    // Windows takes some two seconds to say that nothing listens on a port any more, so whether the server still answers
+    // is asked beside looking whether it has let go of the Channel. One that has is gone whatever its port says, and
+    // waiting on that would leave the Channel with no server for long enough that a Keeper starts one of its own.
+    let answers = || async {
+        let probe_deadline =
+            (tokio::time::Instant::now() + policy.health_check_timeout).min(deadline);
+        !matches!(
+            tokio::time::timeout_at(probe_deadline, inspect_health(&registration.descriptor)).await,
+            Ok(Err(HealthInspectionError::Unreachable(_))) | Err(_)
+        )
+    };
     let mut target_unreachable = false;
+    let mut probing = Box::pin(answers());
     loop {
-        if !target_unreachable {
-            let probe_deadline =
-                (tokio::time::Instant::now() + policy.health_check_timeout).min(deadline);
-            target_unreachable = matches!(
-                tokio::time::timeout_at(probe_deadline, inspect_health(&registration.descriptor))
-                    .await,
-                Ok(Err(HealthInspectionError::Unreachable(_))) | Err(_)
-            );
-        }
         let (registration_released, registration_missing) =
             match read_descriptor(&config.descriptor_path()) {
                 Ok(current) => (current.instance_id != instance_id, false),
@@ -171,7 +174,19 @@ pub(super) async fn shutdown_registered_instance(
                 policy.timeout_message
             )
         }
-        tokio::time::sleep_until((now + Duration::from_millis(25)).min(deadline)).await;
+        let look_again = tokio::time::sleep_until((now + Duration::from_millis(25)).min(deadline));
+        tokio::pin!(look_again);
+        if !target_unreachable {
+            tokio::select! {
+                biased;
+                answered = &mut probing => {
+                    target_unreachable = !answered;
+                    probing = Box::pin(answers());
+                }
+                () = &mut look_again => continue,
+            }
+        }
+        look_again.await;
     }
 }
 
