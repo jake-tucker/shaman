@@ -7,6 +7,8 @@
 //! `src/updater/access.rs`, so no binary that could follow a release carries a way to redirect it; so is a macOS
 //! release build naming no `SHAMAN_APPLE_TEAM_ID`, which would install updates whose code signature it never checked.
 //! The target triple a build is for is passed on too, naming the archive of a release it installs.
+//!
+//! Gives the Windows executable the main-thread stack it has on macOS and Linux, too.
 
 #[path = "build/seal.rs"]
 mod seal;
@@ -35,4 +37,21 @@ fn main() {
         println!("cargo::rustc-cfg=shaman_updater_test_override");
     }
     println!("cargo::rustc-env=SHAMAN_TARGET_TRIPLE={target}");
+    reserve_main_stack();
+}
+
+/// Reserves the executable 8 MiB of main-thread stack on Windows, as macOS and Linux give it.
+///
+/// `#[tokio::main]` runs the whole of a Server's startup, and the TUI, on the main thread, which Windows gives 1 MiB
+/// unless the executable asks for more: less than a debug build needs, so it overflowed before it was ready.
+fn reserve_main_stack() {
+    // The target's, not the host's: a build script runs on the host.
+    if std::env::var("CARGO_CFG_TARGET_OS").as_deref() != Ok("windows") {
+        return;
+    }
+    let reserve = match std::env::var("CARGO_CFG_TARGET_ENV").as_deref() {
+        Ok("msvc") => "/STACK:8388608",
+        _ => "-Wl,--stack,8388608",
+    };
+    println!("cargo::rustc-link-arg-bins={reserve}");
 }
