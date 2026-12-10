@@ -1847,8 +1847,22 @@ impl OnboardedStore {
     }
 }
 
+/// What every route is answered with. Each request is handed one of its own,
+/// so it is only a way to the one thing all of them share, however much that
+/// comes to hold.
 #[derive(Clone)]
-struct AppState {
+struct AppState(Arc<ServerParts>);
+
+impl std::ops::Deref for AppState {
+    type Target = ServerParts;
+
+    fn deref(&self) -> &ServerParts {
+        &self.0
+    }
+}
+
+/// The parts of a running Server its routes reach.
+struct ServerParts {
     channel: Arc<str>,
     preparations: crate::source_control::PreparationStore,
     orphan_checks: reclaim::OrphanChecks,
@@ -2029,8 +2043,20 @@ pub fn spawn_with_registry_and_timings(
 }
 
 /// Starts a Server hosting what `registry` hosts, beside the ACP Providers
-/// found installed on `machine`, where it is given one to look at.
-async fn start(
+/// found installed on `machine`, where it is given one to look at. All it
+/// holds on its way is on the heap, whoever awaits it, as every part of a
+/// Server added to it makes it larger.
+fn start(
+    config: ServerConfig,
+    registry: ProviderRegistry,
+    timings: ServerTimings,
+    source_control: Arc<dyn crate::source_control::SourceControl>,
+    machine: Option<crate::provider::detection::Machine>,
+) -> impl ServerLaunch {
+    crate::program::on_the_heap(|| started(config, registry, timings, source_control, machine))
+}
+
+async fn started(
     config: ServerConfig,
     registry: ProviderRegistry,
     timings: ServerTimings,
@@ -2734,7 +2760,7 @@ async fn start(
         crate::forge::BranchStatuses::new(timings.clock.clone(), timings.branch_statuses),
     );
     pull_requests.follow_checkout_moves();
-    let state = AppState {
+    let state = AppState(Arc::new(ServerParts {
         channel: Arc::<str>::from(config.channel()),
         preparations,
         orphan_checks,
@@ -2777,7 +2803,7 @@ async fn start(
         issues,
         saved_views,
         pull_requests,
-    };
+    }));
     let outlines_served = state.outlines_served.clone();
     tokio::spawn(brokered::forget_gone_peers(
         state.clone(),

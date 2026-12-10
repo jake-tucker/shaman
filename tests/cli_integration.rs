@@ -2394,7 +2394,9 @@ const TERMINAL_MODE_CHANGED: &str = "__SHAMAN_TERMINAL_MODE_CHANGED__";
 #[ignore = "re-executed inside a pseudo-terminal by the attached TUI tests"]
 fn attached_tui_terminal_mode_probe() {
     let before = read_terminal_mode();
-    let status = Command::new(env!("CARGO_BIN_EXE_shaman"))
+    let mut tui = Command::new(env!("CARGO_BIN_EXE_shaman"));
+    give_a_small_stack(&mut tui);
+    let status = tui
         .status()
         .expect("run the TUI inside the pseudo-terminal");
     let after = read_terminal_mode();
@@ -3036,6 +3038,57 @@ async fn run_server_cli(
         command,
     )
     .await
+}
+
+/// Has `command` run with half the stack Windows gives a main thread, the
+/// least of any platform Shaman ships for, so a program that came to lean on
+/// its main thread's is found out where that is eight times as large. Windows
+/// fixes it as the executable is linked, and so is its own test of it.
+fn give_a_small_stack(command: &mut std::process::Command) {
+    #[cfg(unix)]
+    {
+        use std::os::unix::process::CommandExt as _;
+        // SAFETY: `setrlimit` is async-signal-safe, and is all that is called.
+        unsafe {
+            command.pre_exec(|| {
+                let small = libc::rlimit {
+                    rlim_cur: 512 * 1024,
+                    rlim_max: 512 * 1024,
+                };
+                match libc::setrlimit(libc::RLIMIT_STACK, &raw const small) {
+                    0 => Ok(()),
+                    _ => Err(std::io::Error::last_os_error()),
+                }
+            });
+        }
+    }
+    #[cfg(not(unix))]
+    let _ = command;
+}
+
+/// The command and the Server it launches, which is launched with the same
+/// limit, both run on a thread whose stack Shaman chose.
+#[tokio::test]
+async fn neither_a_command_nor_its_server_needs_more_stack_than_a_main_thread_has() {
+    let servers = DetachedServers::new();
+    let channel = "small-stack-test";
+    for (command, says) in [
+        ("start", "Shaman server ready"),
+        ("status", "ready"),
+        ("stop", "Shaman server stopped"),
+    ] {
+        let mut process = server_cli(&servers, channel, command);
+        give_a_small_stack(process.as_std_mut());
+        let output = settle_server_cli(process, servers.state_dir(), channel, command).await;
+        assert!(
+            output.status.success(),
+            "server {command} failed, {}: {}",
+            output.status,
+            String::from_utf8_lossy(&output.stderr)
+        );
+        let said = String::from_utf8_lossy(&output.stdout);
+        assert!(said.contains(says), "server {command}: {said}");
+    }
 }
 
 #[tokio::test]
