@@ -515,6 +515,25 @@ pub struct SshAliasesSheet {
     pub failure: Option<String>,
 }
 
+/// Why SSH aliases handed over to be saved were not.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub enum AliasesRefused {
+    /// One entry is no alias.
+    Entry(AliasRefusal),
+    /// None may be saved now, whatever the entries: the host is gone, or
+    /// another change to it is under way.
+    Unsaved(String),
+}
+
+impl AliasesRefused {
+    pub fn reason(&self) -> &str {
+        match self {
+            Self::Entry(refusal) => &refusal.reason,
+            Self::Unsaved(why) => why,
+        }
+    }
+}
+
 /// An entry the SSH aliases list refuses, and why.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct AliasRefusal {
@@ -1292,6 +1311,11 @@ impl IntegrationsSettings {
             TokenFocus::Remove if !sheet.remove_armed => sheet.remove_armed = true,
             TokenFocus::Remove => {
                 sheet.remove_armed = false;
+                if let Err(why) = self.free(&sheet.host) {
+                    sheet.failure = Some(why);
+                    self.sheet = Some(IntegrationsSheet::Token(sheet));
+                    return;
+                }
                 sheet.removing = true;
                 sheet.failure = None;
                 self.busy
@@ -1304,6 +1328,11 @@ impl IntegrationsSettings {
             TokenFocus::Input => match sheet.check {
                 TokenCheck::Checking { .. } => {}
                 TokenCheck::Valid { .. } => {
+                    if let Err(why) = self.free(&sheet.host) {
+                        sheet.failure = Some(why);
+                        self.sheet = Some(IntegrationsSheet::Token(sheet));
+                        return;
+                    }
                     sheet.saving = true;
                     sheet.failure = None;
                     self.busy.insert(sheet.host.clone(), HostBusy::Saving);
@@ -1368,24 +1397,41 @@ impl IntegrationsSettings {
         self.sheet = Some(IntegrationsSheet::PreferredUser(sheet));
     }
 
-    /// The configuration a change to `host` is made from — the latest the
-    /// Server answered — or why none may be made now: the host is gone, or
-    /// another change to it is not yet answered, and a change made from
-    /// the configuration before that one would undo it.
-    fn config_to_put(&self, host: &str) -> Result<ForgeHostConfig, String> {
+    /// Why nothing more may be asked of `host` now, where nothing may: one
+    /// change to a host is under way at a time, so no answer can be taken
+    /// for another's.
+    fn free(&self, host: &str) -> Result<(), String> {
         if self.busy.contains_key(host) {
             return Err(format!(
                 "Another change to {host} isn't finished yet — try again once it is"
             ));
         }
+        Ok(())
+    }
+
+    /// Takes `host` off what is under way, where `done` is what was: the
+    /// answer to one change never settles another.
+    fn settle(&mut self, host: &str, done: HostBusy) {
+        if self.busy.get(host) == Some(&done) {
+            self.busy.remove(host);
+        }
+    }
+
+    /// The configuration a change to `host` is made from — the latest the
+    /// Server answered — or why none may be made now: the host is gone, or
+    /// another change to it is not yet answered, and a change made from
+    /// the configuration before that one would undo it.
+    fn config_to_put(&self, host: &str) -> Result<ForgeHostConfig, String> {
+        self.free(host)?;
         self.read_host(host)
             .map(|diagnostics| diagnostics.config.clone())
             .ok_or_else(|| format!("{host} is no longer listed, so this can't be saved"))
     }
 
     /// Saves `entries` as the SSH aliases of the host the subview edits,
-    /// a blank entry being none, or says which entry is no alias.
-    pub fn save_ssh_aliases(&mut self, entries: &[String]) -> Result<(), AliasRefusal> {
+    /// a blank entry being none, or says why not: which entry is no alias,
+    /// or why none may be saved now.
+    pub fn save_ssh_aliases(&mut self, entries: &[String]) -> Result<(), AliasesRefused> {
         let Some(IntegrationsSheet::SshAliases(sheet)) = &self.sheet else {
             return Ok(());
         };
@@ -1419,26 +1465,22 @@ impl IntegrationsSettings {
         if sheet.saving {
             return Ok(());
         }
+        // Whatever was said of the last save is no longer so.
         sheet.failure = None;
         if let Some(refusal) = refused {
             sheet.refusal = Some(refusal.clone());
-            return Err(refusal);
+            return Err(AliasesRefused::Entry(refusal));
         }
         sheet.refusal = None;
-        match config {
-            Ok(config) => {
-                sheet.saving = true;
-                self.put_host(
-                    &host,
-                    ForgeHostConfig {
-                        ssh_aliases: aliases,
-                        ..config
-                    },
-                );
-            }
-            // Said in the subview, which [`SshAliasesSheet::failure`] holds.
-            Err(why) => sheet.failure = Some(why),
-        }
+        let config = config.map_err(AliasesRefused::Unsaved)?;
+        sheet.saving = true;
+        self.put_host(
+            &host,
+            ForgeHostConfig {
+                ssh_aliases: aliases,
+                ..config
+            },
+        );
         Ok(())
     }
 
@@ -1536,7 +1578,13 @@ impl IntegrationsSettings {
         act: HostAct,
         result: Result<Box<ForgeHostDiagnostics>, ForgeFailure>,
     ) {
-        self.busy.remove(&host);
+        self.settle(
+            &host,
+            match act {
+                HostAct::Recheck => HostBusy::Rechecking,
+                HostAct::Put | HostAct::SaveToken => HostBusy::Saving,
+            },
+        );
         let now = self.now();
         let own_sheet = self.sheet_awaits(&host, act);
         match result {
@@ -1612,7 +1660,13 @@ impl IntegrationsSettings {
     }
 
     fn take_removal(&mut self, host: String, removal: Removal, result: Result<(), ForgeFailure>) {
-        self.busy.remove(&host);
+        self.settle(
+            &host,
+            match removal {
+                Removal::Host => HostBusy::RemovingHost,
+                Removal::Token => HostBusy::RemovingToken,
+            },
+        );
         let own_sheet = removal == Removal::Token
             && matches!(
                 &self.sheet,

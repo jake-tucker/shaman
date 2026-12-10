@@ -964,9 +964,11 @@ fn ssh_aliases_are_judged_entry_by_entry_and_saved_whole() {
             .map(|entry| (*entry).to_owned())
             .collect::<Vec<_>>()
     };
-    let refused = settings
-        .save_ssh_aliases(&entries(&["corp", "git@corp", ""]))
-        .unwrap_err();
+    let Err(AliasesRefused::Entry(refused)) =
+        settings.save_ssh_aliases(&entries(&["corp", "git@corp", ""]))
+    else {
+        panic!("the entry is refused");
+    };
     assert_eq!(refused.index, 1);
     assert!(
         refused.reason.contains("isn't an SSH alias"),
@@ -974,9 +976,10 @@ fn ssh_aliases_are_judged_entry_by_entry_and_saved_whole() {
         refused.reason
     );
     assert!(settings.take_asks().is_empty());
-    let refused = settings
-        .save_ssh_aliases(&entries(&["corp:22"]))
-        .unwrap_err();
+    let Err(AliasesRefused::Entry(refused)) = settings.save_ssh_aliases(&entries(&["corp:22"]))
+    else {
+        panic!("the entry is refused");
+    };
     assert_eq!(refused.index, 0);
 
     settings
@@ -1266,7 +1269,10 @@ fn a_host_gone_before_its_edit_is_saved_leaves_nothing_saving() {
     settings.take_answer(ForgeAnswer::Administration(Ok(Box::new(administration(
         vec![host("github.com")],
     )))));
-    assert_eq!(settings.save_ssh_aliases(&["corp".to_owned()]), Ok(()));
+    assert!(matches!(
+        settings.save_ssh_aliases(&["corp".to_owned()]),
+        Err(AliasesRefused::Unsaved(_))
+    ));
     assert!(settings.take_asks().is_empty());
     match settings.sheet() {
         Some(IntegrationsSheet::SshAliases(sheet)) => assert!(!sheet.saving),
@@ -1448,13 +1454,16 @@ fn a_change_waits_on_one_to_the_same_host_and_is_made_from_its_answer() {
     settings.activate_item();
     settings.recheck("ghe.example.com");
     settings.take_asks();
-    assert_eq!(settings.save_ssh_aliases(&["corp".to_owned()]), Ok(()));
+    assert_eq!(
+        settings.save_ssh_aliases(&["corp".to_owned()]),
+        Err(AliasesRefused::Unsaved(
+            "Another change to ghe.example.com isn't finished yet — try again once it is"
+                .to_owned()
+        ))
+    );
     assert!(settings.take_asks().is_empty());
     match settings.sheet() {
-        Some(IntegrationsSheet::SshAliases(sheet)) => {
-            assert!(!sheet.saving);
-            assert!(sheet.failure.is_some());
-        }
+        Some(IntegrationsSheet::SshAliases(sheet)) => assert!(!sheet.saving),
         other => panic!("{other:?}"),
     }
 }
@@ -1551,12 +1560,110 @@ fn aliases_for_a_host_gone_say_so_rather_than_nothing() {
     settings.take_answer(ForgeAnswer::Administration(Ok(Box::new(administration(
         vec![host("github.com")],
     )))));
-    assert_eq!(settings.save_ssh_aliases(&["corp".to_owned()]), Ok(()));
-    match settings.sheet() {
-        Some(IntegrationsSheet::SshAliases(sheet)) => assert_eq!(
-            sheet.failure.as_deref(),
-            Some("ghe.example.com is no longer listed, so this can't be saved")
+    assert_eq!(
+        settings.save_ssh_aliases(&["corp".to_owned()]),
+        Err(AliasesRefused::Unsaved(
+            "ghe.example.com is no longer listed, so this can't be saved".to_owned()
+        ))
+    );
+}
+
+#[test]
+fn a_token_act_waits_on_another_change_to_its_host_and_settles_only_its_own() {
+    let mut settings = read(vec![
+        host("github.com"),
+        saved(
+            signed_in("ghe.example.com", "corp", ForgeAuthSource::Settings),
+            ForgeStorageTier::Keychain,
         ),
+    ]);
+    // A toggle is under way when the saved token is asked to go.
+    settings.toggle_enabled("ghe.example.com");
+    let toggled = settings.take_asks().remove(0);
+    focus_host(&mut settings, "ghe.example.com");
+    settings.focus_item(HostItem::Token);
+    settings.activate_item();
+    settings.sheet_focus_next();
+    settings.submit();
+    settings.submit();
+    assert!(settings.take_asks().is_empty(), "the removal waits");
+    assert_eq!(
+        token_sheet(&settings).failure.as_deref(),
+        Some("Another change to ghe.example.com isn't finished yet — try again once it is")
+    );
+    assert!(!token_sheet(&settings).removing);
+
+    // Nor does a token checked as valid save while the toggle is out.
+    settings.sheet_focus_next();
+    settings.insert("ghp_new");
+    settings.submit();
+    let check = settings.take_asks().remove(0);
+    settings.take_answer(check_answer(
+        &check,
+        Ok(ForgeTokenCheck {
+            login: "corp".to_owned(),
+        }),
+    ));
+    settings.submit();
+    assert!(settings.take_asks().is_empty(), "the save waits");
+    assert!(!token_sheet(&settings).saving);
+
+    // An answer to some other act on the host never settles the toggle:
+    // a stray removal answer leaves it under way, so no change is made
+    // from the configuration before it.
+    settings.take_answer(removed_answer(
+        &ForgeAsk::RemoveToken {
+            host: "ghe.example.com".to_owned(),
+        },
+        Ok(()),
+    ));
+    settings.take_asks();
+    assert_eq!(
+        reading(&settings, "ghe.example.com").busy,
+        Some(HostBusy::Saving),
+        "the toggle is still under way"
+    );
+    settings.toggle_enabled("ghe.example.com");
+    assert!(settings.take_asks().is_empty());
+
+    let mut off = saved(
+        signed_in("ghe.example.com", "corp", ForgeAuthSource::Settings),
+        ForgeStorageTier::Keychain,
+    );
+    off.configured = true;
+    off.discovered = false;
+    off.status.enabled = false;
+    off.config.enabled = false;
+    settings.take_answer(answered_host(toggled, off));
+    assert_eq!(reading(&settings, "ghe.example.com").busy, None);
+    settings.submit();
+    assert!(matches!(
+        settings.take_asks().as_slice(),
+        [ForgeAsk::SaveToken { host, .. }] if host == "ghe.example.com"
+    ));
+}
+
+#[test]
+fn a_refused_alias_save_clears_what_the_last_one_said() {
+    let mut settings = read(vec![host("github.com"), custom("ghe.example.com")]);
+    focus_host(&mut settings, "ghe.example.com");
+    settings.focus_item(HostItem::SshAliases);
+    settings.activate_item();
+    settings.save_ssh_aliases(&["corp".to_owned()]).unwrap();
+    let asked = settings.take_asks().remove(0);
+    settings.take_answer(host_answer(
+        &asked,
+        Err(ForgeFailure::new(None, "the settings could not be written")),
+    ));
+    settings.recheck("ghe.example.com");
+    assert!(settings.save_ssh_aliases(&["corp".to_owned()]).is_err());
+    match settings.sheet() {
+        Some(IntegrationsSheet::SshAliases(sheet)) => {
+            assert_eq!(
+                sheet.failure, None,
+                "the last save's failure is not this one's"
+            )
+        }
         other => panic!("{other:?}"),
     }
 }
