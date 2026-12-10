@@ -452,7 +452,7 @@ mod tests {
             let store = crate::secret_store::platform_secret_store(namespace);
             let throwaway = Throwaway::new(namespace);
             let item = throwaway.item;
-            let label = format!("Shaman {namespace} (smoke test, {})", item);
+            let label = format!("Shaman {namespace} (smoke test, {item})");
 
             store.put(&item, &label, b"first").unwrap();
             assert_eq!(store.get(&item).unwrap(), Stored::found(b"first"));
