@@ -47,7 +47,6 @@ pub(crate) const LISTED_ORDER: &[SemanticCommandId] = &[
     SemanticCommandId::ComposerPasteExpand,
     // App
     SemanticCommandId::SettingsOpen,
-    SemanticCommandId::SettingsIntegrationsOpen,
     SemanticCommandId::UpdateOpen,
     SemanticCommandId::UpdateCheck,
     SemanticCommandId::WslOpen,
@@ -3542,12 +3541,9 @@ pub(crate) const SEMANTIC_COMMANDS: &[SemanticCommandDescriptor] = &[
         reach: SemanticReach::Client,
         description: "Manage GitHub hosts and sign-ins on this machine",
         only: None,
-        listed: Some(
-            ListedCommand::in_group(CommandGroup::App)
-                .opens_picker()
-                .search_aliases(&["github", "token", "gh", "sign in"]),
-        ),
-        // `/settings` reaches it already, a tab over.
+        // What guidance's `Open Integrations settings` invokes; the reader
+        // reaches the tab itself through Settings, so it is listed nowhere.
+        listed: None,
         slash: None,
         terminal: None,
         window: None,
