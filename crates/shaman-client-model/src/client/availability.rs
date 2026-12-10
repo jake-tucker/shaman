@@ -351,6 +351,7 @@ impl ClientModel {
             | SemanticCommandId::AsideToggle
             | SemanticCommandId::SidebarScopeChoose
             | SemanticCommandId::MetricsShow
+            | SemanticCommandId::IssuesToggle
             | SemanticCommandId::TranscriptFocus
             | SemanticCommandId::SettingsOpen
             | SemanticCommandId::SettingsIntegrationsOpen

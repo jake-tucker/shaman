@@ -10,7 +10,8 @@ use shaman_protocol::{
 use super::*;
 use crate::{
     entrance::{ClientEvent, ClientTransition, ReaderAct},
-    fixtures::{act, apply, intent, model, on_branch, root, studio, write},
+    fixtures::{act, apply, intent, model, on_branch, root, studio, submit, write},
+    issues::StartFromIssue,
 };
 
 /// A Repository's main Worktree at `root`, standing on `branch`, its Server resolving `directory` in it.
@@ -332,4 +333,185 @@ fn taking_a_created_session_clears_a_spent_worktree_intent() {
         crate::submission::CreationTaken::Detached
     ));
     assert!(detached.landing().new_worktree().is_none());
+}
+
+/// The start of a Session from issue `12` of `acme/widgets`, titled `title`.
+fn start_from_issue(title: &str) -> StartFromIssue {
+    StartFromIssue {
+        origin: Outlook::Local,
+        link: IssueLinkRequest {
+            issue: shaman_protocol::IssueRef {
+                tracker: shaman_protocol::IssueTrackerKind::GitHub,
+                host: "github.com".to_owned(),
+                site: String::new(),
+                scope: "acme/widgets".to_owned(),
+                key: "12".to_owned(),
+                connection_id: None,
+            },
+            display_key: Some("#12".to_owned()),
+            title: Some(title.to_owned()),
+            url: None,
+        },
+        workspace: None,
+    }
+}
+
+/// A model whose Landing begins Sessions on `codex`.
+fn with_an_agent() -> ClientModel {
+    let mut model = model();
+    choose_an_agent(&mut model);
+    model
+}
+
+fn choose_an_agent(model: &mut ClientModel) {
+    act(
+        model,
+        ReaderAct::ChooseAgentSelection(shaman_protocol::AgentSelection {
+            provider: shaman_protocol::ProviderId::new("codex"),
+            model: shaman_protocol::ModelId::new("gpt"),
+            options: Vec::new(),
+        }),
+    );
+}
+
+/// `name`'s Repository beside the fixtures' own.
+fn another_repository(name: &str) -> ResolvedWorkspace {
+    let path = root().join(name);
+    in_a_repository(&path, &path, "main")
+}
+
+#[test]
+fn a_session_from_an_issue_begins_in_a_new_worktree_of_the_repository_chosen() {
+    let mut model = with_an_agent();
+    let start = start_from_issue("The menu wobbles");
+    model.begin_from_issue(&start);
+    assert!(
+        model.landing().new_worktree().is_none(),
+        "the landing stands in no repository yet"
+    );
+    model.adopt_landing(another_repository("widgets"));
+    assert_eq!(
+        model
+            .landing()
+            .new_worktree()
+            .map(|intent| intent.source.path.clone()),
+        Some(root().join("widgets"))
+    );
+    // One picked after another is where it begins instead.
+    model.adopt_landing(another_repository("gears"));
+    assert_eq!(
+        model
+            .landing()
+            .new_worktree()
+            .map(|intent| intent.source.path.clone()),
+        Some(root().join("gears"))
+    );
+    // A directory no worktree can be made of has it begin there.
+    model.adopt_landing(ResolvedWorkspace::directory(root().join("notes")));
+    assert!(model.landing().new_worktree().is_none());
+    assert_eq!(model.landing().issues(), [start.link]);
+}
+
+#[test]
+fn the_reader_chooses_where_an_issues_session_begins_over_the_new_worktree() {
+    let mut model = with_an_agent();
+    model.adopt_landing(in_a_repository(root(), root(), "main"));
+    model.begin_from_issue(&start_from_issue("The menu wobbles"));
+    assert!(
+        model.landing().new_worktree().is_some(),
+        "the landing already stands in a repository"
+    );
+    // Another Worktree of the same Repository, chosen outright.
+    let existing = root().join("worktrees").join("existing");
+    model.adopt_landing(in_a_repository(root(), &existing, "existing"));
+    assert!(model.landing().new_worktree().is_none());
+    assert_eq!(model.landing().execution_directory(), Some(&*existing));
+
+    model.begin_from_issue(&start_from_issue("The menu wobbles"));
+    model.landing_mut().take_new_worktree();
+    act(&mut model, ReaderAct::LeaveWorktreeIntent);
+    assert!(
+        model.landing().new_worktree().is_none(),
+        "taken off, it is not put back"
+    );
+    assert_eq!(model.landing().issues().len(), 1);
+}
+
+#[test]
+fn a_worktree_for_an_issue_waits_for_an_agent_to_make_it_for() {
+    let mut model = model();
+    model.adopt_landing(in_a_repository(root(), root(), "main"));
+    model.begin_from_issue(&start_from_issue("The menu wobbles"));
+    assert!(model.landing().new_worktree().is_none());
+    choose_an_agent(&mut model);
+    assert!(model.landing().new_worktree().is_some());
+}
+
+#[test]
+fn an_issue_begins_a_session_with_nothing_written_and_is_linked_to_it() {
+    let mut model = with_an_agent();
+    let start = start_from_issue("The menu\u{1b}[31m wobbles");
+    model.begin_from_issue(&start);
+    let ClientTransition::CreateSession { request, .. } =
+        submit(&mut model, PromptDelivery::Steer).transition
+    else {
+        panic!("a session is asked for")
+    };
+    assert_eq!(request.prompt.text, "Work on #12: The menu[31m wobbles");
+    assert_eq!(request.linked_issues, std::slice::from_ref(&start.link));
+    // Refused, it is asked for again with the same issue, even taken off the
+    // landing meanwhile.
+    let attempt = model.current_creation_attempt().unwrap();
+    apply(
+        &mut model,
+        ClientEvent::SessionCreationFailed {
+            attempt,
+            prompt_id: request.prompt.id,
+            code: None,
+            error: "no".to_owned(),
+        },
+    );
+    model.landing_mut().detach_issues();
+    let ClientTransition::CreateSession { request, .. } =
+        submit(&mut model, PromptDelivery::Steer).transition
+    else {
+        panic!("a session is asked for again")
+    };
+    assert_eq!(request.prompt.text, "Work on #12: The menu[31m wobbles");
+    assert_eq!(request.linked_issues, [start.link]);
+}
+
+#[test]
+fn words_written_stand_over_the_issues_own_and_a_worktree_is_named_from_both() {
+    let mut model = with_an_agent();
+    model.adopt_landing(in_a_repository(root(), root(), "main"));
+    let start = start_from_issue("The menu wobbles");
+    model.begin_from_issue(&start);
+    write(&mut model, "Only the top one");
+    let landing = model.landing_place(None);
+    let ClientTransition::PrepareCheckout { request, .. } = act(
+        &mut model,
+        ReaderAct::Submit {
+            delivery: PromptDelivery::Steer,
+            landing,
+        },
+    )
+    .transition
+    else {
+        panic!("a worktree is prepared first")
+    };
+    assert_eq!(request.prompt.text, "Only the top one");
+    assert_eq!(request.prompt.linked_issues, [start.link]);
+}
+
+#[test]
+fn a_landing_with_its_issue_taken_off_still_wants_words() {
+    let mut model = with_an_agent();
+    model.begin_from_issue(&start_from_issue("The menu wobbles"));
+    model.landing_mut().detach_issues();
+    assert!(matches!(
+        submit(&mut model, PromptDelivery::Steer).transition,
+        ClientTransition::Continue
+    ));
+    assert!(model.provisional().is_none());
 }

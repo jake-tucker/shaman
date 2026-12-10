@@ -26,8 +26,9 @@ use std::{
 
 use shaman_protocol::{
     ApprovalPosture, CreateSessionRequest, ExecutionDirectory, ExecutionDirectoryStatus,
-    InitialPrompt, Outlook, PreparationId, PrepareCheckoutRequest, Prompt, PromptDelivery,
-    PromptId, PromptStatus, PromptWithdrawal, SessionId, SessionReference, SessionSnapshot,
+    InitialPrompt, IssueLinkRequest, Outlook, PreparationId, PrepareCheckoutRequest, Prompt,
+    PromptDelivery, PromptId, PromptStatus, PromptWithdrawal, SessionId, SessionReference,
+    SessionSnapshot,
 };
 
 use crate::draft::DraftKey;
@@ -124,6 +125,9 @@ pub struct ProvisionalSession {
     /// if any, so the Provisional Session's reading names it and every retry
     /// sends the same posture.
     approval_posture: Option<ApprovalPosture>,
+    /// The issues the Session is begun from, which it is linked to as it is
+    /// created.
+    linked_issues: Vec<IssueLinkRequest>,
     state: ClaimState,
     phase: ProvisionalSessionPhase,
     /// Whether the Client has already automatically retried this beginning once
@@ -196,6 +200,11 @@ impl ProvisionalSession {
     /// or `None` when the Session begins following its Provider's Setting.
     pub fn approval_posture(&self) -> Option<ApprovalPosture> {
         self.approval_posture.clone()
+    }
+
+    /// The issues the Session is begun from.
+    pub fn linked_issues(&self) -> &[IssueLinkRequest] {
+        &self.linked_issues
     }
 
     /// Where the claim is.
@@ -816,6 +825,7 @@ impl Submissions {
         prompt: InitialPrompt,
         preparing: bool,
         approval_posture: Option<ApprovalPosture>,
+        linked_issues: Vec<IssueLinkRequest>,
     ) {
         self.pending_remote_retry = None;
         self.provisional = Some(ProvisionalSession {
@@ -823,6 +833,7 @@ impl Submissions {
             prompt,
             prepared: None,
             approval_posture,
+            linked_issues,
             phase: if preparing {
                 ProvisionalSessionPhase::PreparingWorktree
             } else {

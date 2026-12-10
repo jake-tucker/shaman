@@ -340,7 +340,7 @@ impl ClientModel {
         // submission and therefore cannot dispatch Session creation.
         if confirming && let Some(claim) = self.withdraw_preparing_claim() {
             self.keys.close();
-            return Interrupted::Withdrew(claim);
+            return Interrupted::Withdrew(Box::new(claim));
         }
         // A claim has no Session to interrupt yet. The intent is recorded and
         // travels with the Session's arrival, so the reader's second Escape

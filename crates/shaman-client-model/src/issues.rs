@@ -209,6 +209,25 @@ enum Pending {
     View,
 }
 
+impl Pending {
+    /// The Server asked.
+    fn origin(&self) -> Option<&Outlook> {
+        match self {
+            Self::Scopes(origin)
+            | Self::Workspaces(origin)
+            | Self::Sessions(origin)
+            | Self::Listing(origin)
+            | Self::MoreListing(origin)
+            | Self::Url(origin)
+            | Self::Linked(_, origin) => Some(origin),
+            Self::Detail(at) | Self::OlderComments(at) | Self::Change(at, _) => Some(&at.origin),
+            Self::Templates(target) | Self::Create(target) => Some(&target.origin),
+            Self::Link(_, session) => Some(&session.origin),
+            Self::Candidates | Self::Views | Self::View => None,
+        }
+    }
+}
+
 /// The Issues browser.
 #[derive(Clone, Debug, Default)]
 pub struct IssuesBrowser {
@@ -274,8 +293,8 @@ impl IssuesBrowser {
     }
 
     /// The Remotes this machine is paired with are `remotes`: one no longer
-    /// among them takes what was read of it along, and one newly among them
-    /// is read.
+    /// among them takes what was read of it along, with whatever sheet was
+    /// open on it, and one newly among them is read.
     pub fn set_remotes(&mut self, remotes: impl IntoIterator<Item = String>) {
         let remotes = remotes
             .into_iter()
@@ -294,6 +313,23 @@ impl IssuesBrowser {
         self.changing.retain(|at, _| kept(&at.origin));
         self.changed.retain(|at, _| kept(&at.origin));
         self.linking.retain(|session, _| kept(&session.origin));
+        // What one no longer paired answers is of nothing held any longer.
+        self.pending
+            .retain(|_, pending| pending.origin().is_none_or(kept));
+        if let Some(gone) = self
+            .sheet
+            .as_ref()
+            .and_then(IssuesSheet::origin)
+            .filter(|origin| !kept(origin))
+            .and_then(Outlook::remote_name)
+            .map(str::to_owned)
+        {
+            self.sheet = None;
+            self.say(
+                format!("{gone} is no longer paired with this machine"),
+                StatusRole::Warning,
+            );
+        }
         if self.selected.as_ref().is_some_and(|at| !kept(&at.origin)) {
             self.selected = None;
         }
@@ -432,6 +468,11 @@ impl IssuesBrowser {
 
     pub fn notice(&self) -> Option<&IssuesNotice> {
         self.notice.as_ref()
+    }
+
+    /// Says aloud why an act the Client was asked for could not be done.
+    pub fn refuse(&mut self, why: impl Into<String>) {
+        self.say(why, StatusRole::Warning);
     }
 
     /// Takes the last notice away, as the reader's next act does.

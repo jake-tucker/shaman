@@ -203,6 +203,7 @@ pub struct ClientModel {
     pub(crate) wsl: crate::wsl::WslFlow,
     /// Settings → Integrations, and the standing of Remotes' Forge Hosts.
     pub(crate) integrations: crate::integrations::IntegrationsSettings,
+    pub(crate) issues: crate::issues::IssuesBrowser,
     /// Which top-level Sessions call a reader who is not looking, with the
     /// model's whole-Server Session listing(s).
     notifications: Notifications,
@@ -318,6 +319,7 @@ impl ClientModel {
             update: crate::update::UpdateStanding::default(),
             wsl: crate::wsl::WslFlow::default(),
             integrations: crate::integrations::IntegrationsSettings::default(),
+            issues: crate::issues::IssuesBrowser::default(),
             notifications: Notifications::new(current_workspace),
             announcements: OpenSessionAnnouncements::default(),
             local_onboarded: None,
@@ -1314,6 +1316,57 @@ impl ClientModel {
 
     pub fn integrations_mut(&mut self) -> &mut crate::integrations::IntegrationsSettings {
         &mut self.integrations
+    }
+
+    /// The Issues browser.
+    pub fn issues(&self) -> &crate::issues::IssuesBrowser {
+        &self.issues
+    }
+
+    /// The Issues browser, to act on it and take its answers.
+    pub fn issues_mut(&mut self) -> &mut crate::issues::IssuesBrowser {
+        &mut self.issues
+    }
+
+    /// Opens the Issues browser, reading the Remotes paired as they now are.
+    pub fn arrive_at_issues(&mut self) {
+        let remotes = self.paired_remotes();
+        self.issues.arrive(remotes);
+    }
+
+    /// Has the Issues browser read the Remotes now paired, and no other.
+    pub fn reconcile_issues(&mut self) {
+        let remotes = self.paired_remotes();
+        self.issues.set_remotes(remotes);
+    }
+
+    /// Has the Issues browser read which Sessions link an issue again where
+    /// one of `origin`'s was linked to one or let go of one, or is gone.
+    pub(crate) fn take_issue_links(&mut self, origin: &Outlook, event: &ManagedEvent) {
+        if matches!(
+            event,
+            ManagedEvent::SessionLinkedIssuesChanged(_) | ManagedEvent::SessionDeleted(_)
+        ) {
+            self.issues.links_changed(origin);
+        }
+    }
+
+    fn paired_remotes(&self) -> Vec<String> {
+        self.remotes
+            .listed()
+            .iter()
+            .map(|remote| remote.name.clone())
+            .collect()
+    }
+
+    /// Takes the start of a Session from an issue onto the Landing: the issue
+    /// is attached to it, and a new Worktree is what it begins in wherever it
+    /// comes to stand, until the reader says otherwise. Where it stands is
+    /// the Client's to settle: in the Workspace the issue names, or one the
+    /// reader picks.
+    pub fn begin_from_issue(&mut self, start: &crate::issues::StartFromIssue) {
+        self.landing.attach_issue(start.link.clone());
+        self.intend_worktree_for_issue();
     }
 
     /// Takes what one of this Client's asks of the updater came to, raising

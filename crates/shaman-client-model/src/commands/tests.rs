@@ -7,7 +7,7 @@ use crate::chord::Platform;
 /// answered to them (plus `QueuedPromptsOpen`, promoted from a bare leader
 /// binding): the command, whether its key follows the Leader, the key, and how
 /// a reader is told it.
-const TERMINAL_BINDINGS: [(SemanticCommandId, bool, Chord, &str); 21] = [
+const TERMINAL_BINDINGS: [(SemanticCommandId, bool, Chord, &str); 22] = [
     (
         SemanticCommandId::ApprovalPostureCycle,
         false,
@@ -133,6 +133,12 @@ const TERMINAL_BINDINGS: [(SemanticCommandId, bool, Chord, &str); 21] = [
         true,
         Chord::plain('q'),
         "Ctrl+X Q",
+    ),
+    (
+        SemanticCommandId::IssuesToggle,
+        true,
+        Chord::plain('i'),
+        "Ctrl+X I",
     ),
 ];
 
@@ -499,12 +505,13 @@ fn every_listed_command_declares_its_group_and_matches_the_specs_table_order() {
             CommandGroup::Agent,
         ),
         (SemanticCommandId::ApprovalPostureCycle, CommandGroup::Agent),
-        // View (8)
+        // View (9)
         (SemanticCommandId::CommandPaletteOpen, CommandGroup::View),
         (SemanticCommandId::SidebarToggle, CommandGroup::View),
         (SemanticCommandId::AsideToggle, CommandGroup::View),
         (SemanticCommandId::SidebarScopeChoose, CommandGroup::View),
         (SemanticCommandId::MetricsShow, CommandGroup::View),
+        (SemanticCommandId::IssuesToggle, CommandGroup::View),
         (SemanticCommandId::TranscriptFocus, CommandGroup::View),
         (SemanticCommandId::TranscriptFoldsToggle, CommandGroup::View),
         (
@@ -601,6 +608,7 @@ fn client_only_commands_declare_their_client() {
         SemanticCommandId::ServeOpen,
         SemanticCommandId::RelayOpen,
         SemanticCommandId::ThemeList,
+        SemanticCommandId::IssuesToggle,
     ]
     .into_iter()
     .collect();

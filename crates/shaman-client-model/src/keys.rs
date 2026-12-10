@@ -209,7 +209,7 @@ pub(crate) enum Interrupted {
     Nothing,
     /// The claim was still preparing its Worktree and is given up, its Prompt
     /// back in the Landing's draft.
-    Withdrew(crate::submission::ProvisionalSession),
+    Withdrew(Box<crate::submission::ProvisionalSession>),
     /// Interrupt `session`.
     Session(SessionReference),
 }

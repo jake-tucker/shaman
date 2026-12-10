@@ -784,6 +784,8 @@ impl ClientModel {
         self.note_remotes_no_longer_followed();
         let is_created = matches!(event, ClientEvent::SessionCreated { .. });
         let mut applied = self.apply_event(event)?;
+        // An Agent chosen is what a Worktree wanted for an issue waits on.
+        self.intend_worktree_for_issue();
         self.note_remotes_no_longer_followed();
         let newly_created = is_created && !applied.detached;
         applied.announcements = self.observe_announcements(newly_created);
@@ -955,6 +957,7 @@ impl ClientModel {
                 }
                 self.take_checkouts_and_paths(&Outlook::Local, &event);
                 self.take_workspace_news(&Outlook::Local, &event);
+                self.take_issue_links(&Outlook::Local, &event);
                 let news = self.take_lifecycle_event(&event, moment);
                 self.settle_composer_mode(moment);
                 self.reconcile_interventions();
@@ -967,6 +970,7 @@ impl ClientModel {
             } => {
                 self.take_checkouts_and_paths(&origin, &event);
                 self.take_workspace_news(&origin, &event);
+                self.take_issue_links(&origin, &event);
                 let news = self.take_catalog_event(&origin, &event, moment);
                 self.settle_composer_mode(moment);
                 self.reconcile_interventions();
@@ -1259,7 +1263,7 @@ impl ClientModel {
             }
             ReaderAct::ConfirmInterrupt(moment) => match self.confirm_interrupt(moment) {
                 Interrupted::Nothing => Applied::default(),
-                Interrupted::Withdrew(claim) => Applied::releasing(Some(claim)),
+                Interrupted::Withdrew(claim) => Applied::releasing(Some(*claim)),
                 Interrupted::Session(session) => {
                     Applied::asking(ClientTransition::InterruptSession { session })
                 }

@@ -341,9 +341,15 @@ impl IssuesBrowser {
     /// Unlinks the Session focus stands on in the inspector, saying so where
     /// it cannot now.
     pub fn unlink_inspected(&mut self) {
-        if let super::InspectorItem::Session(session) = self.inspected()
-            && let Err(why) = self.unlink(&session)
-        {
+        if let super::InspectorItem::Session(session) = self.inspected() {
+            self.unlink_saying(&session);
+        }
+    }
+
+    /// Takes the selected issue's link from `session`, saying so where it
+    /// cannot now.
+    pub fn unlink_saying(&mut self, session: &SessionReference) {
+        if let Err(why) = self.unlink(session) {
             self.say(why, StatusRole::Warning);
         }
     }

@@ -23,23 +23,15 @@ fn the_slash_list_ranks_as_it_always_has() {
     assert_eq!(
         offered(""),
         [
-            "aside", "browse", "compact", "context", "exit", "models", "new", "options", "connect",
-            "pair"
+            "aside", "browse", "compact", "context", "exit", "issues", "models", "new", "options",
+            "connect"
         ]
     );
     assert_eq!(
         offered("s"),
         [
-            "serve",
-            "settle",
-            "sidebar",
-            "sessions",
-            "settings",
-            "sidekick",
-            "context",
-            "metrics",
-            "update",
-            "workspace"
+            "serve", "settle", "sidebar", "sessions", "settings", "sidekick", "issues", "context",
+            "metrics", "update"
         ]
     );
     assert_eq!(
@@ -66,10 +58,10 @@ fn the_slash_list_ranks_as_it_always_has() {
             "browse",
             "connect",
             "questions",
+            "issues",
             "onboarding",
             "update",
-            "posture",
-            "new"
+            "posture"
         ]
     );
     assert_eq!(offered("x"), ["exit", "context", "worktree", "compact"]);
