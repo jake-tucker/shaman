@@ -31,8 +31,9 @@
 //! which `shaman-client-runtime` carries out and answers with a
 //! [`ForgeAnswer`], fed back through [`IntegrationsSettings::take_answer`].
 //! Whatever presents a countdown tells the model the time through
-//! [`IntegrationsSettings::tick`] while [`IntegrationsSettings::counts_down`]
-//! says one is running.
+//! [`IntegrationsSettings::tick`] before drawing, and draws again at
+//! [`IntegrationsSettings::countdown_changes_at`], the next moment what it
+//! shows reads differently.
 
 use std::collections::{BTreeMap, HashMap};
 
@@ -584,6 +585,13 @@ pub struct IntegrationsSettings {
     remotes: HashMap<Outlook, RemoteForgeStatus>,
     /// How many token checks have been asked, which numbers the next.
     checks: u64,
+    /// What each host was answered as — or that it was removed — since the
+    /// read under way began, which that read, begun before, says nothing
+    /// newer of.
+    answered_since_read: BTreeMap<String, Option<ForgeHostDiagnostics>>,
+    /// Whether something changed since the read under way began that its
+    /// answer cannot be patched for, so it is read again once answered.
+    reread: bool,
     /// When the model was last told the time, which failures and
     /// countdowns are worded at.
     now: u64,
@@ -608,38 +616,53 @@ impl IntegrationsSettings {
         self.armed = None;
     }
 
-    /// Reads every host again, unless a read is under way.
+    /// Reads every host again: at once, or, where a read is under way and
+    /// may have begun before what prompted this one, once it is answered.
     pub fn read(&mut self) {
-        if !self.reading {
-            self.reading = true;
-            self.asks.push(ForgeAsk::Administration);
+        if self.reading {
+            self.reread = true;
+            return;
         }
+        self.reading = true;
+        self.answered_since_read.clear();
+        self.asks.push(ForgeAsk::Administration);
     }
 
     /// Tells the model the time, which failures and countdowns are worded
-    /// at: a Client drives it while [`Self::counts_down`] holds.
+    /// at: a Client tells it before drawing, and wakes to draw again at
+    /// [`Self::countdown_changes_at`].
     pub fn tick(&mut self, now: SessionTimestamp) {
         self.now = now.0;
     }
 
-    /// Whether anything shown counts down to a moment yet to come — a host
-    /// paused for its rate limit — so a Client keeps telling the model the
-    /// time.
-    pub fn counts_down(&self) -> bool {
-        let now = self.now;
-        self.administration
-            .iter()
-            .flat_map(|read| &read.hosts)
-            .any(|host| {
-                let retry_at = match host.problem {
-                    Some(ForgeErrorKind::RateLimited { retry_at, .. }) => retry_at,
-                    _ => None,
-                };
-                [host.status.rate_limited_until, retry_at]
-                    .into_iter()
-                    .flatten()
-                    .any(|until| until.0 > now)
-            })
+    /// The next moment the countdown shown with the focused host — its rate
+    /// limit running down — reads differently, where one is shown: the only
+    /// moment a Client need draw the tab again of its own accord. Nothing is
+    /// shown of the host while a subview stands in its place.
+    pub fn countdown_changes_at(&self) -> Option<SessionTimestamp> {
+        if self.sheet.is_some() {
+            return None;
+        }
+        let IntegrationsRow::Host(host) = self.selection() else {
+            return None;
+        };
+        let Some(ForgeErrorKind::RateLimited {
+            retry_at: Some(retry_at),
+            ..
+        }) = self.read_host(&host)?.problem
+        else {
+            return None;
+        };
+        let remaining = retry_at.0.checked_sub(self.now).filter(|left| *left > 0)?;
+        // As `countdown` words it: whole seconds rounded up, then whole
+        // minutes past the first.
+        let seconds = remaining.div_ceil(1_000);
+        let left_when_changed = match seconds {
+            61.. => (seconds.div_ceil(60) - 1) * 60,
+            60 => 59,
+            _ => seconds - 1,
+        };
+        Some(SessionTimestamp(retry_at.0 - left_when_changed * 1_000))
     }
 
     fn now(&self) -> SessionTimestamp {
@@ -857,6 +880,9 @@ impl IntegrationsSettings {
         }
         self.focus_row(row);
         self.in_host = false;
+        // Pointing at the host list, even at the row a removal was asked
+        // of, takes the keys off that removal.
+        self.armed = None;
         true
     }
 
@@ -1307,6 +1333,7 @@ impl IntegrationsSettings {
                 Some(host) => {
                     sheet.adding = Some(host.clone());
                     sheet.failure = None;
+                    self.busy.insert(host.clone(), HostBusy::Saving);
                     self.asks.push(ForgeAsk::PutHost {
                         host,
                         config: ForgeHostConfig::default(),
@@ -1319,20 +1346,41 @@ impl IntegrationsSettings {
     }
 
     fn submit_preferred_user(&mut self, mut sheet: PreferredUserSheet) {
-        if !sheet.saving
-            && let Some(diagnostics) = self.read_host(&sheet.host)
-        {
+        if !sheet.saving {
             let user = sheet.draft.trim();
-            let config = ForgeHostConfig {
-                preferred_user: (!user.is_empty()).then(|| user.to_owned()),
-                ..diagnostics.config.clone()
-            };
-            sheet.saving = true;
-            sheet.failure = None;
-            let host = sheet.host.clone();
-            self.put_host(&host, config);
+            let user = (!user.is_empty()).then(|| user.to_owned());
+            match self.config_to_put(&sheet.host) {
+                Ok(config) => {
+                    sheet.saving = true;
+                    sheet.failure = None;
+                    let host = sheet.host.clone();
+                    self.put_host(
+                        &host,
+                        ForgeHostConfig {
+                            preferred_user: user,
+                            ..config
+                        },
+                    );
+                }
+                Err(why) => sheet.failure = Some(why),
+            }
         }
         self.sheet = Some(IntegrationsSheet::PreferredUser(sheet));
+    }
+
+    /// The configuration a change to `host` is made from — the latest the
+    /// Server answered — or why none may be made now: the host is gone, or
+    /// another change to it is not yet answered, and a change made from
+    /// the configuration before that one would undo it.
+    fn config_to_put(&self, host: &str) -> Result<ForgeHostConfig, String> {
+        if self.busy.contains_key(host) {
+            return Err(format!(
+                "Another change to {host} isn't finished yet — try again once it is"
+            ));
+        }
+        self.read_host(host)
+            .map(|diagnostics| diagnostics.config.clone())
+            .ok_or_else(|| format!("{host} is no longer listed, so this can't be saved"))
     }
 
     /// Saves `entries` as the SSH aliases of the host the subview edits,
@@ -1364,24 +1412,33 @@ impl IntegrationsSettings {
                 }
             }
         }
-        let config = self.read_host(&host).map(|diagnostics| ForgeHostConfig {
-            ssh_aliases: aliases,
-            ..diagnostics.config.clone()
-        });
+        let config = self.config_to_put(&host);
         let Some(IntegrationsSheet::SshAliases(sheet)) = &mut self.sheet else {
             return Ok(());
         };
+        if sheet.saving {
+            return Ok(());
+        }
         sheet.failure = None;
         if let Some(refusal) = refused {
             sheet.refusal = Some(refusal.clone());
             return Err(refusal);
         }
         sheet.refusal = None;
-        let Some(config) = config else {
-            return Ok(());
-        };
-        sheet.saving = true;
-        self.put_host(&host, config);
+        match config {
+            Ok(config) => {
+                sheet.saving = true;
+                self.put_host(
+                    &host,
+                    ForgeHostConfig {
+                        ssh_aliases: aliases,
+                        ..config
+                    },
+                );
+            }
+            // Said in the subview, which [`SshAliasesSheet::failure`] holds.
+            Err(why) => sheet.failure = Some(why),
+        }
         Ok(())
     }
 
@@ -1391,11 +1448,22 @@ impl IntegrationsSettings {
             ForgeAnswer::Administration(result) => {
                 self.reading = false;
                 match result {
-                    Ok(administration) => {
+                    Ok(mut administration) => {
+                        // A host answered since this read began is as that
+                        // answer says, not as the read found it before.
+                        for (host, answered) in std::mem::take(&mut self.answered_since_read) {
+                            administration
+                                .hosts
+                                .retain(|diagnostics| diagnostics.status.host != host);
+                            administration.hosts.extend(answered);
+                        }
                         self.administration = Some(*administration);
                         self.read_failure = None;
                     }
                     Err(failure) => self.read_failure = Some(failure),
+                }
+                if std::mem::take(&mut self.reread) {
+                    self.read();
                 }
             }
             ForgeAnswer::Host { host, act, result } => self.take_host(host, act, result),
@@ -1474,6 +1542,10 @@ impl IntegrationsSettings {
         match result {
             Ok(diagnostics) => {
                 let login = diagnostics.status.viewer_login.clone();
+                if self.reading {
+                    self.answered_since_read
+                        .insert(host.clone(), Some(*diagnostics.clone()));
+                }
                 self.store(*diagnostics);
                 match (&self.sheet, own_sheet) {
                     (Some(IntegrationsSheet::AddHost(_)), true) => {
@@ -1567,6 +1639,9 @@ impl IntegrationsSettings {
                             administration
                                 .hosts
                                 .retain(|diagnostics| diagnostics.status.host != host);
+                        }
+                        if self.reading {
+                            self.answered_since_read.insert(host.clone(), None);
                         }
                         self.notice = Some(IntegrationsNotice {
                             text: format!("Removed {host}"),

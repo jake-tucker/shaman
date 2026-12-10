@@ -905,8 +905,9 @@ fn the_preferred_user_is_edited_in_a_subview_and_cleared_by_emptying_it() {
     }
     settings.insert("  hubot ");
     settings.submit();
+    let asked = settings.take_asks();
     assert_eq!(
-        settings.take_asks(),
+        asked,
         [ForgeAsk::PutHost {
             host: "github.com".to_owned(),
             config: ForgeHostConfig {
@@ -916,10 +917,14 @@ fn the_preferred_user_is_edited_in_a_subview_and_cleared_by_emptying_it() {
             },
         }]
     );
-    settings.close_sheet();
+    let mut hubot = host("github.com");
+    hubot.config.preferred_user = Some("hubot".to_owned());
+    hubot.config.ssh_aliases = vec!["gh-work".to_owned()];
+    settings.take_answer(answered_host(asked[0].clone(), hubot));
+    assert_eq!(settings.sheet(), None, "a saved edit closes its subview");
 
     settings.activate_item();
-    for _ in 0.."octocat".len() {
+    for _ in 0.."hubot".len() {
         settings.delete_backward();
     }
     settings.submit();
@@ -1292,21 +1297,74 @@ fn a_rate_limit_counts_down_as_the_model_is_told_the_time() {
         retry_at: Some(SessionTimestamp(start + 4 * 60_000)),
         secondary: false,
     });
-    let mut settings = read(vec![limited]);
+    let mut settings = read(vec![limited, host("acme.ghe.com")]);
     settings.tick(SessionTimestamp(start));
-    assert!(settings.counts_down());
     assert_eq!(
         reading(&settings, "github.com").problem.as_deref(),
         Some("GitHub rate limit reached — resuming in 4m")
+    );
+    // It next reads differently once a whole minute has gone.
+    assert_eq!(
+        settings.countdown_changes_at(),
+        Some(SessionTimestamp(start + 60_000))
     );
     settings.tick(SessionTimestamp(start + 3 * 60_000));
     assert_eq!(
         reading(&settings, "github.com").problem.as_deref(),
         Some("GitHub rate limit reached — resuming in 1m")
     );
+    // With a minute left, at the second it reads "59s", then each second.
+    assert_eq!(
+        settings.countdown_changes_at(),
+        Some(SessionTimestamp(start + 3 * 60_000 + 1_000))
+    );
+    settings.tick(SessionTimestamp(start + 3 * 60_000 + 1_500));
+    assert_eq!(
+        settings.countdown_changes_at(),
+        Some(SessionTimestamp(start + 3 * 60_000 + 2_000))
+    );
     settings.tick(SessionTimestamp(start + 5 * 60_000));
-    assert!(!settings.counts_down(), "nothing is left to count down");
-    assert!(!read(vec![host("github.com")]).counts_down());
+    assert_eq!(settings.countdown_changes_at(), None, "nothing is left");
+
+    // Only the focused host's countdown is shown, and not behind a subview.
+    settings.tick(SessionTimestamp(start));
+    settings.select(IntegrationsRow::Host("acme.ghe.com".to_owned()));
+    assert_eq!(settings.countdown_changes_at(), None);
+    settings.select(IntegrationsRow::Host("github.com".to_owned()));
+    settings.open_selected();
+    settings.focus_item(HostItem::Token);
+    settings.activate_item();
+    assert_eq!(settings.countdown_changes_at(), None);
+}
+
+#[test]
+fn a_countdown_changes_when_its_words_do() {
+    let mut limited = signed_in("github.com", "octocat", ForgeAuthSource::GhCli);
+    let retry_at = 10_000_000;
+    limited.problem = Some(ForgeErrorKind::RateLimited {
+        retry_at: Some(SessionTimestamp(retry_at)),
+        secondary: true,
+    });
+    let mut settings = read(vec![limited]);
+    for left in [
+        65 * 60_000,
+        4 * 60_000 + 1,
+        60_001,
+        60_000,
+        59_500,
+        1_000,
+        1,
+    ] {
+        let now = retry_at - left;
+        settings.tick(SessionTimestamp(now));
+        let before = reading(&settings, "github.com").problem;
+        let changes_at = settings.countdown_changes_at().expect("a countdown").0;
+        assert!(changes_at > now, "{left}");
+        settings.tick(SessionTimestamp(changes_at - 1));
+        assert_eq!(reading(&settings, "github.com").problem, before, "{left}");
+        settings.tick(SessionTimestamp(changes_at));
+        assert_ne!(reading(&settings, "github.com").problem, before, "{left}");
+    }
 }
 
 #[test]
@@ -1326,4 +1384,179 @@ fn no_answer_carries_a_token() {
     );
     assert!(!format!("{answer:?}").contains("ghp_never_echoed"));
     assert!(!format!("{asked:?}").contains("ghp_never_echoed"));
+}
+
+#[test]
+fn a_change_waits_on_one_to_the_same_host_and_is_made_from_its_answer() {
+    let mut diagnostics = custom("ghe.example.com");
+    diagnostics.config.ssh_aliases = vec!["corp".to_owned()];
+    let mut settings = read(vec![host("github.com"), diagnostics.clone()]);
+    focus_host(&mut settings, "ghe.example.com");
+    settings.focus_item(HostItem::PreferredUser);
+    settings.activate_item();
+    // Turned off from the list while the subview stands, which is not
+    // answered yet.
+    settings.toggle_enabled("ghe.example.com");
+    let toggled = settings.take_asks().remove(0);
+
+    settings.insert("corp-me");
+    settings.submit();
+    assert!(
+        settings.take_asks().is_empty(),
+        "a save made from the configuration before the toggle would undo it"
+    );
+    let sheet = |settings: &IntegrationsSettings| match settings.sheet() {
+        Some(IntegrationsSheet::PreferredUser(sheet)) => sheet.clone(),
+        other => panic!("{other:?}"),
+    };
+    assert!(!sheet(&settings).saving);
+    assert_eq!(
+        sheet(&settings).failure.as_deref(),
+        Some("Another change to ghe.example.com isn't finished yet — try again once it is")
+    );
+
+    // The toggle's answer is not the subview's: it stays open.
+    let mut off = diagnostics.clone();
+    off.status.enabled = false;
+    off.config.enabled = false;
+    settings.take_answer(answered_host(toggled, off));
+    assert!(matches!(
+        settings.sheet(),
+        Some(IntegrationsSheet::PreferredUser(_))
+    ));
+    settings.submit();
+    assert_eq!(
+        settings.take_asks(),
+        [ForgeAsk::PutHost {
+            host: "ghe.example.com".to_owned(),
+            config: ForgeHostConfig {
+                enabled: false,
+                preferred_user: Some("corp-me".to_owned()),
+                ssh_aliases: vec!["corp".to_owned()],
+            },
+        }],
+        "made from what the toggle left"
+    );
+    // And a toggle waits on the save in turn.
+    settings.toggle_enabled("ghe.example.com");
+    assert!(settings.take_asks().is_empty());
+
+    // SSH aliases are held to the same.
+    let mut settings = read(vec![host("github.com"), diagnostics]);
+    focus_host(&mut settings, "ghe.example.com");
+    settings.focus_item(HostItem::SshAliases);
+    settings.activate_item();
+    settings.recheck("ghe.example.com");
+    settings.take_asks();
+    assert_eq!(settings.save_ssh_aliases(&["corp".to_owned()]), Ok(()));
+    assert!(settings.take_asks().is_empty());
+    match settings.sheet() {
+        Some(IntegrationsSheet::SshAliases(sheet)) => {
+            assert!(!sheet.saving);
+            assert!(sheet.failure.is_some());
+        }
+        other => panic!("{other:?}"),
+    }
+}
+
+#[test]
+fn a_read_begun_before_a_change_was_answered_keeps_the_change() {
+    let mut settings = read(vec![host("github.com"), custom("ghe.example.com")]);
+    settings.toggle_enabled("ghe.example.com");
+    let toggled = settings.take_asks().remove(0);
+    // A read begins before the toggle is answered: what it finds of the
+    // host is from before it.
+    settings.arrive();
+    assert_eq!(settings.take_asks(), [ForgeAsk::Administration]);
+    let mut off = custom("ghe.example.com");
+    off.status.enabled = false;
+    off.config.enabled = false;
+    settings.take_answer(answered_host(toggled, off));
+    settings.take_answer(ForgeAnswer::Administration(Ok(Box::new(administration(
+        vec![host("github.com"), custom("ghe.example.com")],
+    )))));
+    assert_eq!(
+        reading(&settings, "ghe.example.com").standing,
+        HostStanding::Off,
+        "the older read does not put the toggle back"
+    );
+    settings.toggle_enabled("ghe.example.com");
+    assert!(matches!(
+        settings.take_asks().as_slice(),
+        [ForgeAsk::PutHost { config, .. }] if config.enabled
+    ));
+
+    // A host removed while a read is under way stays removed, and a token
+    // removed meanwhile is read again once that read is answered.
+    let mut settings = read(vec![
+        saved(
+            signed_in("github.com", "octocat", ForgeAuthSource::Settings),
+            ForgeStorageTier::Keychain,
+        ),
+        custom("ghe.example.com"),
+    ]);
+    settings.arrive();
+    settings.take_asks();
+    settings.take_answer(removed_answer(
+        &ForgeAsk::RemoveHost {
+            host: "ghe.example.com".to_owned(),
+        },
+        Ok(()),
+    ));
+    settings.take_answer(removed_answer(
+        &ForgeAsk::RemoveToken {
+            host: "github.com".to_owned(),
+        },
+        Ok(()),
+    ));
+    assert!(settings.take_asks().is_empty(), "one read at a time");
+    settings.take_answer(ForgeAnswer::Administration(Ok(Box::new(administration(
+        vec![
+            saved(
+                signed_in("github.com", "octocat", ForgeAuthSource::Settings),
+                ForgeStorageTier::Keychain,
+            ),
+            custom("ghe.example.com"),
+        ],
+    )))));
+    assert!(
+        !names(&settings).contains(&"ghe.example.com".to_owned()),
+        "{:?}",
+        names(&settings)
+    );
+    assert_eq!(
+        settings.take_asks(),
+        [ForgeAsk::Administration],
+        "read again for what the read before could not know"
+    );
+}
+
+#[test]
+fn pointing_at_the_host_list_takes_back_a_removal_asked() {
+    let mut settings = read(vec![host("github.com"), custom("ghe.example.com")]);
+    focus_host(&mut settings, "ghe.example.com");
+    settings.focus_item(HostItem::RemoveHost);
+    settings.activate_item();
+    assert!(settings.removal_confirmation("ghe.example.com").is_some());
+    assert!(settings.select(IntegrationsRow::Host("ghe.example.com".to_owned())));
+    assert_eq!(settings.removal_confirmation("ghe.example.com"), None);
+}
+
+#[test]
+fn aliases_for_a_host_gone_say_so_rather_than_nothing() {
+    let mut settings = read(vec![host("github.com"), custom("ghe.example.com")]);
+    focus_host(&mut settings, "ghe.example.com");
+    settings.focus_item(HostItem::SshAliases);
+    settings.activate_item();
+    settings.take_answer(ForgeAnswer::Administration(Ok(Box::new(administration(
+        vec![host("github.com")],
+    )))));
+    assert_eq!(settings.save_ssh_aliases(&["corp".to_owned()]), Ok(()));
+    match settings.sheet() {
+        Some(IntegrationsSheet::SshAliases(sheet)) => assert_eq!(
+            sheet.failure.as_deref(),
+            Some("ghe.example.com is no longer listed, so this can't be saved")
+        ),
+        other => panic!("{other:?}"),
+    }
 }
