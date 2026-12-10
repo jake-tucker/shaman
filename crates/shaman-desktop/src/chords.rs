@@ -16,7 +16,6 @@ use shaman_client_model::destination::DestinationPurpose;
 use shaman_client_model::directory_browser::DirectoryBrowserProvenance;
 use shaman_client_model::entrance::{ClientEvent, ReaderAct, SemanticSessionCommand};
 use shaman_client_model::keys::KeySurface;
-use shaman_protocol::GitStackedAction;
 
 use crate::composer::{bare, keys_of};
 use crate::platform::Platform;
@@ -436,16 +435,7 @@ impl Window {
             | SemanticCommandId::GitPullRequest
             | SemanticCommandId::GitCommitPush
             | SemanticCommandId::GitCommitPushPullRequest => {
-                self.open_git_actions(match id {
-                    SemanticCommandId::GitCommit => Some(GitStackedAction::Commit),
-                    SemanticCommandId::GitPush => Some(GitStackedAction::Push),
-                    SemanticCommandId::GitPullRequest => Some(GitStackedAction::CreatePr),
-                    SemanticCommandId::GitCommitPush => Some(GitStackedAction::CommitPush),
-                    SemanticCommandId::GitCommitPushPullRequest => {
-                        Some(GitStackedAction::CommitPushPr)
-                    }
-                    _ => None,
-                });
+                self.toggle_git_actions(shaman_client_model::pull_request_work::action_of(id), tx);
                 true
             }
             SemanticCommandId::PullRequestCheckout => {

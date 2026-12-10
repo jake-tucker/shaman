@@ -6,21 +6,21 @@
 //! all says so in its place, and offers nothing to press. What an act came to is said in room the foot always keeps,
 //! so saying it never pushes the plan out of sight.
 
-use std::hash::{Hash, Hasher};
+use std::borrow::Cow;
 use std::rc::Rc;
 
-use rune::{El, IntersectionSpec, ScrollSpec, col, el, icon, row, text};
+use rune::{El, GrowthSpec, IntersectionSpec, ScrollSpec, col, el, icon, row, text};
 use rune_kit::{Button, ButtonVariant, Checkbox, ControlSize, Kit, Spinner, TextArea, TextInput};
 use shaman_client_model::pull_request_work::{
-    ACTIONS, ActionPlan, ActionRun, ActionsReading, CopyStanding, FilesReading, GIT_ACTIONS,
-    NextTry, OutputKind, PhaseStanding, RunStanding, WRITING, WRITTEN_AS_IT_RUNS, WorkField,
-    WorkSheet, WorktreeAt, action_label, phase_label,
+    ACTIONS, ActionRun, ActionsReading, ChangedFile, CopyStanding, FileRow, FilesReading,
+    GIT_ACTIONS, NextTry, OutputKind, PhaseStanding, RunStanding, WRITING, WRITTEN_AS_IT_RUNS,
+    WorkField, WorkSheet, WorktreeAt, action_label, phase_label,
 };
 use shaman_client_model::status::StatusRole;
 use shaman_protocol::{GitActionErrorKind, GitActionPhase, GitStackedAction, WorkingTreeChange};
 
 use super::parts::{self, BRANCH_ICON, MARGIN, Sheet, act, choice, heading};
-use super::{WorkAct, does};
+use super::{DrawnPlan, WorkAct, does};
 use crate::issues::parts as said;
 use crate::theme;
 use crate::window::Window;
@@ -40,6 +40,7 @@ pub(crate) const OPEN_KEY: &str = "git-open-created";
 pub(crate) const DONE_KEY: &str = "git-done";
 pub(crate) const BRANCH_KEY: &str = "git-feature-branch";
 pub(crate) const DRAFT_KEY: &str = "git-draft";
+pub(crate) const BASES_KEY: &str = "git-bases";
 pub(crate) const BASE_KEY: &str = "git-base";
 pub(crate) const ALL_FILES_KEY: &str = "git-files-all";
 pub(crate) const CHOSEN_FILES_KEY: &str = "git-files-chosen";
@@ -66,8 +67,8 @@ const NOTICE_ROOM: f32 = 36.0;
 /// How tall the files, and what the hooks write, grow before they scroll.
 const FILES_HEIGHT: f32 = 150.0;
 const OUTPUT_HEIGHT: f32 = 260.0;
-/// How many files are listed: past that only their number is.
-const FILES_LISTED: usize = 400;
+/// How tall a file's line stands.
+const FILE_LINE: f32 = 20.0;
 
 pub(crate) fn action_key(action: GitStackedAction) -> String {
     format!("git-action-{action:?}")
@@ -86,11 +87,9 @@ pub(crate) const fn again_key(pull_request: bool) -> &'static str {
     }
 }
 
-/// What tells one plan from another, for what is drawn of it.
-pub(crate) fn identity(plan: &ActionPlan) -> u64 {
-    let mut hasher = std::hash::DefaultHasher::new();
-    format!("{plan:?}").hash(&mut hasher);
-    hasher.finish()
+/// The key of what takes `branch` as the one to merge into.
+pub(crate) fn base_key(branch: &str) -> String {
+    format!("git-base-{branch}")
 }
 
 pub(crate) fn view(window: &Window, kit: &Kit, layer: &mut Vec<El>) {
@@ -122,6 +121,8 @@ pub(crate) fn view(window: &Window, kit: &Kit, layer: &mut Vec<El>) {
         body,
         foot,
         on_key: |window, ev, tx| super::sheet_key(window, ev, tx, WorkAct::Close),
+        // One begun stands shorter than what began it, so a second press there may fall outside.
+        shut_outside: !work.run(at).is_some_and(ActionRun::is_under_way),
     }
     .draw(kit, layer);
 }
@@ -138,7 +139,6 @@ fn set_out(window: &Window, reading: &ActionsReading<'_>, kit: &Kit) -> El {
     for action in ACTIONS {
         actions = actions.child(choice(
             action_label(action),
-            "radio",
             action == reading.action,
             action_key(action),
             WorkAct::Action(action),
@@ -155,29 +155,19 @@ fn set_out(window: &Window, reading: &ActionsReading<'_>, kit: &Kit) -> El {
         body = body.child(said::said(*role, words, kit).key("git-standing"));
     }
     if let Some(refusal) = &reading.refusal {
-        let tone = theme::role_tone(kit, StatusRole::Warning);
-        body = body.child(
-            row()
-                .w_full()
-                .min_w(0.0)
-                .px(10.0)
-                .py(8.0)
-                .radius(kit.radius.md)
-                .fill(tone.bg)
-                .border(1.0, tone.border)
-                .child(said::said(StatusRole::Warning, refusal, kit).key(REFUSAL_KEY)),
-        );
+        body = body.child(parts::boxed(StatusRole::Warning, refusal, REFUSAL_KEY, kit));
     }
     let commits = reading.action.commits();
     let opens = reading.action.creates_pull_request();
     if commits || opens {
+        let ticked = theme::checkbox_kit(kit);
         let mut options = row().w_full().min_w(0.0).gap(18.0).flex_wrap().center_y();
         if commits {
             options = options.child(
                 Checkbox::new(reading.makes_branch)
                     .label("Create feature branch")
                     .on_toggle_tx(does(WorkAct::FeatureBranch))
-                    .build(kit)
+                    .build(&ticked)
                     .key(BRANCH_KEY),
             );
         }
@@ -187,12 +177,15 @@ fn set_out(window: &Window, reading: &ActionsReading<'_>, kit: &Kit) -> El {
                     Checkbox::new(reading.draft)
                         .label("Draft pull request")
                         .on_toggle_tx(does(WorkAct::Draft))
-                        .build(kit)
+                        .build(&ticked)
                         .key(DRAFT_KEY),
                 )
                 .child(base(window, reading, kit));
         }
         body = body.child(options);
+        if opens {
+            body = body.children(bases(reading, kit));
+        }
     }
     if let Some(files) = &reading.files {
         body = body.child(files_to_commit(files, kit));
@@ -232,6 +225,48 @@ fn base(window: &Window, reading: &ActionsReading<'_>, kit: &Kit) -> El {
         )
 }
 
+/// The branches known to be there that the one to merge into may be, each taken by a press.
+fn bases(reading: &ActionsReading<'_>, kit: &Kit) -> Option<El> {
+    if reading.base_suggestions.is_empty() {
+        return None;
+    }
+    let mut line = row()
+        .key(BASES_KEY)
+        .role("group")
+        .label("Branches to merge into")
+        .w_full()
+        .min_w(0.0)
+        .gap(6.0)
+        .flex_wrap()
+        .center_y()
+        .child(said::quiet("Merge into", kit));
+    for branch in &reading.base_suggestions {
+        let chip = row()
+            .px(7.0)
+            .py(3.0)
+            .max_w(220.0)
+            .radius(kit.radius.sm)
+            .border(1.0, kit.c.border_base)
+            .child(
+                text(branch.clone())
+                    .font(kit.ty.small)
+                    .color(kit.c.text_base)
+                    .truncate()
+                    .min_w(0.0),
+            );
+        line = line.child(
+            kit.interactive(chip)
+                .key(base_key(branch))
+                .role("button")
+                .label(format!("Merge into {branch}"))
+                .help(branch.clone())
+                .focusable(true)
+                .on_press(does(WorkAct::Base(branch.clone()))),
+        );
+    }
+    Some(line)
+}
+
 const fn change_word(change: WorkingTreeChange) -> (&'static str, &'static str) {
     match change {
         WorkingTreeChange::Added => ("A", "added"),
@@ -266,8 +301,14 @@ fn file_line(change: WorkingTreeChange, path: &str, kit: &Kit) -> [El; 2] {
     ]
 }
 
-/// What files are listed in, scrolled past a few.
-fn file_list(kit: &Kit) -> El {
+/// `count` files, scrolled past a few: each is drawn as it comes into view, so that however many there are every one of
+/// them can be read. `named` says which each is and `line` draws it.
+fn file_list(
+    count: usize,
+    named: impl Fn(usize) -> String + 'static,
+    line: impl Fn(usize) -> El + 'static,
+    kit: &Kit,
+) -> El {
     let c = &kit.c;
     col()
         .key(FILES_KEY)
@@ -278,41 +319,74 @@ fn file_list(kit: &Kit) -> El {
         .max_h(FILES_HEIGHT)
         .px(8.0)
         .py(6.0)
-        .gap(2.0)
         .radius(kit.radius.md)
         .fill(c.bg_base)
         .border(1.0, c.border_muted)
         .scroll(ScrollSpec::default())
+        .child(
+            col()
+                .key("git-files-all")
+                .w_full()
+                .min_w(0.0)
+                .growth(GrowthSpec::default())
+                .virtual_rows(
+                    count,
+                    FILE_LINE,
+                    move |_: &Window, at| Cow::Owned(named(at)),
+                    move |_: &Window, at| line(at),
+                ),
+        )
 }
 
-/// How many of `total` files are only counted.
-fn unlisted(total: usize, kit: &Kit) -> Option<El> {
-    (total > FILES_LISTED).then(|| said::quiet(format!("and {} more", total - FILES_LISTED), kit))
+fn file_row() -> El {
+    row().w_full().min_w(0.0).h(FILE_LINE).gap(8.0).center_y()
 }
 
 /// `files`, every one of them committed.
-fn listed(files: &[(WorkingTreeChange, String)], kit: &Kit) -> El {
-    let mut list = file_list(kit);
-    for (change, path) in files.iter().take(FILES_LISTED) {
-        list = list.child(
-            row()
-                .key(file_key(path))
-                .w_full()
-                .min_w(0.0)
-                .gap(8.0)
-                .py(1.0)
-                .center_y()
-                .children(file_line(*change, path, kit)),
-        );
-    }
-    list.children(unlisted(files.len(), kit))
+fn listed(files: Vec<ChangedFile>, kit: &Kit) -> El {
+    let files = Rc::new(files);
+    let (named, drawn) = (Rc::clone(&files), kit.clone());
+    file_list(
+        files.len(),
+        // By its path as it is, which is all its own: two may be drawn alike.
+        move |at| file_key(&named[at].path),
+        move |at| {
+            let file = &files[at];
+            file_row().children(file_line(file.change, &file.shown(), &drawn))
+        },
+        kit,
+    )
+}
+
+/// `rows`, each committed only where it is chosen.
+fn choosable(rows: Vec<FileRow>, kit: &Kit) -> El {
+    let rows = Rc::new(rows);
+    let (named, drawn) = (Rc::clone(&rows), theme::checkbox_kit(kit));
+    file_list(
+        rows.len(),
+        move |at| format!("{}-line", file_key(&named[at].path)),
+        move |at| {
+            let file = &rows[at];
+            file_row()
+                .child(
+                    Checkbox::new(file.selected)
+                        .label(file.shown.clone())
+                        .hide_label()
+                        .on_toggle_tx(does(WorkAct::File(file.path.clone())))
+                        .build(&drawn)
+                        .key(file_key(&file.path)),
+                )
+                .children(file_line(file.change, &file.shown, &drawn))
+        },
+        kit,
+    )
 }
 
 /// What is to be committed: everything changed, or only the files chosen, each listed either way.
 fn files_to_commit(files: &FilesReading, kit: &Kit) -> El {
     let chosen = files.chosen.as_ref();
     let turn = |words: String, on: bool, key: &'static str| {
-        let chip = choice(words, "radio", on, key, WorkAct::Files, kit);
+        let chip = choice(words, on, key, WorkAct::Files, kit);
         // Pressing the one that stands turns to nothing else.
         if on {
             chip.on_press(|_: &mut Window| {})
@@ -340,29 +414,8 @@ fn files_to_commit(files: &FilesReading, kit: &Kit) -> El {
             CHOSEN_FILES_KEY,
         ));
     let list = match chosen {
-        Some((_, rows)) => {
-            let mut list = file_list(kit);
-            for file in rows.iter().take(FILES_LISTED) {
-                list = list.child(
-                    row()
-                        .w_full()
-                        .min_w(0.0)
-                        .gap(8.0)
-                        .center_y()
-                        .child(
-                            Checkbox::new(file.selected)
-                                .label(file.shown.clone())
-                                .hide_label()
-                                .on_toggle_tx(does(WorkAct::File(file.path.clone())))
-                                .build(kit)
-                                .key(file_key(&file.path)),
-                        )
-                        .children(file_line(file.change, &file.shown, kit)),
-                );
-            }
-            list.children(unlisted(rows.len(), kit))
-        }
-        None => listed(&files.changed, kit),
+        Some((_, rows)) => choosable(rows.clone(), kit),
+        None => listed(files.changed.clone(), kit),
     };
     let mut built = col().w_full().min_w(0.0).gap(6.0).child(head);
     if files.total > 0 {
@@ -528,14 +581,14 @@ fn step_words(step: &str) -> String {
 }
 
 /// Everything `plan` does, a line for each step, telling the window as all of it stands on the screen.
-fn planned(plan: &Rc<ActionPlan>, kit: &Kit) -> El {
+fn planned(held: &DrawnPlan, kit: &Kit) -> El {
     let mut steps = col()
         .role("list")
         .label("What this does")
         .w_full()
         .min_w(0.0)
         .gap(4.0);
-    for (place, step) in plan.steps().iter().enumerate() {
+    for (place, step) in held.plan.steps().iter().enumerate() {
         let words = step_words(step);
         steps = steps.child(
             row()
@@ -563,34 +616,35 @@ fn planned(plan: &Rc<ActionPlan>, kit: &Kit) -> El {
                 ),
         );
     }
-    let seen = Rc::clone(plan);
+    let number = held.number;
     // Keyed by the plan, so each is reported as it comes to stand there whole.
     el().key(PLAN_KEY).w_full().min_w(0.0).child(
-        steps
-            .key(format!("git-plan-{:x}", identity(plan)))
-            .on_intersection(
-                IntersectionSpec::new().thresholds(&[0.0, 0.999]),
-                move |window: &mut Window, seeing, _| {
-                    window.plan_seen(&seen, seeing.intersection_ratio >= 0.999);
-                },
-            ),
+        steps.key(format!("git-plan-{number}")).on_intersection(
+            IntersectionSpec::new().thresholds(&[0.0, 0.999]),
+            move |window: &mut Window, seeing, _| {
+                window.plan_seen(number, seeing.intersection_ratio >= 0.999);
+            },
+        ),
     )
 }
 
-/// Whether the window has room for a foot saying all of `plan`, by what one drawn of it was measured to need: none
+/// Whether the window has room for a foot saying all of the plan numbered `number`, by what one drawn of it was measured to need: none
 /// where none has been drawn at this width yet, which has one drawn to be measured.
-pub(crate) fn has_room(window: &Window, plan: &ActionPlan) -> Option<bool> {
+pub(crate) fn has_room(window: &Window, number: u64) -> Option<bool> {
+    #[cfg(any(test, debug_assertions))]
+    if window.pr.small_preview {
+        return Some(false);
+    }
     let [width, height] = window.viewport;
     let (of, at, needs) = window.pr.foot?;
-    (of == identity(plan) && at == width)
-        .then_some(needs + HEAD + LEAST_BODY + 2.0 * MARGIN <= height)
+    (of == number && at == width).then_some(needs + HEAD + LEAST_BODY + 2.0 * MARGIN <= height)
 }
 
 /// The foot: `plan` whole, the room kept for what an act came to, and `acts`; or, in a window with no room for the
 /// plan, that.
 fn foot(
     window: &Window,
-    plan: Option<&Rc<ActionPlan>>,
+    held: Option<&DrawnPlan>,
     above: Vec<El>,
     acts: impl FnOnce(bool) -> El,
     kit: &Kit,
@@ -603,8 +657,8 @@ fn foot(
         .py(12.0)
         .gap(8.0)
         .border_sides([1.0, 0.0, 0.0, 0.0], kit.c.border_base);
-    let named = plan.map(|plan| identity(plan));
-    if plan.is_some_and(|plan| has_room(window, plan) == Some(false)) {
+    let number = held.map(|held| held.number);
+    if number.is_some_and(|number| has_room(window, number) == Some(false)) {
         return built
             .key("git-foot-small")
             .child(said::said(StatusRole::Warning, TOO_SMALL, kit).key(TOO_SMALL_KEY));
@@ -612,7 +666,7 @@ fn foot(
     let notice = window.model.work().notice();
     let mut built = built
         .children(above)
-        .children(plan.map(|plan| planned(plan, kit)))
+        .children(held.map(|held| planned(held, kit)))
         .child(
             // As tall whatever it says, and scrolled where that is more.
             col()
@@ -628,10 +682,10 @@ fn foot(
                         .child(parts::notice(notice, NOTICE_KEY, kit))
                 })),
         )
-        .child(acts(plan.is_some()));
-    if let Some(named) = named {
+        .child(acts(held.is_some()));
+    if let Some(number) = number {
         built = built.on_layout(move |window: &mut Window, rect| {
-            let measured = Some((named, window.viewport[0], rect[3]));
+            let measured = Some((number, window.viewport[0], rect[3]));
             if window.pr.foot != measured {
                 window.pr.foot = measured;
             }
@@ -641,7 +695,6 @@ fn foot(
 }
 
 fn begin_foot(window: &Window, reading: &ActionsReading<'_>, kit: &Kit) -> El {
-    let plan = window.model.work().action_plan().map(Rc::new);
     let phases = steps(
         reading
             .phases
@@ -651,13 +704,14 @@ fn begin_foot(window: &Window, reading: &ActionsReading<'_>, kit: &Kit) -> El {
     );
     foot(
         window,
-        plan.as_ref(),
+        window.pr.plan.as_deref(),
         Vec::new(),
         |may| {
             row()
                 .w_full()
                 .gap(8.0)
                 .flex_wrap()
+                .justify_end()
                 .center_y()
                 .child(row().grow(1.0).min_w(0.0).child(phases))
                 .child(act(
@@ -827,18 +881,7 @@ fn ran(window: &Window, run: &ActionRun, reading: &ActionsReading<'_>, kit: &Kit
         _ => None,
     };
     if let Some((words, role)) = why {
-        let tone = theme::role_tone(kit, role);
-        body = body.child(
-            row()
-                .w_full()
-                .min_w(0.0)
-                .px(10.0)
-                .py(8.0)
-                .radius(kit.radius.md)
-                .fill(tone.bg)
-                .border(1.0, tone.border)
-                .child(said::said(role, &words, kit).key(ERROR_KEY)),
-        );
+        body = body.child(parts::boxed(role, &words, ERROR_KEY, kit));
         // Its words may be put right before it is tried again, those of what it did already being spent.
         let left = |phase: GitActionPhase| {
             run.phases()
@@ -846,10 +889,10 @@ fn ran(window: &Window, run: &ActionRun, reading: &ActionsReading<'_>, kit: &Kit
                 .any(|step| step.phase == phase && step.standing != PhaseStanding::Done)
         };
         let files = window
-            .model
-            .work()
-            .action_plan()
-            .map(|plan| plan.files())
+            .pr
+            .plan
+            .as_ref()
+            .map(|held| held.plan.files())
             .unwrap_or_default();
         if !files.is_empty() {
             body = body.child(
@@ -858,7 +901,7 @@ fn ran(window: &Window, run: &ActionRun, reading: &ActionsReading<'_>, kit: &Kit
                     .min_w(0.0)
                     .gap(6.0)
                     .child(heading("Files to commit", kit))
-                    .child(listed(&files, kit)),
+                    .child(listed(files, kit)),
             );
         }
         if let Some((_, standing)) = &reading.message
@@ -871,6 +914,7 @@ fn ran(window: &Window, run: &ActionRun, reading: &ActionsReading<'_>, kit: &Kit
         {
             body = body
                 .child(base(window, reading, kit))
+                .children(bases(reading, kit))
                 .child(pull_request(window, standing, None, false, kit));
         }
     }
@@ -879,7 +923,7 @@ fn ran(window: &Window, run: &ActionRun, reading: &ActionsReading<'_>, kit: &Kit
 
 fn run_foot(window: &Window, run: &ActionRun, at: &WorktreeAt, kit: &Kit) -> El {
     let work = window.model.work();
-    let line = || row().w_full().gap(8.0).flex_wrap().center_y();
+    let line = || row().w_full().gap(8.0).flex_wrap().justify_end().center_y();
     let quiet = |words: &'static str| {
         said::quiet(words, kit)
             .wrap_anywhere()
@@ -895,11 +939,12 @@ fn run_foot(window: &Window, run: &ActionRun, at: &WorktreeAt, kit: &Kit) -> El 
                 None,
                 Vec::new(),
                 |_| {
-                    line()
-                        .child(quiet(
-                            "Closing this leaves it running. What it did stays done if you stop it.",
-                        ))
-                        .child(act("Hide", ButtonVariant::Ghost, "git-hide", WorkAct::Close, kit))
+                    // Where what began it, or tried it again, was pressed nothing is, so that a second press there
+                    // stops nothing.
+                    row()
+                        .w_full()
+                        .gap(8.0)
+                        .center_y()
                         .child(
                             Button::new(if stopping { "Stopping…" } else { "Cancel action" })
                                 .variant(ButtonVariant::Danger)
@@ -909,6 +954,10 @@ fn run_foot(window: &Window, run: &ActionRun, at: &WorktreeAt, kit: &Kit) -> El 
                                 .build(kit)
                                 .key(STOP_KEY),
                         )
+                        .child(act("Hide", ButtonVariant::Ghost, "git-hide", WorkAct::Close, kit))
+                        .child(quiet(
+                            "Closing this leaves it running. What it did stays done if you stop it.",
+                        ))
                 },
                 kit,
             )
@@ -939,12 +988,12 @@ fn run_foot(window: &Window, run: &ActionRun, at: &WorktreeAt, kit: &Kit) -> El 
             kit,
         ),
         RunStanding::Failed(_) | RunStanding::Lost(_) => {
-            let plan = work.action_plan().map(Rc::new);
+            let held = window.pr.plan.as_deref();
             let next = work.next_try(at);
-            let refusal = work.retry_refusal(at).filter(|_| plan.is_none());
+            let refusal = work.retry_refusal(at).filter(|_| held.is_none());
             foot(
                 window,
-                plan.as_ref(),
+                held,
                 refusal
                     .map(|refusal| said::said(StatusRole::Warning, &refusal, kit).key(REFUSAL_KEY))
                     .into_iter()

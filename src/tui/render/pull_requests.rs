@@ -14,9 +14,9 @@ use shaman_client_model::{
     client::{GitPill, LinksPill, RowBadge},
     issues::guidance_words,
     pull_request_work::{
-        ACTIONS, ActionPlan, ActionRun, ActionsReading, CHECK_OUT_PULL_REQUEST, CheckoutSheet,
-        ChecksReading, GIT_ACTIONS, LINKS_AND_WATCHES, LinkAct, LinkForm, LinkKey, LinkKind,
-        NOTHING_LINKED, NextTry, OutputKind, OutputLine, PhaseStanding, PullRequestCard,
+        ACTIONS, ActionPlan, ActionRun, ActionsReading, CHECK_OUT_PULL_REQUEST, ChangedFile,
+        CheckoutSheet, ChecksReading, GIT_ACTIONS, LINKS_AND_WATCHES, LinkAct, LinkForm, LinkKey,
+        LinkKind, NOTHING_LINKED, NextTry, OutputKind, OutputLine, PhaseStanding, PullRequestCard,
         PullRequestLook, PullRequestWork, REFERENCE_PLACEHOLDER, RunStanding, SessionLinks,
         WRITING, WRITTEN_AS_IT_RUNS, WorkField, WorkSheet, action_label, action_verb, phase_label,
         until_word,
@@ -472,13 +472,13 @@ fn whole_plan(plan: &ActionPlan, width: usize, theme: &Theme) -> Vec<Row> {
 }
 
 /// Every file `files` names, under how many there are.
-fn file_list(files: &[(WorkingTreeChange, String)], width: usize, theme: &Theme) -> Vec<Row> {
+fn file_list(files: &[ChangedFile], width: usize, theme: &Theme) -> Vec<Row> {
     let mut rows = vec![Row::styled(
         format!("Everything to commit ({})", files.len()),
         bold(theme.text.primary),
     )];
-    rows.extend(files.iter().flat_map(|(change, path)| {
-        let words = format!("  {} {path}", change_letter(*change));
+    rows.extend(files.iter().flat_map(|file| {
+        let words = format!("  {} {}", change_letter(file.change), file.shown());
         wrapped(&words, theme.text.subdued, width, None)
     }));
     rows

@@ -237,8 +237,8 @@ pub struct FileRow {
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct FilesReading {
     pub total: usize,
-    /// Everything changed, each safe to draw, by what was done to it.
-    pub changed: Vec<(WorkingTreeChange, String)>,
+    /// Everything changed, by what was done to it.
+    pub changed: Vec<super::ChangedFile>,
     /// The files to choose among, and how many are chosen, where not all are
     /// committed.
     pub chosen: Option<(usize, Vec<FileRow>)>,
@@ -759,16 +759,13 @@ impl PullRequestWork {
             .unwrap_or(0);
         FilesReading {
             total: files.len(),
-            changed: files
-                .iter()
-                .map(|file| (file.change, plain::one_line(&file.path)))
-                .collect(),
+            changed: files.clone(),
             chosen: draft.only.as_ref().map(|only| {
                 let rows = files
                     .into_iter()
                     .enumerate()
                     .map(|(at, file)| FileRow {
-                        shown: plain::one_line(&file.path),
+                        shown: file.shown(),
                         selected: only.contains(&file.path),
                         focused: at == focused,
                         change: file.change,

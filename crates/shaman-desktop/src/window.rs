@@ -343,6 +343,11 @@ impl Window {
     /// Session/Icon dialog, the settings view, the picture viewer, or the Command Palette) currently stands over the
     /// main view.
     pub(crate) fn overlay_open(&self) -> bool {
+        self.work_open() || self.overlay_beside_work_open()
+    }
+
+    /// Whether any of them but the work on pull requests' own stands open: what may stand over its dialogs.
+    pub(crate) fn overlay_beside_work_open(&self) -> bool {
         self.reconnect_overlay_open()
             || self.applying_overlay_open()
             || self.update.is_open()
@@ -356,7 +361,6 @@ impl Window {
             || self.viewer_open()
             || self.forge_media.lightbox_open()
             || self.issue_dialog_open()
-            || self.work_open()
             || self.model.command_palette().is_open()
     }
 
@@ -502,7 +506,8 @@ pub(crate) fn app(window: Window) -> App<Window> {
     };
     let app = App::new(spec)
         .init(move || window)
-        .on_focus(Window::focus_changed);
+        .on_focus(Window::focus_changed)
+        .on_visibility(Window::visibility_changed);
     // Where no frame of the system's stands above the band, Rune keeps the window's own controls over it.
     if Platform::current().keeps_system_frame() {
         app

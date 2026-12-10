@@ -603,7 +603,7 @@ fn each_part_of_the_header_opens_what_it_says() {
     assert_shows(&desk.frame(WIDE), &["Git actions · steady-menu"]);
     desk.press(KeyCode::Esc);
     desk.click(size, BRANCH);
-    assert_shows(&desk.frame(WIDE), &["Check out pull request"]);
+    assert_shows(&desk.frame(WIDE), &["Checkout pull request"]);
 }
 
 #[test]
@@ -1624,7 +1624,7 @@ fn a_pull_request_is_checked_out_from_the_worktree_selector_and_begun_on() {
     desk.press(KeyCode::Enter);
     assert_shows(
         &desk.frame(WIDE),
-        &["Check out pull request", "Pull request: #159"],
+        &["Checkout pull request", "Pull request: #159"],
     );
     desk.write("164");
     desk.press(KeyCode::Enter);

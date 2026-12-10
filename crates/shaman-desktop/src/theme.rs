@@ -428,12 +428,39 @@ impl PullRequestInks {
 /// itself.
 fn legible(kit: &Kit, ink: Color) -> Color {
     let fills = badge_fills(kit);
-    let reads = |ink: Color| {
+    away_until(kit, ink, |ink| {
         fills.into_iter().all(|fill| {
             contrast(ink, fill) >= ANSI_CONTRAST
                 && contrast(ink, tinted(fill, ink, PullRequestInks::TINT)) >= ANSI_CONTRAST
         })
-    };
+    })
+}
+
+/// How far the edge of a control that nothing else shows stands from what is under it: the 3:1 WCAG 2.2 asks (1.4.11),
+/// and a little for what the screen rounds it to.
+const EDGE_CONTRAST: f32 = 3.1;
+
+/// The edge of a control with nothing in it, such as a choice not taken: seen against every fill one may stand on.
+pub(crate) fn control_edge(kit: &Kit) -> Color {
+    let under = kit.c.layer_01;
+    let edge = kit.c.border_strong;
+    let fills = badge_fills(kit);
+    away_until(kit, tinted(under, edge, edge.a), |edge| {
+        fills
+            .into_iter()
+            .all(|fill| contrast(edge, fill) >= EDGE_CONTRAST)
+    })
+}
+
+/// `kit` as a checkbox is drawn with it: the box of one not ticked is nothing but its edge ([`control_edge`]).
+pub(crate) fn checkbox_kit(kit: &Kit) -> Kit {
+    let mut kit = kit.clone();
+    kit.c.border_weak = control_edge(&kit);
+    kit
+}
+
+/// `ink`, or where that does not read, the nearest to it away from the background that does.
+fn away_until(kit: &Kit, ink: Color, reads: impl Fn(Color) -> bool) -> Color {
     if reads(ink) {
         return ink;
     }
@@ -669,6 +696,19 @@ pub(crate) mod tests {
                 inks.look(PullRequestLook::Merged),
                 inks.look(PullRequestLook::Open)
             );
+        }
+    }
+
+    #[test]
+    fn the_edge_of_a_control_not_chosen_is_seen_on_every_fill_it_may_stand_on() {
+        for form in [Form::Light, Form::Dark] {
+            let kit = styles(Theme::NEUTRAL, form).kit;
+            let edge = control_edge(&kit);
+            assert_eq!(checkbox_kit(&kit).c.border_weak, edge);
+            for fill in badge_fills(&kit) {
+                let contrast = contrast(edge, fill);
+                assert!(contrast >= 3.0, "{form:?}: {contrast}");
+            }
         }
     }
 

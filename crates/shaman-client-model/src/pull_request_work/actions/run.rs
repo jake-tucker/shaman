@@ -407,8 +407,17 @@ impl ActionRun {
                 _ => {}
             }
         }
-        for line in error.message.lines() {
-            self.output.push(OutputKind::Failed, line);
+        // A hook that refused has had that said of it as it ended.
+        let said = error.kind == GitActionErrorKind::HookFailed
+            && self
+                .output
+                .lines()
+                .next_back()
+                .is_some_and(|line| line.kind == OutputKind::Failed);
+        if !said {
+            for line in error.message.lines() {
+                self.output.push(OutputKind::Failed, line);
+            }
         }
         self.standing = RunStanding::Failed(error);
     }

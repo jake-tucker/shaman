@@ -11,7 +11,8 @@ use shaman_client_model::status::StatusRole;
 use shaman_protocol::{IssueRef, PullRequestRef, PullRequestWatchUntil};
 
 use super::parts::{
-    self, LINK_ICON, Sheet, act, checks_mark, choice, dot, icon_act, look_icon, watch_mark,
+    self, LINK_ICON, Sheet, TURN_TO_ICON, act, checks_mark, choice, dot, icon_act, look_icon,
+    watch_mark,
 };
 use super::{WorkAct, band, does};
 use crate::issues::ISSUES_ICON;
@@ -420,7 +421,6 @@ fn watch(card: &PullRequestCard, kit: &Kit) -> El {
     for each in [PullRequestWatchUntil::Checks, PullRequestWatchUntil::Merged] {
         toggle = toggle.child(choice(
             until_word(each),
-            "radio",
             each == until,
             on(&format!("until-{}", until_word(each))),
             WorkAct::Until(named.clone(), each),
@@ -503,7 +503,7 @@ fn issue(card: &IssueCard, kit: &Kit) -> El {
         line = line.child(Spinner::new().size(11.0).color(c.icon_muted).build(kit));
     }
     line.child(icon_act(
-        &EXTERNAL_ICON,
+        &TURN_TO_ICON,
         format!("Open {} in issues", card.key),
         "Open in issues",
         on("open"),
@@ -533,14 +533,7 @@ fn link_form(window: &Window, form: &LinkForm, kit: &Kit, layer: &mut Vec<El>) {
     let mut kinds = row().role("radiogroup").label("What to link").gap(4.0);
     for kind in [LinkKind::PullRequest, LinkKind::Issue] {
         let chosen = kind == form.kind;
-        let chip = choice(
-            kind.label(),
-            "radio",
-            chosen,
-            kind_key(kind),
-            WorkAct::LinkKind,
-            kit,
-        );
+        let chip = choice(kind.label(), chosen, kind_key(kind), WorkAct::LinkKind, kit);
         // Pressing what is chosen already turns to nothing else.
         kinds = kinds.child(if chosen {
             chip.on_press(|_: &mut Window| {})
@@ -612,6 +605,7 @@ fn link_form(window: &Window, form: &LinkForm, kit: &Kit, layer: &mut Vec<El>) {
         body,
         foot,
         on_key: |window, ev, tx| super::sheet_key(window, ev, tx, WorkAct::Back),
+        shut_outside: true,
     }
     .draw(kit, layer);
 }

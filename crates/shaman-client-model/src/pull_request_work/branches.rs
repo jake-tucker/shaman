@@ -63,6 +63,14 @@ pub struct ChangedFile {
     pub change: WorkingTreeChange,
 }
 
+impl ChangedFile {
+    /// Its path, safe to draw. Two may be drawn alike, so what names one is
+    /// [`Self::path`].
+    pub fn shown(&self) -> String {
+        crate::issues::plain::one_line(&self.path)
+    }
+}
+
 /// Everything changed in `status`, by path.
 pub fn changed_files(status: &WorkingTreeStatus) -> Vec<ChangedFile> {
     let mut files = std::collections::BTreeMap::new();

@@ -25,6 +25,15 @@ pub(crate) const NUMBER: u64 = 142;
 pub(crate) const TITLE: &str = "Keep the scope menu clear of the band";
 pub(crate) const TEMPLATE: &str = ".github/PULL_REQUEST_TEMPLATE.md";
 
+/// The branch a pull request checked out stands on, and the Worktree made for it.
+pub(crate) const CHECKED_OUT: &str = "pr/159-proxy-bypass";
+
+pub(crate) fn checked_out_at() -> std::path::PathBuf {
+    super::workspace()
+        .join(".worktrees")
+        .join("pr-159-proxy-bypass")
+}
+
 pub(crate) fn named(number: u64) -> PullRequestRef {
     PullRequestRef {
         forge: ForgeKind::GitHub,
@@ -252,9 +261,7 @@ impl World {
                 if self.has_worktree
                     && let Ok(found) = &self.found
                 {
-                    let root = super::workspace()
-                        .join(".worktrees")
-                        .join("pr-159-proxy-bypass");
+                    let root = checked_out_at();
                     read.checkouts.push(shaman_protocol::CheckoutSummary {
                         association: super::worktree(root, CheckoutKind::Linked),
                         revision: Some(shaman_protocol::CheckoutRevision::Branch {
@@ -281,11 +288,9 @@ impl World {
                     pushable: !found.is_cross_repository || found.maintainer_can_modify,
                     pull_request: found,
                     execution_directory: ExecutionDirectory {
-                        path: super::workspace()
-                            .join(".worktrees")
-                            .join("pr-159-proxy-bypass"),
+                        path: checked_out_at(),
                     },
-                    branch: "pr/159-proxy-bypass".to_owned(),
+                    branch: CHECKED_OUT.to_owned(),
                     is_on_pr_head: true,
                     reused_worktree: self.has_worktree,
                     link,

@@ -117,8 +117,8 @@ impl ActionPlan {
         self.request.action
     }
 
-    /// The files it commits, each safe to draw: none where it commits none.
-    pub fn files(&self) -> Vec<(WorkingTreeChange, String)> {
+    /// The files it commits: none where it commits none.
+    pub fn files(&self) -> Vec<ChangedFile> {
         if !self.request.action.commits() {
             return Vec::new();
         }
@@ -127,7 +127,7 @@ impl ActionPlan {
             .files
             .iter()
             .filter(|file| only.is_none_or(|only| only.contains(&file.path)))
-            .map(|file| (file.change, plain::one_line(&file.path)))
+            .cloned()
             .collect()
     }
 
