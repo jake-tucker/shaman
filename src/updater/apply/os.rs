@@ -447,6 +447,31 @@ pub(crate) fn relaunch_desktop(
     }
 }
 
+/// What tells the file at `path` from every other while anything holds it: its volume, and its number there. A link is
+/// told as itself, not as what it leads to. Every path the one file is linked at answers alike.
+#[cfg(windows)]
+pub(crate) fn file_id(path: &Path) -> io::Result<(u32, u64)> {
+    use std::os::windows::{fs::OpenOptionsExt, io::AsRawHandle};
+    use windows_sys::Win32::Storage::FileSystem::{
+        BY_HANDLE_FILE_INFORMATION, FILE_FLAG_BACKUP_SEMANTICS, FILE_FLAG_OPEN_REPARSE_POINT,
+        GetFileInformationByHandle,
+    };
+
+    let file = std::fs::OpenOptions::new()
+        .access_mode(0)
+        .custom_flags(FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT)
+        .open(path)?;
+    let mut told = BY_HANDLE_FILE_INFORMATION::default();
+    // SAFETY: the file is open for as long as this asks of it, and `told` is what it fills in.
+    if unsafe { GetFileInformationByHandle(file.as_raw_handle(), &raw mut told) } == 0 {
+        return Err(io::Error::last_os_error());
+    }
+    Ok((
+        told.dwVolumeSerialNumber,
+        u64::from(told.nFileIndexHigh) << 32 | u64::from(told.nFileIndexLow),
+    ))
+}
+
 /// What came of starting the desktop app again.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum Relaunch {

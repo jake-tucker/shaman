@@ -121,11 +121,9 @@ impl ApplyFs for OsFs {
                 _ => false,
             }
         }
-        // Windows renames rather than links, so nothing it sets aside is a link to what is installed.
-        #[cfg(not(unix))]
+        #[cfg(windows)]
         {
-            let _ = (a, b);
-            false
+            matches!((os::file_id(a), os::file_id(b)), (Ok(a), Ok(b)) if a == b)
         }
     }
 
@@ -475,6 +473,22 @@ mod tests {
 
     fn sharing_violation() -> io::Error {
         io::Error::from_raw_os_error(32)
+    }
+
+    /// On every platform, since a recovery tells by it which version an installed file is.
+    #[test]
+    fn a_file_is_the_same_wherever_it_is_linked_and_no_other_is_however_alike() {
+        let directory = tempfile::tempdir().unwrap();
+        let [file, link, copy, missing] =
+            ["file", "link", "copy", "missing"].map(|name| directory.path().join(name));
+        std::fs::write(&file, "one").unwrap();
+        OsFs.hard_link(&file, &link).unwrap();
+        std::fs::copy(&file, &copy).unwrap();
+        assert!(OsFs.same_file(&file, &link));
+        assert!(OsFs.same_file(&link, &file));
+        assert!(!OsFs.same_file(&file, &copy));
+        assert!(!OsFs.same_file(&file, &missing));
+        assert!(!OsFs.same_file(&missing, &missing));
     }
 
     #[test]
