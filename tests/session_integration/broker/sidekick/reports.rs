@@ -23,6 +23,10 @@ use shaman::provider::Report;
 use shaman::questionnaire::{Question, QuestionChoice};
 
 use super::*;
+use crate::forge_integration::{
+    fixture::access_to,
+    watches::{Widget, pull_request},
+};
 use crate::session_integration::broker::{
     reports::held_in,
     sidekick_acts::{acted, refused},
@@ -52,7 +56,11 @@ struct Sidekick {
 }
 
 async fn sidekick(state_dir: &Path, channel: &str) -> Sidekick {
-    let mut hosted = host_providers(state_dir, channel, None).await;
+    sidekick_over(host_providers(state_dir, channel, None).await).await
+}
+
+/// A Sidekick on `hosted`, as [`sidekick`] makes one.
+async fn sidekick_over(mut hosted: HostedProviders) -> Sidekick {
     let descriptor = hosted.server.descriptor().clone();
     let directory = sidekick_directory(&descriptor).await;
     let (id, handoff, provider) = start_session(
@@ -308,6 +316,69 @@ async fn a_working_sidekick_is_steered_with_the_report_of_a_session_it_began_set
         "nor in the reported Session's, which gained only its Agent's Message"
     );
 
+    sidekick
+        .hosted
+        .server
+        .shutdown()
+        .await
+        .expect("shut down server");
+}
+
+/// A pull request's checks and reviews are no work of the Session's Agent, so
+/// a Sidekick is told at once that the Turn it set going has settled, however
+/// long the Watch of one goes on, and nothing more of it (ADR-0111).
+#[tokio::test]
+async fn a_watched_pull_request_holds_back_no_report_and_owes_none() {
+    let state_dir = tempfile::tempdir().expect("create isolated state directory");
+    let widget = Widget::start().await;
+    let timings = ServerTimings::default().with_forge(access_to(
+        &widget.fake,
+        &[("GH_TOKEN", "ghp_sidekick0123456789")],
+    ));
+    let hosted =
+        host_providers_with_timings(state_dir.path(), "sidekick-report-pr-watch", None, timings)
+            .await;
+    let mut sidekick = sidekick_over(hosted).await;
+    let descriptor = sidekick.descriptor.clone();
+    let (begun, begun_provider) = sidekick.begin().await;
+    let watch = async |method| {
+        let response = crate::support::loopback_client()
+            .request(
+                method,
+                format!(
+                    "{}/v1/sessions/{begun}/pull-requests/watch",
+                    descriptor.base_url
+                ),
+            )
+            .bearer_auth(&descriptor.token)
+            .json(&json!({ "pull_request": pull_request(7) }))
+            .send()
+            .await
+            .expect("ask the Server");
+        assert!(response.status().is_success(), "{}", response.status());
+    };
+    watch(reqwest::Method::PUT).await;
+
+    fixes(&descriptor, begun, &begun_provider).await;
+
+    let held = read_session(&descriptor, begun).await;
+    assert!(held.session.monitoring_since.is_some());
+    assert_eq!(held.watches.len(), 1, "its checks still run");
+    let report = sidekick
+        .steered("the Report comes as the Turn settles")
+        .await;
+    assert_eq!(
+        untimed_sidekick_report(&report),
+        settled_report(begun, ASKED, "completed", FIXED),
+        "it says nothing of a Watch left running"
+    );
+    // Nor is the Sidekick owed the telling of how that ends.
+    watch(reqwest::Method::DELETE).await;
+    read_until(&descriptor, begun, "the Watch ends", |snapshot| {
+        snapshot.session.monitoring_since.is_none()
+    })
+    .await;
+    sidekick.handed_nothing("no work of the Session's is left to report");
     sidekick
         .hosted
         .server

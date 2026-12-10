@@ -63,7 +63,7 @@ use crate::protocol::{
     CompactionTrigger, Decision, ExcerptQuestionnaire, FileChange, Message, MessageRole,
     MessageStatus, ModelId, Question, QuestionAnswer, Questionnaire, QuestionnaireOutcome,
     ReadingSpan, RemoteParent, Reroute, RouteDecision, ServerReference, SessionSnapshot,
-    SessionTimestamp, TranscriptItem, Turn, TurnId, TurnStatus, WatchOutcomeStatus,
+    SessionTimestamp, TranscriptItem, Turn, TurnId, TurnStatus,
 };
 pub(crate) use crate::protocol::{
     DEFAULT_MAX_CHARS, DEFAULT_TURNS, Detail, EntryNumber, Position, ReadRefusal, ReadRequest,
@@ -1345,16 +1345,7 @@ fn activity_label(activity: &Activity) -> Spans {
         },
         Activity::Status { .. } => "status".to_owned(),
         Activity::Error { .. } => "error".to_owned(),
-        Activity::WatchOutcome { status, .. } => format!(
-            "watch outcome [{}]",
-            match status {
-                WatchOutcomeStatus::Completed => "completed",
-                WatchOutcomeStatus::Failed => "failed",
-                WatchOutcomeStatus::Stopped => "stopped",
-                WatchOutcomeStatus::Updated => "updated",
-                WatchOutcomeStatus::Unknown => "unknown",
-            }
-        ),
+        Activity::WatchOutcome { status, .. } => format!("watch outcome [{}]", status.word()),
         Activity::Compaction {
             status, trigger, ..
         } => match trigger {
@@ -3255,7 +3246,7 @@ mod tests {
         fixture.activity(Activity::WatchOutcome {
             id: ActivityId::new(),
             turn_id: woken,
-            status: WatchOutcomeStatus::Completed,
+            status: crate::protocol::WatchOutcomeStatus::Completed,
             description: "cargo test".to_owned(),
             summary: None,
         });

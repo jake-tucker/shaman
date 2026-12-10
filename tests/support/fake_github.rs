@@ -384,6 +384,9 @@ struct Programmed {
     answers: Vec<RequestAnswer>,
     rate_limits: BTreeMap<String, RateLimit>,
     reject_planning_statuses: bool,
+    /// What its clock says as it dates an answer, where a test has it say
+    /// anything of its own.
+    clock: Option<Arc<dyn Fn() -> String + Send + Sync>>,
     requests: Vec<RecordedRequest>,
 }
 
@@ -547,6 +550,13 @@ impl FakeGithub {
         answer: impl Fn(&GraphqlRequest) -> Option<FakeResponse> + Send + Sync + 'static,
     ) -> &Self {
         self.shared.lock().answers.insert(0, Arc::new(answer));
+        self
+    }
+
+    /// Dates each answer from here on by `clock`, which answers with the time
+    /// as a `Date` header says it.
+    pub fn dates_answers_by(&self, clock: impl Fn() -> String + Send + Sync + 'static) -> &Self {
+        self.shared.lock().clock = Some(Arc::new(clock));
         self
     }
 
@@ -724,9 +734,13 @@ async fn answer(State(shared): State<Arc<Shared>>, request: Request) -> Response
         graphql: graphql.and_then(Result::ok),
         status: response.status,
     });
+    let date = programmed.clock.as_ref().map(|clock| clock());
     drop(programmed);
 
     let mut built = Response::builder().status(response.status);
+    if let Some(date) = date {
+        built = built.header("date", date);
+    }
     for (name, value) in &response.headers {
         built = built.header(
             HeaderName::from_bytes(name.as_bytes()).unwrap(),

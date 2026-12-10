@@ -48,6 +48,8 @@ enum News {
     Changed {
         /// The commit its head stood at, as far as it is shown.
         head: Option<String>,
+        /// The branch it is to merge into, as somebody named it.
+        base: String,
         changes: Vec<Change>,
         /// Whether the Watch ended with it, having told of comments alone as
         /// often as it may.
@@ -55,6 +57,7 @@ enum News {
     },
     Merged {
         commit: Option<String>,
+        base: String,
     },
     Closed,
     /// The Watch ended, its Forge having refused to show the pull request,
@@ -93,6 +96,18 @@ impl Listed {
             lines: items.iter().take(LISTED).map(line).collect(),
             count: items.len(),
         }
+    }
+
+    /// Those of `earlier` and then its own, each once.
+    fn follow(&mut self, earlier: Self) {
+        let mine = std::mem::take(&mut self.lines);
+        let (again, new) = mine
+            .into_iter()
+            .partition::<Vec<_>, _>(|line| earlier.lines.contains(line));
+        self.count = (self.count + earlier.count).saturating_sub(again.len());
+        self.lines = earlier.lines;
+        self.lines.extend(new);
+        self.lines.truncate(LISTED);
     }
 }
 
@@ -205,6 +220,32 @@ impl Change {
         }
     }
 
+    /// Whether it is of the checks of one commit.
+    fn is_of_checks(&self) -> bool {
+        match self {
+            Self::ChecksFailed(_)
+            | Self::ChecksPassed { .. }
+            | Self::ChecksFinished { .. }
+            | Self::ChecksAwaitingApproval(_)
+            | Self::NoChecks { .. } => true,
+            Self::Remarks(_)
+            | Self::Conflicting
+            | Self::NeedsRebase
+            | Self::MergeQueueRemoved { .. } => false,
+        }
+    }
+
+    /// What it lists of things that add up from one look to the next, as the
+    /// checks still failing once all have finished do not.
+    fn listed_mut(&mut self) -> Option<&mut Listed> {
+        match self {
+            Self::ChecksFailed(listed)
+            | Self::ChecksAwaitingApproval(listed)
+            | Self::Remarks(listed) => Some(listed),
+            _ => None,
+        }
+    }
+
     /// What other people wrote of it, a line each.
     fn quoted(&self) -> Option<&Listed> {
         match self {
@@ -218,8 +259,13 @@ impl Change {
         }
     }
 
-    /// Says it as an item of a list, `on` the commit it is of.
-    fn say(&self, on: &str, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+    /// Says it as an item of a list, `on` the commit it is of, of a pull
+    /// request to merge into `base`.
+    fn say(&self, on: &str, base: &str, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let base = Quoted {
+            kind: PULL_REQUEST_TEXT,
+            text: base,
+        };
         match self {
             Self::ChecksFailed(_) => write!(formatter, "- Checks failed{on}:"),
             Self::ChecksPassed { count, required } => {
@@ -247,12 +293,14 @@ impl Change {
                 "- No checks have reported{on} after {minutes} minutes. None may be configured to \
                  run on this change."
             ),
-            Self::Conflicting => {
-                formatter.write_str("- The branch now conflicts with its base branch.")
-            }
-            Self::NeedsRebase => {
-                formatter.write_str("- The branch must be brought up to date with its base branch.")
-            }
+            Self::Conflicting => write!(
+                formatter,
+                "- The branch now conflicts with its base branch:\n{base}"
+            ),
+            Self::NeedsRebase => write!(
+                formatter,
+                "- The branch must be brought up to date with its base branch:\n{base}"
+            ),
             Self::MergeQueueRemoved { reason } => {
                 formatter.write_str("- It was removed from the merge queue without merging")?;
                 match reason {
@@ -287,11 +335,17 @@ impl Change {
 }
 
 impl PullRequestWatchUpdate {
-    /// What `reading` found became of `pull_request`.
-    pub(crate) fn changed(pull_request: PullRequestRef, reading: &WatchReading) -> Self {
+    /// What `reading` found became of `pull_request`, which is to merge into
+    /// `base`.
+    pub(crate) fn changed(
+        pull_request: PullRequestRef,
+        base: &str,
+        reading: &WatchReading,
+    ) -> Self {
         Self {
             pull_request,
             news: News::Changed {
+                base: cut(base, NAME_CHARS),
                 head: reading.next.head_sha.as_deref().and_then(short),
                 changes: reading.changes.iter().map(Change::from).collect(),
                 exhausted: reading.exhausted,
@@ -299,11 +353,12 @@ impl PullRequestWatchUpdate {
         }
     }
 
-    /// That it was merged, as `commit` where that is known.
-    pub(crate) fn merged(pull_request: PullRequestRef, commit: Option<&str>) -> Self {
+    /// That it was merged into `base`, as `commit` where that is known.
+    pub(crate) fn merged(pull_request: PullRequestRef, base: &str, commit: Option<&str>) -> Self {
         Self {
             pull_request,
             news: News::Merged {
+                base: cut(base, NAME_CHARS),
                 commit: commit.and_then(short),
             },
         }
@@ -330,6 +385,69 @@ impl PullRequestWatchUpdate {
                 why: why.words().to_owned(),
             },
         }
+    }
+
+    /// Whether all it tells of is what was said on the pull request.
+    pub(crate) fn tells_of_comments_alone(&self) -> bool {
+        matches!(&self.news, News::Changed { changes, .. }
+            if changes.iter().all(|change| matches!(change, Change::Remarks(_))))
+    }
+
+    /// Whether it and `earlier`, the update before it, can be told as one:
+    /// each of what became of a pull request still open.
+    pub(crate) fn goes_on_from(&self, earlier: &Self) -> bool {
+        matches!(
+            (&self.news, &earlier.news),
+            (News::Changed { .. }, News::Changed { .. })
+        )
+    }
+
+    /// Tells what `earlier` told ahead of what it tells itself. What each
+    /// listed of one kind is listed together, and what was said once of one
+    /// kind is said as it stands now. The checks of a commit pushed over since
+    /// go untold, as they say nothing of the one that stands.
+    pub(crate) fn follow(&mut self, earlier: Self) {
+        let News::Changed {
+            head,
+            changes,
+            exhausted,
+            ..
+        } = &mut self.news
+        else {
+            return;
+        };
+        let News::Changed {
+            head: earlier_head,
+            changes: before,
+            exhausted: earlier_exhausted,
+            ..
+        } = earlier.news
+        else {
+            return;
+        };
+        *exhausted |= earlier_exhausted;
+        let pushed_over = *head != earlier_head;
+        let mut told = Vec::new();
+        for change in before {
+            if pushed_over && change.is_of_checks() {
+                continue;
+            }
+            let same_kind = changes
+                .iter()
+                .position(|later| std::mem::discriminant(later) == std::mem::discriminant(&change));
+            match same_kind {
+                Some(at) => {
+                    let mut later = changes.remove(at);
+                    if let (Some(listed), Some(earlier)) = (later.listed_mut(), change.quoted()) {
+                        listed.follow(earlier.clone());
+                    }
+                    told.push(later);
+                }
+                None => told.push(change),
+            }
+        }
+        told.append(changes);
+        *changes = told;
     }
 
     /// Whether it tells of the pull request's merge.
@@ -385,10 +503,19 @@ impl PullRequestWatchUpdate {
     }
 
     fn quotes(&self) -> bool {
-        matches!(&self.news, News::Changed { changes, .. } if changes.iter().any(|change| {
-            change.quoted().is_some()
-                || matches!(change, Change::MergeQueueRemoved { reason: Some(_) })
-        }))
+        match &self.news {
+            News::Merged { .. } => true,
+            News::Closed | News::Unreadable { .. } => false,
+            News::Changed { changes, .. } => changes.iter().any(|change| {
+                change.quoted().is_some()
+                    || matches!(
+                        change,
+                        Change::Conflicting
+                            | Change::NeedsRebase
+                            | Change::MergeQueueRemoved { reason: Some(_) }
+                    )
+            }),
+        }
     }
 
     /// Whether its Watch goes on.
@@ -413,6 +540,7 @@ impl fmt::Display for PullRequestWatchUpdate {
         match &self.news {
             News::Changed {
                 head,
+                base,
                 changes,
                 exhausted,
             } => {
@@ -426,7 +554,7 @@ impl fmt::Display for PullRequestWatchUpdate {
                     .unwrap_or_default();
                 for change in changes {
                     formatter.write_str("\n")?;
-                    change.say(&on, formatter)?;
+                    change.say(&on, base, formatter)?;
                 }
                 if *exhausted {
                     write!(
@@ -438,14 +566,19 @@ impl fmt::Display for PullRequestWatchUpdate {
                 }
                 Ok(())
             }
-            News::Merged { commit } => {
+            News::Merged { commit, base } => {
                 let commit = commit
                     .as_ref()
                     .map(|commit| format!(" as {commit}"))
                     .unwrap_or_default();
                 write!(
                     formatter,
-                    "Pull request {named} was merged{commit}, so Shaman stopped watching it."
+                    "Pull request {named} was merged{commit}, so Shaman stopped watching it. It \
+                     was merged into:\n{}",
+                    Quoted {
+                        kind: PULL_REQUEST_TEXT,
+                        text: base
+                    }
                 )
             }
             News::Closed => write!(
@@ -533,6 +666,7 @@ mod tests {
         next.head_sha = Some("3b2f958603a51d8c42c4ede02eee7b8cb310b2d9".into());
         PullRequestWatchUpdate::changed(
             pull_request(number),
+            "main",
             &WatchReading {
                 changes,
                 next,
@@ -595,11 +729,15 @@ mod tests {
             kind: PULL_REQUEST_TEXT,
             text: "- octo on src/lib.rs: \"Rename this .\" https://github.com/acme/widget/pull/7#r",
         };
+        let base = Quoted {
+            kind: PULL_REQUEST_TEXT,
+            text: "main",
+        };
         assert!(
             told.contains(&format!(
                 "\n\nUpdate on pull request #7 (https://github.com/acme/widget/pull/7), which \
                  Shaman is watching for this Session:\n- Checks failed on 3b2f958:\n{checks}\n\
-                 - The branch now conflicts with its base branch.\n- 1 new comment:\n{remarks}\n\n\
+                 - The branch now conflicts with its base branch:\n{base}\n- 1 new comment:\n{remarks}\n\n\
                  Look into each item"
             )),
             "{told}"
@@ -668,6 +806,50 @@ mod tests {
         assert!(told.contains("\n(and 3 more)\n"), "{told}");
     }
 
+    /// An Agent kept waiting is told all that came of a pull request as one,
+    /// but for the checks of a commit pushed over since.
+    #[test]
+    fn updates_told_as_one_tell_all_that_still_stands() {
+        let failed = |name| WatchChange::ChecksFailed(vec![check(name, CheckStatus::Failure)]);
+        let said = |body| WatchChange::Remarks(vec![remark(body)]);
+        let mut later = changed(7, vec![failed("test"), said("Two")], false);
+        assert!(!later.tells_of_comments_alone());
+        let earlier = changed(
+            7,
+            vec![failed("lint"), WatchChange::Conflicting, said("One")],
+            false,
+        );
+        assert!(later.goes_on_from(&earlier));
+        later.follow(earlier);
+        assert_eq!(
+            later.summary(),
+            "Pull request #7: checks failed, merge conflict, new comments"
+        );
+        let together = told(vec![later.clone()]);
+        assert!(
+            together.contains("- lint https://ci.example/lint\n- test https://"),
+            "{together}"
+        );
+        assert!(together.contains("- 2 new comments:"));
+        assert!(together.contains("\"One\"") && together.contains("\"Two\""));
+        // The same thing said twice is said once.
+        let again = later.clone();
+        later.follow(again);
+        assert_eq!(told(vec![later.clone()]), together);
+
+        let mut pushed = changed(7, vec![said("Three")], false);
+        let News::Changed { head, .. } = &mut pushed.news else {
+            unreachable!()
+        };
+        *head = Some("bbbbbbb".into());
+        pushed.follow(later);
+        assert_eq!(
+            pushed.summary(),
+            "Pull request #7: merge conflict, new comments"
+        );
+        assert!(!PullRequestWatchUpdate::closed(pull_request(7)).goes_on_from(&pushed));
+    }
+
     #[test]
     fn how_each_update_stands_in_the_transcript() {
         let passed = WatchChange::ChecksPassed {
@@ -702,15 +884,19 @@ mod tests {
     fn how_a_pull_request_ended_is_told_in_a_sentence() {
         let merged = PullRequestWatchUpdate::merged(
             pull_request(7),
+            "main",
             Some("3b2f958603a51d8c42c4ede02eee7b8cb310b2d9"),
         );
         assert!(merged.tells_of_a_merge());
         assert_eq!(merged.outcome(), WatchOutcomeStatus::Completed);
-        assert_eq!(
-            told(vec![merged]),
-            "Note from Shaman: Pull request #7 (https://github.com/acme/widget/pull/7) was merged \
-             as 3b2f958, so Shaman stopped watching it."
-        );
+        let base = Quoted {
+            kind: PULL_REQUEST_TEXT,
+            text: "main",
+        };
+        assert!(told(vec![merged]).ends_with(&format!(
+            "\n\nPull request #7 (https://github.com/acme/widget/pull/7) was merged as 3b2f958, so \
+             Shaman stopped watching it. It was merged into:\n{base}"
+        )));
         let closed = PullRequestWatchUpdate::closed(pull_request(7));
         assert_eq!(closed.outcome(), WatchOutcomeStatus::Updated);
         assert!(told(vec![closed]).contains("was closed without merging"));
@@ -726,8 +912,15 @@ mod tests {
     #[test]
     fn several_pull_requests_are_told_together_with_one_closing() {
         let told = told(vec![
-            changed(7, vec![WatchChange::Conflicting], false),
-            changed(9, vec![WatchChange::NeedsRebase], false),
+            changed(7, vec![WatchChange::NoChecks { minutes: 15 }], false),
+            changed(
+                9,
+                vec![WatchChange::ChecksPassed {
+                    count: 3,
+                    required: false,
+                }],
+                false,
+            ),
             PullRequestWatchUpdate::closed(pull_request(8)),
         ]);
         assert_eq!(told.matches("Update on pull request #").count(), 2);

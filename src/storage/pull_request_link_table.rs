@@ -54,7 +54,7 @@ pub(super) struct PullRequestLinkRow {
 }
 
 /// The word `value` — one of the protocol's kinds — is spelled as.
-pub(super) fn word<T: serde::Serialize>(value: &T) -> String {
+fn word<T: serde::Serialize>(value: &T) -> String {
     serde_json::to_value(value)
         .ok()
         .and_then(|value| value.as_str().map(str::to_owned))
@@ -63,7 +63,7 @@ pub(super) fn word<T: serde::Serialize>(value: &T) -> String {
 
 /// `word` read as one of the protocol's kinds: one this build does not know
 /// reads as its `Unknown`.
-pub(super) fn read_word<T: serde::de::DeserializeOwned>(word: &str) -> Option<T> {
+fn read_word<T: serde::de::DeserializeOwned>(word: &str) -> Option<T> {
     serde_json::from_value(serde_json::Value::String(word.to_owned())).ok()
 }
 

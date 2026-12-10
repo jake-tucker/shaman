@@ -657,6 +657,33 @@ fn remarks_at_one_moment_are_told_apart_by_id_and_an_edit_is_told_again() {
     assert_eq!(tell(&edit.next, &[edited]).changes, []);
 }
 
+/// A host stamps what is said to the second, by a clock of its own.
+#[test]
+fn a_remark_is_told_by_the_hosts_clock_from_the_second_the_watch_started_in() {
+    let quiet = read(&[check("test", Pending)]);
+    let start = |at| PullRequestWatch::starting(at, PullRequestWatchUntil::Checks, None, false);
+    let said = [remark("reviewer", 0)];
+    let told = |watch: &PullRequestWatch| evaluate(watch, &quiet, Some(&said), at(1));
+    // Said a moment after a Watch that started within the same second.
+    assert_eq!(
+        told(&start(SessionTimestamp(STARTED + 900))).changes.len(),
+        1
+    );
+    // This Server's clock runs ten minutes ahead of the host's.
+    let mut ahead = start(at(10));
+    assert_eq!(told(&ahead).changes, []);
+    ahead.start_on_the_hosts_clock(SessionTimestamp(STARTED + 400));
+    let first = told(&ahead);
+    assert_eq!(first.changes, [Remarks(said.to_vec())]);
+    // Once anything was read, only what is read moves it on.
+    let mut next = first.next;
+    next.start_on_the_hosts_clock(SessionTimestamp(0));
+    assert_eq!(told(&next).changes, []);
+    // A read that failed leaves it to be put right by the next.
+    let unread = evaluate(&start(at(10)), &quiet, None, at(11)).next;
+    assert!(!unread.remarks_read);
+}
+
 #[test]
 fn ten_wakes_in_a_row_for_remarks_alone_end_it_and_any_other_news_counts_afresh() {
     let quiet = read(&[check("test", Pending)]);
@@ -813,8 +840,12 @@ fn each_removal_from_the_merge_queue_is_told_once_but_never_a_merge() {
     let again = removed("second", STARTED, "Merge conflict");
     assert_eq!(changes(&first.next, &again), told("Merge conflict"));
     // On the first read, one from before it started is taken in.
-    let mut started = fresh();
-    started.started_at = SessionTimestamp(STARTED + 500);
+    let started = PullRequestWatch::starting(
+        SessionTimestamp(STARTED + 500),
+        PullRequestWatchUntil::Checks,
+        None,
+        false,
+    );
     assert_eq!(changes(&started, &removed("a", STARTED, "x")), told("x"));
     let old = look(&started, &removed("a", STARTED - 1_000, "x"));
     assert_eq!(old.changes, []);

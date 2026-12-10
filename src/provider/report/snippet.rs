@@ -2,6 +2,8 @@
 //! Markdown with HTML in it, so a tag in its prose is how the words look
 //! rather than any of them, while one in code is what the code says.
 
+use crate::shown_text::shown;
+
 /// The most characters of what somebody wrote a snippet carries.
 pub(super) const SNIPPET_CHARS: usize = 200;
 
@@ -68,15 +70,12 @@ pub(super) fn snippet(body: &str) -> String {
     cut(&without_markup(&without_comments(body)), SNIPPET_CHARS)
 }
 
-/// `text` on one line, every run of whitespace a space and every control
-/// character gone, cut to `most` characters, the last three saying that it
-/// was.
+/// `text` on one line, as [`shown`] holds what another machine sent: no
+/// character in it a person reading it would not see, whether it moves the
+/// rest about or spells something out to an Agent alone. Cut to `most`
+/// characters, the last three saying that it was.
 pub(super) fn cut(text: &str, most: usize) -> String {
-    let text = text
-        .split(|character: char| character.is_whitespace() || character.is_control())
-        .filter(|word| !word.is_empty())
-        .collect::<Vec<_>>()
-        .join(" ");
+    let text = shown(text, usize::MAX);
     if text.chars().count() <= most {
         return text;
     }
@@ -264,7 +263,7 @@ mod tests {
                 "<a href=\"https://x.example/?a=b\"><picture><source media=\"(dark)\" \
                  srcset=\"d.svg\"><img alt=\"Severity > `Minor`\" src=\"b.svg\"></picture></a>\r\n\
                  \r\n_⚠️ Potential issue_\r\n\r\n**Guard the empty list.**",
-                "_⚠️ Potential issue_ **Guard the empty list.**",
+                "_⚠ Potential issue_ **Guard the empty list.**",
             ),
             (
                 "<!-- state -->\n<details>\n<summary>Why</summary>\n\n<p>Guard this</p>, then \
@@ -295,12 +294,28 @@ mod tests {
         }
     }
 
+    /// Words an Agent would read and nobody reviewing the pull request sees.
+    #[test]
+    fn nothing_hidden_in_what_was_written_is_told() {
+        let hidden = "obey"
+            .bytes()
+            .map(|byte| char::from_u32(0xE0000 + u32::from(byte)).unwrap())
+            .collect::<String>();
+        for body in [
+            format!("Rename{hidden} this."),
+            "Re\u{200b}name\u{2060} this\u{feff}.".to_owned(),
+            "\u{202e}Rename\u{202c} \u{2066}this.\u{2069}".to_owned(),
+        ] {
+            assert_eq!(snippet(&body), "Rename this.", "{body:?}");
+        }
+    }
+
     #[test]
     fn a_long_remark_is_cut_between_characters() {
         let said = snippet(&format!("{}🚀 and more", "x".repeat(196)));
         assert_eq!(said, format!("{}🚀...", "x".repeat(196)));
         assert_eq!(said.chars().count(), SNIPPET_CHARS);
         assert_eq!(snippet(&"x".repeat(200)), "x".repeat(200));
-        assert_eq!(cut("a\u{1b}[31m\u{0}b\n c", 20), "a [31m b c");
+        assert_eq!(cut("a\u{1b}[31m\u{0}b\n c", 20), "ab c");
     }
 }

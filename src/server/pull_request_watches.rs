@@ -27,7 +27,7 @@ use tokio::sync::{Semaphore, mpsc, watch};
 use crate::{
     clock::ServerClock,
     forge::{
-        FRESHNESS_CEILING, Forge, ForgeError, PullRequestWatchTimings,
+        FRESHNESS_CEILING, Forge, ForgeError, ForgeHost, PullRequestWatchTimings,
         pr_watch::{self, NO_CHECKS_AFTER, reads::Fingerprint},
     },
     protocol::{
@@ -63,13 +63,23 @@ struct Group {
 }
 
 impl Group {
-    /// What tells each of its Watches from any other.
-    fn watches(&self) -> HashSet<(SessionId, u64)> {
+    fn watches(&self) -> HashSet<WatchId> {
         self.targets
             .iter()
-            .map(|target| (target.session_id, target.watch.started_at.0))
+            .map(|target| WatchId {
+                session_id: target.session_id,
+                started_at: target.watch.started_at,
+            })
             .collect()
     }
+}
+
+/// What tells one Watch of a pull request from any other of it: whose it is,
+/// and when it started, as no two of one Session's start at one moment.
+#[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
+struct WatchId {
+    session_id: SessionId,
+    started_at: SessionTimestamp,
 }
 
 /// How a pull request stood when it was last read.
@@ -84,7 +94,7 @@ struct LastRead {
     /// Whether what was said on it could be read.
     remarks_read: bool,
     /// The Watches that were told of it.
-    watches: HashSet<(SessionId, u64)>,
+    watches: HashSet<WatchId>,
 }
 
 /// When each Session whose Agent is owed something is next to be woken to be
@@ -342,7 +352,7 @@ impl PullRequestWatcher {
                 self.look(group, last, refused, only.is_some(), &reads)
             }))
             .await;
-        let mut found = BTreeMap::<String, (SessionId, Vec<WatchFinding>)>::new();
+        let mut found = HashMap::<SessionId, Vec<WatchFinding>>::new();
         for look in looks {
             match look.read {
                 Some(read) => known.read.insert(look.pull_request.clone(), read),
@@ -353,14 +363,10 @@ impl PullRequestWatcher {
                 None => known.refused.remove(&look.pull_request),
             };
             for (session_id, finding) in look.findings {
-                found
-                    .entry(session_id.to_string())
-                    .or_insert_with(|| (session_id, Vec::new()))
-                    .1
-                    .push(finding);
+                found.entry(session_id).or_default().push(finding);
             }
         }
-        for (session_id, findings) in found.into_values() {
+        for (session_id, findings) in found {
             if self.sessions.record_watch_findings(session_id, findings) {
                 self.wake(session_id, waking);
             }
@@ -406,13 +412,18 @@ impl PullRequestWatcher {
             )
         };
         if plan == Plan::Nothing {
+            // Only where the host said so was it looked at: left unread for
+            // want of a fingerprint, nothing is known of it but what was.
             let unmoved =
                 |target: &WatchedTarget| finding(target, now, WatchOutcome::Unmoved, None);
             return Look {
-                findings: group.targets.iter().map(unmoved).collect(),
+                refused: fingerprint.is_none().then_some(refused),
+                findings: fingerprint
+                    .iter()
+                    .flat_map(|_| group.targets.iter().map(unmoved))
+                    .collect(),
                 pull_request: group.pull_request,
                 read: last,
-                refused: None,
             };
         }
         let _read = reads.acquire().await;
@@ -422,12 +433,22 @@ impl PullRequestWatcher {
     /// Reads a pull request as `plan` says and takes in what is news of it.
     async fn read(
         &self,
-        group: Group,
+        mut group: Group,
         last: Option<LastRead>,
         fingerprint: Option<Fingerprint>,
         refused: u32,
         plan: Plan,
     ) -> Look {
+        // The fingerprint's answer, if none before it, says how the host's
+        // clock stands.
+        if let Some(host) = ForgeHost::parse(&group.pull_request.host) {
+            for target in &mut group.targets {
+                let started = target.watch.started_at;
+                target
+                    .watch
+                    .start_on_the_hosts_clock(self.forge.on_the_hosts_clock(&host, started));
+            }
+        }
         let pull_request = &group.pull_request;
         let since = group
             .targets
@@ -455,6 +476,7 @@ impl PullRequestWatcher {
         let ended = match read.detail.snapshot.state {
             PullRequestState::Merged => Some(PullRequestWatchUpdate::merged(
                 pull_request.clone(),
+                &read.detail.snapshot.base_branch,
                 read.merge_commit.as_deref(),
             )),
             PullRequestState::Closed => Some(PullRequestWatchUpdate::closed(pull_request.clone())),
@@ -492,8 +514,13 @@ impl PullRequestWatcher {
             .map(|target| {
                 let reading =
                     pr_watch::evaluate(&target.watch, &read.watched, remarks.as_deref(), now);
-                let update = (!reading.changes.is_empty())
-                    .then(|| PullRequestWatchUpdate::changed(pull_request.clone(), &reading));
+                let update = (!reading.changes.is_empty()).then(|| {
+                    PullRequestWatchUpdate::changed(
+                        pull_request.clone(),
+                        &read.detail.snapshot.base_branch,
+                        &reading,
+                    )
+                });
                 let next = Box::new(reading.next);
                 let outcome = if reading.exhausted {
                     WatchOutcome::Ends(Some(next))
@@ -586,7 +613,11 @@ impl PullRequestWatcher {
             .iter()
             .filter(|target| target.merged)
             .map(|target| {
-                let update = PullRequestWatchUpdate::merged(group.pull_request.clone(), None);
+                let update = PullRequestWatchUpdate::merged(
+                    group.pull_request.clone(),
+                    target.base_branch.as_deref().unwrap_or_default(),
+                    None,
+                );
                 finding(target, now, WatchOutcome::Ends(None), Some(update))
             })
             .collect()
@@ -700,6 +731,7 @@ mod tests {
                 pull_request,
                 watch,
                 head_branch: None,
+                base_branch: None,
                 merged: false,
             }],
         }

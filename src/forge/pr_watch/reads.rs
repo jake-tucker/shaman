@@ -370,53 +370,41 @@ impl Forge {
     ) -> Result<Option<Vec<Remark>>, ForgeError> {
         let comments = async {
             let mut remarks = Vec::new();
-            let mut cursor = None::<String>;
-            for _ in 0..MOST_PAGES {
-                let page = self
-                    .watched_field(
-                        pull_request,
-                        &format!(
-                            "comments(first: 100, after: $after, orderBy: {{field: UPDATED_AT, \
-                             direction: DESC}}) {{ pageInfo {{ hasNextPage endCursor }} nodes {{ \
-                             {COMMENT_FIELDS} }} }}"
-                        ),
-                        cursor.as_deref(),
-                    )
-                    .await?;
-                let comments = &page["comments"];
-                remarks.extend(nodes(comments).filter_map(|node| comment_of(node, None)));
-                // Most recently updated first, so the rest are older still.
-                let reached = nodes(comments)
-                    .last()
-                    .and_then(|node| moment(node["updatedAt"].as_str()?))
-                    .is_some_and(|updated| updated < since);
-                cursor = next_page(comments).filter(|_| !reached);
-                if cursor.is_none() {
-                    return Ok::<_, ForgeError>(Some(remarks));
-                }
-            }
-            Ok(None)
+            let selection = format!(
+                "comments(first: 100, after: $after, orderBy: {{field: UPDATED_AT, direction: \
+                 DESC}}) {{ pageInfo {{ hasNextPage endCursor }} nodes {{ {COMMENT_FIELDS} }} }}"
+            );
+            let whole = every_page(
+                None,
+                |cursor| self.connection(pull_request, "comments", &selection, cursor),
+                |comments| {
+                    remarks.extend(nodes(comments).filter_map(|node| comment_of(node, None)));
+                    // Most recently updated first, so the rest are older
+                    // still.
+                    nodes(comments)
+                        .last()
+                        .and_then(|node| moment(node["updatedAt"].as_str()?))
+                        .is_none_or(|updated| updated >= since)
+                },
+            )
+            .await?;
+            Ok::<_, ForgeError>(whole.then_some(remarks))
         };
         let reviews = async {
             let mut remarks = Vec::new();
-            let mut cursor = None::<String>;
-            for _ in 0..MOST_PAGES {
-                let page = self
-                    .watched_field(
-                        pull_request,
-                        "reviews(first: 100, after: $after) { pageInfo { hasNextPage endCursor } \
-                         nodes { id body state submittedAt lastEditedAt url isMinimized author { \
-                         login } } }",
-                        cursor.as_deref(),
-                    )
-                    .await?;
-                remarks.extend(nodes(&page["reviews"]).filter_map(review_of));
-                cursor = next_page(&page["reviews"]);
-                if cursor.is_none() {
-                    return Ok::<_, ForgeError>(Some(remarks));
-                }
-            }
-            Ok(None)
+            let selection = "reviews(first: 100, after: $after) { pageInfo { hasNextPage endCursor \
+                             } nodes { id body state submittedAt lastEditedAt url isMinimized \
+                             author { login } } }";
+            let whole = every_page(
+                None,
+                |cursor| self.connection(pull_request, "reviews", selection, cursor),
+                |reviews| {
+                    remarks.extend(nodes(reviews).filter_map(review_of));
+                    true
+                },
+            )
+            .await?;
+            Ok(whole.then_some(remarks))
         };
         let threads = self.thread_remarks(pull_request);
         let (comments, reviews, threads) = tokio::try_join!(comments, reviews, threads)?;
@@ -438,83 +426,110 @@ impl Forge {
         pull_request: &PullRequestRef,
     ) -> Result<Option<Vec<Remark>>, ForgeError> {
         let mut remarks = Vec::new();
-        let mut cursor = None::<String>;
-        for _ in 0..MOST_PAGES {
-            let page = self
-                .watched_field(
-                    pull_request,
-                    &format!(
-                        "reviewThreads(first: 50, after: $after) {{ pageInfo {{ hasNextPage \
-                         endCursor }} nodes {{ id path comments(first: 50) {{ pageInfo {{ \
-                         hasNextPage endCursor }} nodes {{ {COMMENT_FIELDS} }} }} }} }}"
-                    ),
-                    cursor.as_deref(),
-                )
-                .await?;
-            for thread in nodes(&page["reviewThreads"]) {
-                let path = string(thread, "path");
-                let replies = &thread["comments"];
-                remarks.extend(nodes(replies).filter_map(|node| comment_of(node, path.as_deref())));
-                if let Some(next) = next_page(replies) {
-                    let Some(id) = string(thread, "id") else {
-                        return Ok(None);
-                    };
-                    let Some(rest) = self
-                        .rest_of_thread(pull_request, &id, next, path.as_deref())
-                        .await?
-                    else {
-                        return Ok(None);
-                    };
-                    remarks.extend(rest);
+        // Each thread longer than its first page: its id, where that page
+        // ended, and the file it is on.
+        let mut longer = Vec::new();
+        let selection = format!(
+            "reviewThreads(first: 50, after: $after) {{ pageInfo {{ hasNextPage endCursor }} \
+             nodes {{ id path comments(first: 50) {{ pageInfo {{ hasNextPage endCursor }} nodes \
+             {{ {COMMENT_FIELDS} }} }} }} }}"
+        );
+        let mut whole = every_page(
+            None,
+            |cursor| self.connection(pull_request, "reviewThreads", &selection, cursor),
+            |threads| {
+                for thread in nodes(threads) {
+                    let path = string(thread, "path");
+                    let replies = &thread["comments"];
+                    remarks.extend(
+                        nodes(replies).filter_map(|node| comment_of(node, path.as_deref())),
+                    );
+                    if let Some(next) = next_page(replies) {
+                        longer.push((string(thread, "id").unwrap_or_default(), next, path));
+                    }
                 }
-            }
-            cursor = next_page(&page["reviewThreads"]);
-            if cursor.is_none() {
-                return Ok(Some(remarks));
-            }
+                true
+            },
+        )
+        .await?;
+        for (id, next, path) in longer {
+            whole &= every_page(
+                Some(next),
+                |cursor| self.thread_replies(pull_request, &id, cursor),
+                |replies| {
+                    remarks.extend(
+                        nodes(replies).filter_map(|node| comment_of(node, path.as_deref())),
+                    );
+                    true
+                },
+            )
+            .await?;
         }
-        Ok(None)
+        Ok(whole.then_some(remarks))
     }
 
-    /// The replies of the thread `id`, on `path`, from `cursor` to its end.
-    async fn rest_of_thread(
+    /// The connection `name` of `pull_request`, which `selection` selects
+    /// from `cursor` on.
+    async fn connection(
+        &self,
+        pull_request: &PullRequestRef,
+        name: &str,
+        selection: &str,
+        cursor: Option<String>,
+    ) -> Result<Value, ForgeError> {
+        let mut read = self
+            .watched_field(pull_request, selection, cursor.as_deref())
+            .await?;
+        Ok(read[name].take())
+    }
+
+    /// The replies of the thread `id` of `pull_request` from `cursor` on.
+    async fn thread_replies(
         &self,
         pull_request: &PullRequestRef,
         id: &str,
-        mut cursor: String,
-        path: Option<&str>,
-    ) -> Result<Option<Vec<Remark>>, ForgeError> {
-        let host = host_of(pull_request)?;
-        let mut remarks = Vec::new();
-        for _ in 0..MOST_PAGES {
-            let node = BatchNode::new(format!(
-                "node(id: $thread) {{ ... on PullRequestReviewThread {{ comments(first: 100, \
-                 after: $after) {{ pageInfo {{ hasNextPage endCursor }} nodes {{ \
-                 {COMMENT_FIELDS} }} }} }} }}"
-            ))
-            .variable("thread", "ID!", id)
-            .variable("after", "String", cursor.as_str());
-            let page = self
-                .batched(
-                    &host,
-                    Priority::Background,
-                    BatchPolicy::SUMMARY,
-                    node,
-                    None,
-                )
-                .await?;
-            let replies = &page["comments"];
-            if replies.is_null() {
-                return Ok(None);
-            }
-            remarks.extend(nodes(replies).filter_map(|node| comment_of(node, path)));
-            match next_page(replies) {
-                Some(next) => cursor = next,
-                None => return Ok(Some(remarks)),
-            }
-        }
-        Ok(None)
+        cursor: Option<String>,
+    ) -> Result<Value, ForgeError> {
+        let node = BatchNode::new(format!(
+            "node(id: $thread) {{ ... on PullRequestReviewThread {{ comments(first: 100, after: \
+             $after) {{ pageInfo {{ hasNextPage endCursor }} nodes {{ {COMMENT_FIELDS} }} }} }} }}"
+        ))
+        .variable("thread", "ID!", id)
+        .variable("after", "String", cursor);
+        let mut read = self
+            .batched(
+                &host_of(pull_request)?,
+                Priority::Background,
+                BatchPolicy::SUMMARY,
+                node,
+                None,
+            )
+            .await?;
+        Ok(read["comments"].take())
     }
+}
+
+/// Reads a connection a page at a time from `cursor`, or its beginning, each
+/// page as `read` reads it and handed to `take`, which says whether any
+/// further is wanted. Answers whether it was read as far as it was wanted: not
+/// where it was gone, or ran past [`MOST_PAGES`].
+async fn every_page<P: Future<Output = Result<Value, ForgeError>>>(
+    mut cursor: Option<String>,
+    read: impl Fn(Option<String>) -> P,
+    mut take: impl FnMut(&Value) -> bool,
+) -> Result<bool, ForgeError> {
+    for _ in 0..MOST_PAGES {
+        let page = read(cursor).await?;
+        if page.is_null() {
+            return Ok(false);
+        }
+        let goes_on = take(&page);
+        cursor = next_page(&page).filter(|_| goes_on);
+        if cursor.is_none() {
+            return Ok(true);
+        }
+    }
+    Ok(false)
 }
 
 fn fingerprint_of(read: &Value) -> Fingerprint {

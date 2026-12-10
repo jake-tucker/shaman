@@ -961,16 +961,7 @@ pub(crate) fn detail(
             if !description.trim().is_empty() {
                 facts.push(fact("Watch", description.trim()));
             }
-            facts.push(fact(
-                "Outcome",
-                match status {
-                    WatchOutcomeStatus::Completed => "Completed",
-                    WatchOutcomeStatus::Failed => "Failed",
-                    WatchOutcomeStatus::Stopped => "Stopped",
-                    WatchOutcomeStatus::Updated => "Reported news",
-                    WatchOutcomeStatus::Unknown => "Ended",
-                },
-            ));
+            facts.push(fact("Outcome", &capitalised(status.word())));
             ActivityDetail {
                 title: "Watch".to_owned(),
                 facts,
@@ -1414,13 +1405,7 @@ fn watch_outcome_text(
     description: &str,
     summary: Option<&str>,
 ) -> String {
-    let ended = match status {
-        WatchOutcomeStatus::Completed => "completed",
-        WatchOutcomeStatus::Failed => "failed",
-        WatchOutcomeStatus::Stopped => "stopped",
-        WatchOutcomeStatus::Updated => "reported news",
-        WatchOutcomeStatus::Unknown => "ended",
-    };
+    let ended = status.word();
     match (
         summary.filter(|summary| !summary.trim().is_empty()),
         description.trim(),
@@ -1429,6 +1414,15 @@ fn watch_outcome_text(
         (None, "") => format!("Watch {ended}"),
         (None, description) => format!("\"{description}\" {ended}"),
     }
+}
+
+/// `word` with its first letter a capital.
+fn capitalised(word: &str) -> String {
+    let mut letters = word.chars();
+    letters
+        .next()
+        .map(|first| first.to_uppercase().chain(letters).collect())
+        .unwrap_or_default()
 }
 
 fn watch_tone(status: WatchOutcomeStatus) -> Tone {

@@ -252,6 +252,11 @@ pub(crate) struct PullRequestWatch {
     /// Up to when remarks were told of, and which were at that very moment,
     /// as a host stamps them to the second.
     pub(crate) remarks_through: SessionTimestamp,
+    /// Whether anything said was yet read. Until it is, `remarks_through` is
+    /// when the Watch started, which [`Self::start_on_the_hosts_clock`] puts
+    /// as the host would.
+    #[serde(default)]
+    pub(crate) remarks_read: bool,
     #[serde(default)]
     pub(crate) remark_ids: Vec<String>,
     #[serde(default)]
@@ -295,7 +300,8 @@ impl PullRequestWatch {
             owed_checks: Vec::new(),
             awaiting_approval: Vec::new(),
             approval_announced: false,
-            remarks_through: now,
+            remarks_through: whole_second(now),
+            remarks_read: false,
             remark_ids: Vec::new(),
             conflicting: false,
             rebase_required: None,
@@ -324,11 +330,28 @@ impl PullRequestWatch {
         }
     }
 
+    /// Puts when it started as the host stamps what is said there, `started`,
+    /// until anything said was read: this Server's own clock may stand well
+    /// apart from the host's, and one ahead of it would take what was said
+    /// since for old, and never tell of it.
+    pub(crate) fn start_on_the_hosts_clock(&mut self, started: SessionTimestamp) {
+        if !self.remarks_read {
+            self.remarks_through = whole_second(started);
+        }
+    }
+
     /// Whether it holds its Session Monitoring: checks run or are yet to be
     /// read, or it was asked to wait for the merge itself.
     pub(crate) fn holds(&self) -> bool {
         self.checks_pending != Some(false) || self.until == PullRequestWatchUntil::Merged
     }
+}
+
+/// The second `at` falls in, as a host stamps it: what is said in the second
+/// a Watch starts in counts as said since, as told once too often is better
+/// than never.
+fn whole_second(at: SessionTimestamp) -> SessionTimestamp {
+    SessionTimestamp(at.0 / 1_000 * 1_000)
 }
 
 /// One thing that became of a watched pull request.
@@ -657,6 +680,7 @@ fn evaluate_remarks(
     next: &mut PullRequestWatch,
     changes: &mut Vec<WatchChange>,
 ) {
+    next.remarks_read |= remarks.is_some();
     let own = read.viewer.as_ref().or(read.author.as_ref());
     let through = watch.remarks_through;
     let fresh = remarks
@@ -726,11 +750,11 @@ fn evaluate_merging(
 
     // A queue checks a commit of its own, so the head stays green once it
     // lets go of the pull request. Past the first read removals are told
-    // apart by id, as the host's clock is not this Server's; on it, by the
-    // second, which is as close as the host stamps them.
+    // apart by id; on it, by whether they came since the Watch started, put as
+    // the host stamps them.
     if let Some(removal) = &read.queue_removal {
         let unseen = match &watch.queue_removal {
-            SeenQueueRemoval::Unread => removal.removed_at.0 >= watch.started_at.0 / 1_000 * 1_000,
+            SeenQueueRemoval::Unread => removal.removed_at >= watch.remarks_through,
             SeenQueueRemoval::None => true,
             SeenQueueRemoval::Seen(seen) => *seen != removal.id,
         };

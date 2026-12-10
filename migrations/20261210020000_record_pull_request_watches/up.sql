@@ -8,19 +8,17 @@ CREATE TABLE session_pr_watches (
     host TEXT NOT NULL,
     repository TEXT NOT NULL,
     number BIGINT NOT NULL,
-    -- Whether a Watch follows the pull request now.
-    active BOOLEAN NOT NULL,
-    -- Until when it holds its Session Monitoring: `checks` or `merged`.
-    until TEXT NOT NULL,
-    -- Since when it holds it, while it does.
+    -- Since when the Watch holds its Session Monitoring, while it does.
     holding_since BIGINT,
-    -- What the Watch remembers of the pull request, as JSON, while active.
+    -- What the Watch following the pull request remembers of it, as JSON, how
+    -- long it holds among that; none while nothing follows it. Every row is
+    -- read as the Server starts, and none is ever looked for by what it says.
     watch_json TEXT,
     -- What the last one to end remembered, as JSON, which the next goes on
     -- from, so it tells nothing twice.
     ended_watch_json TEXT,
-    -- What the Session's Agent has yet to be told, as JSON, and how many
-    -- times waking it to be told has failed.
+    -- What no Provider has yet taken for the Session's Agent, as JSON, and how
+    -- many times waking it to be told has failed.
     pending_wake_json TEXT,
     pending_wake_attempts INTEGER NOT NULL DEFAULT 0,
     -- When the Forge last answered for it.
@@ -30,5 +28,3 @@ CREATE TABLE session_pr_watches (
         REFERENCES session_pr_links (session_id, forge, host, repository, number)
         ON DELETE CASCADE
 );
-
-CREATE INDEX session_pr_watches_active ON session_pr_watches (active);

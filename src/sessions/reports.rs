@@ -30,7 +30,7 @@
 //! any such note, and wakes nothing.
 //!
 //! What the Watches of a Session's pull requests found (ADR-0111) is stored
-//! with them, and owed until a Provider takes it. The Server runs those
+//! with them, and owed until a Provider has taken it. The Server runs those
 //! Watches whatever Provider runs, so this is the other Report Shaman starts a
 //! Provider to deliver.
 //!
@@ -75,7 +75,7 @@ impl SessionStore {
             .get_mut(&session_id)
             .map(|record| record.held_reports.drain(..).collect::<Vec<_>>())
             .unwrap_or_default();
-        reports.extend(state.take_watch_report(&self.storage, session_id));
+        reports.extend(state.hand_over_watch_report(session_id));
         reports
     }
 
@@ -92,29 +92,7 @@ impl SessionStore {
             .lock()
             .expect("Session store lock is not poisoned");
         state.take_move_continuation(session_id);
-        let reports = state.take_turn_head(&self.storage, session_id);
-        let turn_id = state
-            .sessions
-            .get(&session_id)
-            .and_then(|record| active_turn_id(&record.snapshot).ok().flatten());
-        if let Some(turn_id) = turn_id {
-            state.record_watch_outcomes(&self.storage, session_id, turn_id, &reports);
-        }
-        reports
-    }
-
-    /// Records in `turn_id` of `session_id`, which `reports` just steered,
-    /// what of them Watches of pull requests told.
-    pub(crate) fn watches_steered(
-        &self,
-        session_id: SessionId,
-        turn_id: TurnId,
-        reports: &[Report],
-    ) {
-        self.state
-            .lock()
-            .expect("Session store lock is not poisoned")
-            .record_watch_outcomes(&self.storage, session_id, turn_id, reports);
+        state.take_turn_head(session_id)
     }
 
     /// Puts `reports` — taken for input its Provider never took — back where
@@ -135,33 +113,47 @@ impl SessionStore {
                 Report::Move(note) => record.owe_move_note(note.from),
                 Report::IssueContext(context) => record.owe_issue_context(context),
                 Report::PullRequest(context) => record.owe_pull_request_context(context),
-                Report::PullRequestWatch(report) => {
-                    state.owe_watch_report_again(&self.storage, session_id, report);
+                // Owed all along, until a Provider had it.
+                Report::PullRequestWatch(_) => {
+                    state.watch_report_refused(&self.storage, session_id);
                 }
                 report => record.held_reports.push_front(report),
             }
         }
     }
 
-    /// Brings `session_id` back from being set aside — and every Session above
+    /// Takes up that `session_id`'s Provider has taken `reports` into
+    /// `turn_id`, which says what of them Watches of pull requests told, and
+    /// brings `session_id` back from being set aside — and every Session above
     /// it, since the one a tree is listed by is its top-level Session — now
     /// that its Provider has taken Reports for its Agent, which is working on
     /// them: waking into a Continuation, steered, or beginning its next Turn
     /// with them at its head (CONTEXT.md: Subagent Report). Brought
     /// back exactly as the user bringing it back would, so its last activity
     /// is now and auto-settle leaves it standing.
-    pub(crate) fn reports_delivered(&self, session_id: SessionId) {
+    pub(crate) fn reports_delivered(
+        &self,
+        session_id: SessionId,
+        turn_id: TurnId,
+        reports: &[Report],
+    ) {
         let mut state = self
             .state
             .lock()
             .expect("Session store lock is not poisoned");
-        let lineage = state
-            .ancestors(session_id)
-            .map(|(session_id, _)| session_id)
-            .collect::<Vec<_>>();
-        for session_id in lineage {
-            state.set_settled(&self.storage, session_id, false);
-        }
+        state.record_watch_outcomes(&self.storage, session_id, turn_id, reports);
+        state.watch_report_taken(&self.storage, session_id);
+        state.bring_back(&self.storage, session_id);
+    }
+
+    /// Takes up that a native Subagent's Provider has taken Reports for it,
+    /// as [`Self::reports_delivered`] does, a Subagent watching no pull
+    /// request to say anything of.
+    pub(crate) fn subagent_reports_delivered(&self, session_id: SessionId) {
+        self.state
+            .lock()
+            .expect("Session store lock is not poisoned")
+            .bring_back(&self.storage, session_id);
     }
 
     /// Begins the Continuation the Reports waiting for `session_id` wake its
@@ -212,8 +204,7 @@ impl SessionStore {
             session_id,
             vec![SessionChange::TurnAdded { turn }],
         )?;
-        let mut reports = state.take_turn_head(&self.storage, session_id);
-        state.record_watch_outcomes(&self.storage, session_id, turn_id, &reports);
+        let mut reports = state.take_turn_head(session_id);
         if continues && let Some(Report::Move(note)) = reports.first_mut() {
             note.continues = true;
         }
@@ -299,14 +290,26 @@ impl SessionRecord {
 impl SessionStoreState {
     /// Takes the head of `session_id`'s next Turn: what its record has for it
     /// and then what the Watches of its pull requests found.
-    fn take_turn_head(&mut self, storage: &StorageSink, session_id: SessionId) -> Vec<Report> {
+    fn take_turn_head(&mut self, session_id: SessionId) -> Vec<Report> {
         let mut reports = self
             .sessions
             .get_mut(&session_id)
             .map(SessionRecord::take_turn_head)
             .unwrap_or_default();
-        reports.extend(self.take_watch_report(storage, session_id));
+        reports.extend(self.hand_over_watch_report(session_id));
         reports
+    }
+
+    /// Brings `session_id` back from being set aside, and every Session above
+    /// it.
+    fn bring_back(&mut self, storage: &StorageSink, session_id: SessionId) {
+        let lineage = self
+            .ancestors(session_id)
+            .map(|(session_id, _)| session_id)
+            .collect::<Vec<_>>();
+        for session_id in lineage {
+            self.set_settled(storage, session_id, false);
+        }
     }
 
     /// Records in `turn_id` what of `reports` Watches of pull requests told,
