@@ -215,9 +215,12 @@ fn is_on(enabled: &bool) -> bool {
 #[derive(Clone, Debug, Default, Deserialize, Eq, PartialEq, Serialize)]
 #[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 pub struct ForgeSettings {
-    #[serde(default)]
     pub hosts: BTreeMap<String, ForgeHostConfig>,
 }
+
+// What follows is administration, which only a Server's own Clients ask
+// and which no Pairing carries: like the loopback wire, it is read as
+// strictly as it is written, a Client and its Server matching exactly.
 
 /// Where the credential a Forge Host is reached with came from.
 #[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
@@ -230,9 +233,6 @@ pub enum ForgeAuthSource {
     Environment,
     /// `gh auth token`, from the GitHub CLI's own login.
     GhCli,
-    /// A source this build does not know.
-    #[serde(other)]
-    Unknown,
 }
 
 /// Where a saved personal access token is kept.
@@ -245,9 +245,6 @@ pub enum ForgeStorageTier {
     /// A file only the user may read, under the Server's data directory,
     /// where the platform credential store did not answer.
     PrivateFile,
-    /// A tier this build does not know.
-    #[serde(other)]
-    Unknown,
 }
 
 /// How one Forge Host stands, as its Server's own Client administers it:
@@ -259,17 +256,13 @@ pub struct ForgeHostDiagnostics {
     /// Whether `shaman.jsonc` names the host, rather than Shaman having found
     /// it for itself.
     pub configured: bool,
-    #[serde(default)]
     pub config: ForgeHostConfig,
     /// Where the credential in use came from, where one is.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub auth_source: Option<ForgeAuthSource>,
     /// Whether a personal access token is saved for the host, and where it
     /// is kept.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub saved_token: Option<ForgeSavedToken>,
     /// Why the host cannot be used as things stand, where it cannot.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub problem: Option<ForgeErrorKind>,
 }
 
@@ -281,7 +274,6 @@ pub struct ForgeSavedToken {
     pub hint: String,
     pub storage_tier: ForgeStorageTier,
     /// Whom the host said the token speaks for as it was saved.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub login: Option<String>,
 }
 
@@ -292,11 +284,9 @@ pub struct GhDiagnostics {
     /// Whether `gh` was found to run.
     pub installed: bool,
     /// The version it says it is.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub version: Option<String>,
     /// Whether it is older than the first that lists its accounts as JSON,
     /// so only the hosts Shaman knows of already are asked of it.
-    #[serde(default)]
     pub upgrade_suggested: bool,
 }
 

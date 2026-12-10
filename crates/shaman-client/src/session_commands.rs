@@ -266,54 +266,6 @@ impl SessionCommands {
     /// 10 MiB a Picture may be is refused as it arrives, rather than read to
     /// its end: nothing the Server keeps is that large, so nothing that large
     /// is taken for either.
-    /// How the Forge Hosts of the Server this transport reaches stand,
-    /// redacted as any reader may know them (ADR-0109).
-    pub async fn forge_status(&self) -> Result<crate::protocol::ForgeStatus> {
-        self.get_json(crate::protocol::FORGE_STATUS_PATH, "Forge status")
-            .await
-    }
-
-    /// An image a Forge serves, fetched by the Server this transport reaches
-    /// with its own credentials: its type, as its own bytes say, and its
-    /// bytes.
-    pub async fn forge_media(
-        &self,
-        query: &crate::protocol::ForgeMediaQuery,
-    ) -> Result<(String, Vec<u8>)> {
-        let path = with_query(crate::protocol::FORGE_MEDIA_PATH, query)?;
-        let response = self
-            .send(bodiless(Method::GET, &path)?, "Forge image fetch")
-            .await?;
-        if !response.status().is_success() {
-            return Err(decode_api_error(response, "Forge image fetch").await);
-        }
-        let mime_type = response
-            .headers()
-            .get(CONTENT_TYPE)
-            .and_then(|value| value.to_str().ok())
-            .ok_or_else(|| anyhow!("Forge image fetch answered without a content type"))?
-            .to_owned();
-        let limit = crate::protocol::FORGE_MEDIA_BYTES;
-        if content_length(&response).is_some_and(|length| length > limit as u64) {
-            bail!("the Forge image is larger than one may be");
-        }
-        let mut body = response.into_body();
-        let mut bytes = Vec::new();
-        while let Some(frame) = body.frame().await {
-            let frame = frame
-                .map_err(|error| anyhow!(error))
-                .context("read the Forge image")?;
-            let Ok(chunk) = frame.into_data() else {
-                continue;
-            };
-            if bytes.len() + chunk.len() > limit {
-                bail!("the Forge image is larger than one may be");
-            }
-            bytes.extend_from_slice(&chunk);
-        }
-        Ok((mime_type, bytes))
-    }
-
     pub async fn fetch_attachment(
         &self,
         attachment_id: &AttachmentId,
@@ -332,33 +284,45 @@ impl SessionCommands {
         if !response.status().is_success() {
             return Err(decode_api_error(response, "Attachment fetch").await);
         }
-        let mime_type = response
-            .headers()
-            .get(CONTENT_TYPE)
-            .and_then(|value| value.to_str().ok())
-            .ok_or_else(|| anyhow!("Attachment fetch answered without a content type"))?
-            .to_owned();
         // The route hands over a Picture too, which may be larger than an
         // Attachment (ADR-0088).
-        let limit = crate::protocol::MAX_PICTURE_BYTES;
-        if content_length(&response).is_some_and(|length| length > limit as u64) {
-            bail!("the fetched Attachment is larger than a Picture may be");
+        typed_bytes(
+            response,
+            crate::protocol::MAX_PICTURE_BYTES,
+            "Attachment fetch",
+            "the fetched Attachment is larger than a Picture may be",
+        )
+        .await
+    }
+
+    /// How the forge hosts of the Server this transport reaches stand,
+    /// redacted as any reader may know them (ADR-0109).
+    pub async fn forge_status(&self) -> Result<crate::protocol::ForgeStatus> {
+        self.get_json(crate::protocol::FORGE_STATUS_PATH, "forge status")
+            .await
+    }
+
+    /// An image a forge serves, fetched by the Server this transport reaches
+    /// with its own credentials: its type, as its own bytes say, and its
+    /// bytes.
+    pub async fn forge_media(
+        &self,
+        query: &crate::protocol::ForgeMediaQuery,
+    ) -> Result<(String, Vec<u8>)> {
+        let path = with_query(crate::protocol::FORGE_MEDIA_PATH, query)?;
+        let response = self
+            .send(bodiless(Method::GET, &path)?, "forge image fetch")
+            .await?;
+        if !response.status().is_success() {
+            return Err(decode_api_error(response, "forge image fetch").await);
         }
-        let mut body = response.into_body();
-        let mut bytes = Vec::new();
-        while let Some(frame) = body.frame().await {
-            let frame = frame
-                .map_err(|error| anyhow!(error))
-                .context("read the fetched Attachment")?;
-            let Ok(chunk) = frame.into_data() else {
-                continue;
-            };
-            if bytes.len() + chunk.len() > limit {
-                bail!("the fetched Attachment is larger than a Picture may be");
-            }
-            bytes.extend_from_slice(&chunk);
-        }
-        Ok((mime_type, bytes))
+        typed_bytes(
+            response,
+            crate::protocol::FORGE_MEDIA_BYTES,
+            "forge image fetch",
+            "the forge image is larger than one may be",
+        )
+        .await
     }
 
     /// Whether the Server stores an Attachment under `attachment_id`, asked
@@ -910,6 +874,41 @@ async fn read_body(response: TransportResponse) -> Result<Bytes> {
 }
 
 /// What a command was answered: the JSON of a `T`, or the Server's refusal.
+/// The type `response` says its body is, and the body, refused as it arrives
+/// once past `limit` bytes rather than read to its end: what `operation`
+/// reads, and `too_large` says it is when it is.
+async fn typed_bytes(
+    response: TransportResponse,
+    limit: usize,
+    operation: &str,
+    too_large: &str,
+) -> Result<(String, Vec<u8>)> {
+    let mime_type = response
+        .headers()
+        .get(CONTENT_TYPE)
+        .and_then(|value| value.to_str().ok())
+        .ok_or_else(|| anyhow!("{operation} answered without a content type"))?
+        .to_owned();
+    if content_length(&response).is_some_and(|length| length > limit as u64) {
+        bail!("{too_large}");
+    }
+    let mut body = response.into_body();
+    let mut bytes = Vec::new();
+    while let Some(frame) = body.frame().await {
+        let frame = frame
+            .map_err(|error| anyhow!(error))
+            .with_context(|| format!("read what {operation} answered"))?;
+        let Ok(chunk) = frame.into_data() else {
+            continue;
+        };
+        if bytes.len() + chunk.len() > limit {
+            bail!("{too_large}");
+        }
+        bytes.extend_from_slice(&chunk);
+    }
+    Ok((mime_type, bytes))
+}
+
 pub async fn decode_api_response<T: DeserializeOwned>(
     response: TransportResponse,
     operation: &str,

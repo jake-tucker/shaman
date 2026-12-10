@@ -3738,7 +3738,6 @@ pub struct EffectiveSettings {
     pub compaction: CompactionSettings,
     pub updates: UpdateSettings,
     /// The Forge Hosts this Server reaches, and how (ADR-0109).
-    #[serde(default)]
     pub forge: ForgeSettings,
 }
 
