@@ -32,7 +32,7 @@ use std::collections::{BTreeMap, BTreeSet, HashMap};
 
 use shaman_protocol::{
     IssueDetail, IssueLinkRequest, IssueRef, IssueScopeRef, IssueSummary, IssueTrackerKind,
-    Outlook, SessionReference, SessionTimestamp, Workspace,
+    Outlook, PullRequestRef, SessionReference, SessionTimestamp, Workspace,
 };
 
 use crate::{
@@ -76,7 +76,7 @@ pub use filter::{
 pub use inbox::{InboxRow, InboxStanding, IssuesBanner};
 pub use linking::{LinkRow, LinkSheet, LinkedSessionReading};
 pub use reader::{
-    InspectorItem, IssueChange, IssueReading, IssueStanding, ThreadItem, event_words,
+    InspectorItem, IssueChange, IssueReading, IssueStanding, ThreadItem, ThreadPlace, event_words,
     reaction_glyph,
 };
 pub use sheets::{
@@ -287,6 +287,10 @@ pub struct IssuesBrowser {
     drilled: bool,
     inspected: InspectorItem,
     details: BTreeMap<IssueAt, reader::HeldIssue>,
+    /// The pull requests the issues read since this was last taken name, by
+    /// the Server each was read through: how they stand is asked once a
+    /// reading.
+    pull_requests_read: Vec<(Outlook, Vec<PullRequestRef>)>,
     /// The changes under way, one to an issue.
     changing: BTreeMap<IssueAt, (u64, IssueChange)>,
     changed: BTreeMap<IssueAt, Changed>,
@@ -497,6 +501,11 @@ impl IssuesBrowser {
             .filter_map(|guidance: Guidance| guidance.resumes_at)
             .filter_map(|resumes| countdown_changes_at(resumes, self.now()))
             .min()
+    }
+
+    /// The pull requests the issues read since this was last asked name.
+    pub(crate) fn take_pull_requests_read(&mut self) -> Vec<(Outlook, Vec<PullRequestRef>)> {
+        std::mem::take(&mut self.pull_requests_read)
     }
 
     pub fn take_asks(&mut self) -> Vec<IssuesAsk> {

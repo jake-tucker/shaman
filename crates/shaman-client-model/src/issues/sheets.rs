@@ -645,6 +645,21 @@ impl IssuesBrowser {
         result: Result<IssuesResponse, IssueFailure>,
     ) {
         let now = self.now();
+        if let Some(IssuesSheet::Create(sheet)) = &mut self.sheet {
+            let mine = sheet.read_labels_with(id);
+            if let Ok(IssuesResponse::Candidates(read)) = &result
+                && (mine
+                    || sheet
+                        .picking
+                        .as_ref()
+                        .is_some_and(|picking| picking.reading == Some(id)))
+            {
+                sheet.know_labels(&read.labels);
+            }
+            if mine {
+                return;
+            }
+        }
         let Some(sheet) = self.choices_mut().filter(|sheet| sheet.reading == Some(id)) else {
             return;
         };

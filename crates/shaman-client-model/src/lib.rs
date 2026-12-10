@@ -96,6 +96,7 @@ pub mod pictures;
 pub mod promotion;
 pub mod provider_management;
 pub mod providers;
+pub mod pull_request_statuses;
 pub mod questionnaire;
 pub mod remote_access;
 pub mod remotes;

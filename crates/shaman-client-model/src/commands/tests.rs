@@ -604,6 +604,34 @@ fn toggle_commands_declare_both_titles_and_window_only_titles_override_on_deskto
 }
 
 #[test]
+fn only_what_opens_over_the_issues_browser_leaves_it_standing() {
+    let stands = descriptors()
+        .filter(|command| command.over_issues == OverIssues::Stands)
+        .map(|command| command.id)
+        .collect::<HashSet<_>>();
+    assert_eq!(
+        stands,
+        HashSet::from([
+            SemanticCommandId::IssuesToggle,
+            SemanticCommandId::CommandPaletteOpen,
+            SemanticCommandId::SidebarToggle,
+            SemanticCommandId::AsideToggle,
+            SemanticCommandId::SettingsOpen,
+            SemanticCommandId::SettingsIntegrationsOpen,
+            SemanticCommandId::UpdateOpen,
+            SemanticCommandId::UpdateCheck,
+            SemanticCommandId::WslOpen,
+            SemanticCommandId::ServerRestart,
+            SemanticCommandId::RemoteRetry,
+            SemanticCommandId::ApplicationExit,
+            SemanticCommandId::WorkspaceList,
+            SemanticCommandId::MetricsRefresh,
+            SemanticCommandId::MetricsClose,
+        ])
+    );
+}
+
+#[test]
 fn client_only_commands_declare_their_client() {
     let tui_slash: HashSet<_> = tui_slash_commands().map(|command| command.id).collect();
     let expected_tui_slash: HashSet<_> = [

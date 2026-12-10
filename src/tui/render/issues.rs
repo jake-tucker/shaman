@@ -1259,6 +1259,7 @@ fn render_inspector(
             }
         }
     }
+    let model = &state.model;
     let pull_requests = browser.pull_requests();
     heading(
         &mut rows,
@@ -1297,6 +1298,12 @@ fn render_inspector(
             truncate_to_width(&format!("   {}", pull_request.title), width),
             theme.text.subdued,
         ));
+        if let Some((checks, role)) = model.linked_checks(&reading.at.origin, pull_request) {
+            rows.push(Row::styled(
+                truncate_to_width(&format!("   {checks}"), width),
+                super::feedback_style(role, theme),
+            ));
+        }
     }
     let linked = browser.linked_sessions();
     heading(&mut rows, &format!("Linked sessions ({})", linked.len()));

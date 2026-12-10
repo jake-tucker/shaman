@@ -658,6 +658,13 @@ impl Application {
         countdown_due(&self.state).map(|(_, wait)| wait)
     }
 
+    /// Drains what is to be asked of the pull requests shown.
+    pub fn take_pull_request_asks(
+        &mut self,
+    ) -> Vec<shaman_client_model::pull_request_statuses::PullRequestStatusesAsk> {
+        self.state.model.take_pull_request_asks()
+    }
+
     pub(super) fn take_issues_answer(&mut self, answer: IssuesAnswer) {
         let now = self.state.session_now();
         let browser = self.state.model.issues_mut();

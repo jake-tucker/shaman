@@ -1020,12 +1020,18 @@ impl RunLoop {
     }
 
     fn sync_issues(&mut self) {
-        let asks: Vec<_> = self
+        let mut asks: Vec<_> = self
             .application
             .take_issues_asks()
             .into_iter()
             .map(|ask| Ask::Runtime(RuntimeRequest::Issues(ask)))
             .collect();
+        asks.extend(
+            self.application
+                .take_pull_request_asks()
+                .into_iter()
+                .map(|ask| Ask::Runtime(RuntimeRequest::PullRequestStatuses(ask))),
+        );
         if !asks.is_empty() {
             let _ = self.carry_out(asks);
         }
@@ -1551,6 +1557,10 @@ impl RunLoop {
             RuntimeEvent::Issues(answer) => {
                 self.needs_redraw = true;
                 self.apply(ApplicationEvent::Issues(*answer), asks)?;
+            }
+            RuntimeEvent::PullRequestStatuses(answer) => {
+                self.needs_redraw = true;
+                self.apply(ApplicationEvent::PullRequestStatuses(*answer), asks)?;
             }
             RuntimeEvent::UsageMetricsRead { request_id, result } => {
                 self.needs_redraw = true;

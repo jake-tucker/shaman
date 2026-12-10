@@ -4450,6 +4450,8 @@ pub enum ApplicationEvent {
     Forge(super::integrations::ForgeAnswer),
     /// What one of the Issues browser's asks came to.
     Issues(super::issues::IssuesAnswer),
+    /// How the pull requests one ask named stand.
+    PullRequestStatuses(shaman_client_model::pull_request_statuses::PullRequestStatusesAnswer),
     /// The Server answered this Client's claim of the Notice of the offer `id`:
     /// `claimed` where it gave this Client that Notice, which it then raises.
     OfferNoticeClaimed {
@@ -5658,6 +5660,10 @@ impl Application {
             }
             ApplicationEvent::Issues(answer) => {
                 self.take_issues_answer(answer);
+                Ok(ApplicationTransition::Continue)
+            }
+            ApplicationEvent::PullRequestStatuses(answer) => {
+                self.state.model.pull_requests_mut().take_answer(answer);
                 Ok(ApplicationTransition::Continue)
             }
             ApplicationEvent::SpinnerTick => {

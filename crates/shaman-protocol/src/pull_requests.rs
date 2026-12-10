@@ -216,6 +216,32 @@ impl PullRequestRef {
         )
     }
 
+    /// The pull request whose page `url` is, or is beneath: `https://`
+    /// host `/owner/name/pull/123`.
+    pub fn of_page(url: &str) -> Option<Self> {
+        let (scheme, rest) = url.trim().split_once("://")?;
+        if !scheme.eq_ignore_ascii_case("https") && !scheme.eq_ignore_ascii_case("http") {
+            return None;
+        }
+        let mut parts = rest.split(['?', '#']).next()?.split('/');
+        let host = parts.next()?.to_owned();
+        let repository = format!("{}/{}", parts.next()?, parts.next()?);
+        let number = parts
+            .next()
+            .filter(|kind| *kind == "pull")
+            .and_then(|_| parts.next())
+            .filter(|digits| digits.bytes().all(|byte| byte.is_ascii_digit()))?
+            .parse()
+            .ok()?;
+        Self {
+            forge: ForgeKind::GitHub,
+            host,
+            repository,
+            number,
+        }
+        .normalized()
+    }
+
     /// Whether `other` names the same pull request, case aside.
     pub fn same_as(&self, other: &Self) -> bool {
         self.normalized().is_some() && self.normalized() == other.normalized()
@@ -628,6 +654,24 @@ pub struct SessionLinkedPullRequestsChanged {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_pull_request_is_read_of_its_page_and_of_no_other() {
+        let read = PullRequestRef::of_page("https://GitHub.com/Acme/Widgets/pull/131/files?w=1")
+            .expect("a pull request's page");
+        assert_eq!(read.page(), "https://github.com/acme/widgets/pull/131");
+        for other in [
+            "",
+            "#131",
+            "file://github.com/acme/widgets/pull/131",
+            "https://github.com/acme/widgets/issues/131",
+            "https://github.com/acme/widgets/pull/+1",
+            "https://github.com/acme/widgets/pull/0",
+            "https://github.com/acme/pull/131",
+        ] {
+            assert_eq!(PullRequestRef::of_page(other), None, "{other}");
+        }
+    }
 
     #[test]
     fn every_pull_request_kind_reads_one_it_does_not_know_as_unknown() {

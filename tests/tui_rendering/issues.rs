@@ -16,9 +16,9 @@ use shaman::{
         IssueReactionKind, IssueSavedView, IssueSavedViews, IssueScopeEntry, IssueScopeRef,
         IssueScopes, IssueState, IssueStateCategory, IssueStateOption, IssueSummary, IssueTemplate,
         IssueTemplates, IssueTrackerKind, IssueUrlPattern, IssueUser, IssueViewerPermissions,
-        ModelId, Outlook, ProviderId, PullRequestState, Remote, RemoteStatus, Repository,
-        RepositoryId, RepositoryLocation, ResolvedIssueUrl, ResolvedWorkspace, SessionId,
-        SessionIssueLink, SessionIssueLinks, SessionSummary, SessionTimestamp,
+        ModelId, Outlook, ProviderId, PullRequestState, PullRequestStatuses, Remote, RemoteStatus,
+        Repository, RepositoryId, RepositoryLocation, ResolvedIssueUrl, ResolvedWorkspace,
+        SessionId, SessionIssueLink, SessionIssueLinks, SessionSummary, SessionTimestamp,
         SourceControlAvailability, SourceControlCapabilities, Workspace,
     },
     tui::{
@@ -26,8 +26,9 @@ use shaman::{
         SemanticCommandId, WorkspaceResolutionSurface,
     },
 };
-use shaman_client_model::issues::{
-    IssueFailure, IssuesFocus, IssuesRequest, IssuesResponse, IssuesSheet,
+use shaman_client_model::{
+    issues::{IssueFailure, IssuesFocus, IssuesRequest, IssuesResponse, IssuesSheet},
+    pull_request_statuses::PullRequestStatusesAnswer,
 };
 
 use crate::tui_rendering::support::{
@@ -496,6 +497,60 @@ fn three_columns_hold_the_inbox_the_reader_and_the_inspector() {
             "[S] Start a session  [K] Link to session…  [s] State  [l] Labels",
             "Labels: bug · Assignees: grace · Pull requests: 1 · Sessions: 0",
         ],
+    );
+}
+
+#[test]
+fn a_linked_pull_request_says_how_its_checks_stand_once_they_are_read() {
+    let mut desk = Desk::on_an_issue();
+    let asks = desk.app.take_pull_request_asks();
+    let [ask] = asks.as_slice() else {
+        panic!("the issue's reading asks once: {asks:?}");
+    };
+    assert_eq!(
+        ask.pull_requests
+            .iter()
+            .map(|pull_request| pull_request.page())
+            .collect::<Vec<_>>(),
+        ["https://github.com/acme/widgets/pull/40"]
+    );
+    assert_hides(&desk.frame(WIDE), &["checks"]);
+    let status = serde_json::from_value(serde_json::json!({
+        "pull_request": ask.pull_requests[0],
+        "snapshot": {
+            "state": "open",
+            "title": "Steady the menu",
+            "head_branch": "steady",
+            "base_branch": "main",
+            "checks_state": "failure",
+            "review_decision": "none",
+            "mergeability": "mergeable",
+            "updated_at": 1,
+            "synced_at": 1,
+        },
+    }))
+    .expect("a pull request's status");
+    desk.app
+        .handle_event(ApplicationEvent::PullRequestStatuses(
+            PullRequestStatusesAnswer {
+                id: ask.id,
+                result: Ok(PullRequestStatuses {
+                    statuses: vec![status],
+                }),
+            },
+        ))
+        .expect("the answer lands");
+    assert_shows(
+        &desk.frame(WIDE),
+        &[
+            "#40 · open · closes this",
+            "Steady the menu",
+            "checks failing",
+        ],
+    );
+    assert!(
+        desk.app.take_pull_request_asks().is_empty(),
+        "drawing asks nothing"
     );
 }
 
@@ -1147,6 +1202,29 @@ fn a_link_is_pressed_where_it_is_drawn_whatever_is_cleaned_before_it() {
             "column {at}, of a link at {column}"
         );
     }
+}
+
+/// Markdown reads a character reference as its character once the body is
+/// already clean, so what is drawn is cleaned after.
+#[test]
+fn a_hidden_character_written_by_reference_is_drawn_no_more_than_one_written_as_itself() {
+    let mut whole = detail(summary("acme/widgets", "12", "The menu wobbles", 5));
+    whole.body = "pay&#x202E;&zwj;&#xE0041;one **pay&#8203;two** [pay&rlm;three](https://a.test) \
+                  ![pay&#x202E;four](https://a.test/b.png) <b>pay&#x200B;five</b>"
+        .to_owned();
+    let desk = Desk::reading(whole);
+    let frame = desk.frame(WIDE);
+    assert_shows(
+        &frame,
+        &["payone", "paytwo", "paythree", "payfour", "payfive"],
+    );
+    assert!(
+        !frame.chars().any(|character| matches!(
+            character,
+            '\u{202e}' | '\u{200b}' | '\u{200d}' | '\u{200f}' | '\u{e0041}'
+        )),
+        "{frame:?}"
+    );
 }
 
 #[test]

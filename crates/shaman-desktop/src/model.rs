@@ -571,6 +571,10 @@ impl Window {
                 self.take_issues_answer(*answer, tx);
                 return Vec::new();
             }
+            RuntimeEvent::PullRequestStatuses(answer) => {
+                self.model.pull_requests_mut().take_answer(*answer);
+                return Vec::new();
+            }
             RuntimeEvent::InsightsRead { request_id, result } => {
                 self.take_insights_read(request_id, result.map(|r| *r));
                 return Vec::new();
