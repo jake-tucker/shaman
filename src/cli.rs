@@ -184,6 +184,7 @@ impl InviteArguments {
                 InviteRelays::Only(self.relay.clone())
             },
             wsl: self.wsl.then_some(true),
+            grant: Default::default(),
         })
     }
 }

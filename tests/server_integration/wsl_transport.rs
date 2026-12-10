@@ -146,6 +146,7 @@ async fn two_real_servers_pair_pair_back_and_rebind_vm_id_over_way_wsl() {
             addresses: true,
             relays: InviteRelays::Every,
             wsl: None,
+            grant: Default::default(),
         })
         .await
         .expect("offer WSL-only Invite")
@@ -341,6 +342,7 @@ async fn invite_inclusion_rules_distinguish_wsl_flag_opt_in_and_pair_back_peers(
             addresses: true,
             relays: InviteRelays::Every,
             wsl: None,
+            grant: Default::default(),
         })
         .await
         .expect("offer default Invite")
@@ -364,6 +366,7 @@ async fn invite_inclusion_rules_distinguish_wsl_flag_opt_in_and_pair_back_peers(
             addresses: true,
             relays: InviteRelays::Every,
             wsl: Some(true),
+            grant: Default::default(),
         })
         .await
         .expect("offer Invite with --wsl")
@@ -379,6 +382,7 @@ async fn invite_inclusion_rules_distinguish_wsl_flag_opt_in_and_pair_back_peers(
             addresses: false,
             relays: InviteRelays::None,
             wsl: Some(true),
+            grant: Default::default(),
         })
         .await
         .expect("offer WSL-only Invite via --wsl")
@@ -418,6 +422,7 @@ async fn invite_inclusion_rules_distinguish_wsl_flag_opt_in_and_pair_back_peers(
             addresses: true,
             relays: InviteRelays::None,
             wsl: None,
+            grant: Default::default(),
         })
         .await
         .unwrap()
@@ -477,6 +482,7 @@ async fn invite_inclusion_rules_distinguish_wsl_flag_opt_in_and_pair_back_peers(
             addresses: false,
             relays: InviteRelays::None,
             wsl: Some(true),
+            grant: Default::default(),
         })
         .await
         .unwrap()
@@ -572,6 +578,7 @@ async fn pair_back_identifies_wsl_peer_via_arrived_from_wsl() {
             addresses: false,
             relays: InviteRelays::None,
             wsl: Some(true),
+            grant: Default::default(),
         })
         .await
         .unwrap()
@@ -596,6 +603,7 @@ async fn pair_back_identifies_wsl_peer_via_arrived_from_wsl() {
             addresses: true,
             relays: InviteRelays::None,
             wsl: Some(false),
+            grant: Default::default(),
         })
         .await
         .unwrap()
@@ -690,6 +698,7 @@ async fn offer_invite_does_not_auto_include_wsl_when_other_ways_are_enabled() {
             addresses: false,
             relays: InviteRelays::Every,
             wsl: None,
+            grant: Default::default(),
         })
         .await
         .unwrap();
@@ -710,6 +719,7 @@ async fn offer_invite_does_not_auto_include_wsl_when_other_ways_are_enabled() {
             addresses: true,
             relays: InviteRelays::Every,
             wsl: None,
+            grant: Default::default(),
         })
         .await
         .unwrap();
@@ -733,6 +743,7 @@ async fn offer_invite_does_not_auto_include_wsl_when_other_ways_are_enabled() {
             addresses: false,
             relays: InviteRelays::None,
             wsl: Some(true),
+            grant: Default::default(),
         })
         .await
         .unwrap()
@@ -760,6 +771,7 @@ async fn offer_invite_does_not_auto_include_wsl_when_other_ways_are_enabled() {
             addresses: true,
             relays: InviteRelays::None,
             wsl: None,
+            grant: Default::default(),
         })
         .await
         .unwrap();
@@ -785,6 +797,7 @@ async fn offer_invite_does_not_auto_include_wsl_when_other_ways_are_enabled() {
             addresses: true,
             relays: InviteRelays::Every,
             wsl: None,
+            grant: Default::default(),
         })
         .await
         .unwrap()

@@ -158,6 +158,8 @@ pub struct ClientModel {
     own_loss: Option<losing::OwnServerLoss>,
     /// The Remotes the Client's own Server last said it is paired with.
     remotes: KnownRemotes,
+    /// The Peers the Client's own Server last said it has enrolled.
+    peers: Vec<shaman_protocol::Peer>,
     /// How long a Session on its way open says nothing before it says it is
     /// loading.
     opening_loading_delay: Duration,
@@ -303,6 +305,7 @@ impl ClientModel {
             checkouts_and_paths: CheckoutsAndPaths::default(),
             own_loss: None,
             remotes: KnownRemotes::default(),
+            peers: Vec::new(),
             opening_loading_delay: OPENING_LOADING_DELAY,
             file_diffs: FileDiffStore::default(),
             diff_sheet: None,
@@ -837,6 +840,13 @@ impl ClientModel {
     /// The Remotes the Client's own Server last said it is paired with.
     pub fn remotes(&self) -> &KnownRemotes {
         &self.remotes
+    }
+
+    /// The Peers this machine's own Server has enrolled, in the order it
+    /// lists them, as it last said they stand. When each was last seen is as
+    /// of then, so it is read of one that is not connected.
+    pub fn peers(&self) -> &[shaman_protocol::Peer] {
+        &self.peers
     }
 
     /// The Servers this Client reaches, by their keys, which a Session

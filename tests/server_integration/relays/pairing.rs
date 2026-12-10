@@ -1646,9 +1646,12 @@ async fn a_lapsed_account_cuts_a_live_stream_through_its_relay_and_one_fresh_log
         RemoteStatus::Available,
         "a Remote with a direct way goes on working"
     );
+    let ids = |peers: &[shaman::protocol::Peer]| {
+        peers.iter().map(|peer| peer.id.clone()).collect::<Vec<_>>()
+    };
     assert_eq!(
-        paired.workstation.client.list_peers().await.unwrap(),
-        peers,
+        ids(&paired.workstation.client.list_peers().await.unwrap()),
+        ids(&peers),
         "no Pairing ends"
     );
     for server in [&paired.laptop, &tablet] {

@@ -690,7 +690,7 @@ needs. Once the Invite is redeemed the code closes on the overlay, which says wh
 other way, the code is taken down and the view says why.
 
 The Invite on screen can end from elsewhere: `shaman serve invite` or another Shaman attached to this Server replaces it,
-someone redeems it, it runs out, or Serving stops. `/serve` then says it no longer works, and why, in its place. Neither it
+someone redeems it, it runs out, every peer is removed at once, or Serving stops. `/serve` then says it no longer works, and why, in its place. Neither it
 nor its code is shown any more, `Ctrl+C` copies nothing, and closing this and running `/serve` issues another.
 
 A Relay an Invite cannot offer is marked `[-]` and says why, and Space on its row puts that right where you stand:

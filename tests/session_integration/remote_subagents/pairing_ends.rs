@@ -56,6 +56,45 @@ async fn revoking_a_peer_stops_and_deletes_every_subagent_it_owns() {
 }
 
 #[tokio::test]
+async fn removing_every_peer_at_once_stops_and_deletes_every_subagent_each_owns() {
+    let mut paired = PairedServers::start("remote-all-removed", timings()).await;
+    let (owned, _provider) = working_subagent(&mut paired).await;
+    let (other, _) = paired.another_peer("remote-all-removed", timings()).await;
+    let others = SessionId::new();
+    spawned(
+        &other,
+        &spawn_request(
+            others,
+            SessionId::new(),
+            SessionId::new(),
+            paired.serving.workspace(),
+        ),
+    )
+    .await;
+
+    let removed = paired
+        .serving
+        .ask(Method::DELETE, "/v1/pairing/peers", None)
+        .await;
+    assert_eq!(removed.status(), StatusCode::OK);
+    assert_eq!(
+        removed.json::<Value>().await.unwrap(),
+        json!({ "removed": 2, "invite_discarded": false })
+    );
+    for session_id in [owned, others] {
+        until_gone(
+            &paired.serving,
+            session_id,
+            "each removed Peer's Subagent is deleted",
+        )
+        .await;
+    }
+
+    other.shutdown().await;
+    paired.shutdown().await;
+}
+
+#[tokio::test]
 async fn a_peer_withdrawing_stops_and_deletes_every_subagent_it_owns() {
     let mut paired = PairedServers::start("remote-withdrawn", timings()).await;
     let (owned, _provider) = working_subagent(&mut paired).await;

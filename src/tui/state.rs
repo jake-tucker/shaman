@@ -2452,6 +2452,8 @@ impl TuiState {
             // The model reaches Sessions another Server names on this one
             // by it, and the Aside follows the model's Pairings.
             ManagedEvent::OwnFingerprint(_) => {}
+            // The Peers are the model's to hold.
+            ManagedEvent::Peers(_) => {}
             // The model took how the updater stands; what `/update` wants of
             // it, and an apply it began, are asked for here.
             ManagedEvent::UpdateStatus(_) => self.after_update_standing(),

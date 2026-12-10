@@ -417,6 +417,7 @@ impl WslHost for PairedBootstrapHost {
                     addresses: false,
                     relays: InviteRelays::None,
                     wsl: Some(true),
+                    grant: Default::default(),
                 })
                 .await
                 .unwrap();

@@ -254,6 +254,7 @@ async fn an_invite_of_every_relay_leaves_a_stored_plain_one_out() {
             addresses: false,
             relays: InviteRelays::Every,
             wsl: None,
+            grant: Default::default(),
         })
         .await
         .unwrap();

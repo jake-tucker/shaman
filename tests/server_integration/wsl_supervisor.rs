@@ -194,6 +194,7 @@ impl SimulatedWslDistro {
                 addresses: false,
                 relays: InviteRelays::None,
                 wsl: Some(true),
+                grant: Default::default(),
             })
             .await
             .expect("offer WSL-only Invite")
@@ -502,6 +503,7 @@ async fn pair_wsl_back_to_windows(
             addresses: false,
             relays: InviteRelays::None,
             wsl: Some(true),
+            grant: Default::default(),
         })
         .await
         .expect("offer Windows WSL-only Invite")

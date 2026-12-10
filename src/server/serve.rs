@@ -485,7 +485,10 @@ async fn offer_invite(State(state): State<AppState>, request: Request) -> Respon
     answer(
         match state
             .serving
-            .issue_invite(IssueInviteRequest::offering(ways))
+            .issue_invite(IssueInviteRequest {
+                ways,
+                grant: request.grant,
+            })
             .await
         {
             Ok(issued) => InviteOfferAnswer::Issued(Box::new(OfferedInvite {

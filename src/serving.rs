@@ -87,8 +87,8 @@ use crate::{
         ACT_HEADER, AUTHOR_HEADER, ActId, Author, DeliveredInvite, FetchShortInviteRequest,
         INVITE_OPENING, InvitePreview, InviteStanding, InviteState, IssueInviteRequest,
         IssuedInvite, IssuedShortCode, ListenerState, Peer, PeerCapability, PeerGrant,
-        PeerGrantPreset, PostureCeiling, ServingSettings, SessionError, SessionErrorCode,
-        ShortCodeStanding, StatedGrant, UpdatePeerRequest, Way,
+        PeerGrantPreset, PeersRemoved, PostureCeiling, ServingSettings, SessionError,
+        SessionErrorCode, SessionTimestamp, ShortCodeStanding, StatedGrant, UpdatePeerRequest, Way,
     },
 };
 
@@ -108,6 +108,7 @@ mod identity_store;
 mod p256_der;
 mod pair_back;
 mod peer_access;
+mod peer_activity;
 #[cfg(test)]
 mod session_resumption;
 mod short_invite;
@@ -115,6 +116,8 @@ pub(crate) mod wsl;
 
 use pair_back::{OFFER_PATH, PairBack, StoredHeldOffer, take_offer_word};
 use peer_access::{PeerAccess, PeerRouteClass, lacking, peer_route_class, takes_an_author};
+use peer_activity::PeerActivity;
+pub(crate) use peer_activity::PeerListing;
 use short_invite::{Attempt, Dead, Opening, Parties, RefusedAtOnce, ShortCodes};
 pub(crate) use wsl::{WslListenerState, WslPortScope, WslServingState};
 
@@ -247,8 +250,9 @@ pub(crate) struct ServingController {
     gone_peers: broadcast::Sender<String>,
 }
 
-/// The Peers' records, kept in `peers.json`: the one way they are written
-/// once the Server runs is [`PeerRecords::change`].
+/// The Peers' records, kept in `peers.json`: the one way they are changed
+/// once the Server runs is [`PeerRecords::change`], but for when each was last
+/// seen ([`peer_activity`]).
 #[derive(Clone)]
 struct PeerRecords {
     file: PathBuf,
@@ -257,7 +261,9 @@ struct PeerRecords {
     /// speaks with and were refused for it: known only while the Server
     /// runs, and told again by the Peer's next request after it starts.
     behind: Arc<StdMutex<HashSet<String>>>,
-    /// Moves on with every change stored to the records.
+    activity: PeerActivity,
+    /// Moves on with every change stored to the records, and as a Peer is
+    /// found behind or no longer so, or comes or goes.
     changes: Arc<watch::Sender<u64>>,
 }
 
@@ -314,15 +320,31 @@ impl PeerRecords {
     /// Notes whether the Peer `id` last asked as older than this Server
     /// still speaks with.
     fn note_behind(&self, id: &str, behind: bool) {
-        let mut noted = self
-            .behind
-            .lock()
-            .expect("behind Peer lock is not poisoned");
-        if behind {
-            noted.insert(id.to_owned());
-        } else {
-            noted.remove(id);
+        let moved = {
+            let mut noted = self
+                .behind
+                .lock()
+                .expect("behind Peer lock is not poisoned");
+            if behind {
+                noted.insert(id.to_owned())
+            } else {
+                noted.remove(id)
+            }
+        };
+        if moved {
+            self.tell();
         }
+    }
+
+    /// Tells whoever follows the Peers that they moved.
+    fn tell(&self) {
+        self.changes
+            .send_modify(|changes| *changes = changes.wrapping_add(1));
+    }
+
+    /// `peer` as this Server's own Clients are told of it now.
+    fn listed(&self, peer: &StoredPeer) -> Peer {
+        peer.listed(self.is_behind(&peer.id), self.is_connected(&peer.id))
     }
 
     /// Whether the Peer `id` last asked as older than this Server still
@@ -357,8 +379,6 @@ impl PeerRecords {
             *held = before;
             return Err(internal_pairing_failure(error));
         }
-        self.changes
-            .send_modify(|changes| *changes = changes.wrapping_add(1));
         // A Peer removed, withdrawn or enrolled anew is behind no longer:
         // what it is told next of is what it next asks as.
         self.behind
@@ -367,6 +387,7 @@ impl PeerRecords {
             .retain(|id| {
                 before.iter().any(|peer| &peer.id == id) && held.iter().any(|peer| &peer.id == id)
             });
+        self.tell();
         Ok((answer, true))
     }
 }
@@ -609,9 +630,10 @@ impl InviteLedger {
         serial
     }
 
-    /// Takes that the latest Invite ended as `state` says, where it stood.
-    fn ended(&self, state: InviteState) {
-        self.end(state, None);
+    /// Takes that the latest Invite ended as `state` says, where it stood,
+    /// answering whether it did.
+    fn ended(&self, state: InviteState) -> bool {
+        self.end(state, None)
     }
 
     /// Takes that `peer` redeemed the latest Invite, where it stood.
@@ -619,7 +641,7 @@ impl InviteLedger {
         self.end(InviteState::Spent, Some(peer));
     }
 
-    fn end(&self, state: InviteState, redeemed_by: Option<Peer>) {
+    fn end(&self, state: InviteState, redeemed_by: Option<Peer>) -> bool {
         self.standing.send_if_modified(|standing| {
             let news = standing.serial > 0 && standing.state == InviteState::Standing;
             if news {
@@ -627,7 +649,7 @@ impl InviteLedger {
                 standing.redeemed_by = redeemed_by;
             }
             news
-        });
+        })
     }
 }
 
@@ -698,6 +720,12 @@ struct StoredPeer {
     /// How far its work here may run on its own.
     #[serde(default = "ceiling_before_grants")]
     posture_ceiling: PostureCeiling,
+    /// When it last enrolled; none for one enrolled before this was kept.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    paired_at: Option<SessionTimestamp>,
+    /// When it was last heard from, ahead in memory of what is stored.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    last_seen_at: Option<SessionTimestamp>,
     /// How many times its Grant was edited since this Server started, so it is
     /// told each time, however soon after another that leaves it as it was.
     #[serde(skip)]
@@ -752,13 +780,16 @@ impl StoredPeer {
     }
 
     /// The Peer as this Server's own Clients are told of it, `behind` as it
-    /// was last found.
-    fn listed(&self, behind: bool) -> Peer {
+    /// was last found and `connected` as it is.
+    fn listed(&self, behind: bool, connected: bool) -> Peer {
         Peer {
             id: self.id.clone(),
             fingerprint: self.id.clone(),
             name: self.name(),
             behind,
+            connected,
+            paired_at: self.paired_at,
+            last_seen_at: self.last_seen_at,
             grant: self.grant().into(),
         }
     }
@@ -1005,6 +1036,7 @@ impl ServingController {
             file: data_dir.join(PEERS_FILE),
             records: Arc::new(RwLock::new(peers)),
             behind: Arc::default(),
+            activity: PeerActivity::default(),
             changes: Arc::new(watch::channel(0).0),
         };
         let relays = redeemer.relays();
@@ -1601,11 +1633,18 @@ impl ServingController {
     }
 
     pub(crate) fn list_peers(&self) -> Vec<Peer> {
-        self.peers
-            .read()
-            .iter()
-            .map(|peer| peer.listed(self.peers.is_behind(&peer.id)))
-            .collect()
+        self.peer_listing().list()
+    }
+
+    /// The Peers as this Server's own Clients are told of them, to follow.
+    pub(crate) fn peer_listing(&self) -> PeerListing {
+        PeerListing(self.peers.clone())
+    }
+
+    /// Stores when each Peer was last seen, at most once an `interval`, until
+    /// it is let go.
+    pub(crate) async fn store_peers_seen_every(&self, interval: tokio::time::Duration) {
+        self.peers.store_seen_every(interval).await;
     }
 
     pub(crate) fn remove_peer(&self, id: &str) -> std::result::Result<(), PairingFailure> {
@@ -1619,19 +1658,52 @@ impl ServingController {
             peers.remove(index);
             Ok(())
         })?;
-        if let Some(revoked) = self
-            .revocations
-            .read()
-            .expect("Peer revocation lock is not poisoned")
-            .get(id)
-            .cloned()
-        {
-            revoked.revoke();
+        self.revoke_peers(&[id.to_owned()])
+    }
+
+    /// Removes every Peer at once, as [`Self::remove_peer`] removes one, all of
+    /// them or none, and discards whatever Invite stands, where none is
+    /// enrolled too: nothing paired before this reaches this Server after it.
+    /// Serving goes on as it was.
+    pub(crate) fn remove_every_peer(&self) -> std::result::Result<PeersRemoved, PairingFailure> {
+        // Held throughout, as an enrollment holds it, so no Invite is redeemed
+        // between the Peers going and it being discarded.
+        let mut invites = self
+            .invites
+            .lock()
+            .expect("Invite ledger lock is not poisoned");
+        let removed = self.change_peers(|peers| Ok(std::mem::take(peers)))?;
+        let invite_discarded = self.discard_invites_of(&mut invites);
+        let ids = removed.into_iter().map(|peer| peer.id).collect::<Vec<_>>();
+        self.revoke_peers(&ids)?;
+        Ok(PeersRemoved {
+            removed: ids.len(),
+            invite_discarded,
+        })
+    }
+
+    /// Ends what each Peer `ids` names, its record gone, still has here: its
+    /// connections are cut, what its Agents own here goes (ADR-0095), and it
+    /// leaves a tombstone, so it is told it was removed rather than refused
+    /// for a stranger.
+    fn revoke_peers(&self, ids: &[String]) -> std::result::Result<(), PairingFailure> {
+        let revoked = {
+            let revocations = self
+                .revocations
+                .read()
+                .expect("Peer revocation lock is not poisoned");
+            ids.iter()
+                .filter_map(|id| revocations.get(id).cloned())
+                .collect::<Vec<_>>()
+        };
+        for revocation in revoked {
+            revocation.revoke();
+        }
+        for id in ids {
+            let _ = self.gone_peers.send(id.clone());
         }
         self.persist_revoked_peer_ids()
-            .map_err(internal_pairing_failure)?;
-        let _ = self.gone_peers.send(id.to_owned());
-        Ok(())
+            .map_err(internal_pairing_failure)
     }
 
     /// Changes what the Peer `id` may do here as `request` says, whole or not
@@ -1660,7 +1732,7 @@ impl ServingController {
             let before = peer.grant();
             let after = granted(before.clone(), &request.grant)?;
             peer.hold(&after);
-            Ok((before, after, peer.listed(self.peers.is_behind(id))))
+            Ok((before, after, self.peers.listed(peer)))
         })?;
         self.grant_replaced(id, &before, &after);
         Ok(peer)
@@ -2003,6 +2075,7 @@ impl ServingController {
         *self.unstarted() = None;
         self.stop_carrying();
         stop_active(&mut active, &self.listening, &self.wsl_listening).await;
+        self.peers.store_seen_at_stop();
     }
 
     /// Whether the Server is Serving, and the stretch of Serving it is in,
@@ -2166,12 +2239,13 @@ impl ServingController {
     /// it behind as the Peers are listed until it next asks as one this
     /// Server speaks with; or this Server older than the floor the Peer
     /// states. Its Pairing stands either way, so updating the side behind
-    /// heals the Pairing.
+    /// heals the Pairing, and it was heard from.
     fn peer_speaks(
         &self,
         id: &str,
         headers: &HeaderMap,
     ) -> std::result::Result<(), PairingFailure> {
+        self.peers.note_seen(id);
         let judged = self.protocol.judge_peer(headers);
         self.peers.note_behind(id, judged == Err(Behind::Peer));
         judged.map_err(Behind::refusal)
@@ -2243,9 +2317,16 @@ impl ServingController {
             .invites
             .lock()
             .expect("Invite ledger lock is not poisoned");
+        self.discard_invites_of(&mut invites);
+    }
+
+    /// Discards every Invite `invites` holds and the short code of the latest,
+    /// answering whether that one could still be redeemed.
+    fn discard_invites_of(&self, invites: &mut InviteLedger) -> bool {
         invites.issued.clear();
-        invites.ended(InviteState::Discarded);
+        let stood = invites.ended(InviteState::Discarded);
         self.short_codes.discarded();
+        stood
     }
 
     fn enroll(
@@ -2307,6 +2388,7 @@ impl ServingController {
 
         let grant = issued.grant.clone();
         let id = fingerprint(&public_key);
+        let now = SessionTimestamp::now();
         let (paired, held_before) = self.change_peers(|peers| {
             let others = peers
                 .iter()
@@ -2331,9 +2413,11 @@ impl ServingController {
                 arrived_via_wsl,
                 capabilities: grant.capabilities().to_vec(),
                 posture_ceiling: grant.posture_ceiling(),
+                paired_at: Some(now),
+                last_seen_at: Some(now),
                 grant_edits: held_before.as_ref().map_or(0, |peer| peer.grant_edits + 1),
             };
-            let paired = enrolled.listed(false);
+            let paired = enrolled.listed(false, self.peers.is_connected(&id));
             match peers.iter_mut().find(|peer| peer.id == id) {
                 Some(existing) => *existing = enrolled,
                 None => peers.push(enrolled),
@@ -2653,6 +2737,7 @@ async fn serve(
     let protocol = controller.protocol;
     let keepalive = controller.keepalive;
     let startup = controller.handshake_timeout;
+    let peers = controller.peers.clone();
     let state = ServingState {
         controller,
         hostname: machine_hostname(),
@@ -2676,6 +2761,7 @@ async fn serve(
         tokio::spawn(serve_connection(
             stream,
             connection,
+            peers.clone(),
             app.clone(),
             keepalive,
             startup,
@@ -2693,6 +2779,7 @@ async fn serve(
 async fn serve_connection(
     stream: RevocableTlsStream,
     connection: ServingConnectionInfo,
+    peers: PeerRecords,
     app: Router,
     keepalive: Keepalive,
     startup: tokio::time::Duration,
@@ -2700,6 +2787,10 @@ async fn serve_connection(
     let Some(multiplexed) = stream.multiplexed() else {
         return;
     };
+    let _connected = connection
+        .peer_key
+        .as_deref()
+        .map(|key| peers.connected(key));
     let app = app.layer(axum::Extension(ConnectInfo(connection)));
     // However the connection ends — closed, revoked, failing, or given up —
     // there is nothing more to do with it.
@@ -4028,6 +4119,8 @@ mod tests {
             arrived_via_wsl: false,
             capabilities: grant.capabilities().to_vec(),
             posture_ceiling: grant.posture_ceiling(),
+            paired_at: None,
+            last_seen_at: None,
             grant_edits: 0,
         }
     }

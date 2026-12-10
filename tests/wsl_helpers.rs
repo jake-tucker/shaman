@@ -647,6 +647,7 @@ async fn wsl_enable_serving_and_wsl_redeem_are_stdin_only_host_only_and_pair_bid
             addresses: false,
             relays: InviteRelays::None,
             wsl: Some(true),
+            grant: Default::default(),
         })
         .await
         .expect("issue Windows WSL-only Invite")
@@ -715,6 +716,7 @@ async fn wsl_enable_serving_and_wsl_redeem_are_stdin_only_host_only_and_pair_bid
             addresses: false,
             relays: InviteRelays::None,
             wsl: Some(true),
+            grant: Default::default(),
         })
         .await
         .expect("issue second Windows WSL-only Invite")
@@ -802,6 +804,7 @@ async fn wsl_enable_serving_and_wsl_redeem_are_stdin_only_host_only_and_pair_bid
             addresses: false,
             relays: InviteRelays::None,
             wsl: Some(true),
+            grant: Default::default(),
         })
         .await
         .expect("issue win2 WSL-only Invite")

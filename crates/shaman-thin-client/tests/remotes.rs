@@ -10,7 +10,7 @@ mod support;
 
 use std::time::Duration;
 
-use shaman::protocol::Way;
+use shaman::protocol::{Peer, Way};
 use shaman_thin_client::{ActError, Listing, Outlook, PairingOutcome, WayState};
 
 use support::{Gate, Phone, ServingServer};
@@ -158,9 +158,15 @@ async fn a_remote_renamed_keeps_its_pairing_and_what_was_remembered_for_it() {
         "half a thought",
         "a draft is the Session's, whatever its Remote is called"
     );
+    let enrolled = |peers: &[Peer]| {
+        peers
+            .iter()
+            .map(|peer| (peer.id.clone(), peer.name.clone(), peer.paired_at))
+            .collect::<Vec<_>>()
+    };
     assert_eq!(
-        desk.peers().await,
-        peers,
+        enrolled(&desk.peers().await),
+        enrolled(&peers),
         "the Pairing stands as it was on the Server"
     );
 

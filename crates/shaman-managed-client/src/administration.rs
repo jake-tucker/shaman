@@ -10,8 +10,8 @@ use tokio::sync::watch;
 
 use crate::protocol::{
     AddRelayRequest, InvitePreview, IssueInviteRequest, IssuedInvite, ManualAcpProvider,
-    ManualAcpProviderSaved, Peer, PreviewInviteRequest, ProviderId, ProviderInventory,
-    RedeemInviteRequest, RegistryCatalog, RegistryCatalogQuery, RegistryInstall,
+    ManualAcpProviderSaved, Peer, PeersRemoved, PreviewInviteRequest, ProviderId,
+    ProviderInventory, RedeemInviteRequest, RegistryCatalog, RegistryCatalogQuery, RegistryInstall,
     RegistryInstallRequest, RegistryUpdate, Relay, RelayListing, RelayLogin, RelayMachines,
     RelayRemoval, RelayServeThroughRequest, Remote, RemoteHealth, RemoteRemoval, RuntimeDescriptor,
     SetRemoteIconRequest, SettingMutation, SettingsSnapshot, UpdatePeerRequest,
@@ -208,6 +208,16 @@ impl Administration {
             .await
             .context("send Peer removal")?;
         decode_empty_api_response(response, "Peer removal").await
+    }
+
+    /// Removes every Peer of this Server at once and discards whatever Invite
+    /// stands, where none is enrolled too. Serving goes on as it was.
+    pub async fn remove_every_peer(&self) -> Result<PeersRemoved> {
+        let response = self
+            .send(reqwest::Method::DELETE, &["pairing", "peers"], None::<&()>)
+            .await
+            .context("send the removal of every Peer")?;
+        decode_api_response(response, "removal of every Peer").await
     }
 
     pub async fn remove_remote(&self, name: &str) -> Result<RemoteRemoval> {

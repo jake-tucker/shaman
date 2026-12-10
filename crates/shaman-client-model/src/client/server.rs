@@ -81,6 +81,12 @@ impl ClientModel {
         if let ManagedEvent::Remotes(remotes) = event {
             return self.hear_remotes(remotes.clone(), now);
         }
+        // Its Peers are the Client's own Server's too, and change nothing here
+        // but what is listed of them.
+        if let ManagedEvent::Peers(peers) = event {
+            self.peers.clone_from(peers);
+            return Applied::default();
+        }
         if let ManagedEvent::OwnFingerprint(fingerprint) = event {
             self.know_own_fingerprint(fingerprint.clone());
             return Applied::default();

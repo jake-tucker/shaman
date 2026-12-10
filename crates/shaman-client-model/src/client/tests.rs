@@ -1258,6 +1258,43 @@ fn studio_recovering(model: &mut ClientModel) {
     );
 }
 
+/// The Peers are this machine's own Server's whichever way the Client is
+/// turned, each listing whole in place of the last.
+#[test]
+fn the_peers_this_machines_server_tells_are_held_as_it_last_told_them() {
+    use shaman_protocol::{Peer, PeerCapability, StatedGrant};
+
+    let peer = |name: &str, connected| Peer {
+        id: format!("{name}-fp"),
+        fingerprint: format!("{name}-fp"),
+        name: name.to_owned(),
+        behind: false,
+        connected,
+        paired_at: None,
+        last_seen_at: None,
+        grant: StatedGrant {
+            capabilities: Some(vec![PeerCapability::SessionsRead]),
+            posture_ceiling: None,
+        },
+    };
+    let mut model = crate::fixtures::model();
+    assert!(model.peers().is_empty());
+    for told in [
+        vec![peer("laptop", false), peer("phone", true)],
+        vec![peer("laptop", true)],
+        Vec::new(),
+    ] {
+        crate::fixtures::apply(
+            &mut model,
+            crate::entrance::ClientEvent::Lifecycle {
+                event: Box::new(ManagedEvent::Peers(told.clone())),
+                moment: crate::fixtures::moment(),
+            },
+        );
+        assert_eq!(model.peers(), told);
+    }
+}
+
 #[test]
 fn a_working_turn_is_stilled_and_offers_no_interrupt_while_its_remote_is_unreachable() {
     use crate::keys::InterruptStage;

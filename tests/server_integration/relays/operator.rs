@@ -97,9 +97,12 @@ impl Paired {
     /// `peers`, and the laptop and the tablet each still have the
     /// workstation as a Remote.
     async fn assert_no_pairing_ended(&self, peers: &[shaman::protocol::Peer]) {
+        let ids = |peers: &[shaman::protocol::Peer]| {
+            peers.iter().map(|peer| peer.id.clone()).collect::<Vec<_>>()
+        };
         assert_eq!(
-            self.workstation.client.list_peers().await.unwrap(),
-            peers,
+            ids(&self.workstation.client.list_peers().await.unwrap()),
+            ids(peers),
             "no Pairing ends"
         );
         for server in [&self.laptop, &self.tablet] {

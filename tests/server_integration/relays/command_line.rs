@@ -1644,6 +1644,7 @@ async fn the_server_says_why_an_invite_cannot_be_issued_in_no_clients_words() {
         addresses,
         relays,
         wsl: None,
+        grant: Default::default(),
     };
 
     let nothing = server
@@ -1917,14 +1918,13 @@ async fn a_client_is_told_of_an_invite_spent_or_discarded() {
     let paired = workstation.client.list_peers().await.unwrap();
     assert_eq!(paired.len(), 1, "{paired:?}");
     assert_eq!(
-        told,
-        InviteStanding {
-            serial: issued.serial,
-            state: InviteState::Spent,
-            redeemed_by: paired.into_iter().next(),
-        },
-        "it says which Peer paired"
+        (told.serial, told.state),
+        (issued.serial, InviteState::Spent)
     );
+    let redeemed_by = told.redeemed_by.expect("it says which Peer paired");
+    assert_eq!(redeemed_by.id, paired[0].id);
+    assert_eq!(redeemed_by.name, paired[0].name);
+    assert_eq!(redeemed_by.paired_at, paired[0].paired_at);
 
     let issued = workstation
         .client

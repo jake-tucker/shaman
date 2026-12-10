@@ -206,7 +206,7 @@ pub(super) enum InviteEnded {
     Replaced,
     Expired,
     Spent,
-    /// Serving stopped, or its listener moved.
+    /// Serving stopped, its listener moved, or every Peer was removed.
     Discarded,
     /// The Server that issued it has gone, and held it in memory alone.
     ServerGone,
@@ -219,7 +219,10 @@ impl InviteEnded {
             Self::Replaced => "A newer invite has replaced this one",
             Self::Expired => "It expired unredeemed",
             Self::Spent => "It has been redeemed",
-            Self::Discarded => "Serving stopped, or its listener moved, which ends every invite",
+            Self::Discarded => {
+                "Serving stopped, its listener moved, or every peer was removed, which ends every \
+                 invite"
+            }
             Self::ServerGone => "The server has restarted, so this invite is gone",
         }
     }
@@ -239,8 +242,8 @@ impl InviteEnded {
                  issue another"
             }
             Self::Discarded => {
-                "Serving stopped, or its listener moved, which ends every invite. Close this with \
-                 Esc and run /serve to issue another"
+                "Serving stopped, its listener moved, or every peer was removed, which ends every \
+                 invite. Close this with Esc and run /serve to issue another"
             }
             Self::ServerGone => {
                 "The server has restarted, so this invite and its code are gone; close this and \

@@ -296,6 +296,7 @@ async fn run_wsl_enable_serving_io(
             addresses: false,
             relays: InviteRelays::None,
             wsl: Some(true),
+            grant: Default::default(),
         })
         .await?;
     let offered = match answer {

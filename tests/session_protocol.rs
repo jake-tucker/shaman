@@ -1302,11 +1302,20 @@ fn a_sidekick_on_a_peer_is_named_by_the_peer_alone() {
         fingerprint: "ab12".to_owned(),
         name: "laptop".to_owned(),
         behind: true,
+        connected: false,
+        paired_at: None,
+        last_seen_at: None,
         grant: Default::default(),
     };
     assert_eq!(
         serde_json::to_value(&peer).expect("encode a Peer"),
-        json!({ "id": "ab12", "fingerprint": "ab12", "name": "laptop", "behind": true })
+        json!({
+            "id": "ab12",
+            "fingerprint": "ab12",
+            "name": "laptop",
+            "behind": true,
+            "connected": false,
+        })
     );
 }
 

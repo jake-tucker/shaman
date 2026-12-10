@@ -3227,7 +3227,11 @@ async fn refuses_server_administration_to_peers(
                 "code": "K7QF2MXP",
             })),
         ),
-        // The Server's own event stream tells its Clients of its Relays.
+        // Who else a Server lets in, and what each may do, is its own user's.
+        (reqwest::Method::GET, "/v1/pairing/peers", None),
+        (reqwest::Method::DELETE, "/v1/pairing/peers", None),
+        // The Server's own event stream tells its Clients of its Relays and
+        // its Peers.
         (reqwest::Method::GET, "/v1/events", None),
         // Only a Client's own Server is onboarded, never a Remote.
         (reqwest::Method::PUT, "/v1/onboarded", None),
@@ -4343,9 +4347,11 @@ async fn pairing_records_survive_restart_and_removing_the_peer_ends_the_pairing(
     .unwrap();
     receive_initial_state(&mut connecting_client).await;
 
+    let kept = serving_client.list_peers().await.unwrap();
+    assert_eq!(kept.len(), 1, "{kept:?}");
     assert_eq!(
-        serving_client.list_peers().await.unwrap(),
-        vec![peer.clone()]
+        (&kept[0].id, &kept[0].name, kept[0].paired_at),
+        (&peer.id, &peer.name, peer.paired_at)
     );
     assert_eq!(
         connecting_client.list_remotes().await.unwrap()[0].name,
@@ -6417,7 +6423,7 @@ async fn managed_client_connects_without_periodic_domain_events() {
     // events, in their order, and — anywhere among them — the one Workspace
     // listing the Session catalog's snapshot carries.
     let mut told = Vec::new();
-    for _ in 0..8 {
+    for _ in 0..9 {
         told.push(
             timeout(PROGRESS_DEADLINE, client.next())
                 .await
@@ -6443,15 +6449,16 @@ async fn managed_client_connects_without_periodic_domain_events() {
                 ManagedEvent::ServingListener(ListenerState::Off),
                 ManagedEvent::Onboarded(true),
                 ManagedEvent::Remotes(remotes),
+                ManagedEvent::Peers(peers),
                 ManagedEvent::IdentityStanding(IdentityStanding {
                     backing: IdentityBacking::None,
                     ..
                 }),
-            ] if remotes.is_empty()
+            ] if remotes.is_empty() && peers.is_empty()
         ),
         "the one-time settings snapshot, then the Model Catalog, the Server's Relays, how its \
          Serving listener stands, whether it has been onboarded, the Remotes it is paired with, \
-         and how its identity key stands, none made yet: {lifecycle:?}"
+         its Peers, and how its identity key stands, none made yet: {lifecycle:?}"
     );
     assert!(
         timeout(Duration::from_millis(1_100), client.next())

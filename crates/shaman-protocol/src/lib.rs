@@ -94,7 +94,7 @@ pub use workspace_paths::{MANAGED_WORKTREE_DIRECTORY, PathStyle, WorkspacePaths}
 /// The protocol version this build speaks: stated on every request a Peer
 /// makes of a Serving Server and on every answer that Server gives, and
 /// moved with every change to the wire (ADR-0078).
-pub const PROTOCOL_VERSION: u32 = 145;
+pub const PROTOCOL_VERSION: u32 = 147;
 
 /// The oldest protocol version this build still speaks with across a
 /// Pairing: a Peer or a Serving Server stating one at or above it is
@@ -181,6 +181,12 @@ pub const ONBOARDED_EVENT: &str = "onboarded";
 /// removed or otherwise changes, so every Client hears of a change whichever
 /// Client or command made it.
 pub const REMOTES_EVENT: &str = "remotes";
+/// The Peers the Server has enrolled, as its `GET /v1/pairing/peers` answers
+/// them: pushed to the Server's own Clients on every connect, and again
+/// whenever one is enrolled, removed or withdraws, is given another Grant, is
+/// found behind or no longer so, or comes or goes. One merely heard from again
+/// is no news, so what is pushed says when each was last seen as of then.
+pub const PEERS_EVENT: &str = "peers";
 /// The fingerprint of the Server's own identity key, as a JSON string: pushed
 /// to the Server's own Clients once a connection, ahead of its Remotes where
 /// the Server has made its key as the Client connects, and otherwise as soon
@@ -3087,7 +3093,8 @@ pub enum InviteState {
     Expired,
     /// It was redeemed.
     Spent,
-    /// Serving stopped, or its listener moved, which discards every Invite.
+    /// Serving stopped, its listener moved, or every Peer was removed at once,
+    /// each of which discards every Invite.
     Discarded,
 }
 
@@ -3164,6 +3171,10 @@ pub struct OfferInviteRequest {
     /// only enabled way).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub wsl: Option<bool>,
+    /// What whoever redeems it may do here, as [`IssueInviteRequest::grant`]
+    /// says it.
+    #[serde(flatten)]
+    pub grant: StatedGrant,
 }
 
 /// Which Relays an Invite asked for by kind is to offer.
@@ -3441,9 +3452,28 @@ pub struct Peer {
     /// Pairing stands meanwhile, so updating it heals the Pairing.
     #[serde(default)]
     pub behind: bool,
+    /// Whether it holds a connection to this Server now, by any way.
+    #[serde(default)]
+    pub connected: bool,
+    /// When it last enrolled here, by whichever Invite it did; none for one
+    /// enrolled before that was kept.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub paired_at: Option<SessionTimestamp>,
+    /// When it was last heard from: as it connected, asked anything, or went.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_seen_at: Option<SessionTimestamp>,
     /// What it may do here.
     #[serde(flatten)]
     pub grant: StatedGrant,
+}
+
+/// What removing every Peer at once ended.
+#[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
+pub struct PeersRemoved {
+    /// How many Peers were enrolled.
+    pub removed: usize,
+    /// Whether an Invite stood, which can no longer be redeemed.
+    pub invite_discarded: bool,
 }
 
 /// Whether a Remote can serve this Server's protocol. Kept on the successful

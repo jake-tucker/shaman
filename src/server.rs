@@ -455,6 +455,10 @@ pub struct ServerTimings {
     /// How long after a remote brokered Subagent whose Peer's Pairing ended
     /// could not be deleted the Server tries again (ADR-0095).
     pub orphaned_subagent_retry: Duration,
+    /// How long after a Peer is first seen since that was last stored it is
+    /// stored again when each Peer was: so however much they ask, at most
+    /// once in this long.
+    pub peer_last_seen_flush_interval: Duration,
     /// How many times a spawn of, or a Delegation to, a brokered Subagent on
     /// a Remote whose answer was lost is asked, the first among them, and
     /// how long apart (ADR-0095).
@@ -556,6 +560,7 @@ impl Default for ServerTimings {
             session_idle_eviction: crate::sessions::SESSION_IDLE_EVICTION,
             session_eviction_interval: crate::sessions::SESSION_EVICTION_INTERVAL,
             orphaned_subagent_retry: Duration::from_secs(30),
+            peer_last_seen_flush_interval: Duration::from_secs(5 * 60),
             remote_subagent_attempts: 3,
             remote_subagent_attempt_interval: Duration::from_millis(500),
             remote_subagent_retry_max: Duration::from_secs(60),
@@ -2684,6 +2689,17 @@ async fn start(
         state.clone(),
         state.serving.gone_peers(),
     ));
+    // When each Peer was last seen is stored every so often until the stop
+    // begins, and once more as Serving ends.
+    let (peers_seen, mut peers_stopping) =
+        (serving.clone(), shutdown.provider_shutdown.subscribe());
+    let peer_last_seen_flush_interval = state.timings.peer_last_seen_flush_interval;
+    tokio::spawn(async move {
+        tokio::select! {
+            () = peers_seen.store_peers_seen_every(peer_last_seen_flush_interval) => {}
+            () = wait_for_shutdown(&mut peers_stopping) => {}
+        }
+    });
     let (app, _) = served_routes(Some(&state)).into_parts();
     let app = app
         .layer(DefaultBodyLimit::max(COMMAND_BODY_LIMIT))
@@ -2965,6 +2981,7 @@ async fn events(State(state): State<AppState>, headers: HeaderMap) -> Response {
             invite: state.serving.invite_standing(),
             offers: state.serving.offers(),
             remotes: state.serving.redeemer().clone(),
+            peers: state.serving.peer_listing(),
             identity: state.identity.standing(),
         },
         OnboardingAndUpdates {
@@ -2986,6 +3003,8 @@ struct ServingEvents {
     /// The Remotes this Server is paired with, which its Clients are told of
     /// as they stand and then as each changes.
     remotes: crate::pairing::Redeemer,
+    /// The Peers it has enrolled, told likewise.
+    peers: crate::serving::PeerListing,
     /// How this Server's identity key stands.
     identity: watch::Receiver<crate::protocol::IdentityStanding>,
 }
@@ -3021,6 +3040,10 @@ struct EventStreamState {
     /// The Remotes this stream last pushed, so a change that leaves what a
     /// Client is told as it already has it is not pushed again.
     pushed_remotes: Vec<crate::protocol::Remote>,
+    peers: crate::serving::PeerListing,
+    peer_changes: watch::Receiver<u64>,
+    /// The Peers this stream last pushed, as [`peers_as_news`] has them.
+    pushed_peers: Vec<Peer>,
     /// The Server's own key as the stream last told it: told as soon as the
     /// Server has made it, and again whenever replacing the identity makes
     /// another.
@@ -3071,6 +3094,22 @@ fn remotes_event(remotes: &[crate::protocol::Remote]) -> Event {
         .expect("Remote listings always serialize")
 }
 
+fn peers_event(peers: &[Peer]) -> Event {
+    Event::default()
+        .event(crate::protocol::PEERS_EVENT)
+        .json_data(peers)
+        .expect("Peer listings always serialize")
+}
+
+/// `peers` but for when each was last seen, which moves with whatever a Peer
+/// asks and is no news of it.
+fn peers_as_news(mut peers: Vec<Peer>) -> Vec<Peer> {
+    for peer in &mut peers {
+        peer.last_seen_at = None;
+    }
+    peers
+}
+
 fn own_key_event(fingerprint: &str) -> Event {
     Event::default()
         .event(crate::protocol::OWN_KEY_EVENT)
@@ -3110,6 +3149,7 @@ fn event_stream(
         mut invite,
         mut offers,
         remotes,
+        peers,
         mut identity,
     }: ServingEvents,
     OnboardingAndUpdates {
@@ -3178,6 +3218,14 @@ fn event_stream(
     remote_changes.mark_unchanged();
     let pushed_remotes = remotes.committed_remotes();
     let remote_listing = remotes_event(&pushed_remotes);
+    // The Peers it has enrolled follow, and then each change of them, read the
+    // same way: so one enrolled, removed, edited, or come or gone by whatever
+    // did it shows in every Client at once.
+    let mut peer_changes = peers.changes();
+    peer_changes.mark_unchanged();
+    let listed_peers = peers.list();
+    let peer_listing = peers_event(&listed_peers);
+    let pushed_peers = peers_as_news(listed_peers);
     // How its identity key stands comes last, and then each change of it:
     // read from its data directory as the Server keeps it, never by asking
     // any store or hardware for the key.
@@ -3214,6 +3262,9 @@ fn event_stream(
         Ok::<_, std::convert::Infallible>(remote_listing)
     }))
     .chain(stream::once(async move {
+        Ok::<_, std::convert::Infallible>(peer_listing)
+    }))
+    .chain(stream::once(async move {
         Ok::<_, std::convert::Infallible>(identity_standing)
     }));
     let state = EventStreamState {
@@ -3231,6 +3282,9 @@ fn event_stream(
         remotes,
         remote_changes,
         pushed_remotes,
+        peers,
+        peer_changes,
+        pushed_peers,
         told_own_key,
         identity,
         updates: {
@@ -3348,6 +3402,18 @@ fn event_stream(
                     let event = remotes_event(&remotes);
                     state.pushed_remotes = remotes;
                     return Some((Ok::<_, std::convert::Infallible>(event), state));
+                }
+                changed = state.peer_changes.changed() => {
+                    if changed.is_err() {
+                        return None;
+                    }
+                    let peers = state.peers.list();
+                    let news = peers_as_news(peers.clone());
+                    if news == state.pushed_peers {
+                        continue;
+                    }
+                    state.pushed_peers = news;
+                    return Some((Ok::<_, std::convert::Infallible>(peers_event(&peers)), state));
                 }
                 changed = state.identity.changed() => {
                     if changed.is_err() {
@@ -3810,6 +3876,17 @@ async fn remove_peer(
     }
 }
 
+/// Removes every Peer at once, and whatever Invite stands.
+async fn remove_every_peer(State(state): State<AppState>, headers: HeaderMap) -> Response {
+    if !is_authenticated(&headers, &state.descriptor.token) {
+        return StatusCode::UNAUTHORIZED.into_response();
+    }
+    match state.serving.remove_every_peer() {
+        Ok(removed) => Json(removed).into_response(),
+        Err(error) => pairing_error_response(error),
+    }
+}
+
 /// The offers to pair back this Server holds and has made, as it tells its
 /// Clients of them.
 async fn list_offers(State(state): State<AppState>, headers: HeaderMap) -> Response {
@@ -4147,6 +4224,7 @@ fn served_routes(state: Option<&AppState>) -> Routes<AppState> {
         .post("/v1/pairing/offers/{id}/answer", answer_offer)
         .post("/v1/pairing/offers/{id}/notice", claim_offer_notice)
         .get("/v1/pairing/peers", list_peers)
+        .delete("/v1/pairing/peers", remove_every_peer)
         .patch("/v1/pairing/peers/{peer_id}", update_peer)
         .delete("/v1/pairing/peers/{peer_id}", remove_peer)
         .get("/v1/models", list_models)
@@ -6948,6 +7026,7 @@ mod tests {
                 invite: invite.subscribe(),
                 offers: offers.subscribe(),
                 remotes,
+                peers: crate::serving::PeerListing::empty(),
                 identity: standing.subscribe(),
             },
             OnboardingAndUpdates {
@@ -6967,10 +7046,10 @@ mod tests {
         };
 
         // Connected, Settings, Model Catalog, Relays, listener, onboarded:
-        // with no key made, the Remotes follow at once, and then how the
-        // identity key stands.
+        // with no key made, the Remotes follow at once, and then the Peers and
+        // how the identity key stands.
         let mut connect = Vec::new();
-        for _ in 0..8 {
+        for _ in 0..9 {
             connect.push(next().await);
         }
         assert!(
@@ -6984,7 +7063,11 @@ mod tests {
             "{connect:?}"
         );
         assert!(
-            names(&connect[7], crate::protocol::IDENTITY_STANDING_EVENT),
+            names(&connect[7], crate::protocol::PEERS_EVENT),
+            "{connect:?}"
+        );
+        assert!(
+            names(&connect[8], crate::protocol::IDENTITY_STANDING_EVENT),
             "{connect:?}"
         );
 
@@ -7066,6 +7149,7 @@ mod tests {
                 invite: invite.subscribe(),
                 offers: offers.subscribe(),
                 remotes: remotes.clone(),
+                peers: crate::serving::PeerListing::empty(),
                 identity: identity.subscribe(),
             },
             OnboardingAndUpdates {
@@ -7086,6 +7170,7 @@ mod tests {
                 invite: invite.subscribe(),
                 offers: offers.subscribe(),
                 remotes: remotes.clone(),
+                peers: crate::serving::PeerListing::empty(),
                 identity: identity.subscribe(),
             },
             OnboardingAndUpdates {
@@ -7118,6 +7203,7 @@ mod tests {
             "the first is told the Server's own key"
         );
         assert!(first.next().await.is_some(), "first Remotes arrive");
+        assert!(first.next().await.is_some(), "first Peers arrive");
         assert!(
             first.next().await.is_some(),
             "how the identity key stands arrives first"
@@ -7148,6 +7234,7 @@ mod tests {
             "the second is told the Server's own key"
         );
         assert!(second.next().await.is_some(), "second Remotes arrive");
+        assert!(second.next().await.is_some(), "second Peers arrive");
         assert!(
             second.next().await.is_some(),
             "how the identity key stands arrives second"

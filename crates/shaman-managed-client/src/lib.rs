@@ -772,6 +772,12 @@ impl ManagedClient {
         self.administration().remove_peer(peer_id).await
     }
 
+    /// Removes every Peer of the Client's own Server at once and discards
+    /// whatever Invite stands.
+    pub async fn remove_every_peer(&self) -> Result<crate::protocol::PeersRemoved> {
+        self.administration().remove_every_peer().await
+    }
+
     pub async fn remove_remote(&self, name: &str) -> Result<RemoteRemoval> {
         self.administration().remove_remote(name).await
     }

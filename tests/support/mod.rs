@@ -231,8 +231,8 @@ pub async fn receive_initial_state_and_relays(
 
 /// The next event `client` hears, past the Workspace listings its Server
 /// pushes — as the client connects, and again whenever what it lists moves
-/// (ADR 0052) — and past the listings of its Remotes and how its identity key
-/// stands, each pushed the same way, which a strict reading of everything
+/// (ADR 0052) — and past the listings of its Remotes and Peers and how its
+/// identity key stands, each pushed the same way, which a strict reading of everything
 /// else a Server says has no stake in.
 pub async fn next_event(client: &mut ManagedClient) -> Option<ManagedEvent> {
     loop {
@@ -240,6 +240,7 @@ pub async fn next_event(client: &mut ManagedClient) -> Option<ManagedEvent> {
             Some(
                 ManagedEvent::WorkspaceListing(_)
                 | ManagedEvent::Remotes(_)
+                | ManagedEvent::Peers(_)
                 | ManagedEvent::OwnFingerprint(_)
                 | ManagedEvent::IdentityStanding(_),
             ) => {}
@@ -323,8 +324,8 @@ pub async fn receive_connect_state(
 
 /// Reads whether the Server has been onboarded, which follows how its Serving
 /// listener stands on every connect, and the offers to pair back it holds,
-/// where there are any; then the listing of its Remotes that follows, and how
-/// its identity key stands, the last thing every connect is told, so a reader
+/// where there are any; then the listings of its Remotes and of its Peers that
+/// follow, and how its identity key stands, the last thing every connect is told, so a reader
 /// of what the client hears next starts past everything connecting said.
 pub async fn receive_onboarded(client: &mut ManagedClient) -> bool {
     let mut event = timeout(PROGRESS_DEADLINE, next_event(client))
@@ -358,8 +359,8 @@ pub fn no_identity_key_yet() -> shaman::protocol::IdentityStanding {
     }
 }
 
-/// Reads how the Server's identity key stands, which follows the listing of
-/// its Remotes on every connect, past the Workspace listings the Session
+/// Reads how the Server's identity key stands, which follows the listings of
+/// its Remotes and of its Peers on every connect, past the Workspace listings the Session
 /// catalog pushes on its own stream, whenever they arrive.
 pub async fn receive_identity_standing(
     client: &mut ManagedClient,
@@ -368,7 +369,7 @@ pub async fn receive_identity_standing(
         loop {
             match client.next().await.expect("managed client remains open") {
                 ManagedEvent::IdentityStanding(standing) => return standing,
-                ManagedEvent::WorkspaceListing(_) => {}
+                ManagedEvent::Peers(_) | ManagedEvent::WorkspaceListing(_) => {}
                 event => panic!("expected how the identity key stands, got {event:?}"),
             }
         }

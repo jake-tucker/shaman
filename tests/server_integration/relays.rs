@@ -58,6 +58,8 @@ mod pair_back_faults;
 mod pairing;
 #[path = "relays/pairing_transport.rs"]
 mod pairing_transport;
+#[path = "relays/peer_activity.rs"]
+mod peer_activity;
 #[path = "relays/pinning.rs"]
 mod pinning;
 #[path = "relays/plain_http.rs"]

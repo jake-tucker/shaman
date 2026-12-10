@@ -44,6 +44,7 @@ async fn hears_onboarded(client: &mut ManagedClient) {
             | ManagedEvent::ServingListener(_)
             | ManagedEvent::OwnFingerprint(_)
             | ManagedEvent::Remotes(_)
+            | ManagedEvent::Peers(_)
             | ManagedEvent::IdentityStanding(_) => continue,
             event => panic!("expected the onboarded broadcast, got {event:?}"),
         }

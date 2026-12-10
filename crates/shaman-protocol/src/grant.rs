@@ -259,11 +259,20 @@ impl PeerGrantPreset {
         }
     }
 
+    /// Its name, as a user types it.
+    pub const fn typed_name(self) -> &'static str {
+        match self {
+            Self::Observe => "observe",
+            Self::Operate => "operate",
+            Self::Full => "full",
+        }
+    }
+
     /// The Preset that goes by `name`, whatever its case, where one does.
     pub fn named(name: &str) -> Option<Self> {
         Self::ALL
             .into_iter()
-            .find(|preset| preset.label().eq_ignore_ascii_case(name))
+            .find(|preset| preset.typed_name().eq_ignore_ascii_case(name))
     }
 }
 
@@ -513,10 +522,10 @@ mod tests {
         }
         assert_eq!(PeerCapability::named("unknown"), None);
         assert_eq!(PostureCeiling::named("unknown"), None);
-        assert_eq!(
-            PeerGrantPreset::named("operate"),
-            Some(PeerGrantPreset::Operate)
-        );
+        for preset in PeerGrantPreset::ALL {
+            assert_eq!(PeerGrantPreset::named(preset.typed_name()), Some(preset));
+            assert_eq!(PeerGrantPreset::named(preset.label()), Some(preset));
+        }
     }
 
     /// What a newer Server grants beyond what this build knows is passed

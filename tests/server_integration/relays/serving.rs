@@ -407,7 +407,7 @@ impl Multiplexed {
     }
 
     /// Whether the connection has ended, before the deadline.
-    async fn ended(&mut self) -> bool {
+    pub(super) async fn ended(&mut self) -> bool {
         timeout(PROGRESS_DEADLINE, &mut self.running).await.is_ok()
     }
 }

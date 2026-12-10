@@ -160,6 +160,12 @@ pub enum ManagedEvent {
     /// The lifecycle stream is the local Server's, so they are always its
     /// own.
     Remotes(Vec<shaman_protocol::Remote>),
+    /// The Peers the Server has enrolled: pushed after its Remotes on every
+    /// connect, and again whenever one is gained, removed, given another
+    /// Grant, found behind, or comes or goes, by whichever Client, command or
+    /// Peer. The lifecycle stream is the local Server's, so they are always
+    /// its own.
+    Peers(Vec<shaman_protocol::Peer>),
     /// The fingerprint of the Server's own identity key, pushed ahead of its
     /// Remotes on every connect where it has made one: what another Server
     /// names it by. The lifecycle stream is the local Server's, so it is
