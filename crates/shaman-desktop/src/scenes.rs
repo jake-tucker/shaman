@@ -1816,7 +1816,10 @@ pub(crate) const SCENES: &[Scene] = &[
                 title: "Clamp the scope menu".to_owned(),
             }));
         world.settle(w);
-        let _ = w.model.issues_mut().sheet_activate();
+        let browser = w.model.issues_mut();
+        let _ = browser.sheet_activate();
+        browser.read_draft_labels();
+        world.settle(w);
         w.settle_issues();
     }),
     // GitHub's rate limit reached, what was last read still shown beneath, and `studio` signed in to no GitHub.

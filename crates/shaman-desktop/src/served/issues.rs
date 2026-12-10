@@ -261,7 +261,7 @@ fn an_issue_is_listed_read_with_its_image_commented_on_and_a_session_begun_from_
     served.until("its pull request's checks are said", |rt| {
         within(rt, &named)
             .iter()
-            .any(|drawn| drawn.text.as_deref() == Some("Closes this issue · open · checks failing"))
+            .any(|drawn| drawn.text.as_deref() == Some("Checks failing"))
             .then_some(())
     });
     push(&mut served, reader::COMMENT_KEY);

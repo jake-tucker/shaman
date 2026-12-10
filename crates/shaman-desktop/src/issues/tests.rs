@@ -1039,11 +1039,11 @@ fn pull_requests_say_whether_they_close_the_issue_and_open_in_the_browser() {
     };
     assert!(
         desk.said(&item("131"))
-            .contains("Closes this issue · open · checks failing")
+            .contains("Closes this issue · open\nChecks failing")
     );
     assert!(
         desk.said(&item("97"))
-            .contains("Mentions this issue · merged · checks passing")
+            .contains("Mentions this issue · merged\nChecks passing")
     );
     assert_eq!(desk.statuses_asked, 1, "once for the issue's reading");
     desk.world
@@ -1054,8 +1054,8 @@ fn pull_requests_say_whether_they_close_the_issue_and_open_in_the_browser() {
         .insert(97, shaman_protocol::PullRequestChecksState::Unknown);
     desk.press(inbox::REFRESH_KEY);
     assert_eq!(desk.statuses_asked, 2, "and once for its reading again");
-    assert!(desk.said(&item("131")).contains("checks running"));
-    assert!(!desk.said(&item("97")).contains("checks"));
+    assert!(desk.said(&item("131")).contains("Checks running"));
+    assert!(!desk.said(&item("97")).contains("Checks"));
     desk.press(&item("131"));
     assert_eq!(
         *desk.recorded.opened.borrow(),

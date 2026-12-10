@@ -11,6 +11,7 @@ use shaman_client_model::status::StatusRole;
 use shaman_protocol::{IssueLinkSource, IssueLinkedPullRequest, PullRequestState};
 
 use super::{IssuesAct, does, parts, popovers};
+use crate::controls::sentence_case;
 use crate::theme::{self, Styles};
 use crate::window::Window;
 
@@ -274,18 +275,29 @@ fn pull_request(
     } else {
         "Mentions this issue"
     };
-    let mut about = format!("{tie} · {state}");
+    let stands = format!("{tie} · {state}");
+    let mut about = stands.clone();
     if let Some((checks, _)) = checks {
         about.push_str(&format!(" · {checks}"));
     }
     let item = InspectorItem::PullRequest(named.url.clone());
-    let card = card(&item, kit)
-        .child(parts::dot(7.0, mark).mt(5.0))
-        .child(words(
+    let card = card(&item, kit).child(parts::dot(7.0, mark).mt(5.0)).child(
+        words(
             format!("{} {}", named.display_key, named.title),
-            about.clone(),
+            stands,
             kit,
-        ));
+        )
+        // On a line of their own, so a narrow Aside never cuts them short.
+        .children(checks.map(|(checks, role)| {
+            row()
+                .w_full()
+                .min_w(0.0)
+                .gap(5.0)
+                .center_y()
+                .child(parts::dot(6.0, theme::role(kit, role)))
+                .child(parts::quiet(sentence_case(checks), kit))
+        })),
+    );
     if named.url.is_empty() {
         return card;
     }
