@@ -6,19 +6,16 @@
 //! the session has no bus of its own — the D-Bus session bus disabled, so
 //! its keyring lookup cannot leak a `dbus-launch` daemon each time.
 
-use std::{
-    collections::HashMap,
-    path::PathBuf,
-    process::Stdio,
-    sync::{Mutex, MutexGuard},
-    time::Duration,
-};
+use std::{path::PathBuf, process::Stdio, sync::Mutex, time::Duration};
 
 use tokio::sync::Semaphore;
 use zeroize::Zeroizing;
 
-use super::{ForgeEnvironment, ForgeHost};
-use crate::{clock::ServerClock, protocol::SessionTimestamp};
+use super::{
+    ForgeEnvironment, ForgeHost,
+    held::{Expiring, after, lock},
+};
+use crate::clock::ServerClock;
 
 /// The most `gh` processes a Server runs at once.
 pub const GH_PROCESS_CONCURRENCY: usize = 4;
@@ -88,15 +85,13 @@ impl GhStanding {
     }
 }
 
-struct Remembered<T> {
-    value: T,
-    until: SessionTimestamp,
-}
-
 type TokenAnswer = Result<Zeroizing<String>, GhFailure>;
 
+/// How many hosts and accounts' tokens are remembered.
+const TOKENS_KEPT: usize = 32;
+
 /// The tokens `gh` gave, or why not, per host and account asked for.
-type Tokens = HashMap<(String, Option<String>), Remembered<TokenAnswer>>;
+type Tokens = Expiring<(ForgeHost, Option<String>), TokenAnswer>;
 
 /// The GitHub CLI, as a Server runs it.
 pub(crate) struct GhCli {
@@ -113,7 +108,7 @@ pub(crate) struct GhCli {
     clock: ServerClock,
     running: Semaphore,
     tokens: Mutex<Tokens>,
-    accounts: Mutex<Option<Remembered<Result<GhAccounts, GhFailure>>>>,
+    accounts: Mutex<Expiring<(), Result<GhAccounts, GhFailure>>>,
     standing: Mutex<GhStanding>,
 }
 
@@ -134,12 +129,6 @@ struct Ran {
     stderr: String,
 }
 
-fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
-    mutex
-        .lock()
-        .unwrap_or_else(|poisoned| poisoned.into_inner())
-}
-
 impl GhCli {
     pub(crate) fn new(settings: GhSettings) -> Self {
         Self {
@@ -151,8 +140,8 @@ impl GhCli {
             missing_ttl: settings.missing_ttl,
             clock: settings.clock,
             running: Semaphore::new(GH_PROCESS_CONCURRENCY),
-            tokens: Mutex::default(),
-            accounts: Mutex::default(),
+            tokens: Mutex::new(Expiring::new(TOKENS_KEPT)),
+            accounts: Mutex::new(Expiring::new(1)),
             standing: Mutex::default(),
         }
     }
@@ -190,12 +179,10 @@ impl GhCli {
     /// named: remembered five minutes once given, ten seconds where `gh` is
     /// missing or logged out, and not at all where it failed otherwise.
     pub(crate) async fn token(&self, host: &ForgeHost, user: Option<&str>) -> TokenAnswer {
-        let key = (host.as_str().to_owned(), user.map(str::to_owned));
+        let key = (host.clone(), user.map(str::to_owned));
         let now = self.clock.now();
-        if let Some(remembered) = lock(&self.tokens).get(&key)
-            && remembered.until > now
-        {
-            return remembered.value.clone();
+        if let Some(remembered) = lock(&self.tokens).get(&key, now) {
+            return remembered;
         }
         let mut args = vec!["auth", "token", "--hostname", host.as_str()];
         if let Some(user) = user {
@@ -217,28 +204,19 @@ impl GhCli {
             Ok(_) => self.token_ttl,
             Err(failure) => failure.remembered_for(self.missing_ttl),
         };
-        if !ttl.is_zero() {
-            let until = SessionTimestamp(now.0 + millis(ttl));
-            lock(&self.tokens).insert(
-                key,
-                Remembered {
-                    value: answer.clone(),
-                    until,
-                },
-            );
-        }
+        lock(&self.tokens).insert(key, answer.clone(), after(now, ttl), now);
         answer
     }
 
     /// Forgets every token `gh` gave for `host`: the host refused one.
     pub(crate) fn forget(&self, host: &ForgeHost) {
-        lock(&self.tokens).retain(|(held, _), _| held != host.as_str());
+        lock(&self.tokens).retain(|(held, _)| held != host);
     }
 
     /// Forgets everything `gh` said, so the next lookup asks it again.
     pub(crate) fn forget_all(&self) {
         lock(&self.tokens).clear();
-        *lock(&self.accounts) = None;
+        lock(&self.accounts).clear();
     }
 
     /// The hosts and accounts `gh` is logged in to, as `gh auth status
@@ -246,10 +224,8 @@ impl GhCli {
     /// which is remembered for Settings to suggest updating it.
     pub(crate) async fn accounts(&self) -> Result<GhAccounts, GhFailure> {
         let now = self.clock.now();
-        if let Some(remembered) = lock(&self.accounts).as_ref()
-            && remembered.until > now
-        {
-            return remembered.value.clone();
+        if let Some(remembered) = lock(&self.accounts).get(&(), now) {
+            return remembered;
         }
         let answer = match self.run(&["auth", "status", "--json", "hosts"]).await {
             Ok(ran) if ran.success => Ok(parse_accounts(&ran.stdout)),
@@ -267,12 +243,7 @@ impl GhCli {
             Ok(_) => self.token_ttl,
             Err(failure) => failure.remembered_for(self.missing_ttl),
         };
-        if !ttl.is_zero() {
-            *lock(&self.accounts) = Some(Remembered {
-                value: answer.clone(),
-                until: SessionTimestamp(now.0 + millis(ttl)),
-            });
-        }
+        lock(&self.accounts).insert((), answer.clone(), after(now, ttl), now);
         answer
     }
 
@@ -375,10 +346,6 @@ impl GhCli {
             });
         !named
     }
-}
-
-fn millis(duration: Duration) -> u64 {
-    u64::try_from(duration.as_millis()).unwrap_or(u64::MAX)
 }
 
 /// `major.minor.patch` of a version `gh` says it is.

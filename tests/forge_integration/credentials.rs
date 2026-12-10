@@ -214,20 +214,22 @@ async fn a_host_turned_off_or_unrecognised_is_never_sent_a_credential() {
         .with_account("github.com", "me", "gho_dotcom");
     let fixture =
         Fixture::new(access_to(&fake, &[("GH_TOKEN", "ghp_env")]).with_gh_program(gh.program()));
-    // Nothing names the enterprise host: no remote's host draws a token.
+    // Nothing names this host, and `gh` is logged in to none of that name:
+    // no remote's host draws a token, and `gh` is asked for none.
     let unknown = fixture
         .forge
-        .call(ApiRequest::get(host("ghe.example.test"), "/user"))
+        .call(ApiRequest::get(host("unknown.example.test"), "/user"))
         .await
         .unwrap_err();
     assert_eq!(unknown.kind, ForgeErrorKind::NotConfigured);
     fake.assert_no_authorization();
     assert!(fake.requests().is_empty());
-    assert!(
-        gh.calls().is_empty(),
-        "gh was asked of an unknown host: {:?}",
-        gh.calls()
-    );
+    let asked = gh
+        .calls()
+        .into_iter()
+        .map(|call| call.args.join(" "))
+        .collect::<Vec<_>>();
+    assert_eq!(asked, ["auth status --json hosts"]);
 
     // Turned off, even `github.com` is asked nothing.
     fixture.configure(
@@ -243,14 +245,45 @@ async fn a_host_turned_off_or_unrecognised_is_never_sent_a_credential() {
         .await
         .unwrap_err();
     assert_eq!(off.kind, ForgeErrorKind::HostDisabled);
-    assert!(gh.calls().is_empty());
+    assert_eq!(gh.calls().len(), 1);
+}
 
-    // Once Settings name it, `gh`'s token for it is used.
-    fixture.name_hosts(["ghe.example.test"]);
-    let credential = fixture
+/// A host `gh` alone is logged in to is reached with no configuration at
+/// all, from the first request made of it: `gh`'s list of hosts is read on
+/// demand, not only by a status sweep.
+#[tokio::test]
+async fn a_host_only_gh_knows_is_reached_with_no_configuration() {
+    let fake = FakeGithub::start(Flavor::Enterprise).await;
+    fake.on(
+        Method::GET,
+        "/user",
+        FakeResponse::json(json!({ "login": "corp-me" })),
+    );
+    let gh = FakeGh::new().with_account("ghe.example.test", "corp-me", "gho_corp");
+    let fixture = Fixture::new(access_to(&fake, &[]).with_gh_program(gh.program()));
+    let user = fixture
         .forge
-        .credential(&host("ghe.example.test"), None)
+        .call(ApiRequest::get(host("ghe.example.test"), "/user"))
+        .await
+        .expect("a host gh is logged in to is reached");
+    assert_eq!(user.credential.source(), ForgeAuthSource::GhCli);
+    assert_eq!(last_token(&fake).as_deref(), Some("gho_corp"));
+    // `gh`'s list is remembered as its tokens are.
+    fixture
+        .forge
+        .call(ApiRequest::get(host("ghe.example.test"), "/user"))
         .await
         .unwrap();
-    assert_eq!(credential.source(), ForgeAuthSource::GhCli);
+    let asked = gh
+        .calls()
+        .into_iter()
+        .map(|call| call.args.join(" "))
+        .collect::<Vec<_>>();
+    assert_eq!(
+        asked,
+        [
+            "auth status --json hosts",
+            "auth token --hostname ghe.example.test"
+        ]
+    );
 }

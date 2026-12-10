@@ -14,16 +14,43 @@ use super::{
 };
 use crate::protocol::{ForgeAuthSource, ForgeErrorKind, ForgeHostConfig, ForgeSettings};
 
-/// `<host>:<sha256(token)>`: how a token is named in every cache and rate
-/// limit, so none ever holds the token itself.
+/// How a token is named in every cache and rate limit: its host and the
+/// SHA-256 of the token, so none ever holds the token itself. Spelled
+/// `<host>:<sha256(token)>`, but compared by its parts, so `ghe.corp:` names
+/// nothing of `ghe.corp:8443`'s.
+#[derive(Clone, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
+pub struct TokenScope {
+    host: ForgeHost,
+    digest: String,
+}
+
+impl TokenScope {
+    pub fn of(host: &ForgeHost, token: &str) -> Self {
+        let digest = ring::digest::digest(&ring::digest::SHA256, token.as_bytes());
+        Self {
+            host: host.clone(),
+            digest: digest
+                .as_ref()
+                .iter()
+                .map(|byte| format!("{byte:02x}"))
+                .collect(),
+        }
+    }
+
+    pub fn host(&self) -> &ForgeHost {
+        &self.host
+    }
+}
+
+impl fmt::Display for TokenScope {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(formatter, "{}:{}", self.host, self.digest)
+    }
+}
+
+/// `<host>:<sha256(token)>`, as [`TokenScope`] spells it.
 pub fn fingerprint(host: &ForgeHost, token: &str) -> String {
-    let digest = ring::digest::digest(&ring::digest::SHA256, token.as_bytes());
-    let hex = digest
-        .as_ref()
-        .iter()
-        .map(|byte| format!("{byte:02x}"))
-        .collect::<String>();
-    format!("{host}:{hex}")
+    TokenScope::of(host, token).to_string()
 }
 
 /// A credential that speaks for the user on one Forge Host. Its `Debug`
@@ -35,17 +62,19 @@ struct Inner {
     host: ForgeHost,
     token: Zeroizing<String>,
     source: ForgeAuthSource,
+    scope: TokenScope,
     fingerprint: String,
 }
 
 impl ForgeCredential {
     pub(crate) fn new(host: ForgeHost, token: Zeroizing<String>, source: ForgeAuthSource) -> Self {
-        let fingerprint = fingerprint(&host, &token);
+        let scope = TokenScope::of(&host, &token);
         Self(Arc::new(Inner {
+            fingerprint: scope.to_string(),
             host,
             token,
             source,
-            fingerprint,
+            scope,
         }))
     }
 
@@ -55,6 +84,11 @@ impl ForgeCredential {
 
     pub fn source(&self) -> ForgeAuthSource {
         self.0.source
+    }
+
+    /// What names the credential in caches and rate limits.
+    pub fn scope(&self) -> &TokenScope {
+        &self.0.scope
     }
 
     /// `<host>:<sha256(token)>`.
@@ -103,6 +137,17 @@ impl Credentials {
             || self.gh_host().as_ref() == Some(host)
     }
 
+    /// Whether `gh` says it is logged in to `host`, as it last listed its
+    /// accounts — asked now where that has lapsed, and remembered as `gh`'s
+    /// answers are — so a host only `gh` knows activates with no
+    /// configuration at all.
+    pub(crate) async fn gh_knows(&self, host: &ForgeHost) -> bool {
+        self.gh
+            .accounts()
+            .await
+            .is_ok_and(|accounts| accounts.hosts.iter().any(|(known, _)| known == host))
+    }
+
     /// The credential that speaks for the user on `host` now: `pinned`
     /// where one is, and otherwise the first of the steps that gives one.
     pub(crate) async fn resolve(
@@ -110,7 +155,6 @@ impl Credentials {
         host: &ForgeHost,
         pinned: Option<&ForgeCredential>,
         settings: &ForgeSettings,
-        gh_accounts_known: impl FnOnce(&ForgeHost) -> bool,
     ) -> Result<ForgeCredential, ForgeError> {
         if let Some(pinned) = pinned {
             return if pinned.host() == host {
@@ -132,7 +176,7 @@ impl Credentials {
                 format!("{host} is turned off in this server's settings"),
             ));
         }
-        if !self.recognised(host, settings) && !gh_accounts_known(host) {
+        if !self.recognised(host, settings) && !self.gh_knows(host).await {
             return Err(ForgeError::new(
                 ForgeErrorKind::NotConfigured,
                 format!("{host} is no forge host this server knows of"),

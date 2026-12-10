@@ -16,7 +16,7 @@ use std::{
     collections::{BTreeMap, BTreeSet},
     fmt,
     path::{Path, PathBuf},
-    sync::{Arc, Mutex, MutexGuard},
+    sync::Arc,
     time::Duration,
 };
 
@@ -27,15 +27,16 @@ pub mod batch;
 pub mod cache;
 mod credentials;
 pub(crate) mod gh;
+mod held;
 pub mod host;
 pub(crate) mod media;
 pub mod rate_limit;
 mod tokens;
 pub mod transport;
 
-pub use batch::BatchPolicy;
+pub use batch::{BatchNode, BatchPolicy};
 pub use cache::{Cached, ReadCache};
-pub use credentials::{ForgeCredential, fingerprint};
+pub use credentials::{ForgeCredential, TokenScope, fingerprint};
 pub use gh::GH_PROCESS_CONCURRENCY;
 pub use host::{ForgeHost, remote_forge_host};
 pub use media::{MEDIA_BYTES, MediaAnswer, MediaFailure};
@@ -209,11 +210,8 @@ impl ForgeAccess {
     }
 }
 
-/// What a Server remembers of whom a token speaks for.
-struct Viewer {
-    login: Option<String>,
-    until: SessionTimestamp,
-}
+/// How many tokens' viewers are remembered.
+const VIEWERS_KEPT: usize = 128;
 
 /// A Server's Forges.
 #[derive(Clone)]
@@ -231,16 +229,12 @@ struct Inner {
     limits: Arc<rate_limit::RateLimits>,
     etags: transport::Etags,
     batches: batch::Batcher,
-    viewers: Mutex<BTreeMap<String, Viewer>>,
-    /// The hosts `gh` last said it is logged in to.
-    gh_hosts: Mutex<BTreeSet<ForgeHost>>,
+    /// Whom each token speaks for, as `GET /user` last said: the last good
+    /// answer standing in through the longest pause where a host is rate
+    /// limited, so a good credential never reads as unauthenticated for want
+    /// of quota.
+    viewers: ReadCache<TokenScope, Option<String>>,
     media: media::SignedUrls,
-}
-
-fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
-    mutex
-        .lock()
-        .unwrap_or_else(|poisoned| poisoned.into_inner())
 }
 
 impl Forge {
@@ -284,14 +278,18 @@ impl Forge {
                 etags: transport::Etags::new(timings.etag_ttl),
                 media: media::SignedUrls::new(timings.signed_url_ttl),
                 access,
-                clock,
+                clock: clock.clone(),
                 settings: Box::new(settings),
                 credentials,
                 client: OnceCell::new(),
                 slots: Semaphore::new(API_SLOTS),
                 batches: batch::Batcher::default(),
-                viewers: Mutex::default(),
-                gh_hosts: Mutex::default(),
+                // Whom a token spoke for stands through the longest pause.
+                viewers: ReadCache::new(
+                    clock.clone(),
+                    VIEWERS_KEPT,
+                    timings.viewer_ttl.saturating_add(timings.pause_longest),
+                ),
             }),
         }
     }
@@ -343,10 +341,9 @@ impl Forge {
         pinned: Option<&ForgeCredential>,
     ) -> Result<ForgeCredential, ForgeError> {
         let settings = self.settings();
-        let gh_hosts = lock(&self.inner.gh_hosts).clone();
         self.inner
             .credentials
-            .resolve(host, pinned, &settings, |host| gh_hosts.contains(host))
+            .resolve(host, pinned, &settings)
             .await
     }
 
@@ -354,34 +351,46 @@ impl Forge {
     /// token, and whom it was thought to speak for.
     fn refused(&self, credential: &ForgeCredential) {
         self.inner.credentials.gh.forget(credential.host());
-        lock(&self.inner.viewers).remove(credential.fingerprint());
-        self.inner.etags.forget_scope(credential.fingerprint());
+        self.inner.viewers.forget(credential.scope());
+        self.inner.etags.forget_scope(credential.scope());
     }
 
     /// Until when `host` is paused for its rate limit for the credential
     /// that speaks for the user there now, where it is.
     pub async fn rate_limited_until(&self, host: &ForgeHost) -> Option<SessionTimestamp> {
         let credential = self.credential(host, None).await.ok()?;
-        self.inner.limits.pauses.paused_until(
-            ForgeKind::GitHub,
-            host.as_str(),
-            credential.fingerprint(),
-        )
+        self.inner
+            .limits
+            .pauses
+            .paused_until(ForgeKind::GitHub, credential.scope())
     }
 
     /// Whom `credential` speaks for, as `GET /user` says, remembered for a
-    /// while.
+    /// while, and the last good answer where the host is rate limited.
     async fn viewer(
         &self,
         credential: &ForgeCredential,
         priority: Priority,
+    ) -> Result<Cached<Option<String>>, ForgeError> {
+        let ttl = self.inner.access.timings.viewer_ttl;
+        let forge = self.clone();
+        let asked = credential.clone();
+        self.inner
+            .viewers
+            .get(
+                credential.scope().clone(),
+                move |_| ttl,
+                move || async move { forge.ask_viewer(&asked, priority).await },
+            )
+            .await
+    }
+
+    /// Whom `credential` speaks for, as `GET /user` says now.
+    async fn ask_viewer(
+        &self,
+        credential: &ForgeCredential,
+        priority: Priority,
     ) -> Result<Option<String>, ForgeError> {
-        let now = self.inner.clock.now();
-        if let Some(viewer) = lock(&self.inner.viewers).get(credential.fingerprint())
-            && viewer.until > now
-        {
-            return Ok(viewer.login.clone());
-        }
         let answer = self
             .call(
                 ApiRequest::get(credential.host().clone(), "/user")
@@ -389,20 +398,11 @@ impl Forge {
                     .pinned(credential.clone()),
             )
             .await?;
-        let login = answer
+        Ok(answer
             .json::<serde_json::Value>()?
             .get("login")
             .and_then(|login| login.as_str())
-            .map(str::to_owned);
-        let ttl = u64::try_from(self.inner.access.timings.viewer_ttl.as_millis()).unwrap_or(0);
-        lock(&self.inner.viewers).insert(
-            credential.fingerprint().to_owned(),
-            Viewer {
-                login: login.clone(),
-                until: SessionTimestamp(now.0 + ttl),
-            },
-        );
-        Ok(login)
+            .map(str::to_owned))
     }
 
     /// Every Forge Host this Server knows of: `github.com`; those its
@@ -420,13 +420,7 @@ impl Forge {
         hosts.extend(self.inner.credentials.saved.hosts());
         hosts.extend(self.inner.credentials.gh_host());
         if ask_gh && let Ok(accounts) = self.inner.credentials.gh.accounts().await {
-            let reported = accounts
-                .hosts
-                .into_iter()
-                .map(|(host, _)| host)
-                .collect::<BTreeSet<_>>();
-            hosts.extend(reported.iter().cloned());
-            *lock(&self.inner.gh_hosts) = reported;
+            hosts.extend(accounts.hosts.into_iter().map(|(host, _)| host));
         }
         // `github.com` first, the rest by name.
         let mut ordered = vec![ForgeHost::github()];
@@ -466,16 +460,27 @@ impl Forge {
             Ok(credential) => credential,
             Err(error) => return (status, None, Some(error.kind)),
         };
-        status.rate_limited_until = self.inner.limits.pauses.paused_until(
-            ForgeKind::GitHub,
-            host.as_str(),
-            credential.fingerprint(),
-        );
+        status.rate_limited_until = self
+            .inner
+            .limits
+            .pauses
+            .paused_until(ForgeKind::GitHub, credential.scope());
         let problem = match self.viewer(&credential, priority).await {
-            Ok(login) => {
+            Ok(Cached::Fresh(login) | Cached::Revalidating(login)) => {
                 status.authenticated = true;
                 status.viewer_login = login;
                 None
+            }
+            // The host is rate limited or silent, and took the credential
+            // when last asked: it is still authenticated, and says why it
+            // is not asked now.
+            Ok(Cached::Stale { value, because }) => {
+                status.authenticated = true;
+                status.viewer_login = value;
+                if let ForgeErrorKind::RateLimited { retry_at, .. } = because.kind {
+                    status.rate_limited_until = retry_at.or(status.rate_limited_until);
+                }
+                Some(because.kind)
             }
             Err(error) => {
                 if let ForgeErrorKind::RateLimited { retry_at, .. } = error.kind {
@@ -556,7 +561,7 @@ impl Forge {
             token,
             crate::protocol::ForgeAuthSource::Settings,
         );
-        match self.viewer(&credential, Priority::Interactive).await? {
+        match self.ask_viewer(&credential, Priority::Interactive).await? {
             Some(login) => Ok(login),
             None => Err(ForgeError::new(
                 ForgeErrorKind::Unauthenticated,
@@ -606,8 +611,9 @@ impl Forge {
     /// said, whom each token speaks for — and reads how it stands afresh.
     pub async fn recheck(&self, host: &ForgeHost) -> ForgeHostDiagnostics {
         self.inner.credentials.gh.forget_all();
-        lock(&self.inner.viewers)
-            .retain(|fingerprint, _| !fingerprint.starts_with(&format!("{host}:")));
+        // Every viewer is read afresh, the last good still standing in for
+        // one the host does not answer.
+        self.inner.viewers.invalidate_all();
         self.known_hosts(true).await;
         self.diagnostics(host).await
     }

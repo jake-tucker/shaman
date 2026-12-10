@@ -6,12 +6,16 @@
 
 use std::{
     collections::HashMap,
-    sync::{Arc, Mutex, MutexGuard},
+    sync::{Arc, Mutex},
     time::Duration,
 };
 
 use reqwest::header::HeaderMap;
 
+use super::{
+    TokenScope,
+    held::{after, lock},
+};
 use crate::{
     clock::ServerClock,
     protocol::{ForgeKind, SessionTimestamp},
@@ -87,23 +91,34 @@ impl Quota {
 /// said stands until it says otherwise.
 #[derive(Default)]
 pub(crate) struct QuotaTracker {
-    quotas: Mutex<HashMap<(String, String, String), Quota>>,
+    quotas: Mutex<HashMap<QuotaKey, Quota>>,
+}
+
+/// One rate limit of one host for one token: the token's scope, which names
+/// its host, and the resource — `core`, `graphql`, `search` — limited.
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+struct QuotaKey {
+    scope: TokenScope,
+    resource: String,
+}
+
+impl QuotaKey {
+    fn new(scope: &TokenScope, resource: &str) -> Self {
+        Self {
+            scope: scope.clone(),
+            resource: resource.to_owned(),
+        }
+    }
 }
 
 impl QuotaTracker {
-    fn lock(&self) -> MutexGuard<'_, HashMap<(String, String, String), Quota>> {
-        self.quotas
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner())
-    }
-
-    /// Takes what `host` reported of `resource` for the token `scope`. A
+    /// Takes what a host reported of `resource` for the token `scope`. A
     /// report of an earlier window than the one held is stale and passed
     /// over; any other replaces it, more remaining or less, as GitHub's
     /// regional edges may say either.
-    pub(crate) fn observe(&self, host: &str, resource: &str, scope: &str, quota: Quota) {
-        let key = (host.to_owned(), resource.to_owned(), scope.to_owned());
-        let mut quotas = self.lock();
+    pub(crate) fn observe(&self, scope: &TokenScope, resource: &str, quota: Quota) {
+        let key = QuotaKey::new(scope, resource);
+        let mut quotas = lock(&self.quotas);
         if quotas
             .get(&key)
             .is_some_and(|held| quota.reset_at < held.reset_at)
@@ -113,18 +128,19 @@ impl QuotaTracker {
         quotas.insert(key, quota);
     }
 
-    /// Whether a request of `priority` may spend `resource` of `host` for
+    /// Whether a request of `priority` may spend `resource` of a host for
     /// the token `scope` now; where not, when the quota resets.
     pub(crate) fn admit(
         &self,
-        host: &str,
+        scope: &TokenScope,
         resource: &str,
-        scope: &str,
         priority: Priority,
         now: SessionTimestamp,
     ) -> Result<(), SessionTimestamp> {
-        let key = (host.to_owned(), resource.to_owned(), scope.to_owned());
-        let Some(quota) = self.lock().get(&key).copied() else {
+        let Some(quota) = lock(&self.quotas)
+            .get(&QuotaKey::new(scope, resource))
+            .copied()
+        else {
             return Ok(());
         };
         if quota.reset_at <= now {
@@ -177,7 +193,7 @@ pub(crate) struct Lease(u64);
 /// still holding the old lease only lengthens that pause, never doubles its
 /// backoff again, and a success still holding it cannot lift it.
 pub(crate) struct PauseBoard {
-    entries: Mutex<HashMap<(ForgeKind, String, String), PauseEntry>>,
+    entries: Mutex<HashMap<(ForgeKind, TokenScope), PauseEntry>>,
     clock: ServerClock,
     shortest: Duration,
     longest: Duration,
@@ -193,24 +209,17 @@ impl PauseBoard {
         }
     }
 
-    fn lock(&self) -> MutexGuard<'_, HashMap<(ForgeKind, String, String), PauseEntry>> {
-        self.entries
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner())
-    }
-
     /// The lease a request of `priority` holds, or when the pause it may not
     /// pass ends.
     pub(crate) fn check(
         &self,
         kind: ForgeKind,
-        host: &str,
-        scope: &str,
+        scope: &TokenScope,
         priority: Priority,
     ) -> Result<Lease, SessionTimestamp> {
         let now = self.clock.now();
-        let key = (kind, host.to_owned(), scope.to_owned());
-        let entry = self.lock().get(&key).copied().unwrap_or_default();
+        let key = (kind, scope.clone());
+        let entry = lock(&self.entries).get(&key).copied().unwrap_or_default();
         if entry.retry_at > now && !priority.allow_paused() {
             return Err(entry.retry_at);
         }
@@ -221,12 +230,11 @@ impl PauseBoard {
     pub(crate) fn paused_until(
         &self,
         kind: ForgeKind,
-        host: &str,
-        scope: &str,
+        scope: &TokenScope,
     ) -> Option<SessionTimestamp> {
         let now = self.clock.now();
-        let key = (kind, host.to_owned(), scope.to_owned());
-        self.lock()
+        let key = (kind, scope.clone());
+        lock(&self.entries)
             .get(&key)
             .map(|entry| entry.retry_at)
             .filter(|retry_at| *retry_at > now)
@@ -239,14 +247,13 @@ impl PauseBoard {
     pub(crate) fn record_rate_limit(
         &self,
         kind: ForgeKind,
-        host: &str,
-        scope: &str,
+        scope: &TokenScope,
         lease: Lease,
         retry_at: Option<SessionTimestamp>,
     ) -> SessionTimestamp {
         let now = self.clock.now();
-        let key = (kind, host.to_owned(), scope.to_owned());
-        let mut entries = self.lock();
+        let key = (kind, scope.clone());
+        let mut entries = lock(&self.entries);
         let previous = entries.get(&key).copied().unwrap_or_default();
         let said = retry_at.filter(|at| *at > now);
         if previous.generation > lease.0 {
@@ -267,7 +274,7 @@ impl PauseBoard {
                 .shortest
                 .saturating_mul(1u32.checked_shl(attempt - 1).unwrap_or(u32::MAX))
                 .min(self.longest);
-            SessionTimestamp(now.0 + u64::try_from(backoff.as_millis()).unwrap_or(u64::MAX))
+            after(now, backoff)
         });
         let retry_at = if previous.retry_at > now {
             proposed.max(previous.retry_at)
@@ -287,10 +294,10 @@ impl PauseBoard {
     /// rate limit, where the request held the lease of the pause in force
     /// and it has ended: an answer to a request sent before the host was
     /// paused again lifts nothing.
-    pub(crate) fn record_success(&self, kind: ForgeKind, host: &str, scope: &str, lease: Lease) {
+    pub(crate) fn record_success(&self, kind: ForgeKind, scope: &TokenScope, lease: Lease) {
         let now = self.clock.now();
-        let key = (kind, host.to_owned(), scope.to_owned());
-        let mut entries = self.lock();
+        let key = (kind, scope.clone());
+        let mut entries = lock(&self.entries);
         if let Some(entry) = entries.get_mut(&key)
             && entry.generation == lease.0
             && entry.retry_at <= now
@@ -308,11 +315,11 @@ pub(crate) fn retry_at_from(
     now: SessionTimestamp,
 ) -> Option<SessionTimestamp> {
     let header = |name: &str| headers.get(name)?.to_str().ok().map(str::trim);
-    if let Some(after) = header("retry-after") {
-        if let Ok(seconds) = after.parse::<u64>() {
-            return Some(SessionTimestamp(now.0 + seconds.saturating_mul(1000)));
+    if let Some(asked) = header("retry-after") {
+        if let Ok(seconds) = asked.parse::<u64>() {
+            return Some(after(now, Duration::from_secs(seconds)));
         }
-        if let Ok(at) = httpdate_millis(after)
+        if let Ok(at) = httpdate_millis(asked)
             && at > now.0
         {
             return Some(SessionTimestamp(at));
@@ -421,6 +428,11 @@ mod tests {
 
     use super::*;
 
+    /// The scope of the token `token` on `host`.
+    fn scope(host: &str, token: &str) -> TokenScope {
+        TokenScope::of(&crate::forge::ForgeHost::parse(host).unwrap(), token)
+    }
+
     fn headers(pairs: &[(&'static str, &str)]) -> HeaderMap {
         let mut headers = HeaderMap::new();
         for (name, value) in pairs {
@@ -435,9 +447,8 @@ mod tests {
         let now = SessionTimestamp(1_000);
         let reset_at = SessionTimestamp(10_000);
         quotas.observe(
-            "github.com",
+            &scope("github.com", "s"),
             "core",
-            "s",
             Quota {
                 limit: 5000,
                 remaining: 499,
@@ -445,31 +456,40 @@ mod tests {
             },
         );
         assert_eq!(
-            quotas.admit("github.com", "core", "s", Priority::Background, now),
+            quotas.admit(&scope("github.com", "s"), "core", Priority::Background, now),
             Err(reset_at)
         );
         assert_eq!(
-            quotas.admit("github.com", "core", "s", Priority::Broker, now),
+            quotas.admit(&scope("github.com", "s"), "core", Priority::Broker, now),
             Ok(())
         );
         assert_eq!(
-            quotas.admit("github.com", "core", "s", Priority::Interactive, now),
+            quotas.admit(
+                &scope("github.com", "s"),
+                "core",
+                Priority::Interactive,
+                now
+            ),
             Ok(())
         );
         // Another resource, token or host has a quota of its own.
         assert_eq!(
-            quotas.admit("github.com", "graphql", "s", Priority::Background, now),
+            quotas.admit(
+                &scope("github.com", "s"),
+                "graphql",
+                Priority::Background,
+                now
+            ),
             Ok(())
         );
         assert_eq!(
-            quotas.admit("github.com", "core", "t", Priority::Background, now),
+            quotas.admit(&scope("github.com", "t"), "core", Priority::Background, now),
             Ok(())
         );
         // A report of an earlier window is stale.
         quotas.observe(
-            "github.com",
+            &scope("github.com", "s"),
             "core",
-            "s",
             Quota {
                 limit: 5000,
                 remaining: 5000,
@@ -478,18 +498,22 @@ mod tests {
         );
         assert!(
             quotas
-                .admit("github.com", "core", "s", Priority::Background, now)
+                .admit(&scope("github.com", "s"), "core", Priority::Background, now)
                 .is_err()
         );
         // Once the window resets, everything goes again.
         assert_eq!(
-            quotas.admit("github.com", "core", "s", Priority::Background, reset_at),
+            quotas.admit(
+                &scope("github.com", "s"),
+                "core",
+                Priority::Background,
+                reset_at
+            ),
             Ok(())
         );
         quotas.observe(
-            "github.com",
+            &scope("github.com", "s"),
             "core",
-            "s",
             Quota {
                 limit: 5000,
                 remaining: 0,
@@ -498,7 +522,12 @@ mod tests {
         );
         assert!(
             quotas
-                .admit("github.com", "core", "s", Priority::Interactive, now)
+                .admit(
+                    &scope("github.com", "s"),
+                    "core",
+                    Priority::Interactive,
+                    now
+                )
                 .is_err()
         );
     }
@@ -512,40 +541,64 @@ mod tests {
             Duration::from_secs(15 * 60),
         );
         let kind = ForgeKind::GitHub;
-        let first = board.check(kind, "h", "s", Priority::Background).unwrap();
-        let second = board.check(kind, "h", "s", Priority::Background).unwrap();
-        let until = board.record_rate_limit(kind, "h", "s", first, None);
+        let first = board
+            .check(kind, &scope("h", "s"), Priority::Background)
+            .unwrap();
+        let second = board
+            .check(kind, &scope("h", "s"), Priority::Background)
+            .unwrap();
+        let until = board.record_rate_limit(kind, &scope("h", "s"), first, None);
         assert_eq!(until.0, clock.now().0 + 30_000);
         // The second refusal of the same burst doubles nothing.
-        assert_eq!(board.record_rate_limit(kind, "h", "s", second, None), until);
-        // Its success can lift nothing.
-        board.record_success(kind, "h", "s", second);
         assert_eq!(
-            board.check(kind, "h", "s", Priority::Background),
+            board.record_rate_limit(kind, &scope("h", "s"), second, None),
+            until
+        );
+        // Its success can lift nothing.
+        board.record_success(kind, &scope("h", "s"), second);
+        assert_eq!(
+            board.check(kind, &scope("h", "s"), Priority::Background),
             Err(until)
         );
-        assert_eq!(board.check(kind, "h", "s", Priority::Broker), Err(until));
-        let interactive = board.check(kind, "h", "s", Priority::Interactive).unwrap();
+        assert_eq!(
+            board.check(kind, &scope("h", "s"), Priority::Broker),
+            Err(until)
+        );
+        let interactive = board
+            .check(kind, &scope("h", "s"), Priority::Interactive)
+            .unwrap();
         // A refusal after the first doubles the backoff.
-        let again = board.record_rate_limit(kind, "h", "s", interactive, None);
+        let again = board.record_rate_limit(kind, &scope("h", "s"), interactive, None);
         assert_eq!(again.0, clock.now().0 + 60_000);
         hand.advance(Duration::from_secs(61));
-        let lease = board.check(kind, "h", "s", Priority::Background).unwrap();
-        board.record_success(kind, "h", "s", lease);
-        let lease = board.check(kind, "h", "s", Priority::Background).unwrap();
+        let lease = board
+            .check(kind, &scope("h", "s"), Priority::Background)
+            .unwrap();
+        board.record_success(kind, &scope("h", "s"), lease);
+        let lease = board
+            .check(kind, &scope("h", "s"), Priority::Background)
+            .unwrap();
         assert_eq!(
-            board.record_rate_limit(kind, "h", "s", lease, None).0,
+            board
+                .record_rate_limit(kind, &scope("h", "s"), lease, None)
+                .0,
             clock.now().0 + 30_000
         );
         // What the host says outranks the backoff.
         let said = SessionTimestamp(clock.now().0 + 5 * 60_000);
-        let lease = board.check(kind, "h", "s", Priority::Interactive).unwrap();
+        let lease = board
+            .check(kind, &scope("h", "s"), Priority::Interactive)
+            .unwrap();
         assert_eq!(
-            board.record_rate_limit(kind, "h", "s", lease, Some(said)),
+            board.record_rate_limit(kind, &scope("h", "s"), lease, Some(said)),
             said
         );
         // Another token's pause is its own.
-        assert!(board.check(kind, "h", "t", Priority::Background).is_ok());
+        assert!(
+            board
+                .check(kind, &scope("h", "t"), Priority::Background)
+                .is_ok()
+        );
     }
 
     #[test]
@@ -559,9 +612,9 @@ mod tests {
         let mut until = SessionTimestamp(0);
         for _ in 0..40 {
             let lease = board
-                .check(ForgeKind::GitHub, "h", "s", Priority::Interactive)
+                .check(ForgeKind::GitHub, &scope("h", "s"), Priority::Interactive)
                 .unwrap();
-            until = board.record_rate_limit(ForgeKind::GitHub, "h", "s", lease, None);
+            until = board.record_rate_limit(ForgeKind::GitHub, &scope("h", "s"), lease, None);
         }
         assert_eq!(until.0, clock.now().0 + 15 * 60_000);
     }

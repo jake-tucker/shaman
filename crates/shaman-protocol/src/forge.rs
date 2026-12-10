@@ -203,6 +203,32 @@ impl Default for ForgeHostConfig {
     }
 }
 
+impl ForgeHostConfig {
+    /// The configuration as it is kept: its account trimmed and its SSH
+    /// aliases lower-cased, or why it is none a host may have — an alias
+    /// that is no bare host name, or an account of nothing but space. What
+    /// a Config Document pins and what a Client puts are judged alike.
+    pub fn normalized(mut self) -> Result<Self, &'static str> {
+        if let Some(user) = &self.preferred_user {
+            let user = user.trim();
+            if user.is_empty() {
+                return Err("a preferred user is an account's login, not blank");
+            }
+            self.preferred_user = Some(user.to_owned());
+        }
+        self.ssh_aliases = self
+            .ssh_aliases
+            .iter()
+            .map(|alias| forge_host_name(alias))
+            .collect::<Option<Vec<_>>>()
+            .ok_or("an SSH alias is a host name, with no user, port or path")?;
+        if self.ssh_aliases.iter().any(|alias| alias.contains(':')) {
+            return Err("an SSH alias is a host name, with no user, port or path");
+        }
+        Ok(self)
+    }
+}
+
 fn on() -> bool {
     true
 }
@@ -419,6 +445,22 @@ mod tests {
         ] {
             assert_eq!(forge_host_name(text), None, "{text:?}");
         }
+    }
+
+    #[test]
+    fn a_host_config_is_judged_and_normalized_one_way() {
+        let config = |user: Option<&str>, aliases: &[&str]| ForgeHostConfig {
+            enabled: true,
+            preferred_user: user.map(str::to_owned),
+            ssh_aliases: aliases.iter().map(|alias| (*alias).to_owned()).collect(),
+        };
+        assert_eq!(
+            config(Some("  octocat "), &["GH-Work"]).normalized(),
+            Ok(config(Some("octocat"), &["gh-work"]))
+        );
+        assert!(config(Some("  "), &[]).normalized().is_err());
+        assert!(config(None, &["git@gh-work"]).normalized().is_err());
+        assert!(config(None, &["gh-work:22"]).normalized().is_err());
     }
 
     #[test]

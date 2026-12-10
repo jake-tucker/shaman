@@ -3,29 +3,29 @@
 //! — apart from Transcript Pictures (ADR-0086), and kept nowhere.
 //!
 //! Only HTTPS URLs of GitHub's media hosts, and of the Forge Hosts the
-//! Server's Settings name, are fetched, with no user in them, on their own
-//! ports. A redirect is followed by hand, at most three times, each to a URL
-//! as admissible, and the credential is dropped for good once one leaves the
+//! Server's Settings name — and of the few subdomains a GitHub Enterprise
+//! Server isolates its media on — are fetched, with no user in them, each on
+//! the port its host is reached at. GitHub's object storage on S3 is reached
+//! only as a redirect from GitHub itself, never asked for directly. A
+//! redirect is followed by hand, at most three times, each to a URL as
+//! admissible, and the credential is dropped for good once one leaves the
 //! hosts it is meant for. What comes back is passed on only where its own
 //! bytes say it is a PNG, JPEG, GIF or WebP image of at most [`MEDIA_BYTES`].
 //! A Git LFS pointer is followed to the object it points at, and the sign-in
 //! page an organisation behind SAML single sign-on answers with is gone
 //! round by the signed URL GitHub renders for the image.
 
-use std::{
-    collections::HashMap,
-    sync::{Mutex, MutexGuard},
-    time::Duration,
-};
+use std::{sync::Mutex, time::Duration};
 
 use bytes::Bytes;
 use reqwest::Url;
 
 use super::{
-    ApiRequest, Forge, ForgeCredential, ForgeError, ForgeHost, Priority,
-    transport::{read_capped, unavailable},
+    ApiRequest, Forge, ForgeCredential, ForgeError, ForgeHost, Priority, TokenScope,
+    held::{Expiring, after, lock},
+    transport::{Unread, mebibytes, read_capped, refusal_of, unavailable},
 };
-use crate::protocol::{ForgeErrorKind, ForgeMediaQuery, SessionTimestamp};
+use crate::protocol::{ForgeErrorKind, ForgeMediaQuery};
 
 /// The most of an image the proxy passes on.
 pub const MEDIA_BYTES: usize = crate::protocol::FORGE_MEDIA_BYTES;
@@ -33,6 +33,12 @@ pub const MEDIA_BYTES: usize = crate::protocol::FORGE_MEDIA_BYTES;
 const MOST_REDIRECTS: usize = 3;
 /// How many signed URLs are kept.
 const SIGNED_URLS_KEPT: usize = 64;
+
+/// The subdomains a GitHub Enterprise Server with subdomain isolation
+/// serves an issue's images and a repository's files from, which its own
+/// credential is sent to: uploads, files, avatars and release uploads. No
+/// other of its subdomains — pages, gists, renderings — is fetched at all.
+const ENTERPRISE_MEDIA_SUBDOMAINS: [&str; 4] = ["media", "raw", "avatars", "uploads"];
 
 /// GitHub's hosts a GitHub credential is sent to for an image.
 const CREDENTIALED: [&str; 4] = [
@@ -75,7 +81,7 @@ impl MediaFailure {
             Self::NotAnImage => {
                 "what the host answered is not a PNG, JPEG, GIF or WebP image".to_owned()
             }
-            Self::TooLarge => "the image is larger than 10 MiB".to_owned(),
+            Self::TooLarge => format!("the image is larger than {} MiB", mebibytes(MEDIA_BYTES)),
             Self::Forge(error) => error.message.clone(),
         }
     }
@@ -91,27 +97,32 @@ impl From<ForgeError> for MediaFailure {
 /// `(token, repository, URL)`, each kept a little less than the five minutes
 /// it is good for.
 pub(crate) struct SignedUrls {
-    kept: Mutex<Signed>,
+    kept: Mutex<Expiring<SignedKey, String>>,
     ttl: Duration,
 }
 
-/// Each signed URL, and until when it is used, by `(token, repository,
-/// URL)`.
-type Signed = HashMap<(String, String, String), (String, SessionTimestamp)>;
+/// Which signed URL: the token it was rendered for, the repository it was
+/// rendered in, and the image's own URL.
+type SignedKey = (TokenScope, String, String);
 
 impl SignedUrls {
     pub(crate) fn new(ttl: Duration) -> Self {
         Self {
-            kept: Mutex::default(),
+            kept: Mutex::new(Expiring::new(SIGNED_URLS_KEPT)),
             ttl,
         }
     }
+}
 
-    fn lock(&self) -> MutexGuard<'_, Signed> {
-        self.kept
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner())
-    }
+/// Where in a chain of redirects a URL is reached.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Reached {
+    /// As asked.
+    Asked,
+    /// By a redirect from one of GitHub's own credentialed hosts.
+    FromGithub,
+    /// By a redirect from anywhere else.
+    Elsewhere,
 }
 
 /// Where an image URL may be fetched from, and with which host's credential.
@@ -192,7 +203,7 @@ impl Forge {
     /// are served, and anything on the Forge Hosts Settings name.
     fn admit_asked(&self, url: &str) -> Result<Asked, MediaFailure> {
         let url = admissible(url)?;
-        let host = url.host_str().unwrap_or_default().to_owned();
+        let host = authority(&url);
         let segments = url
             .path_segments()
             .map(|segments| {
@@ -232,7 +243,7 @@ impl Forge {
             };
         }
         let reach = self
-            .reach_of(&host)
+            .reach_of(&host, Reached::Asked)
             .ok_or_else(|| refused("its host is none this server fetches images from"))?;
         let immutable = host == "raw.githubusercontent.com"
             && segments
@@ -247,13 +258,20 @@ impl Forge {
         })
     }
 
-    /// How an image on `host` is fetched, where it is fetched at all.
-    fn reach_of(&self, host: &str) -> Option<Reach> {
-        if CREDENTIALED.contains(&host) {
+    /// How an image at `authority` — `host[:port]`, as its URL names it —
+    /// is fetched, reached as `reached` says, where it is fetched at all.
+    fn reach_of(&self, authority: &str, reached: Reached) -> Option<Reach> {
+        if CREDENTIALED.contains(&authority) {
             return Some(Reach::Credentialed(ForgeHost::github()));
         }
-        if host.ends_with(".githubusercontent.com")
-            || (host.starts_with("github-production-") && host.ends_with(".s3.amazonaws.com"))
+        if authority.ends_with(".githubusercontent.com") {
+            return Some(Reach::Bare);
+        }
+        // Anyone may name an S3 bucket so: one is GitHub's only where GitHub
+        // itself sent the request there.
+        if reached == Reached::FromGithub
+            && authority.starts_with("github-production-")
+            && authority.ends_with(".s3.amazonaws.com")
         {
             return Some(Reach::Bare);
         }
@@ -262,11 +280,8 @@ impl Forge {
             .hosts
             .keys()
             .filter_map(|configured| ForgeHost::parse(configured))
-            .filter(|configured| configured.as_str() != "github.com")
-            .find(|configured| {
-                let name = configured.as_str();
-                host == name || host.ends_with(&format!(".{name}"))
-            })
+            .filter(|configured| configured.as_str() != super::host::GITHUB_DOT_COM)
+            .find(|configured| enterprise_media_of(configured, authority))
             .map(Reach::Credentialed)
     }
 
@@ -279,10 +294,16 @@ impl Forge {
     ) -> Result<Fetched, MediaFailure> {
         let client = self.client().await?;
         let timeout = self.inner.access.timings.request_timeout;
+        let mut reached = Reached::Asked;
         for hop in 0..=MOST_REDIRECTS {
             let reach = self
-                .reach_of(url.host_str().unwrap_or_default())
+                .reach_of(&authority(&url), reached)
                 .ok_or_else(|| refused("it led to a host this server fetches no images from"))?;
+            reached = if reach == Reach::Credentialed(ForgeHost::github()) {
+                Reached::FromGithub
+            } else {
+                Reached::Elsewhere
+            };
             if let Some(held) = &credential
                 && reach != Reach::Credentialed(held.host().clone())
             {
@@ -315,39 +336,19 @@ impl Forge {
                 url = admissible(next.as_str())?;
                 continue;
             }
-            match status {
-                200..=299 => {}
-                401 => {
-                    if let Some(credential) = &credential {
-                        self.refused(credential);
-                    }
-                    return Err(ForgeError::new(
-                        ForgeErrorKind::Unauthenticated,
-                        "the host refused the credential for the image",
-                    )
-                    .into());
-                }
-                403 => {
-                    return Err(ForgeError::new(
-                        ForgeErrorKind::Forbidden,
-                        "the host does not show the image to this credential",
-                    )
-                    .into());
-                }
-                404 | 410 => {
-                    return Err(ForgeError::new(
-                        ForgeErrorKind::NotFound,
-                        "the host has no such image",
-                    )
-                    .into());
-                }
-                _ => {
-                    return Err(ForgeError::new(
+            if !(200..300).contains(&status) {
+                let refusal = refusal_of(status, "the image's host").unwrap_or_else(|| {
+                    ForgeError::new(
                         ForgeErrorKind::UpstreamUnavailable,
-                        format!("the host answered the image with status {status}"),
+                        format!("the image's host answered with status {status}"),
                     )
-                    .into());
+                });
+                if refusal.kind == ForgeErrorKind::Unauthenticated
+                    && let Some(credential) = &credential
+                {
+                    self.refused(credential);
                 }
+                return Err(refusal.into());
             }
             let content_type = response
                 .headers()
@@ -358,11 +359,9 @@ impl Forge {
             let body = tokio::time::timeout(timeout, read_capped(response, MEDIA_BYTES))
                 .await
                 .map_err(|_| timed_out())?
-                .map_err(|error| match error.kind {
-                    ForgeErrorKind::UpstreamUnavailable if error.message.contains("MiB") => {
-                        MediaFailure::TooLarge
-                    }
-                    _ => MediaFailure::Forge(error),
+                .map_err(|unread| match unread {
+                    Unread::TooLarge => MediaFailure::TooLarge,
+                    Unread::Failed(error) => MediaFailure::Forge(error),
                 })?;
             return Ok(if content_type.starts_with("text/html") {
                 Fetched::Html
@@ -384,19 +383,9 @@ impl Forge {
         credential: &ForgeCredential,
         repo: &str,
     ) -> Result<Fetched, MediaFailure> {
-        let key = (
-            credential.fingerprint().to_owned(),
-            repo.to_owned(),
-            url.to_string(),
-        );
+        let key = (credential.scope().clone(), repo.to_owned(), url.to_string());
         let now = self.inner.clock.now();
-        let kept = self
-            .inner
-            .media
-            .lock()
-            .get(&key)
-            .filter(|(_, until)| *until > now)
-            .map(|(signed, _)| signed.clone());
+        let kept = lock(&self.inner.media.kept).get(&key, now);
         let signed = match kept {
             Some(signed) => signed,
             None => {
@@ -424,16 +413,14 @@ impl Forge {
                 if self
                     .credential(&ForgeHost::github(), None)
                     .await
-                    .is_ok_and(|now| now.fingerprint() == credential.fingerprint())
+                    .is_ok_and(|now| now.scope() == credential.scope())
                 {
-                    let ttl = u64::try_from(self.inner.media.ttl.as_millis()).unwrap_or(0);
-                    let mut kept = self.inner.media.lock();
-                    if kept.len() >= SIGNED_URLS_KEPT {
-                        kept.retain(|_, (_, until)| *until > now);
-                    }
-                    if kept.len() < SIGNED_URLS_KEPT {
-                        kept.insert(key.clone(), (signed.clone(), SessionTimestamp(now.0 + ttl)));
-                    }
+                    lock(&self.inner.media.kept).insert(
+                        key.clone(),
+                        signed.clone(),
+                        after(now, self.inner.media.ttl),
+                        now,
+                    );
                 }
                 signed
             }
@@ -441,7 +428,7 @@ impl Forge {
         let signed_url = admissible(&signed)?;
         let fetched = self.fetch(signed_url, None).await;
         if fetched.is_err() {
-            self.inner.media.lock().remove(&key);
+            lock(&self.inner.media.kept).remove(&key);
         }
         fetched
     }
@@ -455,7 +442,8 @@ enum Fetched {
 }
 
 /// `text` as a URL the proxy may fetch: HTTPS, naming a host by name rather
-/// than address, with no user in it and on HTTPS's own port.
+/// than address, with no user in it. Which port it may name is its host's to
+/// say ([`Forge::reach_of`]).
 fn admissible(text: &str) -> Result<Url, MediaFailure> {
     let url = Url::parse(text.trim()).map_err(|_| refused("its URL could not be read"))?;
     if url.scheme() != "https" {
@@ -464,15 +452,44 @@ fn admissible(text: &str) -> Result<Url, MediaFailure> {
     if !url.username().is_empty() || url.password().is_some() {
         return Err(refused("its URL names a user"));
     }
-    if url.port().is_some() {
-        return Err(refused("its URL names a port"));
-    }
     let host = url.host_str().unwrap_or_default();
     let by_address = host.starts_with('[') || host.parse::<std::net::IpAddr>().is_ok();
     if host.is_empty() || by_address {
         return Err(refused("its URL names no host by name"));
     }
     Ok(url)
+}
+
+/// `url`'s host, and its port where it names one other than HTTPS's own:
+/// what the proxy judges a URL's host by.
+fn authority(url: &Url) -> String {
+    let host = url.host_str().unwrap_or_default();
+    match url.port() {
+        Some(port) => format!("{host}:{port}"),
+        None => host.to_owned(),
+    }
+}
+
+/// Whether `authority` is the enterprise host `configured`, on its own port,
+/// or one of the subdomains it isolates its media on, on that same port.
+fn enterprise_media_of(configured: &ForgeHost, authority: &str) -> bool {
+    let named = configured.as_str();
+    if authority == named {
+        return true;
+    }
+    let (name, port) = match named.split_once(':') {
+        Some((name, port)) => (name, Some(port)),
+        None => (named, None),
+    };
+    let (host, asked_port) = match authority.split_once(':') {
+        Some((host, port)) => (host, Some(port)),
+        None => (authority, None),
+    };
+    port == asked_port
+        && host
+            .strip_suffix(name)
+            .and_then(|subdomain| subdomain.strip_suffix('.'))
+            .is_some_and(|subdomain| ENTERPRISE_MEDIA_SUBDOMAINS.contains(&subdomain))
 }
 
 /// Whether a Git reference is a commit's full hash.
@@ -534,19 +551,47 @@ mod tests {
     use super::*;
 
     #[test]
-    fn only_https_by_name_with_no_user_or_port_is_admissible() {
+    fn only_https_by_name_with_no_user_is_admissible() {
         assert!(admissible("https://github.com/user-attachments/assets/abc").is_ok());
         for refused in [
             "http://github.com/x.png",
             "https://user:pw@github.com/x.png",
             "https://token@github.com/x.png",
-            "https://github.com:8443/x.png",
             "https://127.0.0.1/x.png",
             "https://[::1]/x.png",
             "file:///etc/passwd",
             "not a url",
         ] {
             assert!(admissible(refused).is_err(), "{refused}");
+        }
+    }
+
+    #[test]
+    fn an_enterprise_host_serves_media_on_its_own_port_and_its_media_subdomains_alone() {
+        let ported = ForgeHost::parse("ghe.corp.example:8443").unwrap();
+        let plain = ForgeHost::parse("ghe.corp.example").unwrap();
+        for (configured, authority, admitted) in [
+            (&ported, "ghe.corp.example:8443", true),
+            (&ported, "media.ghe.corp.example:8443", true),
+            (&ported, "raw.ghe.corp.example:8443", true),
+            (&ported, "ghe.corp.example", false),
+            (&ported, "media.ghe.corp.example", false),
+            (&ported, "ghe.corp.example:443", false),
+            (&plain, "ghe.corp.example", true),
+            (&plain, "avatars.ghe.corp.example", true),
+            (&plain, "uploads.ghe.corp.example", true),
+            (&plain, "pages.ghe.corp.example", false),
+            (&plain, "gist.ghe.corp.example", false),
+            (&plain, "evil.media.ghe.corp.example", false),
+            (&plain, "mediaghe.corp.example", false),
+            (&plain, "ghe.corp.example:8443", false),
+            (&plain, "media.ghe.corp.example:8443", false),
+        ] {
+            assert_eq!(
+                enterprise_media_of(configured, authority),
+                admitted,
+                "{configured} {authority}"
+            );
         }
     }
 

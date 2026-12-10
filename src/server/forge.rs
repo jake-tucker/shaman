@@ -89,13 +89,13 @@ async fn forge_media(
             );
             response
         }
-        Err(failure) => media_failure_response(&failure),
+        Err(failure) => media_failure_response(&state, &failure),
     }
 }
 
-fn media_failure_response(failure: &MediaFailure) -> Response {
+fn media_failure_response(state: &AppState, failure: &MediaFailure) -> Response {
     let status = match failure {
-        MediaFailure::Forge(error) => return forge_error_response(error),
+        MediaFailure::Forge(error) => return forge_error_response(state, error),
         MediaFailure::Refused(_) => StatusCode::BAD_REQUEST,
         MediaFailure::NotAnImage => StatusCode::UNSUPPORTED_MEDIA_TYPE,
         MediaFailure::TooLarge => StatusCode::PAYLOAD_TOO_LARGE,
@@ -114,7 +114,7 @@ fn media_failure_response(failure: &MediaFailure) -> Response {
 
 /// `error` as every Forge route answers it: its kind beside its words, and
 /// for a rate limit when to ask again.
-pub(super) fn forge_error_response(error: &ForgeError) -> Response {
+pub(super) fn forge_error_response(state: &AppState, error: &ForgeError) -> Response {
     let status = match error.kind {
         ForgeErrorKind::NotConfigured | ForgeErrorKind::HostDisabled => StatusCode::CONFLICT,
         ForgeErrorKind::Forbidden => StatusCode::FORBIDDEN,
@@ -140,7 +140,7 @@ pub(super) fn forge_error_response(error: &ForgeError) -> Response {
         ..
     } = error.kind
     {
-        let now = crate::protocol::SessionTimestamp::now();
+        let now = state.timings.clock.now();
         let seconds = retry_at.0.saturating_sub(now.0).div_ceil(1000);
         response
             .headers_mut()
@@ -187,17 +187,16 @@ async fn put_host(
         Ok(host) => host,
         Err(response) => return response,
     };
-    if config
-        .ssh_aliases
-        .iter()
-        .any(|alias| crate::protocol::forge_host_name(alias).is_none())
-    {
-        return session_error_response(
-            StatusCode::BAD_REQUEST,
-            SessionErrorCode::InvalidCommand,
-            "an SSH alias is a host name, with no user or path",
-        );
-    }
+    let config = match config.normalized() {
+        Ok(config) => config,
+        Err(why) => {
+            return session_error_response(
+                StatusCode::BAD_REQUEST,
+                SessionErrorCode::InvalidCommand,
+                why,
+            );
+        }
+    };
     let named = host.as_str().to_owned();
     let changed = state
         .operations
@@ -244,7 +243,7 @@ async fn remove_host(
     }
     match state.forge.remove_token(&host).await {
         Ok(()) => StatusCode::NO_CONTENT.into_response(),
-        Err(error) => forge_error_response(&error),
+        Err(error) => forge_error_response(&state, &error),
     }
 }
 
@@ -282,7 +281,7 @@ async fn check_token(
     let token = Zeroizing::new(request.token.trim().to_owned());
     match state.forge.check_token(&host, token).await {
         Ok(login) => Json(ForgeTokenCheck { login }).into_response(),
-        Err(error) => forge_error_response(&error),
+        Err(error) => forge_error_response(&state, &error),
     }
 }
 
@@ -304,7 +303,7 @@ async fn save_token(
     let token = Zeroizing::new(request.token.trim().to_owned());
     match state.forge.save_token(&host, token).await {
         Ok(diagnostics) => Json(diagnostics).into_response(),
-        Err(error) => forge_error_response(&error),
+        Err(error) => forge_error_response(&state, &error),
     }
 }
 
@@ -323,6 +322,6 @@ async fn remove_token(
     };
     match state.forge.remove_token(&host).await {
         Ok(()) => StatusCode::NO_CONTENT.into_response(),
-        Err(error) => forge_error_response(&error),
+        Err(error) => forge_error_response(&state, &error),
     }
 }

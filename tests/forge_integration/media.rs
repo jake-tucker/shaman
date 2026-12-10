@@ -12,6 +12,8 @@ use super::{fixture::access_to, server::Started};
 use crate::support::fake_github::{FakeGithub, FakeResponse, Flavor, PNG};
 
 const TOKEN: &str = "ghp_media_secret";
+/// One of GitHub's S3 buckets, by the name GitHub's own buckets go by.
+const S3_BUCKET: &str = "github-production-user-asset-6210df.s3.amazonaws.com";
 
 /// GitHub as an image's hosts serve it, each a fake of its own.
 struct Hosts {
@@ -37,6 +39,7 @@ impl Hosts {
             .with_origin("raw.githubusercontent.com", raw.origin())
             .with_origin("media.githubusercontent.com", lfs.origin())
             .with_origin("objects.githubusercontent.com", objects.origin())
+            .with_origin(S3_BUCKET, objects.origin())
             .with_origin("private-user-images.githubusercontent.com", signed.origin());
         let started = Started::new(channel, access).await;
         Self {
@@ -340,4 +343,98 @@ async fn an_upload_behind_single_sign_on_is_fetched_by_the_url_github_signs_for_
         .await;
     assert_eq!(without.status(), StatusCode::UNSUPPORTED_MEDIA_TYPE);
     hosts.started.shutdown().await;
+}
+
+#[tokio::test]
+async fn github_s_object_storage_is_reached_only_as_github_s_own_redirect() {
+    let hosts = Hosts::start("forge-media-s3").await;
+    hosts.web.on_path(
+        Method::GET,
+        "/user-attachments/assets/s3",
+        FakeResponse::redirect(&format!("https://{S3_BUCKET}/1/a.png?X-Amz-Signature=1")),
+    );
+    hosts
+        .objects
+        .on_path(Method::GET, "/1/a.png", FakeResponse::png());
+
+    // Asked for directly, a bucket of that name is anyone's.
+    let refused = hosts
+        .media(&format!("https://{S3_BUCKET}/1/a.png"), None)
+        .await;
+    assert_eq!(refused.status(), StatusCode::BAD_REQUEST);
+    assert!(hosts.objects.requests().is_empty());
+
+    // Reached by GitHub's own redirect, it is GitHub's, and is sent no token.
+    let answer = hosts
+        .media("https://github.com/user-attachments/assets/s3", None)
+        .await;
+    assert_eq!(answer.status(), StatusCode::OK);
+    assert_eq!(answer.bytes().await.unwrap().as_ref(), PNG);
+    hosts.objects.assert_no_authorization();
+    hosts.started.shutdown().await;
+}
+
+#[tokio::test]
+async fn an_enterprise_host_on_its_own_port_serves_media_from_its_media_subdomains_alone() {
+    const TOKEN: &str = "ghe_enterprise_media";
+    let api = FakeGithub::start(Flavor::Enterprise).await;
+    let media = FakeGithub::start(Flavor::Enterprise).await;
+    let pages = FakeGithub::start(Flavor::Enterprise).await;
+    api.on(
+        Method::GET,
+        "/user",
+        FakeResponse::json(serde_json::json!({ "login": "corp-me" })),
+    );
+    media.on_path(Method::GET, "/user/1/files/a.png", FakeResponse::png());
+    pages.on_path(Method::GET, "/a.png", FakeResponse::png());
+    let access = shaman::forge::ForgeAccess::default()
+        .for_loopback_fixtures()
+        .with_origin("ghe.example.test:8443", api.origin())
+        .with_origin("media.ghe.example.test:8443", media.origin())
+        .with_origin("pages.ghe.example.test:8443", pages.origin())
+        .with_environment([
+            ("GH_HOST", "ghe.example.test:8443"),
+            ("GH_ENTERPRISE_TOKEN", TOKEN),
+        ])
+        .with_gh_program(super::fixture::missing_gh())
+        .with_timings(super::fixture::quick());
+    let started = Started::new("forge-media-enterprise-port", access).await;
+    let named = started
+        .ask(
+            Method::PUT,
+            "/v1/forge/hosts/ghe.example.test:8443",
+            Some(serde_json::json!({})),
+        )
+        .await;
+    assert_eq!(named.status(), StatusCode::OK);
+    let media_of = |url: &'static str| {
+        let descriptor = started.server.descriptor().clone();
+        async move {
+            crate::support::loopback_client()
+                .get(format!("{}/v1/forge/media", descriptor.base_url))
+                .bearer_auth(&descriptor.token)
+                .query(&[("url", url)])
+                .send()
+                .await
+                .unwrap()
+        }
+    };
+    let answer = media_of("https://media.ghe.example.test:8443/user/1/files/a.png").await;
+    assert_eq!(answer.status(), StatusCode::OK);
+    assert_eq!(answer.bytes().await.unwrap().as_ref(), PNG);
+    assert_eq!(media.authorizations(), [Some(format!("Bearer {TOKEN}"))]);
+    for refused in [
+        "https://pages.ghe.example.test:8443/a.png",
+        "https://media.ghe.example.test/user/1/files/a.png",
+        "https://media.ghe.example.test:9443/user/1/files/a.png",
+        "https://evil.media.ghe.example.test:8443/a.png",
+    ] {
+        assert_eq!(
+            media_of(refused).await.status(),
+            StatusCode::BAD_REQUEST,
+            "{refused}"
+        );
+    }
+    assert!(pages.requests().is_empty());
+    started.shutdown().await;
 }

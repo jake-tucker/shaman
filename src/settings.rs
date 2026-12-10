@@ -818,19 +818,13 @@ fn apply_forge_hosts(
             continue;
         };
         match serde_json::from_value::<crate::protocol::ForgeHostConfig>(entry.clone()) {
-            Ok(config)
-                if config
-                    .ssh_aliases
-                    .iter()
-                    .all(|alias| crate::protocol::forge_host_name(alias).is_some())
-                    && config
-                        .preferred_user
-                        .as_deref()
-                        .is_none_or(|user| !user.trim().is_empty()) =>
-            {
-                taken.insert(host, config);
-            }
-            _ => ignored.push(format!(
+            Ok(config) => match config.normalized() {
+                Ok(config) => {
+                    taken.insert(host, config);
+                }
+                Err(why) => ignored.push(format!("ignored {name:?} because {why}")),
+            },
+            Err(_) => ignored.push(format!(
                 "ignored {name:?} because it is not a host's enabled, preferredUser and sshAliases"
             )),
         }

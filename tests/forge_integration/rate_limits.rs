@@ -268,3 +268,34 @@ async fn a_pause_lifts_once_it_ends_and_backs_off_where_the_host_says_nothing() 
         clock.now().0 + 30_000
     );
 }
+
+/// A host rate limited as its standing is read again still reads as
+/// authenticated, as whom it last said, and says until when it is paused:
+/// a good credential never reads as refused for want of quota.
+#[tokio::test]
+async fn a_rate_limited_host_still_reads_as_authenticated_by_whom_it_last_said() {
+    let fake = FakeGithub::start(Flavor::DotCom).await;
+    fake.on(
+        Method::GET,
+        "/user",
+        FakeResponse::json(json!({ "login": "octocat" })),
+    )
+    .on(Method::GET, "/user", FakeResponse::too_many_requests(60));
+    let (clock, hand) = ServerClock::manual();
+    let access =
+        access_to(&fake, &[("GH_TOKEN", "ghp_token")]).with_timings(shaman::forge::ForgeTimings {
+            viewer_ttl: Duration::from_secs(60),
+            ..super::fixture::quick()
+        });
+    let fixture = Fixture::on_clock(access, clock);
+    let first = fixture.forge.status().await;
+    assert!(first.hosts[0].authenticated);
+    assert_eq!(first.hosts[0].rate_limited_until, None);
+
+    hand.advance(Duration::from_secs(120));
+    let limited = fixture.forge.status().await;
+    let dotcom = &limited.hosts[0];
+    assert!(dotcom.authenticated, "{dotcom:?}");
+    assert_eq!(dotcom.viewer_login.as_deref(), Some("octocat"));
+    assert!(dotcom.rate_limited_until.is_some(), "{dotcom:?}");
+}
