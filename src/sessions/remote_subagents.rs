@@ -2338,6 +2338,7 @@ mod tests {
         let StoreOutcome::Created(created) = store
             .create(CreateSessionRequest {
                 linked_issues: Vec::new(),
+                linked_pull_requests: Vec::new(),
                 session_id: None,
                 preparation_id: None,
                 agent_selection: None,
@@ -2521,6 +2522,7 @@ mod tests {
         let StoreOutcome::Created(parent) = store
             .create(CreateSessionRequest {
                 linked_issues: Vec::new(),
+                linked_pull_requests: Vec::new(),
                 session_id: None,
                 preparation_id: None,
                 agent_selection: None,

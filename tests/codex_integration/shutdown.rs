@@ -226,6 +226,7 @@ async fn server_shutdown_interrupts_active_codex_and_allows_cooperative_exit() {
     let created = client
         .create_session(CreateSessionRequest {
             linked_issues: Vec::new(),
+            linked_pull_requests: Vec::new(),
             session_id: None,
             preparation_id: None,
             agent_selection: None,
@@ -333,6 +334,7 @@ async fn server_shutdown_interrupts_a_turn_whose_start_response_is_pending() {
     client
         .create_session(CreateSessionRequest {
             linked_issues: Vec::new(),
+            linked_pull_requests: Vec::new(),
             session_id: None,
             preparation_id: None,
             agent_selection: None,
@@ -393,6 +395,7 @@ async fn server_shutdown_releases_pending_rpc_and_forces_an_unresponsive_codex_t
     let created = client
         .create_session(CreateSessionRequest {
             linked_issues: Vec::new(),
+            linked_pull_requests: Vec::new(),
             session_id: None,
             preparation_id: None,
             agent_selection: None,
@@ -467,6 +470,7 @@ async fn server_shutdown_takes_down_a_codex_that_ignores_being_stopped_with_ever
     client
         .create_session(CreateSessionRequest {
             linked_issues: Vec::new(),
+            linked_pull_requests: Vec::new(),
             session_id: None,
             preparation_id: None,
             agent_selection: None,
@@ -549,6 +553,7 @@ async fn server_shutdown_closes_transport_with_a_startup_request_pending() {
     client
         .create_session(CreateSessionRequest {
             linked_issues: Vec::new(),
+            linked_pull_requests: Vec::new(),
             session_id: None,
             preparation_id: None,
             agent_selection: None,
@@ -782,6 +787,7 @@ async fn a_stop_held_up_by_an_upload_and_a_heedless_codex_is_cut_short_at_its_de
     client
         .create_session(CreateSessionRequest {
             linked_issues: Vec::new(),
+            linked_pull_requests: Vec::new(),
             session_id: None,
             preparation_id: None,
             agent_selection: None,
@@ -1312,6 +1318,7 @@ async fn serve_working_codex<'a>(
         .bearer_auth(&descriptor.token)
         .json(&CreateSessionRequest {
             linked_issues: Vec::new(),
+            linked_pull_requests: Vec::new(),
             session_id: None,
             preparation_id: None,
             agent_selection: None,

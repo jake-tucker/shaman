@@ -1,0 +1,573 @@
+//! Pull requests as a Server reads them of its Forge Hosts and ties them to
+//! its Sessions (ADR-0109): which pull request a branch has open, the
+//! working-tree status a branch's actions are offered from, a pull request
+//! resolved from what a person wrote and checked out to work on, and the
+//! Pull Request Links a Session carries.
+//!
+//! Everything here crosses a Pairing, so it is held to ADR-0078: every enum
+//! an answer carries reads a kind it does not know as `Unknown`, and every
+//! field added after a type's first release is defaulted.
+
+use std::path::PathBuf;
+
+use serde::{Deserialize, Serialize};
+
+use crate::{
+    ExecutionDirectory, ForgeErrorKind, ForgeKind, RepositoryId, SessionId, SessionTimestamp,
+    forge::readable_forge_error, forge_host_name,
+};
+
+/// Where a Server answers the working-tree status of a directory's branch.
+pub const GIT_WORKING_TREE_STATUS_PATH: &str = "/v1/git/working-tree-status";
+/// Where a Server answers, and refreshes, which pull request a branch has.
+pub const GIT_BRANCH_PR_STATUS_PATH: &str = "/v1/git/branch-pr-status";
+/// Where a Server resolves what a person wrote into a pull request.
+pub const GIT_RESOLVE_PR_PATH: &str = "/v1/git/resolve-pr";
+/// Where a Server checks a pull request out to work on.
+pub const GIT_CHECKOUT_PR_PATH: &str = "/v1/git/checkout-pr";
+/// Where a Server answers which of its Sessions link each pull request.
+pub const PULL_REQUEST_LINKED_SESSIONS_PATH: &str = "/v1/pull-requests/linked-sessions";
+/// Where a Server reads many pull requests' statuses at once.
+pub const PULL_REQUEST_STATUSES_PATH: &str = "/v1/pull-requests/statuses";
+
+/// The most of a pull request's body the first Turn of a Session begun to
+/// work on it carries.
+pub const PULL_REQUEST_CONTEXT_BODY_BYTES: usize = 8 * 1024;
+
+/// Whether a pull request is open, closed unmerged, or merged.
+#[derive(Clone, Copy, Debug, Deserialize, Eq, Hash, PartialEq, Serialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
+#[cfg_attr(feature = "schema", schemars(extend("x-unknown-kinds" = "tolerated")))]
+#[serde(rename_all = "snake_case")]
+pub enum PullRequestState {
+    Open,
+    Closed,
+    Merged,
+    /// A state this build does not know, from a side newer than it.
+    #[serde(other)]
+    Unknown,
+}
+
+/// How a pull request's head commit's checks stand, all together.
+#[derive(Clone, Copy, Debug, Deserialize, Eq, Hash, PartialEq, Serialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
+#[cfg_attr(feature = "schema", schemars(extend("x-unknown-kinds" = "tolerated")))]
+#[serde(rename_all = "snake_case")]
+pub enum PullRequestChecksState {
+    /// No check runs on the head commit.
+    None,
+    Pending,
+    Success,
+    Failure,
+    /// A state this build does not know, from a side newer than it.
+    #[serde(other)]
+    Unknown,
+}
+
+/// What review a pull request's reviewers have decided on, where its
+/// repository asks for review.
+#[derive(Clone, Copy, Debug, Deserialize, Eq, Hash, PartialEq, Serialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
+#[cfg_attr(feature = "schema", schemars(extend("x-unknown-kinds" = "tolerated")))]
+#[serde(rename_all = "snake_case")]
+pub enum PullRequestReviewDecision {
+    /// No review is required, or none is decided.
+    None,
+    ReviewRequired,
+    ChangesRequested,
+    Approved,
+    /// A decision this build does not know, from a side newer than it.
+    #[serde(other)]
+    Unknown,
+}
+
+/// Whether a pull request merges cleanly into its base.
+#[derive(Clone, Copy, Debug, Deserialize, Eq, Hash, PartialEq, Serialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
+#[cfg_attr(feature = "schema", schemars(extend("x-unknown-kinds" = "tolerated")))]
+#[serde(rename_all = "snake_case")]
+pub enum PullRequestMergeability {
+    Mergeable,
+    Conflicting,
+    /// The Forge has not worked it out yet.
+    Computing,
+    /// A kind this build does not know, from a side newer than it.
+    #[serde(other)]
+    Unknown,
+}
+
+/// What made a Session link a pull request: always something done, never a
+/// branch merely seen.
+#[derive(Clone, Copy, Debug, Deserialize, Eq, Hash, PartialEq, Serialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
+#[cfg_attr(feature = "schema", schemars(extend("x-unknown-kinds" = "tolerated")))]
+#[serde(rename_all = "snake_case")]
+pub enum PullRequestLinkSource {
+    /// A person linked it.
+    Manual,
+    /// The Session created it.
+    Created,
+    /// The Session was begun to work on it, checked out.
+    Checkout,
+    /// The Session's Agent linked it.
+    Agent,
+    /// A source this build does not know, from a side newer than it.
+    #[serde(other)]
+    Unknown,
+}
+
+impl PullRequestLinkSource {
+    /// The word a source is stored and spelled as.
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Manual => "manual",
+            Self::Created => "created",
+            Self::Checkout => "checkout",
+            Self::Agent => "agent",
+            Self::Unknown => "unknown",
+        }
+    }
+}
+
+/// One pull request, by where it is: its Forge, its Forge Host, its
+/// repository as `owner/name`, and its number there.
+#[derive(Clone, Debug, Deserialize, Eq, Hash, Ord, PartialEq, PartialOrd, Serialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
+pub struct PullRequestRef {
+    pub forge: ForgeKind,
+    /// The Forge Host's name, as `github.com`.
+    pub host: String,
+    /// `owner/name`.
+    pub repository: String,
+    pub number: u64,
+}
+
+impl PullRequestRef {
+    /// The pull request as it is told apart from every other: its host and
+    /// repository lower-cased, as a Forge reads them. `None` where its host
+    /// is no bare host name or its repository is not `owner/name`.
+    pub fn normalized(&self) -> Option<Self> {
+        let host = forge_host_name(&self.host)?;
+        let repository = self.repository.trim().to_ascii_lowercase();
+        let (owner, name) = repository.split_once('/')?;
+        let part = |part: &str| {
+            !part.is_empty()
+                && part
+                    .bytes()
+                    .all(|byte| byte.is_ascii_alphanumeric() || b"-_.".contains(&byte))
+        };
+        if !part(owner) || !part(name) || self.number == 0 {
+            return None;
+        }
+        Some(Self {
+            forge: self.forge,
+            host,
+            repository,
+            number: self.number,
+        })
+    }
+
+    /// Whether `other` names the same pull request, case aside.
+    pub fn same_as(&self, other: &Self) -> bool {
+        self.normalized().is_some() && self.normalized() == other.normalized()
+    }
+}
+
+/// What was last read of a pull request: enough to show it beside a Session
+/// without asking its Forge again.
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
+pub struct PullRequestSnapshot {
+    pub state: PullRequestState,
+    #[serde(default)]
+    pub is_draft: bool,
+    pub title: String,
+    pub head_branch: String,
+    pub base_branch: String,
+    /// Its author's login, where the Forge says.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub author: Option<String>,
+    pub checks_state: PullRequestChecksState,
+    pub review_decision: PullRequestReviewDecision,
+    pub mergeability: PullRequestMergeability,
+    #[serde(default)]
+    pub additions: u64,
+    #[serde(default)]
+    pub deletions: u64,
+    #[serde(default)]
+    pub changed_files: u64,
+    /// When the Forge last changed it.
+    pub updated_at: SessionTimestamp,
+    /// When this Server last read it.
+    pub synced_at: SessionTimestamp,
+}
+
+impl PullRequestSnapshot {
+    /// Whether `other` says anything of the pull request this does not, when
+    /// each was read aside.
+    pub fn differs_from(&self, other: &Self) -> bool {
+        let unsynced = |snapshot: &Self| Self {
+            synced_at: SessionTimestamp(0),
+            ..snapshot.clone()
+        };
+        unsynced(self) != unsynced(other)
+    }
+}
+
+/// A pull request a Session links (a Pull Request Link): which, why, since
+/// when, and what was last read of it.
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
+pub struct SessionPullRequestLink {
+    pub pull_request: PullRequestRef,
+    /// Its page on its Forge, where known.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub url: Option<String>,
+    pub source: PullRequestLinkSource,
+    pub linked_at: SessionTimestamp,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub snapshot: Option<PullRequestSnapshot>,
+}
+
+/// The pull request a branch has, as its Forge last said.
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
+pub struct BranchPullRequest {
+    pub pull_request: PullRequestRef,
+    pub url: String,
+    /// The commit its head stood at.
+    pub head_sha: String,
+    pub snapshot: PullRequestSnapshot,
+}
+
+/// Which pull request a Repository's branch has, as this Server last read
+/// it of the Forge: the latest open one, or else the latest merged or closed,
+/// or none. Kept in memory alone, and pushed to every Client as it changes.
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
+pub struct BranchPullRequestStatus {
+    pub repository_id: RepositoryId,
+    pub branch: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pull_request: Option<BranchPullRequest>,
+    /// When the Forge was last asked.
+    pub checked_at: SessionTimestamp,
+    /// Why the last asking failed, where it did: what is said of the pull
+    /// request is then the last good answer, or none.
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "readable_forge_error"
+    )]
+    pub problem: Option<Box<ForgeErrorKind>>,
+}
+
+/// One changed file of a working tree, by its path from the Worktree's root
+/// and Git's one-letter account of the change (`M`, `A`, `D`, `R`, …).
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
+pub struct WorkingTreeFile {
+    pub path: String,
+    pub change: String,
+}
+
+/// What `POST /v1/git/working-tree-status` is asked: a directory in a
+/// Worktree.
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
+pub struct WorkingTreeStatusRequest {
+    pub directory: PathBuf,
+}
+
+/// A Worktree's status as its branch's actions are offered from: what is
+/// changed, staged and untracked, how its branch stands against its upstream
+/// and its default branch, and the pull request it has, as last read.
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
+pub struct WorkingTreeStatus {
+    pub repository_id: RepositoryId,
+    /// The branch checked out, or none where `HEAD` is detached.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub branch: Option<String>,
+    /// The commit `HEAD` stands at, or none in a Repository with none.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub head_sha: Option<String>,
+    #[serde(default)]
+    pub staged: Vec<WorkingTreeFile>,
+    #[serde(default)]
+    pub unstaged: Vec<WorkingTreeFile>,
+    #[serde(default)]
+    pub untracked: Vec<String>,
+    pub is_default_branch: bool,
+    pub has_upstream: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub upstream_ref: Option<String>,
+    #[serde(default)]
+    pub ahead_count: u64,
+    #[serde(default)]
+    pub behind_count: u64,
+    /// How many commits the branch has that its default branch does not:
+    /// none once its pull request was merged from the very commit it stands
+    /// at, as `shipped_by_merged_pr` says.
+    #[serde(default)]
+    pub ahead_of_default_count: u64,
+    /// The default branch it is counted against, as `origin/main`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub default_base_branch: Option<String>,
+    /// Whether its pull request was merged into the default branch from the
+    /// commit the branch stands at.
+    #[serde(default)]
+    pub shipped_by_merged_pr: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pull_request: Option<BranchPullRequestStatus>,
+}
+
+/// What `POST /v1/git/branch-pr-status` is asked: the branch a directory's
+/// Worktree has checked out, or `branch` of its Repository, and whether to
+/// ask the Forge again whatever was read of it lately.
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
+pub struct BranchPullRequestStatusRequest {
+    pub directory: PathBuf,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub branch: Option<String>,
+    #[serde(default)]
+    pub refresh: bool,
+}
+
+/// What `POST /v1/git/resolve-pr` is asked: what a person wrote of a pull
+/// request — its URL, `#123`, `123`, `owner/repo#123`, or
+/// `gh pr checkout 123` — read against the Repository a directory is in.
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
+pub struct ResolvePullRequestRequest {
+    pub directory: PathBuf,
+    pub reference: String,
+}
+
+/// A pull request resolved against a Repository: which it is, as its Forge
+/// says now, and the remote of the Repository it was found through.
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
+pub struct ResolvedPullRequest {
+    pub pull_request: PullRequestRef,
+    pub url: String,
+    pub snapshot: PullRequestSnapshot,
+    pub head_sha: String,
+    /// The repository its head branch is in, as `owner/name`, where it still
+    /// is.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub head_repository: Option<String>,
+    /// Whether its head is in another repository than its base: a fork's.
+    #[serde(default)]
+    pub is_cross_repository: bool,
+    /// Whether the base repository's maintainers may push to its head.
+    #[serde(default)]
+    pub maintainer_can_modify: bool,
+    /// The remote of the Repository naming its base repository, where one
+    /// does.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub base_remote: Option<String>,
+    /// Its description, cut to [`PULL_REQUEST_CONTEXT_BODY_BYTES`].
+    #[serde(default)]
+    pub body: String,
+}
+
+/// Where a pull request is checked out to be worked on.
+#[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
+#[serde(rename_all = "snake_case")]
+pub enum PullRequestCheckoutMode {
+    /// In the Worktree the directory is in, switching its branch.
+    Local,
+    /// In a Managed Worktree of its own.
+    Worktree,
+}
+
+/// What `POST /v1/git/checkout-pr` is asked: the pull request a person
+/// wrote, read as `POST /v1/git/resolve-pr` reads it, checked out as `mode`
+/// says.
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
+pub struct CheckoutPullRequestRequest {
+    pub directory: PathBuf,
+    pub reference: String,
+    pub mode: PullRequestCheckoutMode,
+}
+
+/// A pull request checked out: where to begin a Session on it, the branch
+/// it is on, whether that branch stands at the pull request's head, and the
+/// link that Session is to be begun with.
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
+pub struct PullRequestCheckout {
+    pub pull_request: ResolvedPullRequest,
+    pub execution_directory: ExecutionDirectory,
+    pub branch: String,
+    /// Whether the branch stands at the pull request's head: not where local
+    /// changes or commits kept a reused Worktree from moving to it.
+    pub is_on_pr_head: bool,
+    /// Whether a Worktree that had the branch already was reused.
+    #[serde(default)]
+    pub reused_worktree: bool,
+    /// Whether `git push` from the branch reaches the pull request's head:
+    /// not for a fork whose maintainers may not push to it.
+    #[serde(default)]
+    pub pushable: bool,
+    /// The link to begin a Session on it with, as `CreateSessionRequest`
+    /// carries it.
+    pub link: SessionPullRequestLink,
+    /// The Prompt to begin that Session with where the person writes none.
+    pub suggested_prompt: String,
+}
+
+/// What `POST /v1/sessions/{session_id}/pull-requests` is asked: a pull
+/// request for the Session to link, and why.
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
+pub struct LinkPullRequestRequest {
+    pub pull_request: PullRequestRef,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub url: Option<String>,
+    pub source: PullRequestLinkSource,
+}
+
+/// What `DELETE /v1/sessions/{session_id}/pull-requests` is asked: the pull
+/// request the Session is to link no more.
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
+pub struct UnlinkPullRequestRequest {
+    pub pull_request: PullRequestRef,
+}
+
+/// A Session's Pull Request Links, as linking or unlinking one leaves them.
+#[derive(Clone, Debug, Default, Deserialize, Eq, PartialEq, Serialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
+pub struct SessionPullRequestLinks {
+    pub linked_pull_requests: Vec<SessionPullRequestLink>,
+}
+
+/// What `POST /v1/pull-requests/linked-sessions` is asked: pull requests,
+/// each to be answered with the Sessions linking it.
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
+pub struct PullRequestLinkedSessionsRequest {
+    pub pull_requests: Vec<PullRequestRef>,
+}
+
+/// One pull request and the Sessions linking it.
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
+pub struct PullRequestLinkedSessions {
+    pub pull_request: PullRequestRef,
+    pub session_ids: Vec<SessionId>,
+}
+
+/// What `POST /v1/pull-requests/linked-sessions` answers, one entry for each
+/// pull request asked of, in order.
+#[derive(Clone, Debug, Default, Deserialize, Eq, PartialEq, Serialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
+pub struct PullRequestLinkedSessionsAnswer {
+    pub pull_requests: Vec<PullRequestLinkedSessions>,
+}
+
+/// What `POST /v1/pull-requests/statuses` is asked: pull requests to read
+/// together.
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
+pub struct PullRequestStatusesRequest {
+    pub pull_requests: Vec<PullRequestRef>,
+}
+
+/// One pull request's status as `POST /v1/pull-requests/statuses` read it,
+/// or why it could not.
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
+pub struct PullRequestStatus {
+    pub pull_request: PullRequestRef,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub url: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub snapshot: Option<PullRequestSnapshot>,
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "readable_forge_error"
+    )]
+    pub problem: Option<Box<ForgeErrorKind>>,
+}
+
+/// What `POST /v1/pull-requests/statuses` answers, one entry for each pull
+/// request asked of, in order.
+#[derive(Clone, Debug, Default, Deserialize, Eq, PartialEq, Serialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
+pub struct PullRequestStatuses {
+    pub statuses: Vec<PullRequestStatus>,
+}
+
+/// A Session's Pull Request Links as they stand now, carried to a client
+/// that may be listing that Session without having it open.
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
+pub struct SessionLinkedPullRequestsChanged {
+    pub session_id: SessionId,
+    pub linked_pull_requests: Vec<SessionPullRequestLink>,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn every_pull_request_kind_reads_one_it_does_not_know_as_unknown() {
+        assert_eq!(
+            serde_json::from_str::<PullRequestState>("\"queued\"").unwrap(),
+            PullRequestState::Unknown
+        );
+        assert_eq!(
+            serde_json::from_str::<PullRequestChecksState>("\"skipped\"").unwrap(),
+            PullRequestChecksState::Unknown
+        );
+        assert_eq!(
+            serde_json::from_str::<PullRequestReviewDecision>("\"dismissed\"").unwrap(),
+            PullRequestReviewDecision::Unknown
+        );
+        assert_eq!(
+            serde_json::from_str::<PullRequestMergeability>("\"blocked\"").unwrap(),
+            PullRequestMergeability::Unknown
+        );
+        assert_eq!(
+            serde_json::from_str::<PullRequestLinkSource>("\"watch\"").unwrap(),
+            PullRequestLinkSource::Unknown
+        );
+        assert_eq!(
+            serde_json::to_string(&PullRequestReviewDecision::ChangesRequested).unwrap(),
+            "\"changes_requested\""
+        );
+    }
+
+    #[test]
+    fn a_pull_request_is_told_apart_case_aside() {
+        let named = |host: &str, repository: &str, number| PullRequestRef {
+            forge: ForgeKind::GitHub,
+            host: host.into(),
+            repository: repository.into(),
+            number,
+        };
+        assert_eq!(
+            named(" GitHub.com", "Octo/Hello-World", 7).normalized(),
+            Some(named("github.com", "octo/hello-world", 7))
+        );
+        assert!(named("github.com", "Octo/Repo", 7).same_as(&named("GITHUB.COM", "octo/repo", 7)));
+        assert!(!named("github.com", "octo/repo", 7).same_as(&named("github.com", "octo/repo", 8)));
+        for (host, repository, number) in [
+            ("github.com", "octo", 1),
+            ("github.com", "octo/", 1),
+            ("github.com", "o/r/x", 1),
+            ("https://github.com", "o/r", 1),
+            ("github.com", "o/r", 0),
+        ] {
+            assert_eq!(named(host, repository, number).normalized(), None);
+        }
+    }
+}

@@ -49,6 +49,7 @@ fn begun(store: &SessionStore, workspace: &std::path::Path) -> (SessionId, TurnI
     let StoreOutcome::Created(created) = store
         .create(CreateSessionRequest {
             linked_issues: Vec::new(),
+            linked_pull_requests: Vec::new(),
             session_id: None,
             preparation_id: None,
             agent_selection: None,
@@ -1451,6 +1452,7 @@ async fn an_interrupt_in_the_gap_withdraws_the_carried_steers_ahead_of_an_older_
     let StoreOutcome::Created(created) = store
         .create(CreateSessionRequest {
             linked_issues: Vec::new(),
+            linked_pull_requests: Vec::new(),
             session_id: None,
             preparation_id: None,
             agent_selection: None,

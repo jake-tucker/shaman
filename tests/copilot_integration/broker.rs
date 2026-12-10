@@ -88,6 +88,7 @@ async fn created_then_resumed(channel: &'static str, document: &str) -> CreatedT
     let created = client
         .create_session(CreateSessionRequest {
             linked_issues: Vec::new(),
+            linked_pull_requests: Vec::new(),
             session_id: None,
             preparation_id: None,
             agent_selection: None,
@@ -274,6 +275,7 @@ async fn session_created_in(channel: &str, sidekick: bool) -> (Value, Vec<String
     client
         .create_session(CreateSessionRequest {
             linked_issues: Vec::new(),
+            linked_pull_requests: Vec::new(),
             session_id: None,
             preparation_id: None,
             agent_selection: None,
@@ -719,6 +721,7 @@ async fn a_sidekick_report_leaves_as_an_immediate_session_send_waking_the_idle_s
     let sidekick_id = client
         .create_session(CreateSessionRequest {
             linked_issues: Vec::new(),
+            linked_pull_requests: Vec::new(),
             session_id: None,
             preparation_id: None,
             agent_selection: None,
@@ -753,6 +756,7 @@ async fn a_sidekick_report_leaves_as_an_immediate_session_send_waking_the_idle_s
     let prompted_id = client
         .create_session(CreateSessionRequest {
             linked_issues: Vec::new(),
+            linked_pull_requests: Vec::new(),
             session_id: None,
             preparation_id: None,
             agent_selection: None,

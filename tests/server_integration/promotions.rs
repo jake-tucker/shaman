@@ -49,6 +49,7 @@ async fn a_prompt_promoted_in_a_remotes_session_steers_its_working_turn_at_once(
         .outlook(Outlook::Local)
         .create_session(CreateSessionRequest {
             linked_issues: Vec::new(),
+            linked_pull_requests: Vec::new(),
             session_id: None,
             preparation_id: None,
             agent_selection: None,
@@ -192,6 +193,7 @@ async fn a_promotion_a_remote_refuses_as_its_admission_would_reaches_the_peer_as
         .outlook(Outlook::Local)
         .create_session(CreateSessionRequest {
             linked_issues: Vec::new(),
+            linked_pull_requests: Vec::new(),
             session_id: None,
             preparation_id: None,
             agent_selection: None,

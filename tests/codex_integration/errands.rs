@@ -161,6 +161,7 @@ async fn create_session(client: &ManagedClient, workspace: &std::path::Path) -> 
     client
         .create_session(CreateSessionRequest {
             linked_issues: Vec::new(),
+            linked_pull_requests: Vec::new(),
             session_id: None,
             preparation_id: None,
             agent_selection: None,
@@ -352,6 +353,7 @@ async fn a_bound_skill_marker_is_plain_text_in_a_codex_title_errand() {
     let created = client
         .create_session(CreateSessionRequest {
             linked_issues: Vec::new(),
+            linked_pull_requests: Vec::new(),
             session_id: None,
             preparation_id: None,
             agent_selection: None,

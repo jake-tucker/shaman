@@ -94,7 +94,7 @@ pub use workspace_paths::{MANAGED_WORKTREE_DIRECTORY, PathStyle, WorkspacePaths}
 /// The protocol version this build speaks: stated on every request a Peer
 /// makes of a Serving Server and on every answer that Server gives, and
 /// moved with every change to the wire (ADR-0078).
-pub const PROTOCOL_VERSION: u32 = 146;
+pub const PROTOCOL_VERSION: u32 = 147;
 
 /// The oldest protocol version this build still speaks with across a
 /// Pairing: a Peer or a Serving Server stating one at or above it is
@@ -121,6 +121,7 @@ mod issues;
 mod pair_back;
 mod pictures;
 mod provider_inventory;
+mod pull_requests;
 mod reading;
 mod relay;
 mod short_code;
@@ -144,6 +145,7 @@ pub use issues::*;
 pub use pair_back::*;
 pub use pictures::*;
 pub use provider_inventory::*;
+pub use pull_requests::*;
 pub use reading::*;
 pub use relay::*;
 pub use short_code::*;
@@ -6318,6 +6320,10 @@ pub struct SessionSummary {
     /// is, so a listing and an open Session never disagree about it.
     #[serde(default)]
     pub own_cost: Option<CostTotal>,
+    /// The pull requests this Session links (Pull Request Links), each with
+    /// what was last read of it. Moves with the Session wherever it Moves.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub linked_pull_requests: Vec<SessionPullRequestLink>,
     pub created_at: SessionTimestamp,
     pub updated_at: SessionTimestamp,
     /// The issues this Session is about, as its Issue Links recorded them,
@@ -6593,6 +6599,19 @@ pub enum SessionCatalogChange {
     LinkedIssuesChanged {
         session_id: SessionId,
         linked_issues: Vec<SessionIssueLink>,
+    },
+    /// Which pull request a Repository's branch has, as the Server last read
+    /// it of the Forge, changed. It rides the catalog stream because every
+    /// client listing a Session on that branch may draw it.
+    BranchPullRequestChanged {
+        status: BranchPullRequestStatus,
+    },
+    /// A Session's Pull Request Links, or what was last read of one, changed.
+    /// It rides the catalog stream for the reason a Title does: every client
+    /// lists the Session, and only some have it open.
+    LinkedPullRequestsChanged {
+        session_id: SessionId,
+        linked_pull_requests: Vec<SessionPullRequestLink>,
     },
     /// A change of a kind this build was built without, from a Server newer
     /// than it (ADR-0078), passed over as [`SessionChange::Unknown`] is. No
@@ -8034,6 +8053,10 @@ pub struct SessionSnapshot {
     /// [`SessionSummary::linked_issues`].
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub linked_issues: Vec<SessionIssueLink>,
+    /// The pull requests this Session links; see
+    /// [`SessionSummary::linked_pull_requests`].
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub linked_pull_requests: Vec<SessionPullRequestLink>,
 }
 
 impl SessionSnapshot {
@@ -8590,6 +8613,11 @@ pub enum SessionChange {
     QueuedDelegationsChanged {
         queued_delegations: usize,
     },
+    /// The Session's Pull Request Links, or what was last read of one,
+    /// changed. Carried whole.
+    LinkedPullRequestsChanged {
+        linked_pull_requests: Vec<SessionPullRequestLink>,
+    },
     /// A change of a kind this build was built without, from a Server newer
     /// than it (ADR-0078). It moves nothing a reader holds and is passed
     /// over; a reader that meets one may say the Server is newer and some
@@ -8651,6 +8679,12 @@ pub struct CreateSessionRequest {
     /// which itself stays as written.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub linked_issues: Vec<IssueLinkRequest>,
+    /// The pull requests the Session is begun linked to — the one it was
+    /// checked out to work on, say — recorded with it as it is created. The
+    /// first Turn of a Session begun on a checked-out pull request carries
+    /// what it is about to its Agent, unseen in its Transcript.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub linked_pull_requests: Vec<SessionPullRequestLink>,
 }
 
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]

@@ -577,6 +577,7 @@ impl SessionStoreState {
         });
         let snapshot = SessionSnapshot {
             linked_issues: Vec::new(),
+            linked_pull_requests: Vec::new(),
             title: child.title.clone(),
             title_pending: false,
             icon: None,
@@ -631,6 +632,7 @@ impl SessionStoreState {
         };
         let summary = SessionSummary {
             linked_issues: Vec::new(),
+            linked_pull_requests: Vec::new(),
             checkout_state: None,
             session: snapshot.session.clone(),
             title: child.title,

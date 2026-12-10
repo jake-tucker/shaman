@@ -200,6 +200,7 @@ async fn claude_rejects_seven_distinct_skills_before_starting_native_input() {
     let rejected = client
         .create_session(CreateSessionRequest {
             linked_issues: Vec::new(),
+            linked_pull_requests: Vec::new(),
             session_id: None,
             preparation_id: None,
             agent_selection: None,
@@ -274,6 +275,7 @@ async fn claude_delivers_ordered_distinct_skills_for_initial_and_queued_prompts(
     let created = client
         .create_session(CreateSessionRequest {
             linked_issues: Vec::new(),
+            linked_pull_requests: Vec::new(),
             session_id: None,
             preparation_id: None,
             agent_selection: None,
@@ -430,6 +432,7 @@ async fn claude_receives_attachments_as_image_blocks_before_the_final_text_block
     let created = client
         .create_session(CreateSessionRequest {
             linked_issues: Vec::new(),
+            linked_pull_requests: Vec::new(),
             session_id: None,
             preparation_id: None,
             agent_selection: None,
@@ -558,6 +561,7 @@ async fn claude_reports_native_skill_rejection_without_plain_text_retry() {
     let created = client
         .create_session(CreateSessionRequest {
             linked_issues: Vec::new(),
+            linked_pull_requests: Vec::new(),
             session_id: None,
             preparation_id: None,
             agent_selection: None,
@@ -632,6 +636,7 @@ async fn claude_rejects_skill_steers_atomically_with_queue_guidance() {
     let created = client
         .create_session(CreateSessionRequest {
             linked_issues: Vec::new(),
+            linked_pull_requests: Vec::new(),
             session_id: None,
             preparation_id: None,
             agent_selection: None,
@@ -740,6 +745,7 @@ async fn claude_refuses_promoting_a_queued_skill_prompt_to_steer_and_keeps_it_qu
     let created = client
         .create_session(CreateSessionRequest {
             linked_issues: Vec::new(),
+            linked_pull_requests: Vec::new(),
             session_id: None,
             preparation_id: None,
             agent_selection: None,

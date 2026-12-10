@@ -184,6 +184,7 @@ fn open(app: &mut Application, context: ResolvedWorkspace) {
 fn summary(context: &ResolvedWorkspace, title: &str) -> SessionListItem {
     SessionListItem::Readable(Box::new(SessionSummary {
         linked_issues: Vec::new(),
+        linked_pull_requests: Vec::new(),
         checkout_state: None,
         session: Session {
             pending_move: None,

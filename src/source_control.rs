@@ -13,11 +13,17 @@ mod directory_listing;
 mod git;
 pub mod naming;
 mod preparation;
+mod pull_requests;
 pub(crate) use directory_listing::{
     is_directory, is_hidden, list_directory, readable_directory, written_path,
 };
 pub use git::GitSourceControl;
 pub(crate) use preparation::PreparationStore;
+pub use pull_requests::{
+    CommitSummary, GitRemote, LocalWorkingTreeStatus, PullRequestCheckedOut,
+    PullRequestCheckoutPlace, PullRequestCheckoutPlan, PullRequestCheckoutRefusal, PullRequestPush,
+    pull_request_branch, remote_repository, sibling_repository_url,
+};
 
 /// Shape the durable recovery reading for the branch fate Git actually uses.
 /// A deleted branch must leave its last commit reachable through detached
@@ -514,6 +520,54 @@ pub trait SourceControl: Send + Sync {
             .map(|reading| reading.association)
             .collect())
     }
+    /// Every remote of the Repository `directory` is in, by name, its URL as
+    /// configured and with any credential put out of sight.
+    async fn remotes(&self, _directory: &Path) -> Result<Vec<GitRemote>, String> {
+        Err("Remotes are unsupported".to_owned())
+    }
+    /// The local status of the Worktree `directory` is in: nothing is
+    /// fetched and no Forge is asked.
+    async fn working_tree_status(
+        &self,
+        _directory: &Path,
+    ) -> Result<LocalWorkingTreeStatus, String> {
+        Err("Working-tree status is unsupported".to_owned())
+    }
+    /// Fetches pull request `plan.number`'s head from its base remote and
+    /// checks it out as `plan` says, in `repository`, which `directory` is
+    /// in. A local checkout refuses a Worktree with tracked changes; a
+    /// Managed Worktree's reuses the linked Worktree that has the branch
+    /// already, moving it to the head only where nothing would be lost.
+    async fn checkout_pull_request(
+        &self,
+        _repository: &Repository,
+        _directory: &Path,
+        _plan: &PullRequestCheckoutPlan,
+    ) -> Result<PullRequestCheckedOut, PullRequestCheckoutRefusal> {
+        Err(PullRequestCheckoutRefusal::Failed(
+            "Pull request checkout is unsupported".to_owned(),
+        ))
+    }
+    /// The diff of `directory`'s Worktree — committed and not — against
+    /// where its branch left `base`, cut to `max_bytes`.
+    async fn diff_against(
+        &self,
+        _directory: &Path,
+        _base: &str,
+        _max_bytes: usize,
+    ) -> Result<String, String> {
+        Err("Diffs are unsupported".to_owned())
+    }
+    /// The commits `directory`'s branch has that `base` does not, newest
+    /// first, at most `max`.
+    async fn log_since(
+        &self,
+        _directory: &Path,
+        _base: &str,
+        _max: usize,
+    ) -> Result<Vec<CommitSummary>, String> {
+        Err("Logs are unsupported".to_owned())
+    }
     /// Reuse a reading within one discovery batch only when the adapter can
     /// establish that this directory has the same nearest checkout.
     fn reuse_discovery(
@@ -673,6 +727,53 @@ impl SourceControlService {
             .or_default()
             .clone();
         lock.lock_owned().await
+    }
+    /// Every remote of the Repository `directory` is in; see
+    /// [`SourceControl::remotes`].
+    pub(crate) async fn remotes(&self, directory: &Path) -> Result<Vec<GitRemote>, String> {
+        self.adapter.remotes(directory).await
+    }
+    /// The local status of `directory`'s Worktree; see
+    /// [`SourceControl::working_tree_status`].
+    pub(crate) async fn working_tree_status(
+        &self,
+        directory: &Path,
+    ) -> Result<LocalWorkingTreeStatus, String> {
+        self.adapter.working_tree_status(directory).await
+    }
+    /// Checks a pull request out as [`SourceControl::checkout_pull_request`]
+    /// does, under `repository`'s mutation guard, since it moves its refs
+    /// and Worktrees.
+    pub(crate) async fn checkout_pull_request(
+        &self,
+        repository: &Repository,
+        directory: &Path,
+        plan: &PullRequestCheckoutPlan,
+    ) -> Result<PullRequestCheckedOut, PullRequestCheckoutRefusal> {
+        let _guard = self.mutation_guard(&repository.id).await;
+        self.adapter
+            .checkout_pull_request(repository, directory, plan)
+            .await
+    }
+    /// The diff of `directory`'s Worktree against `base`; see
+    /// [`SourceControl::diff_against`].
+    pub(crate) async fn diff_against(
+        &self,
+        directory: &Path,
+        base: &str,
+        max_bytes: usize,
+    ) -> Result<String, String> {
+        self.adapter.diff_against(directory, base, max_bytes).await
+    }
+    /// The commits of `directory`'s branch past `base`; see
+    /// [`SourceControl::log_since`].
+    pub(crate) async fn log_since(
+        &self,
+        directory: &Path,
+        base: &str,
+        max: usize,
+    ) -> Result<Vec<CommitSummary>, String> {
+        self.adapter.log_since(directory, base, max).await
     }
     pub(crate) fn try_mutation_guard(
         &self,

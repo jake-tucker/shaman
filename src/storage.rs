@@ -35,6 +35,7 @@ pub(crate) use errand_table::ErrandReading;
 mod issue_tables;
 pub(crate) use issue_tables::SavedViews;
 mod memory_table;
+mod pull_request_link_table;
 mod remote_subagent_table;
 pub(crate) use remote_subagent_table::RemoteSubagentRow;
 mod rows;
@@ -57,7 +58,7 @@ use rows::{
 };
 
 const DATABASE_FILE: &str = "shaman.db";
-const CURRENT_SCHEMA_VERSION: &str = "20261210000000";
+const CURRENT_SCHEMA_VERSION: &str = "20261210010000";
 const MIGRATIONS: EmbeddedMigrations = embed_migrations!("migrations");
 
 diesel::table! {
@@ -1164,6 +1165,7 @@ fn load_sessions(repository: StorageRepository) -> Result<RestoredSessions, Stor
         .load::<TurnRow>(&mut connection)
         .map_err(|error| StorageError::Read(error.to_string()))?;
     let mut links = issue_tables::every_sessions_links(&mut connection)?;
+    let mut pull_requests = pull_request_link_table::read_links(&mut connection, None)?;
     let decode_started = std::time::Instant::now();
     let mut by_session: HashMap<String, Vec<TurnRow>> = HashMap::new();
     for turn in turn_rows {
@@ -1190,6 +1192,7 @@ fn load_sessions(repository: StorageRepository) -> Result<RestoredSessions, Stor
         deferred.parents.insert(unreadable.summary.id, parent);
         let turns = by_session.remove(&row.id).unwrap_or_default();
         let linked_issues = links.remove(&row.id).unwrap_or_default();
+        let linked = pull_requests.remove(&row.id).unwrap_or_default();
         let brokered = row.brokered();
         let moved_from = row.moved_from();
         let issue_context = row.issue_context();
@@ -1202,8 +1205,10 @@ fn load_sessions(repository: StorageRepository) -> Result<RestoredSessions, Stor
             summary.standing_inputs.latest_turn =
                 crate::protocol::SessionStandingInputs::from_turns(&turns).latest_turn;
             summary.linked_issues.clone_from(&linked_issues);
+            summary.linked_pull_requests = linked;
             let snapshot = SessionSnapshot {
                 linked_issues,
+                linked_pull_requests: summary.linked_pull_requests.clone(),
                 title: summary.title.clone(),
                 title_pending: false,
                 icon: summary.icon.clone(),
@@ -1364,8 +1369,13 @@ fn load_session(
         attachment_table::stored_descriptors(connection, &bound)
             .map_err(|error| StorageError::Read(error.to_string()))?
     };
+    summary.linked_pull_requests =
+        pull_request_link_table::read_links(connection, Some(&stored_session_id))?
+            .remove(&stored_session_id)
+            .unwrap_or_default();
     let snapshot = SessionSnapshot {
         linked_issues: issue_tables::links_of(connection, &stored_session_id)?,
+        linked_pull_requests: summary.linked_pull_requests.clone(),
         title: summary.title.clone(),
         title_pending: false,
         icon: summary.icon.clone(),

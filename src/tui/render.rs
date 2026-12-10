@@ -9699,6 +9699,7 @@ mod tests {
     ) -> SessionSnapshot {
         SessionSnapshot {
             linked_issues: Vec::new(),
+            linked_pull_requests: Vec::new(),
             title: String::new(),
             title_pending: false,
             icon: None,
@@ -10090,6 +10091,7 @@ mod tests {
             .handle_event(ApplicationEvent::Session(SessionEvent::snapshot(
                 SessionSnapshot {
                     linked_issues: Vec::new(),
+                    linked_pull_requests: Vec::new(),
                     title: String::new(),
                     title_pending: false,
                     icon: None,
@@ -10182,6 +10184,7 @@ mod tests {
             .handle_event(ApplicationEvent::Session(SessionEvent::snapshot(
                 SessionSnapshot {
                     linked_issues: Vec::new(),
+                    linked_pull_requests: Vec::new(),
                     title: String::new(),
                     title_pending: false,
                     icon: None,

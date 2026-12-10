@@ -333,6 +333,7 @@ async fn persisted_initial_session_shell_resumes_original_prompt_once_after_rest
         server.descriptor(),
         &CreateSessionRequest {
             linked_issues: Vec::new(),
+            linked_pull_requests: Vec::new(),
             session_id: None,
             preparation_id: None,
             agent_selection: None,

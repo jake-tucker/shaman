@@ -420,6 +420,7 @@ impl ServingServer {
         self.client
             .create_session(CreateSessionRequest {
                 linked_issues: Vec::new(),
+                linked_pull_requests: Vec::new(),
                 session_id: session,
                 preparation_id: None,
                 agent_selection: None,

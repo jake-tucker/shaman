@@ -15,6 +15,7 @@ pub(super) async fn own_session(server: &mut HostedServer) -> SessionId {
         &server.descriptor(),
         &CreateSessionRequest {
             linked_issues: Vec::new(),
+            linked_pull_requests: Vec::new(),
             preparation_id: None,
             agent_selection: Some(haiku()),
             execution_directory: ExecutionDirectory {

@@ -30,6 +30,7 @@ fn create_session_request(
 ) -> CreateSessionRequest {
     CreateSessionRequest {
         linked_issues: Vec::new(),
+        linked_pull_requests: Vec::new(),
         session_id: None,
         preparation_id: None,
         agent_selection: Some(hosted_selection(provider, model)),
@@ -302,6 +303,7 @@ async fn a_fresh_landing_defaults_to_the_first_provider_in_the_built_in_order() 
         &descriptor,
         &CreateSessionRequest {
             linked_issues: Vec::new(),
+            linked_pull_requests: Vec::new(),
             session_id: None,
             preparation_id: None,
             agent_selection: None,
@@ -495,6 +497,7 @@ async fn a_stale_landing_selection_on_an_unhosted_provider_yields_to_the_built_i
         &replacement_descriptor,
         &CreateSessionRequest {
             linked_issues: Vec::new(),
+            linked_pull_requests: Vec::new(),
             session_id: None,
             preparation_id: None,
             agent_selection: None,
@@ -552,6 +555,7 @@ async fn the_landing_default_falls_to_the_next_provider_when_the_first_has_no_ca
         &descriptor,
         &CreateSessionRequest {
             linked_issues: Vec::new(),
+            linked_pull_requests: Vec::new(),
             session_id: None,
             preparation_id: None,
             agent_selection: None,
@@ -752,6 +756,7 @@ async fn a_fresh_landing_default_skips_an_unavailable_provider() {
         &descriptor,
         &CreateSessionRequest {
             linked_issues: Vec::new(),
+            linked_pull_requests: Vec::new(),
             session_id: None,
             preparation_id: None,
             agent_selection: None,

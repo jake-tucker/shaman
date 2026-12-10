@@ -2548,6 +2548,8 @@ async fn follow_catalog(
                 // Nothing a row shows moves with these.
                 SessionCatalogEvent::SkillCatalogUpdated(_)
                 | SessionCatalogEvent::SessionUsageChanged(_)
+                | SessionCatalogEvent::BranchPullRequestChanged(_)
+                | SessionCatalogEvent::SessionLinkedPullRequestsChanged(_)
                 | SessionCatalogEvent::RemoteRecovered => None,
                 // A Worktree moved, which may be the main one the Landing
                 // names.

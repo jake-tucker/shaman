@@ -34,6 +34,7 @@ const EFFORT_OPTION: &str = "reasoning_effort";
 fn create_request(workspace: &std::path::Path, prompt: &str) -> CreateSessionRequest {
     CreateSessionRequest {
         linked_issues: Vec::new(),
+        linked_pull_requests: Vec::new(),
         session_id: None,
         preparation_id: None,
         agent_selection: Some(hosted_selection(PROVIDER, MODEL)),
@@ -707,6 +708,7 @@ async fn a_session_with_no_agent_selection_asks_for_no_errand_at_all() {
     let created = client
         .create_session(CreateSessionRequest {
             linked_issues: Vec::new(),
+            linked_pull_requests: Vec::new(),
             session_id: None,
             preparation_id: None,
             agent_selection: None,
@@ -1108,6 +1110,7 @@ async fn a_pinned_selection_titles_a_session_that_has_selected_no_provider() {
     let created = client
         .create_session(CreateSessionRequest {
             linked_issues: Vec::new(),
+            linked_pull_requests: Vec::new(),
             session_id: None,
             preparation_id: None,
             agent_selection: None,

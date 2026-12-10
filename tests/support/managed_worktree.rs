@@ -54,6 +54,7 @@ pub async fn prepare(client: &ManagedClient, source: &Path, provider: &str) -> P
 pub fn creation(plan: &PreparedCheckout) -> CreateSessionRequest {
     CreateSessionRequest {
         linked_issues: Vec::new(),
+        linked_pull_requests: Vec::new(),
         session_id: None,
         preparation_id: Some(plan.id),
         agent_selection: None,

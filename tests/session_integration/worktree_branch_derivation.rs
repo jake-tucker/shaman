@@ -232,6 +232,7 @@ impl Fixture {
         self.client
             .create_session(CreateSessionRequest {
                 linked_issues: Vec::new(),
+                linked_pull_requests: Vec::new(),
                 session_id: None,
                 preparation_id: preparation.map(|preparation| preparation.id),
                 agent_selection: Some(hosted_selection(PROVIDER, MODEL)),

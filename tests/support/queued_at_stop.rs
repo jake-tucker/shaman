@@ -125,6 +125,7 @@ pub async fn working_session(
     let created = request(&first, reqwest::Method::POST, "/v1/sessions")
         .json(&CreateSessionRequest {
             linked_issues: Vec::new(),
+            linked_pull_requests: Vec::new(),
             session_id: None,
             preparation_id: None,
             agent_selection: None,

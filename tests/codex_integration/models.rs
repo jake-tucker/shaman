@@ -263,6 +263,7 @@ async fn codex_model_catalog_is_paginated_normalized_and_kept_across_refresh_fai
     let incomplete = client
         .create_session(CreateSessionRequest {
             linked_issues: Vec::new(),
+            linked_pull_requests: Vec::new(),
             session_id: None,
             preparation_id: None,
             agent_selection: Some(AgentSelection {
@@ -293,6 +294,7 @@ async fn codex_model_catalog_is_paginated_normalized_and_kept_across_refresh_fai
     let created = client
         .create_session(CreateSessionRequest {
             linked_issues: Vec::new(),
+            linked_pull_requests: Vec::new(),
             session_id: None,
             preparation_id: None,
             agent_selection: None,
@@ -456,6 +458,7 @@ async fn selected_model_is_lowered_to_codex_and_effective_model_is_projected_bac
     let created = client
         .create_session(CreateSessionRequest {
             linked_issues: Vec::new(),
+            linked_pull_requests: Vec::new(),
             session_id: None,
             preparation_id: None,
             agent_selection: Some(requested),
@@ -572,6 +575,7 @@ async fn codex_materializes_thread_options_and_handles_native_omission_and_clear
     let created = client
         .create_session(CreateSessionRequest {
             linked_issues: Vec::new(),
+            linked_pull_requests: Vec::new(),
             session_id: None,
             preparation_id: None,
             agent_selection: None,
@@ -681,6 +685,7 @@ async fn codex_adapter_distinguishes_explicit_option_defaults_from_native_omissi
     client
         .create_session(CreateSessionRequest {
             linked_issues: Vec::new(),
+            linked_pull_requests: Vec::new(),
             session_id: None,
             preparation_id: None,
             agent_selection: Some(AgentSelection {
@@ -733,6 +738,7 @@ async fn codex_adapter_distinguishes_explicit_option_defaults_from_native_omissi
     client
         .create_session(CreateSessionRequest {
             linked_issues: Vec::new(),
+            linked_pull_requests: Vec::new(),
             session_id: None,
             preparation_id: None,
             agent_selection: Some(AgentSelection {
@@ -796,6 +802,7 @@ async fn codex_lowers_every_advertised_effort_and_tier_combination_independently
             client
                 .create_session(CreateSessionRequest {
                     linked_issues: Vec::new(),
+                    linked_pull_requests: Vec::new(),
                     session_id: None,
                     preparation_id: None,
                     agent_selection: Some(AgentSelection {
@@ -892,6 +899,7 @@ async fn codex_model_rejection_never_falls_back_and_restores_the_prompt() {
     let created = client
         .create_session(CreateSessionRequest {
             linked_issues: Vec::new(),
+            linked_pull_requests: Vec::new(),
             session_id: None,
             preparation_id: None,
             agent_selection: Some(selection.clone()),
@@ -994,6 +1002,7 @@ async fn codex_option_rejection_never_falls_back_and_restores_the_prompt() {
     let created = client
         .create_session(CreateSessionRequest {
             linked_issues: Vec::new(),
+            linked_pull_requests: Vec::new(),
             session_id: None,
             preparation_id: None,
             agent_selection: Some(selection.clone()),
@@ -1084,6 +1093,7 @@ async fn generic_codex_turn_rejection_does_not_mark_the_model_unavailable() {
     let created = client
         .create_session(CreateSessionRequest {
             linked_issues: Vec::new(),
+            linked_pull_requests: Vec::new(),
             session_id: None,
             preparation_id: None,
             agent_selection: Some(AgentSelection {

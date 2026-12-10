@@ -104,6 +104,7 @@ async fn remote_preparation_retries_reuse_owning_servers_checkout_and_admission(
     assert_eq!(a.preparation.plan, failed.preparation.plan);
     let create = CreateSessionRequest {
         linked_issues: Vec::new(),
+        linked_pull_requests: Vec::new(),
         session_id: None,
         preparation_id: Some(a.preparation.id),
         agent_selection: None,

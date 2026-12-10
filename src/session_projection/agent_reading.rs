@@ -1792,6 +1792,7 @@ mod tests {
         fn new() -> Self {
             Self(SessionSnapshot {
                 linked_issues: Vec::new(),
+                linked_pull_requests: Vec::new(),
                 title: "Fix the flaky test".to_owned(),
                 title_pending: false,
                 icon: None,

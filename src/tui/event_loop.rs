@@ -3600,6 +3600,7 @@ mod tests {
             application
                 .handle_event(ApplicationEvent::SessionAttached(SessionSnapshot {
                     linked_issues: Vec::new(),
+                    linked_pull_requests: Vec::new(),
                     title: String::new(),
                     title_pending: false,
                     icon: None,
@@ -4804,6 +4805,7 @@ mod ready_event_tests {
     fn streamed_snapshot(workspace: &std::path::Path) -> SessionSnapshot {
         SessionSnapshot {
             linked_issues: Vec::new(),
+            linked_pull_requests: Vec::new(),
             title: String::new(),
             title_pending: false,
             icon: None,

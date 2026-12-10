@@ -2489,6 +2489,9 @@ impl TuiState {
             // footer of the Session in view reads its own — so the roll-up
             // the catalog announces moves nothing this client draws.
             ManagedEvent::SessionUsageChanged(_) => {}
+            // No surface here draws a pull request yet.
+            ManagedEvent::BranchPullRequestChanged(_)
+            | ManagedEvent::SessionLinkedPullRequestsChanged(_) => {}
             ManagedEvent::WorkspaceIconChanged(changed) => {
                 // Both listings and the model's Workspace Picker already took this.
                 for workspace in self.landing_workspaces_mut() {

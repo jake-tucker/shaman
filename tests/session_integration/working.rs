@@ -33,6 +33,7 @@ async fn list_sessions(descriptor: &RuntimeDescriptor) -> Vec<SessionListItem> {
 fn creation(workspace: &std::path::Path, prompt: PromptId, text: &str) -> CreateSessionRequest {
     CreateSessionRequest {
         linked_issues: Vec::new(),
+        linked_pull_requests: Vec::new(),
         session_id: None,
         preparation_id: None,
         agent_selection: None,

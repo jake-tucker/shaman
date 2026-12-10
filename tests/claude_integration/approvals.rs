@@ -1893,6 +1893,7 @@ async fn beginning_a_claude_session_under_a_posture_launches_with_it_and_survive
     let created = client
         .create_session(CreateSessionRequest {
             linked_issues: Vec::new(),
+            linked_pull_requests: Vec::new(),
             session_id: None,
             preparation_id: None,
             agent_selection: None,
@@ -2035,6 +2036,7 @@ async fn claude_server_refuses_mismatched_or_unknown_posture_without_creating_a_
             .bearer_auth(&descriptor.token)
             .json(&CreateSessionRequest {
                 linked_issues: Vec::new(),
+                linked_pull_requests: Vec::new(),
                 session_id: None,
                 preparation_id: None,
                 agent_selection: selection,

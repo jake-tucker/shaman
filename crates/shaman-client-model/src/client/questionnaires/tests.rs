@@ -174,6 +174,7 @@ fn make_snapshot(
         .collect();
     SessionSnapshot {
         linked_issues: Vec::new(),
+        linked_pull_requests: Vec::new(),
         title: "Questionnaire test".to_owned(),
         title_pending: false,
         icon: None,

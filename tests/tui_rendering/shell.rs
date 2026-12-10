@@ -1083,6 +1083,7 @@ async fn headless_slash_settle_sets_the_open_session_aside_on_a_real_server() {
     let created = client
         .create_session(CreateSessionRequest {
             linked_issues: Vec::new(),
+            linked_pull_requests: Vec::new(),
             session_id: None,
             preparation_id: None,
             agent_selection: None,

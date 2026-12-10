@@ -17,6 +17,7 @@ mod named;
 mod on_disk;
 mod planning;
 mod preparation;
+mod pull_requests;
 mod recovery;
 mod removal;
 pub(super) use on_disk::listed_source_control;
@@ -885,47 +886,7 @@ impl SourceControl for GitSourceControl {
         {
             return Err("Invalid managed destination".to_owned());
         }
-        let mut parent = root.clone();
-        for component in relative.components().take(1) {
-            parent.push(component);
-            match std::fs::symlink_metadata(&parent) {
-                Ok(metadata) if metadata.file_type().is_symlink() || !metadata.is_dir() => {
-                    return Err(
-                        "Managed destination parent is not an ordinary directory".to_owned()
-                    );
-                }
-                Ok(_) => {}
-                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
-                    std::fs::create_dir(&parent).map_err(|e| e.to_string())?
-                }
-                Err(e) => return Err(e.to_string()),
-            }
-        }
-        let exclude = plan
-            .repository
-            .metadata_directory
-            .join("info")
-            .join("exclude");
-        // The managed directory is Shaman's own, kept out of the reader's own
-        // status listings by the Repository-local exclude.
-        let excluded = format!("/{MANAGED_WORKTREE_DIRECTORY}/");
-        let mut contents = match std::fs::read(&exclude) {
-            Ok(bytes) => bytes,
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Vec::new(),
-            Err(e) => return Err(e.to_string()),
-        };
-        if !contents
-            .split(|b| *b == b'\n')
-            .any(|line| line.strip_suffix(b"\r").unwrap_or(line) == excluded.as_bytes())
-        {
-            if !contents.is_empty() && !contents.ends_with(b"\n") {
-                contents.push(b'\n');
-            }
-            contents.extend_from_slice(format!("{excluded}\n").as_bytes());
-            std::fs::create_dir_all(exclude.parent().unwrap()).map_err(|e| e.to_string())?;
-            std::fs::write(&exclude, contents)
-                .map_err(|e| format!("Cannot update repository-local exclude: {e}"))?;
-        }
+        ensure_managed_container(root, &plan.repository.metadata_directory)?;
         self.claim_branch(plan).await?;
         self.materialize_owned(plan).await?;
         Ok(self.discover(destination).await)
@@ -939,6 +900,45 @@ impl SourceControl for GitSourceControl {
     }
     async fn observe(&self, checkout: &CheckoutAssociation) -> CheckoutSummary {
         self.observe_checkout(checkout, false).await
+    }
+
+    async fn remotes(&self, directory: &Path) -> Result<Vec<super::GitRemote>, String> {
+        self.list_remotes(directory).await
+    }
+
+    async fn working_tree_status(
+        &self,
+        directory: &Path,
+    ) -> Result<super::LocalWorkingTreeStatus, String> {
+        self.local_status(directory).await
+    }
+
+    async fn checkout_pull_request(
+        &self,
+        repository: &Repository,
+        directory: &Path,
+        plan: &super::PullRequestCheckoutPlan,
+    ) -> Result<super::PullRequestCheckedOut, super::PullRequestCheckoutRefusal> {
+        self.check_out_pull_request(repository, directory, plan)
+            .await
+    }
+
+    async fn diff_against(
+        &self,
+        directory: &Path,
+        base: &str,
+        max_bytes: usize,
+    ) -> Result<String, String> {
+        self.diff_from(directory, base, max_bytes).await
+    }
+
+    async fn log_since(
+        &self,
+        directory: &Path,
+        base: &str,
+        max: usize,
+    ) -> Result<Vec<super::CommitSummary>, String> {
+        self.commits_since(directory, base, max).await
     }
 
     /// A registration that cannot be read proves nothing, and the next pass
@@ -1475,6 +1475,45 @@ fn path_from_bytes(bytes: &[u8]) -> PathBuf {
     {
         PathBuf::from(String::from_utf8_lossy(bytes).into_owned())
     }
+}
+
+/// Makes the managed container beneath `root` an ordinary directory, where
+/// it is not one yet, and keeps it out of the Repository's own status
+/// listings by its local exclude, `metadata` being its shared metadata.
+fn ensure_managed_container(root: &Path, metadata: &Path) -> Result<(), String> {
+    let parent = root.join(MANAGED_WORKTREE_DIRECTORY);
+    match std::fs::symlink_metadata(&parent) {
+        Ok(found) if found.file_type().is_symlink() || !found.is_dir() => {
+            return Err("Managed destination parent is not an ordinary directory".to_owned());
+        }
+        Ok(_) => {}
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+            std::fs::create_dir(&parent).map_err(|e| e.to_string())?
+        }
+        Err(e) => return Err(e.to_string()),
+    }
+    let exclude = metadata.join("info").join("exclude");
+    // The managed directory is Shaman's own, kept out of the reader's own
+    // status listings by the Repository-local exclude.
+    let excluded = format!("/{MANAGED_WORKTREE_DIRECTORY}/");
+    let mut contents = match std::fs::read(&exclude) {
+        Ok(bytes) => bytes,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Vec::new(),
+        Err(e) => return Err(e.to_string()),
+    };
+    if !contents
+        .split(|b| *b == b'\n')
+        .any(|line| line.strip_suffix(b"\r").unwrap_or(line) == excluded.as_bytes())
+    {
+        if !contents.is_empty() && !contents.ends_with(b"\n") {
+            contents.push(b'\n');
+        }
+        contents.extend_from_slice(format!("{excluded}\n").as_bytes());
+        std::fs::create_dir_all(exclude.parent().unwrap()).map_err(|e| e.to_string())?;
+        std::fs::write(&exclude, contents)
+            .map_err(|e| format!("Cannot update repository-local exclude: {e}"))?;
+    }
+    Ok(())
 }
 
 /// The file in a linked Worktree's registration saying Shaman made it. It stands

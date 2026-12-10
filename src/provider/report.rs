@@ -19,7 +19,11 @@
 
 use std::fmt;
 
-use crate::protocol::{ExecutionDirectory, QuestionnaireId, SessionId};
+use crate::protocol::{
+    ExecutionDirectory, PULL_REQUEST_CONTEXT_BODY_BYTES, PullRequestChecksState,
+    PullRequestMergeability, PullRequestReviewDecision, PullRequestState, QuestionnaireId,
+    SessionId, SessionPullRequestLink,
+};
 
 mod issues;
 mod quoted;
@@ -53,6 +57,15 @@ pub enum Report {
     /// Of the issues a Session was started from, to its Agent, at the head
     /// of its first Turn alone (ADR-0110).
     IssueContext(IssueContext),
+    /// Of the pull request a Session was begun to work on, to its Agent, at
+    /// the head of its first Turn.
+    PullRequest(PullRequestContext),
+}
+
+impl From<PullRequestContext> for Report {
+    fn from(context: PullRequestContext) -> Self {
+        Self::PullRequest(context)
+    }
 }
 
 impl From<SubagentReport> for Report {
@@ -100,6 +113,7 @@ impl fmt::Display for Report {
             Self::Sidekick(report) => report.fmt(formatter),
             Self::Move(note) => note.fmt(formatter),
             Self::IssueContext(context) => context.fmt(formatter),
+            Self::PullRequest(context) => context.fmt(formatter),
         }
     }
 }
@@ -139,6 +153,107 @@ impl fmt::Display for MoveNote {
             )?;
         }
         Ok(())
+    }
+}
+
+/// What an Agent is told, at the head of its Session's first Turn, of the
+/// pull request the Session was begun to work on, checked out: which it is,
+/// where it stands, and what its author wrote of it, cut short at
+/// [`PULL_REQUEST_CONTEXT_BODY_BYTES`]. It stands in no Transcript: the
+/// Message its Prompt becomes is the user's words alone.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct PullRequestContext {
+    pub number: u64,
+    /// `owner/name`.
+    pub repository: String,
+    pub title: String,
+    pub url: Option<String>,
+    pub base_branch: String,
+    pub head_branch: String,
+    pub state: PullRequestState,
+    pub is_draft: bool,
+    pub checks_state: PullRequestChecksState,
+    pub review_decision: PullRequestReviewDecision,
+    pub mergeability: PullRequestMergeability,
+    pub body: String,
+}
+
+impl PullRequestContext {
+    /// The context a link carries of its pull request, with `body`, cut
+    /// short; none for a link nothing was read of.
+    pub fn of_link(link: &SessionPullRequestLink, body: &str) -> Option<Self> {
+        let snapshot = link.snapshot.as_ref()?;
+        Some(Self {
+            number: link.pull_request.number,
+            repository: link.pull_request.repository.clone(),
+            title: snapshot.title.clone(),
+            url: link.url.clone(),
+            base_branch: snapshot.base_branch.clone(),
+            head_branch: snapshot.head_branch.clone(),
+            state: snapshot.state,
+            is_draft: snapshot.is_draft,
+            checks_state: snapshot.checks_state,
+            review_decision: snapshot.review_decision,
+            mergeability: snapshot.mergeability,
+            body: bounded_body(body),
+        })
+    }
+}
+
+/// `body` cut to at most [`PULL_REQUEST_CONTEXT_BODY_BYTES`], at a character
+/// boundary, and saying so where it was cut.
+fn bounded_body(body: &str) -> String {
+    let body = body.trim();
+    if body.len() <= PULL_REQUEST_CONTEXT_BODY_BYTES {
+        return body.to_owned();
+    }
+    const CUT: &str = "\n[…cut short]";
+    let mut end = PULL_REQUEST_CONTEXT_BODY_BYTES - CUT.len();
+    while !body.is_char_boundary(end) {
+        end -= 1;
+    }
+    format!("{}{CUT}", &body[..end])
+}
+
+/// The words a kind is spelled in, as the wire spells it.
+fn spelled<T: serde::Serialize>(value: &T) -> String {
+    serde_json::to_value(value)
+        .ok()
+        .and_then(|value| value.as_str().map(|word| word.replace('_', " ")))
+        .unwrap_or_else(|| "unknown".to_owned())
+}
+
+impl fmt::Display for PullRequestContext {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        writeln!(
+            formatter,
+            "Note from Shaman: this Session was begun to work on pull request #{} of {}, checked \
+             out here.",
+            self.number, self.repository
+        )?;
+        writeln!(formatter, "Title: {}", self.title)?;
+        if let Some(url) = &self.url {
+            writeln!(formatter, "URL: {url}")?;
+        }
+        writeln!(
+            formatter,
+            "Branches: {} ← {}",
+            self.base_branch, self.head_branch
+        )?;
+        let draft = if self.is_draft { ", draft" } else { "" };
+        writeln!(formatter, "State: {}{draft}", spelled(&self.state))?;
+        writeln!(
+            formatter,
+            "Checks: {}; review: {}; mergeability: {}",
+            spelled(&self.checks_state),
+            spelled(&self.review_decision),
+            spelled(&self.mergeability)
+        )?;
+        if self.body.is_empty() {
+            formatter.write_str("Description: (none)")
+        } else {
+            write!(formatter, "Description:\n{}", self.body)
+        }
     }
 }
 

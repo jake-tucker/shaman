@@ -1045,6 +1045,7 @@ mod tests {
     fn snapshot_of(session: Session) -> SessionSnapshot {
         SessionSnapshot {
             linked_issues: Vec::new(),
+            linked_pull_requests: Vec::new(),
             title: "Map the seams".to_owned(),
             title_pending: false,
             icon: None,

@@ -82,6 +82,7 @@ fn make_snapshot(activities: Vec<Activity>, turn_id: TurnId) -> SessionSnapshot 
         .collect();
     SessionSnapshot {
         linked_issues: Vec::new(),
+        linked_pull_requests: Vec::new(),
         title: "Diff test".to_owned(),
         title_pending: false,
         icon: None,

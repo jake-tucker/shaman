@@ -561,6 +561,9 @@ fn moved_row(change: &SessionChange) -> Option<Table> {
         | SessionChange::CurrentModelChanged { .. }
         | SessionChange::SessionStatusChanged { .. }
         | SessionChange::QueuedDelegationsChanged { .. }
+        // A Session's Pull Request Links are a table of their own, written
+        // behind its save as they change.
+        | SessionChange::LinkedPullRequestsChanged { .. }
         | SessionChange::Unknown => None,
     }
 }
