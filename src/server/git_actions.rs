@@ -172,6 +172,8 @@ struct Asked {
     message: Option<String>,
     title: Option<String>,
     body: Option<String>,
+    expected_branch: Option<String>,
+    expected_head: Option<String>,
 }
 
 impl Asked {
@@ -205,8 +207,47 @@ impl Asked {
                 message: said(request.commit_message),
                 title: said(request.pr_title).map(|title| title.trim().to_owned()),
                 body: said(request.pr_body),
+                expected_branch: request.expected_branch,
+                expected_head: request.expected_head,
             },
         ))
+    }
+
+    /// Refuses a Worktree standing as `standing` says where that is not where
+    /// whoever asked was shown it.
+    fn refuse_moved(&self, standing: &ActionStanding) -> Result<(), GitActionError> {
+        let moved = |why: String| {
+            refused(
+                GitActionErrorKind::WorktreeMoved,
+                format!("{why} — look over what is there now, then ask again"),
+            )
+        };
+        if let Some(expected) = &self.expected_branch
+            && standing.branch.as_ref() != Some(expected)
+        {
+            return Err(moved(match &standing.branch {
+                Some(branch) => format!("the worktree is on {branch} now, not on {expected}"),
+                None => format!("the worktree is on no branch now, not on {expected}"),
+            }));
+        }
+        if let Some(expected) = &self.expected_head
+            && standing.head.as_ref() != Some(expected)
+        {
+            let short = |sha: &str| sha.get(..7).unwrap_or(sha).to_owned();
+            let branch = standing.branch.as_deref().unwrap_or("the worktree");
+            return Err(moved(match &standing.head {
+                Some(head) => format!(
+                    "{branch} has moved from {} to {} since this was confirmed",
+                    short(expected),
+                    short(head)
+                ),
+                None => format!(
+                    "{branch} no longer has the commit {} this was confirmed at",
+                    short(expected)
+                ),
+            }));
+        }
+        Ok(())
     }
 
     fn phases(&self) -> Vec<GitActionPhase> {
@@ -333,6 +374,7 @@ impl GitActions {
             self.refuse_working(&place)?;
         }
         let standing = self.git()?.action_standing(&place.checkout.root).await?;
+        asked.refuse_moved(&standing)?;
         let base = match standing.base(asked.base.as_deref()) {
             None if !asked.action.creates_pull_request() => None,
             _ => Some(self.base(&place, &standing, asked.base.as_deref()).await?),

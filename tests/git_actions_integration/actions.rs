@@ -546,6 +546,51 @@ async fn a_new_branch_holds_the_commit_and_the_one_it_was_made_from_stays_put() 
     assert_eq!(clone.branch(), "feature/improve-widget-2");
 }
 
+/// An action is for the branch and the commit whoever asked was shown: of any
+/// other, nothing is done and they are told what moved.
+#[tokio::test]
+async fn a_worktree_that_moved_since_it_was_shown_is_refused_before_anything_is_done() {
+    let clone = UserClone::new();
+    let served = Served::start(&clone).await;
+    let shown = clone.head();
+    clone.git(&clone.main, &["switch", "--quiet", "-c", "steady"]);
+    clone.commit("README.md", "somebody else's");
+    clone.write("README.md", "improved\n");
+    let moved = clone.head();
+    let asked = |action: &str, branch: &str, head: &str| {
+        json!({
+            "directory": clone.main, "action": action, "commit_message": "Improve",
+            "expected_branch": branch, "expected_head": head,
+        })
+    };
+    for action in [
+        "commit",
+        "push",
+        "create_pr",
+        "commit_push",
+        "commit_push_pr",
+    ] {
+        for (branch, head, why) in [
+            ("main", &moved, "is on steady now, not on main"),
+            ("steady", &shown, "steady has moved from "),
+        ] {
+            let (status, refused) = served
+                .refusal(GIT_STACKED_ACTIONS_PATH, asked(action, branch, head))
+                .await;
+            assert_eq!(status, StatusCode::CONFLICT);
+            assert_eq!(refused.kind, GitActionErrorKind::WorktreeMoved);
+            assert!(refused.message.contains(why), "{}", refused.message);
+        }
+    }
+    assert_eq!(clone.head(), moved);
+    assert_eq!(clone.published("steady"), None);
+    let outcome = served
+        .run(asked("commit_push", "steady", &moved))
+        .await
+        .finished();
+    assert_eq!(outcome.push.unwrap().sha, clone.head());
+}
+
 #[tokio::test]
 async fn files_left_in_conflict_are_never_committed() {
     let clone = UserClone::new();
