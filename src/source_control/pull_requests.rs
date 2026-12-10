@@ -40,6 +40,9 @@ pub struct LocalWorkingTreeStatus {
     pub ahead_of_default_count: u64,
     /// Whether the branch checked out is the default branch.
     pub is_default_branch: bool,
+    /// The branches a pull request may merge into, as their own repository
+    /// names them: the default first, and no more than a Client is told.
+    pub base_branches: Vec<String>,
 }
 
 impl LocalWorkingTreeStatus {

@@ -156,6 +156,7 @@ impl World {
                 pull_request: None,
                 push_target: Some(target.clone()),
                 new_branch_push_target: Some(target),
+                base_branches: vec!["main".to_owned(), "release/0.9".to_owned()],
             },
             branch: None,
             fallback: None,

@@ -37,6 +37,8 @@ pub const GIT_ACTIONS: &str = "Git actions";
 pub const WRITTEN_AS_IT_RUNS: &str = "Left blank, it's written as the action runs";
 /// What words being written say meanwhile.
 pub const WRITING: &str = "Writing…";
+/// How many branches are suggested to merge into at a time.
+const BASES_SUGGESTED: usize = 5;
 const MOVED_SINCE: &str = "The changes have moved since this was written";
 /// How many of the Sessions working in a Worktree are named.
 const BUSY_NAMED: usize = 2;
@@ -75,6 +77,20 @@ pub const fn action_verb(action: GitStackedAction) -> &'static str {
         GitStackedAction::CommitPush => "commit & push",
         GitStackedAction::CommitPushPr => "commit, push & PR",
         GitStackedAction::Unknown => "run it",
+    }
+}
+
+/// The action the command `id` opens the git actions on: none for the command
+/// that opens them on what the branch most wants, and for every other.
+pub const fn action_of(id: crate::commands::SemanticCommandId) -> Option<GitStackedAction> {
+    use crate::commands::SemanticCommandId as Id;
+    match id {
+        Id::GitCommit => Some(GitStackedAction::Commit),
+        Id::GitPush => Some(GitStackedAction::Push),
+        Id::GitPullRequest => Some(GitStackedAction::CreatePr),
+        Id::GitCommitPush => Some(GitStackedAction::CommitPush),
+        Id::GitCommitPushPullRequest => Some(GitStackedAction::CommitPushPr),
+        _ => None,
     }
 }
 
@@ -260,6 +276,9 @@ pub struct ActionsReading<'a> {
     /// named none.
     pub written_base: &'a str,
     pub editing_base: Option<&'a str>,
+    /// Branches it may be, as far as it is written: what is known to be there
+    /// to merge into, for its reader to take one of.
+    pub base_suggestions: Vec<String>,
     /// What is changed, where the action commits and it has been read.
     pub files: Option<FilesReading>,
     pub message: Option<(CopyReading<'a>, CopyStanding)>,
@@ -681,6 +700,7 @@ impl PullRequestWork {
             draft: draft.draft,
             base: plain::one_line(&base),
             written_base: &draft.base,
+            base_suggestions: self.base_suggestions(at),
             editing_base: (sheet.editing == Some(WorkField::BaseBranch))
                 .then_some(draft.base.as_str()),
             files: tree
@@ -1031,6 +1051,55 @@ impl PullRequestWork {
         if let Some(sheet) = self.actions_sheet() {
             sheet.editing = Some(field);
         }
+    }
+
+    /// The branches known to be there to merge into that hold what is written
+    /// of one, but for the branch checked out and what is written whole.
+    fn base_suggestions(&self, at: &WorktreeAt) -> Vec<String> {
+        let (Some(tree), Some(draft)) = (self.tree(at), self.drafts.get(at)) else {
+            return Vec::new();
+        };
+        if !draft.action.creates_pull_request() {
+            return Vec::new();
+        }
+        let written = draft.base.trim().to_lowercase();
+        tree.base_branches
+            .iter()
+            .filter(|branch| tree.branch.as_ref() != Some(branch))
+            .filter(|branch| **branch != draft.base.trim())
+            .filter(|branch| branch.to_lowercase().contains(&written))
+            // One that is not drawn as it is named would be taken for another.
+            .filter(|branch| plain::one_line(branch) == **branch)
+            .take(BASES_SUGGESTED)
+            .cloned()
+            .collect()
+    }
+
+    /// Writes `branch` as the one to merge into, or, where none is named, the
+    /// first of those suggested. Answers whether anything was written.
+    pub fn take_base(&mut self, branch: Option<String>) -> bool {
+        let Some(at) = self.open_place().map(|place| place.at) else {
+            return false;
+        };
+        // One written whole is turned into no other that holds its name.
+        let whole = |branch: &String| {
+            self.drafts
+                .get(&at)
+                .is_some_and(|draft| draft.base.trim() == branch)
+        };
+        let is_whole = self
+            .tree(&at)
+            .is_some_and(|tree| tree.base_branches.iter().any(whole));
+        let first = || self.base_suggestions(&at).into_iter().next();
+        let Some(branch) = branch.or_else(|| (!is_whole).then(first).flatten()) else {
+            return false;
+        };
+        self.edit_field(WorkField::BaseBranch);
+        let taken = matches!(self.text_field(), Some((WorkField::BaseBranch, _)));
+        if taken {
+            self.set_text(branch);
+        }
+        taken
     }
 
     /// Turns to the next field of words, or the one before.

@@ -103,6 +103,14 @@ pub trait BranchActions: Send + Sync {
         base: &str,
         budget: ChangeBudget,
     ) -> Result<BranchChanges, GitActionError>;
+    /// Whether `remote` has the branch `branch`: asked of it, and where it
+    /// does not answer in time, by whether it had one when last heard of.
+    async fn remote_branch(
+        &self,
+        root: &Path,
+        remote: &str,
+        branch: &str,
+    ) -> Result<RemoteBranch, GitActionError>;
     /// The subjects of the last `most` commits, newest first.
     async fn recent_subjects(&self, root: &Path, most: usize) -> Result<Vec<String>, String>;
     /// The Repository's pull request template, as the branch `base` has it,
@@ -276,6 +284,15 @@ pub struct PushRoute {
     pub set_upstream: bool,
     /// Where it stood there when last heard of.
     pub known_at: Option<String>,
+}
+
+/// What is known of a branch of a remote.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum RemoteBranch {
+    There,
+    Missing,
+    /// The remote did not answer, and none was there when it last did.
+    Unheard,
 }
 
 /// A branch just pushed.

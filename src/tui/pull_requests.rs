@@ -47,6 +47,8 @@ pub enum WorkTarget {
     File(String),
     Field(WorkField),
     Destination(WorkDestination),
+    /// A branch suggested to merge into.
+    Base(String),
     Submit,
     Retry,
     SetOutAgain,
@@ -97,6 +99,8 @@ pub enum WorkInputCommand {
     /// list stands on.
     ToggleFile(Option<String>),
     Destination(WorkDestination),
+    /// Takes a branch suggested to merge into.
+    Base(String),
     Field(WorkField),
     Retry,
     /// Has a git action under way stop.
@@ -584,7 +588,12 @@ impl Application {
                 work.switch_link_kind();
             }
             Command::Next(forward) if on_actions => {
-                if work.text_field().is_some() {
+                let field = work.text_field().map(|(field, _)| field);
+                if field == Some(WorkField::BaseBranch) {
+                    if work.take_base(None) {
+                        surface.edit(work, TextEdit::LineEnd);
+                    }
+                } else if field.is_some() {
                     work.next_field(forward);
                 } else {
                     surface.first.set(0);
@@ -620,6 +629,11 @@ impl Application {
             },
             Command::ToggleFile(path) => work.toggle_file(path.as_deref()),
             Command::Destination(destination) => work.choose_destination(destination),
+            Command::Base(branch) => {
+                if work.take_base(Some(branch)) {
+                    surface.edit(work, TextEdit::LineEnd);
+                }
+            }
             Command::Field(field) => work.edit_field(field),
             Command::Retry => {
                 surface.output_from.set(None);
@@ -661,6 +675,7 @@ impl Application {
             WorkTarget::File(path) => Command::ToggleFile(Some(path)),
             WorkTarget::Field(field) => Command::Field(field),
             WorkTarget::Destination(destination) => Command::Destination(destination),
+            WorkTarget::Base(branch) => Command::Base(branch),
             WorkTarget::Submit => Command::Activate,
             WorkTarget::Retry => Command::Retry,
             WorkTarget::SetOutAgain => Command::SetOutAgain,

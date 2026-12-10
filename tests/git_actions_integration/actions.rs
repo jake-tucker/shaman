@@ -7,8 +7,9 @@ use reqwest::{Method, StatusCode};
 use serde_json::{Value, json};
 use shaman::{
     protocol::{
-        GIT_STACKED_ACTIONS_PATH, GitActionErrorKind, GitActionEventKind, GitActionId,
-        GitActionPhase, GitHookStream, PullRequestLinkSource, git_stacked_action_events_path,
+        GIT_STACKED_ACTIONS_PATH, GIT_WORKING_TREE_STATUS_PATH, GitActionErrorKind,
+        GitActionEventKind, GitActionId, GitActionPhase, GitHookStream, PullRequestLinkSource,
+        git_stacked_action_events_path,
     },
     provider::{ProviderEvent, ProviderWatchId},
 };
@@ -761,6 +762,82 @@ async fn a_branch_is_committed_pushed_and_opened_as_a_pull_request_its_session_l
         )
         .await;
     assert_eq!(status.pull_request.unwrap().pull_request.number, 12);
+}
+
+#[tokio::test]
+async fn a_base_the_repository_has_not_is_refused_before_anything_is_committed_or_pushed() {
+    let clone = UserClone::new();
+    let served = Served::start(&clone).await;
+    opens(&served.github, 4);
+    clone.git(&clone.main, &["switch", "--quiet", "-c", "feature/fix"]);
+    clone.write("fix.txt", "fixed\n");
+    let before = clone.head();
+    let request = |base: &str| {
+        json!({
+            "directory": clone.main, "action": "commit_push_pr", "base_branch": base,
+            "commit_message": "Fix it", "pr_title": "Fix", "pr_body": "It.",
+        })
+    };
+    let (_, refused) = served
+        .refusal(GIT_STACKED_ACTIONS_PATH, request("releese"))
+        .await;
+    assert_eq!(refused.kind, GitActionErrorKind::InvalidRequest);
+    assert_eq!(
+        refused.message,
+        "me/widget has no branch releese, so nothing was done: name another base branch to \
+         merge into"
+    );
+    // One only here is no more one it may merge into.
+    clone.git(&clone.main, &["branch", "local-only", "main"]);
+    served
+        .refusal(GIT_STACKED_ACTIONS_PATH, request("local-only"))
+        .await;
+    assert_eq!(clone.head(), before);
+    assert_eq!(clone.published("feature/fix"), None);
+
+    // One there is asked of the repository itself, so it need not be known here yet, and is offered once it is.
+    clone.git(&clone.origin, &["branch", "release/0.9", "main"]);
+    let bases = async || -> Vec<String> {
+        let status: shaman::protocol::WorkingTreeStatus = served
+            .answer(
+                GIT_WORKING_TREE_STATUS_PATH,
+                json!({ "directory": clone.main }),
+            )
+            .await;
+        status.base_branches
+    };
+    assert_eq!(bases().await, ["main"]);
+    let ran = served.run(request("release/0.9")).await;
+    assert_eq!(
+        ran.phases(),
+        [
+            GitActionPhase::Commit,
+            GitActionPhase::Push,
+            GitActionPhase::Pr
+        ]
+    );
+    clone.git(&clone.main, &["fetch", "--quiet", "origin"]);
+    assert_eq!(bases().await, ["main", "feature/fix", "release/0.9"]);
+
+    // With nobody there to ask, what was last heard of it stands.
+    std::fs::rename(&clone.origin, clone.root.join("away.git")).unwrap();
+    clone.write("fix.txt", "fixed again\n");
+    let (_, refused) = served
+        .refusal(GIT_STACKED_ACTIONS_PATH, request("releese"))
+        .await;
+    assert!(
+        refused.message.starts_with(
+            "origin could not be asked whether me/widget has a branch releese, and none is known"
+        ),
+        "{}",
+        refused.message
+    );
+    let ran = served.run(request("release/0.9")).await;
+    assert_eq!(
+        ran.outcome.failed_phase,
+        Some(GitActionPhase::Push),
+        "it is let begin"
+    );
 }
 
 #[tokio::test]

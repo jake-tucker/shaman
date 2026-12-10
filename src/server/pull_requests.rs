@@ -224,6 +224,7 @@ fn working_tree_status_of(
         pull_request,
         push_target: None,
         new_branch_push_target: None,
+        base_branches: status.base_branches,
     }
 }
 
@@ -589,6 +590,19 @@ impl PullRequests {
             (rank, remote.name.clone())
         });
         Ok(remotes)
+    }
+
+    /// The remote of the Repository `directory` is in whose repository a pull
+    /// request from there is opened in, and that repository's name; none where
+    /// none of them is on a Forge Host.
+    pub(super) async fn base_remote(&self, directory: &Path) -> Option<(String, String)> {
+        let remote = self
+            .forge_remotes(directory)
+            .await
+            .ok()?
+            .into_iter()
+            .next()?;
+        Some((remote.name, remote.repository))
     }
 
     /// The pull request `reference` names, read against the Repository

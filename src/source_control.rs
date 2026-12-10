@@ -18,7 +18,7 @@ mod pull_requests;
 pub use actions::{
     ActionStanding, BranchActions, BranchChanges, Cancellation, Canceller, ChangeBudget,
     CommitChanges, HookEvent, HookWatch, MadeCommit, MadePush, PullRequestTemplate, PushRoute,
-    StagedCommit,
+    RemoteBranch, StagedCommit,
 };
 pub(crate) use directory_listing::{
     is_directory, is_hidden, list_directory, readable_directory, written_path,
