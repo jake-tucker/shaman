@@ -228,6 +228,7 @@ impl Window {
         }
         asks.extend(self.update_asks());
         asks.extend(self.wsl_asks());
+        asks.extend(self.forge_asks());
         let reply = Reply::asking(self.whereabouts(), asks).wanting(self.wants());
         if let Some(replier) = self.replier.as_mut() {
             replier.send(reply);
@@ -266,6 +267,7 @@ impl Window {
         self.collect_visible_picture_asks(&mut asks);
         asks.extend(self.update_asks());
         asks.extend(self.wsl_asks());
+        asks.extend(self.forge_asks());
         self.speak_announcements(tx);
         let reply = Reply::answering(ticket, self.whereabouts(), asks).wanting(self.wants());
         if let Some(replier) = self.replier.as_mut() {
@@ -549,7 +551,7 @@ impl Window {
             // The shared Integrations state holds what a Forge answered; the
             // settings view draws it.
             RuntimeEvent::Forge(answer) => {
-                self.model.integrations_mut().take_answer(answer);
+                self.take_forge_answer(answer, tx);
                 return Vec::new();
             }
             // Why one came to nothing is the runtime's Log's: the image stands as a link.
@@ -776,6 +778,9 @@ impl Window {
             event,
             ManagedEvent::SettingsSnapshot(_) | ManagedEvent::ModelCatalog(_)
         );
+        // So may it the GitHub hosts, which a Server answering afresh is asked for again too.
+        let answered = matches!(event, ManagedEvent::Connected(_));
+        let forge_was = self.model.settings().forge.clone();
         // The lifecycle stream is this machine's Server's, so the catalog it carries is its own.
         match &event {
             ManagedEvent::SessionTitleChanged(changed) => {
@@ -827,6 +832,9 @@ impl Window {
         asks.extend(self.sync_onboarding());
         if providers_pushed {
             asks.extend(self.providers_follow_push());
+        }
+        if answered || self.model.settings().forge != forge_was {
+            self.reread_integrations();
         }
         if wsl_status_pushed {
             self.sync_wsl_after_update(tx);

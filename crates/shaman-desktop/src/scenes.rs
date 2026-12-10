@@ -1552,6 +1552,24 @@ pub(crate) const SCENES: &[Scene] = &[
     ("settings-providers-loading", |w| {
         pose_providers_loading(w);
     }),
+    // The Integrations tab: this machine's GitHub hosts in a master-detail, github.com signed in by a token saved in
+    // Settings, beside a host gh is signed in to, one added by hand and one turned off, with a gh too old to list
+    // every host it knows.
+    ("settings-integrations", |w| {
+        pose_integrations(w, "github.com", "");
+    }),
+    // Replacing a token in the tab's subview, under its breadcrumb: the one typed masked and known to its host, over
+    // the one saved.
+    ("settings-integrations-token", |w| {
+        const TOKEN: &str = "github_pat_11ABCDEFG0";
+        pose_integrations(w, "github.com", TOKEN);
+        fixtures::forge::token_checked(w.model.integrations_mut(), TOKEN, "octocat");
+    }),
+    // The Integrations tab below its two-column floor: the list over the detail, on a host added by hand.
+    ("settings-integrations-narrow", |w| {
+        pose_integrations(w, "ghe.example.com", "");
+        w.settings.preview_width = Some(520.0);
+    }),
     // Removing a Provider defined by hand: the confirmation over the sheet, saying what runs in its place.
     ("settings-provider-removal", |w| {
         pose_providers(w, "goose");
@@ -4433,6 +4451,16 @@ fn pose_providers(w: &mut Window, selected: &str) {
     ));
     w.settings
         .pose_providers(fixtures::provider_inventory(), Some(selected));
+}
+
+/// The settings view open on its Integrations tab, reading [`fixtures::forge::read`] with `selected` chosen and `token`
+/// typed for where its token's subview stands.
+fn pose_integrations(w: &mut Window, selected: &str, token: &str) {
+    working(w, Platform::current());
+    w.settings.pose_open();
+    w.settings.group = shaman_protocol::settings::SettingGroup::Integrations;
+    w.settings.integrations.pose(token);
+    fixtures::forge::read(w.model.integrations_mut(), selected);
 }
 
 /// The settings view open on its Providers tab with active Config Document diagnostics: Warning on Codex enablement,

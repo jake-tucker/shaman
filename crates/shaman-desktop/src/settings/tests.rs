@@ -416,24 +416,24 @@ fn real_schema_lists_all_eight_groups_and_all_desktop_fixed_client_and_server_se
         ]
     );
 
-    // Every non-Providers group lists its Fixed Client & Server Settings and omits the bottom footer bar, Integrations
-    // listing none: its one Setting, `forge.hosts`, has no control here and is edited in a Config Document.
+    // Every group but Providers and Integrations, whose tabs are their own, lists its Fixed Client & Server Settings
+    // and omits the bottom footer bar.
     let mut all_seen = std::collections::BTreeSet::new();
     for &group in &PANEL_GROUPS {
-        if group == SettingGroup::Providers {
+        if is_master_detail(group) {
+            assert!(group_rows(SCHEMA, group).is_empty());
             continue;
         }
         press(&mut rt, &nav_key(group));
         assert_eq!(text_of(&rt, &group_key(group)), group.label());
         assert!(
             find(&rt, SETTINGS_FOOT_KEY).is_none(),
-            "non-Providers group {group:?} must omit the footer bar"
+            "group {group:?} must omit the footer bar"
         );
         let expected = group_rows(SCHEMA, group);
-        assert_eq!(
-            expected.is_empty(),
-            group == SettingGroup::Integrations,
-            "every non-Providers group but Integrations has at least one Fixed Setting: {group:?}"
+        assert!(
+            !expected.is_empty(),
+            "every group of rows has at least one Fixed Setting: {group:?}"
         );
         for descriptor in &expected {
             assert!(
@@ -1749,7 +1749,7 @@ fn monotonic_responsive_breakpoints_across_960_820_700_600_and_520_widths_and_ra
         } else {
             assert_eq!(
                 list_pane.w,
-                providers::LIST_PANE_WIDTH,
+                split::LIST_PANE_WIDTH,
                 "sheet {expected_sheet_w} uses 244pt Providers list pane"
             );
             assert!(

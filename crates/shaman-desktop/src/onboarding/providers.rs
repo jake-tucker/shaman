@@ -17,7 +17,8 @@ use super::{
     provider_fix_key, provider_status_key,
 };
 use crate::icons;
-use crate::settings::providers::{self as settings_providers, Geometry, ProvidersSubview};
+use crate::settings::providers::{self as settings_providers, ProvidersSubview};
+use crate::settings::split::Geometry;
 use crate::window::Window;
 
 /// Whether the Providers step can advance: at least one provider is enabled and not unavailable,

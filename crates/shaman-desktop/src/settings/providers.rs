@@ -26,8 +26,7 @@ use std::borrow::Cow;
 use std::collections::HashMap;
 
 use rune::{
-    Cursor, El, Key as RuneKey, KeyEvent, LiveRegion, ScrollSpec, TextStyle, Tx, col, el, icon,
-    row, text,
+    Cursor, El, Key as RuneKey, KeyEvent, LiveRegion, TextStyle, Tx, col, el, icon, row, text,
 };
 use rune_kit::{Badge, BadgeVariant, Button, ButtonVariant, ControlSize, Kit, Spinner, Switch};
 use shaman_client_model::chord::Chord;
@@ -47,9 +46,10 @@ use shaman_protocol::{
     },
 };
 
+use super::split::{Geometry, SplitKeys, split};
 use super::{
-    DETAILS_TOGGLE_CHORD, FOOTER_HEIGHT, HEADER_HEIGHT, INFO_ICON, MetadataDisclosure, RowContext,
-    RowPlacement, SAVE_FAILED_MESSAGE, choice_words, default_value_words, diagnostic_strip,
+    DETAILS_TOGGLE_CHORD, FOOTER_HEIGHT, INFO_ICON, MetadataDisclosure, RowContext, RowPlacement,
+    SAVE_FAILED_MESSAGE, breadcrumb_header, choice_words, default_value_words, diagnostic_strip,
     join_accessible_description, local_workspace_paths, metadata_disclosure,
     metadata_disclosure_block, row_dot_key, row_info_key, setting_row,
 };
@@ -69,19 +69,10 @@ pub(crate) mod removal;
 #[cfg(test)]
 mod tests;
 
-/// Sheet width below which the list stacks over the detail and each Approval Posture choice takes two lines.
-pub(crate) const TWO_COLUMN_FLOOR: f32 = 560.0;
-
-/// The list pane's width beside the detail.
-pub(crate) const LIST_PANE_WIDTH: f32 = 244.0;
-
 /// The height the pinned add actions take beneath the list: one above the other beside the detail, side by side
 /// where the list stacks over it.
 const LIST_ACTIONS_HEIGHT: f32 = 80.0;
 const STACKED_LIST_ACTIONS_HEIGHT: f32 = 44.0;
-
-/// The list's height where it stacks over the detail.
-const STACKED_LIST_HEIGHT: f32 = 200.0;
 
 /// The pinned actions adding a Provider, which open their own subview.
 pub(crate) const BROWSE_REGISTRY: &str = "Browse ACP registry…";
@@ -1279,17 +1270,8 @@ fn list_key(window: &mut Window, ev: &KeyEvent, tx: &mut Tx) -> bool {
 }
 
 /// Whether `ev` is `Space` with no modifier.
-fn is_space(ev: &KeyEvent) -> bool {
+pub(super) fn is_space(ev: &KeyEvent) -> bool {
     bare(ev.mods) && matches!(&ev.key, RuneKey::Text(text) if text == " ")
-}
-
-/// The sizes the Providers tab is laid out at.
-#[derive(Clone, Copy, Debug)]
-pub(crate) struct Geometry {
-    /// The height between the header and the footer.
-    pub(crate) body_height: f32,
-    /// Whether the list stacks over the detail.
-    pub(crate) narrow: bool,
 }
 
 /// The Providers tab's body: the master-detail, or the subview opened from it.
@@ -1302,38 +1284,17 @@ pub(crate) fn body(window: &Window, kit: &Kit, geometry: Geometry) -> El {
     }
     let c = &kit.c;
     let listed = provider_management::listed_with_natives(view.inventory.as_ref());
-    let list_height = if geometry.narrow {
-        STACKED_LIST_HEIGHT.min(geometry.body_height * 0.45)
-    } else {
-        geometry.body_height
-    };
     let actions_height = if geometry.narrow {
         STACKED_LIST_ACTIONS_HEIGHT
     } else {
         LIST_ACTIONS_HEIGHT
     };
-    let detail_height = if geometry.narrow {
-        (geometry.body_height - list_height).max(0.0)
-    } else {
-        geometry.body_height
-    };
-
-    let mut list_scroll = col()
-        .key(LIST_KEY)
-        .w_full()
-        .grow(1.0)
-        .shrink()
-        .min_h(0.0)
-        // A grown viewport's own bound: a `max_h` alone collapses it to 0 pt in Rune.
-        .h((list_height - actions_height).max(0.0))
-        .scroll(ScrollSpec {
-            stick_bottom: false,
-        });
+    let mut list = Vec::new();
     if view.inventory.is_some()
         && let Some(failure) = &view.read_failure
     {
         // The list last read stays; that it could not be read again is said quietly above it.
-        list_scroll = list_scroll.child(
+        list.push(
             text(provider_management::read_failed_words(failure, true))
                 .key(REFRESH_FAILED_KEY)
                 .role("status")
@@ -1345,52 +1306,26 @@ pub(crate) fn body(window: &Window, kit: &Kit, geometry: Geometry) -> El {
                 .pt(8.0),
         );
     }
-    list_scroll = list_scroll.child(list_rows(window, &listed, kit));
+    list.push(list_rows(window, &listed, kit));
     if view.inventory.is_none() {
-        list_scroll = list_scroll.child(loading_inline_strip(window, kit));
+        list.push(loading_inline_strip(window, kit));
     }
-
-    let mut list_pane = col()
-        .key(LIST_PANE_KEY)
-        .fill(c.layer_01)
-        .min_w(0.0)
-        .h(list_height)
-        .child(list_scroll)
-        .child(list_actions(kit, geometry.narrow, actions_height));
-    list_pane = if geometry.narrow {
-        list_pane
-            .w_full()
-            .border_sides([0.0, 0.0, 1.0, 0.0], c.border_base)
-    } else {
-        list_pane
-            .w(LIST_PANE_WIDTH)
-            .border_sides([0.0, 1.0, 0.0, 0.0], c.border_base)
-    };
-
-    let detail = col()
-        .key(DETAIL_KEY)
-        .grow(1.0)
-        .shrink()
-        .min_w(0.0)
-        .min_h(0.0)
-        .h(detail_height)
-        .fill(c.bg_base)
-        .scroll(ScrollSpec {
-            stick_bottom: false,
-        })
-        .child(detail_content(window, kit, geometry.narrow));
-
-    let frame = if geometry.narrow {
-        col().w_full()
-    } else {
-        row().w_full()
-    };
-    frame
-        .key(PROVIDERS_KEY)
-        .h(geometry.body_height)
-        .min_h(0.0)
-        .child(list_pane)
-        .child(detail)
+    split(
+        SplitKeys {
+            frame: PROVIDERS_KEY,
+            list_pane: LIST_PANE_KEY,
+            list: LIST_KEY,
+            detail: DETAIL_KEY,
+        },
+        geometry,
+        list,
+        (
+            list_actions(kit, geometry.narrow, actions_height),
+            actions_height,
+        ),
+        detail_content(window, kit, geometry.narrow),
+        kit,
+    )
 }
 
 /// Quiet inline status strip beneath the Native fallback rows while the initial Provider inventory read is in flight
@@ -2866,33 +2801,14 @@ pub(crate) fn footer(window: &Window, kit: &Kit) -> El {
 
 /// The breadcrumb header a subview stands under: `← Providers / <subview>`.
 pub(crate) fn breadcrumb(window: &Window, kit: &Kit, close: El) -> El {
-    let c = &kit.c;
-    let title_font = TextStyle { ..kit.ty.ui_medium }.lh(18.0);
-    row()
-        .key(super::SETTINGS_HEADER_KEY)
-        .w_full()
-        .h(HEADER_HEIGHT)
-        .px(16.0)
-        .center_y()
-        .gap(8.0)
-        .border_sides([0.0, 0.0, 1.0, 0.0], c.border_base)
-        .child(
-            Button::new("← Providers")
-                .variant(ButtonVariant::Ghost)
-                .control_size(ControlSize::Small)
-                .on_press(runs(SemanticCommandId::SettingsProviderLeave))
-                .build(kit)
-                .key(super::SETTINGS_BACK_KEY),
-        )
-        .child(text("/").font(kit.ty.small).color(c.text_faint))
-        .child(
-            text(window.settings.providers.subview.title())
-                .key(super::SETTINGS_TITLE_KEY)
-                .font(title_font)
-                .color(c.text_base)
-                .truncate()
-                .min_w(0.0),
-        )
-        .child(el().grow(1.0))
-        .child(close)
+    breadcrumb_header(
+        (
+            SettingGroup::Providers.label(),
+            runs(SemanticCommandId::SettingsProviderLeave),
+        ),
+        None,
+        window.settings.providers.subview.title(),
+        close,
+        kit,
+    )
 }

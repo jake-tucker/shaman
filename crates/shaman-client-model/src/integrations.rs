@@ -77,6 +77,17 @@ pub const SAVING: &str = "Saving…";
 pub const TOKEN_SCOPES: &str = "Use a fine-grained token with read and write access to contents, \
                                 issues and pull requests, or a classic token with the repo and \
                                 read:org scopes";
+/// What the subview adding a host says of which to add.
+pub const ADD_GITHUB_HOST_ABOUT: &str = "Add a GitHub Enterprise host this machine reaches — a \
+                                         *.ghe.com host or your own server — by its name. \
+                                         github.com needs no adding.";
+/// What the preferred `gh` user's subview says it is.
+pub const PREFERRED_GH_USER_ABOUT: &str = "The account gh is asked for a token of, where it's \
+                                           signed in to this host as more than one. Leave it \
+                                           empty for gh's active account.";
+/// What the SSH aliases' subview says they are.
+pub const SSH_ALIASES_ABOUT: &str = "The SSH host aliases a remote may name this host by, as your \
+                                     SSH config's Host entries name them.";
 /// What an emptied preferred user reads as, and leaves `gh` to choose.
 pub const NO_PREFERRED_USER: &str = "gh's active account";
 /// The first `gh` that lists its accounts as JSON, so Shaman finds every
@@ -1510,17 +1521,11 @@ impl IntegrationsSettings {
             if entry.is_empty() {
                 continue;
             }
-            match forge_host_name(entry).filter(|alias| !alias.contains(':')) {
-                Some(alias) if !aliases.contains(&alias) => aliases.push(alias),
-                Some(_) => {}
-                None => {
-                    refused = Some(AliasRefusal {
-                        index,
-                        reason: format!(
-                            "{entry:?} isn't an SSH alias — use a host name from your SSH \
-                             config, with no user, port or path"
-                        ),
-                    });
+            match ssh_alias(entry) {
+                Ok(alias) if !aliases.contains(&alias) => aliases.push(alias),
+                Ok(_) => {}
+                Err(reason) => {
+                    refused = Some(AliasRefusal { index, reason });
                     break;
                 }
             }
@@ -1870,6 +1875,20 @@ fn typed(text: &str) -> Zeroizing<String> {
 }
 
 const BARE_HOST: &str = "Enter a host name, like ghe.example.com, with no scheme or path";
+
+/// `entry` as the Server keeps an SSH alias, or why it is none: what a Client
+/// whose editor takes one alias at a time judges it by as it is added.
+pub fn ssh_alias(entry: &str) -> Result<String, String> {
+    let entry = entry.trim();
+    forge_host_name(entry)
+        .filter(|alias| !alias.contains(':'))
+        .ok_or_else(|| {
+            format!(
+                "{entry:?} isn't an SSH alias — use a host name from your SSH config, with no \
+                 user, port or path"
+            )
+        })
+}
 
 /// Why `draft` is no host to add, where it is not: blank says nothing yet.
 fn add_host_refusal(draft: &str, administration: Option<&ForgeAdministration>) -> Option<String> {
