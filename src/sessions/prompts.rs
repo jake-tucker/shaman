@@ -22,7 +22,7 @@ use crate::storage::StorageSink;
 use super::{
     SESSION_UPDATE_CAPACITY, SessionRecord, SessionStore, SessionStoreState, StoreOutcome,
     compactions::{held_prompt_withdrawal, holding_turn},
-    posture::{PastCeiling, PeerBeginning},
+    posture::{Asker, PastCeiling, PeerBeginning},
     projection::{active_turn_id, owes_a_turn},
     sidekick_reports::SentPrompt,
 };
@@ -734,6 +734,10 @@ impl SessionStore {
                 stopped_by_ancestor: None,
                 held_reports: Default::default(),
                 moved_from: None,
+                heard_peers: beginning
+                    .iter()
+                    .map(|(beginning, _)| beginning.selection.peer.to_owned())
+                    .collect(),
                 // Storage has never held it, so its first save writes it
                 // whole.
                 unsaved: crate::storage::Unsaved::created(),
@@ -762,7 +766,8 @@ impl SessionStore {
     /// who sent it on the user's behalf, where the user did not; the Prompt and
     /// the Message it becomes carry it. `peer` is the fingerprint of the Peer
     /// asking, where one does, which is refused where the Session runs past
-    /// its ceiling (ADR-0107).
+    /// its ceiling; as is a Sidekick here, held to the ceilings of the Peers it
+    /// has taken words of (ADR-0107).
     pub(crate) fn admit_asked_by(
         &self,
         session_id: SessionId,
@@ -775,7 +780,7 @@ impl SessionStore {
             return Err(AdmitPromptError::EmptyPrompt);
         }
 
-        let asking = self.asking(peer);
+        let asker = Asker::of(peer, author.as_ref());
 
         let mut state = self
             .state
@@ -811,7 +816,7 @@ impl SessionStore {
             Some(_) => {}
         }
         state
-            .refuse_work_past_ceiling(session_id, asking.as_ref())
+            .refuse_work_past_ceiling(session_id, asker, &self.settings)
             .map_err(AdmitPromptError::PastCeiling)?;
         let record = state
             .sessions
@@ -904,6 +909,7 @@ impl SessionStore {
         if let Err(error) = state.commit_admission(&self.storage, session_id, changes, turn_start) {
             return Err(AdmitPromptError::Unrecorded(format!("{error:#}")));
         }
+        state.note_heard(session_id, peer);
         let record = state
             .sessions
             .get_mut(&session_id)
@@ -1359,7 +1365,7 @@ impl SessionStore {
         steering: SteerSupport,
         peer: Option<&str>,
     ) -> Result<Promotion, PromptMutationError> {
-        let asking = self.asking(peer);
+        let asker = Asker::of(peer, None);
         let mut state = self
             .state
             .lock()
@@ -1378,7 +1384,7 @@ impl SessionStore {
             Promotable::Queued(prompt) => prompt.clone(),
         };
         state
-            .refuse_work_past_ceiling(session_id, asking.as_ref())
+            .refuse_work_past_ceiling(session_id, asker, &self.settings)
             .map_err(PromptMutationError::PastCeiling)?;
         let record = state
             .sessions
@@ -1434,6 +1440,7 @@ impl SessionStore {
             }
             return Err(PromptMutationError::Unrecorded(format!("{error:#}")));
         }
+        state.note_heard(session_id, peer);
         let record = state
             .sessions
             .get_mut(&session_id)

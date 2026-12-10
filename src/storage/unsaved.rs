@@ -50,6 +50,8 @@ pub(crate) struct SessionRows<'a> {
     /// Where the Session's Agent last worked, while it is owed the note of a
     /// Move (ADR 0059).
     pub(crate) moved_from: Option<&'a crate::protocol::ExecutionDirectory>,
+    /// The Peers whose words the Session has taken (ADR-0107).
+    pub(crate) heard_peers: &'a BTreeSet<String>,
     /// The diffs of its File Changes it holds, by their Activities
     /// (ADR-0085).
     pub(crate) file_diffs: &'a HashMap<ActivityId, HeldDiffs>,

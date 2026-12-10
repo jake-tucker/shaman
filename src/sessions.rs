@@ -248,6 +248,10 @@ struct SessionStoreState {
     /// act and every remote brokered Subagent is held to (ADR-0107). Asked
     /// afresh each time, as a Peer's Grant is edited while the Server runs.
     peer_ceilings: Option<Arc<dyn PeerCeilings>>,
+    /// The Peers each Session deleted by this process had taken words of,
+    /// where it had of any: what its Sidekick had on its way as it was
+    /// deleted is held to their ceilings still.
+    heard_by_deleted: HashMap<SessionId, std::collections::BTreeSet<String>>,
     /// What kind each Provider the Server hosts now declares itself, which
     /// says what posture its Settings give it (see
     /// [`SessionStoreState::setting_posture`]). Asked afresh each time, so
@@ -467,6 +471,13 @@ struct SessionRecord {
     /// Two Moves before that Turn owe one note, from here to where the
     /// Session stands then; a Move back here owes none.
     moved_from: Option<ExecutionDirectory>,
+    /// The Peers whose words this Session has taken, by their fingerprints: a
+    /// Prompt, its place in the queue, an Answer or what a Compaction was to
+    /// keep. What was said stays in the conversation, so this is never taken
+    /// back and is stored with the Session. A Sidekick sends no Prompt past
+    /// the ceiling of any of them (see
+    /// [`SessionStoreState::refuse_work_past_ceiling`]).
+    heard_peers: std::collections::BTreeSet<String>,
     /// What this Session owes storage: which of its rows moved since its
     /// last save, and the acts of Sidekicks on it that land in the same
     /// transaction as the changes they follow. A save is encoded from this
@@ -678,6 +689,7 @@ impl SessionStore {
             posture_generations: HashMap::new(),
             running_postures: HashMap::new(),
             peer_ceilings: None,
+            heard_by_deleted: HashMap::new(),
             provider_kinds: None,
             title_renames: HashMap::new(),
             workspaces,
@@ -1186,7 +1198,13 @@ impl SessionStore {
                 }
                 saves = taken.saves;
             }
-            state.sessions.remove(doomed_id);
+            if let Some(record) = state.sessions.remove(doomed_id)
+                && !record.heard_peers.is_empty()
+            {
+                state
+                    .heard_by_deleted
+                    .insert(*doomed_id, record.heard_peers);
+            }
             state.scheduled_compactions.forget(*doomed_id);
             state.agent_moves.remove(doomed_id);
             state.posture_generations.remove(doomed_id);

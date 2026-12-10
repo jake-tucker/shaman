@@ -27,7 +27,7 @@ use crate::protocol::{
 
 use super::{
     OpenInterventions, SessionRecord, SessionStore, TrailingCommandOutput,
-    posture::PastCeiling,
+    posture::{Asker, PastCeiling},
     projection::{active_turn_id, undelivered_turn_starts},
     settlement::fail_turn_changes,
     subagent_tree::needs_intervention,
@@ -85,7 +85,7 @@ impl SessionStore {
         session_id: SessionId,
         peer: Option<&str>,
     ) -> Result<TurnId, CompactSessionError> {
-        let asking = self.asking(peer);
+        let asker = Asker::of(peer, None);
         let mut state = self
             .state
             .lock()
@@ -104,7 +104,7 @@ impl SessionStore {
             return Err(CompactSessionError::WorkingSession);
         }
         state
-            .refuse_work_past_ceiling(session_id, asking.as_ref())
+            .refuse_work_past_ceiling(session_id, asker, &self.settings)
             .map_err(CompactSessionError::PastCeiling)?;
         let record = state
             .sessions
@@ -123,6 +123,7 @@ impl SessionStore {
                 vec![SessionChange::TurnAdded { turn }],
             )
             .expect("opening a Turn on an idle Session preserves its invariants");
+        state.note_heard(session_id, peer);
         if let Some(change) = reactivation {
             state.publish_catalog_change(change);
         }

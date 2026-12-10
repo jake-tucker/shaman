@@ -962,6 +962,7 @@ impl SessionRecord {
             subagent_identity: self.subagent_identity.as_ref(),
             brokered: self.brokered,
             moved_from: self.moved_from.as_ref(),
+            heard_peers: &self.heard_peers,
             file_diffs: &self.file_diffs,
         })?;
         if let Some(save) = &save {

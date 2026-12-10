@@ -678,6 +678,7 @@ impl SessionStoreState {
                 stopped_by_ancestor: None,
                 held_reports: Default::default(),
                 moved_from: None,
+                heard_peers: Default::default(),
                 // Storage has never held it, so its first save writes it
                 // whole, with what its spawn fixed about it.
                 unsaved: crate::storage::Unsaved::created(),

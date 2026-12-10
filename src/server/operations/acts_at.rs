@@ -292,7 +292,7 @@ impl SessionOperations {
                 owes: (!own_tree).then_some(Owes::Answer(id)),
             },
             async |submission| {
-                self.answer_questionnaire(session_id, id, submission, Some(author.clone()))
+                self.answer_questionnaire(session_id, id, submission, Some(author.clone()), None)
                     .await
             },
             async |name, act, submission| {

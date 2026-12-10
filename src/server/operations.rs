@@ -1060,7 +1060,8 @@ impl SessionOperations {
     /// the user did not, and the Prompt and the Message it becomes carry it.
     /// `peer` is the fingerprint of the Peer it came through, where it came
     /// through one, which has no Session running past its Posture Ceiling
-    /// work for it (ADR-0107).
+    /// work for it; nor does a Sidekick here, for a Peer it has taken words of
+    /// (ADR-0107).
     ///
     /// A Prompt new to a Session working in a Worktree first takes that
     /// Worktree's checkout lease, recovering the Worktree where it has gone.
@@ -1086,15 +1087,14 @@ impl SessionOperations {
         // Refused before its Worktree is brought back for it, and judged
         // again as it is admitted. One admitted already is answered as it
         // was.
-        if let Some(peer) = peer
-            && !self.sessions.knows_prompt(request.prompt.id)
+        if !self.sessions.knows_prompt(request.prompt.id)
             && self
                 .sessions
                 .session(session_id)
                 .is_some_and(|session| !session.is_subagent())
         {
             self.sessions
-                .refuse_work_past_ceiling(session_id, peer)
+                .refuse_work_past_ceiling(session_id, peer, author.as_ref())
                 .map_err(PromptRefusal::PastCeiling)?;
         }
 
@@ -1209,11 +1209,9 @@ impl SessionOperations {
                 snapshot,
             } => (prompt, delivery, snapshot),
         };
-        if let Some(peer) = peer {
-            self.sessions
-                .refuse_work_past_ceiling(session_id, peer)
-                .map_err(PromptRefusal::PastCeiling)?;
-        }
+        self.sessions
+            .refuse_work_past_ceiling(session_id, peer, None)
+            .map_err(PromptRefusal::PastCeiling)?;
 
         // A Subagent's Session holds no Prompt to promote, so its checkout
         // is never brought back here.
@@ -1513,12 +1511,16 @@ impl SessionOperations {
     /// with one it accepts: one Answer for each Question, each one its
     /// Question takes. The first submission accepted wins, so one that loses
     /// to another is refused as the winner left the Questionnaire standing.
+    ///
+    /// `peer` is the fingerprint of the Peer it is answered through, where it
+    /// is, whose words the Session has taken from then on (ADR-0107).
     pub(crate) async fn answer_questionnaire(
         &self,
         session_id: SessionId,
         id: QuestionnaireId,
         submission: QuestionnaireSubmission,
         author: Option<Author>,
+        peer: Option<&str>,
     ) -> Result<(), AnswerRefusal> {
         self.hydrate(session_id)
             .await
@@ -1540,6 +1542,10 @@ impl SessionOperations {
             questionnaire
                 .check(answer)
                 .map_err(AnswerRefusal::Mismatch)?;
+            // Before its Agent can act on it, and whether or not it lands.
+            if let Some(peer) = peer {
+                self.sessions.note_heard(session_id, peer);
+            }
         }
         let Err(reason) = self
             .providers

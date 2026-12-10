@@ -271,6 +271,7 @@ pub(super) struct SessionRow {
     brokered: bool,
     remote_parent: Option<String>,
     prompt_cache: Option<String>,
+    heard_peers: Option<String>,
 }
 
 #[derive(Insertable, Queryable, Selectable)]
@@ -523,13 +524,20 @@ impl StoredRows {
             subagent_identity,
             brokered,
             moved_from,
+            heard_peers,
             file_diffs,
         } = *session;
         let whole = unsaved.is_whole();
         let stored = unsaved.stored_counts();
         let session_id = snapshot.session.id;
         let id = session_id.to_string();
-        let session = SessionRow::from_parts(summary, snapshot.revision, brokered, moved_from)?;
+        let session = SessionRow::from_parts(
+            summary,
+            snapshot.revision,
+            brokered,
+            moved_from,
+            heard_peers,
+        )?;
         let new_prompts = unstored(&snapshot.prompts, stored.prompts);
         let new_turns = unstored(&snapshot.turns, stored.turns);
         let new_messages = unstored(&snapshot.messages, stored.messages);
@@ -753,6 +761,7 @@ impl SessionRow {
         revision: SessionRevision,
         brokered: bool,
         moved_from: Option<&crate::protocol::ExecutionDirectory>,
+        heard_peers: &std::collections::BTreeSet<String>,
     ) -> Result<Self, StorageError> {
         let session_id = summary.session.id;
         Ok(Self {
@@ -806,6 +815,9 @@ impl SessionRow {
                 .as_ref()
                 .map(|cache| encode(session_id, "Prompt Cache", &StoredPromptCache::from(cache)))
                 .transpose()?,
+            heard_peers: (!heard_peers.is_empty())
+                .then(|| encode(session_id, "Peers heard", heard_peers))
+                .transpose()?,
         })
     }
 
@@ -834,6 +846,15 @@ impl SessionRow {
         serde_json::from_str::<StoredSessionMetadata>(&self.workspace)
             .ok()
             .and_then(|metadata| metadata.moved_from)
+    }
+
+    /// The Peers whose words the row's Session has taken. One that cannot be
+    /// read is the Session's own failure to be, rather than no Peer heard.
+    pub(super) fn heard_peers(&self) -> Result<std::collections::BTreeSet<String>, StorageError> {
+        self.heard_peers.as_deref().map_or_else(
+            || Ok(Default::default()),
+            |peers| decode(&self.id, "Peers heard", peers),
+        )
     }
 
     pub(super) fn into_summary_and_revision(

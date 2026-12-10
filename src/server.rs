@@ -5067,6 +5067,10 @@ async fn submit_questionnaire(
         Ok(author) => author,
         Err(response) => return response,
     };
+    let peer = match brokered::asking_fingerprint(&state, request.headers()) {
+        Ok(peer) => peer,
+        Err(response) => return response,
+    };
     // A submission may carry a secret Answer, so one that does not decode is
     // refused without the decoder's account of it, which would repeat what
     // it was given.
@@ -5084,7 +5088,7 @@ async fn submit_questionnaire(
     // trying to is refused above.
     match state
         .operations
-        .answer_questionnaire(session_id, id, submission, author)
+        .answer_questionnaire(session_id, id, submission, author, peer.as_deref())
         .await
     {
         Ok(()) => StatusCode::NO_CONTENT.into_response(),

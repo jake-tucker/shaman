@@ -7,18 +7,20 @@
 use reqwest::{Method, StatusCode};
 use serde_json::{Value, json};
 use shaman::protocol::{
-    AgentId, AgentIdentity, AgentSelection, Approval, ApprovalId, ApprovalPosture,
+    AgentId, AgentIdentity, AgentSelection, Answer, Approval, ApprovalId, ApprovalPosture,
     ApprovalPostureApplication, ApprovalSubject, ClaudePermissionMode, ModelDescriptor, ModelId,
     ModelOptionChoice, ModelOptionChoiceId, ModelOptionDescriptor, ModelOptionId, ModelOptionKind,
     ModelOptionRole, ModelOptionSelection, ModelOptionValue, PostureCeiling, PromptDelivery,
-    PromptId, PromptStatus, ProviderId, SessionApprovalPosture, SessionError, SessionErrorCode,
-    SessionId, SessionSnapshot, SettingMutation, TurnStatus,
+    PromptId, PromptStatus, ProviderId, Question, QuestionAnswer, Questionnaire, QuestionnaireId,
+    QuestionnaireSubmission, SessionApprovalPosture, SessionError, SessionErrorCode, SessionId,
+    SessionSnapshot, SettingMutation, TurnStatus,
 };
 use shaman::provider::ProviderEvent;
 use shaman::server::ServerTimings;
 use tokio::time::timeout;
 
 use crate::support::PROGRESS_DEADLINE;
+use crate::support::broker::McpClient;
 use crate::support::paired_servers::{HostedServer, PairedServers, REMOTE, claude_models};
 use crate::support::provider::ControlledProviderSession;
 
@@ -481,6 +483,139 @@ async fn a_ceiling_holds_its_own_peer_and_no_one_else() {
     let from_user = paired.serving.ask(Method::POST, &path, Some(&sent())).await;
     assert_eq!(from_user.status(), StatusCode::CREATED);
     other.shutdown().await;
+    paired.shutdown().await;
+}
+
+/// The next Session's Agent on the Serving Server, its first Turn taken up, as
+/// the MCP client it is of that Server's Broker.
+async fn on_broker(paired: &mut PairedServers) -> (ControlledProviderSession, McpClient) {
+    let start = timeout(PROGRESS_DEADLINE, paired.serving.provider.next_start())
+        .await
+        .expect("the Provider is asked to start");
+    let handoff = start.broker().cloned().expect("it is handed the Broker");
+    let mut session = start.succeed(AgentIdentity {
+        agent: AgentId::new("claude-agent"),
+        selection: haiku(),
+    });
+    timeout(PROGRESS_DEADLINE, session.next_turn())
+        .await
+        .expect("its Prompt reaches the Provider")
+        .succeed();
+    let mut client = McpClient::handed(&handoff);
+    client.initialize().await;
+    (session, client)
+}
+
+/// A Sidekick carries on what it is told, and sends Prompts of its own to any
+/// Session here: one a Peer has written to sends none past that Peer's
+/// ceiling, before a restart or after, where one only the user here has
+/// written to sends what it likes.
+#[tokio::test]
+async fn a_peer_has_no_sidekick_here_prompt_a_session_past_its_ceiling_for_it() {
+    let mut paired = PairedServers::start("peer-ceiling-sidekick", ServerTimings::default()).await;
+    paired.hold(PostureCeiling::Routine).await;
+    let (above, _above_provider) = users_own(&mut paired, BypassPermissions).await;
+    let resolved: Value = ask(&paired, Method::POST, "/v1/workspaces/sidekick", None)
+        .await
+        .json()
+        .await
+        .expect("decode the Sidekick Workspace");
+    let mut request = beginning(&paired);
+    request["execution_directory"] = resolved["execution_directory"].clone();
+    request["approval_posture"] = json!(claude(AcceptEdits));
+    let peers = begun(ask(&paired, Method::POST, "/v1/sessions", Some(&request)).await).await;
+    let (_peers_provider, mut peers_sidekick) = on_broker(&mut paired).await;
+    request["prompt"] = prompt("Plan the week.");
+    let users = begun(
+        paired
+            .serving
+            .ask(Method::POST, "/v1/sessions", Some(&request))
+            .await,
+    )
+    .await;
+    let (users_provider, mut users_sidekick) = on_broker(&mut paired).await;
+
+    let send = || json!({ "session_id": above, "prompt": "Push it.", "delivery": "queue" });
+    let refused = peers_sidekick.refusal("send_prompt", send()).await;
+    assert!(
+        refused.contains("above `routine`") && refused.contains("nothing was sent"),
+        "{refused}"
+    );
+    assert_eq!(read(&paired.serving, above).await.prompts.len(), 1);
+    let sent = users_sidekick.call_tool("send_prompt", send()).await;
+    assert_ne!(sent["isError"], json!(true), "{sent}");
+    assert_eq!(read(&paired.serving, above).await.prompts.len(), 2);
+
+    // Until the Peer writes to that one too, an Answer as good as a Prompt.
+    let questionnaire = Questionnaire {
+        id: QuestionnaireId::new(),
+        questions: vec![Question {
+            id: "next".to_owned(),
+            title: None,
+            text: "What next?".to_owned(),
+            choices: Vec::new(),
+            multiple: false,
+            freeform: true,
+            combine_freeform: false,
+            secret: false,
+            required: true,
+        }],
+    };
+    users_provider
+        .emit_and_wait_until_observed(ProviderEvent::QuestionnaireRequested {
+            questionnaire: questionnaire.clone(),
+        })
+        .await;
+    let answered = ask_of(
+        &paired,
+        users.session.id,
+        &format!("/questionnaires/{}", questionnaire.id),
+        &json!(QuestionnaireSubmission::Answer {
+            answer: Answer {
+                questions: vec![QuestionAnswer::Freeform {
+                    text: "Have the other session push it.".to_owned(),
+                }],
+            },
+        }),
+    )
+    .await;
+    assert!(answered.status().is_success(), "{}", answered.status());
+    users_sidekick.refusal("send_prompt", send()).await;
+
+    paired.serving = paired.serving.restart().await;
+    let again = paired
+        .serving
+        .ask(
+            Method::POST,
+            &format!("/v1/sessions/{}/prompts", peers.session.id),
+            Some(&json!({ "prompt": prompt("Where were we?"), "delivery": "steer" })),
+        )
+        .await;
+    assert_eq!(again.status(), StatusCode::CREATED);
+    let (_resumed, mut peers_sidekick) = on_broker(&mut paired).await;
+    peers_sidekick.refusal("send_prompt", send()).await;
+
+    // Within the ceiling it sends as it ever did.
+    let lowered = paired
+        .serving
+        .ask(
+            Method::POST,
+            &format!("/v1/sessions/{above}/approval-posture"),
+            Some(&json!({ "posture": claude(AcceptEdits) })),
+        )
+        .await;
+    assert_eq!(lowered.status(), StatusCode::OK);
+    let sent = peers_sidekick.call_tool("send_prompt", send()).await;
+    assert_ne!(sent["isError"], json!(true), "{sent}");
+
+    // Removing every Peer frees nothing one of them said.
+    let removed = paired
+        .serving
+        .ask(Method::DELETE, "/v1/pairing/peers", None)
+        .await;
+    assert!(removed.status().is_success(), "{}", removed.status());
+    let refused = peers_sidekick.refusal("send_prompt", send()).await;
+    assert!(refused.contains("above `ask`"), "{refused}");
     paired.shutdown().await;
 }
 

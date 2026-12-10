@@ -10,9 +10,12 @@
 //! ([`SessionStore::hold_to_ceilings`]), and what is judged after it is
 //! judged by the lower one: nothing passes between the two.
 
+use tokio::sync::watch;
+
 use super::{ApprovalPostureUpdate, HeldPosture, PostureDelivery};
 use crate::protocol::{
-    ApprovalPosture, EffectiveSettings, PostureCeiling, ProviderId, SessionError, SessionId,
+    ApprovalPosture, Author, EffectiveSettings, PostureCeiling, ProviderId, SessionError,
+    SessionId, SettingsSnapshot,
 };
 use crate::sessions::{SessionRecord, SessionStore, SessionStoreState};
 use crate::storage::StorageSink;
@@ -31,6 +34,8 @@ pub(crate) trait PeerCeilings: Send + Sync {
 pub(crate) struct PastCeiling {
     pub(crate) ceiling: PostureCeiling,
     asked: PastCeilingAsk,
+    /// Whether a Sidekick here asked, held to a Peer it has taken words of.
+    by_sidekick: bool,
 }
 
 /// What a Peer asked too much of.
@@ -58,6 +63,25 @@ impl PastCeiling {
 impl std::fmt::Display for PastCeiling {
     fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         let limit = self.ceiling.wire_name();
+        if self.by_sidekick {
+            return write!(
+                formatter,
+                "{} an approval posture above `{limit}`, as far as work here may run on its own \
+                 for a paired device this Sidekick session has taken instructions from, so \
+                 nothing was sent. {}, or ask from a Sidekick session no paired device has \
+                 written to.",
+                if self.asked == PastCeilingAsk::WorkUnderWay {
+                    "That session is still working under"
+                } else {
+                    "That session has"
+                },
+                if self.asked == PastCeilingAsk::WorkUnderWay {
+                    "Wait until it is done"
+                } else {
+                    "The user can lower that session's approval posture, raise that device's limit"
+                },
+            );
+        }
         match self.asked {
             PastCeilingAsk::Posture => write!(
                 formatter,
@@ -83,12 +107,27 @@ impl std::fmt::Display for PastCeiling {
     }
 }
 
-/// A Peer asking for work, and the Settings it is judged by, read before the
-/// store's lock is taken and only where a Peer does ask.
-pub(in crate::sessions) struct AskingPeer<'a> {
-    /// The Peer's fingerprint.
-    peer: &'a str,
-    settings: EffectiveSettings,
+/// Who asks for work that a ceiling may hold.
+#[derive(Clone, Copy)]
+pub(in crate::sessions) enum Asker<'a> {
+    /// A Peer, by its fingerprint.
+    Peer(&'a str),
+    /// The Sidekick of a Session here, which carries on what each Peer it has
+    /// taken words of told it.
+    Sidekick(SessionId),
+}
+
+impl<'a> Asker<'a> {
+    /// The Peer `peer`, where work is asked for through one, whoever there it
+    /// is asked by; or the Sidekick here `author` names. `None` for the user
+    /// here, whom nothing holds.
+    pub(in crate::sessions) fn of(peer: Option<&'a str>, author: Option<&Author>) -> Option<Self> {
+        peer.map(Self::Peer).or_else(|| {
+            author
+                .and_then(Author::sidekick_session)
+                .map(Self::Sidekick)
+        })
+    }
 }
 
 /// An Agent Selection as a Peer asks for it, judged against its ceiling.
@@ -129,28 +168,31 @@ impl SessionStore {
             .ceiling_of(peer)
     }
 
-    /// Refuses the Peer `peer` having `session_id` work while that would run
-    /// past its ceiling, as admitting its Prompt would
+    /// Refuses the Peer `peer`, or the Sidekick here `author` names, having
+    /// `session_id` work past a ceiling it is held to, as admitting its Prompt
+    /// would
     /// ([`Self::admit_asked_by`]): asked ahead of what a Prompt is made ready
     /// with, so a Prompt bound to be refused leaves nothing behind.
     pub(crate) fn refuse_work_past_ceiling(
         &self,
         session_id: SessionId,
-        peer: &str,
+        peer: Option<&str>,
+        author: Option<&Author>,
     ) -> Result<(), PastCeiling> {
-        let asking = self.asking(Some(peer));
         self.state
             .lock()
             .expect("Session store lock is not poisoned")
-            .refuse_work_past_ceiling(session_id, asking.as_ref())
+            .refuse_work_past_ceiling(session_id, Asker::of(peer, author), &self.settings)
     }
 
-    /// The Peer `peer` as one asking for work, where one does.
-    pub(in crate::sessions) fn asking<'a>(&self, peer: Option<&'a str>) -> Option<AskingPeer<'a>> {
-        peer.map(|peer| AskingPeer {
-            peer,
-            settings: self.settings.borrow().settings.clone(),
-        })
+    /// Notes that `session_id` is about to take words of the Peer `peer`, as
+    /// [`SessionStoreState::note_heard`] does, ahead of handing them to its
+    /// Provider.
+    pub(crate) fn note_heard(&self, session_id: SessionId, peer: &str) {
+        self.state
+            .lock()
+            .expect("Session store lock is not poisoned")
+            .note_heard(session_id, Some(peer));
     }
 
     /// Refuses a Selection that chooses a Mode past its Peer's ceiling, where
@@ -341,15 +383,48 @@ impl SessionStoreState {
         )
     }
 
-    /// Refuses the Peer `asking`, where one is, having `session_id` work
-    /// while any of it would run past its ceiling, leaving what the Session
+    /// Notes that `session_id` has taken words of the Peer `peer`, where one
+    /// spoke: for the Session heading its tree, whose Agent hears of all that
+    /// is done beneath it.
+    pub(in crate::sessions) fn note_heard(&mut self, session_id: SessionId, peer: Option<&str>) {
+        let Some(peer) = peer else {
+            return;
+        };
+        let head = self.top_level_of(session_id).unwrap_or(session_id);
+        if let Some(record) = self.sessions.get_mut(&head)
+            && record.heard_peers.insert(peer.to_owned())
+        {
+            record.unsaved.note_summary();
+        }
+    }
+
+    /// The ceiling `asker` is held to, where it is held to any: a Peer's own, and
+    /// for a Sidekick the lowest of those of the Peers it has taken words of.
+    /// A Peer enrolled no longer holds it to the lowest there is, as what it
+    /// said is in the conversation still.
+    fn ceiling_on(&self, asker: Asker<'_>) -> Option<PostureCeiling> {
+        match asker {
+            Asker::Peer(peer) => Some(self.ceiling_of(peer)),
+            Asker::Sidekick(sidekick) => self
+                .sessions
+                .get(&sidekick)
+                .map(|record| &record.heard_peers)
+                .or_else(|| self.heard_by_deleted.get(&sidekick))?
+                .iter()
+                .map(|peer| self.ceiling_of(peer))
+                .min_by_key(|ceiling| ceiling.level()),
+        }
+    }
+
+    /// Refuses `asker`, where one held to a ceiling asks, having `session_id`
+    /// work while any of it would run past that, leaving what the Session
     /// holds as it is. The Session is judged by each posture the work might
     /// come to run under:
     ///
     /// - the one it holds;
     /// - the one its next Turn would begin under, which differs from that
     ///   while a change of the Settings is being taken up, and which refuses
-    ///   the Peer wherever it cannot be named, as how far it runs is not
+    ///   it wherever it cannot be named, as how far it runs is not
     ///   known then;
     /// - the one its Provider is at work under, which outlives a lower one
     ///   until its Provider takes that: from its next Turn alone, as Codex
@@ -360,12 +435,15 @@ impl SessionStoreState {
     pub(in crate::sessions) fn refuse_work_past_ceiling(
         &self,
         session_id: SessionId,
-        asking: Option<&AskingPeer<'_>>,
+        asker: Option<Asker<'_>>,
+        settings: &watch::Receiver<SettingsSnapshot>,
     ) -> Result<(), PastCeiling> {
-        let Some(AskingPeer { peer, settings }) = asking else {
+        let Some(asker) = asker else {
             return Ok(());
         };
-        let ceiling = self.ceiling_of(peer);
+        let Some(ceiling) = self.ceiling_on(asker) else {
+            return Ok(());
+        };
         if ceiling.is_unrestricted() {
             return Ok(());
         }
@@ -378,7 +456,10 @@ impl SessionStoreState {
         };
         let held = session.approval_posture.as_ref().map(|held| &held.value);
         let next = match &session.agent_selection {
-            Some(selection) => self.posture_in_force(session_id, &selection.provider, settings),
+            Some(selection) => {
+                let settings = settings.borrow().settings.clone();
+                self.posture_in_force(session_id, &selection.provider, &settings)
+            }
             None => held.cloned(),
         };
         let asked = if held.is_some_and(|held| !ceiling.allows(held))
@@ -393,7 +474,11 @@ impl SessionStoreState {
         } else {
             return Ok(());
         };
-        Err(PastCeiling { ceiling, asked })
+        Err(PastCeiling {
+            ceiling,
+            asked,
+            by_sidekick: matches!(asker, Asker::Sidekick(_)),
+        })
     }
 
     /// Refuses the Peer `peer`, where one asks, having a Session take
@@ -407,6 +492,7 @@ impl SessionStoreState {
             Some(ceiling) if !ceiling.allows(posture) => Err(PastCeiling {
                 ceiling,
                 asked: PastCeilingAsk::Posture,
+                by_sidekick: false,
             }),
             _ => Ok(()),
         }
@@ -424,6 +510,7 @@ impl SessionStoreState {
             return Err(PastCeiling {
                 ceiling,
                 asked: PastCeilingAsk::Mode,
+                by_sidekick: false,
             });
         }
         Ok(())
@@ -458,6 +545,7 @@ impl SessionStoreState {
             None => Err(PastCeiling {
                 ceiling,
                 asked: PastCeilingAsk::Posture,
+                by_sidekick: false,
             }),
         }
     }

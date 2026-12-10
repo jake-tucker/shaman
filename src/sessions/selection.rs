@@ -13,7 +13,7 @@ use crate::protocol::{
 
 use super::{
     SessionRecord, SessionStore,
-    posture::{PastCeiling, PeerSelection},
+    posture::{Asker, PastCeiling, PeerSelection},
     prompts::{PromptOrigin, PromptOwner},
     settlement::{OpenInterventions, TrailingCommandOutput, settle_in_flight_changes},
 };
@@ -164,7 +164,7 @@ impl SessionStore {
         request: UpdateAgentSelectionRequest,
         asked: Option<PeerSelection<'_>>,
     ) -> Result<AgentSelectionMutation, AgentSelectionMutationError> {
-        let asking = self.asking(asked.map(|asked| asked.peer));
+        let asker = Asker::of(asked.map(|asked| asked.peer), None);
         let mut state = self
             .state
             .lock()
@@ -196,7 +196,7 @@ impl SessionStore {
             state
                 .refuse_mode_past_ceiling(asked)
                 .and_then(|()| match record.pending_selection_retry_prompt() {
-                    Some(_) => state.refuse_work_past_ceiling(session_id, asking.as_ref()),
+                    Some(_) => state.refuse_work_past_ceiling(session_id, asker, &self.settings),
                     None => Ok(()),
                 })
                 .map_err(AgentSelectionMutationError::PastCeiling)?;

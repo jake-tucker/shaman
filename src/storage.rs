@@ -55,7 +55,7 @@ use rows::{
 };
 
 const DATABASE_FILE: &str = "shaman.db";
-const CURRENT_SCHEMA_VERSION: &str = "20261204000000";
+const CURRENT_SCHEMA_VERSION: &str = "20261210000000";
 const MIGRATIONS: EmbeddedMigrations = embed_migrations!("migrations");
 
 diesel::table! {
@@ -77,6 +77,7 @@ diesel::table! {
         brokered -> Bool,
         remote_parent -> Nullable<Text>,
         prompt_cache -> Nullable<Text>,
+        heard_peers -> Nullable<Text>,
     }
 }
 
@@ -265,6 +266,9 @@ pub(crate) struct PersistedSession {
     /// Where the Session's Agent last worked, while the Session has Moved
     /// since and its Agent has yet to be told (ADR 0059).
     pub(crate) moved_from: Option<crate::protocol::ExecutionDirectory>,
+    /// The Peers whose words the Session has taken, by their fingerprints
+    /// (ADR-0107).
+    pub(crate) heard_peers: std::collections::BTreeSet<String>,
 }
 
 impl PersistedSession {
@@ -280,6 +284,7 @@ impl PersistedSession {
             subagent_identity: None,
             brokered: false,
             moved_from: None,
+            heard_peers: Default::default(),
         }
     }
 }
@@ -1181,7 +1186,9 @@ fn load_sessions(repository: StorageRepository) -> Result<RestoredSessions, Stor
         let turns = by_session.remove(&row.id).unwrap_or_default();
         let brokered = row.brokered();
         let moved_from = row.moved_from();
+        let heard_peers = row.heard_peers();
         let result = (|| {
+            let heard_peers = heard_peers?;
             let (mut summary, revision) = row.into_summary_and_revision()?;
             let turns = turns
                 .into_iter()
@@ -1221,6 +1228,7 @@ fn load_sessions(repository: StorageRepository) -> Result<RestoredSessions, Stor
                 subagent_identity: None,
                 brokered,
                 moved_from,
+                heard_peers,
             })
         })();
         match result {
@@ -1252,6 +1260,7 @@ fn load_session(
     let stored_session_id = row.id.clone();
     let brokered = row.brokered();
     let moved_from = row.moved_from();
+    let heard_peers = row.heard_peers()?;
     let (mut summary, revision) = row.into_summary_and_revision()?;
     let prompt_rows = prompts::table
         .filter(prompts::session_id.eq(&stored_session_id))
@@ -1397,6 +1406,7 @@ fn load_session(
         subagent_identity: subagent_identity_row.map(ProviderSubagentIdentityRow::into_identity),
         brokered,
         moved_from,
+        heard_peers,
     })
 }
 

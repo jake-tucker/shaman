@@ -12,6 +12,7 @@ use std::collections::{HashMap, HashSet};
 use super::{SessionStore, SessionStoreState};
 use crate::protocol::{PostureCeiling, PostureColumn, PostureLevel};
 use crate::storage::StorageSink;
+pub(super) use ceilings::Asker;
 pub(crate) use ceilings::{PastCeiling, PeerBeginning, PeerCeilings, PeerSelection};
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]

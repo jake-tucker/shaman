@@ -19,11 +19,11 @@ use crate::{
     ansi::NormalizedText,
     protocol::{
         AdmitPromptRequest, AgentSelection, AgentSelectionOperationId, ApprovalPosture,
-        ApprovalPostureApplication, ClaudePermissionMode, CodexApprovalPolicy, CodexSandboxMode,
-        CreateSessionRequest, EffectiveSettings, ExecutionDirectory, InheritedApprovalPosture,
-        InitialPrompt, ModelId, PostureCeiling, PromptDelivery, PromptId, ProviderId, RemoteParent,
-        ResolvedWorkspace, SessionApprovalPosture, SessionId, SettingsSnapshot,
-        UpdateAgentSelectionRequest, UpdateApprovalPostureRequest, Workspace,
+        ApprovalPostureApplication, Author, ClaudePermissionMode, CodexApprovalPolicy,
+        CodexSandboxMode, CreateSessionRequest, EffectiveSettings, ExecutionDirectory,
+        InheritedApprovalPosture, InitialPrompt, ModelId, PostureCeiling, PromptDelivery, PromptId,
+        ProviderId, RemoteParent, ResolvedWorkspace, SessionApprovalPosture, SessionId,
+        SettingsSnapshot, UpdateAgentSelectionRequest, UpdateApprovalPostureRequest, Workspace,
     },
     storage::{RestoredSessions, StorageRepository, StorageWriter},
 };
@@ -913,5 +913,195 @@ async fn nothing_asked_as_a_ceiling_is_lowered_slips_past_it() {
             .expect("every ask is done")
             .close()
             .await;
+    }
+}
+
+/// Sends `session_id` a Prompt as the Sidekick of `sidekick` does with
+/// `send_prompt`.
+fn sidekick_sends(
+    store: &SessionStore,
+    sidekick: SessionId,
+    session_id: SessionId,
+) -> Result<(), super::PastCeiling> {
+    let author = Author::Sidekick {
+        session_id: sidekick,
+        title: "Plan the work".to_owned(),
+    };
+    match store.admit_asked_by(session_id, follow_up(), Vec::new(), Some(author), None) {
+        Ok(_) => Ok(()),
+        Err(AdmitPromptError::PastCeiling(past)) => Err(past),
+        Err(other) => panic!("the Prompt is judged by the ceiling alone: {other:?}"),
+    }
+}
+
+/// A Session as [`PEER`], or the user here, begins one at `mode`.
+fn begun_by(fixture: &Fixture, peer: Option<&str>, mode: ClaudePermissionMode) -> SessionId {
+    match fixture.begin(fixture.request(Some(claude(mode))), peer, false) {
+        Ok(StoreOutcome::Created(session_id)) => session_id,
+        other => panic!("the Session begins: {other:?}"),
+    }
+}
+
+/// Every way a Peer's words reach a Session holds its Sidekick to that Peer's
+/// ceiling from then on, and one no Peer has written to is held to nothing.
+#[tokio::test]
+async fn a_sidekick_is_held_to_the_ceiling_of_each_peer_it_has_taken_words_of() {
+    let fixture = Fixture::holding(PostureCeiling::Routine).await;
+    let store = &fixture.store;
+    let above = fixture.own(BypassPermissions);
+    let within = fixture.own(AcceptEdits);
+    let settled = || {
+        let session_id = fixture.own(AcceptEdits);
+        let first = store.snapshot(session_id).unwrap().prompts[0].id;
+        let turn = store
+            .deliver_prompt(session_id, first, None, DeliveredTurnStatus::Active)
+            .unwrap()
+            .expect("the Prompt begins a Turn")
+            .turn_id;
+        (session_id, turn)
+    };
+    let ends = |session_id, turn| {
+        store
+            .finish_provider_turn(
+                session_id,
+                turn,
+                super::ProviderTurnOutcome::Completed {
+                    trailing_output: TrailingCommandOutput::new(),
+                },
+            )
+            .unwrap();
+    };
+
+    let begun = begun_by(&fixture, Some(PEER), AcceptEdits);
+    let (prompted, _) = settled();
+    fixture.prompt(prompted, Some(PEER)).unwrap();
+    let (promoted, _) = settled();
+    let queued = follow_up();
+    let queued_id = queued.prompt.id;
+    store.admit(promoted, queued, Vec::new(), None).unwrap();
+    assert!(sidekick_sends(store, promoted, above).is_ok());
+    store
+        .promote_asked_by(promoted, queued_id, SteerSupport::Supported, Some(PEER))
+        .unwrap();
+    let (compacted, turn) = settled();
+    ends(compacted, turn);
+    store
+        .begin_requested_compaction(compacted, Some(PEER))
+        .unwrap();
+    let (answered, _) = settled();
+    store.note_heard(answered, PEER);
+    // An Answer to a Subagent is its spawner's to hear of.
+    let (spawner, _) = settled();
+    store.note_heard(fixture.beneath(spawner, "claude"), PEER);
+
+    for sidekick in [begun, prompted, promoted, compacted, answered, spawner] {
+        let past = sidekick_sends(store, sidekick, above).expect_err("it is held to the Peer's");
+        assert_eq!(past.ceiling, PostureCeiling::Routine);
+        assert!(past.to_string().contains("nothing was sent"), "{past}");
+        assert!(sidekick_sends(store, sidekick, within).is_ok());
+    }
+    let (users, _) = settled();
+    fixture.prompt(users, None).unwrap();
+    assert!(sidekick_sends(store, users, above).is_ok());
+    assert!(
+        fixture.prompt(above, None).is_ok(),
+        "nor is the user here held, whatever their Sidekick is"
+    );
+    fixture.close().await;
+}
+
+/// What a Peer said is in the conversation for good, so a Sidekick is held to
+/// the ceiling that Peer has as each Prompt is sent, the lowest of several's,
+/// and the lowest there is once one is removed.
+#[tokio::test]
+async fn a_sidekicks_prompt_is_judged_by_the_ceilings_its_peers_hold_as_it_is_sent() {
+    let fixture = Fixture::holding(PostureCeiling::Unrestricted).await;
+    fixture.ceilings.set("phone", PostureCeiling::Contained);
+    let store = &fixture.store;
+    let sidekick = begun_by(&fixture, Some(PEER), AcceptEdits);
+    let (bypass, dont_ask, routine, ask) = (
+        fixture.own(BypassPermissions),
+        fixture.own(DontAsk),
+        fixture.own(AcceptEdits),
+        fixture.own(Ask),
+    );
+    let reaches = |expected: [bool; 4]| {
+        for (session_id, reached) in [bypass, dont_ask, routine, ask].into_iter().zip(expected) {
+            assert_eq!(sidekick_sends(store, sidekick, session_id).is_ok(), reached);
+        }
+    };
+    reaches([true, true, true, true]);
+    fixture.prompt(sidekick, Some("phone")).unwrap();
+    reaches([false, true, true, true]);
+    fixture.ceilings.set(PEER, PostureCeiling::Routine);
+    reaches([false, false, true, true]);
+    fixture.ceilings.0.lock().unwrap().remove(PEER);
+    reaches([false, false, false, true]);
+
+    // Stopped and deleted while what it sent was on its way, it is judged as
+    // it was.
+    let prompts = store.snapshot(sidekick).unwrap().prompts;
+    store
+        .cancel(sidekick, prompts[1].id)
+        .expect("the Prompt still waits");
+    let turn = store
+        .deliver_prompt(sidekick, prompts[0].id, None, DeliveredTurnStatus::Active)
+        .unwrap()
+        .expect("the Prompt begins a Turn")
+        .turn_id;
+    store
+        .finish_provider_turn(
+            sidekick,
+            turn,
+            super::ProviderTurnOutcome::Interrupted {
+                trailing_output: TrailingCommandOutput::new(),
+            },
+        )
+        .unwrap();
+    store.delete(sidekick).expect("the Sidekick's Session goes");
+    reaches([false, false, false, true]);
+    fixture.close().await;
+}
+
+/// A restart forgets none of it, whether or not the Sidekick's history has
+/// been read in since.
+#[tokio::test]
+async fn a_sidekick_is_held_to_its_peers_ceilings_by_the_next_process_too() {
+    let directory = tempfile::tempdir().unwrap();
+    let mut heard = super::restoration_tests::persisted(directory.path(), None);
+    heard.heard_peers = [PEER.to_owned()].into();
+    let sidekick = heard.snapshot.session.id;
+    let unheard = super::restoration_tests::persisted(directory.path(), None);
+    let users = unheard.snapshot.session.id;
+    let mut above = super::restoration_tests::persisted(directory.path(), None);
+    above.snapshot.session.agent_selection = Some(claude_selection());
+    above.snapshot.session.approval_posture = Some(SessionApprovalPosture {
+        value: claude(BypassPermissions),
+        pinned: true,
+        application: ApprovalPostureApplication::Applied,
+        clamped: false,
+    });
+    above.summary.session = above.snapshot.session.clone();
+    let session_id = above.snapshot.session.id;
+    let (repository, writer, store) =
+        deferred_store(directory.path(), vec![heard, unheard, above]).await;
+    let ceilings = Ceilings::default();
+    ceilings.set(PEER, PostureCeiling::Contained);
+    let store = store.with_peer_ceilings(Arc::new(ceilings));
+    store.hydrate(session_id).await.unwrap();
+
+    assert!(sidekick_sends(&store, sidekick, session_id).is_err());
+    store.hydrate(sidekick).await.unwrap();
+    assert!(sidekick_sends(&store, sidekick, session_id).is_err());
+    assert!(sidekick_sends(&store, users, session_id).is_ok());
+
+    // And one heard from now is stored with the rest.
+    store.hydrate(users).await.unwrap();
+    store.note_heard(users, "phone");
+    store.note_heard(sidekick, "phone");
+    writer.shutdown().await.unwrap();
+    for (session_id, expected) in [(sidekick, vec![PEER, "phone"]), (users, vec!["phone"])] {
+        let reloaded = repository.session(session_id).await.unwrap().unwrap();
+        assert_eq!(reloaded.heard_peers.iter().collect::<Vec<_>>(), expected);
     }
 }
