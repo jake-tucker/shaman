@@ -6,7 +6,7 @@
 //! - Kept Picture and Attachment bytes are fetched from their owning Server
 //!   through `shaman-client-runtime`'s [`Ask::Thumbnail`] route as their rows
 //!   near view (or as the viewer opens / steps), and held in memory alone up to
-//!   64 MiB ([`PictureByteCache`]), least recently shown dropped first.
+//!   64 MiB ([`held::HeldImages`]), least recently shown dropped first.
 //! - Pictures exceeding 8,192 px on either side are never fetched and stand as
 //!   a frame saying they are too tall or too wide to show.
 //! - Decoded pixels are managed by Rune's [`ImageCache`] off the UI thread, and
@@ -15,11 +15,12 @@
 
 #[cfg(any(debug_assertions, test))]
 pub(crate) mod assets;
+pub(crate) mod held;
 pub(crate) mod markdown;
 pub(crate) mod tool_call;
 pub(crate) mod viewer;
 
-use std::collections::{HashMap, HashSet};
+use std::collections::HashSet;
 use std::ops::Range;
 use std::sync::Arc;
 
@@ -28,11 +29,12 @@ use rune_kit::ImageZoom;
 use shaman_client_model::attachments::ThumbnailRequest;
 use shaman_client_model::client::ClientModel;
 use shaman_client_model::pictures::{
-    GalleryPicture, PictureByteCache, PictureSource, message_tiles, readable_dimensions,
-    session_gallery,
+    GalleryPicture, PictureSource, message_tiles, readable_dimensions, session_gallery,
 };
 use shaman_client_model::transcript::{Opening, TranscriptUnit};
 use shaman_protocol::{Activity, AttachmentId, MessageRole, Outlook, SessionReference};
+
+pub(crate) use held::{HeldImages, PictureState};
 
 use crate::run::Ask;
 use crate::window::Window;
@@ -101,23 +103,10 @@ pub(crate) fn retry_key(picture_key: &str) -> String {
     format!("{picture_key}-retry")
 }
 
-/// What the view draws for a readable picture id right now.
-pub(crate) enum PictureState<'a> {
-    Ready(&'a Image),
-    Failed,
-    Loading,
-}
-
-struct DecodedPicture {
-    image: Image,
-    ready_reported: bool,
-}
-
 /// Window-owned picture cache, decode handles, in-flight fetch tracker, and
 /// full-window viewer state. Nothing here lives in a static.
 pub(crate) struct PictureStore {
-    bytes: PictureByteCache,
-    cache: ImageCache,
+    held: HeldImages<AttachmentId, ThumbnailRequest>,
     /// Workaround for Rune: synchronously ready 1×1 transparent RGBA image
     /// returned from `Markdown::images` while a matched picture is loading,
     /// failed, oversize, or not kept, because `rune_kit::Markdown` skips
@@ -125,13 +114,7 @@ pub(crate) struct PictureStore {
     /// `Image`. Removed once `rune_kit::Markdown` invokes `image_frame` (or a
     /// missing/loading-image callback) in those states.
     sentinel: Image,
-    decoded: HashMap<AttachmentId, DecodedPicture>,
-    in_flight: HashSet<AttachmentId>,
-    by_request: HashMap<ThumbnailRequest, AttachmentId>,
-    failed: HashSet<AttachmentId>,
-    next_request: u64,
     visible_rows: Option<(SessionReference, Range<usize>)>,
-    revision: u64,
     pub(crate) viewer: Option<viewer::PictureViewer>,
     pub(crate) viewer_zoom: ImageZoom,
 }
@@ -148,19 +131,12 @@ impl PictureStore {
     }
 
     pub(crate) fn with_budget(budget: usize) -> Self {
-        let cache = ImageCache::new(Arc::new(|| {}));
-        let sentinel = make_sentinel(&cache);
+        let held = HeldImages::with_budget(budget, ThumbnailRequest::numbered);
+        let sentinel = make_sentinel(held.cache());
         Self {
-            bytes: PictureByteCache::with_budget(budget),
-            cache,
+            held,
             sentinel,
-            decoded: HashMap::new(),
-            in_flight: HashSet::new(),
-            by_request: HashMap::new(),
-            failed: HashSet::new(),
-            next_request: 1,
             visible_rows: None,
-            revision: 0,
             viewer: None,
             viewer_zoom: ImageZoom::new(),
         }
@@ -171,28 +147,7 @@ impl PictureStore {
     /// a debug scene).
     pub(crate) fn attach_image_cache(&mut self, cache: ImageCache) {
         self.sentinel = make_sentinel(&cache);
-        self.cache = cache;
-        let ids: Vec<AttachmentId> = self.decoded.keys().cloned().collect();
-        for id in ids {
-            if let Some(bytes) = self.bytes.peek(&id).cloned() {
-                let was_ready = self
-                    .decoded
-                    .get(&id)
-                    .is_some_and(|entry| entry.ready_reported);
-                let image = self.cache.load(bytes);
-                if was_ready {
-                    let _ = image.wait();
-                }
-                let ready = image.is_ready();
-                self.decoded.insert(
-                    id,
-                    DecodedPicture {
-                        image,
-                        ready_reported: ready,
-                    },
-                );
-            }
-        }
+        self.held.attach_cache(cache);
     }
 
     pub(crate) fn sentinel(&self) -> Image {
@@ -200,7 +155,7 @@ impl PictureStore {
     }
 
     pub(crate) fn revision(&self) -> u64 {
-        self.revision
+        self.held.revision()
     }
 
     pub(crate) fn viewer_open(&self) -> bool {
@@ -211,51 +166,17 @@ impl PictureStore {
     /// `Wants::thumbnails` so the runtime keeps them alive and aborts cancelled
     /// ones.
     pub(crate) fn awaited_requests(&self) -> HashSet<ThumbnailRequest> {
-        self.by_request.keys().copied().collect()
+        self.held.awaited()
     }
 
     pub(crate) fn state_of(&self, id: &AttachmentId) -> PictureState<'_> {
-        if self.failed.contains(id) {
-            return PictureState::Failed;
-        }
-        if let Some(entry) = self.decoded.get(id)
-            && entry.image.is_ready()
-        {
-            if entry.image.error().is_some() {
-                return PictureState::Failed;
-            }
-            return PictureState::Ready(&entry.image);
-        }
-        PictureState::Loading
+        self.held.state_of(id)
     }
 
     /// Ensures `id` is cached or queued to fetch from `origin`. Returns an
     /// [`Ask::Thumbnail`] when a new fetch should be dispatched.
     pub(crate) fn ensure_fetched(&mut self, origin: Outlook, id: AttachmentId) -> Option<Ask> {
-        if self.bytes.touch(&id) {
-            if !self.decoded.contains_key(&id)
-                && let Some(bytes) = self.bytes.peek(&id).cloned()
-            {
-                let image = self.cache.load(bytes);
-                let ready = image.is_ready();
-                self.decoded.insert(
-                    id,
-                    DecodedPicture {
-                        image,
-                        ready_reported: ready,
-                    },
-                );
-                self.revision = self.revision.wrapping_add(1);
-            }
-            return None;
-        }
-        if self.in_flight.contains(&id) || self.failed.contains(&id) {
-            return None;
-        }
-        let request = ThumbnailRequest::numbered(self.next_request);
-        self.next_request = self.next_request.wrapping_add(1);
-        self.in_flight.insert(id.clone());
-        self.by_request.insert(request, id.clone());
+        let request = self.held.want(&id)?;
         Some(Ask::Thumbnail {
             request,
             origin,
@@ -266,10 +187,7 @@ impl PictureStore {
 
     /// Clears any failure for `id` and dispatches a fresh fetch.
     pub(crate) fn retry(&mut self, origin: Outlook, id: AttachmentId) -> Option<Ask> {
-        self.failed.remove(&id);
-        self.decoded.remove(&id);
-        self.bytes.remove(&id);
-        self.revision = self.revision.wrapping_add(1);
+        self.held.forget(&id);
         self.ensure_fetched(origin, id)
     }
 
@@ -280,77 +198,19 @@ impl PictureStore {
         id: AttachmentId,
         bytes: Option<Arc<[u8]>>,
     ) -> bool {
-        if self.by_request.get(&request) != Some(&id) {
-            return false;
-        }
-        self.by_request.remove(&request);
-        self.in_flight.remove(&id);
-
-        match bytes {
-            Some(bytes) => {
-                let evicted = self.bytes.insert(id.clone(), bytes.clone());
-                for old in evicted {
-                    self.decoded.remove(&old);
-                }
-                self.failed.remove(&id);
-                if self.bytes.contains(&id) {
-                    let image = self.cache.load(bytes);
-                    let ready = image.is_ready();
-                    if ready && image.error().is_some() {
-                        self.bytes.remove(&id);
-                        self.decoded.remove(&id);
-                        self.failed.insert(id);
-                    } else {
-                        self.decoded.insert(
-                            id,
-                            DecodedPicture {
-                                image,
-                                ready_reported: ready,
-                            },
-                        );
-                    }
-                } else {
-                    self.failed.insert(id);
-                }
-            }
-            None => {
-                self.failed.insert(id);
-            }
-        }
-        self.revision = self.revision.wrapping_add(1);
-        true
+        self.held.awaits(request) == Some(&id) && self.held.land(request, bytes)
     }
 
     /// Checks background Rune decodes that completed since the last frame,
     /// bumping `revision` so affected Transcript rows redraw.
     pub(crate) fn poll_decoded(&mut self) -> bool {
-        let mut changed = false;
-        let mut newly_failed = Vec::new();
-        for (id, entry) in &mut self.decoded {
-            if !entry.ready_reported && entry.image.is_ready() {
-                entry.ready_reported = true;
-                if entry.image.error().is_some() {
-                    newly_failed.push(id.clone());
-                }
-                changed = true;
-            }
-        }
-        for id in newly_failed {
-            self.bytes.remove(&id);
-            self.decoded.remove(&id);
-            self.failed.insert(id);
-        }
-        if changed {
-            self.revision = self.revision.wrapping_add(1);
-        }
-        changed
+        self.held.poll_decoded()
     }
 
     /// Clears in-flight fetch tracking when a Server run ends so a subsequent
     /// run can fetch visible pictures afresh.
     pub(crate) fn clear_in_flight(&mut self) {
-        self.in_flight.clear();
-        self.by_request.clear();
+        self.held.clear_fetches();
     }
 
     /// Re-keys the open viewer's Session and recorded visible Transcript row
@@ -371,14 +231,14 @@ impl PictureStore {
     /// waker-backed [`ImageCache`] for immediate display in the composer tray
     /// while the upload is in flight.
     pub(crate) fn decode_preview(&self, bytes: Arc<[u8]>) -> Image {
-        self.cache.load(bytes)
+        self.held.cache().load(bytes)
     }
 
     /// Decodes local image `bytes` synchronously for debug scenes (`--snap`)
     /// so uploading composer tray tiles render ready pixels on frame zero.
     #[cfg(any(debug_assertions, test))]
     pub(crate) fn decode_preview_ready(&self, bytes: Arc<[u8]>) -> Image {
-        let image = self.cache.load(bytes);
+        let image = self.held.cache().load(bytes);
         let _ = image.wait();
         image
     }
@@ -392,29 +252,7 @@ impl PictureStore {
         bytes: Arc<[u8]>,
         existing_preview: Option<Image>,
     ) {
-        let evicted = self.bytes.insert(id.clone(), bytes.clone());
-        for old in evicted {
-            self.decoded.remove(&old);
-        }
-        self.failed.remove(&id);
-        if self.bytes.contains(&id) {
-            let image = existing_preview.unwrap_or_else(|| self.cache.load(bytes));
-            let ready = image.is_ready();
-            if ready && image.error().is_some() {
-                self.bytes.remove(&id);
-                self.decoded.remove(&id);
-                self.failed.insert(id);
-            } else {
-                self.decoded.insert(
-                    id,
-                    DecodedPicture {
-                        image,
-                        ready_reported: ready,
-                    },
-                );
-            }
-        }
-        self.revision = self.revision.wrapping_add(1);
+        self.held.hold(id, bytes, existing_preview);
     }
 
     /// Seeds `bytes` into the cache and waits for Rune to finish decoding so
@@ -422,76 +260,38 @@ impl PictureStore {
     /// zero without racing decoder threads.
     #[cfg(any(debug_assertions, test))]
     pub(crate) fn seed_ready(&mut self, id: AttachmentId, bytes: Vec<u8>) {
-        let bytes: Arc<[u8]> = Arc::from(bytes);
-        let evicted = self.bytes.insert(id.clone(), bytes.clone());
-        for old in evicted {
-            self.decoded.remove(&old);
-        }
-        self.failed.remove(&id);
-        let image = self.cache.load(bytes);
-        let _ = image.wait();
-        if image.error().is_some() {
-            self.bytes.remove(&id);
-            self.decoded.remove(&id);
-            self.failed.insert(id);
-        } else {
-            self.decoded.insert(
-                id,
-                DecodedPicture {
-                    image,
-                    ready_reported: true,
-                },
-            );
-        }
-        self.revision = self.revision.wrapping_add(1);
+        self.held.seed_ready(id, bytes);
     }
 
     /// Marks `id` as failed in debug scenes and tests (showing `"Try again"`).
     #[cfg(any(debug_assertions, test))]
     pub(crate) fn seed_failed(&mut self, id: AttachmentId) {
-        self.decoded.remove(&id);
-        self.failed.insert(id);
-        self.revision = self.revision.wrapping_add(1);
+        self.held.seed_failed(id);
     }
 
     #[cfg(test)]
     pub(crate) fn wait_all_decoded(&mut self) {
-        let mut newly_failed = Vec::new();
-        for (id, entry) in &mut self.decoded {
-            let _ = entry.image.wait();
-            entry.ready_reported = true;
-            if entry.image.error().is_some() {
-                newly_failed.push(id.clone());
-            }
-        }
-        for id in newly_failed {
-            self.bytes.remove(&id);
-            self.decoded.remove(&id);
-            self.failed.insert(id);
-        }
-        self.revision = self.revision.wrapping_add(1);
+        self.held.wait_all_decoded();
     }
 
     #[cfg(test)]
     pub(crate) fn set_cache_budget(&mut self, budget: usize) {
-        self.bytes = PictureByteCache::with_budget(budget);
-        self.decoded.clear();
-        self.revision = self.revision.wrapping_add(1);
+        self.held.set_budget(budget);
     }
 
     #[cfg(test)]
     pub(crate) fn cache_bytes(&self) -> usize {
-        self.bytes.total_bytes()
+        self.held.total_bytes()
     }
 
     #[cfg(test)]
     pub(crate) fn is_cached(&self, id: &AttachmentId) -> bool {
-        self.bytes.contains(id)
+        self.held.contains(id)
     }
 
     #[cfg(test)]
     pub(crate) fn image_for(&self, id: &AttachmentId) -> Option<&Image> {
-        self.decoded.get(id).map(|entry| &entry.image)
+        self.held.image(id)
     }
 }
 
