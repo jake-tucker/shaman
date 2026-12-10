@@ -537,9 +537,12 @@ impl super::Forge {
             .record_success(ForgeKind::GitHub, &scope, lease);
 
         let next = next_page(&headers);
+        // One moment for the one answer, so what is kept of it to revalidate
+        // says it was read when the answer itself did.
+        let read_at = inner.clock.now();
         match status {
             304 if let Some(kept) = revalidating => {
-                inner.etags.used(&etag_key, inner.clock.now());
+                inner.etags.used(&etag_key, read_at);
                 Ok(ApiAnswer {
                     status: 200,
                     body: kept.body,
@@ -559,8 +562,8 @@ impl super::Forge {
                             etag: etag.to_owned(),
                             body: body.clone(),
                             next_page: next.clone(),
-                            read_at: inner.clock.now(),
-                            used: inner.clock.now(),
+                            read_at,
+                            used: read_at,
                         },
                     );
                 }
@@ -569,7 +572,7 @@ impl super::Forge {
                     body,
                     not_modified: false,
                     next_page: next,
-                    read_at: inner.clock.now(),
+                    read_at,
                     credential,
                 })
             }
@@ -585,7 +588,7 @@ impl super::Forge {
                     body,
                     not_modified: false,
                     next_page: next,
-                    read_at: inner.clock.now(),
+                    read_at,
                     credential,
                 })
             }
