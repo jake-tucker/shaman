@@ -35,10 +35,10 @@ const MOST_REDIRECTS: usize = 3;
 const SIGNED_URLS_KEPT: usize = 64;
 
 /// The subdomains a GitHub Enterprise Server with subdomain isolation
-/// serves an issue's images and a repository's files from, which its own
-/// credential is sent to: uploads, files, avatars and release uploads. No
-/// other of its subdomains — pages, gists, renderings — is fetched at all.
-const ENTERPRISE_MEDIA_SUBDOMAINS: [&str; 4] = ["media", "raw", "avatars", "uploads"];
+/// serves an issue's images, a repository's files and avatars from, which
+/// its own credential is sent to. No other of its subdomains — uploads,
+/// pages, gists, renderings — is fetched at all.
+const ENTERPRISE_MEDIA_SUBDOMAINS: [&str; 3] = ["media", "raw", "avatars"];
 
 /// GitHub's hosts a GitHub credential is sent to for an image.
 const CREDENTIALED: [&str; 4] = [
@@ -570,7 +570,13 @@ mod tests {
     fn an_enterprise_host_serves_media_on_its_own_port_and_its_media_subdomains_alone() {
         let ported = ForgeHost::parse("ghe.corp.example:8443").unwrap();
         let plain = ForgeHost::parse("ghe.corp.example").unwrap();
+        // However a port is written, it is matched as a URL spells it.
+        let default_port = ForgeHost::parse("ghe.corp.example:443").unwrap();
+        let padded = ForgeHost::parse("ghe.corp.example:08443").unwrap();
         for (configured, authority, admitted) in [
+            (&default_port, "media.ghe.corp.example", true),
+            (&default_port, "ghe.corp.example", true),
+            (&padded, "media.ghe.corp.example:8443", true),
             (&ported, "ghe.corp.example:8443", true),
             (&ported, "media.ghe.corp.example:8443", true),
             (&ported, "raw.ghe.corp.example:8443", true),
@@ -579,7 +585,7 @@ mod tests {
             (&ported, "ghe.corp.example:443", false),
             (&plain, "ghe.corp.example", true),
             (&plain, "avatars.ghe.corp.example", true),
-            (&plain, "uploads.ghe.corp.example", true),
+            (&plain, "uploads.ghe.corp.example", false),
             (&plain, "pages.ghe.corp.example", false),
             (&plain, "gist.ghe.corp.example", false),
             (&plain, "evil.media.ghe.corp.example", false),

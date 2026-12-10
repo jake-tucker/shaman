@@ -266,3 +266,42 @@ async fn a_missing_gh_is_said_plainly_and_believed_for_a_while() {
         Some(ForgeErrorKind::NotConfigured)
     );
 }
+
+/// A `gh` that hangs listing its hosts is given up on, and not run again
+/// for each host nothing else recognises until ten seconds have passed.
+#[tokio::test]
+async fn a_hanging_host_listing_is_not_run_again_for_every_lookup() {
+    let fake = FakeGithub::start(Flavor::Enterprise).await;
+    let gh = FakeGh::new()
+        .with_account("ghe.example.test", "me", "gho_corp")
+        .with_delay(Duration::from_secs(30));
+    let (clock, hand) = shaman::server::ServerClock::manual();
+    let access = access_to(&fake, &[])
+        .with_gh_program(gh.program())
+        .with_timings(shaman::forge::ForgeTimings {
+            gh_timeout: Duration::from_secs(1),
+            ..super::fixture::quick()
+        });
+    let fixture = Fixture::on_clock(access, clock);
+    let listings = || {
+        gh.calls()
+            .into_iter()
+            .filter(|call| call.args.join(" ") == "auth status --json hosts")
+            .count()
+    };
+    for _ in 0..3 {
+        let refused = fixture
+            .forge
+            .credential(&host("ghe.example.test"), None)
+            .await
+            .unwrap_err();
+        assert_eq!(refused.kind, ForgeErrorKind::NotConfigured);
+    }
+    assert_eq!(listings(), 1);
+    hand.advance(Duration::from_secs(11));
+    let _ = fixture
+        .forge
+        .credential(&host("ghe.example.test"), None)
+        .await;
+    assert_eq!(listings(), 2);
+}

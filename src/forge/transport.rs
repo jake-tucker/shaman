@@ -189,6 +189,14 @@ struct Kept {
     used: SessionTimestamp,
 }
 
+/// An answer kept to revalidate, as a request revalidating it took it.
+struct Revalidating {
+    etag: String,
+    body: Bytes,
+    next_page: Option<String>,
+    read_at: SessionTimestamp,
+}
+
 /// Which answer is kept: the token it was read with, and the method and
 /// URL it answered.
 type EtagKey = (TokenScope, String);
@@ -231,7 +239,10 @@ impl Etags {
         }
     }
 
-    fn etag(&self, key: &EtagKey, now: SessionTimestamp) -> Option<String> {
+    /// The answer kept for `key`, where one is: taken whole as a request
+    /// revalidating it is sent, so a `304` is answered by it however the
+    /// kept answers change meanwhile.
+    fn revalidating(&self, key: &EtagKey, now: SessionTimestamp) -> Option<Revalidating> {
         let mut kept = lock(&self.kept);
         let expired = kept
             .answers
@@ -240,19 +251,25 @@ impl Etags {
         if expired {
             kept.remove(key);
         }
-        kept.answers.get(key).map(|entry| entry.etag.clone())
+        kept.answers.get(key).map(|entry| Revalidating {
+            etag: entry.etag.clone(),
+            body: entry.body.clone(),
+            next_page: entry.next_page.clone(),
+            read_at: entry.read_at,
+        })
     }
 
-    /// The answer kept for `key`, used now, so it is kept another hour.
-    fn used(
-        &self,
-        key: &EtagKey,
-        now: SessionTimestamp,
-    ) -> Option<(Bytes, Option<String>, SessionTimestamp)> {
-        let mut kept = lock(&self.kept);
-        let entry = kept.answers.get_mut(key)?;
-        entry.used = now;
-        Some((entry.body.clone(), entry.next_page.clone(), entry.read_at))
+    /// The ETag kept for `key`, where one is.
+    #[cfg(test)]
+    fn etag(&self, key: &EtagKey, now: SessionTimestamp) -> Option<String> {
+        self.revalidating(key, now).map(|kept| kept.etag)
+    }
+
+    /// Marks the answer kept for `key` used now, so it is kept another hour.
+    fn used(&self, key: &EtagKey, now: SessionTimestamp) {
+        if let Some(entry) = lock(&self.kept).answers.get_mut(key) {
+            entry.used = now;
+        }
     }
 
     /// Keeps `answer` for `key`, dropping the least recently used to make
@@ -442,9 +459,9 @@ impl super::Forge {
             Api::Graphql => endpoints.graphql,
         };
         let etag_key = (scope.clone(), format!("{} {logical}", request.method));
-        let etag = request
+        let revalidating = request
             .conditional
-            .then(|| inner.etags.etag(&etag_key, now))
+            .then(|| inner.etags.revalidating(&etag_key, now))
             .flatten();
 
         let url = self.physical(&logical)?;
@@ -458,8 +475,8 @@ impl super::Forge {
         if let Some(body) = &request.body {
             sent = sent.json(body);
         }
-        if let Some(etag) = &etag {
-            sent = sent.header("if-none-match", etag);
+        if let Some(kept) = &revalidating {
+            sent = sent.header("if-none-match", &kept.etag);
         }
         let timeout = if request.long {
             inner.access.timings.long_request_timeout
@@ -521,21 +538,14 @@ impl super::Forge {
 
         let next = next_page(&headers);
         match status {
-            304 if etag.is_some() => {
-                let Some((body, next_page, read_at)) =
-                    inner.etags.used(&etag_key, inner.clock.now())
-                else {
-                    return Err(ForgeError::new(
-                        ForgeErrorKind::UpstreamUnavailable,
-                        "the answer to revalidate was no longer kept",
-                    ));
-                };
+            304 if let Some(kept) = revalidating => {
+                inner.etags.used(&etag_key, inner.clock.now());
                 Ok(ApiAnswer {
                     status: 200,
-                    body,
+                    body: kept.body,
                     not_modified: true,
-                    next_page,
-                    read_at,
+                    next_page: kept.next_page,
+                    read_at: kept.read_at,
                     credential,
                 })
             }

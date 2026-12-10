@@ -31,7 +31,8 @@ pub const FORGE_HOSTS_PATH: &str = "/v1/forge/hosts";
 /// is one: DNS labels of letters, digits and inner hyphens, joined by dots,
 /// and perhaps a port. Nothing else passes, no scheme, path, user or space,
 /// so a URL built from it can never point a credential anywhere but that
-/// host (ADR-0109).
+/// host (ADR-0109). A port is spelled one way, as a URL spells it: without
+/// leading zeros, and left out where it is HTTPS's own, 443.
 pub fn forge_host_name(text: &str) -> Option<String> {
     let host = text.trim().to_ascii_lowercase();
     let (name, port) = match host.split_once(':') {
@@ -47,10 +48,22 @@ pub fn forge_host_name(text: &str) -> Option<String> {
             && bytes[0] != b'-'
             && bytes[bytes.len() - 1] != b'-'
     };
-    let port_ok = port.is_none_or(|port| {
-        (1..=5).contains(&port.len()) && port.bytes().all(|byte| byte.is_ascii_digit())
-    });
-    (name.split('.').all(label) && port_ok).then_some(host)
+    if !name.split('.').all(label) {
+        return None;
+    }
+    match port {
+        None => Some(name.to_owned()),
+        Some(port) => {
+            if !(1..=5).contains(&port.len()) || !port.bytes().all(|byte| byte.is_ascii_digit()) {
+                return None;
+            }
+            match port.parse::<u16>().ok()? {
+                0 => None,
+                443 => Some(name.to_owned()),
+                port => Some(format!("{name}:{port}")),
+            }
+        }
+    }
 }
 
 /// Which Forge a Forge Host is an instance of.
@@ -419,6 +432,9 @@ mod tests {
             (" GitHub.COM ", "github.com"),
             ("acme.ghe.com", "acme.ghe.com"),
             ("ghe.corp.example:8443", "ghe.corp.example:8443"),
+            ("ghe.corp.example:08443", "ghe.corp.example:8443"),
+            ("ghe.corp.example:443", "ghe.corp.example"),
+            ("ghe.corp.example:00443", "ghe.corp.example"),
             ("localhost", "localhost"),
             ("a-b.c1", "a-b.c1"),
         ] {
@@ -439,6 +455,8 @@ mod tests {
             "git hub.com",
             "github.com:",
             "github.com:123456",
+            "github.com:65536",
+            "github.com:0",
             "github.com:80:80",
             "gïthub.com",
             "[::1]",
