@@ -904,12 +904,12 @@ impl SessionStore {
                 .sidekick_prompts
                 .push(SentPrompt::new(sidekick, prompt.id));
         }
+        state.note_heard(session_id, peer);
         // A commit that fails is refused rather than unwound under the lock:
         // a panic here would leave every later reader of the store failing.
         if let Err(error) = state.commit_admission(&self.storage, session_id, changes, turn_start) {
             return Err(AdmitPromptError::Unrecorded(format!("{error:#}")));
         }
-        state.note_heard(session_id, peer);
         let record = state
             .sessions
             .get_mut(&session_id)
@@ -1423,6 +1423,7 @@ impl SessionStore {
             && !record.turn_start_admissions.contains_key(&prompt_id))
         .then_some(prompt_id);
         let reactivation = record.reactivate(session_id);
+        state.note_heard(session_id, peer);
         if let Err(error) = state.commit_admission(
             &self.storage,
             session_id,
@@ -1440,7 +1441,6 @@ impl SessionStore {
             }
             return Err(PromptMutationError::Unrecorded(format!("{error:#}")));
         }
-        state.note_heard(session_id, peer);
         let record = state
             .sessions
             .get_mut(&session_id)

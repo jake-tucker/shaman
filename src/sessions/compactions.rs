@@ -116,6 +116,7 @@ impl SessionStore {
         );
         let turn_id = turn.id;
         let reactivation = record.reactivate(session_id);
+        state.note_heard(session_id, peer);
         state
             .commit(
                 &self.storage,
@@ -123,7 +124,6 @@ impl SessionStore {
                 vec![SessionChange::TurnAdded { turn }],
             )
             .expect("opening a Turn on an idle Session preserves its invariants");
-        state.note_heard(session_id, peer);
         if let Some(change) = reactivation {
             state.publish_catalog_change(change);
         }

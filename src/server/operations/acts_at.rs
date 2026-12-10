@@ -129,7 +129,9 @@ impl SessionOperations {
 
     /// Admits the Prompt `author` sends to `session_id` at `origin`, as
     /// [`Self::admit_prompt`] admits one here, answering how the Session took
-    /// it — or nothing, for a retry that found it admitted already.
+    /// it — or nothing, for a retry that found it admitted already. A Sidekick
+    /// held to the Posture Ceiling of a Peer it has taken words of sends none
+    /// to a Remote, which would not hold it to that (ADR-0107).
     pub(crate) async fn admit_prompt_at(
         &self,
         origin: &Outlook,
@@ -137,6 +139,11 @@ impl SessionOperations {
         request: AdmitPromptRequest,
         author: Author,
     ) -> Result<Option<PromptAdmission>, ActRefusal<PromptRefusal>> {
+        if matches!(origin, Outlook::Remote(_)) {
+            self.sessions
+                .refuse_prompt_to_a_remote(&author)
+                .map_err(|past| ActRefusal::Here(PromptRefusal::PastCeiling(past)))?;
+        }
         let prompt_id = request.prompt.id;
         self.dispatch(
             origin,

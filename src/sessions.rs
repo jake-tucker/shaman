@@ -248,10 +248,8 @@ struct SessionStoreState {
     /// act and every remote brokered Subagent is held to (ADR-0107). Asked
     /// afresh each time, as a Peer's Grant is edited while the Server runs.
     peer_ceilings: Option<Arc<dyn PeerCeilings>>,
-    /// The Peers each Session deleted by this process had taken words of,
-    /// where it had of any: what its Sidekick had on its way as it was
-    /// deleted is held to their ceilings still.
-    heard_by_deleted: HashMap<SessionId, std::collections::BTreeSet<String>>,
+    /// Whom each Session deleted by this process had heard.
+    heard_by_deleted: posture::HeardByDeleted,
     /// What kind each Provider the Server hosts now declares itself, which
     /// says what posture its Settings give it (see
     /// [`SessionStoreState::setting_posture`]). Asked afresh each time, so
@@ -689,7 +687,7 @@ impl SessionStore {
             posture_generations: HashMap::new(),
             running_postures: HashMap::new(),
             peer_ceilings: None,
-            heard_by_deleted: HashMap::new(),
+            heard_by_deleted: Default::default(),
             provider_kinds: None,
             title_renames: HashMap::new(),
             workspaces,
@@ -1198,12 +1196,8 @@ impl SessionStore {
                 }
                 saves = taken.saves;
             }
-            if let Some(record) = state.sessions.remove(doomed_id)
-                && !record.heard_peers.is_empty()
-            {
-                state
-                    .heard_by_deleted
-                    .insert(*doomed_id, record.heard_peers);
+            if let Some(record) = state.sessions.remove(doomed_id) {
+                state.heard_by_deleted.keep(*doomed_id, record.heard_peers);
             }
             state.scheduled_compactions.forget(*doomed_id);
             state.agent_moves.remove(doomed_id);

@@ -23,7 +23,8 @@ use crate::{
         CodexSandboxMode, CreateSessionRequest, EffectiveSettings, ExecutionDirectory,
         InheritedApprovalPosture, InitialPrompt, ModelId, PostureCeiling, PromptDelivery, PromptId,
         ProviderId, RemoteParent, ResolvedWorkspace, SessionApprovalPosture, SessionId,
-        SettingsSnapshot, UpdateAgentSelectionRequest, UpdateApprovalPostureRequest, Workspace,
+        SessionSnapshot, SettingsSnapshot, UpdateAgentSelectionRequest,
+        UpdateApprovalPostureRequest, Workspace,
     },
     storage::{RestoredSessions, StorageRepository, StorageWriter},
 };
@@ -49,7 +50,7 @@ impl PeerCeilings for Ceilings {
 /// A store holding [`PEER`] to a ceiling, and the Settings it reads.
 struct Fixture {
     workspace: tempfile::TempDir,
-    _state: tempfile::TempDir,
+    state: tempfile::TempDir,
     store: SessionStore,
     ceilings: Ceilings,
     settings: watch::Sender<SettingsSnapshot>,
@@ -74,7 +75,7 @@ impl Fixture {
         .with_peer_ceilings(Arc::new(ceilings.clone()));
         Self {
             workspace: tempfile::tempdir().unwrap(),
-            _state: state,
+            state,
             store,
             ceilings,
             settings,
@@ -1060,6 +1061,144 @@ async fn a_sidekicks_prompt_is_judged_by_the_ceilings_its_peers_hold_as_it_is_se
         .unwrap();
     store.delete(sidekick).expect("the Sidekick's Session goes");
     reaches([false, false, false, true]);
+    fixture.close().await;
+}
+
+/// The words and whose they are reach storage together, by each way a Peer has
+/// of adding a row to a Session: a Server that dies at once after either knows
+/// of neither or of both.
+#[tokio::test]
+async fn no_save_holds_a_peers_words_without_the_peer() {
+    let fixture = Fixture::holding(PostureCeiling::Routine).await;
+    let store = &fixture.store;
+    let reading = StorageRepository::open(fixture.state.path()).await.unwrap();
+    let saved =
+        async |session_id: SessionId, what: &str, holds: &dyn Fn(&SessionSnapshot) -> bool| {
+            let stored = tokio::time::timeout(std::time::Duration::from_secs(20), async {
+                loop {
+                    if let Some(stored) = reading.session(session_id).await.unwrap()
+                        && holds(&stored.snapshot)
+                    {
+                        return stored;
+                    }
+                    tokio::time::sleep(std::time::Duration::from_millis(1)).await;
+                }
+            })
+            .await
+            .unwrap_or_else(|_| panic!("{what} is saved"));
+            assert!(stored.heard_peers.contains(PEER), "{what}");
+        };
+
+    let begun = begun_by(&fixture, Some(PEER), AcceptEdits);
+    saved(begun, "a Session it began", &|_| true).await;
+
+    let prompted = fixture.own(AcceptEdits);
+    fixture.prompt(prompted, Some(PEER)).unwrap();
+    saved(prompted, "a Prompt it sent", &|stored| {
+        stored.prompts.len() == 2
+    })
+    .await;
+
+    let promoted = fixture.own(AcceptEdits);
+    let first = store.snapshot(promoted).unwrap().prompts[0].id;
+    let turn = store
+        .deliver_prompt(promoted, first, None, DeliveredTurnStatus::Active)
+        .unwrap()
+        .expect("the Prompt begins a Turn")
+        .turn_id;
+    let queued = follow_up();
+    let queued_id = queued.prompt.id;
+    store.admit(promoted, queued, Vec::new(), None).unwrap();
+    store
+        .promote_asked_by(promoted, queued_id, SteerSupport::Supported, Some(PEER))
+        .unwrap();
+    // A Turn ending is saved at once, with whatever the Session owes.
+    store
+        .finish_provider_turn(
+            promoted,
+            turn,
+            super::ProviderTurnOutcome::Interrupted {
+                trailing_output: TrailingCommandOutput::new(),
+            },
+        )
+        .unwrap();
+    saved(promoted, "a Prompt it promoted", &|stored| {
+        stored.prompts.len() == 2 && stored.prompts[1].delivery == PromptDelivery::Steer
+    })
+    .await;
+    fixture.close().await;
+}
+
+/// Each refusal says what is so of the Session refused, and offers nothing
+/// that cannot be done.
+#[tokio::test]
+async fn a_refusal_says_what_is_so_and_what_can_be_done_of_it() {
+    let fixture = Fixture::holding(PostureCeiling::Routine).await;
+    let store = &fixture.store;
+    let sidekick = begun_by(&fixture, Some(PEER), AcceptEdits);
+    let without_provider = |posture| {
+        let request = CreateSessionRequest {
+            agent_selection: None,
+            ..fixture.request(posture)
+        };
+        match fixture.begin(request, None, false) {
+            Ok(StoreOutcome::Created(session_id)) => session_id,
+            other => panic!("the Session begins: {other:?}"),
+        }
+    };
+    let above = fixture.own(BypassPermissions);
+    let above_without = without_provider(Some(claude(BypassPermissions)));
+    let unnamed = without_provider(None);
+    let peers = |session_id| match fixture.prompt(session_id, Some(PEER)) {
+        Err(AdmitPromptError::PastCeiling(past)) => past.to_string(),
+        other => panic!("it is refused: {other:?}"),
+    };
+    let sidekicks = |session_id| {
+        sidekick_sends(store, sidekick, session_id)
+            .expect_err("it is refused")
+            .to_string()
+    };
+
+    assert!(peers(above).contains("Lower it to go on"));
+    let cannot_yet = peers(above_without);
+    assert!(
+        cannot_yet.contains("is above") && cannot_yet.contains("once the session's provider"),
+        "{cannot_yet}"
+    );
+    let set = store.apply_approval_posture_command(
+        above_without,
+        UpdateApprovalPostureRequest {
+            posture: Some(claude(AcceptEdits)),
+        },
+        &fixture.in_force(),
+        Some(PEER),
+    );
+    assert!(
+        matches!(
+            set.err(),
+            Some(ApprovalPostureMutationError::ProviderUnavailable)
+        ),
+        "nor can it"
+    );
+    for said in [peers(unnamed), sidekicks(unnamed)] {
+        assert!(
+            !said.contains("approval posture") && !said.contains("ower"),
+            "there is none to name or to lower: {said}"
+        );
+    }
+
+    fixture.ceilings.0.lock().unwrap().remove(PEER);
+    for session_id in [above, above_without, unnamed] {
+        let said = sidekicks(session_id);
+        assert!(
+            said.contains("`ask`") && said.contains("nothing was sent"),
+            "{said}"
+        );
+        assert!(
+            !said.contains("raise"),
+            "a device since removed has no limit to raise: {said}"
+        );
+    }
     fixture.close().await;
 }
 

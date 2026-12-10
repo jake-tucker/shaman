@@ -10,6 +10,8 @@
 //! ([`SessionStore::hold_to_ceilings`]), and what is judged after it is
 //! judged by the lower one: nothing passes between the two.
 
+use std::collections::{BTreeSet, VecDeque};
+
 use tokio::sync::watch;
 
 use super::{ApprovalPostureUpdate, HeldPosture, PostureDelivery};
@@ -29,28 +31,46 @@ pub(crate) trait PeerCeilings: Send + Sync {
     fn posture_ceiling(&self, peer: &str) -> Option<PostureCeiling>;
 }
 
-/// What a Peer was refused for asking past its Posture Ceiling.
+/// What was refused for going past a Peer's Posture Ceiling: asked by the Peer,
+/// or by a Sidekick here that has taken words of it.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(crate) struct PastCeiling {
     pub(crate) ceiling: PostureCeiling,
-    asked: PastCeilingAsk,
-    /// Whether a Sidekick here asked, held to a Peer it has taken words of.
-    by_sidekick: bool,
+    refused: Refused,
 }
 
-/// What a Peer asked too much of.
+/// What was refused, and who asked it.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
-enum PastCeilingAsk {
-    /// An Approval Posture to be taken.
+enum Refused {
+    /// An Approval Posture a Peer would have a Session take.
     Posture,
-    /// Work of a Session that already holds one past the ceiling.
-    Work,
-    /// Work of a Session brought down to the ceiling while it, or a Subagent
-    /// beneath it, is at work still under the posture it held before.
-    WorkUnderWay,
+    /// A Session a Peer would begin on a Provider Shaman can name no posture
+    /// of.
+    UnnamedPosture,
     /// A Model Option only a Peer held to nothing may choose, an ACP
     /// Provider's `mode` (ADR-0093).
     Mode,
+    /// Work a Peer asked of a Session.
+    PeersWork(Overreach),
+    /// Work a Sidekick asked of a Session here.
+    SidekicksWork(Overreach),
+    /// A Prompt a Sidekick would send to a Remote.
+    SidekicksPromptToARemote,
+}
+
+/// How a Session's work would run past a ceiling.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum Overreach {
+    /// It holds a posture past it, or follows a Setting past it.
+    Above,
+    /// It holds one past it and has no Provider yet, until when it can be set
+    /// no other.
+    AboveBeforeItsProvider,
+    /// Shaman can name no posture of it, so how far it runs is not known.
+    Unnamed,
+    /// It was brought down to it while it, or a Subagent beneath it, is at
+    /// work still under the posture it held before.
+    UnderWay,
 }
 
 impl PastCeiling {
@@ -60,50 +80,116 @@ impl PastCeiling {
     }
 }
 
+/// Each says only what is so and what can be done: a Peer held to the lowest
+/// ceiling may be one since removed, whose limit nobody can raise.
 impl std::fmt::Display for PastCeiling {
     fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         let limit = self.ceiling.wire_name();
-        if self.by_sidekick {
-            return write!(
-                formatter,
-                "{} an approval posture above `{limit}`, as far as work here may run on its own \
-                 for a paired device this Sidekick session has taken instructions from, so \
-                 nothing was sent. {}, or ask from a Sidekick session no paired device has \
-                 written to.",
-                if self.asked == PastCeilingAsk::WorkUnderWay {
-                    "That session is still working under"
-                } else {
-                    "That session has"
-                },
-                if self.asked == PastCeilingAsk::WorkUnderWay {
-                    "Wait until it is done"
-                } else {
-                    "The user can lower that session's approval posture, raise that device's limit"
-                },
-            );
-        }
-        match self.asked {
-            PastCeilingAsk::Posture => write!(
+        match self.refused {
+            Refused::Posture => write!(
                 formatter,
                 "That approval posture is above the `{limit}` limit that server sets here. Its \
                  owner can raise it there."
             ),
-            PastCeilingAsk::Work => write!(
+            Refused::UnnamedPosture => write!(
                 formatter,
-                "This session's approval posture is above the `{limit}` limit that server sets \
-                 here. Lower it to go on, or have its owner raise the limit there."
+                "How far that provider's agent works on its own is not known, and that server \
+                 limits it to `{limit}` here. Its owner can raise the limit there."
             ),
-            PastCeilingAsk::WorkUnderWay => write!(
-                formatter,
-                "This session is still working under an approval posture above the `{limit}` \
-                 limit that server sets here. Stop it, or wait until it is done, to go on."
-            ),
-            PastCeilingAsk::Mode => write!(
+            Refused::Mode => write!(
                 formatter,
                 "Choosing a mode takes unrestricted access on that server, and its limit here is \
                  `{limit}`. Its owner can raise it there."
             ),
+            Refused::PeersWork(Overreach::Above) => write!(
+                formatter,
+                "This session's approval posture is above the `{limit}` limit that server sets \
+                 here. Lower it to go on, or have its owner raise the limit there."
+            ),
+            Refused::PeersWork(Overreach::AboveBeforeItsProvider) => write!(
+                formatter,
+                "This session's approval posture is above the `{limit}` limit that server sets \
+                 here. It can be lowered once the session's provider has started, or that \
+                 server's owner can raise the limit there."
+            ),
+            Refused::PeersWork(Overreach::Unnamed) => write!(
+                formatter,
+                "How far this session works on its own is not known yet, and that server limits \
+                 it to `{limit}` here. Try again once the session's provider is running, or have \
+                 that server's owner raise the limit there."
+            ),
+            Refused::PeersWork(Overreach::UnderWay) => write!(
+                formatter,
+                "This session is still working under an approval posture above the `{limit}` \
+                 limit that server sets here. Stop it, or wait until it is done, to go on."
+            ),
+            Refused::SidekicksWork(overreach) => {
+                let (why, remedy) = match overreach {
+                    Overreach::Above => (
+                        "That session's approval posture is above",
+                        "The user can lower that session's approval posture",
+                    ),
+                    Overreach::AboveBeforeItsProvider => (
+                        "That session's approval posture is above",
+                        "The user can lower it once that session's provider has started",
+                    ),
+                    Overreach::Unnamed => (
+                        "That session may work on its own further than",
+                        "Try again once that session's provider is running",
+                    ),
+                    Overreach::UnderWay => (
+                        "That session is still working under an approval posture above",
+                        "Try again once it is done",
+                    ),
+                };
+                write!(
+                    formatter,
+                    "{why} `{limit}`, the limit on {HEARD}, so nothing was sent. {remedy}, or \
+                     {UNHEARD}."
+                )
+            }
+            Refused::SidekicksPromptToARemote => write!(
+                formatter,
+                "A prompt to another server would not be held to `{limit}`, the limit on \
+                 {HEARD}, so nothing was sent. The user can send it themselves, or {UNHEARD}."
+            ),
         }
+    }
+}
+
+/// Whose limit a Sidekick is refused by, removed since or not.
+const HEARD: &str = "work for a device that paired with this server and has given this Sidekick \
+                     session instructions";
+
+/// The way on that is always open to a Sidekick so refused.
+const UNHEARD: &str = "ask from a Sidekick session no paired device has written to";
+
+/// The Peers each Session deleted by this process had taken words of, where
+/// it had of any: what its Sidekick had on its way as it was deleted is held to
+/// their ceilings still. Only the latest are kept, as a Prompt on its way
+/// outlives its Sidekick by moments and no more.
+#[derive(Default)]
+pub(in crate::sessions) struct HeardByDeleted(VecDeque<(SessionId, BTreeSet<String>)>);
+
+/// How many deleted Sessions are remembered for the Peers they had heard.
+const DELETED_HEARD_KEPT: usize = 1024;
+
+impl HeardByDeleted {
+    pub(in crate::sessions) fn keep(&mut self, session_id: SessionId, heard: BTreeSet<String>) {
+        if heard.is_empty() {
+            return;
+        }
+        if self.0.len() == DELETED_HEARD_KEPT {
+            self.0.pop_front();
+        }
+        self.0.push_back((session_id, heard));
+    }
+
+    fn of(&self, session_id: SessionId) -> Option<&BTreeSet<String>> {
+        self.0
+            .iter()
+            .rev()
+            .find_map(|(deleted, heard)| (*deleted == session_id).then_some(heard))
     }
 }
 
@@ -170,9 +256,8 @@ impl SessionStore {
 
     /// Refuses the Peer `peer`, or the Sidekick here `author` names, having
     /// `session_id` work past a ceiling it is held to, as admitting its Prompt
-    /// would
-    /// ([`Self::admit_asked_by`]): asked ahead of what a Prompt is made ready
-    /// with, so a Prompt bound to be refused leaves nothing behind.
+    /// would ([`Self::admit_asked_by`]): asked ahead of what a Prompt is made
+    /// ready with, so a Prompt bound to be refused leaves nothing behind.
     pub(crate) fn refuse_work_past_ceiling(
         &self,
         session_id: SessionId,
@@ -183,6 +268,29 @@ impl SessionStore {
             .lock()
             .expect("Session store lock is not poisoned")
             .refuse_work_past_ceiling(session_id, Asker::of(peer, author), &self.settings)
+    }
+
+    /// Refuses the Sidekick here `author` names sending a Prompt to any
+    /// Remote, where a Peer it has taken words of is held to a ceiling. The
+    /// Remote judges what this Server asks by the Grant this Server holds
+    /// there and knows nothing of that Peer, which would so reach, one
+    /// machine on, what it never paired with (ADR-0105).
+    pub(crate) fn refuse_prompt_to_a_remote(&self, author: &Author) -> Result<(), PastCeiling> {
+        let Some(asker) = Asker::of(None, Some(author)) else {
+            return Ok(());
+        };
+        let ceiling = self
+            .state
+            .lock()
+            .expect("Session store lock is not poisoned")
+            .ceiling_on(asker);
+        match ceiling {
+            Some(ceiling) if !ceiling.is_unrestricted() => Err(PastCeiling {
+                ceiling,
+                refused: Refused::SidekicksPromptToARemote,
+            }),
+            _ => Ok(()),
+        }
     }
 
     /// Notes that `session_id` is about to take words of the Peer `peer`, as
@@ -383,9 +491,10 @@ impl SessionStoreState {
         )
     }
 
-    /// Notes that `session_id` has taken words of the Peer `peer`, where one
-    /// spoke: for the Session heading its tree, whose Agent hears of all that
-    /// is done beneath it.
+    /// Notes that `session_id` takes words of the Peer `peer`, where one
+    /// speaks: for the Session heading its tree, whose Agent hears of all that
+    /// is done beneath it. Noted before what was said is committed, so no save
+    /// holds the words and not whose they are.
     pub(in crate::sessions) fn note_heard(&mut self, session_id: SessionId, peer: Option<&str>) {
         let Some(peer) = peer else {
             return;
@@ -398,10 +507,10 @@ impl SessionStoreState {
         }
     }
 
-    /// The ceiling `asker` is held to, where it is held to any: a Peer's own, and
-    /// for a Sidekick the lowest of those of the Peers it has taken words of.
-    /// A Peer enrolled no longer holds it to the lowest there is, as what it
-    /// said is in the conversation still.
+    /// The ceiling `asker` is held to, where it is held to any: a Peer's own,
+    /// and for a Sidekick the lowest of those of the Peers it has taken words
+    /// of. A Peer enrolled no longer holds it to the lowest there is, as what
+    /// it said is in the conversation still.
     fn ceiling_on(&self, asker: Asker<'_>) -> Option<PostureCeiling> {
         match asker {
             Asker::Peer(peer) => Some(self.ceiling_of(peer)),
@@ -409,7 +518,7 @@ impl SessionStoreState {
                 .sessions
                 .get(&sidekick)
                 .map(|record| &record.heard_peers)
-                .or_else(|| self.heard_by_deleted.get(&sidekick))?
+                .or_else(|| self.heard_by_deleted.of(sidekick))?
                 .iter()
                 .map(|peer| self.ceiling_of(peer))
                 .min_by_key(|ceiling| ceiling.level()),
@@ -424,8 +533,7 @@ impl SessionStoreState {
     /// - the one it holds;
     /// - the one its next Turn would begin under, which differs from that
     ///   while a change of the Settings is being taken up, and which refuses
-    ///   it wherever it cannot be named, as how far it runs is not
-    ///   known then;
+    ///   it wherever it cannot be named, as how far it runs is not known then;
     /// - the one its Provider is at work under, which outlives a lower one
     ///   until its Provider takes that: from its next Turn alone, as Codex
     ///   does, or never, where Claude fails to answer. Until then a steer
@@ -462,22 +570,28 @@ impl SessionStoreState {
             }
             None => held.cloned(),
         };
-        let asked = if held.is_some_and(|held| !ceiling.allows(held))
-            || next.is_none_or(|next| !ceiling.allows(&next))
-        {
-            PastCeilingAsk::Work
+        let above = held.is_some_and(|held| !ceiling.allows(held))
+            || next.as_ref().is_some_and(|next| !ceiling.allows(next));
+        let overreach = if above && session.agent_selection.is_some() {
+            Overreach::Above
+        } else if above {
+            Overreach::AboveBeforeItsProvider
+        } else if next.is_none() {
+            Overreach::Unnamed
         } else if std::iter::once(session_id)
             .chain(self.actor_owners_beneath(session_id))
             .any(|owner| self.works_past(owner, ceiling))
         {
-            PastCeilingAsk::WorkUnderWay
+            Overreach::UnderWay
         } else {
             return Ok(());
         };
         Err(PastCeiling {
             ceiling,
-            asked,
-            by_sidekick: matches!(asker, Asker::Sidekick(_)),
+            refused: match asker {
+                Asker::Peer(_) => Refused::PeersWork(overreach),
+                Asker::Sidekick(_) => Refused::SidekicksWork(overreach),
+            },
         })
     }
 
@@ -491,8 +605,7 @@ impl SessionStoreState {
         match peer.map(|peer| self.ceiling_of(peer)) {
             Some(ceiling) if !ceiling.allows(posture) => Err(PastCeiling {
                 ceiling,
-                asked: PastCeilingAsk::Posture,
-                by_sidekick: false,
+                refused: Refused::Posture,
             }),
             _ => Ok(()),
         }
@@ -509,8 +622,7 @@ impl SessionStoreState {
         if selection.names_mode && !ceiling.is_unrestricted() {
             return Err(PastCeiling {
                 ceiling,
-                asked: PastCeilingAsk::Mode,
-                by_sidekick: false,
+                refused: Refused::Mode,
             });
         }
         Ok(())
@@ -518,10 +630,10 @@ impl SessionStoreState {
 
     /// The posture a Session a Peer asks for is begun under, where it is to be
     /// an override of its own: `asked`, which is refused past its Peer's
-    /// ceiling; or, with none asked for and its Provider's Setting
-    /// past that, the Setting's held to it. That is pinned as any override
-    /// is, so no change of the Settings takes the Session past the ceiling
-    /// its Peer began it under.
+    /// ceiling; or, with none asked for and its Provider's Setting past that,
+    /// the Setting's held to it. That is pinned as any override is, so no
+    /// change of the Settings takes the Session past the ceiling its Peer
+    /// began it under.
     pub(in crate::sessions) fn opening_posture(
         &self,
         asked: Option<&ApprovalPosture>,
@@ -544,8 +656,7 @@ impl SessionStoreState {
             None if ceiling.is_unrestricted() => Ok(None),
             None => Err(PastCeiling {
                 ceiling,
-                asked: PastCeilingAsk::Posture,
-                by_sidekick: false,
+                refused: Refused::UnnamedPosture,
             }),
         }
     }
