@@ -127,6 +127,7 @@ impl Forge {
         pull_request: &PullRequestRef,
         selection: &str,
         after: Option<&str>,
+        priority: Priority,
     ) -> Result<Value, ForgeError> {
         let (owner, name) = owner_and_name(&pull_request.repository)?;
         let mut node = BatchNode::new(format!(
@@ -142,7 +143,7 @@ impl Forge {
         let mut answer = self
             .batched(
                 &host_of(pull_request)?,
-                Priority::Background,
+                priority,
                 BatchPolicy::SUMMARY,
                 node,
                 None,
@@ -183,6 +184,7 @@ impl Forge {
                      statusContextCountsByState {{ state count }} }} }} }} }} }}"
                 ),
                 None,
+                Priority::Background,
             )
             .await?;
         Ok(fingerprint_of(&read))
@@ -194,6 +196,7 @@ impl Forge {
     pub(crate) async fn watched_pull_request(
         &self,
         pull_request: &PullRequestRef,
+        priority: Priority,
     ) -> Result<WatchRead, ForgeError> {
         let host = host_of(pull_request)?;
         let checks = check_fields(&host);
@@ -213,6 +216,7 @@ impl Forge {
                      contexts(first: 100) {{ {checks} }} }} }} }} }}"
                 ),
                 None,
+                priority,
             )
             .await?;
         let detail = detail_of(
@@ -247,6 +251,7 @@ impl Forge {
                          }} }} }} }}"
                     ),
                     Some(&next),
+                    priority,
                 )
                 .await?;
             if page["headRefOid"] != read["headRefOid"] {
@@ -267,7 +272,7 @@ impl Forge {
         let mut approvals_unread = false;
         if open && !detail.head_sha.is_empty() {
             match self
-                .workflow_runs(&host, pull_request, &detail.head_sha)
+                .workflow_runs(&host, pull_request, &detail.head_sha, priority)
                 .await
             {
                 Ok(runs) => with_workflow_runs(
@@ -296,7 +301,7 @@ impl Forge {
         // from others', for which its author stands in.
         let viewer = match self.credential(&host, None).await {
             Ok(credential) => self
-                .viewer(&credential, Priority::Background)
+                .viewer(&credential, priority)
                 .await
                 .ok()
                 .and_then(|viewer| viewer.into_value()),
@@ -341,6 +346,7 @@ impl Forge {
         host: &ForgeHost,
         pull_request: &PullRequestRef,
         head_sha: &str,
+        priority: Priority,
     ) -> Result<Vec<Value>, ForgeError> {
         let request = ApiRequest::get(
             host.clone(),
@@ -349,7 +355,7 @@ impl Forge {
                 pull_request.repository
             ),
         )
-        .priority(Priority::Background);
+        .priority(priority);
         let answer = self.revalidated(request, FRESHNESS_CEILING).await?;
         let mut body: Value = answer.json()?;
         match body["workflow_runs"].take() {
@@ -478,7 +484,12 @@ impl Forge {
         cursor: Option<String>,
     ) -> Result<Value, ForgeError> {
         let mut read = self
-            .watched_field(pull_request, selection, cursor.as_deref())
+            .watched_field(
+                pull_request,
+                selection,
+                cursor.as_deref(),
+                Priority::Background,
+            )
             .await?;
         Ok(read[name].take())
     }

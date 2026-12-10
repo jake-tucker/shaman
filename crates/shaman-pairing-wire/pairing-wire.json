@@ -1,5 +1,5 @@
 {
-  "protocol_version": 150,
+  "protocol_version": 151,
   "protocol_floor": 136,
   "headers": {
     "accept-encoding": {
@@ -10174,6 +10174,60 @@
       ],
       "x-unknown-kinds": "tolerated"
     },
+    "PullRequestCheck": {
+      "type": "object",
+      "properties": {
+        "name": {
+          "type": "string"
+        },
+        "state": {
+          "$ref": "#/$defs/PullRequestCheckState"
+        },
+        "url": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "required": {
+          "type": "boolean",
+          "default": false
+        }
+      },
+      "required": [
+        "name",
+        "state"
+      ],
+      "x-always-written": [
+        "name",
+        "state",
+        "required"
+      ]
+    },
+    "PullRequestCheckState": {
+      "oneOf": [
+        {
+          "type": "string",
+          "enum": [
+            "pending",
+            "success",
+            "failure",
+            "cancelled",
+            "skipped",
+            "neutral"
+          ]
+        },
+        {
+          "type": "string",
+          "const": "action_required"
+        },
+        {
+          "type": "string",
+          "const": "unknown"
+        }
+      ],
+      "x-unknown-kinds": "tolerated"
+    },
     "PullRequestCheckout": {
       "type": "object",
       "properties": {
@@ -10519,6 +10573,15 @@
             }
           ]
         },
+        "checks": {
+          "type": [
+            "array",
+            "null"
+          ],
+          "items": {
+            "$ref": "#/$defs/PullRequestCheck"
+          }
+        },
         "problem": {
           "anyOf": [
             {
@@ -10556,10 +10619,18 @@
           "items": {
             "$ref": "#/$defs/PullRequestRef"
           }
+        },
+        "include_checks": {
+          "type": "boolean",
+          "default": false
         }
       },
       "required": [
         "pull_requests"
+      ],
+      "x-always-written": [
+        "pull_requests",
+        "include_checks"
       ]
     },
     "PullRequestWatchSummary": {

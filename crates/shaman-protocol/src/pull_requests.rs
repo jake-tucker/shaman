@@ -608,12 +608,51 @@ pub struct PullRequestLinkedSessionsAnswer {
     pub pull_requests: Vec<PullRequestLinkedSessions>,
 }
 
+/// How one check of a pull request's head commit stands.
+#[derive(Clone, Copy, Debug, Deserialize, Eq, Hash, PartialEq, Serialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
+#[cfg_attr(feature = "schema", schemars(extend("x-unknown-kinds" = "tolerated")))]
+#[serde(rename_all = "snake_case")]
+pub enum PullRequestCheckState {
+    Pending,
+    Success,
+    Failure,
+    /// Held until somebody who may approves its running.
+    ActionRequired,
+    Cancelled,
+    Skipped,
+    Neutral,
+    /// A state this build does not know, from a side newer than it.
+    #[serde(other)]
+    Unknown,
+}
+
+/// One check of a pull request's head commit, by the name its Forge lists it
+/// under.
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
+pub struct PullRequestCheck {
+    pub name: String,
+    pub state: PullRequestCheckState,
+    /// Its own page, where it has one.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub url: Option<String>,
+    /// Whether it must pass before the pull request merges, where its Forge
+    /// says.
+    #[serde(default)]
+    pub required: bool,
+}
+
 /// What `POST /v1/pull-requests/statuses` is asked: pull requests to read
 /// together.
-#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[derive(Clone, Debug, Default, Deserialize, Eq, PartialEq, Serialize)]
 #[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 pub struct PullRequestStatusesRequest {
     pub pull_requests: Vec<PullRequestRef>,
+    /// Whether to list each one's checks by name, which costs a read of each
+    /// (added at protocol 151).
+    #[serde(default)]
+    pub include_checks: bool,
 }
 
 /// One pull request's status as `POST /v1/pull-requests/statuses` read it,
@@ -626,6 +665,10 @@ pub struct PullRequestStatus {
     pub url: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub snapshot: Option<PullRequestSnapshot>,
+    /// Its head commit's checks, where they were asked for and read: none
+    /// from a Server that does not list them.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub checks: Option<Vec<PullRequestCheck>>,
     #[serde(
         default,
         skip_serializing_if = "Option::is_none",

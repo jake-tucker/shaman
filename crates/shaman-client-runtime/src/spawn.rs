@@ -1939,6 +1939,7 @@ pub(crate) fn spawn_pull_request_statuses(
         let result = commands
             .pull_request_statuses(&shaman_protocol::PullRequestStatusesRequest {
                 pull_requests: ask.pull_requests,
+                include_checks: false,
             })
             .await
             .map_err(|error| format!("{error:#}"));

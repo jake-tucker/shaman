@@ -1026,35 +1026,59 @@ impl PullRequests {
         Ok(status)
     }
 
-    async fn statuses(&self, pull_requests: Vec<PullRequestRef>) -> PullRequestStatuses {
-        let read = self
-            .forge
-            .pull_request_statuses(&pull_requests, Priority::Interactive)
-            .await;
+    /// How each of `pull_requests` stands, its checks listed by name where
+    /// `with_checks`: a person has asked to see them, so each is read now.
+    async fn statuses(
+        &self,
+        pull_requests: Vec<PullRequestRef>,
+        with_checks: bool,
+    ) -> PullRequestStatuses {
+        let read = if with_checks {
+            futures_util::future::join_all(pull_requests.iter().map(|pull_request| async move {
+                let read = self
+                    .forge
+                    .watched_pull_request(pull_request, Priority::Interactive)
+                    .await?;
+                let checks = read.watched.checks.into_iter().map(Into::into).collect();
+                Ok((read.detail, Some(checks)))
+            }))
+            .await
+        } else {
+            self.forge
+                .pull_request_statuses(&pull_requests, Priority::Interactive)
+                .await
+                .into_iter()
+                .map(|read| read.map(|detail| (detail, None)))
+                .collect::<Vec<_>>()
+        };
         let statuses = pull_requests
             .into_iter()
             .zip(read)
-            .map(|(pull_request, read)| match read {
-                Ok(detail) => {
-                    self.sessions.record_pull_request_snapshot(
-                        &detail.pull_request,
-                        Some(&detail.url),
-                        &detail.snapshot,
-                    );
-                    PullRequestStatus {
-                        pull_request,
-                        url: Some(detail.url),
-                        snapshot: Some(detail.snapshot),
-                        problem: None,
+            .map(
+                |(pull_request, read): (_, Result<_, ForgeError>)| match read {
+                    Ok((detail, checks)) => {
+                        self.sessions.record_pull_request_snapshot(
+                            &detail.pull_request,
+                            Some(&detail.url),
+                            &detail.snapshot,
+                        );
+                        PullRequestStatus {
+                            pull_request,
+                            url: Some(detail.url),
+                            snapshot: Some(detail.snapshot),
+                            checks,
+                            problem: None,
+                        }
                     }
-                }
-                Err(error) => PullRequestStatus {
-                    pull_request,
-                    url: None,
-                    snapshot: None,
-                    problem: Some(Box::new(error.kind)),
+                    Err(error) => PullRequestStatus {
+                        pull_request,
+                        url: None,
+                        snapshot: None,
+                        checks: None,
+                        problem: Some(Box::new(error.kind)),
+                    },
                 },
-            })
+            )
             .collect();
         PullRequestStatuses { statuses }
     }
@@ -1285,7 +1309,13 @@ async fn pull_request_statuses(State(state): State<AppState>, request: Request) 
         Ok(request) => request,
         Err(response) => return response,
     };
-    Json(state.pull_requests.statuses(request.pull_requests).await).into_response()
+    Json(
+        state
+            .pull_requests
+            .statuses(request.pull_requests, request.include_checks)
+            .await,
+    )
+    .into_response()
 }
 
 fn link_refusal(error: PullRequestLinkError) -> Response {
