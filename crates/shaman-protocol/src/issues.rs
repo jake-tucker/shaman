@@ -686,6 +686,31 @@ pub enum IssueListState {
     Unknown,
 }
 
+/// Which issues a listing reads first.
+#[derive(Clone, Copy, Debug, Default, Deserialize, Eq, PartialEq, Serialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
+#[cfg_attr(feature = "schema", schemars(extend("x-unknown-kinds" = "tolerated")))]
+#[serde(rename_all = "snake_case")]
+pub enum IssueListSort {
+    /// Those changed most lately.
+    #[default]
+    Updated,
+    /// Those opened most lately.
+    Created,
+    /// An order this build does not know, from a side newer than it: a
+    /// listing reads it as [`Self::Updated`].
+    #[serde(other)]
+    Unknown,
+}
+
+impl IssueListSort {
+    /// Whether it is the order a listing takes where none is named, which is
+    /// left unsaid on the wire.
+    fn is_default(&self) -> bool {
+        *self == Self::default()
+    }
+}
+
 /// What a listing reads: the filters a Saved View keeps, beside where it
 /// reads them.
 #[derive(Clone, Debug, Default, Deserialize, Eq, PartialEq, Serialize)]
@@ -705,6 +730,12 @@ pub struct IssueFilter {
     /// Issues opened by this login, or by the viewer where it is `@me`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub author: Option<String>,
+    /// Issues naming this login, or the viewer where it is `@me`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mentions: Option<String>,
+    /// Which issues are read first.
+    #[serde(default, skip_serializing_if = "IssueListSort::is_default")]
+    pub sort: IssueListSort,
 }
 
 /// What `POST /v1/issues/list` is asked.
