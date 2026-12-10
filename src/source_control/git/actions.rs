@@ -29,7 +29,7 @@ const SPEAKS_PLAINLY: [(&str, &str); 2] = [
     ("LANGUAGE", ""),
 ];
 
-/// The most of a listing of changed files that is read.
+/// The most of a listing of changed files that is read, unless told otherwise.
 pub(super) const LISTING_BYTES: usize = 4 * 1024 * 1024;
 
 pub(super) fn failed(why: impl Into<String>) -> GitActionError {
@@ -45,7 +45,7 @@ const MOVED: &str = "the worktree moved to another commit or branch meanwhile; t
 
 /// How many commits back from where a branch stands the one just made on it is
 /// looked for: others may have been made on it since.
-const COMMITS_SINCE: &str = "--max-count=32";
+const COMMITS_SINCE: &str = "--max-count=1000";
 
 /// Why `watched` was stopped before it ended, where it was, and what it left
 /// in other Gits' way.
@@ -132,16 +132,17 @@ fn read_commits(told: &str) -> Vec<ReadCommit> {
 }
 
 impl GitSourceControl {
-    /// The files the index `environment` names stages, against `HEAD`.
+    /// The files the index `environment` names stages, against `HEAD`, and
+    /// whether those are all of them: there may be more than are read.
     async fn staged_files(
         &self,
         root: &Path,
         environment: &[(&str, &OsStr)],
-    ) -> Result<Vec<Vec<u8>>, String> {
+    ) -> Result<(Vec<Vec<u8>>, bool), String> {
         let args = ["diff-index", "--cached", "--name-only", "-z", "HEAD", "--"];
-        self.captured(root, &args, None, environment, LISTING_BYTES)
+        self.captured(root, &args, None, environment, self.listing_bytes)
             .await
-            .map(|listed| names_of(&listed.bytes))
+            .map(|listed| (names_of(listed.whole_fields()), !listed.cut))
     }
 
     async fn checked_out_branch(&self, root: &Path) -> Result<Option<String>, String> {
@@ -304,7 +305,7 @@ impl GitSourceControl {
             && self
                 .staged_files(root, &environment)
                 .await
-                .is_ok_and(|files| files.is_empty());
+                .is_ok_and(|(files, whole)| files.is_empty() && whole);
         if emptied {
             return Err(refused(
                 GitActionErrorKind::NothingToCommit,
@@ -320,8 +321,12 @@ impl GitSourceControl {
 
     /// The commit of `staged` just made, where one was. Asked of the branch,
     /// not of Git's word: one stopped as its last hook ran has made its commit
-    /// all the same. It is known by the very tree its index holds, whatever
-    /// stands on it since.
+    /// all the same.
+    ///
+    /// It is the one standing on what it was staged against, whatever stands
+    /// on it since, a commit its own hook made among them. Only where that one
+    /// shows nothing of `staged`, and another does, was it somebody else's,
+    /// made in the moment before Git looked.
     async fn made(
         &self,
         root: &Path,
@@ -332,12 +337,6 @@ impl GitSourceControl {
         if self.commit_of(root, "HEAD").await.ok()? == staged.parent {
             return None;
         }
-        let environment = [("GIT_INDEX_FILE", staged.index.as_os_str())];
-        let tree = self
-            .captured(root, &["write-tree"], None, &environment, 128)
-            .await
-            .ok()
-            .map(|tree| String::from_utf8_lossy(&tree.bytes).trim().to_owned());
         let before = staged.parent.as_ref().map(|parent| format!("^{parent}"));
         let mut args = vec![
             "log",
@@ -350,20 +349,73 @@ impl GitSourceControl {
         args.extend(before.as_deref());
         args.push("--");
         let told = self.text(root, &args).await.ok().flatten()?;
-        let subject = subject_of(message);
         let mut commits = read_commits(&told);
-        let at = commits
+        // Hooks may have staged more before it was made, and since.
+        let holds = self.tree_of(root, &staged.index).await;
+        let unchanged = match &staged.parent {
+            Some(parent) => {
+                let tree = format!("{parent}^{{tree}}");
+                let args = ["rev-parse", "--verify", "--quiet", &tree];
+                self.text(root, &args).await.ok().flatten()
+            }
+            None => None,
+        };
+        // Every commit that changes nothing has the same tree.
+        let of = |tree: &Option<String>, commit: &ReadCommit| {
+            tree.as_ref() == Some(&commit.tree) && unchanged.as_ref() != Some(&commit.tree)
+        };
+        let subject = subject_of(message);
+        let says = |commit: &ReadCommit| commit.subject == subject;
+        let on_it = commits
             .iter()
-            .position(|commit| {
-                Some(&commit.tree) == tree.as_ref() && (succeeded || commit.subject == subject)
-            })
-            // A hook run once it was made may have staged more since.
+            .position(|commit| commit.parent == staged.parent);
+        let known = on_it.filter(|at| {
+            let commit = &commits[*at];
+            says(commit) || of(&staged.tree, commit) || of(&holds, commit)
+        });
+        let at = known
             .or_else(|| {
-                commits
-                    .iter()
-                    .position(|commit| succeeded && commit.parent == staged.parent)
+                commits.iter().rposition(|commit| {
+                    commit.parent != staged.parent
+                        && (of(&staged.tree, commit)
+                            || says(commit) && (succeeded || of(&holds, commit)))
+                })
+            })
+            .or_else(|| {
+                let landed = succeeded || commits.iter().any(|commit| of(&holds, commit));
+                on_it.filter(|_| landed)
             })?;
         Some(commits.swap_remove(at))
+    }
+
+    /// The tree a commit of what `index` stages would have.
+    async fn tree_of(&self, root: &Path, index: &Path) -> Option<String> {
+        let environment = [("GIT_INDEX_FILE", index.as_os_str())];
+        self.captured(root, &["write-tree"], None, &environment, 128)
+            .await
+            .ok()
+            .map(|tree| String::from_utf8_lossy(&tree.bytes).trim().to_owned())
+    }
+
+    /// Adds to `changed` every file that differs from the commit `from`, or
+    /// from nothing, to `to`, answering whether that was all of them: there
+    /// may be more than are read.
+    async fn changed_between(
+        &self,
+        root: &Path,
+        from: Option<&str>,
+        to: &str,
+        changed: &mut Vec<Vec<u8>>,
+    ) -> Result<bool, String> {
+        let args = match from {
+            Some(from) => vec!["diff-tree", "-r", "--name-only", "-z", from, to],
+            None => vec!["ls-tree", "-r", "--name-only", "--full-tree", "-z", to],
+        };
+        let listed = self
+            .captured(root, &args, None, &[], self.listing_bytes)
+            .await?;
+        changed.extend(names_of(listed.whole_fields()));
+        Ok(!listed.cut)
     }
 
     /// `made`, where it stands on the commit it was staged against. On any
@@ -557,7 +609,7 @@ impl BranchActions for GitSourceControl {
             self.empty_index(root, &index, born).await.map_err(failed)?;
         }
         self.stage(root, &index, paths).await?;
-        let (files, staged_before) = if born {
+        let ((files, all_listed), (staged_before, all_before)) = if born {
             let environment = [("GIT_INDEX_FILE", index.as_os_str())];
             (
                 self.staged_files(root, &environment)
@@ -566,10 +618,10 @@ impl BranchActions for GitSourceControl {
                 self.staged_files(root, &[]).await.map_err(failed)?,
             )
         } else {
-            Default::default()
+            ((Vec::new(), true), (Vec::new(), true))
         };
         // A merge that changes nothing is concluded all the same.
-        if born && files.is_empty() && !standing.concluding {
+        if born && files.is_empty() && all_listed && !standing.concluding {
             return Err(refused(
                 GitActionErrorKind::NothingToCommit,
                 "there is nothing to commit",
@@ -579,11 +631,17 @@ impl BranchActions for GitSourceControl {
         // back to commit in.
         self.still_on(root, branch, head).await?;
         let (files, staged_aside) = if paths.is_some() {
-            let aside = staged_before
-                .into_iter()
-                .filter(|file| !files.contains(file))
-                .collect();
-            (files, aside)
+            let aside = if staged_before.is_empty() && all_before {
+                Some(Vec::new())
+            } else {
+                (all_listed && all_before).then(|| {
+                    staged_before
+                        .into_iter()
+                        .filter(|file| !files.contains(file))
+                        .collect()
+                })
+            };
+            (all_listed.then_some(files), aside)
         } else {
             // One staged and then put back is none of the commit, and is no
             // longer to be staged either.
@@ -591,13 +649,15 @@ impl BranchActions for GitSourceControl {
             all.extend(staged_before);
             all.sort();
             all.dedup();
-            (all, Vec::new())
+            ((all_listed && all_before).then_some(all), Some(Vec::new()))
         };
+        let tree = self.tree_of(root, &index).await;
         Ok(StagedCommit {
             _directory: directory,
             index,
             branch: standing.branch.clone(),
             parent: standing.head.clone(),
+            tree,
             files,
             staged_aside,
         })
@@ -621,45 +681,55 @@ impl BranchActions for GitSourceControl {
         staged: &StagedCommit,
         made: &MadeCommit,
     ) -> Result<(), String> {
-        let args: Vec<&str> = match &staged.parent {
-            Some(parent) => vec!["diff-tree", "-r", "--name-only", "-z", parent, &made.sha],
-            None => vec![
-                "ls-tree",
-                "-r",
-                "--name-only",
-                "--full-tree",
-                "-z",
-                &made.sha,
-            ],
-        };
-        // A hook may have added files of its own to the commit. One the user
-        // had staged, and did not ask for, stays staged as it was.
-        let mut follows = names_of(
-            &self
-                .captured(root, &args, None, &[], LISTING_BYTES)
-                .await?
-                .bytes,
-        );
-        follows.retain(|file| !staged.staged_aside.contains(file));
-        follows.extend(staged.files.iter().cloned());
-        follows.sort();
-        follows.dedup();
-        if follows.is_empty() {
-            return Ok(());
+        let mut changed = Vec::new();
+        let mut whole = self
+            .changed_between(root, staged.parent.as_deref(), &made.sha, &mut changed)
+            .await?;
+        // A hook that commits once this is made does so from the very index it
+        // was staged in, and the Repository's own has heard of neither.
+        let tip = self.commit_of(root, "HEAD").await?;
+        if let Some(tip) = tip.filter(|tip| *tip != made.sha) {
+            let args = ["merge-base", "--is-ancestor", &made.sha, &tip];
+            if self.command(root, &args).await?.status.success() {
+                whole &= self
+                    .changed_between(root, Some(&made.sha), &tip, &mut changed)
+                    .await?;
+            }
         }
-        let list = path_list(follows.iter().map(Vec::as_slice));
-        let args = [
-            "reset",
-            "--quiet",
-            "--pathspec-from-file=-",
-            "--pathspec-file-nul",
-        ];
+        let mut args = vec!["reset", "--quiet"];
+        let list = match (&staged.files, &staged.staged_aside) {
+            (Some(files), Some(aside)) if whole => {
+                // A hook may have added files of its own to the commit. One
+                // the user had staged, and did not ask for, stays staged as it
+                // was.
+                changed.retain(|file| !aside.contains(file));
+                changed.extend(files.iter().cloned());
+                changed.sort();
+                changed.dedup();
+                if changed.is_empty() {
+                    return Ok(());
+                }
+                args.extend(["--pathspec-from-file=-", "--pathspec-file-nul"]);
+                Some(path_list(changed.iter().map(Vec::as_slice)))
+            }
+            // Too many to name each, and nothing staged besides to keep.
+            (_, Some(aside)) if aside.is_empty() => {
+                args.extend(["--", "."]);
+                None
+            }
+            _ => {
+                return Err(
+                    "it changes more files than are read, beside others that were staged"
+                        .to_owned(),
+                );
+            }
+        };
         let literal = [("GIT_LITERAL_PATHSPECS", OsStr::new("1"))];
         // Another Git may hold the index for a moment.
         let mut wait = Duration::from_millis(25);
         loop {
             match self
-                .captured(root, &args, Some(&list), &literal, LISTING_BYTES)
+                .captured(root, &args, list.as_deref(), &literal, LISTING_BYTES)
                 .await
             {
                 Ok(_) => return Ok(()),

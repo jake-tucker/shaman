@@ -42,10 +42,22 @@ const DIFF: [&str; 5] = [
 pub(super) struct Captured {
     pub(super) bytes: Vec<u8>,
     /// Whether it had more to print.
-    cut: bool,
+    pub(super) cut: bool,
 }
 
 impl Captured {
+    /// The fields printed, each ended by a NUL: where it was cut, without the
+    /// one it was cut in, which may read as the name of something else.
+    pub(super) fn whole_fields(&self) -> &[u8] {
+        let end = if self.cut {
+            let last = self.bytes.iter().rposition(|byte| *byte == 0);
+            last.map_or(0, |at| at + 1)
+        } else {
+            self.bytes.len()
+        };
+        &self.bytes[..end]
+    }
+
     /// As text: whole lines alone where it was cut, and saying it was.
     fn text(self) -> String {
         let mut text = String::from_utf8_lossy(&self.bytes).into_owned();
@@ -145,9 +157,8 @@ const PRIVATE_KEYS: [&str; 5] = ["id_rsa", "id_dsa", "id_ecdsa", "id_ed25519", "
 /// read, beside the public half of each private key.
 const THERE_TO_BE_READ: [&str; 3] = [".env.example", ".env.sample", ".env.template"];
 
-/// The pathspecs leaving out the files kept to themselves, wherever they are
-/// and whatever their case.
-fn leaving_out_secrets() -> Vec<String> {
+/// What the files kept to themselves are called, as Git matches names.
+fn kept_names() -> impl Iterator<Item = String> {
     let keys = PRIVATE_KEYS
         .iter()
         .flat_map(|key| [(*key).to_owned(), format!("{key}[._-]*")]);
@@ -155,13 +166,10 @@ fn leaving_out_secrets() -> Vec<String> {
         .iter()
         .map(|name| (*name).to_owned())
         .chain(keys)
-        .map(|name| format!(":(exclude,icase,glob)**/{name}"))
-        .collect()
 }
 
-/// The pathspecs of what [`leaving_out_secrets`] leaves out and need not have:
-/// a pathspec that leaves out has no exceptions, so these are read after.
-fn let_through() -> Vec<String> {
+/// What those of them are called that need not be.
+fn open_names() -> impl Iterator<Item = String> {
     let public_halves = PRIVATE_KEYS
         .iter()
         .flat_map(|key| [format!("{key}.pub"), format!("{key}[._-]*.pub")]);
@@ -169,8 +177,78 @@ fn let_through() -> Vec<String> {
         .iter()
         .map(|name| (*name).to_owned())
         .chain(public_halves)
+}
+
+/// The pathspecs leaving out the files kept to themselves, wherever they are
+/// and whatever their case.
+fn leaving_out_secrets() -> Vec<String> {
+    kept_names()
+        .map(|name| format!(":(exclude,icase,glob)**/{name}"))
+        .collect()
+}
+
+/// The pathspecs of what [`leaving_out_secrets`] leaves out and need not have:
+/// a pathspec that leaves out has no exceptions, so these are read after.
+fn let_through() -> Vec<String> {
+    open_names()
         .map(|name| format!(":(icase,glob)**/{name}"))
         .collect()
+}
+
+/// Whether the file at `path` is kept to itself, by its name.
+fn is_kept_to_itself(path: &str) -> bool {
+    let name = path.rsplit('/').next().unwrap_or(path).to_ascii_lowercase();
+    let is = |pattern: String| names(pattern.as_bytes(), name.as_bytes());
+    kept_names().any(is) && !open_names().any(is)
+}
+
+/// Whether `pattern` names `name`, as Git reads the patterns here: `*` stands
+/// for anything, and characters in brackets for any one of them.
+fn names(pattern: &[u8], name: &[u8]) -> bool {
+    match pattern {
+        [] => name.is_empty(),
+        [b'*', rest @ ..] => (0..=name.len()).any(|at| names(rest, &name[at..])),
+        [b'[', rest @ ..] => {
+            let mut parts = rest.splitn(2, |byte| *byte == b']');
+            let any = parts.next().unwrap_or_default();
+            let rest = parts.next().unwrap_or_default();
+            name.split_first()
+                .is_some_and(|(first, after)| any.contains(first) && names(rest, after))
+        }
+        [byte, rest @ ..] => name
+            .split_first()
+            .is_some_and(|(first, after)| first == byte && names(rest, after)),
+    }
+}
+
+/// The most files renamed from one kept to itself that are left out by name.
+const RENAMED_LEFT_OUT: usize = 64;
+
+/// What a file kept to itself is called now, through every rename `renames`
+/// lists as Git does: how alike, from what, to what.
+fn renamed_secrets(renames: &[u8]) -> std::collections::BTreeSet<String> {
+    let fields = names_of(renames);
+    let renames = fields
+        .as_chunks()
+        .0
+        .iter()
+        .map(|[_, from, to]| {
+            let name = |name: &[u8]| String::from_utf8_lossy(name).into_owned();
+            (name(from), name(to))
+        })
+        .collect::<Vec<_>>();
+    let mut secret = std::collections::BTreeSet::new();
+    loop {
+        let held = secret.len();
+        for (from, to) in &renames {
+            if is_kept_to_itself(from) || secret.contains(from) {
+                secret.insert(to.clone());
+            }
+        }
+        if secret.len() == held {
+            return secret;
+        }
+    }
 }
 
 /// A Worktree's changes staged in a place of their own, objects and all, so
@@ -373,9 +451,9 @@ impl GitSourceControl {
             "--exclude-standard",
         ];
         let listed = self
-            .captured(root, &args, None, &apart.environment(), LISTING_BYTES)
+            .captured(root, &args, None, &apart.environment(), self.listing_bytes)
             .await?;
-        let mut changed = parse_changed(&listed.bytes);
+        let mut changed = parse_changed(listed.whole_fields());
         if let Some(paths) = paths {
             changed.retain(|(file, _)| is_among(file, paths));
         }
@@ -423,9 +501,9 @@ impl GitSourceControl {
         let environment = apart.environment();
         let names = ["--name-status", "-z"];
         let listed = self
-            .diff(root, &names, &staged, &environment, LISTING_BYTES)
+            .diff(root, &names, &staged, &environment, self.listing_bytes)
             .await?;
-        let mut files = parse_name_status(&listed.bytes);
+        let mut files = parse_name_status(listed.whole_fields());
         files.extend(apart.unread.iter().cloned());
         let summary = self.summary(root, &staged, &environment, budget).await?;
         let unread = apart
@@ -437,7 +515,9 @@ impl GitSourceControl {
         Ok(CommitChanges {
             files,
             summary: summary + &unread,
-            patch: self.patch(root, &staged, &environment, budget).await?,
+            patch: self
+                .patch(root, &staged, None, &environment, budget)
+                .await?,
         })
     }
 
@@ -454,23 +534,86 @@ impl GitSourceControl {
             .map(Captured::text)
     }
 
+    /// The pathspecs leaving out whatever a file kept to itself was renamed to
+    /// `between` two states, or by any commit after `since`; none where they
+    /// cannot all be named.
+    async fn leaving_out_renamed(
+        &self,
+        root: &Path,
+        between: &[&str],
+        since: Option<&str>,
+        environment: &[(&str, &OsStr)],
+    ) -> Result<Option<Vec<String>>, GitActionError> {
+        let form = ["--name-status", "-z", "--diff-filter=R"];
+        let listed = self
+            .diff(root, &form, between, environment, self.listing_bytes)
+            .await?;
+        let mut whole = !listed.cut;
+        let mut renames = listed.whole_fields().to_vec();
+        if let Some(since) = since {
+            // One made and then renamed there reads, from end to end, as made
+            // under its last name.
+            let commits = format!("{since}..HEAD");
+            let mut args = vec![
+                "log",
+                "--no-color",
+                "--no-show-signature",
+                "--no-ext-diff",
+                "--no-textconv",
+                "--find-renames",
+                "--format=",
+            ];
+            args.extend(form);
+            args.extend([commits.as_str(), "--"]);
+            let listed = self
+                .captured(root, &args, None, environment, self.listing_bytes)
+                .await
+                .map_err(failed)?;
+            whole &= !listed.cut;
+            renames.extend(listed.whole_fields());
+        }
+        let secret = renamed_secrets(&renames);
+        let named = whole
+            && secret.len() <= RENAMED_LEFT_OUT
+            && !secret
+                .iter()
+                .any(|name| name.contains(char::REPLACEMENT_CHARACTER));
+        Ok(named.then(|| {
+            secret
+                .into_iter()
+                .map(|name| format!(":(exclude,literal){name}"))
+                .collect()
+        }))
+    }
+
     /// What changes `between` two states, but for what is in a file kept to
-    /// itself.
+    /// itself, by its name now or any it had, the commits after `since` among
+    /// those it may have had it in.
     async fn patch(
         &self,
         root: &Path,
         between: &[&str],
+        since: Option<&str>,
         environment: &[(&str, &OsStr)],
         budget: ChangeBudget,
     ) -> Result<String, GitActionError> {
-        let among = |paths: Vec<String>, most: usize| async move {
-            let between = between
-                .iter()
-                .copied()
-                .chain(paths.iter().map(String::as_str))
-                .collect::<Vec<_>>();
-            self.diff(root, &["--patch"], &between, environment, most)
-                .await
+        let Some(renamed) = self
+            .leaving_out_renamed(root, between, since, environment)
+            .await?
+        else {
+            return Ok("[not shown: files that may hold secrets were renamed]\n".to_owned());
+        };
+        let among = |mut paths: Vec<String>, most: usize| {
+            paths.extend(renamed.iter().cloned());
+            async move {
+                let between = between
+                    .iter()
+                    .copied()
+                    .chain(paths.iter().map(String::as_str))
+                    .collect::<Vec<_>>();
+                self.diff(root, &["--patch"], &between, environment, most)
+                    .await
+            }
         };
         let mut read = among(leaving_out_secrets(), budget.patch).await?;
         if !read.cut {
@@ -560,7 +703,9 @@ impl GitSourceControl {
             commits,
             files: Vec::new(),
             summary: self.summary(root, &committed, &[], budget).await?,
-            patch: self.patch(root, &committed, &[], budget).await?,
+            patch: self
+                .patch(root, &committed, Some(fork.trim()), &[], budget)
+                .await?,
         })
     }
 
@@ -660,6 +805,40 @@ mod tests {
                 ("b", WorkingTreeChange::Added),
             ]
         );
+    }
+
+    #[test]
+    fn a_secret_file_is_known_by_its_name_as_git_knows_it() {
+        for kept in [
+            ".env",
+            "a/.ENV.local",
+            "x.env",
+            "id_rsa",
+            "k/id_rsa_old",
+            "id_ecdsa_sk",
+        ] {
+            assert!(is_kept_to_itself(kept), "{kept}");
+        }
+        for open in [
+            ".env.example",
+            "id_rsa.pub",
+            "id_rsa-old.pub",
+            "id_map.rs",
+            "id_rsapi.rs",
+        ] {
+            assert!(!is_kept_to_itself(open), "{open}");
+        }
+    }
+
+    #[test]
+    fn a_field_a_listing_was_cut_in_is_none_of_it() {
+        let cut = |bytes: &[u8], cut| Captured {
+            bytes: bytes.to_vec(),
+            cut,
+        };
+        assert_eq!(cut(b"a\0lib/b\0lib", true).whole_fields(), b"a\0lib/b\0");
+        assert_eq!(cut(b"lib", true).whole_fields(), b"");
+        assert_eq!(cut(b"a\0b\0", false).whole_fields(), b"a\0b\0");
     }
 
     #[test]

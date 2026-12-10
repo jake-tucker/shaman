@@ -161,6 +161,161 @@ async fn a_commit_somebody_makes_while_the_hooks_run_is_never_undone() {
     assert_eq!(clone.status(), " M README.md");
 }
 
+/// Commits a note of its own once a commit is made, from the index that commit
+/// was staged in, as Git hands it on.
+const NOTES: &str = "[ -e .git/noted ] && exit 0\ntouch .git/noted\n\
+                     echo note > note.txt\ngit add note.txt\ngit commit --quiet -m note";
+
+fn subjects(clone: &UserClone) -> String {
+    clone.git(&clone.main, &["log", "--format=%s"])
+}
+
+/// What a hook commits once the commit is made stands on it, whatever other
+/// hooks made of that commit, and the index follows both.
+#[tokio::test]
+async fn a_commit_its_own_hook_makes_is_left_and_followed() {
+    for rewritten in [false, true] {
+        let clone = UserClone::new();
+        let served = Served::start(&clone).await;
+        clone.write("README.md", "improved\n");
+        clone.sh_hook("post-commit", NOTES);
+        if rewritten {
+            clone.sh_hook(
+                "pre-commit",
+                "[ -e .git/noted ] && exit 0\necho made > made.txt\ngit add made.txt",
+            );
+            clone.sh_hook(
+                "commit-msg",
+                "[ -e .git/noted ] && exit 0\necho 'ABC-1 improve' > \"$1\"",
+            );
+        }
+
+        let made = served.run(commit(&clone)).await.finished().commit.unwrap();
+
+        let ours = if rewritten {
+            "ABC-1 improve"
+        } else {
+            "Improve"
+        };
+        assert_eq!(subjects(&clone), format!("note\n{ours}\nbegin the widget"));
+        assert_eq!(made.subject, ours);
+        assert_eq!(made.sha, clone.git(&clone.main, &["rev-parse", "HEAD~1"]));
+        assert_eq!(made.index_problem, None);
+        assert_eq!(clone.status(), "", "the index holds both");
+    }
+}
+
+/// A commit made before it could be stopped is told of as made, though a hook
+/// had its message say something else.
+#[tokio::test]
+async fn a_commit_stopped_once_it_was_made_is_told_of_and_followed() {
+    without_a_console();
+    let clone = UserClone::new();
+    let served = Served::start(&clone).await;
+    clone.write("README.md", "improved\n");
+    clone.sh_hook("commit-msg", "echo 'ABC-1 improve' > \"$1\"");
+    clone.sh_hook("post-commit", "echo waiting\nwhile :; do sleep 0.05; done");
+    let action = served.begin(commit(&clone)).await;
+    let mut following = served.follow(action, None).await;
+    following
+        .until(|event| matches!(event, GitActionEventKind::HookOutput { .. }))
+        .await;
+
+    served.cancel(action).await;
+    let ran = following.through().await;
+
+    let made = ran.outcome.commit.expect("it was made");
+    assert_eq!(made.sha, clone.head());
+    assert_eq!(made.subject, "ABC-1 improve");
+    assert_eq!(made.index_problem, None);
+    assert_eq!(clone.status(), "");
+}
+
+/// A Server told to stop has the index follow a commit it has made, though
+/// its stop runs past its deadline first.
+#[tokio::test]
+async fn a_stopping_server_has_the_index_follow_a_commit_it_made() {
+    without_a_console();
+    let clone = UserClone::new();
+    let served = Served::with(
+        &clone,
+        Setup {
+            hook_grace: Duration::from_millis(300),
+            shutdown: Some((Duration::from_millis(50), Duration::from_secs(20))),
+            ..Setup::default()
+        },
+    )
+    .await;
+    clone.write("README.md", "improved\n");
+    clone.sh_hook(
+        "post-commit",
+        "trap '' INT TERM\necho waiting\nwhile :; do sleep 0.05; done",
+    );
+    let action = served.begin(commit(&clone)).await;
+    let mut following = served.follow(action, None).await;
+    following
+        .until(|event| matches!(event, GitActionEventKind::HookOutput { .. }))
+        .await;
+    drop(following);
+    assert_ne!(clone.status(), "", "the index has yet to follow");
+
+    served.stop_late().await;
+
+    assert_eq!(subjects(&clone), "Improve\nbegin the widget");
+    assert_eq!(clone.status(), "");
+}
+
+/// More files than are read of a listing are followed all together where
+/// nothing else was staged, and are otherwise told of, with nothing that was
+/// staged aside let go.
+#[tokio::test]
+async fn a_commit_of_more_files_than_are_listed_is_followed_whole_or_told_of() {
+    let clone = UserClone::new();
+    let served = Served::with(
+        &clone,
+        Setup {
+            // Cut within the third name, which then reads as `lib`.
+            listing_bytes: Some("has/1.txt\0has/2.txt\0lib".len()),
+            ..Setup::default()
+        },
+    )
+    .await;
+    let change = |text: &str| {
+        for file in ["has/1.txt", "has/2.txt", "lib.txt", "src/4.txt"] {
+            clone.write(file, text);
+        }
+    };
+    let only = |files: Value| {
+        let mut asked = commit(&clone);
+        asked["file_paths"] = files;
+        asked
+    };
+    change("one\n");
+    let made = served.run(commit(&clone)).await.finished().commit.unwrap();
+    assert_eq!(made.index_problem, None);
+    assert_eq!(clone.committed().len(), 4);
+    assert_eq!(clone.status(), "");
+
+    change("two\n");
+    let all = json!(["has", "lib.txt", "src"]);
+    let made = served
+        .run(only(all.clone()))
+        .await
+        .finished()
+        .commit
+        .unwrap();
+    assert_eq!(made.index_problem, None);
+    assert_eq!(clone.status(), "");
+
+    change("three\n");
+    clone.write("lib/aside.txt", "aside\n");
+    clone.git(&clone.main, &["add", "lib/aside.txt"]);
+    let made = served.run(only(all)).await.finished().commit.unwrap();
+    let problem = made.index_problem.expect("it says so");
+    assert!(problem.contains("run `git reset` in "), "{problem}");
+    assert_eq!(clone.git(&clone.main, &["show", ":lib/aside.txt"]), "aside");
+}
+
 /// A hook asked to end puts away what it has begun, and is given time to.
 #[tokio::test]
 async fn a_hook_is_asked_to_end_before_it_is_ended() {
@@ -380,6 +535,54 @@ TOKEN=ghp_0123456789abcdefghijABCDEF
         );
         assert_eq!(prompt.matches(&told).count(), 1, "{told}: {prompt}");
     }
+}
+
+/// A secret file called something else since is one still, whether its
+/// renaming is yet to be committed, or was as the branch went on.
+#[tokio::test]
+async fn a_secret_file_renamed_is_kept_back_under_its_new_name() {
+    let clone = UserClone::new();
+    let mut served = Served::start(&clone).await;
+    let secret = "kept-one\nkept-two\nkept-three\nkept-four\n";
+    clone.commit("plain.txt", "told-one\ntold-two\n");
+    clone.write(".env", secret);
+    clone.git(&clone.main, &["add", "--force", ".env"]);
+    clone.git(&clone.main, &["commit", "--quiet", "-m", "settings"]);
+    clone.git(&clone.main, &["mv", ".env", "settings [1].txt"]);
+    clone.git(&clone.main, &["mv", "plain.txt", "moved.txt"]);
+    clone.write("moved.txt", "told-one\ntold-two\ntold-three\n");
+    let (_, prompt, _) = written!(
+        served.codex, GIT_GENERATE_COMMIT_MESSAGE_PATH,
+        json!({ "directory": clone.main }),
+        json!({ "subject": "Improve", "body": "" })
+        => GeneratedCommitMessage
+    );
+    assert!(!prompt.contains("kept-"), "{prompt}");
+    assert!(
+        prompt.contains("settings [1].txt") && prompt.contains("+told-three"),
+        "{prompt}"
+    );
+
+    // Made, and renamed twice, all since the base: only its last name is in
+    // what the branch changes.
+    clone.git(&clone.main, &["reset", "--quiet", "--hard", "origin/main"]);
+    clone.git(&clone.main, &["switch", "--quiet", "-c", "feature/x"]);
+    clone.commit("id_rsa", secret);
+    for (from, to) in [("id_rsa", "once.txt"), ("once.txt", "twice.txt")] {
+        clone.git(&clone.main, &["mv", from, to]);
+        clone.git(&clone.main, &["commit", "--quiet", "-m", "rename"]);
+    }
+    clone.commit("told.txt", "told-of-the-branch");
+    let (_, prompt, _) = written!(
+        served.codex, GIT_GENERATE_PR_DRAFT_PATH,
+        json!({ "directory": clone.main }),
+        json!({ "title": "Improve", "body": "" })
+        => GeneratedPullRequestDraft
+    );
+    assert!(prompt.contains("twice.txt"), "{prompt}");
+    assert!(prompt.contains("+told-of-the-branch"), "{prompt}");
+    // The message of the commit that made it says it, as no file of it does.
+    assert!(!prompt.contains("+kept-"), "{prompt}");
 }
 
 #[tokio::test]

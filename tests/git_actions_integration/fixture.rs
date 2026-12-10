@@ -268,6 +268,12 @@ pub struct Setup {
     pub hook_timeout: Duration,
     pub hook_grace: Duration,
     pub errand_timeout: Duration,
+    /// The most of a listing of changed files its Git is read for, where not
+    /// as much as ever.
+    pub listing_bytes: Option<usize>,
+    /// How long a stop may take, and how long past that, where not as long as
+    /// ever.
+    pub shutdown: Option<(Duration, Duration)>,
     /// Why Codex cannot be used, where it cannot.
     pub codex: Option<ProviderUnavailability>,
 }
@@ -281,6 +287,8 @@ impl Default for Setup {
             hook_timeout: PROGRESS_DEADLINE,
             hook_grace: Duration::from_millis(200),
             errand_timeout: PROGRESS_DEADLINE,
+            listing_bytes: None,
+            shutdown: None,
             codex: None,
         }
     }
@@ -308,7 +316,7 @@ impl Served {
             .unwrap()
             .with_config_dir(config_root.path());
         let github = FakeGithub::start(Flavor::DotCom).await;
-        let timings = ServerTimings {
+        let mut timings = ServerTimings {
             shutdown_grace: Duration::from_millis(5),
             git_hook_timeout: setup.hook_timeout,
             git_hook_grace: setup.hook_grace,
@@ -319,6 +327,9 @@ impl Served {
             &github,
             &[("GH_TOKEN", "ghp_gitactions0123456789")],
         ));
+        if let Some((deadline, overrun)) = setup.shutdown {
+            timings = timings.with_shutdown_deadline(deadline, overrun);
+        }
         let double = |provider: &str| {
             let (runtime, double) =
                 ControlledProvider::with_provider(ProviderId::new(provider), models(provider));
@@ -328,13 +339,15 @@ impl Served {
         let (codex_runtime, codex) = double("codex");
         codex_runtime.set_unavailable(setup.codex);
         let (claude_runtime, claude) = double("claude");
-        let source_control =
-            Arc::new(GitSourceControl::default().with_configuration_file(&clone.config));
+        let mut source_control = GitSourceControl::default().with_configuration_file(&clone.config);
+        if let Some(bytes) = setup.listing_bytes {
+            source_control = source_control.with_listing_bytes(bytes);
+        }
         let server = spawn_with_source_control(
             config,
             vec![codex_runtime, claude_runtime],
             timings,
-            source_control,
+            Arc::new(source_control),
         )
         .await
         .expect("spawn the Server");
@@ -354,6 +367,15 @@ impl Served {
 
     pub async fn stop(self) {
         self.server.shutdown().await.expect("stop the Server");
+    }
+
+    /// Stops the Server where its stop outlasts its deadline, answering as it
+    /// has stopped all the same.
+    pub async fn stop_late(self) {
+        self.server
+            .shutdown()
+            .await
+            .expect_err("the stop outlasts its deadline");
     }
 
     pub async fn ask(&self, method: Method, path: &str, body: &Value) -> reqwest::Response {

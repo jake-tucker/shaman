@@ -88,14 +88,22 @@ impl Secrets {
 
     /// One `line` of text as anyone may be shown it. `within_key` is kept from
     /// each line to the next, and says whether a private key has begun and not
-    /// ended: no line of one shows what it is.
+    /// ended: no line of one shows what it is. One that never says it ends has
+    /// ended by the first line that reads as none of it.
     pub(crate) fn clean_line(&self, line: &str, within_key: &mut bool) -> String {
         let mut text = plain(line);
         let marks_key = text.contains("PRIVATE KEY") && text.contains("-----");
-        if marks_key || *within_key {
-            *within_key =
-                !text.contains("-----END") && (*within_key || text.contains("-----BEGIN"));
+        if marks_key {
+            *within_key = text.contains("-----BEGIN") && !text.contains("-----END");
             return REDACTED.to_owned();
+        }
+        // A diff may skip over the middle of one.
+        if *within_key && !text.starts_with("@@ ") {
+            match within_key_reads(&text) {
+                KeyLine::Blank => return text,
+                KeyLine::Body => return REDACTED.to_owned(),
+                KeyLine::Other => *within_key = false,
+            }
         }
         for secret in &self.0 {
             if text.contains(secret.as_str()) {
@@ -109,6 +117,41 @@ impl Secrets {
 impl std::fmt::Debug for Secrets {
     fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         write!(formatter, "Secrets({})", self.0.len())
+    }
+}
+
+/// What a line after a private key's first reads as.
+enum KeyLine {
+    Blank,
+    Body,
+    Other,
+}
+
+/// The fewest characters of a key in a row that are taken for some of it
+/// whatever else stands on the line.
+const KEY_RUN: usize = 32;
+
+/// Reads `line`, after a private key's first, whatever a diff, a quotation or
+/// a string in source code puts about each line of it.
+fn within_key_reads(line: &str) -> KeyLine {
+    let of_key =
+        |character: char| character.is_ascii_alphanumeric() || matches!(character, '+' | '/' | '=');
+    let said = line.trim_matches(|character: char| {
+        character.is_whitespace() || matches!(character, '+' | '-' | '>' | '|' | '"' | '\'' | ',')
+    });
+    if said.is_empty() {
+        return KeyLine::Blank;
+    }
+    let header = ["Proc-Type:", "DEK-Info:", "Version:", "Comment:"]
+        .iter()
+        .any(|header| said.starts_with(header));
+    let run = said
+        .split(|character| !of_key(character))
+        .any(|run| run.len() >= KEY_RUN);
+    if header || run || said.chars().all(of_key) {
+        KeyLine::Body
+    } else {
+        KeyLine::Other
     }
 }
 
@@ -397,5 +440,33 @@ mod tests {
             Secrets::default().clean("-----BEGIN CERTIFICATE-----\nMIIE"),
             "-----BEGIN CERTIFICATE-----\nMIIE"
         );
+    }
+
+    #[test]
+    fn a_private_key_that_never_says_it_ends_hides_nothing_past_it() {
+        let run = "MIIEowIBAAKCAQEA0123456789abcdefghijklmnopqrstuvwxyz+/ABCDEFGHIJ";
+        for (written, shown) in [
+            (
+                "+let begins = \"-----BEGIN RSA PRIVATE KEY-----\";\n+let x = 1;\n+word".to_owned(),
+                "***\n+let x = 1;\n+word".to_owned(),
+            ),
+            (
+                format!(
+                    "+-----BEGIN RSA PRIVATE KEY-----\n+Proc-Type: 4,ENCRYPTED\n\
+                     +DEK-Info: AES-128-CBC,0123\n+\n+{run}\n@@ -9 +9 @@\n {run}\n+c2hvcnQ=\n\
+                     diff --git a/x b/x\n+{run}"
+                ),
+                format!(
+                    "***\n***\n***\n+\n***\n@@ -9 +9 @@\n***\n***\n\
+                     diff --git a/x b/x\n+{run}"
+                ),
+            ),
+            (
+                format!("k = \"-----BEGIN PRIVATE KEY-----\\n\" +\n  \"{run}\\n\" +\n  done();"),
+                "***\n***\n  done();".to_owned(),
+            ),
+        ] {
+            assert_eq!(Secrets::default().clean(&written), shown, "{written}");
+        }
     }
 }

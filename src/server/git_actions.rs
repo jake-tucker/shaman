@@ -49,7 +49,7 @@ use crate::{
         GenerateCommitMessageRequest, GeneratePullRequestDraftRequest, GeneratedCommitMessage,
         GeneratedPullRequestDraft, GitActionError, GitActionErrorKind, GitActionEventKind,
         GitActionEventsQuery, GitActionId, GitActionOutcome, GitActionPhase, GitBranchOutcome,
-        GitCommitOutcome, GitPullRequestOutcome, GitPushOutcome, GitStackedAction,
+        GitCommitOutcome, GitHookStream, GitPullRequestOutcome, GitPushOutcome, GitStackedAction,
         PullRequestLinkSource, RepositoryId, SessionError, SessionErrorCode, SessionId,
         SessionPullRequestLink, SessionTimestamp, StackedGitActionRequest, StackedGitActionStarted,
     },
@@ -101,6 +101,25 @@ pub(super) struct GitActions {
     actions: Arc<Mutex<Actions>>,
     /// How many of them run, for a stopping Server to wait on.
     running: Arc<watch::Sender<usize>>,
+    /// How many are making a commit, the Repository's index not yet brought
+    /// up to it.
+    committing: Arc<watch::Sender<usize>>,
+}
+
+/// One counted for as long as this is held.
+struct Counted(Arc<watch::Sender<usize>>);
+
+impl Counted {
+    fn among(count: &Arc<watch::Sender<usize>>) -> Self {
+        count.send_modify(|count| *count += 1);
+        Self(count.clone())
+    }
+}
+
+impl Drop for Counted {
+    fn drop(&mut self) {
+        self.0.send_modify(|count| *count -= 1);
+    }
 }
 
 #[derive(Default)]
@@ -121,14 +140,13 @@ struct KeptAction {
 /// action ends.
 struct Claim {
     actions: Arc<Mutex<Actions>>,
-    running: Arc<watch::Sender<usize>>,
     checkout: CheckoutId,
+    _running: Counted,
 }
 
 impl Drop for Claim {
     fn drop(&mut self) {
         held(&self.actions).running.remove(&self.checkout);
-        self.running.send_modify(|running| *running -= 1);
     }
 }
 
@@ -213,6 +231,7 @@ impl GitActions {
             parts: Arc::new(parts),
             actions: Arc::default(),
             running: Arc::new(watch::Sender::new(0)),
+            committing: Arc::new(watch::Sender::new(0)),
         }
     }
 
@@ -342,7 +361,7 @@ impl GitActions {
             base,
             log: log.clone(),
             cancellation,
-            within_key: AtomicBool::new(false),
+            within_key: Default::default(),
             outcome: GitActionOutcome {
                 branch: None,
                 commit: None,
@@ -461,6 +480,14 @@ impl GitActions {
         }
     }
 
+    /// Waits until no commit is being made, nor waits for the Repository's
+    /// index to be brought up to it, without which it would read as undone.
+    /// However a stop goes, it is bounded by whoever waits.
+    pub(super) async fn commits_settled(&self) {
+        let mut committing = self.committing.subscribe();
+        let _ = committing.wait_for(|committing| *committing == 0).await;
+    }
+
     fn claim(&self, checkout: &CheckoutId, id: GitActionId) -> Result<Claim, GitActionError> {
         let mut actions = held(&self.actions);
         if actions.running.contains_key(checkout) {
@@ -470,11 +497,10 @@ impl GitActions {
             ));
         }
         actions.running.insert(checkout.clone(), id);
-        self.running.send_modify(|running| *running += 1);
         Ok(Claim {
             actions: self.actions.clone(),
-            running: self.running.clone(),
             checkout: checkout.clone(),
+            _running: Counted::among(&self.running),
         })
     }
 
@@ -649,8 +675,9 @@ struct Run {
     base: Option<String>,
     log: Arc<ActionLog>,
     cancellation: Cancellation,
-    /// Whether a hook is part way through writing out a private key.
-    within_key: AtomicBool,
+    /// Whether a hook is part way through writing out a private key, on its
+    /// standard output and on its standard error.
+    within_key: [AtomicBool; 2],
     outcome: GitActionOutcome,
 }
 
@@ -835,6 +862,8 @@ impl Run {
         drop(guard);
         self.actions.refuse_working(&self.place)?;
         let tell = |event| self.tell(event);
+        // Held until the index has followed it.
+        let committing = Counted::among(&self.actions.committing);
         let made = self
             .git()?
             .commit(root, &staged, &message.text, &self.watch(&tell))
@@ -852,6 +881,7 @@ impl Run {
                 .await;
             self.git()?.follow_commit(root, &staged, &made).await
         };
+        drop(committing);
         let index_problem = followed.err().map(|why| {
             let why = self.actions.parts.secrets.clean(&why);
             tracing::warn!("the index was not brought up to a commit: {why}");
@@ -884,13 +914,14 @@ impl Run {
         self.log.tell(match event {
             HookEvent::Started { hook } => GitActionEventKind::HookStarted { hook },
             HookEvent::Output { stream, line } => {
-                let mut within_key = self.within_key.load(Ordering::Relaxed);
+                let held = &self.within_key[usize::from(stream != GitHookStream::Stdout)];
+                let mut within_key = held.load(Ordering::Relaxed);
                 let text = self
                     .actions
                     .parts
                     .secrets
                     .clean_line(&line, &mut within_key);
-                self.within_key.store(within_key, Ordering::Relaxed);
+                held.store(within_key, Ordering::Relaxed);
                 GitActionEventKind::HookOutput { stream, text }
             }
             HookEvent::Finished { hook, exit_code } => {
