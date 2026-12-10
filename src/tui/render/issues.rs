@@ -23,8 +23,8 @@ use shaman_client_model::{
         ChoicesSheet, CreateField, CreateSheet, CreateStep, InboxStanding, InspectorItem,
         IssueChange, IssueReading, IssueStanding, IssuesBrowser, IssuesFocus, IssuesSheet,
         LINK_TO_SESSION, PickerKind, READING, READING_ISSUE, START_A_SESSION, TemplateRow,
-        TextField, ThreadItem, event_words, guidance_words, plain::one_line, plain::web_url,
-        reaction_glyph,
+        TextField, ThreadItem, event_words, guidance_words, plain::drawn, plain::web_url,
+        reaction_glyph, tracker_name,
     },
     sidebar::words::compact_age,
 };
@@ -58,24 +58,37 @@ const MOST_BANNER_ROWS: usize = 4;
 /// The widest a sheet stands.
 const SHEET_WIDTH: u16 = 76;
 
-/// Bodies laid out as Markdown, for the width and Theme they were drawn at.
+/// The lines of one body laid out as Markdown.
+type RenderedBody = Rc<Vec<StyledLine>>;
+
+/// Bodies laid out as Markdown, for the width and Theme they were drawn at:
+/// those the last frame's issue holds, and no others.
 #[derive(Clone, Debug, Default)]
 pub(in crate::tui) struct RenderedBodies {
-    drawn_as: Option<(u16, Theme)>,
-    bodies: HashMap<String, Rc<Vec<StyledLine>>>,
+    theme: Option<Theme>,
+    /// By the width each is laid out at, a comment's standing in from a
+    /// body's, with whether the frame being drawn has read it.
+    bodies: HashMap<(u16, String), (bool, RenderedBody)>,
 }
 
 impl RenderedBodies {
-    fn body(&mut self, body: &str, theme: &Theme, width: u16) -> Rc<Vec<StyledLine>> {
-        if self.drawn_as != Some((width, *theme)) {
+    fn body(&mut self, body: &str, theme: &Theme, width: u16) -> RenderedBody {
+        if self.theme != Some(*theme) {
             self.bodies.clear();
-            self.drawn_as = Some((width, *theme));
+            self.theme = Some(*theme);
         }
-        Rc::clone(
-            self.bodies
-                .entry(body.to_owned())
-                .or_insert_with(|| Rc::new(markdown::render_issue(body, theme, width))),
-        )
+        let (read, lines) = self
+            .bodies
+            .entry((width, body.to_owned()))
+            .or_insert_with(|| (true, Rc::new(markdown::render_issue(body, theme, width))));
+        *read = true;
+        Rc::clone(lines)
+    }
+
+    /// Lets go of what the frame just drawn did not read.
+    fn keep_read(&mut self) {
+        self.bodies
+            .retain(|_, (read, _)| std::mem::replace(read, false));
     }
 }
 
@@ -193,8 +206,23 @@ fn prose(lines: &[StyledLine], lead: &str, lead_style: Style, width: usize) -> V
     rows
 }
 
+/// `line` with every character that acts on a terminal, reorders the text
+/// around it or draws nothing taken out: what each row passes through on its
+/// way to a cell, whoever wrote what is in it.
+fn cleaned(line: &Line<'static>) -> Line<'static> {
+    let mut cleaned = line.clone();
+    for span in &mut cleaned.spans {
+        if let std::borrow::Cow::Owned(content) = drawn(&span.content) {
+            span.content = content.into();
+        }
+    }
+    cleaned
+}
+
 /// Draws `rows` from the top of `area`, recording what they may be pressed
-/// for.
+/// for. Nothing of the browser's reaches a cell but through here, so nothing
+/// an issue, its tracker or its Server says reaches the terminal as anything
+/// but words.
 fn draw(frame: &mut Frame<'_>, state: &TuiState, area: Rect, rows: &[Row]) {
     let surface = &state.issues;
     let cells = |y: u16, from: usize, to: usize| {
@@ -210,7 +238,13 @@ fn draw(frame: &mut Frame<'_>, state: &TuiState, area: Rect, rows: &[Row]) {
     };
     for (place, row) in rows.iter().take(usize::from(area.height)).enumerate() {
         let y = area.y + u16::try_from(place).unwrap_or(u16::MAX);
-        draw_row(frame.buffer_mut(), area.x, y, area.width, &row.line);
+        draw_row(
+            frame.buffer_mut(),
+            area.x,
+            y,
+            area.width,
+            &cleaned(&row.line),
+        );
         for (from, to, url) in &row.links {
             let drawn = cells(y, *from, *to);
             register_hyperlink(frame.buffer_mut(), drawn.x, y, drawn.width, url);
@@ -282,7 +316,7 @@ fn render_parts(
     columns: &super::side_column::FrameColumns,
     theme: &Theme,
 ) {
-    if state.issues.single.get() && !browser.is_drilled() {
+    if state.issues.is_single() && !browser.is_drilled() {
         render_inbox(frame, state, browser, columns.main, theme);
         return;
     }
@@ -291,7 +325,7 @@ fn render_parts(
             frame,
             area,
             &state.issues.inbox,
-            browser.focus() == IssuesFocus::Inbox,
+            state.issues.focus(browser) == IssuesFocus::Inbox,
             theme,
         );
         render_inbox(frame, state, browser, inner, theme);
@@ -305,7 +339,7 @@ fn render_parts(
             frame,
             area,
             &state.issues.inspector,
-            browser.focus() == IssuesFocus::Inspector,
+            state.issues.focus(browser) == IssuesFocus::Inspector,
             theme,
         );
         render_inspector(frame, state, browser, inner, theme);
@@ -315,6 +349,7 @@ fn render_parts(
             .record(area, IssuesTarget::Part(IssuesFocus::Inspector));
     }
     render_main(frame, state, browser, columns, theme);
+    state.issues.rendered.borrow_mut().keep_read();
     state
         .issues
         .targets
@@ -364,15 +399,15 @@ const fn state_style(category: IssueStateCategory, theme: &Theme) -> Style {
 /// How `state` reads: its tracker's name for it, and why it was closed where
 /// the name does not say.
 fn state_words(state: &IssueState) -> String {
-    let name = one_line(&state.name);
+    let name = state.name.trim();
     match state
         .close_reason
         .as_deref()
-        .map(|reason| one_line(reason).to_lowercase().replace('_', " "))
+        .map(|reason| reason.to_lowercase().replace('_', " "))
         .filter(|reason| !reason.is_empty() && *reason != name.to_lowercase())
     {
         Some(reason) => format!("{name} as {reason}"),
-        None => name,
+        None => name.to_owned(),
     }
 }
 
@@ -409,8 +444,7 @@ fn render_inbox(
                 theme.accent.primary,
             )
             .acting(IssuesTarget::Views),
-            chip(one_line(&browser.scope().label()), theme.text.primary)
-                .acting(IssuesTarget::Origin),
+            chip(browser.scope().label(), theme.text.primary).acting(IssuesTarget::Origin),
             chip(filters, theme.text.subdued).acting(IssuesTarget::Filters),
         ],
         DOT,
@@ -433,16 +467,16 @@ fn render_inbox(
 
 fn inbox_head(width: usize, theme: &Theme) -> Row {
     const BACK: &str = "← Sessions";
-    const REFRESH: &str = "[r]";
     const NEW: &str = "[+]";
-    let acts = REFRESH.width() + 1 + NEW.width();
+    let refresh_hint = IssuesKey::Refresh.hint();
+    let acts = refresh_hint.width() + 1 + NEW.width();
     let gap = width.saturating_sub(BACK.width() + acts).max(1);
     let refresh = BACK.width() + gap;
     Row {
         line: Line::from(vec![
             Span::styled(BACK, bold(theme.accent.primary)),
             Span::raw(" ".repeat(gap)),
-            Span::styled(REFRESH, theme.text.subdued),
+            Span::styled(refresh_hint.clone(), theme.text.subdued),
             Span::raw(" "),
             Span::styled(NEW, theme.accent.primary),
         ]),
@@ -450,11 +484,11 @@ fn inbox_head(width: usize, theme: &Theme) -> Row {
             (0, BACK.width(), IssuesTarget::Back),
             (
                 refresh,
-                refresh + REFRESH.width(),
+                refresh + refresh_hint.width(),
                 IssuesTarget::Act(IssuesKey::Refresh),
             ),
             (
-                refresh + REFRESH.width() + 1,
+                refresh + refresh_hint.width() + 1,
                 width,
                 IssuesTarget::Act(IssuesKey::New),
             ),
@@ -543,8 +577,11 @@ fn render_rows(
         Some(Row::styled("Reading more issues…", theme.text.subdued))
     } else if browser.offers_more() {
         Some(
-            Row::styled("[L] Load more issues…", theme.accent.primary)
-                .acting(IssuesTarget::LoadMore),
+            Row::styled(
+                format!("{} Load more issues…", IssuesKey::LoadMore.hint()),
+                theme.accent.primary,
+            )
+            .acting(IssuesTarget::LoadMore),
         )
     } else {
         None
@@ -554,7 +591,7 @@ fn render_rows(
     let selected = rows.iter().position(|row| row.selected);
     let first = first_shown(state.issues.first_row.get(), selected, rows.len(), room);
     state.issues.first_row.set(first);
-    let held = browser.focus() == IssuesFocus::Inbox;
+    let held = state.issues.focus(browser) == IssuesFocus::Inbox;
     let mut drawn = Vec::new();
     for row in rows.iter().skip(first).take(room.max(1)) {
         let summary = &row.summary;
@@ -579,7 +616,7 @@ fn render_rows(
         // Workspace's name leaves them.
         let mut marks = String::new();
         if let Some(remote) = row.at.origin.remote_name() {
-            marks.push_str(&format!(" [{}]", one_line(remote)));
+            marks.push_str(&format!(" [{}]", remote));
         }
         if !summary.writable {
             marks.push_str(" read-only");
@@ -589,7 +626,7 @@ fn render_rows(
         spans.push(Span::styled(
             format!(
                 " {}",
-                truncate_to_width(&one_line(&row.place), width.saturating_sub(taken))
+                truncate_to_width(&row.place, width.saturating_sub(taken))
             ),
             theme.text.subdued,
         ));
@@ -636,7 +673,7 @@ fn render_main(
     let width = usize::from(area.width);
     let mut head = Vec::new();
     if columns.left.is_none() {
-        let (back, target) = if state.issues.single.get() {
+        let (back, target) = if state.issues.is_single() {
             ("← Inbox (Esc)", IssuesTarget::Inbox)
         } else {
             ("← Sessions (Esc)", IssuesTarget::Back)
@@ -644,7 +681,11 @@ fn render_main(
         head.extend(chip_rows(
             vec![
                 chip(back, bold(theme.accent.primary)).acting(target),
-                chip("[n] New issue", theme.text.subdued).acting(IssuesTarget::Act(IssuesKey::New)),
+                chip(
+                    format!("{} New issue", IssuesKey::New.hint()),
+                    theme.text.subdued,
+                )
+                .acting(IssuesTarget::Act(IssuesKey::New)),
                 chip("[v] Views", theme.text.subdued).acting(IssuesTarget::Views),
                 chip("[f] Filters", theme.text.subdued).acting(IssuesTarget::Filters),
             ],
@@ -671,7 +712,7 @@ fn render_main(
             theme.accent.primary,
         )
     } else {
-        foot_row(browser, state.issues.single.get(), width, theme)
+        foot_row(state, browser, width, theme)
     };
     let body = Rect {
         y: area
@@ -735,17 +776,19 @@ fn render_main(
 }
 
 /// The last line: what the last act came to, or the keys that act here.
-fn foot_row(browser: &IssuesBrowser, single: bool, width: usize, theme: &Theme) -> Row {
+fn foot_row(state: &TuiState, browser: &IssuesBrowser, width: usize, theme: &Theme) -> Row {
     if let Some(notice) = browser.notice() {
         return Row::styled(
             truncate_to_width(&notice.text, width),
             feedback_style(notice.role, theme),
         );
     }
-    let keys = match browser.focus() {
+    let keys = match state.issues.focus(browser) {
         IssuesFocus::Inbox if browser.is_searching() => "Enter search · Esc clear",
         IssuesFocus::Inbox => "j/k move · Enter read · / search · [ ] view · Tab next part",
-        IssuesFocus::Reader if single => "j/k scroll · t timeline · g open link · Esc inbox",
+        IssuesFocus::Reader if state.issues.is_single() => {
+            "j/k scroll · t timeline · g open link · Esc inbox"
+        }
         IssuesFocus::Reader => "j/k scroll · t timeline · g open link · h inbox · Esc sessions",
         IssuesFocus::Inspector => "j/k move · Enter open · x unlink · h inbox · Esc sessions",
     };
@@ -760,7 +803,7 @@ fn guidance_rows(state: &TuiState, guidance: &Guidance, width: usize, theme: &Th
     }
     let target = guidance.action.map(IssuesTarget::Guidance);
     let mut rows = wrapped(
-        &guidance_words(guidance),
+        &guidance_words(guidance, &IssuesKey::Settings.hint()),
         feedback_style(guidance.role, theme),
         width,
         target.as_ref(),
@@ -803,22 +846,16 @@ fn reader_rows(
             state_style(category, theme),
         ),
         chip(
-            format!("{} {}", one_line(&summary.issue.scope), summary.display_key),
+            format!("{} {}", summary.issue.scope, summary.display_key),
             theme.text.subdued,
         ),
     ];
     if let Some(author) = &summary.author {
-        facts.push(chip(
-            format!("by {}", one_line(&author.login)),
-            theme.text.subdued,
-        ));
+        facts.push(chip(format!("by {}", author.login), theme.text.subdued));
     }
     facts.push(chip(age(summary.updated_at, now), theme.text.subdued));
     if let Some(remote) = reading.at.origin.remote_name() {
-        facts.push(chip(
-            format!("[{}]", one_line(remote)),
-            theme.accent.primary,
-        ));
+        facts.push(chip(format!("[{}]", remote), theme.accent.primary));
     }
     if let Some(badge) = reading.badge {
         facts.push(chip(badge, theme.feedback.warning));
@@ -826,7 +863,12 @@ fn reader_rows(
     rows.extend(chip_rows(facts, DOT, theme.text.subdued, width));
     let offered = |change: &IssueChange| browser.withheld(change).is_none();
     if without_inspector {
-        rows.extend(head_acts(width, theme, &offered));
+        rows.extend(head_acts(
+            tracker_name(reading.at.issue.tracker),
+            width,
+            theme,
+            &offered,
+        ));
         rows.push(Row::styled(
             truncate_to_width(&metadata_words(browser, reading), width),
             theme.text.subdued,
@@ -860,7 +902,11 @@ fn reader_rows(
     let mut reactions = reaction_chips(&detail.reactions, theme);
     if offered(&IssueChange::Reaction(None)) {
         reactions.push(
-            chip("[m] React", theme.text.subdued).acting(IssuesTarget::Act(IssuesKey::React)),
+            chip(
+                format!("{} React", IssuesKey::React.hint()),
+                theme.text.subdued,
+            )
+            .acting(IssuesTarget::Act(IssuesKey::React)),
         );
     }
     if !reactions.is_empty() {
@@ -879,11 +925,15 @@ fn reader_rows(
                 bold(theme.text.primary),
             ),
             chip(
-                if browser.shows_timeline() {
-                    "[t] Hide timeline"
-                } else {
-                    "[t] Show timeline"
-                },
+                format!(
+                    "{} {} timeline",
+                    IssuesKey::Timeline.hint(),
+                    if browser.shows_timeline() {
+                        "Hide"
+                    } else {
+                        "Show"
+                    }
+                ),
                 theme.accent.primary,
             )
             .acting(IssuesTarget::Act(IssuesKey::Timeline)),
@@ -901,10 +951,14 @@ fn reader_rows(
         let unread = comments.saturating_sub(detail.comments.len() as u64);
         rows.push(
             Row::styled(
-                match unread {
-                    0 => "[L] Load older comments…".to_owned(),
-                    unread => format!("[L] Load older comments… ({unread})"),
-                },
+                format!(
+                    "{} Load older comments…{}",
+                    IssuesKey::LoadMore.hint(),
+                    match unread {
+                        0 => String::new(),
+                        unread => format!(" ({unread})"),
+                    }
+                ),
                 theme.accent.primary,
             )
             .acting(IssuesTarget::LoadOlder),
@@ -916,7 +970,7 @@ fn reader_rows(
                 let actor = event
                     .actor
                     .as_ref()
-                    .map_or_else(|| "Someone".to_owned(), |actor| one_line(&actor.login));
+                    .map_or_else(|| "Someone".to_owned(), |actor| actor.login.clone());
                 let words = format!(
                     "· {actor} {}{DOT}{}",
                     event_words(event),
@@ -937,7 +991,7 @@ fn reader_rows(
                         comment
                             .author
                             .as_ref()
-                            .map_or_else(|| "Someone".to_owned(), |author| one_line(&author.login)),
+                            .map_or_else(|| "Someone".to_owned(), |author| author.login.clone()),
                         bold(theme.text.primary),
                     ),
                     chip(age(comment.created_at, now), theme.text.subdued),
@@ -971,13 +1025,19 @@ fn reader_rows(
     match browser.withheld(&IssueChange::Comment) {
         None => {
             let mut acts = vec![
-                chip("[c] Add comment", bold(theme.accent.primary))
-                    .acting(IssuesTarget::Act(IssuesKey::Comment)),
+                chip(
+                    format!("{} Add comment", IssuesKey::Comment.hint()),
+                    bold(theme.accent.primary),
+                )
+                .acting(IssuesTarget::Act(IssuesKey::Comment)),
             ];
             if offered(&IssueChange::Edit) {
                 acts.push(
-                    chip("[e] Edit issue", theme.text.subdued)
-                        .acting(IssuesTarget::Act(IssuesKey::Edit)),
+                    chip(
+                        format!("{} Edit issue", IssuesKey::Edit.hint()),
+                        theme.text.subdued,
+                    )
+                    .acting(IssuesTarget::Act(IssuesKey::Edit)),
                 );
             }
             rows.extend(chip_rows(acts, "   ", theme.text.subdued, width));
@@ -988,28 +1048,39 @@ fn reader_rows(
 }
 
 /// What the inspector offers, where the frame has no room for it.
-fn head_acts(width: usize, theme: &Theme, offered: &dyn Fn(&IssueChange) -> bool) -> Vec<Row> {
-    let act = |text: &str, key| chip(text, theme.text.subdued).acting(IssuesTarget::Act(key));
+fn head_acts(
+    tracker: &str,
+    width: usize,
+    theme: &Theme,
+    offered: &dyn Fn(&IssueChange) -> bool,
+) -> Vec<Row> {
+    let act = |text: &str, key: IssuesKey, style| {
+        chip(format!("{} {text}", key.hint()), style).acting(IssuesTarget::Act(key))
+    };
+    let quiet = theme.text.subdued;
     let mut acts = vec![
-        chip(format!("[S] {START_A_SESSION}"), bold(theme.accent.primary))
-            .acting(IssuesTarget::Act(IssuesKey::Start)),
-        act(&format!("[K] {LINK_TO_SESSION}"), IssuesKey::LinkSession),
+        act(
+            START_A_SESSION,
+            IssuesKey::Start,
+            bold(theme.accent.primary),
+        ),
+        act(LINK_TO_SESSION, IssuesKey::LinkSession, quiet),
     ];
     for (text, key, change) in [
-        ("[s] State", IssuesKey::State, IssueChange::State),
-        ("[l] Labels", IssuesKey::Labels, IssueChange::Labels),
-        (
-            "[a] Assignees",
-            IssuesKey::Assignees,
-            IssueChange::Assignees,
-        ),
-        ("[e] Edit", IssuesKey::Edit, IssueChange::Edit),
+        ("State", IssuesKey::State, IssueChange::State),
+        ("Labels", IssuesKey::Labels, IssueChange::Labels),
+        ("Assignees", IssuesKey::Assignees, IssueChange::Assignees),
+        ("Edit", IssuesKey::Edit, IssueChange::Edit),
     ] {
         if offered(&change) {
-            acts.push(act(text, key));
+            acts.push(act(text, key, quiet));
         }
     }
-    acts.push(act("[o] Open on GitHub", IssuesKey::OpenOnTracker));
+    acts.push(act(
+        &format!("Open on {tracker}"),
+        IssuesKey::OpenOnTracker,
+        quiet,
+    ));
     chip_rows(acts, "  ", theme.text.subdued, width)
 }
 
@@ -1027,12 +1098,12 @@ fn metadata_words(browser: &IssuesBrowser, reading: &IssueReading<'_>) -> String
             summary
                 .labels
                 .iter()
-                .map(|label| one_line(&label.name))
+                .map(|label| label.name.clone())
                 .collect(),
             summary
                 .assignees
                 .iter()
-                .map(|person| one_line(&person.login))
+                .map(|person| person.login.clone())
                 .collect(),
         )
     });
@@ -1074,7 +1145,7 @@ fn render_inspector(
         return;
     };
     let width = usize::from(area.width);
-    let held = browser.focus() == IssuesFocus::Inspector;
+    let held = state.issues.focus(browser) == IssuesFocus::Inspector;
     let inspected = browser.inspected();
     let mut rows: Vec<Row> = Vec::new();
     let mut focused_at = 0;
@@ -1105,13 +1176,13 @@ fn render_inspector(
     item(
         &mut rows,
         InspectorItem::Start,
-        &format!("[S] {START_A_SESSION}"),
+        &format!("{} {START_A_SESSION}", IssuesKey::Start.hint()),
         bold(theme.accent.primary),
     );
     item(
         &mut rows,
         InspectorItem::Link,
-        &format!("[K] {LINK_TO_SESSION}"),
+        &format!("{} {LINK_TO_SESSION}", IssuesKey::LinkSession.hint()),
         theme.accent.primary,
     );
     let offered = |change: &IssueChange| browser.withheld(change).is_none();
@@ -1126,7 +1197,7 @@ fn render_inspector(
         let sections = [
             (
                 "State",
-                "[s]",
+                IssuesKey::State.hint(),
                 format!(
                     "{} {}",
                     state_glyph(summary.state.category),
@@ -1138,12 +1209,12 @@ fn render_inspector(
             ),
             (
                 "Labels",
-                "[l]",
+                IssuesKey::Labels.hint(),
                 names(
                     summary
                         .labels
                         .iter()
-                        .map(|label| one_line(&label.name))
+                        .map(|label| label.name.clone())
                         .collect(),
                 ),
                 theme.text.subdued,
@@ -1152,12 +1223,12 @@ fn render_inspector(
             ),
             (
                 "Assignees",
-                "[a]",
+                IssuesKey::Assignees.hint(),
                 names(
                     summary
                         .assignees
                         .iter()
-                        .map(|person| format!("@{}", one_line(&person.login)))
+                        .map(|person| format!("@{}", person.login))
                         .collect(),
                 ),
                 theme.text.subdued,
@@ -1232,7 +1303,7 @@ fn render_inspector(
         );
         let place = match &session.session.origin {
             Outlook::Local => String::new(),
-            Outlook::Remote(remote) => format!("[{}] ", one_line(remote)),
+            Outlook::Remote(remote) => format!("[{}] ", remote),
         };
         let source = match session.source {
             IssueLinkSource::Manual => "linked by you",
@@ -1263,22 +1334,22 @@ fn render_inspector(
     heading(&mut rows, "Scope");
     let issue = &reading.at.issue;
     rows.push(Row::styled(
-        truncate_to_width(&format!(" {}", one_line(&issue.scope)), width),
+        truncate_to_width(&format!(" {}", issue.scope), width),
         theme.text.subdued,
     ));
-    let machine = reading
-        .at
-        .origin
-        .remote_name()
-        .map_or_else(|| "this machine".to_owned(), one_line);
+    let machine = reading.at.origin.remote_name().unwrap_or("this machine");
     rows.push(Row::styled(
-        truncate_to_width(&format!(" {}{DOT}{machine}", one_line(&issue.host)), width),
+        truncate_to_width(&format!(" {}{DOT}{machine}", issue.host), width),
         theme.text.subdued,
     ));
     item(
         &mut rows,
         InspectorItem::Open,
-        "[o] Open on GitHub ↗",
+        &format!(
+            "{} Open on {} ↗",
+            IssuesKey::OpenOnTracker.hint(),
+            tracker_name(issue.tracker)
+        ),
         theme.accent.primary,
     );
     // Focus is kept in view where there is more than the column holds.
@@ -1340,7 +1411,7 @@ fn draw_sheet(
     theme: &Theme,
 ) {
     clear_over(frame, state, area);
-    let block = titled_overlay_block(format!(" {} ", sheet.title), theme);
+    let block = titled_overlay_block(cleaned(&Line::raw(format!(" {} ", sheet.title))), theme);
     let inner = block.inner(area);
     frame.render_widget(block, area);
     let foot = u16::try_from(sheet.foot.len()).unwrap_or(u16::MAX);
@@ -1798,7 +1869,7 @@ fn render_sheet_rows(
                         .session
                         .origin
                         .remote_name()
-                        .map(|remote| format!(" [{}]", one_line(remote)))
+                        .map(|remote| format!(" [{}]", remote))
                         .unwrap_or_default();
                     list_row(
                         &format!(
@@ -1897,7 +1968,7 @@ fn choices_sheet(
                     } else {
                         ""
                     },
-                    one_line(&row.name)
+                    row.name
                 ),
                 row.focused,
                 width,
@@ -1992,16 +2063,16 @@ fn template_sheet(
         let machine = target
             .origin
             .remote_name()
-            .map(|remote| format!(" [{}]", one_line(remote)))
+            .map(|remote| format!(" [{}]", remote))
             .unwrap_or_default();
         let text = format!(
             "{} {}{}{machine}{}",
             if stands { "●" } else { "○" },
-            one_line(&target.scope.scope),
+            target.scope.scope,
             if target.workspace.is_empty() {
                 String::new()
             } else {
-                format!(" in {}", one_line(&target.workspace))
+                format!(" in {}", target.workspace)
             },
             if enabled {
                 ""
@@ -2104,11 +2175,7 @@ fn create_form(state: &TuiState, sheet: &CreateSheet, width: usize, theme: &Them
         let value = if names.is_empty() {
             "none".to_owned()
         } else {
-            names
-                .iter()
-                .map(|name| one_line(name))
-                .collect::<Vec<_>>()
-                .join(", ")
+            names.join(", ")
         };
         rows.push(field_label(
             &truncate_to_width(
@@ -2131,7 +2198,7 @@ fn create_form(state: &TuiState, sheet: &CreateSheet, width: usize, theme: &Them
                 &format!(
                     "{} Link to this session: {}",
                     if sheet.link { "[x]" } else { "[ ]" },
-                    one_line(&active.title)
+                    active.title
                 ),
                 width,
             ),
@@ -2152,7 +2219,7 @@ fn create_form(state: &TuiState, sheet: &CreateSheet, width: usize, theme: &Them
     }
     DrawnSheet {
         title: match &sheet.target {
-            Some(target) => format!("New issue in {}", one_line(&target.scope.scope)),
+            Some(target) => format!("New issue in {}", target.scope.scope),
             None => "New issue".to_owned(),
         },
         head: Vec::new(),
@@ -2176,28 +2243,43 @@ fn create_form(state: &TuiState, sheet: &CreateSheet, width: usize, theme: &Them
     }
 }
 
-/// The issues the next Session begins from, as one line above the Landing's
-/// composer, and where the press that takes them off stands on it.
-pub(in crate::tui) fn landing_issue_line(
+/// The issue the next Session begins from, as it stands above the Landing's
+/// composer: whole, over as many rows as it takes, since with nothing written
+/// it is what the Session is asked.
+pub(in crate::tui) struct LandingIssueRows {
+    pub(in crate::tui) rows: Vec<Line<'static>>,
+    /// The columns of the last row a press takes it off by.
+    pub(in crate::tui) detach: std::ops::Range<usize>,
+}
+
+pub(in crate::tui) fn landing_issue_rows(
     state: &TuiState,
     width: usize,
     theme: &Theme,
-) -> Option<(Line<'static>, std::ops::Range<usize>)> {
+) -> Option<LandingIssueRows> {
     const DETACH: &str = "[×]";
-    let issue = state.model.landing().issues().first()?;
-    let key = issue.display_key.as_deref().unwrap_or(&issue.issue.key);
-    let title = issue.title.as_deref().unwrap_or_default();
-    let words = truncate_to_width(
-        one_line(&format!("{key} {title}")).trim(),
-        width.saturating_sub(DETACH.width() + 1),
-    );
-    let from = words.width() + 1;
-    Some((
-        Line::from(vec![
-            Span::styled(words, bold(theme.accent.primary)),
-            Span::raw(" "),
-            Span::styled(DETACH, theme.text.subdued),
-        ]),
-        from..from + DETACH.width(),
-    ))
+    let issue = state.model.landing().issue()?;
+    let words = format!("{} {}", issue.key, issue.title);
+    let mut rows = WrappedText::new(
+        words.trim_end(),
+        "",
+        u16::try_from(width).unwrap_or(u16::MAX),
+    )
+    .lines(bold(theme.accent.primary))
+    .collect::<Vec<_>>();
+    let mut from = rows.last().map_or(0, |row| row.width() + 1);
+    if from + DETACH.width() > width {
+        rows.push(Line::default());
+        from = 0;
+    }
+    if let Some(last) = rows.last_mut() {
+        if from > 0 {
+            last.push_span(Span::raw(" "));
+        }
+        last.push_span(Span::styled(DETACH, theme.text.subdued));
+    }
+    Some(LandingIssueRows {
+        rows,
+        detach: from..from + DETACH.width(),
+    })
 }

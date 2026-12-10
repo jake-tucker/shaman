@@ -9,23 +9,26 @@ use crossterm::event::{
 use shaman::{
     managed_client::ManagedEvent,
     protocol::{
-        AgentSelection, IssueCapabilities, IssueComment, IssueDetail, IssueErrorKind, IssueEvent,
-        IssueEventKind, IssueExternalTemplate, IssueLabel, IssueLinkSource, IssueLinkedPullRequest,
-        IssueLinkedSession, IssueLinkedSessions, IssueLinkedSessionsEntry, IssueListError,
-        IssueListing, IssueReactionGroup, IssueReactionKind, IssueSavedViews, IssueScopeEntry,
-        IssueScopeRef, IssueScopes, IssueState, IssueStateCategory, IssueStateOption, IssueSummary,
-        IssueTemplate, IssueTemplates, IssueTrackerKind, IssueUrlPattern, IssueUser,
-        IssueViewerPermissions, ModelId, Outlook, ProviderId, PullRequestState, Remote,
-        RemoteStatus, Repository, RepositoryId, RepositoryLocation, ResolvedIssueUrl,
-        ResolvedWorkspace, SessionId, SessionTimestamp, SourceControlAvailability,
-        SourceControlCapabilities, Workspace,
+        AgentSelection, IssueCandidates, IssueCapabilities, IssueComment, IssueDetail,
+        IssueErrorKind, IssueEvent, IssueEventKind, IssueExternalTemplate, IssueFilter, IssueLabel,
+        IssueLinkSource, IssueLinkedPullRequest, IssueLinkedSession, IssueLinkedSessions,
+        IssueLinkedSessionsEntry, IssueListError, IssueListing, IssueReactionGroup,
+        IssueReactionKind, IssueSavedView, IssueSavedViews, IssueScopeEntry, IssueScopeRef,
+        IssueScopes, IssueState, IssueStateCategory, IssueStateOption, IssueSummary, IssueTemplate,
+        IssueTemplates, IssueTrackerKind, IssueUrlPattern, IssueUser, IssueViewerPermissions,
+        ModelId, Outlook, ProviderId, PullRequestState, Remote, RemoteStatus, Repository,
+        RepositoryId, RepositoryLocation, ResolvedIssueUrl, ResolvedWorkspace, SessionId,
+        SessionIssueLink, SessionIssueLinks, SessionSummary, SessionTimestamp,
+        SourceControlAvailability, SourceControlCapabilities, Workspace,
     },
     tui::{
         Application, ApplicationEvent, ApplicationTransition, IssuesAnswer, IssuesAsk,
         SemanticCommandId, WorkspaceResolutionSurface,
     },
 };
-use shaman_client_model::issues::{IssueFailure, IssuesFocus, IssuesRequest, IssuesResponse};
+use shaman_client_model::issues::{
+    IssueFailure, IssuesFocus, IssuesRequest, IssuesResponse, IssuesSheet,
+};
 
 use crate::tui_rendering::support::{
     WorkspaceDir, buffer_rows, connected_application, fixture_instance_id, invoke, key,
@@ -540,6 +543,533 @@ fn a_narrow_frame_drops_the_inspector_then_shows_one_part_at_a_time() {
     assert!(!desk.app.issues().is_open());
 }
 
+/// A top-level Session as its Server lists it, called `title`.
+fn listed_session(title: &str) -> SessionSummary {
+    SessionSummary {
+        linked_pull_requests: Vec::new(),
+        checkout_state: None,
+        session: shaman::protocol::Session::for_tests(Workspace::directory(
+            std::path::PathBuf::from("work"),
+        )),
+        title: title.to_owned(),
+        title_pending: false,
+        icon: None,
+        settled_at: None,
+        standing_inputs: Default::default(),
+        total_usage: None,
+        own_cost: None,
+        created_at: SessionTimestamp(NOW),
+        updated_at: SessionTimestamp(NOW),
+        linked_issues: Vec::new(),
+    }
+}
+
+/// Says the terminal is now `size`, drawing nothing yet.
+fn resize(desk: &mut Desk, size: (u16, u16)) {
+    desk.app
+        .handle_terminal_event(InputEvent::Resize(size.0, size.1))
+        .expect("deliver a resize");
+}
+
+#[test]
+fn a_column_with_no_room_is_never_given_the_keys() {
+    let mut desk = Desk::on_an_issue();
+    desk.frame(TWO);
+    for open in ['a', 'a'] {
+        desk.lead(open);
+        assert_ne!(desk.focus(), IssuesFocus::Inspector);
+        assert_shows(
+            &desk.frame(TWO),
+            &["The inspector needs a terminal 118 columns wide"],
+        );
+        desk.press(KeyCode::Enter);
+        assert!(
+            desk.app.issues().is_open(),
+            "Enter starts no session from an inspector nobody sees"
+        );
+    }
+    // One part at a time, the inbox's act turns to the inbox.
+    desk.frame(ONE);
+    desk.press(KeyCode::Enter);
+    assert_eq!(desk.focus(), IssuesFocus::Reader);
+    desk.lead('b');
+    assert_shows(&desk.frame(ONE), &["/ Search issues"]);
+    desk.lead('b');
+    assert_shows(&desk.frame(ONE), &["/ Search issues"]);
+}
+
+#[test]
+fn a_column_a_narrower_terminal_takes_away_gives_up_the_keys() {
+    // Whether or not a frame is drawn before the next key.
+    for drawn in [true, false] {
+        for narrow in [TWO, ONE] {
+            let mut desk = Desk::on_an_issue();
+            desk.frame(WIDE);
+            desk.lead('a');
+            assert_eq!(desk.focus(), IssuesFocus::Inspector);
+            if drawn {
+                desk.frame(narrow);
+            } else {
+                resize(&mut desk, narrow);
+            }
+            desk.press(KeyCode::Enter);
+            assert_eq!(desk.focus(), IssuesFocus::Reader, "at {narrow:?}");
+            assert!(desk.app.issues().is_open());
+            desk.press(KeyCode::Char('x'));
+            assert!(
+                desk.take(|request| matches!(request, IssuesRequest::Unlink { .. }))
+                    .is_none()
+            );
+        }
+        // The inbox hidden beside the reader is turned to once there is room
+        // for one part alone, and stays hidden once there is more.
+        let mut desk = Desk::on_an_issue();
+        desk.frame(TWO);
+        desk.lead('b');
+        assert_eq!(desk.focus(), IssuesFocus::Reader);
+        if drawn {
+            desk.frame(ONE);
+        } else {
+            resize(&mut desk, ONE);
+        }
+        desk.press(KeyCode::Esc);
+        assert_eq!(desk.focus(), IssuesFocus::Inbox);
+        if drawn {
+            desk.frame(TWO);
+        } else {
+            resize(&mut desk, TWO);
+        }
+        desk.press(KeyCode::Down);
+        assert_eq!(desk.focus(), IssuesFocus::Reader);
+        assert_eq!(
+            desk.app.issues().selected().unwrap().issue.key,
+            "12",
+            "no key moves a list nobody sees"
+        );
+    }
+}
+
+#[test]
+fn every_letter_does_what_its_label_says() {
+    let sheet = |desk: &Desk| {
+        match desk.app.issues().sheet() {
+            None => "none",
+            Some(IssuesSheet::Views(_)) => "views",
+            Some(IssuesSheet::Filters(_)) => "filters",
+            Some(IssuesSheet::State(_)) => "state",
+            Some(IssuesSheet::Choices(sheet)) => sheet.kind.title(),
+            Some(IssuesSheet::Reactions(_)) => "reactions",
+            Some(IssuesSheet::Comment(_)) => "comment",
+            Some(IssuesSheet::Edit(_)) => "edit",
+            Some(IssuesSheet::Link(_)) => "link",
+            Some(IssuesSheet::Create(_)) => "create",
+        }
+        .to_owned()
+    };
+    for (letter, opens) in [
+        ('v', "views"),
+        ('f', "filters"),
+        ('s', "state"),
+        ('l', "Labels"),
+        ('a', "Assignees"),
+        ('m', "reactions"),
+        ('c', "comment"),
+        ('e', "edit"),
+        ('K', "link"),
+        ('n', "create"),
+        ('+', "create"),
+    ] {
+        let mut desk = Desk::on_an_issue();
+        desk.frame(WIDE);
+        desk.press(KeyCode::Char(letter));
+        assert_eq!(sheet(&desk), opens, "{letter}");
+    }
+
+    let mut desk = Desk::on_an_issue();
+    desk.press(KeyCode::Char('t'));
+    assert_shows(&desk.frame(WIDE), &["[t] Show timeline"]);
+    assert_hides(&desk.frame(WIDE), &["added the label"]);
+    desk.press(KeyCode::Char('t'));
+    assert_shows(&desk.frame(WIDE), &["added the label"]);
+
+    desk.press(KeyCode::Char('O'));
+    assert_shows(&desk.frame(WIDE), &["This machine"]);
+    desk.press(KeyCode::Char('O'));
+    assert_shows(&desk.frame(WIDE), &["Everywhere"]);
+}
+
+#[test]
+fn the_letter_that_loads_more_loads_what_the_part_in_hand_has_more_of() {
+    let mut desk = Desk::on_an_issue();
+    desk.press(KeyCode::Char('r'));
+    let ask = desk.expect("the listing again", |request| {
+        matches!(request, IssuesRequest::List(_))
+    });
+    desk.answer(
+        &ask,
+        IssuesResponse::List(IssueListing {
+            entries: vec![summary("acme/widgets", "12", "The menu wobbles", 5)],
+            next_cursors: [("github.com#0".to_owned(), "next".to_owned())].into(),
+            ..IssueListing::default()
+        }),
+    );
+    assert_shows(&desk.frame(WIDE), &["[L] Load more issues…"]);
+    desk.press(KeyCode::Char('L'));
+    assert!(
+        desk.take(|request| {
+            matches!(request, IssuesRequest::List(request) if !request.cursors.is_empty())
+        })
+        .is_some()
+    );
+    assert_shows(&desk.frame(WIDE), &["Reading more issues…"]);
+    desk.press(KeyCode::Tab);
+    desk.press(KeyCode::Char('L'));
+    assert!(
+        desk.take(|request| matches!(request, IssuesRequest::OlderComments(_)))
+            .is_some()
+    );
+}
+
+#[test]
+fn a_reaction_and_a_session_link_are_made_by_key_alone() {
+    let mut desk = Desk::on_an_issue();
+    desk.press(KeyCode::Char('m'));
+    assert_shows(&desk.frame(WIDE), &["To: This issue", "you reacted"]);
+    desk.press(KeyCode::Enter);
+    assert!(
+        desk.take(|request| {
+            matches!(request, IssuesRequest::React(request)
+                if request.reaction == IssueReactionKind::ThumbsUp && request.add)
+        })
+        .is_some()
+    );
+    desk.press(KeyCode::Esc);
+
+    desk.press(KeyCode::Char('K'));
+    let ask = desk.expect("the sessions", |request| {
+        *request == IssuesRequest::Sessions
+    });
+    let listed = listed_session("Steady the menu");
+    let session_id = listed.session.id;
+    desk.answer(&ask, IssuesResponse::Sessions(vec![listed]));
+    assert_shows(&desk.frame(WIDE), &["› [ ] Steady the menu"]);
+    desk.press(KeyCode::Char(' '));
+    let ask = desk.expect("the link", |request| {
+        matches!(request, IssuesRequest::Link { .. })
+    });
+    desk.answer(
+        &ask,
+        IssuesResponse::Links(SessionIssueLinks {
+            session_id,
+            links: vec![SessionIssueLink {
+                issue: scope("acme/widgets").issue("12"),
+                display_key: "#12".to_owned(),
+                title: "The menu wobbles".to_owned(),
+                url: String::new(),
+                source: IssueLinkSource::Manual,
+                linked_at: SessionTimestamp(NOW),
+            }],
+        }),
+    );
+    assert_shows(&desk.frame(WIDE), &["[x] Steady the menu"]);
+    desk.press(KeyCode::Esc);
+
+    // Let go of from the inspector, by the letter beside it.
+    desk.lead('a');
+    for _ in 0..6 {
+        desk.press(KeyCode::Down);
+    }
+    assert_shows(&desk.frame(WIDE), &["›↗ Steady the menu"]);
+    desk.press(KeyCode::Char('x'));
+    assert!(
+        desk.take(|request| {
+            matches!(request, IssuesRequest::Unlink { session_id: unlinked, .. }
+                if *unlinked == session_id)
+        })
+        .is_some()
+    );
+}
+
+#[test]
+fn a_saved_view_is_renamed_and_removed_by_key() {
+    let mut desk = Desk::on_an_issue();
+    let ask = desk.expect("the saved views", |request| {
+        *request == IssuesRequest::SavedViews
+    });
+    desk.answer(
+        &ask,
+        IssuesResponse::SavedViews(IssueSavedViews {
+            views: vec![IssueSavedView {
+                id: "v1".to_owned(),
+                name: "Bugs".to_owned(),
+                filter: IssueFilter::default(),
+                hide_workspaces: Vec::new(),
+                created_at: SessionTimestamp(1),
+                updated_at: SessionTimestamp(1),
+            }],
+        }),
+    );
+    desk.press(KeyCode::Char('v'));
+    for _ in 0..3 {
+        desk.press(KeyCode::Down);
+    }
+    desk.press(KeyCode::Char('r'));
+    assert_shows(&desk.frame(WIDE), &["Rename view", "› Bugs"]);
+    desk.write(" first");
+    desk.press(KeyCode::Enter);
+    let ask = desk.expect("the rename", |request| {
+        matches!(request, IssuesRequest::ReplaceView { input, .. } if input.name == "Bugs first")
+    });
+    desk.settle(&ask, Err(IssueFailure::new(None, "down")));
+    desk.press(KeyCode::Esc);
+    desk.press(KeyCode::Char('d'));
+    assert_shows(
+        &desk.frame(WIDE),
+        &["Remove Bugs? Press d again to confirm"],
+    );
+    desk.press(KeyCode::Char('d'));
+    assert!(
+        desk.take(|request| matches!(request, IssuesRequest::RemoveView { .. }))
+            .is_some()
+    );
+}
+
+/// What no cell may hold: a terminal escape of each sort, every way of
+/// turning text about, and what draws nothing.
+const POISON: &str = "\u{1b}]0;x\u{7}\u{1b}[2J\u{9b}31m\u{90}q\u{9c}\u{202a}\u{202e}\u{2066}\u{2069}\
+                      \u{200e}\u{200f}\u{200b}\u{feff}\u{e0041}\r\n\t\u{0}";
+
+/// `value` with [`POISON`] put in the middle of every string a tracker or a
+/// Server writes, whatever it is for; a name of one of a set of kinds reads
+/// as that kind or not at all.
+fn poisoned(value: &mut serde_json::Value) {
+    match value {
+        serde_json::Value::Object(fields) => {
+            for (name, field) in fields {
+                if !matches!(
+                    name.as_str(),
+                    "tracker" | "category" | "kind" | "source" | "session_id" | "workspace_id"
+                ) {
+                    poisoned(field);
+                }
+            }
+        }
+        serde_json::Value::Array(entries) => entries.iter_mut().for_each(poisoned),
+        serde_json::Value::String(text) => {
+            let middle = text.len() / 2;
+            let middle = (0..=middle)
+                .rev()
+                .find(|at| text.is_char_boundary(*at))
+                .unwrap_or(0);
+            text.insert_str(middle, POISON);
+        }
+        _ => {}
+    }
+}
+
+fn poison<T: serde::Serialize + serde::de::DeserializeOwned>(of: &T) -> T {
+    let mut value = serde_json::to_value(of).expect("it is written");
+    poisoned(&mut value);
+    serde_json::from_value(value).expect("it is read")
+}
+
+/// Fails where any cell of `desk`'s frame at `size` holds what acts on a
+/// terminal, turns text about or draws nothing.
+fn assert_clean(desk: &Desk, size: (u16, u16), showing: &str) {
+    let buffer = rendered_application_buffer(&desk.app, size.0, size.1);
+    for cell in buffer.content() {
+        assert!(
+            !cell.symbol().chars().any(|character| {
+                character.is_control()
+                    || matches!(character,
+                        '\u{200b}' | '\u{200e}' | '\u{200f}' | '\u{202a}'..='\u{202e}'
+                        | '\u{2066}'..='\u{2069}' | '\u{feff}' | '\u{e0000}'..='\u{e0fff}')
+            }),
+            "{:?} is drawn, showing {showing} at {size:?}",
+            cell.symbol()
+        );
+    }
+}
+
+#[test]
+fn no_field_a_tracker_or_a_server_writes_reaches_a_cell_unclean() {
+    let mut whole = detail(summary("acme/widgets", "12", "The menu wobbles", 5));
+    whole.comments[0].updated_at = Some(SessionTimestamp(NOW));
+    whole.comments[0].internal = true;
+    for kind in [
+        IssueEventKind::Closed,
+        IssueEventKind::Assigned,
+        IssueEventKind::Renamed,
+        IssueEventKind::Referenced,
+        IssueEventKind::StateChanged,
+    ] {
+        whole.timeline.push(IssueEvent {
+            kind,
+            assignee: Some("grace".to_owned()),
+            previous_title: Some("Old".to_owned()),
+            title: Some("New".to_owned()),
+            state: Some(IssueState {
+                category: IssueStateCategory::Closed,
+                name: "Closed".to_owned(),
+                close_reason: Some("completed".to_owned()),
+            }),
+            source_url: Some("https://github.com/acme/widgets/pull/1".to_owned()),
+            source_title: Some("A fix".to_owned()),
+            ..whole.timeline[0].clone()
+        });
+    }
+    let whole = poison(&whole);
+    let key = whole.summary.issue.key.clone();
+    let error = |kind| {
+        poison(&IssueListError {
+            tracker: IssueTrackerKind::GitHub,
+            host: "ghe.example.com".to_owned(),
+            scopes: vec!["acme/secret".to_owned()],
+            kind,
+            message: "the scope was refused".to_owned(),
+        })
+    };
+    let errors = vec![
+        error(IssueErrorKind::NotFound),
+        error(IssueErrorKind::HostDisabled),
+        error(IssueErrorKind::InvalidInput),
+        error(IssueErrorKind::NotConfigured),
+    ];
+
+    // Nothing read but errors, then an issue whole under them.
+    let mut blocked = Desk::arrive();
+    blocked.lists_with(Vec::new(), errors.clone());
+    let mut desk = Desk::arrive();
+    let ask = desk.expect("the saved views", |request| {
+        *request == IssuesRequest::SavedViews
+    });
+    desk.answer(
+        &ask,
+        IssuesResponse::SavedViews(poison(&IssueSavedViews {
+            views: vec![IssueSavedView {
+                id: "v1".to_owned(),
+                name: "Bugs".to_owned(),
+                filter: IssueFilter {
+                    labels: vec!["bug".to_owned()],
+                    assignee: Some("ada".to_owned()),
+                    ..IssueFilter::default()
+                },
+                hide_workspaces: Vec::new(),
+                created_at: SessionTimestamp(1),
+                updated_at: SessionTimestamp(1),
+            }],
+        })),
+    );
+    let ask = desk.expect("the scopes", |request| *request == IssuesRequest::Scopes);
+    desk.answer(
+        &ask,
+        IssuesResponse::Scopes(poison(&IssueScopes {
+            scopes: vec![IssueScopeEntry {
+                scope: scope("acme/widgets"),
+                workspace_id: workspace(&desk.holder, "widgets").id,
+                primary: true,
+                remote: Some("origin".to_owned()),
+                issues_enabled: Some(true),
+                writable: true,
+            }],
+            url_patterns: Vec::new(),
+        })),
+    );
+    desk.lists_with(vec![whole.summary.clone()], errors);
+    let ask = desk.expect("the issue", |request| {
+        matches!(request, IssuesRequest::Detail(request) if request.issue.key.starts_with('1'))
+    });
+    desk.answer(&ask, IssuesResponse::Detail(Box::new(whole.clone())));
+    let ask = desk.expect("the linked sessions", |request| {
+        matches!(request, IssuesRequest::LinkedSessions(_))
+    });
+    desk.answer(
+        &ask,
+        IssuesResponse::LinkedSessions(IssueLinkedSessions {
+            entries: vec![IssueLinkedSessionsEntry {
+                issue: whole.summary.issue.clone(),
+                sessions: vec![poison(&IssueLinkedSession {
+                    session_id: SessionId::new(),
+                    title: "Steady the menu".to_owned(),
+                    source: IssueLinkSource::Agent,
+                    linked_at: SessionTimestamp(NOW),
+                })],
+            }],
+        }),
+    );
+    for size in [WIDE, TWO, ONE, (200, 60)] {
+        assert_clean(&blocked, size, "errors alone");
+        assert_clean(&desk, size, "the issue");
+    }
+    assert_shows(&desk.frame(WIDE), &["menu"]);
+    for letter in ['v', 'f', 's', 'l', 'a', 'm', 'c', 'e', 'K', 'n'] {
+        desk.press(KeyCode::Char(letter));
+        assert!(
+            desk.app.issues().sheet().is_some(),
+            "{letter} opens a sheet"
+        );
+        if let Some(ask) = desk.take(|request| matches!(request, IssuesRequest::Candidates(_))) {
+            desk.answer(
+                &ask,
+                IssuesResponse::Candidates(poison(&IssueCandidates {
+                    assignees: vec![IssueUser {
+                        name: Some("Ada".to_owned()),
+                        ..user("ada")
+                    }],
+                    labels: vec![IssueLabel {
+                        name: "docs".to_owned(),
+                        color: Some("ff0000".to_owned()),
+                        description: Some("Words".to_owned()),
+                    }],
+                    assignee_search: false,
+                })),
+            );
+        }
+        if let Some(ask) = desk.take(|request| matches!(request, IssuesRequest::Templates(_))) {
+            desk.answer(&ask, IssuesResponse::Templates(poison(&templates())));
+        }
+        for size in [WIDE, ONE] {
+            assert_clean(&desk, size, &format!("the sheet {letter} opens"));
+        }
+        if letter == 'n' {
+            desk.press(KeyCode::Enter);
+            assert_clean(&desk, WIDE, "the form");
+        }
+        while desk.app.issues().sheet().is_some() {
+            desk.press(KeyCode::Esc);
+        }
+    }
+
+    // What is said as a change must wait, or fails, is the Server's too.
+    desk.press(KeyCode::Char('s'));
+    desk.press(KeyCode::Up);
+    desk.press(KeyCode::Enter);
+    let change = desk.expect("the state", |request| {
+        matches!(request, IssuesRequest::SetState(_))
+    });
+    desk.press(KeyCode::Esc);
+    desk.press(KeyCode::Char('s'));
+    desk.press(KeyCode::Up);
+    desk.press(KeyCode::Enter);
+    assert_shows(&desk.frame(WIDE), &["Another change to"]);
+    assert_clean(&desk, WIDE, "the refusal of a second change");
+    desk.press(KeyCode::Esc);
+    desk.settle(
+        &change,
+        Err(IssueFailure {
+            kind: Some(IssueErrorKind::InvalidInput),
+            message: format!("no{POISON} such state"),
+        }),
+    );
+    assert_clean(&desk, WIDE, "a failure");
+    assert!(key.contains('\u{1b}'), "the key itself was poisoned");
+
+    desk.press(KeyCode::Char('S'));
+    for size in [WIDE, TWO, ONE] {
+        assert_clean(&desk, size, "the Landing");
+    }
+}
+
 #[test]
 fn every_frame_size_draws_without_a_fault() {
     let mut desk = Desk::on_an_issue();
@@ -867,12 +1397,17 @@ fn nothing_signed_in_offers_the_settings_that_fix_it() {
         &frame,
         &[
             "No issues could be read",
-            "GitHub isn't signed in on this machine · Open Integrations settings",
+            "GitHub isn't signed in on this machine · [i] Open Integrations settings",
         ],
     );
     desk.click(WIDE, "GitHub isn't signed in");
     assert_shows(&desk.frame(WIDE), &["GitHub hosts", "Settings"]);
     assert!(desk.app.issues().is_open(), "the panel stands over it");
+    // As its key does, with no pointer to be had.
+    desk.press(KeyCode::Esc);
+    assert_hides(&desk.frame(WIDE), &["GitHub hosts"]);
+    desk.press(KeyCode::Char('i'));
+    assert_shows(&desk.frame(WIDE), &["GitHub hosts", "Settings"]);
 }
 
 #[test]
@@ -1236,6 +1771,47 @@ fn a_session_begins_from_an_issue_on_a_landing_made_ready_for_it() {
     };
     assert_eq!(request.prompt.text, "Work on #12: The menu wobbles");
     assert_eq!(request.prompt.linked_issues.len(), 1);
+}
+
+#[test]
+fn the_landing_shows_every_word_an_issue_has_it_ask_or_asks_none_of_them() {
+    let title = "Wobbling ".repeat(40);
+    let mut desk = Desk::reading(detail(summary("acme/widgets", "12", &title, 5)));
+    let transition = desk.press(KeyCode::Char('S'));
+    let widgets = workspace(&desk.holder, "widgets");
+    resolve(&mut desk.app, &transition, widgets);
+    // Too short a terminal to show it in, it is asked of no one.
+    desk.frame((40, 5));
+    assert_eq!(
+        desk.press(KeyCode::Enter),
+        ApplicationTransition::Continue,
+        "nothing is asked its reader was not shown"
+    );
+    assert_shows(&desk.frame((120, 30)), &["isn't shown in full"]);
+
+    let shown = desk
+        .rows((60, 30))
+        .iter()
+        .map(|row| row.trim().to_owned())
+        .skip_while(|row| !row.starts_with("#12"))
+        .take_while(|row| !row.starts_with('┌'))
+        .collect::<Vec<_>>()
+        .join(" ");
+    let asked = match desk.press(KeyCode::Enter) {
+        ApplicationTransition::PrepareCheckout { request, .. } => request.prompt.text,
+        ApplicationTransition::CreateSession(request) => request.prompt.text,
+        other => panic!("a session is begun, not {other:?}"),
+    };
+    assert_eq!(
+        asked
+            .strip_prefix("Work on ")
+            .map(|asked| asked.replace(':', "")),
+        Some(shown.trim_end_matches("[×]").trim_end().to_owned())
+    );
+    assert!(
+        asked.ends_with('…'),
+        "a title this long is cut short: {asked}"
+    );
 }
 
 #[test]

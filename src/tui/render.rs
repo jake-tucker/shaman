@@ -200,6 +200,9 @@ pub(super) fn render_with_slots(
     // The Aside's too, on the same terms, along with the rows a press
     // resolves against.
     state.aside.forget_frame();
+    // The Issues browser's columns and places as well, and whether the
+    // Landing showed the issue attached to it.
+    state.issues.forget_frame();
     // A frame without an editable composer must leave no pointer target.
     state.composer_carets.forget_frame();
     // Strips are reserved, covered, and drawn anew by every frame, and a
@@ -275,7 +278,6 @@ pub(super) fn render_with_slots(
     }
     // The Issues browser stands in the columns' and the main view's place,
     // and whatever is opened over it is centered on the whole frame.
-    state.issues.forget_frame();
     if state.model.issues().is_open() {
         let main = render_application_notice(frame, state, frame.area(), slots, theme);
         issues::render_issues(frame, state, main, theme);
@@ -7606,11 +7608,19 @@ fn render_landing(
         });
     let error_height = u16::try_from(error.len()).unwrap_or(u16::MAX);
     let workspace_height = 1;
-    // What the next Session begins from stands on the composer, where there
-    // is a row to spare for it.
-    let issue = issues::landing_issue_line(state, usize::from(72_u16.min(content.width)), theme)
-        .filter(|_| content.height > composer_height.min(3) + error_height + workspace_height);
-    let issue_height = u16::from(issue.is_some());
+    // What the next Session begins from stands on the composer, whole or not
+    // at all: a Session is asked no words of it its reader was not shown.
+    let issue = issues::landing_issue_rows(state, usize::from(72_u16.min(content.width)), theme)
+        .map(|issue| (u16::try_from(issue.rows.len()).unwrap_or(u16::MAX), issue))
+        .filter(|(rows, _)| {
+            content.height
+                >= composer_height
+                    .min(3)
+                    .saturating_add(error_height + workspace_height)
+                    .saturating_add(*rows)
+        });
+    state.issues.landing_shown.set(issue.is_some());
+    let issue_height = issue.as_ref().map_or(0, |(rows, _)| *rows);
     let composer_height = composer_height.min(
         content
             .height
@@ -7651,18 +7661,18 @@ fn render_landing(
         );
         row = row.saturating_add(error_height);
     }
-    if let Some((line, detach)) = issue {
+    if let Some((height, issue)) = issue {
         frame.render_widget(
-            Paragraph::new(line),
-            Rect::new(panel.x, row, panel.width, 1),
+            Paragraph::new(issue.rows),
+            Rect::new(panel.x, row, panel.width, height),
         );
+        row = row.saturating_add(height);
         record_readings(
             state,
-            row,
+            row.saturating_sub(1),
             panel.x,
-            vec![(detach, SemanticCommandId::LandingIssueDetach.into())],
+            vec![(issue.detach, SemanticCommandId::LandingIssueDetach.into())],
         );
-        row = row.saturating_add(1);
     }
     let composer_area = Rect::new(panel.x, row, panel.width, composer_height);
     let cursor = draw_composer_place(
