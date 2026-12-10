@@ -22,6 +22,7 @@ use clap::{Args, Subcommand};
 use serde::Serialize;
 use shaman_client_model::identity_copy::{risk_for_tier, wsl_risk_for_tier};
 
+use super::interrupted::interrupted_by_a_restart;
 use super::{
     BAD_COMMAND_LINE, FAILED, INTERRUPTED, Interrupt, NOT_UPDATED, SUCCESS, SoftwareTier, failed,
     reach_server, say,
@@ -1167,19 +1168,14 @@ async fn update(
 
 async fn count_busy_remote_sessions(client: &ManagedClient, remote_name: &str) -> usize {
     let commands = client.session_commands_for(Outlook::Remote(remote_name.to_owned()));
-    tokio::time::timeout(BUSY_SESSION_PROBE_TIMEOUT, commands.list_sessions(None))
-        .await
-        .ok()
-        .and_then(Result::ok)
-        .map(|sessions| {
-            sessions
-                .iter()
-                .filter(|session| {
-                    session.working_since().is_some() || session.monitoring_since().is_some()
-                })
-                .count()
-        })
-        .unwrap_or(0)
+    tokio::time::timeout(BUSY_SESSION_PROBE_TIMEOUT, async {
+        let sessions = commands.list_sessions(None).await.ok()?;
+        Some(interrupted_by_a_restart(&commands, &sessions).await)
+    })
+    .await
+    .ok()
+    .flatten()
+    .unwrap_or(0)
 }
 
 // ---------------------------------------------------------------------------

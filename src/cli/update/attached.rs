@@ -7,6 +7,7 @@ use super::{
     Applied, Checked, Interrupt, UnderWay, Updating, gui_env, unless_interrupted, update_log,
 };
 use crate::{
+    cli::interrupted::interrupted_by_a_restart,
     managed_client::{
         Administration, Attachment, ManagedClient, ManagedClientConfig, ManagedEvent, ServerStatus,
         server_status,
@@ -199,18 +200,11 @@ impl Updating for Attached {
     }
 
     async fn busy_sessions(&mut self) -> usize {
-        self.client
-            .list_sessions(None)
-            .await
-            .map(|sessions| {
-                sessions
-                    .iter()
-                    .filter(|session| {
-                        session.working_since().is_some() || session.monitoring_since().is_some()
-                    })
-                    .count()
-            })
-            .unwrap_or(0)
+        let commands = self.client.session_commands();
+        match commands.list_sessions(None).await {
+            Ok(sessions) => interrupted_by_a_restart(&commands, &sessions).await,
+            Err(_) => 0,
+        }
     }
 
     async fn stage(

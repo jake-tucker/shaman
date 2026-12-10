@@ -9,6 +9,7 @@
 //! short code reach no Log (ADR-0008) and are never taken as arguments. How each
 //! command exits is [`EXIT_STATUSES`], which `docs/relay/README.md` repeats.
 
+mod interrupted;
 mod update;
 mod wsl;
 
