@@ -436,6 +436,7 @@ async fn every_client_draws_the_same_rows_from_the_snapshot_even_after_a_restart
     let session_id = client
         .create_session(CreateSessionRequest {
             linked_issues: Vec::new(),
+            linked_pull_requests: Vec::new(),
             session_id: None,
             preparation_id: None,
             agent_selection: None,

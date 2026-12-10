@@ -1112,6 +1112,9 @@ impl SessionRecord {
             .linked_issues
             .clone_from(&self.snapshot.linked_issues);
         self.summary
+            .linked_pull_requests
+            .clone_from(&self.snapshot.linked_pull_requests);
+        self.summary
             .standing_inputs
             .subagent_interventions
             .clone_from(&self.snapshot.subagent_interventions);
@@ -1411,6 +1414,7 @@ mod tests {
         let StoreOutcome::Created(snapshot) = store
             .create(CreateSessionRequest {
                 linked_issues: Vec::new(),
+                linked_pull_requests: Vec::new(),
                 session_id: None,
                 preparation_id: None,
                 agent_selection: None,
@@ -1807,6 +1811,7 @@ mod tests {
         let StoreOutcome::Created(snapshot) = store
             .create(CreateSessionRequest {
                 linked_issues: Vec::new(),
+                linked_pull_requests: Vec::new(),
                 session_id: None,
                 preparation_id: None,
                 agent_selection: None,

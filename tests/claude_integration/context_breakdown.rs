@@ -81,6 +81,7 @@ impl Session {
         let created = client
             .create_session(CreateSessionRequest {
                 linked_issues: Vec::new(),
+                linked_pull_requests: Vec::new(),
                 preparation_id: None,
                 agent_selection: None,
                 execution_directory: ExecutionDirectory {

@@ -130,6 +130,7 @@ async fn installed_codex_launches_runs_one_text_turn_and_shuts_down() {
     let created = client
         .create_session(CreateSessionRequest {
             linked_issues: Vec::new(),
+            linked_pull_requests: Vec::new(),
             session_id: None,
             preparation_id: None,
             agent_selection: None,
@@ -441,6 +442,7 @@ impl RecoveryFixture {
         let created = client
             .create_session(CreateSessionRequest {
                 linked_issues: Vec::new(),
+                linked_pull_requests: Vec::new(),
                 session_id: None,
                 preparation_id: None,
                 agent_selection: None,
@@ -636,6 +638,7 @@ async fn a_moved_sessions_next_turn_resumes_its_thread_in_the_new_directory() {
     let created = client
         .create_session(CreateSessionRequest {
             linked_issues: Vec::new(),
+            linked_pull_requests: Vec::new(),
             session_id: None,
             preparation_id: None,
             agent_selection: None,

@@ -152,6 +152,7 @@ async fn an_existing_thread_receives_the_current_policy_and_sandbox_on_every_tur
     let session_id = client
         .create_session(CreateSessionRequest {
             linked_issues: Vec::new(),
+            linked_pull_requests: Vec::new(),
             session_id: None,
             preparation_id: None,
             agent_selection: None,
@@ -443,6 +444,7 @@ async fn native_approvals_preserve_subjects_callback_identity_decisions_and_inte
     let session_id = client
         .create_session(CreateSessionRequest {
             linked_issues: Vec::new(),
+            linked_pull_requests: Vec::new(),
             session_id: None,
             preparation_id: None,
             agent_selection: None,
@@ -663,6 +665,7 @@ async fn immediate_native_completion_waits_for_definitive_decision_history() {
         let session_id = client
             .create_session(CreateSessionRequest {
                 linked_issues: Vec::new(),
+                linked_pull_requests: Vec::new(),
                 session_id: None,
                 preparation_id: None,
                 agent_selection: None,
@@ -754,6 +757,7 @@ async fn permission_interrupt_rejection_and_timeout_remain_visible_after_deliver
         let session_id = client
             .create_session(CreateSessionRequest {
                 linked_issues: Vec::new(),
+                linked_pull_requests: Vec::new(),
                 session_id: None,
                 preparation_id: None,
                 agent_selection: None,
@@ -857,6 +861,7 @@ done
     let created = client
         .create_session(CreateSessionRequest {
             linked_issues: Vec::new(),
+            linked_pull_requests: Vec::new(),
             session_id: None,
             preparation_id: None,
             agent_selection: None,
@@ -1041,6 +1046,7 @@ async fn codex_server_refuses_mismatched_or_unknown_posture_without_creating_a_s
             .bearer_auth(&descriptor.token)
             .json(&CreateSessionRequest {
                 linked_issues: Vec::new(),
+                linked_pull_requests: Vec::new(),
                 session_id: None,
                 preparation_id: None,
                 agent_selection: selection,

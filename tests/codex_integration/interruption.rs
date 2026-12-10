@@ -79,6 +79,7 @@ async fn scripted_codex_interrupt_acknowledges_before_trailing_output_and_termin
     let created = client
         .create_session(CreateSessionRequest {
             linked_issues: Vec::new(),
+            linked_pull_requests: Vec::new(),
             session_id: None,
             preparation_id: None,
             agent_selection: None,
@@ -267,6 +268,7 @@ async fn assert_interruption_failure(script: &str, channel: &str, expected_error
     let created = client
         .create_session(CreateSessionRequest {
             linked_issues: Vec::new(),
+            linked_pull_requests: Vec::new(),
             session_id: None,
             preparation_id: None,
             agent_selection: None,

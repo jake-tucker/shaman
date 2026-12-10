@@ -2815,6 +2815,7 @@ fn workspace_in(root: &Path, name: &str) -> PathBuf {
 fn rooted(title: &str, workspace: &Path, updated_at: u64) -> SessionListItem {
     SessionListItem::Readable(Box::new(SessionSummary {
         linked_issues: Vec::new(),
+        linked_pull_requests: Vec::new(),
         checkout_state: None,
         session: Session {
             pending_move: None,

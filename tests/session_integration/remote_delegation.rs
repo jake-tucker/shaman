@@ -107,6 +107,7 @@ async fn delegating_in(server: &mut HostedServer, directory: &std::path::Path) -
     let descriptor = server.descriptor();
     let request = CreateSessionRequest {
         linked_issues: Vec::new(),
+        linked_pull_requests: Vec::new(),
         session_id: None,
         preparation_id: None,
         agent_selection: Some(claude("opus")),

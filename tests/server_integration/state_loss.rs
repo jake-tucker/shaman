@@ -109,6 +109,7 @@ async fn a_server_whose_state_directory_is_removed_stops_and_shuts_its_providers
         .bearer_auth(&descriptor.token)
         .json(&CreateSessionRequest {
             linked_issues: Vec::new(),
+            linked_pull_requests: Vec::new(),
             session_id: None,
             preparation_id: None,
             agent_selection: None,

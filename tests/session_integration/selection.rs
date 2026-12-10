@@ -50,6 +50,7 @@ async fn agent_selection_changes_do_not_rewrite_an_active_turn_identity() {
     let created = client
         .create_session(CreateSessionRequest {
             linked_issues: Vec::new(),
+            linked_pull_requests: Vec::new(),
             session_id: None,
             preparation_id: None,
             agent_selection: None,
@@ -201,6 +202,7 @@ async fn confirmed_landing_agent_selection_defaults_new_sessions_after_a_restart
         .bearer_auth(&original_descriptor.token)
         .json(&CreateSessionRequest {
             linked_issues: Vec::new(),
+            linked_pull_requests: Vec::new(),
             session_id: None,
             preparation_id: None,
             agent_selection: None,
@@ -274,6 +276,7 @@ async fn confirmed_landing_agent_selection_defaults_new_sessions_after_a_restart
         .bearer_auth(&replacement_descriptor.token)
         .json(&CreateSessionRequest {
             linked_issues: Vec::new(),
+            linked_pull_requests: Vec::new(),
             session_id: None,
             preparation_id: None,
             agent_selection: None,
@@ -337,6 +340,7 @@ async fn agent_selection_commands_are_idempotent_and_converge_across_clients() {
     let created = first
         .create_session(CreateSessionRequest {
             linked_issues: Vec::new(),
+            linked_pull_requests: Vec::new(),
             session_id: None,
             preparation_id: None,
             agent_selection: Some(initial),
@@ -548,6 +552,7 @@ async fn rapid_reasoning_cycles_serialize_coalesce_and_converge_across_clients()
     let created = first
         .create_session(CreateSessionRequest {
             linked_issues: Vec::new(),
+            linked_pull_requests: Vec::new(),
             session_id: None,
             preparation_id: None,
             agent_selection: Some(opaque_cycling_selection("low")),
@@ -762,6 +767,7 @@ async fn concurrent_clients_converge_in_server_acceptance_order() {
     let created = first
         .create_session(CreateSessionRequest {
             linked_issues: Vec::new(),
+            linked_pull_requests: Vec::new(),
             session_id: None,
             preparation_id: None,
             agent_selection: Some(AgentSelection {
@@ -879,6 +885,7 @@ async fn turn_boundaries_capture_the_latest_selection_while_steers_keep_the_acti
     let created = client
         .create_session(CreateSessionRequest {
             linked_issues: Vec::new(),
+            linked_pull_requests: Vec::new(),
             session_id: None,
             preparation_id: None,
             agent_selection: Some(first_selection.clone()),
@@ -1027,6 +1034,7 @@ async fn provider_effective_selection_reconciles_the_active_turn_with_visible_ac
     let created = client
         .create_session(CreateSessionRequest {
             linked_issues: Vec::new(),
+            linked_pull_requests: Vec::new(),
             session_id: None,
             preparation_id: None,
             agent_selection: Some(requested.clone()),
@@ -1166,6 +1174,7 @@ async fn rejected_selection_fails_visibly_and_prepares_a_fresh_prompt_for_retry(
     let created = client
         .create_session(CreateSessionRequest {
             linked_issues: Vec::new(),
+            linked_pull_requests: Vec::new(),
             session_id: None,
             preparation_id: None,
             agent_selection: Some(selection.clone()),

@@ -200,6 +200,14 @@ enum WriterCommand {
         session_id: SessionId,
         breakdown: Option<crate::protocol::ContextBreakdown>,
     },
+    /// Every pull request a Session links, in place of what it linked
+    /// before, landed after any save the Session owed so its foreign key
+    /// resolves. Best-effort.
+    SavePullRequestLinks {
+        save: Option<SessionSave>,
+        session_id: SessionId,
+        links: Vec<crate::protocol::SessionPullRequestLink>,
+    },
     Shutdown,
 }
 
@@ -536,6 +544,19 @@ impl Writer {
                         %session_id,
                         "could not save Session Context Breakdown: {error}"
                     );
+                }
+            }
+            WriterCommand::SavePullRequestLinks {
+                save,
+                session_id,
+                links,
+            } => {
+                self.hand_over(save);
+                let result = self
+                    .land()
+                    .and_then(|()| repository.write_pull_request_links(session_id, &links));
+                if let Err(error) = result {
+                    tracing::warn!(%session_id, "could not save Pull Request Links: {error}");
                 }
             }
             WriterCommand::Shutdown => return ControlFlow::Break(()),
@@ -936,6 +957,21 @@ impl StorageSink {
             .map_err(StorageError::WriterTask)
     }
 
+    /// Best-effort persistence of every pull request a Session links,
+    /// ordered behind `save` where one is handed over.
+    pub(crate) fn save_pull_request_links(
+        &self,
+        save: Option<SessionSave>,
+        session_id: SessionId,
+        links: Vec<crate::protocol::SessionPullRequestLink>,
+    ) {
+        let _ = self.commands.send(WriterCommand::SavePullRequestLinks {
+            save,
+            session_id,
+            links,
+        });
+    }
+
     /// Best-effort persistence (or clearing) of a Session's latest Context
     /// Breakdown, ordered behind `save` where one is handed over.
     pub(crate) fn save_context_breakdown(
@@ -1291,6 +1327,7 @@ mod tests {
         let working = turn(None, TurnStatus::Active);
         let mut snapshot = SessionSnapshot {
             linked_issues: Vec::new(),
+            linked_pull_requests: Vec::new(),
             title: "writer fixture".to_owned(),
             title_pending: false,
             icon: None,
@@ -1370,6 +1407,7 @@ mod tests {
         PersistedSession::created(
             SessionSummary {
                 linked_issues: Vec::new(),
+                linked_pull_requests: Vec::new(),
                 checkout_state: None,
                 session,
                 title: snapshot.title.clone(),

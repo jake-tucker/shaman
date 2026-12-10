@@ -60,12 +60,14 @@ pub(crate) use posture::{
     PastCeiling, PeerBeginning, PeerCeilings, PeerSelection, ProviderKinds, SidekickLimit,
     UsersAlone,
 };
+pub(crate) use pull_request_links::PullRequestLinkError;
 #[cfg(test)]
 mod posture_ceiling_tests;
 #[cfg(test)]
 mod posture_tests;
 mod projection;
 mod prompt_cache;
+mod pull_request_links;
 pub(crate) use prompt_cache::{
     CacheDeclarations, CacheOutput, CacheRefresh, LapseRateRequest, LapseRateSource, RatesAnswer,
     RatesFor, ReportedLapse,
@@ -1325,8 +1327,10 @@ impl SessionStoreState {
             SessionCatalogChange::WorkspaceIconChanged { .. }
             | SessionCatalogChange::WorkspaceDescriptionChanged { .. } => true,
             SessionCatalogChange::UsageChanged { .. }
+            | SessionCatalogChange::CheckoutStateChanged { .. }
+            | SessionCatalogChange::BranchPullRequestChanged { .. }
             | SessionCatalogChange::LinkedIssuesChanged { .. }
-            | SessionCatalogChange::CheckoutStateChanged { .. } => false,
+            | SessionCatalogChange::LinkedPullRequestsChanged { .. } => false,
             _ => {
                 let order = self.worked_order();
                 let moved = order != self.worked_order;

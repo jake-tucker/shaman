@@ -1874,6 +1874,7 @@ async fn a_compaction_request_is_refused_while_a_prompt_waits_for_its_turn() {
         server.descriptor(),
         &shaman::protocol::CreateSessionRequest {
             linked_issues: Vec::new(),
+            linked_pull_requests: Vec::new(),
             preparation_id: None,
             agent_selection: None,
             execution_directory: shaman::protocol::ExecutionDirectory {

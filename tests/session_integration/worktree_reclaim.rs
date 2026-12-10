@@ -1692,6 +1692,7 @@ async fn a_working_subagent_refuses_delete_before_eager_reclaim_or_provider_shut
         server.descriptor(),
         &CreateSessionRequest {
             linked_issues: Vec::new(),
+            linked_pull_requests: Vec::new(),
             session_id: None,
             preparation_id: None,
             agent_selection: None,
@@ -1836,6 +1837,7 @@ async fn startup_discovers_and_reclaims_a_prepared_worktree_after_its_last_sessi
         server.descriptor(),
         &CreateSessionRequest {
             linked_issues: Vec::new(),
+            linked_pull_requests: Vec::new(),
             session_id: None,
             preparation_id: Some(prepared.preparation.id),
             agent_selection: None,
@@ -2775,6 +2777,7 @@ async fn failed_post_removal_metadata_retirement_retries_from_the_persisted_inte
         .bearer_auth(&preparing.descriptor().token)
         .json(&CreateSessionRequest {
             linked_issues: Vec::new(),
+            linked_pull_requests: Vec::new(),
             session_id: None,
             preparation_id: Some(prepared.preparation.id),
             agent_selection: None,
@@ -3167,6 +3170,7 @@ async fn reclaim_preserves_an_interrupted_session_shell_and_cancels_and_logs_its
         .bearer_auth(&server.descriptor().token)
         .json(&CreateSessionRequest {
             linked_issues: Vec::new(),
+            linked_pull_requests: Vec::new(),
             session_id: None,
             preparation_id: Some(prepared.preparation.id),
             agent_selection: None,

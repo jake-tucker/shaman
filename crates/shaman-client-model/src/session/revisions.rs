@@ -157,6 +157,7 @@ impl Moved {
             | SessionChange::SessionWaitingOnSubagentsChanged { .. }
             | SessionChange::SessionStatusChanged { .. }
             | SessionChange::QueuedDelegationsChanged { .. }
+            | SessionChange::LinkedPullRequestsChanged { .. }
             | SessionChange::Unknown => Self::NoEntry,
         }
     }

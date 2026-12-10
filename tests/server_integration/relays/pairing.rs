@@ -1129,6 +1129,7 @@ async fn a_session_is_created_prompted_and_streamed_through_a_relay_as_directly(
         .bearer_auth(&descriptor.token)
         .json(&CreateSessionRequest {
             linked_issues: Vec::new(),
+            linked_pull_requests: Vec::new(),
             session_id: None,
             preparation_id: None,
             agent_selection: None,
@@ -2515,6 +2516,7 @@ impl RemoteApi {
         self.post("/v1/sessions")
             .json(&CreateSessionRequest {
                 linked_issues: Vec::new(),
+                linked_pull_requests: Vec::new(),
                 session_id: None,
                 preparation_id: None,
                 agent_selection: None,

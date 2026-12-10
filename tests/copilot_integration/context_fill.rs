@@ -34,6 +34,7 @@ async fn ephemeral_context_is_live_independent_replaceable_and_durable() {
     let created = client
         .create_session(CreateSessionRequest {
             linked_issues: Vec::new(),
+            linked_pull_requests: Vec::new(),
             session_id: None,
             preparation_id: None,
             agent_selection: None,
@@ -171,6 +172,7 @@ async fn context_tracks_a_continuation_and_its_post_idle_snapshot() {
     let created = client
         .create_session(CreateSessionRequest {
             linked_issues: Vec::new(),
+            linked_pull_requests: Vec::new(),
             session_id: None,
             preparation_id: None,
             agent_selection: None,
@@ -285,6 +287,7 @@ async fn failed_start_keeps_context_invalidated(reject_send: bool) {
     let created = client
         .create_session(CreateSessionRequest {
             linked_issues: Vec::new(),
+            linked_pull_requests: Vec::new(),
             session_id: None,
             preparation_id: None,
             agent_selection: None,

@@ -155,6 +155,7 @@ impl TestServer {
         self.user
             .create_session(CreateSessionRequest {
                 linked_issues: Vec::new(),
+                linked_pull_requests: Vec::new(),
                 session_id: None,
                 preparation_id: None,
                 agent_selection: None,

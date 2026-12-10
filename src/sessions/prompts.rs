@@ -619,8 +619,11 @@ impl SessionStore {
         let mut attachments = Vec::with_capacity(described.len());
         crate::session_projection::describe_attachments(&mut attachments, described);
         let linked_issues = created_links(&request.linked_issues, timestamp);
+        let linked_pull_requests =
+            super::pull_request_links::beginning_links(&request.linked_pull_requests, timestamp);
         let snapshot = SessionSnapshot {
             linked_issues: linked_issues.clone(),
+            linked_pull_requests: linked_pull_requests.clone(),
             title: title.clone(),
             title_pending,
             // A Session begins with none: the Icon beside its Title arrives
@@ -675,6 +678,7 @@ impl SessionStore {
         let (updates, _) = broadcast::channel(SESSION_UPDATE_CAPACITY);
         let summary = SessionSummary {
             linked_issues,
+            linked_pull_requests: linked_pull_requests.clone(),
             checkout_state: None,
             session: snapshot.session.clone(),
             title,
@@ -755,6 +759,15 @@ impl SessionStore {
                 queued_delegations: Default::default(),
             },
         );
+        // Its links are recorded with it, behind the save that first writes
+        // it.
+        if !linked_pull_requests.is_empty()
+            && let Some(record) = state.sessions.get_mut(&session_id)
+        {
+            let save = record.take_save().ok().flatten();
+            self.storage
+                .save_pull_request_links(save, session_id, linked_pull_requests);
+        }
         state.publish_catalog_change(SessionCatalogChange::Created { session_id });
         drop(state);
         if inherited {
@@ -1842,6 +1855,7 @@ mod promotion_tests {
         let StoreOutcome::Created(created) = store
             .create(CreateSessionRequest {
                 linked_issues: Vec::new(),
+                linked_pull_requests: Vec::new(),
                 session_id: None,
                 preparation_id: None,
                 agent_selection: None,
@@ -2057,6 +2071,7 @@ mod promotion_tests {
         let StoreOutcome::Created(created) = store
             .create(CreateSessionRequest {
                 linked_issues: Vec::new(),
+                linked_pull_requests: Vec::new(),
                 session_id: None,
                 preparation_id: None,
                 agent_selection: None,

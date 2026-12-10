@@ -27,6 +27,7 @@ pub fn created_session_snapshot(
 ) -> SessionSnapshot {
     SessionSnapshot {
         linked_issues: Vec::new(),
+        linked_pull_requests: Vec::new(),
         title: prompt.text.trim().to_owned(),
         title_pending: false,
         icon: None,

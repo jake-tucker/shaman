@@ -13,14 +13,15 @@ use tokio::{
 };
 
 use crate::protocol::{
-    CheckoutStateChanged, CheckoutSummary, MODEL_CATALOG_EVENT, ModelCatalog, PeerRefusal,
-    RemoteStatus, SESSION_CATALOG_SNAPSHOT_EVENT, SESSION_CATALOG_UPDATED_EVENT,
-    SKILL_CATALOG_UPDATED_EVENT, SessionCatalogChange, SessionCatalogRevision,
-    SessionCatalogSnapshot, SessionCatalogUpdate, SessionCreated, SessionDeleted, SessionId,
-    SessionLinkedIssuesChanged, SessionMonitoringChanged, SessionSettlementChanged,
-    SessionStandingInputsChanged, SessionTitleChanged, SessionTitlePendingChanged,
-    SessionUsageChanged, SessionWorkingChanged, SkillCatalog, UnreachableReason,
-    WORKSPACE_LISTING_EVENT, WorkspaceDescriptionChanged, WorkspaceIconChanged, WorkspaceListing,
+    BranchPullRequestStatus, CheckoutStateChanged, CheckoutSummary, MODEL_CATALOG_EVENT,
+    ModelCatalog, PeerRefusal, RemoteStatus, SESSION_CATALOG_SNAPSHOT_EVENT,
+    SESSION_CATALOG_UPDATED_EVENT, SKILL_CATALOG_UPDATED_EVENT, SessionCatalogChange,
+    SessionCatalogRevision, SessionCatalogSnapshot, SessionCatalogUpdate, SessionCreated,
+    SessionDeleted, SessionId, SessionLinkedIssuesChanged, SessionLinkedPullRequestsChanged,
+    SessionMonitoringChanged, SessionSettlementChanged, SessionStandingInputsChanged,
+    SessionTitleChanged, SessionTitlePendingChanged, SessionUsageChanged, SessionWorkingChanged,
+    SkillCatalog, UnreachableReason, WORKSPACE_LISTING_EVENT, WorkspaceDescriptionChanged,
+    WorkspaceIconChanged, WorkspaceListing,
 };
 
 // What the managed Client hands a Client of a catalog's events, which the conversion below is the managed Client's
@@ -86,6 +87,10 @@ pub enum SessionCatalogEvent {
     WorkspaceIconChanged(WorkspaceIconChanged),
     /// A Workspace's Description was derived, set, or cleared.
     WorkspaceDescriptionChanged(WorkspaceDescriptionChanged),
+    /// Which pull request a Repository's branch has changed.
+    BranchPullRequestChanged(BranchPullRequestStatus),
+    /// A Session's Pull Request Links changed.
+    SessionLinkedPullRequestsChanged(SessionLinkedPullRequestsChanged),
     /// The whole catalog as a fresh connection's snapshot has it, every
     /// Session deleted while the reader was away already announced.
     SessionCatalogReconciled(SessionCatalogSnapshot),
@@ -145,6 +150,12 @@ impl From<SessionCatalogEvent> for ManagedEvent {
             }
             SessionCatalogEvent::SessionLinkedIssuesChanged(changed) => {
                 ManagedEvent::SessionLinkedIssuesChanged(changed)
+            }
+            SessionCatalogEvent::BranchPullRequestChanged(status) => {
+                ManagedEvent::BranchPullRequestChanged(status)
+            }
+            SessionCatalogEvent::SessionLinkedPullRequestsChanged(changed) => {
+                ManagedEvent::SessionLinkedPullRequestsChanged(changed)
             }
             SessionCatalogEvent::WorkspaceIconChanged(changed) => {
                 ManagedEvent::WorkspaceIconChanged(changed)
@@ -645,6 +656,24 @@ fn apply_update(
                     own_cost,
                 },
             ))
+        }
+        SessionCatalogChange::LinkedPullRequestsChanged {
+            session_id,
+            linked_pull_requests,
+        } => {
+            if !known.contains(&session_id) {
+                bail!("Session catalog linked pull requests to an unknown Session");
+            }
+            Ok(SessionCatalogEvent::SessionLinkedPullRequestsChanged(
+                SessionLinkedPullRequestsChanged {
+                    session_id,
+                    linked_pull_requests,
+                },
+            ))
+        }
+        // Like a Workspace's Icon, a branch's pull request names no Session.
+        SessionCatalogChange::BranchPullRequestChanged { status } => {
+            Ok(SessionCatalogEvent::BranchPullRequestChanged(status))
         }
         // Unlike every other change here, this names no Session at all: a
         // Workspace may hold none this client currently lists, and it is

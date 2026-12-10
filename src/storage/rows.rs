@@ -897,6 +897,7 @@ impl SessionRow {
         let approval_posture = metadata.approval_posture;
         let summary = SessionSummary {
             linked_issues: Vec::new(),
+            linked_pull_requests: Vec::new(),
             checkout_state: None,
             session: Session {
                 checkout: metadata.checkout.clone(),

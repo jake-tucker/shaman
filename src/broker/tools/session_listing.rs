@@ -615,6 +615,7 @@ mod tests {
         let workspace = std::env::temp_dir().join("atlas");
         SessionListItem::Readable(Box::new(SessionSummary {
             linked_issues: Vec::new(),
+            linked_pull_requests: Vec::new(),
             checkout_state: None,
             session: Session {
                 pending_move: None,

@@ -649,6 +649,7 @@ fn a_remote_session_row_carries_its_origin_into_its_attach() {
             request,
             sessions: vec![SessionListItem::Readable(Box::new(SessionSummary {
                 linked_issues: Vec::new(),
+                linked_pull_requests: Vec::new(),
                 checkout_state: None,
                 session: Session {
                     pending_move: None,

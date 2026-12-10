@@ -106,6 +106,7 @@ impl Fixture {
             prompt: asking("Map the seams"),
             approval_posture: posture,
             linked_issues: Vec::new(),
+            linked_pull_requests: Vec::new(),
         }
     }
 

@@ -377,6 +377,7 @@ fn delete_session_refusal_covers_listed_working_idle_and_unreadable_rows() {
     let make_summary = |session: Session, title: &str| {
         SessionListItem::Readable(Box::new(SessionSummary {
             linked_issues: Vec::new(),
+            linked_pull_requests: Vec::new(),
             checkout_state: None,
             session,
             title: title.to_owned(),
@@ -450,6 +451,7 @@ fn delete_session_refusal_clears_when_working_session_with_active_status_finishe
     let make_summary = |session: Session, title: &str| {
         SessionListItem::Readable(Box::new(SessionSummary {
             linked_issues: Vec::new(),
+            linked_pull_requests: Vec::new(),
             checkout_state: None,
             session,
             title: title.to_owned(),
@@ -961,6 +963,7 @@ fn toggle_titles_follow_state_and_window_titles_follow_client() {
     let requests = m.sidebar_mut().take_listing_requests();
     let summary = SessionSummary {
         linked_issues: Vec::new(),
+        linked_pull_requests: Vec::new(),
         checkout_state: None,
         session: session.session.clone(),
         title: "Settled".to_owned(),

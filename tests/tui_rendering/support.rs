@@ -692,6 +692,7 @@ pub fn failed_session_snapshot(
     let transcript = delivered.transcript();
     SessionSnapshot {
         linked_issues: Vec::new(),
+        linked_pull_requests: Vec::new(),
         title: String::new(),
         title_pending: false,
         icon: None,
@@ -761,6 +762,7 @@ pub fn selected_session_snapshot(
 ) -> SessionSnapshot {
     SessionSnapshot {
         linked_issues: Vec::new(),
+        linked_pull_requests: Vec::new(),
         title: String::new(),
         title_pending: false,
         icon: None,
@@ -811,6 +813,7 @@ pub fn navigable_session_snapshot(
 ) -> SessionSnapshot {
     let mut snapshot = SessionSnapshot {
         linked_issues: Vec::new(),
+        linked_pull_requests: Vec::new(),
         title: String::new(),
         title_pending: false,
         icon: None,
@@ -1124,6 +1127,7 @@ pub fn listed_session(
 ) -> SessionListItem {
     SessionListItem::Readable(Box::new(SessionSummary {
         linked_issues: Vec::new(),
+        linked_pull_requests: Vec::new(),
         checkout_state: None,
         session: Session {
             pending_move: None,

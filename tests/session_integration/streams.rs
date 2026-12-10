@@ -34,6 +34,7 @@ async fn authenticated_session_stream_starts_with_a_complete_revisioned_snapshot
         .bearer_auth(&descriptor.token)
         .json(&CreateSessionRequest {
             linked_issues: Vec::new(),
+            linked_pull_requests: Vec::new(),
             session_id: None,
             preparation_id: None,
             agent_selection: None,
@@ -138,6 +139,7 @@ async fn real_session_stream_appends_and_completes_one_stable_agent_message() {
     let created = client
         .create_session(CreateSessionRequest {
             linked_issues: Vec::new(),
+            linked_pull_requests: Vec::new(),
             session_id: None,
             preparation_id: None,
             agent_selection: None,
@@ -336,6 +338,7 @@ async fn active_session_stream_does_not_delay_graceful_server_shutdown() {
         .bearer_auth(&descriptor.token)
         .json(&CreateSessionRequest {
             linked_issues: Vec::new(),
+            linked_pull_requests: Vec::new(),
             session_id: None,
             preparation_id: None,
             agent_selection: None,

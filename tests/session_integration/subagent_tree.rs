@@ -516,6 +516,7 @@ async fn a_derived_title_retitles_the_top_level_entry() {
         server.descriptor(),
         &CreateSessionRequest {
             linked_issues: Vec::new(),
+            linked_pull_requests: Vec::new(),
             session_id: None,
             preparation_id: None,
             agent_selection: Some(hosted_selection("controlled", "controlled-default")),

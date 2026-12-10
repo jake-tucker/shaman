@@ -204,6 +204,7 @@ impl Running {
         self.client
             .create_session(CreateSessionRequest {
                 linked_issues: Vec::new(),
+                linked_pull_requests: Vec::new(),
                 session_id: None,
                 preparation_id: None,
                 agent_selection: Some(selection),
@@ -472,6 +473,7 @@ async fn a_peer_held_to_a_ceiling_chooses_no_mode_of_an_acp_provider() {
                     prompt: prompt("Begin."),
                     approval_posture: None,
                     linked_issues: Vec::new(),
+                    linked_pull_requests: Vec::new(),
                 },
                 peer,
             )

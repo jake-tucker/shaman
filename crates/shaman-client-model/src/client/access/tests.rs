@@ -635,6 +635,7 @@ fn listed_item(pending: bool) -> SessionListItem {
         created_at: SessionTimestamp(1),
         updated_at: SessionTimestamp(1),
         linked_issues: Vec::new(),
+        linked_pull_requests: Vec::new(),
         session,
     }))
 }

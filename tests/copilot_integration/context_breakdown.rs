@@ -194,6 +194,7 @@ async fn a_session_reopened_after_a_restart_answers_from_its_recorded_breakdown(
     let created = client
         .create_session(CreateSessionRequest {
             linked_issues: Vec::new(),
+            linked_pull_requests: Vec::new(),
             session_id: None,
             preparation_id: None,
             agent_selection: None,

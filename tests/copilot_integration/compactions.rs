@@ -3354,6 +3354,7 @@ async fn a_scheduled_compaction_is_copilots_manual_compact_asked_ahead_of_its_re
     let created = client
         .create_session(shaman::protocol::CreateSessionRequest {
             linked_issues: Vec::new(),
+            linked_pull_requests: Vec::new(),
             session_id: None,
             preparation_id: None,
             agent_selection: None,

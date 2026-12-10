@@ -205,6 +205,7 @@ async fn unknown_server_request_gets_method_not_found_without_corrupting_respons
     let created = client
         .create_session(CreateSessionRequest {
             linked_issues: Vec::new(),
+            linked_pull_requests: Vec::new(),
             session_id: None,
             preparation_id: None,
             agent_selection: None,
@@ -290,6 +291,7 @@ async fn unsupported_elicitation_and_dynamic_tools_are_rejected_without_ending_t
         let created = client
             .create_session(CreateSessionRequest {
                 linked_issues: Vec::new(),
+                linked_pull_requests: Vec::new(),
                 session_id: None,
                 preparation_id: None,
                 agent_selection: None,
@@ -457,6 +459,7 @@ async fn assert_provider_failure(
     let created = client
         .create_session(CreateSessionRequest {
             linked_issues: Vec::new(),
+            linked_pull_requests: Vec::new(),
             session_id: None,
             preparation_id: None,
             agent_selection: None,

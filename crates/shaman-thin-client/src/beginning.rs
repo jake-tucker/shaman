@@ -717,6 +717,7 @@ impl Provisional {
         });
         CreateSessionRequest {
             linked_issues: Vec::new(),
+            linked_pull_requests: Vec::new(),
             preparation_id: prepared.map(|(preparation, _)| preparation),
             // The Agent chosen on the Landing, or the Server's own.
             agent_selection: self.agent.clone(),

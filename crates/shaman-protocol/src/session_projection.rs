@@ -114,6 +114,11 @@ impl ValidatedChanges {
                 SessionChange::TitlePendingChanged { title_pending } => {
                     next.title_pending = *title_pending;
                 }
+                SessionChange::LinkedPullRequestsChanged {
+                    linked_pull_requests,
+                } => {
+                    next.linked_pull_requests.clone_from(linked_pull_requests);
+                }
                 SessionChange::AgentSelectionChanged { selection } => {
                     next.session.agent_selection = Some(selection.clone());
                 }
@@ -799,6 +804,7 @@ impl<'a> Validation<'a> {
             | SessionChange::Moved { .. }
             | SessionChange::SessionStatusChanged { .. }
             | SessionChange::QueuedDelegationsChanged { .. }
+            | SessionChange::LinkedPullRequestsChanged { .. }
             | SessionChange::Unknown => None,
             SessionChange::PromptAdded { prompt } => {
                 if self.prompts.position(|held| held.id == prompt.id).is_some() {
@@ -2045,6 +2051,7 @@ mod tests {
     fn empty_snapshot(session_id: SessionId) -> SessionSnapshot {
         SessionSnapshot {
             linked_issues: Vec::new(),
+            linked_pull_requests: Vec::new(),
             title: String::new(),
             title_pending: false,
             icon: None,

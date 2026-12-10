@@ -181,6 +181,7 @@ mod tests {
         sidebar.ask_for_sessions();
         let summary = shaman_protocol::SessionSummary {
             linked_issues: Vec::new(),
+            linked_pull_requests: Vec::new(),
             checkout_state: None,
             session: session.session.clone(),
             title: "  Draw\tthe band ".to_owned(),

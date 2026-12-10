@@ -1310,6 +1310,7 @@ async fn remote_proxy_creates_prompts_and_streams_a_session_on_the_serving_serve
         .bearer_auth(&descriptor.token)
         .json(&CreateSessionRequest {
             linked_issues: Vec::new(),
+            linked_pull_requests: Vec::new(),
             session_id: None,
             preparation_id: None,
             agent_selection: None,
@@ -1526,6 +1527,7 @@ async fn remote_proxy_uploads_fetches_and_binds_attachments_on_the_serving_serve
         .bearer_auth(&descriptor.token)
         .json(&CreateSessionRequest {
             linked_issues: Vec::new(),
+            linked_pull_requests: Vec::new(),
             session_id: None,
             preparation_id: None,
             agent_selection: None,
@@ -1603,6 +1605,7 @@ async fn disabling_serving_ends_a_live_peer_stream_without_disturbing_local_clie
         .serving_client
         .create_session(CreateSessionRequest {
             linked_issues: Vec::new(),
+            linked_pull_requests: Vec::new(),
             session_id: None,
             preparation_id: None,
             agent_selection: None,
@@ -1877,6 +1880,7 @@ async fn outlook_client_runs_session_commands_and_streams_against_its_remote() {
     let created = remote
         .create_session(CreateSessionRequest {
             linked_issues: Vec::new(),
+            linked_pull_requests: Vec::new(),
             session_id: None,
             preparation_id: None,
             agent_selection: None,
@@ -1999,6 +2003,7 @@ async fn a_remote_session_is_moved_by_its_owning_server() {
     let created = remote
         .create_session(CreateSessionRequest {
             linked_issues: Vec::new(),
+            linked_pull_requests: Vec::new(),
             session_id: None,
             preparation_id: None,
             agent_selection: None,
@@ -2348,6 +2353,7 @@ async fn catalog_subscriptions_hold_independent_interest_in_two_remotes() {
     let created = laptop_outlook
         .create_session(CreateSessionRequest {
             linked_issues: Vec::new(),
+            linked_pull_requests: Vec::new(),
             session_id: None,
             preparation_id: None,
             agent_selection: None,
@@ -2637,6 +2643,7 @@ async fn revocation_stops_retries_when_a_remote_session_is_the_only_interest() {
     let created = remote
         .create_session(CreateSessionRequest {
             linked_issues: Vec::new(),
+            linked_pull_requests: Vec::new(),
             session_id: None,
             preparation_id: None,
             agent_selection: None,
@@ -2701,6 +2708,7 @@ async fn a_remote_session_as_the_only_interest_recovers_with_the_injected_backof
     let created = remote
         .create_session(CreateSessionRequest {
             linked_issues: Vec::new(),
+            linked_pull_requests: Vec::new(),
             session_id: None,
             preparation_id: None,
             agent_selection: None,
@@ -2816,6 +2824,7 @@ async fn outlook_client_resolves_workspace_paths_on_its_remote() {
     let created = remote
         .create_session(CreateSessionRequest {
             linked_issues: Vec::new(),
+            linked_pull_requests: Vec::new(),
             session_id: None,
             preparation_id: None,
             agent_selection: None,
@@ -2902,6 +2911,7 @@ async fn a_remote_workspace_s_description_is_set_at_its_origin() {
     let created = remote
         .create_session(CreateSessionRequest {
             linked_issues: Vec::new(),
+            linked_pull_requests: Vec::new(),
             session_id: None,
             preparation_id: None,
             agent_selection: Some(shaman::protocol::AgentSelection {
@@ -5547,6 +5557,7 @@ async fn a_database_from_before_descriptions_keeps_its_workspaces_and_their_icon
     let created = client
         .create_session(CreateSessionRequest {
             linked_issues: Vec::new(),
+            linked_pull_requests: Vec::new(),
             session_id: None,
             preparation_id: None,
             agent_selection: None,
@@ -6694,6 +6705,7 @@ async fn the_subagent_tree_streams_through_a_remote_outlook() {
     let created = remote
         .create_session(CreateSessionRequest {
             linked_issues: Vec::new(),
+            linked_pull_requests: Vec::new(),
             session_id: None,
             preparation_id: None,
             agent_selection: None,

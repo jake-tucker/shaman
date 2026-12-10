@@ -242,6 +242,11 @@ pub enum ManagedEvent {
     /// a client listing Sessions it has never opened can state what each of
     /// them has consumed.
     SessionUsageChanged(SessionUsageChanged),
+    /// Which pull request a Repository's branch has changed, as its Server
+    /// last read it of the Forge.
+    BranchPullRequestChanged(shaman_protocol::BranchPullRequestStatus),
+    /// A Session's Pull Request Links changed, or what was last read of one.
+    SessionLinkedPullRequestsChanged(shaman_protocol::SessionLinkedPullRequestsChanged),
     /// A Workspace's Icon landed, or — once issue #360 lands a way to choose
     /// one — changed. It names no Session, unlike every other catalog event
     /// here: a Workspace may hold no Session this client currently lists, and
@@ -274,7 +279,12 @@ impl ManagedEvent {
         // A total moving draws nothing yet either: no listing surface states
         // one, and the client with the Session open reads its total off the
         // Session's own stream.
-        !matches!(self, Self::SessionCreated(_) | Self::SessionUsageChanged(_))
+        !matches!(
+            self,
+            Self::SessionCreated(_)
+                | Self::SessionUsageChanged(_)
+                | Self::BranchPullRequestChanged(_)
+        )
     }
 
     /// Whether this event reports the body of work moving: a Session made,
