@@ -282,7 +282,7 @@ impl SessionStore {
     /// chose, in the directory read for it, titled from its description or
     /// name, and opened with the Turn its Delegation heads, under the
     /// Approval Posture ADR-0036's table derives for its Provider from the
-    /// spawner's. It heads a tree of its own here, listed nowhere
+    /// spawner's, held to the Peer's ceiling (ADR-0107). It heads a tree of its own here, listed nowhere
     /// (ADR-0095).
     ///
     /// Refused where a Session already goes by its id — the caller answers
@@ -339,6 +339,7 @@ impl SessionStore {
             spawn.spawner_posture.map(peer_spawners_posture),
             &spawn.selection.provider,
             state.setting_posture(&spawn.selection.provider, &settings),
+            Some(state.ceiling_of(&remote_parent.peer_fingerprint)),
         );
         let delegator = state.delegating_agent_of_peer(remote_parent.parent_session_id);
         let spawned = state.open_subagent_session(

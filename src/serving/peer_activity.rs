@@ -211,6 +211,7 @@ impl PeerListing {
             behind: Arc::default(),
             activity: PeerActivity::default(),
             changes: Arc::new(watch::Sender::new(0)),
+            ceilings: Default::default(),
         })
     }
 }

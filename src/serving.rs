@@ -248,6 +248,9 @@ pub(crate) struct ServingController {
     /// Agents act here no longer, so what this Server holds for it is let go
     /// (ADR-0095).
     gone_peers: broadcast::Sender<String>,
+    /// Tells the fingerprint of each Peer whose Posture Ceiling was lowered,
+    /// so what its Agents run here is brought down to it (ADR-0107).
+    lowered_ceilings: broadcast::Sender<String>,
 }
 
 /// The Peers' records, kept in `peers.json`: the one way they are written
@@ -264,6 +267,36 @@ struct PeerRecords {
     /// Moves on with every change stored to the records, and as a Peer is
     /// found behind or no longer so, or comes or goes.
     changes: Arc<watch::Sender<u64>>,
+    ceilings: HeldCeilings,
+}
+
+/// Each enrolled Peer's Posture Ceiling, by its fingerprint, as the records
+/// last stored hold it. Apart from them since those are locked while they are
+/// written to disk, and the Session store, which reads this under a lock of
+/// its own, may wait on no disk.
+#[derive(Clone, Default)]
+pub(crate) struct HeldCeilings(Arc<RwLock<HashMap<String, PostureCeiling>>>);
+
+impl HeldCeilings {
+    fn take_up(&self, peers: &[StoredPeer]) {
+        *self
+            .0
+            .write()
+            .expect("Posture Ceilings lock is not poisoned") = peers
+            .iter()
+            .map(|peer| (peer.id.clone(), peer.posture_ceiling))
+            .collect();
+    }
+}
+
+impl crate::sessions::PeerCeilings for HeldCeilings {
+    fn posture_ceiling(&self, peer: &str) -> Option<PostureCeiling> {
+        self.0
+            .read()
+            .expect("Posture Ceilings lock is not poisoned")
+            .get(peer)
+            .copied()
+    }
 }
 
 impl PeerRecords {
@@ -389,6 +422,9 @@ impl PeerRecords {
         if !changed {
             return Ok((answer, false));
         }
+        // Ahead of anyone being told, so whoever acts on the telling finds
+        // each Peer judged by what it holds now.
+        self.ceilings.take_up(&held);
         // A Peer removed, withdrawn or enrolled anew is behind no longer:
         // what it is told next of is what it next asks as.
         self.behind
@@ -1043,12 +1079,15 @@ impl ServingController {
         ));
         let serving = watch::channel(ServingStretch::default()).0;
         let offered_relays = Arc::new(watch::channel(Vec::new()).0);
+        let ceilings = HeldCeilings::default();
+        ceilings.take_up(&peers);
         let peers = PeerRecords {
             file: data_dir.join(PEERS_FILE),
             records: Arc::new(RwLock::new(peers)),
             behind: Arc::default(),
             activity: PeerActivity::default(),
             changes: Arc::new(watch::channel(0).0),
+            ceilings,
         };
         let relays = redeemer.relays();
         let offering = pair_back::Offering {
@@ -1106,6 +1145,7 @@ impl ServingController {
             description: Arc::new(StdMutex::new(String::new())),
             data_dir,
             gone_peers: broadcast::channel(GONE_PEERS_HELD).0,
+            lowered_ceilings: broadcast::channel(GONE_PEERS_HELD).0,
         };
         controller.attach_pair_back();
         Ok(controller)
@@ -1740,7 +1780,8 @@ impl ServingController {
     /// at all, its Pairing standing: answering the Peer as it then is. It
     /// holds at once — what the Peer follows that it may no longer ask ends,
     /// the remote brokered Subagents it owns here go with
-    /// [`PeerCapability::AgentsRemote`] (ADR-0095) — and the Peer is told.
+    /// [`PeerCapability::AgentsRemote`] (ADR-0095) or are brought down to a
+    /// ceiling lowered (ADR-0107) — and the Peer is told.
     pub(crate) fn update_peer(
         &self,
         id: &str,
@@ -1764,12 +1805,29 @@ impl ServingController {
 
     /// Takes that the Peer `id`, holding `before`, holds `after` now: where it
     /// may have Agents act here no longer, what its Agents own here goes as it
-    /// does when its Pairing ends (ADR-0095).
+    /// does when its Pairing ends (ADR-0095), and where its ceiling is lower
+    /// than it was, what they run is brought down to it (ADR-0107). Every act
+    /// of its own is already judged by what it holds now.
     fn grant_replaced(&self, id: &str, before: &PeerGrant, after: &PeerGrant) {
         let agents = PeerCapability::AgentsRemote;
         if before.allows(agents) && !after.allows(agents) {
             let _ = self.gone_peers.send(id.to_owned());
         }
+        if after.posture_ceiling().level() < before.posture_ceiling().level() {
+            let _ = self.lowered_ceilings.send(id.to_owned());
+        }
+    }
+
+    /// How far each Peer's work may run on its own here, as it stands
+    /// whenever it is asked.
+    pub(crate) fn posture_ceilings(&self) -> HeldCeilings {
+        self.peers.ceilings.clone()
+    }
+
+    /// Hears the fingerprint of each Peer whose Posture Ceiling is lowered
+    /// from now on.
+    pub(crate) fn lowered_ceilings(&self) -> broadcast::Receiver<String> {
+        self.lowered_ceilings.subscribe()
     }
 
     /// The fingerprints of the Peers that may have Agents act here, whose
@@ -5413,6 +5471,125 @@ mod tests {
                 .expect("behind Peer lock is not poisoned")
                 .is_empty(),
             "nothing is kept of the Peers that are gone"
+        );
+    }
+
+    /// However a Peer comes to hold a lower ceiling, what its Agents run here
+    /// is to be brought down to it, and it is judged by the lower one by the
+    /// time that is told; a Grant that leaves it as high tells nothing.
+    #[tokio::test]
+    async fn a_ceiling_lowered_by_an_edit_or_by_enrolling_again_is_told() {
+        use crate::sessions::PeerCeilings as _;
+
+        let data = tempfile::tempdir().expect("create a data directory");
+        let controller = ServingController::for_tests(
+            data.path(),
+            IdentityKey::new(data.path()),
+            "http://127.0.0.1:9",
+        );
+        let key = b"the laptop's key".to_vec();
+        let id = fingerprint(&key);
+        let held = controller.posture_ceilings();
+        let mut lowered = controller.lowered_ceilings();
+        let enroll = |ceiling: PostureCeiling| {
+            let token = new_token();
+            controller
+                .invites
+                .lock()
+                .expect("Invite ledger lock is not poisoned")
+                .issued
+                .push(IssuedToken {
+                    token,
+                    expires_at: tokio::time::Instant::now() + tokio::time::Duration::from_secs(60),
+                    state: TokenState::Outstanding,
+                    bound_to: None,
+                    grant: PeerGrant::new(PeerCapability::ALL, ceiling),
+                });
+            controller
+                .enroll(
+                    EnrollmentRequest {
+                        token: URL_SAFE_NO_PAD.encode(token),
+                        protocol_version: PairingProtocol::CURRENT.version,
+                        phase: EnrollmentPhase::Commit,
+                        hostname: Some("laptop".to_owned()),
+                        offer: None,
+                    },
+                    key.clone(),
+                    false,
+                )
+                .unwrap_or_else(|failure| panic!("{}", failure.message));
+        };
+        let edit = |ceiling: PostureCeiling| {
+            let edited = controller.update_peer(&id, &UpdatePeerRequest::reaching(ceiling));
+            assert!(edited.is_ok());
+        };
+
+        assert_eq!(held.posture_ceiling(&id), None);
+        enroll(PostureCeiling::Unrestricted);
+        assert_eq!(
+            held.posture_ceiling(&id),
+            Some(PostureCeiling::Unrestricted)
+        );
+        edit(PostureCeiling::Unrestricted);
+        assert!(lowered.try_recv().is_err());
+
+        edit(PostureCeiling::Routine);
+        assert_eq!(lowered.try_recv().ok().as_ref(), Some(&id));
+        assert_eq!(held.posture_ceiling(&id), Some(PostureCeiling::Routine));
+        edit(PostureCeiling::Contained);
+        assert!(
+            lowered.try_recv().is_err(),
+            "raising one brings down nothing"
+        );
+
+        enroll(PostureCeiling::Ask);
+        assert_eq!(lowered.try_recv().ok().as_ref(), Some(&id));
+        assert_eq!(held.posture_ceiling(&id), Some(PostureCeiling::Ask));
+
+        // An edit of its Capabilities in part leaves its ceiling, and one that
+        // lowers that beside them is told as any other is.
+        edit(PostureCeiling::Contained);
+        for (removed, ceiling) in [
+            (PeerCapability::UsageRead, None),
+            (
+                PeerCapability::FilesystemRead,
+                Some(PostureCeiling::Routine),
+            ),
+        ] {
+            let edited = controller.update_peer(
+                &id,
+                &UpdatePeerRequest {
+                    grant: StatedGrant {
+                        capabilities: None,
+                        posture_ceiling: ceiling,
+                    },
+                    remove_capabilities: vec![removed],
+                    ..UpdatePeerRequest::default()
+                },
+            );
+            assert!(edited.is_ok());
+            assert_eq!(
+                held.posture_ceiling(&id),
+                Some(ceiling.unwrap_or(PostureCeiling::Contained))
+            );
+            assert_eq!(lowered.try_recv().ok(), ceiling.map(|_| id.clone()));
+        }
+
+        assert!(controller.remove_peer(&id).is_ok());
+        assert_eq!(held.posture_ceiling(&id), None);
+        enroll(PostureCeiling::Unrestricted);
+        assert!(controller.remove_every_peer().is_ok());
+        assert_eq!(held.posture_ceiling(&id), None, "nor once all of them go");
+        // And one read back as the Server starts is held from the first.
+        enroll(PostureCeiling::Contained);
+        let again = ServingController::for_tests(
+            data.path(),
+            IdentityKey::new(data.path()),
+            "http://127.0.0.1:9",
+        );
+        assert_eq!(
+            again.posture_ceilings().posture_ceiling(&id),
+            Some(PostureCeiling::Contained)
         );
     }
 

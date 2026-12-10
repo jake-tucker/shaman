@@ -1772,6 +1772,7 @@ mod tests {
                     options: Vec::new(),
                 },
             },
+            None,
         );
         assert!(
             matches!(refused, Err(AgentSelectionMutationError::Unrecorded(_))),

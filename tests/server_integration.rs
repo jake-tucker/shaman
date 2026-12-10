@@ -1288,12 +1288,15 @@ async fn paired_servers_with(name: &str, options: PairOptions<'_>) -> PairedServ
         .expect("attach connecting Client");
     receive_initial_state(&mut connecting_client).await;
     let invite = serving_client
-        .issue_invite(IssueInviteRequest::offering(
-            std::iter::once(wire.address)
-                .chain(alternate_wire.as_ref().map(|wire| wire.address))
-                .map(Way::Direct)
-                .collect(),
-        ))
+        .issue_invite(
+            IssueInviteRequest::offering(
+                std::iter::once(wire.address)
+                    .chain(alternate_wire.as_ref().map(|wire| wire.address))
+                    .map(Way::Direct)
+                    .collect(),
+            )
+            .granting(shaman::protocol::PeerGrantPreset::Full.grant()),
+        )
         .await
         .expect("issue Invite");
     connecting_client

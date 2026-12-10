@@ -443,6 +443,69 @@ async fn a_provider_in_shaman_jsonc_is_discovered_learned_and_remembered_with_it
     running.stop().await;
 }
 
+/// A Peer held to any Posture Ceiling chooses no Mode of an ACP Provider's,
+/// since some relax what it asks permission for; and of a Model the catalog
+/// does not list, whose options cannot be told from one, it chooses none at
+/// all (ADR-0107).
+#[tokio::test]
+async fn a_peer_held_to_a_ceiling_chooses_no_mode_of_an_acp_provider() {
+    let home = Home::new("acp-peer-mode");
+    let fake = Fake::new();
+    home.define(&fake, &switching_models(), json!({}));
+    let running = home.run().await;
+    running.catalog_until(|models| models.len() == 2).await;
+    // One this Server has not enrolled is held to the lowest ceiling.
+    let peer = "a peer's fingerprint";
+    let begin = async |selection, peer| {
+        running
+            .server
+            .operations()
+            .begin_session(
+                CreateSessionRequest {
+                    session_id: None,
+                    preparation_id: None,
+                    agent_selection: Some(selection),
+                    execution_directory: ExecutionDirectory {
+                        path: home.workspace().to_owned(),
+                    },
+                    prompt: prompt("Begin."),
+                    approval_posture: None,
+                },
+                peer,
+            )
+            .await
+    };
+
+    for selection in [
+        selecting("flash", vec![("mode", "yolo")]),
+        selecting("flash", vec![("mode", "default")]),
+        selecting("unlisted", vec![("anything", "yolo")]),
+    ] {
+        let refused = begin(selection.clone(), Some(peer)).await;
+        assert!(
+            matches!(
+                &refused,
+                Err(crate::server::operations::PromptRefusal::PastCeiling(past))
+                    if past.ceiling == crate::protocol::PostureCeiling::Ask
+            ),
+            "{selection:?}: {refused:?}"
+        );
+    }
+    assert!(
+        begin(selecting("flash", Vec::new()), Some(peer))
+            .await
+            .is_ok(),
+        "one naming no Mode is begun, under the Provider's own"
+    );
+    assert!(
+        begin(selecting("flash", vec![("mode", "yolo")]), None)
+            .await
+            .is_ok(),
+        "and the user here chooses any"
+    );
+    running.stop().await;
+}
+
 #[tokio::test]
 async fn a_provider_naming_no_model_for_a_moment_leaves_the_remembered_models_alone() {
     let home = Home::new("acp-transient-empty-end-to-end");

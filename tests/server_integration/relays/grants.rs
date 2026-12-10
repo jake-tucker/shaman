@@ -389,10 +389,17 @@ async fn a_peers_sidekick_acts_only_where_the_peer_may_operate_and_its_agents_ma
 #[tokio::test]
 async fn an_invite_grants_what_it_says_and_operating_where_it_says_nothing() {
     let servers = Granted::unpaired("grants-invite").await;
-    let invite = servers.workstation.invite(vec![servers.workstation.way()]);
+    let invite = servers
+        .workstation
+        .client
+        .issue_invite(IssueInviteRequest::offering(vec![
+            servers.workstation.way(),
+        ]))
+        .await
+        .expect("issue an Invite saying nothing of what it grants");
     servers
         .laptop
-        .redeem_as(invite.await, REMOTE)
+        .redeem_as(invite.invite, REMOTE)
         .await
         .expect("pair");
     assert_eq!(servers.peer().await.grant.grant(), Some(operate()));

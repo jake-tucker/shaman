@@ -46,10 +46,14 @@ use crate::support::{PROGRESS_DEADLINE, relay_voice};
 pub(super) const REMOTE: &str = "workstation";
 
 impl TestServer {
-    /// An Invite to this Server offering `ways`.
+    /// An Invite to this Server offering `ways` and granting all there is to:
+    /// what a Peer is refused has tests of its own.
     pub(super) async fn invite(&self, ways: Vec<Way>) -> String {
         self.client
-            .issue_invite(IssueInviteRequest::offering(ways))
+            .issue_invite(
+                IssueInviteRequest::offering(ways)
+                    .granting(shaman::protocol::PeerGrantPreset::Full.grant()),
+            )
             .await
             .expect("issue an Invite")
             .invite

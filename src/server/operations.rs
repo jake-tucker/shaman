@@ -48,7 +48,7 @@ use crate::memories::MemoryStore;
 use crate::model_catalog::ModelCatalogService;
 use crate::protocol::{
     Activity, AdmitPromptRequest, AgentSelection, AttachmentDescriptor, Author,
-    CreateSessionRequest, InitialPrompt, InterruptOutcome, PrepareCheckoutRequest,
+    CreateSessionRequest, InitialPrompt, InterruptOutcome, PostureCeiling, PrepareCheckoutRequest,
     PrepareCheckoutResult, Prompt, PromptAdmission, PromptId, ProviderId, Questionnaire,
     QuestionnaireId, QuestionnaireOutcome, QuestionnaireSubmission, SessionId, SessionSnapshot,
     SessionSummary, SettingsSnapshot, SkillCatalogRequest, SkillCatalogStatus, SkillPromptDelivery,
@@ -58,8 +58,9 @@ use crate::provider::{AcpInstalls, ProviderOrchestrator, ProviderRegistry, Sessi
 use crate::questionnaire::AnswerMismatch;
 use crate::sessions::{
     AdmitPromptError, ApprovalPostureUpdate, CreateSessionError, Derivation, InterruptSessionError,
-    PromotionCandidate, PromptAdmissionDisposition, PromptMutationError, ProposalRefusal,
-    SessionStore, SetTitleError, SettleSessionError, StoreOutcome,
+    PastCeiling, PeerBeginning, PeerSelection, PromotionCandidate, PromptAdmissionDisposition,
+    PromptMutationError, ProposalRefusal, SessionStore, SetTitleError, SettleSessionError,
+    StoreOutcome,
 };
 use crate::sidekick::SidekickWorkspace;
 use crate::skill_catalog::{SkillCatalogError, SkillCatalogService};
@@ -163,6 +164,8 @@ pub(crate) enum PromptRefusal {
     RepositoryLabels(String),
     /// A Sidekick sent the Prompt to a Session of the Sidekick Workspace.
     SidekickWorkspace,
+    /// It would have work run past the asking Peer's Posture Ceiling.
+    PastCeiling(PastCeiling),
     /// The Server's own storage failed it; the Log says how.
     Storage,
 }
@@ -200,6 +203,7 @@ impl std::fmt::Display for PromptRefusal {
                  Session can work there; begin in one of its Worktrees, or ask for a new one.",
             ),
             Self::SidekickWorkspace => formatter.write_str(SIDEKICK_WORKSPACE_REFUSAL),
+            Self::PastCeiling(past) => write!(formatter, "{past}"),
             Self::Storage => formatter.write_str(STORAGE_FAILED),
         }
     }
@@ -556,9 +560,15 @@ impl SessionOperations {
     /// Only the user begins a Session: no Peer's Sidekick is let name itself
     /// the author of a beginning (ADR 0094), so every Session begun here is
     /// the user's and confirms the Landing's Agent Selection.
+    ///
+    /// `peer` is the fingerprint of the Peer the user begins it through, where
+    /// they do, which begins nothing past its Posture Ceiling (ADR-0107): the
+    /// posture or Mode it asks for past that is refused, and the Landing's
+    /// Mode, and a Setting past it, are withheld where it asks for none.
     pub(crate) async fn begin_session(
         &self,
         mut request: CreateSessionRequest,
+        peer: Option<&str>,
     ) -> Result<StoreOutcome<SessionSnapshot>, PromptRefusal> {
         if request
             .approval_posture
@@ -626,13 +636,23 @@ impl SessionOperations {
 
         self.hydrate_prompt_owner(request.prompt.id).await?;
 
+        // Whether the Landing's own Selection is the user's still: the one
+        // begun under is not to take its place once something is withheld.
+        let mut mode_withheld = false;
         if let Some(selection) = request.agent_selection.take() {
             request.agent_selection = Some(
                 self.normalize_agent_selection(selection)
                     .map_err(PromptRefusal::AgentSelection)?,
             );
-        } else {
-            request.agent_selection = self.landing_selection();
+        } else if let Some(landing) = self.landing_selection() {
+            let selection = match peer.map(|peer| self.sessions.ceiling_of(peer)) {
+                Some(ceiling) if ceiling != PostureCeiling::Unrestricted => {
+                    self.model_catalog.without_mode(landing.clone())
+                }
+                _ => landing.clone(),
+            };
+            mode_withheld = selection != landing;
+            request.agent_selection = Some(selection);
         }
         if let Some(posture) = &request.approval_posture {
             let Some(provider) = self.beginning_provider(request.agent_selection.as_ref()) else {
@@ -735,9 +755,25 @@ impl SessionOperations {
                 .as_ref()
                 .map(|selection| &selection.provider),
         );
-        let admission =
-            self.sessions
-                .create_in(request, location, described, intended, None, title_pending);
+        let beginning = peer.map(|peer| PeerBeginning {
+            selection: PeerSelection {
+                peer,
+                names_mode: request
+                    .agent_selection
+                    .as_ref()
+                    .is_some_and(|selection| self.names_mode(selection)),
+            },
+            provider: self.beginning_provider(request.agent_selection.as_ref()),
+        });
+        let admission = self.sessions.create_in(
+            request,
+            location,
+            described,
+            intended,
+            None,
+            title_pending,
+            beginning,
+        );
         let mut snapshot = match admission {
             Ok(StoreOutcome::Created(snapshot)) => snapshot,
             Ok(StoreOutcome::Existing(snapshot)) => return Ok(StoreOutcome::Existing(snapshot)),
@@ -749,6 +785,9 @@ impl SessionOperations {
             }
             Err(CreateSessionError::PromptConflict | CreateSessionError::SessionConflict) => {
                 return Err(PromptRefusal::PromptConflict);
+            }
+            Err(CreateSessionError::PastCeiling(past)) => {
+                return Err(PromptRefusal::PastCeiling(past));
             }
         };
         let title_guard = title_pending.then(|| {
@@ -781,7 +820,7 @@ impl SessionOperations {
             }
         }
 
-        if let Some(selection) = snapshot.session.agent_selection.clone() {
+        if !mode_withheld && let Some(selection) = snapshot.session.agent_selection.clone() {
             self.landing_agent_selection.confirm(selection);
         }
         if let Some(guard) = mutation.take() {
@@ -1019,6 +1058,9 @@ impl SessionOperations {
     /// an earlier attempt at the same admission already admitted, and how it
     /// was admitted. `author` names who sent it on the user's behalf, where
     /// the user did not, and the Prompt and the Message it becomes carry it.
+    /// `peer` is the fingerprint of the Peer it came through, where it came
+    /// through one, which has no Session running past its Posture Ceiling
+    /// work for it (ADR-0107).
     ///
     /// A Prompt new to a Session working in a Worktree first takes that
     /// Worktree's checkout lease, recovering the Worktree where it has gone.
@@ -1029,6 +1071,7 @@ impl SessionOperations {
         session_id: SessionId,
         request: AdmitPromptRequest,
         author: Option<Author>,
+        peer: Option<&str>,
     ) -> Result<StoreOutcome<AdmittedPrompt>, PromptRefusal> {
         self.hydrate(session_id)
             .await
@@ -1039,6 +1082,21 @@ impl SessionOperations {
         self.check_prompt_attachments(&request.prompt).await?;
 
         self.hydrate_prompt_owner(request.prompt.id).await?;
+
+        // Refused before its Worktree is brought back for it, and judged
+        // again as it is admitted. One admitted already is answered as it
+        // was.
+        if let Some(peer) = peer
+            && !self.sessions.knows_prompt(request.prompt.id)
+            && self
+                .sessions
+                .session(session_id)
+                .is_some_and(|session| !session.is_subagent())
+        {
+            self.sessions
+                .refuse_work_past_ceiling(session_id, peer)
+                .map_err(PromptRefusal::PastCeiling)?;
+        }
 
         // A Subagent's Session takes no Prompt, which the store is about to say;
         // being asked must not bring back a Worktree its parent Moved out of.
@@ -1078,7 +1136,10 @@ impl SessionOperations {
             self.refuse_steer_into_recreated_worktree(session_id, request.delivery, lease)?;
         }
 
-        match self.sessions.admit(session_id, request, described, author) {
+        match self
+            .sessions
+            .admit_asked_by(peer, session_id, request, described, author)
+        {
             Ok(StoreOutcome::Created(admission)) => {
                 let admitted = AdmittedPrompt {
                     delivery: Some(match admission.disposition {
@@ -1105,6 +1166,7 @@ impl SessionOperations {
             Err(AdmitPromptError::SessionNotFound) => Err(PromptRefusal::SessionNotFound),
             Err(AdmitPromptError::SubagentSession) => Err(PromptRefusal::SubagentSession),
             Err(AdmitPromptError::PromptConflict) => Err(PromptRefusal::PromptConflict),
+            Err(AdmitPromptError::PastCeiling(past)) => Err(PromptRefusal::PastCeiling(past)),
             Err(AdmitPromptError::Unrecorded(error)) => {
                 tracing::warn!(%session_id, "a Prompt was not admitted, unrecorded: {error}");
                 Err(PromptRefusal::Storage)
@@ -1124,11 +1186,13 @@ impl SessionOperations {
     /// working Turn of a Provider that takes no steer (ADR 0087). One that fails a check is
     /// refused under the answer its admission as a steer would have given,
     /// and stays queued. One already a steer is answered as it stands, and
-    /// its Provider is asked nothing more.
+    /// its Provider is asked nothing more. `peer` is the fingerprint of the
+    /// Peer it is asked through, as [`Self::admit_prompt`] takes it.
     pub(crate) async fn promote_prompt(
         &self,
         session_id: SessionId,
         prompt_id: PromptId,
+        peer: Option<&str>,
     ) -> Result<Prompt, PromotionRefusal> {
         self.hydrate(session_id)
             .await
@@ -1145,6 +1209,11 @@ impl SessionOperations {
                 snapshot,
             } => (prompt, delivery, snapshot),
         };
+        if let Some(peer) = peer {
+            self.sessions
+                .refuse_work_past_ceiling(session_id, peer)
+                .map_err(PromptRefusal::PastCeiling)?;
+        }
 
         // A Subagent's Session holds no Prompt to promote, so its checkout
         // is never brought back here.
@@ -1175,7 +1244,7 @@ impl SessionOperations {
 
         let promotion = self
             .sessions
-            .promote(session_id, prompt_id, steering)
+            .promote_asked_by(peer, session_id, prompt_id, steering)
             .inspect_err(|error| {
                 if let PromptMutationError::Unrecorded(error) = error {
                     tracing::warn!(%session_id, "a promotion was not recorded: {error}");
@@ -1508,6 +1577,13 @@ impl SessionOperations {
         self.model_catalog
             .normalize_selection(&selection)
             .map_err(AgentSelectionRefusal::Invalid)
+    }
+
+    /// Whether `selection` chooses a Mode, which some ACP Providers relax
+    /// what they ask permission for by (ADR-0093); so judged too of what
+    /// cannot be told from one (see [`ModelCatalogService::without_mode`]).
+    pub(super) fn names_mode(&self, selection: &AgentSelection) -> bool {
+        self.model_catalog.without_mode(selection.clone()) != *selection
     }
 
     /// A posture owed to a Provider actor that does not exist is applied by

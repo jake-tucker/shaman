@@ -1,0 +1,809 @@
+//! What a Peer asks of the Sessions here, and what its remote brokered
+//! Subagents run, held to its Posture Ceiling as that stands under the
+//! store's lock (ADR-0107).
+
+use std::{
+    collections::HashMap,
+    sync::{Arc, Mutex},
+};
+
+use tokio::sync::watch;
+
+use super::{
+    AdmitPromptError, AgentSelectionMutationError, ApprovalPostureMutationError, BrokeredLocation,
+    BrokeredSpawn, CreateSessionError, DeliveredTurnStatus, PeerBeginning, PeerCeilings,
+    PeerSelection, PeerSpawn, PromptMutationError, SessionStore, SteerSupport, StoreOutcome,
+    TrailingCommandOutput, posture_tests::deferred_store,
+};
+use crate::{
+    ansi::NormalizedText,
+    protocol::{
+        AdmitPromptRequest, AgentSelection, AgentSelectionOperationId, ApprovalPosture,
+        ApprovalPostureApplication, ClaudePermissionMode, CodexApprovalPolicy, CodexSandboxMode,
+        CreateSessionRequest, EffectiveSettings, ExecutionDirectory, InheritedApprovalPosture,
+        InitialPrompt, ModelId, PostureCeiling, PromptDelivery, PromptId, ProviderId, RemoteParent,
+        ResolvedWorkspace, SessionApprovalPosture, SessionId, SettingsSnapshot,
+        UpdateAgentSelectionRequest, UpdateApprovalPostureRequest, Workspace,
+    },
+    storage::{RestoredSessions, StorageRepository, StorageWriter},
+};
+
+const PEER: &str = "laptop";
+
+/// The Peers' ceilings, as a test edits them.
+#[derive(Clone, Default)]
+struct Ceilings(Arc<Mutex<HashMap<String, PostureCeiling>>>);
+
+impl Ceilings {
+    fn set(&self, peer: &str, ceiling: PostureCeiling) {
+        self.0.lock().unwrap().insert(peer.to_owned(), ceiling);
+    }
+}
+
+impl PeerCeilings for Ceilings {
+    fn posture_ceiling(&self, peer: &str) -> Option<PostureCeiling> {
+        self.0.lock().unwrap().get(peer).copied()
+    }
+}
+
+/// A store holding [`PEER`] to a ceiling, and the Settings it reads.
+struct Fixture {
+    workspace: tempfile::TempDir,
+    _state: tempfile::TempDir,
+    store: SessionStore,
+    ceilings: Ceilings,
+    settings: watch::Sender<SettingsSnapshot>,
+    writer: StorageWriter,
+}
+
+impl Fixture {
+    async fn holding(ceiling: PostureCeiling) -> Self {
+        let state = tempfile::tempdir().unwrap();
+        let repository = StorageRepository::open(state.path()).await.unwrap();
+        let (writer, sink) = StorageWriter::spawn(repository);
+        let ceilings = Ceilings::default();
+        ceilings.set(PEER, ceiling);
+        let settings = watch::channel(SettingsSnapshot::default()).0;
+        let store = SessionStore::new(
+            RestoredSessions::default(),
+            sink,
+            Vec::new(),
+            Default::default(),
+        )
+        .with_settings(settings.subscribe())
+        .with_peer_ceilings(Arc::new(ceilings.clone()));
+        Self {
+            workspace: tempfile::tempdir().unwrap(),
+            _state: state,
+            store,
+            ceilings,
+            settings,
+            writer,
+        }
+    }
+
+    /// Has Claude's Setting be `mode`, and every Session following it read so.
+    fn claude_setting(&self, mode: ClaudePermissionMode) {
+        self.settings
+            .send_modify(|snapshot| snapshot.settings.provider.claude.permission_mode = mode);
+        self.store.reconcile_approval_postures(&self.in_force());
+    }
+
+    fn in_force(&self) -> EffectiveSettings {
+        self.settings.borrow().settings.clone()
+    }
+
+    fn request(&self, posture: Option<ApprovalPosture>) -> CreateSessionRequest {
+        CreateSessionRequest {
+            session_id: None,
+            preparation_id: None,
+            agent_selection: Some(claude_selection()),
+            execution_directory: ExecutionDirectory {
+                path: self.workspace.path().to_owned(),
+            },
+            prompt: asking("Map the seams"),
+            approval_posture: posture,
+        }
+    }
+
+    /// Begins a Session as [`PEER`] asks for it, or as the user here does.
+    fn begin(
+        &self,
+        request: CreateSessionRequest,
+        peer: Option<&str>,
+        names_mode: bool,
+    ) -> Result<StoreOutcome<SessionId>, CreateSessionError> {
+        let path = crate::paths::canonical(self.workspace.path()).unwrap();
+        self.store
+            .create_in(
+                request,
+                ResolvedWorkspace::directory(path),
+                Vec::new(),
+                None,
+                None,
+                false,
+                peer.map(|peer| PeerBeginning {
+                    selection: PeerSelection { peer, names_mode },
+                    provider: Some(ProviderId::new("claude")),
+                }),
+            )
+            .map(|outcome| match outcome {
+                StoreOutcome::Created(snapshot) => StoreOutcome::Created(snapshot.session.id),
+                StoreOutcome::Existing(snapshot) => StoreOutcome::Existing(snapshot.session.id),
+            })
+    }
+
+    /// A Session of the user's own here, pinned at `mode`.
+    fn own(&self, mode: ClaudePermissionMode) -> SessionId {
+        match self.begin(self.request(Some(claude(mode))), None, false) {
+            Ok(StoreOutcome::Created(session_id)) => session_id,
+            other => panic!("the Session begins: {other:?}"),
+        }
+    }
+
+    fn prompt(&self, session_id: SessionId, peer: Option<&str>) -> Result<(), AdmitPromptError> {
+        self.store
+            .admit_asked_by(peer, session_id, follow_up(), Vec::new(), None)
+            .map(|_| ())
+    }
+
+    fn posture(&self, session_id: SessionId) -> SessionApprovalPosture {
+        self.store
+            .snapshot(session_id)
+            .unwrap()
+            .session
+            .approval_posture
+            .expect("it holds a posture")
+    }
+
+    /// A remote brokered Subagent [`PEER`] spawns here on `provider`, its
+    /// spawner there holding `spawner`.
+    fn peers_subagent(&self, provider: &str, spawner: ApprovalPosture) -> SessionId {
+        let session_id = SessionId::new();
+        let parent = SessionId::new();
+        self.store
+            .spawn_peer_owned_subagent(
+                PeerSpawn {
+                    session_id,
+                    remote_parent: RemoteParent {
+                        peer_fingerprint: PEER.to_owned(),
+                        peer_name: PEER.to_owned(),
+                        parent_session_id: parent,
+                        root_session_id: parent,
+                        delegator_name: None,
+                        subagent_name: None,
+                        ancestor_depth: 1,
+                        origin_max_depth: 4,
+                        origin_max_concurrent: 1_000,
+                    },
+                    selection: selection(provider),
+                    name: "Researcher".to_owned(),
+                    description: "Map the seams".to_owned(),
+                    location: BrokeredLocation {
+                        execution_directory: ExecutionDirectory {
+                            path: self.workspace.path().to_owned(),
+                        },
+                        workspace: Workspace::directory(self.workspace.path().to_owned()),
+                        checkout: None,
+                    },
+                    spawner_posture: Some(inherited(spawner)),
+                },
+                said("Map the seams."),
+            )
+            .expect("the Subagent is spawned");
+        session_id
+    }
+
+    /// A brokered Subagent the Agent of `caller` spawns here on `provider`.
+    fn beneath(&self, caller: SessionId, provider: &str) -> SessionId {
+        self.store
+            .spawn_brokered_subagent(
+                caller,
+                BrokeredSpawn {
+                    selection: selection(provider),
+                    name: "Reader".to_owned(),
+                    description: "Read the tests".to_owned(),
+                    delegation: said("Read the tests."),
+                    location: None,
+                },
+            )
+            .expect("the Subagent is spawned")
+            .session_id
+    }
+
+    fn hold(&self) -> Vec<super::ApprovalPostureUpdate> {
+        self.store.hold_to_ceilings(|_, _| true)
+    }
+
+    async fn close(self) {
+        self.writer.shutdown().await.unwrap();
+    }
+}
+
+fn claude(permission_mode: ClaudePermissionMode) -> ApprovalPosture {
+    ApprovalPosture::Claude { permission_mode }
+}
+
+fn codex(approval_policy: CodexApprovalPolicy, sandbox_mode: CodexSandboxMode) -> ApprovalPosture {
+    ApprovalPosture::Codex {
+        approval_policy,
+        sandbox_mode,
+    }
+}
+
+fn inherited(value: ApprovalPosture) -> InheritedApprovalPosture {
+    InheritedApprovalPosture {
+        value,
+        pinned: false,
+    }
+}
+
+fn selection(provider: &str) -> AgentSelection {
+    AgentSelection {
+        provider: ProviderId::new(provider),
+        model: ModelId::new("any"),
+        options: Vec::new(),
+    }
+}
+
+fn claude_selection() -> AgentSelection {
+    selection("claude")
+}
+
+fn asking(text: &str) -> InitialPrompt {
+    InitialPrompt {
+        id: PromptId::new(),
+        text: text.to_owned(),
+        skill_invocations: Vec::new(),
+        attachments: Vec::new(),
+    }
+}
+
+fn follow_up() -> AdmitPromptRequest {
+    AdmitPromptRequest {
+        prompt: asking("Carry on"),
+        delivery: PromptDelivery::Queue,
+    }
+}
+
+fn said(text: &str) -> NormalizedText {
+    NormalizedText {
+        content: text.to_owned(),
+        truncated: false,
+    }
+}
+
+use ClaudePermissionMode::{AcceptEdits, Auto, BypassPermissions, Default as Ask, DontAsk};
+
+/// A Session begun with no posture asked for takes its Provider's Setting
+/// where the ceiling allows it, following it as ever, and otherwise the most
+/// the ceiling allows, as an override no later change of the Setting moves.
+#[tokio::test]
+async fn a_session_begun_past_a_setting_the_ceiling_allows_is_pinned_at_the_ceiling() {
+    let fixture = Fixture::holding(PostureCeiling::Routine).await;
+    fixture.claude_setting(Auto);
+    let Ok(StoreOutcome::Created(within)) = fixture.begin(fixture.request(None), Some(PEER), false)
+    else {
+        panic!("the Session begins");
+    };
+    fixture
+        .store
+        .reconcile_tree_approval_posture(within, &fixture.in_force());
+    let follows = fixture.posture(within);
+    assert_eq!((follows.value, follows.pinned), (claude(Auto), false));
+
+    fixture.claude_setting(BypassPermissions);
+    let request = fixture.request(None);
+    let Ok(StoreOutcome::Created(held)) = fixture.begin(request.clone(), Some(PEER), false) else {
+        panic!("the Session begins");
+    };
+    fixture
+        .store
+        .reconcile_tree_approval_posture(held, &fixture.in_force());
+    let expected = SessionApprovalPosture {
+        value: claude(AcceptEdits),
+        pinned: true,
+        application: ApprovalPostureApplication::Applied,
+        clamped: false,
+    };
+    assert_eq!(fixture.posture(held), expected);
+    assert!(
+        matches!(
+            fixture.begin(request, Some(PEER), false),
+            Ok(StoreOutcome::Existing(again)) if again == held
+        ),
+        "a retry asks for what it asked for, whatever it was held to"
+    );
+
+    fixture.claude_setting(DontAsk);
+    fixture.claude_setting(BypassPermissions);
+    assert_eq!(fixture.posture(held), expected, "no Setting moves it");
+    assert_eq!(fixture.posture(within).value, claude(BypassPermissions));
+
+    // The user here is held to nothing.
+    let Ok(StoreOutcome::Created(users)) = fixture.begin(fixture.request(None), None, false) else {
+        panic!("the Session begins");
+    };
+    fixture
+        .store
+        .reconcile_tree_approval_posture(users, &fixture.in_force());
+    let users = fixture.posture(users);
+    assert_eq!(
+        (users.value, users.pinned),
+        (claude(BypassPermissions), false)
+    );
+    fixture.close().await;
+}
+
+#[tokio::test]
+async fn a_session_asked_to_begin_past_the_ceiling_is_not_begun() {
+    let fixture = Fixture::holding(PostureCeiling::Routine).await;
+    let refused = fixture.begin(fixture.request(Some(claude(DontAsk))), Some(PEER), false);
+    let Err(CreateSessionError::PastCeiling(past)) = refused else {
+        panic!("it is refused: {refused:?}");
+    };
+    assert_eq!(past.ceiling, PostureCeiling::Routine);
+    let mode = fixture.begin(fixture.request(None), Some(PEER), true);
+    assert!(
+        matches!(mode, Err(CreateSessionError::PastCeiling(_))),
+        "{mode:?}"
+    );
+    let stranger = fixture.begin(
+        fixture.request(Some(claude(AcceptEdits))),
+        Some("a Peer enrolled no longer"),
+        false,
+    );
+    assert!(
+        matches!(&stranger, Err(CreateSessionError::PastCeiling(past)) if past.ceiling == PostureCeiling::Ask),
+        "one whose ceiling is not known is held to the lowest: {stranger:?}"
+    );
+    assert!(fixture.store.list(None).is_empty(), "nothing is left of it");
+
+    for (posture, names_mode) in [(Some(claude(AcceptEdits)), false), (None, false)] {
+        assert!(
+            fixture
+                .begin(fixture.request(posture), Some(PEER), names_mode)
+                .is_ok()
+        );
+    }
+    fixture.ceilings.set(PEER, PostureCeiling::Unrestricted);
+    assert!(
+        fixture
+            .begin(
+                fixture.request(Some(claude(BypassPermissions))),
+                Some(PEER),
+                true
+            )
+            .is_ok()
+    );
+    fixture.close().await;
+}
+
+/// A Session past the ceiling takes no Prompt of the Peer's, is left as it
+/// is, and works for the Peer again once brought down to it.
+#[tokio::test]
+async fn a_session_past_the_ceiling_works_for_the_peer_only_once_it_is_lowered() {
+    let fixture = Fixture::holding(PostureCeiling::Contained).await;
+    let session_id = fixture.own(BypassPermissions);
+    let queued = follow_up();
+    let prompt_id = queued.prompt.id;
+    let first = fixture.store.snapshot(session_id).unwrap().prompts[0].id;
+    fixture
+        .store
+        .deliver_prompt(session_id, first, None, DeliveredTurnStatus::Active)
+        .unwrap();
+    fixture
+        .store
+        .admit(session_id, queued.clone(), Vec::new(), None)
+        .expect("the user's own Prompt is taken");
+
+    let refused = fixture.prompt(session_id, Some(PEER));
+    assert!(
+        matches!(&refused, Err(AdmitPromptError::PastCeiling(past)) if past.ceiling == PostureCeiling::Contained),
+        "{refused:?}"
+    );
+    let promoted =
+        fixture
+            .store
+            .promote_asked_by(Some(PEER), session_id, prompt_id, SteerSupport::Supported);
+    assert!(matches!(
+        promoted.err(),
+        Some(PromptMutationError::PastCeiling(_))
+    ));
+    let snapshot = fixture.store.snapshot(session_id).unwrap();
+    assert_eq!(snapshot.prompts.len(), 2, "nothing was added");
+    assert_eq!(snapshot.prompts[1].delivery, PromptDelivery::Queue);
+    assert_eq!(fixture.posture(session_id).value, claude(BypassPermissions));
+    assert!(
+        matches!(
+            fixture
+                .store
+                .admit_asked_by(Some(PEER), session_id, queued, Vec::new(), None),
+            Ok(StoreOutcome::Existing(_))
+        ),
+        "a Prompt taken already is answered as it was"
+    );
+
+    let set = |posture| {
+        fixture.store.apply_approval_posture_command(
+            session_id,
+            UpdateApprovalPostureRequest { posture },
+            &fixture.in_force(),
+            Some(PEER),
+        )
+    };
+    fixture.claude_setting(BypassPermissions);
+    for past in [Some(claude(BypassPermissions)), None] {
+        assert!(
+            matches!(
+                set(past.clone()).err(),
+                Some(ApprovalPostureMutationError::PastCeiling(_))
+            ),
+            "{past:?}"
+        );
+    }
+    assert!(set(Some(claude(DontAsk))).is_ok());
+    fixture.prompt(session_id, Some(PEER)).expect("it works on");
+    assert!(
+        fixture
+            .store
+            .promote_asked_by(Some(PEER), session_id, prompt_id, SteerSupport::Supported)
+            .is_ok()
+    );
+    fixture.claude_setting(Ask);
+    assert!(set(None).is_ok(), "a Setting it allows may be followed");
+    fixture.close().await;
+}
+
+/// The Settings change ahead of what follows them being read again, and a
+/// Turn begins under the Settings: a Prompt taken between the two would run
+/// past a posture still reading as within the ceiling.
+#[tokio::test]
+async fn a_setting_raised_and_not_yet_taken_up_lets_no_prompt_past() {
+    let fixture = Fixture::holding(PostureCeiling::Routine).await;
+    fixture.claude_setting(Auto);
+    let Ok(StoreOutcome::Created(session_id)) =
+        fixture.begin(fixture.request(None), Some(PEER), false)
+    else {
+        panic!("the Session begins");
+    };
+    fixture
+        .store
+        .reconcile_tree_approval_posture(session_id, &fixture.in_force());
+    fixture.prompt(session_id, Some(PEER)).unwrap();
+
+    fixture.settings.send_modify(|snapshot| {
+        snapshot.settings.provider.claude.permission_mode = BypassPermissions;
+    });
+    assert_eq!(fixture.posture(session_id).value, claude(Auto));
+    assert!(matches!(
+        fixture.prompt(session_id, Some(PEER)),
+        Err(AdmitPromptError::PastCeiling(_))
+    ));
+    fixture.prompt(session_id, None).unwrap();
+    fixture.close().await;
+}
+
+/// Choosing another Model for a Session whose Provider refused the last runs
+/// the Prompt it refused again, which is work like any other Prompt.
+#[tokio::test]
+async fn a_selection_that_would_run_a_prompt_again_past_the_ceiling_is_refused() {
+    let fixture = Fixture::holding(PostureCeiling::Contained).await;
+    let session_id = fixture.own(BypassPermissions);
+    let choose = |names_mode| {
+        fixture.store.apply_agent_selection_command(
+            session_id,
+            UpdateAgentSelectionRequest {
+                operation_id: AgentSelectionOperationId::new(),
+                selection: AgentSelection {
+                    model: ModelId::new("another"),
+                    ..claude_selection()
+                },
+            },
+            Some(PeerSelection {
+                peer: PEER,
+                names_mode,
+            }),
+        )
+    };
+    assert!(
+        choose(false).is_ok(),
+        "choosing a Model runs nothing by itself"
+    );
+    assert!(matches!(
+        choose(true).err(),
+        Some(AgentSelectionMutationError::PastCeiling(_))
+    ));
+
+    let prompt = fixture.store.snapshot(session_id).unwrap().prompts[0].id;
+    let turn = fixture
+        .store
+        .deliver_prompt(session_id, prompt, None, DeliveredTurnStatus::Active)
+        .unwrap()
+        .expect("the Prompt begins a Turn")
+        .turn_id;
+    fixture
+        .store
+        .reject_agent_selection(
+            session_id,
+            turn,
+            TrailingCommandOutput::new(),
+            "No such model".to_owned(),
+        )
+        .unwrap();
+    assert!(matches!(
+        choose(false).err(),
+        Some(AgentSelectionMutationError::PastCeiling(_))
+    ));
+    fixture.ceilings.set(PEER, PostureCeiling::Unrestricted);
+    assert!(
+        choose(false)
+            .expect("it is let through")
+            .retry_prompt_id
+            .is_some()
+    );
+    fixture.close().await;
+}
+
+/// What a Peer's Subagent inherits past the ceiling it is held to, saying so,
+/// and everything beneath it here derives from that.
+#[tokio::test]
+async fn a_peers_subagent_and_everything_beneath_it_are_held_to_the_ceiling() {
+    let fixture = Fixture::holding(PostureCeiling::Contained).await;
+    let head = fixture.peers_subagent("claude", claude(BypassPermissions));
+    let on_codex = fixture.beneath(head, "codex");
+    let held = |session_id| {
+        let posture = fixture.posture(session_id);
+        (posture.value, posture.clamped)
+    };
+    let contained = codex(CodexApprovalPolicy::Never, CodexSandboxMode::WorkspaceWrite);
+    assert_eq!(held(head), (claude(DontAsk), true));
+    assert_eq!(held(on_codex), (contained.clone(), true));
+
+    // Codex with no sandbox is past every ceiling but the highest, at
+    // whatever level it asks.
+    let unsandboxed = fixture.peers_subagent(
+        "codex",
+        codex(
+            CodexApprovalPolicy::OnRequest,
+            CodexSandboxMode::DangerFullAccess,
+        ),
+    );
+    assert_eq!(
+        held(unsandboxed),
+        (
+            codex(
+                CodexApprovalPolicy::OnRequest,
+                CodexSandboxMode::WorkspaceWrite
+            ),
+            true
+        )
+    );
+
+    // Its spawner asking for less leaves nothing to hold.
+    let updates = fixture
+        .store
+        .adopt_remote_parent_posture(head, Some(inherited(claude(AcceptEdits))))
+        .expect("it is the Peer's");
+    assert_eq!(updates.len(), 2);
+    assert_eq!(held(head), (claude(AcceptEdits), false));
+    assert_eq!(
+        held(on_codex),
+        (
+            codex(
+                CodexApprovalPolicy::OnRequest,
+                CodexSandboxMode::WorkspaceWrite
+            ),
+            false
+        )
+    );
+    fixture
+        .store
+        .adopt_remote_parent_posture(head, Some(inherited(claude(BypassPermissions))))
+        .expect("it is the Peer's");
+    assert_eq!(held(head), (claude(DontAsk), true));
+    assert_eq!(held(on_codex), (contained, true));
+    fixture.close().await;
+}
+
+/// Lowering a ceiling brings down what the Peer's Agents run and nothing the
+/// user here has; raising one moves nothing until its spawner is heard of
+/// again.
+#[tokio::test]
+async fn a_ceiling_lowered_brings_its_peers_subagents_down_and_one_raised_lifts_none() {
+    let fixture = Fixture::holding(PostureCeiling::Unrestricted).await;
+    let users = fixture.own(BypassPermissions);
+    let head = fixture.peers_subagent("claude", claude(BypassPermissions));
+    let child = fixture.beneath(head, "claude");
+    let value = |session_id| fixture.posture(session_id).value;
+
+    fixture.ceilings.set(PEER, PostureCeiling::Routine);
+    let told = fixture
+        .hold()
+        .into_iter()
+        .map(|update| (update.session_id, update.value))
+        .collect::<HashMap<_, _>>();
+    assert_eq!(
+        told,
+        [(head, claude(AcceptEdits)), (child, claude(AcceptEdits))].into()
+    );
+    for session_id in [head, child] {
+        assert!(fixture.posture(session_id).clamped);
+    }
+    assert_eq!(value(users), claude(BypassPermissions));
+
+    fixture.ceilings.set(PEER, PostureCeiling::Unrestricted);
+    fixture.hold();
+    fixture.claude_setting(BypassPermissions);
+    for session_id in [head, child] {
+        assert_eq!(value(session_id), claude(AcceptEdits));
+    }
+    fixture
+        .store
+        .adopt_remote_parent_posture(head, Some(inherited(claude(BypassPermissions))))
+        .expect("it is the Peer's");
+    for session_id in [head, child] {
+        assert_eq!(value(session_id), claude(BypassPermissions));
+        assert!(!fixture.posture(session_id).clamped);
+    }
+    fixture.close().await;
+}
+
+/// Work goes on past a ceiling for as long as its Provider has not taken what
+/// it was brought down to, whatever its Session is to hold by then.
+#[tokio::test]
+async fn work_runs_past_the_ceiling_until_its_provider_takes_the_lower_posture() {
+    let fixture = Fixture::holding(PostureCeiling::Unrestricted).await;
+    let provider = ProviderId::new("claude");
+    let head = fixture.peers_subagent("claude", claude(BypassPermissions));
+    let past = || fixture.store.working_past_ceilings(|_, _| true);
+    let run = || {
+        fixture
+            .store
+            .posture_to_run_under(head, &provider, &fixture.in_force())
+    };
+    assert_eq!(run(), Some(claude(BypassPermissions)));
+    assert!(past().is_empty());
+
+    fixture.ceilings.set(PEER, PostureCeiling::Contained);
+    let [update] = fixture.hold().try_into().expect("one actor is owed it");
+    assert_eq!(past(), [head]);
+    for unheeded in [
+        ApprovalPostureApplication::Failed,
+        ApprovalPostureApplication::NextTurn,
+    ] {
+        fixture
+            .store
+            .mark_approval_posture_application(&update, unheeded);
+        assert_eq!(past(), [head], "{unheeded:?}");
+    }
+    fixture
+        .store
+        .mark_approval_posture_application(&update, ApprovalPostureApplication::Applied);
+    assert!(past().is_empty());
+
+    // With its Turn over nothing runs, but for a Watch that would wake it.
+    fixture
+        .store
+        .posture_to_run_under(head, &provider, &fixture.in_force());
+    fixture.ceilings.set(PEER, PostureCeiling::Routine);
+    assert_eq!(past(), [head]);
+    let turn = fixture.store.snapshot(head).unwrap().turns[0].id;
+    fixture
+        .store
+        .finish_provider_turn(
+            head,
+            turn,
+            super::ProviderTurnOutcome::Completed {
+                trailing_output: TrailingCommandOutput::new(),
+            },
+        )
+        .unwrap();
+    assert!(past().is_empty());
+    let watch = crate::provider::ProviderWatchId::new("watch");
+    fixture
+        .store
+        .start_watch(head, watch.clone(), "The build".to_owned())
+        .unwrap();
+    assert_eq!(past(), [head]);
+
+    // Lowered again, and a Turn beginning before anything is brought down
+    // begins under the ceiling all the same.
+    fixture.ceilings.set(PEER, PostureCeiling::Ask);
+    assert_eq!(past(), [head]);
+    assert_eq!(run(), Some(claude(Ask)));
+    assert!(past().is_empty());
+    fixture.close().await;
+}
+
+/// A history stored past a ceiling lowered since is held to it as it is read
+/// in, with nothing owed a Provider that does not exist yet.
+#[tokio::test]
+async fn a_peers_subagent_read_back_by_the_next_process_is_held_to_the_ceiling_it_finds() {
+    let directory = tempfile::tempdir().unwrap();
+    let mut record = super::restoration_tests::persisted(directory.path(), None);
+    record.brokered = true;
+    let session = &mut record.snapshot.session;
+    session.agent_selection = Some(claude_selection());
+    session.remote_parent = Some(RemoteParent {
+        peer_fingerprint: PEER.to_owned(),
+        peer_name: PEER.to_owned(),
+        parent_session_id: SessionId::new(),
+        root_session_id: SessionId::new(),
+        delegator_name: None,
+        subagent_name: None,
+        ancestor_depth: 1,
+        origin_max_depth: 4,
+        origin_max_concurrent: 10,
+    });
+    session.approval_posture = Some(SessionApprovalPosture {
+        value: claude(BypassPermissions),
+        pinned: true,
+        application: ApprovalPostureApplication::Applied,
+        clamped: false,
+    });
+    let session_id = session.id;
+    record.summary.session = record.snapshot.session.clone();
+    let (_repository, writer, store) = deferred_store(directory.path(), vec![record]).await;
+    let ceilings = Ceilings::default();
+    ceilings.set(PEER, PostureCeiling::Contained);
+    let store = store.with_peer_ceilings(Arc::new(ceilings));
+
+    store.hydrate(session_id).await.unwrap();
+    assert_eq!(
+        store.snapshot(session_id).unwrap().session.approval_posture,
+        Some(SessionApprovalPosture {
+            value: claude(DontAsk),
+            pinned: true,
+            application: ApprovalPostureApplication::Applied,
+            clamped: true,
+        })
+    );
+    writer.shutdown().await.unwrap();
+}
+
+/// However a Peer's asks fall about its ceiling being lowered, nothing it
+/// began or spawned runs past the lower one once what it owns has been held
+/// to that, and nothing asked after the lowering was let past it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn nothing_asked_as_a_ceiling_is_lowered_slips_past_it() {
+    for _ in 0..40 {
+        let fixture = Arc::new(Fixture::holding(PostureCeiling::Unrestricted).await);
+        let lowered = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let users = fixture.own(BypassPermissions);
+        let mut asks = Vec::new();
+        for _ in 0..3 {
+            let (fixture, lowered) = (fixture.clone(), lowered.clone());
+            asks.push(tokio::task::spawn_blocking(move || {
+                let mut spawned = Vec::new();
+                for _ in 0..6 {
+                    let after = lowered.load(std::sync::atomic::Ordering::SeqCst);
+                    let began = fixture.begin(
+                        fixture.request(Some(claude(BypassPermissions))),
+                        Some(PEER),
+                        false,
+                    );
+                    let prompted = fixture.prompt(users, Some(PEER));
+                    if after {
+                        assert!(matches!(began, Err(CreateSessionError::PastCeiling(_))));
+                        assert!(matches!(prompted, Err(AdmitPromptError::PastCeiling(_))));
+                    }
+                    spawned.push(fixture.peers_subagent("claude", claude(BypassPermissions)));
+                }
+                spawned
+            }));
+        }
+        fixture.ceilings.set(PEER, PostureCeiling::Contained);
+        lowered.store(true, std::sync::atomic::Ordering::SeqCst);
+        fixture.hold();
+        for ask in asks {
+            for subagent in ask.await.unwrap() {
+                assert_eq!(fixture.posture(subagent).value, claude(DontAsk));
+            }
+        }
+        Arc::into_inner(fixture)
+            .expect("every ask is done")
+            .close()
+            .await;
+    }
+}

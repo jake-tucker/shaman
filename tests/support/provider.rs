@@ -255,6 +255,14 @@ impl PostureUpdate {
             .send(Ok(shaman::provider::ProviderPostureApplication::NextTurn))
             .ok();
     }
+
+    /// The Provider does not take it.
+    pub fn fail(self, message: impl Into<String>) {
+        self.response
+            .expect("posture updates must be gated")
+            .send(Err(ProviderError::new(message)))
+            .ok();
+    }
 }
 
 type ControlledProviderEvent = (

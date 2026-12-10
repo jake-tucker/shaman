@@ -1,7 +1,10 @@
 //! Codex app-server Approval callbacks through the public Session seam.
 
 use crate::codex_integration::{
-    server_support::PROGRESS_DEADLINE,
+    server_support::{
+        PROGRESS_DEADLINE,
+        paired_servers::{REMOTE, peer_of},
+    },
     support::{ScriptedCodex, receive_initial_state},
 };
 use serde_json::{Value, json};
@@ -10,8 +13,9 @@ use shaman::{
     protocol::{
         Activity, AdmitPromptRequest, ApprovalOutcome, ApprovalPosture, ApprovalPostureApplication,
         ApprovalSubject, CodexApprovalPolicy, CodexSandboxMode, CommandAction,
-        CreateSessionRequest, Decision, InitialPrompt, PromptDelivery, PromptId, TurnStatus,
-        UpdateApprovalPostureRequest,
+        CreateSessionRequest, Decision, InitialPrompt, PeerCapability, PeerGrant, PostureCeiling,
+        PromptDelivery, PromptId, SessionError, SessionErrorCode, TurnStatus,
+        UpdateApprovalPostureRequest, UpdatePeerRequest,
     },
     provider::CodexRuntime,
     server::ServerConfig,
@@ -230,6 +234,183 @@ async fn an_existing_thread_receives_the_current_policy_and_sandbox_on_every_tur
         starts[1]["params"]["sandboxPolicy"]["type"],
         "workspaceWrite"
     );
+    server.shutdown().await.unwrap();
+}
+
+/// Codex with no sandbox reaches the whole machine, whatever it asks first, so
+/// a Peer has it run so only where it is held to nothing (ADR-0107): asked for,
+/// it is refused below that; left to the Server's Setting, or inherited, the
+/// sandbox is put back; and a Turn at work without one is stopped as the
+/// ceiling is lowered, since Codex takes another sandbox only from its next.
+#[tokio::test]
+async fn a_peer_runs_codex_without_its_sandbox_only_where_it_is_held_to_nothing() {
+    let fixture = ScriptedCodex::new(TWO_TURN_POSTURE);
+    let state = tempfile::tempdir().unwrap();
+    let config = tempfile::tempdir().unwrap();
+    crate::support::write_config_enabling(
+        config.path(),
+        r#"{"provider":{"codex":{"approvalPolicy":"on-request","sandboxMode":"danger-full-access"}}}"#,
+        "codex",
+    );
+    let workspace = tempfile::tempdir().unwrap();
+    let server = crate::support::enabled_server::spawn_with_provider(
+        ServerConfig::new(state.path(), "codex-peer-sandbox")
+            .unwrap()
+            .with_config_dir(config.path()),
+        Arc::new(CodexRuntime::new(fixture.executable())),
+    )
+    .await
+    .unwrap();
+    let mut client = ManagedClient::connect(
+        ManagedClientConfig::new(state.path(), "codex-peer-sandbox").unwrap(),
+    )
+    .await
+    .unwrap();
+    receive_initial_state(&mut client).await;
+    let peer = peer_of(
+        &server,
+        "codex-peer-sandbox-peer",
+        PeerGrant::new(PeerCapability::ALL, PostureCeiling::Contained),
+    )
+    .await;
+    let codex = |approval_policy, sandbox_mode| ApprovalPosture::Codex {
+        approval_policy,
+        sandbox_mode,
+    };
+    let unsandboxed = codex(
+        CodexApprovalPolicy::OnRequest,
+        CodexSandboxMode::DangerFullAccess,
+    );
+    let sandboxed = codex(
+        CodexApprovalPolicy::OnRequest,
+        CodexSandboxMode::WorkspaceWrite,
+    );
+    let begin = |posture: Option<&ApprovalPosture>| {
+        json!({
+            "execution_directory": { "path": workspace.path() },
+            "prompt": { "id": PromptId::new(), "text": "First", "skill_invocations": [], "attachments": [] },
+            "approval_posture": posture,
+        })
+    };
+    let ask = async |method: reqwest::Method, path: &str, body: &Value| {
+        peer.ask_remote(REMOTE, method, path, Some(body)).await
+    };
+    // How far each Turn was let reach, in the order they began.
+    let sandboxes = || {
+        fixture
+            .requests()
+            .into_iter()
+            .filter(|request| request["method"] == "turn/start")
+            .map(|request| {
+                json!([
+                    request["params"]["approvalPolicy"],
+                    request["params"]["sandboxPolicy"]["type"]
+                ])
+            })
+            .collect::<Vec<_>>()
+    };
+
+    let refused = ask(
+        reqwest::Method::POST,
+        "/v1/sessions",
+        &begin(Some(&unsandboxed)),
+    )
+    .await;
+    assert_eq!(refused.status(), reqwest::StatusCode::FORBIDDEN);
+    let refused: SessionError = refused.json().await.unwrap();
+    assert_eq!(refused.code, SessionErrorCode::PeerPostureCeilingExceeded);
+    assert_eq!(refused.posture_ceiling, Some(PostureCeiling::Contained));
+
+    let left = ask(reqwest::Method::POST, "/v1/sessions", &begin(None)).await;
+    assert_eq!(left.status(), reqwest::StatusCode::CREATED);
+    let left: shaman::protocol::SessionSnapshot = left.json().await.unwrap();
+    assert_eq!(left.session.approval_posture.unwrap().value, sandboxed);
+    let left = snapshot_until(&client, left.session.id, |snapshot| {
+        snapshot.session.agent_selection.is_some()
+    })
+    .await;
+    fixture.wait_for_method_count("turn/start", 1).await;
+    assert_eq!(sandboxes(), [json!(["on-request", "workspaceWrite"])]);
+
+    let hold = async |ceiling: PostureCeiling| {
+        let listed = client.list_peers().await.unwrap();
+        crate::support::loopback_client()
+            .patch(format!(
+                "{}/v1/pairing/peers/{}",
+                server.descriptor().base_url,
+                listed[0].fingerprint
+            ))
+            .bearer_auth(&server.descriptor().token)
+            .json(&UpdatePeerRequest::reaching(ceiling))
+            .send()
+            .await
+            .unwrap()
+            .error_for_status()
+            .unwrap();
+    };
+    hold(PostureCeiling::Unrestricted).await;
+    let (subagent, parent) = (
+        shaman::protocol::SessionId::new(),
+        shaman::protocol::SessionId::new(),
+    );
+    let spawned = ask(
+        reqwest::Method::POST,
+        "/v1/brokered-subagents",
+        &json!({
+            "session_id": subagent,
+            "parent_session_id": parent,
+            "root_session_id": parent,
+            "ancestor_depth": 1,
+            "origin_max_depth": 4,
+            "origin_max_concurrent": 4,
+            "selection": left.session.agent_selection,
+            "name": "Researcher",
+            "description": "Map the seams",
+            "delegation": "Map the seams.",
+            "directory": workspace.path(),
+            "spawner_posture": { "value": unsandboxed, "pinned": true },
+        }),
+    )
+    .await;
+    assert_eq!(spawned.status(), reqwest::StatusCode::OK);
+    fixture.wait_for_method_count("turn/start", 2).await;
+    assert_eq!(sandboxes()[1], json!(["on-request", "dangerFullAccess"]));
+    snapshot_until(&client, subagent, |snapshot| {
+        snapshot
+            .session
+            .approval_posture
+            .as_ref()
+            .is_some_and(|held| held.application == ApprovalPostureApplication::Applied)
+            && snapshot.turns[0].agent.is_some()
+    })
+    .await;
+
+    hold(PostureCeiling::Contained).await;
+    let stopped = snapshot_until(&client, subagent, |snapshot| {
+        snapshot.turns[0].status == TurnStatus::Interrupted
+    })
+    .await;
+    let held = stopped.session.approval_posture.unwrap();
+    assert_eq!((held.value, held.clamped), (sandboxed, true));
+
+    let sent = ask(
+        reqwest::Method::POST,
+        &format!("/v1/sessions/{subagent}/delegations"),
+        &json!({
+            "act_id": shaman::protocol::ActId::new(),
+            "delegator_session_id": parent,
+            "message": "Now the tests.",
+            "origin_max_concurrent": 4,
+            "delivery": "steer",
+            "spawner_posture": { "value": unsandboxed, "pinned": true },
+        }),
+    )
+    .await;
+    assert_eq!(sent.status(), reqwest::StatusCode::OK);
+    fixture.wait_for_method_count("turn/start", 3).await;
+    assert_eq!(sandboxes()[2], json!(["on-request", "workspaceWrite"]));
+
+    peer.shutdown().await;
     server.shutdown().await.unwrap();
 }
 

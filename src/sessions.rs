@@ -54,7 +54,9 @@ pub(crate) use peer_owned::{
 };
 mod owed_output;
 mod posture;
-pub(crate) use posture::ProviderKinds;
+pub(crate) use posture::{PastCeiling, PeerBeginning, PeerCeilings, PeerSelection, ProviderKinds};
+#[cfg(test)]
+mod posture_ceiling_tests;
 #[cfg(test)]
 mod posture_tests;
 mod projection;
@@ -167,7 +169,8 @@ const SESSION_UPDATE_CAPACITY: usize = 256;
 ///   ([`prompt_cache::CacheDeclarations`]);
 /// - the rule a scheduled Compaction is judged by
 ///   ([`scheduled_compaction::ScheduledCompactionRuleSource`]), which reads the
-///   Settings and the runtimes' declarations.
+///   Settings and the runtimes' declarations;
+/// - how far each Peer's work may run on its own ([`PeerCeilings`]).
 ///
 /// Lock order: never call into the store with the Server Settings borrowed.
 /// The store reads the Settings under its own lock — a hydrated history's
@@ -236,6 +239,15 @@ struct SessionStoreState {
     /// in the public snapshot. Provider actors do not survive restoration, so
     /// restored Sessions begin a fresh local generation sequence.
     posture_generations: HashMap<SessionId, u64>,
+    /// The posture each Session owning a Provider actor last had a Turn
+    /// begun under, or its Provider last said it took: what work of it still
+    /// going runs under, whatever the Session is to hold from its next Turn.
+    /// Held in memory alone, as actors are.
+    running_postures: HashMap<SessionId, crate::protocol::ApprovalPosture>,
+    /// How far each Peer's work may run on its own here, which every Peer's
+    /// act and every remote brokered Subagent is held to (ADR-0107). Asked
+    /// afresh each time, as a Peer's Grant is edited while the Server runs.
+    peer_ceilings: Option<Arc<dyn PeerCeilings>>,
     /// What kind each Provider the Server hosts now declares itself, which
     /// says what posture its Settings give it (see
     /// [`SessionStoreState::setting_posture`]). Asked afresh each time, so
@@ -664,6 +676,8 @@ impl SessionStore {
             deferred,
             resumable_preparations: resumable_preparations.into_iter().collect(),
             posture_generations: HashMap::new(),
+            running_postures: HashMap::new(),
+            peer_ceilings: None,
             provider_kinds: None,
             title_renames: HashMap::new(),
             workspaces,
@@ -747,19 +761,6 @@ impl SessionStore {
             .expect("Session store lock is not poisoned")
             .provider_kinds = Some(kinds);
         self
-    }
-
-    /// The posture `settings` give `provider`, as the kind the Server hosts
-    /// it as now (see [`SessionStoreState::setting_posture`]).
-    pub(crate) fn setting_posture(
-        &self,
-        provider: &crate::protocol::ProviderId,
-        settings: &crate::protocol::EffectiveSettings,
-    ) -> Option<crate::protocol::ApprovalPosture> {
-        self.state
-            .lock()
-            .expect("Session store lock is not poisoned")
-            .setting_posture(provider, settings)
     }
 
     pub(crate) fn subscribe(&self, session_id: SessionId) -> Option<SessionFeed> {
@@ -1189,6 +1190,7 @@ impl SessionStore {
             state.scheduled_compactions.forget(*doomed_id);
             state.agent_moves.remove(doomed_id);
             state.posture_generations.remove(doomed_id);
+            state.running_postures.remove(doomed_id);
             state.unreadable_sessions.remove(doomed_id);
             if let Some(deferred) = &mut state.deferred {
                 deferred.summaries.remove(doomed_id);

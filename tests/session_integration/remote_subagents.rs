@@ -29,6 +29,7 @@ use crate::support::paired_servers::{HostedServer, PairedServers, REMOTE};
 use crate::support::provider::{ControlledProvider, ControlledProviderSession};
 
 mod access;
+mod ceilings;
 mod delegations;
 mod events;
 mod ids;

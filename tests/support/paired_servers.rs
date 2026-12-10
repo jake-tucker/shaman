@@ -21,9 +21,9 @@ use std::time::Duration;
 
 use reqwest::Method;
 use shaman::protocol::{
-    IssueInviteRequest, IssuedInvite, ModelAvailability, ModelDescriptor, ModelId, Peer,
-    PeerGrantPreset, ProviderId, RedeemInviteRequest, Remote, RuntimeDescriptor, SettingMutation,
-    Way,
+    IssueInviteRequest, IssuedInvite, ModelAvailability, ModelDescriptor, ModelId, Peer, PeerGrant,
+    PeerGrantPreset, PostureCeiling, ProviderId, RedeemInviteRequest, Remote, RuntimeDescriptor,
+    SettingMutation, UpdatePeerRequest, Way,
 };
 
 use super::enabled_server::{PairingProtocol, RunningServer, ServerConfig, ServerTimings};
@@ -164,15 +164,7 @@ impl HostedServer {
 
     /// Changes one of its Settings, as its user would.
     pub async fn mutate_setting(&self, mutation: SettingMutation) {
-        super::loopback_client()
-            .post(format!("{}/v1/settings", self.descriptor().base_url))
-            .bearer_auth(&self.descriptor().token)
-            .json(&mutation)
-            .send()
-            .await
-            .expect("mutate a Setting")
-            .error_for_status()
-            .expect("the mutation is accepted");
+        mutate_setting_of(&self.descriptor(), mutation).await;
     }
 
     /// Has it Serve on this machine's loopback, at whatever port is free,
@@ -184,46 +176,34 @@ impl HostedServer {
     }
 
     async fn open_serving(&self) {
-        for mutation in [
-            SettingMutation::ServingPort { value: Some(0) },
-            SettingMutation::ServingBindAddress {
-                value: Some(IpAddr::V4(Ipv4Addr::LOCALHOST)),
-            },
-            SettingMutation::ServingEnabled { value: Some(true) },
-        ] {
-            self.mutate_setting(mutation).await;
-        }
+        open_serving_of(&self.descriptor()).await;
     }
 
     /// An Invite to it, offering its route and granting all there is to: what
     /// a Peer is refused has tests of its own.
     pub async fn invite(&self) -> String {
-        let invite: IssuedInvite = super::loopback_client()
-            .post(format!("{}/v1/pairing/invites", self.descriptor().base_url))
-            .bearer_auth(&self.descriptor().token)
-            .json(
-                &IssueInviteRequest::offering(vec![Way::Direct(self.route().address)])
-                    .granting(PeerGrantPreset::Full.grant()),
-            )
-            .send()
-            .await
-            .expect("ask for an Invite")
-            .error_for_status()
-            .expect("an Invite is issued")
-            .json()
-            .await
-            .expect("decode the Invite");
-        invite.invite.0
+        invite_to(
+            &self.descriptor(),
+            self.route().address,
+            PeerGrantPreset::Full.grant(),
+        )
+        .await
     }
 
     /// Pairs it with `serving`, redeeming an Invite from it and knowing it as
     /// `name`, and answers the Remote it then knows.
     pub async fn pair_with(&self, serving: &HostedServer, name: &str) -> Remote {
+        self.redeem(serving.invite().await, name).await
+    }
+
+    /// Redeems `invite`, knowing the Server it is to as `name`, and answers
+    /// the Remote it then knows.
+    async fn redeem(&self, invite: String, name: &str) -> Remote {
         let remote: Remote = super::loopback_client()
             .post(format!("{}/v1/pairing/remotes", self.descriptor().base_url))
             .bearer_auth(&self.descriptor().token)
             .json(&RedeemInviteRequest {
-                invite: serving.invite().await.into(),
+                invite: invite.into(),
                 name: Some(name.to_owned()),
                 ways: Vec::new(),
                 pair_back: false,
@@ -349,6 +329,68 @@ impl HostedServer {
     }
 }
 
+/// Changes one of the Settings of the Server `descriptor` describes, as its
+/// user would.
+async fn mutate_setting_of(descriptor: &RuntimeDescriptor, mutation: SettingMutation) {
+    super::loopback_client()
+        .post(format!("{}/v1/settings", descriptor.base_url))
+        .bearer_auth(&descriptor.token)
+        .json(&mutation)
+        .send()
+        .await
+        .expect("mutate a Setting")
+        .error_for_status()
+        .expect("the mutation is accepted");
+}
+
+/// Has the Server `descriptor` describes Serve on this machine's loopback, at
+/// whatever port is free.
+async fn open_serving_of(descriptor: &RuntimeDescriptor) {
+    for mutation in [
+        SettingMutation::ServingPort { value: Some(0) },
+        SettingMutation::ServingBindAddress {
+            value: Some(IpAddr::V4(Ipv4Addr::LOCALHOST)),
+        },
+        SettingMutation::ServingEnabled { value: Some(true) },
+    ] {
+        mutate_setting_of(descriptor, mutation).await;
+    }
+}
+
+/// An Invite to the Server `descriptor` describes, reached at `address`,
+/// granting `grant`.
+async fn invite_to(
+    descriptor: &RuntimeDescriptor,
+    address: std::net::SocketAddr,
+    grant: PeerGrant,
+) -> String {
+    let invite: IssuedInvite = super::loopback_client()
+        .post(format!("{}/v1/pairing/invites", descriptor.base_url))
+        .bearer_auth(&descriptor.token)
+        .json(&IssueInviteRequest::offering(vec![Way::Direct(address)]).granting(grant))
+        .send()
+        .await
+        .expect("ask for an Invite")
+        .error_for_status()
+        .expect("an Invite is issued")
+        .json()
+        .await
+        .expect("decode the Invite");
+    invite.invite.0
+}
+
+/// A Server for `channel` paired with `server`, however that one was started
+/// and whatever it hosts, as a Peer holding `grant` there, which it is had to
+/// Serve for: it knows `server` as [`REMOTE`].
+pub async fn peer_of(server: &RunningServer, channel: &str, grant: PeerGrant) -> HostedServer {
+    open_serving_of(server.descriptor()).await;
+    let address = server.serving_address().expect("the Server Serves");
+    let peer = HostedServer::start(channel, ServerTimings::default()).await;
+    peer.redeem(invite_to(server.descriptor(), address, grant).await, REMOTE)
+        .await;
+    peer
+}
+
 /// A Serving Server and one Peer paired with it, which knows it as
 /// [`REMOTE`]: the Server a remote brokered Subagent lives on, and the one
 /// whose Session spawned it.
@@ -363,7 +405,24 @@ impl PairedServers {
     /// Two Servers for `channel`, each running by `timings` and hosting the
     /// Claude double: the Serving one, and its Peer.
     pub async fn start(channel: &str, timings: ServerTimings) -> Self {
-        let mut serving = HostedServer::start(&format!("{channel}-serving"), timings.clone()).await;
+        Self::start_hosting(
+            channel,
+            timings,
+            (ProviderId::new("claude"), claude_models()),
+        )
+        .await
+    }
+
+    /// As [`Self::start`], the Serving Server hosting a double of the Provider
+    /// `hosted` names, offering the Models it gives.
+    pub async fn start_hosting(
+        channel: &str,
+        timings: ServerTimings,
+        hosted: (ProviderId, Vec<ModelDescriptor>),
+    ) -> Self {
+        let mut serving =
+            HostedServer::start_hosting(&format!("{channel}-serving"), timings.clone(), hosted)
+                .await;
         serving.serve().await;
         let peer = HostedServer::start(&format!("{channel}-peer"), timings).await;
         let peer_fingerprint = paired_peer(&serving, &peer).await;
@@ -372,6 +431,25 @@ impl PairedServers {
             peer,
             peer_fingerprint,
         }
+    }
+
+    /// Has the Serving Server's user hold the Peer `fingerprint`'s work there
+    /// to `ceiling`.
+    pub async fn hold_to(&self, fingerprint: &str, ceiling: PostureCeiling) {
+        self.serving
+            .ask(
+                Method::PATCH,
+                &format!("/v1/pairing/peers/{fingerprint}"),
+                Some(&serde_json::to_value(UpdatePeerRequest::reaching(ceiling)).unwrap()),
+            )
+            .await
+            .error_for_status()
+            .expect("the Grant is edited");
+    }
+
+    /// [`Self::hold_to`], of the one Peer it started with.
+    pub async fn hold(&self, ceiling: PostureCeiling) {
+        self.hold_to(&self.peer_fingerprint, ceiling).await;
     }
 
     /// Another Server for `channel`, paired with the Serving one as a Peer

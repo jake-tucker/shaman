@@ -119,6 +119,7 @@ mod divided_usage;
 mod grant;
 mod pair_back;
 mod pictures;
+mod posture_level;
 mod provider_inventory;
 mod reading;
 mod relay;
@@ -144,6 +145,7 @@ pub use grant::{
 pub use identity::*;
 pub use pair_back::*;
 pub use pictures::*;
+pub use posture_level::{PostureColumn, PostureLevel};
 pub use provider_inventory::*;
 pub use reading::*;
 pub use relay::*;
@@ -9312,6 +9314,15 @@ impl SessionError {
             identity_problem: None,
             required_capability: None,
             posture_ceiling: None,
+        }
+    }
+
+    /// What a Peer asking past the `ceiling` its work is held to is refused
+    /// with, `message` saying what it asked too much of.
+    pub fn posture_ceiling_exceeded(ceiling: PostureCeiling, message: impl Into<String>) -> Self {
+        Self {
+            posture_ceiling: Some(ceiling),
+            ..Self::new(SessionErrorCode::PeerPostureCeilingExceeded, message)
         }
     }
 

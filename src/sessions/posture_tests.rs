@@ -40,7 +40,7 @@ fn stale(workspace: &Path, parent: Option<SessionId>) -> PersistedSession {
 
 /// Persists `records` through one process's writer, then opens the store the
 /// way the next process does: every history deferred, metadata restored.
-async fn deferred_store(
+pub(super) async fn deferred_store(
     workspace: &Path,
     records: Vec<PersistedSession>,
 ) -> (StorageRepository, StorageWriter, SessionStore) {
@@ -484,7 +484,7 @@ fn a_brokered_subagents_posture_is_its_spawners_on_its_provider_and_the_tables_o
     let spawned = |spawner, provider: &str| {
         let provider = ProviderId::new(provider);
         let own = ApprovalPosture::for_provider(&provider, None, &settings);
-        super::posture::brokered_subagent_posture(spawner, &provider, own)
+        super::posture::brokered_subagent_posture(spawner, &provider, own, None)
     };
 
     assert_eq!(
@@ -556,6 +556,7 @@ fn an_acp_posture_naming_a_native_provider_is_not_inherited_verbatim() {
                 None,
                 &EffectiveSettings::default(),
             ),
+            None,
         ),
         Some(SessionApprovalPosture {
             value: ApprovalPosture::Claude {

@@ -277,6 +277,7 @@ impl SessionStore {
                 .clone(),
             &spawn.selection.provider,
             state.setting_posture(&spawn.selection.provider, &settings),
+            state.ceiling_over(caller),
         );
         let spawned = state.open_child_session(
             &self.storage,
@@ -1146,7 +1147,7 @@ impl SessionRecord {
     /// Whether this Session's own Agent is at work: its latest Turn has not
     /// Settled. A Subagent whose latest Turn has Settled is a settled one
     /// (CONTEXT.md: Subagent), whatever still works beneath it.
-    fn is_at_work_itself(&self) -> bool {
+    pub(super) fn is_at_work_itself(&self) -> bool {
         self.snapshot
             .turns
             .last()

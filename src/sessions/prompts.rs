@@ -22,6 +22,7 @@ use crate::storage::StorageSink;
 use super::{
     SESSION_UPDATE_CAPACITY, SessionRecord, SessionStore, SessionStoreState, StoreOutcome,
     compactions::{held_prompt_withdrawal, holding_turn},
+    posture::{PastCeiling, PeerBeginning},
     projection::{active_turn_id, owes_a_turn},
     sidekick_reports::SentPrompt,
 };
@@ -33,6 +34,8 @@ pub(crate) enum CreateSessionError {
     PromptConflict,
     /// The identity the Session was to have is another Session's.
     SessionConflict,
+    /// What it would begin as is past the asking Peer's ceiling.
+    PastCeiling(PastCeiling),
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -43,6 +46,8 @@ pub(crate) enum AdmitPromptError {
     /// a Prompt: its conversation is the Provider's to drive.
     SubagentSession,
     PromptConflict,
+    /// The Session runs past the asking Peer's ceiling.
+    PastCeiling(PastCeiling),
     /// The Prompt could not be recorded in the Session, for the reason given,
     /// so it was not admitted.
     Unrecorded(String),
@@ -61,6 +66,9 @@ pub(crate) enum PromptMutationError {
     /// an ACP Provider does not (ADR 0087), so a queued Prompt promoted while
     /// one works has nothing to be promoted into and stays queued.
     SteerUnsupported,
+    /// The Session runs past the asking Peer's ceiling, so the Prompt stays
+    /// queued.
+    PastCeiling(PastCeiling),
     /// The promotion could not be recorded in the Session, for the reason
     /// given, so the Prompt stays queued.
     Unrecorded(String),
@@ -350,7 +358,31 @@ impl SessionStore {
             None,
             None,
             false,
+            None,
         )
+    }
+
+    /// [`Self::admit_asked_by`], asked by no Peer.
+    #[cfg(test)]
+    pub(crate) fn admit(
+        &self,
+        session_id: SessionId,
+        request: AdmitPromptRequest,
+        described: Vec<AttachmentDescriptor>,
+        author: Option<Author>,
+    ) -> Result<StoreOutcome<PromptAdmission>, AdmitPromptError> {
+        self.admit_asked_by(None, session_id, request, described, author)
+    }
+
+    /// [`Self::promote_asked_by`], asked by no Peer.
+    #[cfg(test)]
+    pub(crate) fn promote(
+        &self,
+        session_id: SessionId,
+        prompt_id: PromptId,
+        steering: SteerSupport,
+    ) -> Result<Promotion, PromptMutationError> {
+        self.promote_asked_by(None, session_id, prompt_id, steering)
     }
 
     /// Finds the Session an already admitted creation request made. This is
@@ -467,7 +499,11 @@ impl SessionStore {
     /// binding the Prompt carries. A Session a Worktree preparation intended
     /// takes the identity it was intended under. `author` names who began it
     /// on the user's behalf, where the user did not: its first Prompt, and
-    /// the Message that Prompt becomes, name it as their author.
+    /// the Message that Prompt becomes, name it as their author. `peer` says
+    /// what a Peer beginning it is held to, where one is: see
+    /// [`super::SessionStoreState::opening_posture`].
+    // Each is something different its one caller holds apart.
+    #[allow(clippy::too_many_arguments)]
     pub(crate) fn create_in(
         &self,
         request: CreateSessionRequest,
@@ -476,6 +512,7 @@ impl SessionStore {
         intended_session: Option<SessionId>,
         author: Option<Author>,
         title_pending: bool,
+        peer: Option<PeerBeginning<'_>>,
     ) -> Result<StoreOutcome<SessionSnapshot>, CreateSessionError> {
         if request.prompt.text.trim().is_empty() {
             return Err(CreateSessionError::EmptyPrompt);
@@ -498,6 +535,7 @@ impl SessionStore {
             return Err(CreateSessionError::InvalidWorkspace);
         }
 
+        let peer = peer.map(|peer| (peer, self.settings.borrow().settings.clone()));
         let mut state = self
             .state
             .lock()
@@ -508,6 +546,14 @@ impl SessionStore {
             }
             return Err(CreateSessionError::PromptConflict);
         }
+        // Before anything is made for it. What its retry is matched by stays
+        // what was asked, whatever it is held to.
+        let opening_posture = match &peer {
+            Some((beginning, settings)) => state
+                .opening_posture(request.approval_posture.as_ref(), beginning, settings)
+                .map_err(CreateSessionError::PastCeiling)?,
+            None => request.approval_posture.clone(),
+        };
 
         // Discovery and Skill validation happen before admission. A path may
         // have been retargeted meanwhile; never pair another directory's
@@ -590,13 +636,11 @@ impl SessionStore {
                 workspace: location.workspace,
                 agent_selection: request.agent_selection.clone(),
                 agent_selection_availability: ModelAvailability::Available,
-                approval_posture: request.approval_posture.clone().map(|value| {
-                    SessionApprovalPosture {
-                        value,
-                        pinned: true,
-                        application: ApprovalPostureApplication::Applied,
-                        clamped: false,
-                    }
+                approval_posture: opening_posture.map(|value| SessionApprovalPosture {
+                    value,
+                    pinned: true,
+                    application: ApprovalPostureApplication::Applied,
+                    clamped: false,
                 }),
                 status: SessionStatus::Active,
                 working_since: Some(timestamp),
@@ -715,9 +759,12 @@ impl SessionStore {
     /// Admits a Prompt binding the Attachments `described` describes: what
     /// admission answered for each binding the Prompt carries. `author` names
     /// who sent it on the user's behalf, where the user did not; the Prompt and
-    /// the Message it becomes carry it.
-    pub(crate) fn admit(
+    /// the Message it becomes carry it. `peer` is the fingerprint of the Peer
+    /// asking, where one does, which is refused where the Session runs past
+    /// its ceiling (ADR-0107).
+    pub(crate) fn admit_asked_by(
         &self,
+        peer: Option<&str>,
         session_id: SessionId,
         request: AdmitPromptRequest,
         described: Vec<AttachmentDescriptor>,
@@ -726,6 +773,8 @@ impl SessionStore {
         if request.prompt.text.trim().is_empty() {
             return Err(AdmitPromptError::EmptyPrompt);
         }
+
+        let asking = self.asking(peer);
 
         let mut state = self
             .state
@@ -760,6 +809,9 @@ impl SessionStore {
             }
             Some(_) => {}
         }
+        state
+            .refuse_work_past_ceiling(session_id, asking.as_ref())
+            .map_err(AdmitPromptError::PastCeiling)?;
         let record = state
             .sessions
             .get_mut(&session_id)
@@ -1255,7 +1307,7 @@ impl SessionStore {
 
     /// How a promotion ("Steer now") of `prompt_id` would be judged were it
     /// carried out now, read without changing anything, so the checks an
-    /// admission makes of a steer can be made before [`Self::promote`] is.
+    /// admission makes of a steer can be made before [`Self::promote_asked_by`] is.
     pub(crate) fn promotion_candidate(
         &self,
         session_id: SessionId,
@@ -1296,19 +1348,23 @@ impl SessionStore {
     ///
     /// Judged afresh under the store's lock: what the checks read before it
     /// may have moved on, and the Provider actor repeats them as it steers.
-    pub(crate) fn promote(
+    /// `peer` is the fingerprint of the Peer asking, where one does, which is
+    /// refused as [`Self::admit_asked_by`] refuses it.
+    pub(crate) fn promote_asked_by(
         &self,
+        peer: Option<&str>,
         session_id: SessionId,
         prompt_id: PromptId,
         steering: SteerSupport,
     ) -> Result<Promotion, PromptMutationError> {
+        let asking = self.asking(peer);
         let mut state = self
             .state
             .lock()
             .expect("Session store lock is not poisoned");
         let record = state
             .sessions
-            .get_mut(&session_id)
+            .get(&session_id)
             .ok_or(PromptMutationError::SessionNotFound)?;
         let mut prompt = match promotable(&record.snapshot, prompt_id, steering)? {
             Promotable::Steering(prompt) => {
@@ -1319,6 +1375,13 @@ impl SessionStore {
             }
             Promotable::Queued(prompt) => prompt.clone(),
         };
+        state
+            .refuse_work_past_ceiling(session_id, asking.as_ref())
+            .map_err(PromptMutationError::PastCeiling)?;
+        let record = state
+            .sessions
+            .get_mut(&session_id)
+            .expect("Session existence was checked while holding the store lock");
         // Under a working Turn that takes a steer the Prompt is bound to it,
         // whatever it was owed before: one queued while no Turn ran was owed
         // a Turn of its own as it was admitted, and stops being owed one as
@@ -1842,7 +1905,7 @@ mod promotion_tests {
         let workspace = crate::paths::canonical(directory.path()).unwrap();
         let (writer, store, session_id, first) = begun(&workspace, "A begins").await;
         worked(&store, session_id, first);
-        store.begin_requested_compaction(session_id).unwrap();
+        store.begin_requested_compaction(session_id, None).unwrap();
         let queued = queue(&store, session_id, "B queued behind the Compaction");
         assert_eq!(
             stamp(&store, session_id, queued),

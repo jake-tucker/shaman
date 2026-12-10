@@ -2303,11 +2303,14 @@ impl ProviderOrchestrator {
     /// it is idle, which the store judges and acts on at once by opening the
     /// Turn the request begins (ADR 0041). From there the request is taken,
     /// and anything that keeps it from its Provider is recorded on that Turn,
-    /// as it would be on a Prompt's.
+    /// as it would be on a Prompt's. `peer` is the fingerprint of the Peer the
+    /// user asks through, where they do, which compacts no Session running
+    /// past its Posture Ceiling (ADR-0107).
     pub(crate) fn compact_session(
         &self,
         session_id: SessionId,
         request: crate::protocol::CompactSessionRequest,
+        peer: Option<&str>,
     ) -> Result<(), CompactSessionError> {
         let snapshot = self
             .sessions
@@ -2328,7 +2331,7 @@ impl ProviderOrchestrator {
         if let Some(refusal) = capability.refusal(instructions.is_some()) {
             return Err(refusal.into());
         }
-        let turn_id = self.sessions.begin_requested_compaction(session_id)?;
+        let turn_id = self.sessions.begin_requested_compaction(session_id, peer)?;
         let Some(commands) = self.actor_commands_or_fail_compaction(session_id, turn_id) else {
             return Ok(());
         };
@@ -4411,9 +4414,8 @@ async fn run_provider_session(
                 .expect("Provider connection exists before Prompt delivery")
                 .session
                 .clone();
-            let posture = sessions.snapshot(session_id).and_then(|snapshot| {
-                effective_approval_posture(&sessions, &snapshot, &settings.borrow(), &provider_id)
-            });
+            let posture =
+                effective_approval_posture(&sessions, session_id, &settings, &provider_id);
             let posture_update = posture.as_ref().and_then(|posture| {
                 sessions
                     .current_approval_posture_update(session_id)
@@ -5587,7 +5589,7 @@ impl ProviderConnector<'_> {
         let execution_directory = snapshot.session.execution_directory.path.clone();
         let session_id = *session_id;
         let session_posture =
-            effective_approval_posture(sessions, snapshot, &settings.borrow(), provider_id);
+            effective_approval_posture(sessions, session_id, settings, provider_id);
         // Every start — the first and each relaunch — is handed a token of
         // its own, retired when this grant is dropped: with the connection it
         // opens, or here if the start fails. What the Session's Agent is to
@@ -5763,12 +5765,7 @@ async fn begin_requested_compaction(
             .map(|agent| agent.selection.clone())
             .or_else(|| snapshot.session.agent_selection.clone())
             .unwrap_or_else(|| connected.identity.selection.clone()),
-        approval_posture: effective_approval_posture(
-            sessions,
-            &snapshot,
-            &settings.borrow(),
-            provider_id,
-        ),
+        approval_posture: effective_approval_posture(sessions, session_id, settings, provider_id),
         instructions: instructions.clone(),
     };
     let provider_session = connected.session.clone();
@@ -5890,7 +5887,7 @@ async fn begin_delegated_turn(
         agent: connected.identity.agent.clone(),
         selection,
     };
-    let posture = effective_approval_posture(sessions, &snapshot, &settings.borrow(), provider_id);
+    let posture = effective_approval_posture(sessions, session_id, settings, provider_id);
     let posture_update = posture.as_ref().and_then(|posture| {
         sessions
             .current_approval_posture_update(session_id)
@@ -6081,7 +6078,7 @@ async fn wake_idle_agent(
             return AgentWake::Waiting;
         }
     };
-    let posture = effective_approval_posture(sessions, &snapshot, &settings.borrow(), provider_id);
+    let posture = effective_approval_posture(sessions, session_id, settings, provider_id);
     let posture_update = posture.as_ref().and_then(|posture| {
         sessions
             .current_approval_posture_update(session_id)
@@ -6725,30 +6722,21 @@ fn provider_turn_start(
     )
 }
 
-/// The posture a Provider start or Turn carries for the Session `snapshot`
-/// reads. A top-level Session acts under its pin, or else under the live
-/// reading of its Provider's Setting. A Subagent's Session never reads the
-/// Settings itself: what it holds is its spawner's posture, inherited or
-/// derived through ADR 0036's table and pinned or not, so that is what it acts
-/// under.
-///
-/// A Provider's Setting is read as the kind the Server hosts it as now, so a
-/// Provider hosted as Native under an ID an ACP Provider could take acts
-/// under none.
+/// The posture a Provider start or Turn of `session_id` carries, as the store
+/// says it runs under now ([`SessionStore::posture_to_run_under`]). A
+/// top-level Session acts under its pin, or else under the live reading of its
+/// Provider's Setting. A Subagent's Session never reads the Settings itself:
+/// what it holds is its spawner's posture, inherited or derived through
+/// ADR 0036's table and pinned or not, so that is what it acts under.
 fn effective_approval_posture(
     sessions: &SessionStore,
-    snapshot: &crate::protocol::SessionSnapshot,
-    settings: &SettingsSnapshot,
+    session_id: SessionId,
+    settings: &watch::Receiver<SettingsSnapshot>,
     provider: &crate::protocol::ProviderId,
 ) -> Option<crate::protocol::ApprovalPosture> {
-    snapshot
-        .session
-        .approval_posture
-        .as_ref()
-        .filter(|posture| posture.pinned || snapshot.session.is_subagent())
-        .map(|posture| posture.value.clone())
-        .filter(|posture| posture.governs(provider))
-        .or_else(|| sessions.setting_posture(provider, &settings.settings))
+    // Cloned out first, in the lock order `SessionStore` states.
+    let settings = settings.borrow().settings.clone();
+    sessions.posture_to_run_under(session_id, provider, &settings)
 }
 
 fn record_posture_application(

@@ -7,7 +7,7 @@ use crate::{
     protocol::{
         AgentSelection, AgentSelectionMaterializationError, ApprovalPosture, ModelAvailability,
         ModelCatalog, ModelDescriptor, ModelId, ModelOptionDescriptor, ModelOptionKind,
-        ModelOptionRole, ModelOptionSelection, ProviderCatalogStatus, ProviderId,
+        ModelOptionRole, ModelOptionSelection, ProviderCatalogStatus, ProviderId, ProviderKind,
         ProviderModelCatalog, ProviderSource, ProviderUnavailability, SessionTimestamp,
         SettingsSnapshot,
     },
@@ -592,6 +592,33 @@ impl ModelCatalogService {
             .options
             .extend(tier.filter(|tier| !routes_anyway(&model, tier)));
         Ok(normalized)
+    }
+
+    /// `selection` naming no Mode, an ACP Provider's option some of whose
+    /// values relax what it asks permission for (ADR-0093). Where the catalog
+    /// does not list the Model of an ACP Provider's, none of its options can
+    /// be told from one, so it names none at all.
+    pub(crate) fn without_mode(&self, mut selection: AgentSelection) -> AgentSelection {
+        let listed = self
+            .cached_models(&selection.provider)
+            .and_then(|models| models.into_iter().find(|model| model.id == selection.model));
+        match listed {
+            Some(model) => selection.options.retain(|selected| {
+                !model.options.iter().any(|offered| {
+                    offered.id == selected.id && offered.role == ModelOptionRole::Mode
+                })
+            }),
+            None if self.is_acp(&selection.provider) => selection.options.clear(),
+            None => {}
+        }
+        selection
+    }
+
+    fn is_acp(&self, provider: &ProviderId) -> bool {
+        self.reconcile_and_begin_discovery()
+            .iter()
+            .find(|catalog| &catalog.provider == provider)
+            .is_some_and(|catalog| catalog.runtime.kind() == ProviderKind::Acp)
     }
 
     /// `selection` in the form the user's own choice of it takes: with no

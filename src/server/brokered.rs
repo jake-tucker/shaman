@@ -5,7 +5,8 @@
 //! answered on them, as the Serving listener names and proves that Peer on
 //! everything it carries here; a local Client, or another Peer, is refused.
 //! What this Server holds for a Peer whose Pairing ends is let go of in
-//! `cleanup`.
+//! `cleanup`, and what runs past a Posture Ceiling lowered meanwhile is
+//! brought down to it in `ceilings`.
 //!
 //! A Peer chooses the ids its requests name — the Subagent's Session, the
 //! Sessions above it on the Peer, the Delegation — so none may name a Session
@@ -17,9 +18,11 @@
 //! name the Peer gave it. A spawn retried after a restart finds its Subagent
 //! standing, and is answered with it.
 
+mod ceilings;
 mod cleanup;
 mod events;
 
+pub(super) use ceilings::hold_to_lowered_ceilings;
 pub(super) use cleanup::forget_gone_peers;
 pub(super) use events::brokered_subagent_events;
 
@@ -30,6 +33,7 @@ use axum::{
     response::{IntoResponse, Response},
 };
 
+use ceilings::adopt_spawners_posture;
 use cleanup::forget_if_disallowed;
 
 use super::{
@@ -73,6 +77,15 @@ pub(super) fn asking_peer(
                  server's request is named so, by the server it reaches this one through.",
             )
         })
+}
+
+/// The fingerprint of the Peer asking, as [`asking_peer`] tells it.
+#[allow(clippy::result_large_err)]
+pub(super) fn asking_fingerprint(
+    state: &AppState,
+    headers: &HeaderMap,
+) -> Result<Option<String>, Response> {
+    Ok(asking_peer(state, headers)?.map(|peer| peer.fingerprint))
 }
 
 /// The Peer whose Agents a request is made for, where it is one that may have
@@ -269,7 +282,10 @@ pub(super) async fn spawn_brokered_subagent(
                     origin_max_depth: spawn.origin_max_depth,
                     origin_max_concurrent: spawn.origin_max_concurrent,
                 },
-                selection: spawn.selection,
+                // Only the user chooses a Mode, and no Agent spawns under one
+                // (ADR-0093): the Peer's own Server leaves none in, and none
+                // is taken from one that did.
+                selection: state.model_catalog.without_mode(spawn.selection),
                 name: spawn.name,
                 description: spawn.description,
                 location,
@@ -474,12 +490,7 @@ pub(super) async fn send_brokered_delegation(
         .note_peer_concurrency(session_id, sent.origin_max_concurrent);
     // The posture its spawner holds now reaches it before anything it is
     // sent does, so a resume begins under it.
-    if let Some(updates) = state
-        .sessions
-        .adopt_remote_parent_posture(session_id, sent.spawner_posture.clone())
-    {
-        super::apply_live_posture_updates(&state.providers, updates).await;
-    }
+    adopt_spawners_posture(&state, session_id, sent.spawner_posture.clone()).await;
     let delivered = state
         .providers
         .send_to_brokered_subagent(
@@ -568,14 +579,9 @@ pub(super) async fn update_remote_parent_posture(
     if let Err(response) = posture_known(update.spawner_posture.as_ref()) {
         return response;
     }
-    match state
-        .sessions
-        .adopt_remote_parent_posture(session_id, update.spawner_posture)
-    {
-        Some(updates) => {
-            super::apply_live_posture_updates(&state.providers, updates).await;
-            StatusCode::NO_CONTENT.into_response()
-        }
-        None => StatusCode::INTERNAL_SERVER_ERROR.into_response(),
+    if adopt_spawners_posture(&state, session_id, update.spawner_posture).await {
+        StatusCode::NO_CONTENT.into_response()
+    } else {
+        StatusCode::INTERNAL_SERVER_ERROR.into_response()
     }
 }

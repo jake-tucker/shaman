@@ -147,7 +147,7 @@ impl SessionOperations {
                 owes: Some(Owes::Prompt(prompt_id)),
             },
             async |request| match self
-                .admit_prompt(session_id, request, Some(author.clone()))
+                .admit_prompt(session_id, request, Some(author.clone()), None)
                 .await?
             {
                 StoreOutcome::Created(admitted) | StoreOutcome::Existing(admitted) => {

@@ -13,6 +13,7 @@ use crate::protocol::{
 
 use super::{
     SessionRecord, SessionStore,
+    posture::{PastCeiling, PeerSelection},
     prompts::{PromptOrigin, PromptOwner},
     settlement::{OpenInterventions, TrailingCommandOutput, settle_in_flight_changes},
 };
@@ -22,6 +23,9 @@ pub(crate) enum AgentSelectionMutationError {
     SessionNotFound,
     OperationConflict,
     ProviderConflict,
+    /// The Selection, or the Prompt it would have run again, is past the
+    /// asking Peer's ceiling.
+    PastCeiling(PastCeiling),
     /// The selection could not be recorded in the Session, for the reason
     /// given, so it was not applied.
     Unrecorded(String),
@@ -149,11 +153,18 @@ impl SessionStore {
         Ok(Some(update))
     }
 
+    /// Has `session_id` run under the Selection `request` names, answering
+    /// the Prompt its Provider refused the last one for, where one still
+    /// waits to be run again. `peer` is what a Peer asking is held to, where
+    /// one does: it is refused a Mode past its ceiling, and running a waiting
+    /// Prompt again as it would be sending that Prompt (ADR-0107).
     pub(crate) fn apply_agent_selection_command(
         &self,
         session_id: SessionId,
         request: UpdateAgentSelectionRequest,
+        peer: Option<PeerSelection<'_>>,
     ) -> Result<AgentSelectionMutation, AgentSelectionMutationError> {
+        let asking = self.asking(peer.map(|asked| asked.peer));
         let mut state = self
             .state
             .lock()
@@ -180,6 +191,15 @@ impl SessionStore {
             .is_some_and(|current| current.provider != request.selection.provider)
         {
             return Err(AgentSelectionMutationError::ProviderConflict);
+        }
+        if let Some(asked) = peer {
+            state
+                .refuse_mode_past_ceiling(asked)
+                .and_then(|()| match record.pending_selection_retry_prompt() {
+                    Some(_) => state.refuse_work_past_ceiling(session_id, asking.as_ref()),
+                    None => Ok(()),
+                })
+                .map_err(AgentSelectionMutationError::PastCeiling)?;
         }
         let selection_changed =
             record.snapshot.session.agent_selection.as_ref() != Some(&request.selection);

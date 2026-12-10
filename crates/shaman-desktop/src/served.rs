@@ -273,12 +273,13 @@ impl TestServer {
         serving: &TestServer,
         serving_address: std::net::SocketAddr,
     ) {
-        use shaman::protocol::{IssueInviteRequest, RedeemInviteRequest, Way};
+        use shaman::protocol::{IssueInviteRequest, PeerGrantPreset, RedeemInviteRequest, Way};
         let invite = serving
             .user
-            .issue_invite(IssueInviteRequest::offering(vec![Way::Direct(
-                serving_address,
-            )]))
+            .issue_invite(
+                IssueInviteRequest::offering(vec![Way::Direct(serving_address)])
+                    .granting(PeerGrantPreset::Full.grant()),
+            )
             .await
             .expect("issue Invite from serving Server");
         self.user

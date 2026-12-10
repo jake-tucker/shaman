@@ -348,6 +348,18 @@ impl UpdatePeerRequest {
             ..Self::default()
         }
     }
+
+    /// Has the Peer's work run on its own up to `posture_ceiling`, the Peer
+    /// holding what it held.
+    pub fn reaching(posture_ceiling: PostureCeiling) -> Self {
+        Self {
+            grant: StatedGrant {
+                capabilities: None,
+                posture_ceiling: Some(posture_ceiling),
+            },
+            ..Self::default()
+        }
+    }
 }
 
 /// What a Server refused this side for what it may not do there.

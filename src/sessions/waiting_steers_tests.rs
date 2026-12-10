@@ -1263,7 +1263,7 @@ impl Walk<'_> {
             }
             18 => {
                 // A Compaction asked for, refused unless the Session is idle.
-                let _ = self.store.begin_requested_compaction(session_id);
+                let _ = self.store.begin_requested_compaction(session_id, None);
             }
             19 => {
                 // A Move applying binds a waiting Prompt's Skills anew, and

@@ -836,8 +836,14 @@ async fn a_peer_says_nothing_of_another_peers_offer_and_hears_nothing_of_one() {
         serde_json::from_slice::<serde_json::Value>(&told).unwrap(),
         serde_json::json!({
             "relays": [],
-            "capabilities": ["sessions:read", "sessions:operate", "filesystem:read", "usage:read"],
-            "posture_ceiling": "routine",
+            "capabilities": [
+                "sessions:read",
+                "sessions:operate",
+                "filesystem:read",
+                "usage:read",
+                "agents:remote",
+            ],
+            "posture_ceiling": "unrestricted",
         }),
         "told nothing of the laptop's"
     );

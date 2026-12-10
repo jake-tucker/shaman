@@ -63,9 +63,10 @@ use crate::runtime::{protect_current_user_file, publish_runtime_file};
 use crate::serving::{ForgedAuthor, ServingController};
 use crate::sessions::{
     AgentSelectionMutationError, ApprovalPostureMutationError, CompactSessionError,
-    DeleteSessionError, Derivation, InsightsRefusal, PromptMutationError, ProposalRefusal,
-    SessionCatalogFeed, SessionFeed, SessionStore, SetIconError, SetTitleError,
-    SetWorkspaceDescriptionError, SetWorkspaceIconError, StoreOutcome, UsageMetricsRefusal,
+    DeleteSessionError, Derivation, InsightsRefusal, PastCeiling, PeerSelection,
+    PromptMutationError, ProposalRefusal, SessionCatalogFeed, SessionFeed, SessionStore,
+    SetIconError, SetTitleError, SetWorkspaceDescriptionError, SetWorkspaceIconError, StoreOutcome,
+    UsageMetricsRefusal,
 };
 use crate::settings::{ConfigDocuments, SettingsMutationError};
 use crate::skill_catalog::{SkillCatalogError, SkillCatalogService};
@@ -2257,6 +2258,7 @@ async fn start(
     )
     .with_settings(settings.subscribe())
     .with_provider_kinds(Arc::new(registry.clone()))
+    .with_peer_ceilings(Arc::new(serving.posture_ceilings()))
     .with_sidekicks(sidekick_workspace.clone());
     // Every file read for a picture, a Message's or a Tool Call's, is read
     // on the same few threads.
@@ -2688,6 +2690,10 @@ async fn start(
     tokio::spawn(brokered::forget_gone_peers(
         state.clone(),
         state.serving.gone_peers(),
+    ));
+    tokio::spawn(brokered::hold_to_lowered_ceilings(
+        state.clone(),
+        state.serving.lowered_ceilings(),
     ));
     // When each Peer was last seen is stored every so often until the stop
     // begins, and once more as Serving ends.
@@ -4384,6 +4390,10 @@ async fn confirm_landing_agent_selection(
     State(state): State<AppState>,
     request: Request,
 ) -> Response {
+    let peer = match brokered::asking_fingerprint(&state, request.headers()) {
+        Ok(peer) => peer,
+        Err(response) => return response,
+    };
     let selection = match decode_session_command::<AgentSelection>(
         &state,
         request,
@@ -4402,6 +4412,16 @@ async fn confirm_landing_agent_selection(
         Ok(selection) => selection,
         Err(response) => return *response,
     };
+    // The user here begins their next Session under it, so a Peer leaves no
+    // Mode there that it could not have chosen itself (ADR-0107).
+    if let Some(peer) = &peer
+        && let Err(past) = state.sessions.refuse_mode_past_ceiling(PeerSelection {
+            peer,
+            names_mode: state.operations.names_mode(&selection),
+        })
+    {
+        return past_ceiling_response(past);
+    }
     state.landing_agent_selection.confirm(selection.clone());
     Json(selection).into_response()
 }
@@ -4586,6 +4606,10 @@ async fn create_session(State(state): State<AppState>, request: Request) -> Resp
     if let Some(refused) = users_act_refused(&state, request.headers()) {
         return refused;
     }
+    let peer = match brokered::asking_fingerprint(&state, request.headers()) {
+        Ok(peer) => peer,
+        Err(response) => return response,
+    };
     let request =
         match decode_posture_command::<CreateSessionRequest>(&state, request, "Session creation")
             .await
@@ -4593,7 +4617,11 @@ async fn create_session(State(state): State<AppState>, request: Request) -> Resp
             Ok(request) => request,
             Err(response) => return response,
         };
-    match state.operations.begin_session(request).await {
+    match state
+        .operations
+        .begin_session(request, peer.as_deref())
+        .await
+    {
         Ok(StoreOutcome::Created(snapshot)) => {
             (StatusCode::CREATED, Json(snapshot)).into_response()
         }
@@ -4607,6 +4635,10 @@ async fn update_approval_posture(
     AxumPath(session_id): AxumPath<SessionId>,
     request: Request,
 ) -> Response {
+    let peer = match brokered::asking_fingerprint(&state, request.headers()) {
+        Ok(peer) => peer,
+        Err(response) => return response,
+    };
     let request = match decode_posture_command::<UpdateApprovalPostureRequest>(
         &state,
         request,
@@ -4625,10 +4657,12 @@ async fn update_approval_posture(
         return too_old_for_this();
     }
     let settings = state.settings.borrow().settings.clone();
-    match state
-        .sessions
-        .apply_approval_posture_command(session_id, request, &settings)
-    {
+    match state.sessions.apply_approval_posture_command(
+        session_id,
+        request,
+        &settings,
+        peer.as_deref(),
+    ) {
         Ok(mutation) => {
             // The brokered Subagents beneath the Session hold what was just
             // derived from this posture, each owed it on an actor of its own;
@@ -4680,6 +4714,7 @@ async fn update_approval_posture(
             SessionErrorCode::InvalidCommand,
             "Subagent Approval Posture is inherited from its parent Session",
         ),
+        Err(ApprovalPostureMutationError::PastCeiling(past)) => past_ceiling_response(past),
         Err(ApprovalPostureMutationError::Storage) => {
             StatusCode::INTERNAL_SERVER_ERROR.into_response()
         }
@@ -4704,6 +4739,10 @@ async fn update_agent_selection(
     AxumPath(session_id): AxumPath<SessionId>,
     request: Request,
 ) -> Response {
+    let peer = match brokered::asking_fingerprint(&state, request.headers()) {
+        Ok(peer) => peer,
+        Err(response) => return response,
+    };
     let mut request = match decode_session_command::<UpdateAgentSelectionRequest>(
         &state,
         request,
@@ -4722,9 +4761,13 @@ async fn update_agent_selection(
         Ok(selection) => selection,
         Err(response) => return *response,
     };
+    let asked = peer.as_deref().map(|peer| PeerSelection {
+        peer,
+        names_mode: state.operations.names_mode(&request.selection),
+    });
     match state
         .sessions
-        .apply_agent_selection_command(session_id, request)
+        .apply_agent_selection_command(session_id, request, asked)
     {
         Ok(mutation) => {
             // Cloned out first, in the lock order `SessionStore` states.
@@ -4758,6 +4801,7 @@ async fn update_agent_selection(
         Err(AgentSelectionMutationError::ProviderConflict) => {
             agent_selection_provider_conflict_response()
         }
+        Err(AgentSelectionMutationError::PastCeiling(past)) => past_ceiling_response(past),
         Err(AgentSelectionMutationError::Unrecorded(error)) => {
             tracing::warn!(%session_id, "an Agent Selection was not applied, unrecorded: {error}");
             StatusCode::INTERNAL_SERVER_ERROR.into_response()
@@ -4822,6 +4866,10 @@ async fn admit_prompt(
         Ok(author) => author,
         Err(response) => return response,
     };
+    let peer = match brokered::asking_fingerprint(&state, request.headers()) {
+        Ok(peer) => peer,
+        Err(response) => return response,
+    };
     let request =
         match decode_session_command::<AdmitPromptRequest>(&state, request, "Prompt admission")
             .await
@@ -4834,7 +4882,7 @@ async fn admit_prompt(
     }
     match state
         .operations
-        .admit_prompt(session_id, request, author)
+        .admit_prompt(session_id, request, author, peer.as_deref())
         .await
     {
         // How the Session took it rides beside the Prompt, for a Peer whose
@@ -4902,9 +4950,15 @@ fn prompt_refusal_response(refusal: PromptRefusal) -> Response {
             StatusCode::CONFLICT,
             SessionErrorCode::SidekickWorkspaceSession,
         ),
+        PromptRefusal::PastCeiling(past) => return past_ceiling_response(past),
         PromptRefusal::Storage => return StatusCode::INTERNAL_SERVER_ERROR.into_response(),
     };
     session_error_response(status, code, message)
+}
+
+/// What a Peer is answered with that asked past its Posture Ceiling.
+fn past_ceiling_response(past: PastCeiling) -> Response {
+    error_response(StatusCode::FORBIDDEN, past.error())
 }
 
 fn skill_catalog_error_response(error: SkillCatalogError) -> Response {
@@ -4934,12 +4988,17 @@ async fn promote_prompt(
     AxumPath((session_id, prompt_id)): AxumPath<(SessionId, crate::protocol::PromptId)>,
     headers: HeaderMap,
 ) -> Response {
-    if !is_authenticated(&headers, &state.descriptor.token) {
-        return StatusCode::UNAUTHORIZED.into_response();
-    }
+    let peer = match brokered::asking_fingerprint(&state, &headers) {
+        Ok(peer) => peer,
+        Err(response) => return response,
+    };
     // Carried out as the admission of a steer, so a promotion that fails a
     // check an admission makes is answered as that admission would be.
-    match state.operations.promote_prompt(session_id, prompt_id).await {
+    match state
+        .operations
+        .promote_prompt(session_id, prompt_id, peer.as_deref())
+        .await
+    {
         Ok(prompt) => Json(prompt).into_response(),
         Err(PromotionRefusal::Mutation(error)) => prompt_mutation_response(Err(error)),
         Err(PromotionRefusal::Admission(refusal)) => prompt_refusal_response(refusal),
@@ -4992,6 +5051,7 @@ fn prompt_mutation_response(
             SessionErrorCode::InvalidCommand,
             STEER_UNSUPPORTED_MESSAGE,
         ),
+        Err(PromptMutationError::PastCeiling(past)) => past_ceiling_response(past),
         Err(PromptMutationError::Unrecorded(_)) => {
             StatusCode::INTERNAL_SERVER_ERROR.into_response()
         }
@@ -5141,6 +5201,10 @@ async fn compact_session(
     AxumPath(session_id): AxumPath<SessionId>,
     request: Request,
 ) -> Response {
+    let peer = match brokered::asking_fingerprint(&state, request.headers()) {
+        Ok(peer) => peer,
+        Err(response) => return response,
+    };
     let request = match decode_session_command::<CompactSessionRequest>(
         &state,
         request,
@@ -5151,7 +5215,10 @@ async fn compact_session(
         Ok(request) => request,
         Err(response) => return response,
     };
-    match state.providers.compact_session(session_id, request) {
+    match state
+        .providers
+        .compact_session(session_id, request, peer.as_deref())
+    {
         Ok(()) => StatusCode::NO_CONTENT.into_response(),
         Err(CompactSessionError::SessionNotFound) => session_error_response(
             StatusCode::NOT_FOUND,
@@ -5183,6 +5250,7 @@ async fn compact_session(
             SessionErrorCode::WorkingSession,
             "Session is Working; compact it once it is idle",
         ),
+        Err(CompactSessionError::PastCeiling(past)) => past_ceiling_response(past),
     }
 }
 
@@ -7589,6 +7657,217 @@ mod tests {
             .expect("read what was spawned");
         assert_eq!(left.status(), StatusCode::NOT_FOUND, "nothing is left");
 
+        server.shutdown().await.expect("shut down the server");
+    }
+
+    /// A request the Serving listener let through, stamped with what its Peer
+    /// held then, and reaching the Sessions once the Peer's ceiling is lower,
+    /// is judged by the lower one: what was stamped says who asks, and not
+    /// how far it may go (ADR-0107).
+    #[tokio::test]
+    async fn a_request_let_through_before_its_peers_ceiling_was_lowered_is_held_to_the_lower_one() {
+        use crate::{
+            pairing::ForwardedPeer,
+            protocol::{
+                AgentSelection, ApprovalPosture, ClaudePermissionMode, ModelId, PeerGrantPreset,
+                PostureCeiling, ProviderId, SessionSnapshot, UpdatePeerRequest,
+            },
+            provider::{
+                ErrandFuture, ProviderErrand, ProviderFuture, ProviderModelDiscovery,
+                ProviderRuntime, ProviderSessionConnection, ProviderSessionRequest,
+            },
+        };
+        use ClaudePermissionMode::{BypassPermissions, DontAsk};
+
+        /// Claude, as far as its postures go, whose Sessions never come up.
+        struct ClaudeNeverStarting;
+
+        impl ProviderRuntime for ClaudeNeverStarting {
+            fn provider_id(&self) -> ProviderId {
+                ProviderId::new("claude")
+            }
+
+            fn display_name(&self) -> &str {
+                "Claude"
+            }
+
+            fn is_enabled(&self, _settings: &crate::protocol::EffectiveSettings) -> bool {
+                true
+            }
+
+            fn list_models(&self) -> ProviderFuture<'_, ProviderModelDiscovery> {
+                Box::pin(async { Ok(ProviderModelDiscovery::new(Vec::new())) })
+            }
+
+            fn start_session(
+                &self,
+                _request: ProviderSessionRequest,
+            ) -> ProviderFuture<'_, ProviderSessionConnection> {
+                Box::pin(std::future::pending())
+            }
+
+            fn run_errand(&self, _errand: ProviderErrand) -> ErrandFuture<'_> {
+                Box::pin(std::future::pending())
+            }
+
+            fn errand_selection(&self) -> Option<AgentSelection> {
+                None
+            }
+
+            fn shutdown(&self) -> ProviderFuture<'_, ()> {
+                Box::pin(async { Ok(()) })
+            }
+        }
+
+        let state_dir = tempfile::tempdir().expect("create state directory");
+        let data_dir = tempfile::tempdir().expect("create data directory");
+        let workspace = tempfile::tempdir().expect("create a Workspace");
+        let peer = ForwardedPeer {
+            fingerprint: "ab".repeat(32),
+            name: "laptop".to_owned(),
+            grant: PeerGrantPreset::Full.grant(),
+        };
+        let config = ServerConfig::new(state_dir.path(), "late-ceiling")
+            .expect("configure server")
+            .with_data_dir(data_dir.path());
+        std::fs::create_dir_all(config.data_dir()).expect("create the Server's data directory");
+        std::fs::write(
+            config.data_dir().join("peers.json"),
+            serde_json::json!([{
+                "id": peer.fingerprint,
+                "public_key": [1, 2, 3],
+                "name": peer.name,
+                "capabilities": peer.grant.capabilities(),
+                "posture_ceiling": "unrestricted",
+            }])
+            .to_string(),
+        )
+        .expect("write the Peers");
+        let server = start(
+            config,
+            ProviderRegistry::new(vec![Arc::new(ClaudeNeverStarting)]),
+            ServerTimings {
+                shutdown_grace: Duration::from_millis(5),
+                ..ServerTimings::default()
+            },
+            Arc::new(crate::source_control::GitSourceControl::default()),
+            None,
+        )
+        .await
+        .expect("start the server");
+        let descriptor = server.descriptor().clone();
+        let http = crate::runtime::loopback_http_client();
+        let mut vouched = HeaderMap::new();
+        server.serving.vouch_for(&peer, &mut vouched);
+        let ask = |path: String, body: serde_json::Value| {
+            http.post(format!("{}{path}", descriptor.base_url))
+                .bearer_auth(&descriptor.token)
+                .headers(vouched.clone())
+                .json(&body)
+                .send()
+        };
+        let bypass = ApprovalPosture::Claude {
+            permission_mode: BypassPermissions,
+        };
+        let selection = AgentSelection {
+            provider: ProviderId::new("claude"),
+            model: ModelId::new("any"),
+            options: Vec::new(),
+        };
+        let prompt = || {
+            serde_json::json!({
+                "id": crate::protocol::PromptId::new(),
+                "text": "Look around.",
+                "skill_invocations": [],
+                "attachments": [],
+            })
+        };
+        let begin = || {
+            serde_json::json!({
+                "agent_selection": selection,
+                "execution_directory": { "path": workspace.path() },
+                "prompt": prompt(),
+                "approval_posture": bypass,
+            })
+        };
+
+        let begun = ask("/v1/sessions".to_owned(), begin())
+            .await
+            .expect("ask as the Serving listener carries it");
+        assert_eq!(begun.status(), StatusCode::CREATED);
+        let begun: SessionSnapshot = begun.json().await.expect("decode the Session");
+
+        let edited = http
+            .patch(format!(
+                "{}/v1/pairing/peers/{}",
+                descriptor.base_url, peer.fingerprint
+            ))
+            .bearer_auth(&descriptor.token)
+            .json(&UpdatePeerRequest::reaching(PostureCeiling::Contained))
+            .send()
+            .await
+            .expect("edit the Grant");
+        assert_eq!(edited.status(), StatusCode::OK);
+
+        let session = format!("/v1/sessions/{}", begun.session.id);
+        for (path, body) in [
+            ("/v1/sessions".to_owned(), begin()),
+            (
+                format!("{session}/prompts"),
+                serde_json::json!({ "prompt": prompt(), "delivery": "queue" }),
+            ),
+            (
+                format!("{session}/approval-posture"),
+                serde_json::json!({ "posture": bypass }),
+            ),
+        ] {
+            let refused = ask(path.clone(), body).await.expect("ask as before");
+            assert_eq!(refused.status(), StatusCode::FORBIDDEN, "{path}");
+            let refused: SessionError = refused.json().await.expect("decode the refusal");
+            assert_eq!(refused.code, SessionErrorCode::PeerPostureCeilingExceeded);
+            assert_eq!(refused.posture_ceiling, Some(PostureCeiling::Contained));
+        }
+
+        let (subagent, parent) = (SessionId::new(), SessionId::new());
+        let spawned = ask(
+            "/v1/brokered-subagents".to_owned(),
+            serde_json::json!({
+                "session_id": subagent,
+                "parent_session_id": parent,
+                "root_session_id": parent,
+                "ancestor_depth": 1,
+                "origin_max_depth": 4,
+                "origin_max_concurrent": 4,
+                "selection": selection,
+                "name": "Researcher",
+                "description": "Map the seams",
+                "delegation": "Map the seams of the storage layer.",
+                "directory": workspace.path(),
+                "spawner_posture": { "value": bypass, "pinned": false },
+            }),
+        )
+        .await
+        .expect("ask as before");
+        assert_eq!(spawned.status(), StatusCode::OK);
+        let held = http
+            .get(format!("{}/v1/sessions/{subagent}", descriptor.base_url))
+            .bearer_auth(&descriptor.token)
+            .send()
+            .await
+            .expect("read the Subagent")
+            .json::<SessionSnapshot>()
+            .await
+            .expect("decode the Subagent")
+            .session
+            .approval_posture
+            .expect("it holds a posture");
+        assert_eq!(
+            held.value,
+            ApprovalPosture::Claude {
+                permission_mode: DontAsk
+            }
+        );
+        assert!(held.clamped);
         server.shutdown().await.expect("shut down the server");
     }
 

@@ -197,8 +197,14 @@ async fn a_stored_plain_relay_elsewhere_is_kept_undialled_and_offered_to_nobody_
         serde_json::from_slice::<serde_json::Value>(&told).unwrap(),
         json!({
             "relays": [relay.address()],
-            "capabilities": ["sessions:read", "sessions:operate", "filesystem:read", "usage:read"],
-            "posture_ceiling": "routine",
+            "capabilities": [
+                "sessions:read",
+                "sessions:operate",
+                "filesystem:read",
+                "usage:read",
+                "agents:remote",
+            ],
+            "posture_ceiling": "unrestricted",
         })
     );
     laptop.wait_for_remote(RemoteStatus::Available).await;

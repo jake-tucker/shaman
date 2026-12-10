@@ -401,10 +401,13 @@ impl ServingServer {
             .expect("the Server is Serving")
     }
 
-    /// An Invite to this Server offering `ways`.
+    /// An Invite to this Server offering `ways` and granting all there is to:
+    /// what a Peer is refused has tests of its own.
     pub async fn invite(&self, ways: Vec<Way>) -> String {
         self.client
-            .issue_invite(IssueInviteRequest::offering(ways))
+            .issue_invite(
+                IssueInviteRequest::offering(ways).granting(PeerGrantPreset::Full.grant()),
+            )
             .await
             .expect("issue an Invite")
             .invite

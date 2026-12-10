@@ -27,6 +27,7 @@ use crate::protocol::{
 
 use super::{
     OpenInterventions, SessionRecord, SessionStore, TrailingCommandOutput,
+    posture::PastCeiling,
     projection::{active_turn_id, undelivered_turn_starts},
     settlement::fail_turn_changes,
     subagent_tree::needs_intervention,
@@ -50,6 +51,8 @@ pub(crate) enum CompactSessionError {
     /// The Session is Working: running a Turn, owing one to a Prompt it
     /// admitted, or waiting on Subagents still at work below it.
     WorkingSession,
+    /// The Session runs past the asking Peer's ceiling.
+    PastCeiling(PastCeiling),
 }
 
 impl From<ManualCompactionRefusal> for CompactSessionError {
@@ -73,17 +76,23 @@ impl SessionStore {
     /// would. The Provider's identity for its Agent is the one the Session's
     /// earlier Turns ran under, since a Session keeps its Provider (ADR
     /// 0005); a Session no Turn has yet bound runs it unbound.
+    ///
+    /// `peer` is the fingerprint of the Peer asking, where one does: the Turn
+    /// is work, on instructions of the Peer's own, so it is refused where the
+    /// Session runs past the Peer's ceiling, as a Prompt is (ADR-0107).
     pub(crate) fn begin_requested_compaction(
         &self,
         session_id: SessionId,
+        peer: Option<&str>,
     ) -> Result<TurnId, CompactSessionError> {
+        let asking = self.asking(peer);
         let mut state = self
             .state
             .lock()
             .expect("Session store lock is not poisoned");
         let record = state
             .sessions
-            .get_mut(&session_id)
+            .get(&session_id)
             .ok_or(CompactSessionError::SessionNotFound)?;
         if record.snapshot.session.is_subagent() {
             return Err(CompactSessionError::SubagentSession);
@@ -94,6 +103,13 @@ impl SessionStore {
         if is_working(&record.snapshot) {
             return Err(CompactSessionError::WorkingSession);
         }
+        state
+            .refuse_work_past_ceiling(session_id, asking.as_ref())
+            .map_err(CompactSessionError::PastCeiling)?;
+        let record = state
+            .sessions
+            .get_mut(&session_id)
+            .expect("Session existence was checked while holding the store lock");
         let turn = Turn::requested_compaction(
             requested_agent(&record.snapshot),
             CompactionRequest::Manual,
@@ -435,7 +451,7 @@ mod tests {
             .unwrap();
 
         let compaction = store
-            .begin_requested_compaction(session_id)
+            .begin_requested_compaction(session_id, None)
             .expect("an idle Session takes a Compaction");
         store
             .compact_under(

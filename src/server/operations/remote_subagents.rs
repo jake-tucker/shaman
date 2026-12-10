@@ -988,6 +988,9 @@ impl SessionOperations {
             // A Remote that lets no Agent here act there holds no Subagent of
             // this Server's either: it let go of each as it stopped letting
             // them.
+            // One that only limits how far they run still holds each, at
+            // that limit (ADR-0107): it refuses no following for it, and were
+            // one ever to, the Subagent is tried again as any other is.
             Err(OriginRefusal::Silent(silent))
                 if silent.forbidden().and_then(|refusal| refusal.required)
                     == Some(PeerCapability::AgentsRemote) =>

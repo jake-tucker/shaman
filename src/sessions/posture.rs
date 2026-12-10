@@ -5,13 +5,14 @@ use crate::protocol::{
     SessionApprovalPosture, SessionChange, SessionId, UpdateApprovalPostureRequest,
 };
 
-mod table;
+mod ceilings;
 
 use std::collections::{HashMap, HashSet};
 
 use super::{SessionStore, SessionStoreState};
+use crate::protocol::{PostureCeiling, PostureColumn, PostureLevel};
 use crate::storage::StorageSink;
-use table::{PostureColumn, PostureLevel};
+pub(crate) use ceilings::{PastCeiling, PeerBeginning, PeerCeilings, PeerSelection};
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(crate) enum ApprovalPostureMutationError {
@@ -19,6 +20,8 @@ pub(crate) enum ApprovalPostureMutationError {
     ProviderUnavailable,
     ProviderConflict,
     InheritedByParent,
+    /// The posture it would take is past the asking Peer's ceiling.
+    PastCeiling(PastCeiling),
     Storage,
 }
 
@@ -39,11 +42,16 @@ pub(crate) struct ApprovalPostureMutation {
 }
 
 impl SessionStore {
+    /// Has `session_id` take the posture `request` names, or the one its
+    /// Provider's Setting gives it where it names none. `peer` is the
+    /// fingerprint of the Peer asking, where one does, which may have it take
+    /// none past its ceiling, whatever the Session holds now.
     pub(crate) fn apply_approval_posture_command(
         &self,
         session_id: SessionId,
         request: UpdateApprovalPostureRequest,
         settings: &EffectiveSettings,
+        peer: Option<&str>,
     ) -> Result<ApprovalPostureMutation, ApprovalPostureMutationError> {
         let mut state = self
             .state
@@ -76,6 +84,9 @@ impl SessionStore {
                 false,
             ),
         };
+        state
+            .refuse_posture_past_ceiling(&desired, peer)
+            .map_err(ApprovalPostureMutationError::PastCeiling)?;
         let (application, begin_generation) =
             application_for_desired(session.approval_posture.as_ref(), desired.clone(), true);
         let value = SessionApprovalPosture {
@@ -209,6 +220,15 @@ impl SessionStore {
             .state
             .lock()
             .expect("Session store lock is not poisoned");
+        // What its Provider took is what it runs under, whether or not the
+        // Session is to hold another by now.
+        if application == ApprovalPostureApplication::Applied
+            && state.sessions.contains_key(&session_id)
+        {
+            state
+                .running_postures
+                .insert(session_id, update.value.clone());
+        }
         let Some(current) = state
             .sessions
             .get(&session_id)
@@ -306,8 +326,10 @@ impl SessionStore {
     /// on that Peer holds now (ADR-0036, ADR-0095), and everything beneath
     /// it here from it in turn, answering what each Provider actor of that
     /// tree is owed of it to deliver. A Subagent's posture is never its own
-    /// to set, so this is the one way it moves. `None` for any Session no
-    /// Peer owns here, and where the reading could not be recorded.
+    /// to set, so this is the one way it moves but for being brought down to
+    /// its Peer's ceiling, which it is held to here as well (ADR-0107).
+    /// `None` for any Session no Peer owns here, and where the reading could
+    /// not be recorded.
     pub(crate) fn adopt_remote_parent_posture(
         &self,
         session_id: SessionId,
@@ -318,13 +340,13 @@ impl SessionStore {
             .state
             .lock()
             .expect("Session store lock is not poisoned");
-        state.owning_peer(session_id)?;
+        let ceiling = state.ceiling_of(&state.owning_peer(session_id)?);
         let session = &state.sessions.get(&session_id)?.snapshot.session;
         let provider = session.agent_selection.as_ref()?.provider.clone();
         let current = session.approval_posture.clone();
         let spawner = spawner.map(peer_spawners_posture);
         let own = state.setting_posture(&provider, &settings);
-        if let Some(held) = derived_posture(spawner.as_ref(), &provider, own)
+        if let Some(held) = derived_posture(spawner.as_ref(), &provider, own, Some(ceiling))
             && !state.hold_posture(
                 &self.storage,
                 session_id,
@@ -375,14 +397,16 @@ pub(crate) trait ProviderKinds: Send + Sync {
 
 /// The Approval Posture a brokered Subagent on `provider` acts under from its
 /// spawn: [`derived_posture`] read from its spawner's, where `own` is what its
-/// Provider's Setting gives it, recorded as applied, since no Provider runs
+/// Provider's Setting gives it and `ceiling` what the Peer whose tree it
+/// stands in is held to, where one heads it, recorded as applied, since no Provider runs
 /// for the child yet and whatever Provider starts for it starts under it.
 pub(super) fn brokered_subagent_posture(
     spawner: Option<SessionApprovalPosture>,
     provider: &ProviderId,
     own: Option<ApprovalPosture>,
+    ceiling: Option<PostureCeiling>,
 ) -> Option<SessionApprovalPosture> {
-    derived_posture(spawner.as_ref(), provider, own)
+    derived_posture(spawner.as_ref(), provider, own, ceiling)
         .map(|held| held.reading(None, PostureDelivery::Settled))
 }
 
@@ -399,12 +423,17 @@ pub(super) fn brokered_subagent_posture(
 /// — or a child whose Provider has no posture Setting leaves the child its
 /// own Provider's Setting, `own`, as a top-level Session on that Provider
 /// reads it.
+///
+/// Whichever it is, one past `ceiling` — that of the Peer whose tree the
+/// child stands in, where one heads it — is held to it, and the reading says
+/// so, as it does of a child whose spawner's was (ADR-0107).
 fn derived_posture(
     spawner: Option<&SessionApprovalPosture>,
     provider: &ProviderId,
     own: Option<ApprovalPosture>,
+    ceiling: Option<PostureCeiling>,
 ) -> Option<HeldPosture> {
-    spawner
+    let derived = spawner
         .and_then(|spawner| {
             let value = if spawner.value.governs(provider) {
                 Some(spawner.value.clone())
@@ -416,23 +445,36 @@ fn derived_posture(
             Some(HeldPosture {
                 value,
                 pinned: spawner.pinned,
+                clamped: spawner.clamped,
             })
         })
         .or_else(|| {
             own.map(|value| HeldPosture {
                 value,
                 pinned: false,
+                clamped: false,
             })
-        })
+        })?;
+    Some(
+        match ceiling.and_then(|ceiling| ceiling.clamped(&derived.value)) {
+            Some(value) => HeldPosture {
+                value,
+                clamped: true,
+                ..derived
+            },
+            None => derived,
+        },
+    )
 }
 
-/// A posture a Session is to hold, as far as its value and whether it is
-/// pinned go: how far it has reached the Provider it governs is the Session's
+/// A posture a Session is to hold, as far as its value, whether it is pinned
+/// and whether a Peer's ceiling holds it lower than it would be go: how far it has reached the Provider it governs is the Session's
 /// own reading to say.
 #[derive(Clone)]
 struct HeldPosture {
     value: ApprovalPosture,
     pinned: bool,
+    clamped: bool,
 }
 
 impl HeldPosture {
@@ -458,7 +500,7 @@ impl HeldPosture {
             value: self.value,
             pinned: self.pinned,
             application,
-            clamped: false,
+            clamped: self.clamped,
         }
     }
 }
@@ -585,6 +627,7 @@ impl SessionStoreState {
                 HeldPosture {
                     value,
                     pinned: false,
+                    clamped: false,
                 }
                 .reading(session.approval_posture.as_ref(), delivery),
             )
@@ -609,6 +652,10 @@ impl SessionStoreState {
     /// they are hydrated, and a line with no top-level Session to head it is
     /// passed over, since no actor can have run it. Reports whether every
     /// reading landed.
+    ///
+    /// A tree a Peer heads here is held to that Peer's ceiling as it stands
+    /// now, its head first and then each reading passed down from it, so
+    /// nothing that has one read leaves it past the ceiling (ADR-0107).
     fn inherit_tree_postures(
         &mut self,
         storage: &StorageSink,
@@ -621,7 +668,21 @@ impl SessionStoreState {
             .filter_map(|owner| self.top_level_of(owner))
             .collect::<HashSet<_>>();
         let mut landed = true;
+        // The ceiling each Session of a Peer's tree is held to, as its
+        // spawner's is.
+        let mut ceilings = HashMap::new();
+        for &head in &top_levels {
+            if self.is_deferred(head) {
+                continue;
+            }
+            if let Some(ceiling) = self.ceiling_over(head) {
+                landed &= self.hold_head_to_ceiling(storage, head, ceiling, delivery);
+                ceilings.insert(head, ceiling);
+            }
+        }
         for (spawner, child) in self.spawn_order_beneath(top_levels) {
+            let ceiling = ceilings.get(&spawner).copied();
+            ceilings.extend(ceiling.map(|ceiling| (child, ceiling)));
             let spawners_posture = self.sessions[&spawner]
                 .snapshot
                 .session
@@ -645,7 +706,7 @@ impl SessionStoreState {
                 continue;
             };
             let own = self.setting_posture(&provider, settings);
-            landed &= match derived_posture(spawners_posture.as_ref(), &provider, own) {
+            landed &= match derived_posture(spawners_posture.as_ref(), &provider, own, ceiling) {
                 Some(held) => {
                     let next = held.reading(current.as_ref(), delivery);
                     self.hold_posture(storage, child, next)

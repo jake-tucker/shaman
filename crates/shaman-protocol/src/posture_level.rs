@@ -8,16 +8,20 @@
 //! recoverable and an unwanted permission is not. The table is a constant,
 //! not a Setting: the user-facing Settings stay native (ADR 0026), and
 //! changing a cell is a code change recorded in ADR 0036.
+//!
+//! A Peer's [`PostureCeiling`] is read on the same scale (ADR-0107), so that
+//! the Server holding a Peer to one and a Client saying beforehand what it
+//! allows judge a posture alike.
 
-use crate::protocol::{
+use crate::{
     AcpPermissions, ApprovalPosture, ClaudePermissionMode, CodexApprovalPolicy, CodexSandboxMode,
-    CopilotPermissions, ProviderId,
+    CopilotPermissions, PostureCeiling, ProviderId,
 };
 
 /// How much an Agent may do unasked, the one scale ADR 0036 reads every
 /// Provider's native values on.
 #[derive(Clone, Copy, Debug, Eq, Ord, PartialEq, PartialOrd)]
-pub(super) enum PostureLevel {
+pub enum PostureLevel {
     /// Level 1: every edit or command that needs consent asks.
     AsksForConsent,
     /// Level 2: routine work in the workspace runs; going beyond it asks.
@@ -31,7 +35,7 @@ pub(super) enum PostureLevel {
 
 impl PostureLevel {
     /// The level `posture` sits at.
-    pub(super) const fn of(posture: &ApprovalPosture) -> Self {
+    pub const fn of(posture: &ApprovalPosture) -> Self {
         use AcpPermissions as Acp;
         use ClaudePermissionMode as Claude;
         use CodexApprovalPolicy as Policy;
@@ -85,7 +89,7 @@ impl PostureLevel {
     }
 
     /// The one value at this level in `column`.
-    pub(super) fn canonical(self, column: PostureColumn<'_>) -> ApprovalPosture {
+    pub fn canonical(self, column: PostureColumn<'_>) -> ApprovalPosture {
         use AcpPermissions as Acp;
         use ClaudePermissionMode as Claude;
         use CodexApprovalPolicy as Policy;
@@ -138,7 +142,7 @@ impl PostureLevel {
 /// Which of the table's columns a Provider reads its values from: a Native
 /// Provider's own, or the one every ACP Provider shares, under its own ID.
 #[derive(Clone, Copy, Debug)]
-pub(super) enum PostureColumn<'a> {
+pub enum PostureColumn<'a> {
     Claude,
     Codex,
     Copilot,
@@ -148,7 +152,7 @@ pub(super) enum PostureColumn<'a> {
 impl<'a> PostureColumn<'a> {
     /// The column of the Provider whose posture `own` is, read off the kind
     /// of posture it is, or none for a posture only a newer Server knows.
-    pub(super) const fn of(own: &'a ApprovalPosture) -> Option<Self> {
+    pub const fn of(own: &'a ApprovalPosture) -> Option<Self> {
         match own {
             ApprovalPosture::Claude { .. } => Some(Self::Claude),
             ApprovalPosture::Codex { .. } => Some(Self::Codex),
@@ -159,15 +163,71 @@ impl<'a> PostureColumn<'a> {
     }
 }
 
+impl PostureCeiling {
+    /// This ceiling as it is held to: one this build does not know allows
+    /// the least there is.
+    pub const fn in_force(self) -> Self {
+        match self {
+            Self::Unknown => Self::Ask,
+            known => known,
+        }
+    }
+
+    /// The highest level it allows.
+    pub const fn level(self) -> PostureLevel {
+        match self.in_force() {
+            Self::Routine => PostureLevel::RunsRoutineWork,
+            Self::Contained => PostureLevel::RunsContained,
+            Self::Unrestricted => PostureLevel::RunsUnrestricted,
+            Self::Ask | Self::Unknown => PostureLevel::AsksForConsent,
+        }
+    }
+
+    /// Whether it allows `posture`. One that takes the sandbox away, or that
+    /// this build cannot read in full, is allowed by `unrestricted` alone,
+    /// whatever level it otherwise sits at: the level says how much is asked
+    /// first, and neither says what may be reached unasked.
+    pub fn allows(self, posture: &ApprovalPosture) -> bool {
+        if self == Self::Unrestricted {
+            return true;
+        }
+        posture.is_known()
+            && !matches!(
+                posture,
+                ApprovalPosture::Codex {
+                    sandbox_mode: CodexSandboxMode::DangerFullAccess,
+                    ..
+                }
+            )
+            && PostureLevel::of(posture) <= self.level()
+    }
+
+    /// What `posture` is held to where this does not allow it, and `None`
+    /// where it does: its Provider's one value at the highest level this
+    /// allows, or at its own level where that is lower, so holding a posture
+    /// never has an Agent ask for less. One of no Provider this build knows
+    /// is answered as it came, there being no value to hold it to.
+    pub fn clamped(self, posture: &ApprovalPosture) -> Option<ApprovalPosture> {
+        if self.allows(posture) {
+            return None;
+        }
+        let level = PostureLevel::of(posture).min(self.level());
+        Some(
+            PostureColumn::of(posture)
+                .map_or_else(|| posture.clone(), |column| level.canonical(column)),
+        )
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::{
         PostureColumn,
         PostureLevel::{self, *},
     };
-    use crate::protocol::{
+    use crate::{
         AcpPermissions, ApprovalPosture, ClaudePermissionMode, CodexApprovalPolicy,
-        CodexSandboxMode, CopilotPermissions, ProviderId,
+        CodexSandboxMode, CopilotPermissions, PostureCeiling, ProviderId,
     };
 
     const LEVELS: [PostureLevel; 4] = [
@@ -454,6 +514,141 @@ mod tests {
     #[test]
     fn a_posture_the_table_has_no_column_for_has_no_value_at_any_level() {
         assert!(PostureColumn::of(&ApprovalPosture::Unknown).is_none());
+    }
+
+    /// ADR-0107's ceilings over each native value ADR 0036 places: what each
+    /// allows, spelled out rather than worked out.
+    #[test]
+    fn a_ceiling_allows_what_sits_at_or_below_it_and_no_unsandboxed_codex_short_of_unrestricted() {
+        use ClaudePermissionMode as Claude;
+        use CodexApprovalPolicy as Policy;
+        use CodexSandboxMode as Sandbox;
+        use CopilotPermissions as Copilot;
+        use PostureCeiling::{Ask, Contained, Routine, Unknown, Unrestricted};
+        let lowest_allowing = vec![
+            (claude(Claude::Default), Ask),
+            (claude(Claude::AcceptEdits), Routine),
+            (claude(Claude::Auto), Routine),
+            (claude(Claude::DontAsk), Contained),
+            (claude(Claude::BypassPermissions), Unrestricted),
+            (codex(Policy::Untrusted, Sandbox::ReadOnly), Ask),
+            (codex(Policy::Untrusted, Sandbox::WorkspaceWrite), Ask),
+            (
+                codex(Policy::Untrusted, Sandbox::DangerFullAccess),
+                Unrestricted,
+            ),
+            (codex(Policy::OnRequest, Sandbox::ReadOnly), Ask),
+            (codex(Policy::OnRequest, Sandbox::WorkspaceWrite), Routine),
+            (
+                codex(Policy::OnRequest, Sandbox::DangerFullAccess),
+                Unrestricted,
+            ),
+            (codex(Policy::Never, Sandbox::ReadOnly), Contained),
+            (codex(Policy::Never, Sandbox::WorkspaceWrite), Contained),
+            (
+                codex(Policy::Never, Sandbox::DangerFullAccess),
+                Unrestricted,
+            ),
+            (copilot(Copilot::Ask), Ask),
+            (copilot(Copilot::Auto), Routine),
+            (copilot(Copilot::AllowAll), Unrestricted),
+            (acp(AcpPermissions::Ask), Ask),
+            (acp(AcpPermissions::DontAsk), Contained),
+            (acp(AcpPermissions::AllowAll), Unrestricted),
+        ];
+        assert_eq!(lowest_allowing.len(), every_native_value().len());
+        let place = |ceiling| {
+            PostureCeiling::ALL
+                .iter()
+                .position(|listed| *listed == ceiling)
+        };
+        for (posture, lowest) in lowest_allowing {
+            for ceiling in PostureCeiling::ALL {
+                assert_eq!(
+                    ceiling.allows(&posture),
+                    place(ceiling) >= place(lowest),
+                    "{ceiling:?} over {posture:?}"
+                );
+            }
+            assert_eq!(
+                Unknown.allows(&posture),
+                Ask.allows(&posture),
+                "a ceiling this build does not know allows what asking does: {posture:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_posture_this_build_cannot_read_in_full_is_allowed_by_unrestricted_alone() {
+        for posture in [
+            ApprovalPosture::Unknown,
+            claude(ClaudePermissionMode::Unknown),
+            codex(CodexApprovalPolicy::Unknown, CodexSandboxMode::ReadOnly),
+            codex(CodexApprovalPolicy::Untrusted, CodexSandboxMode::Unknown),
+            copilot(CopilotPermissions::Unknown),
+            acp(AcpPermissions::Unknown),
+        ] {
+            for ceiling in [
+                PostureCeiling::Ask,
+                PostureCeiling::Routine,
+                PostureCeiling::Contained,
+                PostureCeiling::Unknown,
+            ] {
+                assert!(!ceiling.allows(&posture), "{ceiling:?} over {posture:?}");
+            }
+            assert!(PostureCeiling::Unrestricted.allows(&posture));
+        }
+    }
+
+    #[test]
+    fn what_a_ceiling_holds_a_posture_to_it_allows_and_asks_no_less_than_the_posture_did() {
+        use ClaudePermissionMode as Claude;
+        use CodexApprovalPolicy as Policy;
+        use CodexSandboxMode as Sandbox;
+        use PostureCeiling::{Ask, Contained, Routine, Unknown, Unrestricted};
+        for posture in every_native_value() {
+            for ceiling in [Ask, Routine, Contained, Unrestricted, Unknown] {
+                let Some(held) = ceiling.clamped(&posture) else {
+                    assert!(ceiling.allows(&posture));
+                    continue;
+                };
+                assert!(ceiling.allows(&held), "{ceiling:?} holds {posture:?}");
+                assert!(PostureLevel::of(&held) <= PostureLevel::of(&posture));
+                assert_eq!(held.provider(), posture.provider());
+            }
+        }
+        for (ceiling, posture, held) in [
+            (
+                Contained,
+                claude(Claude::BypassPermissions),
+                claude(Claude::DontAsk),
+            ),
+            (Unknown, claude(Claude::DontAsk), claude(Claude::Default)),
+            (
+                Routine,
+                codex(Policy::Never, Sandbox::DangerFullAccess),
+                codex(Policy::OnRequest, Sandbox::WorkspaceWrite),
+            ),
+            (
+                // At a level it allows, but with no sandbox: it is given one,
+                // and asks for what it asked for before.
+                Contained,
+                codex(Policy::Untrusted, Sandbox::DangerFullAccess),
+                codex(Policy::Untrusted, Sandbox::WorkspaceWrite),
+            ),
+            (
+                Contained,
+                copilot(CopilotPermissions::AllowAll),
+                copilot(CopilotPermissions::Auto),
+            ),
+            (
+                Routine,
+                acp(AcpPermissions::DontAsk),
+                acp(AcpPermissions::Ask),
+            ),
+        ] {
+            assert_eq!(ceiling.clamped(&posture), Some(held), "{ceiling:?}");
+        }
     }
 
     /// Every ACP Provider shares the one column, each reading its values
