@@ -571,8 +571,9 @@ impl SessionStore {
         let prompt_id = prompt.id;
         let mut attachments = Vec::with_capacity(described.len());
         crate::session_projection::describe_attachments(&mut attachments, described);
+        let linked_issues = created_links(&request.linked_issues, timestamp);
         let snapshot = SessionSnapshot {
-            linked_issues: Vec::new(),
+            linked_issues: linked_issues.clone(),
             title: title.clone(),
             title_pending,
             // A Session begins with none: the Icon beside its Title arrives
@@ -627,7 +628,7 @@ impl SessionStore {
         };
         let (updates, _) = broadcast::channel(SESSION_UPDATE_CAPACITY);
         let summary = SessionSummary {
-            linked_issues: Vec::new(),
+            linked_issues,
             checkout_state: None,
             session: snapshot.session.clone(),
             title,
@@ -689,6 +690,7 @@ impl SessionStore {
                 work_interrupted_at: None,
                 stopped_by_ancestor: None,
                 held_reports: Default::default(),
+                issue_context: None,
                 moved_from: None,
                 // Storage has never held it, so its first save writes it
                 // whole.
@@ -2006,4 +2008,32 @@ mod promotion_tests {
         assert_eq!(stamp(&store), Some(first), "the first stamp stands");
         writer.shutdown().await.unwrap();
     }
+}
+
+/// The Issue Links a Session begun from `requested` issues holds from its
+/// first moment, each recorded as linked by its creation, an issue asked
+/// twice linked once.
+fn created_links(
+    requested: &[crate::protocol::IssueLinkRequest],
+    linked_at: crate::protocol::SessionTimestamp,
+) -> Vec<crate::protocol::SessionIssueLink> {
+    let mut links: Vec<crate::protocol::SessionIssueLink> = Vec::new();
+    for request in requested {
+        let issue = request.issue.normalized();
+        if links.iter().any(|held| held.issue.same_issue(&issue)) {
+            continue;
+        }
+        links.push(crate::protocol::SessionIssueLink {
+            display_key: request
+                .display_key
+                .clone()
+                .unwrap_or_else(|| crate::issues::default_display_key(&issue)),
+            title: request.title.clone().unwrap_or_default(),
+            url: request.url.clone().unwrap_or_default(),
+            issue,
+            source: crate::protocol::IssueLinkSource::Created,
+            linked_at,
+        });
+    }
+    links
 }

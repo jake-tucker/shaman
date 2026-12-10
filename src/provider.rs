@@ -67,10 +67,10 @@ pub(crate) use orchestration::{
 pub(crate) use registry::same_runtime;
 pub use registry::{AcpRuntimeFactory, HostedProviders, ProviderRegistry, RuntimeLease};
 pub use report::{
-    FinalMessage, LeftRunning, MoveNote, Report, SettledMessage, SidekickIntervention,
-    SidekickOriginLoss, SidekickOriginLost, SidekickReport, SidekickReportOccasion,
-    SidekickReportSubject, SidekickTurnOutcome, SubagentQuestionnaire, SubagentReport,
-    SubagentReportOutcome, SubagentStretch, SubagentWorkEnded, WorkEnding,
+    FinalMessage, IssueContext, LeftRunning, MoveNote, Report, SettledMessage,
+    SidekickIntervention, SidekickOriginLoss, SidekickOriginLost, SidekickReport,
+    SidekickReportOccasion, SidekickReportSubject, SidekickTurnOutcome, SubagentQuestionnaire,
+    SubagentReport, SubagentReportOutcome, SubagentStretch, SubagentWorkEnded, WorkEnding,
 };
 
 /// What one successful Provider catalog discovery found. Models are the

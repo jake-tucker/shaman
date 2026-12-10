@@ -1,0 +1,185 @@
+//! A Session's Issue Links (ADR-0110): the issues a top-level Session is
+//! about, held in its snapshot and summary, changed by a commit like any
+//! other, and saved with the Session itself. A link names no Workspace, so
+//! it stands however the Session Moves.
+//!
+//! Only a top-level Session holds links: a Subagent's Session, here or a
+//! Peer's, is part of the work its parent's links already name, and a
+//! Sidekick's own Session works across Shaman rather than on an issue.
+
+use crate::protocol::{
+    IssueLinkedSession, IssueLinkedSessionsEntry, IssueRef, SessionCatalogChange, SessionChange,
+    SessionId, SessionIssueLink,
+};
+use crate::provider::IssueContext;
+
+use super::SessionStore;
+
+/// Why a Session's Issue Links could not be changed.
+#[derive(Debug)]
+pub(crate) enum IssueLinkError {
+    SessionNotFound,
+    /// The Session is a Subagent's, which holds no links.
+    Subagent,
+    /// The Session is a Sidekick's own, which holds no links.
+    Sidekick,
+    /// The change could not be recorded.
+    Unrecorded(anyhow::Error),
+}
+
+impl IssueLinkError {
+    /// What a reader is told of it.
+    pub(crate) fn message(&self) -> String {
+        match self {
+            Self::SessionNotFound => "Session does not exist on this server instance".into(),
+            Self::Subagent => "A subagent's session holds no issue links: link its parent".into(),
+            Self::Sidekick => "A sidekick's own session holds no issue links".into(),
+            Self::Unrecorded(error) => format!("The issue link could not be recorded: {error:#}"),
+        }
+    }
+}
+
+impl SessionStore {
+    /// Whether `session_id` may hold Issue Links: it is a top-level Session,
+    /// and not a Sidekick's own.
+    pub(crate) fn may_link_issues(&self, session_id: SessionId) -> Result<(), IssueLinkError> {
+        let state = self
+            .state
+            .lock()
+            .expect("Session store lock is not poisoned");
+        let Some(record) = state.sessions.get(&session_id) else {
+            return Err(IssueLinkError::SessionNotFound);
+        };
+        let session = &record.summary.session;
+        if session.is_subagent() {
+            return Err(IssueLinkError::Subagent);
+        }
+        if state
+            .sidekick_workspace
+            .as_ref()
+            .is_some_and(|sidekick| sidekick.is_sidekicks(session))
+        {
+            return Err(IssueLinkError::Sidekick);
+        }
+        Ok(())
+    }
+
+    /// Links `link` to `session_id`, whose history must be held, answering
+    /// every link it holds after. An issue it already links stays as it was
+    /// linked.
+    pub(crate) fn link_issue(
+        &self,
+        session_id: SessionId,
+        mut link: SessionIssueLink,
+    ) -> Result<Vec<SessionIssueLink>, IssueLinkError> {
+        self.may_link_issues(session_id)?;
+        link.issue = link.issue.normalized();
+        self.change_links(session_id, move |links| {
+            if links.iter().any(|held| held.issue.same_issue(&link.issue)) {
+                return false;
+            }
+            links.push(link);
+            true
+        })
+    }
+
+    /// Takes the link to `issue` from `session_id`, whose history must be
+    /// held, answering every link it holds after. An issue it does not link
+    /// changes nothing.
+    pub(crate) fn unlink_issue(
+        &self,
+        session_id: SessionId,
+        issue: &IssueRef,
+    ) -> Result<Vec<SessionIssueLink>, IssueLinkError> {
+        self.may_link_issues(session_id)?;
+        let issue = issue.clone();
+        self.change_links(session_id, move |links| {
+            let before = links.len();
+            links.retain(|held| !held.issue.same_issue(&issue));
+            links.len() != before
+        })
+    }
+
+    /// Changes `session_id`'s links as `change` does, committing and
+    /// announcing them where it says it moved them.
+    fn change_links(
+        &self,
+        session_id: SessionId,
+        change: impl FnOnce(&mut Vec<SessionIssueLink>) -> bool,
+    ) -> Result<Vec<SessionIssueLink>, IssueLinkError> {
+        let mut state = self
+            .state
+            .lock()
+            .expect("Session store lock is not poisoned");
+        let state = &mut *state;
+        let Some(record) = state.sessions.get_mut(&session_id) else {
+            return Err(IssueLinkError::SessionNotFound);
+        };
+        let mut links = record.snapshot.linked_issues.clone();
+        if !change(&mut links) {
+            return Ok(links);
+        }
+        record
+            .commit_derived(
+                &self.storage,
+                session_id,
+                vec![SessionChange::LinkedIssuesChanged {
+                    linked_issues: links.clone(),
+                }],
+            )
+            .map_err(IssueLinkError::Unrecorded)?;
+        state.publish_catalog_change(SessionCatalogChange::LinkedIssuesChanged {
+            session_id,
+            linked_issues: links.clone(),
+        });
+        Ok(links)
+    }
+
+    /// The top-level Sessions linking each of `issues`, in the order asked.
+    pub(crate) fn sessions_linking(&self, issues: &[IssueRef]) -> Vec<IssueLinkedSessionsEntry> {
+        let state = self
+            .state
+            .lock()
+            .expect("Session store lock is not poisoned");
+        issues
+            .iter()
+            .map(|issue| {
+                let mut sessions = state
+                    .sessions
+                    .iter()
+                    .filter_map(|(session_id, record)| {
+                        let link = record
+                            .summary
+                            .linked_issues
+                            .iter()
+                            .find(|link| link.issue.same_issue(issue))?;
+                        Some(IssueLinkedSession {
+                            session_id: *session_id,
+                            title: record.summary.title.clone(),
+                            source: link.source,
+                            linked_at: link.linked_at,
+                        })
+                    })
+                    .collect::<Vec<_>>();
+                sessions.sort_by_key(|session| (session.linked_at, session.session_id.to_string()));
+                IssueLinkedSessionsEntry {
+                    issue: issue.normalized(),
+                    sessions,
+                }
+            })
+            .collect()
+    }
+
+    /// Owes `session_id`'s Agent `context` at the head of its first Turn.
+    pub(crate) fn owe_issue_context(&self, session_id: SessionId, context: IssueContext) {
+        if let Some(record) = self
+            .state
+            .lock()
+            .expect("Session store lock is not poisoned")
+            .sessions
+            .get_mut(&session_id)
+        {
+            record.issue_context = Some(context);
+        }
+    }
+}

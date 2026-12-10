@@ -198,6 +198,7 @@ async fn fail_preparation(
                 path: main.to_owned(),
             },
             prompt: PreparationPrompt {
+                linked_issues: Vec::new(),
                 text: text.into(),
                 skill_invocations: vec![],
                 attachments: Vec::new(),
@@ -1810,6 +1811,7 @@ async fn startup_discovers_and_reclaims_a_prepared_worktree_after_its_last_sessi
                 path: layout.main.clone(),
             },
             prompt: PreparationPrompt {
+                linked_issues: Vec::new(),
                 text: "Reclaim after restart".into(),
                 skill_invocations: vec![],
                 attachments: Vec::new(),
@@ -2491,6 +2493,7 @@ async fn an_unmerged_recorded_branch_is_retained() {
                 path: layout.main.clone(),
             },
             prompt: PreparationPrompt {
+                linked_issues: Vec::new(),
                 text: "Unmerged".into(),
                 skill_invocations: vec![],
                 attachments: Vec::new(),
@@ -2750,6 +2753,7 @@ async fn failed_post_removal_metadata_retirement_retries_from_the_persisted_inte
                 path: layout.main.clone(),
             },
             prompt: PreparationPrompt {
+                linked_issues: Vec::new(),
                 text: "retry metadata retirement".into(),
                 skill_invocations: vec![],
                 attachments: Vec::new(),
@@ -2862,6 +2866,7 @@ async fn an_unfinished_preparation_is_not_an_immediate_orphan() {
             path: layout.main.clone(),
         },
         prompt: PreparationPrompt {
+            linked_issues: Vec::new(),
             text: "unfinished preparation".into(),
             skill_invocations: vec![],
             attachments: Vec::new(),
@@ -2955,6 +2960,7 @@ async fn restart_reclaims_an_old_failed_preparation_without_a_catalogued_reposit
                 path: layout.main.clone(),
             },
             prompt: PreparationPrompt {
+                linked_issues: Vec::new(),
                 text: "old failed preparation".into(),
                 skill_invocations: vec![],
                 attachments: Vec::new(),
@@ -3132,6 +3138,7 @@ async fn reclaim_preserves_an_interrupted_session_shell_and_cancels_and_logs_its
             path: layout.main.clone(),
         },
         prompt: PreparationPrompt {
+            linked_issues: Vec::new(),
             text: "failed Session shell".into(),
             skill_invocations: vec![],
             attachments: Vec::new(),

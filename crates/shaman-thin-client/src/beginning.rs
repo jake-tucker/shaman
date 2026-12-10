@@ -507,6 +507,7 @@ impl Provisional {
                 path: self.directory.clone(),
             },
             prompt: PreparationPrompt {
+                linked_issues: Vec::new(),
                 text: self.prompt.text.clone(),
                 skill_invocations: Vec::new(),
                 attachments: Vec::new(),

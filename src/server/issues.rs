@@ -1,0 +1,449 @@
+//! The routes a Server answers of its Issue Trackers, its Sessions' Issue
+//! Links, and its Saved Views (ADR-0110). Every one is its Session API,
+//! which a Peer asks over a Pairing as its own Client does: a Peer reads and
+//! writes issues with this Server's own Forge Hosts' credentials, which never
+//! cross the Pairing, and a write outside this Server's Workspaces is refused
+//! however it is asked.
+
+use axum::{
+    Json,
+    extract::{Path, Request, State},
+    http::{HeaderMap, HeaderValue, StatusCode, header},
+    response::{IntoResponse, Response},
+};
+use serde::de::DeserializeOwned;
+
+use super::{
+    AppState, decode_session_command, error_response, is_authenticated, session_error_response,
+};
+use crate::{
+    forge::Priority,
+    issues::IssueError,
+    protocol::{
+        CommentOnIssueRequest, CreateIssueRequest, ISSUE_CANDIDATES_PATH, ISSUE_COMMENTS_LIST_PATH,
+        ISSUE_COMMENTS_PATH, ISSUE_CREATE_PATH, ISSUE_DETAIL_PATH, ISSUE_LINKED_SESSIONS_PATH,
+        ISSUE_LIST_PATH, ISSUE_REACTIONS_PATH, ISSUE_RESOLVE_URL_PATH, ISSUE_SAVED_VIEW_PATH,
+        ISSUE_SAVED_VIEWS_PATH, ISSUE_SCOPES_PATH, ISSUE_STATE_PATH, ISSUE_STATUSES_PATH,
+        ISSUE_TEMPLATES_PATH, ISSUE_UPDATE_PATH, IssueCandidatesRequest, IssueCommentsRequest,
+        IssueDetailRequest, IssueErrorKind, IssueLinkSource, IssueLinkedSessions,
+        IssueLinkedSessionsRequest, IssueListRequest, IssueReactionRequest, IssueSavedViewInput,
+        IssueSavedViews, IssueStatuses, IssueStatusesRequest, IssueTemplatesRequest,
+        IssueUrlRequest, LinkSessionIssueRequest, SESSION_ISSUES_PATH, SessionError,
+        SessionErrorCode, SessionId, SessionIssueLinks, SetIssueStateRequest,
+        UnlinkSessionIssueRequest, UpdateIssueRequest,
+    },
+    sessions::IssueLinkError,
+};
+
+/// The longest a Saved View's name may run, in characters.
+const MAX_VIEW_NAME_CHARS: usize = 120;
+
+pub(super) fn routes() -> crate::route_table::Routes<AppState> {
+    crate::route_table::Routes::new()
+        .get(ISSUE_SCOPES_PATH, issue_scopes)
+        .post(ISSUE_LIST_PATH, list_issues)
+        .post(ISSUE_RESOLVE_URL_PATH, resolve_issue_url)
+        .post(ISSUE_DETAIL_PATH, issue_detail)
+        .post(ISSUE_STATUSES_PATH, issue_statuses)
+        .post(ISSUE_COMMENTS_LIST_PATH, issue_comments)
+        .post(ISSUE_CANDIDATES_PATH, issue_candidates)
+        .post(ISSUE_TEMPLATES_PATH, issue_templates)
+        .post(ISSUE_CREATE_PATH, create_issue)
+        .post(ISSUE_UPDATE_PATH, update_issue)
+        .post(ISSUE_STATE_PATH, set_issue_state)
+        .post(ISSUE_COMMENTS_PATH, comment_on_issue)
+        .post(ISSUE_REACTIONS_PATH, react_to_issue)
+        .post(ISSUE_LINKED_SESSIONS_PATH, issue_linked_sessions)
+        .post(SESSION_ISSUES_PATH, link_session_issue)
+        .delete(SESSION_ISSUES_PATH, unlink_session_issue)
+        .get(ISSUE_SAVED_VIEWS_PATH, list_saved_views)
+        .post(ISSUE_SAVED_VIEWS_PATH, add_saved_view)
+        .put(ISSUE_SAVED_VIEW_PATH, replace_saved_view)
+        .delete(ISSUE_SAVED_VIEW_PATH, remove_saved_view)
+}
+
+/// What every Issue Tracker route a Client or Peer asks is read at: a
+/// person waits on it.
+const ASKED: Priority = Priority::Interactive;
+
+/// `error` as every Issue route answers it: its kind beside its words, and
+/// for a rate limit when to ask again.
+pub(super) fn issue_error_response(state: &AppState, error: &IssueError) -> Response {
+    let status = match &error.kind {
+        IssueErrorKind::NotConfigured | IssueErrorKind::HostDisabled => StatusCode::CONFLICT,
+        IssueErrorKind::Forbidden | IssueErrorKind::ReadOnly => StatusCode::FORBIDDEN,
+        IssueErrorKind::NotFound => StatusCode::NOT_FOUND,
+        IssueErrorKind::RateLimited { .. } => StatusCode::TOO_MANY_REQUESTS,
+        IssueErrorKind::UnsupportedFeature | IssueErrorKind::UnsupportedRichTextEdit => {
+            StatusCode::NOT_IMPLEMENTED
+        }
+        IssueErrorKind::InvalidInput
+        | IssueErrorKind::AmbiguousTransition { .. }
+        | IssueErrorKind::AudienceNotAllowed => StatusCode::BAD_REQUEST,
+        IssueErrorKind::ReopenRequired | IssueErrorKind::SilentWriteRejected => {
+            StatusCode::CONFLICT
+        }
+        IssueErrorKind::Unauthenticated
+        | IssueErrorKind::UpstreamUnavailable
+        | IssueErrorKind::Unknown => StatusCode::BAD_GATEWAY,
+    };
+    let mut response = error_response(
+        status,
+        SessionError {
+            issue: Some(Box::new(error.kind.clone())),
+            code: SessionErrorCode::IssueRefused,
+            message: error.message.clone(),
+            unreachable: None,
+            identity_problem: None,
+            forge: None,
+        },
+    );
+    if let IssueErrorKind::RateLimited {
+        retry_at: Some(retry_at),
+        ..
+    } = error.kind
+    {
+        let now = state.timings.clock.now();
+        let seconds = retry_at.0.saturating_sub(now.0).div_ceil(1000);
+        response
+            .headers_mut()
+            .insert(header::RETRY_AFTER, HeaderValue::from(seconds));
+    }
+    response
+}
+
+/// `answer` as JSON, or the refusal it is.
+fn answered<T: serde::Serialize>(state: &AppState, answer: Result<T, IssueError>) -> Response {
+    match answer {
+        Ok(answer) => Json(answer).into_response(),
+        Err(error) => issue_error_response(state, &error),
+    }
+}
+
+/// The command `request` carries, or the answer refusing it.
+async fn command<T: DeserializeOwned>(
+    state: &AppState,
+    request: Request,
+    name: &str,
+) -> Result<T, Response> {
+    decode_session_command::<T>(state, request, name).await
+}
+
+async fn issue_scopes(State(state): State<AppState>, headers: HeaderMap) -> Response {
+    if !is_authenticated(&headers, &state.descriptor.token) {
+        return StatusCode::UNAUTHORIZED.into_response();
+    }
+    Json(state.issues.scopes().await).into_response()
+}
+
+async fn list_issues(State(state): State<AppState>, request: Request) -> Response {
+    let request = match command::<IssueListRequest>(&state, request, "Issue listing").await {
+        Ok(request) => request,
+        Err(response) => return response,
+    };
+    Json(state.issues.list(&request, ASKED).await).into_response()
+}
+
+async fn resolve_issue_url(State(state): State<AppState>, request: Request) -> Response {
+    let request = match command::<IssueUrlRequest>(&state, request, "Issue URL").await {
+        Ok(request) => request,
+        Err(response) => return response,
+    };
+    answered(&state, state.issues.resolve_url(&request.url).await)
+}
+
+async fn issue_detail(State(state): State<AppState>, request: Request) -> Response {
+    let request = match command::<IssueDetailRequest>(&state, request, "Issue detail").await {
+        Ok(request) => request,
+        Err(response) => return response,
+    };
+    answered(
+        &state,
+        state
+            .issues
+            .detail(&request.issue, request.include_timeline, ASKED)
+            .await,
+    )
+}
+
+async fn issue_statuses(State(state): State<AppState>, request: Request) -> Response {
+    let request = match command::<IssueStatusesRequest>(&state, request, "Issue statuses").await {
+        Ok(request) => request,
+        Err(response) => return response,
+    };
+    Json(IssueStatuses {
+        statuses: state.issues.statuses(&request.issues, ASKED).await,
+    })
+    .into_response()
+}
+
+async fn issue_comments(State(state): State<AppState>, request: Request) -> Response {
+    let request = match command::<IssueCommentsRequest>(&state, request, "Issue comments").await {
+        Ok(request) => request,
+        Err(response) => return response,
+    };
+    answered(
+        &state,
+        state
+            .issues
+            .comments(&request.issue, request.cursor.as_deref(), ASKED)
+            .await,
+    )
+}
+
+async fn issue_candidates(State(state): State<AppState>, request: Request) -> Response {
+    let request = match command::<IssueCandidatesRequest>(&state, request, "Issue candidates").await
+    {
+        Ok(request) => request,
+        Err(response) => return response,
+    };
+    answered(
+        &state,
+        state
+            .issues
+            .candidates(&request.scope, request.query.as_deref(), ASKED)
+            .await,
+    )
+}
+
+async fn issue_templates(State(state): State<AppState>, request: Request) -> Response {
+    let request = match command::<IssueTemplatesRequest>(&state, request, "Issue templates").await {
+        Ok(request) => request,
+        Err(response) => return response,
+    };
+    answered(&state, state.issues.templates(&request.scope, ASKED).await)
+}
+
+/// Files an issue, linking it to the Session named, as created from it.
+async fn create_issue(State(state): State<AppState>, request: Request) -> Response {
+    let request = match command::<CreateIssueRequest>(&state, request, "Issue creation").await {
+        Ok(request) => request,
+        Err(response) => return response,
+    };
+    if let Some(session_id) = request.session_id
+        && let Err(refusal) = state.sessions.may_link_issues(session_id)
+    {
+        return link_error_response(&refusal);
+    }
+    let detail = match state.issues.create(&request, ASKED).await {
+        Ok(detail) => detail,
+        Err(error) => return issue_error_response(&state, &error),
+    };
+    if let Some(session_id) = request.session_id {
+        let summary = &detail.summary;
+        let link = LinkSessionIssueRequest {
+            link: crate::protocol::IssueLinkRequest {
+                issue: summary.issue.clone(),
+                display_key: Some(summary.display_key.clone()),
+                title: Some(summary.title.clone()),
+                url: Some(summary.url.clone()),
+            },
+            source: IssueLinkSource::Created,
+        };
+        if let Err(refusal) = state.operations.link_session_issue(session_id, link).await {
+            // The issue stands filed whatever became of its link.
+            tracing::warn!(%session_id, "a new issue was not linked: {}", refusal.message());
+        }
+    }
+    (StatusCode::CREATED, Json(detail)).into_response()
+}
+
+async fn update_issue(State(state): State<AppState>, request: Request) -> Response {
+    let request = match command::<UpdateIssueRequest>(&state, request, "Issue update").await {
+        Ok(request) => request,
+        Err(response) => return response,
+    };
+    answered(&state, state.issues.update(&request, ASKED).await)
+}
+
+async fn set_issue_state(State(state): State<AppState>, request: Request) -> Response {
+    let request = match command::<SetIssueStateRequest>(&state, request, "Issue state").await {
+        Ok(request) => request,
+        Err(response) => return response,
+    };
+    answered(&state, state.issues.set_state(&request, ASKED).await)
+}
+
+async fn comment_on_issue(State(state): State<AppState>, request: Request) -> Response {
+    let request = match command::<CommentOnIssueRequest>(&state, request, "Issue comment").await {
+        Ok(request) => request,
+        Err(response) => return response,
+    };
+    match state.issues.comment(&request, ASKED).await {
+        Ok(comment) => (StatusCode::CREATED, Json(comment)).into_response(),
+        Err(error) => issue_error_response(&state, &error),
+    }
+}
+
+async fn react_to_issue(State(state): State<AppState>, request: Request) -> Response {
+    let request = match command::<IssueReactionRequest>(&state, request, "Issue reaction").await {
+        Ok(request) => request,
+        Err(response) => return response,
+    };
+    answered(&state, state.issues.react(&request, ASKED).await)
+}
+
+async fn issue_linked_sessions(State(state): State<AppState>, request: Request) -> Response {
+    let request =
+        match command::<IssueLinkedSessionsRequest>(&state, request, "Issue linked sessions").await
+        {
+            Ok(request) => request,
+            Err(response) => return response,
+        };
+    Json(IssueLinkedSessions {
+        entries: state.sessions.sessions_linking(&request.issues),
+    })
+    .into_response()
+}
+
+/// A refusal to change a Session's Issue Links.
+fn link_error_response(error: &IssueLinkError) -> Response {
+    let (status, code) = match error {
+        IssueLinkError::SessionNotFound => {
+            (StatusCode::NOT_FOUND, SessionErrorCode::SessionNotFound)
+        }
+        IssueLinkError::Subagent | IssueLinkError::Sidekick => {
+            (StatusCode::CONFLICT, SessionErrorCode::IssueLinkRefused)
+        }
+        IssueLinkError::Unrecorded(_) => {
+            return StatusCode::INTERNAL_SERVER_ERROR.into_response();
+        }
+    };
+    session_error_response(status, code, error.message())
+}
+
+fn links_answer(session_id: SessionId, links: Vec<crate::protocol::SessionIssueLink>) -> Response {
+    Json(SessionIssueLinks {
+        session_id: Some(session_id),
+        links,
+    })
+    .into_response()
+}
+
+async fn link_session_issue(
+    State(state): State<AppState>,
+    Path(session_id): Path<SessionId>,
+    request: Request,
+) -> Response {
+    let request = match command::<LinkSessionIssueRequest>(&state, request, "Issue link").await {
+        Ok(request) => request,
+        Err(response) => return response,
+    };
+    match state
+        .operations
+        .link_session_issue(session_id, request)
+        .await
+    {
+        Ok(links) => links_answer(session_id, links),
+        Err(error) => link_error_response(&error),
+    }
+}
+
+async fn unlink_session_issue(
+    State(state): State<AppState>,
+    Path(session_id): Path<SessionId>,
+    request: Request,
+) -> Response {
+    let request = match command::<UnlinkSessionIssueRequest>(&state, request, "Issue unlink").await
+    {
+        Ok(request) => request,
+        Err(response) => return response,
+    };
+    match state
+        .operations
+        .unlink_session_issue(session_id, &request.issue)
+        .await
+    {
+        Ok(links) => links_answer(session_id, links),
+        Err(error) => link_error_response(&error),
+    }
+}
+
+/// A Saved View's input as it may be kept, or why not.
+#[allow(clippy::result_large_err)]
+fn checked_view(mut input: IssueSavedViewInput) -> Result<IssueSavedViewInput, Response> {
+    input.name = input.name.trim().to_owned();
+    if input.name.is_empty() || input.name.chars().count() > MAX_VIEW_NAME_CHARS {
+        return Err(session_error_response(
+            StatusCode::BAD_REQUEST,
+            SessionErrorCode::InvalidCommand,
+            format!("A saved view needs a name of 1 to {MAX_VIEW_NAME_CHARS} characters"),
+        ));
+    }
+    input.hide_workspaces.sort();
+    input.hide_workspaces.dedup();
+    Ok(input)
+}
+
+fn storage_failure(error: &crate::storage::StorageError) -> Response {
+    tracing::warn!("a Saved View could not be read or written: {error}");
+    StatusCode::INTERNAL_SERVER_ERROR.into_response()
+}
+
+fn view_not_found() -> Response {
+    session_error_response(
+        StatusCode::NOT_FOUND,
+        SessionErrorCode::SavedViewNotFound,
+        "This server keeps no such saved view",
+    )
+}
+
+async fn list_saved_views(State(state): State<AppState>, headers: HeaderMap) -> Response {
+    if !is_authenticated(&headers, &state.descriptor.token) {
+        return StatusCode::UNAUTHORIZED.into_response();
+    }
+    match state.saved_views.saved_views().await {
+        Ok(views) => Json(IssueSavedViews { views }).into_response(),
+        Err(error) => storage_failure(&error),
+    }
+}
+
+async fn add_saved_view(State(state): State<AppState>, request: Request) -> Response {
+    let input = match command::<IssueSavedViewInput>(&state, request, "Saved view").await {
+        Ok(input) => input,
+        Err(response) => return response,
+    };
+    let input = match checked_view(input) {
+        Ok(input) => input,
+        Err(response) => return response,
+    };
+    match state.saved_views.add_saved_view(input).await {
+        Ok(view) => (StatusCode::CREATED, Json(view)).into_response(),
+        Err(error) => storage_failure(&error),
+    }
+}
+
+async fn replace_saved_view(
+    State(state): State<AppState>,
+    Path(view_id): Path<String>,
+    request: Request,
+) -> Response {
+    let input = match command::<IssueSavedViewInput>(&state, request, "Saved view").await {
+        Ok(input) => input,
+        Err(response) => return response,
+    };
+    let input = match checked_view(input) {
+        Ok(input) => input,
+        Err(response) => return response,
+    };
+    match state.saved_views.replace_saved_view(view_id, input).await {
+        Ok(Some(view)) => Json(view).into_response(),
+        Ok(None) => view_not_found(),
+        Err(error) => storage_failure(&error),
+    }
+}
+
+async fn remove_saved_view(
+    State(state): State<AppState>,
+    Path(view_id): Path<String>,
+    headers: HeaderMap,
+) -> Response {
+    if !is_authenticated(&headers, &state.descriptor.token) {
+        return StatusCode::UNAUTHORIZED.into_response();
+    }
+    match state.saved_views.remove_saved_view(view_id).await {
+        Ok(true) => StatusCode::NO_CONTENT.into_response(),
+        Ok(false) => view_not_found(),
+        Err(error) => storage_failure(&error),
+    }
+}

@@ -2480,6 +2480,7 @@ impl TuiState {
             // them, without moving the picker's selection.
             ManagedEvent::SessionTitleChanged(_)
             | ManagedEvent::SessionTitlePendingChanged(_)
+            | ManagedEvent::SessionLinkedIssuesChanged(_)
             | ManagedEvent::SessionSettlementChanged(_)
             | ManagedEvent::SessionStandingInputsChanged(_)
             | ManagedEvent::SessionWorkingChanged(_)

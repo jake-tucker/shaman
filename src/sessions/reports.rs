@@ -97,6 +97,7 @@ impl SessionStore {
         for report in reports.into_iter().rev() {
             match report {
                 Report::Move(note) => record.owe_move_note(note.from),
+                Report::IssueContext(context) => record.issue_context = Some(context),
                 report => record.held_reports.push_front(report),
             }
         }
@@ -217,7 +218,9 @@ impl SessionRecord {
                 continues: false,
             })
         });
+        let issues = self.issue_context.take().map(Report::from);
         note.into_iter()
+            .chain(issues)
             .chain(self.held_reports.drain(..))
             .collect()
     }

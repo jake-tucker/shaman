@@ -60,6 +60,7 @@ pub fn pairing_wire() -> Value {
         .message::<SessionError>("refusal");
     listener(&mut wire);
     workspaces(&mut wire);
+    issues(&mut wire);
     sessions(&mut wire);
     session(&mut wire);
     wire.document()
@@ -169,6 +170,80 @@ fn workspaces(wire: &mut WireSchema) {
     // What a Remote of the Serving Server is asked, carried on to it: the
     // same routes again.
     wire.api("ANY /v1/remotes/{name}/{*path}");
+}
+
+/// The Issue Trackers a Server reaches through its own Forge Hosts, its
+/// Sessions' Issue Links, and the Saved Views it keeps (ADR-0110).
+fn issues(wire: &mut WireSchema) {
+    use shaman_protocol::{
+        CommentOnIssueRequest, CreateIssueRequest, ISSUE_CANDIDATES_PATH, ISSUE_COMMENTS_LIST_PATH,
+        ISSUE_COMMENTS_PATH, ISSUE_CREATE_PATH, ISSUE_DETAIL_PATH, ISSUE_LINKED_SESSIONS_PATH,
+        ISSUE_LIST_PATH, ISSUE_REACTIONS_PATH, ISSUE_RESOLVE_URL_PATH, ISSUE_SAVED_VIEW_PATH,
+        ISSUE_SAVED_VIEWS_PATH, ISSUE_SCOPES_PATH, ISSUE_STATE_PATH, ISSUE_STATUSES_PATH,
+        ISSUE_TEMPLATES_PATH, ISSUE_UPDATE_PATH, IssueCandidates, IssueCandidatesRequest,
+        IssueComment, IssueCommentPage, IssueCommentsRequest, IssueDetail, IssueDetailRequest,
+        IssueLinkedSessions, IssueLinkedSessionsRequest, IssueListRequest, IssueListing,
+        IssueReactionRequest, IssueReactions, IssueSavedView, IssueSavedViewInput, IssueSavedViews,
+        IssueScopes, IssueStatuses, IssueStatusesRequest, IssueTemplates, IssueTemplatesRequest,
+        IssueUrlRequest, LinkSessionIssueRequest, ResolvedIssueUrl, SESSION_ISSUES_PATH,
+        SessionIssueLinks, SetIssueStateRequest, UnlinkSessionIssueRequest, UpdateIssueRequest,
+    };
+    wire.api(&format!("GET {ISSUE_SCOPES_PATH}"))
+        .answer::<IssueScopes>();
+    wire.api(&format!("POST {ISSUE_LIST_PATH}"))
+        .body::<IssueListRequest>()
+        .answer::<IssueListing>();
+    wire.api(&format!("POST {ISSUE_RESOLVE_URL_PATH}"))
+        .body::<IssueUrlRequest>()
+        .answer::<ResolvedIssueUrl>();
+    wire.api(&format!("POST {ISSUE_DETAIL_PATH}"))
+        .body::<IssueDetailRequest>()
+        .answer::<IssueDetail>();
+    wire.api(&format!("POST {ISSUE_STATUSES_PATH}"))
+        .body::<IssueStatusesRequest>()
+        .answer::<IssueStatuses>();
+    wire.api(&format!("POST {ISSUE_COMMENTS_LIST_PATH}"))
+        .body::<IssueCommentsRequest>()
+        .answer::<IssueCommentPage>();
+    wire.api(&format!("POST {ISSUE_CANDIDATES_PATH}"))
+        .body::<IssueCandidatesRequest>()
+        .answer::<IssueCandidates>();
+    wire.api(&format!("POST {ISSUE_TEMPLATES_PATH}"))
+        .body::<IssueTemplatesRequest>()
+        .answer::<IssueTemplates>();
+    wire.api(&format!("POST {ISSUE_CREATE_PATH}"))
+        .body::<CreateIssueRequest>()
+        .answer::<IssueDetail>();
+    wire.api(&format!("POST {ISSUE_UPDATE_PATH}"))
+        .body::<UpdateIssueRequest>()
+        .answer::<IssueDetail>();
+    wire.api(&format!("POST {ISSUE_STATE_PATH}"))
+        .body::<SetIssueStateRequest>()
+        .answer::<IssueDetail>();
+    wire.api(&format!("POST {ISSUE_COMMENTS_PATH}"))
+        .body::<CommentOnIssueRequest>()
+        .answer::<IssueComment>();
+    wire.api(&format!("POST {ISSUE_REACTIONS_PATH}"))
+        .body::<IssueReactionRequest>()
+        .answer::<IssueReactions>();
+    wire.api(&format!("POST {ISSUE_LINKED_SESSIONS_PATH}"))
+        .body::<IssueLinkedSessionsRequest>()
+        .answer::<IssueLinkedSessions>();
+    wire.api(&format!("POST {SESSION_ISSUES_PATH}"))
+        .body::<LinkSessionIssueRequest>()
+        .answer::<SessionIssueLinks>();
+    wire.api(&format!("DELETE {SESSION_ISSUES_PATH}"))
+        .body::<UnlinkSessionIssueRequest>()
+        .answer::<SessionIssueLinks>();
+    wire.api(&format!("GET {ISSUE_SAVED_VIEWS_PATH}"))
+        .answer::<IssueSavedViews>();
+    wire.api(&format!("POST {ISSUE_SAVED_VIEWS_PATH}"))
+        .body::<IssueSavedViewInput>()
+        .answer::<IssueSavedView>();
+    wire.api(&format!("PUT {ISSUE_SAVED_VIEW_PATH}"))
+        .body::<IssueSavedViewInput>()
+        .answer::<IssueSavedView>();
+    wire.api(&format!("DELETE {ISSUE_SAVED_VIEW_PATH}"));
 }
 
 /// The Sessions a Server holds, listed and begun.

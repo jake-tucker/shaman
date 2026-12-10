@@ -2569,6 +2569,7 @@ async fn follow_catalog(
                 | SessionCatalogEvent::SessionDeleted(_)
                 | SessionCatalogEvent::SessionTitleChanged(_)
                 | SessionCatalogEvent::SessionTitlePendingChanged(_)
+                | SessionCatalogEvent::SessionLinkedIssuesChanged(_)
                 | SessionCatalogEvent::SessionSettlementChanged(_)
                 | SessionCatalogEvent::SessionWorkingChanged(_)
                 | SessionCatalogEvent::SessionMonitoringChanged(_)

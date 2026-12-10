@@ -296,6 +296,235 @@ impl SessionCommands {
             .await
     }
 
+    /// The Issue Scopes the Server this transport reaches derives from its
+    /// Workspaces, and the issue URLs its trackers recognise (ADR-0110).
+    pub async fn issue_scopes(&self) -> Result<crate::protocol::IssueScopes> {
+        self.get_json(crate::protocol::ISSUE_SCOPES_PATH, "issue scopes")
+            .await
+    }
+
+    /// A page of issues across the Server's Issue Scopes.
+    pub async fn list_issues(
+        &self,
+        request: &crate::protocol::IssueListRequest,
+    ) -> Result<crate::protocol::IssueListing> {
+        self.post_json(crate::protocol::ISSUE_LIST_PATH, request, "issue listing")
+            .await
+    }
+
+    /// The issue a URL names, where the Server's trackers recognise it.
+    pub async fn resolve_issue_url(&self, url: &str) -> Result<crate::protocol::ResolvedIssueUrl> {
+        self.post_json(
+            crate::protocol::ISSUE_RESOLVE_URL_PATH,
+            &crate::protocol::IssueUrlRequest {
+                url: url.to_owned(),
+            },
+            "issue URL",
+        )
+        .await
+    }
+
+    /// One issue whole.
+    pub async fn issue_detail(
+        &self,
+        request: &crate::protocol::IssueDetailRequest,
+    ) -> Result<crate::protocol::IssueDetail> {
+        self.post_json(crate::protocol::ISSUE_DETAIL_PATH, request, "issue detail")
+            .await
+    }
+
+    /// How several issues stand now.
+    pub async fn issue_statuses(
+        &self,
+        request: &crate::protocol::IssueStatusesRequest,
+    ) -> Result<crate::protocol::IssueStatuses> {
+        self.post_json(
+            crate::protocol::ISSUE_STATUSES_PATH,
+            request,
+            "issue statuses",
+        )
+        .await
+    }
+
+    /// An issue's comments before a cursor.
+    pub async fn issue_comments(
+        &self,
+        request: &crate::protocol::IssueCommentsRequest,
+    ) -> Result<crate::protocol::IssueCommentPage> {
+        self.post_json(
+            crate::protocol::ISSUE_COMMENTS_LIST_PATH,
+            request,
+            "issue comments",
+        )
+        .await
+    }
+
+    /// Whom an issue in a scope may be assigned to, and its labels.
+    pub async fn issue_candidates(
+        &self,
+        request: &crate::protocol::IssueCandidatesRequest,
+    ) -> Result<crate::protocol::IssueCandidates> {
+        self.post_json(
+            crate::protocol::ISSUE_CANDIDATES_PATH,
+            request,
+            "issue candidates",
+        )
+        .await
+    }
+
+    /// The templates a scope offers new issues.
+    pub async fn issue_templates(
+        &self,
+        request: &crate::protocol::IssueTemplatesRequest,
+    ) -> Result<crate::protocol::IssueTemplates> {
+        self.post_json(
+            crate::protocol::ISSUE_TEMPLATES_PATH,
+            request,
+            "issue templates",
+        )
+        .await
+    }
+
+    /// Files a new issue.
+    pub async fn create_issue(
+        &self,
+        request: &crate::protocol::CreateIssueRequest,
+    ) -> Result<crate::protocol::IssueDetail> {
+        self.post_json(
+            crate::protocol::ISSUE_CREATE_PATH,
+            request,
+            "issue creation",
+        )
+        .await
+    }
+
+    /// Changes an issue's title, body, labels or assignees.
+    pub async fn update_issue(
+        &self,
+        request: &crate::protocol::UpdateIssueRequest,
+    ) -> Result<crate::protocol::IssueDetail> {
+        self.post_json(crate::protocol::ISSUE_UPDATE_PATH, request, "issue update")
+            .await
+    }
+
+    /// Moves an issue to one of the states its detail offers.
+    pub async fn set_issue_state(
+        &self,
+        request: &crate::protocol::SetIssueStateRequest,
+    ) -> Result<crate::protocol::IssueDetail> {
+        self.post_json(crate::protocol::ISSUE_STATE_PATH, request, "issue state")
+            .await
+    }
+
+    /// Comments on an issue.
+    pub async fn comment_on_issue(
+        &self,
+        request: &crate::protocol::CommentOnIssueRequest,
+    ) -> Result<crate::protocol::IssueComment> {
+        self.post_json(
+            crate::protocol::ISSUE_COMMENTS_PATH,
+            request,
+            "issue comment",
+        )
+        .await
+    }
+
+    /// Adds or takes away a reaction on an issue or one of its comments.
+    pub async fn react_to_issue(
+        &self,
+        request: &crate::protocol::IssueReactionRequest,
+    ) -> Result<crate::protocol::IssueReactions> {
+        self.post_json(
+            crate::protocol::ISSUE_REACTIONS_PATH,
+            request,
+            "issue reaction",
+        )
+        .await
+    }
+
+    /// Which of the Server's Sessions link each of several issues.
+    pub async fn issue_linked_sessions(
+        &self,
+        request: &crate::protocol::IssueLinkedSessionsRequest,
+    ) -> Result<crate::protocol::IssueLinkedSessions> {
+        self.post_json(
+            crate::protocol::ISSUE_LINKED_SESSIONS_PATH,
+            request,
+            "issue linked sessions",
+        )
+        .await
+    }
+
+    /// Links an issue to a top-level Session, answering its links after.
+    pub async fn link_session_issue(
+        &self,
+        session_id: SessionId,
+        request: &crate::protocol::LinkSessionIssueRequest,
+    ) -> Result<crate::protocol::SessionIssueLinks> {
+        self.post_json(&session_path(session_id, "/issues"), request, "issue link")
+            .await
+    }
+
+    /// Takes an issue's link from a Session, answering its links after.
+    pub async fn unlink_session_issue(
+        &self,
+        session_id: SessionId,
+        request: &crate::protocol::UnlinkSessionIssueRequest,
+    ) -> Result<crate::protocol::SessionIssueLinks> {
+        let response = self
+            .send(
+                json(
+                    Method::DELETE,
+                    &session_path(session_id, "/issues"),
+                    request,
+                )?,
+                "issue unlink command",
+            )
+            .await?;
+        decode_api_response(response, "issue unlink").await
+    }
+
+    /// The Saved Views the Server keeps.
+    pub async fn saved_views(&self) -> Result<crate::protocol::IssueSavedViews> {
+        self.get_json(crate::protocol::ISSUE_SAVED_VIEWS_PATH, "saved views")
+            .await
+    }
+
+    /// Keeps a new Saved View on the Server.
+    pub async fn add_saved_view(
+        &self,
+        input: &crate::protocol::IssueSavedViewInput,
+    ) -> Result<crate::protocol::IssueSavedView> {
+        self.post_json(crate::protocol::ISSUE_SAVED_VIEWS_PATH, input, "saved view")
+            .await
+    }
+
+    /// Replaces a Saved View the Server keeps.
+    pub async fn replace_saved_view(
+        &self,
+        view_id: &str,
+        input: &crate::protocol::IssueSavedViewInput,
+    ) -> Result<crate::protocol::IssueSavedView> {
+        let response = self
+            .send(
+                json(Method::PUT, &saved_view_path(view_id), input)?,
+                "saved view command",
+            )
+            .await?;
+        decode_api_response(response, "saved view").await
+    }
+
+    /// Removes a Saved View the Server keeps.
+    pub async fn remove_saved_view(&self, view_id: &str) -> Result<()> {
+        let response = self
+            .send(
+                bodiless(Method::DELETE, &saved_view_path(view_id))?,
+                "saved view removal",
+            )
+            .await?;
+        decode_empty_api_response(response, "saved view removal").await
+    }
+
     /// An image a forge serves, fetched by the Server this transport reaches
     /// with its own credentials: its type, as its own bytes say, and its
     /// bytes.
@@ -830,6 +1059,15 @@ fn bodiless(method: Method, path: &str) -> Result<http::Request<Bytes>> {
         .uri(path)
         .body(Bytes::new())
         .context("build the request")
+}
+
+/// The route of the Saved View `view_id`, its id escaped as a path segment.
+fn saved_view_path(view_id: &str) -> String {
+    format!(
+        "{}/{}",
+        crate::protocol::ISSUE_SAVED_VIEWS_PATH,
+        segment(view_id)
+    )
 }
 
 /// A request to `path` carrying `body` as JSON.
