@@ -204,7 +204,7 @@ async fn a_settled_tree_nothing_holds_is_evicted_once_idle_and_reads_back_as_it_
     );
 
     // Reading any Session of it reads the whole tree back.
-    store.hydrate(child_id).await.unwrap();
+    drop(store.hydrate(child_id).await.unwrap());
     assert_eq!(snapshot(&store, root_id), root);
     assert_eq!(snapshot(&store, child_id), child);
 
@@ -213,7 +213,7 @@ async fn a_settled_tree_nothing_holds_is_evicted_once_idle_and_reads_back_as_it_
         store.evict_idle_trees(Duration::ZERO, &NoActors).await,
         vec![root_id]
     );
-    store.hydrate(root_id).await.unwrap();
+    drop(store.hydrate(root_id).await.unwrap());
     assert_eq!(snapshot(&store, root_id), root);
     writer.shutdown().await.unwrap();
 }
@@ -333,7 +333,7 @@ async fn a_tree_anything_holds_stays_until_nothing_does() {
         store.evict_idle_trees(Duration::ZERO, &NoActors).await,
         vec![root_id]
     );
-    store.hydrate(root_id).await.unwrap();
+    drop(store.hydrate(root_id).await.unwrap());
     assert_eq!(snapshot(&store, root_id), held);
     assert_eq!(snapshot(&store, root_id).title, "Unsaved");
     writer.shutdown().await.unwrap();
@@ -353,17 +353,17 @@ async fn a_tree_is_evicted_only_once_idle_for_the_whole_period() {
     let evicted = store.evict_idle_trees(idle, &NoActors).await;
     assert!(evicted.is_empty() || before.elapsed() >= idle);
     if !evicted.is_empty() {
-        store.hydrate(root_id).await.unwrap();
+        drop(store.hydrate(root_id).await.unwrap());
     }
 
     // An access entering the hydration boundary uses it again.
     tokio::time::sleep(idle).await;
     let before = Instant::now();
-    store.hydrate(root_id).await.unwrap();
+    drop(store.hydrate(root_id).await.unwrap());
     let evicted = store.evict_idle_trees(idle, &NoActors).await;
     assert!(evicted.is_empty() || before.elapsed() >= idle);
     if !evicted.is_empty() {
-        store.hydrate(root_id).await.unwrap();
+        drop(store.hydrate(root_id).await.unwrap());
     }
 
     tokio::time::sleep(idle).await;
@@ -878,7 +878,7 @@ async fn prices_answered_while_a_tree_stood_evicted_are_taken_for_its_next_read_
             )),
         )
         .unwrap();
-    store.hydrate(session_id).await.unwrap();
+    drop(store.hydrate(session_id).await.unwrap());
     assert_eq!(
         snapshot(&store, session_id)
             .session
@@ -1108,7 +1108,7 @@ async fn a_file_changes_diffs_are_held_until_it_settles_and_their_save_lands() {
         vec![session_id]
     );
     assert_eq!(held(&store, session_id), 0);
-    store.hydrate(session_id).await.unwrap();
+    drop(store.hydrate(session_id).await.unwrap());
     assert_eq!(
         held(&store, session_id),
         0,
@@ -1212,4 +1212,31 @@ async fn a_save_out_of_step_lets_go_of_no_diff_and_the_whole_save_writes_it() {
             .unwrap(),
         Some(recorded)
     );
+}
+
+/// An act upon a Session reads it in and then waits on one thing and another
+/// before it changes it, for longer than a tree may go unused: the tree stays
+/// until the act is done, whichever Session of it the act is upon, and is
+/// evicted once it has gone unused since.
+#[tokio::test]
+async fn a_tree_an_act_is_under_way_upon_stays_until_it_is_done() {
+    let data_dir = tempfile::tempdir().unwrap();
+    let workspace = tempfile::tempdir().unwrap();
+    let (_repository, writer, store) = store(data_dir.path()).await;
+    let (root_id, child_id) = settled_tree(&store, workspace.path());
+    let evict = async || store.evict_idle_trees(Duration::ZERO, &NoActors).await;
+
+    for upon in [root_id, child_id] {
+        let acting = store.hydrate(upon).await.unwrap();
+        let also = store.hydrate(upon).await.unwrap();
+        assert_eq!(evict().await, []);
+        drop(acting);
+        assert_eq!(evict().await, [], "another act upon it goes on");
+        drop(also);
+        assert_eq!(evict().await, [root_id]);
+        // Read in again by an act that began while it waited in storage.
+        drop(store.hydrate(upon).await.unwrap());
+        assert_eq!(evict().await, [root_id]);
+    }
+    writer.shutdown().await.unwrap();
 }

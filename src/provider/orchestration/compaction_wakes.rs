@@ -229,7 +229,8 @@ async fn wake(
 ) {
     let sessions = &orchestrator.sessions;
     find_prices();
-    let woken = match sessions.hydrate(session_id).await {
+    let in_use = sessions.hydrate(session_id).await;
+    let woken = match &in_use {
         Err(error) => {
             tracing::warn!(
                 %session_id,
@@ -238,8 +239,8 @@ async fn wake(
             false
         }
         // Gone, or found unreadable as it was read.
-        Ok(()) if !sessions.holds(session_id) => false,
-        Ok(()) => orchestrator
+        Ok(_) if !sessions.holds(session_id) => false,
+        Ok(_) => orchestrator
             .resolve_runtime(session_id)
             .ok()
             .and_then(|runtime| {

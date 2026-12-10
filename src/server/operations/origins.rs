@@ -1421,10 +1421,13 @@ impl SessionOperations {
         &self,
         session_id: SessionId,
     ) -> Result<SnapshotWithSummary, SessionReadRefusal> {
-        if let Err(error) = self.sessions.hydrate(session_id).await {
-            tracing::warn!(%session_id, "a Session read with its summary could not be loaded: {error}");
-            return Err(SessionReadRefusal::Unloadable);
-        }
+        let _in_use = match self.sessions.hydrate(session_id).await {
+            Ok(in_use) => in_use,
+            Err(error) => {
+                tracing::warn!(%session_id, "a Session read with its summary could not be loaded: {error}");
+                return Err(SessionReadRefusal::Unloadable);
+            }
+        };
         let Some((snapshot, summary)) = self.sessions.snapshot_and_summary(session_id) else {
             let unreadable = self
                 .sessions

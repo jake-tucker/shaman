@@ -147,7 +147,8 @@ impl SessionOperations {
         session_id: SessionId,
         link: SessionIssueLink,
     ) -> Result<Vec<SessionIssueLink>, IssueLinkError> {
-        self.hydrate(session_id)
+        let _in_use = self
+            .hydrate(session_id)
             .await
             .map_err(|error| IssueLinkError::Unrecorded(anyhow::anyhow!("{error}")))?;
         self.sessions.link_issue(session_id, link)
@@ -161,7 +162,8 @@ impl SessionOperations {
         issue: &IssueRef,
     ) -> Result<Vec<SessionIssueLink>, IssueLinkError> {
         self.sessions.may_link_issues(session_id)?;
-        self.hydrate(session_id)
+        let _in_use = self
+            .hydrate(session_id)
             .await
             .map_err(|error| IssueLinkError::Unrecorded(anyhow::anyhow!("{error}")))?;
         self.sessions.unlink_issue(session_id, issue)

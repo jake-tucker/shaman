@@ -1,6 +1,9 @@
 //! The shared admission boundary between durable metadata and mutable histories.
 
-use std::collections::HashSet;
+use std::{
+    collections::HashSet,
+    sync::{Arc, Mutex},
+};
 
 use super::{
     SESSION_UPDATE_CAPACITY, SessionRecord, SessionStore, SessionStoreState,
@@ -22,7 +25,59 @@ pub(super) const STOPPED_SUBAGENT_MESSAGE: &str =
 /// Why any other Turn found open at start failed.
 pub(super) const STOPPED_TURN_MESSAGE: &str = "The server stopped before this Turn finished.";
 
+/// A Session's tree kept in memory for an act upon it, from before its history
+/// is read in until this is dropped. An act reads more than once, and waits
+/// between — on storage, on Git, on a Provider — for longer than a tree may
+/// go unused, and a tree evicted meanwhile would have what it then changes
+/// refused.
+#[must_use = "the tree may be evicted once this is dropped"]
+pub(crate) struct InUse {
+    state: Arc<Mutex<SessionStoreState>>,
+    session_id: SessionId,
+}
+
+impl InUse {
+    fn of(store: &SessionStore, session_id: SessionId) -> Self {
+        let mut state = store
+            .state
+            .lock()
+            .expect("Session store lock is not poisoned");
+        *state.in_use.entry(session_id).or_default() += 1;
+        Self {
+            state: store.state.clone(),
+            session_id,
+        }
+    }
+}
+
+impl Drop for InUse {
+    fn drop(&mut self) {
+        // One poisoned has failed every reader already.
+        let Ok(mut state) = self.state.lock() else {
+            return;
+        };
+        if let Some(uses) = state.in_use.get_mut(&self.session_id) {
+            *uses -= 1;
+            if *uses == 0 {
+                state.in_use.remove(&self.session_id);
+            }
+        }
+        // It goes unused from here.
+        state.mark_used(self.session_id);
+    }
+}
+
 impl SessionStore {
+    /// Reads in the tree `session_id` belongs to where its history waits in
+    /// storage (see [`Self::read_in`]), and keeps it in memory for as long as
+    /// what this answers with is held, which is until the act that needs it is
+    /// done.
+    pub(crate) async fn hydrate(&self, session_id: SessionId) -> Result<InUse, StorageError> {
+        let in_use = InUse::of(self, session_id);
+        self.read_in(session_id).await?;
+        Ok(in_use)
+    }
+
     /// Restore the entire containing tree before exposing history or admitting
     /// work: reconciliation can mutate any ancestor or descendant. Waiting for
     /// another reader never occupies a blocking thread or the store lock.
@@ -34,9 +89,8 @@ impl SessionStore {
     /// Prompts withdraw, stopped Turns settle, and unpinned Approval
     /// Postures follow the current Settings. A tree is evicted only once
     /// none of that would move it, so reading it in again changes nothing
-    /// it held. An access to a tree already held marks it used, so it is not
-    /// evicted from under the access that just entered.
-    pub(crate) async fn hydrate(&self, session_id: SessionId) -> Result<(), StorageError> {
+    /// it held.
+    async fn read_in(&self, session_id: SessionId) -> Result<(), StorageError> {
         // Active trees need no admission gate and never wait behind another
         // tree's first read. Recheck after the gate to coalesce waiting readers.
         {
@@ -259,12 +313,12 @@ impl SessionStore {
         // An owner this process admitted stays indexed while its history is
         // evicted, and the conflict and retry rules read that history.
         if let Some(owner) = known {
-            return self.hydrate(owner).await;
+            return self.read_in(owner).await;
         }
         if let Some(repository) = repository
             && let Some(id) = repository.prompt_session(prompt_id).await?
         {
-            self.hydrate(id).await?;
+            self.read_in(id).await?;
             // A malformed owner's identity must still prevent re-use from
             // replacing its durable Prompt row in another Session.
             if !self.knows_prompt(prompt_id) {

@@ -29,7 +29,7 @@ impl SessionStore {
         &self,
         session_id: SessionId,
     ) -> Result<Option<SessionTreeOutline>, StorageError> {
-        self.hydrate(session_id).await?;
+        let _in_use = self.hydrate(session_id).await?;
         let mut state = self
             .state
             .lock()

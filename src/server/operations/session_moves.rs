@@ -384,7 +384,8 @@ impl SessionOperations {
         if let MoveAsker::Agent(agent) = asker {
             self.judge_agents_reach(agent, session_id)?;
         }
-        self.hydrate(session_id)
+        let _in_use = self
+            .hydrate(session_id)
             .await
             .map_err(|_| MoveRefusal::Storage)?;
         let session = self
@@ -719,9 +720,9 @@ impl SessionOperations {
     /// Session's next settling.
     async fn settle_pending_move(&self, session_id: SessionId) {
         // Hydrating says what it could not read for itself.
-        if self.hydrate(session_id).await.is_err() {
+        let Ok(_in_use) = self.hydrate(session_id).await else {
             return;
-        }
+        };
         while let Some(pending) = self.sessions.pending_move_to_settle(session_id) {
             match self.apply_or_fail_move(session_id, &pending).await {
                 Ok(PendingMoveSettled::Overtaken) => {}

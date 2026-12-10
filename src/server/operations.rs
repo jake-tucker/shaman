@@ -57,10 +57,10 @@ use crate::protocol::{
 use crate::provider::{AcpInstalls, ProviderOrchestrator, ProviderRegistry, SessionInterruption};
 use crate::questionnaire::AnswerMismatch;
 use crate::sessions::{
-    AdmitPromptError, ApprovalPostureUpdate, CreateSessionError, Derivation, InterruptSessionError,
-    IssueLinkError, PastCeiling, PeerBeginning, PeerSelection, PromotionCandidate,
-    PromptAdmissionDisposition, PromptMutationError, ProposalRefusal, SessionStore, SetTitleError,
-    SettleSessionError, StoreOutcome,
+    AdmitPromptError, ApprovalPostureUpdate, CreateSessionError, Derivation, InUse,
+    InterruptSessionError, IssueLinkError, PastCeiling, PeerBeginning, PeerSelection,
+    PromotionCandidate, PromptAdmissionDisposition, PromptMutationError, ProposalRefusal,
+    SessionStore, SetTitleError, SettleSessionError, StoreOutcome,
 };
 use crate::sidekick::SidekickWorkspace;
 use crate::skill_catalog::{SkillCatalogError, SkillCatalogService};
@@ -1137,7 +1137,8 @@ impl SessionOperations {
         author: Option<Author>,
         peer: Option<&str>,
     ) -> Result<StoreOutcome<AdmittedPrompt>, PromptRefusal> {
-        self.hydrate(session_id)
+        let _in_use = self
+            .hydrate(session_id)
             .await
             .map_err(|_| PromptRefusal::Storage)?;
         if self.refuses_author(session_id, author.as_ref()) {
@@ -1257,7 +1258,8 @@ impl SessionOperations {
         prompt_id: PromptId,
         peer: Option<&str>,
     ) -> Result<Prompt, PromotionRefusal> {
-        self.hydrate(session_id)
+        let _in_use = self
+            .hydrate(session_id)
             .await
             .map_err(|_| PromptRefusal::Storage)?;
         let steering = self.providers.steer_support(session_id);
@@ -1445,7 +1447,8 @@ impl SessionOperations {
         session_id: SessionId,
         author: Option<&Author>,
     ) -> Result<InterruptOutcome, InterruptRefusal> {
-        self.hydrate(session_id)
+        let _in_use = self
+            .hydrate(session_id)
             .await
             .map_err(|_| InterruptRefusal::Storage)?;
         if self.refuses_author(session_id, author) {
@@ -1502,7 +1505,8 @@ impl SessionOperations {
         settled: bool,
         author: Option<&Author>,
     ) -> Result<SessionSummary, SettleRefusal> {
-        self.hydrate(session_id)
+        let _in_use = self
+            .hydrate(session_id)
             .await
             .map_err(|_| SettleRefusal::Storage)?;
         if self.refuses_author(session_id, author) {
@@ -1527,7 +1531,8 @@ impl SessionOperations {
         session_id: SessionId,
         title: &str,
     ) -> Result<SessionSummary, SetTitleError> {
-        self.hydrate(session_id)
+        let _in_use = self
+            .hydrate(session_id)
             .await
             .map_err(|_| SetTitleError::Storage)?;
         self.sessions.set_title(session_id, title)
@@ -1538,7 +1543,8 @@ impl SessionOperations {
         &self,
         session_id: SessionId,
     ) -> Result<bool, ProposalRefusal> {
-        self.hydrate(session_id)
+        let _in_use = self
+            .hydrate(session_id)
             .await
             .map_err(|_| ProposalRefusal::Storage)?;
         let session = self
@@ -1555,7 +1561,8 @@ impl SessionOperations {
         &self,
         session_id: SessionId,
     ) -> Result<String, ProposalRefusal> {
-        self.hydrate(session_id)
+        let _in_use = self
+            .hydrate(session_id)
             .await
             .map_err(|_| ProposalRefusal::Storage)?;
         let snapshot = self
@@ -1585,7 +1592,8 @@ impl SessionOperations {
         author: Option<Author>,
         peer: Option<&str>,
     ) -> Result<(), AnswerRefusal> {
-        self.hydrate(session_id)
+        let _in_use = self
+            .hydrate(session_id)
             .await
             .map_err(|_| AnswerRefusal::Storage)?;
         if self.refuses_author(session_id, author.as_ref()) {
@@ -1675,7 +1683,8 @@ impl SessionOperations {
         &self,
         plan: &mut crate::protocol::PreparedCheckout,
     ) -> Result<Option<SessionSnapshot>, String> {
-        self.sessions
+        let _in_use = self
+            .sessions
             .hydrate(plan.intended_session)
             .await
             .map_err(|e| e.to_string())?;
@@ -1857,7 +1866,8 @@ impl SessionOperations {
 
     /// Brings the tree of the Session an act names into memory, as the Session
     /// API's hydration boundary does for every request naming one.
-    async fn hydrate(&self, session_id: SessionId) -> Result<(), StorageError> {
+    /// What it answers with keeps the tree there until the act is done.
+    async fn hydrate(&self, session_id: SessionId) -> Result<InUse, StorageError> {
         self.sessions
             .hydrate(session_id)
             .await

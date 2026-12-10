@@ -852,7 +852,7 @@ async fn an_open_session_s_tools_are_read_from_storage_as_well() {
     record(&mut root, file_change(turn, ActivityStatus::Completed));
     let root_id = root.snapshot.session.id;
     let (store, writer) = restore_deferred(directory.path(), vec![root]).await;
-    store.hydrate(root_id).await.unwrap();
+    drop(store.hydrate(root_id).await.unwrap());
 
     let tools = read(&store, &over(START, END)).await.tools;
 

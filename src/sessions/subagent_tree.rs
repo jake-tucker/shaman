@@ -238,7 +238,7 @@ impl SessionStore {
         &self,
         session_id: SessionId,
     ) -> Result<(), StorageError> {
-        self.hydrate(session_id).await?;
+        let _in_use = self.hydrate(session_id).await?;
         let (repository, unread) = {
             let state = self
                 .state

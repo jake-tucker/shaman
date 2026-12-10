@@ -3,8 +3,8 @@
 //! in use rather than every one opened since it started.
 //!
 //! A tree is evicted whole, as it hydrates whole, and only once nothing holds
-//! any Session of it: no reader subscribed to it or to a tree listing it, no
-//! work running or owed in it — a Turn, a Prompt waiting for one, a Watch, a
+//! any Session of it: no act upon it under way, no reader subscribed to it or
+//! to a tree listing it, no work running or owed in it — a Turn, a Prompt waiting for one, a Watch, a
 //! wait on Subagents, a Report waiting to be told or owed to a Sidekick of it
 //! — nothing reading it back would move, and everything it owed storage
 //! landed. Reading it in again then changes nothing it held: its history is
@@ -333,6 +333,8 @@ impl SessionStoreState {
                 return true;
             };
             self.is_deferred(*session_id)
+                // An act upon it is under way.
+                || self.in_use.contains_key(session_id)
                 // A subscriber reads its updates.
                 || record.updates.receiver_count() > 0
                 || self.holds_work(*session_id, record)

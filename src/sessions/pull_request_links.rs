@@ -552,7 +552,7 @@ mod tests {
                 .linked_pull_requests,
             linked
         );
-        store.hydrate(session_id).await.unwrap();
+        drop(store.hydrate(session_id).await.unwrap());
         assert_eq!(
             store.snapshot(session_id).unwrap().linked_pull_requests,
             linked
@@ -653,7 +653,7 @@ mod tests {
         let read = listed.linked_pull_requests[0].snapshot.as_ref().unwrap();
         assert_eq!(read.title, "First");
         second.record_pull_request_snapshot(&linked.pull_request, None, &snapshot("Anew", 9));
-        second.hydrate(session_id).await.unwrap();
+        drop(second.hydrate(session_id).await.unwrap());
         // A later change of the Session takes nothing of it back.
         second.set_title(session_id, "Renamed").unwrap();
         let held = second.snapshot(session_id).unwrap();
@@ -666,7 +666,7 @@ mod tests {
         drop(second);
 
         let (_repository, writer, third) = store(data_dir.path()).await;
-        third.hydrate(session_id).await.unwrap();
+        drop(third.hydrate(session_id).await.unwrap());
         let read = third.snapshot(session_id).unwrap();
         assert_eq!((read.prompts.len(), read.turns.len()), (1, 1));
         assert_eq!(read.title, "Renamed");
@@ -743,7 +743,7 @@ mod tests {
         drop(first);
 
         let (repository, writer, second) = store(data_dir.path()).await;
-        second.hydrate(session_id).await.unwrap();
+        drop(second.hydrate(session_id).await.unwrap());
         assert_eq!(
             second.take_turn_head(session_id),
             [Report::from(context.clone())]
@@ -831,7 +831,7 @@ mod tests {
         drop(first);
 
         let (_repository, writer, second) = store(data_dir.path()).await;
-        second.hydrate(session_id).await.unwrap();
+        drop(second.hydrate(session_id).await.unwrap());
         assert_eq!(
             second.take_turn_head(session_id),
             [Report::from(issues), Report::from(pull_request)]
@@ -856,7 +856,7 @@ mod tests {
 
         let (_repository, writer, third) = store(data_dir.path()).await;
         assert_eq!(held(&third), (vec!["3".to_owned()], Vec::new()));
-        third.hydrate(session_id).await.unwrap();
+        drop(third.hydrate(session_id).await.unwrap());
         assert!(third.take_turn_head(session_id).is_empty());
         third
             .link_pull_request(
