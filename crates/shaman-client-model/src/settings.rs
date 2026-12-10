@@ -315,7 +315,7 @@ mod tests {
         let tui_keys: HashSet<&str> = general_tui.iter().map(|d| d.key).collect();
         assert!(tui_keys.contains(keys::UPDATES_MODE));
         assert!(tui_keys.contains(keys::SESSION_CONTENT_WIDTH));
-        assert!(!tui_keys.contains(keys::SIDEBAR_ROW_DENSITY));
+        assert!(tui_keys.contains(keys::SIDEBAR_ROW_DENSITY));
         assert!(!tui_keys.contains(keys::NOTIFICATIONS_EVENTS));
 
         // Every Setting offered to the Desktop is on one of the panel's tabs, none lost and none twice.

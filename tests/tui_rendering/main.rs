@@ -43,6 +43,8 @@ mod prompts_at_a_stop;
 mod provider_capabilities;
 mod provider_management;
 mod provisional_session;
+mod pull_requests;
+mod pull_requests_served;
 mod reading_presses;
 mod reasoning_cycle;
 mod relay_login_needed;

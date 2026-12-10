@@ -7,7 +7,7 @@ use ratatui::layout::Position;
 
 use crate::protocol::{
     AutoSettle, EffectiveSettings, Outlook, SessionListItem, SessionReference, SessionTimestamp,
-    SidebarVisibility, StandingReading, WorkspaceId,
+    SidebarRowDensity, SidebarVisibility, StandingReading, WorkspaceId,
 };
 
 use shaman_client_model::{
@@ -59,6 +59,9 @@ pub(super) struct Sidebar {
     /// Whether a row draws the Icon derived beside its Session's Title, which
     /// governs every frame from the moment the Setting lands.
     show_icons: bool,
+    /// How many lines an active row takes, which governs every frame from the
+    /// moment the Setting lands.
+    row_density: SidebarRowDensity,
     /// Whether the selector's entries stand open under it. While they do they
     /// are the list: the reader is choosing a Workspace rather than a Session,
     /// so both shelves stand down as they do under a query.
@@ -123,10 +126,16 @@ struct DrawnBody {
     furthest: usize,
 }
 
-/// The lines one active Sidebar row takes, the third of them saying nothing
-/// until git awareness gives it something to say
-/// (<https://github.com/jake-tucker/shaman/issues/169>).
-pub(super) const ACTIVE_ROW_LINES: usize = 3;
+/// The lines one active Sidebar row takes at `density`: three say where the
+/// work is, what it is and its checkout; two leave out where it is; and one
+/// says what it is alone.
+pub(super) const fn active_row_lines(density: SidebarRowDensity) -> usize {
+    match density {
+        SidebarRowDensity::Detailed => 3,
+        SidebarRowDensity::Balanced => 2,
+        SidebarRowDensity::Compact => 1,
+    }
+}
 
 /// What the reader's keys are on in the Sidebar. Almost always that is a
 /// Session, named by its id so the focus follows the work rather than the row
@@ -212,6 +221,7 @@ pub(super) enum SidebarShelf<'a> {
     /// Work still active, drawn in full so a reader can tell one Session from
     /// another at a glance.
     Active {
+        density: SidebarRowDensity,
         checkout_state: Option<&'a crate::protocol::CheckoutSummary>,
         /// Where a pending Move will take this Session once its Turn settles,
         /// which the line beneath its Title names.
@@ -254,7 +264,7 @@ impl SidebarShelf<'_> {
     /// The lines a row on this shelf takes.
     const fn lines(&self) -> usize {
         match self {
-            Self::Active { .. } => ACTIVE_ROW_LINES,
+            Self::Active { density, .. } => active_row_lines(*density),
             Self::Settled { .. } => 1,
         }
     }
@@ -720,6 +730,7 @@ impl Sidebar {
             column: SideColumn::new(Side::Left),
             auto_settle: AutoSettle::default(),
             show_icons: false,
+            row_density: SidebarRowDensity::default(),
             selector_open: false,
             logins_needed: HashSet::new(),
             settled_on_show: SETTLED_SHELF_OPENING,
@@ -749,6 +760,7 @@ impl Sidebar {
         let before = self.focus_order_before_change(listed);
         self.auto_settle = settings.sidebar.auto_settle;
         self.show_icons = settings.appearance.show_icons;
+        self.row_density = settings.sidebar.row_density;
         // A row the keys were on may have gone with the change.
         self.keep_focus_drawn(listed, &before);
         if !self.column.seed(settings.sidebar.initial_width) {
@@ -1967,6 +1979,7 @@ impl Sidebar {
                     open,
                     Some(session.reading(open)),
                     SidebarShelf::Active {
+                        density: self.row_density,
                         pending_move: session
                             .readable()
                             .and_then(|summary| summary.session.pending_move.as_ref())
@@ -2020,7 +2033,7 @@ impl Sidebar {
         if !self.query.is_empty() {
             return self.results(listed, settlement);
         }
-        let mut body = active_session_entries(listed.active(settlement));
+        let mut body = active_session_entries(listed.active(settlement), self.row_density);
         // A Remote that has stopped answering stands at the foot of the active
         // list whichever scope is chosen: Everywhere has one such row per
         // Remote it ranges over, and a narrower scope has the Outlook's own.
@@ -2071,6 +2084,7 @@ impl Sidebar {
                 .active(settlement)
                 .into_iter()
                 .filter(|row| title_carries(&self.query, row.title())),
+            self.row_density,
         );
         results.extend(
             listed
@@ -2317,10 +2331,12 @@ enum BodyEntry<'a> {
 }
 
 /// Active Session rows with exactly one blank line above, below, and between
-/// them. The spacers belong to the body projection so line windowing,
+/// them, but for rows of one line, which stand together as a list does. The
+/// spacers belong to the body projection so line windowing,
 /// rendering, and pointer geometry all read the same layout.
 fn active_session_entries<'a>(
     sessions: impl IntoIterator<Item = &'a ListedSession>,
+    density: SidebarRowDensity,
 ) -> Vec<BodyEntry<'a>> {
     let mut sessions = sessions.into_iter().peekable();
     if sessions.peek().is_none() {
@@ -2329,6 +2345,11 @@ fn active_session_entries<'a>(
     let mut entries = vec![BodyEntry::Spacer];
     for session in sessions {
         entries.push(BodyEntry::Session(session, Standing::Active));
+        if density != SidebarRowDensity::Compact {
+            entries.push(BodyEntry::Spacer);
+        }
+    }
+    if density == SidebarRowDensity::Compact {
         entries.push(BodyEntry::Spacer);
     }
     entries

@@ -28,10 +28,10 @@ pub use shaman_client_model::issues::{IssuesAnswer, IssuesAsk};
 
 use super::{
     commands::{SemanticCommandId, is_leader},
+    field_caret::{FieldCaret, TextEdit, text_edit},
     pointer_targets::PointerTargets,
     side_column::{FrameColumns, Side, SideColumn, lay_out},
     state::{Application, ApplicationTransition, CommandId, TuiState},
-    text_layout::TextLayout,
 };
 use crate::protocol::{Outlook, SessionReference, SessionTimestamp};
 
@@ -188,28 +188,6 @@ pub enum IssuesInputCommand {
     },
 }
 
-/// An edit to the field that takes what is typed.
-#[derive(Clone, Debug, Eq, PartialEq)]
-pub enum TextEdit {
-    Insert(String),
-    DeleteBackward,
-    DeleteForward,
-    Left,
-    Right,
-    Up,
-    Down,
-    LineStart,
-    LineEnd,
-}
-
-/// The caret in the field that takes what is typed. The text is the model's;
-/// where in it the next key lands is the terminal's.
-#[derive(Clone, Debug, Default)]
-pub(super) struct FieldCaret {
-    field: Option<TextField>,
-    at: usize,
-}
-
 /// The browser's columns, scroll and drawn places.
 #[derive(Clone, Debug)]
 pub(super) struct IssuesSurface {
@@ -238,7 +216,7 @@ pub(super) struct IssuesSurface {
     pub(super) sheet_first: Cell<usize>,
     /// How wide the field being typed in was last drawn.
     pub(super) field_width: Cell<u16>,
-    caret: FieldCaret,
+    caret: FieldCaret<TextField>,
     /// Bodies already laid out as Markdown, kept while they are drawn.
     pub(super) rendered: std::cell::RefCell<super::render::issues::RenderedBodies>,
 }
@@ -322,17 +300,9 @@ impl IssuesSurface {
             .unwrap_or(IssuesFocus::Reader)
     }
 
-    /// Where the caret stands in `text`, the field `field` holds: at its end
-    /// where the field was only now come to.
+    /// Where the caret stands in `text`, the field `field` holds.
     pub(super) fn caret_in(&self, field: TextField, text: &str) -> usize {
-        if self.caret.field != Some(field) {
-            return text.len();
-        }
-        let mut at = self.caret.at.min(text.len());
-        while !text.is_char_boundary(at) {
-            at -= 1;
-        }
-        at
+        self.caret.within(field, text)
     }
 
     /// Edits the field the model says takes what is typed.
@@ -343,60 +313,11 @@ impl IssuesSurface {
         else {
             return;
         };
-        let at = self.caret_in(field, &text);
-        let before = |at: usize| text[..at].chars().next_back().map_or(0, char::len_utf8);
-        let after = |at: usize| text[at..].chars().next().map_or(0, char::len_utf8);
-        let line_start = text[..at].rfind('\n').map_or(0, |newline| newline + 1);
-        let line_end = text[at..]
-            .find('\n')
-            .map_or(text.len(), |newline| at + newline);
-        let mut edited = None;
-        let at = match edit {
-            TextEdit::Insert(inserted) => {
-                let mut whole = text.clone();
-                whole.insert_str(at, &inserted);
-                // The model makes what is typed plain, so the caret follows
-                // the text it kept.
-                let rest = text.len() - at;
-                browser.set_text(whole);
-                let kept = browser.text_field().map_or(0, |(_, text)| text.len());
-                self.caret = FieldCaret {
-                    field: Some(field),
-                    at: kept.saturating_sub(rest),
-                };
-                return;
-            }
-            TextEdit::DeleteBackward => {
-                let from = at - before(at);
-                edited = Some(format!("{}{}", &text[..from], &text[at..]));
-                from
-            }
-            TextEdit::DeleteForward => {
-                edited = Some(format!("{}{}", &text[..at], &text[at + after(at)..]));
-                at
-            }
-            TextEdit::Left => at - before(at),
-            TextEdit::Right => at + after(at),
-            TextEdit::LineStart => line_start,
-            TextEdit::LineEnd => line_end,
-            TextEdit::Up | TextEdit::Down => {
-                let layout = TextLayout::new(&text, self.field_width.get());
-                let (row, column) = layout.cursor_position(at);
-                let row = if edit == TextEdit::Up {
-                    row.checked_sub(1)
-                } else {
-                    Some(row + 1).filter(|row| *row < layout.row_count())
-                };
-                row.map_or(at, |row| layout.cursor_target(row, column).offset)
-            }
-        };
-        if let Some(edited) = edited {
-            browser.set_text(edited);
-        }
-        self.caret = FieldCaret {
-            field: Some(field),
-            at,
-        };
+        self.caret
+            .edit(field, &text, self.field_width.get(), edit, |text| {
+                browser.set_text(text);
+                browser.text_field().map_or(0, |(_, text)| text.len())
+            });
     }
 
     /// Scrolls the thread by `by` rows, within what the last frame drew.
@@ -481,25 +402,6 @@ pub(super) fn command_for_issues_leader_event(event: InputEvent) -> Option<Comma
         return Some(CommandId::InvokeSemantic(SemanticCommandId::SidebarToggle));
     }
     super::keymap::command_for_leader_event(event)
-}
-
-/// What a key typed into a field does to it, where it does anything.
-fn text_edit(key: KeyEvent) -> Option<TextEdit> {
-    let plain = !key
-        .modifiers
-        .intersects(KeyModifiers::ALT | KeyModifiers::CONTROL);
-    Some(match key.code {
-        KeyCode::Char('a') if key.modifiers == KeyModifiers::CONTROL => TextEdit::LineStart,
-        KeyCode::Char('e') if key.modifiers == KeyModifiers::CONTROL => TextEdit::LineEnd,
-        KeyCode::Char(character) if plain => TextEdit::Insert(character.to_string()),
-        KeyCode::Backspace => TextEdit::DeleteBackward,
-        KeyCode::Delete => TextEdit::DeleteForward,
-        KeyCode::Left => TextEdit::Left,
-        KeyCode::Right => TextEdit::Right,
-        KeyCode::Home => TextEdit::LineStart,
-        KeyCode::End => TextEdit::LineEnd,
-        _ => return None,
-    })
 }
 
 fn command_for_search_key(key: KeyEvent) -> Option<IssuesInputCommand> {

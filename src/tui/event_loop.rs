@@ -1024,6 +1024,12 @@ impl RunLoop {
             .collect();
         asks.extend(
             self.application
+                .take_work_asks()
+                .into_iter()
+                .map(|ask| Ask::Runtime(RuntimeRequest::Work(Box::new(ask)))),
+        );
+        asks.extend(
+            self.application
                 .take_pull_request_asks()
                 .into_iter()
                 .map(|ask| Ask::Runtime(RuntimeRequest::PullRequestStatuses(ask))),
@@ -1553,6 +1559,10 @@ impl RunLoop {
             RuntimeEvent::Issues(answer) => {
                 self.needs_redraw = true;
                 self.apply(ApplicationEvent::Issues(*answer), asks)?;
+            }
+            RuntimeEvent::Work(answer) => {
+                self.needs_redraw = true;
+                self.apply(ApplicationEvent::Work(*answer), asks)?;
             }
             RuntimeEvent::PullRequestStatuses(answer) => {
                 self.needs_redraw = true;

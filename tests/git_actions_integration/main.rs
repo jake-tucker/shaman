@@ -4,6 +4,6 @@
 
 mod actions;
 mod copy;
-mod fixture;
+pub(crate) mod fixture;
 mod paired;
 mod safety;

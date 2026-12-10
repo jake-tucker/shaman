@@ -2419,20 +2419,22 @@ impl<'de> Deserialize<'de> for AutoSettle {
 
 travels_as!(AutoSettle, AutoSettleDocument);
 
-/// How many lines an active row of the desktop app's Sidebar takes. Every
-/// one carries its Session's Standing: three lines keep the Workspace and the
-/// Checkout State beside it, two the Rail and the Standing's word, and one a
-/// mark for the Standing alone.
+/// How many lines an active row of the Sidebar takes. Every one carries its
+/// Session's Standing: three lines keep the Workspace and the Checkout State
+/// beside it, two the Rail and the Standing's word, and one a mark for the
+/// Standing alone.
 #[derive(Clone, Copy, Debug, Default, Deserialize, Eq, PartialEq, Serialize)]
 #[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 #[serde(rename_all = "snake_case")]
 pub enum SidebarRowDensity {
-    /// Three lines, as the TUI draws every active row.
+    /// Three lines.
     #[default]
     Detailed,
     /// Two lines.
     Balanced,
-    /// One line, the rest shown beside the row while the pointer rests on it.
+    /// One line: the desktop app shows the rest beside the row while the
+    /// pointer rests on it, and the TUI the open Session's pull request at the
+    /// foot of the Sidebar.
     Compact,
 }
 

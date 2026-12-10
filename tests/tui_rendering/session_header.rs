@@ -62,6 +62,15 @@ fn header(application: &Application, width: u16) -> String {
         .expect("Session header")
 }
 
+/// `row` up to the way into the git actions, which stands at its right edge
+/// wherever the Session is in a Worktree, two columns from the branch.
+#[track_caller]
+fn before_git(row: &str) -> &str {
+    row.trim_end()
+        .strip_suffix("  [git ▾]")
+        .unwrap_or_else(|| panic!("the git actions end the header: {row:?}"))
+}
+
 /// How many columns of `row` stand before `text`.
 fn column_of(row: &str, text: &str) -> Option<usize> {
     row.find(text).map(|offset| row[..offset].chars().count())
@@ -149,7 +158,7 @@ fn the_branch_stands_at_the_right_edge_and_no_connection_status_is_shown() {
     // The default 80-column Session Content Column ends at column 90; the
     // header keeps the normally padded terminal width regardless (ADR-0012).
     let row = header(&application, 100);
-    assert!(row.trim_end().ends_with("feature/header"), "{row}");
+    assert!(before_git(&row).ends_with("feature/header"), "{row}");
     assert_eq!(row.trim_end().chars().count(), 100 - 2, "{row}");
     assert!(!row.contains(" · feature/header"), "{row}");
     assert!(!row.contains("Connected"), "{row}");
@@ -163,13 +172,13 @@ fn a_long_branch_spends_the_room_a_short_title_leaves_without_moving_it() {
         application_with_title_and_branch(workspace.path(), "Fix header", LONG_BRANCH);
 
     // The 96 columns inside the padding leave 43 beside a centered 10-column
-    // Title, and two of those separate it from the branch: 41 for the branch,
-    // its 40 kept characters split evenly about the ellipsis.
+    // Title. Two of those separate it from the branch and nine are the way into
+    // the git actions: 32 for the branch, whose odd kept character falls to its
+    // distinguishing end.
     let row = header(&application, 100);
     assert_eq!(column_of(&row, "Fix header"), Some((100 - 10) / 2), "{row}");
     assert!(
-        row.trim_end()
-            .ends_with("  feature/session-head…and-branch-placement"),
+        before_git(&row).ends_with("  feature/session…branch-placement"),
         "{row}"
     );
 }
@@ -179,14 +188,13 @@ fn a_long_title_moves_off_center_rather_than_truncating_beside_a_long_branch() {
     let workspace = workspace_dir();
     let application = application_with_title_and_branch(workspace.path(), LONG_TITLE, LONG_BRANCH);
 
-    // The branch keeps a third of the 96 columns inside the padding, 32, whose
-    // odd kept character falls to its distinguishing end. The Title stands two
+    // The branch and the way into the git actions keep a third of the 96 columns
+    // inside the padding, 32, of which 23 are the branch's. The Title stands two
     // columns short of it: 98 - 32 - 2 - 46 = 18, where centered would be 27.
     let row = header(&application, 100);
     assert_eq!(column_of(&row, LONG_TITLE), Some(18), "{row}");
     assert!(
-        row.trim_end()
-            .ends_with(&format!("{LONG_TITLE}  feature/session…branch-placement")),
+        before_git(&row).ends_with(&format!("{LONG_TITLE}  feature/ses…h-placement")),
         "{row}"
     );
 }
@@ -204,9 +212,9 @@ fn a_title_too_long_for_the_header_truncates_between_its_neighbors() {
             row.starts_with(&format!("  {name}  w")),
             "width {width}: {row}"
         );
-        assert!(row.contains("w…  feature/"), "width {width}: {row}");
+        assert!(row.contains("w…  feature"), "width {width}: {row}");
         assert!(
-            row.trim_end().ends_with("placement"),
+            before_git(&row).ends_with("lacement"),
             "width {width}: {row}"
         );
     }
@@ -222,7 +230,7 @@ fn a_title_with_an_emoji_presentation_truncates_inside_its_room() {
     let application = application_with_title_and_branch(workspace.path(), &title, "main");
 
     let row = header(&application, 100);
-    assert!(row.trim_end().ends_with("x…  main"), "{row}");
+    assert!(before_git(&row).ends_with("x…  main"), "{row}");
 }
 
 /// A linked Worktree's own label stands whole, and the cut falls in the branch
@@ -235,11 +243,11 @@ fn a_cut_branch_keeps_its_end_ahead_of_a_linked_worktrees_label() {
     snapshot.title = LONG_TITLE.into();
     show(&mut application, &snapshot);
 
-    // A third of the 96 columns inside the padding, less the 11 of the label.
+    // A third of the 96 columns inside the padding, less the 11 of the label and
+    // the nine of the way into the git actions.
     let row = header(&application, 100);
     assert!(
-        row.trim_end()
-            .ends_with("  feature/se…-placement (worktree)"),
+        before_git(&row).ends_with("  featu…cement (worktree)"),
         "{row}"
     );
 
@@ -248,8 +256,7 @@ fn a_cut_branch_keeps_its_end_ahead_of_a_linked_worktrees_label() {
     enable_icons(&mut application);
     let row = header(&application, 100);
     assert!(
-        row.trim_end()
-            .ends_with("  \u{ec7e} feature/sessio…ranch-placement"),
+        before_git(&row).ends_with("  \u{ec7e} feature/se…-placement"),
         "{row}"
     );
 }
@@ -300,7 +307,10 @@ fn branch_name_stands_across_from_the_workspace_name_in_the_session_header() {
         )),
         "{row}"
     );
-    assert!(row.trim_end().ends_with("feature/header-context"), "{row}");
+    assert!(
+        before_git(&row).ends_with("feature/header-context"),
+        "{row}"
+    );
     assert!(
         !row.contains(workspace.path().to_string_lossy().as_ref()),
         "the header names the workspace without showing its full path: {row}"
@@ -332,7 +342,7 @@ fn icons_identify_the_workspace_and_worktree_in_the_session_header() {
             "{row}"
         );
         assert!(
-            row.trim_end().ends_with(&format!("{icon} feature/icons")),
+            before_git(&row).ends_with(&format!("{icon} feature/icons")),
             "{row}"
         );
         assert!(!row.contains("(worktree)"), "{row}");
@@ -345,9 +355,7 @@ fn icons_identify_the_workspace_and_worktree_in_the_session_header() {
         settings(&mut application);
         let plain = header(&application, 240);
         assert!(
-            plain
-                .trim_end()
-                .ends_with(&format!(" feature/icons{legacy_suffix}")),
+            before_git(&plain).ends_with(&format!(" feature/icons{legacy_suffix}")),
             "{plain}"
         );
         assert!(
@@ -431,12 +439,12 @@ fn main_branch_is_shown_in_the_session_header() {
         application_with_checkout_branch(workspace.path(), CheckoutKind::Main, "main", false);
 
     let row = header(&application, 240);
-    assert!(row.trim_end().ends_with(" main"), "{row}");
+    assert!(before_git(&row).ends_with(" main"), "{row}");
 
     let linked =
         application_with_checkout_branch(workspace.path(), CheckoutKind::Linked, "main", false);
     let row = header(&linked, 240);
-    assert!(row.trim_end().ends_with(" main (worktree)"), "{row}");
+    assert!(before_git(&row).ends_with(" main (worktree)"), "{row}");
 }
 
 #[test]
@@ -451,8 +459,7 @@ fn linked_worktree_label_follows_the_branch_name_in_the_session_header() {
 
     let row = header(&application, 240);
     assert!(
-        row.trim_end()
-            .ends_with(" feature/worktree-context (worktree)"),
+        before_git(&row).ends_with(" feature/worktree-context (worktree)"),
         "{row}"
     );
 }
@@ -469,8 +476,7 @@ fn viewed_child_uses_the_branch_state_shared_by_its_worktree() {
 
     let row = header(&application, 240);
     assert!(
-        row.trim_end()
-            .ends_with(" feature/child-context (worktree)"),
+        before_git(&row).ends_with(" feature/child-context (worktree)"),
         "{row}"
     );
 }

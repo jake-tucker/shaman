@@ -120,14 +120,14 @@ fn git(directory: &std::path::Path, arguments: &[&str]) {
     );
 }
 
-fn identity() -> AgentIdentity {
+pub fn identity() -> AgentIdentity {
     AgentIdentity {
         agent: AgentId::new("claude"),
         selection: opus(),
     }
 }
 
-fn opus() -> AgentSelection {
+pub fn opus() -> AgentSelection {
     AgentSelection {
         provider: ProviderId::new("claude"),
         model: ModelId::new("opus"),
@@ -135,23 +135,24 @@ fn opus() -> AgentSelection {
     }
 }
 
-struct Reader(HeadlessRun);
+/// A reader at the terminal: the keys they press, and the frames they see.
+pub struct Reader(pub HeadlessRun);
 
 impl Reader {
-    fn press(&mut self, code: KeyCode, modifiers: KeyModifiers) {
+    pub fn press(&mut self, code: KeyCode, modifiers: KeyModifiers) {
         self.0
             .deliver(InputEvent::Key(KeyEvent::new(code, modifiers)))
             .expect("deliver a key press");
     }
 
-    fn write(&mut self, text: &str) {
+    pub fn write(&mut self, text: &str) {
         for character in text.chars() {
             self.press(KeyCode::Char(character), KeyModifiers::NONE);
         }
     }
 
     /// Waits on `answer`, the run going on meanwhile.
-    async fn waiting_on<T>(&mut self, answer: impl Future<Output = T>) -> T {
+    pub async fn waiting_on<T>(&mut self, answer: impl Future<Output = T>) -> T {
         tokio::time::timeout(PROGRESS_DEADLINE, async {
             tokio::select! {
                 answer = answer => answer,
@@ -169,7 +170,7 @@ impl Reader {
     }
 
     /// Waits until a frame draws each of `expected`, answering it.
-    async fn sees(&mut self, expected: &[&str]) -> String {
+    pub async fn sees(&mut self, expected: &[&str]) -> String {
         let last = std::cell::RefCell::new(String::new());
         let seen = tokio::time::timeout(
             PROGRESS_DEADLINE,
