@@ -108,6 +108,8 @@ pub struct FakeResponse {
     /// The representation's `ETag`, which a request naming it in
     /// `If-None-Match` is answered `304 Not Modified` for.
     pub etag: Option<String>,
+    /// How long after it is asked it is given, the request recorded at once.
+    pub delay: std::time::Duration,
 }
 
 impl FakeResponse {
@@ -118,6 +120,7 @@ impl FakeResponse {
             headers: Vec::new(),
             body: Vec::new(),
             etag: None,
+            delay: std::time::Duration::ZERO,
         }
     }
 
@@ -156,6 +159,12 @@ impl FakeResponse {
     /// The answer, tagged `etag`.
     pub fn with_etag(mut self, etag: &str) -> Self {
         self.etag = Some(etag.to_owned());
+        self
+    }
+
+    /// The answer, given only `delay` after it is asked.
+    pub fn after(mut self, delay: std::time::Duration) -> Self {
+        self.delay = delay;
         self
     }
 
@@ -506,6 +515,17 @@ impl FakeGithub {
         self.on_path(method, &whole, response)
     }
 
+    /// Answers the REST `method` of `path` with `response` from now on, in
+    /// place of whatever it was answered with.
+    pub fn only_on(&self, method: Method, path: &str, response: FakeResponse) -> &Self {
+        let whole = format!("{}{path}", self.flavor().rest_prefix());
+        self.shared
+            .lock()
+            .routes
+            .insert((method, whole), VecDeque::from([response]));
+        self
+    }
+
     /// Answers `method` of `path`, outside the API as within it, as
     /// [`Self::on`] does.
     pub fn on_path(&self, method: Method, path: &str, response: FakeResponse) -> &Self {
@@ -659,6 +679,15 @@ impl FakeGithub {
 
 /// Answers `request` as the fake is programmed to, and records it.
 async fn answer(State(shared): State<Arc<Shared>>, request: Request) -> Response {
+    let (response, delay) = answered(&shared, request).await;
+    if !delay.is_zero() {
+        tokio::time::sleep(delay).await;
+    }
+    response
+}
+
+/// The answer of `request`, recorded, and how long it is to take.
+async fn answered(shared: &Shared, request: Request) -> (Response, std::time::Duration) {
     let (parts, body) = request.into_parts();
     let body = to_bytes(body, BODY_LIMIT)
         .await
@@ -750,7 +779,8 @@ async fn answer(State(shared): State<Arc<Shared>>, request: Request) -> Response
     if let Some(etag) = &response.etag {
         built = built.header("etag", etag);
     }
-    built.body(Body::from(response.body)).unwrap()
+    let built = built.body(Body::from(response.body)).unwrap();
+    (built, response.delay)
 }
 
 /// How the fake answers a GraphQL request.
