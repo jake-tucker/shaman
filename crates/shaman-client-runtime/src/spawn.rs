@@ -11,6 +11,8 @@ use shaman_client_model::{
     directory_browser::DirectoryListingId,
     events::{ManagedEvent, SessionEvent, SubagentTreeEvent},
     file_diffs::FileChangeDiffFailure,
+    forge_media::{ForgeMediaBytes, ForgeMediaRequest},
+    integrations::ForgeFailure,
     listing::SessionListRequest,
     metrics::MetricsReadRefusal,
     model_picker::ModelListRequest,
@@ -1846,11 +1848,39 @@ pub(crate) fn spawn_forge_ask(
     });
 }
 
+/// Fetches an image a Forge serves through the Server `commands` reach,
+/// answering with its bytes or with why there are none, which is the Log's
+/// to record and no Notice's (ADR 0038). The Log is told only what the
+/// Server said, which names no URL: one may hold a signature enough to fetch
+/// the image by, and what a transport says of its request may quote it.
+pub(crate) fn spawn_forge_media(
+    commands: SessionCommands,
+    request: ForgeMediaRequest,
+    query: shaman_protocol::ForgeMediaQuery,
+    arrivals: UnboundedSender<Arrival>,
+) -> JoinHandle<()> {
+    tokio::spawn(async move {
+        let result = match commands.forge_media(&query).await {
+            Ok((_, bytes)) => Ok(ForgeMediaBytes(bytes.into())),
+            Err(error) => {
+                let failure = match error.downcast_ref::<SessionError>() {
+                    Some(_) => forge_failure(error),
+                    None => ForgeFailure::new(None, "its server didn't answer with it"),
+                };
+                tracing::warn!("could not fetch a forge image: {}", failure.message);
+                Err(failure)
+            }
+        };
+        let _ = arrivals.send(Arrival::Answer(RuntimeEvent::ForgeMediaFetched {
+            request,
+            result,
+        }));
+    })
+}
+
 /// `error` as a Forge ask failed: the kind the Forge said, where the Server
 /// answered with one, beside its words.
-pub(crate) fn forge_failure(
-    error: anyhow::Error,
-) -> shaman_client_model::integrations::ForgeFailure {
+pub(crate) fn forge_failure(error: anyhow::Error) -> ForgeFailure {
     let kind = error
         .downcast_ref::<SessionError>()
         .and_then(|refusal| refusal.forge.as_deref().copied());
@@ -1858,7 +1888,7 @@ pub(crate) fn forge_failure(
         Some(refusal) => refusal.message.clone(),
         None => format!("{error:#}"),
     };
-    shaman_client_model::integrations::ForgeFailure::new(kind, message)
+    ForgeFailure::new(kind, message)
 }
 
 /// Spawns, with `spawn`, the apply helper the Server handed this Client to spawn, where it handed one: it names the

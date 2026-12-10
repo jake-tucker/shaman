@@ -586,8 +586,27 @@ async fn a_client_is_ticked_only_while_it_wants_to_be() {
 /// refuses every other as `GET /user` does a revoked one, at the origin
 /// answered.
 fn fake_github() -> String {
+    answering(|request| {
+        if request.contains("ghp_good") {
+            ("200 OK", "application/json", br#"{"login":"octocat"}"#)
+        } else {
+            (
+                "401 Unauthorized",
+                "application/json",
+                br#"{"message":"Bad credentials"}"#,
+            )
+        }
+    })
+}
+
+/// A status, a content type and a body.
+type Answered = (&'static str, &'static str, &'static [u8]);
+
+/// A host answering each request, its head lower-cased, as `answer` says, at
+/// the origin answered.
+fn answering(answer: impl Fn(&str) -> Answered + Send + 'static) -> String {
     use std::io::{Read, Write};
-    let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind the fake GitHub");
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind the fake host");
     let origin = format!("http://{}", listener.local_addr().unwrap());
     std::thread::spawn(move || {
         for stream in listener.incoming() {
@@ -601,17 +620,14 @@ fn fake_github() -> String {
                 }
             }
             let request = String::from_utf8_lossy(&request).to_ascii_lowercase();
-            let (status, body) = if request.contains("ghp_good") {
-                ("200 OK", r#"{"login":"octocat"}"#)
-            } else {
-                ("401 Unauthorized", r#"{"message":"Bad credentials"}"#)
-            };
+            let (status, kind, body) = answer(&request);
             let _ = write!(
                 stream,
-                "HTTP/1.1 {status}\r\ncontent-type: application/json\r\n\
-                 content-length: {}\r\nconnection: close\r\n\r\n{body}",
+                "HTTP/1.1 {status}\r\ncontent-type: {kind}\r\n\
+                 content-length: {}\r\nconnection: close\r\n\r\n",
                 body.len()
             );
+            let _ = stream.write_all(body);
         }
     });
     origin
@@ -835,6 +851,66 @@ async fn a_client_administers_its_forge_hosts_through_the_runtime() {
             .as_deref(),
         Some("Removed the saved token for github.com")
     );
+    client.stop().await;
+}
+
+/// An image a Forge serves reaches a Client's thread as its bytes, fetched
+/// through its Server, and one its Server passes nothing on of as why: what
+/// is no image is refused with no Forge's kind, and what the Forge has not
+/// says so.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_client_fetches_a_forge_s_images_through_its_server() {
+    use shaman_client_model::forge_media::ForgeMediaRequest;
+    use shaman_protocol::ForgeErrorKind;
+
+    const PNG: &[u8] = b"\x89PNG\r\n\x1a\nnot much of a picture";
+    let origin = answering(|request| {
+        let asked = |name: &str| request.contains(&format!("/user-attachments/assets/{name}"));
+        if asked("shot") {
+            ("200 OK", "image/png", PNG)
+        } else if asked("clip") {
+            ("200 OK", "video/mp4", b"a clip")
+        } else {
+            ("404 Not Found", "text/plain", b"")
+        }
+    });
+    let access =
+        reaching(&fake_github(), &[("GH_TOKEN", "ghp_good")]).with_origin("github.com", &origin);
+    let server = TestServer::start_reaching("runtime-forge-media", access).await;
+    let holder = tempfile::tempdir().expect("make the Workspaces' directory");
+    let client = TestClient::start(server.connect().await, &workspace(&holder));
+
+    let fetch = |sequence: u64, name: &'static str| {
+        move |held: &mut support::Held| {
+            held.fetch_media(
+                ForgeMediaRequest::numbered(sequence),
+                &format!("https://github.com/user-attachments/assets/{name}"),
+            )
+        }
+    };
+    let answered = |sequence: u64| {
+        move |held: &support::Held| {
+            held.media
+                .iter()
+                .find(|(request, _)| *request == ForgeMediaRequest::numbered(sequence))
+                .map(|(_, result)| result.clone())
+        }
+    };
+    client.act(fetch(2, "shot")).await;
+    let shot = client.until("the image is fetched", answered(2)).await;
+    assert_eq!(shot.expect("an image").0.as_ref(), PNG);
+
+    client.act(fetch(3, "clip")).await;
+    let clip = client.until("the clip is refused", answered(3)).await;
+    assert_eq!(clip.expect_err("a clip is no image").kind, None);
+
+    client.act(fetch(4, "gone")).await;
+    let gone = client.until("the lost image is refused", answered(4)).await;
+    assert_eq!(
+        gone.expect_err("nothing there").kind,
+        Some(ForgeErrorKind::NotFound)
+    );
+
     client.stop().await;
 }
 
