@@ -367,6 +367,9 @@ impl RecordedRequest {
 /// How a top-level GraphQL field is answered.
 type FieldAnswer = Arc<dyn Fn(&GraphqlField, &Value) -> Value + Send + Sync>;
 
+/// How a whole GraphQL request is answered, where it is answered at all.
+type RequestAnswer = Arc<dyn Fn(&GraphqlRequest) -> Option<FakeResponse> + Send + Sync>;
+
 #[derive(Default)]
 struct Programmed {
     /// Answers by method and whole path, each given in turn, the last given
@@ -376,6 +379,9 @@ struct Programmed {
     graphql: VecDeque<FakeResponse>,
     /// GraphQL top-level fields answered one by one, by name.
     fields: HashMap<String, FieldAnswer>,
+    /// Whole GraphQL requests answered by what they ask, the latest
+    /// programmed asked first.
+    answers: Vec<RequestAnswer>,
     rate_limits: BTreeMap<String, RateLimit>,
     reject_planning_statuses: bool,
     requests: Vec<RecordedRequest>,
@@ -529,6 +535,18 @@ impl FakeGithub {
             .lock()
             .fields
             .insert(name.to_owned(), Arc::new(answer));
+        self
+    }
+
+    /// Answers each GraphQL request `answer` answers — reading its whole
+    /// query and variables, so a test tells documents apart by what they
+    /// ask — ahead of every field answer and queued answer; one it answers
+    /// none of falls through to them. The latest programmed is asked first.
+    pub fn on_graphql_request(
+        &self,
+        answer: impl Fn(&GraphqlRequest) -> Option<FakeResponse> + Send + Sync + 'static,
+    ) -> &Self {
+        self.shared.lock().answers.insert(0, Arc::new(answer));
         self
     }
 
@@ -724,6 +742,9 @@ async fn answer(State(shared): State<Arc<Shared>>, request: Request) -> Response
 fn answer_graphql(programmed: &mut Programmed, request: &GraphqlRequest) -> FakeResponse {
     if programmed.reject_planning_statuses && request.query.contains("planningStatuses") {
         return FakeResponse::graphql_field_not_found("Issue", "planningStatuses");
+    }
+    if let Some(response) = programmed.answers.iter().find_map(|answer| answer(request)) {
+        return response;
     }
     let answered = request
         .fields
