@@ -1302,12 +1302,26 @@ mod tests {
     }
 
     /// The keys of the buttons drawn, in the order they stand.
+    /// The buttons the window itself draws, those Rune draws over its band where it is the OS's window to close,
+    /// on Windows, aside.
     fn buttons(rt: &Runtime<Window>) -> Vec<String> {
-        rt.elements()
+        let (captions, buttons): (Vec<_>, Vec<_>) = rt
+            .elements()
             .into_iter()
             .filter(|e| e.role == "button" && !e.exiting)
             .filter_map(|e| e.key)
-            .collect()
+            .partition(|key| key.starts_with("rune-caption-"));
+        let drawn: &[&str] = if cfg!(windows) {
+            &[
+                "rune-caption-minimize",
+                "rune-caption-maximize",
+                "rune-caption-close",
+            ]
+        } else {
+            &[]
+        };
+        assert_eq!(captions, drawn);
+        buttons
     }
 
     fn focused(rt: &Runtime<Window>) -> Option<String> {

@@ -135,6 +135,32 @@ fn find_a11y_node<'a>(tree: &'a serde_json::Value, key: &str) -> Option<&'a serd
     None
 }
 
+/// Moves the keyboard to the button keyed `key` by Tab, and presses it by Space.
+fn press_by_keys(rt: &mut Runtime<Window>, key: &str) {
+    let bare = Mods::default();
+    for _ in 0..200 {
+        let held = rt
+            .elements()
+            .into_iter()
+            .find(|e| e.focused && !e.exiting)
+            .and_then(|e| e.key);
+        if held.as_deref() == Some(key) {
+            rt.key(KeyEvent {
+                key: Key::Text(" ".into()),
+                mods: bare,
+            });
+            rt.frame(0.0);
+            return;
+        }
+        rt.key(KeyEvent {
+            key: Key::Tab,
+            mods: bare,
+        });
+        rt.frame(0.0);
+    }
+    panic!("Tab never reaches {key:?}");
+}
+
 #[test]
 fn band_button_stands_before_aside_toggle_on_all_platforms_and_is_absent_in_whole_window_states() {
     for platform in Platform::ALL {
@@ -191,8 +217,19 @@ fn band_button_stands_before_aside_toggle_on_all_platforms_and_is_absent_in_whol
             }
         );
 
-        // Pressing the band button opens the Command Palette.
-        press(&mut rt, PALETTE_BUTTON_KEY);
+        // Pressing the band button opens the Command Palette. Rune draws Windows' caption buttons on Windows whichever
+        // platform's window is laid out, over the end of a band that keeps clear of none, where the keys press it.
+        let covered = find(&rt, "rune-caption-minimize")
+            .is_some_and(|_| rect(&rt, "rune-caption-minimize").x < button_closed.right());
+        assert!(
+            !covered || platform != Platform::Windows,
+            "the band keeps clear of the caption buttons: {button_closed:?}"
+        );
+        if covered {
+            press_by_keys(&mut rt, PALETTE_BUTTON_KEY);
+        } else {
+            press(&mut rt, PALETTE_BUTTON_KEY);
+        }
         assert!(
             rt.state.model.command_palette().is_open(),
             "{}: pressing palette button opens palette",
