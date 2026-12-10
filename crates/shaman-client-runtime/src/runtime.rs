@@ -653,6 +653,7 @@ impl<C: Client> Runtime<C> {
         self.tasks
             .follow_subagent_tree(&self.managed, wants.subagent_tree.clone(), &self.arrivals);
         self.tasks.abort_unawaited_thumbnails(&wants.thumbnails);
+        self.tasks.abort_unawaited_forge_media(&wants.forge_media);
         sync_reconnect_grace(
             &mut self.grace,
             &wants.awaiting_grace,
@@ -1528,6 +1529,15 @@ impl<C: Client> Runtime<C> {
                     ask,
                     self.arrivals.clone(),
                 );
+            }
+            RuntimeRequest::FetchForgeMedia { request, media } => {
+                let task = crate::spawn::spawn_forge_media(
+                    self.commands_for(media.origin.clone()),
+                    request,
+                    media.query(),
+                    self.arrivals.clone(),
+                );
+                self.tasks.fetch_forge_media(request, task);
             }
             RuntimeRequest::ReadUsageMetrics {
                 origin,

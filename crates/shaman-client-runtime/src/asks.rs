@@ -11,6 +11,7 @@ use shaman_client_model::{
     attachments::{AttachmentCheckId, PasteId, ThumbnailRequest},
     directory_browser::DirectoryListingId,
     entrance::ClientTransition,
+    forge_media::{ForgeMedia, ForgeMediaRequest},
     listing::SessionListRequest,
     model_picker::ModelListRequest,
     workspaces::{WorkspaceListRequest, WorkspaceResolutionSurface},
@@ -312,6 +313,13 @@ pub enum RuntimeRequest {
     /// Server an Outlook names, answering with
     /// [`crate::RuntimeEvent::Forge`].
     Forge(shaman_client_model::integrations::ForgeAsk),
+    /// Fetch an image a Forge serves through the Server `media` names,
+    /// answering with [`crate::RuntimeEvent::ForgeMediaFetched`] under
+    /// `request`.
+    FetchForgeMedia {
+        request: ForgeMediaRequest,
+        media: ForgeMedia,
+    },
     /// List Sessions as `request` asks, superseding the listing in flight for
     /// its surface and Origin.
     ListSessions(SessionListRequest),
@@ -506,6 +514,9 @@ pub struct Wants {
     /// The thumbnail fetches whose answers the Client still waits on; any
     /// other in flight is stopped.
     pub thumbnails: HashSet<ThumbnailRequest>,
+    /// The fetches of a Forge's images whose answers the Client still waits
+    /// on; any other in flight is stopped.
+    pub forge_media: HashSet<ForgeMediaRequest>,
     /// The Origins whose loss the Client holds back from the reader for a
     /// grace, each of which is answered once with
     /// [`crate::RuntimeEvent::GraceElapsed`].

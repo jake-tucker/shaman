@@ -1,7 +1,8 @@
 //! The Session-scoped work the runtime owns: the live event subscription and
 //! the tasks establishing it, attaching a Session, the listings, the catalog
 //! streams of the Origins a Client lists, the Subagent tree it follows, the
-//! Workspace resolutions in flight and the thumbnails being fetched.
+//! Workspace resolutions in flight and the thumbnails and Forge images being
+//! fetched.
 
 use std::{
     collections::{HashMap, HashSet},
@@ -11,6 +12,7 @@ use std::{
 use anyhow::Result;
 use shaman_client_model::{
     attachments::ThumbnailRequest,
+    forge_media::ForgeMediaRequest,
     listing::SessionListRequest,
     model_picker::ModelListRequest,
     submission::CreationAttempt,
@@ -33,6 +35,20 @@ use crate::{
         spawn_workspace_resolution,
     },
 };
+
+/// Aborts each of `fetching` whose request is not `awaited`, and forgets it.
+fn abort_unawaited<R: Eq + std::hash::Hash>(
+    fetching: &mut HashMap<R, JoinHandle<()>>,
+    awaited: &HashSet<R>,
+) {
+    fetching.retain(|request, task| {
+        let keep = awaited.contains(request);
+        if !keep {
+            task.abort();
+        }
+        keep
+    });
+}
 
 #[derive(Default)]
 pub(crate) struct SessionTasks {
@@ -70,6 +86,7 @@ pub(crate) struct SessionTasks {
     resolving_workspaces: HashMap<WorkspaceResolutionSurface, (u64, JoinHandle<()>)>,
     /// Each thumbnail fetch in flight, by the request its answer names.
     pub(crate) fetching_thumbnails: HashMap<ThumbnailRequest, JoinHandle<()>>,
+    fetching_forge_media: HashMap<ForgeMediaRequest, JoinHandle<()>>,
     /// The Session creation request currently in flight, if any; replaced and
     /// aborted whenever a retry supersedes it.
     creating_session: Option<(CreationAttempt, JoinHandle<()>)>,
@@ -213,13 +230,17 @@ impl SessionTasks {
     /// already answered. An answer sent before the abort is still dropped by
     /// its request.
     pub(crate) fn abort_unawaited_thumbnails(&mut self, awaited: &HashSet<ThumbnailRequest>) {
-        self.fetching_thumbnails.retain(|request, task| {
-            let keep = awaited.contains(request);
-            if !keep {
-                task.abort();
-            }
-            keep
-        });
+        abort_unawaited(&mut self.fetching_thumbnails, awaited);
+    }
+
+    pub(crate) fn fetch_forge_media(&mut self, request: ForgeMediaRequest, task: JoinHandle<()>) {
+        self.fetching_forge_media.insert(request, task);
+    }
+
+    /// Aborts every fetch of a Forge's image whose answer nothing waits on
+    /// any longer, as [`Self::abort_unawaited_thumbnails`] does.
+    pub(crate) fn abort_unawaited_forge_media(&mut self, awaited: &HashSet<ForgeMediaRequest>) {
+        abort_unawaited(&mut self.fetching_forge_media, awaited);
     }
 
     pub(crate) fn reconcile_catalog_origins(
@@ -670,6 +691,9 @@ impl Drop for SessionTasks {
             task.abort();
         }
         for (_, task) in self.fetching_thumbnails.drain() {
+            task.abort();
+        }
+        for (_, task) in self.fetching_forge_media.drain() {
             task.abort();
         }
         if let Some((_, task)) = self.creating_session.take() {

@@ -7,6 +7,8 @@ use shaman_client_model::{
     directory_browser::DirectoryListingId,
     events::{ManagedEvent, SessionEvent, SubagentTreeEvent},
     file_diffs::FileChangeDiffFailure,
+    forge_media::{ForgeMediaBytes, ForgeMediaRequest},
+    integrations::ForgeFailure,
     listing::SessionListRequest,
     metrics::MetricsReadRefusal,
     model_picker::ModelListRequest,
@@ -283,6 +285,12 @@ pub enum RuntimeEvent {
     Wsl(shaman_client_model::wsl::WslAnswer),
     /// What one of the model's asks of a Forge came to.
     Forge(shaman_client_model::integrations::ForgeAnswer),
+    /// What fetching a Forge's image came to: its bytes, or why its Server
+    /// passed none on.
+    ForgeMediaFetched {
+        request: ForgeMediaRequest,
+        result: Result<ForgeMediaBytes, ForgeFailure>,
+    },
     UsageMetricsRead {
         request_id: uuid::Uuid,
         result: Result<Box<UsageMetricsReport>, MetricsReadRefusal>,

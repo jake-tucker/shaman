@@ -7,6 +7,7 @@
 #![allow(dead_code)]
 
 use std::{
+    collections::HashSet,
     path::{Path, PathBuf},
     sync::{Arc, Mutex},
     time::{Duration, Instant},
@@ -17,9 +18,9 @@ use shaman::{
     managed_client::{ManagedClient, ManagedClientConfig},
     protocol::{
         AgentId, AgentIdentity, AgentSelection, ApprovalId, ApprovalPosture, CreateSessionRequest,
-        Decision, ExecutionDirectory, InitialPrompt, IssueInviteRequest, ModelId, PromptId,
-        ProviderId, QuestionnaireId, QuestionnaireSubmission, RedeemInviteRequest, ServerShutdown,
-        SessionId, SettingMutation, ShutdownReason, SkillCatalog, Way, Workspace,
+        Decision, ExecutionDirectory, InitialPrompt, IssueInviteRequest, ModelId, Outlook,
+        PromptId, ProviderId, QuestionnaireId, QuestionnaireSubmission, RedeemInviteRequest,
+        ServerShutdown, SessionId, SettingMutation, ShutdownReason, SkillCatalog, Way, Workspace,
     },
     provider::{
         AttributedProviderEvent, ErrandFuture, ProviderDecisionDelivery, ProviderErrand,
@@ -33,6 +34,8 @@ use shaman::{
 use shaman_client_model::{
     client::ClientModel,
     entrance::{Applied, ClientEvent, ReaderAct},
+    forge_media::{ForgeMedia, ForgeMediaBytes, ForgeMediaRequest},
+    integrations::ForgeFailure,
     listing::{SessionListScope, SessionListSurface, SessionListing},
 };
 use shaman_client_runtime::{
@@ -488,6 +491,10 @@ pub struct Held {
     pub restarts: usize,
     /// Every attach the runtime said failed, as it said why.
     pub attach_failures: Vec<shaman_client_model::session::AttachFailure>,
+    /// The fetches of a Forge's images the Client waits on.
+    pub awaited_media: HashSet<ForgeMediaRequest>,
+    /// What each fetch of a Forge's image came to.
+    pub media: Vec<(ForgeMediaRequest, Result<ForgeMediaBytes, ForgeFailure>)>,
     /// The one route every reply the model makes takes back to the runtime.
     replier: Replier<Supplied>,
 }
@@ -511,6 +518,8 @@ impl Held {
             passed_over: Vec::new(),
             restarts: 0,
             attach_failures: Vec::new(),
+            awaited_media: HashSet::new(),
+            media: Vec::new(),
             replier,
         }
     }
@@ -548,6 +557,7 @@ impl Held {
     fn wants(&self) -> Wants {
         Wants {
             ticking: self.ticking,
+            forge_media: self.awaited_media.clone(),
             ..Wants::default()
         }
     }
@@ -589,6 +599,11 @@ impl Held {
             RuntimeEvent::Forge(answer) => {
                 self.model.integrations_mut().take_answer(answer);
                 return self.forge_asks();
+            }
+            RuntimeEvent::ForgeMediaFetched { request, result } => {
+                self.awaited_media.remove(&request);
+                self.media.push((request, result));
+                return Vec::new();
             }
             // The Server's own Session catalog rides on its lifecycle stream, and keeps the listing true.
             RuntimeEvent::Lifecycle(event) => {
@@ -637,6 +652,19 @@ impl Held {
     ) -> Vec<TestAsk> {
         act(self.model.integrations_mut());
         self.forge_asks()
+    }
+
+    /// Asks for `url`'s image through this machine's Server, as `request`.
+    pub fn fetch_media(&mut self, request: ForgeMediaRequest, url: &str) -> Vec<TestAsk> {
+        self.awaited_media.insert(request);
+        vec![Ask::Runtime(RuntimeRequest::FetchForgeMedia {
+            request,
+            media: ForgeMedia {
+                origin: Outlook::Local,
+                url: url.to_owned(),
+                repo: None,
+            },
+        })]
     }
 
     fn forge_asks(&mut self) -> Vec<TestAsk> {
