@@ -47,6 +47,7 @@ pub(crate) const LISTED_ORDER: &[SemanticCommandId] = &[
     SemanticCommandId::ComposerPasteExpand,
     // App
     SemanticCommandId::SettingsOpen,
+    SemanticCommandId::SettingsIntegrationsOpen,
     SemanticCommandId::UpdateOpen,
     SemanticCommandId::UpdateCheck,
     SemanticCommandId::WslOpen,
@@ -3532,6 +3533,24 @@ pub(crate) const SEMANTIC_COMMANDS: &[SemanticCommandDescriptor] = &[
         }),
         terminal: Some(TerminalBinding::after_leader(Chord::plain(','), "Ctrl+X ,")),
         window: Some(WindowChord::everywhere(Chord::primary(','))),
+    },
+    SemanticCommandDescriptor {
+        id: SemanticCommandId::SettingsIntegrationsOpen,
+        title: "Integrations settings",
+        // A Forge Host is this machine's Server's to manage, whichever way
+        // the Outlook is turned: a Remote's are managed on the Remote.
+        reach: SemanticReach::Client,
+        description: "Manage GitHub hosts and sign-ins on this machine",
+        only: None,
+        listed: Some(
+            ListedCommand::in_group(CommandGroup::App)
+                .opens_picker()
+                .search_aliases(&["github", "token", "gh", "sign in"]),
+        ),
+        // `/settings` reaches it already, a tab over.
+        slash: None,
+        terminal: None,
+        window: None,
     },
     SemanticCommandDescriptor {
         id: SemanticCommandId::UpdateOpen,

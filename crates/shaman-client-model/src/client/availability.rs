@@ -360,6 +360,7 @@ impl ClientModel {
             | SemanticCommandId::MetricsShow
             | SemanticCommandId::TranscriptFocus
             | SemanticCommandId::SettingsOpen
+            | SemanticCommandId::SettingsIntegrationsOpen
             | SemanticCommandId::UpdateOpen
             | SemanticCommandId::UpdateCheck
             | SemanticCommandId::WslOpen
