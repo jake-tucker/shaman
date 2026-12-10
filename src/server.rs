@@ -2887,7 +2887,8 @@ async fn started(
     let serving_for_shutdown = serving.clone();
     let wsl_for_shutdown = wsl.clone();
     let relays_for_shutdown = relays.clone();
-    let git_actions_for_shutdown = git_actions;
+    let git_actions_for_shutdown = git_actions.clone();
+    let git_commits_for_shutdown = git_actions;
     let providers_for_take_down = providers.clone();
     let connections = Arc::new(crate::serving::RevocableConnections::default());
     let listener = connections::LoopbackListener::new(listener, connections.clone());
@@ -2907,7 +2908,8 @@ async fn started(
     //
     // Then, until the overrun runs out, come the steps never skipped: the
     // gate the Providers write through closes, storage is flushed, the
-    // Manual stop's record is waited on, and the runtime descriptor is
+    // Manual stop's record is waited on, a commit a git action has made has
+    // the Repository's index brought up to it, and the runtime descriptor is
     // removed where it still names this Server. Each is given up on once the
     // overrun runs out: storage keeps what had landed, whole, and the
     // record and the descriptor are left as they stand. Last the election
@@ -3015,6 +3017,14 @@ async fn started(
                 )),
             };
         task_shutdown.settle_stop_record(overrun_ends).await;
+        if tokio::time::timeout_at(overrun_ends, git_commits_for_shutdown.commits_settled())
+            .await
+            .is_err()
+        {
+            tracing::warn!(
+                "a commit was still being made as the server's stop overran; run `git reset` in                  its worktree if its changes read as though they were undone"
+            );
+        }
         if let Err(error) = &result {
             tracing::error!("server task failed: {error:#}");
             task_lifecycle.send_replace(LifecycleState::Failed);

@@ -248,11 +248,14 @@ pub struct StagedCommit {
     /// The branch it is made on, and the commit that stood at.
     pub(super) branch: Option<String>,
     pub(super) parent: Option<String>,
-    /// The files it stages, as Git names them.
-    pub(super) files: Vec<Vec<u8>>,
+    /// The tree it would have with no hook to change it, where Git says.
+    pub(super) tree: Option<String>,
+    /// The files it stages, as Git names them; none where they are more than
+    /// are read.
+    pub(super) files: Option<Vec<Vec<u8>>>,
     /// The files that were staged in the Repository's own index, and not
-    /// asked for.
-    pub(super) staged_aside: Vec<Vec<u8>>,
+    /// asked for; none where which they are is not known.
+    pub(super) staged_aside: Option<Vec<Vec<u8>>>,
 }
 
 /// A commit just made.

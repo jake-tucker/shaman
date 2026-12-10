@@ -552,8 +552,11 @@ impl Containment {
         };
         if unsafe { libc::killpg(process_group_id, signal) } == -1 {
             let error = io::Error::last_os_error();
-            // The group is empty: everything in it has exited, the anchor included.
-            if error.raw_os_error() != Some(libc::ESRCH) {
+            // The group is empty: everything in it has exited, the anchor included. macOS says it
+            // may not signal one left with nothing but what is yet to be reaped.
+            let gone = error.raw_os_error() == Some(libc::ESRCH)
+                || cfg!(target_os = "macos") && error.raw_os_error() == Some(libc::EPERM);
+            if !gone {
                 return Err(error);
             }
         }
