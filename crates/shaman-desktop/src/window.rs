@@ -46,10 +46,18 @@ const FOCUS_RING_WIDTH: f32 = 3.0;
 /// How far outside an element's border box that ring stands, in points: Rune's default's, just outside the box.
 const FOCUS_RING_OFFSET: f32 = 0.0;
 
+/// The most a [`Window`] may take where it stands, what it boxes aside.
+const WINDOW_BYTES: usize = 20 * 1024;
+const _: () = assert!(std::mem::size_of::<Window>() <= WINDOW_BYTES);
+
 /// A scene: its name, and what it sets of the window's state.
 pub(crate) type Scene = (&'static str, fn(&mut Window));
 
 /// What a window holds: Rune's state for it.
+///
+/// It is moved by value as a window is made, and an unoptimized build gives every such move, and every window one
+/// function holds, room of its own on the stack. So whatever of it is large is boxed, and it is kept to
+/// [`WINDOW_BYTES`].
 pub(crate) struct Window {
     /// The window's size as it opens.
     pub(crate) size: Size,
@@ -85,7 +93,7 @@ pub(crate) struct Window {
     pub(crate) theme: Theme,
     /// The model the window draws from, which every event its Server says lands in: its Settings, the Sessions it
     /// lists, the Session open and the draft the composer sends.
-    pub(crate) model: ClientModel,
+    pub(crate) model: Box<ClientModel>,
     /// The one route every reply the model makes takes back to the run, while one runs.
     pub(crate) replier: Option<Replier>,
     /// The composer's text as the reader edits it, with its caret and selection, which are the window's own: the
@@ -131,14 +139,14 @@ pub(crate) struct Window {
     pub(crate) palette: crate::palette::PaletteViewState,
     /// What the window holds of the desktop app's settings view: whether the sheet is open, which row holds focus, and
     /// any optimistic in-flight edits or save failures.
-    pub(crate) settings: crate::settings::SettingsView,
+    pub(crate) settings: Box<crate::settings::SettingsView>,
     /// What the window holds of the desktop app's Usage Metrics view: whether it is open,
     /// active range/measure/breakdown/lens choices, cached Usage/Insights/Workspaces reports,
     /// and chart drill-down selection.
     pub(crate) metrics: crate::metrics::MetricsView,
     /// What the window holds of the Issues browser beside the shared model's state: its fields' text, its menus, and
     /// the images in view.
-    pub(crate) issues: crate::issues::IssuesView,
+    pub(crate) issues: Box<crate::issues::IssuesView>,
     /// What the window holds of the desktop onboarding flow: whether it is open, which step is on show, and its drafts.
     pub(crate) onboarding: crate::onboarding::OnboardingView,
     /// Whether the window's title has been set to name its Channel. A workaround: Rune's `AppSpec::title` is a
@@ -156,7 +164,7 @@ pub(crate) struct Window {
     /// Roving keyboard focus memory for the open Session's Transcript (spec E16).
     pub(crate) transcript_focus: transcript::TranscriptFocus,
     /// Rune diff states for open inline File Changes and the Diff Sheet modal.
-    pub(crate) diffs: diff_sheet::DiffViews,
+    pub(crate) diffs: Box<diff_sheet::DiffViews>,
     /// In-memory picture byte cache, Rune decoded images, in-flight fetches, and full-window viewer state.
     pub(crate) pictures: crate::pictures::PictureStore,
     /// The images issues and pull requests show, fetched through their Servers, and the lightbox over them.
@@ -242,7 +250,7 @@ impl Window {
         // Where the window stands until its Server says where it opens (`Window::resolve_landing`), and where it falls
         // back on then: its user's home, as a window opened from the OS has no other place of its own.
         let home = paths.home().unwrap_or_default();
-        let mut model = ClientModel::new(Workspace::directory(home));
+        let mut model = Box::new(ClientModel::new(Workspace::directory(home)));
         model.hold_paired_remote_catalogs(true);
         model.sidebar_mut().seed_scope(opening.scope);
         Window {
@@ -281,16 +289,16 @@ impl Window {
             pickers: crate::pickers::Pickers::default(),
             dialogs: crate::dialogs::SessionDialogs::default(),
             palette: crate::palette::PaletteViewState::default(),
-            settings: crate::settings::SettingsView::default(),
+            settings: Box::default(),
             metrics: crate::metrics::MetricsView::default(),
-            issues: crate::issues::IssuesView::default(),
+            issues: Box::default(),
             onboarding: crate::onboarding::OnboardingView::default(),
             titled: false,
             resolution: Resolution::default(),
             session_clock: SessionClock::system(),
             counted: None,
             transcript_focus: transcript::TranscriptFocus::default(),
-            diffs: diff_sheet::DiffViews::default(),
+            diffs: Box::default(),
             pictures: crate::pictures::PictureStore::new(),
             forge_media: crate::forge_media::ForgeMediaStore::default(),
             notices: notice_strip::NoticeStrip::default(),
