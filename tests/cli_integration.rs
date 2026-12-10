@@ -2394,9 +2394,9 @@ const TERMINAL_MODE_CHANGED: &str = "__SHAMAN_TERMINAL_MODE_CHANGED__";
 #[ignore = "re-executed inside a pseudo-terminal by the attached TUI tests"]
 fn attached_tui_terminal_mode_probe() {
     let before = read_terminal_mode();
-    let mut tui = Command::new(env!("CARGO_BIN_EXE_shaman"));
-    give_a_small_stack(&mut tui);
-    let status = tui
+    let (program, leading) = SMALL_STACK_SHAMAN;
+    let status = Command::new(program)
+        .args(leading)
         .status()
         .expect("run the TUI inside the pseudo-terminal");
     let after = read_terminal_mode();
@@ -2941,6 +2941,20 @@ pub(crate) fn server_cli_with_home(
     home: &std::path::Path,
     service_manager: &std::path::Path,
 ) -> tokio::process::Command {
+    let shaman = (env!("CARGO_BIN_EXE_shaman"), [].as_slice());
+    server_cli_run_by(shaman, servers, channel, command, home, service_manager)
+}
+
+/// `shaman server <command>` as [`server_cli_with_home`] has it, `shaman` being
+/// the program to run and the arguments it takes before any of Shaman's.
+fn server_cli_run_by(
+    (program, leading): (&str, &[&str]),
+    servers: &DetachedServers,
+    channel: &str,
+    command: &str,
+    home: &std::path::Path,
+    service_manager: &std::path::Path,
+) -> tokio::process::Command {
     // The CLI's own start and stop deadlines are failure deadlines in exactly
     // the sense `PROGRESS_DEADLINE` describes: the command returns the moment
     // the server settles, so a generous value costs a passing run nothing. A
@@ -2965,9 +2979,9 @@ pub(crate) fn server_cli_with_home(
         "status" | "install" | "uninstall" => vec!["--service-manager", &service_manager_path],
         _ => vec![],
     };
-    let mut process =
-        crate::support::detached_servers::isolated_command(env!("CARGO_BIN_EXE_shaman"), home);
+    let mut process = crate::support::detached_servers::isolated_command(program, home);
     process
+        .args(leading)
         .arg("server")
         .arg(command)
         .args(timing_args)
@@ -3040,31 +3054,24 @@ async fn run_server_cli(
     .await
 }
 
-/// Has `command` run with half the stack Windows gives a main thread, the
-/// least of any platform Shaman ships for, so a program that came to lean on
-/// its main thread's is found out where that is eight times as large. Windows
-/// fixes it as the executable is linked, and so is its own test of it.
-fn give_a_small_stack(command: &mut std::process::Command) {
-    #[cfg(unix)]
-    {
-        use std::os::unix::process::CommandExt as _;
-        // SAFETY: `setrlimit` is async-signal-safe, and is all that is called.
-        unsafe {
-            command.pre_exec(|| {
-                let small = libc::rlimit {
-                    rlim_cur: 512 * 1024,
-                    rlim_max: 512 * 1024,
-                };
-                match libc::setrlimit(libc::RLIMIT_STACK, &raw const small) {
-                    0 => Ok(()),
-                    _ => Err(std::io::Error::last_os_error()),
-                }
-            });
-        }
-    }
-    #[cfg(not(unix))]
-    let _ = command;
-}
+/// Shaman run with half the stack Windows gives a main thread, the least of any
+/// platform Shaman ships for, so a program that came to lean on its main
+/// thread's is found out where that is eight times as large. Windows fixes it
+/// as the executable is linked, and so is its own test of it.
+///
+/// A shell lowers the limit before it becomes Shaman: macOS lets only a
+/// process's main thread lower it, and a child is forked from a test's own.
+#[cfg(unix)]
+const SMALL_STACK_SHAMAN: (&str, &[&str]) = (
+    "/bin/sh",
+    &[
+        "-c",
+        "ulimit -s 512 && exec \"$0\" \"$@\"",
+        env!("CARGO_BIN_EXE_shaman"),
+    ],
+);
+#[cfg(not(unix))]
+const SMALL_STACK_SHAMAN: (&str, &[&str]) = (env!("CARGO_BIN_EXE_shaman"), &[]);
 
 /// The command and the Server it launches, which is launched with the same
 /// limit, both run on a thread whose stack Shaman chose.
@@ -3077,8 +3084,14 @@ async fn neither_a_command_nor_its_server_needs_more_stack_than_a_main_thread_ha
         ("status", "ready"),
         ("stop", "Shaman server stopped"),
     ] {
-        let mut process = server_cli(&servers, channel, command);
-        give_a_small_stack(process.as_std_mut());
+        let process = server_cli_run_by(
+            SMALL_STACK_SHAMAN,
+            &servers,
+            channel,
+            command,
+            servers.state_dir(),
+            &servers.state_dir().join("absent-service-manager"),
+        );
         let output = settle_server_cli(process, servers.state_dir(), channel, command).await;
         assert!(
             output.status.success(),
