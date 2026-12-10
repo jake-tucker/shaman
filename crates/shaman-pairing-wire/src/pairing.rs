@@ -154,9 +154,6 @@ fn workspaces(wire: &mut WireSchema) {
     wire.api("POST /v1/usage-metrics/insights")
         .body::<InsightsQuery>()
         .answer::<InsightsReport>();
-    // What a Remote of the Serving Server is asked, carried on to it: the
-    // same routes again.
-    wire.api("ANY /v1/remotes/{name}/{*path}");
 }
 
 /// The Sessions a Server holds, listed and begun.

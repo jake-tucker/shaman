@@ -3611,8 +3611,13 @@ async fn proxy_remote(
     AxumPath((name, _path)): AxumPath<(String, String)>,
     mut request: Request,
 ) -> Response {
-    if !is_authenticated(request.headers(), &state.descriptor.token) {
-        return StatusCode::UNAUTHORIZED.into_response();
+    // The Serving listener carries no Peer's request here; one it vouches for
+    // is refused all the same, so this Server's Remotes are its own Clients'
+    // alone to reach whatever the listener lets through (ADR-0105).
+    match brokered::asking_peer(&state, request.headers()) {
+        Ok(None) => {}
+        Ok(Some(_)) => return StatusCode::FORBIDDEN.into_response(),
+        Err(refusal) => return refusal,
     }
     let Some(path_and_query) = request
         .uri()
@@ -7240,6 +7245,83 @@ mod tests {
         assert_eq!(
             server.serving.redeemer().wsl_transport().current_vm_id(),
             None
+        );
+
+        server.shutdown().await.expect("shut down the server");
+    }
+
+    /// The route to this Server's own Remotes judges who asks for itself,
+    /// whatever the Serving listener lets through: a local Client alone is
+    /// carried on, and a Peer is refused though the listener vouches for it
+    /// (ADR-0105).
+    #[tokio::test]
+    async fn the_route_to_a_remote_is_a_local_clients_alone() {
+        let state_dir = tempfile::tempdir().expect("create state directory");
+        let data_dir = tempfile::tempdir().expect("create data directory");
+        let server = start(
+            ServerConfig::new(state_dir.path(), "own-remotes")
+                .expect("configure server")
+                .with_data_dir(data_dir.path()),
+            ProviderRegistry::new(Vec::new()),
+            ServerTimings {
+                shutdown_grace: Duration::from_millis(5),
+                ..ServerTimings::default()
+            },
+            Arc::new(crate::source_control::GitSourceControl::default()),
+            None,
+        )
+        .await
+        .expect("start the server");
+        let descriptor = server.descriptor().clone();
+        let http = crate::runtime::loopback_http_client();
+        let ask = || {
+            http.get(format!(
+                "{}/v1/remotes/attic/v1/sessions",
+                descriptor.base_url
+            ))
+        };
+        let peer = crate::pairing::ForwardedPeer {
+            fingerprint: "ab".repeat(32),
+            name: "laptop".to_owned(),
+        };
+
+        let unauthenticated = ask().send().await.expect("ask with no token");
+        assert_eq!(unauthenticated.status(), StatusCode::UNAUTHORIZED);
+        let vouched_alone = ask()
+            .headers(server.serving.vouching_for(&peer))
+            .send()
+            .await
+            .expect("ask vouched for, with no token");
+        assert_eq!(vouched_alone.status(), StatusCode::UNAUTHORIZED);
+
+        let forged = ask()
+            .bearer_auth(&descriptor.token)
+            .header(crate::pairing::FORWARDED_PEER_HEADER, peer.header())
+            .send()
+            .await
+            .expect("ask naming a Peer nothing vouches for");
+        assert_eq!(forged.status(), StatusCode::BAD_REQUEST);
+
+        let vouched = ask()
+            .bearer_auth(&descriptor.token)
+            .headers(server.serving.vouching_for(&peer))
+            .send()
+            .await
+            .expect("ask as the Serving listener carries a Peer's request");
+        assert_eq!(vouched.status(), StatusCode::FORBIDDEN);
+
+        let client = ask()
+            .bearer_auth(&descriptor.token)
+            .send()
+            .await
+            .expect("ask as a local Client");
+        assert_eq!(client.status(), StatusCode::NOT_FOUND);
+        let client: crate::protocol::SessionError =
+            client.json().await.expect("decode the refusal");
+        assert_eq!(
+            client.code,
+            SessionErrorCode::RemoteNotFound,
+            "a Client is let through to the Remote it names, there being none"
         );
 
         server.shutdown().await.expect("shut down the server");

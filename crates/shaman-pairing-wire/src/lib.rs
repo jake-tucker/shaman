@@ -68,15 +68,16 @@ mod tests {
         );
     }
 
-    /// The floor rose to the version that removed Subsessions and added the
-    /// routes remote brokered Subagents are driven by, in the same change
-    /// (ADR-0094), so no side this build speaks with lacks them. Raising it
+    /// The floor rose to the version that closed a Serving Server's own
+    /// Remotes to its Peers, taking the route to them off the wire in the same
+    /// change (ADR-0105), so no side this build speaks with asks for one.
+    /// What has been added to the wire since is added above it. Raising it
     /// again is a decision recorded for it, and moves this with it.
     #[test]
-    fn the_floor_stands_where_the_removal_of_subsessions_raised_it() {
+    fn the_floor_stands_where_closing_remotes_to_peers_raised_it() {
         use shaman_protocol::{PROTOCOL_FLOOR, PROTOCOL_VERSION};
 
-        assert_eq!(PROTOCOL_FLOOR, 136);
+        assert_eq!(PROTOCOL_FLOOR, 144);
         const { assert!(PROTOCOL_VERSION >= PROTOCOL_FLOOR) };
         let committed: serde_json::Value = serde_json::from_str(
             &std::fs::read_to_string(SCHEMA_FILE).expect("the schema is committed"),

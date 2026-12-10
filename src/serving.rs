@@ -2058,6 +2058,23 @@ impl ServingController {
         ForwardedPeer::read(named).map(Some).ok_or(ForgedAuthor)
     }
 
+    /// The headers the Serving listener names `peer` in, proven as it proves
+    /// them, for a test to ask this Server's own API as the listener would.
+    #[cfg(test)]
+    pub(crate) fn vouching_for(&self, peer: &ForwardedPeer) -> HeaderMap {
+        HeaderMap::from_iter([
+            (
+                header::HeaderName::from_static(FORWARDED_PEER_HEADER),
+                peer.header(),
+            ),
+            (
+                header::HeaderName::from_static(FORWARDED_AUTHOR_PROOF_HEADER),
+                header::HeaderValue::from_str(&self.forwarded_author_proof)
+                    .expect("a base64 proof is a valid header value"),
+            ),
+        ])
+    }
+
     /// Whether `headers` carry the proof only the Serving listener sets.
     fn proven(&self, headers: &HeaderMap) -> bool {
         headers
@@ -2776,6 +2793,9 @@ fn peer_route_class(method: &Method, path: &str) -> PeerRouteClass {
     let settings_mutation = *method == Method::POST && path == "/v1/settings";
     let stop = *method == Method::POST && path == "/v1/server/stop";
     let pairing_management = path == "/v1/pairing" || path.starts_with("/v1/pairing/");
+    // A Pairing reaches this Server's own work and never its Remotes, which
+    // paired with it and not with the Peer (ADR-0105).
+    let own_remotes = path == "/v1/remotes" || path.starts_with("/v1/remotes/");
     let relay_management = path == "/v1/relays" || path.starts_with("/v1/relays/");
     // Which key a Server proves itself by is for its own machine alone to
     // say (ADR-0096).
@@ -2803,6 +2823,7 @@ fn peer_route_class(method: &Method, path: &str) -> PeerRouteClass {
     } else if settings_mutation
         || stop
         || pairing_management
+        || own_remotes
         || relay_management
         || identity_management
         || provider_management
@@ -4466,6 +4487,14 @@ mod tests {
             (Method::GET, "/v1/sessions/../pairing/peers"),
             (Method::GET, "/V1/RELAYS"),
             (Method::GET, "/v1/%72elays/x"),
+            (Method::GET, "/v1/remotes"),
+            (Method::GET, "/v1/remotes/attic/v1/sessions"),
+            (Method::POST, "/V1/Remotes/attic/v1/sessions"),
+            (Method::GET, "/v1/%72emotes/attic/v1/sessions"),
+            (Method::GET, "/v1/remotes%2fattic%2Fv1/sessions"),
+            (Method::GET, "/v1%252fremotes/attic/v1/sessions"),
+            (Method::GET, "/v1/sessions/%2e%2e/remotes/attic/health"),
+            (Method::GET, "/v1/./remotes//attic/health"),
             (Method::GET, "/v1/providers"),
             (Method::GET, "/v1/providers/registry"),
             (Method::POST, "/v1/providers/registry/gemini/install"),
@@ -4683,6 +4712,30 @@ mod tests {
         assert!(
             !held.iter().any(|route| route.contains("/v1/providers")),
             "{held:?}"
+        );
+    }
+
+    /// A Pairing reaches a Serving Server's own work and never its Remotes:
+    /// the route to them is refused to a Peer, and so is not on the Pairing
+    /// wire (ADR-0105).
+    #[test]
+    fn the_route_to_a_servers_own_remotes_is_administration_off_the_pairing_wire() {
+        let remotes: Vec<_> = crate::server::served_api_routes()
+            .iter()
+            .filter(|route| route.path.starts_with("/v1/remotes"))
+            .collect();
+        assert!(!remotes.is_empty(), "a Client reaches a Remote by it");
+        for route in remotes {
+            let (method, path) = asked(route);
+            assert!(
+                peer_route_class(&method, &path) == PeerRouteClass::Administration,
+                "{method} {path}"
+            );
+        }
+        assert!(
+            !schema_routes("api")
+                .iter()
+                .any(|route| route.contains("/v1/remotes"))
         );
     }
 

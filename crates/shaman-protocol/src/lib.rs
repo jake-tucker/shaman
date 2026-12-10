@@ -94,16 +94,16 @@ pub use workspace_paths::{MANAGED_WORKTREE_DIRECTORY, PathStyle, WorkspacePaths}
 /// The protocol version this build speaks: stated on every request a Peer
 /// makes of a Serving Server and on every answer that Server gives, and
 /// moved with every change to the wire (ADR-0078).
-pub const PROTOCOL_VERSION: u32 = 143;
+pub const PROTOCOL_VERSION: u32 = 144;
 
 /// The oldest protocol version this build still speaks with across a
 /// Pairing: a Peer or a Serving Server stating one at or above it is
 /// accepted, and one stating less is refused as behind (ADR-0078). Raising
 /// it is a deliberate, recorded act, made only where a change to the wire
-/// cannot be made by addition: it last rose with the removal of Subsessions
-/// (ADR-0094). The loopback wire is not held to it: a machine's own Client
+/// cannot be made by addition: it last rose as a Serving Server's own Remotes
+/// were closed to its Peers (ADR-0105). The loopback wire is not held to it: a machine's own Client
 /// and Server match [`PROTOCOL_VERSION`] exactly.
-pub const PROTOCOL_FLOOR: u32 = 136;
+pub const PROTOCOL_FLOOR: u32 = 144;
 
 /// Whether a count is none, which a field holding one leaves unsaid.
 #[allow(clippy::trivially_copy_pass_by_ref)]

@@ -1,6 +1,6 @@
 {
-  "protocol_version": 143,
-  "protocol_floor": 136,
+  "protocol_version": 144,
+  "protocol_floor": 144,
   "headers": {
     "accept-encoding": {
       "encoding": "text",
@@ -140,7 +140,6 @@
     "POST /v1/pairing/withdrawal": {}
   },
   "api": {
-    "ANY /v1/remotes/{name}/{*path}": {},
     "DELETE /v1/sessions/{session_id}": {},
     "GET /health": {
       "answer": {
