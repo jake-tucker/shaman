@@ -298,6 +298,10 @@ pub struct ForgeHostDiagnostics {
     pub config: ForgeHostConfig,
     /// Where the credential in use came from, where one is.
     pub auth_source: Option<ForgeAuthSource>,
+    /// The variable of the Server's environment the credential in use was
+    /// read from — `GH_TOKEN`, say — where it came from there.
+    #[serde(default)]
+    pub environment_variable: Option<String>,
     /// Whether a personal access token is saved for the host, and where it
     /// is kept.
     pub saved_token: Option<ForgeSavedToken>,

@@ -9,7 +9,8 @@ use serde::{Serialize, de::DeserializeOwned};
 use tokio::sync::watch;
 
 use crate::protocol::{
-    AddRelayRequest, InvitePreview, IssueInviteRequest, IssuedInvite, ManualAcpProvider,
+    AddRelayRequest, ForgeAdministration, ForgeHostConfig, ForgeHostDiagnostics, ForgeTokenCheck,
+    ForgeTokenRequest, InvitePreview, IssueInviteRequest, IssuedInvite, ManualAcpProvider,
     ManualAcpProviderSaved, Peer, PeersRemoved, PreviewInviteRequest, ProviderId,
     ProviderInventory, RedeemInviteRequest, RegistryCatalog, RegistryCatalogQuery, RegistryInstall,
     RegistryInstallRequest, RegistryUpdate, Relay, RelayListing, RelayLogin, RelayMachines,
@@ -781,6 +782,99 @@ impl Administration {
             .await
             .context("send WSL distro removal")?;
         decode_api_response(response, "WSL distro removal").await
+    }
+
+    /// How every Forge Host stands, as this Server administers them, and how
+    /// `gh` stands on its machine (`GET /v1/forge/hosts`).
+    pub async fn forge_hosts(&self) -> Result<ForgeAdministration> {
+        self.get(&["forge", "hosts"], "Forge host administration")
+            .await
+    }
+
+    /// Reads how `host` stands afresh, forgetting what was remembered of its
+    /// credentials (`POST /v1/forge/hosts/{host}/recheck`).
+    pub async fn forge_recheck_host(&self, host: &str) -> Result<ForgeHostDiagnostics> {
+        self.post_without_body(&["forge", "hosts", host, "recheck"], "Forge host re-check")
+            .await
+    }
+
+    /// Adds `host` to this Server's Settings, or changes what they say of it
+    /// (`PUT /v1/forge/hosts/{host}`).
+    pub async fn forge_put_host(
+        &self,
+        host: &str,
+        config: &ForgeHostConfig,
+    ) -> Result<ForgeHostDiagnostics> {
+        let response = self
+            .send(
+                reqwest::Method::PUT,
+                &["forge", "hosts", host],
+                Some(config),
+            )
+            .await
+            .context("send Forge host update")?;
+        decode_api_response(response, "Forge host update").await
+    }
+
+    /// Takes `host` out of this Server's Settings and forgets the token saved
+    /// for it (`DELETE /v1/forge/hosts/{host}`).
+    pub async fn forge_remove_host(&self, host: &str) -> Result<()> {
+        let response = self
+            .send(
+                reqwest::Method::DELETE,
+                &["forge", "hosts", host],
+                None::<&()>,
+            )
+            .await
+            .context("send Forge host removal")?;
+        decode_empty_api_response(response, "Forge host removal").await
+    }
+
+    /// Whom `token` speaks for on `host`, as the host says live, saving
+    /// nothing (`POST /v1/forge/hosts/{host}/token/check`).
+    pub async fn forge_check_token(
+        &self,
+        host: &str,
+        token: &ForgeTokenRequest,
+    ) -> Result<ForgeTokenCheck> {
+        self.post(
+            &["forge", "hosts", host, "token", "check"],
+            token,
+            "Forge token check",
+        )
+        .await
+    }
+
+    /// Saves `token` for `host` once the host takes it
+    /// (`PUT /v1/forge/hosts/{host}/token`).
+    pub async fn forge_save_token(
+        &self,
+        host: &str,
+        token: &ForgeTokenRequest,
+    ) -> Result<ForgeHostDiagnostics> {
+        let response = self
+            .send(
+                reqwest::Method::PUT,
+                &["forge", "hosts", host, "token"],
+                Some(token),
+            )
+            .await
+            .context("send Forge token save")?;
+        decode_api_response(response, "Forge token save").await
+    }
+
+    /// Forgets the token saved for `host`
+    /// (`DELETE /v1/forge/hosts/{host}/token`).
+    pub async fn forge_remove_token(&self, host: &str) -> Result<()> {
+        let response = self
+            .send(
+                reqwest::Method::DELETE,
+                &["forge", "hosts", host, "token"],
+                None::<&()>,
+            )
+            .await
+            .context("send Forge token removal")?;
+        decode_empty_api_response(response, "Forge token removal").await
     }
 
     /// Asks the updater `method` `segments`, with `body` where there is one. A refusal is answered as the
