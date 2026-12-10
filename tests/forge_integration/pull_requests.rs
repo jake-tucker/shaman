@@ -887,8 +887,12 @@ async fn a_session_begins_on_what_its_link_says_where_the_host_is_silent() {
     let told = turn.reports()[0].to_string();
     assert!(told.contains("As linked"), "{told}");
     assert!(
-        told.ends_with("could not be read when the Session began.)"),
+        told.contains("could not be read when the Session began.)"),
         "{told}"
+    );
+    assert!(
+        told.ends_with("with the read_ci_logs tool."),
+        "and is sent to the Tools that read it later: {told}"
     );
     served.server.shutdown().await.unwrap();
 }

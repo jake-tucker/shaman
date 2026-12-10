@@ -206,6 +206,16 @@ pub trait IssueTrackerService: Send + Sync {
         priority: Priority,
     ) -> Result<IssueDetail, IssueError>;
 
+    /// `issue` as its tracker says now and never as it was lately read, for
+    /// a change made of what it holds.
+    async fn detail_to_change(
+        &self,
+        issue: &IssueRef,
+        priority: Priority,
+    ) -> Result<IssueDetail, IssueError> {
+        self.detail(issue, false, priority).await
+    }
+
     /// How each of `issues` stands now, in the order asked.
     async fn statuses(&self, issues: &[IssueRef], priority: Priority) -> Vec<IssueStatus>;
 
@@ -275,6 +285,9 @@ pub struct IssueTrackers {
     /// Whether the scopes of what this machine's own Client has only opened
     /// are offered too (see [`Self::for_own_client`]).
     own_client: bool,
+    /// The one Workspace whose scopes may be written to, where its Agent is
+    /// who asks (see [`Self::for_agent_of`]).
+    only: Option<WorkspaceId>,
 }
 
 struct Inner {
@@ -312,6 +325,7 @@ impl IssueTrackers {
                 scopes: ReadCache::new(clock, SCOPE_SETS_KEPT, SCOPES_TTL),
             }),
             own_client: false,
+            only: None,
         }
     }
 
@@ -339,6 +353,31 @@ impl IssueTrackers {
             own_client: true,
             ..self.clone()
         }
+    }
+
+    /// These trackers as an Agent of the Workspace `workspace` reads them:
+    /// every issue outside its own scopes is read-only, though another of
+    /// this Server's Workspaces may hold it (ADR-0112).
+    #[must_use]
+    pub fn for_agent_of(&self, workspace: WorkspaceId) -> Self {
+        Self {
+            only: Some(workspace),
+            own_client: false,
+            ..self.clone()
+        }
+    }
+
+    /// The Issue Scopes `workspace` derives, primary first.
+    pub async fn scopes_of(
+        &self,
+        workspace: &WorkspaceId,
+        priority: Priority,
+    ) -> Vec<IssueScopeEntry> {
+        self.derived_scopes(priority)
+            .await
+            .into_iter()
+            .filter(|entry| entry.workspace_id == *workspace)
+            .collect()
     }
 
     fn tracker(&self, kind: IssueTrackerKind) -> Result<&Arc<dyn IssueTrackerService>, IssueError> {
@@ -435,6 +474,7 @@ impl IssueTrackers {
             .into_iter()
             .filter(|entry| same_scope(&entry.scope.normalized(), &wanted))
             .map(|entry| entry.workspace_id)
+            .filter(|owner| self.only.as_ref().is_none_or(|only| owner == only))
             .collect::<Vec<_>>();
         owners.dedup();
         owners
@@ -455,7 +495,17 @@ impl IssueTrackers {
         if self.writable(scope, priority).await {
             Ok(())
         } else {
-            Err(IssueError::read_only(&scope.scope))
+            Err(match &self.only {
+                None => IssueError::read_only(&scope.scope),
+                Some(_) => IssueError::new(
+                    IssueErrorKind::ReadOnly,
+                    format!(
+                        "{} is no repository of your own workspace, so its issues are read-only \
+                         to you",
+                        scope.scope
+                    ),
+                ),
+            })
         }
     }
 
@@ -518,7 +568,13 @@ impl IssueTrackers {
             // scope none of these.
             for entry in &mut part.entries {
                 let scope = entry.issue.scope_ref().normalized();
-                entry.writable = scopes.iter().any(|listed| same_scope(listed, &scope));
+                entry.writable = scopes.iter().any(|listed| same_scope(listed, &scope))
+                    && self.only.as_ref().is_none_or(|only| {
+                        derived.iter().any(|entry| {
+                            entry.workspace_id == *only
+                                && same_scope(&entry.scope.normalized(), &scope)
+                        })
+                    });
             }
             listing.entries.append(&mut part.entries);
             listing.next_cursors.append(&mut part.next_cursors);
@@ -530,6 +586,15 @@ impl IssueTrackers {
 
     /// What `POST /v1/issues/resolve-url` answers.
     pub async fn resolve_url(&self, url: &str) -> Result<ResolvedIssueUrl, IssueError> {
+        self.resolve_url_for(url, Priority::Interactive).await
+    }
+
+    /// [`Self::resolve_url`] for an asker of `priority`.
+    pub async fn resolve_url_for(
+        &self,
+        url: &str,
+        priority: Priority,
+    ) -> Result<ResolvedIssueUrl, IssueError> {
         let mut resolved = None;
         for tracker in &self.inner.trackers {
             resolved = tracker.resolve_url(url).await;
@@ -543,7 +608,7 @@ impl IssueTrackers {
                 "that URL names no issue on any tracker this server reaches",
             )
         })?;
-        let workspace_ids = self.owners(&issue.scope_ref(), Priority::Interactive).await;
+        let workspace_ids = self.owners(&issue.scope_ref(), priority).await;
         Ok(ResolvedIssueUrl {
             writable: !workspace_ids.is_empty(),
             issue,
@@ -670,6 +735,17 @@ impl IssueTrackers {
             .await?;
         self.stand(&mut detail, priority).await;
         Ok(detail)
+    }
+
+    /// `issue` as it is now, to be changed from what it holds: refused where
+    /// it may not be changed from here.
+    pub async fn detail_to_change(
+        &self,
+        issue: &IssueRef,
+        priority: Priority,
+    ) -> Result<IssueDetail, IssueError> {
+        let (tracker, issue) = self.asked_to_write(issue, priority).await?;
+        tracker.detail_to_change(&issue, priority).await
     }
 
     pub async fn update(

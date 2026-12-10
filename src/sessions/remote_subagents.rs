@@ -1376,6 +1376,7 @@ impl SessionStoreState {
     /// The posture a brokered Subagent spawned or delegated to by the Agent
     /// of `spawner` inherits, as its Remote is told it (ADR-0036).
     fn spawner_posture(&self, spawner: SessionId) -> Option<InheritedApprovalPosture> {
+        let read_only = self.tree_is_read_only(spawner);
         self.sessions
             .get(&spawner)?
             .snapshot
@@ -1385,6 +1386,7 @@ impl SessionStoreState {
             .map(|posture| InheritedApprovalPosture {
                 value: posture.value.clone(),
                 pinned: posture.pinned,
+                read_only,
             })
     }
 

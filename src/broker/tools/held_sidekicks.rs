@@ -82,6 +82,7 @@ impl BrokerTool {
                 WhileHeld::Refused(UsersAlone::Memories)
             }
             Self::CloneWorkspace => WhileHeld::Refused(UsersAlone::Clones),
+            Self::Forge(tool) => tool.while_held(),
         }
     }
 }

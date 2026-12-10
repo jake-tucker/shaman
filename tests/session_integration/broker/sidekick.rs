@@ -129,19 +129,10 @@ pub(super) async fn sidekick_directory(descriptor: &RuntimeDescriptor) -> PathBu
         .path
 }
 
-/// The names `tools/list` answers `client` with, in the order listed.
+/// The names `tools/list` answers `client` with, in the order listed, but for
+/// those reaching a Forge.
 pub(super) async fn listed_tools(client: &mut McpClient) -> Vec<String> {
-    client.request("tools/list", json!({})).await["tools"]
-        .as_array()
-        .expect("tools/list lists Tools")
-        .iter()
-        .map(|tool| {
-            tool["name"]
-                .as_str()
-                .expect("every Tool is named")
-                .to_owned()
-        })
-        .collect()
+    client.listed_tools().await
 }
 
 /// The JSON-RPC error a call of `tool` is answered with, for a call the

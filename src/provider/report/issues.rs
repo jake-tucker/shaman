@@ -233,6 +233,7 @@ mod tests {
             "{account}"
         );
         assert!(told(true).ends_with("read_issue tool."));
+        assert!(crate::broker::tool_named("read_issue").is_some());
         assert!(!told(false).contains("read_issue"));
         assert!(!told(false).contains("cut short"));
     }

@@ -23,8 +23,11 @@ use serde::Serialize;
 use serde_json::{Map, Value, json};
 
 use super::{
-    BrokerTool, BrokerTools, ToolCall, ToolRefusal, listed, origins,
-    session_listing::standing_name, takes_only,
+    BrokerTool, BrokerTools, ToolCall, ToolRefusal,
+    forge::{linked_issue, linked_pull_request, links_note},
+    listed, origins,
+    session_listing::standing_name,
+    takes_only,
 };
 use crate::{
     protocol::{
@@ -66,8 +69,11 @@ however small it is, a read shows something and the read after it moves on. \
 Answers with JSON of the shape {\"session_id\", \"origin\", \"title\", \
 \"workspace\", \"parent\", \"remote_parent\", \"status\", \"standing\", \
 \"questionnaires\", \"approvals\", \"subagent_interventions\", \
-\"transcript\", \"before\", \"earlier\"}: \"origin\" is left out for a \
-Session on this server; \"parent\" is the Session a Subagent's Session works \
+\"transcript\", \"before\", \"earlier\", \"linked_pull_requests\", \
+\"linked_issues\"}: \"origin\" is left out for a \
+Session on this server; the last two are left out where the session links \
+none, and give each pull request as it last stood, with whether the session \
+is \"watching\" it and \"until\" when, and each issue; \"parent\" is the Session a Subagent's Session works \
 beneath, or null; \"remote_parent\", given only for a subagent a session on \
 another server spawned, whose \"parent\" is null, says which session that is \
 and where it lives as you reach it; \"status\" is \"active\" while the \
@@ -335,6 +341,14 @@ struct SessionReadout<'a> {
     /// Subagent a Session on another server spawned; left out otherwise.
     #[serde(skip_serializing_if = "Option::is_none")]
     remote_parent: Option<String>,
+    /// The pull requests and issues it links, and whose words their titles
+    /// are; left out where it links none.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    linked_pull_requests: Vec<Value>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    linked_issues: Vec<Value>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    links_note: Option<String>,
 }
 
 /// A Questionnaire waiting on an Answer, as a read gives it: its identity,
@@ -473,6 +487,14 @@ fn readout<'a>(
         before: reading.before.map(|before| before.to_string()),
         earlier: reading.earlier,
         remote_parent: reading.remote_parent,
+        linked_pull_requests: summary
+            .linked_pull_requests
+            .iter()
+            .map(linked_pull_request)
+            .collect(),
+        linked_issues: summary.linked_issues.iter().map(linked_issue).collect(),
+        links_note: (!summary.linked_pull_requests.is_empty() || !summary.linked_issues.is_empty())
+            .then(links_note),
     }
 }
 

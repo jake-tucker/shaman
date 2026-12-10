@@ -51,8 +51,14 @@ pub struct ApiRequest {
     pub(crate) conditional: bool,
     pub(crate) long: bool,
     pub(crate) max_bytes: usize,
+    /// The media type it is answered in, GitHub's JSON unless a diff is
+    /// asked for.
+    accept: &'static str,
     api: Api,
 }
+
+/// What GitHub's APIs answer in unless asked otherwise.
+const JSON_MEDIA_TYPE: &str = "application/vnd.github+json";
 
 impl ApiRequest {
     fn rest(host: ForgeHost, method: Method, path: &str) -> Self {
@@ -71,6 +77,7 @@ impl ApiRequest {
             conditional: false,
             long: false,
             max_bytes: ANSWER_BYTES,
+            accept: JSON_MEDIA_TYPE,
             api: Api::Rest,
         }
     }
@@ -100,6 +107,7 @@ impl ApiRequest {
             conditional: false,
             long: false,
             max_bytes: ANSWER_BYTES,
+            accept: JSON_MEDIA_TYPE,
             api: Api::Graphql,
         }
     }
@@ -131,6 +139,13 @@ impl ApiRequest {
 
     pub fn max_bytes(mut self, max_bytes: usize) -> Self {
         self.max_bytes = max_bytes;
+        self
+    }
+
+    /// Answered as a diff rather than JSON, which is never revalidated.
+    pub fn as_diff(mut self) -> Self {
+        self.accept = "application/vnd.github.diff";
+        self.conditional = false;
         self
     }
 
@@ -171,6 +186,19 @@ pub struct ApiAnswer {
     /// The credential the request was made with, to pin for the steps that
     /// follow.
     pub credential: ForgeCredential,
+    /// Where the host sent its asker on to, where it did.
+    pub(crate) redirect: Option<SignedUrl>,
+}
+
+/// A URL a host signed for whoever it gave it to: good by itself for what it
+/// names, as a credential is, so nothing prints it.
+#[derive(Clone, PartialEq, Eq)]
+pub(crate) struct SignedUrl(pub(crate) String);
+
+impl std::fmt::Debug for SignedUrl {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter.write_str("SignedUrl(<withheld>)")
+    }
 }
 
 /// The longest a pull request's checks revalidated `304` are believed
@@ -484,7 +512,7 @@ impl super::Forge {
         let mut sent = client
             .request(request.method.clone(), url)
             .bearer_auth(credential.token())
-            .header("accept", "application/vnd.github+json")
+            .header("accept", request.accept)
             .header("x-github-api-version", "2022-11-28")
             .header("user-agent", "shaman");
         if let Some(body) = &request.body {
@@ -566,6 +594,7 @@ impl super::Forge {
                     next_page: kept.next_page,
                     read_at: kept.read_at,
                     credential,
+                    redirect: None,
                 })
             }
             200..=299 => {
@@ -590,6 +619,7 @@ impl super::Forge {
                     next_page: next,
                     read_at,
                     credential,
+                    redirect: None,
                 })
             }
             status => {
@@ -606,6 +636,11 @@ impl super::Forge {
                     next_page: next,
                     read_at,
                     credential,
+                    redirect: (300..400)
+                        .contains(&status)
+                        .then(|| headers.get("location")?.to_str().ok())
+                        .flatten()
+                        .map(|location| SignedUrl(location.to_owned())),
                 })
             }
         }

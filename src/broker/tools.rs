@@ -18,6 +18,7 @@
 //! Subagent to work in.
 
 mod held_sidekicks;
+mod forge;
 mod memories;
 mod origins;
 mod session_acts;
@@ -29,6 +30,7 @@ mod subagent_spawns;
 mod workspaces;
 
 use held_sidekicks::HeldCall;
+pub(super) use forge::{ForgeTool, any_offered as any_forge_tool_offered};
 pub(super) use settings::SIDEKICK_SETTINGS_RULE;
 pub(crate) use subagent_spawns::{refused_directory_words, refused_worktree_words};
 use subagent_spawns::{spawn_subagent_description, spawn_subagent_schema};
@@ -41,11 +43,12 @@ use serde_json::{Map, Value, json};
 use tokio::sync::watch;
 
 use super::{
-    BrokerCaller, BrokerProfile, BrokerRole,
+    BrokerCaller, BrokerProfile, BrokerRole, ForgeStanding,
     wait::{self, WaitOutcome, WaitTimings},
 };
 use crate::{
     clock::ServerClock,
+    issues::IssueTrackers,
     model_catalog::ModelCatalogService,
     protocol::{
         AgentSelection, BrokeredDelegationDelivery, BrokeredDelegationOutcome, ModelAvailability,
@@ -59,6 +62,7 @@ use crate::{
         ProviderOrchestrator, ProviderSubagentId, first_line,
     },
     server::operations::{OriginRefusal, RemoteSendRefusal, RemoteStopOutcome, SessionOperations},
+    server::{GitActions, PullRequests},
     sessions::{
         BrokeredReadError, BrokeredSpawnCap, BrokeredSubagentReading, RemoteSubagentReading,
         RemoteTarget, SessionStore, SidekickLimit, StillRunning,
@@ -127,12 +131,31 @@ pub(super) enum BrokerTool {
     UpdateMemory,
     /// A Sidekick's: a Memory forgotten.
     ForgetMemory,
+    /// One reaching a Forge's pull requests, checks and issues, each offered
+    /// as [`ForgeTool::is_offered_to`] says (ADR-0112).
+    Forge(ForgeTool),
 }
 
 impl BrokerTool {
     /// Every Tool, in the order `tools/list` lists those a caller is offered:
-    /// every Agent's first, then a Sidekick's own.
-    pub(super) const ALL: [Self; 26] = [
+    /// every Agent's first, then a Sidekick's own, then those reaching a
+    /// Forge.
+    pub(super) const ALL: [Self; 50] = {
+        let mut all = [Self::ListProviders; 50];
+        let mut at = 0;
+        while at < Self::OWN.len() {
+            all[at] = Self::OWN[at];
+            at += 1;
+        }
+        while at < all.len() {
+            all[at] = Self::Forge(ForgeTool::ALL[at - Self::OWN.len()]);
+            at += 1;
+        }
+        all
+    };
+
+    /// Those that work across Shaman itself.
+    const OWN: [Self; 26] = [
         Self::ListProviders,
         Self::SpawnSubagent,
         Self::ReadSubagent,
@@ -194,7 +217,16 @@ impl BrokerTool {
             | Self::StopSubagent
             | Self::ListWorkspaces
             | Self::ListRemotes
-            | Self::MoveSession => false,
+            | Self::MoveSession
+            | Self::Forge(_) => false,
+        }
+    }
+
+    /// The Tool as one reaching a Forge, where it is one.
+    pub(super) const fn forge(self) -> Option<ForgeTool> {
+        match self {
+            Self::Forge(tool) => Some(tool),
+            _ => None,
         }
     }
 
@@ -220,6 +252,7 @@ impl BrokerTool {
             | Self::MoveSession
             | Self::SetWorkspaceDescription
             | Self::CloneWorkspace => true,
+            Self::Forge(tool) => tool.is_a_sidekicks(),
             Self::ReadSubagent
             | Self::SendToSubagent
             | Self::WaitSubagents
@@ -257,6 +290,7 @@ impl BrokerTool {
             | Self::MoveSession
             | Self::SetWorkspaceDescription
             | Self::CloneWorkspace => profile.is_sidekick(),
+            Self::Forge(tool) => profile.is_sidekick() && tool.is_a_sidekicks(),
             Self::ReadSubagent
             | Self::SendToSubagent
             | Self::WaitSubagents
@@ -278,6 +312,7 @@ impl BrokerTool {
     pub(super) fn is_offered_to(self, profile: BrokerProfile) -> bool {
         match self {
             Self::ListRemotes => profile.reaches_remotes(),
+            Self::Forge(tool) => tool.is_offered_to(profile),
             Self::ListProviders
             | Self::SpawnSubagent
             | Self::ReadSubagent
@@ -342,6 +377,7 @@ impl BrokerTool {
             Self::RecallMemory => "recall_memory",
             Self::UpdateMemory => "update_memory",
             Self::ForgetMemory => "forget_memory",
+            Self::Forge(tool) => tool.name(),
         }
     }
 
@@ -374,7 +410,8 @@ impl BrokerTool {
             | Self::SearchMemory
             | Self::RecallMemory
             | Self::UpdateMemory
-            | Self::ForgetMemory => false,
+            | Self::ForgetMemory
+            | Self::Forge(_) => false,
         }
     }
 
@@ -413,6 +450,7 @@ impl BrokerTool {
             Self::RecallMemory => "Recall Memory",
             Self::UpdateMemory => "Update Memory",
             Self::ForgetMemory => "Forget Memory",
+            Self::Forge(tool) => tool.title(),
         }
     }
 
@@ -458,6 +496,7 @@ impl BrokerTool {
             Self::RecallMemory => memories::RECALL_MEMORY_DESCRIPTION,
             Self::UpdateMemory => memories::UPDATE_MEMORY_DESCRIPTION,
             Self::ForgetMemory => memories::FORGET_MEMORY_DESCRIPTION,
+            Self::Forge(tool) => return Cow::Owned(tool.description(profile)),
         })
     }
 
@@ -562,6 +601,7 @@ impl BrokerTool {
             Self::SearchMemory => memories::search_memory_schema(),
             Self::RecallMemory | Self::ForgetMemory => memories::one_memory_schema(),
             Self::UpdateMemory => memories::update_memory_schema(),
+            Self::Forge(tool) => tool.input_schema(profile),
         };
         let Value::Object(schema) = schema else {
             unreachable!("every input schema is a JSON object");
@@ -605,7 +645,8 @@ impl BrokerTool {
             | Self::SearchMemory
             | Self::RecallMemory
             | Self::UpdateMemory
-            | Self::ForgetMemory => Cow::Borrowed(arguments),
+            | Self::ForgetMemory
+            | Self::Forge(_) => Cow::Borrowed(arguments),
         }
     }
 
@@ -638,6 +679,47 @@ impl BrokerTool {
             | Self::StoreMemory
             | Self::UpdateMemory
             | Self::ForgetMemory => false,
+            Self::Forge(tool) => tool.is_read_only(),
+        }
+    }
+
+    /// Whether the Tool may undo or replace what was there, rather than only
+    /// add to it.
+    pub(super) const fn is_destructive(self) -> bool {
+        match self {
+            Self::StopSubagent
+            | Self::InterruptSession
+            | Self::SetWorkspaceDescription
+            | Self::SetSetting
+            | Self::UpdateMemory
+            | Self::ForgetMemory => true,
+            Self::Forge(tool) => tool.is_destructive(),
+            _ => false,
+        }
+    }
+
+    /// Whether calling the Tool twice alike leaves what calling it once does.
+    pub(super) fn is_idempotent(self) -> bool {
+        match self {
+            Self::SpawnSubagent
+            | Self::SendToSubagent
+            | Self::SendPrompt
+            | Self::AnswerQuestionnaire
+            | Self::CloneWorkspace
+            | Self::StoreMemory => false,
+            Self::Forge(tool) => tool.is_idempotent(),
+            _ => true,
+        }
+    }
+
+    /// Whether the Tool reaches anything beyond this machine's Shaman and
+    /// those it is paired with: a Forge, or wherever a Repository is Cloned
+    /// from.
+    pub(super) const fn is_open_world(self) -> bool {
+        match self {
+            Self::CloneWorkspace => true,
+            Self::Forge(tool) => tool.is_open_world(),
+            _ => false,
         }
     }
 }
@@ -894,6 +976,11 @@ pub(crate) struct BrokerTools {
     /// The moment a listing of Sessions reads auto-settle against.
     clock: ServerClock,
     wait: WaitTimings,
+    /// What a caller's reach of a Forge is read from at every request, and
+    /// what the Tools reaching one answer from; neither for a Server built
+    /// without one, whose callers then reach none.
+    standing: Option<ForgeStanding>,
+    forge: Option<forge::ForgeServices>,
 }
 
 impl BrokerTools {
@@ -912,7 +999,28 @@ impl BrokerTools {
             settings,
             clock: ServerClock::default(),
             wait: WaitTimings::default(),
+            standing: None,
+            forge: None,
         }
+    }
+
+    /// Offers the Tools reaching a Forge to whom `standing` finds may have
+    /// them, answered from `pull_requests` and `issues`, pull requests being
+    /// opened by `git_actions`.
+    pub(crate) fn with_forge(
+        mut self,
+        standing: ForgeStanding,
+        pull_requests: PullRequests,
+        git_actions: GitActions,
+        issues: IssueTrackers,
+    ) -> Self {
+        self.standing = Some(standing);
+        self.forge = Some(forge::ForgeServices {
+            pull_requests,
+            git_actions,
+            issues,
+        });
+        self
     }
 
     /// Reads the moment a listing of Sessions settles them against from
@@ -935,9 +1043,16 @@ impl BrokerTools {
     }
 
     /// What `caller` is offered now: what it is to the Broker, read against
-    /// `broker.crossWorkspaceSubagents` as it stands at this moment.
-    pub(super) fn profile(&self, caller: BrokerCaller) -> BrokerProfile {
-        BrokerProfile::reading(caller.role(), &self.settings.borrow())
+    /// the Settings, the Forge Hosts and its own Session as they stand at
+    /// this moment.
+    pub(super) async fn profile(&self, caller: BrokerCaller) -> BrokerProfile {
+        BrokerProfile::reading(
+            caller.session_id(),
+            caller.role(),
+            &self.settings,
+            self.standing.as_ref(),
+        )
+        .await
     }
 
     /// Keeps `wait_subagents`' clock by `timings` rather than real seconds.
@@ -1067,6 +1182,9 @@ impl BrokerTools {
             BrokerTool::RecallMemory => self.recall_memory(&call).await,
             BrokerTool::UpdateMemory => self.update_memory(&call).await,
             BrokerTool::ForgetMemory => self.forget_memory(&call).await,
+            // Boxed, since each reads and writes a Forge in turn and all of
+            // them together are more than one call's future should hold.
+            BrokerTool::Forge(tool) => Box::pin(self.forge_tool(tool, call)).await,
         }
     }
 
@@ -2825,12 +2943,12 @@ mod tests {
         ];
         assert_eq!(
             BrokerTool::offered_to(BrokerProfile::SIDEKICK).collect::<Vec<_>>(),
-            BrokerTool::ALL
+            BrokerTool::OWN
         );
         assert_eq!(
             BrokerTool::offered_to(BrokerProfile::new(BrokerRole::Sidekick, false))
                 .collect::<Vec<_>>(),
-            BrokerTool::ALL,
+            BrokerTool::OWN,
             "no Setting narrows a Sidekick"
         );
         assert_eq!(
@@ -2855,7 +2973,7 @@ mod tests {
             assert_eq!(names(confined), agents, "{confined:?}");
         }
         assert!(
-            BrokerTool::ALL
+            BrokerTool::OWN
                 .iter()
                 .skip_while(|tool| !tool.is_sidekicks())
                 .all(|tool| tool.is_sidekicks()),

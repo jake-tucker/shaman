@@ -84,6 +84,7 @@ mod issues;
 mod older_peers;
 pub(crate) mod operations;
 mod providers;
+mod pull_request_tools;
 mod pull_request_watches;
 mod pull_requests;
 mod reads_apart;
@@ -96,6 +97,10 @@ mod serve;
 mod signals;
 mod updates;
 mod wsl;
+
+pub(crate) use git_actions::{AgentPullRequest, ForAgent, GitActions};
+pub(crate) use pull_request_tools::{PullRequestRefusal, Within};
+pub(crate) use pull_requests::{PullRequests, WatchRefusal};
 
 use operations::{
     AgentSelectionRefusal, AnswerRefusal, CloneRefusal, DescriptionRefusal, InterruptRefusal,
@@ -2484,6 +2489,26 @@ async fn started(
         Some(sidekick_workspace.data_root().to_owned()),
         timings.root_discovery_wait,
     );
+    let forge = {
+        let settings = settings.subscribe();
+        crate::forge::Forge::new(
+            timings.forge.clone(),
+            timings.clock.clone(),
+            config.data_dir(),
+            move || settings.borrow().settings.forge.clone(),
+        )
+    };
+    let pull_requests = pull_requests::PullRequests::new(
+        forge.clone(),
+        source_control.clone(),
+        sessions.clone(),
+        crate::forge::BranchStatuses::new(timings.clock.clone(), timings.branch_statuses),
+    );
+    // How far each Agent reaches a Forge is read as it asks (ADR-0112).
+    let forge_standing = broker::ForgeStanding::new(pull_requests.clone(), sessions.clone(), {
+        let redeemer = serving.redeemer().clone();
+        move || !redeemer.list_remotes().is_empty()
+    });
     // The Broker lives on this same loopback listener, and its endpoint is
     // handed only to Provider starts: never written into the runtime
     // descriptor, whose token grants the whole API (ADR 0034). Whether a
@@ -2495,7 +2520,8 @@ async fn started(
         sidekick_workspace.clone(),
         memories.clone(),
     )
-    .with_clone_roots(clone_roots.clone());
+    .with_clone_roots(clone_roots.clone())
+    .with_forge(forge_standing.clone());
     let providers = ProviderOrchestrator::new(
         registry.clone(),
         sessions.clone(),
@@ -2590,15 +2616,6 @@ async fn started(
 
     let detached_clones = operations::DetachedClones::new(provider_shutdown_rx.clone());
     let orphan_checks = reclaim::OrphanChecks::new(reclaimer, provider_shutdown_rx.clone());
-    let forge = {
-        let settings = settings.subscribe();
-        crate::forge::Forge::new(
-            timings.forge.clone(),
-            timings.clock.clone(),
-            config.data_dir(),
-            move || settings.borrow().settings.forge.clone(),
-        )
-    };
     let issues = {
         let source_control = source_control.clone();
         let sessions = sessions.clone();
@@ -2732,6 +2749,34 @@ async fn started(
     let wsl_shutdown = provider_shutdown_rx.clone();
     let update_shutdown = provider_shutdown_rx.clone();
     let git_action_shutdown = provider_shutdown_rx.clone();
+    // Looked for in whatever a hook writes or a Provider is sent.
+    let git_secrets = Arc::new(crate::git_actions::Secrets::of_environment());
+    let git_actions = git_actions::GitActions::new(git_actions::GitActionParts {
+        pull_requests: pull_requests.clone(),
+        source_control: source_control.clone(),
+        sessions: sessions.clone(),
+        copy: crate::git_actions::CopyWriter::new(
+            errands,
+            model_catalog.clone(),
+            sessions.clone(),
+            settings.subscribe(),
+            source_control.clone(),
+            {
+                let operations = operations.clone();
+                Arc::new(move || {
+                    operations
+                        .landing_selection()
+                        .map(|selection| selection.provider)
+                })
+            },
+            git_secrets.clone(),
+        ),
+        clock: timings.clock.clone(),
+        hook_timeout: timings.git_hook_timeout,
+        hook_grace: timings.git_hook_grace,
+        secrets: git_secrets.clone(),
+        shutdown: git_action_shutdown,
+    });
     let broker_routes = broker::router(
         broker_access,
         BrokerTools::new(
@@ -2745,7 +2790,13 @@ async fn started(
             second: timings.broker_wait_second,
             progress_every: timings.broker_wait_progress_interval,
         })
-        .with_clock(timings.clock.clone()),
+        .with_clock(timings.clock.clone())
+        .with_forge(
+            forge_standing,
+            pull_requests.clone(),
+            git_actions.clone(),
+            issues.clone(),
+        ),
         provider_shutdown_rx,
     );
     #[cfg(test)]
@@ -2781,12 +2832,6 @@ async fn started(
         wsl_env_binary,
     );
     wsl_service.spawn_background(wsl_shutdown, updates.committed_self_update_on_start());
-    let pull_requests = pull_requests::PullRequests::new(
-        forge.clone(),
-        source_control.clone(),
-        sessions.clone(),
-        crate::forge::BranchStatuses::new(timings.clock.clone(), timings.branch_statuses),
-    );
     pull_requests.follow_checkout_moves();
     pull_request_watches::PullRequestWatcher {
         forge: forge.clone(),
@@ -2798,34 +2843,6 @@ async fn started(
         timings: timings.pull_request_watches,
     }
     .spawn(shutdown.provider_shutdown.subscribe());
-    // Looked for in whatever a hook writes or a Provider is sent.
-    let git_secrets = Arc::new(crate::git_actions::Secrets::of_environment());
-    let git_actions = git_actions::GitActions::new(git_actions::GitActionParts {
-        pull_requests: pull_requests.clone(),
-        source_control: source_control.clone(),
-        sessions: sessions.clone(),
-        copy: crate::git_actions::CopyWriter::new(
-            errands,
-            model_catalog.clone(),
-            sessions.clone(),
-            settings.subscribe(),
-            source_control.clone(),
-            {
-                let operations = operations.clone();
-                Arc::new(move || {
-                    operations
-                        .landing_selection()
-                        .map(|selection| selection.provider)
-                })
-            },
-            git_secrets.clone(),
-        ),
-        clock: timings.clock.clone(),
-        hook_timeout: timings.git_hook_timeout,
-        hook_grace: timings.git_hook_grace,
-        secrets: git_secrets.clone(),
-        shutdown: git_action_shutdown,
-    });
     let state = AppState(Arc::new(ServerParts {
         channel: Arc::<str>::from(config.channel()),
         preparations,

@@ -101,13 +101,6 @@ fn tells_of_its_own_act(closings: &[Closing], update: &PullRequestWatchUpdate) -
 /// A Tool of the Broker's merging or closing a pull request for a Session's
 /// Agent, from before the host is asked: see
 /// [`SessionStore::agent_closes_pull_request`].
-#[cfg_attr(
-    not(test),
-    expect(
-        dead_code,
-        reason = "#1101's Broker tools are what close pull requests"
-    )
-)]
 #[must_use = "dropped, the pull request was neither merged nor closed"]
 pub(crate) struct AgentClosing {
     sessions: SessionStore,
@@ -116,13 +109,6 @@ pub(crate) struct AgentClosing {
     by: ClosingBy,
 }
 
-#[cfg_attr(
-    not(test),
-    expect(
-        dead_code,
-        reason = "#1101's Broker tools are what close pull requests"
-    )
-)]
 impl AgentClosing {
     /// The host has merged or closed it: its Watch ends here, with nothing
     /// told of it.
@@ -662,6 +648,39 @@ impl SessionStore {
         }
     }
 
+    /// Takes up that checks of `pull_request` were just asked to run again:
+    /// every Watch of it waits for what they come to from here, and it is
+    /// read now. What was told of them as failed stands, so a host yet to
+    /// say that they run wakes no one to hear of it again.
+    pub(crate) fn checks_run_again(&self, pull_request: &PullRequestRef) {
+        let mut state = self
+            .state
+            .lock()
+            .expect("Session store lock is not poisoned");
+        let mut watched = Vec::new();
+        for (session_id, record) in &mut state.sessions {
+            for held in &mut record.pull_request_watches {
+                if !held.pull_request.same_as(pull_request) {
+                    continue;
+                }
+                let Some(watch) = &mut held.active else {
+                    continue;
+                };
+                if watch.checks_pending == Some(false) {
+                    held.holding_since = None;
+                }
+                watch.checks_pending = None;
+                watched.push(*session_id);
+            }
+        }
+        for session_id in &watched {
+            state.sync_pull_request_watches(&self.storage, *session_id);
+        }
+        if !watched.is_empty() {
+            state.tell_pull_request_watcher(PullRequestWatchNotice::Read(pull_request.clone()));
+        }
+    }
+
     /// Lets go of what `session_id`'s Agent had finished merging or closing
     /// by `seen`, now that each was read past it: whatever ends from here, a
     /// merge it left to land by itself among them, is news.
@@ -682,17 +701,11 @@ impl SessionStore {
     /// Takes up that `session_id`'s Agent is about to merge or close
     /// `pull_request` itself, through a Tool of the Broker's: what a Tool
     /// calls before it asks the host, saying it is [`AgentClosing::done`] once
-    /// the host has, and dropping it where the host would not. The Agent is
+    /// the host has — or may have, where its answer was lost — and dropping it
+    /// where the host would not. The Agent is
     /// not woken to hear of it, however soon the poller sees it. A merge the
     /// host is left to make once it can (`auto`) is not the Agent's to have
     /// seen, so a Tool asking for one calls nothing here.
-    #[cfg_attr(
-        not(test),
-        expect(
-            dead_code,
-            reason = "#1101's Broker tools are what close pull requests"
-        )
-    )]
     pub(crate) fn agent_closes_pull_request(
         &self,
         session_id: SessionId,
@@ -1631,6 +1644,7 @@ mod tests {
                 status: CheckStatus::Failure,
                 url: None,
                 required: false,
+                run: None,
             }])
         };
         let owed = || {
@@ -1901,6 +1915,33 @@ mod tests {
         let pushed = watched(&store, session_id)[0].unwrap();
         assert_eq!((pushed.checks_pending, pushed.holding), (None, true));
         assert!(monitoring(&store, session_id).unwrap() > started_at);
+        writer.shutdown().await.unwrap();
+    }
+
+    /// Checks asked to run again are waited for from there, and the pull
+    /// request is read at once, for whoever watches it.
+    #[tokio::test]
+    async fn checks_run_again_are_waited_for_again() {
+        let data_dir = tempfile::tempdir().unwrap();
+        let origin = tempfile::tempdir().unwrap();
+        let (writer, store) = store(data_dir.path()).await;
+        let session_id = idle(&store, origin.path());
+        store
+            .watch_pull_request(session_id, link(7), None, false)
+            .unwrap();
+        store.record_watch_findings(session_id, vec![found(&target(&store, 7), false, None)]);
+        assert_eq!(monitoring(&store, session_id), None);
+        let mut notices = store.hear_pull_request_watches();
+        store.checks_run_again(&pull_request(8));
+        assert!(notices.try_recv().is_err(), "another's are no news of it");
+        store.checks_run_again(&pull_request(7));
+        assert!(matches!(
+            notices.try_recv(),
+            Ok(PullRequestWatchNotice::Read(read)) if read.number == 7
+        ));
+        let watch = watched(&store, session_id)[0].unwrap();
+        assert_eq!((watch.checks_pending, watch.holding), (None, true));
+        assert!(monitoring(&store, session_id).is_some());
         writer.shutdown().await.unwrap();
     }
 

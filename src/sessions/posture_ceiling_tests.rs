@@ -179,6 +179,7 @@ impl Fixture {
                         ancestor_depth: 1,
                         origin_max_depth: 4,
                         origin_max_concurrent: 1_000,
+                        read_only: false,
                     },
                     selection: selection(provider),
                     name: "Researcher".to_owned(),
@@ -239,6 +240,7 @@ fn inherited(value: ApprovalPosture) -> InheritedApprovalPosture {
     InheritedApprovalPosture {
         value,
         pinned: false,
+        read_only: false,
     }
 }
 
@@ -847,6 +849,7 @@ async fn a_peers_subagent_read_back_by_the_next_process_is_held_to_the_ceiling_i
         ancestor_depth: 1,
         origin_max_depth: 4,
         origin_max_concurrent: 10,
+        read_only: false,
     });
     session.approval_posture = Some(SessionApprovalPosture {
         value: claude(BypassPermissions),

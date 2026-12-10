@@ -29,6 +29,11 @@
 //! its own `move_session` reaches once it knows what a Remote is, and to say a Sidekick Report
 //! wakes it, so it does not poll the Sessions it set to work.
 //!
+//! An Agent offered any Tool reaching a Forge as it is started is told in a few sentences to use
+//! those rather than a command line, and one offered none is told nothing of them (ADR-0112). What
+//! it is offered may change while it runs; the note does not, and each Tool says of itself what it
+//! does.
+//!
 //! Where Memories exist, a Sidekick's note ends with an index of them: the titles of the
 //! [`INDEXED_TITLES`] most recently changed, newest first, each beside the memory_id it is recalled
 //! by, and how many more are older — and nothing of what any of them says, so a Sidekick knows
@@ -50,7 +55,7 @@
 
 use super::{
     BrokerProfile, BrokerRole, NativeSubagents, OwnSession,
-    tools::{BrokerTool, SIDEKICK_SETTINGS_RULE},
+    tools::{BrokerTool, ForgeTool, SIDEKICK_SETTINGS_RULE, any_forge_tool_offered},
 };
 use serde::Serialize;
 
@@ -75,6 +80,10 @@ pub(crate) fn note_for(
     tool_name: impl Fn(&str) -> String,
 ) -> String {
     let note = agent_note(profile, native_subagents, &tool_name);
+    let note = match forge_note(profile, &tool_name) {
+        Some(forge) => format!("{note} {forge}"),
+        None => note,
+    };
     match (profile.role(), own_session) {
         (BrokerRole::Agent | BrokerRole::PeersSubagent, OwnSession::Moves) => {
             format!("{note} {}", ordinary_move_note(&tool_name))
@@ -171,7 +180,7 @@ fn delegation_note(
     tool_name: &impl Fn(&str) -> String,
 ) -> String {
     let tools = BrokerTool::offered_to(profile)
-        .filter(|tool| !tool.is_sidekicks())
+        .filter(|tool| !tool.is_sidekicks() && tool.forge().is_none())
         .map(|tool| tool_name(tool.name()))
         .collect::<Vec<_>>()
         .join(", ");
@@ -205,6 +214,67 @@ fn delegation_note(
              is for."
         ),
     }
+}
+
+/// What an Agent is told of the Tools reaching a Forge, where it is offered any as it is started
+/// (ADR-0112): to use them rather than a command line of its own, and what not to spend the user's
+/// rate limit on. An Agent offered none is told nothing of them.
+fn forge_note(profile: BrokerProfile, tool_name: &impl Fn(&str) -> String) -> Option<String> {
+    if !any_forge_tool_offered(profile) {
+        return None;
+    }
+    let named = |tool: ForgeTool| tool_name(tool.name());
+    let read_pull_request = named(ForgeTool::ReadPullRequest);
+    if profile.is_sidekick() {
+        let list_issues = named(ForgeTool::ListIssues);
+        let tools = ForgeTool::ALL
+            .into_iter()
+            .filter(|tool| tool.is_offered_to(profile))
+            .map(named)
+            .collect::<Vec<_>>()
+            .join(", ");
+        return Some(format!(
+            "Your tools for GitHub pull requests, their checks and issues only read, list and \
+             link: {tools}. They take an `origin` for a remote's, and {list_issues} takes \
+             `everywhere`; have a session or a subagent of the workspace concerned change \
+             anything on GitHub or watch a pull request."
+        ));
+    }
+    let forge = profile.forge();
+    let tools = [
+        ForgeTool::ReadPullRequest,
+        ForgeTool::ReadCiLogs,
+        ForgeTool::ReadIssue,
+    ]
+    .map(named)
+    .join(", ");
+    let linking = if forge.subagent {
+        "Give the URLs of the pull requests and issues you open or work on in your report, for \
+         the session you work for to link."
+            .to_owned()
+    } else {
+        format!(
+            "To hear what becomes of a pull request call {} and end your turn rather than asking \
+             again how it stands, and watch, link or list nothing again when that wakes you; link \
+             the ones you work on with {} and {}.",
+            named(ForgeTool::WatchPullRequest),
+            named(ForgeTool::LinkPullRequest),
+            named(ForgeTool::LinkIssue),
+        )
+    };
+    let held = if !forge.may_write() {
+        " You may change nothing on GitHub through them."
+    } else if !forge.may_approve() {
+        " Merging and approving pull requests is left to the user."
+    } else {
+        ""
+    };
+    Some(format!(
+        "For GitHub pull requests, checks and issues prefer Shaman's tools — {tools} and those \
+         beside them — to the gh command line, as they share the user's rate limit and what was \
+         read already. Start {read_pull_request} without `include`, and ask only for the parts you \
+         need. {linking}{held}"
+    ))
 }
 
 /// What any Agent but a Sidekick is told `move_session` reaches, a Sidekick's Subagent among them:
@@ -514,6 +584,89 @@ mod tests {
                 "{note}"
             );
         }
+    }
+
+    /// An Agent is told of the Tools reaching a Forge in a few sentences, as far as it may go as it
+    /// is started, and nothing at all where it is offered none.
+    #[test]
+    fn an_agent_is_told_of_forge_tools_only_where_it_is_offered_any() {
+        use crate::{broker::access::ForgeReach, protocol::BrokerForgeWrites};
+        let whole = ForgeReach {
+            hosts: true,
+            remotes: false,
+            own_repository: true,
+            subagent: false,
+            writes: BrokerForgeWrites::Full,
+            read_only: false,
+        };
+        let told = |profile: BrokerProfile, forge| {
+            note_for(
+                profile.reaching(forge),
+                &MemoryIndex::default(),
+                &[],
+                OwnSession::Moves,
+                NativeSubagents::Reported,
+                claude_named,
+            )
+        };
+        let nothing = told(BrokerProfile::CONFINED, ForgeReach::NONE);
+        for word in ["GitHub", "pull request", "issue"] {
+            assert!(!nothing.contains(word), "{word}: {nothing}");
+        }
+        for off in [BrokerProfile::CONFINED, BrokerProfile::SIDEKICK] {
+            let note = told(
+                off,
+                ForgeReach {
+                    hosts: false,
+                    ..whole
+                },
+            );
+            assert!(!note.contains("GitHub"), "{note}");
+        }
+        let agent = told(BrokerProfile::CONFINED, whole);
+        assert!(
+            agent.contains("mcp__shaman__watch_pull_request and end your turn"),
+            "{agent}"
+        );
+        assert!(
+            !agent.contains("mcp__shaman__merge_pull_request"),
+            "the rest say what they do themselves: {agent}"
+        );
+        let added = agent.split_whitespace().count() - nothing.split_whitespace().count();
+        assert!(added <= 130, "it adds {added} words: {agent}");
+        assert!(!agent.contains('\n'));
+        let subagent = told(
+            BrokerProfile::CONFINED,
+            ForgeReach {
+                subagent: true,
+                ..whole
+            },
+        );
+        assert!(
+            subagent.contains("in your report") && !subagent.contains("watch_pull_request"),
+            "{subagent}"
+        );
+        let held = |writes, read_only| {
+            told(
+                BrokerProfile::CONFINED,
+                ForgeReach {
+                    writes,
+                    read_only,
+                    ..whole
+                },
+            )
+        };
+        assert!(held(BrokerForgeWrites::NoMergeOrApprove, false).contains("left to the user"));
+        for note in [
+            held(BrokerForgeWrites::ReadOnly, false),
+            held(BrokerForgeWrites::Full, true),
+        ] {
+            assert!(note.contains("change nothing on GitHub"), "{note}");
+        }
+        let sidekick = told(BrokerProfile::SIDEKICK, whole);
+        assert!(sidekick.contains("only read, list and link"), "{sidekick}");
+        assert!(sidekick.contains("mcp__shaman__link_pull_requests"));
+        assert!(!sidekick.contains("watch_pull_request"), "{sidekick}");
     }
 
     /// A Provider whose native Subagents Shaman cannot observe steers its Agent toward the

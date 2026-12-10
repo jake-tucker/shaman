@@ -85,6 +85,16 @@ pub(crate) struct WatchedCheck {
     pub(crate) url: Option<String>,
     /// Whether the pull request cannot merge without it.
     pub(crate) required: bool,
+    /// What the host knows it by, for one that is a check run.
+    pub(crate) run: Option<CheckRun>,
+}
+
+/// A check run by its number on its host, and the workflow run it is a job
+/// of, where it is one's: its number is then the job's too.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) struct CheckRun {
+    pub(crate) id: u64,
+    pub(crate) workflow_run: Option<u64>,
 }
 
 impl From<WatchedCheck> for PullRequestCheck {
@@ -107,7 +117,7 @@ impl From<WatchedCheck> for PullRequestCheck {
 }
 
 impl WatchedCheck {
-    fn failed(&self) -> bool {
+    pub(crate) fn failed(&self) -> bool {
         matches!(self.status, CheckStatus::Failure | CheckStatus::Cancelled)
     }
 

@@ -36,7 +36,9 @@ impl SessionOperations {
         link.pull_request = link.pull_request.normalized()?;
         link.url = Some(link.pull_request.page());
         let mut description = None;
+        let mut broker = self.settings.borrow().settings.broker.enabled;
         if let Some(PullRequestReads { forge, budget }) = &self.pull_requests {
+            broker = broker && forge.any_host_enabled();
             let read = forge.pull_request(
                 &link.pull_request,
                 Priority::Interactive,
@@ -57,6 +59,6 @@ impl SessionOperations {
                 ),
             }
         }
-        PullRequestContext::of_link(link, description)
+        PullRequestContext::of_link(link, description, broker)
     }
 }

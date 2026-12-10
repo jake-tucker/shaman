@@ -28,6 +28,7 @@ mod actor_owner;
 mod brokered;
 mod brokered_events;
 pub(crate) use brokered_events::BrokeredEventsFeed;
+pub(crate) use forge_stand::{ForgeStand, spawner_is_read_only};
 mod catalog;
 mod checkouts;
 pub(crate) use checkouts::CheckoutActivity;
@@ -44,6 +45,7 @@ pub(crate) use hydration::{InUse, OwnerInUse};
 mod eviction_tests;
 mod file_diffs;
 mod followed_work;
+mod forge_stand;
 mod hydration;
 mod issue_links;
 pub(crate) use issue_links::IssueLinkError;
@@ -65,7 +67,7 @@ pub(crate) use posture::{
 };
 pub(crate) use pull_request_links::PullRequestLinkError;
 pub(crate) use pull_request_watches::{
-    PullRequestWatchNotice, WatchFinding, WatchOutcome, WatchedTarget,
+    AgentClosing, PullRequestWatchNotice, WatchFinding, WatchOutcome, WatchedTarget,
 };
 #[cfg(test)]
 mod posture_ceiling_tests;

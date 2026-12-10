@@ -32,7 +32,7 @@ use std::{collections::HashMap, fmt, time::Duration};
 
 use axum::{
     body::Body,
-    http::{HeaderMap, Method, Request, StatusCode, header::CONTENT_TYPE},
+    http::{HeaderMap, HeaderValue, Method, Request, StatusCode, header::CONTENT_TYPE},
 };
 use eventsource_stream::Eventsource;
 use futures_util::{StreamExt, future::join_all};
@@ -43,11 +43,11 @@ use super::SessionOperations;
 use crate::{
     pairing::{PairingFailure, Redeemer},
     protocol::{
-        ACT_HEADER, ActId, Author, Health, ModelCatalog, Outlook, PeerCapability, PeerRefusal,
-        ReadRequest, Remote, RemoteHostInfo, RemoteStatus, SessionError, SessionErrorCode,
-        SessionId, SessionListItem, SessionListing, SessionReadingAnswer, SessionReadingQuery,
-        SnapshotWithSummary, Workspace, WorkspaceId, WorkspaceListing, WorkspacePaths,
-        WorkspaceUnavailability,
+        ACT_HEADER, ActId, Author, FOR_AGENT_HEADER, Health, ModelCatalog, Outlook, PeerCapability,
+        PeerRefusal, ReadRequest, Remote, RemoteHostInfo, RemoteStatus, SessionError,
+        SessionErrorCode, SessionId, SessionListItem, SessionListing, SessionReadingAnswer,
+        SessionReadingQuery, SnapshotWithSummary, Workspace, WorkspaceId, WorkspaceListing,
+        WorkspacePaths, WorkspaceUnavailability,
     },
     session_projection::agent_reading::{self, KnownRemote, ReadAt},
     sessions::Pairing,
@@ -149,6 +149,22 @@ impl RemoteReach {
     /// other act is given.
     pub(super) fn making_a_worktree(&self) -> Self {
         self.answering_within(self.worktree_timeout)
+    }
+
+    /// This reach, giving each Remote as long to answer as a Forge it asks
+    /// in turn may take it, which is as long as any other work of its own.
+    pub(super) fn while_a_forge_answers(&self) -> Self {
+        self.answering_within(self.worktree_timeout)
+    }
+
+    /// Every Remote this Server is paired with, in the order paired, with
+    /// the Pairing each is paired by.
+    pub(super) fn all_paired(&self) -> Vec<Paired> {
+        self.redeemer
+            .remote_pairings()
+            .into_iter()
+            .map(|(remote, generation)| Paired { remote, generation })
+            .collect()
     }
 
     /// This reach, giving each Remote `timeout` to answer instead: for an
@@ -286,10 +302,15 @@ impl RemoteReach {
     async fn exchange_with_demand(
         &self,
         name: &str,
-        request: Request<Body>,
+        mut request: Request<Body>,
         author: Option<&Author>,
         demand: WakeDemand,
     ) -> Result<Exchanged, OriginRefusal> {
+        // Everything asked through here is asked for an Agent of this
+        // Server's, and none of it by a person waiting at a Client.
+        request
+            .headers_mut()
+            .insert(FOR_AGENT_HEADER, HeaderValue::from_static("1"));
         self.ensure_wsl_ready(name, demand).await?;
         let exchange = async {
             let response =
@@ -523,6 +544,35 @@ impl RemoteReach {
             return exchanged.read();
         }
         Err(exchanged.refusal())
+    }
+
+    /// What the Remote `name` answers a `POST` of `body` to `path` with, as
+    /// one of many a listing ranging Everywhere asks: a stopped WSL2 distro
+    /// is not started to be asked, and one that answers with anything but
+    /// what was asked is silent, saying why.
+    pub(super) async fn post_passive<T: DeserializeOwned>(
+        &self,
+        name: &str,
+        path: &str,
+        body: &impl Serialize,
+    ) -> Result<T, OriginRefusal> {
+        let remote = self.named(name)?;
+        let request = Request::post(path)
+            .header(CONTENT_TYPE, "application/json")
+            .body(Body::from(
+                serde_json::to_vec(body).expect("a request's terms always serialize"),
+            ))
+            .expect("a Session API path makes a request");
+        let exchanged = self
+            .exchange_with_demand(name, request, None, WakeDemand::Passive)
+            .await;
+        self.still_paired(&remote)?;
+        let exchanged = exchanged?;
+        let silent = |silence| OriginRefusal::Silent(SilentRemote::new(name, silence));
+        if !exchanged.status.is_success() {
+            return Err(silent(Silence::Failed(failed_with(exchanged.status))));
+        }
+        serde_json::from_slice(&exchanged.body).map_err(|_| silent(unreadable_answer()))
     }
 
     /// The events the Remote `name`'s Session API streams at `path`, opened

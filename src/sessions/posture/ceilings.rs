@@ -180,6 +180,12 @@ pub(crate) enum UsersAlone {
     /// Cloning a Repository, which brings what a Peer names onto a machine as a
     /// Workspace of the user's.
     Clones,
+    /// Linking or unlinking an issue or a pull request to a Session, or
+    /// watching one, which a Peer's words would so do here through the user's
+    /// own sign-in to a Forge (ADR-0112).
+    Links,
+    /// Changing anything on a Forge, as the user signed in to it here.
+    ForgeWrites,
 }
 
 impl SidekickLimit {
@@ -221,6 +227,16 @@ impl SidekickLimit {
                 "can clone no repository, here or on another server",
                 "nothing was cloned",
                 "clone it themselves, or ",
+            ),
+            UsersAlone::Links => (
+                "can link, unlink and watch no issue or pull request",
+                "every session links and watches what it did",
+                "link it themselves, or ",
+            ),
+            UsersAlone::ForgeWrites => (
+                "can change nothing on GitHub",
+                "nothing there was changed",
+                "make the change themselves, or ",
             ),
         };
         format!(

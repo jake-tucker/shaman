@@ -338,6 +338,10 @@ impl SessionStore {
         session_id: SessionId,
         spawner: Option<crate::protocol::InheritedApprovalPosture>,
     ) -> Option<Vec<ApprovalPostureUpdate>> {
+        self.note_spawner_read_only(
+            session_id,
+            super::forge_stand::spawner_is_read_only(spawner.as_ref()),
+        );
         let settings = self.settings.borrow().settings.clone();
         let mut state = self
             .state

@@ -1,0 +1,767 @@
+//! What each Forge Tool says of itself to each caller, and the arguments it
+//! takes of one: the only list of them there is, since a call giving any
+//! other is refused by it ([`super::taken`]).
+
+use serde_json::{Map, Value, json};
+
+use super::{
+    ForgeTool,
+    arguments::{MOST_NAMES, TEXT_CHARS, TITLE_CHARS},
+};
+use crate::{
+    broker::{BrokerProfile, tools::origins},
+    forge::ci::{MOST_TAIL_LINES, TAIL_LINES},
+};
+
+/// What follows every description of a Tool that has a Forge asked.
+const RATE: &str = "It spends the user's GitHub rate limit: a refusal naming when to ask again \
+     means nothing more is answered until then.";
+
+/// The most pull requests linked at once.
+pub(super) const MOST_LINKED: usize = 50;
+
+fn string(description: &str) -> Value {
+    json!({ "type": "string", "description": description })
+}
+
+fn flag(description: &str) -> Value {
+    json!({ "type": "boolean", "description": description })
+}
+
+fn names(description: &str) -> Value {
+    json!({
+        "type": "array", "items": { "type": "string" }, "maxItems": MOST_NAMES,
+        "description": description,
+    })
+}
+
+fn choice(choices: &[&str], description: &str) -> Value {
+    json!({ "type": "string", "enum": choices, "description": description })
+}
+
+type Properties = Map<String, Value>;
+
+fn properties<const N: usize>(named: [(&str, Value); N]) -> Properties {
+    named
+        .into_iter()
+        .map(|(name, schema)| (name.to_owned(), schema))
+        .collect()
+}
+
+/// What names a pull request, as `profile`'s caller may name one.
+fn target(profile: BrokerProfile) -> Properties {
+    let unsaid = if profile.is_sidekick() {
+        "where `url` is left out"
+    } else {
+        "where `url` is left out; left out too, the pull request of the branch your session has \
+         checked out"
+    };
+    let whose = if profile.is_sidekick() {
+        "The repository as owner/name"
+    } else {
+        "The repository as owner/name; your own workspace's unless given"
+    };
+    properties([
+        (
+            "url",
+            string("The pull request's page, such as https://github.com/owner/name/pull/12."),
+        ),
+        (
+            "number",
+            json!({
+                "type": "integer", "minimum": 1,
+                "description": format!("Its number in the repository, {unsaid}."),
+            }),
+        ),
+        ("repository", string(&format!("{whose}, beside `number`."))),
+        (
+            "host",
+            string(
+                "The GitHub host the repository is on; github.com, or your workspace's, unless given.",
+            ),
+        ),
+    ])
+}
+
+/// What names an issue, as `profile`'s caller may name one.
+fn issue(profile: BrokerProfile) -> Properties {
+    let scope = if profile.is_sidekick() {
+        "The repository holding it as owner/name, beside `key`."
+    } else {
+        "The repository holding it as owner/name, beside `key`; your own workspace's unless given."
+    };
+    properties([
+        (
+            "url",
+            string("The issue's page, such as https://github.com/owner/name/issues/12."),
+        ),
+        (
+            "key",
+            string("Its key, such as 12 or #12, where `url` is left out."),
+        ),
+        ("scope", string(scope)),
+    ])
+}
+
+/// Where else a caller may read: another Workspace, and for a Sidekick
+/// another server.
+fn elsewhere(tool: ForgeTool, profile: BrokerProfile) -> Properties {
+    let mut elsewhere = Properties::new();
+    if profile.reaches_directories() {
+        elsewhere.insert(
+            "workspace_id".to_owned(),
+            string(
+                "A workspace's id, as list_workspaces gives it, whose repository to read of in \
+                 place of your own.",
+            ),
+        );
+    }
+    if profile.is_sidekick() {
+        elsewhere.insert(
+            "origin".to_owned(),
+            match tool {
+                ForgeTool::ListIssues => origins::origins_property("issues"),
+                _ => origins::remote_property(
+                    "whose own GitHub sign-in and workspaces to read through",
+                ),
+            },
+        );
+    }
+    elsewhere
+}
+
+/// Which Session a Sidekick's link Tool is of.
+fn session(profile: BrokerProfile) -> Properties {
+    if !profile.is_sidekick() {
+        return Properties::new();
+    }
+    properties([
+        (
+            "session_id",
+            string(
+                "The session whose links these are, as list_sessions gives it: never a \
+                 subagent's, nor a sidekick's own.",
+            ),
+        ),
+        ("origin", origins::origin_property()),
+    ])
+}
+
+fn head_sha(when: &str) -> Value {
+    string(&format!(
+        "The head_sha read_pull_request answered with, whole: {when}. It is refused where the \
+         pull request was pushed to since, so nothing you have not read is let through."
+    ))
+}
+
+pub(super) fn input_schema(tool: ForgeTool, profile: BrokerProfile) -> Value {
+    let mut properties = match tool {
+        ForgeTool::ReadPullRequest => joined([
+            target(profile),
+            properties([
+                (
+                    "include",
+                    json!({
+                        "type": "array",
+                        "items": {
+                            "type": "string",
+                            "enum": ["body", "checks", "threads", "comments", "diff"],
+                        },
+                        "description": "The parts to read beside the summary: only those you \
+                            need. `threads` are the reviews' unresolved threads, `comments` \
+                            everything else said.",
+                    }),
+                ),
+                (
+                    "include_resolved",
+                    flag("Whether `threads` holds resolved ones too; false unless given."),
+                ),
+                (
+                    "cursor",
+                    string(
+                        "A `conversation_cursor` or `diff_cursor` an earlier answer gave, to read \
+                         on in that part alone; name the same pull request beside it.",
+                    ),
+                ),
+            ]),
+            elsewhere(tool, profile),
+        ]),
+        ForgeTool::ListPullRequests => joined([
+            properties([
+                (
+                    "repository",
+                    string(if profile.is_sidekick() {
+                        "The repository as owner/name; or give `workspace_id`."
+                    } else {
+                        "The repository as owner/name; your own workspace's unless given."
+                    }),
+                ),
+                ("host", string("The GitHub host it is on.")),
+                (
+                    "state",
+                    choice(
+                        &["open", "closed", "merged", "all"],
+                        "Which to list: open unless given.",
+                    ),
+                ),
+                (
+                    "author",
+                    string("Only those opened by this login; @me for the user's own."),
+                ),
+                (
+                    "labels",
+                    names("Only those carrying every one of these labels."),
+                ),
+                ("head", string("Only those whose head is this branch.")),
+                ("base", string("Only those to merge into this branch.")),
+                ("text", string("Words to find in them.")),
+                (
+                    "limit",
+                    json!({
+                        "type": "integer", "minimum": 1, "maximum": 50,
+                        "description": "How many at most: 20 unless given.",
+                    }),
+                ),
+                (
+                    "cursor",
+                    string("The `next_cursor` an earlier answer gave, with all else alike."),
+                ),
+            ]),
+            elsewhere(tool, profile),
+        ]),
+        ForgeTool::ReadCiLogs => joined([
+            target(profile),
+            properties([
+                (
+                    "check",
+                    string(
+                        "The one check to read, by its name as read_pull_request gives it; left \
+                         out, those that failed, five at most.",
+                    ),
+                ),
+                (
+                    "tail_lines",
+                    json!({
+                        "type": "integer", "minimum": 1, "maximum": MOST_TAIL_LINES,
+                        "description": format!(
+                            "How many lines back from each log's end: {TAIL_LINES} unless given."
+                        ),
+                    }),
+                ),
+            ]),
+            elsewhere(tool, profile),
+        ]),
+        ForgeTool::CreatePullRequest => properties([
+            (
+                "title",
+                json!({
+                    "type": "string", "maxLength": TITLE_CHARS,
+                    "description": "Its title, on one line.",
+                }),
+            ),
+            (
+                "body",
+                json!({
+                    "type": "string", "maxLength": TEXT_CHARS,
+                    "description": "Its description, in Markdown.",
+                }),
+            ),
+            (
+                "base",
+                string("The branch to merge into: the repository's default unless given."),
+            ),
+            (
+                "draft",
+                flag("Whether to open it as a draft; false unless given."),
+            ),
+            ("labels", names("Labels to put on it.")),
+        ]),
+        ForgeTool::UpdatePullRequest => joined([
+            target(profile),
+            properties([
+                ("title", string("A new title.")),
+                (
+                    "body",
+                    string("A new description, replacing the whole of the old."),
+                ),
+                ("base", string("Another branch to merge into.")),
+                (
+                    "state",
+                    choice(&["open", "closed"], "Close it unmerged, or open it again."),
+                ),
+                (
+                    "draft",
+                    flag("True to make it a draft, false to mark it ready for review."),
+                ),
+                ("add_labels", names("Labels to add.")),
+                ("remove_labels", names("Labels to take off.")),
+            ]),
+        ]),
+        ForgeTool::RespondToPullRequest => joined([
+            target(profile),
+            properties([
+                (
+                    "body",
+                    string("What to say, in Markdown; may be left out only beside `resolved`."),
+                ),
+                (
+                    "thread_id",
+                    string(
+                        "The review thread to reply in, as read_pull_request gives it; left out, \
+                         a comment on the pull request itself.",
+                    ),
+                ),
+                (
+                    "resolved",
+                    flag("With `thread_id`: true to resolve the thread, false to open it again."),
+                ),
+            ]),
+        ]),
+        ForgeTool::ReviewPullRequest => {
+            let approves = profile.forge().may_approve();
+            let verdicts: &[&str] = if approves {
+                &["comment", "request_changes", "approve"]
+            } else {
+                &["comment", "request_changes"]
+            };
+            joined([
+                target(profile),
+                properties([
+                    ("verdict", choice(verdicts, "What the review decides.")),
+                    (
+                        "body",
+                        string("What the review says; required to request changes."),
+                    ),
+                    (
+                        "comments",
+                        json!({
+                            "type": "array", "maxItems": MOST_NAMES,
+                            "items": {
+                                "type": "object",
+                                "properties": {
+                                    "path": string("The file, from the repository's root."),
+                                    "line": {
+                                        "type": "integer", "minimum": 1,
+                                        "description": "The line it is on, or the last of them.",
+                                    },
+                                    "start_line": {
+                                        "type": "integer", "minimum": 1,
+                                        "description": "The first line, where it is on several.",
+                                    },
+                                    "side": choice(
+                                        &["new", "old"],
+                                        "Whether `line` counts the file as changed, the default, \
+                                         or as it was.",
+                                    ),
+                                    "body": string("What to say there."),
+                                },
+                                "required": ["path", "line", "body"],
+                                "additionalProperties": false,
+                            },
+                            "description": "Comments on lines of the diff.",
+                        }),
+                    ),
+                    (
+                        "expected_head_sha",
+                        head_sha(if approves {
+                            "required to approve"
+                        } else {
+                            "the commit you read"
+                        }),
+                    ),
+                ]),
+            ])
+        }
+        ForgeTool::MergePullRequest => joined([
+            target(profile),
+            properties([
+                ("expected_head_sha", head_sha("required")),
+                (
+                    "method",
+                    choice(
+                        &["merge", "squash", "rebase"],
+                        "How to merge: as the repository prefers unless given.",
+                    ),
+                ),
+                (
+                    "auto",
+                    flag(
+                        "True to have GitHub merge it by itself once its requirements are met, or \
+                         put it on the merge queue, rather than now.",
+                    ),
+                ),
+                ("commit_title", string("The merge commit's title.")),
+                ("commit_message", string("The merge commit's message.")),
+            ]),
+        ]),
+        ForgeTool::RerunCiChecks => joined([
+            target(profile),
+            properties([(
+                "checks",
+                names(
+                    "The checks to run again, by their names as read_pull_request gives them; \
+                     left out, every one that failed.",
+                ),
+            )]),
+        ]),
+        ForgeTool::LinkPullRequest | ForgeTool::UnlinkPullRequest => {
+            joined([target(profile), session(profile)])
+        }
+        ForgeTool::LinkPullRequests => joined([
+            properties([(
+                "urls",
+                json!({
+                    "type": "array", "items": { "type": "string" },
+                    "minItems": 1, "maxItems": MOST_LINKED,
+                    "description": "The pull requests' pages.",
+                }),
+            )]),
+            session(profile),
+        ]),
+        ForgeTool::ListSessionPullRequests | ForgeTool::ListSessionIssues => session(profile),
+        ForgeTool::WatchPullRequest => joined([
+            target(profile),
+            properties([(
+                "until",
+                choice(
+                    &["checks", "merged"],
+                    "How long your session counts as waiting on it: until its checks finish, the \
+                     default, or until it is merged or closed. Either way you are told of what \
+                     happens until it ends.",
+                ),
+            )]),
+        ]),
+        ForgeTool::UnwatchPullRequest => target(profile),
+        ForgeTool::ListIssues => joined([
+            properties([
+                ("text", string("Words to find in them.")),
+                (
+                    "state",
+                    choice(
+                        &["open", "closed", "all"],
+                        "Which to list: open unless given.",
+                    ),
+                ),
+                (
+                    "labels",
+                    names("Only those carrying every one of these labels."),
+                ),
+                (
+                    "assignee",
+                    string("Only those assigned to this login; @me for the user."),
+                ),
+                (
+                    "author",
+                    string("Only those opened by this login; @me for the user."),
+                ),
+                (
+                    "limit",
+                    json!({
+                        "type": "integer", "minimum": 1, "maximum": 100,
+                        "description": "How many of each repository at most: 30 unless given.",
+                    }),
+                ),
+                (
+                    "cursors",
+                    json!({
+                        "type": "object", "additionalProperties": { "type": "string" },
+                        "description": "The `next_cursors` an earlier answer gave, whole, with \
+                            all else alike.",
+                    }),
+                ),
+            ]),
+            elsewhere(tool, profile),
+        ]),
+        ForgeTool::ReadIssue => joined([
+            issue(profile),
+            properties([
+                (
+                    "include_timeline",
+                    flag("Whether to read what else happened to it too; false unless given."),
+                ),
+                (
+                    "comments_cursor",
+                    string(
+                        "The `comments_cursor` an earlier answer gave, to read the comments \
+                         before those and nothing else.",
+                    ),
+                ),
+            ]),
+            elsewhere(tool, profile),
+        ]),
+        ForgeTool::CreateIssue => joined([
+            properties([
+                (
+                    "title",
+                    json!({
+                        "type": "string", "maxLength": TITLE_CHARS,
+                        "description": "Its title, on one line.",
+                    }),
+                ),
+                (
+                    "body",
+                    json!({
+                        "type": "string", "maxLength": TEXT_CHARS,
+                        "description": "Its description, in Markdown.",
+                    }),
+                ),
+                (
+                    "scope",
+                    string(
+                        "Which of your workspace's repositories to file it in, as owner/name: its \
+                         upstream, or else its origin, unless given.",
+                    ),
+                ),
+                ("labels", names("Labels to put on it.")),
+                ("assignees", names("Logins to assign it to.")),
+            ]),
+            if profile.forge().subagent {
+                Properties::new()
+            } else {
+                properties([(
+                    "link",
+                    flag("Whether your session links it; true unless given."),
+                )])
+            },
+        ]),
+        ForgeTool::UpdateIssue => joined([
+            issue(profile),
+            properties([
+                ("title", string("A new title.")),
+                (
+                    "body",
+                    string("A new description, replacing the whole of the old."),
+                ),
+                ("add_labels", names("Labels to add.")),
+                ("remove_labels", names("Labels to take off.")),
+                ("add_assignees", names("Logins to assign it to as well.")),
+                (
+                    "remove_assignees",
+                    names("Logins to assign it to no longer."),
+                ),
+            ]),
+        ]),
+        ForgeTool::CommentOnIssue => joined([
+            issue(profile),
+            properties([("body", string("What to say, in Markdown."))]),
+        ]),
+        ForgeTool::SetIssueState => joined([
+            issue(profile),
+            properties([(
+                "state",
+                string("The state to move it to, by its name as read_issue's `states` give it."),
+            )]),
+        ]),
+        ForgeTool::LinkIssue | ForgeTool::UnlinkIssue => joined([issue(profile), session(profile)]),
+    };
+    let mut required = match tool {
+        ForgeTool::CreatePullRequest | ForgeTool::CreateIssue => vec!["title", "body"],
+        ForgeTool::ReviewPullRequest => vec!["verdict"],
+        ForgeTool::MergePullRequest => vec!["expected_head_sha"],
+        ForgeTool::LinkPullRequests => vec!["urls"],
+        ForgeTool::CommentOnIssue => vec!["body"],
+        ForgeTool::SetIssueState => vec!["state"],
+        _ => Vec::new(),
+    };
+    if properties.contains_key("session_id") {
+        required.push("session_id");
+    }
+    let mut schema = json!({
+        "type": "object",
+        "properties": std::mem::take(&mut properties),
+        "additionalProperties": false,
+    });
+    if !required.is_empty() {
+        schema["required"] = json!(required);
+    }
+    schema
+}
+
+fn joined<const N: usize>(parts: [Properties; N]) -> Properties {
+    parts.into_iter().flatten().collect()
+}
+
+pub(super) fn description(tool: ForgeTool, profile: BrokerProfile) -> String {
+    let sidekick = profile.is_sidekick();
+    let subagent = profile.forge().subagent;
+    let said = match tool {
+        ForgeTool::ReadPullRequest => {
+            "Read one pull request: by default only how it stands — \"title\", \"state\", \
+             \"is_draft\", \"author\", \"head_branch\", \"base_branch\", \"head_sha\", \
+             \"mergeability\", \"behind_by\", \"auto_merge_enabled\", \"checks\" as {\"passed\", \
+             \"pending\", \"failed\"}, and \"unresolved_threads\" — and with `include` the parts \
+             you name. What was said on it comes 32 KiB at a time, unresolved threads first: pass \
+             \"conversation_cursor\" back as `cursor` for the rest, and \"diff_cursor\" for the \
+             rest of a diff."
+                .to_owned()
+        }
+        ForgeTool::ListPullRequests => {
+            "List a repository's pull requests, those most lately changed first, as \
+             {\"pull_requests\": [...], \"next_cursor\"}: each with its number, title, branches, \
+             and how it stands."
+                .to_owned()
+        }
+        ForgeTool::ReadCiLogs => {
+            "Read the end of the logs of a pull request's failed checks, or of one check, as \
+             {\"checks\": [{\"name\", \"url\", \"log\", \"truncated\", \"detail\"}]}. Where a log \
+             has expired, or another service runs the check, \"log\" is what the check reported \
+             of itself and \"detail\" says so."
+                .to_owned()
+        }
+        ForgeTool::CreatePullRequest => {
+            let after = if subagent {
+                "It cannot be linked to your session: give its URL in your report."
+            } else {
+                "Your session links it."
+            };
+            format!(
+                "Open a pull request from the branch your session has checked out, into your own \
+                 workspace's repository, pushing the branch first where its commits are not \
+                 there yet — its hooks run, for five minutes at most, and nothing is ever forced. \
+                 Commit your work first. A branch that has an open pull request already is \
+                 answered with it, \"created\" false. {after}"
+            )
+        }
+        ForgeTool::UpdatePullRequest => {
+            "Change a pull request of your own workspace's repositories: its title, description, \
+             base, labels, whether it is a draft, and whether it is open. Only what you give is \
+             changed."
+                .to_owned()
+        }
+        ForgeTool::RespondToPullRequest => {
+            "Comment on a pull request of your own workspace's repositories, reply in one of its \
+             review threads, or resolve one. It is posted in the user's name, for everyone to see."
+                .to_owned()
+        }
+        ForgeTool::ReviewPullRequest => {
+            let verdicts = if profile.forge().may_approve() {
+                "a comment, a request for changes, or — with the `expected_head_sha` you read — \
+                 an approval, with the verdict approve"
+            } else {
+                "a comment or a request for changes"
+            };
+            format!(
+                "Review a pull request of your own workspace's repositories, in the user's name: \
+                 {verdicts}, with comments on lines of the diff where you give them."
+            )
+        }
+        ForgeTool::MergePullRequest => {
+            "Merge a pull request of your own workspace's repositories, only where its head is \
+             still the commit you read. Merge only where the user asked for it to be merged. You \
+             are not woken to hear of a merge you make here."
+                .to_owned()
+        }
+        ForgeTool::RerunCiChecks => {
+            "Run a pull request's failed checks again, or the ones you name, where GitHub Actions \
+             runs them, as {\"started\": [...], \"not_started\": [{\"check\", \"why\"}]}. Read \
+             their logs first: run again only what failed for no fault of the change."
+                .to_owned()
+        }
+        ForgeTool::LinkPullRequest if sidekick => {
+            "Link a pull request to a session, so that whoever reads the session sees it."
+                .to_owned()
+        }
+        ForgeTool::LinkPullRequest => {
+            "Link a pull request to your session, so that whoever reads the session sees it: one \
+             you work on that Shaman did not link by itself."
+                .to_owned()
+        }
+        ForgeTool::LinkPullRequests => format!(
+            "Link up to {MOST_LINKED} pull requests to {} at once, by their URLs, as {{\"linked\", \
+             \"already_linked\", \"linked_count\", \"invalid_urls\"}}, each by its repository.",
+            whose(sidekick)
+        ),
+        ForgeTool::UnlinkPullRequest => format!(
+            "Take the link to a pull request from {}, and stop any watch of it. The pull request \
+             itself is left as it is.",
+            whose(sidekick)
+        ),
+        ForgeTool::ListSessionPullRequests => format!(
+            "List the pull requests {} links, each as it last stood and with whether it is being \
+             watched, without asking GitHub.",
+            whose(sidekick)
+        ),
+        ForgeTool::WatchPullRequest => {
+            "Watch a pull request and be woken by what becomes of it: checks that fail or finish, \
+             new comments, a conflict, its merge. It is linked to your session first where it is \
+             not. Shaman watches it whether or not you are working, so end your turn rather than \
+             asking again and again how it stands; nothing need be watched again after a report."
+                .to_owned()
+        }
+        ForgeTool::UnwatchPullRequest => {
+            "Stop watching a pull request, which stays linked to your session.".to_owned()
+        }
+        ForgeTool::ListIssues => format!(
+            "List the issues of {}, those most lately changed first, as {{\"issues\": [...], \
+             \"next_cursors\", \"errors\"}}; \"errors\" names any repository that could not be \
+             read, the rest standing.{}",
+            if sidekick {
+                "every workspace, or of one"
+            } else {
+                "your workspace's repositories"
+            },
+            if sidekick {
+                " Everywhere, \"unanswered\" names each remote that did not answer."
+            } else {
+                ""
+            }
+        ),
+        ForgeTool::ReadIssue => {
+            "Read one issue: its title, state, labels, assignees, description, the pull requests \
+             it names, the states it may be moved to, and its latest comments, oldest first. Pass \
+             \"comments_cursor\" back for the comments before them."
+                .to_owned()
+        }
+        ForgeTool::CreateIssue => {
+            let after = if subagent {
+                " It cannot be linked to your session: give its URL in your report."
+            } else {
+                ""
+            };
+            format!(
+                "File an issue in your own workspace's repositories, in the user's name, for \
+                 everyone to see.{after}"
+            )
+        }
+        ForgeTool::UpdateIssue => {
+            "Change an issue of your own workspace's repositories: its title, its description, \
+             and the labels and assignees you add or take off, every other left as it is."
+                .to_owned()
+        }
+        ForgeTool::CommentOnIssue => {
+            "Comment on an issue of your own workspace's repositories, in the user's name, for \
+             everyone to see."
+                .to_owned()
+        }
+        ForgeTool::SetIssueState => {
+            "Close an issue of your own workspace's repositories, open it again, or move it to \
+             another of the states read_issue gives for it."
+                .to_owned()
+        }
+        ForgeTool::LinkIssue => format!(
+            "Link an issue to {}, so that whoever reads the session sees it.",
+            whose(sidekick)
+        ),
+        ForgeTool::UnlinkIssue => format!(
+            "Take the link to an issue from {}. The issue itself is left as it is.",
+            whose(sidekick)
+        ),
+        ForgeTool::ListSessionIssues => format!(
+            "List the issues {} links, without asking their tracker.",
+            whose(sidekick)
+        ),
+    };
+    if tool.is_open_world() {
+        format!("{said} {RATE}")
+    } else {
+        said
+    }
+}
+
+fn whose(sidekick: bool) -> &'static str {
+    if sidekick {
+        "a session"
+    } else {
+        "your session"
+    }
+}

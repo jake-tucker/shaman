@@ -284,6 +284,9 @@ pub(super) async fn spawn_brokered_subagent(
                     ancestor_depth: spawn.ancestor_depth,
                     origin_max_depth: spawn.origin_max_depth,
                     origin_max_concurrent: spawn.origin_max_concurrent,
+                    read_only: crate::sessions::spawner_is_read_only(
+                        spawn.spawner_posture.as_ref(),
+                    ),
                 },
                 // Only the user chooses a Mode, and no Agent spawns under one
                 // (ADR-0093): the Peer's own Server leaves none in, and none

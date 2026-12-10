@@ -39,7 +39,8 @@ use crate::{
         CheckoutAssociation, CheckoutId, CheckoutKind, CheckoutPullRequestRequest,
         CheckoutRevision, ExecutionDirectory, ForgeErrorKind, ForgeKind, GIT_BRANCH_PR_STATUS_PATH,
         GIT_CHECKOUT_PR_PATH, GIT_RESOLVE_PR_PATH, GIT_WORKING_TREE_STATUS_PATH, GitActionError,
-        GitActionErrorKind, LinkPullRequestRequest, PULL_REQUEST_LINKED_SESSIONS_PATH,
+        GitActionErrorKind, LinkPullRequestRequest, PULL_REQUEST_CI_LOGS_PATH,
+        PULL_REQUEST_LINKED_SESSIONS_PATH, PULL_REQUEST_LIST_PATH, PULL_REQUEST_READ_PATH,
         PULL_REQUEST_STATUSES_PATH, PullRequestCheckout, PullRequestCheckoutMode,
         PullRequestChecksState, PullRequestLinkSource, PullRequestLinkedSessions,
         PullRequestLinkedSessionsAnswer, PullRequestLinkedSessionsRequest, PullRequestRef,
@@ -66,6 +67,18 @@ pub(super) fn routes() -> crate::route_table::Routes<AppState> {
         .post(GIT_CHECKOUT_PR_PATH, checkout_pull_request)
         .post(PULL_REQUEST_LINKED_SESSIONS_PATH, linked_sessions)
         .post(PULL_REQUEST_STATUSES_PATH, pull_request_statuses)
+        .post(
+            PULL_REQUEST_READ_PATH,
+            super::pull_request_tools::read_route,
+        )
+        .post(
+            PULL_REQUEST_LIST_PATH,
+            super::pull_request_tools::list_route,
+        )
+        .post(
+            PULL_REQUEST_CI_LOGS_PATH,
+            super::pull_request_tools::ci_logs_route,
+        )
 }
 
 /// The routes of one Session's Pull Request Links, which join the Session
@@ -90,11 +103,11 @@ const CHECKS_AT_ONCE: usize = 4;
 
 /// A remote of a Repository naming a repository on a Forge Host.
 #[derive(Clone, Debug)]
-struct ForgeRemote {
+pub(super) struct ForgeRemote {
     name: String,
     url: String,
-    host: ForgeHost,
-    repository: String,
+    pub(super) host: ForgeHost,
+    pub(super) repository: String,
 }
 
 impl ForgeRemote {
@@ -111,7 +124,7 @@ impl ForgeRemote {
 
 /// Why something asked of pull requests was not done.
 #[derive(Debug)]
-enum Failure {
+pub(super) enum Failure {
     /// What was asked cannot be read as asked.
     Invalid(String),
     /// The directory is in no Repository this can be done in.
@@ -125,7 +138,7 @@ enum Failure {
 
 impl Failure {
     /// Why, in words alone.
-    fn words(self) -> String {
+    pub(super) fn words(self) -> String {
         match self {
             Self::Invalid(why) | Self::Workspace(why) | Self::Refused(why) | Self::Working(why) => {
                 why
@@ -170,7 +183,8 @@ impl From<PullRequestCheckoutRefusal> for Failure {
 }
 
 /// Why a Session was not made to watch a pull request.
-enum WatchRefusal {
+#[derive(Debug)]
+pub(crate) enum WatchRefusal {
     Link(PullRequestLinkError),
     Forge(ForgeError),
 }
@@ -230,7 +244,7 @@ fn working_tree_status_of(
 
 /// What a read of a pull request says of it, as a branch's status carries
 /// it.
-fn branch_pull_request(detail: &PullRequestDetail) -> BranchPullRequest {
+pub(super) fn branch_pull_request(detail: &PullRequestDetail) -> BranchPullRequest {
     BranchPullRequest {
         pull_request: detail.pull_request.clone(),
         url: detail.url.clone(),
@@ -271,11 +285,11 @@ fn held<T>(mutex: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
 /// The pull requests a Server reads and checks out, and which each branch
 /// has.
 #[derive(Clone)]
-pub(super) struct PullRequests {
-    forge: Forge,
-    source_control: SourceControlService,
-    sessions: SessionStore,
-    branches: BranchStatuses,
+pub(crate) struct PullRequests {
+    pub(super) forge: Forge,
+    pub(super) source_control: SourceControlService,
+    pub(super) sessions: SessionStore,
+    pub(super) branches: BranchStatuses,
     /// The branches being read again behind a reader, so none is read twice
     /// at once.
     refreshing: Arc<Mutex<HashSet<BranchKey>>>,
@@ -429,13 +443,10 @@ impl PullRequests {
         repository: &RepositoryId,
         root: &Path,
         branch: &str,
+        priority: Priority,
     ) -> Result<Option<BranchPullRequest>, GitActionError> {
         let status = self
-            .read_branch(
-                root,
-                &BranchKey::new(repository, branch),
-                Priority::Interactive,
-            )
+            .read_branch(root, &BranchKey::new(repository, branch), priority)
             .await
             .map_err(|failure| forge_refused(failure.words()))?;
         if let Some(problem) = status.problem {
@@ -449,12 +460,27 @@ impl PullRequests {
             .filter(|read| read.snapshot.state == PullRequestState::Open))
     }
 
+    /// The repository `remote`, one of `remotes` by its name or else a URL,
+    /// is of.
+    pub(super) fn repository_meant(
+        &self,
+        remotes: &[ForgeRemote],
+        remote: &str,
+    ) -> Option<(ForgeHost, String)> {
+        remotes
+            .iter()
+            .find(|named| named.name == remote)
+            .map(|named| (named.host.clone(), named.repository.clone()))
+            .or_else(|| self.forge.remote_target(remote))
+    }
+
     /// Opens the pull request `asked` in the repository `upstream` names, or
     /// else `origin`, keeps it as the branch's, and reads it again behind,
     /// once the host has worked out its checks.
     pub(super) async fn open_new_pull_request(
         &self,
         asked: NewPullRequest<'_>,
+        priority: Priority,
     ) -> Result<BranchPullRequest, GitActionError> {
         let remotes = self
             .forge_remotes(asked.root)
@@ -463,11 +489,8 @@ impl PullRequests {
         let base = remotes.first().ok_or_else(|| {
             forge_refused("no remote of the repository names a GitHub repository".to_owned())
         })?;
-        let head = remotes
-            .iter()
-            .find(|remote| remote.name == asked.route.remote)
-            .map(|remote| (remote.host.clone(), remote.repository.clone()))
-            .or_else(|| self.forge.remote_target(&asked.route.remote))
+        let head = self
+            .repository_meant(&remotes, &asked.route.remote)
             .filter(|(host, _)| *host == base.host)
             .ok_or_else(|| {
                 forge_refused(format!(
@@ -488,6 +511,7 @@ impl PullRequests {
                     head_branch: asked.route.branch.clone(),
                     draft: asked.draft,
                 },
+                priority,
             )
             .await
             .map_err(|error| forge_refused(error.message))?;
@@ -550,7 +574,7 @@ impl PullRequests {
     }
 
     /// The Repository `directory` is in, and the Worktree.
-    async fn locate(
+    pub(super) async fn locate(
         &self,
         directory: &Path,
     ) -> Result<(Repository, Option<CheckoutAssociation>), Failure> {
@@ -571,7 +595,10 @@ impl PullRequests {
     /// Every remote of the Repository `directory` is in that names a
     /// repository on a Forge Host: `upstream` first, then `origin`, then the
     /// rest by name.
-    async fn forge_remotes(&self, directory: &Path) -> Result<Vec<ForgeRemote>, Failure> {
+    pub(super) async fn forge_remotes(
+        &self,
+        directory: &Path,
+    ) -> Result<Vec<ForgeRemote>, Failure> {
         let mut remotes = self
             .source_control
             .remotes(directory)
@@ -958,7 +985,7 @@ impl PullRequests {
     /// head is looked for in the repository its upstream is on, or else in
     /// `origin`'s; the pull request in `upstream`'s repository first, then
     /// `origin`'s.
-    async fn read_branch(
+    pub(super) async fn read_branch(
         &self,
         directory: &Path,
         key: &BranchKey,
@@ -1170,10 +1197,11 @@ impl PullRequests {
     /// which has ended already is answered as such, with nothing watched or
     /// linked, and so that checks running now are told of however soon they
     /// finish; a host that cannot say just now keeps no Watch from starting.
-    async fn watch(
+    pub(crate) async fn watch(
         &self,
         session_id: SessionId,
         request: WatchPullRequestRequest,
+        priority: Priority,
     ) -> Result<WatchPullRequestAnswer, WatchRefusal> {
         let pull_request = request
             .pull_request
@@ -1200,11 +1228,7 @@ impl PullRequests {
         if held.is_none_or(|link| link.watch.is_none()) {
             let read = self
                 .forge
-                .refresh_pull_request(
-                    &pull_request,
-                    Priority::Interactive,
-                    BatchPolicy::INTERACTIVE,
-                )
+                .refresh_pull_request(&pull_request, priority, BatchPolicy::INTERACTIVE)
                 .await;
             match read {
                 Ok(read) => {
@@ -1252,7 +1276,7 @@ impl PullRequests {
 
     /// Reads what each of `links` names behind whoever linked it, and keeps
     /// it on every Session linking it.
-    fn read_linked_behind(&self, links: &[SessionPullRequestLink]) {
+    pub(crate) fn read_linked_behind(&self, links: &[SessionPullRequestLink]) {
         let pull_requests = links
             .iter()
             .filter(|link| link.snapshot.is_none())
@@ -1520,7 +1544,11 @@ async fn watch_pull_request(
              merged",
         );
     }
-    match state.pull_requests.watch(session_id, request).await {
+    match state
+        .pull_requests
+        .watch(session_id, request, Priority::Interactive)
+        .await
+    {
         Ok(answer) => Json(answer).into_response(),
         Err(WatchRefusal::Link(error)) => link_refusal(error),
         Err(WatchRefusal::Forge(error)) => forge_error_response(&state, &error),

@@ -1301,6 +1301,7 @@ fn spawned_by_a_peer(name: Option<&str>) -> SessionSnapshot {
         ancestor_depth: 1,
         origin_max_depth: 4,
         origin_max_concurrent: 10,
+        read_only: false,
     });
     subagent
 }

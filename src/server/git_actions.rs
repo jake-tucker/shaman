@@ -12,6 +12,12 @@
 //! working there. What a phase did is never undone for what a later one could
 //! not do: the action says what each came to, and is tried again from the one
 //! that failed.
+//!
+//! An Agent's `create_pull_request` is an action like any other, begun here
+//! and not by a route ([`GitActions::open_for_agent`], ADR-0112). It goes to
+//! its own Workspace's repositories alone, and whether it still may change
+//! anything is asked again just before the branch is pushed and before the
+//! pull request is opened.
 
 use std::{
     collections::{HashMap, VecDeque},
@@ -33,6 +39,7 @@ use axum::{
         sse::{Event, KeepAlive},
     },
 };
+use futures_util::future::BoxFuture;
 use tokio::sync::watch;
 
 use super::{
@@ -41,6 +48,7 @@ use super::{
 };
 use crate::{
     clock::ServerClock,
+    forge::Priority,
     git_actions::{ActionLog, CHANGE_BUDGET, CopyWriter, Follower, Secrets},
     protocol::{
         BranchPullRequest, CheckoutAssociation, CheckoutId, CopyProvenance, GIT_ACTION_EVENT,
@@ -52,7 +60,7 @@ use crate::{
         GitCommitOutcome, GitHookStream, GitPullRequestOutcome, GitPushOutcome, GitStackedAction,
         PullRequestLinkSource, RepositoryId, SessionError, SessionErrorCode, SessionId,
         SessionPullRequestLink, SessionTimestamp, SourceControlAvailability,
-        StackedGitActionRequest, StackedGitActionStarted,
+        StackedGitActionRequest, StackedGitActionStarted, Workspace,
     },
     provider::wait_for_shutdown,
     sessions::SessionStore,
@@ -67,6 +75,8 @@ use crate::{
 const SETTLES_WITHIN: Duration = Duration::from_secs(1);
 /// How many actions that have ended are kept for a Client to read again.
 const ENDED_KEPT: usize = 32;
+/// The most an Agent is told of what hooks wrote, in bytes, from its end.
+const TOLD_AGENT_BYTES: usize = 3 * 1024;
 
 pub(super) fn routes() -> crate::route_table::Routes<AppState> {
     crate::route_table::Routes::new()
@@ -98,7 +108,7 @@ pub(super) struct GitActionParts {
 
 /// The stacked git actions this Server runs, and those it lately ran.
 #[derive(Clone)]
-pub(super) struct GitActions {
+pub(crate) struct GitActions {
     parts: Arc<GitActionParts>,
     actions: Arc<Mutex<Actions>>,
     /// How many of them run, for a stopping Server to wait on.
@@ -176,6 +186,84 @@ struct Asked {
     body: Option<String>,
     expected_branch: Option<String>,
     expected_head: Option<String>,
+    /// The Agent it is run for, where that is not the user.
+    agent: Option<ForAgent>,
+}
+
+/// The Agent an action is run for, and what holds it.
+pub(crate) struct ForAgent {
+    /// Its own Workspace, whose repositories alone it changes.
+    pub(crate) workspace: Workspace,
+    /// Asked just before each change made on a Forge: why it may make none
+    /// now, where it may not.
+    pub(crate) may_still: Box<dyn Fn() -> BoxFuture<'static, Result<(), String>> + Send + Sync>,
+}
+
+/// The pull request an Agent asks for, of the branch checked out where it
+/// works.
+pub(crate) struct AgentPullRequest {
+    pub(crate) directory: PathBuf,
+    /// The Session to link it to, where the Agent's links any.
+    pub(crate) session: Option<SessionId>,
+    pub(crate) title: String,
+    pub(crate) body: String,
+    pub(crate) base: Option<String>,
+    pub(crate) draft: bool,
+}
+
+/// An action begun for an Agent. One still running when this is dropped is
+/// cancelled, its Agent having given up on it; a pull request its host was
+/// asked to open by then is taken up all the same.
+pub(crate) struct AgentAction(Arc<KeptAction>);
+
+impl Drop for AgentAction {
+    fn drop(&mut self) {
+        self.0.canceller.cancel();
+    }
+}
+
+impl AgentAction {
+    /// What it comes to once it ends, and the last of what its hooks wrote,
+    /// holding nothing of `self`.
+    pub(crate) fn ended(&self) -> impl Future<Output = (GitActionOutcome, String)> + use<> {
+        let mut follower = self.0.log.follow(0);
+        async move {
+            let mut wrote = VecDeque::new();
+            let mut bytes = 0;
+            while let Some(told) = follower.next().await {
+                match told.event {
+                    GitActionEventKind::HookOutput { text, .. } => {
+                        bytes += text.len() + 1;
+                        wrote.push_back(text);
+                        while bytes > TOLD_AGENT_BYTES && wrote.len() > 1 {
+                            bytes -= wrote.pop_front().map_or(0, |line| line.len() + 1);
+                        }
+                    }
+                    GitActionEventKind::ActionFinished { outcome }
+                    | GitActionEventKind::ActionFailed { outcome } => {
+                        return (*outcome, Vec::from(wrote).join("\n"));
+                    }
+                    _ => {}
+                }
+            }
+            (stopped_part_way(), String::new())
+        }
+    }
+}
+
+/// What an action whose running failed is said to have come to.
+fn stopped_part_way() -> GitActionOutcome {
+    GitActionOutcome {
+        branch: None,
+        commit: None,
+        push: None,
+        pr: None,
+        failed_phase: Some(GitActionPhase::Unknown),
+        error: Some(refused(
+            GitActionErrorKind::GitFailed,
+            "the action stopped part way; see the server's log",
+        )),
+    }
 }
 
 impl Asked {
@@ -211,6 +299,7 @@ impl Asked {
                 body: said(request.pr_body),
                 expected_branch: request.expected_branch,
                 expected_head: request.expected_head,
+                agent: None,
             },
         ))
     }
@@ -379,6 +468,50 @@ impl GitActions {
     async fn begin(&self, request: StackedGitActionRequest) -> Result<GitActionId, GitActionError> {
         let (directory, asked) = Asked::of(request)?;
         let place = self.place(&directory).await?;
+        self.run(place, asked).await
+    }
+
+    /// Begins opening the pull request `asked` for `agent`, pushing its
+    /// branch first where it must be: refused where the directory is not in
+    /// the Agent's own Workspace's Repository.
+    pub(crate) async fn open_for_agent(
+        &self,
+        agent: ForAgent,
+        asked: AgentPullRequest,
+    ) -> Result<AgentAction, GitActionError> {
+        let begun = async {
+            let place = self.place(&asked.directory).await?;
+            if place.repository.workspace_id() != agent.workspace.id {
+                return Err(refused(
+                    GitActionErrorKind::InvalidRequest,
+                    "your session works in another repository than its own workspace's, whose \
+                     pull requests alone you may open",
+                ));
+            }
+            let asked = Asked {
+                action: GitStackedAction::CreatePr,
+                session: asked.session,
+                feature_branch: false,
+                files: None,
+                draft: asked.draft,
+                base: asked.base,
+                message: None,
+                title: Some(asked.title),
+                body: Some(asked.body),
+                expected_branch: None,
+                expected_head: None,
+                agent: Some(agent),
+            };
+            self.kept(self.run(place, asked).await?)
+        };
+        begun
+            .await
+            .map(AgentAction)
+            .map_err(|error| self.shown(error))
+    }
+
+    /// Begins `asked` at `place`.
+    async fn run(&self, place: Place, asked: Asked) -> Result<GitActionId, GitActionError> {
         let id = GitActionId::default();
         let claim = self.claim(&place.checkout.id, id)?;
         if asked.action.commits() {
@@ -444,17 +577,7 @@ impl GitActions {
             };
             let outcome = ran.unwrap_or_else(|error| {
                 tracing::error!("a stacked git action stopped part way: {error}");
-                GitActionOutcome {
-                    branch: None,
-                    commit: None,
-                    push: None,
-                    pr: None,
-                    failed_phase: Some(GitActionPhase::Unknown),
-                    error: Some(refused(
-                        GitActionErrorKind::GitFailed,
-                        "the action stopped part way; see the server's log",
-                    )),
-                }
+                stopped_part_way()
             });
             // The Worktree is given up first, so whoever hears that it ended
             // may begin another at once.
@@ -816,6 +939,9 @@ impl Run {
             .map_err(|error| (Push, error))?;
         if action.pushes() || route.known_at.is_none() || route.known_at != self.standing.head {
             self.begin(Push)?;
+            self.agent_may(Some(&route))
+                .await
+                .map_err(|error| (Push, error))?;
             self.push(&branch, &route)
                 .await
                 .map_err(|error| (Push, error))?;
@@ -836,6 +962,36 @@ impl Run {
             return Err((phase, cancelled()));
         }
         Ok(())
+    }
+
+    /// Refuses what the Agent the action is run for may not do: pushing to
+    /// `route`, or opening the pull request where there is none. Whether it
+    /// still may change anything is asked last, right before it does.
+    async fn agent_may(&self, route: Option<&PushRoute>) -> Result<(), GitActionError> {
+        let Some(agent) = &self.asked.agent else {
+            return Ok(());
+        };
+        let may = async {
+            self.actions
+                .parts
+                .pull_requests
+                .refuse_foreign(&agent.workspace, &self.place.checkout.root, route)
+                .await?;
+            (agent.may_still)().await
+        };
+        self.unless_cancelled(async {
+            may.await
+                .map_err(|why| refused(GitActionErrorKind::InvalidRequest, why))
+        })
+        .await
+    }
+
+    /// Who waits on what is asked of a Forge Host.
+    fn priority(&self) -> Priority {
+        match self.asked.agent {
+            Some(_) => Priority::Broker,
+            None => Priority::Interactive,
+        }
     }
 
     fn git(&self) -> Result<&dyn BranchActions, GitActionError> {
@@ -1060,6 +1216,7 @@ impl Run {
                 &self.place.repository,
                 root,
                 branch,
+                self.priority(),
             ))
             .await?;
         let already_open = open.is_some();
@@ -1088,6 +1245,7 @@ impl Run {
                         )
                     }
                 };
+                self.agent_may(None).await?;
                 if self.cancellation.is_cancelled() {
                     return Err(cancelled());
                 }
@@ -1095,31 +1253,30 @@ impl Run {
                 // becomes of the asking.
                 parts
                     .pull_requests
-                    .open_new_pull_request(NewPullRequest {
-                        repository: &self.place.repository,
-                        root,
-                        branch,
-                        route,
-                        base: &base,
-                        title: &title,
-                        body: &body,
-                        draft: self.asked.draft,
-                    })
+                    .open_new_pull_request(
+                        NewPullRequest {
+                            repository: &self.place.repository,
+                            root,
+                            branch,
+                            route,
+                            base: &base,
+                            title: &title,
+                            body: &body,
+                            draft: self.asked.draft,
+                        },
+                        self.priority(),
+                    )
                     .await?
             }
         };
         // One that was open already was opened by somebody else: the Session
-        // is told of it, as a person would have it be.
-        let linked = self
-            .link(
-                &opened,
-                if already_open {
-                    PullRequestLinkSource::Manual
-                } else {
-                    PullRequestLinkSource::Created
-                },
-            )
-            .await;
+        // is told of it, as whoever asked would have it be.
+        let source = match (already_open, &self.asked.agent) {
+            (false, _) => PullRequestLinkSource::Created,
+            (true, Some(_)) => PullRequestLinkSource::Agent,
+            (true, None) => PullRequestLinkSource::Manual,
+        };
+        let linked = self.link(&opened, source).await;
         self.outcome.pr = Some(GitPullRequestOutcome {
             title: opened.snapshot.title.clone(),
             base_branch: opened.snapshot.base_branch.clone(),

@@ -26,12 +26,16 @@ use zeroize::Zeroizing;
 pub mod batch;
 pub mod branch_status;
 pub mod cache;
+pub(crate) mod ci;
 mod credentials;
 pub(crate) mod gh;
 mod held;
 pub mod host;
+pub(crate) mod hygiene;
 pub(crate) mod media;
 pub(crate) mod pr_watch;
+pub(crate) mod pull_request_reading;
+pub(crate) mod pull_request_writes;
 pub mod pull_requests;
 pub mod rate_limit;
 mod tokens;
@@ -482,6 +486,42 @@ impl Forge {
             .into_iter()
             .filter(|host| host_config(&settings, host).enabled)
             .collect()
+    }
+
+    /// Whether `host` is a Forge Host the Settings leave on, as far as is
+    /// known of it without running `gh` or asking anything: what the Broker
+    /// reads at every listing of its Tools (ADR-0112). One only `gh` knows is
+    /// known once `gh` has been asked for its accounts.
+    pub(crate) fn is_enabled_host(&self, host: &ForgeHost) -> bool {
+        let settings = self.settings();
+        host_config(&settings, host).enabled
+            && (self.inner.credentials.recognised(host, &settings)
+                || self.inner.credentials.gh.hosts_last_listed().contains(host))
+    }
+
+    /// Whether any Forge Host is on, as far as [`Self::is_enabled_host`]
+    /// knows.
+    pub(crate) fn any_host_enabled(&self) -> bool {
+        let settings = self.settings();
+        std::iter::once(ForgeHost::github())
+            .chain(
+                settings
+                    .hosts
+                    .keys()
+                    .filter_map(|host| ForgeHost::parse(host)),
+            )
+            .chain(self.inner.credentials.saved.hosts())
+            .chain(self.inner.credentials.gh_host())
+            .chain(self.inner.credentials.gh.hosts_last_listed())
+            .any(|host| host_config(&settings, &host).enabled)
+    }
+
+    /// Has `gh` asked for its accounts where `host` is known by nothing
+    /// else, so that [`Self::is_enabled_host`] knows of it afterwards.
+    pub(crate) async fn learn_of(&self, host: &ForgeHost) {
+        if !self.inner.credentials.recognised(host, &self.settings()) {
+            self.inner.credentials.gh_knows(host).await;
+        }
     }
 
     /// How `host` stands, redacted, and the credential found for it, where

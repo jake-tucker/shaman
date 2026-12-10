@@ -122,6 +122,16 @@ fn answered<T: serde::Serialize>(state: &AppState, answer: Result<T, IssueError>
     }
 }
 
+/// Whom a request is asked of a tracker for: a person, unless `headers` say
+/// that a Peer asks it for an Agent of its own.
+fn asked_for(headers: &HeaderMap) -> Priority {
+    if headers.contains_key(crate::protocol::FOR_AGENT_HEADER) {
+        Priority::Broker
+    } else {
+        ASKED
+    }
+}
+
 /// The Issue Trackers as whoever `headers` are of may read them.
 fn trackers(state: &AppState, headers: &HeaderMap) -> IssueTrackers {
     if asked_by_own_client(state, headers) {
@@ -139,13 +149,14 @@ async fn issue_scopes(State(state): State<AppState>, headers: HeaderMap) -> Resp
 }
 
 async fn list_issues(State(state): State<AppState>, request: Request) -> Response {
+    let asked = asked_for(request.headers());
     let issues = trackers(&state, request.headers());
     let request =
         match decode_session_command::<IssueListRequest>(&state, request, "Issue listing").await {
             Ok(request) => request,
             Err(response) => return response,
         };
-    Json(issues.list(&request, ASKED).await).into_response()
+    Json(issues.list(&request, asked).await).into_response()
 }
 
 async fn resolve_issue_url(State(state): State<AppState>, request: Request) -> Response {
@@ -159,6 +170,7 @@ async fn resolve_issue_url(State(state): State<AppState>, request: Request) -> R
 }
 
 async fn issue_detail(State(state): State<AppState>, request: Request) -> Response {
+    let asked = asked_for(request.headers());
     let issues = trackers(&state, request.headers());
     let request =
         match decode_session_command::<IssueDetailRequest>(&state, request, "Issue detail").await {
@@ -168,7 +180,7 @@ async fn issue_detail(State(state): State<AppState>, request: Request) -> Respon
     answered(
         &state,
         issues
-            .detail(&request.issue, request.include_timeline, ASKED)
+            .detail(&request.issue, request.include_timeline, asked)
             .await,
     )
 }
@@ -189,6 +201,7 @@ async fn issue_statuses(State(state): State<AppState>, request: Request) -> Resp
 }
 
 async fn issue_comments(State(state): State<AppState>, request: Request) -> Response {
+    let asked = asked_for(request.headers());
     let issues = trackers(&state, request.headers());
     let request =
         match decode_session_command::<IssueCommentsRequest>(&state, request, "Issue comments")
@@ -200,7 +213,7 @@ async fn issue_comments(State(state): State<AppState>, request: Request) -> Resp
     answered(
         &state,
         issues
-            .comments(&request.issue, request.cursor.as_deref(), ASKED)
+            .comments(&request.issue, request.cursor.as_deref(), asked)
             .await,
     )
 }
@@ -357,6 +370,7 @@ async fn link_session_issue(
     Path(session_id): Path<SessionId>,
     request: Request,
 ) -> Response {
+    let asked = asked_for(request.headers());
     let request = match decode_session_command::<LinkSessionIssueRequest>(
         &state,
         request,
@@ -369,7 +383,7 @@ async fn link_session_issue(
     };
     match state
         .operations
-        .link_session_issue(session_id, request)
+        .link_session_issue(session_id, request, asked)
         .await
     {
         Ok(links) => links_answer(session_id, links),
