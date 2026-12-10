@@ -39,7 +39,7 @@ mod eviction;
 pub(crate) use eviction::{
     ProviderActors, Released, SESSION_EVICTION_INTERVAL, SESSION_IDLE_EVICTION,
 };
-pub(crate) use hydration::InUse;
+pub(crate) use hydration::{InUse, OwnerInUse};
 #[cfg(test)]
 mod eviction_tests;
 mod file_diffs;

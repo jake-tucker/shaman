@@ -574,7 +574,7 @@ async fn retrying_a_creation_after_its_tree_was_evicted_finds_the_session_it_mad
     );
 
     // The response was lost, and the client asks again, as admission does.
-    store.hydrate_prompt_owner(request.prompt.id).await.unwrap();
+    drop(store.hydrate_prompt_owner(request.prompt.id).await.unwrap());
     assert!(
         matches!(
             store.existing_creation(&request),
@@ -1238,5 +1238,41 @@ async fn a_tree_an_act_is_under_way_upon_stays_until_it_is_done() {
         drop(store.hydrate(upon).await.unwrap());
         assert_eq!(evict().await, [root_id]);
     }
+    writer.shutdown().await.unwrap();
+}
+
+/// An act asked again under a Prompt already admitted reads in the Session
+/// that Prompt is of, and waits on Git and a Provider before it compares the
+/// two: that tree stays until the act is done too, whether its owner was still
+/// known here or was found in storage, and one of no Prompt holds nothing.
+#[tokio::test]
+async fn the_tree_a_prompt_is_of_stays_until_the_act_asked_under_it_is_done() {
+    let data_dir = tempfile::tempdir().unwrap();
+    let workspace = tempfile::tempdir().unwrap();
+    let (repository, writer, first) = store(data_dir.path()).await;
+    let (root_id, _) = settled_tree(&first, workspace.path());
+    let prompt_id = snapshot(&first, root_id).prompts[0].id;
+    let evict =
+        async |store: &SessionStore| store.evict_idle_trees(Duration::ZERO, &NoActors).await;
+
+    let held_for_the_act = async |store: &SessionStore| {
+        let acting = store.hydrate_prompt_owner(prompt_id).await.unwrap();
+        assert_eq!(evict(store).await, []);
+        assert!(store.knows_prompt(prompt_id) && store.snapshot(root_id).is_some());
+        drop(acting);
+        assert_eq!(evict(store).await, [root_id]);
+    };
+    held_for_the_act(&first).await;
+    // Once more, its history waiting in storage and its owner known here.
+    held_for_the_act(&first).await;
+    let unknown = first.hydrate_prompt_owner(PromptId::new()).await.unwrap();
+    assert_eq!(evict(&first).await, []);
+    drop(unknown);
+    writer.shutdown().await.unwrap();
+
+    // A Server begun since knows it by what is stored alone.
+    let (_repository, writer, restarted) = store_over(repository).await;
+    assert!(!restarted.knows_prompt(prompt_id));
+    held_for_the_act(&restarted).await;
     writer.shutdown().await.unwrap();
 }

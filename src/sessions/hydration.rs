@@ -36,6 +36,14 @@ pub(crate) struct InUse {
     session_id: SessionId,
 }
 
+/// The tree of the Session a Prompt is already of, where it is of one, kept in
+/// memory as [`InUse`] keeps it: the conflict and retry rules an act upon the
+/// Prompt ends by read its history, which is refused where it is not held.
+#[must_use = "the tree may be evicted once this is dropped"]
+pub(crate) struct OwnerInUse {
+    _in_use: Option<InUse>,
+}
+
 impl InUse {
     fn of(store: &SessionStore, session_id: SessionId) -> Self {
         let mut state = store
@@ -292,11 +300,12 @@ impl SessionStore {
 
     /// Prompt IDs are globally unique, including Prompts in deferred Sessions.
     /// Locate their owner without reading any Prompt content, then hydrate only
-    /// that tree before the existing conflict/retry rules inspect the Prompt.
+    /// that tree before the existing conflict/retry rules inspect the Prompt,
+    /// keeping it in memory until what this answers with is dropped.
     pub(crate) async fn hydrate_prompt_owner(
         &self,
         prompt_id: PromptId,
-    ) -> Result<(), StorageError> {
+    ) -> Result<OwnerInUse, StorageError> {
         let (known, repository) = {
             let state = self
                 .state
@@ -313,12 +322,14 @@ impl SessionStore {
         // An owner this process admitted stays indexed while its history is
         // evicted, and the conflict and retry rules read that history.
         if let Some(owner) = known {
-            return self.read_in(owner).await;
+            return Ok(OwnerInUse {
+                _in_use: Some(self.hydrate(owner).await?),
+            });
         }
         if let Some(repository) = repository
             && let Some(id) = repository.prompt_session(prompt_id).await?
         {
-            self.read_in(id).await?;
+            let in_use = self.hydrate(id).await?;
             // A malformed owner's identity must still prevent re-use from
             // replacing its durable Prompt row in another Session.
             if !self.knows_prompt(prompt_id) {
@@ -333,8 +344,11 @@ impl SessionStore {
                     });
                 }
             }
+            return Ok(OwnerInUse {
+                _in_use: Some(in_use),
+            });
         }
-        Ok(())
+        Ok(OwnerInUse { _in_use: None })
     }
 }
 
