@@ -230,9 +230,9 @@ struct Inner {
     etags: transport::Etags,
     batches: batch::Batcher,
     /// Whom each token speaks for, as `GET /user` last said: the last good
-    /// answer standing in through the longest pause where a host is rate
-    /// limited, so a good credential never reads as unauthenticated for want
-    /// of quota.
+    /// answer standing in for as long as the host is rate limited or silent,
+    /// so a good credential never reads as unauthenticated for want of
+    /// quota, until the host answers or refuses it.
     viewers: ReadCache<TokenScope, Option<String>>,
     media: media::SignedUrls,
 }
@@ -284,12 +284,10 @@ impl Forge {
                 client: OnceCell::new(),
                 slots: Semaphore::new(API_SLOTS),
                 batches: batch::Batcher::default(),
-                // Whom a token spoke for stands through the longest pause.
-                viewers: ReadCache::new(
-                    clock.clone(),
-                    VIEWERS_KEPT,
-                    timings.viewer_ttl.saturating_add(timings.pause_longest),
-                ),
+                // Whom a token spoke for stands however long its host is
+                // paused or its quota kept back, until a read of it is
+                // answered or refused outright.
+                viewers: ReadCache::new(clock.clone(), VIEWERS_KEPT, Duration::MAX),
             }),
         }
     }

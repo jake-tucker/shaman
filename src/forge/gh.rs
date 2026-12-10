@@ -221,7 +221,8 @@ impl GhCli {
 
     /// The hosts and accounts `gh` is logged in to, as `gh auth status
     /// --json hosts` lists them; none where `gh` is too old to list them so,
-    /// which is remembered for Settings to suggest updating it.
+    /// which is remembered for Settings to suggest updating it. Remembered
+    /// five minutes once listed, and ten seconds however the listing failed.
     pub(crate) async fn accounts(&self) -> Result<GhAccounts, GhFailure> {
         let now = self.clock.now();
         if let Some(remembered) = lock(&self.accounts).get(&(), now) {
@@ -239,9 +240,14 @@ impl GhCli {
             Ok(_) => Err(GhFailure::NotSignedIn),
             Err(failure) => Err(failure),
         };
+        // Unlike a token, which is asked again at once after a failure that
+        // may pass, a failed listing of hosts is believed as long as `gh`
+        // missing or logged out is: every resolve of a host nothing else
+        // recognises asks for it, so a `gh` that hangs or fails is not run
+        // again for each.
         let ttl = match &answer {
             Ok(_) => self.token_ttl,
-            Err(failure) => failure.remembered_for(self.missing_ttl),
+            Err(_) => self.missing_ttl,
         };
         lock(&self.accounts).insert((), answer.clone(), after(now, ttl), now);
         answer

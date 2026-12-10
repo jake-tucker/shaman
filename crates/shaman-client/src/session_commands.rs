@@ -873,7 +873,6 @@ async fn read_body(response: TransportResponse) -> Result<Bytes> {
         .to_bytes())
 }
 
-/// What a command was answered: the JSON of a `T`, or the Server's refusal.
 /// The type `response` says its body is, and the body, refused as it arrives
 /// once past `limit` bytes rather than read to its end: what `operation`
 /// reads, and `too_large` says it is when it is.
@@ -909,6 +908,7 @@ async fn typed_bytes(
     Ok((mime_type, bytes))
 }
 
+/// What a command was answered: the JSON of a `T`, or the Server's refusal.
 pub async fn decode_api_response<T: DeserializeOwned>(
     response: TransportResponse,
     operation: &str,
