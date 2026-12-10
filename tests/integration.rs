@@ -46,6 +46,9 @@ mod fake_github_harness;
 #[path = "forge_integration/main.rs"]
 mod forge_integration;
 
+#[path = "issues_integration/main.rs"]
+mod issues_integration;
+
 #[path = "login_start.rs"]
 mod login_start;
 
