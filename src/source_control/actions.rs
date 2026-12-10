@@ -6,12 +6,113 @@
 //! stopped, with everything it started, once it is cancelled or its time is
 //! up.
 
-use std::{path::PathBuf, time::Duration};
+use std::{
+    path::{Path, PathBuf},
+    time::Duration,
+};
 
+use async_trait::async_trait;
 use tokio::sync::watch;
 
 use super::CommitSummary;
-use crate::protocol::{GitHookStream, WorkingTreeFile};
+use crate::protocol::{GitActionError, GitHookStream, WorkingTreeFile};
+
+/// What a source control system does of stacked git actions, and reads for
+/// the copy written for them, in the Worktree rooted at each `root`.
+#[async_trait]
+pub trait BranchActions: Send + Sync {
+    /// Where the Worktree stands.
+    async fn action_standing(&self, root: &Path) -> Result<ActionStanding, GitActionError>;
+    /// Refuses `branch` unless it is a name a branch may have.
+    async fn check_branch_name(&self, root: &Path, branch: &str) -> Result<(), GitActionError>;
+    /// What a commit of everything changed, or of `paths` alone, would hold,
+    /// each part of it cut to `budget`. Nothing is staged, and nothing written
+    /// to the Repository: what is read of the Worktree is read into a place of
+    /// its own, and a file too large to say anything of is named alone.
+    async fn changes_to_commit(
+        &self,
+        root: &Path,
+        paths: Option<&[String]>,
+        budget: ChangeBudget,
+    ) -> Result<CommitChanges, GitActionError>;
+    /// Makes a branch named from `fragment`, as a Managed Worktree's is, where
+    /// the Worktree stands, and has the Worktree on it with everything changed
+    /// there as it was, recording `base` as the branch it was made from.
+    /// Answers its name. No file changes, so nothing is checked out, and a
+    /// `post-checkout` hook does not run. Asked under the Repository's mutation
+    /// guard; refused where the Worktree no longer stands as `standing` says.
+    async fn make_branch(
+        &self,
+        root: &Path,
+        standing: &ActionStanding,
+        fragment: &str,
+        base: Option<&str>,
+    ) -> Result<String, GitActionError>;
+    /// Stages everything changed, or `paths` alone, in an index of the
+    /// commit's own: what is staged in the Repository's stays as it is until
+    /// the commit is made, and for good where none is. Asked under the
+    /// Repository's mutation guard; refused where the Worktree no longer
+    /// stands as `standing` says, or where there is nothing to commit.
+    async fn stage_for_commit(
+        &self,
+        root: &Path,
+        standing: &ActionStanding,
+        paths: Option<&[String]>,
+    ) -> Result<StagedCommit, GitActionError>;
+    /// Commits `staged` with `message`, running the Repository's hooks, which
+    /// `watch` watches. Asked outside the mutation guard, however long they
+    /// take. A commit made stands, and is answered, whatever stopped its
+    /// hooks after; but one made on a commit other than the one `staged` was
+    /// would undo that one's changes, so it is taken back and refused.
+    async fn commit(
+        &self,
+        root: &Path,
+        staged: &StagedCommit,
+        message: &str,
+        watch: &HookWatch<'_>,
+    ) -> Result<MadeCommit, GitActionError>;
+    /// Brings the Repository's own index up to `made`, for the files it
+    /// commits, leaving whatever else is staged there. Asked once `staged` is
+    /// committed, under the Repository's mutation guard. Until it is done the
+    /// index reads as though the commit were undone; where it cannot be, why.
+    async fn follow_commit(
+        &self,
+        root: &Path,
+        staged: &StagedCommit,
+        made: &MadeCommit,
+    ) -> Result<(), String>;
+    /// Where a push from `branch` goes: where it, or the pull request it was
+    /// checked out for, is configured to, or else a branch of its own name on
+    /// `origin`.
+    async fn push_route(&self, root: &Path, branch: &str) -> Result<PushRoute, GitActionError>;
+    /// Pushes `branch` along `route`, never forcing it, running the
+    /// Repository's hooks, which `watch` watches. Asked outside the mutation
+    /// guard, however long the remote takes.
+    async fn push(
+        &self,
+        root: &Path,
+        branch: &str,
+        route: &PushRoute,
+        watch: &HookWatch<'_>,
+    ) -> Result<MadePush, GitActionError>;
+    /// What the branch checked out commits that the branch `base` does not
+    /// have, each part of it cut to `budget`.
+    async fn branch_changes(
+        &self,
+        root: &Path,
+        base: &str,
+        budget: ChangeBudget,
+    ) -> Result<BranchChanges, GitActionError>;
+    /// The subjects of the last `most` commits, newest first.
+    async fn recent_subjects(&self, root: &Path, most: usize) -> Result<Vec<String>, String>;
+    /// The Repository's pull request template, as the branch `base` has it,
+    /// or else as the Worktree does.
+    async fn pull_request_template(
+        &self,
+        root: &Path,
+        base: Option<&str>,
+    ) -> Option<PullRequestTemplate>;
+}
 
 /// Whether what is under way has been cancelled.
 #[derive(Clone, Debug)]
@@ -68,6 +169,9 @@ pub enum HookEvent {
 pub struct HookWatch<'a> {
     /// The longest it may take.
     pub timeout: Duration,
+    /// How long it, its hooks and all they started are given to end once they
+    /// are asked to, before they are ended.
+    pub grace: Duration,
     pub cancellation: Cancellation,
     /// Told what its hooks do, as they do it.
     pub tell: &'a (dyn Fn(HookEvent) + Send + Sync),
@@ -121,34 +225,34 @@ pub struct CommitChanges {
     pub patch: String,
 }
 
-/// What a branch's own commits hold, against the branch it was made from.
+/// What a branch's own commits hold, against the branch it was made from; or,
+/// where it has none yet, what is changed and still to be committed to it.
 #[derive(Clone, Debug, Default, Eq, PartialEq)]
 pub struct BranchChanges {
     /// Newest first.
     pub commits: Vec<CommitSummary>,
+    /// The files changed, where none of it is committed.
+    pub files: Vec<WorkingTreeFile>,
     pub summary: String,
     pub patch: String,
 }
 
-/// What is staged to be committed, as
-/// [`super::SourceControl::stage_for_commit`] left it.
+/// What is staged to be committed, as [`BranchActions::stage_for_commit`]
+/// left it.
 #[derive(Debug)]
 pub struct StagedCommit {
-    /// The index of its own the files asked for alone are staged in, with the
-    /// directory holding it, which goes with it.
-    pub(super) apart: Option<StagedApart>,
-    /// The commit it is made on.
-    pub(super) parent: Option<String>,
-}
-
-#[derive(Debug)]
-pub(super) struct StagedApart {
+    /// The index it is staged in, with the directory holding it, which goes
+    /// with it.
     pub(super) _directory: tempfile::TempDir,
     pub(super) index: PathBuf,
-    /// The files it stages, as Git names them, each ended by a NUL.
+    /// The branch it is made on, and the commit that stood at.
+    pub(super) branch: Option<String>,
+    pub(super) parent: Option<String>,
+    /// The files it stages, as Git names them.
     pub(super) files: Vec<Vec<u8>>,
-    /// The files that were staged in the Repository's own index.
-    pub(super) staged_before: Vec<Vec<u8>>,
+    /// The files that were staged in the Repository's own index, and not
+    /// asked for.
+    pub(super) staged_aside: Vec<Vec<u8>>,
 }
 
 /// A commit just made.

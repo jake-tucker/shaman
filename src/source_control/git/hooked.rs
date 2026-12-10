@@ -19,6 +19,11 @@ const HOOK_SETTLES: Duration = Duration::from_millis(15);
 /// How long what a command left running may hold its output open past its own
 /// end before it is read no further.
 const OUTPUT_LINGERS: Duration = Duration::from_millis(250);
+/// How long Git is given to end at a Ctrl-C before its hooks are asked to.
+#[cfg(windows)]
+const GIT_HEEDS_WITHIN: Duration = Duration::from_millis(500);
+/// How long Git is waited for once it has been taken down.
+const ENDS_WITHIN: Duration = Duration::from_secs(5);
 /// The longest one line of output is kept.
 const LINE_BYTES: usize = 8 * 1024;
 /// How much of what Git itself said is kept, its end.
@@ -35,6 +40,8 @@ pub(super) struct Watched {
     pub(super) said: String,
     /// The last hook that failed, and the code it ended with.
     pub(super) failed_hook: Option<(String, i64)>,
+    /// The lock files it was stopped before it, or what it started, put away.
+    pub(super) locks_left: Vec<PathBuf>,
 }
 
 /// Why a command was stopped before it ended.
@@ -126,16 +133,17 @@ impl Trace {
     }
 
     /// What was traced of hooks since it was last read.
-    fn read(&mut self) -> Vec<Traced> {
-        use std::io::{Read as _, Seek as _, SeekFrom};
+    async fn read(&mut self) -> Vec<Traced> {
+        use tokio::io::{AsyncSeekExt as _, SeekFrom};
         let mut grown = Vec::new();
-        let read = std::fs::File::open(&self.path).and_then(|mut file| {
-            file.seek(SeekFrom::Start(self.read))?;
-            file.read_to_end(&mut grown)
-        });
+        let read = async {
+            let mut file = tokio::fs::File::open(&self.path).await?;
+            file.seek(SeekFrom::Start(self.read)).await?;
+            file.read_to_end(&mut grown).await
+        };
         // Nothing is there before Git makes it, nor at all from one too old to
         // trace: its hooks run all the same.
-        if read.is_err() {
+        if read.await.is_err() {
             return Vec::new();
         }
         self.read += grown.len() as u64;
@@ -282,6 +290,12 @@ impl GitSourceControl {
             .env_remove("GIT_TRACE2_PARENT_SID")
             .stdout(Stdio::piped())
             .stderr(Stdio::piped());
+        // One there already is somebody else's.
+        let mut locks = self.locks(directory).await;
+        locks.retain(|lock| !lock.exists());
+        // What it starts must hear the Ctrl-C it may be asked to end with.
+        #[cfg(windows)]
+        crate::process_tree::console::let_children_heed_interrupts();
         let started = Instant::now();
         let deadline = tokio::time::sleep(watch.timeout);
         tokio::pin!(deadline);
@@ -334,9 +348,8 @@ impl GitSourceControl {
                 Ok(status)
             }
             Err(stopped) => {
-                // Taken down whole: Git, its hooks, and all they started.
-                let _ = tree.terminate();
-                let _ = tokio::time::timeout(Duration::from_secs(5), tree.wait()).await;
+                self.end(&tree, &mut watching, &mut stdout, &mut stderr)
+                    .await;
                 Err(stopped)
             }
         };
@@ -361,7 +374,131 @@ impl GitSourceControl {
             stdout: String::from_utf8_lossy(&watching.stdout).into_owned(),
             said: watching.said.trim().to_owned(),
             failed_hook: watching.failed_hook,
+            locks_left: if status.is_err() {
+                locks.retain(|lock| lock.exists());
+                locks
+            } else {
+                Vec::new()
+            },
         })
+    }
+}
+
+impl GitSourceControl {
+    /// Ends `tree` — Git, its hooks, and all they started — by asking first,
+    /// and once `watch`'s grace has passed, by taking it down. What they say
+    /// meanwhile is told as ever.
+    async fn end<O, E>(
+        &self,
+        tree: &ProcessTree,
+        watching: &mut Watching<'_>,
+        stdout: &mut Piped<O>,
+        stderr: &mut Piped<E>,
+    ) where
+        O: AsyncRead + Unpin,
+        E: AsyncRead + Unpin,
+    {
+        let asked = tree.ask_to_end().await;
+        #[cfg(windows)]
+        let asked = {
+            // A hook asked to end reads to a Git still there as one that
+            // passed, and it would go on to make the very commit it is stopped
+            // from making, so it is gone first, one way or another.
+            let heard = async {
+                while asked.is_ok() && !tree.root_has_ended() {
+                    tokio::time::sleep(Duration::from_millis(2)).await;
+                }
+                asked
+            };
+            let asked = tokio::time::timeout(GIT_HEEDS_WITHIN, heard)
+                .await
+                .unwrap_or_else(|_| Err(std::io::Error::from(std::io::ErrorKind::TimedOut)));
+            if let Err(error) = &asked {
+                tracing::info!("Git is ended without being asked to: {error}");
+                let _ = tree.end_root();
+            }
+            asked.or(self.ask_hooks(tree).await)
+        };
+        if let Err(error) = asked {
+            tracing::info!("Git is stopped without being asked to: {error}");
+        } else {
+            let grace = tokio::time::sleep(watching.watch.grace);
+            tokio::pin!(grace);
+            let mut looking = tokio::time::interval(TRACE_READ_EVERY);
+            // Whatever holds its output open is one of them still at it.
+            while !tree.root_has_ended() || stdout.pipe.is_some() || stderr.pipe.is_some() {
+                let event = tokio::select! {
+                    biased;
+                    () = &mut grace => break,
+                    read = stdout.next() => Some((GitHookStream::Stdout, read)),
+                    read = stderr.next() => Some((GitHookStream::Stderr, read)),
+                    _ = looking.tick() => None,
+                };
+                watching.follow(stdout, stderr, event).await;
+            }
+        }
+        if let Err(error) = tree.terminate() {
+            tracing::warn!("Git, or a hook it ran, could not be stopped: {error}");
+        }
+        let ended = async {
+            while !tree.root_has_ended() {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        };
+        let _ = tokio::time::timeout(ENDS_WITHIN, ended).await;
+    }
+
+    /// Asks the hooks in `tree` to end, with SIGTERM as they would be on Unix.
+    /// Git for Windows runs each in a shell of its own making, which takes no
+    /// Ctrl-C where it has no terminal, and ships the `kill` that reaches it
+    /// and what it runs. That one passes over every process not of its making,
+    /// Git itself among them.
+    #[cfg(windows)]
+    async fn ask_hooks(&self, tree: &ProcessTree) -> std::io::Result<()> {
+        // `<Git>/mingw64/libexec/git-core`, beside `<Git>/usr/bin`.
+        let commands = self
+            .text(Path::new("."), &["--exec-path"])
+            .await
+            .ok()
+            .flatten()
+            .unwrap_or_default();
+        let kill = Path::new(&commands)
+            .ancestors()
+            .nth(3)
+            .map(|git| git.join("usr").join("bin").join("kill.exe"))
+            .filter(|kill| kill.is_file())
+            .ok_or_else(|| std::io::Error::other("this Git ships no shell of its own"))?;
+        let mut command = Command::new(kill);
+        command
+            .args(["-W", "-TERM"])
+            .args(tree.members()?.iter().map(u32::to_string))
+            .stdin(Stdio::null());
+        // It fails for each it passes over, which says nothing.
+        tokio::time::timeout(self.timeout, crate::process_tree::output(&mut command))
+            .await
+            .map_err(|_| std::io::Error::from(std::io::ErrorKind::TimedOut))?
+            .map(drop)
+    }
+
+    /// The lock files a Git working at `directory` may hold there: one left
+    /// behind keeps every other Git out.
+    async fn locks(&self, directory: &Path) -> Vec<PathBuf> {
+        let args = [
+            "rev-parse",
+            "--path-format=absolute",
+            "--git-path",
+            "index",
+            "--git-path",
+            "HEAD",
+            "--git-path",
+            "config",
+        ];
+        let paths = self.text(directory, &args).await.ok().flatten();
+        paths
+            .unwrap_or_default()
+            .lines()
+            .map(|path| PathBuf::from(format!("{path}.lock")))
+            .collect()
     }
 }
 
@@ -378,7 +515,7 @@ impl Watching<'_> {
         E: AsyncRead + Unpin,
     {
         let mut event = event;
-        for traced in self.trace.read() {
+        for traced in self.trace.read().await {
             match traced {
                 Traced::Started(hook) => self.started(hook),
                 Traced::Finished(hook, exit_code) => {
@@ -468,12 +605,12 @@ mod tests {
         assert_eq!(read[1], "next");
     }
 
-    #[test]
-    fn only_gits_own_hooks_are_read_of_what_it_traces() {
+    #[tokio::test]
+    async fn only_gits_own_hooks_are_read_of_what_it_traces() {
         let directory = tempfile::tempdir().unwrap();
         let path = directory.path().join("trace");
         let mut trace = Trace::new(path.clone());
-        assert_eq!(trace.read(), []);
+        assert_eq!(trace.read().await, []);
         let event = |sid: &str, rest: &str| format!("{{\"sid\":\"{sid}\",{rest}}}\n");
         let written = [
             event("a", r#""event":"start""#),
@@ -496,8 +633,11 @@ mod tests {
         .concat();
         let (first, rest) = written.split_at(written.len() - 5);
         std::fs::write(&path, first).unwrap();
-        assert_eq!(trace.read(), [Traced::Started("pre-commit".into())]);
+        assert_eq!(trace.read().await, [Traced::Started("pre-commit".into())]);
         std::fs::write(&path, [first, rest].concat()).unwrap();
-        assert_eq!(trace.read(), [Traced::Finished("pre-commit".into(), 3)]);
+        assert_eq!(
+            trace.read().await,
+            [Traced::Finished("pre-commit".into(), 3)]
+        );
     }
 }

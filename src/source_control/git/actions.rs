@@ -8,8 +8,9 @@ use super::{
     *,
 };
 use crate::source_control::{
-    ActionStanding, HookWatch, MadeCommit, MadePush, PushRoute, StagedCommit, actions::StagedApart,
-    naming, without_credentials,
+    ActionStanding, BranchActions, BranchChanges, ChangeBudget, CommitChanges, HookWatch,
+    MadeCommit, MadePush, PullRequestTemplate, PushRoute, StagedCommit, naming,
+    without_credentials,
 };
 use std::ffi::OsStr;
 
@@ -39,28 +40,45 @@ pub(super) fn refused(kind: GitActionErrorKind, why: impl Into<String>) -> GitAc
     GitActionError::new(kind, why)
 }
 
-/// The index of its own a change is staged in, apart from the Repository's.
-pub(super) struct ApartIndex {
-    directory: tempfile::TempDir,
-    pub(super) index: PathBuf,
-}
+/// What is said where the Worktree is no longer where an action left it.
+const MOVED: &str = "the worktree moved to another commit or branch meanwhile; try again";
 
-/// Why `watched` was stopped before it ended, where it was.
+/// How many commits back from where a branch stands the one just made on it is
+/// looked for: others may have been made on it since.
+const COMMITS_SINCE: &str = "--max-count=32";
+
+/// Why `watched` was stopped before it ended, where it was, and what it left
+/// in other Gits' way.
 fn stopped(watched: &Watched, doing: &str) -> Option<GitActionError> {
-    Some(match watched.stopped? {
-        Stopped::Cancelled => refused(
+    let (kind, mut why) = match watched.stopped? {
+        Stopped::Cancelled => (
             GitActionErrorKind::Cancelled,
             format!("the {doing} was cancelled"),
         ),
-        Stopped::TimedOut => refused(
+        Stopped::TimedOut => (
             GitActionErrorKind::TimedOut,
             format!("the {doing} took too long and was stopped"),
         ),
-    })
+    };
+    if !watched.locks_left.is_empty() {
+        // Which Git made it is not known: a hook may have run one, and so may
+        // anyone else since.
+        let left = watched
+            .locks_left
+            .iter()
+            .map(|lock| lock.display().to_string())
+            .collect::<Vec<_>>()
+            .join(" and ");
+        why.push_str(&format!(
+            ", leaving {left}, which keeps Git from working here: delete it once no other Git \
+             is running in this repository"
+        ));
+    }
+    Some(refused(kind, why))
 }
 
 /// `names`, each ended by a NUL, as Git reads a list of paths.
-fn path_list<'a>(names: impl IntoIterator<Item = &'a [u8]>) -> Vec<u8> {
+pub(super) fn path_list<'a>(names: impl IntoIterator<Item = &'a [u8]>) -> Vec<u8> {
     let mut list = Vec::new();
     for name in names {
         list.extend_from_slice(name);
@@ -90,30 +108,311 @@ fn subject_of(message: &str) -> String {
         .join(" ")
 }
 
+/// A commit read to tell whether it is the one just made.
+struct ReadCommit {
+    sha: String,
+    tree: String,
+    parent: Option<String>,
+    subject: String,
+}
+
+fn read_commits(told: &str) -> Vec<ReadCommit> {
+    told.lines()
+        .filter_map(|line| {
+            let mut fields = line.splitn(4, '\u{1f}').map(str::to_owned);
+            let (sha, tree, parents) = (fields.next()?, fields.next()?, fields.next()?);
+            Some(ReadCommit {
+                sha,
+                tree,
+                parent: parents.split_whitespace().next().map(str::to_owned),
+                subject: fields.next()?,
+            })
+        })
+        .collect()
+}
+
 impl GitSourceControl {
-    /// The files the index `environment` names stages, against `HEAD`, up to
-    /// `most` bytes of their names.
+    /// The files the index `environment` names stages, against `HEAD`.
     async fn staged_files(
         &self,
         root: &Path,
         environment: &[(&str, &OsStr)],
-        most: usize,
     ) -> Result<Vec<Vec<u8>>, String> {
-        self.captured(
-            root,
-            &["diff-index", "--cached", "--name-only", "-z", "HEAD", "--"],
-            None,
-            environment,
-            most,
-        )
-        .await
-        .map(|listed| names_of(&listed.bytes))
+        let args = ["diff-index", "--cached", "--name-only", "-z", "HEAD", "--"];
+        self.captured(root, &args, None, environment, LISTING_BYTES)
+            .await
+            .map(|listed| names_of(&listed.bytes))
     }
 
-    pub(super) async fn action_standing_of(
+    async fn checked_out_branch(&self, root: &Path) -> Result<Option<String>, String> {
+        self.text(root, &["symbolic-ref", "--quiet", "--short", "HEAD"])
+            .await
+    }
+
+    /// Refuses where the Worktree is no longer on `branch`, standing at
+    /// `head`.
+    async fn still_on(
         &self,
         root: &Path,
-    ) -> Result<ActionStanding, GitActionError> {
+        branch: Option<&str>,
+        head: Option<&str>,
+    ) -> Result<(), GitActionError> {
+        let on = self.checked_out_branch(root).await.map_err(failed)?;
+        let at = self.commit_of(root, "HEAD").await.map_err(failed)?;
+        if on.as_deref() == branch && at.as_deref() == head {
+            Ok(())
+        } else {
+            Err(refused(GitActionErrorKind::WorktreeMoved, MOVED))
+        }
+    }
+
+    /// Whether files are left in conflict, and whether a merge or a
+    /// cherry-pick waits to be concluded by a commit.
+    async fn unsettled(&self, root: &Path) -> Result<(bool, bool), String> {
+        let unmerged = self
+            .captured(root, &["ls-files", "--unmerged", "-z"], None, &[], 1)
+            .await?;
+        let mut concluding = false;
+        for pending in ["MERGE_HEAD", "CHERRY_PICK_HEAD"] {
+            concluding |= self.commit_of(root, pending).await?.is_some();
+        }
+        Ok((!unmerged.bytes.is_empty(), concluding))
+    }
+
+    /// A copy of the Repository's index in `directory`, with the stat
+    /// information it has, so that staging there reads no file it need not.
+    pub(super) async fn copied_index(
+        &self,
+        root: &Path,
+        directory: &Path,
+    ) -> Result<PathBuf, String> {
+        let index = directory.join("index");
+        let own = self
+            .text(
+                root,
+                &["rev-parse", "--path-format=absolute", "--git-path", "index"],
+            )
+            .await?;
+        if let Some(own) = own
+            && let Err(error) = tokio::fs::copy(&own, &index).await
+            && error.kind() != std::io::ErrorKind::NotFound
+        {
+            return Err(format!("the index could not be read: {error}"));
+        }
+        Ok(index)
+    }
+
+    /// Has `index` hold what `HEAD` does and nothing more, or nothing at all
+    /// where there is no commit yet.
+    pub(super) async fn empty_index(
+        &self,
+        root: &Path,
+        index: &Path,
+        born: bool,
+    ) -> Result<(), String> {
+        let read: &[&str] = if born {
+            &["read-tree", "--reset", "HEAD"]
+        } else {
+            &["read-tree", "--empty"]
+        };
+        let environment = [("GIT_INDEX_FILE", index.as_os_str())];
+        self.captured(root, read, None, &environment, LISTING_BYTES)
+            .await
+            .map(drop)
+    }
+
+    /// Stages everything changed, or `paths` alone, in `index`.
+    async fn stage(
+        &self,
+        root: &Path,
+        index: &Path,
+        paths: Option<&[String]>,
+    ) -> Result<(), GitActionError> {
+        let environment = [
+            ("GIT_LITERAL_PATHSPECS", OsStr::new("1")),
+            ("GIT_INDEX_FILE", index.as_os_str()),
+        ];
+        let Some(paths) = paths else {
+            return self
+                .captured(root, &["add", "--all"], None, &environment, LISTING_BYTES)
+                .await
+                .map(drop)
+                .map_err(failed);
+        };
+        let unnamed = |path: &String| path.is_empty() || path.contains('\0');
+        if paths.is_empty() || paths.iter().any(unnamed) {
+            return Err(refused(
+                GitActionErrorKind::InvalidRequest,
+                "no file was named to commit",
+            ));
+        }
+        let args = [
+            "add",
+            "--all",
+            "--pathspec-from-file=-",
+            "--pathspec-file-nul",
+        ];
+        let list = path_list(paths.iter().map(String::as_bytes));
+        self.captured(root, &args, Some(&list), &environment, LISTING_BYTES)
+            .await
+            .map(drop)
+            .map_err(|why| {
+                refused(
+                    GitActionErrorKind::InvalidRequest,
+                    format!("the files named could not be staged: {why}"),
+                )
+            })
+    }
+
+    /// Runs the commit itself, and judges what came of it. Where `HEAD` stands
+    /// is looked at just before, by whoever calls this.
+    async fn commit_as_it_stands(
+        &self,
+        root: &Path,
+        staged: &StagedCommit,
+        message: &str,
+        watch: &HookWatch<'_>,
+    ) -> Result<MadeCommit, GitActionError> {
+        let environment = [("GIT_INDEX_FILE", staged.index.as_os_str())];
+        let watched = self
+            .run_watched(
+                root,
+                &["commit", "--quiet", "--file=-"],
+                Some(message.as_bytes()),
+                &environment,
+                watch,
+            )
+            .await
+            .map_err(failed)?;
+        if let Some(made) = self.made(root, staged, message, watched.success).await {
+            return self.made_where_meant(root, staged, made).await;
+        }
+        if let Some(stopped) = stopped(&watched, "commit") {
+            return Err(stopped);
+        }
+        if let Some((hook, code)) = &watched.failed_hook {
+            return Err(refused(
+                GitActionErrorKind::HookFailed,
+                format!("the {hook} hook refused the commit, ending with code {code}"),
+            ));
+        }
+        // Git will not move a branch that moved as its hooks ran.
+        self.still_on(root, staged.branch.as_deref(), staged.parent.as_deref())
+            .await?;
+        // A hook may have put back all there was to commit.
+        let emptied = staged.parent.is_some()
+            && self
+                .staged_files(root, &environment)
+                .await
+                .is_ok_and(|files| files.is_empty());
+        if emptied {
+            return Err(refused(
+                GitActionErrorKind::NothingToCommit,
+                "there is nothing to commit",
+            ));
+        }
+        Err(failed(if watched.said.is_empty() {
+            "Git made no commit and did not say why".to_owned()
+        } else {
+            watched.said
+        }))
+    }
+
+    /// The commit of `staged` just made, where one was. Asked of the branch,
+    /// not of Git's word: one stopped as its last hook ran has made its commit
+    /// all the same. It is known by the very tree its index holds, whatever
+    /// stands on it since.
+    async fn made(
+        &self,
+        root: &Path,
+        staged: &StagedCommit,
+        message: &str,
+        succeeded: bool,
+    ) -> Option<ReadCommit> {
+        if self.commit_of(root, "HEAD").await.ok()? == staged.parent {
+            return None;
+        }
+        let environment = [("GIT_INDEX_FILE", staged.index.as_os_str())];
+        let tree = self
+            .captured(root, &["write-tree"], None, &environment, 128)
+            .await
+            .ok()
+            .map(|tree| String::from_utf8_lossy(&tree.bytes).trim().to_owned());
+        let before = staged.parent.as_ref().map(|parent| format!("^{parent}"));
+        let mut args = vec![
+            "log",
+            "--no-color",
+            "--no-show-signature",
+            COMMITS_SINCE,
+            "--format=%H%x1f%T%x1f%P%x1f%s",
+            "HEAD",
+        ];
+        args.extend(before.as_deref());
+        args.push("--");
+        let told = self.text(root, &args).await.ok().flatten()?;
+        let subject = subject_of(message);
+        let mut commits = read_commits(&told);
+        let at = commits
+            .iter()
+            .position(|commit| {
+                Some(&commit.tree) == tree.as_ref() && (succeeded || commit.subject == subject)
+            })
+            // A hook run once it was made may have staged more since.
+            .or_else(|| {
+                commits
+                    .iter()
+                    .position(|commit| succeeded && commit.parent == staged.parent)
+            })?;
+        Some(commits.swap_remove(at))
+    }
+
+    /// `made`, where it stands on the commit it was staged against. On any
+    /// other it holds none of what that one changed, and so undoes it: somebody
+    /// committed in the moment between the last look and Git's own. It is taken
+    /// back, unless the branch has moved on again.
+    async fn made_where_meant(
+        &self,
+        root: &Path,
+        staged: &StagedCommit,
+        made: ReadCommit,
+    ) -> Result<MadeCommit, GitActionError> {
+        if made.parent == staged.parent {
+            return Ok(MadeCommit {
+                sha: made.sha,
+                subject: made.subject,
+            });
+        }
+        let taken_back = match &made.parent {
+            Some(parent) => {
+                let args = [
+                    "update-ref",
+                    "-m",
+                    "reset: a commit staged against an earlier one",
+                    "HEAD",
+                    parent,
+                    &made.sha,
+                ];
+                self.mutate(root, &args).await
+            }
+            None => Err("it has no commit before it".to_owned()),
+        };
+        Err(match taken_back {
+            Ok(()) => refused(GitActionErrorKind::WorktreeMoved, MOVED),
+            Err(why) => refused(
+                GitActionErrorKind::WorktreeMoved,
+                format!(
+                    "somebody else committed at the same moment, and commit {} undoes what they \
+                     did; it could not be taken back ({why}), so revert it",
+                    made.sha
+                ),
+            ),
+        })
+    }
+}
+
+#[async_trait]
+impl BranchActions for GitSourceControl {
+    async fn action_standing(&self, root: &Path) -> Result<ActionStanding, GitActionError> {
         let listed = self.listed_refs(root).await.map_err(failed)?;
         let branch = self.checked_out_branch(root).await.map_err(failed)?;
         let recorded_base = match &branch {
@@ -125,59 +424,57 @@ impl GitSourceControl {
                 .and_then(|settings| settings.base_branch),
             None => None,
         };
-        let unmerged = self
-            .captured(root, &["ls-files", "--unmerged", "-z"], None, &[], 1)
-            .await
-            .map_err(failed)?;
-        let mut concluding = false;
-        for pending in ["MERGE_HEAD", "CHERRY_PICK_HEAD"] {
-            concluding |= self
-                .commit_of(root, pending)
-                .await
-                .map_err(failed)?
-                .is_some();
-        }
+        let (conflicted, concluding) = self.unsettled(root).await.map_err(failed)?;
         Ok(ActionStanding {
             branch,
             head: self.commit_of(root, "HEAD").await.map_err(failed)?,
             recorded_base,
             default_branch: default_branch(&listed).map(|default| short_name(&default).to_owned()),
-            conflicted: !unmerged.bytes.is_empty(),
+            conflicted,
             concluding,
         })
     }
 
-    async fn checked_out_branch(&self, root: &Path) -> Result<Option<String>, String> {
-        self.text(root, &["symbolic-ref", "--quiet", "--short", "HEAD"])
-            .await
+    async fn check_branch_name(&self, root: &Path, branch: &str) -> Result<(), GitActionError> {
+        let reference = format!("refs/heads/{branch}");
+        let sound = no_option(branch)
+            && !branch.contains('\0')
+            && self
+                .command(root, &["check-ref-format", &reference])
+                .await
+                .map_err(failed)?
+                .status
+                .success();
+        if sound {
+            return Ok(());
+        }
+        Err(refused(
+            GitActionErrorKind::InvalidRequest,
+            format!("{branch:?} is no name a branch may have"),
+        ))
     }
 
-    /// Refuses where the Worktree no longer stands as `standing` says.
-    async fn still_stands(
+    async fn changes_to_commit(
         &self,
         root: &Path,
-        standing: &ActionStanding,
-    ) -> Result<(), GitActionError> {
-        let branch = self.checked_out_branch(root).await.map_err(failed)?;
-        let head = self.commit_of(root, "HEAD").await.map_err(failed)?;
-        if branch == standing.branch && head == standing.head {
-            Ok(())
-        } else {
-            Err(refused(
-                GitActionErrorKind::WorktreeMoved,
-                "the worktree moved to another commit or branch meanwhile; try again",
-            ))
-        }
+        paths: Option<&[String]>,
+        budget: ChangeBudget,
+    ) -> Result<CommitChanges, GitActionError> {
+        self.changes_read_apart(root, paths, budget).await
     }
 
-    pub(super) async fn make_branch_at(
+    async fn make_branch(
         &self,
         root: &Path,
         standing: &ActionStanding,
         fragment: &str,
         base: Option<&str>,
     ) -> Result<String, GitActionError> {
-        self.still_stands(root, standing).await?;
+        self.still_on(root, standing.branch.as_deref(), standing.head.as_deref())
+            .await?;
+        if let Some(base) = base {
+            self.check_branch_name(root, base).await?;
+        }
         // One already published by a name is someone's to push to, so it holds
         // the name as much as a branch here does.
         let taken = self
@@ -201,7 +498,8 @@ impl GitSourceControl {
             .find(|branch| branches::branch_available(&taken, branch))
             .ok_or_else(|| failed("no free name is left for the new branch"))?;
         // No file changes, so nothing is checked out: the branch is made where
-        // the Worktree stands, and `HEAD` is said to be on it.
+        // the Worktree stands, and `HEAD` is said to be on it. Git runs a
+        // `post-checkout` hook for a checkout alone, so none runs for this.
         if let Some(head) = &standing.head {
             self.mutate(root, &["branch", "--no-track", "--", &branch, head])
                 .await
@@ -232,235 +530,98 @@ impl GitSourceControl {
         Ok(branch)
     }
 
-    /// An index of its own standing at `HEAD`, or empty where that is not
-    /// `born`, with the stat information of the Repository's, so that staging
-    /// in it reads no file it need not.
-    pub(super) async fn apart_index(&self, root: &Path, born: bool) -> Result<ApartIndex, String> {
-        let directory = tempfile::Builder::new()
-            .prefix("shaman-index-")
-            .tempdir()
-            .map_err(|error| format!("the files could not be staged: {error}"))?;
-        let index = directory.path().join("index");
-        let own = self
-            .text(
-                root,
-                &["rev-parse", "--path-format=absolute", "--git-path", "index"],
-            )
-            .await?;
-        if let Some(own) = own
-            && let Err(error) = std::fs::copy(&own, &index)
-            && error.kind() != std::io::ErrorKind::NotFound
-        {
-            return Err(format!("the index could not be read: {error}"));
-        }
-        let read: &[&str] = if born {
-            &["read-tree", "--reset", "HEAD"]
-        } else {
-            &["read-tree", "--empty"]
-        };
-        let environment = [("GIT_INDEX_FILE", index.as_os_str())];
-        self.captured(root, read, None, &environment, LISTING_BYTES)
-            .await?;
-        Ok(ApartIndex { directory, index })
-    }
-
-    /// Stages everything changed, or `paths` alone, in the index `index`
-    /// names, or else in the Repository's own.
-    pub(super) async fn stage(
-        &self,
-        root: &Path,
-        index: Option<&Path>,
-        paths: Option<&[String]>,
-    ) -> Result<(), GitActionError> {
-        let mut environment = vec![("GIT_LITERAL_PATHSPECS", OsStr::new("1"))];
-        environment.extend(index.map(|index| ("GIT_INDEX_FILE", index.as_os_str())));
-        let Some(paths) = paths else {
-            self.captured(root, &["add", "--all"], None, &environment, LISTING_BYTES)
-                .await
-                .map_err(failed)?;
-            return Ok(());
-        };
-        let unnamed = |path: &String| path.is_empty() || path.contains('\0');
-        if paths.is_empty() || paths.iter().any(unnamed) {
-            return Err(refused(
-                GitActionErrorKind::InvalidRequest,
-                "no file was named to commit",
-            ));
-        }
-        let args = [
-            "add",
-            "--all",
-            "--pathspec-from-file=-",
-            "--pathspec-file-nul",
-        ];
-        let list = path_list(paths.iter().map(String::as_bytes));
-        self.captured(root, &args, Some(&list), &environment, LISTING_BYTES)
-            .await
-            .map_err(|why| {
-                refused(
-                    GitActionErrorKind::InvalidRequest,
-                    format!("the files named could not be staged: {why}"),
-                )
-            })?;
-        Ok(())
-    }
-
-    pub(super) async fn stage_what_is_committed(
+    async fn stage_for_commit(
         &self,
         root: &Path,
         standing: &ActionStanding,
         paths: Option<&[String]>,
     ) -> Result<StagedCommit, GitActionError> {
-        self.still_stands(root, standing).await?;
-        let nothing = || {
-            refused(
-                GitActionErrorKind::NothingToCommit,
-                "there is nothing to commit",
-            )
-        };
-        let born = standing.head.is_some();
-        if paths.is_none() {
-            self.stage(root, None, None).await?;
-            let staged = !born
-                || !self
-                    .staged_files(root, &[], LISTING_BYTES)
-                    .await
-                    .map_err(failed)?
-                    .is_empty();
-            if !staged {
-                return Err(nothing());
-            }
-            return Ok(StagedCommit {
-                apart: None,
-                parent: standing.head.clone(),
-            });
+        let (branch, head) = (standing.branch.as_deref(), standing.head.as_deref());
+        self.still_on(root, branch, head).await?;
+        let unsettled = self.unsettled(root).await.map_err(failed)?;
+        if unsettled != (standing.conflicted, standing.concluding) {
+            return Err(refused(GitActionErrorKind::WorktreeMoved, MOVED));
         }
-        let apart = self.apart_index(root, born).await.map_err(failed)?;
-        self.stage(root, Some(&apart.index), paths).await?;
+        let directory = tempfile::Builder::new()
+            .prefix("shaman-index-")
+            .tempdir()
+            .map_err(|error| failed(format!("the files could not be staged: {error}")))?;
+        let index = self
+            .copied_index(root, directory.path())
+            .await
+            .map_err(failed)?;
+        let born = head.is_some();
+        // Everything takes in what is staged already, a file Git ignores that
+        // was staged on purpose among it; files named are staged alone.
+        if paths.is_some() {
+            self.empty_index(root, &index, born).await.map_err(failed)?;
+        }
+        self.stage(root, &index, paths).await?;
         let (files, staged_before) = if born {
-            let environment = [("GIT_INDEX_FILE", apart.index.as_os_str())];
+            let environment = [("GIT_INDEX_FILE", index.as_os_str())];
             (
-                self.staged_files(root, &environment, LISTING_BYTES)
+                self.staged_files(root, &environment)
                     .await
                     .map_err(failed)?,
-                self.staged_files(root, &[], LISTING_BYTES)
-                    .await
-                    .map_err(failed)?,
+                self.staged_files(root, &[]).await.map_err(failed)?,
             )
         } else {
             Default::default()
         };
-        if born && files.is_empty() {
-            return Err(nothing());
-        }
-        Ok(StagedCommit {
-            apart: Some(StagedApart {
-                files,
-                staged_before,
-                index: apart.index,
-                _directory: apart.directory,
-            }),
-            parent: standing.head.clone(),
-        })
-    }
-
-    pub(super) async fn commit_staged(
-        &self,
-        root: &Path,
-        staged: StagedCommit,
-        message: &str,
-        watch: &HookWatch<'_>,
-    ) -> Result<MadeCommit, GitActionError> {
-        let environment = staged
-            .apart
-            .iter()
-            .map(|apart| ("GIT_INDEX_FILE", apart.index.as_os_str()))
-            .collect::<Vec<_>>();
-        let watched = self
-            .run_watched(
-                root,
-                &["commit", "--quiet", "--file=-"],
-                Some(message.as_bytes()),
-                &environment,
-                watch,
-            )
-            .await
-            .map_err(failed)?;
-        // Asked of the branch, not of Git's word: one stopped as its last hook
-        // ran has made its commit all the same.
-        let made = self
-            .commit_made_on(root, staged.parent.as_deref())
-            .await
-            .filter(|made| watched.success || made.subject == subject_of(message));
-        if let Some(made) = made {
-            if let Some(apart) = &staged.apart {
-                self.follow_commit(root, apart, &made, staged.parent.as_deref())
-                    .await;
-            }
-            return Ok(made);
-        }
-        if let Some(stopped) = stopped(&watched, "commit") {
-            return Err(stopped);
-        }
-        if let Some((hook, code)) = &watched.failed_hook {
-            return Err(refused(
-                GitActionErrorKind::HookFailed,
-                format!("the {hook} hook refused the commit, ending with code {code}"),
-            ));
-        }
-        // A hook may have put back all there was to commit.
-        let emptied = staged.parent.is_some()
-            && self
-                .staged_files(root, &environment, LISTING_BYTES)
-                .await
-                .is_ok_and(|files| files.is_empty());
-        if emptied {
+        // A merge that changes nothing is concluded all the same.
+        if born && files.is_empty() && !standing.concluding {
             return Err(refused(
                 GitActionErrorKind::NothingToCommit,
                 "there is nothing to commit",
             ));
         }
-        Err(failed(if watched.said.is_empty() {
-            "Git made no commit and did not say why".to_owned()
+        // Staging a large change takes a while, for a Git no one here holds
+        // back to commit in.
+        self.still_on(root, branch, head).await?;
+        let (files, staged_aside) = if paths.is_some() {
+            let aside = staged_before
+                .into_iter()
+                .filter(|file| !files.contains(file))
+                .collect();
+            (files, aside)
         } else {
-            watched.said
-        }))
-    }
-
-    /// The commit `HEAD` stands at, where it was made on `parent`.
-    async fn commit_made_on(&self, root: &Path, parent: Option<&str>) -> Option<MadeCommit> {
-        let sha = self.commit_of(root, "HEAD").await.ok().flatten()?;
-        if Some(sha.as_str()) == parent {
-            return None;
-        }
-        let args = [
-            "log",
-            "--no-color",
-            "--no-show-signature",
-            "--max-count=1",
-            "--format=%P%x1f%s",
-            "--end-of-options",
-            &sha,
-        ];
-        let told = self.text(root, &args).await.ok().flatten()?;
-        let (parents, subject) = told.split_once('\u{1f}')?;
-        (parents.split(' ').find(|parent| !parent.is_empty()) == parent).then(|| MadeCommit {
-            subject: subject.to_owned(),
-            sha,
+            // One staged and then put back is none of the commit, and is no
+            // longer to be staged either.
+            let mut all = files;
+            all.extend(staged_before);
+            all.sort();
+            all.dedup();
+            (all, Vec::new())
+        };
+        Ok(StagedCommit {
+            _directory: directory,
+            index,
+            branch: standing.branch.clone(),
+            parent: standing.head.clone(),
+            files,
+            staged_aside,
         })
     }
 
-    /// Has the Repository's own index hold what was just committed apart from
-    /// it, for each file that commit holds, and leaves whatever else is
-    /// staged there as it was. The commit stands whatever becomes of this.
+    async fn commit(
+        &self,
+        root: &Path,
+        staged: &StagedCommit,
+        message: &str,
+        watch: &HookWatch<'_>,
+    ) -> Result<MadeCommit, GitActionError> {
+        self.still_on(root, staged.branch.as_deref(), staged.parent.as_deref())
+            .await?;
+        self.commit_as_it_stands(root, staged, message, watch).await
+    }
+
     async fn follow_commit(
         &self,
         root: &Path,
-        apart: &StagedApart,
+        staged: &StagedCommit,
         made: &MadeCommit,
-        parent: Option<&str>,
-    ) {
-        let args: Vec<&str> = match parent {
+    ) -> Result<(), String> {
+        let args: Vec<&str> = match &staged.parent {
             Some(parent) => vec!["diff-tree", "-r", "--name-only", "-z", parent, &made.sha],
             None => vec![
                 "ls-tree",
@@ -471,22 +632,22 @@ impl GitSourceControl {
                 &made.sha,
             ],
         };
-        let left_behind = |why: String| {
-            tracing::warn!("the index was not brought up to a commit: {why}");
-        };
-        let committed = match self.captured(root, &args, None, &[], LISTING_BYTES).await {
-            Ok(committed) => names_of(&committed.bytes),
-            Err(why) => return left_behind(why),
-        };
         // A hook may have added files of its own to the commit. One the user
-        // had staged already, and did not ask for, stays staged as it was.
-        let follows = committed
-            .iter()
-            .filter(|file| apart.files.contains(file) || !apart.staged_before.contains(file));
-        let list = path_list(follows.map(Vec::as_slice));
-        if list.is_empty() {
-            return;
+        // had staged, and did not ask for, stays staged as it was.
+        let mut follows = names_of(
+            &self
+                .captured(root, &args, None, &[], LISTING_BYTES)
+                .await?
+                .bytes,
+        );
+        follows.retain(|file| !staged.staged_aside.contains(file));
+        follows.extend(staged.files.iter().cloned());
+        follows.sort();
+        follows.dedup();
+        if follows.is_empty() {
+            return Ok(());
         }
+        let list = path_list(follows.iter().map(Vec::as_slice));
         let args = [
             "reset",
             "--quiet",
@@ -501,21 +662,17 @@ impl GitSourceControl {
                 .captured(root, &args, Some(&list), &literal, LISTING_BYTES)
                 .await
             {
-                Ok(_) => return,
+                Ok(_) => return Ok(()),
                 Err(_) if wait < Duration::from_millis(500) => {
                     tokio::time::sleep(wait).await;
                     wait *= 2;
                 }
-                Err(why) => return left_behind(why),
+                Err(why) => return Err(why),
             }
         }
     }
 
-    pub(super) async fn push_route_of(
-        &self,
-        root: &Path,
-        branch: &str,
-    ) -> Result<PushRoute, GitActionError> {
+    async fn push_route(&self, root: &Path, branch: &str) -> Result<PushRoute, GitActionError> {
         let settings = self
             .branch_settings(root)
             .await
@@ -589,7 +746,7 @@ impl GitSourceControl {
         })
     }
 
-    pub(super) async fn push_branch(
+    async fn push(
         &self,
         root: &Path,
         branch: &str,
@@ -677,6 +834,26 @@ impl GitSourceControl {
             watched.said
         }))
     }
+    async fn branch_changes(
+        &self,
+        root: &Path,
+        base: &str,
+        budget: ChangeBudget,
+    ) -> Result<BranchChanges, GitActionError> {
+        self.branch_changes_since(root, base, budget).await
+    }
+
+    async fn recent_subjects(&self, root: &Path, most: usize) -> Result<Vec<String>, String> {
+        self.recent_subjects_of(root, most).await
+    }
+
+    async fn pull_request_template(
+        &self,
+        root: &Path,
+        base: Option<&str>,
+    ) -> Option<PullRequestTemplate> {
+        self.template_for(root, base).await
+    }
 }
 
 #[cfg(test)]
@@ -687,5 +864,65 @@ mod tests {
     fn a_commits_subject_is_its_first_paragraph() {
         assert_eq!(subject_of("\nFix it  \n\nBecause."), "Fix it");
         assert_eq!(subject_of("Fix\nit\n\nBecause."), "Fix it");
+    }
+
+    /// A commit Git made on a branch that had just moved holds none of what
+    /// moved it, and is taken back rather than left to undo it. Git reads where
+    /// the branch stands a moment after it is last looked at here, which
+    /// running the commit alone stands in for.
+    #[tokio::test]
+    async fn a_commit_made_on_a_branch_that_had_just_moved_is_taken_back() {
+        let directory = tempfile::tempdir().unwrap();
+        let root = crate::paths::canonical(directory.path()).unwrap();
+        let configuration = root.join("configuration");
+        std::fs::write(
+            &configuration,
+            "[user]\nname = T\nemail = t@example.invalid\n[core]\nautocrlf = false\n\
+             [commit]\ngpgsign = false\n[init]\ndefaultBranch = main\n",
+        )
+        .unwrap();
+        let main = root.join("main");
+        std::fs::create_dir(&main).unwrap();
+        let git = GitSourceControl::default().with_configuration_file(configuration);
+        let write = |file: &str, text: &str| std::fs::write(main.join(file), text).unwrap();
+        let commit_all = async |subject: &str| {
+            git.mutate(&main, &["add", "--all"]).await.unwrap();
+            git.mutate(&main, &["commit", "--quiet", "-m", subject])
+                .await
+                .unwrap();
+            git.commit_of(&main, "HEAD").await.unwrap().unwrap()
+        };
+        git.mutate(&main, &["init", "--quiet"]).await.unwrap();
+        write("a.txt", "a\n");
+        commit_all("begin").await;
+        write("a.txt", "ours\n");
+        let standing = git.action_standing(&main).await.unwrap();
+        let only = ["a.txt".to_owned()];
+        let staged = git
+            .stage_for_commit(&main, &standing, Some(&only))
+            .await
+            .unwrap();
+        write("a.txt", "a\n");
+        write("b.txt", "theirs\n");
+        let theirs = commit_all("theirs").await;
+
+        let (_canceller, cancellation) = crate::source_control::Canceller::new();
+        let watch = HookWatch {
+            timeout: Duration::from_secs(30),
+            grace: Duration::ZERO,
+            cancellation,
+            tell: &|_| {},
+        };
+        for refused in [
+            git.commit_as_it_stands(&main, &staged, "ours", &watch)
+                .await,
+            git.commit(&main, &staged, "ours", &watch).await,
+        ] {
+            assert_eq!(refused.unwrap_err().kind, GitActionErrorKind::WorktreeMoved);
+            assert_eq!(
+                git.commit_of(&main, "HEAD").await.unwrap().as_ref(),
+                Some(&theirs)
+            );
+        }
     }
 }

@@ -3,7 +3,7 @@
 //! Repository's recent commits read, and its pull request template. Each is
 //! read up to a bound, and Git stopped there, however much there is.
 use super::{
-    actions::{LISTING_BYTES, failed, names_of, refused},
+    actions::{LISTING_BYTES, failed, names_of, path_list, refused},
     pull_requests::change_of,
     *,
 };
@@ -25,6 +25,8 @@ const TEMPLATES: [&str; 4] = [
 const TEMPLATE_BYTES: usize = 16 * 1024;
 /// The most of a log of subjects that is read.
 const SUBJECTS_BYTES: usize = 16 * 1024;
+/// How many files too large to be read are named.
+const FILES_UNREAD_NAMED: usize = 100;
 /// The most commits of a branch that are read to write of it.
 const COMMITS_READ: usize = 100;
 /// How a diff is asked for, so that nothing a Repository configures runs.
@@ -108,6 +110,128 @@ fn template_in(root: &Path) -> Option<PullRequestTemplate> {
     })
 }
 
+/// The most files of a change that are read, the largest of them, and how much
+/// they may come to: past any of them a file is named and not read.
+const FILES_READ: usize = 2_000;
+const FILE_BYTES: u64 = 1024 * 1024;
+const TOTAL_BYTES: u64 = 32 * 1024 * 1024;
+
+/// The files whose contents are no one's to send anywhere, by what they are
+/// called: each is named in what is read of a change, and no more.
+const KEPT_TO_THEMSELVES: [&str; 16] = [
+    ".env*",
+    "*.env",
+    "*.pem",
+    "*.key",
+    "*.p8",
+    "*.p12",
+    "*.pfx",
+    "*.jks",
+    "*.keystore",
+    "*.ppk",
+    "*.tfvars",
+    "id_*",
+    ".netrc",
+    ".npmrc",
+    ".pypirc",
+    ".git-credentials",
+];
+
+/// The pathspecs leaving [`KEPT_TO_THEMSELVES`] out, wherever they are and
+/// whatever their case.
+fn leaving_out_secrets() -> Vec<String> {
+    KEPT_TO_THEMSELVES
+        .iter()
+        .map(|name| format!(":(exclude,icase,glob)**/{name}"))
+        .collect()
+}
+
+/// A Worktree's changes staged in a place of their own, objects and all, so
+/// that reading them writes nothing to the Repository.
+struct ReadApart {
+    _directory: tempfile::TempDir,
+    index: PathBuf,
+    objects: PathBuf,
+    /// The Repository's own objects, as Git reads a list of such places.
+    alternates: String,
+    /// The files changed that are too large, or too many, to be read.
+    unread: Vec<WorkingTreeFile>,
+}
+
+impl ReadApart {
+    fn environment(&self) -> [(&str, &OsStr); 3] {
+        [
+            ("GIT_INDEX_FILE", self.index.as_os_str()),
+            ("GIT_OBJECT_DIRECTORY", self.objects.as_os_str()),
+            (
+                "GIT_ALTERNATE_OBJECT_DIRECTORIES",
+                OsStr::new(&self.alternates),
+            ),
+        ]
+    }
+}
+
+/// `path` as Git reads one of a list of places: quoted, since it may hold the
+/// very character that parts them.
+fn one_of_a_list(path: &str) -> String {
+    format!("\"{}\"", path.replace('\\', "\\\\").replace('"', "\\\""))
+}
+
+/// `ls-files -t -z` read: each file changed, how, and under its own name.
+fn parse_changed(bytes: &[u8]) -> Vec<(Vec<u8>, WorkingTreeChange)> {
+    let mut changed: std::collections::BTreeMap<Vec<u8>, WorkingTreeChange> = Default::default();
+    for entry in names_of(bytes) {
+        let (Some(tag), Some(name)) = (entry.first(), entry.get(2..)) else {
+            continue;
+        };
+        let change = match tag {
+            b'?' => WorkingTreeChange::Added,
+            b'R' => WorkingTreeChange::Deleted,
+            _ => WorkingTreeChange::Modified,
+        };
+        // One removed is listed as changed as well.
+        let held = changed.entry(name.to_vec()).or_insert(change);
+        if change == WorkingTreeChange::Deleted {
+            *held = change;
+        }
+    }
+    changed.into_iter().collect()
+}
+
+/// Whether `file` is one of `paths`, or lies in a directory that is.
+fn is_among(file: &[u8], paths: &[String]) -> bool {
+    paths.iter().any(|path| {
+        let path = path.strip_prefix("./").unwrap_or(path);
+        let path = path.trim_end_matches('/').as_bytes();
+        file.strip_prefix(path)
+            .is_some_and(|rest| rest.is_empty() || rest.starts_with(b"/"))
+    })
+}
+
+/// Which of `changed`, at `root`, are read, and which are only named.
+fn within_bounds(
+    root: &Path,
+    changed: Vec<(Vec<u8>, WorkingTreeChange)>,
+) -> (Vec<Vec<u8>>, Vec<WorkingTreeFile>) {
+    let mut left = TOTAL_BYTES;
+    let mut read = Vec::new();
+    let mut unread = Vec::new();
+    for (name, change) in changed {
+        let path = String::from_utf8_lossy(&name).into_owned();
+        let size = match change {
+            WorkingTreeChange::Deleted => 0,
+            _ => std::fs::symlink_metadata(root.join(&path)).map_or(0, |file| file.len()),
+        };
+        if size > FILE_BYTES || size > left || read.len() >= FILES_READ {
+            unread.push(WorkingTreeFile { path, change });
+        } else {
+            left -= size;
+            read.push(name);
+        }
+    }
+    (read, unread)
+}
+
 impl GitSourceControl {
     /// What `args` printed, up to `most` bytes of it, where Git is stopped, or
     /// what Git said refusing them.
@@ -176,7 +300,84 @@ impl GitSourceControl {
             .map_err(|_| "Git operation timed out".to_owned())?
     }
 
-    pub(super) async fn changes_to_commit_in(
+    /// Everything changed at `root`, or `paths` alone, staged apart from the
+    /// Repository.
+    async fn read_apart(
+        &self,
+        root: &Path,
+        paths: Option<&[String]>,
+        born: bool,
+    ) -> Result<ReadApart, String> {
+        let unmade = |error: std::io::Error| format!("the changes could not be read: {error}");
+        let directory = tempfile::Builder::new()
+            .prefix("shaman-changes-")
+            .tempdir()
+            .map_err(unmade)?;
+        let objects = directory.path().join("objects");
+        tokio::fs::create_dir(&objects).await.map_err(unmade)?;
+        let args = [
+            "rev-parse",
+            "--path-format=absolute",
+            "--git-path",
+            "objects",
+        ];
+        let own = self
+            .text(root, &args)
+            .await?
+            .ok_or("Git did not say where it keeps its objects")?;
+        let index = self.copied_index(root, directory.path()).await?;
+        if paths.is_some() {
+            self.empty_index(root, &index, born).await?;
+        }
+        let mut apart = ReadApart {
+            _directory: directory,
+            index,
+            objects,
+            alternates: one_of_a_list(&own),
+            unread: Vec::new(),
+        };
+        let args = [
+            "ls-files",
+            "-t",
+            "-z",
+            "--others",
+            "--modified",
+            "--deleted",
+            "--exclude-standard",
+        ];
+        let listed = self
+            .captured(root, &args, None, &apart.environment(), LISTING_BYTES)
+            .await?;
+        let mut changed = parse_changed(&listed.bytes);
+        if let Some(paths) = paths {
+            changed.retain(|(file, _)| is_among(file, paths));
+        }
+        let at = root.to_owned();
+        let (read, unread) = tokio::task::spawn_blocking(move || within_bounds(&at, changed))
+            .await
+            .map_err(|error| error.to_string())?;
+        apart.unread = unread;
+        let args = [
+            "update-index",
+            "--add",
+            "--remove",
+            "--replace",
+            "-z",
+            "--stdin",
+        ];
+        let list = path_list(read.iter().map(Vec::as_slice));
+        self.captured(
+            root,
+            &args,
+            Some(&list),
+            &apart.environment(),
+            LISTING_BYTES,
+        )
+        .await?;
+        Ok(apart)
+    }
+
+    pub(super) async fn changes_read_apart(
         &self,
         root: &Path,
         paths: Option<&[String]>,
@@ -184,36 +385,66 @@ impl GitSourceControl {
     ) -> Result<CommitChanges, GitActionError> {
         let head = self.commit_of(root, "HEAD").await.map_err(failed)?;
         let apart = self
-            .apart_index(root, head.is_some())
+            .read_apart(root, paths, head.is_some())
             .await
             .map_err(failed)?;
-        self.stage(root, Some(&apart.index), paths).await?;
         let against = match head {
             Some(head) => head,
             None => self.empty_tree(root).await.map_err(failed)?,
         };
         let staged = ["--cached", &against, "--"];
-        let environment = [("GIT_INDEX_FILE", apart.index.as_os_str())];
-        let files = self
-            .diff(
-                root,
-                &["--name-status", "-z"],
-                &staged,
-                &environment,
-                LISTING_BYTES,
-            )
+        let environment = apart.environment();
+        let names = ["--name-status", "-z"];
+        let listed = self
+            .diff(root, &names, &staged, &environment, LISTING_BYTES)
             .await?;
+        let mut files = parse_name_status(&listed.bytes);
+        files.extend(apart.unread.iter().cloned());
+        let summary = self.summary(root, &staged, &environment, budget).await?;
+        let unread = apart
+            .unread
+            .iter()
+            .take(FILES_UNREAD_NAMED)
+            .map(|file| format!(" {} | too large to read\n", file.path))
+            .collect::<String>();
         Ok(CommitChanges {
-            files: parse_name_status(&files.bytes),
-            summary: self
-                .diff(root, &["--stat=120"], &staged, &environment, budget.summary)
-                .await?
-                .text(),
-            patch: self
-                .diff(root, &["--patch"], &staged, &environment, budget.patch)
-                .await?
-                .text(),
+            files,
+            summary: summary + &unread,
+            patch: self.patch(root, &staged, &environment, budget).await?,
         })
+    }
+
+    /// How much of each file changes `between` two states.
+    async fn summary(
+        &self,
+        root: &Path,
+        between: &[&str],
+        environment: &[(&str, &OsStr)],
+        budget: ChangeBudget,
+    ) -> Result<String, GitActionError> {
+        self.diff(root, &["--stat=120"], between, environment, budget.summary)
+            .await
+            .map(Captured::text)
+    }
+
+    /// What changes `between` two states, but for what is in a file kept to
+    /// itself.
+    async fn patch(
+        &self,
+        root: &Path,
+        between: &[&str],
+        environment: &[(&str, &OsStr)],
+        budget: ChangeBudget,
+    ) -> Result<String, GitActionError> {
+        let left_out = leaving_out_secrets();
+        let between = between
+            .iter()
+            .copied()
+            .chain(left_out.iter().map(String::as_str))
+            .collect::<Vec<_>>();
+        self.diff(root, &["--patch"], &between, environment, budget.patch)
+            .await
+            .map(Captured::text)
     }
 
     async fn diff(
@@ -233,7 +464,7 @@ impl GitSourceControl {
     /// The tree with nothing in it, by the name this Repository's hash gives
     /// it, which a first commit is told against.
     async fn empty_tree(&self, root: &Path) -> Result<String, String> {
-        let args = ["hash-object", "-t", "tree", "-w", "--stdin"];
+        let args = ["hash-object", "-t", "tree", "--stdin"];
         let named = self.captured(root, &args, Some(b""), &[], 128).await?;
         Ok(named.text().trim().to_owned())
     }
@@ -292,14 +523,9 @@ impl GitSourceControl {
         let committed = [fork.trim(), "HEAD", "--"];
         Ok(BranchChanges {
             commits,
-            summary: self
-                .diff(root, &["--stat=120"], &committed, &[], budget.summary)
-                .await?
-                .text(),
-            patch: self
-                .diff(root, &["--patch"], &committed, &[], budget.patch)
-                .await?
-                .text(),
+            files: Vec::new(),
+            summary: self.summary(root, &committed, &[], budget).await?,
+            patch: self.patch(root, &committed, &[], budget).await?,
         })
     }
 
@@ -341,7 +567,11 @@ impl GitSourceControl {
         {
             return Some(template);
         }
-        template_in(root)
+        let root = root.to_owned();
+        tokio::task::spawn_blocking(move || template_in(&root))
+            .await
+            .ok()
+            .flatten()
     }
 
     /// The template `commit` has: a file's own contents, never a link's.

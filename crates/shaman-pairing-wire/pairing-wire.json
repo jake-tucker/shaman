@@ -5765,6 +5765,12 @@
               "type": "null"
             }
           ]
+        },
+        "index_problem": {
+          "type": [
+            "string",
+            "null"
+          ]
         }
       },
       "required": [

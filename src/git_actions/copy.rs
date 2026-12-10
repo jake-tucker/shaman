@@ -8,7 +8,8 @@
 //!
 //! No words the Errand is handed but the user's own writing instructions say
 //! what to do: file contents, commit messages, a template and a Session's
-//! Prompts are quoted, and said to be. And nothing waits on an Errand that
+//! Prompts are quoted, and said to be, with whatever in them reads as a
+//! credential put out of sight before any of it is sent to a Provider. And nothing waits on an Errand that
 //! will not answer: where it fails, what Git says is written out plainly, and
 //! says why.
 
@@ -28,8 +29,8 @@ use crate::{
     provider::{ProviderErrand, Quoted, quoted_within},
     sessions::{SessionStore, requests_so_far},
     source_control::{
-        BranchChanges, ChangeBudget, CommitChanges, PullRequestTemplate, SourceControlService,
-        naming,
+        BranchChanges, ChangeBudget, CommitChanges, CommitSummary, PullRequestTemplate,
+        SourceControlService, naming,
     },
 };
 
@@ -101,6 +102,7 @@ pub(crate) struct CopyWriter {
     settings: watch::Receiver<SettingsSnapshot>,
     source_control: SourceControlService,
     landing: LandingProvider,
+    secrets: Arc<Secrets>,
 }
 
 #[derive(Deserialize)]
@@ -127,6 +129,7 @@ impl CopyWriter {
         settings: watch::Receiver<SettingsSnapshot>,
         source_control: SourceControlService,
         landing: LandingProvider,
+        secrets: Arc<Secrets>,
     ) -> Self {
         Self {
             errands,
@@ -135,6 +138,7 @@ impl CopyWriter {
             settings,
             source_control,
             landing,
+            secrets,
         }
     }
 
@@ -148,6 +152,11 @@ impl CopyWriter {
         changes: &CommitChanges,
         names_branch: bool,
     ) -> CommitCopy {
+        let changes = &CommitChanges {
+            files: changes.files.clone(),
+            summary: self.secrets.clean(&changes.summary),
+            patch: self.secrets.clean(&changes.patch),
+        };
         let work = self.work(session).await;
         let style = self.style(root).await;
         let prompt = commit_prompt(&style, &work, changes, names_branch);
@@ -206,14 +215,31 @@ impl CopyWriter {
         base: &str,
         changes: &BranchChanges,
     ) -> DraftCopy {
+        let changes = &BranchChanges {
+            commits: changes
+                .commits
+                .iter()
+                .map(|commit| CommitSummary {
+                    sha: commit.sha.clone(),
+                    subject: self.secrets.clean(&commit.subject),
+                    body: self.secrets.clean(&commit.body),
+                })
+                .collect(),
+            files: changes.files.clone(),
+            summary: self.secrets.clean(&changes.summary),
+            patch: self.secrets.clean(&changes.patch),
+        };
         let work = self.work(session).await;
         let style = self.style(root).await;
-        let template = self
-            .source_control
-            .adapter()
-            .pull_request_template(root, Some(base))
-            .await;
-        let prompt = draft_prompt(&style, &work, branch, base, changes, template.as_ref());
+        let template = match self.source_control.branch_actions() {
+            Ok(git) => git.pull_request_template(root, Some(base)).await,
+            Err(_) => None,
+        };
+        let shown = template.as_ref().map(|template| PullRequestTemplate {
+            path: template.path.clone(),
+            text: self.secrets.clean(&template.text),
+        });
+        let prompt = draft_prompt(&style, &work, branch, base, changes, shown.as_ref());
         let written = self
             .write(
                 ErrandPurpose::PullRequestDraft,
@@ -237,7 +263,7 @@ impl CopyWriter {
                 provenance: by_errand(),
             },
             Err(why) => {
-                let (title, body) = plain_draft(branch, changes, template.as_ref());
+                let (title, body) = plain_draft(branch, changes, template.as_ref(), style.wants);
                 DraftCopy {
                     title,
                     body,
@@ -292,7 +318,7 @@ impl CopyWriter {
                 ErrandFailure::TimedOut => "the provider did not answer in time".to_owned(),
                 ErrandFailure::Abandoned => "the server is stopping".to_owned(),
                 ErrandFailure::Provider(why) => {
-                    let why = Secrets::default().clean(&why);
+                    let why = self.secrets.clean(&why);
                     let why = why.lines().next().unwrap_or_default();
                     format!(
                         "the provider failed: {}",
@@ -319,8 +345,10 @@ impl CopyWriter {
                 .agent_selection
                 .as_ref()
                 .map(|selection| selection.provider.clone()),
-            title: self.sessions.title(session).unwrap_or_default(),
-            requests: requests_so_far(&snapshot),
+            title: self
+                .secrets
+                .clean(&self.sessions.title(session).unwrap_or_default()),
+            requests: self.secrets.clean(&requests_so_far(&snapshot)),
             issues: snapshot
                 .linked_issues
                 .iter()
@@ -357,19 +385,18 @@ impl CopyWriter {
             // Instructions yet to be written say nothing, so the repository
             // does.
             WritingStyle::CustomInstructions | WritingStyle::RepositoryConventions => {
-                let subjects = self
-                    .source_control
-                    .adapter()
-                    .recent_subjects(root, RECENT_SUBJECTS)
-                    .await
-                    .unwrap_or_default();
+                let subjects = match self.source_control.branch_actions() {
+                    Ok(git) => git.recent_subjects(root, RECENT_SUBJECTS).await,
+                    Err(_) => Ok(Vec::new()),
+                }
+                .unwrap_or_default();
                 let said = if subjects.is_empty() {
                     "Write it plainly, in the imperative.".to_owned()
                 } else {
                     format!(
                         "Follow the conventions of the repository's recent commits, whose \
                          subjects, newest first, are:\n{}",
-                        quoted(&subjects.join("\n"))
+                        quoted(&self.secrets.clean(&subjects.join("\n")))
                     )
                 };
                 Style {
@@ -478,10 +505,17 @@ fn draft_prompt(
     changes: &BranchChanges,
     template: Option<&PullRequestTemplate>,
 ) -> String {
-    let task = "Write the title and the description of the pull request the commits below make. \
+    let makes = if changes.commits.is_empty() {
+        "change below, still to be committed, makes"
+    } else {
+        "commits below make"
+    };
+    let task = format!(
+        "Write the title and the description of the pull request the {makes}. \
                 `title` is one line of at most 72 characters, with no full stop at its end. `body` \
                 is Markdown: what the pull request does and why, and anything a reviewer needs to \
-                know, briefly.";
+                know, briefly."
+    );
     let follows = template.map(|template| {
         format!(
             "The repository has a template for the description. Keep its headings and their order \
@@ -505,14 +539,19 @@ fn draft_prompt(
         .join("\n");
     assembled(
         [
-            Some(task.to_owned()),
+            Some(task),
             Some(style.said.clone()),
             follows,
             Some(rules()),
-            section(
-                "The branch, and the one it merges into",
-                &format!("{branch} into {base}"),
-            ),
+            // One still to be made is on the branch it will merge into.
+            (branch != base)
+                .then(|| {
+                    section(
+                        "The branch, and the one it merges into",
+                        &format!("{branch} into {base}"),
+                    )
+                })
+                .flatten(),
         ]
         .into_iter()
         .chain(work_sections(work))
@@ -623,20 +662,29 @@ fn plain_draft(
     branch: &str,
     changes: &BranchChanges,
     template: Option<&PullRequestTemplate>,
+    style: WritingStyle,
 ) -> (String, String) {
-    let title = match changes.commits.as_slice() {
-        [only] => subject_line(&only.subject),
-        _ => None,
-    }
-    .unwrap_or_else(|| title_of_branch(branch));
-    let commits = changes
-        .commits
-        .iter()
-        .rev()
-        .filter_map(|commit| subject_line(&commit.subject))
-        .map(|subject| format!("- {subject}"))
-        .collect::<Vec<_>>()
-        .join("\n");
+    let (title, commits) = match changes.commits.as_slice() {
+        // Not committed yet, so told of as the commit of it would be.
+        [] => {
+            let (subject, body) = plain_commit(&changes.files, style);
+            (Some(subject), body)
+        }
+        commits => (
+            match commits {
+                [only] => subject_line(&only.subject),
+                _ => None,
+            },
+            commits
+                .iter()
+                .rev()
+                .filter_map(|commit| subject_line(&commit.subject))
+                .map(|subject| format!("- {subject}"))
+                .collect::<Vec<_>>()
+                .join("\n"),
+        ),
+    };
+    let title = title.unwrap_or_else(|| title_of_branch(branch));
     let body = [
         Some(commits),
         template.map(|template| body_text(&template.text)),
@@ -711,7 +759,12 @@ mod tests {
             text: "## Testing\n".into(),
         };
         assert_eq!(
-            plain_draft("feature/fix-login_bug", &changes, Some(&template)),
+            plain_draft(
+                "feature/fix-login_bug",
+                &changes,
+                Some(&template),
+                WritingStyle::default()
+            ),
             (
                 "Fix login bug".to_owned(),
                 "- first\n- second\n\n## Testing".to_owned()
@@ -722,7 +775,7 @@ mod tests {
             ..BranchChanges::default()
         };
         assert_eq!(
-            plain_draft("feature/x", &one, None),
+            plain_draft("feature/x", &one, None, WritingStyle::default()),
             ("Fix the login".to_owned(), "- Fix the login".to_owned())
         );
     }

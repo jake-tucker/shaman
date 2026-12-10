@@ -114,6 +114,9 @@ impl<'a> RowList<'a> {
             .map(|row| {
                 let marker = if row.value == RowValue::Heading {
                     ""
+                } else if row.value == RowValue::Note {
+                    // In beneath the name of what it is said of.
+                    "    "
                 } else if row.selected && self.holds_keys {
                     FOCUS
                 } else {
@@ -129,8 +132,12 @@ impl<'a> RowList<'a> {
             .collect::<Vec<_>>();
         let head = head.map(|row| (row, format!("{BACK}{}", self.label(row)), self.value(row)));
         let column = ValueColumn::of(
+            // A note runs on across the value column, having no value there.
             named
                 .iter()
+                .zip(self.rows)
+                .filter(|(_, row)| row.value != RowValue::Note)
+                .map(|(name, _)| name)
                 .chain(head.as_ref().map(|(_, name, _)| name))
                 .map(|name| name.width())
                 .max(),
@@ -157,6 +164,9 @@ impl<'a> RowList<'a> {
                 .skip(shown.start)
                 .take(shown.len())
                 .map(|(row, (name, value))| {
+                    if row.value == RowValue::Note {
+                        return Line::styled(truncate_to_width(name, width), theme.text.subdued);
+                    }
                     let style = match (row.selected, self.holds_keys, &row.value) {
                         (_, _, RowValue::Heading) => {
                             theme.text.subdued.add_modifier(Modifier::BOLD)
@@ -200,7 +210,7 @@ impl<'a> RowList<'a> {
     fn value<'r>(&self, row: &'r SettingRow) -> Cow<'r, str> {
         match (&row.value, &row.availability) {
             (RowValue::Choice(value), _) => Cow::Borrowed(value),
-            (RowValue::Heading, _) => Cow::Borrowed(""),
+            (RowValue::Heading | RowValue::Note, _) => Cow::Borrowed(""),
             (RowValue::Act(_), RowAvailability::Reading) => {
                 Cow::Owned(spinner::frame(self.spinner_frame / 3).to_owned())
             }

@@ -694,6 +694,8 @@ pub(super) enum RowValue {
     ProviderDisabled,
     /// A line heading a group of Providers, which focus passes over.
     Heading,
+    /// A quiet word on the Setting above it, which focus passes over.
+    Note,
     /// An act, with what its value column says: nothing, or that it waits on
     /// confirming.
     Act(&'static str),
@@ -978,6 +980,10 @@ enum PanelEntry {
     Provider(Box<ListedProvider>),
     /// A line heading a group of Providers, which focus passes over.
     Heading(&'static str),
+    /// A line beneath a Setting holding text, saying quietly where another
+    /// Setting leaves it without effect, which focus passes over. It is there
+    /// and blank where none does, so the rows hold still as that one changes.
+    Note(TextSettingChoice),
     /// A way to add or update Providers, at the foot of the tab.
     Action(ProvidersAction),
     /// How this machine's software update stands, at the head of General,
@@ -988,7 +994,7 @@ enum PanelEntry {
 impl PanelEntry {
     /// Whether focus may stand on it.
     fn focusable(&self) -> bool {
-        !matches!(self, Self::Heading(_))
+        !matches!(self, Self::Heading(_) | Self::Note(_))
     }
 
     /// Where this row's value is chosen, for a row that leads to such a
@@ -1012,7 +1018,9 @@ impl PanelEntry {
             }
             Self::Action(_) | Self::SoftwareUpdate => RowOpens::Act,
             Self::Setting(_) if self.choice_surface().is_some() => RowOpens::Choice,
-            Self::Provider(_) | Self::Setting(_) | Self::Heading(_) => RowOpens::Nothing,
+            Self::Provider(_) | Self::Setting(_) | Self::Heading(_) | Self::Note(_) => {
+                RowOpens::Nothing
+            }
         }
     }
 
@@ -1021,7 +1029,7 @@ impl PanelEntry {
         match self {
             Self::Provider(provider) => Some(Anchor::Provider(provider.id().clone())),
             Self::Action(action) => Some(Anchor::Action(*action)),
-            Self::Setting(_) | Self::Heading(_) | Self::SoftwareUpdate => None,
+            Self::Setting(_) | Self::Heading(_) | Self::Note(_) | Self::SoftwareUpdate => None,
         }
     }
 
@@ -1031,7 +1039,7 @@ impl PanelEntry {
         match self {
             Self::Setting(descriptor) => Some(descriptor.key.to_owned()),
             Self::Provider(provider) => Some(provider.enablement_key()),
-            Self::Heading(_) | Self::Action(_) | Self::SoftwareUpdate => None,
+            Self::Heading(_) | Self::Note(_) | Self::Action(_) | Self::SoftwareUpdate => None,
         }
     }
 }
@@ -1642,14 +1650,6 @@ impl SettingsPanel {
                     .question(&listed.entry)
                     .map(|question| Cow::Owned(question.sentence(again)))
             }
-            (_, Selected::Row(PanelEntry::Setting(descriptor))) if self.note.is_none() => {
-                match descriptor.chosen_at() {
-                    Some(SettingChoiceSurface::Text(text)) => {
-                        text.inactive(settings).map(Cow::Borrowed)
-                    }
-                    _ => None,
-                }
-            }
             _ => self.note.as_deref().map(Cow::Borrowed),
         };
         // A Providers tab whose inventory could not be read says so rather
@@ -1714,6 +1714,14 @@ impl SettingsPanel {
                     title: (*heading).to_owned(),
                     key: None,
                     description: Cow::Borrowed(*heading),
+                },
+                None,
+            ),
+            Selected::Row(PanelEntry::Note(text)) => (
+                FocusSubject::Described {
+                    title: text.label().to_owned(),
+                    key: None,
+                    description: Cow::Borrowed(text.inactive(settings).unwrap_or_default()),
                 },
                 None,
             ),
@@ -1895,6 +1903,12 @@ impl SettingsPanel {
                 (*heading).to_owned(),
                 None,
                 RowValue::Heading,
+                RowAvailability::Quiet,
+            ),
+            PanelEntry::Note(text) => (
+                text.inactive(settings).unwrap_or_default().to_owned(),
+                None,
+                RowValue::Note,
                 RowAvailability::Quiet,
             ),
             PanelEntry::SoftwareUpdate => (
@@ -2175,7 +2189,10 @@ impl SettingsPanel {
                 next_acp_permissions(settings.acp_permissions(provider.id())),
             )),
             Selected::Row(
-                PanelEntry::Heading(_) | PanelEntry::Action(_) | PanelEntry::SoftwareUpdate,
+                PanelEntry::Heading(_)
+                | PanelEntry::Note(_)
+                | PanelEntry::Action(_)
+                | PanelEntry::SoftwareUpdate,
             )
             | Selected::Own(_, OwnItem::Act(_) | OwnItem::Edit | OwnItem::Recheck) => None,
         }
@@ -2213,7 +2230,10 @@ impl SettingsPanel {
                 Some(acp_permissions_reset(provider.id()))
             }
             Selected::Row(
-                PanelEntry::Heading(_) | PanelEntry::Action(_) | PanelEntry::SoftwareUpdate,
+                PanelEntry::Heading(_)
+                | PanelEntry::Note(_)
+                | PanelEntry::Action(_)
+                | PanelEntry::SoftwareUpdate,
             )
             | Selected::Own(_, OwnItem::Act(_) | OwnItem::Edit | OwnItem::Recheck) => None,
         }
@@ -2236,7 +2256,18 @@ impl SettingsPanel {
             | SettingsTab::Experimental => {
                 let offered = group_descriptors(SCHEMA, tab.group(), ClientKind::Tui, &[]);
                 if tab != SettingsTab::General {
-                    return offered.into_iter().map(PanelEntry::Setting).collect();
+                    return offered
+                        .into_iter()
+                        .flat_map(|descriptor| {
+                            let note = match descriptor.chosen_at() {
+                                Some(SettingChoiceSurface::Text(text)) => {
+                                    Some(PanelEntry::Note(text))
+                                }
+                                _ => None,
+                            };
+                            std::iter::once(PanelEntry::Setting(descriptor)).chain(note)
+                        })
+                        .collect();
                 }
                 // General is headed by how the software update stands, with
                 // `updates.mode` directly beneath it and the rest after.

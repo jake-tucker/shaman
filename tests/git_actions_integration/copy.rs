@@ -17,7 +17,7 @@ use crate::support::{
     provider::{ControlledProvider, ErrandRequest},
 };
 
-async fn errand(provider: &mut ControlledProvider) -> ErrandRequest {
+pub async fn errand(provider: &mut ControlledProvider) -> ErrandRequest {
     timeout(PROGRESS_DEADLINE, provider.next_errand())
         .await
         .expect("an Errand is asked for")
@@ -41,13 +41,15 @@ macro_rules! written {
                 .await
                 .unwrap()
         });
-        let errand = errand(&mut $served.$provider).await;
+        let errand = crate::git_actions_integration::copy::errand(&mut $served.$provider).await;
         let prompt = errand.prompt().to_owned();
         let at = errand.selection().clone();
         errand.succeed($reply);
         (asking.await.unwrap(), prompt, at)
     }};
 }
+
+pub(crate) use written;
 
 fn styled(style: &str, instructions: &str) -> Setup {
     Setup {
