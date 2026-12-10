@@ -275,13 +275,12 @@ async fn a_subagent_spawned_on_another_server_opens_there_inside_its_parents_tre
             .window
             .open_session_within(session.clone(), plan.clone()),
     );
+    // Its Model is named once its Provider has confirmed it to the desk, which
+    // may come after the rest.
+    let place = format!("Parser · scripted · lab · {SCRIPTED}");
     let framed = within
-        .frame_until(|frame| frame.place.starts_with("Parser") && frame.bar.is_some())
+        .frame_until(|frame| frame.place == place && frame.bar.is_some())
         .await;
-    assert_eq!(
-        framed.place,
-        format!("Parser · scripted · lab · {SCRIPTED}")
-    );
     assert!(framed.composer.is_none(), "a Subagent takes no Prompt");
     assert_eq!(framed.bar.and_then(|bar| bar.stop).as_deref(), Some("Stop"));
     assert_eq!(standing(&phone.outlook().await), Some("desk"));

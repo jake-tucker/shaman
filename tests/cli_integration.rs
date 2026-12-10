@@ -1491,7 +1491,12 @@ async fn server_identity_rotate_and_reset_do_nothing_without_yes() {
         String::from_utf8_lossy(&status.stdout)
     );
 
-    let peers = r#"[{"id":"one","public_key":[1]},{"id":"two","public_key":[2]}]"#;
+    // Each holds a Grant: one stored before there were any is given its own as
+    // the records are read, whatever is asked.
+    let peers = r#"[
+        {"id":"one","public_key":[1],"capabilities":[],"posture_ceiling":"ask"},
+        {"id":"two","public_key":[2],"capabilities":[],"posture_ceiling":"ask"}
+    ]"#;
     std::fs::write(data_dir.join("peers.json"), peers).unwrap();
     for command in ["rotate", "reset"] {
         let unconfirmed = settled(identity_cli(&servers, channel, &[command])).await;

@@ -27,51 +27,67 @@ const SECURE: &str = "https://relay.example.test";
 /// a listener there: so a Server that dialled it would be seen to.
 struct PlainElsewhere {
     address: String,
-    /// `None` where this platform carries no such address to the loopback, so
-    /// whether one is dialled cannot be seen here.
-    listener: Option<tokio::net::TcpListener>,
+    /// At one port of each loopback this machine has, so a dial is seen by
+    /// whichever its address leads to first.
+    listeners: Vec<tokio::net::TcpListener>,
 }
 
 impl PlainElsewhere {
-    /// Finds such an address by dialling each that may be one. Windows may carry
-    /// none, which is said; anywhere else one is.
+    /// Finds such an address by dialling each that may be one. Windows carries
+    /// the first two nowhere; anywhere, the last leads to one loopback or the
+    /// other.
     async fn start() -> Self {
-        let listener = tokio::net::TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, 0))
-            .await
-            .expect("listen where a dial would arrive");
-        let port = listener.local_addr().unwrap().port();
+        let (listeners, port) = listen_at_every_loopback().await;
         for host in ["[::ffff:7f00:1]", "0.0.0.0", "localhost."] {
             let authority = format!("{host}:{port}");
             let arriving = async {
                 tokio::net::TcpStream::connect(&authority).await.ok()?;
-                listener.accept().await.ok()
+                accepted(&listeners).await.ok()
             };
             if let Ok(Some(_)) = timeout(Duration::from_secs(2), arriving).await {
                 return Self {
                     address: format!("http://{authority}"),
-                    listener: Some(listener),
+                    listeners,
                 };
             }
         }
-        if !cfg!(windows) {
-            panic!("no address elsewhere reaches the loopback, so a dial could not be seen");
-        }
-        eprintln!("no address elsewhere reaches the loopback here: no dial can be seen");
-        Self {
-            address: format!("http://[::ffff:7f00:1]:{port}"),
-            listener: None,
-        }
+        panic!("no address elsewhere reaches the loopback, so a dial could not be seen");
     }
 
     /// Fails if anything connects within a span far longer than the Server's
-    /// injected retry backoff, where that can be seen.
+    /// injected retry backoff.
     async fn assert_never_dialled(&self) {
-        let Some(listener) = &self.listener else {
-            return;
-        };
-        let dialled = timeout(Duration::from_millis(100), listener.accept()).await;
+        let dialled = timeout(Duration::from_millis(100), accepted(&self.listeners)).await;
         assert!(dialled.is_err(), "the Relay was dialled by plain HTTP");
     }
+}
+
+/// Listeners at one port of the IPv4 loopback and, where this machine has it,
+/// of the IPv6 one, and that port. Windows dials a name that is both by IPv6
+/// first, and spends two seconds finding nothing listening there.
+async fn listen_at_every_loopback() -> (Vec<tokio::net::TcpListener>, u16) {
+    use std::net::{Ipv4Addr, Ipv6Addr};
+
+    for _ in 0..16 {
+        let listener = tokio::net::TcpListener::bind((Ipv4Addr::LOCALHOST, 0))
+            .await
+            .expect("listen where a dial would arrive");
+        let port = listener.local_addr().unwrap().port();
+        match tokio::net::TcpListener::bind((Ipv6Addr::LOCALHOST, port)).await {
+            Ok(by_ipv6) => return (vec![listener, by_ipv6], port),
+            // Another test's, or this machine's own: another port is free.
+            Err(error) if error.kind() == std::io::ErrorKind::AddrInUse => {}
+            Err(_) => return (vec![listener], port),
+        }
+    }
+    panic!("no port is free at both loopbacks");
+}
+
+/// The next connection any of `listeners` takes.
+async fn accepted(listeners: &[tokio::net::TcpListener]) -> std::io::Result<()> {
+    let accepting = listeners.iter().map(|listener| Box::pin(listener.accept()));
+    let (accepted, _, _) = futures_util::future::select_all(accepting).await;
+    accepted.map(drop)
 }
 
 impl TestServer {
