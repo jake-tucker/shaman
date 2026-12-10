@@ -1,0 +1,1867 @@
+use std::{collections::BTreeMap, path::PathBuf};
+
+use shaman_protocol::{
+    HiddenWorkspace, IssueCandidates, IssueCapabilities, IssueComment, IssueCommentPage,
+    IssueDetail, IssueErrorKind, IssueEvent, IssueEventKind, IssueExternalTemplate, IssueFilter,
+    IssueLabel, IssueLinkSource, IssueLinkedSession, IssueLinkedSessions, IssueLinkedSessionsEntry,
+    IssueListError, IssueListSort, IssueListState, IssueListing, IssueReactionGroup,
+    IssueReactionKind, IssueReactions, IssueSavedView, IssueSavedViews, IssueScopeEntry,
+    IssueScopeRef, IssueScopes, IssueState, IssueStateCategory, IssueStateOption, IssueSummary,
+    IssueTemplate, IssueTemplates, IssueTrackerKind, IssueUrlPattern, IssueUser,
+    IssueViewerPermissions, Outlook, ResolvedIssueUrl, SessionId, SessionIssueLink,
+    SessionIssueLinks, SessionReference, SessionTimestamp, Workspace,
+};
+
+use super::*;
+use crate::forge_guidance::SHOWING_CACHED_DATA;
+
+const NOW: u64 = 1_000_000_000;
+
+fn studio() -> Outlook {
+    Outlook::Remote("studio".to_owned())
+}
+
+fn scope(scope: &str) -> IssueScopeRef {
+    IssueScopeRef {
+        tracker: IssueTrackerKind::GitHub,
+        host: "github.com".to_owned(),
+        site: String::new(),
+        scope: scope.to_owned(),
+        connection_id: None,
+    }
+}
+
+fn workspace(name: &str) -> Workspace {
+    Workspace::directory(PathBuf::from("work").join(name))
+}
+
+fn user(login: &str) -> IssueUser {
+    IssueUser {
+        id: format!("id-{login}"),
+        login: login.to_owned(),
+        name: None,
+        avatar_url: None,
+    }
+}
+
+fn label(name: &str) -> IssueLabel {
+    IssueLabel {
+        name: name.to_owned(),
+        color: None,
+        description: None,
+    }
+}
+
+/// Issue `key` of `repository`, last changed `updated` after the beginning.
+fn summary(repository: &str, key: &str, updated: u64) -> IssueSummary {
+    IssueSummary {
+        issue: scope(repository).issue(key),
+        display_key: format!("#{key}"),
+        title: format!("Issue {key}"),
+        state: open(),
+        url: format!("https://github.com/{repository}/issues/{key}"),
+        author: Some(user("ada")),
+        labels: Vec::new(),
+        assignees: Vec::new(),
+        comment_count: 0,
+        created_at: SessionTimestamp(1_000 - updated.min(1_000)),
+        updated_at: SessionTimestamp(updated),
+        writable: true,
+    }
+}
+
+fn open() -> IssueState {
+    IssueState {
+        category: IssueStateCategory::Open,
+        name: "Open".to_owned(),
+        close_reason: None,
+    }
+}
+
+fn closed() -> IssueState {
+    IssueState {
+        category: IssueStateCategory::Closed,
+        name: "Closed".to_owned(),
+        close_reason: Some("completed".to_owned()),
+    }
+}
+
+fn comment(id: &str, at: u64) -> IssueComment {
+    IssueComment {
+        id: id.to_owned(),
+        author: Some(user("lin")),
+        body: format!("Comment {id}"),
+        created_at: SessionTimestamp(at),
+        updated_at: None,
+        url: None,
+        internal: false,
+        reactions: Vec::new(),
+    }
+}
+
+fn detail(summary: IssueSummary) -> IssueDetail {
+    let state = |name: &str, category, current| IssueStateOption {
+        name: name.to_owned(),
+        category,
+        close_reason: None,
+        current,
+    };
+    let is_open = summary.state.category == IssueStateCategory::Open;
+    IssueDetail {
+        body: "What is wrong".to_owned(),
+        states: vec![
+            state("Open", IssueStateCategory::Open, is_open),
+            state("Completed", IssueStateCategory::Closed, !is_open),
+        ],
+        capabilities: IssueCapabilities {
+            labels: true,
+            assignees: true,
+            reactions: true,
+            comments: true,
+            templates: true,
+            rich_text_edit: true,
+            assignee_search: false,
+        },
+        viewer_permissions: IssueViewerPermissions {
+            can_edit: summary.writable,
+            can_comment: summary.writable,
+            can_set_state: summary.writable,
+            can_label: summary.writable,
+            can_assign: summary.writable,
+            can_react: summary.writable,
+        },
+        comment_audiences: Vec::new(),
+        linked_pull_requests: Vec::new(),
+        reactions: Vec::new(),
+        comments: Vec::new(),
+        comments_cursor: None,
+        timeline: Vec::new(),
+        summary,
+    }
+}
+
+fn failure(kind: IssueErrorKind, message: &str) -> IssueFailure {
+    IssueFailure::new(Some(kind), message)
+}
+
+fn rate_limited(retry_at: u64) -> IssueErrorKind {
+    IssueErrorKind::RateLimited {
+        retry_at: Some(SessionTimestamp(retry_at)),
+        secondary: false,
+    }
+}
+
+/// Servers answering the browser, each by what the test has it hold.
+struct Desk {
+    issues: IssuesBrowser,
+    /// Asks not yet answered, in order.
+    asked: Vec<IssuesAsk>,
+}
+
+impl Desk {
+    /// A browser paired with `remotes` and come to, nothing yet answered.
+    fn arrive(remotes: &[&str]) -> Self {
+        let mut issues = IssuesBrowser::default();
+        issues.tick(SessionTimestamp(NOW));
+        issues.arrive(remotes.iter().map(|name| (*name).to_owned()));
+        let mut desk = Self {
+            issues,
+            asked: Vec::new(),
+        };
+        desk.gather();
+        desk
+    }
+
+    fn gather(&mut self) {
+        self.asked.extend(self.issues.take_asks());
+    }
+
+    /// Takes the first ask not yet answered that `is` picks out.
+    fn take(&mut self, is: impl Fn(&IssuesAsk) -> bool) -> Option<IssuesAsk> {
+        self.gather();
+        let at = self.asked.iter().position(is)?;
+        Some(self.asked.remove(at))
+    }
+
+    fn expect(&mut self, what: &str, is: impl Fn(&IssuesAsk) -> bool) -> IssuesAsk {
+        self.take(is)
+            .unwrap_or_else(|| panic!("{what} is asked for, of {:?}", self.asked))
+    }
+
+    fn answer(&mut self, ask: &IssuesAsk, response: IssuesResponse) {
+        self.settle(ask, Ok(response));
+    }
+
+    fn settle(&mut self, ask: &IssuesAsk, result: Result<IssuesResponse, IssueFailure>) {
+        self.issues.take_answer(IssuesAnswer { id: ask.id, result });
+        self.gather();
+    }
+
+    fn listing_ask(&mut self, origin: &Outlook) -> IssuesAsk {
+        self.expect("a listing", |ask| {
+            ask.origin == *origin && matches!(ask.request, IssuesRequest::List(_))
+        })
+    }
+
+    /// Answers `origin`'s listing with `entries`.
+    fn lists(&mut self, origin: &Outlook, entries: Vec<IssueSummary>) {
+        let ask = self.listing_ask(origin);
+        self.answer(
+            &ask,
+            IssuesResponse::List(IssueListing {
+                entries,
+                ..IssueListing::default()
+            }),
+        );
+    }
+
+    /// Answers `origin`'s Workspaces, each by its name and the repositories
+    /// it tracks issues in, the first its primary.
+    fn holds(&mut self, origin: &Outlook, workspaces: &[(&str, &[&str])]) {
+        let held = workspaces
+            .iter()
+            .map(|(name, _)| workspace(name))
+            .collect::<Vec<_>>();
+        let scopes = workspaces
+            .iter()
+            .zip(&held)
+            .flat_map(|((_, repositories), workspace)| {
+                repositories
+                    .iter()
+                    .enumerate()
+                    .map(|(place, repository)| IssueScopeEntry {
+                        scope: scope(repository),
+                        workspace_id: workspace.id.clone(),
+                        primary: place == 0,
+                        remote: None,
+                        issues_enabled: Some(!repository.starts_with("fork/")),
+                        writable: true,
+                    })
+            })
+            .collect();
+        let ask = self.expect("the workspaces", |ask| {
+            ask.origin == *origin && ask.request == IssuesRequest::Workspaces
+        });
+        self.answer(&ask, IssuesResponse::Workspaces(held));
+        let ask = self.expect("the scopes", |ask| {
+            ask.origin == *origin && ask.request == IssuesRequest::Scopes
+        });
+        self.answer(
+            &ask,
+            IssuesResponse::Scopes(IssueScopes {
+                scopes,
+                url_patterns: vec![IssueUrlPattern {
+                    tracker: IssueTrackerKind::GitHub,
+                    host: "github.com".to_owned(),
+                    pattern: "https://github.com/{scope}/issues/{key}".to_owned(),
+                }],
+            }),
+        );
+    }
+
+    fn detail_ask(&mut self, key: &str) -> IssuesAsk {
+        self.expect("the issue", |ask| {
+            matches!(&ask.request, IssuesRequest::Detail(request) if request.issue.key == key)
+        })
+    }
+
+    fn reads(&mut self, detail: IssueDetail) {
+        let ask = self.detail_ask(&detail.summary.issue.key.clone());
+        self.answer(&ask, IssuesResponse::Detail(Box::new(detail)));
+    }
+
+    fn keys(&self) -> Vec<String> {
+        self.issues
+            .rows()
+            .into_iter()
+            .map(|row| row.summary.display_key)
+            .collect()
+    }
+
+    fn detail(&self) -> &IssueDetail {
+        self.issues
+            .reading()
+            .and_then(|reading| reading.detail)
+            .expect("the issue is read whole")
+    }
+
+    fn notice(&self) -> &str {
+        self.issues
+            .notice()
+            .map_or("", |notice| notice.text.as_str())
+    }
+
+    /// The only ask changing anything, of those not yet answered.
+    fn change_ask(&mut self) -> IssuesAsk {
+        self.expect("a change", |ask| {
+            matches!(
+                ask.request,
+                IssuesRequest::Update(_)
+                    | IssuesRequest::SetState(_)
+                    | IssuesRequest::Comment(_)
+                    | IssuesRequest::React(_)
+            )
+        })
+    }
+}
+
+/// A browser on this machine alone, issue `12` of `acme/widgets` read whole.
+fn on_an_issue() -> Desk {
+    reading(detail(summary("acme/widgets", "12", 500)))
+}
+
+fn reading(whole: IssueDetail) -> Desk {
+    let mut desk = Desk::arrive(&[]);
+    desk.holds(&Outlook::Local, &[("widgets", &["acme/widgets"])]);
+    desk.lists(&Outlook::Local, vec![whole.summary.clone()]);
+    desk.reads(whole);
+    desk
+}
+
+#[test]
+fn everywhere_lists_every_servers_issues_each_once_the_latest_changed_first() {
+    let mut desk = Desk::arrive(&["studio", "attic"]);
+    assert_eq!(desk.issues.standing(), InboxStanding::Reading);
+    desk.lists(
+        &Outlook::Local,
+        vec![
+            IssueSummary {
+                writable: false,
+                ..summary("Acme/Widgets", "12", 300)
+            },
+            summary("acme/gears", "7", 100),
+        ],
+    );
+    // The same issue, however its Server spells it, and one of its own.
+    desk.lists(
+        &studio(),
+        vec![
+            summary("acme/widgets", "#12", 300),
+            summary("acme/bolts", "3", 200),
+        ],
+    );
+    let rows = desk.issues.rows();
+    assert_eq!(
+        rows.iter()
+            .map(|row| (row.at.issue.key.as_str(), row.at.origin.clone()))
+            .collect::<Vec<_>>(),
+        [
+            // The Server that may change it is the one it is reached through.
+            ("12", studio()),
+            ("3", studio()),
+            ("7", Outlook::Local),
+        ]
+    );
+    assert!(rows[0].selected, "the first stands selected");
+    assert!(
+        desk.issues.is_reading(),
+        "the attic is yet to answer, and what did shows meanwhile"
+    );
+}
+
+#[test]
+fn an_origin_shows_its_own_issues_without_asking_again_for_what_is_held() {
+    let mut desk = Desk::arrive(&["studio"]);
+    desk.lists(&Outlook::Local, vec![summary("acme/widgets", "1", 10)]);
+    desk.lists(&studio(), vec![summary("acme/gears", "2", 20)]);
+    desk.issues.cycle_origin();
+    assert_eq!(desk.issues.scope().label(), "This machine");
+    assert_eq!(desk.keys(), ["#1"]);
+    desk.issues.cycle_origin();
+    assert_eq!(desk.issues.scope().label(), "studio");
+    assert_eq!(desk.keys(), ["#2"]);
+    desk.issues.cycle_origin();
+    assert_eq!(desk.issues.scope().label(), "Everywhere");
+    assert!(
+        desk.take(|ask| matches!(ask.request, IssuesRequest::List(_)))
+            .is_none()
+    );
+}
+
+#[test]
+fn a_page_goes_on_from_each_parts_cursor_and_lists_nothing_twice() {
+    let mut desk = Desk::arrive(&["studio"]);
+    let ask = desk.listing_ask(&Outlook::Local);
+    desk.answer(
+        &ask,
+        IssuesResponse::List(IssueListing {
+            entries: vec![summary("acme/widgets", "2", 20)],
+            next_cursors: BTreeMap::from([("github.com#0".to_owned(), "abc".to_owned())]),
+            ..IssueListing::default()
+        }),
+    );
+    desk.lists(&studio(), vec![summary("acme/gears", "5", 50)]);
+    assert!(desk.issues.offers_more());
+    desk.issues.load_more();
+    desk.issues.load_more();
+    let more = desk.listing_ask(&Outlook::Local);
+    let IssuesRequest::List(request) = &more.request else {
+        unreachable!()
+    };
+    assert_eq!(
+        request.cursors,
+        BTreeMap::from([("github.com#0".to_owned(), "abc".to_owned())])
+    );
+    assert!(
+        desk.take(|ask| matches!(ask.request, IssuesRequest::List(_)))
+            .is_none(),
+        "one page is asked for at a time, and none of a Server with no more"
+    );
+    desk.settle(
+        &more,
+        Err(failure(IssueErrorKind::UpstreamUnavailable, "down")),
+    );
+    assert_eq!(desk.keys(), ["#5", "#2"], "what is listed stands");
+    assert_eq!(desk.issues.banners().len(), 1);
+    desk.issues.load_more();
+    let more = desk.listing_ask(&Outlook::Local);
+    desk.answer(
+        &more,
+        IssuesResponse::List(IssueListing {
+            entries: vec![
+                summary("acme/widgets", "2", 20),
+                summary("acme/widgets", "1", 10),
+            ],
+            ..IssueListing::default()
+        }),
+    );
+    assert_eq!(desk.keys(), ["#5", "#2", "#1"]);
+    assert!(!desk.issues.offers_more());
+    assert!(desk.issues.banners().is_empty());
+}
+
+#[test]
+fn a_remote_not_signed_in_says_so_above_what_the_rest_list() {
+    let mut desk = Desk::arrive(&["studio"]);
+    desk.lists(&Outlook::Local, vec![summary("acme/widgets", "1", 10)]);
+    let ask = desk.listing_ask(&studio());
+    let error = |scope: &str, kind| IssueListError {
+        tracker: IssueTrackerKind::GitHub,
+        host: "github.com".to_owned(),
+        scopes: vec![scope.to_owned()],
+        kind,
+        message: "refused".to_owned(),
+    };
+    desk.answer(
+        &ask,
+        IssuesResponse::List(IssueListing {
+            errors: vec![
+                error("acme/gears", IssueErrorKind::NotConfigured),
+                error("acme/bolts", IssueErrorKind::NotConfigured),
+                error("acme/secret", IssueErrorKind::NotFound),
+            ],
+            ..IssueListing::default()
+        }),
+    );
+    let banners = desk.issues.banners();
+    assert_eq!(
+        banners
+            .iter()
+            .map(|banner| banner.guidance.message.as_str())
+            .collect::<Vec<_>>(),
+        [
+            "GitHub isn't signed in on studio — sign in with gh or add a token in studio's \
+             settings",
+            "acme/secret: GitHub has nothing there, or doesn't show it to the account signed in \
+             on studio",
+        ],
+        "each reason is said once, and one repository's own names it"
+    );
+    assert_eq!(banners[0].guidance.action, None, "a remote is fixed there");
+    assert_eq!(desk.issues.standing(), InboxStanding::Rows);
+}
+
+#[test]
+fn nothing_signed_in_stands_in_the_lists_place_with_the_way_to_fix_it() {
+    let mut desk = Desk::arrive(&[]);
+    let ask = desk.listing_ask(&Outlook::Local);
+    desk.settle(&ask, Err(failure(IssueErrorKind::NotConfigured, "none")));
+    assert_eq!(desk.issues.standing(), InboxStanding::Blocked);
+    let guidance = &desk.issues.banners()[0].guidance;
+    assert_eq!(
+        guidance_words(guidance),
+        "GitHub isn't signed in on this machine · Open Integrations settings or run gh auth login"
+    );
+    assert_eq!(
+        desk.issues.act_on(guidance.action.unwrap()),
+        IssuesOutcome::OpenIntegrationsSettings
+    );
+}
+
+#[test]
+fn a_server_not_answering_is_named_in_its_own_words() {
+    let mut desk = Desk::arrive(&["studio"]);
+    desk.lists(&Outlook::Local, Vec::new());
+    let ask = desk.listing_ask(&studio());
+    desk.settle(&ask, Err(IssueFailure::new(None, "connection refused")));
+    assert_eq!(
+        desk.issues.banners()[0].guidance.message,
+        "studio couldn't answer: connection refused"
+    );
+}
+
+#[test]
+fn an_empty_inbox_says_whether_there_is_anything_to_list() {
+    let mut desk = Desk::arrive(&[]);
+    desk.holds(&Outlook::Local, &[("notes", &[])]);
+    desk.lists(&Outlook::Local, Vec::new());
+    assert_eq!(
+        desk.issues.standing(),
+        InboxStanding::Empty("None of your workspaces has a repository on GitHub")
+    );
+    let mut desk = Desk::arrive(&[]);
+    desk.holds(&Outlook::Local, &[("widgets", &["acme/widgets"])]);
+    desk.lists(&Outlook::Local, Vec::new());
+    assert_eq!(
+        desk.issues.standing(),
+        InboxStanding::Empty("No issues match")
+    );
+}
+
+#[test]
+fn a_rate_limit_counts_down_over_what_was_last_read_and_reads_again_once_over() {
+    let mut desk = on_an_issue();
+    desk.issues.refresh();
+    let ask = desk.listing_ask(&Outlook::Local);
+    assert_eq!(desk.keys(), ["#12"], "what is held shows while it is read");
+    desk.answer(
+        &ask,
+        IssuesResponse::List(IssueListing {
+            entries: vec![summary("acme/widgets", "12", 500)],
+            errors: vec![IssueListError {
+                tracker: IssueTrackerKind::GitHub,
+                host: "github.com".to_owned(),
+                scopes: vec!["acme/widgets".to_owned()],
+                kind: rate_limited(NOW + 240_000),
+                message: "spent".to_owned(),
+            }],
+            ..IssueListing::default()
+        }),
+    );
+    let banner = &desk.issues.banners()[0].guidance;
+    assert_eq!(banner.message, "GitHub rate limit reached — resuming in 4m");
+    assert_eq!(banner.cached_cue, Some(SHOWING_CACHED_DATA));
+    assert_eq!(
+        desk.issues.countdown_changes_at(),
+        Some(SessionTimestamp(NOW + 60_000)),
+        "woken only as the minutes shown change"
+    );
+    desk.issues.tick(SessionTimestamp(NOW + 239_500));
+    assert_eq!(
+        desk.issues.banners()[0].guidance.message,
+        "GitHub rate limit reached — resuming in 1s"
+    );
+    assert!(
+        desk.take(|ask| matches!(ask.request, IssuesRequest::List(_)))
+            .is_none()
+    );
+    desk.issues.tick(SessionTimestamp(NOW + 240_000));
+    let ask = desk.listing_ask(&Outlook::Local);
+    // A limit answered as already over is not asked after in a loop.
+    desk.settle(&ask, Err(failure(rate_limited(NOW + 240_000), "spent")));
+    desk.issues.tick(SessionTimestamp(NOW + 240_001));
+    assert!(
+        desk.take(|ask| matches!(ask.request, IssuesRequest::List(_)))
+            .is_none()
+    );
+    assert_eq!(desk.issues.countdown_changes_at(), None);
+}
+
+#[test]
+fn a_filter_drops_what_another_found_and_ignores_its_late_answer() {
+    let mut desk = Desk::arrive(&[]);
+    let late = desk.listing_ask(&Outlook::Local);
+    desk.issues
+        .apply_view(&ViewId::Preset(Preset::AssignedToMe));
+    let ask = desk.listing_ask(&Outlook::Local);
+    let IssuesRequest::List(request) = &ask.request else {
+        unreachable!()
+    };
+    assert_eq!(request.filter.assignee.as_deref(), Some("@me"));
+    desk.answer(
+        &late,
+        IssuesResponse::List(IssueListing {
+            entries: vec![summary("acme/widgets", "1", 10)],
+            ..IssueListing::default()
+        }),
+    );
+    assert!(desk.keys().is_empty());
+    assert!(
+        desk.issues.is_reading(),
+        "the late answer settles nothing of the listing now asked for"
+    );
+    desk.answer(
+        &ask,
+        IssuesResponse::List(IssueListing {
+            entries: vec![summary("acme/widgets", "2", 10)],
+            ..IssueListing::default()
+        }),
+    );
+    assert_eq!(desk.keys(), ["#2"]);
+}
+
+#[test]
+fn what_is_typed_narrows_at_once_and_enter_searches_for_it() {
+    let mut desk = Desk::arrive(&[]);
+    let mut menu = summary("acme/widgets", "1", 10);
+    menu.title = "The menu wobbles".to_owned();
+    let mut gear = summary("acme/widgets", "2", 20);
+    gear.labels = vec![label("gears")];
+    desk.lists(&Outlook::Local, vec![menu, gear]);
+    desk.issues.begin_search();
+    desk.issues.set_text("WOBB".to_owned());
+    assert_eq!(desk.keys(), ["#1"]);
+    desk.issues.set_text("gears".to_owned());
+    assert_eq!(desk.keys(), ["#2"], "a label is searched too");
+    assert!(
+        desk.take(|ask| matches!(ask.request, IssuesRequest::List(_)))
+            .is_none(),
+        "no key pressed spends a search"
+    );
+    desk.issues.confirm_search();
+    let ask = desk.listing_ask(&Outlook::Local);
+    let IssuesRequest::List(request) = &ask.request else {
+        unreachable!()
+    };
+    assert_eq!(request.filter.text, "gears");
+    assert!(desk.issues.clear_search());
+    assert_eq!(desk.issues.search(), "");
+    assert!(!desk.issues.clear_search(), "nothing is left to clear");
+}
+
+#[test]
+fn an_address_searched_for_opens_its_issue_read_only_where_no_workspace_holds_it() {
+    let mut desk = Desk::arrive(&["studio"]);
+    desk.holds(&Outlook::Local, &[]);
+    desk.lists(&Outlook::Local, vec![summary("acme/widgets", "1", 10)]);
+    desk.issues.begin_search();
+    let url = "https://github.com/other/project/issues/9";
+    desk.issues.set_text(url.to_owned());
+    desk.issues.confirm_search();
+    let ask = desk.expect("the address", |ask| {
+        ask.request == IssuesRequest::ResolveUrl(url.to_owned())
+    });
+    assert_eq!(ask.origin, Outlook::Local);
+    let outside = scope("other/project").issue("9");
+    desk.answer(
+        &ask,
+        IssuesResponse::ResolvedUrl(ResolvedIssueUrl {
+            issue: outside,
+            display_key: "#9".to_owned(),
+            writable: false,
+            workspace_ids: Vec::new(),
+        }),
+    );
+    assert_eq!(desk.issues.focus(), IssuesFocus::Reader);
+    desk.reads(detail(IssueSummary {
+        writable: false,
+        ..summary("other/project", "9", 5)
+    }));
+    let reading = desk.issues.reading().unwrap();
+    assert_eq!(reading.badge, Some("Read-only · outside local workspaces"));
+    // Every change is withheld, with why, and opens nothing.
+    for change in [
+        IssueChange::Edit,
+        IssueChange::State,
+        IssueChange::Labels,
+        IssueChange::Assignees,
+        IssueChange::Comment,
+        IssueChange::Reaction(None),
+    ] {
+        assert_eq!(
+            desk.issues.withheld(&change).as_deref(),
+            Some(
+                "This issue is outside your local workspaces, so it can be read here but not \
+                 changed"
+            ),
+            "{change:?}"
+        );
+    }
+    desk.issues.open_edit_sheet();
+    desk.issues.open_comment_sheet();
+    desk.issues.open_state_sheet();
+    assert_eq!(desk.issues.sheet(), None);
+    assert!(desk.notice().contains("outside your local workspaces"));
+    assert_eq!(
+        desk.issues.inspector_items(),
+        [
+            InspectorItem::Start,
+            InspectorItem::Link,
+            InspectorItem::Open
+        ]
+    );
+}
+
+#[test]
+fn the_presets_are_no_servers_and_the_saved_views_this_machines() {
+    let mut desk = Desk::arrive(&["studio"]);
+    let view = |id: &str, name: &str| IssueSavedView {
+        id: id.to_owned(),
+        name: name.to_owned(),
+        filter: IssueFilter {
+            state: IssueListState::Closed,
+            labels: vec!["bug".to_owned()],
+            ..IssueFilter::default()
+        },
+        hide_workspaces: vec![
+            HiddenWorkspace {
+                origin: Some("studio".to_owned()),
+                workspace_id: workspace("gears").id,
+            },
+            HiddenWorkspace {
+                origin: None,
+                workspace_id: workspace("notes").id,
+            },
+        ],
+        created_at: SessionTimestamp(1),
+        updated_at: SessionTimestamp(1),
+    };
+    let ask = desk.expect("the saved views", |ask| {
+        ask.request == IssuesRequest::SavedViews
+    });
+    assert_eq!(ask.origin, Outlook::Local);
+    desk.answer(
+        &ask,
+        IssuesResponse::SavedViews(IssueSavedViews {
+            views: vec![view("v1", "Old bugs")],
+        }),
+    );
+    assert_eq!(
+        desk.issues
+            .views()
+            .into_iter()
+            .map(|view| view.name)
+            .collect::<Vec<_>>(),
+        ["All open", "Assigned to me", "Created by me", "Old bugs"]
+    );
+    desk.asked.clear();
+    desk.issues.previous_view();
+    assert_eq!(desk.issues.view_label(), ("Old bugs".to_owned(), false));
+    // Each Server leaves out its own hidden Workspaces, and no other's.
+    for (origin, hidden) in [(Outlook::Local, "notes"), (studio(), "gears")] {
+        let ask = desk.listing_ask(&origin);
+        let IssuesRequest::List(request) = ask.request else {
+            unreachable!()
+        };
+        assert_eq!(request.hide_workspaces, [workspace(hidden).id]);
+        assert_eq!(request.filter.state, IssueListState::Closed);
+    }
+    assert_eq!(desk.issues.filter().active(), 3);
+
+    // Kept under another name, with everything it shows.
+    desk.issues.open_views_sheet();
+    desk.issues.name_new_view();
+    desk.issues.set_text("  Closed\tbugs ".to_owned());
+    desk.issues.sheet_activate();
+    let add = desk.expect("the new view", |ask| {
+        matches!(ask.request, IssuesRequest::AddView(_))
+    });
+    let IssuesRequest::AddView(input) = &add.request else {
+        unreachable!()
+    };
+    assert_eq!(input.name, "Closed bugs");
+    assert_eq!(input.hide_workspaces.len(), 2);
+    // Another change is refused, and says so, while it is kept.
+    desk.issues.sheet_back();
+    desk.issues.sheet_move(3);
+    desk.issues.remove_view();
+    desk.issues.remove_view();
+    let Some(IssuesSheet::Views(sheet)) = desk.issues.sheet() else {
+        unreachable!()
+    };
+    assert_eq!(
+        sheet.failure.as_deref(),
+        Some("Another change to your saved views isn't finished yet — try again once it is")
+    );
+    desk.answer(
+        &add,
+        IssuesResponse::SavedView(Box::new(view("v2", "Closed bugs"))),
+    );
+    assert_eq!(desk.issues.view_label().0, "Closed bugs");
+
+    // Renamed as the Server holds it, whatever filters are shown now.
+    desk.issues.rename_view();
+    desk.issues.set_text("Ancient bugs".to_owned());
+    desk.issues.sheet_activate();
+    let rename = desk.expect("the rename", |ask| {
+        matches!(ask.request, IssuesRequest::ReplaceView { .. })
+    });
+    let IssuesRequest::ReplaceView { view_id, input } = &rename.request else {
+        unreachable!()
+    };
+    assert_eq!(
+        (view_id.as_str(), input.name.as_str()),
+        ("v1", "Ancient bugs")
+    );
+    assert_eq!(input.filter.labels, ["bug"]);
+    desk.settle(
+        &rename,
+        Err(failure(
+            IssueErrorKind::InvalidInput,
+            "a view has that name",
+        )),
+    );
+    let Some(IssuesSheet::Views(sheet)) = desk.issues.sheet() else {
+        unreachable!()
+    };
+    assert_eq!(
+        sheet.failure.as_deref(),
+        Some("Couldn't rename the view: a view has that name")
+    );
+    assert_eq!(
+        sheet.naming.as_ref().map(|naming| naming.name.as_str()),
+        Some("Ancient bugs"),
+        "what was typed is kept to be put right"
+    );
+
+    // Removed only once asked twice, and never a preset.
+    desk.issues.sheet_back();
+    desk.issues.remove_view();
+    let confirming = desk.issues.view_rows()[3].confirming.clone();
+    assert_eq!(
+        confirming.as_deref(),
+        Some("Remove Old bugs? Press d again to confirm")
+    );
+    desk.issues.remove_view();
+    let remove = desk.expect("the removal", |ask| {
+        ask.request
+            == IssuesRequest::RemoveView {
+                view_id: "v1".to_owned(),
+            }
+    });
+    desk.answer(&remove, IssuesResponse::ViewRemoved);
+    assert_eq!(desk.issues.views().len(), 4);
+    desk.issues.sheet_move(-9);
+    desk.issues.remove_view();
+    let Some(IssuesSheet::Views(sheet)) = desk.issues.sheet() else {
+        unreachable!()
+    };
+    assert_eq!(
+        sheet.failure.as_deref(),
+        Some("Only a saved view can be removed")
+    );
+}
+
+#[test]
+fn a_listing_of_views_begun_before_one_was_kept_is_read_again() {
+    let mut desk = Desk::arrive(&[]);
+    let early = desk.expect("the saved views", |ask| {
+        ask.request == IssuesRequest::SavedViews
+    });
+    desk.issues.open_views_sheet();
+    desk.issues.name_new_view();
+    desk.issues.set_text("Mine".to_owned());
+    desk.issues.sheet_activate();
+    let add = desk.expect("the new view", |ask| {
+        matches!(ask.request, IssuesRequest::AddView(_))
+    });
+    desk.answer(
+        &add,
+        IssuesResponse::SavedView(Box::new(IssueSavedView {
+            id: "v1".to_owned(),
+            name: "Mine".to_owned(),
+            filter: IssueFilter::default(),
+            hide_workspaces: Vec::new(),
+            created_at: SessionTimestamp(1),
+            updated_at: SessionTimestamp(1),
+        })),
+    );
+    desk.answer(
+        &early,
+        IssuesResponse::SavedViews(IssueSavedViews::default()),
+    );
+    assert_eq!(desk.issues.views().len(), 4, "the new view stands");
+    assert!(
+        desk.take(|ask| ask.request == IssuesRequest::SavedViews)
+            .is_some()
+    );
+}
+
+#[test]
+fn the_filters_are_shown_as_their_sheet_is_left() {
+    let mut desk = Desk::arrive(&["studio"]);
+    desk.holds(
+        &Outlook::Local,
+        &[
+            ("widgets", &["acme/widgets", "ada/widgets"]),
+            ("gears", &["acme/gears"]),
+        ],
+    );
+    let mut listed = summary("acme/widgets", "1", 10);
+    listed.labels = vec![label("ui"), label("bug")];
+    listed.assignees = vec![user("lin")];
+    desk.lists(&Outlook::Local, vec![listed]);
+    desk.asked.clear();
+    desk.issues.open_filters_sheet();
+    assert_eq!(
+        desk.issues
+            .filter_rows()
+            .into_iter()
+            .map(|row| format!("{}: {}", row.label, row.value))
+            .collect::<Vec<_>>(),
+        [
+            "State: Open",
+            "Involvement: Everyone",
+            "Machine: Everywhere",
+            "Label: Any",
+            "Assignee: Any",
+            "Sort: Recently updated",
+            "widgets: Shown",
+            "gears: Shown",
+        ],
+        "a workspace with two repositories is one to hide"
+    );
+    desk.issues.sheet_toggle();
+    desk.issues.sheet_move(1);
+    for _ in 0..3 {
+        desk.issues.sheet_toggle();
+    }
+    desk.issues.sheet_move(2);
+    desk.issues.sheet_toggle();
+    desk.issues.sheet_move(1);
+    desk.issues.sheet_activate();
+    desk.issues.set_text("@Grace".to_owned());
+    desk.issues.sheet_activate();
+    desk.issues.sheet_move(1);
+    desk.issues.sheet_toggle();
+    desk.issues.sheet_move(2);
+    desk.issues.sheet_toggle();
+    assert_eq!(
+        desk.issues
+            .filter_rows()
+            .into_iter()
+            .map(|row| row.value)
+            .collect::<Vec<_>>(),
+        [
+            "Closed",
+            "Mentioning me",
+            "Everywhere",
+            "bug",
+            "Grace",
+            "Newest",
+            "Shown",
+            "Hidden"
+        ]
+    );
+    assert!(
+        desk.take(|ask| matches!(ask.request, IssuesRequest::List(_)))
+            .is_none(),
+        "nothing is searched for while the filters are still being chosen"
+    );
+    desk.issues.sheet_back();
+    let ask = desk.listing_ask(&Outlook::Local);
+    let IssuesRequest::List(request) = ask.request else {
+        unreachable!()
+    };
+    assert_eq!(
+        request.filter,
+        IssueFilter {
+            state: IssueListState::Closed,
+            labels: vec!["bug".to_owned()],
+            assignee: Some("Grace".to_owned()),
+            mentions: Some("@me".to_owned()),
+            sort: IssueListSort::Created,
+            ..IssueFilter::default()
+        }
+    );
+    assert_eq!(request.hide_workspaces, [workspace("gears").id]);
+    assert_eq!(desk.issues.filter().active(), 6);
+    assert_eq!(desk.issues.view_label(), ("All open".to_owned(), true));
+    desk.issues.open_filters_sheet();
+    desk.issues.clear_filters();
+    desk.issues.sheet_back();
+    assert_eq!(desk.issues.filter().active(), 0);
+}
+
+#[test]
+fn passing_over_issues_reads_a_few_and_the_one_stopped_on() {
+    let mut desk = Desk::arrive(&[]);
+    desk.lists(
+        &Outlook::Local,
+        (1..=9)
+            .rev()
+            .map(|key| summary("acme/widgets", &key.to_string(), key))
+            .collect(),
+    );
+    for _ in 0..8 {
+        desk.issues.select_next();
+    }
+    desk.gather();
+    let asked = desk
+        .asked
+        .iter()
+        .filter_map(|ask| match &ask.request {
+            IssuesRequest::Detail(request) => Some(request.issue.key.clone()),
+            _ => None,
+        })
+        .collect::<Vec<_>>();
+    assert_eq!(asked, ["9", "8", "7"]);
+    desk.reads(detail(summary("acme/widgets", "9", 9)));
+    desk.detail_ask("1");
+    assert_eq!(
+        desk.issues.reading().unwrap().standing,
+        IssueStanding::Reading
+    );
+}
+
+#[test]
+fn a_read_begun_before_a_change_never_undoes_it() {
+    let mut desk = on_an_issue();
+    desk.issues.refresh();
+    let early_detail = desk.detail_ask("12");
+    let early_listing = desk.listing_ask(&Outlook::Local);
+    desk.issues.open_state_sheet();
+    desk.issues.sheet_move(1);
+    desk.issues.sheet_activate();
+    let change = desk.change_ask();
+    assert!(
+        matches!(&change.request, IssuesRequest::SetState(request) if request.state == "Completed")
+    );
+    let mut after = summary("acme/widgets", "12", 600);
+    after.state = closed();
+    desk.answer(&change, IssuesResponse::Detail(Box::new(detail(after))));
+    assert_eq!(desk.issues.sheet(), None);
+    assert_eq!(desk.notice(), "Changed the state");
+    // Both were read before the issue was closed.
+    desk.answer(
+        &early_detail,
+        IssuesResponse::Detail(Box::new(detail(summary("acme/widgets", "12", 500)))),
+    );
+    assert_eq!(desk.detail().summary.state, closed());
+    desk.answer(
+        &early_listing,
+        IssuesResponse::List(IssueListing {
+            entries: vec![
+                summary("acme/widgets", "12", 500),
+                summary("acme/widgets", "11", 400),
+            ],
+            ..IssueListing::default()
+        }),
+    );
+    assert_eq!(desk.keys(), ["#11"], "it is no longer among those open");
+    assert_eq!(
+        desk.issues.selected().unwrap().issue.key,
+        "12",
+        "its reader is left on it"
+    );
+    let again = desk.detail_ask("12");
+    // Nor does an index yet to catch up put it back.
+    desk.issues.refresh();
+    let later = desk.listing_ask(&Outlook::Local);
+    desk.answer(
+        &later,
+        IssuesResponse::List(IssueListing {
+            entries: vec![summary("acme/widgets", "12", 500)],
+            ..IssueListing::default()
+        }),
+    );
+    assert!(desk.keys().is_empty());
+    assert!(again.id > change.id);
+}
+
+#[test]
+fn one_change_to_an_issue_is_made_at_a_time_and_another_says_to_wait() {
+    let mut desk = on_an_issue();
+    desk.issues.open_comment_sheet();
+    desk.issues.set_text("First".to_owned());
+    desk.issues.sheet_submit();
+    let comment_ask = desk.change_ask();
+    // Left to go on by itself, another is asked for meanwhile.
+    desk.issues.sheet_back();
+    desk.issues.open_edit_sheet();
+    desk.issues.set_text("Better title".to_owned());
+    desk.issues.sheet_submit();
+    let Some(IssuesSheet::Edit(sheet)) = desk.issues.sheet() else {
+        panic!("the edit stays")
+    };
+    assert_eq!(
+        sheet.failure.as_deref(),
+        Some("Another change to #12 isn't finished yet — try again once it is")
+    );
+    assert_eq!(sheet.title, "Better title");
+    // The comment's answer is the comment's, and leaves the edit standing.
+    desk.answer(
+        &comment_ask,
+        IssuesResponse::Comment(Box::new(comment("c1", 700))),
+    );
+    assert!(matches!(desk.issues.sheet(), Some(IssuesSheet::Edit(_))));
+    assert_eq!(desk.detail().comments.len(), 1);
+    assert_eq!(desk.detail().summary.comment_count, 1);
+    desk.issues.sheet_submit();
+    let edit = desk.change_ask();
+    let IssuesRequest::Update(request) = &edit.request else {
+        unreachable!()
+    };
+    assert_eq!(request.title.as_deref(), Some("Better title"));
+    assert_eq!(request.body, None, "only what was edited is sent");
+}
+
+#[test]
+fn a_change_refused_says_why_where_it_was_asked_and_reads_the_issue_again() {
+    let mut desk = on_an_issue();
+    desk.issues.open_edit_sheet();
+    desk.issues.set_text("New".to_owned());
+    desk.issues.sheet_submit();
+    let edit = desk.change_ask();
+    desk.settle(
+        &edit,
+        Err(failure(
+            IssueErrorKind::InvalidInput,
+            "the title is too long",
+        )),
+    );
+    let Some(IssuesSheet::Edit(sheet)) = desk.issues.sheet() else {
+        panic!("the edit stays")
+    };
+    assert_eq!(
+        sheet.failure.as_deref(),
+        Some("Couldn't save the edit: The title is too long"),
+        "in the server's own words"
+    );
+    assert!(!sheet.is_saving());
+    desk.detail_ask("12");
+
+    // A tracker dropping part of a change, or the scope no longer being a
+    // Workspace's, is worded by the shared guidance.
+    desk.issues.sheet_submit();
+    let edit = desk.change_ask();
+    desk.settle(
+        &edit,
+        Err(failure(IssueErrorKind::SilentWriteRejected, "dropped")),
+    );
+    let Some(IssuesSheet::Edit(sheet)) = desk.issues.sheet() else {
+        panic!("the edit stays")
+    };
+    assert!(
+        sheet
+            .failure
+            .as_deref()
+            .unwrap()
+            .contains("GitHub didn't make the change")
+    );
+    desk.issues.sheet_submit();
+    let edit = desk.change_ask();
+    desk.settle(&edit, Err(failure(IssueErrorKind::ReadOnly, "outside")));
+    assert_eq!(
+        desk.issues.reading().unwrap().badge,
+        Some("Read-only · outside local workspaces")
+    );
+}
+
+#[test]
+fn a_state_naming_more_than_one_transition_offers_those_it_could_be() {
+    let mut desk = on_an_issue();
+    desk.issues.open_state_sheet();
+    desk.issues.sheet_move(1);
+    desk.issues.sheet_activate();
+    let ask = desk.change_ask();
+    desk.settle(
+        &ask,
+        Err(failure(
+            IssueErrorKind::AmbiguousTransition {
+                candidates: vec!["Completed".to_owned(), "Won't do".to_owned()],
+            },
+            "more than one",
+        )),
+    );
+    let Some(IssuesSheet::State(sheet)) = desk.issues.sheet() else {
+        panic!("the states stay")
+    };
+    assert_eq!(
+        sheet
+            .states
+            .iter()
+            .map(|state| state.name.as_str())
+            .collect::<Vec<_>>(),
+        ["Completed", "Won't do"]
+    );
+    assert!(
+        sheet
+            .failure
+            .as_deref()
+            .unwrap()
+            .ends_with("More than one status matches — choose which one to move it to")
+    );
+}
+
+#[test]
+fn what_another_changed_while_editing_is_replaced_only_once_told_of() {
+    let mut desk = on_an_issue();
+    desk.issues.open_edit_sheet();
+    desk.issues.sheet_next(true);
+    desk.issues.set_text("My words".to_owned());
+    desk.issues.refresh();
+    let mut theirs = detail(summary("acme/widgets", "12", 900));
+    theirs.summary.title = "Their title".to_owned();
+    theirs.body = "Their words".to_owned();
+    desk.reads(theirs);
+    desk.issues.sheet_submit();
+    let Some(IssuesSheet::Edit(sheet)) = desk.issues.sheet() else {
+        panic!("the edit stays")
+    };
+    assert!(
+        sheet
+            .failure
+            .as_deref()
+            .unwrap()
+            .starts_with("This issue changed while you were editing it")
+    );
+    assert_eq!(sheet.title, "Their title", "what was not edited is theirs");
+    desk.issues.sheet_submit();
+    let ask = desk.change_ask();
+    let IssuesRequest::Update(request) = &ask.request else {
+        unreachable!()
+    };
+    assert_eq!(request.title, None);
+    assert_eq!(request.body.as_deref(), Some("My words"));
+}
+
+#[test]
+fn words_typed_are_let_go_of_only_once_asked_twice() {
+    let mut desk = on_an_issue();
+    desk.issues.open_comment_sheet();
+    desk.issues.sheet_back();
+    assert_eq!(
+        desk.issues.sheet(),
+        None,
+        "nothing typed is nothing to lose"
+    );
+    desk.issues.open_comment_sheet();
+    desk.issues.set_text("Long thoughts".to_owned());
+    desk.issues.sheet_back();
+    let Some(IssuesSheet::Comment(sheet)) = desk.issues.sheet() else {
+        panic!("the comment stays")
+    };
+    assert_eq!(
+        sheet.failure.as_deref(),
+        Some("What you typed isn't saved. Press Esc again to discard it")
+    );
+    desk.issues.sheet_back();
+    assert_eq!(desk.issues.sheet(), None);
+}
+
+#[test]
+fn labels_chosen_are_changed_over_what_the_issue_holds_by_then() {
+    let mut whole = detail(summary("acme/widgets", "12", 500));
+    whole.summary.labels = vec![label("bug"), label("ui")];
+    let mut desk = reading(whole);
+    desk.issues.open_labels_sheet();
+    let ask = desk.expect("the labels", |ask| {
+        matches!(ask.request, IssuesRequest::Candidates(_))
+    });
+    desk.answer(
+        &ask,
+        IssuesResponse::Candidates(IssueCandidates {
+            assignees: Vec::new(),
+            labels: vec![label("bug"), label("docs"), label("ui")],
+            assignee_search: false,
+        }),
+    );
+    let rows = |desk: &Desk| {
+        desk.issues
+            .choices()
+            .unwrap()
+            .rows()
+            .into_iter()
+            .map(|row| (row.name, row.chosen))
+            .collect::<Vec<_>>()
+    };
+    assert_eq!(
+        rows(&desk),
+        [
+            ("bug".to_owned(), true),
+            ("ui".to_owned(), true),
+            ("docs".to_owned(), false)
+        ]
+    );
+    desk.issues.sheet_toggle();
+    desk.issues.set_text("doc".to_owned());
+    desk.issues.sheet_toggle();
+    // Someone adds a label meanwhile.
+    desk.issues.refresh();
+    let mut theirs = detail(summary("acme/widgets", "12", 900));
+    theirs.summary.labels = vec![label("bug"), label("ui"), label("urgent")];
+    desk.reads(theirs);
+    desk.issues.sheet_activate();
+    let change = desk.change_ask();
+    let IssuesRequest::Update(request) = &change.request else {
+        unreachable!()
+    };
+    assert_eq!(
+        request.labels.as_deref().unwrap(),
+        ["ui", "urgent", "docs"],
+        "theirs stands beside what was chosen here"
+    );
+}
+
+#[test]
+fn people_a_tracker_searches_are_searched_for_one_query_at_a_time() {
+    let mut desk = on_an_issue();
+    desk.issues.open_assignees_sheet();
+    let candidates = |ask: &IssuesAsk| matches!(ask.request, IssuesRequest::Candidates(_));
+    let answer = |login: &str| {
+        IssuesResponse::Candidates(IssueCandidates {
+            assignees: vec![user(login)],
+            labels: Vec::new(),
+            assignee_search: true,
+        })
+    };
+    let first = desk.expect("the people", candidates);
+    desk.answer(&first, answer("ada"));
+    desk.issues.set_text("g".to_owned());
+    let second = desk.expect("those matching", candidates);
+    desk.issues.set_text("gra".to_owned());
+    assert!(desk.take(candidates).is_none());
+    desk.answer(&second, answer("gus"));
+    let third = desk.expect("those matching what is now typed", candidates);
+    let IssuesRequest::Candidates(request) = &third.request else {
+        unreachable!()
+    };
+    assert_eq!(request.query.as_deref(), Some("gra"));
+    desk.answer(&third, answer("grace"));
+    desk.issues.sheet_toggle();
+    desk.issues.sheet_activate();
+    let IssuesRequest::Update(request) = desk.change_ask().request else {
+        unreachable!()
+    };
+    assert_eq!(request.assignees.as_deref().unwrap(), ["grace"]);
+}
+
+#[test]
+fn a_reaction_is_given_to_a_comment_and_taken_back() {
+    let mut whole = detail(summary("acme/widgets", "12", 500));
+    whole.comments = vec![comment("c1", 100), comment("c2", 200)];
+    let mut desk = reading(whole);
+    desk.issues.open_reactions_sheet();
+    assert_eq!(desk.issues.reacting_to().as_deref(), Some("This issue"));
+    desk.issues.sheet_next(true);
+    assert_eq!(
+        desk.issues.reacting_to().as_deref(),
+        Some("lin: Comment c2"),
+        "the latest comment comes first"
+    );
+    desk.issues.sheet_move(6);
+    desk.issues.sheet_activate();
+    let ask = desk.change_ask();
+    let IssuesRequest::React(request) = &ask.request else {
+        unreachable!()
+    };
+    assert_eq!(
+        (request.comment_id.as_deref(), request.reaction, request.add),
+        (Some("c2"), IssueReactionKind::Rocket, true)
+    );
+    let given = vec![IssueReactionGroup {
+        kind: IssueReactionKind::Rocket,
+        count: 3,
+        viewer_reacted: true,
+    }];
+    desk.answer(
+        &ask,
+        IssuesResponse::Reactions(IssueReactions {
+            reactions: given.clone(),
+        }),
+    );
+    assert_eq!(desk.detail().comments[1].reactions, given);
+    assert!(desk.detail().reactions.is_empty());
+    desk.issues.open_reactions_sheet();
+    desk.issues.sheet_next(true);
+    desk.issues.sheet_move(6);
+    desk.issues.sheet_activate();
+    let IssuesRequest::React(request) = desk.change_ask().request else {
+        unreachable!()
+    };
+    assert!(!request.add);
+}
+
+#[test]
+fn older_comments_stand_before_the_rest_and_outlive_a_refresh() {
+    let mut whole = detail(summary("acme/widgets", "12", 500));
+    whole.comments = vec![comment("c3", 300), comment("c4", 400)];
+    whole.comments_cursor = Some("before-3".to_owned());
+    whole.timeline = vec![IssueEvent {
+        kind: IssueEventKind::Labeled,
+        actor: Some(user("ada")),
+        at: SessionTimestamp(350),
+        label: Some("bug".to_owned()),
+        assignee: None,
+        previous_title: None,
+        title: None,
+        state: None,
+        source_url: None,
+        source_title: None,
+    }];
+    let mut desk = reading(whole.clone());
+    desk.issues.load_older_comments();
+    desk.issues.load_older_comments();
+    let ask = desk.expect("the older comments", |ask| {
+        matches!(ask.request, IssuesRequest::OlderComments(_))
+    });
+    assert!(desk.issues.reading().unwrap().reading_older);
+    assert!(
+        desk.take(|ask| matches!(ask.request, IssuesRequest::OlderComments(_)))
+            .is_none()
+    );
+    desk.answer(
+        &ask,
+        IssuesResponse::OlderComments(IssueCommentPage {
+            comments: vec![comment("c1", 100), comment("c2", 200)],
+            cursor: None,
+        }),
+    );
+    let thread = |desk: &Desk| {
+        desk.issues
+            .thread()
+            .into_iter()
+            .map(|item| match item {
+                ThreadItem::Comment(comment) => comment.id.clone(),
+                ThreadItem::Event(event) => event_words(event),
+            })
+            .collect::<Vec<_>>()
+    };
+    assert_eq!(
+        thread(&desk),
+        ["c1", "c2", "c3", "added the label bug", "c4"]
+    );
+    desk.issues.toggle_timeline();
+    assert_eq!(thread(&desk), ["c1", "c2", "c3", "c4"]);
+    desk.issues.refresh();
+    whole.comments.push(comment("c5", 500));
+    desk.reads(whole);
+    assert_eq!(thread(&desk), ["c1", "c2", "c3", "c4", "c5"]);
+    assert_eq!(desk.detail().comments_cursor, None);
+}
+
+#[test]
+fn what_happened_is_said_in_words_for_every_kind() {
+    let event = |kind| IssueEvent {
+        kind,
+        actor: None,
+        at: SessionTimestamp(1),
+        label: Some("good\u{1b}[31m first issue".to_owned()),
+        assignee: Some("grace".to_owned()),
+        previous_title: Some("Old".to_owned()),
+        title: Some("New".to_owned()),
+        state: Some(IssueState {
+            close_reason: Some("NOT_PLANNED".to_owned()),
+            name: "In review".to_owned(),
+            category: IssueStateCategory::Closed,
+        }),
+        source_url: None,
+        source_title: Some("Fix the menu".to_owned()),
+    };
+    for (kind, words) in [
+        (IssueEventKind::Closed, "closed this as not planned"),
+        (IssueEventKind::Reopened, "reopened this"),
+        (
+            IssueEventKind::Labeled,
+            "added the label good[31m first issue",
+        ),
+        (
+            IssueEventKind::Unlabeled,
+            "removed the label good[31m first issue",
+        ),
+        (IssueEventKind::Assigned, "assigned @grace"),
+        (IssueEventKind::Unassigned, "unassigned @grace"),
+        (IssueEventKind::Renamed, "renamed this from “Old” to “New”"),
+        (
+            IssueEventKind::Referenced,
+            "mentioned this in “Fix the menu”",
+        ),
+        (IssueEventKind::StateChanged, "moved this to In review"),
+        (IssueEventKind::Unknown, "changed this issue"),
+    ] {
+        assert_eq!(event_words(&event(kind)), words);
+    }
+}
+
+#[test]
+fn an_issue_says_nothing_that_acts_on_a_terminal() {
+    let mut whole = detail(summary("acme/widgets", "12", 500));
+    whole.summary.title = "Nice\u{1b}]0;owned\u{7}\ntitle".to_owned();
+    whole.summary.url = "javascript:alert(1)".to_owned();
+    whole.body = "One\u{1b}[2J\r\n\r\nTwo".to_owned();
+    whole.comments = vec![IssueComment {
+        body: "Hi\u{9b}31m".to_owned(),
+        url: Some("https://a.test/\u{1b}\\".to_owned()),
+        ..comment("c1", 1)
+    }];
+    let desk = reading(whole);
+    let held = desk.detail();
+    assert_eq!(held.summary.title, "Nice]0;owned title");
+    assert_eq!(held.body, "One[2J\n\nTwo");
+    assert_eq!(held.comments[0].body, "Hi31m");
+    assert_eq!(held.comments[0].url, None);
+    assert_eq!(desk.issues.open_on_tracker(), IssuesOutcome::Nothing);
+}
+
+#[test]
+fn an_issue_not_read_says_why_and_is_not_asked_after_in_a_loop() {
+    let mut desk = Desk::arrive(&[]);
+    desk.lists(&Outlook::Local, vec![summary("acme/widgets", "12", 500)]);
+    let ask = desk.detail_ask("12");
+    desk.settle(&ask, Err(failure(rate_limited(NOW + 5_000), "spent")));
+    let reading = desk.issues.reading().unwrap();
+    assert_eq!(reading.standing, IssueStanding::Unread);
+    assert_eq!(reading.summary.unwrap().title, "Issue 12");
+    assert_eq!(
+        reading.problem.unwrap().message,
+        "GitHub rate limit reached — resuming in 5s"
+    );
+    let details = |ask: &IssuesAsk| matches!(ask.request, IssuesRequest::Detail(_));
+    assert!(desk.take(details).is_none());
+    desk.issues.tick(SessionTimestamp(NOW + 5_000));
+    assert!(desk.take(details).is_some());
+}
+
+#[test]
+fn the_sessions_linking_an_issue_are_found_on_every_server() {
+    let mut desk = Desk::arrive(&["studio"]);
+    desk.lists(&Outlook::Local, vec![summary("acme/widgets", "12", 500)]);
+    let linked_by = |title: &str, at| IssueLinkedSession {
+        session_id: SessionId::new(),
+        title: title.to_owned(),
+        source: IssueLinkSource::Created,
+        linked_at: SessionTimestamp(at),
+    };
+    for (origin, title) in [(Outlook::Local, "Here"), (studio(), "There")] {
+        let ask = desk.expect("the linked sessions", |ask| {
+            ask.origin == origin && matches!(ask.request, IssuesRequest::LinkedSessions(_))
+        });
+        desk.answer(
+            &ask,
+            IssuesResponse::LinkedSessions(IssueLinkedSessions {
+                entries: vec![IssueLinkedSessionsEntry {
+                    issue: scope("ACME/widgets").issue("12"),
+                    sessions: vec![linked_by(title, 1)],
+                }],
+            }),
+        );
+    }
+    let linked = desk.issues.linked_sessions();
+    assert_eq!(
+        linked
+            .iter()
+            .map(|linked| (linked.title.as_str(), linked.session.origin.clone()))
+            .collect::<Vec<_>>(),
+        [("Here", Outlook::Local), ("There", studio())]
+    );
+    assert_eq!(
+        desk.issues
+            .activate(&InspectorItem::Session(linked[1].session.clone())),
+        IssuesOutcome::OpenSession(linked[1].session.clone())
+    );
+
+    // Taken off one, a read begun before says nothing newer of it.
+    desk.issues.links_changed(&studio());
+    let early = desk.expect("the linked sessions again", |ask| {
+        ask.origin == studio() && matches!(ask.request, IssuesRequest::LinkedSessions(_))
+    });
+    let there = linked[1].session.clone();
+    desk.issues.unlink(&there).unwrap();
+    assert_eq!(
+        desk.issues.unlink(&there).unwrap_err(),
+        "Another change to that session's links isn't finished yet — try again once it is"
+    );
+    let unlink = desk.expect("the link taken away", |ask| {
+        matches!(ask.request, IssuesRequest::Unlink { .. })
+    });
+    assert_eq!(unlink.origin, studio());
+    desk.answer(
+        &unlink,
+        IssuesResponse::Links(SessionIssueLinks {
+            session_id: there.session_id,
+            links: Vec::new(),
+        }),
+    );
+    assert_eq!(desk.issues.linked_sessions().len(), 1);
+    desk.answer(
+        &early,
+        IssuesResponse::LinkedSessions(IssueLinkedSessions {
+            entries: vec![IssueLinkedSessionsEntry {
+                issue: scope("acme/widgets").issue("12"),
+                sessions: vec![linked_by("There", 1)],
+            }],
+        }),
+    );
+    assert_eq!(desk.issues.linked_sessions().len(), 1);
+}
+
+#[test]
+fn an_issue_is_linked_to_a_top_level_session_of_any_server() {
+    let mut desk = on_an_issue();
+    desk.issues.open_link_sheet();
+    let ask = desk.expect("the sessions", |ask| ask.request == IssuesRequest::Sessions);
+    let snapshot = crate::fixtures::snapshot();
+    let session = snapshot.session.id;
+    desk.answer(
+        &ask,
+        IssuesResponse::Sessions(vec![shaman_protocol::SessionSummary {
+            checkout_state: None,
+            session: snapshot.session,
+            title: "Fix the menu".to_owned(),
+            title_pending: false,
+            icon: None,
+            settled_at: None,
+            standing_inputs: Default::default(),
+            total_usage: None,
+            own_cost: None,
+            created_at: SessionTimestamp(1),
+            updated_at: SessionTimestamp(1),
+            linked_issues: Vec::new(),
+        }]),
+    );
+    assert_eq!(desk.issues.link_rows().len(), 1);
+    desk.issues.set_text("nothing like it".to_owned());
+    assert!(desk.issues.link_rows().is_empty());
+    desk.issues.set_text("menu".to_owned());
+    desk.issues.sheet_activate();
+    let link = desk.expect("the link", |ask| {
+        matches!(ask.request, IssuesRequest::Link { .. })
+    });
+    let IssuesRequest::Link { request, .. } = &link.request else {
+        unreachable!()
+    };
+    assert_eq!(request.source, IssueLinkSource::Manual);
+    assert_eq!(request.link.title.as_deref(), Some("Issue 12"));
+    assert!(desk.issues.link_rows()[0].changing);
+    desk.answer(
+        &link,
+        IssuesResponse::Links(SessionIssueLinks {
+            session_id: session,
+            links: vec![SessionIssueLink {
+                issue: scope("acme/widgets").issue("12"),
+                display_key: "#12".to_owned(),
+                title: "Issue 12".to_owned(),
+                url: String::new(),
+                source: IssueLinkSource::Manual,
+                linked_at: SessionTimestamp(5),
+            }],
+        }),
+    );
+    let rows = desk.issues.link_rows();
+    assert!(rows[0].linked && !rows[0].changing);
+    assert_eq!(
+        desk.issues.linked_sessions()[0].session,
+        SessionReference::new(Outlook::Local, session)
+    );
+}
+
+fn templates() -> IssueTemplates {
+    IssueTemplates {
+        templates: vec![IssueTemplate {
+            name: "Bug report".to_owned(),
+            about: "Something broke".to_owned(),
+            title: "[bug] ".to_owned(),
+            body: "### What happened\r\n\r\n### Version".to_owned(),
+            labels: vec!["bug".to_owned()],
+            assignees: Vec::new(),
+        }],
+        blank_issues_enabled: false,
+        external_templates: vec![
+            IssueExternalTemplate {
+                name: "Ask a question".to_owned(),
+                url: "https://forum.example.com/ask".to_owned(),
+                about: String::new(),
+            },
+            IssueExternalTemplate {
+                name: "Trap".to_owned(),
+                url: "file:///etc/passwd".to_owned(),
+                about: String::new(),
+            },
+        ],
+        issues_enabled: true,
+    }
+}
+
+#[test]
+fn an_issue_is_filed_from_a_template_and_linked_to_the_session_behind() {
+    let mut desk = Desk::arrive(&[]);
+    desk.lists(&Outlook::Local, Vec::new());
+    let active = SessionReference::new(Outlook::Local, SessionId::new());
+    // Opened before the repositories are known, it waits for them.
+    desk.issues.open_create(Some(ActiveSession {
+        session: active.clone(),
+        title: "Menus".to_owned(),
+    }));
+    assert!(desk.issues.template_rows().is_empty());
+    desk.holds(
+        &Outlook::Local,
+        &[("widgets", &["fork/widgets", "acme/widgets"])],
+    );
+    let asked = |ask: &IssuesAsk| matches!(ask.request, IssuesRequest::Templates(_));
+    let ask = desk.expect("its templates", asked);
+    let IssuesRequest::Templates(request) = &ask.request else {
+        unreachable!()
+    };
+    assert_eq!(
+        request.scope.scope, "acme/widgets",
+        "the fork that takes no issues is passed over"
+    );
+    // Turned to the fork and back, the first answer is no longer waited on.
+    desk.issues.sheet_next(true);
+    assert!(desk.take(asked).is_none());
+    desk.issues.sheet_activate();
+    let Some(IssuesSheet::Create(sheet)) = desk.issues.sheet() else {
+        unreachable!()
+    };
+    assert_eq!(
+        sheet.failure.as_deref(),
+        Some("This fork doesn't take issues — choose another repository")
+    );
+    desk.issues.sheet_next(true);
+    let current = desk.expect("its templates again", asked);
+    desk.answer(&ask, IssuesResponse::Templates(templates()));
+    assert!(desk.issues.template_rows().is_empty());
+    desk.answer(&current, IssuesResponse::Templates(templates()));
+    assert_eq!(
+        desk.issues
+            .template_rows()
+            .iter()
+            .map(TemplateRow::name)
+            .collect::<Vec<_>>(),
+        ["Bug report", "Ask a question"],
+        "no blank issue where its repository takes none, nor an address no browser opens"
+    );
+    desk.issues.sheet_move(1);
+    assert_eq!(
+        desk.issues.sheet_activate(),
+        IssuesOutcome::OpenLink("https://forum.example.com/ask".to_owned())
+    );
+    desk.issues.sheet_move(-1);
+    desk.issues.sheet_activate();
+    assert_eq!(
+        desk.issues.text_field(),
+        Some((TextField::CreateTitle, "[bug]"))
+    );
+    desk.issues.set_text("[bug] Menu wobbles".to_owned());
+    desk.issues.sheet_activate();
+    assert_eq!(
+        desk.issues.text_field(),
+        Some((TextField::CreateBody, "### What happened\n\n### Version"))
+    );
+    desk.issues.sheet_submit();
+    desk.issues.sheet_submit();
+    let create = desk.expect("the issue filed", |ask| {
+        matches!(ask.request, IssuesRequest::Create(_))
+    });
+    assert!(
+        desk.take(|ask| matches!(ask.request, IssuesRequest::Create(_)))
+            .is_none(),
+        "it is filed once however often it is asked"
+    );
+    let IssuesRequest::Create(request) = &create.request else {
+        unreachable!()
+    };
+    assert_eq!(request.title, "[bug] Menu wobbles");
+    assert_eq!(request.labels, ["bug"]);
+    assert_eq!(request.session_id, Some(active.session_id));
+    desk.answer(
+        &create,
+        IssuesResponse::Detail(Box::new(detail(summary("acme/widgets", "13", 800)))),
+    );
+    assert_eq!(desk.issues.sheet(), None);
+    assert_eq!(desk.notice(), "Filed #13");
+    assert_eq!(desk.issues.selected().unwrap().issue.key, "13");
+    assert_eq!(desk.issues.focus(), IssuesFocus::Reader);
+    assert_eq!(desk.keys(), ["#13"]);
+    // An index yet to learn of it leaves it listed.
+    desk.issues.refresh();
+    desk.lists(&Outlook::Local, Vec::new());
+    assert_eq!(desk.keys(), ["#13"]);
+}
+
+#[test]
+fn an_issue_filed_elsewhere_is_linked_to_no_session_here() {
+    let mut desk = Desk::arrive(&["studio"]);
+    desk.holds(&studio(), &[("gears", &["acme/gears"])]);
+    desk.issues.open_create(Some(ActiveSession {
+        session: SessionReference::new(Outlook::Local, SessionId::new()),
+        title: "Menus".to_owned(),
+    }));
+    let ask = desk.expect("its templates", |ask| {
+        matches!(ask.request, IssuesRequest::Templates(_))
+    });
+    assert_eq!(ask.origin, studio());
+    desk.settle(
+        &ask,
+        Err(failure(IssueErrorKind::UpstreamUnavailable, "down")),
+    );
+    assert_eq!(
+        desk.issues.template_rows(),
+        [TemplateRow::Blank],
+        "templates not read keep no one from filing"
+    );
+    desk.issues.sheet_activate();
+    assert!(!desk.issues.create_fields().contains(&CreateField::Link));
+    desk.issues.sheet_submit();
+    let Some(IssuesSheet::Create(sheet)) = desk.issues.sheet() else {
+        unreachable!()
+    };
+    assert_eq!(sheet.failure.as_deref(), Some("An issue needs a title"));
+    desk.issues.set_text("Grinding".to_owned());
+    desk.issues.sheet_submit();
+    let create = desk.expect("the issue filed", |ask| {
+        matches!(ask.request, IssuesRequest::Create(_))
+    });
+    let IssuesRequest::Create(request) = &create.request else {
+        unreachable!()
+    };
+    assert_eq!(request.session_id, None);
+    // Closed while it is filed, it answers aloud and moves no one.
+    desk.issues.sheet_back();
+    desk.issues.open_filters_sheet();
+    desk.answer(
+        &create,
+        IssuesResponse::Detail(Box::new(detail(summary("acme/gears", "4", 800)))),
+    );
+    assert!(matches!(desk.issues.sheet(), Some(IssuesSheet::Filters(_))));
+    assert_eq!(desk.notice(), "Filed #4");
+}
+
+#[test]
+fn a_session_begins_in_the_workspace_the_issue_plainly_belongs_to() {
+    let started = |workspaces: &[(&str, &[&str])]| {
+        let mut desk = Desk::arrive(&[]);
+        desk.holds(&Outlook::Local, workspaces);
+        desk.lists(&Outlook::Local, vec![summary("acme/widgets", "12", 500)]);
+        match desk.issues.start_session() {
+            IssuesOutcome::StartSession(start) => *start,
+            other => panic!("{other:?} begins no session"),
+        }
+    };
+    let only = started(&[("widgets", &["acme/widgets"]), ("gears", &["acme/gears"])]);
+    assert_eq!(only.workspace, Some(workspace("widgets")));
+    assert_eq!(only.origin, Outlook::Local);
+    assert_eq!(only.link.display_key.as_deref(), Some("#12"));
+    assert_eq!(only.link.title.as_deref(), Some("Issue 12"));
+    // A fork's clone has it as a second repository; the clone it is primary
+    // to is the plain choice.
+    let primary = started(&[
+        ("fork", &["ada/widgets", "acme/widgets"]),
+        ("widgets", &["acme/widgets"]),
+    ]);
+    assert_eq!(primary.workspace, Some(workspace("widgets")));
+    assert_eq!(
+        started(&[("one", &["acme/widgets"]), ("two", &["acme/widgets"])]).workspace,
+        None,
+        "two alike are the reader's to choose between"
+    );
+    assert_eq!(started(&[("gears", &["acme/gears"])]).workspace, None);
+}
+
+#[test]
+fn a_remote_no_longer_paired_takes_its_issues_along() {
+    let mut desk = Desk::arrive(&["studio"]);
+    desk.lists(&Outlook::Local, vec![summary("acme/widgets", "1", 10)]);
+    desk.lists(&studio(), vec![summary("acme/gears", "2", 20)]);
+    assert_eq!(desk.issues.selected().unwrap().origin, studio());
+    let late = desk.detail_ask("2");
+    desk.issues.set_remotes(["attic".to_owned()]);
+    assert_eq!(desk.keys(), ["#1"]);
+    desk.answer(
+        &late,
+        IssuesResponse::Detail(Box::new(detail(summary("acme/gears", "2", 20)))),
+    );
+    assert_eq!(desk.keys(), ["#1"]);
+    desk.listing_ask(&Outlook::Remote("attic".to_owned()));
+}

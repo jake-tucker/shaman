@@ -79,6 +79,7 @@ pub mod header;
 pub mod icon_picker;
 pub mod identity_copy;
 pub mod integrations;
+pub mod issues;
 pub mod keys;
 pub mod landing;
 pub mod listing;

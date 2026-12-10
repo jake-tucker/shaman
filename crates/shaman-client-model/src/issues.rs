@@ -1,0 +1,530 @@
+//! The Issues browser: issues across every Server this Client reaches, read,
+//! filtered, changed and started from the same way in every Client (ADR-0084,
+//! ADR-0110).
+//!
+//! Three parts stand side by side. The inbox lists the issues of every
+//! Workspace's Issue Scopes, merged across Origins and each shown once
+//! however many Servers list it; the reader shows the one selected whole; the
+//! inspector shows how it stands, what it is linked to, and what may be done
+//! with it. Over them stands at most one [`IssuesSheet`]: the views, the
+//! filters, a picker, a comment being written, an issue being edited or
+//! filed.
+//!
+//! The model carries out nothing itself. Every act queues an [`IssuesAsk`],
+//! numbered, which `shaman-client-runtime` carries out on the Server it names
+//! and answers with an [`IssuesAnswer`] of the same number, fed back through
+//! [`IssuesBrowser::take_answer`]. Three rules keep what is shown true:
+//!
+//! - An answer settles only the ask it is numbered to. One the browser no
+//!   longer waits on — its filter changed, its sheet closed — says nothing.
+//! - One change to an issue is under way at a time, and another is refused
+//!   aloud. So is a second change to one Session's links, and to the Saved
+//!   Views.
+//! - A read begun before a change was answered may have been made before the
+//!   change, so it never takes its place: an issue's detail is read again,
+//!   and a listing shows what the change answered over what it read.
+//!
+//! Anyone may write an issue, so what one says is made plain as it is taken
+//! in ([`plain`]), and names its tracker keeps as it spells them — labels,
+//! logins, states — are made plain where a Client shows them.
+
+use std::collections::{BTreeMap, BTreeSet, HashMap};
+
+use shaman_protocol::{
+    IssueDetail, IssueLinkRequest, IssueRef, IssueScopeRef, IssueSummary, Outlook,
+    SessionReference, SessionTimestamp, Workspace,
+};
+
+use crate::{
+    forge_guidance::{Guidance, GuidanceAction, countdown_changes_at},
+    status::StatusRole,
+};
+
+mod asks;
+mod creating;
+mod filter;
+mod inbox;
+mod linking;
+pub mod plain;
+mod reader;
+mod sheets;
+mod views;
+
+pub use asks::{
+    IssueFailure, IssuesAnswer, IssuesAsk, IssuesRequest, IssuesResponse, guidance_words,
+};
+pub use creating::{
+    ActiveSession, CreateField, CreateSheet, CreateStep, CreateTarget, TemplateRow,
+};
+pub use filter::{InboxFilter, Involvement, OriginScope, Preset, ViewId, ViewReading};
+pub use inbox::{InboxRow, InboxStanding, IssuesBanner};
+pub use linking::{LinkRow, LinkSheet, LinkedSessionReading};
+pub use reader::{
+    InspectorItem, IssueChange, IssueReading, IssueStanding, ThreadItem, event_words,
+    reaction_glyph,
+};
+pub use sheets::{
+    ChoiceRow, ChoicesSheet, CommentSheet, EditSheet, FilterKind, FilterRow, FiltersSheet,
+    IssuesSheet, PickerKind, ReactionsSheet, StateSheet, TextField,
+};
+pub use views::{Naming, ViewRow, ViewsSheet};
+
+#[cfg(test)]
+mod tests;
+
+/// What the browser is called.
+pub const ISSUES: &str = "Issues";
+/// This machine's own Server, beside the Remotes by their names.
+pub const THIS_MACHINE: &str = "This machine";
+/// What anything read and not yet answered says meanwhile.
+pub const READING: &str = "Reading…";
+/// What an issue read in the inbox and not yet whole says meanwhile.
+pub const READING_ISSUE: &str = "Reading this issue…";
+/// The act beginning a Session from an issue.
+pub const START_A_SESSION: &str = "Start a session";
+/// The act opening the Sessions an issue may be linked to.
+pub const LINK_TO_SESSION: &str = "Link to session…";
+
+/// How long an issue read whole goes on being shown without being read again
+/// as it is turned back to.
+const REREAD_AFTER_MS: u64 = 60_000;
+/// How many issues are read whole at once while the reader moves through the
+/// inbox: past it, only the one they stop on is read.
+const DETAILS_AT_ONCE: usize = 3;
+/// How many issues read whole are kept to be turned back to.
+const DETAILS_KEPT: usize = 32;
+/// How many changed issues are remembered as they were changed to.
+const CHANGES_KEPT: usize = 256;
+/// The least time between two readings of a listing the browser makes of its
+/// own accord once a rate limit has run out.
+const RESUME_EVERY_MS: u64 = 30_000;
+
+/// An issue as the Server `origin` names reaches it.
+#[derive(Clone, Debug, Eq, Hash, Ord, PartialEq, PartialOrd)]
+pub struct IssueAt {
+    pub origin: Outlook,
+    /// The issue, as every comparison reads it.
+    pub issue: IssueRef,
+}
+
+impl IssueAt {
+    pub fn new(origin: Outlook, issue: &IssueRef) -> Self {
+        Self {
+            origin,
+            issue: issue.normalized(),
+        }
+    }
+}
+
+/// What names an issue whichever Server reaches it: its tracker, host, site,
+/// scope and key, and not the connection one Server reaches it through.
+pub(crate) fn canonical(issue: &IssueRef) -> IssueRef {
+    IssueRef {
+        connection_id: None,
+        ..issue.normalized()
+    }
+}
+
+fn canonical_scope(scope: &IssueScopeRef) -> IssueScopeRef {
+    IssueScopeRef {
+        connection_id: None,
+        ..scope.normalized()
+    }
+}
+
+/// Which part holds the keys.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub enum IssuesFocus {
+    #[default]
+    Inbox,
+    Reader,
+    Inspector,
+}
+
+/// What an act came to, said once.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct IssuesNotice {
+    pub text: String,
+    pub role: StatusRole,
+}
+
+/// What an act of the browser's asks of its Client, beyond what the browser
+/// does itself.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub enum IssuesOutcome {
+    Nothing,
+    /// Open a web page, its address already judged safe to open.
+    OpenLink(String),
+    /// Leave for a Session.
+    OpenSession(SessionReference),
+    /// Leave for a Landing ready to begin a Session from an issue.
+    StartSession(Box<StartFromIssue>),
+    /// Open this machine's Settings on its Integrations.
+    OpenIntegrationsSettings,
+}
+
+/// What a Session begun from an issue is begun with.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct StartFromIssue {
+    /// The Server to begin it on.
+    pub origin: Outlook,
+    pub link: IssueLinkRequest,
+    /// The Workspace the issue belongs to, where it plainly belongs to one:
+    /// none where no Workspace holds its scope or several do alike, which the
+    /// reader chooses among.
+    pub workspace: Option<Workspace>,
+}
+
+/// An issue as a change answered it, kept to stand over reads that began
+/// before it, or that a search index has yet to catch up with.
+#[derive(Clone, Debug)]
+struct Changed {
+    /// The last ask made when the change was answered: a read numbered no
+    /// higher may have been made before it.
+    through: u64,
+    summary: IssueSummary,
+    /// Whether the change filed the issue.
+    filed: bool,
+}
+
+/// What an ask not yet answered is for.
+#[derive(Clone, Debug)]
+enum Pending {
+    Scopes(Outlook),
+    Workspaces(Outlook),
+    Sessions(Outlook),
+    Listing(Outlook),
+    MoreListing(Outlook),
+    Url(Outlook),
+    Detail(IssueAt),
+    OlderComments(IssueAt),
+    /// The Sessions of one Server linking an issue.
+    Linked(IssueAt, Outlook),
+    Candidates,
+    Templates(CreateTarget),
+    Create(CreateTarget),
+    Change(IssueAt, IssueChange),
+    Link(IssueAt, SessionReference),
+    Views,
+    View,
+}
+
+/// The Issues browser.
+#[derive(Clone, Debug, Default)]
+pub struct IssuesBrowser {
+    open: bool,
+    now: u64,
+    /// This machine first, then each Remote, by name.
+    origins: Vec<Outlook>,
+    /// How many asks have been made, which numbers the next.
+    asked: u64,
+    asks: Vec<IssuesAsk>,
+    pending: BTreeMap<u64, Pending>,
+    servers: BTreeMap<Outlook, inbox::ServerIssues>,
+    scope: OriginScope,
+    filter: InboxFilter,
+    /// The search being typed, where one is.
+    search: Option<String>,
+    views: views::Views,
+    selected: Option<IssueAt>,
+    /// The issue the reader last stood on, so one turned back to is read
+    /// again where it was read a while ago, and one stayed on is not.
+    turned_to: Option<IssueAt>,
+    focus: IssuesFocus,
+    /// Whether the reader stepped from the inbox into an issue, which is what
+    /// a Client with room for one part shows.
+    drilled: bool,
+    inspected: InspectorItem,
+    details: BTreeMap<IssueAt, reader::HeldIssue>,
+    /// The changes under way, one to an issue.
+    changing: BTreeMap<IssueAt, (u64, IssueChange)>,
+    changed: BTreeMap<IssueAt, Changed>,
+    /// The Sessions whose links are being changed, one change to each.
+    linking: HashMap<SessionReference, u64>,
+    sessions: BTreeMap<Outlook, linking::ServerSessions>,
+    timeline_hidden: bool,
+    sheet: Option<IssuesSheet>,
+    notice: Option<IssuesNotice>,
+}
+
+impl IssuesBrowser {
+    pub fn is_open(&self) -> bool {
+        self.open
+    }
+
+    /// The reader came to the browser, `remotes` being the Remotes this
+    /// machine is paired with: what each Server holds is read afresh, what
+    /// was last read of it shown meanwhile.
+    pub fn arrive(&mut self, remotes: impl IntoIterator<Item = String>) {
+        self.set_remotes(remotes);
+        self.open = true;
+        self.focus = IssuesFocus::Inbox;
+        self.drilled = false;
+        self.notice = None;
+        self.read_views();
+        self.refresh();
+    }
+
+    /// The reader left the browser. A change under way goes on, and what was
+    /// read and typed is kept for their coming back.
+    pub fn leave(&mut self) {
+        self.open = false;
+        self.search = None;
+        self.notice = None;
+    }
+
+    /// The Remotes this machine is paired with are `remotes`: one no longer
+    /// among them takes what was read of it along, and one newly among them
+    /// is read.
+    pub fn set_remotes(&mut self, remotes: impl IntoIterator<Item = String>) {
+        let remotes = remotes
+            .into_iter()
+            .map(Outlook::Remote)
+            .collect::<BTreeSet<_>>();
+        let origins = std::iter::once(Outlook::Local)
+            .chain(remotes)
+            .collect::<Vec<_>>();
+        if origins == self.origins {
+            return;
+        }
+        let kept = |origin: &Outlook| origins.contains(origin);
+        self.servers.retain(|origin, _| kept(origin));
+        self.sessions.retain(|origin, _| kept(origin));
+        self.details.retain(|at, _| kept(&at.origin));
+        self.changing.retain(|at, _| kept(&at.origin));
+        self.changed.retain(|at, _| kept(&at.origin));
+        self.linking.retain(|session, _| kept(&session.origin));
+        if self.selected.as_ref().is_some_and(|at| !kept(&at.origin)) {
+            self.selected = None;
+        }
+        if matches!(&self.scope, OriginScope::One(one) if !kept(one)) {
+            self.scope = OriginScope::Everywhere;
+        }
+        let gained = origins
+            .iter()
+            .filter(|origin| !self.origins.contains(origin))
+            .cloned()
+            .collect::<Vec<_>>();
+        self.origins = origins;
+        if self.open {
+            for origin in gained {
+                self.read_server(&origin);
+            }
+            self.read_what_is_shown();
+        }
+    }
+
+    /// The Servers read, this machine's first.
+    pub fn origins(&self) -> &[Outlook] {
+        &self.origins
+    }
+
+    /// Keeps the issue shown selected as the list around it changes, now
+    /// that the reader has something to do with it: until then the first
+    /// listed stands selected, whichever that comes to be.
+    fn stay(&mut self) {
+        self.selected = self.selected();
+    }
+
+    /// Reads everything shown afresh.
+    pub fn refresh(&mut self) {
+        self.stay();
+        for origin in self.origins.clone() {
+            self.read_server(&origin);
+            if let Some(server) = self.servers.get_mut(&origin) {
+                server.forget_request();
+            }
+        }
+        if let Some(held) = self
+            .selected()
+            .and_then(|selected| self.details.get_mut(&selected))
+        {
+            held.make_stale();
+        }
+        self.read_what_is_shown();
+    }
+
+    fn read_server(&mut self, origin: &Outlook) {
+        for (pending, request) in [
+            (Pending::Scopes(origin.clone()), IssuesRequest::Scopes),
+            (
+                Pending::Workspaces(origin.clone()),
+                IssuesRequest::Workspaces,
+            ),
+        ] {
+            self.ask(origin, pending, request);
+        }
+    }
+
+    /// Reads what the parts now show and does not yet hold: the listings the
+    /// filter asks of the Servers in scope, and the issue selected.
+    fn read_what_is_shown(&mut self) {
+        if self.open {
+            self.read_listings();
+            self.read_selected();
+        }
+    }
+
+    /// Tells the browser the time, which failures, countdowns and ages are
+    /// worded at, and reads again what a rate limit held back once it has run
+    /// out. A Client tells it before drawing, and wakes to draw again at
+    /// [`Self::countdown_changes_at`].
+    pub fn tick(&mut self, now: SessionTimestamp) {
+        self.now = now.0;
+        if self.open {
+            self.resume();
+            self.resume_selected();
+        }
+    }
+
+    pub fn now(&self) -> SessionTimestamp {
+        SessionTimestamp(self.now)
+    }
+
+    /// The next moment a countdown the browser shows reads differently, where
+    /// it shows one: the only moment a Client need draw it again of its own
+    /// accord.
+    pub fn countdown_changes_at(&self) -> Option<SessionTimestamp> {
+        self.banners()
+            .into_iter()
+            .map(|banner| banner.guidance)
+            .chain(
+                self.reading()
+                    .and_then(|reading| reading.problem.map(|problem| *problem)),
+            )
+            .filter_map(|guidance: Guidance| guidance.resumes_at)
+            .filter_map(|resumes| countdown_changes_at(resumes, self.now()))
+            .min()
+    }
+
+    pub fn take_asks(&mut self) -> Vec<IssuesAsk> {
+        std::mem::take(&mut self.asks)
+    }
+
+    fn ask(&mut self, origin: &Outlook, pending: Pending, request: IssuesRequest) -> u64 {
+        self.asked += 1;
+        self.pending.insert(self.asked, pending);
+        self.asks.push(IssuesAsk {
+            id: self.asked,
+            origin: origin.clone(),
+            request,
+        });
+        self.asked
+    }
+
+    pub fn focus(&self) -> IssuesFocus {
+        self.focus
+    }
+
+    pub fn set_focus(&mut self, focus: IssuesFocus) {
+        if focus != IssuesFocus::Inbox {
+            self.stay();
+        }
+        self.focus = focus;
+        self.drilled = focus != IssuesFocus::Inbox;
+    }
+
+    /// Whether an issue is stepped into, which a Client with room for one
+    /// part shows in the inbox's place.
+    pub fn is_drilled(&self) -> bool {
+        self.drilled
+    }
+
+    pub fn notice(&self) -> Option<&IssuesNotice> {
+        self.notice.as_ref()
+    }
+
+    /// Takes the last notice away, as the reader's next act does.
+    pub fn dismiss_notice(&mut self) {
+        self.notice = None;
+    }
+
+    fn say(&mut self, text: impl Into<String>, role: StatusRole) {
+        self.notice = Some(IssuesNotice {
+            text: text.into(),
+            role,
+        });
+    }
+
+    /// Carries out what an error's guidance offers.
+    pub fn act_on(&self, action: GuidanceAction) -> IssuesOutcome {
+        match action {
+            GuidanceAction::OpenIntegrationsSettings => IssuesOutcome::OpenIntegrationsSettings,
+        }
+    }
+
+    /// Takes in what a Server answered.
+    pub fn take_answer(&mut self, answer: IssuesAnswer) {
+        let IssuesAnswer { id, result } = answer;
+        let Some(pending) = self.pending.remove(&id) else {
+            return;
+        };
+        match pending {
+            Pending::Scopes(origin) => self.take_scopes(&origin, result),
+            Pending::Workspaces(origin) => self.take_workspaces(&origin, result),
+            Pending::Sessions(origin) => self.take_sessions(id, &origin, result),
+            Pending::Listing(origin) => self.take_listing(id, &origin, result),
+            Pending::MoreListing(origin) => self.take_more(id, &origin, result),
+            Pending::Url(origin) => self.take_url(id, origin, result),
+            Pending::Detail(at) => self.take_detail(id, &at, result),
+            Pending::OlderComments(at) => self.take_older_comments(id, &at, result),
+            Pending::Linked(at, server) => self.take_linked(id, &at, &server, result),
+            Pending::Candidates => self.take_candidates(id, result),
+            Pending::Templates(target) => self.take_templates(id, &target, result),
+            Pending::Create(target) => self.take_created(id, &target, result),
+            Pending::Change(at, change) => self.take_change(id, &at, change, result),
+            Pending::Link(at, session) => self.take_link(id, &at, &session, result),
+            Pending::Views => self.take_views(id, result),
+            Pending::View => self.take_view(id, result),
+        }
+        self.read_what_is_shown();
+    }
+
+    /// Takes `detail` as what a change answered of `at`: the truth over any
+    /// read begun before now.
+    fn take_changed(&mut self, at: &IssueAt, mut detail: IssueDetail, filed: bool) {
+        plain::detail(&mut detail);
+        self.remember_change(at, detail.summary.clone(), filed);
+        self.details
+            .entry(at.clone())
+            .or_default()
+            .take_written(detail, self.now, self.asked);
+    }
+
+    /// Remembers that a change answered `at` as `summary`, showing it so
+    /// wherever it is listed.
+    fn remember_change(&mut self, at: &IssueAt, summary: IssueSummary, filed: bool) {
+        if let Some(server) = self.servers.get_mut(&at.origin) {
+            server.show(at, &summary);
+        }
+        let filed = filed || self.changed.get(at).is_some_and(|changed| changed.filed);
+        self.changed.insert(
+            at.clone(),
+            Changed {
+                through: self.asked,
+                summary,
+                filed,
+            },
+        );
+        while self.changed.len() > CHANGES_KEPT {
+            let oldest = self
+                .changed
+                .iter()
+                .min_by_key(|(_, changed)| changed.through)
+                .map(|(at, _)| at.clone())
+                .expect("more are kept than none");
+            self.changed.remove(&oldest);
+        }
+    }
+}
+
+/// `response` as what was asked for, or the failure of a Server answering
+/// something else.
+fn expect<T>(
+    result: Result<IssuesResponse, IssueFailure>,
+    take: impl FnOnce(IssuesResponse) -> Option<T>,
+) -> Result<T, IssueFailure> {
+    result.and_then(|response| {
+        take(response).ok_or_else(|| IssueFailure::new(None, "the server answered something else"))
+    })
+}

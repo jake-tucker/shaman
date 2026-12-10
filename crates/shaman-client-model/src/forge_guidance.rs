@@ -491,5 +491,24 @@ pub fn countdown(remaining_ms: u64) -> String {
     }
 }
 
+/// The next moment a [`countdown`] to `resumes_at` read at `now` reads
+/// differently — `resumes_at` itself at the last — or none once it has come:
+/// the only moment a Client showing one need draw it again of its own accord.
+pub fn countdown_changes_at(
+    resumes_at: SessionTimestamp,
+    now: SessionTimestamp,
+) -> Option<SessionTimestamp> {
+    let remaining = resumes_at.0.checked_sub(now.0).filter(|left| *left > 0)?;
+    // As `countdown` words it: whole seconds rounded up, then whole minutes
+    // past the first.
+    let seconds = remaining.div_ceil(1_000);
+    let left_when_changed = match seconds {
+        61.. => (seconds.div_ceil(60) - 1) * 60,
+        60 => 59,
+        _ => seconds - 1,
+    };
+    Some(SessionTimestamp(resumes_at.0 - left_when_changed * 1_000))
+}
+
 #[cfg(test)]
 mod tests;
