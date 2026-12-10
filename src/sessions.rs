@@ -467,9 +467,9 @@ struct SessionRecord {
     /// Never stored: a restart loses what was held, and only the repair of a
     /// brokered Subagent's stretch the stop left open is reported afresh.
     held_reports: VecDeque<Report>,
-    /// What the Session's Agent is told of the issues it was started from,
-    /// owed to the head of its first Turn alone, and never stored: a restart
-    /// before that Turn begins leaves the Agent to read the issues itself.
+    /// What the Session's Agent is owed of the issues it was started from, at
+    /// the head of its first Turn alone; stored with the Session, so a
+    /// restart before that Turn begins still owes it.
     issue_context: Option<crate::provider::IssueContext>,
     /// Where this Session's Agent last worked, while the Session has Moved
     /// since and its Agent is still owed the note saying so: the head of its

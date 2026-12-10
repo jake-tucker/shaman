@@ -466,8 +466,9 @@ pub(crate) struct SessionOperations {
     /// driven from here (ADR-0095).
     remote_subagents: RemoteSubagents,
     /// The Issue Trackers a Session begun from issues reads them from
-    /// (ADR-0110); none for a Server built without them.
-    issues: Option<crate::issues::IssueTrackers>,
+    /// (ADR-0110), and how long its beginning waits on them; none for a
+    /// Server built without them.
+    issues: Option<issue_links::IssueReads>,
 }
 
 impl SessionOperations {
@@ -531,9 +532,14 @@ impl SessionOperations {
         }
     }
 
-    /// Reads the issues a Session is begun from through `issues`.
-    pub(super) fn with_issues(mut self, issues: crate::issues::IssueTrackers) -> Self {
-        self.issues = Some(issues);
+    /// Reads the issues a Session is begun from or linked to through
+    /// `trackers`, its beginning waiting on them no longer than `budget`.
+    pub(super) fn with_issues(
+        mut self,
+        trackers: crate::issues::IssueTrackers,
+        budget: Duration,
+    ) -> Self {
+        self.issues = Some(issue_links::IssueReads { trackers, budget });
         self
     }
 
@@ -815,6 +821,12 @@ impl SessionOperations {
                 return Err(PromptRefusal::PastCeiling(past));
             }
         };
+        // Before anything stores the Session, so none is ever stored without
+        // what it owes its Agent.
+        if let Some(context) = issue_context {
+            self.sessions
+                .owe_issue_context(snapshot.session.id, context);
+        }
         let title_guard = title_pending.then(|| {
             crate::sessions::TitleDerivationGuard::new(self.sessions.clone(), snapshot.session.id)
         });
@@ -851,10 +863,6 @@ impl SessionOperations {
         if let Some(guard) = mutation.take() {
             self.providers
                 .hold_checkout_guard(snapshot.session.id, snapshot.prompts[0].id, guard);
-        }
-        if let Some(context) = issue_context {
-            self.sessions
-                .owe_issue_context(snapshot.session.id, context);
         }
         self.providers
             .open_session(snapshot.session.id, snapshot.prompts[0].id);

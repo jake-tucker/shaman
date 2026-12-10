@@ -1019,6 +1019,7 @@ pub(crate) fn persisted(workspace: &Path, parent: Option<SessionId>) -> Persiste
         remote_parent: None,
     };
     PersistedSession {
+        issue_context: None,
         summary: SessionSummary {
             linked_issues: Vec::new(),
             checkout_state: None,

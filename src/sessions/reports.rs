@@ -25,6 +25,10 @@
 //! Provider connection could have taken it, this is the one Report Shaman starts
 //! a Provider to deliver.
 //!
+//! What a Session started from issues tells its Agent of them (ADR-0110) is
+//! stored with the Session and owed as the note is, heads its first Turn after
+//! any such note, and wakes nothing.
+//!
 //! Nothing here reaches a Transcript: a Report stands in none, and a Move
 //! is recorded by its own Activity.
 
@@ -96,7 +100,7 @@ impl SessionStore {
         for report in reports.into_iter().rev() {
             match report {
                 Report::Move(note) => record.owe_move_note(note.from),
-                Report::IssueContext(context) => record.issue_context = Some(context),
+                Report::IssueContext(context) => record.owe_issue_context(context),
                 report => record.held_reports.push_front(report),
             }
         }
@@ -213,11 +217,21 @@ impl SessionRecord {
                 continues: false,
             })
         });
-        let issues = self.issue_context.take().map(Report::from);
+        let issues = self.issue_context.take().map(|context| {
+            self.unsaved.note_summary();
+            Report::from(context)
+        });
         note.into_iter()
             .chain(issues)
             .chain(self.held_reports.drain(..))
             .collect()
+    }
+
+    /// Owes this Session's Agent `context` at the head of its first Turn, and
+    /// storage too, with the Session's next save.
+    pub(super) fn owe_issue_context(&mut self, context: crate::provider::IssueContext) {
+        self.issue_context = Some(context);
+        self.unsaved.note_summary();
     }
 
     /// Owes this Session's Agent the note of a Move from `from`, where it

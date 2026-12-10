@@ -275,6 +275,9 @@ pub struct ServerTimings {
     /// Session into one — in place of the reach timeout: long enough for the
     /// Remote to wait out the Errand naming the Worktree and then make it.
     pub remote_worktree_timeout: Duration,
+    /// The longest a Session's beginning waits on what the issues it is
+    /// begun from say, past which it begins without (ADR-0110).
+    pub issue_read_budget: Duration,
     /// The most bytes a Sidekick's read of a Remote takes of one answer before
     /// refusing what the Remote said rather than reading on.
     pub remote_reach_budget: usize,
@@ -525,6 +528,7 @@ impl Default for ServerTimings {
             remote_withdrawal_timeout: redeemer.withdrawal_timeout,
             remote_reach_timeout: Duration::from_secs(10),
             remote_worktree_timeout: Duration::from_secs(20),
+            issue_read_budget: Duration::from_secs(8),
             remote_reach_budget: 64 * 1024 * 1024,
             remote_retry_interval: Duration::from_secs(5),
             remote_silence_limit: Duration::from_secs(30),
@@ -703,6 +707,14 @@ impl ServerTimings {
     /// answering without waiting out the default.
     pub fn with_remote_reach_timeout(mut self, timeout: Duration) -> Self {
         self.remote_reach_timeout = timeout;
+        self
+    }
+
+    /// Bounds how long a Session's beginning waits on the issues it is begun
+    /// from; injectable so tests see a tracker that says nothing passed over
+    /// without waiting out the default.
+    pub fn with_issue_read_budget(mut self, budget: Duration) -> Self {
+        self.issue_read_budget = budget;
         self
     }
 
@@ -1886,8 +1898,8 @@ struct AppState {
     forge: crate::forge::Forge,
     /// The Issue Trackers this Server reaches through them (ADR-0110).
     issues: crate::issues::IssueTrackers,
-    /// Where its Saved Views are kept.
-    saved_views: StorageRepository,
+    /// The Saved Views its user keeps on it.
+    saved_views: crate::storage::SavedViews,
 }
 
 /// What every way of spawning a Server answers: a launch that, once polled,
@@ -2264,7 +2276,7 @@ async fn start(
     // what one left when its Server died is what the next start removes.
     let clone_staging = crate::source_control::CloneStaging::new(Arc::new(repository.clone()));
     let remote_subagent_records = repository.clone();
-    let saved_views = repository.clone();
+    let saved_views = crate::storage::SavedViews::new(repository.clone());
     let (storage_writer, storage) = StorageWriter::spawn(repository);
     let preparations = crate::source_control::PreparationStore::new(config.data_dir());
     let declaring = registry.clone();
@@ -2639,7 +2651,7 @@ async fn start(
         }
         None => operations,
     };
-    let operations = operations.with_issues(issues.clone());
+    let operations = operations.with_issues(issues.clone(), timings.issue_read_budget);
     // A pending Move settles as its Session's Turn does, asked for by that
     // Session's Provider actor, and as this Server starts.
     let (move_settlements, asked_move_settlements) = tokio::sync::mpsc::unbounded_channel();
@@ -4693,7 +4705,7 @@ async fn create_session(State(state): State<AppState>, request: Request) -> Resp
             (StatusCode::CREATED, Json(snapshot)).into_response()
         }
         Ok(StoreOutcome::Existing(snapshot)) => (StatusCode::OK, Json(snapshot)).into_response(),
-        Err(refusal) => prompt_refusal_response(refusal),
+        Err(refusal) => prompt_refusal_response(&state, refusal),
     }
 }
 
@@ -4971,16 +4983,16 @@ async fn admit_prompt(
         Ok(StoreOutcome::Existing(admitted)) => {
             (StatusCode::OK, Json(admitted.prompt)).into_response()
         }
-        Err(refusal) => prompt_refusal_response(refusal),
+        Err(refusal) => prompt_refusal_response(&state, refusal),
     }
 }
 
 /// A refused Prompt as the Session API answers one, whether it was to begin a
 /// Session or to be admitted to one, in the words the refusal gives itself.
-fn prompt_refusal_response(refusal: PromptRefusal) -> Response {
+fn prompt_refusal_response(state: &AppState, refusal: PromptRefusal) -> Response {
     let message = refusal.to_string();
     let (status, code) = match refusal {
-        PromptRefusal::IssueLink(refusal) => return issues::link_error_response(&refusal),
+        PromptRefusal::IssueLink(refusal) => return issues::link_error_response(state, &refusal),
         PromptRefusal::SessionNotFound => {
             (StatusCode::NOT_FOUND, SessionErrorCode::SessionNotFound)
         }
@@ -5069,7 +5081,7 @@ async fn promote_prompt(
     {
         Ok(prompt) => Json(prompt).into_response(),
         Err(PromotionRefusal::Mutation(error)) => prompt_mutation_response(Err(error)),
-        Err(PromotionRefusal::Admission(refusal)) => prompt_refusal_response(refusal),
+        Err(PromotionRefusal::Admission(refusal)) => prompt_refusal_response(&state, refusal),
     }
 }
 

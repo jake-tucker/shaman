@@ -202,6 +202,15 @@ pub fn issue_node(repository: &str, number: u64, state: &str, reason: Option<&st
     })
 }
 
+/// GraphQL's answer of whether a number is an issue's: one of `repository`.
+pub fn kind_answer(repository: &str, number: u64) -> FakeResponse {
+    FakeResponse::graphql_data(json!({ "repository": { "issueOrPullRequest": {
+        "__typename": "Issue",
+        "id": format!("I_{number}"),
+        "repository": { "nameWithOwner": repository },
+    } } }))
+}
+
 /// GraphQL's answer of the issue `node` within its repository, as the
 /// detail query reads it.
 pub fn detail_answer(node: Value, permission: &str) -> FakeResponse {

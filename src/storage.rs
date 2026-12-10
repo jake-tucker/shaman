@@ -33,6 +33,7 @@ mod clone_staging_table;
 mod errand_table;
 pub(crate) use errand_table::ErrandReading;
 mod issue_tables;
+pub(crate) use issue_tables::SavedViews;
 mod memory_table;
 mod remote_subagent_table;
 pub(crate) use remote_subagent_table::RemoteSubagentRow;
@@ -56,7 +57,7 @@ use rows::{
 };
 
 const DATABASE_FILE: &str = "shaman.db";
-const CURRENT_SCHEMA_VERSION: &str = "20261210000000";
+const CURRENT_SCHEMA_VERSION: &str = "20261210000500";
 const MIGRATIONS: EmbeddedMigrations = embed_migrations!("migrations");
 
 diesel::table! {
@@ -79,6 +80,7 @@ diesel::table! {
         remote_parent -> Nullable<Text>,
         prompt_cache -> Nullable<Text>,
         heard_peers -> Nullable<Text>,
+        issue_context -> Nullable<Text>,
     }
 }
 
@@ -270,6 +272,9 @@ pub(crate) struct PersistedSession {
     /// The Peers whose words the Session has taken, by their fingerprints
     /// (ADR-0107).
     pub(crate) heard_peers: std::collections::BTreeSet<String>,
+    /// What its Agent is owed of the issues it was started from, until its
+    /// first Turn begins (ADR-0110).
+    pub(crate) issue_context: Option<crate::provider::IssueContext>,
 }
 
 impl PersistedSession {
@@ -286,6 +291,7 @@ impl PersistedSession {
             brokered: false,
             moved_from: None,
             heard_peers: Default::default(),
+            issue_context: None,
         }
     }
 }
@@ -1192,6 +1198,7 @@ fn load_sessions(repository: StorageRepository) -> Result<RestoredSessions, Stor
         let brokered = row.brokered();
         let moved_from = row.moved_from();
         let heard_peers = row.heard_peers();
+        let issue_context = row.issue_context();
         let result = (|| {
             let heard_peers = heard_peers?;
             let (mut summary, revision) = row.into_summary_and_revision()?;
@@ -1236,6 +1243,7 @@ fn load_sessions(repository: StorageRepository) -> Result<RestoredSessions, Stor
                 brokered,
                 moved_from,
                 heard_peers,
+                issue_context,
             })
         })();
         match result {
@@ -1268,6 +1276,7 @@ fn load_session(
     let brokered = row.brokered();
     let moved_from = row.moved_from();
     let heard_peers = row.heard_peers()?;
+    let issue_context = row.issue_context();
     let (mut summary, revision) = row.into_summary_and_revision()?;
     let prompt_rows = prompts::table
         .filter(prompts::session_id.eq(&stored_session_id))
@@ -1416,6 +1425,7 @@ fn load_session(
         brokered,
         moved_from,
         heard_peers,
+        issue_context,
     })
 }
 

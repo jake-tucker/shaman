@@ -9,6 +9,7 @@ use std::{
         Arc,
         atomic::{AtomicBool, Ordering},
     },
+    time::Duration,
 };
 
 use reqwest::Method;
@@ -19,9 +20,12 @@ use shaman::{
     protocol::{
         CommentOnIssueRequest, IssueErrorKind, IssueFilter, IssueListRequest, IssueScopeRef,
     },
+    server::ServerClock,
 };
 
-use super::fixture::{Fixture, is, issue, issue_node, planning_status, repository, scope};
+use super::fixture::{
+    Fixture, is, issue, issue_node, kind_answer, planning_status, repository, scope,
+};
 use crate::support::fake_github::{FakeResponse, GraphqlRequest};
 
 /// The repositories a search names, by its `repo:` qualifiers.
@@ -243,6 +247,9 @@ async fn a_listing_github_will_not_read_again_stands_as_last_read_and_says_why()
     let silent = Arc::new(AtomicBool::new(false));
     let asked = Arc::clone(&silent);
     fixture.fake.on_graphql_request(move |request| {
+        if is(request, "IssueNodeKind") {
+            return Some(kind_answer("acme/widgets", 1));
+        }
         (asked.load(Ordering::SeqCst) && is(request, "IssueSearch"))
             .then(|| FakeResponse::status(502))
     });
@@ -286,21 +293,54 @@ async fn a_listing_github_will_not_read_again_stands_as_last_read_and_says_why()
     assert_eq!(stale.errors[0].scopes, ["acme/widgets"]);
 }
 
+/// What becomes of a listing's planning statuses, asked in a document apart.
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum Planned {
+    Offered,
+    /// Refused by a schema without them.
+    Undefined,
+    /// Refused at the field itself, by an account not enrolled, whatever the
+    /// words.
+    RefusedAtTheField,
+    /// Failed with an error that says nothing of them.
+    Failed,
+}
+
 #[tokio::test]
-async fn planning_statuses_are_listed_where_offered_and_listed_without_where_refused() {
-    for refuses in [false, true] {
-        let fixture = Fixture::new().await;
-        if refuses {
+async fn a_listing_asks_planning_statuses_apart_and_stands_whatever_becomes_of_them() {
+    for planned in [
+        Planned::Offered,
+        Planned::Undefined,
+        Planned::RefusedAtTheField,
+        Planned::Failed,
+    ] {
+        let (clock, hand) = ServerClock::manual();
+        let fixture = Fixture::on_clock(clock).await;
+        if planned == Planned::Undefined {
             fixture.fake.reject_planning_statuses();
         }
         fixture
             .fake
-            .on_graphql_request(|request| {
+            .on_graphql_request(move |request| {
+                if is(request, "IssueListPlanning") {
+                    assert_eq!(request.variables["ids"], json!(["I_1"]));
+                    let refusal = |error: Value| {
+                        FakeResponse::json(json!({ "data": null, "errors": [error] }))
+                    };
+                    return Some(match planned {
+                        Planned::RefusedAtTheField => refusal(json!({
+                            "type": "FORBIDDEN", "path": ["nodes", 0, "status"],
+                            "message": "This feature is not for you.",
+                        })),
+                        Planned::Failed => refusal(json!({ "message": "Something went wrong." })),
+                        _ => FakeResponse::graphql_data(json!({ "nodes": [{
+                            "id": "I_1",
+                            "status": planning_status("In progress", "started", "OPEN", None),
+                        }] })),
+                    });
+                }
                 is(request, "IssueSearch").then(|| {
-                    let mut node = issue_node("acme/widgets", 1, "OPEN", None);
-                    if request.query.contains("PlanningStatus") {
-                        node["status"] = planning_status("In progress", "started", "OPEN", None);
-                    }
+                    let node = issue_node("acme/widgets", 1, "OPEN", None);
                     FakeResponse::graphql_data(json!({ "search": { "nodes": [node] } }))
                 })
             })
@@ -311,14 +351,54 @@ async fn planning_statuses_are_listed_where_offered_and_listed_without_where_ref
             "w",
             &[("origin", "https://github.com/acme/widgets")],
         )]);
-        let listing = trackers
-            .list(&IssueListRequest::default(), Priority::Interactive)
-            .await;
-        assert!(listing.errors.is_empty(), "{:?}", listing.errors);
+        let list = async |text: &str| {
+            let request = IssueListRequest {
+                filter: IssueFilter {
+                    text: text.to_owned(),
+                    ..IssueFilter::default()
+                },
+                ..IssueListRequest::default()
+            };
+            trackers.list(&request, Priority::Interactive).await
+        };
+        let asked = || {
+            fixture
+                .fake
+                .graphql_requests()
+                .iter()
+                .filter(|request| is(request, "IssueListPlanning"))
+                .count()
+        };
+        let listing = list("one").await;
+        assert!(
+            listing.errors.is_empty(),
+            "{planned:?}: {:?}",
+            listing.errors
+        );
+        assert!(listing.entries[0].writable);
         assert_eq!(
             listing.entries[0].state.name,
-            if refuses { "Open" } else { "In progress" }
+            if planned == Planned::Offered {
+                "In progress"
+            } else {
+                "Open"
+            },
+            "{planned:?}"
         );
-        assert_eq!(searches(&fixture).len(), if refuses { 2 } else { 1 });
+        assert!(
+            searches(&fixture)
+                .iter()
+                .all(|search| !search.query.contains("status")),
+            "the listing itself names none"
+        );
+        // Only a refusal of them is remembered, for ten minutes.
+        let refused = matches!(planned, Planned::Undefined | Planned::RefusedAtTheField);
+        assert_eq!(asked(), 1);
+        list("two").await;
+        assert_eq!(asked(), if refused { 1 } else { 2 }, "{planned:?}");
+        hand.advance(Duration::from_secs(10 * 60 + 1));
+        let before = asked();
+        list("three").await;
+        assert_eq!(asked(), before + 1, "{planned:?}");
     }
 }

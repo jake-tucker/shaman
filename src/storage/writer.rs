@@ -748,6 +748,7 @@ impl StorageSink {
                 brokered: persisted.brokered,
                 moved_from: persisted.moved_from.as_ref(),
                 heard_peers: &persisted.heard_peers,
+                issue_context: persisted.issue_context.as_ref(),
                 file_diffs: &std::collections::HashMap::new(),
             })
             .expect("a fixture encodes");
@@ -1058,6 +1059,7 @@ mod tests {
                 brokered: persisted.brokered,
                 moved_from: persisted.moved_from.as_ref(),
                 heard_peers: &persisted.heard_peers,
+                issue_context: persisted.issue_context.as_ref(),
                 file_diffs: &std::collections::HashMap::new(),
             })
             .unwrap()

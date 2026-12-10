@@ -595,9 +595,18 @@ impl super::Forge {
     /// The GraphQL `query` on `host`, answering its `data`, or why not:
     /// errors with no data, a field the host does not have, as what each is.
     pub async fn graphql(&self, request: ApiRequest) -> Result<Value, ForgeError> {
-        let answer = self.call(request).await?;
-        let value: Value = answer.json()?;
-        graphql_data(value)
+        graphql_data(self.call(request).await?.json()?)
+    }
+
+    /// The GraphQL `query` on `host` as the host answered it, its errors
+    /// beside whatever data it gave: for a reader that tells one refusal from
+    /// another by what each says of itself.
+    pub(crate) async fn graphql_answer(
+        &self,
+        request: ApiRequest,
+    ) -> Result<GraphqlAnswer, ForgeError> {
+        let value: Value = self.call(request).await?.json()?;
+        Ok(GraphqlAnswer::read(&value))
     }
 
     /// `logical`, a URL on a host, as it is reached: at the origin a test
@@ -621,6 +630,58 @@ impl super::Forge {
         }
         Ok(url)
     }
+}
+
+/// A GraphQL answer: its data, null where the host gave none, and its errors.
+pub(crate) struct GraphqlAnswer {
+    pub(crate) data: Value,
+    pub(crate) errors: Vec<GraphqlError>,
+}
+
+/// One error of a GraphQL answer, as it says of itself.
+pub(crate) struct GraphqlError {
+    /// `extensions.code`, such as `undefinedField`, where the query itself
+    /// was refused.
+    pub(crate) code: Option<String>,
+    /// The fields it was met beneath, the last the one it is about.
+    pub(crate) path: Vec<String>,
+}
+
+impl GraphqlAnswer {
+    fn read(value: &Value) -> Self {
+        let errors = value["errors"].as_array().into_iter().flatten();
+        Self {
+            data: value.get("data").cloned().unwrap_or(Value::Null),
+            errors: errors
+                .map(|error| GraphqlError {
+                    code: error["extensions"]["code"].as_str().map(str::to_owned),
+                    path: error["path"]
+                        .as_array()
+                        .into_iter()
+                        .flatten()
+                        .filter_map(|step| step.as_str().map(str::to_owned))
+                        .collect(),
+                })
+                .collect(),
+        }
+    }
+}
+
+impl GraphqlError {
+    /// Whether the host refused the query for naming something its schema
+    /// does not have.
+    pub(crate) fn names_the_unknown(&self) -> bool {
+        self.code.as_deref().is_some_and(is_schema_refusal)
+    }
+}
+
+/// Whether an error's `code` says the query named what the host's schema does
+/// not have.
+fn is_schema_refusal(code: &str) -> bool {
+    matches!(
+        code,
+        "undefinedField" | "argumentNotAccepted" | "undefinedType"
+    )
 }
 
 /// The `data` of a GraphQL answer, or why there is none.
@@ -654,9 +715,7 @@ pub(crate) fn graphql_error(errors: &[Value]) -> ForgeError {
     ) {
         (Some("NOT_FOUND"), _) => ForgeErrorKind::NotFound,
         (Some("FORBIDDEN"), _) => ForgeErrorKind::Forbidden,
-        (_, Some("undefinedField" | "argumentNotAccepted" | "undefinedType")) => {
-            ForgeErrorKind::UnsupportedHostFeature
-        }
+        (_, Some(code)) if is_schema_refusal(code) => ForgeErrorKind::UnsupportedHostFeature,
         _ => ForgeErrorKind::UpstreamUnavailable,
     };
     ForgeError::new(kind, message)

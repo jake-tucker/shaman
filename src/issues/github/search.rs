@@ -18,7 +18,7 @@ use std::collections::BTreeMap;
 use futures_util::future::join_all;
 use serde_json::json;
 
-use super::{GitHubIssues, capabilities, forge_error, parse, planning::STATUS_FIELDS};
+use super::{GitHubIssues, capabilities, forge_error, parse};
 use crate::{
     forge::{Cached, ForgeHost, Priority, cache::ttl},
     issues::{IssueError, IssueTrackers, ListGrouping, ListQuery},
@@ -262,7 +262,7 @@ impl GitHubIssues {
         first: u32,
         priority: Priority,
     ) -> Result<(SearchPage, Option<IssueError>), IssueError> {
-        let credential = self.forge().credential(&part.host, None).await?;
+        let asking = self.asking(&part.host, priority).await?;
         let repositories = part
             .scopes
             .iter()
@@ -270,13 +270,12 @@ impl GitHubIssues {
             .collect::<Vec<_>>();
         let query = search_query(&repositories, filter);
         let key = PageKey {
-            fingerprint: credential.fingerprint().to_owned(),
+            fingerprint: asking.credential.fingerprint().to_owned(),
             query: query.clone(),
             after: after.clone(),
             first,
         };
         let this = self.clone();
-        let host = part.host.clone();
         let page = self
             .inner
             .pages
@@ -284,37 +283,21 @@ impl GitHubIssues {
                 key,
                 |_| ttl::LISTS,
                 move || async move {
-                    let variables = json!({ "query": query, "first": first, "after": after });
-                    let with_status =
-                        format!("{} status {{ {STATUS_FIELDS} }}", parse::SUMMARY_FIELDS);
-                    let planned = this
-                        .with_planning(
-                            &host,
-                            &SEARCH_QUERY.replace("SUMMARY", &with_status),
-                            variables.clone(),
-                            priority,
-                            &credential,
+                    let data = this
+                        .graphql(
+                            &asking,
+                            &SEARCH_QUERY.replace("SUMMARY", parse::SUMMARY_FIELDS),
+                            json!({ "query": query, "first": first, "after": after }),
                         )
                         .await
                         .map_err(forge_error)?;
-                    let data = match planned {
-                        Some(data) => data,
-                        None => this
-                            .graphql(
-                                &host,
-                                &SEARCH_QUERY.replace("SUMMARY", parse::SUMMARY_FIELDS),
-                                variables,
-                                priority,
-                                Some(&credential),
-                            )
-                            .await
-                            .map_err(forge_error)?,
-                    };
                     let search = &data["search"];
-                    let entries = parse::nodes(search)
+                    let mut issues = parse::nodes(search);
+                    issues.retain(|node| node["__typename"] == "Issue");
+                    this.plan_listed(&asking, &mut issues).await;
+                    let entries = issues
                         .iter()
-                        .filter(|node| node["__typename"] == "Issue")
-                        .filter_map(|node| parse::summary(node, &host))
+                        .filter_map(|node| parse::summary(node, &asking.host))
                         .collect();
                     let info = &search["pageInfo"];
                     let next = (info["hasNextPage"].as_bool() == Some(true))

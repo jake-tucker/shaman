@@ -2,8 +2,11 @@
 //! yet does not do.
 //!
 //! GitHub's REST API writes an issue and a pull request alike, so before an
-//! issue is patched GraphQL is asked which it is, and a pull request is
-//! refused. It drops labels and assignees a viewer without triage may not
+//! issue is written GraphQL is asked which it is, and a pull request is
+//! refused. An issue is written only where the repository holding it now is
+//! the one found writable: GitHub answers for one transferred since from
+//! wherever it lives, and a node id reaches it there, so that too is asked
+//! before every write. It drops labels and assignees a viewer without triage may not
 //! set without saying so, so what it answers is compared with what was
 //! asked, and the difference refused as [`IssueErrorKind::SilentWriteRejected`].
 //! It leaves a closed issue's reason as it was when closed again another
@@ -17,9 +20,9 @@ use std::collections::BTreeSet;
 use reqwest::Method;
 use serde_json::{Map, Value, json};
 
-use super::{Coordinates, GitHubIssues, parse};
+use super::{Asking, Coordinates, GitHubIssues, parse};
 use crate::{
-    forge::{ForgeCredential, Priority},
+    forge::Priority,
     issues::IssueError,
     protocol::{
         CommentOnIssueRequest, CreateIssueRequest, IssueComment, IssueDetail, IssueErrorKind,
@@ -29,10 +32,10 @@ use crate::{
 };
 
 const NODE_KIND_QUERY: &str = "query IssueNodeKind($owner: String!, $name: String!, $number: Int!) { \
-     repository(owner: $owner, name: $name) { issueOrPullRequest(number: $number) { __typename } } }";
+     repository(owner: $owner, name: $name) { issueOrPullRequest(number: $number) { __typename \
+     ... on Issue { id repository { nameWithOwner } } } } }";
 
-const COMMENT_SCOPE_QUERY: &str = "query IssueCommentScope($owner: String!, $name: String!, $number: Int!, $comment: ID!) { \
-     repository(owner: $owner, name: $name) { issue(number: $number) { id } } \
+const COMMENT_SCOPE_QUERY: &str = "query IssueCommentScope($comment: ID!) { \
      node(id: $comment) { __typename ... on IssueComment { issue { id } } } }";
 
 const ADD_REACTION: &str = "mutation AddIssueReaction($subject: ID!, $content: ReactionContent!) { \
@@ -68,57 +71,115 @@ fn dropped(answer: &Value, field: &str, key: &str, asked: &[String]) -> Vec<Stri
         .collect()
 }
 
+/// Refuses a write of the issue at `coordinates` where `node`, what GitHub
+/// answered for it, is not held by the repository its coordinates name: one
+/// transferred since answers from wherever it lives now, which nobody found
+/// writable.
+fn held_by(coordinates: &Coordinates, node: &Value) -> Result<(), IssueError> {
+    let holder = parse::text(&node["repository"]["nameWithOwner"]).to_ascii_lowercase();
+    if holder == coordinates.repository() {
+        Ok(())
+    } else {
+        Err(moved_away(coordinates, &holder))
+    }
+}
+
+/// The refusal of a write to the issue at `coordinates`, which `holder` holds
+/// now.
+fn moved_away(coordinates: &Coordinates, holder: &str) -> IssueError {
+    let named = coordinates.repository();
+    let holder = if holder.is_empty() {
+        "another repository"
+    } else {
+        holder
+    };
+    IssueError::new(
+        IssueErrorKind::ReadOnly,
+        format!(
+            "{named}#{} has moved to {holder}, so it cannot be changed as {named}'s",
+            coordinates.number
+        ),
+    )
+}
+
 impl GitHubIssues {
-    /// Refuses the number at `coordinates` where it is not an issue: a pull
-    /// request, which REST would write all the same, or nothing at all.
-    async fn guard_issue(
+    /// What every write of the issue at `coordinates` is made by: its
+    /// GraphQL node id, once GitHub has said that the number is an issue's —
+    /// not a pull request's, which REST would write all the same — and that
+    /// the issue is still the repository's whose scope was found writable.
+    async fn guard_write(
         &self,
+        asking: &Asking,
         coordinates: &Coordinates,
-        credential: &ForgeCredential,
-        priority: Priority,
-    ) -> Result<(), IssueError> {
+    ) -> Result<String, IssueError> {
         let data = self
-            .graphql(
-                &coordinates.host,
-                NODE_KIND_QUERY,
-                coordinates.variables(),
-                priority,
-                Some(credential),
-            )
+            .graphql(asking, NODE_KIND_QUERY, coordinates.variables())
             .await?;
-        match data["repository"]["issueOrPullRequest"]["__typename"].as_str() {
-            Some("Issue") => Ok(()),
+        let node = &data["repository"]["issueOrPullRequest"];
+        match node["__typename"].as_str() {
+            Some("Issue") => {
+                held_by(coordinates, node)?;
+                Ok(parse::text(&node["id"]))
+            }
             Some("PullRequest") => Err(IssueError::new(
                 IssueErrorKind::InvalidInput,
                 format!(
-                    "#{} in {}/{} is a pull request, not an issue",
-                    coordinates.number, coordinates.owner, coordinates.name
+                    "#{} in {} is a pull request, not an issue",
+                    coordinates.number,
+                    coordinates.repository()
                 ),
             )),
             _ => Err(IssueError::new(
                 IssueErrorKind::NotFound,
                 format!(
-                    "{}/{} has no issue #{}",
-                    coordinates.owner, coordinates.name, coordinates.number
+                    "{} has no issue #{}",
+                    coordinates.repository(),
+                    coordinates.number
                 ),
             )),
         }
     }
 
-    /// The issue at `coordinates`, read afresh now that `credential` wrote
-    /// it, or `written` where it cannot be read again at once: the write
-    /// stands, so its failing to be read back is never told as a failed
-    /// write, which its asker would make again.
+    /// Refuses the comment `comment_id` where it is none of the issue
+    /// `issue_id` names: a node id reaches anything on the host, and only
+    /// that issue's scope was found writable.
+    async fn guard_comment(
+        &self,
+        asking: &Asking,
+        comment_id: &str,
+        issue_id: &str,
+    ) -> Result<(), IssueError> {
+        let data = self
+            .graphql(
+                asking,
+                COMMENT_SCOPE_QUERY,
+                json!({ "comment": comment_id }),
+            )
+            .await?;
+        if data["node"]["issue"]["id"].as_str() == Some(issue_id) {
+            return Ok(());
+        }
+        Err(IssueError::new(
+            IssueErrorKind::InvalidInput,
+            "that comment is none of the issue's",
+        ))
+    }
+
+    /// The issue at `coordinates`, read afresh now that it was written, or
+    /// `written` where it cannot be read again at once: the write stands, so
+    /// its failing to be read back is never told as a failed write, which its
+    /// asker would make again.
     async fn reread(
         &self,
+        asking: &Asking,
         coordinates: &Coordinates,
-        credential: &ForgeCredential,
-        priority: Priority,
         written: impl FnOnce() -> IssueDetail,
     ) -> IssueDetail {
-        let issue = coordinates.issue();
-        self.forget_issue(&issue, credential);
-        match self.read_written(&issue, priority).await {
+        self.forget_issue(asking, coordinates);
+        match self
+            .read_written(&coordinates.issue(), asking.priority)
+            .await
+        {
             Ok(read) => read.detail,
             Err(unread) => {
                 tracing::debug!("an issue was written but not read back: {unread}");
@@ -127,44 +188,13 @@ impl GitHubIssues {
         }
     }
 
-    /// Refuses the comment `comment_id` where it is none of the issue at
-    /// `coordinates`: a node id reaches anything on the host, and only this
-    /// issue's scope was found writable.
-    async fn guard_comment(
-        &self,
-        coordinates: &Coordinates,
-        comment_id: &str,
-        credential: &ForgeCredential,
-        priority: Priority,
-    ) -> Result<(), IssueError> {
-        let mut variables = coordinates.variables();
-        variables["comment"] = json!(comment_id);
-        let data = self
-            .graphql(
-                &coordinates.host,
-                COMMENT_SCOPE_QUERY,
-                variables,
-                priority,
-                Some(credential),
-            )
-            .await?;
-        let issue = data["repository"]["issue"]["id"].as_str();
-        if issue.is_some() && data["node"]["issue"]["id"].as_str() == issue {
-            return Ok(());
-        }
-        Err(IssueError::new(
-            IssueErrorKind::InvalidInput,
-            format!("that comment is none of #{}'s", coordinates.number),
-        ))
-    }
-
     pub(super) async fn create_issue(
         &self,
         request: &CreateIssueRequest,
         priority: Priority,
     ) -> Result<IssueDetail, IssueError> {
         let (host, owner, name) = super::repository_of(&request.scope)?;
-        let credential = self.forge().credential(&host, None).await?;
+        let asking = self.asking(&host, priority).await?;
         let mut body = json!({ "title": request.title.trim(), "body": request.body });
         if !request.labels.is_empty() {
             body["labels"] = json!(request.labels);
@@ -174,12 +204,10 @@ impl GitHubIssues {
         }
         let answer = self
             .rest(
-                &host,
+                &asking,
                 Method::POST,
                 &format!("/repos/{owner}/{name}/issues"),
                 Some(body),
-                priority,
-                &credential,
             )
             .await?;
         let number = answer["number"].as_u64().ok_or_else(|| {
@@ -195,7 +223,7 @@ impl GitHubIssues {
             number,
         };
         Ok(self
-            .reread(&coordinates, &credential, priority, || {
+            .reread(&asking, &coordinates, || {
                 parse::rest_detail(&answer, coordinates.issue())
             })
             .await)
@@ -207,9 +235,8 @@ impl GitHubIssues {
         priority: Priority,
     ) -> Result<IssueDetail, IssueError> {
         let coordinates = Coordinates::of(&request.issue)?;
-        let credential = self.forge().credential(&coordinates.host, None).await?;
-        self.guard_issue(&coordinates, &credential, priority)
-            .await?;
+        let asking = self.asking(&coordinates.host, priority).await?;
+        self.guard_write(&asking, &coordinates).await?;
         let mut body = Map::new();
         if let Some(title) = &request.title {
             body.insert("title".into(), json!(title.trim()));
@@ -228,16 +255,13 @@ impl GitHubIssues {
         }
         let answer = self
             .rest(
-                &coordinates.host,
+                &asking,
                 Method::PATCH,
                 &coordinates.issue_path(),
                 Some(Value::Object(body)),
-                priority,
-                &credential,
             )
             .await;
-        let issue = coordinates.issue();
-        self.forget_issue(&issue, &credential);
+        self.forget_issue(&asking, &coordinates);
         let answer = answer?;
         let mut silently = Vec::new();
         if let Some(labels) = &request.labels {
@@ -256,7 +280,7 @@ impl GitHubIssues {
             ));
         }
         Ok(self
-            .reread(&coordinates, &credential, priority, || {
+            .reread(&asking, &coordinates, || {
                 parse::rest_detail(&answer, coordinates.issue())
             })
             .await)
@@ -269,11 +293,11 @@ impl GitHubIssues {
         priority: Priority,
     ) -> Result<IssueDetail, IssueError> {
         let coordinates = Coordinates::of(&request.issue)?;
-        let credential = self.forge().credential(&coordinates.host, None).await?;
+        let asking = self.asking(&coordinates.host, priority).await?;
         // Read now, never from what was kept: a closed issue closed again is
         // judged by its reason as it stands. GraphQL reads an issue by its
         // number and no pull request, so what it answers may be written.
-        let read = self.load_issue(&coordinates, &credential, priority).await?;
+        let read = self.load_issue(&asking, &coordinates).await?;
         let current = read.detail;
         let asked = request.state.trim();
         let matching = current
@@ -310,6 +334,9 @@ impl GitHubIssues {
         if target.current {
             return Ok(current);
         }
+        if !current.summary.issue.same_issue(&coordinates.issue()) {
+            return Err(moved_away(&coordinates, &current.summary.issue.scope));
+        }
         let moved = || {
             let mut moved = current.clone();
             for state in &mut moved.states {
@@ -328,17 +355,8 @@ impl GitHubIssues {
             .flat_map(|planning| &planning.statuses)
             .find(|status| status.state.name == target.name && status.is_set_by_id())
         {
-            self.set_status(
-                &coordinates.host,
-                &read.node_id,
-                &status.id,
-                priority,
-                &credential,
-            )
-            .await?;
-            return Ok(self
-                .reread(&coordinates, &credential, priority, moved)
-                .await);
+            self.set_status(&asking, &read.node_id, &status.id).await?;
+            return Ok(self.reread(&asking, &coordinates, moved).await);
         }
         let body = match target.category {
             IssueStateCategory::Open => json!({ "state": "open", "state_reason": "reopened" }),
@@ -349,15 +367,13 @@ impl GitHubIssues {
         };
         let answer = self
             .rest(
-                &coordinates.host,
+                &asking,
                 Method::PATCH,
                 &coordinates.issue_path(),
                 Some(body),
-                priority,
-                &credential,
             )
             .await;
-        self.forget_issue(&request.issue, &credential);
+        self.forget_issue(&asking, &coordinates);
         let answer = answer?;
         let closed_again = was.category == IssueStateCategory::Closed
             && target.category == IssueStateCategory::Closed;
@@ -373,9 +389,7 @@ impl GitHubIssues {
                 ),
             ));
         }
-        Ok(self
-            .reread(&coordinates, &credential, priority, moved)
-            .await)
+        Ok(self.reread(&asking, &coordinates, moved).await)
     }
 
     pub(super) async fn comment_on_issue(
@@ -384,18 +398,17 @@ impl GitHubIssues {
         priority: Priority,
     ) -> Result<IssueComment, IssueError> {
         let coordinates = Coordinates::of(&request.issue)?;
-        let credential = self.forge().credential(&coordinates.host, None).await?;
+        let asking = self.asking(&coordinates.host, priority).await?;
+        self.guard_write(&asking, &coordinates).await?;
         let answer = self
             .rest(
-                &coordinates.host,
+                &asking,
                 Method::POST,
                 &format!("{}/comments", coordinates.issue_path()),
                 Some(json!({ "body": request.body })),
-                priority,
-                &credential,
             )
             .await;
-        self.forget_issue(&request.issue, &credential);
+        self.forget_issue(&asking, &coordinates);
         parse::rest_comment(&answer?).ok_or_else(|| {
             IssueError::new(
                 IssueErrorKind::UpstreamUnavailable,
@@ -418,14 +431,14 @@ impl GitHubIssues {
             )
         })?;
         let coordinates = Coordinates::of(&request.issue)?;
-        let credential = self.forge().credential(&coordinates.host, None).await?;
+        let asking = self.asking(&coordinates.host, priority).await?;
+        let issue_id = self.guard_write(&asking, &coordinates).await?;
         let subject = match &request.comment_id {
             Some(comment) => {
-                self.guard_comment(&coordinates, comment, &credential, priority)
-                    .await?;
+                self.guard_comment(&asking, comment, &issue_id).await?;
                 comment.clone()
             }
-            None => self.read_issue(&request.issue, priority).await?.node_id,
+            None => issue_id,
         };
         let mutation = if request.add {
             ADD_REACTION
@@ -435,14 +448,12 @@ impl GitHubIssues {
         .replace("REACTIONS", parse::REACTION_FIELDS);
         let data = self
             .graphql(
-                &coordinates.host,
+                &asking,
                 &mutation,
                 json!({ "subject": subject, "content": content }),
-                priority,
-                Some(&credential),
             )
             .await;
-        self.forget_issue(&request.issue, &credential);
+        self.forget_issue(&asking, &coordinates);
         let data = data?;
         let field = if request.add {
             "addReaction"

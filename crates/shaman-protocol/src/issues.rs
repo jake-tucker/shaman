@@ -56,8 +56,9 @@ pub const ISSUE_SAVED_VIEW_PATH: &str = "/v1/issues/saved-views/{view_id}";
 /// A Session's Issue Links, which are added and removed there.
 pub const SESSION_ISSUES_PATH: &str = "/v1/sessions/{session_id}/issues";
 
-/// The most of an issue's body a Session's first Turn carries of it, past
-/// which it is cut short and says so.
+/// The most a Session's first Turn carries of the bodies of the issues it was
+/// started from, all of them together: one past its share is cut short, and
+/// says so.
 pub const ISSUE_PREAMBLE_BODY_BYTES: usize = 8 * 1024;
 
 /// Which Issue Tracker an issue lives in: modelled apart from any Forge, so
@@ -84,6 +85,28 @@ impl IssueTrackerKind {
         }
     }
 
+    /// The one way the tracker's issue `key` is spelled, however a person or
+    /// an Agent wrote it: GitHub's number in plain digits, so `#12`, `+12` and
+    /// `012` are all `12`. A key that is none of the tracker's is only
+    /// trimmed, for the tracker itself to refuse.
+    fn canonical_key(self, key: &str) -> String {
+        let key = key.trim();
+        match self {
+            Self::GitHub => {
+                let digits = key.strip_prefix('#').unwrap_or(key);
+                let digits = digits.strip_prefix('+').unwrap_or(digits);
+                if digits.is_empty() || !digits.bytes().all(|byte| byte.is_ascii_digit()) {
+                    return key.to_owned();
+                }
+                match digits.trim_start_matches('0') {
+                    "" => "0".to_owned(),
+                    number => number.to_owned(),
+                }
+            }
+            Self::Unknown => key.to_owned(),
+        }
+    }
+
     /// The tracker `name` spells, where this build knows it.
     pub fn parse(name: &str) -> Self {
         match name {
@@ -100,8 +123,8 @@ impl IssueTrackerKind {
 /// GitHub, `ENG-123` elsewhere).
 ///
 /// Two references to the same issue are equal once [`Self::normalized`]:
-/// host, site and scope compare without case, and the key without the space
-/// around it.
+/// host, site and scope compare without case, and the key as its tracker
+/// spells it.
 #[derive(Clone, Debug, Deserialize, Eq, Hash, Ord, PartialEq, PartialOrd, Serialize)]
 #[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 pub struct IssueRef {
@@ -120,7 +143,8 @@ pub struct IssueRef {
 
 impl IssueRef {
     /// The reference as every comparison and the Session database read it:
-    /// host, site and scope lower-cased and trimmed, the key trimmed.
+    /// host, site and scope lower-cased and trimmed, and the key spelled the
+    /// one way its tracker spells it.
     #[must_use]
     pub fn normalized(&self) -> Self {
         Self {
@@ -128,7 +152,7 @@ impl IssueRef {
             host: self.host.trim().to_ascii_lowercase(),
             site: self.site.trim().to_ascii_lowercase(),
             scope: self.scope.trim().to_ascii_lowercase(),
-            key: self.key.trim().to_owned(),
+            key: self.tracker.canonical_key(&self.key),
             connection_id: self.connection_id.clone(),
         }
     }
@@ -331,6 +355,21 @@ pub struct IssueSummary {
     pub writable: bool,
 }
 
+/// How a pull request an issue names stands.
+#[derive(Clone, Copy, Debug, Deserialize, Eq, Hash, PartialEq, Serialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
+#[cfg_attr(feature = "schema", schemars(extend("x-unknown-kinds" = "tolerated")))]
+#[serde(rename_all = "snake_case")]
+pub enum IssuePullRequestState {
+    Open,
+    Closed,
+    Merged,
+    /// A state this build does not know, from a side newer than it, or one
+    /// its Forge named that Shaman does not.
+    #[serde(other)]
+    Unknown,
+}
+
 /// A pull request an issue names: one that closes it where merged, or one
 /// that only mentions it.
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
@@ -340,8 +379,7 @@ pub struct IssueLinkedPullRequest {
     /// `owner/repo#123`, or `#123` within the issue's own scope.
     pub display_key: String,
     pub title: String,
-    /// Its state as its Forge names it: `open`, `closed`, `merged`.
-    pub state: String,
+    pub state: IssuePullRequestState,
     /// Whether merging it closes the issue, rather than only mentioning it.
     pub closes_issue: bool,
 }
@@ -362,7 +400,9 @@ pub enum IssueEventKind {
     /// It was mentioned from elsewhere: a commit, a pull request, another
     /// issue.
     Referenced,
-    /// Its tracker moved it to another state of its workflow.
+    /// Its tracker moved it to another state of its workflow. GitHub keeps no
+    /// such event: an issue's planning status changes without a trace in its
+    /// timeline, which tells only of its opening and closing.
     StateChanged,
     /// A kind this build does not know, from a side newer than it, or one
     /// its tracker reported that Shaman does not show.
@@ -456,11 +496,24 @@ pub struct IssueComment {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub url: Option<String>,
     /// Whether only the team sees it, on a tracker that tells audiences
-    /// apart.
+    /// apart: the one thing a comment says of its audience, which
+    /// [`Self::audience`] reads, so the two can never disagree.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub internal: bool,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub reactions: Vec<IssueReactionGroup>,
+}
+
+impl IssueComment {
+    /// Whom the comment is for: the team alone where it is internal, and
+    /// everyone who sees its issue otherwise.
+    pub const fn audience(&self) -> IssueCommentAudience {
+        if self.internal {
+            IssueCommentAudience::Internal
+        } else {
+            IssueCommentAudience::Public
+        }
+    }
 }
 
 /// One issue whole: everything its reader shows, everything it may be
@@ -1012,8 +1065,11 @@ pub struct SessionIssueLink {
     pub linked_at: SessionTimestamp,
 }
 
-/// An issue a request links a Session to, beside what its asker knows of
-/// it: what is left out is read from the tracker.
+/// An issue a request links a Session to, beside what its asker knows of it.
+/// The Server reads the issue itself, and what its tracker says stands over
+/// what the asker did. What the asker said stands only where a Session is
+/// begun from an issue whose tracker does not answer, since that never keeps
+/// the Session from beginning; any other link to such an issue is refused.
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
 #[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 pub struct IssueLinkRequest {
@@ -1049,10 +1105,10 @@ pub struct UnlinkSessionIssueRequest {
 }
 
 /// What a Session's Issue Link routes answer: every link it holds after.
-#[derive(Clone, Debug, Default, Deserialize, Eq, PartialEq, Serialize)]
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
 #[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 pub struct SessionIssueLinks {
-    pub session_id: Option<SessionId>,
+    pub session_id: SessionId,
     pub links: Vec<SessionIssueLink>,
 }
 
@@ -1172,5 +1228,41 @@ mod tests {
         };
         assert!(one.same_issue(&other));
         assert_eq!(one.normalized(), other.normalized());
+        for spelled in ["#12", "012", "+12", " #0012 "] {
+            let spelled = IssueRef {
+                key: spelled.into(),
+                ..one.clone()
+            };
+            assert_eq!(spelled.normalized(), other, "{spelled:?}");
+        }
+        // What is no number is no GitHub issue's, and is left to be refused.
+        for (spelled, kept) in [
+            ("twelve", "twelve"),
+            ("#", "#"),
+            ("-12", "-12"),
+            ("000", "0"),
+        ] {
+            let spelled = IssueRef {
+                key: spelled.into(),
+                ..one.clone()
+            };
+            assert_eq!(spelled.normalized().key, kept);
+        }
+    }
+
+    #[test]
+    fn a_comments_audience_is_what_its_one_mark_says() {
+        let comment = |internal| IssueComment {
+            id: "1".into(),
+            author: None,
+            body: "Words".into(),
+            created_at: SessionTimestamp(1),
+            updated_at: None,
+            url: None,
+            internal,
+            reactions: Vec::new(),
+        };
+        assert_eq!(comment(true).audience(), IssueCommentAudience::Internal);
+        assert_eq!(comment(false).audience(), IssueCommentAudience::Public);
     }
 }

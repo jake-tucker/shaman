@@ -214,10 +214,18 @@ fn json(value: &impl serde::Serialize) -> String {
     serde_json::to_string(value).expect("a Saved View's parts always serialize")
 }
 
-impl StorageRepository {
+/// The Saved Views a Server keeps for its user, in its storage.
+#[derive(Clone)]
+pub(crate) struct SavedViews(StorageRepository);
+
+impl SavedViews {
+    pub(crate) fn new(repository: StorageRepository) -> Self {
+        Self(repository)
+    }
+
     /// Every Saved View, in the order they were made.
-    pub(crate) async fn saved_views(&self) -> Result<Vec<IssueSavedView>, StorageError> {
-        let path = self.database_path.clone();
+    pub(crate) async fn list(&self) -> Result<Vec<IssueSavedView>, StorageError> {
+        let path = self.0.database_path.clone();
         on_blocking_task("read Saved Views", move || {
             let mut connection = super::connect(&path)?;
             issue_saved_views::table
@@ -234,12 +242,12 @@ impl StorageRepository {
     }
 
     /// Keeps a new Saved View made of `input`, and answers it as kept.
-    pub(crate) async fn add_saved_view(
+    pub(crate) async fn add(
         &self,
         input: IssueSavedViewInput,
     ) -> Result<IssueSavedView, StorageError> {
-        let path = self.database_path.clone();
-        let now = self.clock.now();
+        let path = self.0.database_path.clone();
+        let now = self.0.clock.now();
         on_blocking_task("save a Saved View", move || {
             let mut connection = super::connect(&path)?;
             let row = SavedViewRow {
@@ -261,13 +269,13 @@ impl StorageRepository {
 
     /// Replaces the Saved View `id` with one made of `input`, answering it
     /// as kept, or none where no view is kept by that id.
-    pub(crate) async fn replace_saved_view(
+    pub(crate) async fn replace(
         &self,
         id: String,
         input: IssueSavedViewInput,
     ) -> Result<Option<IssueSavedView>, StorageError> {
-        let path = self.database_path.clone();
-        let now = self.clock.now();
+        let path = self.0.database_path.clone();
+        let now = self.0.clock.now();
         on_blocking_task("replace a Saved View", move || {
             let mut connection = super::connect(&path)?;
             let replaced = diesel::update(issue_saved_views::table.find(&id))
@@ -294,8 +302,8 @@ impl StorageRepository {
     }
 
     /// Removes the Saved View `id`, answering whether one was kept by it.
-    pub(crate) async fn remove_saved_view(&self, id: String) -> Result<bool, StorageError> {
-        let path = self.database_path.clone();
+    pub(crate) async fn remove(&self, id: String) -> Result<bool, StorageError> {
+        let path = self.0.database_path.clone();
         on_blocking_task("remove a Saved View", move || {
             let mut connection = super::connect(&path)?;
             diesel::delete(issue_saved_views::table.find(&id))

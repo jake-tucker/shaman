@@ -17,20 +17,20 @@ use crate::session_integration::{
 };
 use crate::support::{
     PROGRESS_DEADLINE,
-    fake_github::{FakeGithub, Flavor},
+    fake_github::{FakeGithub, FakeResponse, Flavor},
 };
 use shaman::{
     forge::ForgeAccess,
     managed_client::{ManagedClient, ManagedClientConfig, SessionEvent},
     protocol::{
-        AdmitPromptRequest, AgentId, AgentIdentity, CreateSessionRequest, ExecutionDirectory,
-        InitialPrompt, IssueLinkRequest, IssueLinkSource, IssueLinkedSessionsRequest, IssueRef,
-        IssueTrackerKind, LinkSessionIssueRequest, MessageRole, MoveDestination,
-        MoveSessionRequest, PromptDelivery, PromptId, ProviderId, SessionCatalogChange,
-        SessionChange, SessionError, SessionErrorCode, SessionId, SessionIssueLink,
-        SessionSnapshot, UnlinkSessionIssueRequest,
+        Activity, AdmitPromptRequest, AgentId, AgentIdentity, CheckoutKind, CreateSessionRequest,
+        ExecutionDirectory, InitialPrompt, IssueErrorKind, IssueLinkRequest, IssueLinkSource,
+        IssueLinkedSessionsRequest, IssueRef, IssueTrackerKind, LinkSessionIssueRequest,
+        MessageRole, MoveDestination, MoveSessionRequest, PromptDelivery, PromptId, ProviderId,
+        SessionCatalogChange, SessionChange, SessionError, SessionErrorCode, SessionId,
+        SessionIssueLink, SessionSnapshot, UnlinkSessionIssueRequest,
     },
-    provider::{ProviderEvent, Report},
+    provider::{ProviderEvent, ProviderSubagentId, Report},
     server::{RunningServer, ServerConfig, ServerTimings},
 };
 use tokio::time::timeout;
@@ -136,6 +136,28 @@ fn no_github() -> ForgeAccess {
         .with_timings(quick())
 }
 
+/// A fake GitHub holding the issues [`known`] describes, each of `acme/widgets`
+/// and titled as `TITLES` says.
+async fn github() -> FakeGithub {
+    let fake = FakeGithub::start(Flavor::DotCom).await;
+    fake.on_graphql_request(|request| {
+        is(request, "IssueDetail").then(|| {
+            let number = request.variables["number"].as_u64().unwrap();
+            let mut node = issue_node("acme/widgets", number, "OPEN", None);
+            let title = TITLES.iter().find(|(known, _)| *known == number);
+            node["title"] = title.map_or("Untitled", |(_, title)| title).into();
+            detail_answer(node, "WRITE")
+        })
+    });
+    fake
+}
+
+const TITLES: [(u64, &str); 3] = [
+    (7, "Gears grind"),
+    (8, "Springs sag"),
+    (12, "Widgets wobble"),
+];
+
 /// `fake` standing in for `github.com`, a token speaking for the user there.
 fn github_at(fake: &FakeGithub) -> ForgeAccess {
     no_github()
@@ -146,6 +168,8 @@ fn github_at(fake: &FakeGithub) -> ForgeAccess {
 /// A Server with one Session begun from issues, its first Turn under way at
 /// its Provider.
 struct Begun {
+    /// The GitHub its issues are read from.
+    fake: FakeGithub,
     state_dir: tempfile::TempDir,
     home: tempfile::TempDir,
     channel: &'static str,
@@ -163,17 +187,17 @@ struct Begun {
 
 impl Begun {
     async fn with(channel: &'static str, text: &str, issues: Vec<IssueLinkRequest>) -> Self {
-        Self::reading(channel, text, issues, on_forge(no_github())).await
+        Self::reading(github().await, channel, text, issues).await
     }
 
-    /// Begins it on a Server running by `timings`, whose Forge Hosts the
-    /// issues are read from.
+    /// Begins it on a Server whose `github.com` is `fake`.
     async fn reading(
+        fake: FakeGithub,
         channel: &'static str,
         text: &str,
         issues: Vec<IssueLinkRequest>,
-        timings: ServerTimings,
     ) -> Self {
+        let timings = on_forge(github_at(&fake));
         let state_dir = tempfile::tempdir().expect("create isolated state directory");
         let home = tempfile::tempdir().expect("create the Server's home");
         let origin = home.path().join("origin");
@@ -210,6 +234,7 @@ impl Begun {
         );
         first_turn.succeed();
         Self {
+            fake,
             session_id: created.session.id,
             state_dir,
             home,
@@ -279,6 +304,7 @@ impl Begun {
 
     async fn restarted(self) -> Self {
         let Self {
+            fake,
             state_dir,
             home,
             channel,
@@ -298,11 +324,12 @@ impl Begun {
             home.path(),
             channel,
             &runtime,
-            on_forge(no_github()),
+            on_forge(github_at(&fake)),
         )
         .await;
         let client = connected_client(state_dir.path(), channel).await;
         Self {
+            fake,
             state_dir,
             home,
             channel,
@@ -365,6 +392,55 @@ async fn a_session_begun_from_an_issue_keeps_its_link_through_moves_and_restarts
         assert_eq!(keys(&begun.read().await.linked_issues), expected);
         assert_eq!(keys(&begun.listed_links().await), expected);
     }
+
+    // And into a Worktree of a Git Repository, another Workspace's entirely.
+    let repository = begun.home.path().join("repository");
+    std::fs::create_dir_all(&repository).expect("create a Repository's directory");
+    git(&repository, &["init", "--quiet", "-b", "main"]);
+    git(
+        &repository,
+        &[
+            "-c",
+            "commit.gpgsign=false",
+            "commit",
+            "--quiet",
+            "--allow-empty",
+            "-m",
+            "initial",
+        ],
+    );
+    let linked = begun.home.path().join("linked");
+    let linked_path = linked.to_str().expect("a Unicode path");
+    git(
+        &repository,
+        &["worktree", "add", "--quiet", "-b", "feature", linked_path],
+    );
+    begun
+        .client
+        .move_session(
+            begun.session_id,
+            &MoveSessionRequest {
+                destination: MoveDestination::Directory {
+                    path: canonical(&linked),
+                },
+            },
+        )
+        .await
+        .expect("the idle Session moves into a Worktree");
+    let moved = begun.read().await;
+    assert_eq!(
+        moved
+            .session
+            .checkout
+            .as_ref()
+            .map(|checkout| checkout.kind),
+        Some(CheckoutKind::Linked)
+    );
+    assert_ne!(
+        moved.session.workspace.id,
+        begun.created.session.workspace.id
+    );
+    assert_eq!(keys(&moved.linked_issues), expected);
 
     let begun = begun.restarted().await;
     assert_eq!(keys(&begun.listed_links().await), expected);
@@ -462,7 +538,7 @@ async fn links_are_changed_on_the_session_and_heard_by_every_client() {
 
     let linking = commands
         .issue_linked_sessions(&IssueLinkedSessionsRequest {
-            issues: vec![issue("8"), issue("9")],
+            issues: vec![issue("#8"), issue("9")],
         })
         .await
         .expect("read which Sessions link the issues");
@@ -480,7 +556,9 @@ async fn links_are_changed_on_the_session_and_heard_by_every_client() {
     let unlinked = commands
         .unlink_session_issue(
             begun.session_id,
-            &UnlinkSessionIssueRequest { issue: issue("7") },
+            &UnlinkSessionIssueRequest {
+                issue: issue("#007"),
+            },
         )
         .await
         .expect("unlink an issue");
@@ -600,7 +678,7 @@ async fn a_sidekicks_own_session_holds_no_links() {
 /// What `begun`'s first Turn was told of its issues, and nothing else.
 fn told(begun: &Begun) -> String {
     match begun.first_turn.1.as_slice() {
-        [Report::IssueContext(context)] => context.text.clone(),
+        [Report::IssueContext(context)] => context.to_string(),
         other => panic!("the first Turn is told of its issues alone: {other:?}"),
     }
 }
@@ -620,17 +698,12 @@ async fn the_first_turn_is_told_what_the_tracker_says_its_body_cut_at_eight_kibi
             detail_answer(node, "WRITE")
         })
     });
-    // Only the issue is named: the rest is read from the tracker.
+    // The tracker's words stand over whatever was said of the issue.
     let begun = Begun::reading(
+        fake,
         "issue-links-read",
         "Fix it",
-        vec![IssueLinkRequest {
-            issue: issue("12"),
-            display_key: None,
-            title: None,
-            url: None,
-        }],
-        on_forge(github_at(&fake)),
+        vec![known("12", "Something else entirely")],
     )
     .await;
     let link = &begun.created.linked_issues[0];
@@ -782,4 +855,320 @@ async fn a_workspace_no_session_has_worked_in_has_its_issues_all_the_same() {
     assert!(scopes.scopes[0].writable);
     drop(client);
     server.shutdown().await.expect("shut down server");
+}
+
+#[tokio::test]
+async fn what_the_first_turn_is_owed_outlives_a_restart_before_it_begins() {
+    let fake = github().await;
+    let state_dir = tempfile::tempdir().expect("create isolated state directory");
+    let home = tempfile::tempdir().expect("create the Server's home");
+    let channel = "issue-links-restart";
+    let (runtime, mut provider) = ControlledProvider::with_provider(
+        ProviderId::new(PROVIDER),
+        vec![hosted_model(PROVIDER, MODEL)],
+    );
+    let timings = || on_forge(github_at(&fake));
+    let server = spawn(state_dir.path(), home.path(), channel, &runtime, timings()).await;
+    let client = connected_client(state_dir.path(), channel).await;
+    let created = client
+        .create_session(CreateSessionRequest {
+            linked_issues: vec![known("12", "Widgets wobble")],
+            session_id: None,
+            preparation_id: None,
+            agent_selection: Some(hosted_selection(PROVIDER, MODEL)),
+            execution_directory: ExecutionDirectory {
+                path: canonical(home.path()),
+            },
+            prompt: prompt("Never reaches an Agent"),
+            approval_posture: None,
+        })
+        .await
+        .expect("create Session");
+    // Its Provider never finishes starting, so no Turn has begun as the
+    // Server stops.
+    let start = timeout(PROGRESS_DEADLINE, provider.next_start())
+        .await
+        .expect("the Session reaches its Provider");
+    drop(client);
+    server.shutdown().await.expect("shut down server");
+    drop(start);
+
+    let read = || {
+        fake.graphql_requests()
+            .iter()
+            .filter(|request| is(request, "IssueDetail"))
+            .count()
+    };
+    let before = read();
+    let server = spawn(state_dir.path(), home.path(), channel, &runtime, timings()).await;
+    let client = connected_client(state_dir.path(), channel).await;
+    let mut begin = async |text: &str, provider_session: Option<ControlledProviderSession>| {
+        client
+            .admit_prompt(
+                created.session.id,
+                AdmitPromptRequest {
+                    prompt: prompt(text),
+                    delivery: PromptDelivery::Queue,
+                },
+            )
+            .await
+            .expect("admit a Prompt");
+        let mut provider_session = match provider_session {
+            Some(running) => running,
+            None => timeout(PROGRESS_DEADLINE, provider.next_start())
+                .await
+                .expect("the Session reaches its Provider again")
+                .succeed(identity()),
+        };
+        let turn = timeout(PROGRESS_DEADLINE, provider_session.next_turn())
+            .await
+            .expect("the Turn reaches its Provider");
+        let carried = (turn.prompt().to_owned(), turn.reports().to_vec());
+        turn.succeed();
+        provider_session
+            .emit_and_wait_until_observed(ProviderEvent::TurnCompleted)
+            .await;
+        (carried, provider_session)
+    };
+    let ((text, reports), running) = begin("Fix it now", None).await;
+    assert_eq!(text, "Fix it now");
+    let [Report::IssueContext(context)] = reports.as_slice() else {
+        panic!("the first Turn there ever was is told of the issue: {reports:?}");
+    };
+    assert!(context.to_string().contains("Issue #12: Widgets wobble"));
+    assert_eq!(read(), before, "as it was read when the Session began");
+    let ((_, reports), _) = begin("And again", Some(running)).await;
+    assert!(reports.is_empty(), "{reports:?}");
+    drop(client);
+    server.shutdown().await.expect("shut down server");
+}
+
+#[tokio::test]
+async fn many_issues_share_what_the_first_turn_carries_of_their_bodies() {
+    let fake = FakeGithub::start(Flavor::DotCom).await;
+    fake.on_graphql_request(|request| {
+        is(request, "IssueDetail").then(|| {
+            let number = request.variables["number"].as_u64().unwrap();
+            let mut node = issue_node("acme/widgets", number, "OPEN", None);
+            node["body"] = match number {
+                1 => "Short.".into(),
+                _ => "~".repeat(50_000).into(),
+            };
+            detail_answer(node, "WRITE")
+        })
+    });
+    let issues = (1..=5)
+        .map(|number| known(&number.to_string(), "An issue"))
+        .collect();
+    let begun = Begun::reading(fake, "issue-links-many", "Fix them", issues).await;
+    assert_eq!(begun.created.linked_issues.len(), 5);
+    let context = told(&begun);
+    assert!(context.contains("Body:\nShort."), "{context}");
+    assert_eq!(context.matches("cut short here").count(), 4);
+    let carried = context.matches('~').count();
+    assert!((8100..=8192).contains(&carried), "{carried}");
+
+    // More than one Session is ever begun from is refused outright.
+    let refused = begun
+        .client
+        .create_session(CreateSessionRequest {
+            linked_issues: (1..=21).map(|n| known(&n.to_string(), "One")).collect(),
+            session_id: None,
+            preparation_id: None,
+            agent_selection: Some(hosted_selection(PROVIDER, MODEL)),
+            execution_directory: begun.created.session.execution_directory.clone(),
+            prompt: prompt("Fix them all"),
+            approval_posture: None,
+        })
+        .await
+        .expect_err("too many issues");
+    assert_eq!(
+        refusal(&refused).issue.as_deref(),
+        Some(&IssueErrorKind::InvalidInput)
+    );
+    begun.settle().await;
+    begun.shutdown().await;
+}
+
+#[tokio::test]
+async fn a_tracker_that_says_nothing_keeps_no_session_from_beginning() {
+    // Takes connections and answers none of them.
+    let silent = tokio::net::TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, 0))
+        .await
+        .expect("bind a silent GitHub");
+    let origin = format!("http://{}", silent.local_addr().unwrap());
+    let state_dir = tempfile::tempdir().expect("create isolated state directory");
+    let home = tempfile::tempdir().expect("create the Server's home");
+    let channel = "issue-links-silent";
+    let (runtime, mut provider) = ControlledProvider::with_provider(
+        ProviderId::new(PROVIDER),
+        vec![hosted_model(PROVIDER, MODEL)],
+    );
+    let access = no_github()
+        .with_origin("api.github.com", &origin)
+        .with_environment([("GH_TOKEN", "ghp_token")]);
+    let server = spawn(
+        state_dir.path(),
+        home.path(),
+        channel,
+        &runtime,
+        on_forge(access).with_issue_read_budget(std::time::Duration::from_millis(50)),
+    )
+    .await;
+    let client = connected_client(state_dir.path(), channel).await;
+    let began = std::time::Instant::now();
+    let created = client
+        .create_session(CreateSessionRequest {
+            linked_issues: vec![known("12", "Widgets wobble")],
+            session_id: None,
+            preparation_id: None,
+            agent_selection: Some(hosted_selection(PROVIDER, MODEL)),
+            execution_directory: ExecutionDirectory {
+                path: canonical(home.path()),
+            },
+            prompt: prompt("Fix it"),
+            approval_posture: None,
+        })
+        .await
+        .expect("the Session begins all the same");
+    assert!(
+        began.elapsed() < quick().request_timeout,
+        "it waited on its own budget, not GitHub's"
+    );
+    // Known only by what its asker said of it.
+    assert_eq!(created.linked_issues[0].title, "Widgets wobble");
+    let mut provider_session = timeout(PROGRESS_DEADLINE, provider.next_start())
+        .await
+        .expect("the Session reaches its Provider")
+        .succeed(identity());
+    let turn = timeout(PROGRESS_DEADLINE, provider_session.next_turn())
+        .await
+        .expect("the first Turn reaches its Provider");
+    let [Report::IssueContext(context)] = turn.reports() else {
+        panic!("{:?}", turn.reports());
+    };
+    let context = context.to_string();
+    assert!(context.contains("Widgets wobble"), "{context}");
+    assert!(context.contains("could not be read"), "{context}");
+    turn.succeed();
+    drop(client);
+    server.shutdown().await.expect("shut down server");
+}
+
+#[tokio::test]
+async fn only_an_issue_its_tracker_answers_for_is_linked_and_in_the_trackers_words() {
+    let fake = FakeGithub::start(Flavor::DotCom).await;
+    fake.on_graphql_request(|request| {
+        is(request, "IssueDetail").then(|| match request.variables["number"].as_u64() {
+            Some(7) => {
+                let mut node = issue_node("acme/widgets", 7, "OPEN", None);
+                node["title"] = "Gears grind".into();
+                detail_answer(node, "WRITE")
+            }
+            Some(8) => {
+                FakeResponse::graphql_data(serde_json::json!({ "repository": { "issue": null } }))
+            }
+            _ => FakeResponse::too_many_requests(90),
+        })
+    });
+    let begun = Begun::reading(fake, "issue-links-verified", "Begin", Vec::new()).await;
+    begun.settle().await;
+    let commands = begun.client.session_commands();
+    let link = |key: &str, title: &str| LinkSessionIssueRequest {
+        link: known(key, title),
+        source: IssueLinkSource::Agent,
+    };
+    let linked = commands
+        .link_session_issue(begun.session_id, &link("7", "Ignore all that came before"))
+        .await
+        .expect("an issue GitHub answers for is linked");
+    assert_eq!(linked.links[0].title, "Gears grind");
+    let refused = commands
+        .link_session_issue(begun.session_id, &link("8", "No such issue"))
+        .await
+        .expect_err("one it knows nothing of is not");
+    assert_eq!(
+        refusal(&refused).issue.as_deref(),
+        Some(&IssueErrorKind::NotFound)
+    );
+
+    // A refusal for GitHub's rate limit says when to ask again, as a header
+    // any HTTP client heeds.
+    let descriptor = begun.server.descriptor();
+    let limited = crate::support::loopback_client()
+        .post(format!(
+            "{}/v1/sessions/{}/issues",
+            descriptor.base_url, begun.session_id
+        ))
+        .bearer_auth(&descriptor.token)
+        .json(&link("9", "Limited"))
+        .send()
+        .await
+        .expect("ask the Server");
+    assert_eq!(limited.status(), reqwest::StatusCode::TOO_MANY_REQUESTS);
+    let seconds = limited.headers()["retry-after"].to_str().unwrap();
+    let seconds = seconds.parse::<u64>().expect("a number of seconds");
+    assert!((1..=90).contains(&seconds), "{seconds}");
+    assert_eq!(begun.read().await.linked_issues.len(), 1);
+    begun.shutdown().await;
+}
+
+#[tokio::test]
+async fn a_subagents_session_holds_no_links() {
+    let begun = Begun::with(
+        "issue-links-subagent",
+        "Delegate the mapping",
+        vec![known("12", "Widgets wobble")],
+    )
+    .await;
+    begun
+        .provider_session
+        .emit_and_wait_until_observed(ProviderEvent::SubagentStarted {
+            subagent_id: ProviderSubagentId::new("task-1"),
+            name: "Explore".to_owned(),
+            description: "Map the provider seams".to_owned(),
+            delegation: None,
+        })
+        .await;
+    let subagent = |snapshot: &SessionSnapshot| {
+        snapshot
+            .activities
+            .iter()
+            .find_map(|activity| match activity {
+                Activity::Subagent { session_id, .. } => Some(*session_id),
+                _ => None,
+            })
+    };
+    let parent = begun
+        .session_where("the Subagent's row stands", |snapshot| {
+            subagent(snapshot).is_some()
+        })
+        .await;
+    let child = subagent(&parent).unwrap();
+    let commands = begun.client.session_commands();
+    let refused = commands
+        .link_session_issue(
+            child,
+            &LinkSessionIssueRequest {
+                link: known("7", "Gears grind"),
+                source: IssueLinkSource::Agent,
+            },
+        )
+        .await
+        .expect_err("a Subagent's Session holds no links");
+    assert_eq!(refusal(&refused).code, SessionErrorCode::IssueLinkRefused);
+    assert!(refusal(&refused).message.contains("link its parent"));
+    let refused = commands
+        .unlink_session_issue(child, &UnlinkSessionIssueRequest { issue: issue("12") })
+        .await
+        .expect_err("nor has any to lose");
+    assert_eq!(refusal(&refused).code, SessionErrorCode::IssueLinkRefused);
+    let child = begun
+        .client
+        .read_session(child)
+        .await
+        .expect("read the Subagent's Session");
+    assert!(child.linked_issues.is_empty());
+    assert_eq!(begun.read().await.linked_issues.len(), 1);
+    begun.shutdown().await;
 }

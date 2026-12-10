@@ -194,11 +194,9 @@ impl GitHubIssues {
         let (host, owner, name) = super::repository_of(scope)?;
         let data = self
             .graphql(
-                &host,
+                &self.asking(&host, priority).await?,
                 TEMPLATES_QUERY,
                 json!({ "owner": owner, "name": name }),
-                priority,
-                None,
             )
             .await?;
         let repository = &data["repository"];

@@ -535,7 +535,7 @@ pub(super) fn restored_record(
         work_interrupted_at: None,
         stopped_by_ancestor: None,
         held_reports: Default::default(),
-        issue_context: None,
+        issue_context: persisted.issue_context,
         moved_from: persisted.moved_from,
         heard_peers: persisted.heard_peers,
         unsaved: Unsaved::handed_over(),
@@ -587,7 +587,7 @@ impl SessionRecord {
             work_interrupted_at,
             stopped_by_ancestor,
             held_reports,
-            issue_context,
+            issue_context: _,
             moved_from: _,
             heard_peers: _,
             unsaved: _,
@@ -616,7 +616,6 @@ impl SessionRecord {
         self.work_interrupted_at = work_interrupted_at;
         self.stopped_by_ancestor = stopped_by_ancestor;
         self.held_reports = held_reports;
-        self.issue_context = issue_context;
         self.sidekick_work = sidekick_work;
         self.sidekick_prompts = sidekick_prompts;
         self.delegated_work = delegated_work;

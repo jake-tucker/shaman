@@ -33,7 +33,6 @@ use crate::{
 };
 
 pub mod github;
-pub(crate) mod preamble;
 pub mod remotes;
 
 /// How many issues a part of a listing reads where its asker does not say.
@@ -136,13 +135,34 @@ pub struct ListQuery<'a> {
 }
 
 /// An Issue Tracker, as [`IssueTrackers`] asks it: reached however it is
-/// reached — GitHub's through a Forge Host — and asked in its own terms.
-/// It never decides whether an issue may be written: [`IssueTrackers`]
-/// refuses a write outside this Server's Workspaces before it is asked.
+/// reached — GitHub's through a Forge Host — and asked in its own terms, of
+/// references already spelled the one way ([`IssueRef::normalized`]).
+///
+/// [`IssueTrackers`] refuses a write to a scope outside this Server's
+/// Workspaces before the tracker is asked. What the tracker owes in turn is to
+/// write nothing but what that scope holds: an issue it finds to live in
+/// another now is refused as [`IssueErrorKind::ReadOnly`].
 #[async_trait]
 pub trait IssueTrackerService: Send + Sync {
     /// Which tracker this is.
     fn kind(&self) -> IssueTrackerKind;
+
+    /// How the tracker shows `issue`'s key where it was not read: `#123` on
+    /// GitHub.
+    fn display_key(&self, issue: &IssueRef) -> String;
+
+    /// Where `issue` is read on the web, as its coordinates alone say.
+    fn web_url(&self, issue: &IssueRef) -> String;
+
+    /// The audiences a comment on `issue` may be written for: none, asked of
+    /// nobody, unless the tracker tells audiences apart.
+    async fn comment_audiences(
+        &self,
+        _issue: &IssueRef,
+        _priority: Priority,
+    ) -> Result<Vec<IssueCommentAudience>, IssueError> {
+        Ok(Vec::new())
+    }
 
     /// The URL shapes of an issue on each host the tracker reaches.
     async fn url_patterns(&self) -> Vec<IssueUrlPattern>;
@@ -280,15 +300,33 @@ impl IssueTrackers {
             .ok_or_else(|| {
                 IssueError::new(
                     IssueErrorKind::NotConfigured,
-                    format!(
-                        "this server reaches no {} issue tracker",
-                        match kind {
-                            IssueTrackerKind::GitHub => "GitHub",
-                            IssueTrackerKind::Unknown => "such",
-                        }
-                    ),
+                    "this server reaches no such issue tracker",
                 )
             })
+    }
+
+    /// The tracker holding `issue`, and the issue as every comparison, cache
+    /// and write names it: the one place a reference is taken as its asker
+    /// spelled it.
+    fn asked(
+        &self,
+        issue: &IssueRef,
+    ) -> Result<(&Arc<dyn IssueTrackerService>, IssueRef), IssueError> {
+        check_named(issue)?;
+        Ok((self.tracker(issue.tracker)?, issue.normalized()))
+    }
+
+    /// [`Self::asked`] for a write, refused where the issue's scope belongs
+    /// to none of this Server's Workspaces.
+    async fn asked_to_write(
+        &self,
+        issue: &IssueRef,
+        priority: Priority,
+    ) -> Result<(&Arc<dyn IssueTrackerService>, IssueRef), IssueError> {
+        let (tracker, issue) = self.asked(issue)?;
+        self.writable_or_refused(&issue.scope_ref(), priority)
+            .await?;
+        Ok((tracker, issue))
     }
 
     /// Every Issue Scope the Workspaces derive, as last derived within a
@@ -416,8 +454,11 @@ impl IssueTrackers {
                     priority,
                 )
                 .await;
+            // An issue transferred since GitHub indexed it may answer from a
+            // scope none of these.
             for entry in &mut part.entries {
-                entry.writable = true;
+                let scope = entry.issue.scope_ref().normalized();
+                entry.writable = scopes.iter().any(|listed| same_scope(listed, &scope));
             }
             listing.entries.append(&mut part.entries);
             listing.next_cursors.append(&mut part.next_cursors);
@@ -459,10 +500,8 @@ impl IssueTrackers {
         include_timeline: bool,
         priority: Priority,
     ) -> Result<IssueDetail, IssueError> {
-        let mut detail = self
-            .tracker(issue.tracker)?
-            .detail(issue, include_timeline, priority)
-            .await?;
+        let (tracker, issue) = self.asked(issue)?;
+        let mut detail = tracker.detail(&issue, include_timeline, priority).await?;
         self.stand(&mut detail, priority).await;
         Ok(detail)
     }
@@ -487,7 +526,7 @@ impl IssueTrackers {
                 .iter()
                 .enumerate()
                 .filter(|(_, issue)| issue.tracker == tracker.kind())
-                .map(|(position, issue)| (position, issue.clone()))
+                .map(|(position, issue)| (position, issue.normalized()))
                 .unzip();
             if theirs.is_empty() {
                 continue;
@@ -496,7 +535,11 @@ impl IssueTrackers {
                 .into_iter()
                 .zip(tracker.statuses(&theirs, priority).await)
             {
-                answered[position] = Some(status);
+                // Answered by the reference asked, which its asker knows it by.
+                answered[position] = Some(IssueStatus {
+                    issue: issues[position].clone(),
+                    ..status
+                });
             }
         }
         answered
@@ -519,9 +562,8 @@ impl IssueTrackers {
         cursor: Option<&str>,
         priority: Priority,
     ) -> Result<IssueCommentPage, IssueError> {
-        self.tracker(issue.tracker)?
-            .comments(issue, cursor, priority)
-            .await
+        let (tracker, issue) = self.asked(issue)?;
+        tracker.comments(&issue, cursor, priority).await
     }
 
     pub async fn candidates(
@@ -531,7 +573,7 @@ impl IssueTrackers {
         priority: Priority,
     ) -> Result<IssueCandidates, IssueError> {
         self.tracker(scope.tracker)?
-            .candidates(scope, query, priority)
+            .candidates(&scope.normalized(), query, priority)
             .await
     }
 
@@ -541,7 +583,7 @@ impl IssueTrackers {
         priority: Priority,
     ) -> Result<IssueTemplates, IssueError> {
         self.tracker(scope.tracker)?
-            .templates(scope, priority)
+            .templates(&scope.normalized(), priority)
             .await
     }
 
@@ -557,10 +599,14 @@ impl IssueTrackers {
                 "an issue needs a title",
             ));
         }
+        let request = CreateIssueRequest {
+            scope: request.scope.normalized(),
+            ..request.clone()
+        };
         self.writable_or_refused(&request.scope, priority).await?;
         let mut detail = self
             .tracker(request.scope.tracker)?
-            .create(request, priority)
+            .create(&request, priority)
             .await?;
         self.stand(&mut detail, priority).await;
         Ok(detail)
@@ -581,12 +627,12 @@ impl IssueTrackers {
                 "an issue needs a title",
             ));
         }
-        self.writable_or_refused(&request.issue.scope_ref(), priority)
-            .await?;
-        let mut detail = self
-            .tracker(request.issue.tracker)?
-            .update(request, priority)
-            .await?;
+        let (tracker, issue) = self.asked_to_write(&request.issue, priority).await?;
+        let request = UpdateIssueRequest {
+            issue,
+            ..request.clone()
+        };
+        let mut detail = tracker.update(&request, priority).await?;
         self.stand(&mut detail, priority).await;
         Ok(detail)
     }
@@ -596,12 +642,12 @@ impl IssueTrackers {
         request: &SetIssueStateRequest,
         priority: Priority,
     ) -> Result<IssueDetail, IssueError> {
-        self.writable_or_refused(&request.issue.scope_ref(), priority)
-            .await?;
-        let mut detail = self
-            .tracker(request.issue.tracker)?
-            .set_state(request, priority)
-            .await?;
+        let (tracker, issue) = self.asked_to_write(&request.issue, priority).await?;
+        let request = SetIssueStateRequest {
+            issue,
+            ..request.clone()
+        };
+        let mut detail = tracker.set_state(&request, priority).await?;
         self.stand(&mut detail, priority).await;
         Ok(detail)
     }
@@ -620,13 +666,11 @@ impl IssueTrackers {
                 "a comment needs words",
             ));
         }
-        self.writable_or_refused(&request.issue.scope_ref(), priority)
-            .await?;
-        let tracker = self.tracker(request.issue.tracker)?;
-        let detail = tracker.detail(&request.issue, false, priority).await?;
-        let audience = comment_audience(&detail.comment_audiences, request.audience)?;
+        let (tracker, issue) = self.asked_to_write(&request.issue, priority).await?;
+        let offered = tracker.comment_audiences(&issue, priority).await?;
         let request = CommentOnIssueRequest {
-            audience,
+            audience: comment_audience(&offered, request.audience)?,
+            issue,
             ..request.clone()
         };
         tracker.comment(&request, priority).await
@@ -637,16 +681,18 @@ impl IssueTrackers {
         request: &IssueReactionRequest,
         priority: Priority,
     ) -> Result<IssueReactions, IssueError> {
-        self.writable_or_refused(&request.issue.scope_ref(), priority)
-            .await?;
-        self.tracker(request.issue.tracker)?
-            .react(request, priority)
-            .await
+        let (tracker, issue) = self.asked_to_write(&request.issue, priority).await?;
+        let request = IssueReactionRequest {
+            issue,
+            ..request.clone()
+        };
+        tracker.react(&request, priority).await
     }
 
-    /// The link `request` asks for, as a Session holds it: what its asker
-    /// said of the issue, and whatever they left out read from its tracker,
-    /// which must answer for it, so no link stands to an issue nobody read.
+    /// The link to the issue `request` names, as a Session holds it, the
+    /// issue read from its tracker — afresh, or as this Server lately read it
+    /// — so no link stands to an issue nobody read, and none is told of in
+    /// its asker's words.
     pub async fn read_link(
         &self,
         request: &IssueLinkRequest,
@@ -654,15 +700,37 @@ impl IssueTrackers {
         linked_at: SessionTimestamp,
         priority: Priority,
     ) -> Result<SessionIssueLink, IssueError> {
-        check_named(&request.issue)?;
-        let said =
-            request.display_key.is_some() && request.title.is_some() && request.url.is_some();
-        let detail = if said {
-            None
-        } else {
-            Some(self.detail(&request.issue, false, priority).await?)
+        let detail = self.detail(&request.issue, false, priority).await?;
+        Ok(link_to(&detail, source, linked_at))
+    }
+
+    /// The link to the issue `request` names where its tracker did not
+    /// answer for it: what its asker said of it, and what its own coordinates
+    /// tell. Only a Session beginning holds one so, since nothing of its
+    /// beginning waits on a tracker.
+    pub fn unread_link(
+        &self,
+        request: &IssueLinkRequest,
+        source: IssueLinkSource,
+        linked_at: SessionTimestamp,
+    ) -> Result<SessionIssueLink, IssueError> {
+        let (tracker, issue) = self.asked(&request.issue)?;
+        let said = |said: &Option<String>| {
+            said.as_ref()
+                .filter(|text| !text.trim().is_empty())
+                .cloned()
         };
-        Ok(issue_link(request, detail.as_ref(), source, linked_at))
+        Ok(SessionIssueLink {
+            display_key: said(&request.display_key).unwrap_or_else(|| tracker.display_key(&issue)),
+            title: said(&request.title).unwrap_or_default(),
+            // A link is opened by whoever reads it, so it leads to a web page.
+            url: said(&request.url)
+                .filter(|url| url.starts_with("https://") || url.starts_with("http://"))
+                .unwrap_or_else(|| tracker.web_url(&issue)),
+            issue,
+            source,
+            linked_at,
+        })
     }
 
     /// The list error for `scopes` of `tracker` on `host` failing as `error`.
@@ -692,7 +760,7 @@ fn same_scope(left: &IssueScopeRef, right: &IssueScopeRef) -> bool {
 
 /// Refuses a reference naming no issue: one on a tracker this Server does
 /// not know, which a newer side sent, or with a part missing.
-pub(crate) fn check_named(issue: &IssueRef) -> Result<(), IssueError> {
+fn check_named(issue: &IssueRef) -> Result<(), IssueError> {
     if issue.tracker == IssueTrackerKind::Unknown {
         return Err(IssueError::new(
             IssueErrorKind::NotConfigured,
@@ -709,61 +777,21 @@ pub(crate) fn check_named(issue: &IssueRef) -> Result<(), IssueError> {
     Ok(())
 }
 
-/// The link `request` asks for, as a Session holds it: what its asker said of
-/// the issue, then what `detail` says where it was read, then what its own
-/// coordinates tell.
-pub(crate) fn issue_link(
-    request: &IssueLinkRequest,
-    detail: Option<&IssueDetail>,
+/// The link to the issue `detail` reads, as a Session holds it: under the
+/// scope the issue lives in now, whatever it was asked for by.
+pub(crate) fn link_to(
+    detail: &IssueDetail,
     source: IssueLinkSource,
     linked_at: SessionTimestamp,
 ) -> SessionIssueLink {
-    let issue = request.issue.normalized();
-    let summary = detail.map(|detail| &detail.summary);
-    let said = |said: &Option<String>, read: Option<&String>| {
-        said.as_ref()
-            .or(read)
-            .filter(|text| !text.trim().is_empty())
-            .cloned()
-    };
+    let summary = &detail.summary;
     SessionIssueLink {
-        display_key: said(
-            &request.display_key,
-            summary.map(|summary| &summary.display_key),
-        )
-        .unwrap_or_else(|| default_display_key(&issue)),
-        title: said(&request.title, summary.map(|summary| &summary.title)).unwrap_or_default(),
-        // A link is opened by whoever reads it, so it leads to a web page or
-        // where the issue's own coordinates say.
-        url: said(&request.url, summary.map(|summary| &summary.url))
-            .filter(|url| url.starts_with("https://") || url.starts_with("http://"))
-            .unwrap_or_else(|| default_url(&issue)),
-        issue,
+        issue: summary.issue.normalized(),
+        display_key: summary.display_key.clone(),
+        title: summary.title.clone(),
+        url: summary.url.clone(),
         source,
         linked_at,
-    }
-}
-
-/// Where an issue is read on the web, as its coordinates alone say; empty
-/// where they do not.
-fn default_url(issue: &IssueRef) -> String {
-    match issue.tracker {
-        IssueTrackerKind::GitHub => {
-            format!(
-                "https://{}/{}/issues/{}",
-                issue.host, issue.scope, issue.key
-            )
-        }
-        IssueTrackerKind::Unknown => String::new(),
-    }
-}
-
-/// How an issue's key is shown where nothing better is known: `#123` for a
-/// GitHub issue, the key itself elsewhere.
-fn default_display_key(issue: &IssueRef) -> String {
-    match issue.tracker {
-        IssueTrackerKind::GitHub => format!("#{}", issue.key),
-        IssueTrackerKind::Unknown => issue.key.clone(),
     }
 }
 

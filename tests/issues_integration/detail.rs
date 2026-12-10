@@ -12,9 +12,9 @@ use shaman::{
     forge::Priority,
     issues::IssueTrackerService,
     protocol::{
-        CommentOnIssueRequest, CreateIssueRequest, IssueErrorKind, IssueReactionKind,
-        IssueReactionRequest, IssueStateCategory, IssueViewerPermissions, SetIssueStateRequest,
-        UpdateIssueRequest,
+        CommentOnIssueRequest, CreateIssueRequest, IssueErrorKind, IssueEventKind,
+        IssuePullRequestState, IssueReactionKind, IssueReactionRequest, IssueStateCategory,
+        IssueViewerPermissions, SetIssueStateRequest, UpdateIssueRequest,
     },
     server::ServerClock,
 };
@@ -59,7 +59,8 @@ async fn labels_assignees_and_closing_pulls_are_read_to_the_end() {
           "createdAt": "2026-01-03T00:00:00Z", "source": pull_source("acme/widgets", 10) },
         { "__typename": "CrossReferencedEvent", "actor": { "login": "hubot" },
           "createdAt": "2026-01-04T00:00:00Z", "source": pull_source("other/fork", 3) },
-        { "__typename": "MilestonedEvent", "createdAt": "2026-01-05T00:00:00Z" },
+        { "__typename": "MilestonedEvent", "actor": { "login": "octocat" },
+          "createdAt": "2026-01-05T00:00:00Z" },
     ] });
     node["comments"] = json!({
         "totalCount": 150,
@@ -114,29 +115,39 @@ async fn labels_assignees_and_closing_pulls_are_read_to_the_end() {
     let pulls = detail
         .linked_pull_requests
         .iter()
-        .map(|pull| {
-            (
-                pull.display_key.as_str(),
-                pull.closes_issue,
-                pull.state.as_str(),
-            )
-        })
+        .map(|pull| (pull.display_key.as_str(), pull.closes_issue, pull.state))
         .collect::<Vec<_>>();
     // The closing pull request mentioned again stays closing; the one only
     // mentioning it stands beside them.
     assert_eq!(
         pulls,
         [
-            ("#10", true, "merged"),
-            ("#11", true, "merged"),
-            ("other/fork#3", false, "merged"),
+            ("#10", true, IssuePullRequestState::Merged),
+            ("#11", true, IssuePullRequestState::Merged),
+            ("other/fork#3", false, IssuePullRequestState::Merged),
         ]
     );
     assert_eq!(detail.summary.display_key, "#7");
     assert_eq!(detail.summary.comment_count, 150);
     assert_eq!(detail.comments_cursor.as_deref(), Some("C0"));
     assert_eq!(detail.comments.len(), 1);
-    assert_eq!(detail.timeline.len(), 4);
+    // What Shaman has no kind for still shows as something somebody did.
+    let kinds = detail.timeline.iter().map(|event| event.kind);
+    assert!(kinds.eq([
+        IssueEventKind::Labeled,
+        IssueEventKind::Referenced,
+        IssueEventKind::Referenced,
+        IssueEventKind::Unknown,
+    ]));
+    let milestoned = detail.timeline.last().unwrap();
+    assert_eq!(milestoned.actor.as_ref().unwrap().login, "octocat");
+    assert!(milestoned.at > detail.timeline[0].at);
+    let asked = fixture.fake.graphql_requests();
+    let asked = asked
+        .iter()
+        .find(|request| is(request, "IssueDetail"))
+        .unwrap();
+    assert!(asked.query.contains("MILESTONED_EVENT"), "and is asked for");
     assert_eq!(detail.reactions.len(), 1);
     assert!(detail.viewer_permissions.can_label && detail.viewer_permissions.can_edit);
     assert_eq!(

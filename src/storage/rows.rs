@@ -272,6 +272,7 @@ pub(super) struct SessionRow {
     remote_parent: Option<String>,
     prompt_cache: Option<String>,
     heard_peers: Option<String>,
+    issue_context: Option<String>,
 }
 
 #[derive(Insertable, Queryable, Selectable)]
@@ -528,19 +529,23 @@ impl StoredRows {
             brokered,
             moved_from,
             heard_peers,
+            issue_context,
             file_diffs,
         } = *session;
         let whole = unsaved.is_whole();
         let stored = unsaved.stored_counts();
         let session_id = snapshot.session.id;
         let id = session_id.to_string();
-        let session = SessionRow::from_parts(
+        let mut session = SessionRow::from_parts(
             summary,
             snapshot.revision,
             brokered,
             moved_from,
             heard_peers,
         )?;
+        session.issue_context = issue_context
+            .map(|context| encode(session_id, "issue context", context))
+            .transpose()?;
         let new_prompts = unstored(&snapshot.prompts, stored.prompts);
         let new_turns = unstored(&snapshot.turns, stored.turns);
         let new_messages = unstored(&snapshot.messages, stored.messages);
@@ -815,6 +820,7 @@ impl SessionRow {
                 .as_ref()
                 .map(|parent| encode(session_id, "remote parent", parent))
                 .transpose()?,
+            issue_context: None,
             prompt_cache: summary
                 .session
                 .prompt_cache
@@ -861,6 +867,18 @@ impl SessionRow {
             || Ok(Default::default()),
             |peers| decode(&self.id, "Peers heard", peers),
         )
+    }
+
+    /// What the Session's Agent is owed of the issues it was started from;
+    /// none where that no longer decodes, which is said in the Log rather
+    /// than keeping the Session from being read.
+    pub(super) fn issue_context(&self) -> Option<crate::provider::IssueContext> {
+        let stored = self.issue_context.as_deref()?;
+        serde_json::from_str(stored)
+            .inspect_err(|error| {
+                tracing::warn!(session = %self.id, "a Session's issue context no longer decodes: {error}");
+            })
+            .ok()
     }
 
     pub(super) fn into_summary_and_revision(

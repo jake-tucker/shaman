@@ -10,7 +10,7 @@ use shaman::{
     protocol::{ForgeHostConfig, IssueListRequest},
 };
 
-use super::fixture::{Fixture, argument, repository};
+use super::fixture::{Fixture, argument, detail_answer, is, issue, issue_node, repository, scope};
 
 /// Has the fake say every repository takes issues but those owned by `me`.
 fn forks_take_no_issues(fixture: &Fixture) {
@@ -172,4 +172,42 @@ async fn a_fork_that_takes_no_issues_is_listed_none() {
             .all(|request| !request.query.contains("search(")),
         "a fork without issues is never searched"
     );
+}
+
+#[tokio::test]
+async fn a_renamed_repositorys_scope_is_the_one_it_goes_by_now() {
+    let fixture = Fixture::new().await;
+    // Both remotes were added before the repository was renamed, or moved to
+    // another owner: GitHub answers to either name, as it does to Git.
+    fixture
+        .fake
+        .on_graphql_field(
+            "repository",
+            |_, _| json!({ "nameWithOwner": "Acme-Corp/Gadgets", "hasIssuesEnabled": true }),
+        )
+        .on_graphql_request(|request| {
+            is(request, "IssueDetail")
+                .then(|| detail_answer(issue_node("acme-corp/gadgets", 7, "OPEN", None), "WRITE"))
+        });
+    let directory = tempfile::tempdir().unwrap();
+    let trackers = fixture.trackers(vec![repository(
+        directory.path(),
+        "w",
+        &[
+            ("upstream", "https://github.com/acme/widgets"),
+            ("origin", "https://github.com/acme/gadgets"),
+        ],
+    )]);
+    let scopes = trackers.scopes().await.scopes;
+    assert_eq!(scopes.len(), 1, "one repository is one scope: {scopes:?}");
+    assert_eq!(scopes[0].scope, scope("acme-corp/gadgets"));
+    assert!(scopes[0].primary);
+    // Asked for by its old name, the issue says where it is, and is the
+    // Workspace's still.
+    let detail = trackers
+        .detail(&issue("acme/widgets", 7), false, Priority::Interactive)
+        .await
+        .unwrap();
+    assert_eq!(detail.summary.issue, issue("acme-corp/gadgets", 7));
+    assert!(detail.summary.writable);
 }

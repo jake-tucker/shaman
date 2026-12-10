@@ -52,6 +52,8 @@ pub(crate) struct SessionRows<'a> {
     pub(crate) moved_from: Option<&'a crate::protocol::ExecutionDirectory>,
     /// The Peers whose words the Session has taken (ADR-0107).
     pub(crate) heard_peers: &'a BTreeSet<String>,
+    /// What its Agent is owed of the issues it was started from (ADR-0110).
+    pub(crate) issue_context: Option<&'a crate::provider::IssueContext>,
     /// The diffs of its File Changes it holds, by their Activities
     /// (ADR-0085).
     pub(crate) file_diffs: &'a HashMap<ActivityId, HeldDiffs>,
