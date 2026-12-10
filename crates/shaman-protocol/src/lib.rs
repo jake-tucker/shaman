@@ -94,7 +94,7 @@ pub use workspace_paths::{MANAGED_WORKTREE_DIRECTORY, PathStyle, WorkspacePaths}
 /// The protocol version this build speaks: stated on every request a Peer
 /// makes of a Serving Server and on every answer that Server gives, and
 /// moved with every change to the wire (ADR-0078).
-pub const PROTOCOL_VERSION: u32 = 149;
+pub const PROTOCOL_VERSION: u32 = 150;
 
 /// The first protocol version whose issue listings take
 /// [`IssueFilter::mentions`] and [`IssueFilter::sort`]: a Server speaking an
@@ -123,6 +123,7 @@ mod attachment;
 mod brokered;
 mod divided_usage;
 mod forge;
+mod git_actions;
 mod grant;
 mod issues;
 mod pair_back;
@@ -148,6 +149,7 @@ pub use brokered::*;
 pub use divided_usage::DividedUsage;
 pub use file_change_diffs::*;
 pub use forge::*;
+pub use git_actions::*;
 pub use grant::{
     AwaitAllowedQuery, PeerCapability, PeerGrant, PeerGrantPreset, PeerRefusal, PostureCeiling,
     StatedGrant, UpdatePeerRequest,
@@ -2315,6 +2317,33 @@ pub struct WorktreeSettings {
     pub after_creation: AfterWorktreeCreation,
 }
 
+/// How the commit messages and pull requests written for the user read.
+#[derive(Clone, Debug, Default, Deserialize, Eq, PartialEq, Serialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
+pub struct SourceControlSettings {
+    pub writing_style: WritingStyle,
+    /// What [`WritingStyle::CustomInstructions`] follows, kept whichever style
+    /// is in force.
+    pub writing_style_instructions: String,
+}
+
+/// What a commit message or a pull request written for the user follows.
+#[derive(Clone, Copy, Debug, Default, Deserialize, Eq, PartialEq, Serialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
+#[serde(rename_all = "camelCase")]
+pub enum WritingStyle {
+    /// How the Repository's recent commits read.
+    #[default]
+    RepositoryConventions,
+    /// The Conventional Commits specification.
+    ConventionalCommits,
+    /// The user's own instructions.
+    CustomInstructions,
+}
+
+/// The longest the user's own writing instructions may run, in characters.
+pub const MAX_WRITING_STYLE_INSTRUCTIONS_CHARS: usize = 2_000;
+
 /// Where the Landing stands once a Session has begun in a Worktree created
 /// for it on submit.
 #[derive(Clone, Copy, Debug, Default, Deserialize, Eq, PartialEq, Serialize)]
@@ -3750,6 +3779,7 @@ pub struct EffectiveSettings {
     pub updates: UpdateSettings,
     /// The Forge Hosts this Server reaches, and how (ADR-0109).
     pub forge: ForgeSettings,
+    pub source_control: SourceControlSettings,
 }
 
 /// The Provider-native controls that govern which tool uses require an
@@ -4100,6 +4130,12 @@ pub enum SettingMutation {
     },
     WorktreeAfterCreation {
         value: Option<AfterWorktreeCreation>,
+    },
+    SourceControlWritingStyle {
+        value: Option<WritingStyle>,
+    },
+    SourceControlWritingStyleInstructions {
+        value: Option<String>,
     },
     /// Pins the whole list of Workspace Roots at once, so adding, editing and
     /// removing Roots is one change.
@@ -9396,6 +9432,9 @@ pub enum SessionErrorCode {
     /// files stand in its way, or its branch is checked out where it may not
     /// be. The message says which, and what to do.
     PullRequestCheckoutRefused,
+    /// A stacked git action, or the copy written for one, was refused before
+    /// anything was done, as its `git_action` says.
+    GitActionRefused,
     /// A code this reader does not know, from a Server newer than it: what
     /// went wrong is whatever the message beside it says (ADR-0078). No
     /// Server sends it; a reader reads every code it was built without as
@@ -9447,6 +9486,15 @@ pub struct SessionError {
         deserialize_with = "issues::readable_issue_error"
     )]
     pub issue: Option<Box<IssueErrorKind>>,
+    /// Why a stacked git action was refused, where that is why the request
+    /// failed. One this reader cannot read reads as none, so the error is
+    /// still read and its message shown (ADR-0078).
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "git_actions::readable_git_action_error"
+    )]
+    pub git_action: Option<Box<GitActionError>>,
     /// The Capability the Peer asking was refused for want of. One this
     /// reader does not know reads as none, its message standing for it
     /// (ADR-0078).
@@ -9474,6 +9522,7 @@ impl SessionError {
             posture_ceiling: None,
             forge: None,
             issue: None,
+            git_action: None,
         }
     }
 

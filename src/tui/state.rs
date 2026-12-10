@@ -97,8 +97,9 @@ use super::{
         command_for_sidebar_event, command_for_sidebar_menu_event,
         command_for_subagent_picker_event, command_for_subagent_view_event,
         command_for_subagent_view_leader_event, command_for_terminal_event,
-        command_for_theme_picker_event, command_for_workspace_description_editor_event,
-        command_for_workspace_picker_event, command_for_workspace_picker_menu_event,
+        command_for_text_editor_event, command_for_theme_picker_event,
+        command_for_workspace_description_editor_event, command_for_workspace_picker_event,
+        command_for_workspace_picker_menu_event,
     },
     manual_form::ManualForm,
     metrics::{
@@ -136,6 +137,7 @@ use super::{
     subagent_picker::SubagentPicker,
     subagent_place::SpawnPlaces,
     text_binding::{BoundAttachment, attachment_name},
+    text_editor::CaretMove,
     theme_picker::ThemePicker,
     transcript::{
         ActivityVisibility, Grouping, InterventionRows, MessageStart, PendingPrompt,
@@ -3674,6 +3676,8 @@ impl TuiState {
             Some(SelectionSurface::NumericEditor)
         } else if self.settings_panel.list_editor_is_open() {
             Some(SelectionSurface::ListEditor)
+        } else if self.settings_panel.text_editor().is_some() {
+            Some(SelectionSurface::TextEditor)
         } else if self.manual_form.is_open() {
             Some(SelectionSurface::ManualForm)
         } else if self.settings_panel.is_open() {
@@ -11852,6 +11856,19 @@ impl Application {
             | SemanticCommandId::SettingsListCancel) => {
                 Ok(self.handle_list_editor_command(command, invocation.subject))
             }
+            command @ (SemanticCommandId::SettingsTextInsert
+            | SemanticCommandId::SettingsTextDeleteBackward
+            | SemanticCommandId::SettingsTextDeleteForward
+            | SemanticCommandId::SettingsTextLeft
+            | SemanticCommandId::SettingsTextRight
+            | SemanticCommandId::SettingsTextUp
+            | SemanticCommandId::SettingsTextDown
+            | SemanticCommandId::SettingsTextLineStart
+            | SemanticCommandId::SettingsTextLineEnd
+            | SemanticCommandId::SettingsTextSave
+            | SemanticCommandId::SettingsTextCancel) => {
+                Ok(self.handle_text_editor_command(command, invocation.subject))
+            }
             command @ (SemanticCommandId::SettingsProvidersBrowseRegistry
             | SemanticCommandId::SettingsProvidersAddManual
             | SemanticCommandId::SettingsProviderToggle
@@ -12864,6 +12881,11 @@ impl Application {
                                 .settings_panel
                                 .open_list_editor(choice, self.state.model.settings());
                         }
+                        SettingChoiceSurface::Text(choice) => {
+                            self.state
+                                .settings_panel
+                                .open_text_editor(choice, self.state.model.settings());
+                        }
                     }
                 }
                 None
@@ -13006,6 +13028,62 @@ impl Application {
                             editor.delete_backward();
                         }
                         (SemanticCommandId::SettingsListRemove, _) => editor.remove(),
+                        _ => {}
+                    }
+                }
+            }
+        }
+        ApplicationTransition::Continue
+    }
+
+    /// Handles the text editor's own commands, which edit the draft it holds
+    /// until saving answers with the one mutation pinning the whole text. One
+    /// reaching it from beneath another surface changes nothing the reader
+    /// cannot see.
+    fn handle_text_editor_command(
+        &mut self,
+        command: SemanticCommandId,
+        subject: SemanticSubject,
+    ) -> ApplicationTransition {
+        if !matches!(
+            self.state.surface_above_interventions(),
+            Some(SurfaceAboveInterventions::Selection(
+                SelectionSurface::TextEditor
+            ))
+        ) {
+            return ApplicationTransition::Continue;
+        }
+        let panel = &mut self.state.settings_panel;
+        match command {
+            SemanticCommandId::SettingsTextSave => {
+                return panel.save_text_edit().map_or(
+                    ApplicationTransition::Continue,
+                    ApplicationTransition::mutate_setting,
+                );
+            }
+            SemanticCommandId::SettingsTextCancel => panel.cancel_text_edit(),
+            command => {
+                if let Some(editor) = panel.edit_text() {
+                    match (command, subject) {
+                        (SemanticCommandId::SettingsTextInsert, SemanticSubject::Text(text)) => {
+                            editor.insert(&text);
+                        }
+                        (SemanticCommandId::SettingsTextDeleteBackward, _) => {
+                            editor.delete_backward();
+                        }
+                        (SemanticCommandId::SettingsTextDeleteForward, _) => {
+                            editor.delete_forward();
+                        }
+                        (SemanticCommandId::SettingsTextLeft, _) => editor.step(CaretMove::Left),
+                        (SemanticCommandId::SettingsTextRight, _) => editor.step(CaretMove::Right),
+                        (SemanticCommandId::SettingsTextUp, _) => editor.step(CaretMove::Up),
+                        (SemanticCommandId::SettingsTextDown, _) => editor.step(CaretMove::Down),
+                        (SemanticCommandId::SettingsTextLineStart, _) => {
+                            editor.step(CaretMove::LineStart);
+                        }
+                        (SemanticCommandId::SettingsTextLineEnd, _) => {
+                            editor.step(CaretMove::LineEnd);
+                        }
                         _ => {}
                     }
                 }
@@ -14158,6 +14236,7 @@ impl Application {
                     return command_for_numeric_editor_event(event);
                 }
                 SelectionSurface::ListEditor => return command_for_list_editor_event(event),
+                SelectionSurface::TextEditor => return command_for_text_editor_event(event),
                 SelectionSurface::Settings if self.state.settings_panel.shows_integrations() => {
                     return super::integrations::command_for_integrations_event(
                         event,

@@ -158,6 +158,9 @@ pub(super) enum SelectionSurface {
     Settings,
     NumericEditor,
     ListEditor,
+    /// The editor of a Setting holding several lines of text, over the
+    /// settings panel.
+    TextEditor,
     /// The ACP Registry browser, over the settings panel or Onboarding.
     RegistryBrowser,
     /// The manual ACP form, over the settings panel.

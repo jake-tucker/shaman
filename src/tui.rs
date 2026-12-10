@@ -63,6 +63,7 @@ mod state;
 mod subagent_picker;
 mod subagent_place;
 mod text_binding;
+mod text_editor;
 mod text_layout;
 mod theme_picker;
 mod transcript;

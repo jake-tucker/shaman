@@ -602,6 +602,17 @@ const fn needed_by(id: SemanticCommandId) -> Option<PeerCapability> {
         | Id::SettingsProvidersBrowseRegistry
         | Id::SettingsProvidersAddManual
         | Id::SettingsIntegrationsOpen
+        | Id::SettingsTextInsert
+        | Id::SettingsTextDeleteBackward
+        | Id::SettingsTextDeleteForward
+        | Id::SettingsTextLeft
+        | Id::SettingsTextRight
+        | Id::SettingsTextUp
+        | Id::SettingsTextDown
+        | Id::SettingsTextLineStart
+        | Id::SettingsTextLineEnd
+        | Id::SettingsTextSave
+        | Id::SettingsTextCancel
         | Id::IssuesToggle
         | Id::LandingIssueDetach
         | Id::RegistryBrowserPrevious

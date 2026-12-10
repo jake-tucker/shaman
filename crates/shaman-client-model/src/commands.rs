@@ -644,6 +644,19 @@ pub enum SemanticCommandId {
     /// its Setting refuses.
     SettingsListSave,
     SettingsListCancel,
+    /// Puts the typed or pasted text its invocation carries where the caret
+    /// stands in the text editor.
+    SettingsTextInsert,
+    SettingsTextDeleteBackward,
+    SettingsTextDeleteForward,
+    SettingsTextLeft,
+    SettingsTextRight,
+    SettingsTextUp,
+    SettingsTextDown,
+    SettingsTextLineStart,
+    SettingsTextLineEnd,
+    SettingsTextSave,
+    SettingsTextCancel,
     /// The settings panel's Providers tab, its ACP Registry browser and its
     /// manual ACP form, and Onboarding's way into that browser.
     SettingsProvidersBrowseRegistry,
@@ -1121,6 +1134,17 @@ impl SemanticCommandId {
             Self::SettingsListBrowse => "settings.list.browse",
             Self::SettingsListSave => "settings.list.save",
             Self::SettingsListCancel => "settings.list.cancel",
+            Self::SettingsTextInsert => "settings.text.insert",
+            Self::SettingsTextDeleteBackward => "settings.text.delete-backward",
+            Self::SettingsTextDeleteForward => "settings.text.delete-forward",
+            Self::SettingsTextLeft => "settings.text.left",
+            Self::SettingsTextRight => "settings.text.right",
+            Self::SettingsTextUp => "settings.text.up",
+            Self::SettingsTextDown => "settings.text.down",
+            Self::SettingsTextLineStart => "settings.text.line-start",
+            Self::SettingsTextLineEnd => "settings.text.line-end",
+            Self::SettingsTextSave => "settings.text.save",
+            Self::SettingsTextCancel => "settings.text.cancel",
             Self::SettingsProvidersBrowseRegistry => "settings.providers.browse-registry",
             Self::SettingsProvidersAddManual => "settings.providers.add-manual",
             Self::RegistryBrowserPrevious => "registry-browser.previous",

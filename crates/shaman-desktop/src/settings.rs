@@ -46,7 +46,7 @@ use shaman_protocol::{
     SettingsDiagnosticSeverity, WorkspacePaths,
     settings::{
         NumericSettingChoice, SCHEMA, SettingChoice, SettingChoiceSurface, SettingDescriptor,
-        SettingGroup, SettingValues, TextListSettingChoice,
+        SettingGroup, SettingValues, TextListSettingChoice, TextSettingChoice,
     },
 };
 
@@ -68,6 +68,7 @@ pub(crate) mod providers;
 pub(crate) mod split;
 #[cfg(test)]
 mod tests;
+pub(crate) mod text_setting;
 
 /// Unified maximum width of the settings modal sheet across all eight groups, in points.
 pub(crate) const SHEET_MAX_WIDTH: f32 = 920.0;
@@ -339,6 +340,8 @@ pub(crate) enum RowControl {
     },
     /// Open Setting with an inline list editor (`chosen_at: Some(TextList)`).
     TextList { choice: TextListSettingChoice },
+    /// Open Setting with an inline multi-line editor (`chosen_at: Some(Text)`).
+    Text { choice: TextSettingChoice },
     /// Open Setting combining named choices with a Setting-mode `ModelPicker` (`chosen_at: Some(AgentSelection)`).
     AgentSelection {
         named: &'static [SettingChoice],
@@ -408,6 +411,10 @@ pub(crate) fn row_control(descriptor: &SettingDescriptor) -> Option<RowControl> 
             chosen_at: Some(SettingChoiceSurface::TextList(choice)),
             ..
         } => Some(RowControl::TextList { choice }),
+        SettingValues::Open {
+            chosen_at: Some(SettingChoiceSurface::Text(choice)),
+            ..
+        } => Some(RowControl::Text { choice }),
         SettingValues::Open {
             named,
             chosen_at: Some(SettingChoiceSurface::AgentSelection { current, pin }),
@@ -584,6 +591,11 @@ pub(crate) enum PendingIntent {
         mutation: SettingMutation,
         entries: Vec<String>,
     },
+    /// Pin a text Open Setting to `text` via `mutation`.
+    PinText {
+        mutation: SettingMutation,
+        text: String,
+    },
     /// Pin a Numeric Open Setting to `value`, carrying both the typed mutation and its parsed integer so the inline
     /// input, live preview, and accessibility value update optimistically while the Server answers.
     PinNumeric {
@@ -605,6 +617,7 @@ impl PendingIntent {
         match self {
             Self::Pin(mutation)
             | Self::PinTextList { mutation, .. }
+            | Self::PinText { mutation, .. }
             | Self::PinNumeric { mutation, .. }
             | Self::PinAgentSelection { mutation, .. } => Some(mutation),
             Self::Reset => None,
@@ -679,6 +692,8 @@ pub(crate) struct SettingsView {
     list_browser_target: Option<TextListTarget>,
     /// Active inline `TextEdit` draft buffers for Open numeric Settings, keyed by Setting key.
     numeric_drafts: HashMap<&'static str, TextEdit>,
+    /// What is being written for multi-line text Settings and not yet saved, keyed by Setting key.
+    text_drafts: HashMap<&'static str, TextEdit>,
     /// Active `AgentSelection` target while `ModelPicker` is open in Setting mode.
     agent_picker_target: Option<AgentSelectionTarget>,
     /// Structured whole-file error list from the latest snapshot while Settings is open, used to detect live arrivals
@@ -716,6 +731,7 @@ impl Default for SettingsView {
             empty_list_input: TextEdit::new(""),
             list_browser_target: None,
             numeric_drafts: HashMap::new(),
+            text_drafts: HashMap::new(),
             agent_picker_target: None,
             last_file_errors: Vec::new(),
             file_error_viewport_h: 0.0,
@@ -786,6 +802,7 @@ impl SettingsView {
         self.list_inputs.clear();
         self.list_browser_target = None;
         self.numeric_drafts.clear();
+        self.text_drafts.clear();
         self.agent_picker_target = None;
         self.last_file_errors.clear();
         self.file_error_viewport_h = 0.0;
@@ -831,6 +848,7 @@ impl SettingsView {
             Some(PendingIntent::Reset) => choice.seed(&EffectiveSettings::default()),
             Some(
                 PendingIntent::Pin(_)
+                | PendingIntent::PinText { .. }
                 | PendingIntent::PinNumeric { .. }
                 | PendingIntent::PinAgentSelection { .. },
             )
@@ -850,9 +868,12 @@ impl SettingsView {
             Some(PendingIntent::PinAgentSelection { selection, .. }) => Some(selection.clone()),
             Some(PendingIntent::Pin(_)) => None,
             Some(PendingIntent::Reset) => (choice.current)(&EffectiveSettings::default()),
-            Some(PendingIntent::PinTextList { .. } | PendingIntent::PinNumeric { .. }) | None => {
-                (choice.current)(settings)
-            }
+            Some(
+                PendingIntent::PinTextList { .. }
+                | PendingIntent::PinText { .. }
+                | PendingIntent::PinNumeric { .. },
+            )
+            | None => (choice.current)(settings),
         }
     }
 
@@ -1067,6 +1088,7 @@ impl SettingsView {
             Some(
                 PendingIntent::Pin(_)
                 | PendingIntent::PinTextList { .. }
+                | PendingIntent::PinText { .. }
                 | PendingIntent::PinAgentSelection { .. },
             )
             | None => numeric.seed(settings),
@@ -1124,6 +1146,10 @@ impl SettingsView {
                 let entries = self.displayed_entries(descriptor, choice, settings);
                 text_list_accessible_value(choice, entries.len())
             }
+            RowControl::Text { choice } => text_setting::text_accessible_value(
+                choice,
+                &self.displayed_text(descriptor, choice, settings),
+            ),
             RowControl::AgentSelection { named, choice } => {
                 if let Some(selection) =
                     self.displayed_agent_selection(descriptor, choice, settings)
@@ -1159,6 +1185,7 @@ impl SettingsView {
             RowControl::Switch { .. }
             | RowControl::Segments { .. }
             | RowControl::TextList { .. }
+            | RowControl::Text { .. }
             | RowControl::AgentSelection { .. }
             | RowControl::OpenNamed { .. } => None,
         }
@@ -1809,7 +1836,9 @@ impl Window {
                     self.apply_descriptor_choice(descriptor, next);
                 }
             }
-            RowControl::PureNumeric { .. } | RowControl::TextList { .. } => {}
+            RowControl::PureNumeric { .. }
+            | RowControl::TextList { .. }
+            | RowControl::Text { .. } => {}
             RowControl::HybridNumeric { named, numeric } => {
                 let current = self
                     .settings
@@ -1915,7 +1944,9 @@ impl Window {
                     .unwrap_or_else(|| default_choice_index(descriptor));
                 self.apply_descriptor_choice(descriptor, (current + 1) % choices.len());
             }
-            RowControl::PureNumeric { .. } | RowControl::TextList { .. } => {}
+            RowControl::PureNumeric { .. }
+            | RowControl::TextList { .. }
+            | RowControl::Text { .. } => {}
             RowControl::HybridNumeric { named, numeric } => {
                 let total = named.len() + 1;
                 let current = self
@@ -1985,6 +2016,7 @@ impl Window {
     pub(crate) fn reset_descriptor(&mut self, descriptor: &'static SettingDescriptor) {
         self.settings.list_inputs.remove(descriptor.key);
         self.settings.numeric_drafts.remove(descriptor.key);
+        self.settings.text_drafts.remove(descriptor.key);
         self.send_setting_mutation(
             descriptor.key,
             descriptor.reset.clone(),
@@ -2034,6 +2066,13 @@ impl Window {
         };
         if text_list_choice(descriptor).is_some() {
             self.focus_text_list_input(row_index, descriptor.key, true, tx);
+        } else if let Some(choice) = text_setting::text_choice(descriptor) {
+            self.focus_text_input(
+                row_index,
+                text_setting::TextTarget { descriptor, choice },
+                true,
+                tx,
+            );
         } else if let Some(numeric) = self
             .settings
             .row_has_active_numeric_input(descriptor, self.model.settings())
@@ -2361,6 +2400,12 @@ fn sheet_key_preview(window: &mut Window, ev: &KeyEvent, tx: &mut Tx) -> bool {
                 .map(str::to_owned)
             {
                 window.revert_numeric_draft(&setting_key, tx);
+            } else if let Some(setting_key) = tx
+                .focused()
+                .and_then(|key| key.strip_prefix(text_setting::ROW_TEXT_INPUT_KEY_PREFIX))
+                .map(str::to_owned)
+            {
+                window.revert_text_draft(&setting_key, tx);
             } else if !window.cancel_peer_edit(tx) && !window.step_back_in_settings(tx) {
                 window.close_settings(tx);
             }
@@ -2402,6 +2447,8 @@ fn sheet_key_preview(window: &mut Window, ev: &KeyEvent, tx: &mut Tx) -> bool {
                     || key.starts_with(peers::KEY_PREFIX)
                     || key.starts_with(ROW_NUMERIC_INPUT_PREFIX)
                     || key.starts_with(ROW_LIST_INPUT_KEY_PREFIX)
+                    || key.starts_with(text_setting::ROW_TEXT_INPUT_KEY_PREFIX)
+                    || key.starts_with(text_setting::ROW_TEXT_SAVE_KEY_PREFIX)
                     || key.starts_with(ROW_LIST_REMOVE_KEY_PREFIX)
                     || key.starts_with(ROW_LIST_ADD_KEY_PREFIX)
                     || key.starts_with(ROW_LIST_BROWSE_KEY_PREFIX)
@@ -2409,6 +2456,7 @@ fn sheet_key_preview(window: &mut Window, ev: &KeyEvent, tx: &mut Tx) -> bool {
                     || (key.starts_with(ROW_KEY_PREFIX)
                         && window.selected_setting_descriptor().is_some_and(|d| {
                             text_list_choice(d).is_some()
+                                || text_setting::text_choice(d).is_some()
                                 || agent_selection_choice(d).is_some()
                                 || window
                                     .settings
@@ -4046,10 +4094,7 @@ pub(crate) fn setting_row(
         }
     }
 
-    if let Some(RowControl::TextList { choice }) = control_shape {
-        let entries = window
-            .settings
-            .displayed_entries(descriptor, choice, settings);
+    if let Some(RowControl::TextList { .. } | RowControl::Text { .. }) = control_shape {
         let header_row = if pinned {
             let reset = reset_button(descriptor, context, kit);
             if stacked {
@@ -4071,19 +4116,31 @@ pub(crate) fn setting_row(
         } else {
             col().w_full().a11y_hidden().child(text_block.w_full())
         };
-        let list_body = text_list_controls(
-            window,
-            TextListTarget {
-                descriptor,
-                choice,
-                context,
-            },
-            placement,
-            &entries,
-            error.is_some(),
-            kit,
-        );
-        item = item.role("option").child(header_row).child(list_body);
+        let body = match control_shape {
+            Some(RowControl::TextList { choice }) => text_list_controls(
+                window,
+                TextListTarget {
+                    descriptor,
+                    choice,
+                    context,
+                },
+                placement,
+                &window
+                    .settings
+                    .displayed_entries(descriptor, choice, settings),
+                error.is_some(),
+                kit,
+            ),
+            Some(RowControl::Text { choice }) => text_setting::controls(
+                window,
+                text_setting::TextTarget { descriptor, choice },
+                placement,
+                error.is_some(),
+                kit,
+            ),
+            _ => el(),
+        };
+        item = item.role("option").child(header_row).child(body);
     } else {
         let has_active_input = window
             .settings
@@ -4236,7 +4293,9 @@ pub(crate) fn setting_row(
                     track
                 }
             }
-            Some(RowControl::TextList { .. }) => unreachable!("handled above"),
+            Some(RowControl::TextList { .. } | RowControl::Text { .. }) => {
+                unreachable!("handled above")
+            }
             None => match descriptor.values {
                 SettingValues::Open { spell, .. } => row()
                     .key(row_custom_badge_key(descriptor.key))

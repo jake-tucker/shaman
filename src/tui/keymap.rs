@@ -1735,6 +1735,47 @@ pub(super) fn command_for_list_editor_event(event: InputEvent) -> Option<Command
     Some(CommandId::InvokeSemantic(semantic))
 }
 
+/// What an event does in the text editor: it types and edits as the composer
+/// does, and saves and gives up as the list editor does.
+pub(super) fn command_for_text_editor_event(event: InputEvent) -> Option<CommandId> {
+    let insert = |text| CommandId::InvokeSemanticText(SemanticCommandId::SettingsTextInsert, text);
+    let key = match event {
+        InputEvent::Key(key) => key,
+        InputEvent::Paste(text) => return Some(insert(text)),
+        _ => return None,
+    };
+    if !matches!(key.kind, KeyEventKind::Press | KeyEventKind::Repeat) {
+        return None;
+    }
+    let semantic = match (key.code, key.modifiers) {
+        (KeyCode::Enter, KeyModifiers::SHIFT | KeyModifiers::CONTROL | KeyModifiers::ALT)
+        | (KeyCode::Char('j'), KeyModifiers::CONTROL) => return Some(insert("\n".to_owned())),
+        (KeyCode::Enter, KeyModifiers::NONE) => SemanticCommandId::SettingsTextSave,
+        (KeyCode::Esc, KeyModifiers::NONE) => SemanticCommandId::SettingsTextCancel,
+        (KeyCode::Backspace, KeyModifiers::NONE | KeyModifiers::SHIFT) => {
+            SemanticCommandId::SettingsTextDeleteBackward
+        }
+        (KeyCode::Delete, KeyModifiers::NONE) => SemanticCommandId::SettingsTextDeleteForward,
+        (KeyCode::Left, KeyModifiers::NONE) => SemanticCommandId::SettingsTextLeft,
+        (KeyCode::Right, KeyModifiers::NONE) => SemanticCommandId::SettingsTextRight,
+        (KeyCode::Up, KeyModifiers::NONE) => SemanticCommandId::SettingsTextUp,
+        (KeyCode::Down, KeyModifiers::NONE) => SemanticCommandId::SettingsTextDown,
+        (KeyCode::Home, KeyModifiers::NONE) | (KeyCode::Char('a'), KeyModifiers::CONTROL) => {
+            SemanticCommandId::SettingsTextLineStart
+        }
+        (KeyCode::End, KeyModifiers::NONE) | (KeyCode::Char('e'), KeyModifiers::CONTROL) => {
+            SemanticCommandId::SettingsTextLineEnd
+        }
+        (KeyCode::Char(character), modifiers)
+            if !modifiers.intersects(KeyModifiers::ALT | KeyModifiers::CONTROL) =>
+        {
+            return Some(insert(character.to_string()));
+        }
+        _ => return None,
+    };
+    Some(CommandId::InvokeSemantic(semantic))
+}
+
 struct PickerCommandBindings {
     previous: CommandId,
     next: CommandId,

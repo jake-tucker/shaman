@@ -2015,7 +2015,7 @@ pub(crate) fn spawn_issues_ask(
 pub(crate) fn spawn_pull_request_statuses(
     commands: SessionCommands,
     ask: shaman_client_model::pull_request_statuses::PullRequestStatusesAsk,
-    arrivals: UnboundedSender<Arrival>,
+    arrivals: Arrivals,
 ) {
     tokio::spawn(async move {
         let result = commands

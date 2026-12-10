@@ -23,11 +23,12 @@ use crate::{
     AcpProviderPin, AcpProviderSettings, AfterWorktreeCreation, AgentSelection, AppearanceMode,
     AsideVisibility, AutoReclaim, AutoSettle, ClaudePermissionMode, CodexApprovalPolicy,
     CodexSandboxMode, CommandAutoExpand, CopilotPermissions, DerivationErrand, EffectiveSettings,
-    FoldPosture, GroupPosture, LandingPage, NotificationEvents, PenaltyThreshold, ProviderId,
-    ReasoningSummaryDetail, ReasoningVisibility, RelayAddressError, ScheduledCompactionSessions,
-    SessionContentWidth, SettingMutation, SettingScope, SidebarRowDensity, SidebarScope,
-    SidebarVisibility, TextSelectionCopy, TextSelectionPlainText, ToolCallVisibility, UpdateMode,
-    holdable_relay_address, holdable_relay_addresses, parse_relay_address,
+    FoldPosture, GroupPosture, LandingPage, MAX_WRITING_STYLE_INSTRUCTIONS_CHARS,
+    NotificationEvents, PenaltyThreshold, ProviderId, ReasoningSummaryDetail, ReasoningVisibility,
+    RelayAddressError, ScheduledCompactionSessions, SessionContentWidth, SettingMutation,
+    SettingScope, SidebarRowDensity, SidebarScope, SidebarVisibility, TextSelectionCopy,
+    TextSelectionPlainText, ToolCallVisibility, UpdateMode, WritingStyle, holdable_relay_address,
+    holdable_relay_addresses, parse_relay_address,
 };
 
 use keys::*;
@@ -65,6 +66,9 @@ pub mod keys {
     pub const WORKTREE_AUTO_RECLAIM: &str = "worktree.autoReclaim";
     pub const WORKTREE_AFTER_CREATION: &str = "worktree.afterCreation";
     pub const WORKSPACE_ROOTS: &str = "workspace.roots";
+    pub const SOURCE_CONTROL_WRITING_STYLE: &str = "sourceControl.writingStyle";
+    pub const SOURCE_CONTROL_WRITING_STYLE_INSTRUCTIONS: &str =
+        "sourceControl.writingStyleInstructions";
     pub const PROVIDER_CODEX_ENABLED: &str = "provider.codex.enabled";
     pub const PROVIDER_CODEX_REASONING_SUMMARY: &str = "provider.codex.reasoningSummary";
     pub const PROVIDER_CODEX_APPROVAL_POLICY: &str = "provider.codex.approvalPolicy";
@@ -251,6 +255,12 @@ pub const APPROVAL_POSTURE_ACCESS: SidekickAccess = SidekickAccess::ReadOnly {
           the user",
 };
 
+/// What each Setting governing how copy is written for the user declares: it
+/// words the Prompt of an Errand Shaman runs on the user's behalf.
+pub const WRITING_STYLE_ACCESS: SidekickAccess = SidekickAccess::ReadOnly {
+    why: "it shapes what is asked of a provider on the user's behalf",
+};
+
 /// What each Setting governing scheduled Compaction declares: with it, Shaman
 /// spends on the user's behalf without being asked in the moment (ADR 0073).
 pub const SCHEDULED_COMPACTION_ACCESS: SidekickAccess = SidekickAccess::ReadOnly {
@@ -354,7 +364,143 @@ pub enum SettingChoiceSurface {
     /// by the Setting, so the panel hosts it for any Setting holding a list of
     /// strings.
     TextList(TextListSettingChoice),
+    /// An editor for several lines of text, held to a length and saved as one
+    /// pin. Like the numeric and list editors it is declared whole by the
+    /// Setting, so a surface hosts it for any Setting holding text.
+    Text(TextSettingChoice),
 }
+
+/// Everything a reusable text editor needs to edit one Setting holding lines
+/// of text. The Server's loader holds a Config Document's text to the same
+/// rule, read off [`Self::refusal`].
+#[derive(Clone, Copy, Debug)]
+pub struct TextSettingChoice {
+    label: &'static str,
+    placeholder: &'static str,
+    max_chars: usize,
+    seed: fn(&EffectiveSettings) -> String,
+    pin: fn(String) -> SettingMutation,
+    /// What is said quietly beside the text where `settings` leave it without
+    /// effect.
+    inactive: fn(&EffectiveSettings) -> Option<&'static str>,
+}
+
+impl TextSettingChoice {
+    pub const fn new(
+        label: &'static str,
+        placeholder: &'static str,
+        max_chars: usize,
+        seed: fn(&EffectiveSettings) -> String,
+        pin: fn(String) -> SettingMutation,
+    ) -> Self {
+        Self {
+            label,
+            placeholder,
+            max_chars,
+            seed,
+            pin,
+            inactive: |_| None,
+        }
+    }
+
+    /// The same text, said by `inactive` to have no effect where other
+    /// Settings leave it none. It is shown and kept all the same.
+    pub const fn inactive_where(
+        self,
+        inactive: fn(&EffectiveSettings) -> Option<&'static str>,
+    ) -> Self {
+        Self { inactive, ..self }
+    }
+
+    /// What the text is, for the editor's heading.
+    pub fn label(self) -> &'static str {
+        self.label
+    }
+
+    /// What the empty editor reads.
+    pub fn placeholder(self) -> &'static str {
+        self.placeholder
+    }
+
+    /// The most characters the text may run to.
+    pub fn max_chars(self) -> usize {
+        self.max_chars
+    }
+
+    /// The text in force, which the editor opens on.
+    pub fn seed(self, settings: &EffectiveSettings) -> String {
+        (self.seed)(settings)
+    }
+
+    /// Why the text has no effect as `settings` stand, where it has none.
+    pub fn inactive(self, settings: &EffectiveSettings) -> Option<&'static str> {
+        (self.inactive)(settings)
+    }
+
+    /// `text` as the Setting holds it: its lines broken alike whichever
+    /// platform wrote them, and no control character but those and tabs.
+    pub fn normalized(self, text: &str) -> String {
+        text.replace("\r\n", "\n")
+            .replace('\r', "\n")
+            .chars()
+            .filter(|character| matches!(character, '\n' | '\t') || !character.is_control())
+            .collect()
+    }
+
+    /// How many characters of the most it may hold `text` runs to, as the
+    /// editor counts them: `12 / 2,000`.
+    pub fn counter(self, text: &str) -> String {
+        format!(
+            "{} / {}",
+            grouped(self.normalized(text).chars().count()),
+            grouped(self.max_chars)
+        )
+    }
+
+    /// Why the Setting refuses `text`, where it does.
+    pub fn refusal(self, text: &str) -> Option<String> {
+        (self.normalized(text).chars().count() > self.max_chars).then(|| {
+            format!(
+                "it may run to {} characters at most",
+                grouped(self.max_chars)
+            )
+        })
+    }
+
+    /// The one mutation pinning `text`, or why the Setting refuses it.
+    pub fn accept(self, text: &str) -> Result<SettingMutation, String> {
+        match self.refusal(text) {
+            Some(refusal) => Err(refusal),
+            None => Ok((self.pin)(self.normalized(text))),
+        }
+    }
+}
+
+/// `count` with its thousands set apart: `2,000`.
+fn grouped(count: usize) -> String {
+    let digits = count.to_string();
+    let mut grouped = String::with_capacity(digits.len() + digits.len() / 3);
+    for (index, digit) in digits.chars().enumerate() {
+        if index > 0 && (digits.len() - index).is_multiple_of(3) {
+            grouped.push(',');
+        }
+        grouped.push(digit);
+    }
+    grouped
+}
+
+/// The user's own writing instructions' text.
+pub const WRITING_STYLE_INSTRUCTIONS_TEXT: TextSettingChoice = TextSettingChoice::new(
+    "Writing instructions",
+    "How commit messages and pull requests should read",
+    MAX_WRITING_STYLE_INSTRUCTIONS_CHARS,
+    |settings| settings.source_control.writing_style_instructions.clone(),
+    |text| SettingMutation::SourceControlWritingStyleInstructions { value: Some(text) },
+)
+.inactive_where(|settings| {
+    (settings.source_control.writing_style != WritingStyle::CustomInstructions)
+        .then_some("Applies when writing style is Custom instructions")
+});
 
 /// Everything a reusable numeric editor needs to edit one Setting. Callers
 /// receive the seed text and either a complete typed mutation or the concise
@@ -1053,6 +1199,16 @@ fn in_force(mutation: &SettingMutation, settings: &EffectiveSettings) -> Setting
         SettingMutation::WorktreeAfterCreation { .. } => SettingMutation::WorktreeAfterCreation {
             value: Some(settings.worktree.after_creation),
         },
+        SettingMutation::SourceControlWritingStyle { .. } => {
+            SettingMutation::SourceControlWritingStyle {
+                value: Some(settings.source_control.writing_style),
+            }
+        }
+        SettingMutation::SourceControlWritingStyleInstructions { .. } => {
+            SettingMutation::SourceControlWritingStyleInstructions {
+                value: Some(settings.source_control.writing_style_instructions.clone()),
+            }
+        }
         SettingMutation::WorkspaceRoots { .. } => SettingMutation::WorkspaceRoots {
             value: Some(settings.workspace.roots.clone()),
         },
@@ -1855,6 +2011,70 @@ pub const SCHEMA: &[SettingDescriptor] = &[
             chosen_at: Some(SettingChoiceSurface::TextList(WORKSPACE_ROOTS_LIST)),
         },
         reset: SettingMutation::WorkspaceRoots { value: None },
+    },
+    SettingDescriptor {
+        key: SOURCE_CONTROL_WRITING_STYLE,
+        label: "Writing style",
+        description: "What the commit messages and pull requests written for you follow",
+        group: SettingGroup::SourceControl,
+        scope: SettingScope::Server,
+        sidekick: WRITING_STYLE_ACCESS,
+        values: SettingValues::Fixed(&[
+            SettingChoice {
+                value: "repositoryConventions",
+                plain: Some(PlainWords {
+                    words: "Repository conventions",
+                    meaning: "Read as the repository's recent commits do",
+                }),
+                build_mutation: || SettingMutation::SourceControlWritingStyle {
+                    value: Some(WritingStyle::RepositoryConventions),
+                },
+            },
+            SettingChoice {
+                value: "conventionalCommits",
+                plain: Some(PlainWords {
+                    words: "Conventional Commits",
+                    meaning: "Begin with a type such as feat or fix, as Conventional Commits says",
+                }),
+                build_mutation: || SettingMutation::SourceControlWritingStyle {
+                    value: Some(WritingStyle::ConventionalCommits),
+                },
+            },
+            SettingChoice {
+                value: "customInstructions",
+                plain: Some(PlainWords {
+                    words: "Custom instructions",
+                    meaning: "Follow the writing instructions you set",
+                }),
+                build_mutation: || SettingMutation::SourceControlWritingStyle {
+                    value: Some(WritingStyle::CustomInstructions),
+                },
+            },
+        ]),
+        reset: SettingMutation::SourceControlWritingStyle { value: None },
+    },
+    SettingDescriptor {
+        key: SOURCE_CONTROL_WRITING_STYLE_INSTRUCTIONS,
+        label: "Writing instructions",
+        description: "Your own words on how commit messages and pull requests should read",
+        group: SettingGroup::SourceControl,
+        scope: SettingScope::Server,
+        sidekick: WRITING_STYLE_ACCESS,
+        values: SettingValues::Open {
+            named: &[],
+            accepts: "text of at most 2,000 characters",
+            spell: |settings| {
+                let text = settings.source_control.writing_style_instructions.trim();
+                let mut lines = text.lines();
+                match (lines.next(), lines.next()) {
+                    (None, _) => "none".to_owned(),
+                    (Some(line), None) => line.to_owned(),
+                    (Some(line), Some(_)) => format!("{} …", line.trim_end()),
+                }
+            },
+            chosen_at: Some(SettingChoiceSurface::Text(WRITING_STYLE_INSTRUCTIONS_TEXT)),
+        },
+        reset: SettingMutation::SourceControlWritingStyleInstructions { value: None },
     },
     SettingDescriptor {
         key: PROVIDER_CODEX_ENABLED,
@@ -2978,6 +3198,74 @@ mod tests {
                 keys::COMPACTION_SCHEDULED_MINIMUM_PENALTY,
                 keys::COMPACTION_SCHEDULED_SESSIONS,
             ]
+        );
+    }
+
+    /// The writing style stands first among what it governs, its own
+    /// instructions directly beneath it, which are shown and kept whichever
+    /// style is in force and said quietly to have no effect under another.
+    #[test]
+    fn the_writing_instructions_stand_beneath_the_style_that_follows_them() {
+        let style = setting(keys::SOURCE_CONTROL_WRITING_STYLE);
+        let instructions = setting(keys::SOURCE_CONTROL_WRITING_STYLE_INSTRUCTIONS);
+        let grouped = SCHEMA
+            .iter()
+            .filter(|descriptor| descriptor.group == SettingGroup::SourceControl)
+            .map(|descriptor| descriptor.key)
+            .collect::<Vec<_>>();
+        let at = grouped.iter().position(|key| *key == style.key).unwrap();
+        assert_eq!(grouped[at + 1], instructions.key);
+        for descriptor in [style, instructions] {
+            assert_eq!(descriptor.scope, SettingScope::Server);
+            assert!(matches!(
+                descriptor.sidekick,
+                SidekickAccess::ReadOnly { .. }
+            ));
+        }
+        assert_eq!(
+            style.default_spelling().as_deref(),
+            Some("repositoryConventions")
+        );
+        let Some(SettingChoiceSurface::Text(text)) = instructions.chosen_at() else {
+            panic!("the instructions are written in a text editor");
+        };
+        let mut settings = EffectiveSettings::default();
+        settings.source_control.writing_style_instructions = "Be brief.\nNo emoji.".into();
+        assert_eq!(text.seed(&settings), "Be brief.\nNo emoji.");
+        assert_eq!(
+            text.inactive(&settings),
+            Some("Applies when writing style is Custom instructions")
+        );
+        assert_eq!(
+            instructions.spelling(&settings).as_deref(),
+            Some("Be brief. …")
+        );
+        settings.source_control.writing_style = WritingStyle::CustomInstructions;
+        assert_eq!(text.inactive(&settings), None);
+    }
+
+    #[test]
+    fn a_text_setting_is_held_to_its_length_in_characters_however_its_lines_end() {
+        let text = WRITING_STYLE_INSTRUCTIONS_TEXT;
+        assert_eq!(text.counter(""), "0 / 2,000");
+        assert_eq!(text.counter("é\r\né"), "3 / 2,000");
+        let longest = "é".repeat(2_000);
+        assert_eq!(text.counter(&longest), "2,000 / 2,000");
+        assert_eq!(
+            text.accept(&longest),
+            Ok(SettingMutation::SourceControlWritingStyleInstructions {
+                value: Some(longest.clone()),
+            })
+        );
+        assert_eq!(
+            text.accept(&format!("{longest}é")),
+            Err("it may run to 2,000 characters at most".to_owned())
+        );
+        assert_eq!(
+            text.accept("one\r\ntwo\u{1b}[31m\tthree"),
+            Ok(SettingMutation::SourceControlWritingStyleInstructions {
+                value: Some("one\ntwo[31m\tthree".into()),
+            })
         );
     }
 

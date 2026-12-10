@@ -322,7 +322,12 @@ fn focused_key_if_any(application: &Application) -> Option<String> {
     let named = shaman::settings::SCHEMA
         .iter()
         .map(|descriptor| descriptor.key)
-        .filter(|key| panel.contains(key))
+        .filter(|key| {
+            // Named whole: one key may begin another.
+            panel.match_indices(key).any(|(at, _)| {
+                !panel[at + key.len()..].starts_with(|next: char| next.is_ascii_alphanumeric())
+            })
+        })
         .collect::<Vec<_>>();
     match named.as_slice() {
         [] => None,
@@ -6609,4 +6614,189 @@ fn changing_transcript_groups_from_the_panel_refolds_the_open_transcript_at_once
         regrouped.contains("✓ 2 commands") && !regrouped.contains("cargo check"),
         "resetting transcript.groups folds the open Transcript back to collapsed: {regrouped}"
     );
+}
+
+/// The heading the writing instructions' text editor opens under.
+const INSTRUCTIONS_EDITOR: &str = "Writing instructions";
+/// What says quietly that the writing instructions have no effect.
+const INSTRUCTIONS_INACTIVE: &str = "Applies when writing style is Custom instructions";
+
+fn with_writing_style(
+    style: shaman::protocol::WritingStyle,
+    instructions: &str,
+) -> EffectiveSettings {
+    EffectiveSettings {
+        source_control: shaman::protocol::SourceControlSettings {
+            writing_style: style,
+            writing_style_instructions: instructions.to_owned(),
+        },
+        ..EffectiveSettings::default()
+    }
+}
+
+fn pins_instructions(text: &str) -> MutatesSetting {
+    MutatesSetting(SettingMutation::SourceControlWritingStyleInstructions {
+        value: Some(text.to_owned()),
+    })
+}
+
+/// The writing instructions stand directly beneath the style that follows
+/// them whichever is in force, keeping what they hold, and say quietly where
+/// they have no effect.
+#[test]
+fn the_writing_instructions_are_always_shown_and_say_where_they_have_no_effect() {
+    use shaman::protocol::WritingStyle::{CustomInstructions, RepositoryConventions};
+    let workspace = workspace_dir();
+    let mut application = client_showing(
+        workspace.path(),
+        with_writing_style(RepositoryConventions, "Be brief.\nNo emoji."),
+        &["sourceControl.writingStyleInstructions"],
+    );
+    open_panel(&mut application);
+    click_tab(&mut application, "Source control");
+    let rows = rendered_application_rows(&application);
+    assert_eq!(
+        row_index(&rows, "Writing instructions"),
+        row_index(&rows, "Writing style") + 1,
+        "{rows:?}"
+    );
+    assert_eq!(
+        shown(&application, "Writing instructions"),
+        "Be brief. … ●",
+        "what they say is kept and shown while another style is in force"
+    );
+    assert!(
+        !screen(&application).contains(INSTRUCTIONS_INACTIVE),
+        "it is said of the row focus stands on"
+    );
+    focus_setting(&mut application, "sourceControl.writingStyleInstructions");
+    let focused = screen(&application);
+    assert!(focused.contains(INSTRUCTIONS_INACTIVE), "{focused}");
+    assert!(focused.contains("Enter choose"), "{focused}");
+
+    press(&mut application, KeyCode::Enter, KeyModifiers::NONE);
+    let opened = screen(&application);
+    assert!(
+        opened.contains("19 / 2,000")
+            && opened.contains("No emoji.")
+            && opened.contains(INSTRUCTIONS_INACTIVE),
+        "{opened}"
+    );
+    press(&mut application, KeyCode::Esc, KeyModifiers::NONE);
+
+    deliver_snapshot(
+        &mut application,
+        with_writing_style(CustomInstructions, "Be brief.\nNo emoji."),
+        &["sourceControl.writingStyleInstructions"],
+    );
+    let followed = screen(&application);
+    assert!(!followed.contains(INSTRUCTIONS_INACTIVE), "{followed}");
+}
+
+/// The text editor is the panel's surface for a Setting holding several lines
+/// of text: it types and breaks lines as the composer does, and saves and
+/// gives up as the list editor does.
+#[test]
+fn the_writing_instructions_are_written_over_several_lines_and_saved_as_one_mutation() {
+    let workspace = workspace_dir();
+    let mut application = client_showing(workspace.path(), EffectiveSettings::default(), &[]);
+    open_panel(&mut application);
+    click_tab(&mut application, "Source control");
+    focus_setting(&mut application, "sourceControl.writingStyleInstructions");
+    assert_eq!(shown(&application, INSTRUCTIONS_EDITOR), "none");
+    press(&mut application, KeyCode::Enter, KeyModifiers::NONE);
+    let opened = screen(&application);
+    assert!(
+        opened.contains("0 / 2,000")
+            && opened.contains("How commit messages and pull requests should read")
+            && opened.contains("Enter save"),
+        "{opened}"
+    );
+
+    type_terminal_text(&mut application, "Be brief");
+    press(&mut application, KeyCode::Char('j'), KeyModifiers::CONTROL);
+    type_terminal_text(&mut application, "No emoji");
+    press(&mut application, KeyCode::Up, KeyModifiers::NONE);
+    type_terminal_text(&mut application, ".");
+    press(&mut application, KeyCode::End, KeyModifiers::NONE);
+    press(&mut application, KeyCode::Enter, KeyModifiers::SHIFT);
+    let written = screen(&application);
+    assert!(
+        written.contains("Be brief.") && written.contains("19 / 2,000"),
+        "{written}"
+    );
+    press(&mut application, KeyCode::Backspace, KeyModifiers::NONE);
+    assert_eq!(
+        press(&mut application, KeyCode::Enter, KeyModifiers::NONE),
+        pins_instructions("Be brief.\nNo emoji"),
+    );
+    assert!(
+        !screen(&application).contains("/ 2,000"),
+        "saving closes it"
+    );
+
+    press(&mut application, KeyCode::Enter, KeyModifiers::NONE);
+    type_terminal_text(&mut application, "unwanted");
+    assert_eq!(
+        press(&mut application, KeyCode::Esc, KeyModifiers::NONE),
+        ApplicationTransition::Continue,
+        "giving up pins nothing"
+    );
+    assert!(!screen(&application).contains("/ 2,000"));
+}
+
+/// A paste too long is seen whole and cut down by the reader, never cut for
+/// them: until it fits, saving says why not and pins nothing. The row's own
+/// reset takes the pin away.
+#[test]
+fn writing_instructions_too_long_are_not_saved_and_reset_unpins_them() {
+    let workspace = workspace_dir();
+    let mut application = client_showing(
+        workspace.path(),
+        with_writing_style(
+            shaman::protocol::WritingStyle::CustomInstructions,
+            "Be brief.",
+        ),
+        &["sourceControl.writingStyleInstructions"],
+    );
+    open_panel(&mut application);
+    click_tab(&mut application, "Source control");
+    focus_setting(&mut application, "sourceControl.writingStyleInstructions");
+    press(&mut application, KeyCode::Enter, KeyModifiers::NONE);
+    application
+        .handle_terminal_event(InputEvent::Paste("x".repeat(1_992)))
+        .expect("paste into the editor");
+    assert!(screen(&application).contains("2,001 / 2,000"));
+    assert_eq!(
+        press(&mut application, KeyCode::Enter, KeyModifiers::NONE),
+        ApplicationTransition::Continue
+    );
+    let refused = screen(&application);
+    assert!(
+        refused.contains("it may run to 2,000 characters at most"),
+        "{refused}"
+    );
+    press(&mut application, KeyCode::Backspace, KeyModifiers::NONE);
+    assert_eq!(
+        press(&mut application, KeyCode::Enter, KeyModifiers::NONE),
+        pins_instructions(&format!("Be brief.{}", "x".repeat(1_991))),
+    );
+
+    assert_eq!(
+        invoke(
+            &mut application,
+            CommandId::InvokeSemantic(SemanticCommandId::SettingsReset)
+        ),
+        MutatesSetting(SettingMutation::SourceControlWritingStyleInstructions { value: None }),
+    );
+    for hidden in [
+        CommandId::InvokeSemanticText(SemanticCommandId::SettingsTextInsert, "x".to_owned()),
+        CommandId::InvokeSemantic(SemanticCommandId::SettingsTextSave),
+    ] {
+        assert_eq!(
+            invoke(&mut application, hidden),
+            ApplicationTransition::Continue,
+            "input aimed at a closed editor changes nothing"
+        );
+    }
 }
