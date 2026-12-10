@@ -101,6 +101,10 @@ pub fn command_matches_for_on(
                 SemanticCommandId::SessionMove,
                 SemanticCommandId::MetricsShow,
             ),
+            (
+                SemanticCommandId::IssuesToggle,
+                SemanticCommandId::SessionMove,
+            ),
         ] {
             let Some(position) = matches.iter().position(|(_, _, _, held)| *held == id) else {
                 continue;

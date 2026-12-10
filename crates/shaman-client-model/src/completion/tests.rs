@@ -23,8 +23,8 @@ fn the_slash_list_ranks_as_it_always_has() {
     assert_eq!(
         offered(""),
         [
-            "aside", "browse", "compact", "context", "exit", "issues", "models", "new", "options",
-            "connect"
+            "aside", "browse", "compact", "context", "exit", "models", "new", "options", "connect",
+            "pair"
         ]
     );
     assert_eq!(
