@@ -774,15 +774,12 @@ fn apply_list(
         .filter_map(|(index, entry)| match entry {
             Value::String(text) if list.admits(text) => Some(text.clone()),
             refused => {
-                let why = match refused {
-                    Value::String(text) => list.refusal(text),
-                    _ => format!("it is not {}", list.entry()),
-                };
+                let fault = list.fault(refused.as_str());
                 let named = match named {
                     EntryNamed::ByPlace => format!("entry {}", index + 1),
                     EntryNamed::AsSpelled => format!("the entry {refused}"),
                 };
-                ignored.push(format!("ignored {named} because {why}"));
+                ignored.push(format!("ignored {named} because it {fault}"));
                 None
             }
         })
@@ -2171,7 +2168,9 @@ mod tests {
                 "one of true or false".to_owned(),
                 "a port from 0 to 65535".to_owned(),
                 "one of \"127.0.0.1\", \"::1\", \"0.0.0.0\", \"::\", or an IP address".to_owned(),
-                "a list of https:// addresses each naming a relay's host, or http:// ones on this machine's loopback".to_owned(),
+                "a list of https:// addresses each naming a relay's host, or http:// ones on this \
+                 machine's loopback"
+                    .to_owned(),
                 "a short one-line description (at most 300 characters), or an empty string to clear".to_owned(),
                 "one of false or true".to_owned(),
                 "one of false or true".to_owned(),

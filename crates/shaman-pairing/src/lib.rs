@@ -1118,7 +1118,9 @@ pub fn well_formed(way: &Way) -> bool {
     }
 }
 
-/// Whether `relay` is a Relay's address written the one way one is.
+/// Whether `relay` is a Relay's address written the one way one is: the only
+/// kind anything is ever asked at. [`relay::undiallable`] says why another is
+/// not.
 pub fn canonical_relay(relay: &str) -> bool {
     shaman_relay_protocol::canonical_address(relay).as_deref() == Some(relay)
 }

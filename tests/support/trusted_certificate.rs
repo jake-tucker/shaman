@@ -1,10 +1,11 @@
-//! A test CA and leaf certificate for `127.0.0.1` and whatever else a test names, shared by the process-isolated TLS
-//! system tests (`relay_system` and `outbound_tls_system`).
+//! A test CA and leaf certificate for `127.0.0.1` and whatever else a test names,
+//! shared by the process-isolated TLS system tests (`relay_system` and
+//! `outbound_tls_system`).
 
 use std::sync::Arc;
 
-/// A certificate for `127.0.0.1`, and any name given beside it, issued by a CA of the test's own, and the bundle holding
-/// that CA as a trust store would.
+/// A certificate for `127.0.0.1`, and any name given beside it, issued by a CA of
+/// the test's own, and the bundle holding that CA as a trust store would.
 pub(crate) struct TrustedCertificate {
     _directory: tempfile::TempDir,
     pub(crate) bundle: std::path::PathBuf,

@@ -389,9 +389,9 @@ pub struct TextListSettingChoice {
     /// What every entry must be, in words that follow "is not".
     entry: &'static str,
     admits: fn(&str) -> bool,
-    /// Why an entry it does not admit is none, where that is more particular
-    /// than what every entry must be.
-    refusal: fn(&str) -> Option<String>,
+    /// Why an entry it does not admit cannot be used, where that is more
+    /// particular than what every entry must be.
+    explain: fn(&str) -> Option<String>,
     seed: fn(&EffectiveSettings) -> Vec<String>,
     pin: fn(Vec<String>) -> SettingMutation,
     /// Whether each entry names a directory on the Server, which the editor
@@ -421,7 +421,7 @@ impl TextListSettingChoice {
             placeholder,
             entry,
             admits,
-            refusal: |_| None,
+            explain: |_| None,
             seed,
             pin,
             names_directories: false,
@@ -436,10 +436,10 @@ impl TextListSettingChoice {
         }
     }
 
-    /// The same list, saying by `refusal` why an entry it does not admit is
-    /// none, where that is more particular than what every entry must be.
-    pub const fn refusing(self, refusal: fn(&str) -> Option<String>) -> Self {
-        Self { refusal, ..self }
+    /// The same list, saying by `explain` why an entry it does not admit cannot
+    /// be used, where that is more particular than what every entry must be.
+    pub const fn explaining(self, explain: fn(&str) -> Option<String>) -> Self {
+        Self { explain, ..self }
     }
 
     /// Whether each entry names a directory on the Server, so the editor
@@ -469,10 +469,11 @@ impl TextListSettingChoice {
         match entries.iter().position(|entry| !(self.admits)(entry)) {
             Some(index) => Err(RefusedEntry {
                 index,
-                reason: match (self.refusal)(&entries[index]) {
-                    Some(why) => format!("\"{}\" cannot be used: {why}", entries[index]),
-                    None => format!("\"{}\" is not {}", entries[index], self.entry),
-                },
+                reason: format!(
+                    "\"{}\" {}",
+                    entries[index],
+                    self.fault(Some(&entries[index]))
+                ),
             }),
             None => Ok((self.pin)(entries)),
         }
@@ -483,10 +484,13 @@ impl TextListSettingChoice {
         (self.admits)(entry)
     }
 
-    /// Why `entry`, which the Setting does not take, is refused, in words that
-    /// follow "because" and leave out what `entry` says.
-    pub fn refusal(self, entry: &str) -> String {
-        (self.refusal)(entry).unwrap_or_else(|| format!("it is not {}", self.entry))
+    /// What is wrong with `entry`, which the Setting does not take — `None` for
+    /// one that is not even text — in words that follow what names it.
+    pub fn fault(self, entry: Option<&str>) -> String {
+        entry.and_then(self.explain).map_or_else(
+            || format!("is not {}", self.entry),
+            |why| format!("cannot be used: {why}"),
+        )
     }
 
     /// What every entry must be, in words that follow "is not".
@@ -527,7 +531,7 @@ pub const SERVING_RELAYS_LIST: TextListSettingChoice = TextListSettingChoice::ne
         value: Some(holdable_relay_addresses(addresses)),
     },
 )
-.refusing(|address| match parse_relay_address(address) {
+.explaining(|address| match parse_relay_address(address) {
     Err(refusal @ RelayAddressError::NotHttps) => Some(refusal.to_string()),
     Err(RelayAddressError::Malformed) | Ok(_) => None,
 });
@@ -2297,7 +2301,8 @@ pub const SCHEMA: &[SettingDescriptor] = &[
         sidekick: SidekickAccess::Hidden,
         values: SettingValues::Open {
             named: &[],
-            accepts: "a list of https:// addresses each naming a relay's host, or http:// ones on this machine's loopback",
+            accepts: "a list of https:// addresses each naming a relay's host, or http:// ones on \
+                      this machine's loopback",
             spell: |settings| match settings.serving.relays.as_slice() {
                 [] => "none".to_owned(),
                 relays => relays.join(", "),

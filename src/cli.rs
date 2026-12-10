@@ -269,14 +269,11 @@ fn way_left_out_said(way: &WayLeftOut) -> String {
         WayLeftOut::NoRelayHeld => {
             "This server holds no relay; `shaman relay add <address>` adds one".to_owned()
         }
-        WayLeftOut::RelayAddressUnusable { address } => {
-            let why = crate::pairing::relay::undiallable(address)
-                .unwrap_or_else(|| "its address cannot be used".to_owned());
-            format!(
-                "The relay at {address} cannot be offered: {why}. `shaman relay remove {address}` \
-                 removes it"
-            )
-        }
+        WayLeftOut::RelayAddressUnusable { address } => format!(
+            "The relay at {address} cannot be offered: {why}. `shaman relay remove {address}` \
+             removes it",
+            why = crate::pairing::relay::undiallable(address)
+        ),
         WayLeftOut::RelayLoginNeeded { relay } if pending(relay) => format!(
             "The relay at {address} needs a login, and one is under way: `shaman relay login \
              {address}` shows it",

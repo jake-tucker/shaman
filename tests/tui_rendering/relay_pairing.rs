@@ -512,15 +512,18 @@ fn serve_lists_a_relay_at_an_address_that_cannot_be_used_and_offers_the_others()
         prose(&application)
     );
 
+    assert!(prose(&application).contains("Space toggle"));
+
     press(&mut application, KeyCode::Down);
     assert_eq!(
         press(&mut application, KeyCode::Char(' ')),
         ApplicationTransition::Continue
     );
+    let shown = prose(&application);
+    assert!(shown.contains(&row), "{shown}");
     assert!(
-        prose(&application).contains(&row),
-        "{}",
-        prose(&application)
+        shown.contains("move · a add relay") && !shown.contains("Space"),
+        "no key is taught that does nothing: {shown}"
     );
     let (_, issuance) = issuance(press(&mut application, KeyCode::Enter));
     assert_eq!(issuance.ways, vec![direct()]);

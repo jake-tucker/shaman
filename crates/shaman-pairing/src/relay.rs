@@ -43,7 +43,7 @@ use tokio::{
 
 use crate::{
     ByteStream, Identity, PairingFailure, RelayJoin, RelayRefusal, RelayWays, Wanted,
-    machine_hostname, no_longer_wanted,
+    canonical_relay, machine_hostname, no_longer_wanted,
     protocol::{
         MAX_TOLD_RELAY_LEN, RelayAccount, RelayAddressError, RelayLogin, RelayLoginOutcome,
         RelayLoginRefusal, RelayRemoval, RelaySide, RelayState, RelayUnreachable, SessionErrorCode,
@@ -207,12 +207,12 @@ impl<X> StoredRelay<X> {
     /// Unreachable, saying what to do, whatever its Login: no login can be
     /// begun there, so none is said to be needed.
     fn unheard_from(&self) -> (RelayState, Option<RelayUnreachable>) {
-        if let Some(message) = undiallable(&self.address) {
+        if !canonical_relay(&self.address) {
             return (
                 RelayState::Unreachable,
                 Some(RelayUnreachable {
                     behind: None,
-                    message,
+                    message: format!("{}; {ADDED_AGAIN}", undiallable(&self.address)),
                 }),
             );
         }
@@ -849,13 +849,14 @@ impl<H: RelayHooks> RelayClient<H> {
     /// a Relay that cannot be reached is forgotten here all the same; where
     /// the entry cannot be forgotten here, it stays and goes on as before.
     ///
-    /// An entry stored at an address no Relay is reached at is removed by that
-    /// address as it stands, its Relay asked nothing.
+    /// The entry that stands at `address` exactly as it is given comes first,
+    /// so one stored at an address no Relay is reached at, however that is
+    /// written, is removed by it, its Relay asked nothing.
     pub async fn remove(&self, address: &str) -> std::result::Result<RelayRemoval, RelayFailure> {
-        let address = match relay_address(address) {
-            Ok(address) => address,
-            Err(_) if self.operations(address).is_ok() => address.to_owned(),
-            Err(failure) => return Err(failure),
+        let address = if self.operations(address).is_ok() {
+            address.to_owned()
+        } else {
+            relay_address(address)?
         };
         let operations = self.operations(&address)?;
         self.remove_holding(address, operations).await
@@ -1361,21 +1362,20 @@ pub fn relay_address(address: &str) -> std::result::Result<String, RelayFailure>
     })
 }
 
-/// Why nothing is ever asked of a Relay at `address`, where nothing is, and
-/// what its user does about it: it is not written the one way a Relay's
-/// address is. Nothing adds an entry at such an address, but an earlier Shaman
-/// may have stored one, as one by plain HTTP to another machine (ADR-0105). It
-/// is kept as it was, and never written as another address: the key proven at
-/// a Relay is proven for the very address it is known by.
-pub fn undiallable(address: &str) -> Option<String> {
-    let why = match relay_protocol::parse_address(address) {
-        Ok(written) if written == address => return None,
-        Ok(written) => format!("this relay's address is written {written}"),
+/// What the user of an entry at an address nothing is asked at does about it.
+const ADDED_AGAIN: &str = "remove this relay, then add it again by an address that can be used";
+
+/// Why nothing is ever asked of a Relay at `address`, which is not written the
+/// one way a Relay's is ([`canonical_relay`]). Nothing adds an entry at such an
+/// address, but an earlier Shaman may have stored one, as one by plain HTTP to
+/// another machine (ADR-0105). It is kept as it was, and never written as
+/// another address: the key proven at a Relay is proven for the very address
+/// it is known by.
+pub fn undiallable(address: &str) -> String {
+    match relay_protocol::parse_address(address) {
+        Ok(written) => format!("this relay's address must be written {written}"),
         Err(refusal) => refusal.to_string(),
-    };
-    Some(format!(
-        "{why}; remove this relay, then add it again by an address that can be used"
-    ))
+    }
 }
 
 /// The refusal of a join at the Relay at `relay`, where no Login is held.
@@ -1920,89 +1920,97 @@ mod tests {
         );
     }
 
-    /// An entry an earlier Shaman stored at a plain `http://` address elsewhere
-    /// than the loopback is kept as it was and reads Unreachable, saying what
-    /// to do; nothing is asked of its Relay, not even as it is removed
-    /// (ADR-0105).
-    #[tokio::test]
-    async fn an_entry_stored_at_a_plain_address_elsewhere_is_kept_and_never_dialled() {
-        let directory = tempfile::tempdir().unwrap();
-        let listener = tokio::net::TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, 0))
-            .await
-            .unwrap();
-        // Where the system carries an IPv4 address mapped into IPv6, a dial of
-        // this reaches the listener.
-        let plain = format!(
-            "http://[::ffff:7f00:1]:{}",
-            listener.local_addr().unwrap().port()
-        );
-        // What an earlier Shaman, and another holder, stored beside it.
-        let entry = serde_json::json!({
-            "address": plain,
-            "logged_in": true,
-            "login_needed": false,
-            "serve_through": true,
-        });
-        std::fs::write(
-            directory.path().join(RELAYS_FILE),
-            serde_json::json!([entry, { "address": "https://relay.example.com" }]).to_string(),
-        )
-        .unwrap();
-        let client = client(directory.path());
-        {
-            let relays = client.lock();
-            assert_eq!(relays.len(), 2);
-            assert_eq!(relays[0].address(), plain);
-            assert_eq!(relays[0].state(), RelayState::Unreachable);
-            let why = &relays[0].unreachable().unwrap().message;
-            assert!(
-                why.starts_with("non-loopback relay addresses must use https://"),
-                "{why}"
-            );
-            assert_eq!(relays[1].state(), RelayState::LoginNeeded);
+    /// An identity nothing may ask for. Every dial asks for it before it opens
+    /// anything, so a client given it that asks for nothing dials nothing.
+    struct NeverAsked;
+
+    impl Identity for NeverAsked {
+        fn material(
+            &self,
+        ) -> futures_util::future::BoxFuture<
+            '_,
+            std::result::Result<IdentityMaterial, PairingFailure>,
+        > {
+            panic!("the identity key was asked for, to dial a Relay");
         }
 
-        let Err(DialFailure::Refused(why)) = client.dial(&plain).await else {
-            panic!("it is refused before it is dialled");
-        };
-        assert!(why.contains("https://") && why.contains("remove"), "{why}");
-        assert_eq!(
-            client
-                .log_in(&plain, false, |_| ())
-                .await
-                .err()
-                .map(|failure| (failure.code, failure.message)),
-            Some((
-                SessionErrorCode::InvalidRelayAddress,
-                "non-loopback relay addresses must use https://".to_owned()
-            ))
-        );
-        assert_eq!(
-            client
-                .remove("http://relay.example.com")
-                .await
-                .err()
-                .map(|failure| failure.code),
-            Some(SessionErrorCode::InvalidRelayAddress),
-            "an address no entry stands at removes nothing"
-        );
+        fn fingerprint(&self) -> Result<Option<String>> {
+            Ok(None)
+        }
+    }
 
-        let removal = client.remove(&plain).await.unwrap();
-        assert_eq!(
-            removal,
-            RelayRemoval {
-                address: plain,
-                acknowledged: false,
-                held_login: true,
+    /// An entry an earlier Shaman stored at an address nothing is asked at —
+    /// by plain `http://` elsewhere than the loopback, or not written the one
+    /// way — is kept as it was and reads Unreachable, saying what to do;
+    /// nothing is asked of its Relay, not even as it is removed by the address
+    /// it stands at (ADR-0105).
+    #[tokio::test]
+    async fn an_entry_stored_at_an_unusable_address_is_kept_undialled_and_can_be_removed() {
+        const USABLE: &str = "https://relay.example.com";
+        for (address, why) in [
+            (
+                "http://relay.example.com",
+                "non-loopback relay addresses must use https://",
+            ),
+            (
+                "https://Relay.Example.com/",
+                "this relay's address must be written https://relay.example.com",
+            ),
+            ("ftp://relay.example.com", "a relay's address is"),
+        ] {
+            let directory = tempfile::tempdir().unwrap();
+            // What another holder stored beside it is kept too.
+            std::fs::write(
+                directory.path().join(RELAYS_FILE),
+                serde_json::json!([
+                    { "address": USABLE },
+                    { "address": address, "logged_in": true, "serve_through": true },
+                ])
+                .to_string(),
+            )
+            .unwrap();
+            let client = RelayClient::new(
+                directory.path(),
+                Arc::new(NeverAsked),
+                RelayClientTimings::default(),
+                Unattached,
+            )
+            .unwrap();
+            {
+                let relays = client.lock();
+                assert_eq!(relays[0].state(), RelayState::LoginNeeded);
+                assert_eq!(relays[1].address(), address);
+                assert_eq!(relays[1].state(), RelayState::Unreachable);
+                let said = &relays[1].unreachable().unwrap().message;
+                assert!(said.starts_with(why) && said.contains("remove"), "{said}");
             }
-        );
-        assert_eq!(stored(directory.path()).as_array().unwrap().len(), 1);
-        assert!(
-            tokio::time::timeout(Duration::from_millis(50), listener.accept())
-                .await
-                .is_err(),
-            "nothing was asked of the Relay"
-        );
+            let Err(DialFailure::Refused(said)) = client.dial(address).await else {
+                panic!("{address} is refused before it is dialled");
+            };
+            assert!(said.starts_with(why) && said.contains("remove"), "{said}");
+
+            let removal = client.remove(address).await.unwrap();
+            assert_eq!(
+                removal,
+                RelayRemoval {
+                    address: address.to_owned(),
+                    acknowledged: false,
+                    held_login: true,
+                }
+            );
+            let left = stored(directory.path());
+            assert_eq!(left.as_array().unwrap().len(), 1, "{left}");
+            assert_eq!(left[0]["address"], USABLE, "the other entry stands");
+            assert_eq!(
+                client
+                    .remove("http://elsewhere.example.com")
+                    .await
+                    .err()
+                    .map(|failure| failure.code),
+                Some(SessionErrorCode::InvalidRelayAddress),
+                "an unusable address no entry stands at removes nothing"
+            );
+        }
     }
 
     /// A stand-in Relay that proves every Server it is reached by, under an

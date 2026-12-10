@@ -2058,21 +2058,16 @@ impl ServingController {
         ForwardedPeer::read(named).map(Some).ok_or(ForgedAuthor)
     }
 
-    /// The headers the Serving listener names `peer` in, proven as it proves
-    /// them, for a test to ask this Server's own API as the listener would.
-    #[cfg(test)]
-    pub(crate) fn vouching_for(&self, peer: &ForwardedPeer) -> HeaderMap {
-        HeaderMap::from_iter([
-            (
-                header::HeaderName::from_static(FORWARDED_PEER_HEADER),
-                peer.header(),
-            ),
-            (
-                header::HeaderName::from_static(FORWARDED_AUTHOR_PROOF_HEADER),
-                header::HeaderValue::from_str(&self.forwarded_author_proof)
-                    .expect("a base64 proof is a valid header value"),
-            ),
-        ])
+    /// Names `peer` in `headers` as the Peer asking, as the Serving listener
+    /// does of every request it carries to this Server's own API, proven so
+    /// for [`Self::forwarded_peer`] to believe.
+    pub(crate) fn vouch_for(&self, peer: &ForwardedPeer, headers: &mut HeaderMap) {
+        headers.insert(FORWARDED_PEER_HEADER, peer.header());
+        headers.insert(
+            FORWARDED_AUTHOR_PROOF_HEADER,
+            header::HeaderValue::from_str(&self.forwarded_author_proof)
+                .expect("a base64 proof is a valid header value"),
+        );
     }
 
     /// Whether `headers` carry the proof only the Serving listener sets.
@@ -2657,18 +2652,12 @@ async fn forward_peer_api(
     // Whichever route it asks, the Peer asking is named, and proven so, for
     // the routes only the Peer owning a remote brokered Subagent may ask of
     // it, and those any Peer but not it alone may (ADR-0095).
-    vouched.insert(
-        FORWARDED_PEER_HEADER,
-        ForwardedPeer {
+    state.controller.vouch_for(
+        &ForwardedPeer {
             fingerprint: fingerprint.clone(),
             name: peer.clone(),
-        }
-        .header(),
-    );
-    vouched.insert(
-        FORWARDED_AUTHOR_PROOF_HEADER,
-        header::HeaderValue::from_str(&state.controller.forwarded_author_proof)
-            .expect("a base64 proof is a valid header value"),
+        },
+        &mut vouched,
     );
     if let Some(claimed) = claimed {
         // Only an act whose operation judges its author takes one: the

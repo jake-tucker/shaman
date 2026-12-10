@@ -18,7 +18,7 @@ use std::{
     },
 };
 
-use shaman_pairing::{Redeemer, StoredRemote, WayStanding};
+use shaman_pairing::{Redeemer, StoredRemote, WayStanding, canonical_relay, relay::undiallable};
 use shaman_protocol::{Remote, Way};
 use tokio::sync::watch;
 
@@ -832,9 +832,12 @@ fn row(remote: &Remote, standings: Option<&Standings>, relays: &Relays) -> Serve
             let asked = standings
                 .and_then(|standings| standings.iter().find(|(asked, _)| asked == way))
                 .map_or(WayState::Checking, |(_, standing)| (*standing).into());
-            let unusable = matches!(way, Way::Relay(relay) if relays::unusable(relay));
+            let unusable = match way {
+                Way::Relay(relay) if !canonical_relay(relay) => Some(undiallable(relay)),
+                _ => None,
+            };
             let (state, login) = match way {
-                _ if unusable => (WayState::NotAnswering, None),
+                _ if unusable.is_some() => (WayState::NotAnswering, None),
                 Way::Relay(relay) => match relays.standing(relay) {
                     Standing::NoLogin => (WayState::LoginNeeded, Some(relays::login_offer(relay))),
                     Standing::OtherAccount(_) => {
@@ -852,12 +855,7 @@ fn row(remote: &Remote, standings: Option<&Standings>, relays: &Relays) -> Serve
             WayRow {
                 address: way.to_string(),
                 state,
-                words: if unusable {
-                    relays::UNUSABLE
-                } else {
-                    state.words()
-                }
-                .to_owned(),
+                words: unusable.unwrap_or_else(|| state.words().to_owned()),
                 login,
             }
         })

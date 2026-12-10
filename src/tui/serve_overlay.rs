@@ -360,7 +360,7 @@ impl Choice {
                 chosen: !self.left_out.contains(&way),
                 way,
                 withheld: None,
-                action: WayAction::ToggleOffered,
+                action: Some(WayAction::ToggleOffered),
                 notes: Vec::new(),
             })
             .collect();
@@ -389,7 +389,7 @@ impl Choice {
             chosen: self.wsl_choice.unwrap_or(!has_other_offerable),
             way: way.clone(),
             withheld: None,
-            action: WayAction::ToggleOffered,
+            action: Some(WayAction::ToggleOffered),
             notes: Vec::new(),
         });
         addresses.into_iter().chain(wsl).chain(relays).collect()
@@ -440,8 +440,8 @@ pub(super) struct CandidateWay {
     pub(super) chosen: bool,
     /// Why an Invite cannot offer it, where it cannot.
     pub(super) withheld: Option<RelayWithheld>,
-    /// What can be done on its row.
-    pub(super) action: WayAction,
+    /// What can be done on its row, where anything can.
+    pub(super) action: Option<WayAction>,
     /// What its row says beneath it of what was done there and how a login
     /// there stands.
     pub(super) notes: Vec<ListNote>,
@@ -450,7 +450,7 @@ pub(super) struct CandidateWay {
 impl CandidateWay {
     /// What must be said on this row before its action can be taken.
     pub(super) fn statement(&self) -> Option<&'static str> {
-        (self.action == WayAction::ServeThrough).then_some(REACHABLE)
+        (self.action == Some(WayAction::ServeThrough)).then_some(REACHABLE)
     }
 }
 
@@ -469,14 +469,15 @@ pub(super) enum WayAction {
 }
 
 impl WayAction {
-    pub(super) fn of(withheld: Option<RelayWithheld>, login_under_way: bool) -> Self {
+    /// What can be done on the row of a Relay withheld as `withheld` says:
+    /// nothing, where that is for the address it stands at.
+    pub(super) fn of(withheld: Option<RelayWithheld>, login_under_way: bool) -> Option<Self> {
         match withheld {
-            // Nothing at its row puts right the address a Relay stands at,
-            // and one withheld is never toggled.
-            None | Some(RelayWithheld::AddressUnusable) => Self::ToggleOffered,
-            Some(RelayWithheld::LoginNeeded) if login_under_way => Self::ShowLogin,
-            Some(RelayWithheld::LoginNeeded) => Self::BeginLogin,
-            Some(RelayWithheld::NotServedThrough) => Self::ServeThrough,
+            None => Some(Self::ToggleOffered),
+            Some(RelayWithheld::AddressUnusable) => None,
+            Some(RelayWithheld::LoginNeeded) if login_under_way => Some(Self::ShowLogin),
+            Some(RelayWithheld::LoginNeeded) => Some(Self::BeginLogin),
+            Some(RelayWithheld::NotServedThrough) => Some(Self::ServeThrough),
         }
     }
 
@@ -727,15 +728,16 @@ impl ServeOverlay {
         matches!(self.state, ServeOverlayState::Choosing(_))
     }
 
-    /// What can be done on the row the keys are on, as `ways` stand now.
-    pub(super) fn focused_action(&self, ways: ServeWays<'_>) -> WayAction {
+    /// What can be done on the row the keys are on, as `ways` stand now, where
+    /// anything can.
+    pub(super) fn focused_action(&self, ways: ServeWays<'_>) -> Option<WayAction> {
         let ServeOverlayState::Choosing(choice) = &self.state else {
-            return WayAction::ToggleOffered;
+            return Some(WayAction::ToggleOffered);
         };
         let candidates = choice.candidates(ways);
         candidates
             .get(choice.focused(&candidates))
-            .map_or(WayAction::ToggleOffered, |candidate| candidate.action)
+            .map_or(Some(WayAction::ToggleOffered), |candidate| candidate.action)
     }
 
     /// The way the keys are on, stood on from here on however the ways move,
@@ -771,9 +773,9 @@ impl ServeOverlay {
             return None;
         };
         match candidate.action {
-            WayAction::BeginLogin => self.want_offered(&candidate.way),
-            WayAction::ShowLogin => {}
-            WayAction::ToggleOffered | WayAction::ServeThrough => return None,
+            Some(WayAction::BeginLogin) => self.want_offered(&candidate.way),
+            Some(WayAction::ShowLogin) => {}
+            Some(WayAction::ToggleOffered | WayAction::ServeThrough) | None => return None,
         }
         Some(address.clone())
     }
@@ -786,7 +788,7 @@ impl ServeOverlay {
         let Way::Relay(address) = &candidate.way else {
             return None;
         };
-        if candidate.action != WayAction::ServeThrough
+        if candidate.action != Some(WayAction::ServeThrough)
             || self.statement_drawn.borrow().as_ref() != Some(&candidate.way)
         {
             return None;

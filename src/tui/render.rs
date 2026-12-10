@@ -2477,10 +2477,12 @@ fn serve_picker_lines(state: &TuiState, area: Rect, theme: &Theme) -> Vec<Line<'
     let keys = match candidates.get(selected) {
         None => "a add relay · Esc close".to_owned(),
         Some(_) if !statement_fits => "↑↓ move · a add relay · Esc close".to_owned(),
-        Some(candidate) => format!(
-            "↑↓ move · Space {} · a add relay · Enter issue invite · Esc close",
-            candidate.action.label()
-        ),
+        Some(candidate) => {
+            let action = candidate
+                .action
+                .map_or_else(String::new, |action| format!("Space {} · ", action.label()));
+            format!("↑↓ move · {action}a add relay · Enter issue invite · Esc close")
+        }
     };
     let keys = wrapped_lines(&keys, content_width, theme.text.subdued);
     let no_address = candidates.is_empty() && matches!(ways.listener, ListenerState::Open { .. });

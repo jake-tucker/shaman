@@ -7284,11 +7284,13 @@ mod tests {
             fingerprint: "ab".repeat(32),
             name: "laptop".to_owned(),
         };
+        let mut vouched = HeaderMap::new();
+        server.serving.vouch_for(&peer, &mut vouched);
 
         let unauthenticated = ask().send().await.expect("ask with no token");
         assert_eq!(unauthenticated.status(), StatusCode::UNAUTHORIZED);
         let vouched_alone = ask()
-            .headers(server.serving.vouching_for(&peer))
+            .headers(vouched.clone())
             .send()
             .await
             .expect("ask vouched for, with no token");
@@ -7302,13 +7304,13 @@ mod tests {
             .expect("ask naming a Peer nothing vouches for");
         assert_eq!(forged.status(), StatusCode::BAD_REQUEST);
 
-        let vouched = ask()
+        let carried = ask()
             .bearer_auth(&descriptor.token)
-            .headers(server.serving.vouching_for(&peer))
+            .headers(vouched.clone())
             .send()
             .await
             .expect("ask as the Serving listener carries a Peer's request");
-        assert_eq!(vouched.status(), StatusCode::FORBIDDEN);
+        assert_eq!(carried.status(), StatusCode::FORBIDDEN);
 
         let client = ask()
             .bearer_auth(&descriptor.token)

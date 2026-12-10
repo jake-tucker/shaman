@@ -41,11 +41,11 @@ use uuid::Uuid;
 
 use crate::{
     pairing::{
-        RelayJoin, RelayWays, Wanted,
+        RelayJoin, RelayWays, Wanted, canonical_relay,
         relay::{
             Conversation, Ending, HeldRelay, LoginStanding, Observed, RelayClient,
             RelayClientTimings, RelayFailure, RelayHooks, RelayJoiner, StoredRelay,
-            records_failure, relay_address, relay_not_found, undiallable,
+            records_failure, relay_address, relay_not_found,
         },
     },
     protocol::{
@@ -580,7 +580,7 @@ impl RelayController {
                 };
                 // An address nothing is ever asked at stays one, so the entry
                 // is left as it reads until it is removed.
-                if undiallable(&address).is_some() {
+                if !canonical_relay(&address) {
                     return;
                 }
                 // A connection ended because the Server now is, or is no
@@ -1068,7 +1068,7 @@ fn offered(held: &Held) -> bool {
 fn is_told(held: &Held) -> bool {
     held.stored().extension.serve_through
         && held.stored().logged_in()
-        && undiallable(held.address()).is_none()
+        && canonical_relay(held.address())
 }
 
 /// The Relay of `held`, as the Server's Clients are told of it.

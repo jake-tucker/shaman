@@ -51,15 +51,15 @@ async fn a_peer_reaches_none_of_a_serving_servers_own_remotes_however_it_spells_
 
     // Through the laptop's own Server, as its Client would ask.
     for path in [
-        "/v1/remotes/attic/v1/sessions",
-        "/v1/remotes/attic/health",
-        "/v1/remotes%2fattic%2fv1%2fsessions",
+        format!("/v1/remotes/{ATTIC}/v1/sessions"),
+        format!("/v1/remotes/{ATTIC}/health"),
+        format!("/v1/remotes%2f{ATTIC}%2fv1%2fsessions"),
     ] {
-        let refused = api.get(path).send().await.unwrap();
+        let refused = api.get(&path).send().await.unwrap();
         assert_eq!(refused.status(), StatusCode::FORBIDDEN, "{path}");
     }
     let refused = api
-        .post("/v1/remotes/attic/v1/sessions")
+        .post(&format!("/v1/remotes/{ATTIC}/v1/sessions"))
         .json(&serde_json::json!({}))
         .send()
         .await
@@ -70,19 +70,19 @@ async fn a_peer_reaches_none_of_a_serving_servers_own_remotes_however_it_spells_
     // rewrites what is asked before the workstation does.
     let mut peer = hostile(&laptop, &workstation).await;
     for path in [
-        "/v1/remotes",
-        "/v1/remotes/attic/v1/sessions",
-        "/v1/remotes/attic/v1/session-events",
-        "/V1/Remotes/attic/v1/sessions",
-        "/v1/%72emotes/attic/v1/sessions",
-        "/v1%2fremotes%2fattic%2fv1%2fsessions",
-        "/v1%252Fremotes/attic/v1/sessions",
-        "/v1/sessions/../remotes/attic/v1/sessions",
-        "/v1/sessions/%2e%2e/remotes/attic/v1/sessions",
-        "/v1/sessions/%2E%2E%2Fremotes/attic/v1/sessions",
-        "/v1/./remotes/attic/v1/sessions",
-        "/v1//remotes/attic/v1/sessions",
-        "/v1/remotes/attic/../attic/v1/sessions",
+        "/v1/remotes".to_owned(),
+        format!("/v1/remotes/{ATTIC}/v1/sessions"),
+        format!("/v1/remotes/{ATTIC}/v1/session-events"),
+        format!("/V1/Remotes/{ATTIC}/v1/sessions"),
+        format!("/v1/%72emotes/{ATTIC}/v1/sessions"),
+        format!("/v1%2fremotes%2f{ATTIC}%2fv1%2fsessions"),
+        format!("/v1%252Fremotes/{ATTIC}/v1/sessions"),
+        format!("/v1/sessions/../remotes/{ATTIC}/v1/sessions"),
+        format!("/v1/sessions/%2e%2e/remotes/{ATTIC}/v1/sessions"),
+        format!("/v1/sessions/%2E%2E%2Fremotes/{ATTIC}/v1/sessions"),
+        format!("/v1/./remotes/{ATTIC}/v1/sessions"),
+        format!("/v1//remotes/{ATTIC}/v1/sessions"),
+        format!("/v1/remotes/{ATTIC}/../{ATTIC}/v1/sessions"),
     ] {
         let (status, body) = peer
             .ask(

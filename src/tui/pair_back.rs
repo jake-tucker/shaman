@@ -122,26 +122,21 @@ impl PairBackOption {
         if held.iter().any(|relay| RelayWithheld::of(relay).is_none()) {
             return Self::Offerable;
         }
-        // One something can be done at comes before one nothing can.
-        let at_a_relay = held
-            .iter()
-            .filter_map(|relay| {
-                let withheld = RelayWithheld::of(relay)?;
-                let login_under_way = ways.relays.under_way(&relay.address).is_some();
-                Some((relay.address.clone(), withheld, login_under_way))
-            })
-            .min_by_key(|(_, withheld, _)| *withheld == RelayWithheld::AddressUnusable);
+        // The first Relay something can be done at to have it offered.
+        let at_a_relay = held.iter().find_map(|relay| {
+            let withheld = RelayWithheld::of(relay)?;
+            let login_under_way = ways.relays.under_way(&relay.address).is_some();
+            let action = WayAction::of(Some(withheld), login_under_way)?;
+            Some((relay.address.clone(), withheld, action))
+        });
         match at_a_relay {
-            Some((address, withheld, login_under_way)) => Self::Withheld {
+            Some((address, withheld, action)) => Self::Withheld {
                 brief: NO_WAY_TO_OFFER,
                 why: format!(
                     "This machine has no way to offer: {address} is {}",
                     withheld.brief()
                 ),
-                fix: (withheld != RelayWithheld::AddressUnusable).then(|| OfferFix::AtRelay {
-                    action: WayAction::of(Some(withheld), login_under_way),
-                    address,
-                }),
+                fix: Some(OfferFix::AtRelay { address, action }),
             },
             None => Self::Withheld {
                 brief: NO_WAY_TO_OFFER,

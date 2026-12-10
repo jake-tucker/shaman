@@ -3,13 +3,16 @@
 //! (ADR-0105): what was stored still loads, reads as what to do about it, is
 //! dialled and told to nobody, and goes when its user removes it.
 
+use http_body_util::Full;
+use hyper::{Request, StatusCode};
 use serde_json::json;
 use shaman::protocol::{
-    InviteOfferAnswer, InviteRelays, IssueInviteRequest, OfferInviteRequest, Outlook, RemoteStatus,
-    Way, WayLeftOut,
+    InviteOfferAnswer, InviteRelays, IssueInviteRequest, OfferInviteRequest, RemoteStatus, Way,
+    WayLeftOut,
 };
 
 use super::{
+    pair_back::hostile,
     pairing::{REMOTE, RemoteApi},
     *,
 };
@@ -20,23 +23,55 @@ const SAID: &str = "non-loopback relay addresses must use https://";
 /// A Relay's address nothing stored holds a Login at, and no test dials.
 const SECURE: &str = "https://relay.example.test";
 
-/// A listener on this machine's loopback, and an address that reaches it
-/// where the system carries an IPv4 address mapped into IPv6 there, though it
-/// is not one of the loopback's own: so a Server that dialled it would be seen
-/// to.
-async fn plain_elsewhere() -> (tokio::net::TcpListener, String) {
-    let listener = tokio::net::TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, 0))
-        .await
-        .expect("listen where a dial would arrive");
-    let port = listener.local_addr().unwrap().port();
-    (listener, format!("http://[::ffff:7f00:1]:{port}"))
+/// A plain `http://` address that is not one of the loopback's own, yet reaches
+/// a listener there: so a Server that dialled it would be seen to.
+struct PlainElsewhere {
+    address: String,
+    /// `None` where this platform carries no such address to the loopback, so
+    /// whether one is dialled cannot be seen here.
+    listener: Option<tokio::net::TcpListener>,
 }
 
-/// Fails if anything connects to `listener` within a span far longer than the
-/// Server's injected retry backoff.
-async fn assert_never_dialled(listener: &tokio::net::TcpListener) {
-    let dialled = timeout(Duration::from_millis(100), listener.accept()).await;
-    assert!(dialled.is_err(), "the Relay was dialled by plain HTTP");
+impl PlainElsewhere {
+    /// Finds such an address by dialling each that may be one. Windows may carry
+    /// none, which is said; anywhere else one is.
+    async fn start() -> Self {
+        let listener = tokio::net::TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, 0))
+            .await
+            .expect("listen where a dial would arrive");
+        let port = listener.local_addr().unwrap().port();
+        for host in ["[::ffff:7f00:1]", "0.0.0.0", "localhost."] {
+            let authority = format!("{host}:{port}");
+            let arriving = async {
+                tokio::net::TcpStream::connect(&authority).await.ok()?;
+                listener.accept().await.ok()
+            };
+            if let Ok(Some(_)) = timeout(Duration::from_secs(2), arriving).await {
+                return Self {
+                    address: format!("http://{authority}"),
+                    listener: Some(listener),
+                };
+            }
+        }
+        if !cfg!(windows) {
+            panic!("no address elsewhere reaches the loopback, so a dial could not be seen");
+        }
+        eprintln!("no address elsewhere reaches the loopback here: no dial can be seen");
+        Self {
+            address: format!("http://[::ffff:7f00:1]:{port}"),
+            listener: None,
+        }
+    }
+
+    /// Fails if anything connects within a span far longer than the Server's
+    /// injected retry backoff, where that can be seen.
+    async fn assert_never_dialled(&self) {
+        let Some(listener) = &self.listener else {
+            return;
+        };
+        let dialled = timeout(Duration::from_millis(100), listener.accept()).await;
+        assert!(dialled.is_err(), "the Relay was dialled by plain HTTP");
+    }
 }
 
 impl TestServer {
@@ -76,7 +111,8 @@ impl TestServer {
 
 #[tokio::test]
 async fn a_stored_plain_relay_elsewhere_is_kept_undialled_and_offered_to_nobody_until_removed() {
-    let (listener, plain) = plain_elsewhere().await;
+    let elsewhere = PlainElsewhere::start().await;
+    let plain = elsewhere.address.clone();
     let relay = TestRelay::start().await;
     let (mut workstation, laptop) =
         super::pairing::serving_through(&relay, "plain-stored", relay_timings()).await;
@@ -128,15 +164,25 @@ async fn a_stored_plain_relay_elsewhere_is_kept_undialled_and_offered_to_nobody_
         })
         .await
         .expect_err("an Invite offers no such Relay");
-    laptop.wait_for_remote(RemoteStatus::Available).await;
-    let _in_view = laptop
-        .client
-        .outlook(Outlook::Remote(REMOTE.to_owned()))
-        .subscribe_catalog();
-    laptop
-        .wait_for_remote_ways(&[Way::Relay(relay.address())])
+    // Read as the workstation says it, since a Peer of this build would pass
+    // over a telling that held such an address.
+    let (status, told) = hostile(&laptop, &workstation)
+        .await
+        .ask_first_line(
+            Request::builder()
+                .uri("/v1/pairing/offered-relays")
+                .header("x-shaman-protocol-version", PROTOCOL_VERSION)
+                .body(Full::new(axum::body::Bytes::new()))
+                .unwrap(),
+        )
         .await;
-    assert_never_dialled(&listener).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(
+        serde_json::from_slice::<serde_json::Value>(&told).unwrap(),
+        json!({ "relays": [relay.address()] })
+    );
+    laptop.wait_for_remote(RemoteStatus::Available).await;
+    elsewhere.assert_never_dialled().await;
 
     for address in [plain.as_str(), lapsed] {
         let removal = workstation
@@ -148,7 +194,7 @@ async fn a_stored_plain_relay_elsewhere_is_kept_undialled_and_offered_to_nobody_
         assert!(!removal.acknowledged, "its Relay was asked nothing");
         assert!(workstation.relay(address).await.is_none());
     }
-    assert_never_dialled(&listener).await;
+    elsewhere.assert_never_dialled().await;
     workstation.restart().await;
     assert_eq!(
         workstation.client.list_relays().await.unwrap().relays.len(),
@@ -209,7 +255,8 @@ async fn an_invite_of_every_relay_leaves_a_stored_plain_one_out() {
 
 #[tokio::test]
 async fn a_pairing_stored_with_a_plain_relay_way_stands_and_is_reached_by_its_others() {
-    let (listener, plain) = plain_elsewhere().await;
+    let elsewhere = PlainElsewhere::start().await;
+    let plain = elsewhere.address.clone();
     let workstation = TestServer::start("plain-way-workstation").await;
     let mut laptop = TestServer::start("plain-way-laptop").await;
     workstation.serve().await;
@@ -258,7 +305,7 @@ async fn a_pairing_stored_with_a_plain_relay_way_stands_and_is_reached_by_its_ot
     let health = laptop.client.probe_remote(REMOTE).await.unwrap();
     assert_eq!(health.status, RemoteStatus::Unavailable, "{health:?}");
     assert_eq!(laptop.remote_ways().await, [Way::Relay(plain)]);
-    assert_never_dialled(&listener).await;
+    elsewhere.assert_never_dialled().await;
 
     laptop.shutdown().await;
     workstation.shutdown().await;

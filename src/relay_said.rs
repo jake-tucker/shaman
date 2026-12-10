@@ -1,7 +1,10 @@
 //! What every surface says of a Relay, so `/relay`, `/serve` and the command
 //! line say one thing of it, whoever is reading.
 
-use crate::protocol::{Relay, RelayLoginOutcome, RelayLoginRefusal, RelayState};
+use crate::{
+    pairing::canonical_relay,
+    protocol::{Relay, RelayLoginOutcome, RelayLoginRefusal, RelayState},
+};
 
 /// What a Relay not Served through says before it is: the one thing that opens
 /// the machine to.
@@ -24,7 +27,7 @@ impl RelayWithheld {
     /// of a Relay an Invite offers, so every surface that lists one says so
     /// before the Server is asked.
     pub fn of(relay: &Relay) -> Option<Self> {
-        if unusable(relay) {
+        if !canonical_relay(&relay.address) {
             Some(Self::AddressUnusable)
         } else if relay.state == RelayState::LoginNeeded {
             Some(Self::LoginNeeded)
@@ -43,11 +46,6 @@ impl RelayWithheld {
             Self::NotServedThrough => "not served through",
         }
     }
-}
-
-/// Whether nothing is ever asked of `relay`, for the address it stands at.
-fn unusable(relay: &Relay) -> bool {
-    crate::pairing::relay::undiallable(&relay.address).is_some()
 }
 
 /// What is said of a login that ended.
@@ -136,7 +134,7 @@ pub fn login_stands(relay: &Relay) -> String {
 /// itself, which `serving` says is on. The Server Serves through none at an
 /// address that cannot be used, whatever was chosen of it.
 pub fn serve_through_status(relay: &Relay, serving: bool) -> Option<String> {
-    if !relay.serve_through || unusable(relay) {
+    if !relay.serve_through || !canonical_relay(&relay.address) {
         return None;
     }
     Some(match waits_on(relay, serving) {

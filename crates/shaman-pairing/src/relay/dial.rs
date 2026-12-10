@@ -19,11 +19,13 @@ use tokio_tungstenite::{
     },
 };
 
-use super::{RelayFailure, carried::CarriedStream, carried::Stop, intake, undiallable};
+use super::{
+    ADDED_AGAIN, RelayFailure, carried::CarriedStream, carried::Stop, intake, undiallable,
+};
 #[cfg(any(target_os = "android", target_os = "fuchsia", target_os = "linux"))]
 use crate::SOCKET_USER_TIMEOUT;
 use crate::{
-    Identity, SOCKET_KEEPALIVE, SOCKET_KEEPALIVE_PROBES,
+    Identity, SOCKET_KEEPALIVE, SOCKET_KEEPALIVE_PROBES, canonical_relay,
     protocol::{RelaySide, RelayUnreachable, SessionErrorCode},
     shown_text::shown,
 };
@@ -115,7 +117,7 @@ impl Dialer {
     /// Account it stands under, where it stands. Nothing is signed for a Relay
     /// that chose a version the Server did not offer, or that names itself by
     /// another address than the Server knows it at, and nothing is asked at all
-    /// of an address no Relay is reached at ([`undiallable`]), which an entry
+    /// of an address no Relay is reached at ([`canonical_relay`]), which an entry
     /// stored by an earlier Shaman may have.
     pub(super) async fn open(
         &self,
@@ -123,8 +125,11 @@ impl Dialer {
         identity: &dyn Identity,
         answer_timeout: Duration,
     ) -> std::result::Result<(Conversation, Option<relay_protocol::Account>), DialFailure> {
-        if let Some(why) = undiallable(address) {
-            return Err(DialFailure::Refused(why));
+        if !canonical_relay(address) {
+            return Err(DialFailure::Refused(format!(
+                "{}; {ADDED_AGAIN}",
+                undiallable(address)
+            )));
         }
         let unanswered = || DialFailure::Unreachable("the Relay did not answer in time".to_owned());
         let unusable =

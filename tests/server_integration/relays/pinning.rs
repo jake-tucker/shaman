@@ -559,7 +559,7 @@ async fn an_unusable_address_is_refused_alone_and_the_others_still_apply() {
     assert!(
         refused[4]
             .message
-            .contains("because non-loopback relay addresses must use https://"),
+            .contains("because it cannot be used: non-loopback relay addresses must use https://"),
         "one by plain HTTP elsewhere says what it must be: {refused:?}"
     );
 

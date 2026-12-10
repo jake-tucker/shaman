@@ -666,7 +666,8 @@ fn command_for_insights_wheel(
 /// The Serve overlay owns the keys while it is visible. Its picker of the
 /// ways an Invite offers follows the other picker surfaces, with Space changing membership rather
 /// than typing and Enter issuing the Invite for the complete chosen set. On a
-/// Relay an Invite cannot offer, Space takes `action`, which puts it right, and
+/// Relay an Invite cannot offer, Space takes `action`, which puts it right, or
+/// does nothing where nothing on its row can, and
 /// `a` adds a Relay: what either opens stands over the picker with keys of its
 /// own, as [`command_for_relay_overlay_event`] takes them. With a Peer's removal
 /// armed `n` and `q` only put that down, as any other key does, rather than
@@ -675,7 +676,7 @@ fn command_for_insights_wheel(
 /// acts.
 pub(super) fn command_for_serve_overlay_event(
     event: InputEvent,
-    action: WayAction,
+    action: Option<WayAction>,
     removal_armed: bool,
     qr_code_shown: bool,
     identity: ServeIdentityKeys,
@@ -702,7 +703,7 @@ pub(super) fn command_for_serve_overlay_event(
         (KeyCode::Down, KeyModifiers::NONE) | (KeyCode::Char('n'), KeyModifiers::CONTROL) => {
             SemanticCommandId::ServeNext
         }
-        (KeyCode::Char(' '), KeyModifiers::NONE) => action.command(),
+        (KeyCode::Char(' '), KeyModifiers::NONE) => action?.command(),
         (KeyCode::Char('a'), KeyModifiers::NONE) => SemanticCommandId::ServeRelayAdd,
         (KeyCode::Enter, KeyModifiers::NONE) => SemanticCommandId::ServeConfirm,
         (KeyCode::Char('c'), KeyModifiers::CONTROL) => SemanticCommandId::ServeCopyInvite,
