@@ -4,17 +4,19 @@
 
 use shaman_protocol::{
     CheckoutAssociation, GitStackedAction, Outlook, PullRequestWatchUntil, SessionReference,
-    SessionSummary, SessionTimestamp, WatchKind,
+    SessionSummary, SessionTimestamp,
+    settings::{SCHEMA, keys},
 };
 
 use super::ClientModel;
 use crate::{
     events::ManagedEvent,
+    issues::plain::one_line_within,
     pull_request_statuses::checks_words,
     pull_request_work::{
-        CheckoutFrom, PullRequestLook, PullRequestWork, SessionLinks, StartFromPullRequest,
-        WatchReading, WorkAnswer, WorkAsk, WorkOutcome, WorkSheet, Workplace, WorktreeAt,
-        action_label, phase_label, primary_pull_request,
+        CheckoutFrom, LandInCheckout, PullRequestLook, PullRequestWork, SessionLinks,
+        StartFromPullRequest, WatchReading, WorkAnswer, WorkAsk, WorkOutcome, WorkSheet, Workplace,
+        WorktreeAt, action_label, phase_label, primary_pull_request,
     },
     status::StatusRole,
 };
@@ -144,31 +146,6 @@ impl ClientModel {
         if session.is_subagent() || self.is_sidekicks(&reference.origin, &session.workspace.path) {
             return None;
         }
-        let holding_since = snapshot
-            .linked_pull_requests
-            .iter()
-            .filter_map(|link| {
-                // A holding Watch is told of by its pull request's number,
-                // which two repositories may share: then neither is dated.
-                let number = link.pull_request.number;
-                let alike = |other: &&shaman_protocol::SessionPullRequestLink| {
-                    other.pull_request.number == number
-                };
-                if snapshot.linked_pull_requests.iter().filter(alike).count() > 1 {
-                    return None;
-                }
-                let named = format!("#{number}");
-                let watch = snapshot.watches.iter().find(|watch| {
-                    watch.kind == WatchKind::PullRequest
-                        && watch
-                            .description
-                            .split_whitespace()
-                            .next_back()
-                            .is_some_and(|last| last == named)
-                })?;
-                Some((link.pull_request.clone(), watch.started_at))
-            })
-            .collect();
         Some(SessionLinks {
             session: reference.clone(),
             directory: session
@@ -178,7 +155,6 @@ impl ClientModel {
             workspace: session.workspace.id.clone(),
             pull_requests: snapshot.linked_pull_requests.clone(),
             issues: snapshot.linked_issues.clone(),
-            holding_since,
         })
     }
 
@@ -269,6 +245,17 @@ impl ClientModel {
     /// tells it before it takes what is to be asked, and so before it draws.
     pub fn settle_work(&mut self, now: SessionTimestamp) {
         self.pull_request_work.tick(now);
+        let style = self
+            .settings_received()
+            .then(|| {
+                SCHEMA
+                    .iter()
+                    .find(|setting| setting.key == keys::SOURCE_CONTROL_WRITING_STYLE)?
+                    .effective(self.settings())
+            })
+            .flatten()
+            .and_then(|choice| Some(choice.plain?.words));
+        self.pull_request_work.set_writing_style(style);
         let place = self.workplace();
         self.pull_request_work.stand_in(place);
         match self.pull_request_work.sheet() {
@@ -289,9 +276,29 @@ impl ClientModel {
             }
             Some(WorkSheet::CheckOut(_)) | None => {}
         }
-        for notice in self.pull_request_work.take_said() {
-            self.say(notice.text);
+        for said in self.pull_request_work.take_said() {
+            let named = said
+                .of
+                .filter(|of| self.open.reference() != Some(of))
+                .map(|of| self.name_of(&of));
+            self.say(match named {
+                Some(name) => format!("{name}: {}", said.text),
+                None => said.text,
+            });
         }
+    }
+
+    /// What a Session its reader does not have open is called to them.
+    fn name_of(&self, session: &SessionReference) -> String {
+        self.sidebar
+            .listing()
+            .readable(session)
+            .map(|summary| one_line_within(&summary.title, 60))
+            .filter(|title| !title.is_empty())
+            .map_or_else(
+                || "Another session".to_owned(),
+                |title| format!("“{title}”"),
+            )
     }
 
     /// What the work asks of its Servers, each once, for the runtime to carry
@@ -307,7 +314,10 @@ impl ClientModel {
     /// Client do.
     pub fn take_work_answer(&mut self, answer: WorkAnswer) -> WorkOutcome {
         let links = self.shown_links();
-        self.pull_request_work.take_answer(answer, links.as_ref())
+        match self.pull_request_work.take_answer(answer, links.as_ref()) {
+            Some(start) => WorkOutcome::Land(Box::new(self.begin_from_pull_request(&start))),
+            None => WorkOutcome::Nothing,
+        }
     }
 
     /// Takes what an event of `origin`'s says of the branches and Worktrees
@@ -459,12 +469,29 @@ impl ClientModel {
         }
     }
 
-    /// Takes the start of a Session on a pull request onto the Landing: it is
-    /// linked to the Session as it is created. Standing the Landing in its
-    /// Worktree is the Client's to do.
-    pub fn begin_from_pull_request(&mut self, start: &StartFromPullRequest) {
+    /// Takes the start of a Session on a pull request onto the Landing, to be
+    /// linked to the Session as it is created, and answers where the Landing
+    /// is to stand for it, which its Client has resolved there.
+    pub fn begin_from_pull_request(&mut self, start: &StartFromPullRequest) -> LandInCheckout {
+        // Until its Server resolves where that is, it is known by the
+        // Workspace it was checked out from.
+        let workspace = match self.open.snapshot() {
+            Some(open) => open.session.workspace.clone(),
+            None => self.landing.workspace().clone(),
+        };
         self.landing
             .attach_pull_request(start.link.clone(), start.note);
+        LandInCheckout {
+            origin: start.origin.clone(),
+            workspace,
+            request: shaman_protocol::ResolveWorkspaceRequest {
+                path: start.directory.path.clone(),
+                base: None,
+                remembered_execution_directory: None,
+                workspace_id: None,
+                checkout_id: None,
+            },
+        }
     }
 
     /// What the open Session's header says of what it links, where it links
@@ -485,7 +512,7 @@ impl ClientModel {
         }
         let issue = links.issues.first()?;
         Some(LinksPill::Issue {
-            key: crate::issues::plain::one_line_within(&issue.display_key, 40),
+            key: one_line_within(&issue.display_key, 40),
             more,
         })
     }

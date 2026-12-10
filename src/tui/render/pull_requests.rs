@@ -16,9 +16,10 @@ use shaman_client_model::{
     pull_request_work::{
         ACTIONS, ActionRun, ActionsReading, CHECK_OUT_PULL_REQUEST, CheckoutSheet, ChecksReading,
         GIT_ACTIONS, LINKS_AND_WATCHES, LinkAct, LinkForm, LinkKey, LinkKind, NOTHING_LINKED,
-        OutputKind, PhaseStanding, PullRequestCard, PullRequestLook, PullRequestWork,
-        REFERENCE_PLACEHOLDER, RunStanding, SessionLinks, WRITING, WRITTEN_AS_IT_RUNS, WorkField,
-        WorkSheet, action_label, phase_label, until_word,
+        NextTry, OutputKind, OutputLine, PhaseStanding, PullRequestCard, PullRequestLook,
+        PullRequestWork, REFERENCE_PLACEHOLDER, RunStanding, SessionLinks, WRITING,
+        WRITTEN_AS_IT_RUNS, WorkField, WorkSheet, action_label, action_verb, phase_label,
+        until_word,
     },
     status::StatusRole,
 };
@@ -55,6 +56,12 @@ const ACTION_WORD_FROM: usize = 84;
 /// the column must be to leave its list room above it.
 pub(super) const CARD_ROWS: u16 = 5;
 const CARD_FROM: u16 = 14;
+/// The most rows a sheet's foot gives what it last had to say.
+const NOTICE_ROWS: usize = 3;
+/// The most it gives why a git action stopped, the whole of which is read by
+/// scrolling, and what it did before it.
+const ERROR_ROWS: usize = 3;
+const OUTCOME_ROWS: usize = 5;
 /// How a check still running is marked: still, since nothing here knows more
 /// of it from one moment to the next.
 const RUNNING: &str = "⠸";
@@ -379,6 +386,15 @@ pub(super) fn render_work(frame: &mut Frame<'_>, state: &TuiState, main: Rect, t
         }
         WorkSheet::CheckOut(sheet) => checkout_sheet(state, sheet, width, theme),
     };
+    // What a key pressed now would do is told to the model once a frame has
+    // drawn it whole, with nothing standing over it.
+    let whole = usize::from(area.height.saturating_sub(2)) > drawn.head.len() + drawn.foot.len();
+    if whole
+        && state.work_holds_keys()
+        && let Some(plan) = work.action_plan()
+    {
+        state.work.drew_plan(plan, state.session_now());
+    }
     state.work.drawn.set(true);
     let surface = SheetSurface {
         targets: &state.work.targets,
@@ -401,15 +417,35 @@ fn noticed_foot(
     let mut rows = vec![Row::default()];
     rows.extend(said);
     if let Some(notice) = work.notice() {
-        rows.extend(wrapped(
+        let said = wrapped(
             &notice.text,
             feedback_style(notice.role, theme),
             width,
             None,
-        ));
+        );
+        rows.extend(bounded(said, NOTICE_ROWS, width).0);
     }
     rows.extend(wrapped(keys, theme.text.subdued, width, None));
     rows
+}
+
+/// The first `most` of `rows`, each `width` wide, the last of them saying that
+/// there are more where there are; and whether any were cut.
+fn bounded(mut rows: Vec<Row>, most: usize, width: usize) -> (Vec<Row>, bool) {
+    let cut = rows.len() > most;
+    if cut {
+        rows.truncate(most);
+        if let Some(last) = rows.last_mut() {
+            let style = last
+                .line
+                .spans
+                .first()
+                .map_or(last.line.style, |span| span.style);
+            let words = truncate_to_width(&last.line.to_string(), width.saturating_sub(2));
+            last.line = Line::styled(format!("{} …", words.trim_end_matches('…')), style);
+        }
+    }
+    (rows, cut)
 }
 
 /// A key and what it does, pressed for it.
@@ -893,6 +929,22 @@ fn actions_sheet(
     if !options.is_empty() {
         head.extend(chip_rows(options, "  ", theme.text.subdued, width));
     }
+    if let Some(files) = reading
+        .files
+        .as_ref()
+        .filter(|files| files.chosen.is_none() && files.total > 0)
+    {
+        let names = files
+            .changed
+            .iter()
+            .map(|(change, path)| format!("{} {path}", change_letter(*change)))
+            .collect::<Vec<_>>()
+            .join(", ");
+        head.push(Row::styled(
+            truncate_to_width(&format!("  {names}"), width),
+            theme.text.subdued,
+        ));
+    }
     head.push(phase_row(
         reading
             .phases
@@ -988,16 +1040,19 @@ fn actions_sheet(
          key: &str,
          which: WorkField,
          standing: &shaman_client_model::pull_request_work::CopyStanding| {
-            let mut chips = vec![
-                chip(words, bold(theme.text.primary)),
+            let mut chips = vec![chip(words, bold(theme.text.primary))];
+            if let Some(follows) = standing.follows {
+                chips.push(chip(format!("({follows})"), theme.text.subdued));
+            }
+            chips.extend([
                 key_chip(key, "edit", theme.text.subdued, WorkTarget::Field(which)),
                 key_chip(
                     "r",
-                    "write again",
+                    "Regenerate",
                     theme.text.subdued,
                     WorkTarget::Option(WorkOption::WriteAgain),
                 ),
-            ];
+            ]);
             if standing.writing {
                 chips.push(chip(WRITING, theme.feedback.info));
             }
@@ -1064,11 +1119,11 @@ fn actions_sheet(
     {
         said.extend(wrapped(refusal, theme.feedback.warning, width, None));
     }
-    let run = format!("Enter {}", action_label(reading.action).to_lowercase());
+    let run = format!("Enter {}", action_verb(reading.action));
     said.push(
         Row::styled(
             run,
-            if reading.refusal.is_some() {
+            if work.action_plan().is_none() {
                 theme.text.subdued
             } else {
                 bold(theme.accent.primary)
@@ -1085,7 +1140,7 @@ fn actions_sheet(
     {
         "j/k file · Space choose · f all changes · 1-5 or ←/→ action · Esc close"
     } else {
-        "1-5 or ←/→ action · e/p edit · r write again · Esc close"
+        "1-5 or ←/→ action · e/p edit · r regenerate · Esc close"
     };
     DrawnSheet {
         title: titled(reading),
@@ -1108,6 +1163,15 @@ fn titled(reading: &ActionsReading<'_>) -> String {
     match &reading.branch {
         Some(branch) => format!("{GIT_ACTIONS}{DOT}{}", truncate_to_width(branch, 48)),
         None => GIT_ACTIONS.to_owned(),
+    }
+}
+
+/// How a line of an action's output is led and drawn.
+fn output_look(kind: OutputKind, theme: &Theme) -> (&'static str, Style) {
+    match kind {
+        OutputKind::Said => ("", theme.feedback.info),
+        OutputKind::Failed => ("", theme.feedback.error),
+        OutputKind::Stdout | OutputKind::Stderr => ("  ", theme.text.primary),
     }
 }
 
@@ -1147,10 +1211,12 @@ fn run_sheet(
         ),
         Row::default(),
     ];
-    let mut said = Vec::new();
-    for (words, role) in run.outcome_lines() {
-        said.extend(wrapped(&words, feedback_style(role, theme), width, None));
-    }
+    let outcome = run
+        .outcome_lines()
+        .into_iter()
+        .flat_map(|(words, role)| wrapped(&words, feedback_style(role, theme), width, None))
+        .collect::<Vec<_>>();
+    let (mut said, outcome_cut) = bounded(outcome.clone(), OUTCOME_ROWS, width);
     let mut chips: Vec<Chip> = Vec::new();
     let words_again = |chips: &mut Vec<Chip>| {
         if reading.message.is_some() {
@@ -1217,14 +1283,46 @@ fn run_sheet(
                 RunStanding::Lost(why) => (why.clone(), StatusRole::Warning),
                 _ => unreachable!("only one that stopped is here"),
             };
-            said.extend(wrapped(&words, feedback_style(role, theme), width, None));
-            if let Some(phase) = run.retries_from() {
-                chips.push(key_chip(
+            // The whole of it stands at the end of what is scrolled.
+            let why = wrapped(&words, feedback_style(role, theme), width, None);
+            said.extend(bounded(why, ERROR_ROWS, width).0);
+            let at = run.place_at();
+            let plan = work.action_plan();
+            match (&plan, work.retry_refusal(at)) {
+                (Some(plan), _) => {
+                    let mut words = plan.words();
+                    if let Some(message) = plan.message() {
+                        words.push_str(&format!(", with “{message}”"));
+                    }
+                    said.push(Row::styled(
+                        truncate_to_width(&words, width),
+                        theme.text.primary,
+                    ));
+                }
+                (None, Some(refusal)) => {
+                    let refusal = wrapped(&refusal, theme.feedback.warning, width, None);
+                    said.extend(bounded(refusal, NOTICE_ROWS, width).0);
+                }
+                (None, None) => {}
+            }
+            match work.next_try(at) {
+                Some(NextTry::From(phase)) => chips.push(key_chip(
                     "r",
                     &format!("Retry from {}", phase_label(phase)),
+                    if plan.is_some() {
+                        bold(theme.accent.primary)
+                    } else {
+                        theme.text.subdued
+                    },
+                    WorkTarget::Retry,
+                )),
+                Some(NextTry::AskAgain) => chips.push(key_chip(
+                    "r",
+                    "Ask again what became of it",
                     bold(theme.accent.primary),
                     WorkTarget::Retry,
-                ));
+                )),
+                None => {}
             }
             chips.push(key_chip(
                 "n",
@@ -1293,33 +1391,69 @@ fn run_sheet(
     }
 
     let room = height.saturating_sub(head.len() + foot.len()).max(1);
+    let surface = &state.work;
     let output = run.output();
-    let (begins, ends) = (output.let_go(), output.let_go() + output.len());
-    let last = ends.saturating_sub(room).max(begins);
-    let from = state
-        .work
-        .output_from
-        .get()
-        .map_or(last, |from| from.clamp(begins, last));
-    state.work.output_span.set((begins, last));
-    state.work.page.set(room);
-    state.work.first.set(0);
-    let rows = output
-        .lines()
-        .skip(from - begins)
-        .take(room)
-        .map(|line| {
-            let (lead, style) = match line.kind {
-                OutputKind::Said => ("", theme.feedback.info),
-                OutputKind::Failed => ("", theme.feedback.error),
-                OutputKind::Stdout | OutputKind::Stderr => ("  ", theme.text.primary),
-            };
-            Row::styled(
-                truncate_to_width(&format!("{lead}{}", line.text), width),
-                style,
-            )
-        })
-        .collect();
+    let begins = output.let_go();
+    surface.page.set(room);
+    surface.first.set(0);
+    let rows = if run.is_under_way() {
+        // A line is a row, so that a reader part way up stays on theirs as
+        // more is written.
+        if surface.output_wrapped.replace(false) {
+            surface.output_from.set(None);
+        }
+        let last = (begins + output.len()).saturating_sub(room).max(begins);
+        let from = surface
+            .output_from
+            .get()
+            .map_or(last, |from| from.clamp(begins, last));
+        surface.output_span.set((begins, last));
+        output
+            .lines()
+            .skip(from - begins)
+            .take(room)
+            .map(|line| {
+                let (lead, style) = output_look(line.kind, theme);
+                Row::styled(
+                    truncate_to_width(&format!("{lead}{}", line.text), width),
+                    style,
+                )
+            })
+            .collect()
+    } else {
+        // Nothing more is written, so all of it may be read, however long a
+        // line of it is.
+        let wrapped_line = |line: &OutputLine| {
+            let (lead, style) = output_look(line.kind, theme);
+            let mut rows =
+                wrapped::<WorkTarget>(&line.text, style, width.saturating_sub(lead.width()), None);
+            for row in &mut rows {
+                row.line.spans.insert(0, Span::raw(lead));
+            }
+            rows
+        };
+        if !surface.output_wrapped.replace(true)
+            && let Some(from) = surface.output_from.get()
+        {
+            let above = output
+                .lines()
+                .take(from.saturating_sub(begins))
+                .map(|line| wrapped_line(line).len())
+                .sum();
+            surface.output_from.set(Some(above));
+        }
+        let mut rows = output.lines().flat_map(wrapped_line).collect::<Vec<_>>();
+        if outcome_cut {
+            rows.extend(outcome);
+        }
+        let last = rows.len().saturating_sub(room);
+        let from = surface
+            .output_from
+            .get()
+            .map_or(last, |from| from.min(last));
+        surface.output_span.set((0, last));
+        rows.into_iter().skip(from).take(room).collect()
+    };
     DrawnSheet {
         title: titled(reading),
         head,

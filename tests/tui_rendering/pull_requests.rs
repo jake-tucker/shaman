@@ -2,6 +2,11 @@
 //! answer it: what the Sidebar and the header say of it, its links and
 //! watches, its git actions, and a pull request checked out onto a Landing.
 
+use std::sync::{
+    Arc,
+    atomic::{AtomicU64, Ordering},
+};
+
 use crossterm::event::{
     Event as InputEvent, KeyCode, KeyEvent, KeyModifiers, MouseEvent, MouseEventKind,
 };
@@ -29,7 +34,9 @@ use shaman::{
         WorkAsk, WorkspaceResolutionSurface,
     },
 };
-use shaman_client_model::pull_request_work::{WorkFailure, WorkRequest, WorkResponse};
+use shaman_client_model::pull_request_work::{
+    CONFIRMS_AFTER_MS, WorkFailure, WorkRequest, WorkResponse,
+};
 
 use crate::tui_rendering::support::{
     WorkspaceDir, buffer_rows, connected_application, deliver_settings, enter_session,
@@ -90,6 +97,7 @@ fn watched(
         holding,
         checks_pending: Some(holding),
         started_at: SessionTimestamp(NOW - 600_000),
+        holding_since: holding.then_some(SessionTimestamp(NOW - 120_000)),
         last_checked_at: Some(SessionTimestamp(NOW - 12 * 60_000)),
     });
     link
@@ -148,6 +156,8 @@ struct Desk {
     checkout: CheckoutAssociation,
     settings: EffectiveSettings,
     asked: Vec<WorkAsk>,
+    /// How far past [`NOW`] the Session clock stands, in milliseconds.
+    elapsed: Arc<AtomicU64>,
 }
 
 impl Desk {
@@ -157,8 +167,10 @@ impl Desk {
 
     fn linking(pull_requests: Vec<SessionPullRequestLink>, issues: Vec<SessionIssueLink>) -> Self {
         let holder = workspace_dir();
-        let mut app =
-            connected_application(holder.path()).with_session_clock(|| SessionTimestamp(NOW));
+        let elapsed = Arc::new(AtomicU64::new(0));
+        let clock = Arc::clone(&elapsed);
+        let mut app = connected_application(holder.path())
+            .with_session_clock(move || SessionTimestamp(NOW + clock.load(Ordering::SeqCst)));
         let mut settings = EffectiveSettings::default();
         settings.sidebar.initial_visibility = SidebarVisibility::Hidden;
         settings.aside.initial_visibility = AsideVisibility::Hidden;
@@ -184,6 +196,7 @@ impl Desk {
             checkout,
             settings,
             asked: Vec::new(),
+            elapsed,
         };
         desk.show();
         desk.app
@@ -290,6 +303,12 @@ impl Desk {
     fn frame(&self, (width, height): (u16, u16)) -> String {
         let buffer = rendered_application_buffer(&self.app, width, height);
         buffer_rows(&buffer).join("\n")
+    }
+
+    /// Reads what is drawn, for long enough that the next press is meant.
+    fn look(&mut self) {
+        self.frame(WIDE);
+        self.elapsed.fetch_add(CONFIRMS_AFTER_MS, Ordering::SeqCst);
     }
 
     fn header(&self, width: u16) -> String {
@@ -652,11 +671,6 @@ fn the_links_are_listed_watched_expanded_and_let_go_of_by_their_keys() {
         true,
     );
     desk.session.linked_pull_requests[0] = held;
-    desk.session.watches = vec![WatchSummary {
-        description: "Watching pull request #142".to_owned(),
-        started_at: SessionTimestamp(NOW - 120_000),
-        kind: WatchKind::PullRequest,
-    }];
     desk.session.revision.0 += 1;
     desk.show();
     desk.gather();
@@ -857,6 +871,7 @@ fn outcome() -> GitActionOutcome {
 
 /// Begins the action set out, answering the ask following it.
 fn begin(desk: &mut Desk) -> (WorkAsk, WorkAsk) {
+    desk.look();
     desk.press(KeyCode::Enter);
     let begun = desk.expect("the action", is_begin);
     desk.answer(&begun, WorkResponse::ActionBegun(GitActionId::default()));
@@ -915,7 +930,9 @@ fn an_action_is_set_out_file_by_file_with_words_its_reader_may_change() {
             "This says only what Git does of the change: the provider took too long",
             "Follows .github/PULL_REQUEST_TEMPLATE.md",
             "## Summary",
-            "Enter commit, push & pr",
+            "M bar.rs, M menu.rs",
+            "[r] Regenerate",
+            "Enter commit, push & PR",
         ],
     );
     desk.press(KeyCode::Char('f'));
@@ -936,6 +953,25 @@ fn an_action_is_set_out_file_by_file_with_words_its_reader_may_change() {
     // A field being written in is never off the frame, however short it is.
     assert_shows(&desk.frame((80, 18)), &["Change bar.rs and menu.rs!"]);
     desk.chord(KeyCode::Char('s'), KeyModifiers::CONTROL);
+    assert_shows(
+        &desk.frame(WIDE),
+        &[
+            "Commit message  (yours)  [e] edit",
+            "Pull request  (Repository conventions)  [p] edit",
+        ],
+    );
+    // Its reader's words are kept, which they are told.
+    desk.press(KeyCode::Char('r'));
+    assert_shows(
+        &desk.frame(WIDE),
+        &[
+            "Change bar.rs and menu.rs!",
+            "Kept the message you wrote — clear it to have it regenerated",
+        ],
+    );
+    let draft = desk.expect("another draft", is_draft);
+    desk.settle(&draft, Err(WorkFailure::said("not just now")));
+    desk.look();
     desk.press(KeyCode::Enter);
     let ask = desk.expect("the action", is_begin);
     let WorkRequest::BeginAction(request) = &ask.request else {
@@ -976,6 +1012,7 @@ fn a_worktree_a_session_works_in_refuses_a_commit_by_name() {
     assert!(desk.take(is_begin).is_none());
     desk.press(KeyCode::Char('2'));
     assert_hides(&desk.frame(size), &[refusal]);
+    desk.look();
     desk.press(KeyCode::Enter);
     desk.expect("a push", is_begin);
 }
@@ -1090,6 +1127,15 @@ fn an_action_is_watched_stopped_part_way_and_tried_again_from_there() {
             "What's done already stays done",
         ],
     );
+    // Until how it left the Worktree is read, nothing is tried again.
+    desk.press(KeyCode::Char('r'));
+    assert_shows(&desk.frame(WIDE), &["Still reading what's changed here"]);
+    // What was asked as the actions were opened again may not have seen it.
+    desk.changes(&[]);
+    assert_hides(&desk.frame(WIDE), &["This pushes steady-menu"]);
+    desk.changes(&[]);
+    assert_shows(&desk.frame(WIDE), &["This pushes steady-menu"]);
+    desk.look();
     desk.press(KeyCode::Char('r'));
     let again = desk.expect("the rest of it", is_begin);
     assert!(matches!(&again.request, WorkRequest::BeginAction(request)
@@ -1097,10 +1143,126 @@ fn an_action_is_watched_stopped_part_way_and_tried_again_from_there() {
 }
 
 #[test]
+fn a_key_pressed_twice_to_open_the_actions_begins_none() {
+    for command in ["/commit", "/push", "/pr", "/commit-push", "/commit-push-pr"] {
+        let mut desk = Desk::open();
+        desk.changes(&["menu.rs"]);
+        desk.write(command);
+        desk.press(KeyCode::Enter);
+        desk.press(KeyCode::Enter);
+        assert_shows(&desk.frame(WIDE), &["Still reading what's changed here"]);
+        desk.changes(&["menu.rs"]);
+        // Read and drawn, and the second press comes right after.
+        desk.frame(WIDE);
+        desk.press(KeyCode::Enter);
+        assert!(desk.take(is_begin).is_none(), "{command}");
+        assert_shows(&desk.frame(WIDE), &["Press once more to "]);
+        desk.look();
+        desk.press(KeyCode::Enter);
+        desk.expect(command, is_begin);
+    }
+}
+
+#[test]
+fn an_action_drawn_in_part_or_changed_since_it_was_drawn_is_not_begun_by_a_press() {
+    let size = (140, 40);
+    let mut desk = Desk::open();
+    desk.changes(&["menu.rs"]);
+    desk.leader('c');
+    desk.changes(&["menu.rs"]);
+    // A frame too short to say what it does has not said it.
+    desk.frame((60, 12));
+    desk.elapsed.fetch_add(CONFIRMS_AFTER_MS, Ordering::SeqCst);
+    desk.press(KeyCode::Enter);
+    assert_shows(&desk.frame(WIDE), &["Look over what this does first"]);
+    desk.look();
+    // An Agent changes another file before a press on the very words.
+    let transition = desk
+        .app
+        .handle_event(ApplicationEvent::Managed(
+            ManagedEvent::CheckoutStateChanged(CheckoutStateChanged {
+                checkout_id: desk.checkout.id.clone(),
+                checkout_state: Some(desk.summary()),
+            }),
+        ))
+        .unwrap();
+    assert_eq!(transition, ApplicationTransition::Continue);
+    desk.gather();
+    desk.changes(&["bar.rs", "menu.rs"]);
+    desk.look();
+    desk.click(size, "Enter commit, push & PR");
+    assert!(desk.take(is_begin).is_none());
+    assert_shows(
+        &desk.frame(size),
+        &["What's here has changed since it was shown"],
+    );
+    desk.look();
+    desk.click(size, "Enter commit, push & PR");
+    desk.expect("the action", is_begin);
+}
+
+#[test]
+fn however_long_an_error_is_the_way_on_stays_and_the_whole_of_it_is_scrolled_to() {
+    let mut desk = Desk::open();
+    desk.changes(&["menu.rs"]);
+    desk.leader('c');
+    desk.changes(&["menu.rs"]);
+    desk.press(KeyCode::Char('2'));
+    let (_, follow) = begin(&mut desk);
+    let message = (1..=120)
+        .map(|word| format!("reason-{word:03}"))
+        .collect::<Vec<_>>()
+        .join(" ")
+        + "\nand the last line of it";
+    desk.answer(
+        &follow,
+        event(
+            1,
+            GitActionEventKind::ActionFailed {
+                outcome: Box::new(GitActionOutcome {
+                    failed_phase: Some(GitActionPhase::Push),
+                    error: Some(GitActionError::new(
+                        GitActionErrorKind::HookFailed,
+                        message.clone(),
+                    )),
+                    ..outcome()
+                }),
+            },
+        ),
+    );
+    desk.changes(&["menu.rs"]);
+    for size in [WIDE, (80, 24)] {
+        let frame = desk.frame(size);
+        assert_shows(
+            &frame,
+            &[
+                "Reason-001",
+                "[r] Retry from Push",
+                "[n] Set out another",
+                "j/k scroll",
+                "and the last line of it",
+            ],
+        );
+        // Every word of it may be scrolled to.
+        let mut read = String::new();
+        desk.press(KeyCode::Home);
+        for _ in 0..40 {
+            read.push_str(&desk.frame(size));
+            desk.press(KeyCode::Down);
+        }
+        for word in message.split_whitespace() {
+            assert!(read.contains(word), "{word} is never drawn at {size:?}");
+        }
+        desk.press(KeyCode::End);
+    }
+}
+
+#[test]
 fn escape_cancels_an_action_before_it_leaves_it() {
     let mut desk = Desk::open();
     desk.changes(&["menu.rs"]);
     desk.leader('c');
+    desk.changes(&["menu.rs"]);
     desk.press(KeyCode::Char('2'));
     begin(&mut desk);
     desk.press(KeyCode::Esc);
@@ -1117,6 +1279,7 @@ fn the_wheel_scrolls_what_hooks_wrote() {
     let mut desk = Desk::open();
     desk.changes(&["menu.rs"]);
     desk.leader('c');
+    desk.changes(&["menu.rs"]);
     desk.press(KeyCode::Char('2'));
     let (_, follow) = begin(&mut desk);
     for line in 1..=60 {

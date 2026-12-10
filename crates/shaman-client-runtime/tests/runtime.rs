@@ -1370,17 +1370,10 @@ async fn a_client_commits_and_pushes_through_the_runtime_and_tries_a_failed_push
         .await;
     client
         .until("the action may begin", |held| {
-            let reading = held.model.work().actions_reading()?;
-            (reading.refusal.is_none() && reading.files?.total == 1).then_some(())
+            held.model.work().action_plan().map(|_| ())
         })
         .await;
-    client
-        .act(|held| {
-            held.work(|model| {
-                model.work_mut().activate_actions();
-            })
-        })
-        .await;
+    client.act(|held| held.confirm_git_action()).await;
     // There is nowhere to push to yet.
     let phase = client
         .until("the push fails", |held| {
@@ -1400,8 +1393,11 @@ async fn a_client_commits_and_pushes_through_the_runtime_and_tries_a_failed_push
         &["init", "--quiet", "--bare", &origin.to_string_lossy()],
     );
     client
-        .act(|held| held.work(|model| model.work_mut().retry_action()))
+        .until("how the failure left the Worktree is read", |held| {
+            held.model.work().action_plan().map(|_| ())
+        })
         .await;
+    client.act(|held| held.confirm_git_action()).await;
     client
         .until("it is pushed", |held| {
             (*the_run(held)?.standing() == RunStanding::Finished).then_some(())

@@ -7,24 +7,29 @@
 //! what each of its phases did stands whatever became of those after, so one
 //! that stopped part way is tried again from where it stopped.
 
-use std::collections::{BTreeSet, VecDeque};
+use std::collections::BTreeSet;
 
 use shaman_protocol::{
-    GenerateCommitMessageRequest, GeneratePullRequestDraftRequest, GitActionError,
-    GitActionErrorKind, GitActionEvent, GitActionEventKind, GitActionId, GitActionOutcome,
-    GitActionPhase, GitHookStream, GitStackedAction, StackedGitActionRequest, WorkingTreeChange,
+    GenerateCommitMessageRequest, GeneratePullRequestDraftRequest, GitActionPhase,
+    GitStackedAction, StackedGitActionRequest, WorkingTreeChange,
 };
+
+mod output;
+mod plan;
+mod run;
+mod running;
+
+pub use output::{HookOutput, OUTPUT_BYTES, OUTPUT_LINES, OutputKind, OutputLine};
+pub use plan::{ActionPlan, CONFIRMS_AFTER_MS, NextTry};
+pub use run::{ActionRun, PhaseStanding, PhaseStep, RunStanding};
+
+use run::fallback_words;
 
 use super::{
     Pending, PullRequestWork, WorkFailure, WorkField, WorkOutcome, WorkRequest, WorkResponse,
-    WorkSheet, Workplace, WorktreeAt, asks::capitalized, changed_files,
+    WorkSheet, Workplace, WorktreeAt, changed_files,
 };
 use crate::{issues::plain, status::StatusRole};
-
-/// The most lines of what hooks write that are kept.
-pub const OUTPUT_LINES: usize = 512;
-/// The most bytes of it.
-pub const OUTPUT_BYTES: usize = 256 * 1024;
 
 /// What the actions are called.
 pub const GIT_ACTIONS: &str = "Git actions";
@@ -33,6 +38,11 @@ pub const WRITTEN_AS_IT_RUNS: &str = "Left blank, it's written as the action run
 /// What words being written say meanwhile.
 pub const WRITING: &str = "Writing…";
 const MOVED_SINCE: &str = "The changes have moved since this was written";
+/// How many of the Sessions working in a Worktree are named.
+const BUSY_NAMED: usize = 2;
+/// What words a reader wrote are said to follow.
+const YOURS: &str = "yours";
+const NOTHING_CHANGED: &str = "Nothing is changed to commit";
 const ALREADY_RUNNING: &str = "A git action is already running in this worktree";
 
 /// Every action, in the order a Client offers them.
@@ -53,6 +63,18 @@ pub const fn action_label(action: GitStackedAction) -> &'static str {
         GitStackedAction::CommitPush => "Commit & push",
         GitStackedAction::CommitPushPr => "Commit, push & PR",
         GitStackedAction::Unknown => "Git action",
+    }
+}
+
+/// `action` as something to be done: "push", "create PR".
+pub const fn action_verb(action: GitStackedAction) -> &'static str {
+    match action {
+        GitStackedAction::Commit => "commit",
+        GitStackedAction::Push => "push",
+        GitStackedAction::CreatePr => "create PR",
+        GitStackedAction::CommitPush => "commit & push",
+        GitStackedAction::CommitPushPr => "commit, push & PR",
+        GitStackedAction::Unknown => "run it",
     }
 }
 
@@ -111,6 +133,10 @@ pub(super) struct Draft {
     message_copy: Wording,
     title: String,
     body: String,
+    /// Which of the two its reader wrote, each kept whatever is written
+    /// again.
+    title_edited: bool,
+    body_edited: bool,
     pull_request_copy: Wording,
     template: Option<String>,
     /// The base a pull request was last written against, which says what a
@@ -130,6 +156,8 @@ impl Draft {
             message_copy: Wording::default(),
             title: String::new(),
             body: String::new(),
+            title_edited: false,
+            body_edited: false,
             pull_request_copy: Wording::default(),
             template: None,
             known_base: None,
@@ -154,467 +182,26 @@ pub struct ActionsSheet {
     editing: Option<WorkField>,
     /// The file the list of them stands on.
     file: Option<String>,
-    /// Whether what its Worktree has changed has been read since it opened.
-    opened: bool,
+    /// The last ask made before it was opened, or before something done here
+    /// moved the Worktree: only what is read later says how that now stands.
+    after: u64,
+    /// Whether that has been read.
+    settled: bool,
     /// Whether the action is still to be chosen by how the Worktree stands.
     undecided: bool,
+    /// The plan its reader was last shown.
+    shown: Option<plan::Shown>,
+    /// When a key was last pressed to carry one out.
+    pressed: Option<shaman_protocol::SessionTimestamp>,
 }
 
-/// Which of its outputs a line of an action's output is from, or that it is
-/// said of the action itself.
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub enum OutputKind {
-    /// What the action or a hook is doing, in this Client's words.
-    Said,
-    /// What went wrong, in this Client's words.
-    Failed,
-    Stdout,
-    Stderr,
-}
-
-/// One line of an action's output, safe to draw.
-#[derive(Clone, Debug, Eq, PartialEq)]
-pub struct OutputLine {
-    pub kind: OutputKind,
-    pub text: String,
-}
-
-/// The last of what an action's hooks wrote: no more than [`OUTPUT_LINES`]
-/// lines and [`OUTPUT_BYTES`] bytes of it, the earliest let go of first.
-#[derive(Clone, Debug, Default, Eq, PartialEq)]
-pub struct HookOutput {
-    lines: VecDeque<OutputLine>,
-    bytes: usize,
-    let_go: usize,
-}
-
-impl HookOutput {
-    fn push(&mut self, kind: OutputKind, text: &str) {
-        let mut text = plain::drawn(&as_a_terminal_leaves(text)).into_owned();
-        text.truncate(text.floor_char_boundary(OUTPUT_BYTES));
-        self.bytes += text.len();
-        self.lines.push_back(OutputLine { kind, text });
-        while self.lines.len() > OUTPUT_LINES || self.bytes > OUTPUT_BYTES {
-            let Some(gone) = self.lines.pop_front() else {
-                return;
-            };
-            self.bytes -= gone.text.len();
-            self.let_go += 1;
-        }
-    }
-
-    pub fn lines(&self) -> impl ExactSizeIterator<Item = &OutputLine> + DoubleEndedIterator {
-        self.lines.iter()
-    }
-
-    pub fn len(&self) -> usize {
-        self.lines.len()
-    }
-
-    pub fn is_empty(&self) -> bool {
-        self.lines.is_empty()
-    }
-
-    /// How many lines before those kept were let go of, by which a reader
-    /// part way up it stays on the line they were reading.
-    pub fn let_go(&self) -> usize {
-        self.let_go
-    }
-}
-
-/// What a terminal would be left showing of one line a hook wrote: its colours
-/// and its other sequences are no text, and what it returned to the line's
-/// start to write over is gone.
-fn as_a_terminal_leaves(line: &str) -> String {
-    let line = line.trim_end_matches('\r');
-    let mut rest = line.rsplit('\r').next().unwrap_or_default();
-    let mut left = String::with_capacity(rest.len());
-    while let Some(at) = rest.find('\u{1b}') {
-        left.push_str(&rest[..at]);
-        rest = &rest[at + 1..];
-        rest = &rest[sequence_length(rest)..];
-    }
-    left.push_str(rest);
-    left
-}
-
-/// How many bytes of `text`, which follows an escape, are of the sequence it
-/// begins: none of one that never ends, whose words a reader should still see.
-fn sequence_length(text: &str) -> usize {
-    match text.as_bytes().first() {
-        Some(b'[') => text[1..]
-            .find(|character| matches!(character, '@'..='~'))
-            .map_or(0, |at| at + 2),
-        Some(b']') => match (text.find('\u{7}'), text.find("\u{1b}\\")) {
-            (Some(bell), Some(end)) if bell < end => bell + 1,
-            (Some(bell), None) => bell + 1,
-            (_, Some(end)) => end + 2,
-            (None, None) => 0,
-        },
-        Some(b'(' | b')') => text.char_indices().nth(2).map_or(text.len(), |(at, _)| at),
-        _ => 0,
-    }
-}
-
-/// How one phase of an action stands.
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub enum PhaseStanding {
-    Waiting,
-    Running,
-    Done,
-    Failed,
-    Cancelled,
-}
-
-/// One phase of an action, as its steps are drawn.
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub struct PhaseStep {
-    pub phase: GitActionPhase,
-    pub standing: PhaseStanding,
-}
-
-/// How an action stands.
-#[derive(Clone, Debug, Eq, PartialEq)]
-pub enum RunStanding {
-    /// Asked for, its Server not having said it began.
-    Starting,
-    Running {
-        /// Whether it has been asked to stop, its hooks given their time to.
-        stopping: bool,
-    },
-    Finished,
-    /// Stopped part way, or refused, and why.
-    Failed(GitActionError),
-    /// Its Server can no longer say what became of it.
-    Lost(String),
-}
-
-/// A stacked git action, as it runs or as it ended.
-#[derive(Clone, Debug)]
-pub struct ActionRun {
-    place: Workplace,
-    /// What it was begun with: what remains of it, once it is tried again.
-    request: StackedGitActionRequest,
-    /// The action its reader chose, whatever remains of it.
-    action: GitStackedAction,
-    phases: Vec<PhaseStep>,
-    output: HookOutput,
-    standing: RunStanding,
-    outcome: GitActionOutcome,
-    /// The ask it is begun or followed by.
-    ask: u64,
-    id: Option<GitActionId>,
-    /// The last of its events heard.
-    heard: u64,
-}
-
-impl ActionRun {
-    pub fn action(&self) -> GitStackedAction {
-        self.action
-    }
-
-    pub fn phases(&self) -> &[PhaseStep] {
-        &self.phases
-    }
-
-    pub fn output(&self) -> &HookOutput {
-        &self.output
-    }
-
-    pub fn standing(&self) -> &RunStanding {
-        &self.standing
-    }
-
-    /// Whether it may still do something.
-    pub fn is_under_way(&self) -> bool {
-        matches!(
-            self.standing,
-            RunStanding::Starting | RunStanding::Running { .. }
-        )
-    }
-
-    /// The phase under way, or the first where none has begun.
-    pub fn phase(&self) -> Option<GitActionPhase> {
-        self.phases
-            .iter()
-            .find(|step| step.standing == PhaseStanding::Running)
-            .or_else(|| {
-                self.phases
-                    .iter()
-                    .find(|step| step.standing == PhaseStanding::Waiting)
-            })
-            .map(|step| step.phase)
-    }
-
-    /// Where trying it again begins, where it stopped part way: nothing it did
-    /// is undone or done again.
-    pub fn retries_from(&self) -> Option<GitActionPhase> {
-        if !matches!(self.standing, RunStanding::Failed(_) | RunStanding::Lost(_)) {
-            return None;
-        }
-        self.phases
-            .iter()
-            .find(|step| step.standing != PhaseStanding::Done)
-            .map(|step| step.phase)
-    }
-
-    /// What it did, a line for each phase that did something, and what its
-    /// reader is to do about what went less than well.
-    pub fn outcome_lines(&self) -> Vec<(String, StatusRole)> {
-        let mut lines = Vec::new();
-        let outcome = &self.outcome;
-        let unwritten = |copy: &Option<shaman_protocol::CopyProvenance>, what: &str| {
-            copy.as_ref()
-                .filter(|copy| !copy.generated_by_errand)
-                .map(|copy| fallback_words(what, copy.fallback_reason.as_deref()))
-        };
-        if let Some(branch) = &outcome.branch {
-            lines.push((
-                format!("Made the branch {}", plain::one_line(&branch.name)),
-                StatusRole::Success,
-            ));
-        }
-        if let Some(commit) = &outcome.commit {
-            lines.push((
-                format!(
-                    "Committed {} {}",
-                    plain::one_line(commit.sha.get(..7).unwrap_or(&commit.sha)),
-                    plain::one_line(&commit.subject)
-                ),
-                StatusRole::Success,
-            ));
-            if let Some(why) = unwritten(&commit.copy, "The commit message") {
-                lines.push((why, StatusRole::Warning));
-            }
-            if let Some(problem) = &commit.index_problem {
-                lines.push((capitalized(&plain::one_line(problem)), StatusRole::Warning));
-            }
-        }
-        if let Some(push) = &outcome.push {
-            let to = format!(
-                "{} on {}",
-                plain::one_line(&push.branch),
-                plain::one_line(&push.remote)
-            );
-            lines.push((
-                if push.up_to_date {
-                    format!("{to} was up to date already")
-                } else {
-                    format!("Pushed to {to}")
-                },
-                StatusRole::Success,
-            ));
-        }
-        if let Some(opened) = &outcome.pr {
-            let number = opened.pull_request.number;
-            let title = plain::one_line(&opened.title);
-            lines.push((
-                match (opened.already_open, opened.is_draft) {
-                    (true, _) => format!("#{number} was open already: {title}"),
-                    (false, true) => format!("Opened draft #{number}: {title}"),
-                    (false, false) => format!("Opened #{number}: {title}"),
-                },
-                StatusRole::Success,
-            ));
-            if let Some(why) = unwritten(&opened.copy, "The pull request") {
-                lines.push((why, StatusRole::Warning));
-            }
-            if self.place.session.is_some() && !opened.linked {
-                lines.push((
-                    format!("#{number} could not be linked to this session"),
-                    StatusRole::Warning,
-                ));
-            }
-        }
-        lines
-    }
-
-    /// The page of the pull request it opened.
-    pub fn opened(&self) -> Option<&str> {
-        plain::web_url(&self.outcome.pr.as_ref()?.url)
-    }
-
-    /// What became of it, in one line for a reader looking elsewhere.
-    fn came_to(&self) -> (String, StatusRole) {
-        match &self.standing {
-            RunStanding::Failed(error) if error.kind == GitActionErrorKind::Cancelled => (
-                format!("{} was cancelled", action_label(self.action)),
-                StatusRole::Warning,
-            ),
-            RunStanding::Failed(error) => (
-                format!(
-                    "{} stopped: {}",
-                    action_label(self.action),
-                    plain::one_line(&error.message)
-                ),
-                StatusRole::Error,
-            ),
-            RunStanding::Lost(why) => (why.clone(), StatusRole::Warning),
-            _ => {
-                let lines = self.outcome_lines();
-                // What its reader is to put right is said over what went well.
-                let said = lines
-                    .iter()
-                    .find(|(_, role)| *role == StatusRole::Warning)
-                    .or_else(|| lines.last())
-                    .cloned();
-                said.unwrap_or_else(|| {
-                    (
-                        format!("{} finished", action_label(self.action)),
-                        StatusRole::Success,
-                    )
-                })
-            }
-        }
-    }
-
-    pub(super) fn rename_origins(&mut self, renames: &crate::remotes::RemoteRenames) {
-        renames.apply_origin(&mut self.place.at.origin);
-    }
-
-    fn mark(&mut self, phase: GitActionPhase, standing: PhaseStanding) {
-        match self.phases.iter_mut().find(|step| step.phase == phase) {
-            Some(step) => step.standing = standing,
-            None => self.phases.push(PhaseStep { phase, standing }),
-        }
-    }
-
-    /// Every phase under way is done: the next has begun, or all are over.
-    fn finish_phase(&mut self) {
-        for step in &mut self.phases {
-            if step.standing == PhaseStanding::Running {
-                step.standing = PhaseStanding::Done;
-            }
-        }
-    }
-
-    fn hear(&mut self, event: GitActionEvent) {
-        if event.seq <= self.heard {
-            return;
-        }
-        if event.seq > self.heard + 1 && self.heard > 0 {
-            self.output
-                .push(OutputKind::Said, "… some output was let go of …");
-        }
-        self.heard = event.seq;
-        match event.event {
-            GitActionEventKind::ActionStarted { phases, .. } => {
-                for phase in phases {
-                    if !self.phases.iter().any(|step| step.phase == phase) {
-                        self.mark(phase, PhaseStanding::Waiting);
-                    }
-                }
-            }
-            GitActionEventKind::PhaseStarted { phase } => {
-                self.finish_phase();
-                self.mark(phase, PhaseStanding::Running);
-                self.output.push(OutputKind::Said, phase_label(phase));
-            }
-            GitActionEventKind::HookStarted { hook } => {
-                self.output
-                    .push(OutputKind::Said, &format!("Running the {hook} hook"));
-            }
-            GitActionEventKind::HookOutput { stream, text } => {
-                let kind = match stream {
-                    GitHookStream::Stderr => OutputKind::Stderr,
-                    GitHookStream::Stdout | GitHookStream::Unknown => OutputKind::Stdout,
-                };
-                self.output.push(kind, &text);
-            }
-            GitActionEventKind::HookFinished { hook, exit_code } => {
-                if exit_code == 0 {
-                    self.output
-                        .push(OutputKind::Said, &format!("The {hook} hook passed"));
-                } else {
-                    self.output.push(
-                        OutputKind::Failed,
-                        &format!("The {hook} hook failed with code {exit_code}"),
-                    );
-                }
-            }
-            GitActionEventKind::ActionFinished { outcome } => {
-                self.finish_phase();
-                // One that proved unneeded never began.
-                self.phases
-                    .retain(|step| step.standing == PhaseStanding::Done);
-                self.take_outcome(*outcome);
-                self.standing = RunStanding::Finished;
-            }
-            GitActionEventKind::ActionFailed { outcome } => {
-                let error = outcome.error.clone().unwrap_or_else(|| {
-                    GitActionError::new(GitActionErrorKind::Unknown, "the action stopped part way")
-                });
-                let failed = outcome.failed_phase;
-                self.take_outcome(*outcome);
-                self.fail(error, failed);
-            }
-            GitActionEventKind::Unknown => {}
-        }
-    }
-
-    /// Takes in what each phase did, over what those of an earlier try did.
-    fn take_outcome(&mut self, outcome: GitActionOutcome) {
-        let held = &mut self.outcome;
-        held.branch = outcome.branch.or(held.branch.take());
-        held.commit = outcome.commit.or(held.commit.take());
-        held.push = outcome.push.or(held.push.take());
-        held.pr = outcome.pr.or(held.pr.take());
-    }
-
-    fn fail(&mut self, error: GitActionError, phase: Option<GitActionPhase>) {
-        let standing = if error.kind == GitActionErrorKind::Cancelled {
-            PhaseStanding::Cancelled
-        } else {
-            PhaseStanding::Failed
-        };
-        let failed = phase
-            .filter(|phase| self.phases.iter().any(|step| step.phase == *phase))
-            .or_else(|| self.phase());
-        // Each phase begins as the one before it is done.
-        let at = self
-            .phases
-            .iter()
-            .position(|step| Some(step.phase) == failed);
-        for (place, step) in self.phases.iter_mut().enumerate() {
-            match at {
-                Some(at) if place < at => step.standing = PhaseStanding::Done,
-                Some(at) if place == at => step.standing = standing,
-                _ => {}
-            }
-        }
-        self.output.push(OutputKind::Failed, &error.message);
-        self.standing = RunStanding::Failed(error);
-    }
-
-    /// What is left to do of what it was asked: what it made already is made,
-    /// so it is tried again past that.
-    fn remains(&self, mut request: StackedGitActionRequest) -> StackedGitActionRequest {
-        request.action = self.action;
-        if self.outcome.branch.is_some() {
-            request.feature_branch = false;
-        }
-        if self.outcome.commit.is_some() {
-            request.action = if self.action.creates_pull_request() {
-                GitStackedAction::CreatePr
-            } else {
-                GitStackedAction::Push
-            };
-            request.feature_branch = false;
-            request.file_paths = None;
-            request.commit_message = None;
-        }
-        request
-    }
-}
-
-/// What words not written by an Agent are told of, and why they were not.
-fn fallback_words(what: &str, why: Option<&str>) -> String {
-    match why {
-        Some(why) => format!(
-            "{what} says only what Git does of the change: {}",
-            plain::one_line(why)
-        ),
-        None => format!("{what} says only what Git does of the change"),
+impl ActionsSheet {
+    /// Nothing is begun until the Worktree is read past the ask `after`, and
+    /// its reader is shown what is to be done anew.
+    fn settle_after(&mut self, after: u64) {
+        self.after = after;
+        self.settled = false;
+        self.shown = None;
     }
 }
 
@@ -634,6 +221,8 @@ pub struct FileRow {
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct FilesReading {
     pub total: usize,
+    /// Everything changed, each safe to draw, by what was done to it.
+    pub changed: Vec<(WorkingTreeChange, String)>,
     /// The files to choose among, and how many are chosen, where not all are
     /// committed.
     pub chosen: Option<(usize, Vec<FileRow>)>,
@@ -650,6 +239,10 @@ pub struct CopyReading<'a> {
 #[derive(Clone, Debug, Default, Eq, PartialEq)]
 pub struct CopyStanding {
     pub writing: bool,
+    /// What the words follow: the writing style in force, or that they are the
+    /// reader's. None where no Agent wrote them, and on a Server whose
+    /// Settings are not this Client's to read.
+    pub follows: Option<&'static str>,
     /// What its reader is told of how it was come by.
     pub note: Option<String>,
 }
@@ -699,9 +292,9 @@ impl PullRequestWork {
         }) {
             self.runs.remove(&at);
         }
-        let under_way = self.runs.contains_key(&at);
-        let known = self.tree(&at).is_some();
-        let smart = self.smart_action(&at);
+        // One that stopped is tried again as it was set out.
+        let held_run = self.runs.contains_key(&at);
+        let smart = self.smart_action(&at).filter(|_| !held_run);
         let held = self.drafts.contains_key(&at);
         let draft = self
             .drafts
@@ -714,12 +307,16 @@ impl PullRequestWork {
         } else if !held {
             draft.action = GitStackedAction::CommitPush;
         }
+        let after = self.asked;
         self.sheet = Some(WorkSheet::Actions(ActionsSheet {
             place: place.clone(),
             editing: None,
             file: None,
-            opened: false,
-            undecided: preset.is_none() && !known && !under_way,
+            after,
+            settled: false,
+            undecided: preset.is_none() && !held_run,
+            shown: None,
+            pressed: None,
         }));
         self.busy = busy.to_vec();
         self.read_tree(&at, place.root.clone());
@@ -752,15 +349,20 @@ impl PullRequestWork {
         self.busy = busy;
     }
 
-    /// What has just been read of the Worktree `at` settles what its actions,
-    /// opened before, were waiting to know.
-    pub(super) fn settle_drafts(&mut self, at: &WorktreeAt) {
+    /// What the ask `id` has just read of the Worktree `at` settles what its
+    /// actions, opened before, were waiting to know.
+    pub(super) fn settle_drafts(&mut self, id: u64, at: &WorktreeAt) {
+        if self.tree_failure(at).is_some() {
+            return;
+        }
         let smart = self.smart_action(at);
-        let read = self.tree_failure(at).is_none();
-        let Some(sheet) = self.actions_sheet().filter(|sheet| sheet.place.at == *at) else {
+        let Some(sheet) = self
+            .actions_sheet()
+            .filter(|sheet| sheet.place.at == *at && id > sheet.after)
+        else {
             return;
         };
-        let first = !std::mem::replace(&mut sheet.opened, true);
+        let first = !std::mem::replace(&mut sheet.settled, true);
         let undecided = std::mem::take(&mut sheet.undecided);
         if undecided
             && let Some(action) = smart
@@ -768,7 +370,7 @@ impl PullRequestWork {
         {
             draft.action = action;
         }
-        if first && read {
+        if first {
             self.write_wanted_copy(true);
         }
     }
@@ -828,6 +430,7 @@ impl PullRequestWork {
         let Some(draft) = self.drafts.get(&at) else {
             return;
         };
+        let own_words = draft.title_edited || draft.body_edited;
         let wants = |copy: &Wording, blank: bool, basis: &Option<String>| {
             basis.is_some()
                 && copy.writing.is_none()
@@ -840,6 +443,7 @@ impl PullRequestWork {
             && wants(&draft.message_copy, draft.message.is_empty(), &message);
         let pull_request = draft.action.creates_pull_request()
             && !(busy && draft.action.commits())
+            && !own_words
             && wants(
                 &draft.pull_request_copy,
                 draft.title.is_empty() && draft.body.is_empty(),
@@ -904,32 +508,56 @@ impl PullRequestWork {
         }
     }
 
-    /// Has the words of the action shown written afresh, in place of what is
-    /// there once they are.
+    /// Has the words of the action shown written afresh, in place of those an
+    /// Agent wrote: what its reader wrote is kept, which is said.
     pub fn write_copy_again(&mut self) {
         self.notice = None;
         let Some(place) = self.open_place() else {
             return;
         };
-        if self
-            .runs
-            .get(&place.at)
-            .is_some_and(ActionRun::is_under_way)
-        {
+        if self.runs.contains_key(&place.at) {
             return;
         }
-        let Some(action) = self.drafts.get(&place.at).map(|draft| draft.action) else {
+        let Some(draft) = self.drafts.get(&place.at) else {
             return;
         };
-        if !action.commits() && !action.creates_pull_request() {
+        let (commits, opens) = (draft.action.commits(), draft.action.creates_pull_request());
+        if !commits && !opens {
             self.say("Pushing needs no message", StatusRole::Info);
             return;
         }
-        if action.commits() {
+        if commits && let Some(refusal) = self.busy_refusal() {
+            self.say(refusal, StatusRole::Warning);
+            return;
+        }
+        let edited = [
+            ("message", commits, draft.message_copy.edited),
+            ("title", opens, draft.title_edited),
+            ("description", opens, draft.body_edited),
+        ];
+        let of = |wanted: bool| {
+            edited
+                .iter()
+                .filter(|(_, has, edited)| *has && *edited == wanted)
+                .map(|(field, ..)| *field)
+                .collect::<Vec<_>>()
+        };
+        let (kept, again) = (of(true), of(false));
+        if again.contains(&"message") {
             self.write_message(&place);
         }
-        if action.creates_pull_request() {
+        if again.iter().any(|field| *field != "message") {
             self.write_pull_request(&place);
+        }
+        if !kept.is_empty() {
+            let them = if kept.len() == 1 { "it" } else { "them" };
+            self.say(
+                format!(
+                    "Kept the {} you wrote — clear {them} to have {them} regenerated",
+                    kept.join(" and ")
+                ),
+                StatusRole::Info,
+            );
         }
     }
 
@@ -983,9 +611,13 @@ impl PullRequestWork {
         draft.pull_request_copy.writing = None;
         match answered!(result, PullRequestDraft) {
             Ok(written) => {
-                draft.title = plain::one_line(&written.title);
-                draft.body = plain::prose(written.body.trim());
-                draft.template = written.template.as_deref().map(plain::one_line);
+                if !draft.title_edited {
+                    draft.title = plain::one_line(&written.title);
+                }
+                if !draft.body_edited {
+                    draft.body = plain::prose(written.body.trim());
+                    draft.template = written.template.as_deref().map(plain::one_line);
+                }
                 if draft.named_base().is_none() {
                     draft.known_base = Some(plain::one_line(&written.base_branch));
                 }
@@ -1012,8 +644,16 @@ impl PullRequestWork {
             text,
             editing: sheet.editing == Some(field),
         };
-        let standing = |copy: &Wording, basis: Option<String>| CopyStanding {
+        let style = self
+            .writing_style
+            .filter(|_| at.origin == shaman_protocol::Outlook::Local);
+        let standing = |copy: &Wording, edited: bool, basis: Option<String>| CopyStanding {
             writing: copy.writing.is_some(),
+            follows: if edited {
+                Some(YOURS)
+            } else {
+                style.filter(|_| copy.note.is_none())
+            },
             // What was said of the words when they were written matters less
             // than their not being about what would now be committed.
             note: (copy.writing.is_none()
@@ -1045,14 +685,22 @@ impl PullRequestWork {
             message: draft.action.commits().then(|| {
                 (
                     copy(&draft.message, WorkField::CommitMessage),
-                    standing(&draft.message_copy, self.message_basis(at)),
+                    standing(
+                        &draft.message_copy,
+                        draft.message_copy.edited,
+                        self.message_basis(at),
+                    ),
                 )
             }),
             pull_request: draft.action.creates_pull_request().then(|| {
                 (
                     copy(&draft.title, WorkField::PullRequestTitle),
                     copy(&draft.body, WorkField::PullRequestBody),
-                    standing(&draft.pull_request_copy, self.pull_request_basis(at)),
+                    standing(
+                        &draft.pull_request_copy,
+                        draft.title_edited && draft.body_edited,
+                        self.pull_request_basis(at),
+                    ),
                 )
             }),
             template: draft
@@ -1060,7 +708,7 @@ impl PullRequestWork {
                 .clone()
                 .filter(|_| draft.action.creates_pull_request()),
             phases: phases_of(draft.action, draft.makes_branch()),
-            standing: match (self.tree_failure(at), self.is_reading_tree(at)) {
+            standing: match (self.tree_failure(at), !sheet.settled) {
                 (Some(failure), _) => {
                     let guidance = failure.guidance(&at.origin, None, now);
                     Some((guidance.message, guidance.role))
@@ -1087,6 +735,10 @@ impl PullRequestWork {
             .unwrap_or(0);
         FilesReading {
             total: files.len(),
+            changed: files
+                .iter()
+                .map(|file| (file.change, plain::one_line(&file.path)))
+                .collect(),
             chosen: draft.only.as_ref().map(|only| {
                 let rows = files
                     .into_iter()
@@ -1117,6 +769,33 @@ impl PullRequestWork {
         )
     }
 
+    /// Why nothing may be committed while Sessions work in the Worktree, where
+    /// any do.
+    fn busy_refusal(&self) -> Option<String> {
+        if self.busy.is_empty() {
+            return None;
+        }
+        let mut names = self
+            .busy
+            .iter()
+            .take(BUSY_NAMED)
+            .map(|title| format!("“{}”", plain::one_line_within(title, 60)))
+            .collect::<Vec<_>>()
+            .join(", ");
+        if self.busy.len() > BUSY_NAMED {
+            names.push_str(&format!(" and {} more", self.busy.len() - BUSY_NAMED));
+        }
+        let (are, them) = if self.busy.len() == 1 {
+            ("is", "it")
+        } else {
+            ("are", "them")
+        };
+        Some(format!(
+            "{names} {are} working in this worktree — wait for {them} to finish, or choose Push \
+             or Create PR"
+        ))
+    }
+
     /// Why the action set out for the Worktree `at` cannot be begun as things
     /// stand. The Server judges it again, and says what this cannot see.
     fn refusal(&self, at: &WorktreeAt) -> Option<String> {
@@ -1124,22 +803,10 @@ impl PullRequestWork {
             return Some(ALREADY_RUNNING.to_owned());
         }
         let draft = self.drafts.get(at)?;
-        if draft.action.commits() && !self.busy.is_empty() {
-            let names = self
-                .busy
-                .iter()
-                .map(|title| format!("“{}”", plain::one_line_within(title, 60)))
-                .collect::<Vec<_>>()
-                .join(", ");
-            let (are, them) = if self.busy.len() == 1 {
-                ("is", "it")
-            } else {
-                ("are", "them")
-            };
-            return Some(format!(
-                "{names} {are} working in this worktree — wait for {them} to finish, or choose \
-                 Push or Create PR"
-            ));
+        if draft.action.commits()
+            && let Some(refusal) = self.busy_refusal()
+        {
+            return Some(refusal);
         }
         let tree = self.tree(at)?;
         if tree.branch.is_none() && !draft.makes_branch() {
@@ -1151,7 +818,7 @@ impl PullRequestWork {
         }
         if draft.action.commits() {
             if changed_files(tree).is_empty() {
-                return Some("Nothing is changed to commit".to_owned());
+                return Some(NOTHING_CHANGED.to_owned());
             }
             if self
                 .chosen_files(at)
@@ -1405,22 +1072,26 @@ impl PullRequestWork {
         let Some(draft) = self.drafts.get_mut(&at) else {
             return;
         };
+        // One its reader clears is nobody's again, and may be written for them.
+        let theirs = !text.trim().is_empty();
         let by_reader = |copy: &mut Wording| {
             copy.writing = None;
-            copy.edited = true;
             copy.note = None;
         };
         match field {
             WorkField::CommitMessage => {
                 draft.message = plain::prose(&text);
+                draft.message_copy.edited = theirs;
                 by_reader(&mut draft.message_copy);
             }
             WorkField::PullRequestTitle => {
                 draft.title = plain::drawn(&text).into_owned();
+                draft.title_edited = theirs;
                 by_reader(&mut draft.pull_request_copy);
             }
             WorkField::PullRequestBody => {
                 draft.body = plain::prose(&text);
+                draft.body_edited = theirs;
                 by_reader(&mut draft.pull_request_copy);
             }
             WorkField::BaseBranch => draft.base = plain::drawn(&text).into_owned(),
@@ -1447,363 +1118,5 @@ impl PullRequestWork {
             pr_title: said(&draft.title).filter(|_| opens),
             pr_body: said(&draft.body).filter(|_| opens),
         })
-    }
-
-    /// Begins the action set out, or says why it cannot be begun.
-    pub fn begin_action(&mut self) {
-        self.notice = None;
-        self.finish_editing();
-        let Some(place) = self.open_place() else {
-            return;
-        };
-        if self.runs.contains_key(&place.at) {
-            return;
-        }
-        if let Some(refusal) = self.refusal(&place.at) {
-            self.say(refusal, StatusRole::Warning);
-            return;
-        }
-        let Some(request) = self.request_of(&place) else {
-            return;
-        };
-        // What was still being written is written as it runs instead.
-        if let Some(draft) = self.drafts.get_mut(&place.at) {
-            draft.message_copy.writing = None;
-            draft.pull_request_copy.writing = None;
-        }
-        let action = request.action;
-        let phases = phases_of(action, request.feature_branch)
-            .into_iter()
-            .map(|phase| PhaseStep {
-                phase,
-                standing: PhaseStanding::Waiting,
-            })
-            .collect();
-        self.begin_run(ActionRun {
-            place,
-            action,
-            request,
-            phases,
-            output: HookOutput::default(),
-            standing: RunStanding::Starting,
-            outcome: no_outcome(),
-            ask: 0,
-            id: None,
-            heard: 0,
-        });
-    }
-
-    fn begin_run(&mut self, mut run: ActionRun) {
-        let at = run.place.at.clone();
-        run.standing = RunStanding::Starting;
-        run.id = None;
-        run.heard = 0;
-        run.ask = self.ask(
-            &at.origin,
-            Pending::BeginAction(at.clone()),
-            WorkRequest::BeginAction(Box::new(run.request.clone())),
-        );
-        self.runs.insert(at, run);
-    }
-
-    /// Tries the action that stopped in the Worktree shown again from where it
-    /// stopped, with its words as they now stand.
-    pub fn retry_action(&mut self) {
-        self.notice = None;
-        self.finish_editing();
-        let Some(place) = self.open_place() else {
-            return;
-        };
-        let Some(phase) = self.runs.get(&place.at).and_then(ActionRun::retries_from) else {
-            return;
-        };
-        let Some(written) = self.request_of(&place) else {
-            return;
-        };
-        let Some(mut run) = self.runs.remove(&place.at) else {
-            return;
-        };
-        run.request = run.remains(StackedGitActionRequest {
-            // What was set out as it was begun stands; its words are the
-            // reader's to have put right since.
-            commit_message: written.commit_message,
-            pr_title: written.pr_title,
-            pr_body: written.pr_body,
-            ..run.request.clone()
-        });
-        if run.request.action.commits() && !self.busy.is_empty() {
-            let refusal = {
-                self.runs.insert(place.at.clone(), run);
-                self.busy_refusal()
-            };
-            self.say(refusal, StatusRole::Warning);
-            return;
-        }
-        for step in &mut run.phases {
-            if step.standing != PhaseStanding::Done {
-                step.standing = PhaseStanding::Waiting;
-            }
-        }
-        run.output.push(
-            OutputKind::Said,
-            &format!("Trying again from {}", phase_label(phase)),
-        );
-        self.begin_run(run);
-    }
-
-    fn busy_refusal(&self) -> String {
-        "A session is working in this worktree — wait for it to finish, then try again".to_owned()
-    }
-
-    /// Puts aside the action that stopped in the Worktree shown, to set out
-    /// another: what it did stands.
-    pub fn set_out_again(&mut self) {
-        self.notice = None;
-        let Some(place) = self.open_place() else {
-            return;
-        };
-        if self.runs.get(&place.at).is_none_or(ActionRun::is_under_way) {
-            return;
-        }
-        if let Some(run) = self.runs.remove(&place.at)
-            && let Some(draft) = self.drafts.get_mut(&place.at)
-        {
-            draft.action = run.remains(run.request.clone()).action;
-            draft.feature_branch &= run.outcome.branch.is_none();
-        }
-        self.read_tree(&place.at, place.root);
-    }
-
-    /// Asks the action running in the Worktree shown to stop: what it did
-    /// already stands.
-    pub fn cancel_action(&mut self) {
-        let Some(at) = self.open_place().map(|place| place.at) else {
-            return;
-        };
-        let Some(run) = self.runs.get_mut(&at) else {
-            return;
-        };
-        match run.standing {
-            // Stopped as soon as its Server has said which it is.
-            RunStanding::Starting | RunStanding::Running { stopping: false } => {
-                run.standing = RunStanding::Running { stopping: true };
-            }
-            _ => return,
-        }
-        if let Some(action_id) = run.id {
-            self.ask(
-                &at.origin,
-                Pending::CancelAction(at.clone()),
-                WorkRequest::CancelAction { action_id },
-            );
-        }
-    }
-
-    pub(super) fn take_begun(
-        &mut self,
-        id: u64,
-        at: &WorktreeAt,
-        result: Result<WorkResponse, WorkFailure>,
-    ) {
-        let now = self.now();
-        let next = self.asked + 1;
-        let Some(run) = self.runs.get_mut(at).filter(|run| run.ask == id) else {
-            return;
-        };
-        match answered!(result, ActionBegun) {
-            Ok(action_id) => {
-                let stopping = matches!(run.standing, RunStanding::Running { stopping: true });
-                run.id = Some(action_id);
-                run.standing = RunStanding::Running { stopping };
-                run.ask = next;
-                self.ask(
-                    &at.origin,
-                    Pending::FollowAction(at.clone()),
-                    WorkRequest::FollowAction { action_id },
-                );
-                if stopping {
-                    self.ask(
-                        &at.origin,
-                        Pending::CancelAction(at.clone()),
-                        WorkRequest::CancelAction { action_id },
-                    );
-                }
-            }
-            Err(failure) if failure.unanswered => self.lose_run(
-                at,
-                "The connection was lost as the git action began, so whether it ran isn't known \
-                 — see what's changed before trying again",
-            ),
-            Err(failure) => {
-                let message = failure.guidance(&at.origin, None, now).message;
-                let Some(run) = self.runs.get_mut(at) else {
-                    return;
-                };
-                let error = failure.git.map_or_else(
-                    || GitActionError::new(GitActionErrorKind::Unknown, message),
-                    |error| *error,
-                );
-                run.fail(error, None);
-                self.end_run(at);
-            }
-        }
-    }
-
-    /// Takes one more thing heard of the action followed in `at`, answering
-    /// whether more may come.
-    pub(super) fn take_followed(
-        &mut self,
-        id: u64,
-        at: &WorktreeAt,
-        result: Result<WorkResponse, WorkFailure>,
-    ) -> bool {
-        let now = self.now();
-        let Some(run) = self
-            .runs
-            .get_mut(at)
-            .filter(|run| run.ask == id && run.is_under_way())
-        else {
-            return false;
-        };
-        match answered!(result, ActionEvent) {
-            Ok(event) => {
-                run.hear(*event);
-                let more = run.is_under_way();
-                if !more {
-                    self.end_run(at);
-                }
-                more
-            }
-            Err(failure) => {
-                let why = failure.guidance(&at.origin, None, now).message;
-                self.lose_run(
-                    at,
-                    &format!(
-                        "{why}. What became of the git action isn't known — see what's changed \
-                         before trying again"
-                    ),
-                );
-                false
-            }
-        }
-    }
-
-    pub(super) fn take_cancelled(
-        &mut self,
-        at: &WorktreeAt,
-        result: Result<WorkResponse, WorkFailure>,
-    ) {
-        let now = self.now();
-        // Asked of one that has just ended, it has nothing left to say.
-        if let Err(failure) = result
-            && let Some(run) = self.runs.get_mut(at)
-            && run.standing == (RunStanding::Running { stopping: true })
-        {
-            run.standing = RunStanding::Running { stopping: false };
-            let guidance = failure.guidance(&at.origin, None, now);
-            self.say(guidance.message, guidance.role);
-        }
-    }
-
-    /// What became of the action in `at` can no longer be heard.
-    pub(super) fn lose_run(&mut self, at: &WorktreeAt, why: &str) {
-        if let Some(run) = self.runs.get_mut(at).filter(|run| run.is_under_way()) {
-            let failed = run.phase();
-            for step in &mut run.phases {
-                if Some(step.phase) == failed {
-                    step.standing = PhaseStanding::Failed;
-                }
-            }
-            run.standing = RunStanding::Lost(why.to_owned());
-            self.end_run(at);
-        }
-    }
-
-    /// The action in `at` is over: what it changed is read again, what was
-    /// written for what it did is spent, and a reader looking elsewhere is
-    /// told.
-    fn end_run(&mut self, at: &WorktreeAt) {
-        let Some(run) = self.runs.get(at) else {
-            return;
-        };
-        let place = run.place.clone();
-        let said = run.came_to();
-        if let Some(draft) = self.drafts.get_mut(at) {
-            if run.outcome.commit.is_some() {
-                draft.message.clear();
-                draft.message_copy = Wording::default();
-                draft.only = None;
-            }
-            if run.outcome.branch.is_some() {
-                draft.feature_branch = false;
-            }
-            if run.outcome.pr.is_some() {
-                draft.title.clear();
-                draft.body.clear();
-                draft.pull_request_copy = Wording::default();
-                draft.template = None;
-                draft.draft = false;
-            }
-        }
-        let watched = self.open_place().is_some_and(|open| open.at == *at);
-        if !watched {
-            self.say_elsewhere(said.0, said.1);
-        }
-        self.read_tree(at, place.root.clone());
-        self.read_branch(&place, false);
-    }
-
-    /// Steps back from a field, has an action under way stop, or closes the
-    /// actions: one asked to stop already is left to.
-    pub(super) fn step_back_from_actions(&mut self) {
-        if self.finish_editing() {
-            return;
-        }
-        let at = self.open_place().map(|place| place.at);
-        let stops = at.and_then(|at| self.runs.get(&at)).is_some_and(|run| {
-            matches!(
-                run.standing,
-                RunStanding::Starting | RunStanding::Running { stopping: false }
-            )
-        });
-        if stops {
-            self.cancel_action();
-        } else {
-            self.sheet = None;
-        }
-    }
-
-    /// What Enter does with the actions as they stand: begins the one set out,
-    /// tries one that stopped again, or leaves one that is done with.
-    pub fn activate_actions(&mut self) -> WorkOutcome {
-        let standing = self
-            .open_place()
-            .and_then(|place| self.runs.get(&place.at))
-            .map(|run| run.standing.clone());
-        match standing {
-            None => self.begin_action(),
-            Some(RunStanding::Finished) => self.sheet = None,
-            Some(RunStanding::Failed(_) | RunStanding::Lost(_)) => self.retry_action(),
-            Some(RunStanding::Starting | RunStanding::Running { .. }) => {}
-        }
-        WorkOutcome::Nothing
-    }
-
-    /// Opens the pull request the action shown opened.
-    pub fn open_created(&self) -> WorkOutcome {
-        self.open_place()
-            .and_then(|place| self.runs.get(&place.at)?.opened().map(str::to_owned))
-            .map_or(WorkOutcome::Nothing, WorkOutcome::OpenLink)
-    }
-}
-
-fn no_outcome() -> GitActionOutcome {
-    GitActionOutcome {
-        branch: None,
-        commit: None,
-        push: None,
-        pr: None,
-        failed_phase: None,
-        error: None,
     }
 }

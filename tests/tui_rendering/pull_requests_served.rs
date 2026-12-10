@@ -2,16 +2,24 @@
 //! a Server in process whose GitHub is the suites' fake and whose Git is real,
 //! driven by the keys a reader presses and read by the frames it draws.
 
-use std::time::Duration;
+use std::{
+    sync::{
+        Arc,
+        atomic::{AtomicU64, Ordering},
+    },
+    time::Duration,
+};
 
 use crossterm::event::{KeyCode, KeyModifiers};
 use reqwest::Method;
 use shaman::{
     forge::{ForgeAccess, ForgeTimings},
     managed_client::{ManagedClient, ManagedClientConfig},
+    protocol::SessionTimestamp,
     server::ServerTimings,
     tui::{Application, HeadlessRun, TerminalFacts},
 };
+use shaman_client_model::pull_request_work::CONFIRMS_AFTER_MS;
 
 use crate::{
     git_actions_integration::fixture::{ORIGIN_URL, UserClone, open_on, opens, spelled},
@@ -84,7 +92,16 @@ async fn what_is_changed_is_committed_pushed_and_opened_and_its_pull_request_wat
         .await
         .expect("choose the agent");
     let client = connect().await.expect("attach the Client");
-    let application = Application::new(&clone.main, TerminalFacts::default());
+    let elapsed = Arc::new(AtomicU64::new(0));
+    let ahead = Arc::clone(&elapsed);
+    let application =
+        Application::new(&clone.main, TerminalFacts::default()).with_session_clock(move || {
+            let now = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .expect("the clock is past 1970");
+            let now = u64::try_from(now.as_millis()).expect("it fits");
+            SessionTimestamp(now + ahead.load(Ordering::SeqCst))
+        });
     let mut reader = Reader(HeadlessRun::new(application, client));
     reader.sees(&["Onboarding"]).await;
     reader.press(KeyCode::Esc, KeyModifiers::NONE);
@@ -121,6 +138,9 @@ async fn what_is_changed_is_committed_pushed_and_opened_and_its_pull_request_wat
     reader.write("fix: ");
     reader.press(KeyCode::Char('s'), KeyModifiers::CONTROL);
     *open.lock().unwrap() = None;
+    // The reader reads what it does before they confirm it.
+    reader.sees(&["Enter commit, push & PR", "(yours)"]).await;
+    elapsed.fetch_add(CONFIRMS_AFTER_MS, Ordering::SeqCst);
     reader.press(KeyCode::Enter, KeyModifiers::NONE);
     reader
         .sees(&[

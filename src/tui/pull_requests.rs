@@ -4,15 +4,18 @@
 //! means. The terminal keeps only where it scrolled to, the caret in what is
 //! typed, and where it drew things.
 
-use std::{cell::Cell, time::Duration};
+use std::{
+    cell::{Cell, RefCell},
+    time::Duration,
+};
 
 use crossterm::event::{
     Event as InputEvent, KeyCode, KeyEvent, KeyEventKind, KeyModifiers, MouseButton, MouseEventKind,
 };
 use ratatui::layout::Position;
 use shaman_client_model::pull_request_work::{
-    ACTIONS, CheckoutDestination, LinkAct, LinkKey, PullRequestWork, RunStanding,
-    StartFromPullRequest, WorkField, WorkOutcome, WorkSheet,
+    ACTIONS, ActionPlan, CheckoutDestination, LandInCheckout, LinkAct, LinkKey, PullRequestWork,
+    RunStanding, WorkField, WorkOutcome, WorkSheet,
 };
 
 pub use shaman_client_model::pull_request_work::{WorkAnswer, WorkAsk};
@@ -23,7 +26,7 @@ use super::{
     pointer_targets::PointerTargets,
     state::{Application, ApplicationTransition, CommandId, TuiState},
 };
-use crate::protocol::{GitStackedAction, ResolveWorkspaceRequest, SessionTimestamp, Workspace};
+use crate::protocol::{GitStackedAction, SessionTimestamp};
 
 /// How many rows Page Up and Page Down move where nothing has been drawn.
 const A_PAGE: usize = 8;
@@ -84,13 +87,22 @@ pub enum WorkInputCommand {
     Next(bool),
     FinishEditing,
     Link(LinkAct),
+    /// Stands the list on a link.
+    FocusLink(LinkKey),
     AddLink,
     Reread,
     Action(GitStackedAction),
     Option(WorkOption),
-    ToggleFile,
+    /// Takes a file in or out of those to commit: the one named, or the one the
+    /// list stands on.
+    ToggleFile(Option<String>),
+    Destination(WorkDestination),
     Field(WorkField),
     Retry,
+    /// Has a git action under way stop.
+    Cancel,
+    /// Closes the sheet, what is under way going on.
+    Close,
     SetOutAgain,
     OpenCreated,
     Point(WorkTarget),
@@ -108,6 +120,12 @@ pub(super) struct WorkSurface {
     /// The first line of a git action's output drawn, counted from the first
     /// it ever wrote, or none where the last is followed.
     pub(super) output_from: Cell<Option<usize>>,
+    /// Whether that counts rows of what is wrapped, as it is once the action is
+    /// over and nothing more is written, rather than lines.
+    pub(super) output_wrapped: Cell<bool>,
+    /// Each plan of a git action drawn whole and when, until the shared model
+    /// is told: it begins nothing its reader was not shown.
+    plans: RefCell<Vec<(ActionPlan, SessionTimestamp)>>,
     /// The furthest down and up that may stand, as last drawn.
     pub(super) output_span: Cell<(usize, usize)>,
     pub(super) page: Cell<usize>,
@@ -127,6 +145,8 @@ impl Default for WorkSurface {
             targets: PointerTargets::default(),
             first: Cell::new(0),
             output_from: Cell::new(None),
+            output_wrapped: Cell::new(false),
+            plans: RefCell::default(),
             output_span: Cell::new((0, 0)),
             page: Cell::new(A_PAGE),
             field_width: Cell::new(u16::MAX),
@@ -154,6 +174,22 @@ impl WorkSurface {
     fn open(&self) {
         self.first.set(0);
         self.output_from.set(None);
+        self.plans.borrow_mut().clear();
+    }
+
+    /// A frame drew `plan` whole, at `at`.
+    pub(super) fn drew_plan(&self, plan: ActionPlan, at: SessionTimestamp) {
+        let mut plans = self.plans.borrow_mut();
+        if plans.last().is_none_or(|(last, _)| *last != plan) {
+            plans.push((plan, at));
+        }
+    }
+
+    /// Tells `work` what the frames since it was last told drew.
+    fn tell_plans(&self, work: &mut PullRequestWork) {
+        for (plan, at) in self.plans.take() {
+            work.note_plan_shown(plan, at);
+        }
     }
 
     fn edit(&mut self, work: &mut PullRequestWork, edit: TextEdit) {
@@ -327,7 +363,7 @@ fn command_for_actions_key(
             KeyCode::Char('B') => Command::Option(WorkOption::Base),
             KeyCode::Char('f') => Command::Option(WorkOption::Files),
             KeyCode::Char('r') => Command::Option(WorkOption::WriteAgain),
-            KeyCode::Char(' ') => Command::ToggleFile,
+            KeyCode::Char(' ') => Command::ToggleFile(None),
             KeyCode::Char('e') => Command::Field(WorkField::CommitMessage),
             KeyCode::Char('p') => Command::Field(WorkField::PullRequestTitle),
             _ => return None,
@@ -370,8 +406,7 @@ impl Application {
     /// runtime to carry out: called once per loop iteration, which also tells
     /// the work the time and where the reader stands.
     pub fn take_work_asks(&mut self) -> Vec<WorkAsk> {
-        let now = self.state.session_now();
-        self.state.model.settle_work(now);
+        self.settle_work();
         self.state.model.take_work_asks()
     }
 
@@ -383,8 +418,7 @@ impl Application {
 
     /// Takes in what one of those asks came to.
     pub(super) fn take_work_answer(&mut self, answer: WorkAnswer) -> ApplicationTransition {
-        let now = self.state.session_now();
-        self.state.model.work_mut().tick(now);
+        self.settle_work();
         let outcome = self.state.model.take_work_answer(answer);
         self.after_work(outcome)
     }
@@ -427,6 +461,13 @@ impl Application {
         self.state.leave_issues();
         self.state.model.clear_composer_line();
         self.state.work.open();
+        self.settle_work();
+    }
+
+    /// Tells the shared model what was drawn since it was last told, the time,
+    /// and where the reader stands.
+    fn settle_work(&mut self) {
+        self.state.work.tell_plans(self.state.model.work_mut());
         let now = self.state.session_now();
         self.state.model.settle_work(now);
     }
@@ -453,8 +494,7 @@ impl Application {
         command: WorkInputCommand,
     ) -> ApplicationTransition {
         use WorkInputCommand as Command;
-        let now = self.state.session_now();
-        self.state.model.settle_work(now);
+        self.settle_work();
         let links = self.state.model.shown_links();
         let surface = &mut self.state.work;
         let work = self.state.model.work_mut();
@@ -533,6 +573,7 @@ impl Application {
                     outcome = work.act_on_link(links, act);
                 }
             }
+            Command::FocusLink(key) => work.focus_link(Some(key)),
             Command::AddLink => work.open_link_form(),
             Command::Reread => {
                 if let Some(links) = &links {
@@ -550,12 +591,15 @@ impl Application {
                 WorkOption::Files => work.toggle_files(),
                 WorkOption::WriteAgain => work.write_copy_again(),
             },
-            Command::ToggleFile => work.toggle_file(None),
+            Command::ToggleFile(path) => work.toggle_file(path.as_deref()),
+            Command::Destination(destination) => work.choose_destination(destination),
             Command::Field(field) => work.edit_field(field),
             Command::Retry => {
                 surface.output_from.set(None);
                 work.retry_action();
             }
+            Command::Cancel => work.cancel_action(),
+            Command::Close => work.close(),
             Command::SetOutAgain => work.set_out_again(),
             Command::OpenCreated => outcome = work.open_created(),
             Command::Point(target) => return self.point_at_work(target),
@@ -573,42 +617,29 @@ impl Application {
         self.after_work(outcome)
     }
 
+    /// Carries out what a press on `target` stands for: the command a key of
+    /// its own would.
     fn point_at_work(&mut self, target: WorkTarget) -> ApplicationTransition {
         use WorkInputCommand as Command;
         let command = match target {
-            WorkTarget::Link(key) => {
-                self.state.model.work_mut().focus_link(Some(key));
-                return ApplicationTransition::Continue;
-            }
+            WorkTarget::Link(key) => Command::FocusLink(key),
             WorkTarget::LinkAct(key, act) => {
-                self.state.model.work_mut().focus_link(Some(key));
+                self.handle_work_command(Command::FocusLink(key));
                 Command::Link(act)
             }
             WorkTarget::AddLink => Command::AddLink,
             WorkTarget::LinkKind => Command::Next(true),
             WorkTarget::Action(action) => Command::Action(action),
             WorkTarget::Option(option) => Command::Option(option),
-            WorkTarget::File(path) => {
-                self.state.model.work_mut().toggle_file(Some(&path));
-                return ApplicationTransition::Continue;
-            }
+            WorkTarget::File(path) => Command::ToggleFile(Some(path)),
             WorkTarget::Field(field) => Command::Field(field),
-            WorkTarget::Destination(destination) => {
-                self.state.model.work_mut().choose_destination(destination);
-                return ApplicationTransition::Continue;
-            }
+            WorkTarget::Destination(destination) => Command::Destination(destination),
             WorkTarget::Submit => Command::Activate,
             WorkTarget::Retry => Command::Retry,
             WorkTarget::SetOutAgain => Command::SetOutAgain,
-            WorkTarget::Cancel => {
-                self.state.model.work_mut().cancel_action();
-                return ApplicationTransition::Continue;
-            }
+            WorkTarget::Cancel => Command::Cancel,
             WorkTarget::OpenCreated => Command::OpenCreated,
-            WorkTarget::Close => {
-                self.state.model.work_mut().close();
-                return ApplicationTransition::Continue;
-            }
+            WorkTarget::Close => Command::Close,
             WorkTarget::Sheet => return ApplicationTransition::Continue,
         };
         self.handle_work_command(command)
@@ -627,44 +658,16 @@ impl Application {
                 self.state.model.issues_mut().show_issue(at);
                 ApplicationTransition::Continue
             }
-            WorkOutcome::BeginFromPullRequest(start) => self.start_from_pull_request(&start),
-        }
-    }
-
-    /// Leaves for the Landing in the Worktree a pull request was checked out
-    /// in, the pull request attached to it.
-    fn start_from_pull_request(&mut self, start: &StartFromPullRequest) -> ApplicationTransition {
-        // Until its Server resolves where that is, it is known by the
-        // Workspace it was checked out from.
-        let workspace: Workspace = match self.state.model.open().projection() {
-            Some(open) => open.snapshot().session.workspace.clone(),
-            None => self.state.model.landing().workspace().clone(),
-        };
-        let turned = start.origin != *self.state.model.outlook();
-        if turned {
-            self.state.turn_outlook_to_land(start.origin.clone());
-        }
-        let request = ResolveWorkspaceRequest {
-            path: start.directory.path.clone(),
-            base: None,
-            remembered_execution_directory: None,
-            workspace_id: None,
-            checkout_id: None,
-        };
-        let landed = self.land_in_chosen_workspace(workspace, request);
-        self.state.model.begin_from_pull_request(start);
-        match landed {
-            ApplicationTransition::DetachSessionAndResolveWorkspace {
-                outlook,
-                request_id,
-                request,
-            } if turned => ApplicationTransition::TurnOutlookAndResolveWorkspace {
-                catalog_origins: self.state.catalog_origins(),
-                outlook,
-                request_id,
-                request,
-            },
-            landed => landed,
+            WorkOutcome::Land(land) => {
+                let LandInCheckout {
+                    origin,
+                    workspace,
+                    request,
+                } = *land;
+                self.land_on(origin, |app| {
+                    app.land_in_chosen_workspace(workspace, request)
+                })
+            }
         }
     }
 }

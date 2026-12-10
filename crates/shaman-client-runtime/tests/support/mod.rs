@@ -705,9 +705,25 @@ impl Held {
         self.work_asks()
     }
 
+    /// Draws what the git action set out, or one that stopped, would do, and
+    /// presses for it once its reader has had the time to read that.
+    pub fn confirm_git_action(&mut self) -> Vec<TestAsk> {
+        use shaman_client_model::pull_request_work::CONFIRMS_AFTER_MS;
+        let now = self.model.work().now();
+        let plan = self.model.work().action_plan().expect("it may be begun");
+        self.model.work_mut().note_plan_shown(plan, now);
+        self.model.settle_work(shaman::protocol::SessionTimestamp(
+            now.0 + CONFIRMS_AFTER_MS,
+        ));
+        self.work(|model| {
+            model.work_mut().activate_actions();
+        })
+    }
+
     fn work_asks(&mut self) -> Vec<TestAsk> {
+        let now = self.model.work().now().0.max(1_000_000);
         self.model
-            .settle_work(shaman::protocol::SessionTimestamp(1_000_000));
+            .settle_work(shaman::protocol::SessionTimestamp(now));
         self.model
             .take_work_asks()
             .into_iter()

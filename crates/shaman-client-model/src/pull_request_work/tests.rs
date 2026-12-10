@@ -70,6 +70,7 @@ pub(crate) fn watch(until: PullRequestWatchUntil, holding: bool) -> PullRequestW
         holding,
         checks_pending: Some(holding),
         started_at: SessionTimestamp(1),
+        holding_since: holding.then_some(SessionTimestamp(NOW.0 - 150_000)),
         last_checked_at: Some(SessionTimestamp(NOW.0 - 5 * 60_000)),
     }
 }
@@ -103,7 +104,6 @@ fn links(pull_requests: Vec<SessionPullRequestLink>) -> SessionLinks {
         workspace: WorkspaceId("widgets".to_owned()),
         pull_requests,
         issues: vec![issue_link()],
-        holding_since: BTreeMap::new(),
     }
 }
 
@@ -128,7 +128,7 @@ pub(crate) fn answer(
     work: &mut PullRequestWork,
     ask: &WorkAsk,
     response: WorkResponse,
-) -> WorkOutcome {
+) -> Option<Box<StartFromPullRequest>> {
     work.take_answer(
         WorkAnswer {
             id: ask.id,
@@ -138,7 +138,11 @@ pub(crate) fn answer(
     )
 }
 
-fn fail(work: &mut PullRequestWork, ask: &WorkAsk, failure: WorkFailure) -> WorkOutcome {
+fn fail(
+    work: &mut PullRequestWork,
+    ask: &WorkAsk,
+    failure: WorkFailure,
+) -> Option<Box<StartFromPullRequest>> {
     work.take_answer(
         WorkAnswer {
             id: ask.id,
@@ -315,7 +319,7 @@ fn a_worktree_read_while_it_moved_is_read_again_and_one_read_at_a_time() {
     work.stand_in(Some(place.clone()));
     work.stand_in(Some(place.clone()));
     let first = asked(&mut work, is_tree);
-    assert!(work.is_reading_tree(&place.at));
+    assert!(work.tree(&place.at).is_none());
     work.read_tree(&place.at, place.root.clone());
     work.read_tree(&place.at, place.root.clone());
     assert!(work.take_asks().is_empty(), "one read at a time");
@@ -422,10 +426,7 @@ fn how_a_pull_request_is_watched_is_said_no_more_exactly_than_it_is_known() {
     held.watch = Some(watch(PullRequestWatchUntil::Checks, true));
     let mut quiet = link(9);
     quiet.watch = Some(watch(PullRequestWatchUntil::Merged, false));
-    let mut links = links(vec![held, quiet, link(5)]);
-    links
-        .holding_since
-        .insert(named(142), SessionTimestamp(NOW.0 - 150_000));
+    let links = links(vec![held, quiet, link(5)]);
     work.open_links(&links);
     let cards = work.pull_request_cards(&links);
     let said = cards
@@ -574,6 +575,35 @@ fn what_others_wrote_is_shown_with_nothing_in_it_that_acts() {
     );
 }
 
+#[test]
+fn what_an_answer_comes_to_is_said_where_its_own_session_is_looked_at() {
+    let mut work = work();
+    let one = links(vec![link(142)]);
+    work.open_links(&one);
+    work.take_asks();
+    work.act_on_link(&one, LinkAct::Watch);
+    let watching = asked(&mut work, is_links);
+    // Its reader is looking at another's links as it is answered.
+    let other = links(vec![link(9)]);
+    work.open_links(&other);
+    answer(&mut work, &watching, WorkResponse::Watched(Box::default()));
+    assert_eq!(work.notice(), None);
+    assert_eq!(
+        work.take_said(),
+        [SaidElsewhere {
+            of: Some(one.session.clone()),
+            text: "Watching #142 until its checks finish".to_owned(),
+        }]
+    );
+    // And at its git actions, as another fails.
+    work.act_on_link(&other, LinkAct::Unlink);
+    let unlinking = asked(&mut work, is_links);
+    work.open_actions(place(), Some(GitStackedAction::Push), &[]);
+    fail(&mut work, &unlinking, WorkFailure::said("not just now"));
+    assert_eq!(work.notice(), None);
+    assert_eq!(work.take_said()[0].of, Some(other.session));
+}
+
 fn is_checks(request: &WorkRequest) -> bool {
     matches!(request, WorkRequest::Checks { .. })
 }
@@ -618,6 +648,29 @@ fn checks_are_listed_by_name_where_asked_for_and_read_again_as_they_move() {
     assert_eq!((rows[0].name.as_str(), rows[0].word), ("build", "running"));
     work.follow_checks(&links);
     assert!(work.take_asks().is_empty(), "nothing moved");
+    // One still runs, so they are read again once their Server would: the
+    // last may finish with all of them standing together as they did.
+    let due = SessionTimestamp(NOW.0 + 15_000);
+    assert_eq!(work.changes_at(Some(&links)), Some(due));
+    work.tick(SessionTimestamp(due.0 - 1));
+    work.follow_checks(&links);
+    assert!(work.take_asks().is_empty(), "its server would say the same");
+    work.tick(due);
+    work.follow_checks(&links);
+    work.follow_checks(&links);
+    let again = asked(&mut work, is_checks);
+    assert_eq!(work.changes_at(Some(&links)), None, "it is being read");
+    answer(
+        &mut work,
+        &again,
+        checks(Some(vec![PullRequestCheck {
+            name: "build".to_owned(),
+            state: PullRequestCheckState::Success,
+            url: None,
+            required: true,
+        }])),
+    );
+    assert_eq!(work.changes_at(Some(&links)), None, "none runs any more");
     links.pull_requests[0]
         .snapshot
         .as_mut()
@@ -968,9 +1021,26 @@ fn pushed() -> GitPushOutcome {
     }
 }
 
+/// Draws what is to be done, and leaves its reader long enough to read it.
+pub(crate) fn look(work: &mut PullRequestWork) {
+    let now = work.now();
+    if let Some(plan) = work.action_plan() {
+        work.note_plan_shown(plan, now);
+    }
+    work.tick(SessionTimestamp(now.0 + CONFIRMS_AFTER_MS));
+}
+
+/// Answers how the Worktree stands, as it is being read, dropping whatever
+/// else is asked.
+fn reads(work: &mut PullRequestWork, status: WorkingTreeStatus) {
+    let ask = asked(work, is_tree);
+    answer(work, &ask, WorkResponse::WorkingTree(Box::new(status)));
+}
+
 /// Begins the action set out, its Server saying it has, and answers the ask
 /// following it.
 fn begin(work: &mut PullRequestWork) -> (WorkAsk, WorkAsk) {
+    look(work);
     work.begin_action();
     let begun = asked(work, is_begin);
     let action_id = GitActionId::default();
@@ -1039,17 +1109,29 @@ fn what_a_reader_writes_is_never_written_over_and_outlives_a_failure_and_a_closi
             .to_owned()
     };
     assert_eq!(written(&work), "fix: mine");
-    // Asked for again, what is there stands until what is written comes, and
-    // through its not coming.
+    // Asked for again, the reader's stays theirs, which they are told.
+    work.write_copy_again();
+    assert!(work.take_asks().is_empty());
+    assert_eq!(written(&work), "fix: mine");
+    assert_eq!(
+        work.notice().expect("said").text,
+        "Kept the message you wrote — clear it to have it regenerated"
+    );
+    // Cleared, it is nobody's, and what is written stands through a failure.
+    work.edit_field(WorkField::CommitMessage);
+    work.set_text(" ".to_owned());
+    work.finish_editing();
     work.write_copy_again();
     let again = asked(&mut work, is_message);
-    assert_eq!(written(&work), "fix: mine");
+    answer(&mut work, &again, message("fix: theirs", true));
+    work.write_copy_again();
+    let again = asked(&mut work, is_message);
     fail(
         &mut work,
         &again,
         refused(GitActionErrorKind::GitFailed, "git would not say"),
     );
-    assert_eq!(written(&work), "fix: mine");
+    assert_eq!(written(&work), "fix: theirs\n\nIt wobbled.");
     assert_eq!(
         work.actions_reading()
             .expect("open")
@@ -1062,7 +1144,7 @@ fn what_a_reader_writes_is_never_written_over_and_outlives_a_failure_and_a_closi
     );
     work.close();
     work.open_actions(place, Some(GitStackedAction::Commit), &[]);
-    assert_eq!(written(&work), "fix: mine");
+    assert_eq!(written(&work), "fix: theirs\n\nIt wobbled.");
 }
 
 #[test]
@@ -1123,6 +1205,7 @@ fn what_is_sent_is_what_is_set_out() {
     work.finish_editing();
     work.edit_field(WorkField::BaseBranch);
     work.set_text(" next ".to_owned());
+    look(&mut work);
     work.begin_action();
     let ask = asked(&mut work, is_begin);
     assert_eq!(
@@ -1157,6 +1240,7 @@ fn a_file_changed_after_files_were_chosen_is_not_among_them() {
         &ask,
         WorkResponse::WorkingTree(Box::new(tree(&["menu.rs", "secret.env"]))),
     );
+    look(&mut work);
     work.begin_action();
     assert_eq!(
         begun_with(&asked(&mut work, is_begin)).file_paths,
@@ -1184,6 +1268,7 @@ fn a_worktree_being_worked_in_is_pushed_from_and_not_committed() {
     assert_eq!(work.notice().expect("said").text, refusal);
     work.choose_action(GitStackedAction::Push);
     assert_eq!(work.actions_reading().expect("open").refusal, None);
+    look(&mut work);
     work.activate_actions();
     asked(&mut work, is_begin);
 }
@@ -1467,7 +1552,9 @@ fn one_that_stopped_part_way_is_tried_again_from_there_and_nothing_undone() {
     // Enter tries it again, its words as they now stand.
     work.edit_field(WorkField::PullRequestTitle);
     work.set_text("Steady the whole menu".to_owned());
-    work.take_asks();
+    work.finish_editing();
+    reads(&mut work, tree(&[]));
+    look(&mut work);
     work.activate_actions();
     let retried = asked(&mut work, is_begin);
     let request = begun_with(&retried);
@@ -1556,13 +1643,15 @@ fn a_commit_refused_keeps_its_message_to_be_put_right_or_set_out_again() {
             },
         ),
     );
-    work.take_asks();
+    reads(&mut work, tree(&["menu.rs"]));
     work.edit_field(WorkField::CommitMessage);
     assert_eq!(
         work.text_field(),
         Some((WorkField::CommitMessage, "steady"))
     );
     work.set_text("fix: steady".to_owned());
+    work.finish_editing();
+    look(&mut work);
     work.retry_action();
     let again = asked(&mut work, is_begin);
     assert_eq!(
@@ -1595,6 +1684,7 @@ fn a_commit_refused_keeps_its_message_to_be_put_right_or_set_out_again() {
 fn stepping_back_stops_an_action_and_stepping_back_again_leaves_it_to_stop() {
     let (mut work, place) = open(Some(GitStackedAction::Push), &[]);
     work.take_asks();
+    look(&mut work);
     work.begin_action();
     let begun = asked(&mut work, is_begin);
     // Before its Server has said which it is, it is stopped as soon as it has.
@@ -1657,6 +1747,502 @@ fn an_action_nobody_can_say_the_end_of_is_said_to_be_lost() {
     // Where the reader stands is read afresh once there is a run to.
     work.stand_in(Some(place));
     asked(&mut work, is_tree);
+}
+
+// ---- What a press confirms ----
+
+/// Whether an action was begun since this was last asked.
+fn has_begun(work: &mut PullRequestWork) -> bool {
+    work.take_asks().iter().any(|ask| is_begin(&ask.request))
+}
+
+fn said(work: &PullRequestWork) -> &str {
+    &work.notice().expect("the reader is told why").text
+}
+
+/// A branch with something for every action to do.
+fn ahead(changed: &[&str]) -> WorkingTreeStatus {
+    WorkingTreeStatus {
+        ahead_count: 1,
+        ahead_of_default_count: 1,
+        ..tree(changed)
+    }
+}
+
+#[test]
+fn no_action_is_begun_until_what_it_does_was_shown_and_stood() {
+    for action in ACTIONS {
+        let mut work = work();
+        let place = place();
+        stand(&mut work, &place, ahead(&["menu.rs"]));
+        work.take_asks();
+        work.open_actions(place.clone(), Some(action), &[]);
+        // The key that opened it is pressed again before anything is read,
+        // though something was read of the Worktree before.
+        work.activate_actions();
+        assert_eq!(work.action_plan(), None, "{action:?}");
+        assert_eq!(said(&work), "Still reading what's changed here");
+        let read = asked(&mut work, is_tree);
+        answer(
+            &mut work,
+            &read,
+            WorkResponse::WorkingTree(Box::new(ahead(&["menu.rs"]))),
+        );
+        work.take_asks();
+        // Read, and not drawn yet.
+        work.activate_actions();
+        assert!(!has_begun(&mut work), "{action:?}");
+        assert_eq!(
+            said(&work),
+            "Look over what this does first, then press again"
+        );
+        let plan = work.action_plan().expect("it may be begun");
+        assert_eq!(plan.action(), action);
+        work.note_plan_shown(plan.clone(), work.now());
+        // Held down, it never confirms, however long that goes on.
+        for _ in 0..20 {
+            work.tick(SessionTimestamp(work.now().0 + CONFIRMS_AFTER_MS / 4));
+            work.activate_actions();
+            assert!(!has_begun(&mut work), "{action:?}");
+            assert_eq!(
+                said(&work),
+                format!("Press once more to {}", action_verb(action))
+            );
+        }
+        work.tick(SessionTimestamp(work.now().0 + CONFIRMS_AFTER_MS));
+        work.activate_actions();
+        let begun = asked(&mut work, is_begin);
+        assert_eq!(*begun_with(&begun), plan.request, "{action:?}");
+    }
+}
+
+#[test]
+fn a_worktree_that_moves_after_it_was_shown_is_asked_about_again() {
+    for action in ACTIONS {
+        let mut committed_since = ahead(&["menu.rs"]);
+        committed_since.head_sha = Some("b".repeat(40));
+        let mut switched = ahead(&["menu.rs"]);
+        switched.branch = Some("another".to_owned());
+        let mut moves = vec![committed_since, switched];
+        // What is changed matters only to an action that commits it.
+        if action.commits() {
+            moves.push(ahead(&["bar.rs", "menu.rs"]));
+            moves.push(ahead(&["bar.rs"]));
+        }
+        for (moved, drawn) in moves
+            .into_iter()
+            .flat_map(|moved| [(moved.clone(), true), (moved, false)])
+        {
+            let (mut work, place) = open(Some(action), &[]);
+            work.read_tree(&place.at, place.root.clone());
+            reads(&mut work, ahead(&["menu.rs"]));
+            look(&mut work);
+            work.read_tree(&place.at, place.root.clone());
+            reads(&mut work, moved);
+            if drawn {
+                // Drawn or not, its reader may have pressed over the last.
+                look(&mut work);
+            }
+            work.activate_actions();
+            assert!(!has_begun(&mut work), "{action:?} drawn: {drawn}");
+            assert!(
+                said(&work).starts_with("What's here has changed since it was shown"),
+                "{}",
+                said(&work)
+            );
+            look(&mut work);
+            work.activate_actions();
+            asked(&mut work, is_begin);
+        }
+    }
+    // A file changed under a push is no news to it.
+    let (mut work, place) = open(Some(GitStackedAction::Push), &[]);
+    work.read_tree(&place.at, place.root.clone());
+    reads(&mut work, ahead(&[]));
+    look(&mut work);
+    work.read_tree(&place.at, place.root.clone());
+    reads(&mut work, ahead(&["menu.rs"]));
+    look(&mut work);
+    work.activate_actions();
+    asked(&mut work, is_begin);
+}
+
+#[test]
+fn words_written_as_a_key_is_pressed_are_shown_before_they_are_sent() {
+    let (mut work, _) = open(Some(GitStackedAction::Commit), &["menu.rs"]);
+    let writing = asked(&mut work, is_message);
+    look(&mut work);
+    answer(&mut work, &writing, message("fix: steady the menu", true));
+    work.activate_actions();
+    assert!(!has_begun(&mut work));
+    look(&mut work);
+    work.activate_actions();
+    assert_eq!(
+        begun_with(&asked(&mut work, is_begin))
+            .commit_message
+            .as_deref(),
+        Some("fix: steady the menu\n\nIt wobbled.")
+    );
+}
+
+#[test]
+fn what_is_wanted_is_settled_by_what_is_read_as_the_actions_open() {
+    // Read before, it wanted a commit; by now there is only a push to make.
+    let mut work = work();
+    let place = place();
+    stand(&mut work, &place, tree(&["menu.rs"]));
+    work.take_asks();
+    work.open_actions(place.clone(), None, &[]);
+    reads(&mut work, ahead(&[]));
+    assert_eq!(
+        work.actions_reading().expect("open").action,
+        GitStackedAction::Push
+    );
+    // Nothing turns it after that.
+    look(&mut work);
+    work.read_tree(&place.at, place.root.clone());
+    reads(&mut work, ahead(&["menu.rs"]));
+    assert_eq!(
+        work.actions_reading().expect("open").action,
+        GitStackedAction::Push
+    );
+}
+
+#[test]
+fn a_worktree_that_could_not_be_read_is_read_again_and_nothing_begun() {
+    let (mut work, place) = open(Some(GitStackedAction::Push), &[]);
+    look(&mut work);
+    work.close();
+    work.open_actions(place.clone(), Some(GitStackedAction::Push), &[]);
+    let ask = asked(&mut work, is_tree);
+    fail(&mut work, &ask, WorkFailure::said("git would not say"));
+    look(&mut work);
+    work.activate_actions();
+    assert_eq!(said(&work), "Reading what's changed here again");
+    reads(&mut work, ahead(&[]));
+    look(&mut work);
+    // Nor by how it last stood, once it can be read no more.
+    work.read_tree(&place.at, place.root.clone());
+    let ask = asked(&mut work, is_tree);
+    fail(&mut work, &ask, WorkFailure::said("git would not say"));
+    work.activate_actions();
+    assert_eq!(said(&work), "Reading what's changed here again");
+    reads(&mut work, ahead(&[]));
+    look(&mut work);
+    work.activate_actions();
+    asked(&mut work, is_begin);
+}
+
+#[test]
+fn a_plan_says_what_it_does_in_a_sentence() {
+    let words = |action, set_out: fn(&mut PullRequestWork)| {
+        let (mut work, place) = open(Some(action), &[]);
+        work.read_tree(&place.at, place.root.clone());
+        reads(&mut work, ahead(&["bar.rs", "menu.rs"]));
+        set_out(&mut work);
+        work.action_plan().expect("it may be begun").words()
+    };
+    use GitStackedAction::{Commit, CommitPush, CommitPushPr, CreatePr, Push};
+    assert_eq!(words(Commit, |_| {}), "This commits 2 files to steady-menu");
+    assert_eq!(words(Push, |_| {}), "This pushes steady-menu");
+    assert_eq!(
+        words(CommitPush, PullRequestWork::toggle_feature_branch),
+        "This commits 2 files to a new branch and pushes it"
+    );
+    assert_eq!(
+        words(CommitPushPr, |work| {
+            work.toggle_draft();
+            work.toggle_files();
+            work.toggle_file(Some("bar.rs"));
+        }),
+        "This commits 1 file to steady-menu, pushes it and opens a draft pull request"
+    );
+    assert_eq!(
+        words(CreatePr, |work| {
+            work.edit_field(WorkField::BaseBranch);
+            work.set_text("next".to_owned());
+        }),
+        "This opens a pull request of steady-menu into next, pushing it where needed"
+    );
+}
+
+// ---- Trying again ----
+
+/// Has the action begun stop as `phase` fails, what came before it done as
+/// `outcome` says.
+fn stops_at(
+    work: &mut PullRequestWork,
+    follow: &WorkAsk,
+    phase: GitActionPhase,
+    outcome: GitActionOutcome,
+) {
+    answer(
+        work,
+        follow,
+        event(
+            90,
+            GitActionEventKind::ActionFailed {
+                outcome: Box::new(GitActionOutcome {
+                    failed_phase: Some(phase),
+                    error: Some(GitActionError::new(
+                        GitActionErrorKind::HookFailed,
+                        "a hook refused",
+                    )),
+                    ..outcome
+                }),
+            },
+        ),
+    );
+}
+
+#[test]
+fn trying_again_confirms_only_what_was_shown_once_it_stopped() {
+    for action in ACTIONS {
+        let (mut work, place) = open(Some(action), &[]);
+        work.read_tree(&place.at, place.root.clone());
+        reads(&mut work, ahead(&["menu.rs"]));
+        let (_, follow) = begin(&mut work);
+        let first = if action.commits() {
+            GitActionPhase::Commit
+        } else {
+            GitActionPhase::Push
+        };
+        stops_at(&mut work, &follow, first, outcome());
+        // Pressed as it stopped, to go on or to look: nothing is tried again.
+        work.activate_actions();
+        assert_eq!(said(&work), "Still reading what's changed here");
+        reads(&mut work, ahead(&["menu.rs"]));
+        work.retry_action();
+        assert!(!has_begun(&mut work), "{action:?}");
+        look(&mut work);
+        // An Agent changed something meanwhile.
+        work.read_tree(&place.at, place.root.clone());
+        let mut moved = ahead(&["bar.rs", "menu.rs"]);
+        moved.head_sha = Some("b".repeat(40));
+        reads(&mut work, moved);
+        look(&mut work);
+        work.retry_action();
+        assert!(!has_begun(&mut work), "{action:?}");
+        assert!(said(&work).starts_with("What's here has changed"));
+        look(&mut work);
+        work.retry_action();
+        assert_eq!(begun_with(&asked(&mut work, is_begin)).action, action);
+    }
+}
+
+/// The phases of an action heard to have begun, each in turn.
+fn hears(work: &mut PullRequestWork, follow: &WorkAsk, phases: &[GitActionPhase]) {
+    for (seq, phase) in (1..).zip(phases) {
+        answer(
+            work,
+            follow,
+            event(seq, GitActionEventKind::PhaseStarted { phase: *phase }),
+        );
+    }
+}
+
+fn replaced() -> WorkFailure {
+    WorkFailure::said("the server following the git action was replaced")
+}
+
+#[test]
+fn one_lost_past_its_commit_is_never_committed_again() {
+    let (mut work, place) = open(Some(GitStackedAction::CommitPushPr), &["menu.rs"]);
+    work.take_asks();
+    work.edit_field(WorkField::CommitMessage);
+    work.set_text("fix: steady the menu".to_owned());
+    work.finish_editing();
+    let (_, follow) = begin(&mut work);
+    hears(
+        &mut work,
+        &follow,
+        &[GitActionPhase::Commit, GitActionPhase::Push],
+    );
+    fail(&mut work, &follow, replaced());
+    // More is changed by the time it is read.
+    let mut moved = ahead(&["bar.rs"]);
+    moved.head_sha = Some("b".repeat(40));
+    reads(&mut work, moved);
+    assert_eq!(
+        work.next_try(&place.at),
+        Some(NextTry::From(GitActionPhase::Push))
+    );
+    assert_eq!(
+        work.action_plan().expect("it may go on").words(),
+        "This opens a pull request of steady-menu, pushing it where needed"
+    );
+    look(&mut work);
+    work.retry_action();
+    let ask = asked(&mut work, is_begin);
+    let request = begun_with(&ask);
+    assert_eq!(request.action, GitStackedAction::CreatePr);
+    assert_eq!(request.commit_message, None);
+    assert_eq!(request.file_paths, None);
+    // Nor are its words kept for a commit made later.
+    work.note_run_ended();
+    let (message, _) = work
+        .actions_reading()
+        .expect("open")
+        .message
+        .expect("it committed");
+    assert_eq!(message.text, "");
+}
+
+#[test]
+fn one_lost_as_it_committed_goes_on_only_where_no_commit_was_made() {
+    let lost = || {
+        let (mut work, place) = open(Some(GitStackedAction::CommitPush), &["menu.rs"]);
+        work.take_asks();
+        let (_, follow) = begin(&mut work);
+        hears(&mut work, &follow, &[GitActionPhase::Commit]);
+        fail(&mut work, &follow, replaced());
+        (work, place)
+    };
+    // The branch is where it was, so nothing was committed.
+    let (mut work, place) = lost();
+    reads(&mut work, tree(&["menu.rs"]));
+    assert_eq!(
+        work.next_try(&place.at),
+        Some(NextTry::From(GitActionPhase::Commit))
+    );
+    look(&mut work);
+    work.retry_action();
+    assert_eq!(
+        begun_with(&asked(&mut work, is_begin)).action,
+        GitStackedAction::CommitPush
+    );
+
+    // It is not, so it may have been.
+    let (mut work, place) = lost();
+    let mut moved = ahead(&["bar.rs"]);
+    moved.head_sha = Some("b".repeat(40));
+    reads(&mut work, moved.clone());
+    assert_eq!(work.next_try(&place.at), None);
+    look(&mut work);
+    work.activate_actions();
+    assert!(!has_begun(&mut work));
+    assert!(said(&work).starts_with("Whether it made its commit isn't known"));
+    // Set out another, and what is left is for the Worktree to say.
+    work.set_out_again();
+    moved.unstaged.clear();
+    reads(&mut work, moved);
+    assert_eq!(
+        work.actions_reading().expect("open").action,
+        GitStackedAction::Push
+    );
+}
+
+#[test]
+fn one_only_the_connection_was_lost_to_is_asked_after_before_anything_is_tried() {
+    let (mut work, place) = open(Some(GitStackedAction::CommitPush), &["menu.rs"]);
+    work.take_asks();
+    let (_, follow) = begin(&mut work);
+    hears(&mut work, &follow, &[GitActionPhase::Commit]);
+    work.note_run_ended();
+    assert_eq!(work.next_try(&place.at), Some(NextTry::AskAgain));
+    work.activate_actions();
+    let asks = work.take_asks();
+    assert!(!asks.iter().any(|ask| is_begin(&ask.request)));
+    let follow = asks
+        .iter()
+        .find(|ask| matches!(ask.request, WorkRequest::FollowAction { .. }))
+        .expect("its server is asked what became of it");
+    assert!(work.run(&place.at).expect("it goes on").is_under_way());
+    // Told from its beginning, what was heard before is passed over.
+    hears(
+        &mut work,
+        follow,
+        &[GitActionPhase::Commit, GitActionPhase::Push],
+    );
+    answer(
+        &mut work,
+        follow,
+        event(
+            3,
+            GitActionEventKind::ActionFinished {
+                outcome: Box::new(GitActionOutcome {
+                    commit: Some(committed()),
+                    push: Some(pushed()),
+                    ..outcome()
+                }),
+            },
+        ),
+    );
+    assert_eq!(
+        *work.run(&place.at).expect("it ended").standing(),
+        RunStanding::Finished
+    );
+}
+
+// ---- Words ----
+
+#[test]
+fn only_words_an_agent_wrote_are_regenerated() {
+    let (mut work, _) = open(Some(GitStackedAction::CreatePr), &[]);
+    work.take_asks();
+    let words = |work: &PullRequestWork| {
+        let reading = work.actions_reading().expect("open");
+        let (title, body, _) = reading.pull_request.expect("it opens one");
+        (title.text.to_owned(), body.text.to_owned())
+    };
+    work.edit_field(WorkField::PullRequestTitle);
+    work.set_text("Mine".to_owned());
+    work.finish_editing();
+    work.write_copy_again();
+    assert_eq!(
+        said(&work),
+        "Kept the title you wrote — clear it to have it regenerated"
+    );
+    let ask = asked(&mut work, is_draft);
+    answer(&mut work, &ask, drafted("Not mine"));
+    assert_eq!(
+        words(&work),
+        ("Mine".to_owned(), "## Summary\n- steady".to_owned())
+    );
+    work.edit_field(WorkField::PullRequestBody);
+    work.set_text("Mine too".to_owned());
+    work.finish_editing();
+    work.write_copy_again();
+    assert!(work.take_asks().is_empty(), "there is nothing to write");
+    assert_eq!(
+        said(&work),
+        "Kept the title and description you wrote — clear them to have them regenerated"
+    );
+    assert_eq!(words(&work), ("Mine".to_owned(), "Mine too".to_owned()));
+}
+
+#[test]
+fn nothing_is_written_of_changes_a_session_is_making() {
+    let (mut work, _) = open(Some(GitStackedAction::Commit), &["menu.rs"]);
+    work.take_asks();
+    work.set_busy(vec!["Redraw the bar".to_owned()]);
+    work.write_copy_again();
+    assert!(work.take_asks().is_empty());
+    assert!(said(&work).starts_with("“Redraw the bar” is working in this worktree"));
+}
+
+#[test]
+fn words_say_what_they_follow() {
+    let follows = |work: &PullRequestWork| {
+        let reading = work.actions_reading().expect("open");
+        reading.message.expect("it commits").1.follows
+    };
+    let (mut work, place) = open(Some(GitStackedAction::Commit), &["menu.rs"]);
+    let ask = asked(&mut work, is_message);
+    assert_eq!(follows(&work), None, "no server has said");
+    work.set_writing_style(Some("Conventional Commits"));
+    assert_eq!(follows(&work), Some("Conventional Commits"));
+    // Where no Agent wrote them, they follow nothing.
+    answer(&mut work, &ask, message("Change menu.rs", false));
+    assert_eq!(follows(&work), None);
+    work.edit_field(WorkField::CommitMessage);
+    work.set_text("fix: mine".to_owned());
+    assert_eq!(follows(&work), Some("yours"));
+    // Another machine's Settings are not this one's to say.
+    let mut there = place;
+    there.at.origin = Outlook::Remote("studio".to_owned());
+    work.open_actions(there, Some(GitStackedAction::Commit), &[]);
+    assert_eq!(follows(&work), None);
 }
 
 // ---- Checking a pull request out ----
@@ -1868,10 +2454,7 @@ fn checked_out_it_begins_a_session_where_its_reader_waits_and_is_only_said_where
     waiting.activate_checkout();
     waiting.activate_checkout();
     let ask = asked(&mut waiting, is_checkout);
-    let WorkOutcome::BeginFromPullRequest(start) = answer(&mut waiting, &ask, checked_out(159))
-    else {
-        panic!("it is begun from");
-    };
+    let start = answer(&mut waiting, &ask, checked_out(159)).expect("it is begun from");
     assert_eq!(start.directory.path, root().join("pr"));
     assert_eq!(start.link.source, PullRequestLinkSource::Checkout);
     assert_eq!(
@@ -1886,14 +2469,12 @@ fn checked_out_it_begins_a_session_where_its_reader_waits_and_is_only_said_where
     left.step_back();
     assert_eq!(
         answer(&mut left, &ask, checked_out(159)),
-        WorkOutcome::Nothing,
+        None,
         "a reader who went elsewhere is left there"
     );
-    assert!(
-        left.take_said()[0]
-            .text
-            .starts_with("#159 is checked out in ")
-    );
+    let told = left.take_said().remove(0);
+    assert!(told.text.starts_with("#159 is checked out in "));
+    assert!(told.of.is_some(), "its session is named");
 
     let mut refused = found("#159", resolved(159), Vec::new());
     refused.activate_checkout();
