@@ -15,7 +15,7 @@
 //! [`ForgeErrorKind`], deferring to it for whatever their Forge said, so no
 //! surface words an error for itself.
 
-use shaman_protocol::{ForgeErrorKind, SessionTimestamp};
+use shaman_protocol::{ForgeErrorKind, IssueErrorKind, SessionTimestamp};
 
 use crate::{commands::SemanticCommandId, status::StatusRole};
 
@@ -310,9 +310,37 @@ pub enum MutationGuard {
     /// More than one status the change could move to matches what was
     /// asked.
     AmbiguousTransition,
+    /// What was asked cannot be done as it was filled in.
+    InvalidInput,
+    /// The comment's audience is not one the issue offers.
+    AudienceNotAllowed,
 }
 
 impl MutationGuard {
+    /// The guard an issue tracker's `error` names, where it names one rather
+    /// than something its Forge said: what a surface reads to badge an issue
+    /// or withhold a control as well as to word the refusal.
+    pub const fn of_issue(error: &IssueErrorKind) -> Option<Self> {
+        match error {
+            IssueErrorKind::ReadOnly => Some(Self::ReadOnly),
+            IssueErrorKind::SilentWriteRejected => Some(Self::SilentWriteRejected),
+            IssueErrorKind::ReopenRequired => Some(Self::ReopenRequired),
+            IssueErrorKind::UnsupportedRichTextEdit => Some(Self::UnsupportedRichTextEdit),
+            IssueErrorKind::AmbiguousTransition { .. } => Some(Self::AmbiguousTransition),
+            IssueErrorKind::InvalidInput => Some(Self::InvalidInput),
+            IssueErrorKind::AudienceNotAllowed => Some(Self::AudienceNotAllowed),
+            IssueErrorKind::NotConfigured
+            | IssueErrorKind::HostDisabled
+            | IssueErrorKind::Unauthenticated
+            | IssueErrorKind::Forbidden
+            | IssueErrorKind::RateLimited { .. }
+            | IssueErrorKind::NotFound
+            | IssueErrorKind::UnsupportedFeature
+            | IssueErrorKind::UpstreamUnavailable
+            | IssueErrorKind::Unknown => None,
+        }
+    }
+
     /// The badge a surface shows while the guard holds, where it shows one.
     pub const fn badge(self) -> Option<&'static str> {
         match self {
@@ -357,11 +385,54 @@ impl ErrorGuidance for MutationGuard {
                 StatusRole::Warning,
                 GuidancePresentation::Inline,
             ),
+            Self::InvalidInput => (
+                format!(
+                    "{forge} can't take this as it is — check what's filled in and try again"
+                ),
+                StatusRole::Warning,
+                GuidancePresentation::Inline,
+            ),
+            Self::AudienceNotAllowed => (
+                "Comments on this issue can't be written for that audience — choose another"
+                    .to_owned(),
+                StatusRole::Warning,
+                GuidancePresentation::Inline,
+            ),
         };
         Guidance {
             presentation,
             ..Guidance::blocking(message, role)
         }
+    }
+}
+
+/// An issue tracker's error, worded as the guard it names or, where it only
+/// passes on what its Forge said, as the Forge's own.
+impl ErrorGuidance for IssueErrorKind {
+    fn guidance(&self, context: &GuidanceContext<'_>) -> Guidance {
+        if let Some(guard) = MutationGuard::of_issue(self) {
+            return guard.guidance(context);
+        }
+        let forge = match *self {
+            Self::NotConfigured => ForgeErrorKind::NotConfigured,
+            Self::HostDisabled => ForgeErrorKind::HostDisabled,
+            Self::Unauthenticated => ForgeErrorKind::Unauthenticated,
+            Self::Forbidden => ForgeErrorKind::Forbidden,
+            Self::RateLimited {
+                retry_at,
+                secondary,
+            } => ForgeErrorKind::RateLimited {
+                retry_at,
+                secondary,
+            },
+            Self::NotFound => ForgeErrorKind::NotFound,
+            Self::UnsupportedFeature => ForgeErrorKind::UnsupportedHostFeature,
+            Self::UpstreamUnavailable => ForgeErrorKind::UpstreamUnavailable,
+            // Every guard was worded above, so what is left is a kind this
+            // build does not know.
+            _ => ForgeErrorKind::Unknown,
+        };
+        forge.guidance(context)
     }
 }
 

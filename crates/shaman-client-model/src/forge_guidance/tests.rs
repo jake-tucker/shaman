@@ -1,4 +1,4 @@
-use shaman_protocol::{ForgeErrorKind, SessionTimestamp};
+use shaman_protocol::{ForgeErrorKind, IssueErrorKind, SessionTimestamp};
 
 use super::*;
 
@@ -132,6 +132,16 @@ fn a_refused_change_is_said_inline_where_it_was_made() {
             MutationGuard::AmbiguousTransition,
             "More than one status matches — choose which one to move it to",
             "More than one status matches — choose which one to move it to",
+        ),
+        (
+            MutationGuard::InvalidInput,
+            "GitHub can't take this as it is — check what's filled in and try again",
+            "GitHub at ghe.example.com can't take this as it is — check what's filled in and try again",
+        ),
+        (
+            MutationGuard::AudienceNotAllowed,
+            "Comments on this issue can't be written for that audience — choose another",
+            "Comments on this issue can't be written for that audience — choose another",
         ),
     ] {
         let guidance = guard.guidance(&local(Some("github.com")));
@@ -272,6 +282,89 @@ fn an_unanswering_host_over_what_was_read_steps_aside_for_it() {
     assert_eq!(guidance.cached_cue, None);
 }
 
+/// What an issue tracker's Forge said is worded as the Forge's own error is,
+/// and what only a tracker refuses as the guard it is.
+#[test]
+fn an_issues_error_is_worded_as_its_forges_or_as_the_guard_it_is() {
+    let retry_at = Some(SessionTimestamp(NOW.0 + 60_000));
+    let forges = [
+        (IssueErrorKind::NotConfigured, ForgeErrorKind::NotConfigured),
+        (IssueErrorKind::HostDisabled, ForgeErrorKind::HostDisabled),
+        (
+            IssueErrorKind::Unauthenticated,
+            ForgeErrorKind::Unauthenticated,
+        ),
+        (IssueErrorKind::Forbidden, ForgeErrorKind::Forbidden),
+        (
+            IssueErrorKind::RateLimited {
+                retry_at,
+                secondary: true,
+            },
+            ForgeErrorKind::RateLimited {
+                retry_at,
+                secondary: true,
+            },
+        ),
+        (IssueErrorKind::NotFound, ForgeErrorKind::NotFound),
+        (
+            IssueErrorKind::UnsupportedFeature,
+            ForgeErrorKind::UnsupportedHostFeature,
+        ),
+        (
+            IssueErrorKind::UpstreamUnavailable,
+            ForgeErrorKind::UpstreamUnavailable,
+        ),
+        (IssueErrorKind::Unknown, ForgeErrorKind::Unknown),
+    ];
+    let guards = [
+        (IssueErrorKind::ReadOnly, MutationGuard::ReadOnly),
+        (
+            IssueErrorKind::SilentWriteRejected,
+            MutationGuard::SilentWriteRejected,
+        ),
+        (
+            IssueErrorKind::ReopenRequired,
+            MutationGuard::ReopenRequired,
+        ),
+        (
+            IssueErrorKind::UnsupportedRichTextEdit,
+            MutationGuard::UnsupportedRichTextEdit,
+        ),
+        (
+            IssueErrorKind::AmbiguousTransition {
+                candidates: vec!["Done".into(), "Shipped".into()],
+            },
+            MutationGuard::AmbiguousTransition,
+        ),
+        (IssueErrorKind::InvalidInput, MutationGuard::InvalidInput),
+        (
+            IssueErrorKind::AudienceNotAllowed,
+            MutationGuard::AudienceNotAllowed,
+        ),
+    ];
+    for context in [
+        local(Some("github.com")).with_cached(true),
+        studio(Some("ghe.example.com")),
+    ] {
+        for (issue, forge) in &forges {
+            assert_eq!(
+                issue.guidance(&context),
+                forge.guidance(&context),
+                "{issue:?}"
+            );
+            assert_eq!(MutationGuard::of_issue(issue), None, "{issue:?}");
+        }
+        for (issue, guard) in &guards {
+            assert_eq!(
+                issue.guidance(&context),
+                guard.guidance(&context),
+                "{issue:?}"
+            );
+            assert_eq!(MutationGuard::of_issue(issue), Some(*guard), "{issue:?}");
+        }
+    }
+}
+
 /// No guidance shows a status code, says "version", or capitalises a domain
 /// term mid-sentence.
 #[test]
@@ -294,6 +387,8 @@ fn guidance_is_plain_sentence_case_english() {
         MutationGuard::ReopenRequired,
         MutationGuard::UnsupportedRichTextEdit,
         MutationGuard::AmbiguousTransition,
+        MutationGuard::InvalidInput,
+        MutationGuard::AudienceNotAllowed,
     ];
     let errors = kinds
         .iter()
