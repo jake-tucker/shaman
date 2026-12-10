@@ -462,7 +462,15 @@ fn a_pre_push_hook_reads_the_refs_pushed_and_can_refuse_them() {
 #[test]
 fn the_fake_gh_records_arguments_as_they_were_given() {
     let fake = FakeGh::new();
-    let given = [r"C:\new\task", "two\nlines", r"ends with \", r"\\server\n"];
+    let given = [
+        r"C:\new\task",
+        "two\nlines",
+        r"ends with \",
+        r"\\server\n",
+        "carriage\r",
+        "crlf\r\nline",
+        r"escaped \r",
+    ];
     gh(&fake, &given);
     assert_eq!(fake.calls()[0].args, given);
 }
@@ -490,4 +498,22 @@ fn a_killed_gh_call_is_not_counted_as_running() {
     assert_eq!(calls.len(), 2);
     assert_eq!(calls[1].concurrent, 1, "the lone call ran alone");
     assert_eq!(fake.running(), 0);
+}
+
+/// A marker a killed call left is counted as nothing and cleared, though
+/// another count is probing it at the same moment: probes never take each
+/// other for a live call.
+#[test]
+fn a_stale_marker_is_not_counted_while_another_count_probes_it() {
+    let fake = FakeGh::new();
+    let running = fake.directory().join("running");
+    std::fs::create_dir_all(&running).unwrap();
+    let stale = running.join("4294967295");
+    std::fs::write(&stale, "").unwrap();
+
+    let other_probe = std::fs::File::open(&stale).unwrap();
+    other_probe.try_lock_shared().unwrap();
+    assert_eq!(fake.running(), 0, "a probe is no live call");
+    drop(other_probe);
+    eventually("the stale marker is cleared", || !stale.exists());
 }

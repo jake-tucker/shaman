@@ -63,7 +63,7 @@ use std::{
     time::{Duration, SystemTime, UNIX_EPOCH},
 };
 
-use shared::{GH_SCENARIO, HOOK_SCENARIO, Running, count_running, one_line};
+use shared::{GH_SCENARIO, HOOK_SCENARIO, Running, count_running, gh_recorded_env, one_line};
 
 #[allow(dead_code)]
 mod shared;
@@ -72,17 +72,6 @@ mod shared;
 const DEFAULT_GH_VERSION: &str = "2.81.0";
 /// The first version of `gh` that takes `gh auth status --json`.
 const GH_JSON_SINCE: (u32, u32, u32) = (2, 81, 0);
-/// What a `gh` call records of its environment.
-const RECORDED_ENV: &[&str] = &[
-    "GH_PROMPT_DISABLED",
-    "GH_DEBUG",
-    "GH_TOKEN",
-    "GITHUB_TOKEN",
-    "GH_ENTERPRISE_TOKEN",
-    "GITHUB_ENTERPRISE_TOKEN",
-    "GH_HOST",
-    "DBUS_SESSION_BUS_ADDRESS",
-];
 /// How often anything waiting looks again.
 const POLL: Duration = Duration::from_millis(10);
 
@@ -173,7 +162,7 @@ fn record_call(scenario: &Path, args: &[String], concurrent: usize) {
     for arg in args {
         record.push_str(&format!("arg {}\n", one_line(arg)));
     }
-    for name in RECORDED_ENV {
+    for name in gh_recorded_env() {
         match env::var(name) {
             Ok(value) => record.push_str(&format!("env {name}={}\n", one_line(&value))),
             Err(_) => record.push_str(&format!("env {name}\n")),
