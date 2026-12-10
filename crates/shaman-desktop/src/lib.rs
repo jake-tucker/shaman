@@ -36,6 +36,15 @@ mod dialogs;
 mod diff_sheet;
 #[cfg(any(debug_assertions, test))]
 mod fixtures;
+// Nothing in the window shows an issue's or a pull request's body yet: the first surface that does drops this.
+#[cfg_attr(
+    not(test),
+    expect(
+        dead_code,
+        reason = "held ready for the issues browser, which draws with it"
+    )
+)]
+mod forge_media;
 #[cfg(test)]
 mod frame_cost;
 mod icons;

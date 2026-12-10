@@ -120,6 +120,7 @@ impl Window {
                 .filter(|_| self.model.why_no_composer().is_none())
                 .filter(|request| !self.has_skill_catalog_for(request)),
             thumbnails: self.pictures.awaited_requests(),
+            forge_media: self.forge_media.awaited(),
             notification_hold: self.model.next_notification_deadline(),
             ticking: self.model.owes_live_output_growth(),
         }
@@ -203,6 +204,7 @@ impl Window {
             self.pictures.viewer_zoom.reset();
         }
         self.pictures.clear_in_flight();
+        self.forge_media.end_run();
         self.abandon_all_uploads();
         self.composer_attachments.drop_veil = None;
         self.skill_catalog.clear();
@@ -551,6 +553,11 @@ impl Window {
             // settings view draws it.
             RuntimeEvent::Forge(answer) => {
                 self.model.integrations_mut().take_answer(answer);
+                return Vec::new();
+            }
+            // Why one came to nothing is the runtime's Log's: the image stands as a link.
+            RuntimeEvent::ForgeMediaFetched { request, result } => {
+                self.forge_media.land(request, result.ok());
                 return Vec::new();
             }
             RuntimeEvent::InsightsRead { request_id, result } => {
@@ -1667,6 +1674,7 @@ impl Window {
         if self.pictures.viewer.take().is_some() {
             self.pictures.viewer_zoom.reset();
         }
+        self.forge_media.close_lightbox_quietly();
         if self.has_picker_open() {
             self.close_pickers_and_focus_composer();
         }

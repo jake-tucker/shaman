@@ -18,14 +18,14 @@ use crate::composer::bare;
 use crate::window::Window;
 
 /// Minus glyph for the viewer's zoom-out control.
-static ZOOM_OUT_ICON: Icon = Icon {
+pub(crate) static ZOOM_OUT_ICON: Icon = Icon {
     name: "shaman-zoom-out",
     view: 16.0,
     body: r#"<path d="M3.5 8H12.5" stroke="currentColor" stroke-width="1.5" stroke-linecap="round"/>"#,
 };
 
 /// Plus glyph for the viewer's zoom-in control.
-static ZOOM_IN_ICON: Icon = Icon {
+pub(crate) static ZOOM_IN_ICON: Icon = Icon {
     name: "shaman-zoom-in",
     view: 16.0,
     body: r#"<path d="M8 3.5V12.5M3.5 8H12.5" stroke="currentColor" stroke-width="1.5" stroke-linecap="round"/>"#,
@@ -119,6 +119,18 @@ pub(crate) fn view(window: &Window, kit: &Kit, reduced_motion: bool, layer: &mut
     );
 
     let pill_label = viewer_pill(&item.name, index, gallery.len());
+    layer.push(
+        el().key(VIEWER_SCRIM_KEY)
+            .absolute(0.0, 0.0)
+            .w_full()
+            .h_full()
+            .fill(kit.c.scrim),
+    );
+    layer.push(built.child(pill(pill_label, kit)));
+}
+
+/// The pill over an image in a full-window viewer, saying `words` of it.
+pub(crate) fn pill(words: String, kit: &Kit) -> El {
     let pill = row()
         .key(VIEWER_PILL_KEY)
         .px(12.0)
@@ -128,29 +140,17 @@ pub(crate) fn view(window: &Window, kit: &Kit, reduced_motion: bool, layer: &mut
         .fill(kit.c.layer_01)
         .border(1.0, kit.c.border_base)
         .role("status")
-        .label(pill_label.clone())
+        .label(words.clone())
         .child(
-            text(pill_label)
+            text(words)
                 .key(VIEWER_PILL_TEXT_KEY)
                 .font(kit.ty.small_medium)
                 .color(kit.c.text_base),
         );
-
-    layer.push(
-        el().key(VIEWER_SCRIM_KEY)
-            .absolute(0.0, 0.0)
-            .w_full()
-            .h_full()
-            .fill(kit.c.scrim),
-    );
-    layer.push(
-        built.child(
-            row()
-                .pin(Some(0.0), Some(12.0), Some(0.0), None)
-                .justify_center()
-                .child(pill),
-        ),
-    );
+    row()
+        .pin(Some(0.0), Some(12.0), Some(0.0), None)
+        .justify_center()
+        .child(pill)
 }
 
 /// Key hook running inside [`Preview`] before its own zoom/Escape keys: handles

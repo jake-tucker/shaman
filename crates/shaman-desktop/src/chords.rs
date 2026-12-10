@@ -243,6 +243,7 @@ impl Window {
             && !self.reconnect_overlay_open()
             && !self.restart_dialog_open()
             && !self.viewer_open()
+            && !self.forge_media.lightbox_open()
             && !self.has_picker_open()
             && !self.update.is_open()
             && self.settings.is_open()

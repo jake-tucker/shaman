@@ -158,6 +158,8 @@ pub(crate) struct Window {
     pub(crate) diffs: diff_sheet::DiffViews,
     /// In-memory picture byte cache, Rune decoded images, in-flight fetches, and full-window viewer state.
     pub(crate) pictures: crate::pictures::PictureStore,
+    /// The images issues and pull requests show, fetched through their Servers, and the lightbox over them.
+    pub(crate) forge_media: crate::forge_media::ForgeMediaStore,
     /// The notice strip standing across the top of the main view beneath the band.
     pub(crate) notices: notice_strip::NoticeStrip,
     /// Monotonic counter giving each shell-environment shortfall notice a fresh identity across starts.
@@ -289,6 +291,7 @@ impl Window {
             transcript_focus: transcript::TranscriptFocus::default(),
             diffs: diff_sheet::DiffViews::default(),
             pictures: crate::pictures::PictureStore::new(),
+            forge_media: crate::forge_media::ForgeMediaStore::default(),
             notices: notice_strip::NoticeStrip::default(),
             shell_env_notices: 0,
             server_log: None,
@@ -338,6 +341,7 @@ impl Window {
             || self.onboarding.is_open()
             || self.model.wsl().is_open()
             || self.viewer_open()
+            || self.forge_media.lightbox_open()
             || self.model.command_palette().is_open()
     }
 
@@ -464,6 +468,9 @@ pub(crate) fn app(window: Window) -> App<Window> {
         setup: Some(|window: &mut Window, waker| {
             window
                 .pictures
+                .attach_image_cache(rune::ImageCache::new(waker.clone()));
+            window
+                .forge_media
                 .attach_image_cache(rune::ImageCache::new(waker));
             window
                 .composer_attachments
@@ -521,6 +528,7 @@ fn poll(window: &mut Window, clock: f64, tx: &mut Tx) -> bool {
     let whole = whole_window::poll(window, clock, tx);
     let counted = transcript::poll(window, tx);
     let pictures = window.poll_pictures(clock, tx);
+    let forge_media = window.poll_forge_media(clock, tx);
     let diffs = window.sync_diffs();
     let update = window.poll_update(clock, tx);
     let mut focus = sync_focus(window, tx);
@@ -535,6 +543,7 @@ fn poll(window: &mut Window, clock: f64, tx: &mut Tx) -> bool {
         || subagent
         || counted
         || pictures
+        || forge_media
         || diffs
         || update
         || focus
@@ -555,6 +564,7 @@ fn sync_focus(window: &mut Window, tx: &mut Tx) -> bool {
         || window.onboarding.is_open()
         || window.model.wsl().is_open()
         || window.viewer_open()
+        || window.forge_media.lightbox_open()
         || window.update.is_open()
         || window.applying_overlay_open()
     {
@@ -747,6 +757,7 @@ pub(crate) fn view(window: &Window, cx: &mut Cx<Window>) -> El {
             crate::settings::view(window, kit, &mut layer);
             crate::pickers::view(window, kit, &mut layer);
             crate::pictures::viewer::view(window, kit, cx.is_reduced_motion(), &mut layer);
+            crate::forge_media::view(window, kit, cx.is_reduced_motion(), &mut layer);
             crate::update::band::popover(window, kit, &mut layer);
             crate::update::sheet_view(window, kit, &mut layer);
             crate::update::confirm_view(window, kit, &mut layer);
