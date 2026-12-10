@@ -326,7 +326,9 @@ impl Forge {
             .await
     }
 
-    fn settings(&self) -> ForgeSettings {
+    /// The Forge Settings as they stand now: each host's configuration, its
+    /// enablement and SSH aliases among it.
+    pub fn settings(&self) -> ForgeSettings {
         (self.inner.settings)()
     }
 

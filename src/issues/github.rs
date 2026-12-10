@@ -1,39 +1,333 @@
 //! GitHub Issues, reached through the Server's Forge Hosts (ADR-0110).
 //!
-//! A stand-in until the backend lands: every read and write is refused as
-//! unsupported.
+//! An Issue Scope is a repository, `owner/name`, on a Forge Host, derived
+//! from a Workspace's `upstream` and `origin` remotes ([`scopes`]); an
+//! issue's key is its number, shown as `#123`. Every read and write goes
+//! through the [`Forge`] — its credentials, rate limits and batching — and
+//! what is read is kept in memory alone, for as long as [`crate::forge::cache`]
+//! says each kind of read stays fresh, every write of an issue forgetting
+//! what was kept of it.
+//!
+//! Reads are GraphQL: listings as `search(type: ISSUE)` ([`search`]), an
+//! issue whole with its labels, assignees and closing pull requests read to
+//! the end ([`detail`]), and many issues' standing batched as aliased nodes.
+//! Writes are REST where GitHub writes issues by REST, each guarded against
+//! what GitHub answers as success yet does not do ([`writes`]): a pull
+//! request written as an issue, labels or assignees dropped for want of
+//! permission, a closed issue's reason left as it was. Planning statuses are
+//! asked apart, on `github.com` alone, and forgotten for a while where it
+//! refuses them ([`planning`]).
+
+use std::{sync::Arc, time::Duration};
 
 use async_trait::async_trait;
+use reqwest::Method;
+use serde_json::{Value, json};
 
 use super::{IssueError, IssueTrackerService, ListQuery, WorkspaceRepository};
 use crate::{
     clock::ServerClock,
-    forge::{Forge, Priority},
+    forge::{
+        ApiRequest, BatchPolicy, Forge, ForgeCredential, ForgeError, ForgeHost, Priority,
+        ReadCache, cache::ttl,
+    },
     protocol::{
-        CommentOnIssueRequest, CreateIssueRequest, IssueCandidates, IssueComment, IssueCommentPage,
-        IssueDetail, IssueErrorKind, IssueListing, IssueReactionRequest, IssueReactions, IssueRef,
-        IssueScopeEntry, IssueScopeRef, IssueStatus, IssueTemplates, IssueTrackerKind,
-        IssueUrlPattern, SetIssueStateRequest, UpdateIssueRequest,
+        CommentOnIssueRequest, CreateIssueRequest, ForgeErrorKind, IssueCandidates,
+        IssueCapabilities, IssueComment, IssueCommentPage, IssueDetail, IssueErrorKind,
+        IssueListing, IssueReactionRequest, IssueReactions, IssueRef, IssueScopeEntry,
+        IssueScopeRef, IssueStatus, IssueTemplates, IssueTrackerKind, IssueUrlPattern,
+        SetIssueStateRequest, UpdateIssueRequest,
     },
 };
+
+mod detail;
+mod parse;
+mod planning;
+mod scopes;
+mod search;
+mod templates;
+mod writes;
+
+pub use scopes::repository_path;
+pub use search::{CHUNK_REPOSITORIES, search_query};
+pub use templates::flatten_form;
+
+use detail::ReadIssue;
+
+/// How many issues' details are kept.
+const DETAILS_KEPT: usize = 256;
+/// How many listing pages are kept.
+const PAGES_KEPT: usize = 128;
+/// The most pages of one connection drained before the rest is let go.
+const DRAINED_PAGES: usize = 50;
 
 /// GitHub Issues on every Forge Host the Server reaches.
 #[derive(Clone)]
 pub struct GitHubIssues {
-    #[allow(dead_code)]
+    inner: Arc<Inner>,
+}
+
+struct Inner {
     forge: Forge,
-    #[allow(dead_code)]
     clock: ServerClock,
+    details: ReadCache<detail::DetailKey, ReadIssue>,
+    pages: ReadCache<search::PageKey, search::SearchPage>,
+    planning: planning::Rejections,
 }
 
 impl GitHubIssues {
     pub fn new(forge: Forge, clock: ServerClock) -> Self {
-        Self { forge, clock }
+        Self {
+            inner: Arc::new(Inner {
+                details: ReadCache::new(clock.clone(), DETAILS_KEPT, ttl::LAST_GOOD),
+                pages: ReadCache::new(clock.clone(), PAGES_KEPT, ttl::LAST_GOOD),
+                planning: planning::Rejections::new(planning::REJECTION_TTL),
+                forge,
+                clock,
+            }),
+        }
+    }
+
+    /// Remembers `github.com` refusing planning statuses for `ttl` rather
+    /// than ten minutes.
+    #[must_use]
+    pub fn with_planning_rejection_ttl(mut self, ttl: Duration) -> Self {
+        Arc::get_mut(&mut self.inner)
+            .expect("configured before it is shared")
+            .planning = planning::Rejections::new(ttl);
+        self
+    }
+
+    fn forge(&self) -> &Forge {
+        &self.inner.forge
+    }
+
+    /// The GraphQL `query` on `host`, with `variables`, made with `pinned`
+    /// where a write holds a credential across its steps.
+    async fn graphql(
+        &self,
+        host: &ForgeHost,
+        query: &str,
+        variables: Value,
+        priority: Priority,
+        pinned: Option<&ForgeCredential>,
+    ) -> Result<Value, IssueError> {
+        let mut request = ApiRequest::graphql(host.clone(), query, variables).priority(priority);
+        if let Some(credential) = pinned {
+            request = request.pinned(credential.clone());
+        }
+        Ok(self.forge().graphql(request).await?)
+    }
+
+    /// `method` of the REST `path` on `host` with `body`, answering its JSON,
+    /// or why the host would not.
+    async fn rest(
+        &self,
+        host: &ForgeHost,
+        method: Method,
+        path: &str,
+        body: Option<Value>,
+        priority: Priority,
+        pinned: &ForgeCredential,
+    ) -> Result<Value, IssueError> {
+        let answer = self
+            .forge()
+            .call(
+                ApiRequest::send(host.clone(), method, path, body)
+                    .priority(priority)
+                    .pinned(pinned.clone()),
+            )
+            .await?;
+        let said = || {
+            serde_json::from_slice::<Value>(&answer.body)
+                .ok()
+                .and_then(|body| {
+                    body.get("message")
+                        .and_then(Value::as_str)
+                        .map(str::to_owned)
+                })
+                .unwrap_or_else(|| format!("{host} answered {}", answer.status))
+        };
+        let kind = match answer.status {
+            200..=299 => None,
+            404 | 410 => Some(IssueErrorKind::NotFound),
+            403 => Some(IssueErrorKind::Forbidden),
+            400 | 422 => Some(IssueErrorKind::InvalidInput),
+            _ => Some(IssueErrorKind::UpstreamUnavailable),
+        };
+        if let Some(kind) = kind {
+            return Err(IssueError::new(kind, said()));
+        }
+        if answer.body.is_empty() {
+            return Ok(Value::Null);
+        }
+        Ok(answer.json::<Value>()?)
+    }
+
+    /// Drains the connection `first` — one page of it, as the query that
+    /// read it answered — reading each next page with `query`, whose
+    /// connection lies at `pointer` in its data and which takes `$after`
+    /// beside `variables`: every node, in order.
+    #[allow(clippy::too_many_arguments)]
+    async fn drain(
+        &self,
+        host: &ForgeHost,
+        query: &str,
+        variables: &Value,
+        pointer: &str,
+        first: &Value,
+        priority: Priority,
+        pinned: Option<&ForgeCredential>,
+    ) -> Result<Vec<Value>, IssueError> {
+        let mut nodes = parse::nodes(first);
+        let mut page = first.clone();
+        for _ in 0..DRAINED_PAGES {
+            let info = &page["pageInfo"];
+            if info["hasNextPage"].as_bool() != Some(true) {
+                break;
+            }
+            let Some(after) = info["endCursor"].as_str() else {
+                break;
+            };
+            let mut asked = variables.clone();
+            asked["after"] = json!(after);
+            let data = self.graphql(host, query, asked, priority, pinned).await?;
+            page = data.pointer(pointer).cloned().unwrap_or(Value::Null);
+            if page.is_null() {
+                return Err(IssueError::new(
+                    IssueErrorKind::NotFound,
+                    "the issue went away while it was read",
+                ));
+            }
+            nodes.extend(parse::nodes(&page));
+        }
+        Ok(nodes)
+    }
+
+    /// The batch policy reads of `priority` are gathered by.
+    fn policy(priority: Priority) -> BatchPolicy {
+        match priority {
+            Priority::Background => BatchPolicy::BACKGROUND,
+            Priority::Interactive | Priority::Broker => BatchPolicy::INTERACTIVE,
+        }
     }
 }
 
-fn unsupported() -> IssueError {
-    IssueError::new(IssueErrorKind::UnsupportedFeature, "not yet")
+/// An issue's place on GitHub: its host, its repository's owner and name,
+/// and its number.
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct Coordinates {
+    host: ForgeHost,
+    owner: String,
+    name: String,
+    number: u64,
+}
+
+impl Coordinates {
+    fn of(issue: &IssueRef) -> Result<Self, IssueError> {
+        let (host, owner, name) = repository_of(&issue.scope_ref())?;
+        let number = issue
+            .key
+            .trim()
+            .trim_start_matches('#')
+            .parse::<u64>()
+            .map_err(|_| {
+                IssueError::new(
+                    IssueErrorKind::InvalidInput,
+                    format!("{:?} is no GitHub issue number", issue.key),
+                )
+            })?;
+        Ok(Self {
+            host,
+            owner,
+            name,
+            number,
+        })
+    }
+
+    fn variables(&self) -> Value {
+        json!({ "owner": self.owner, "name": self.name, "number": self.number })
+    }
+
+    /// The issue, as the protocol names it.
+    fn issue(&self) -> IssueRef {
+        IssueRef {
+            tracker: IssueTrackerKind::GitHub,
+            host: self.host.as_str().to_owned(),
+            site: String::new(),
+            scope: format!("{}/{}", self.owner, self.name).to_ascii_lowercase(),
+            key: self.number.to_string(),
+            connection_id: None,
+        }
+    }
+
+    fn issue_path(&self) -> String {
+        format!("/repos/{}/{}/issues/{}", self.owner, self.name, self.number)
+    }
+}
+
+/// The host, owner and name of the repository `scope` names.
+fn repository_of(scope: &IssueScopeRef) -> Result<(ForgeHost, String, String), IssueError> {
+    if scope.tracker != IssueTrackerKind::GitHub {
+        return Err(IssueError::new(
+            IssueErrorKind::NotConfigured,
+            "that issue is in no GitHub tracker",
+        ));
+    }
+    let host = ForgeHost::parse(&scope.host).ok_or_else(|| {
+        IssueError::new(
+            IssueErrorKind::NotConfigured,
+            format!("{:?} is no forge host", scope.host),
+        )
+    })?;
+    let (owner, name) = scope
+        .scope
+        .trim()
+        .split_once('/')
+        .filter(|(owner, name)| {
+            search::is_repository_word(owner) && search::is_repository_word(name)
+        })
+        .ok_or_else(|| {
+            IssueError::new(
+                IssueErrorKind::InvalidInput,
+                format!("{:?} is no GitHub repository", scope.scope),
+            )
+        })?;
+    Ok((host, owner.to_owned(), name.to_owned()))
+}
+
+/// What a GitHub tracker offers, whoever asks.
+fn capabilities() -> IssueCapabilities {
+    IssueCapabilities {
+        labels: true,
+        assignees: true,
+        reactions: true,
+        comments: true,
+        templates: true,
+        rich_text_edit: true,
+        assignee_search: false,
+    }
+}
+
+/// `error` as a cached read carries it.
+fn forge_error(error: IssueError) -> ForgeError {
+    let kind = match error.kind {
+        IssueErrorKind::NotConfigured => ForgeErrorKind::NotConfigured,
+        IssueErrorKind::HostDisabled => ForgeErrorKind::HostDisabled,
+        IssueErrorKind::Unauthenticated => ForgeErrorKind::Unauthenticated,
+        IssueErrorKind::Forbidden => ForgeErrorKind::Forbidden,
+        IssueErrorKind::RateLimited {
+            retry_at,
+            secondary,
+        } => ForgeErrorKind::RateLimited {
+            retry_at,
+            secondary,
+        },
+        IssueErrorKind::NotFound => ForgeErrorKind::NotFound,
+        IssueErrorKind::UnsupportedFeature => ForgeErrorKind::UnsupportedHostFeature,
+        _ => ForgeErrorKind::UpstreamUnavailable,
+    };
+    ForgeError::new(kind, error.message)
 }
 
 #[async_trait]
@@ -41,80 +335,114 @@ impl IssueTrackerService for GitHubIssues {
     fn kind(&self) -> IssueTrackerKind {
         IssueTrackerKind::GitHub
     }
+
     async fn url_patterns(&self) -> Vec<IssueUrlPattern> {
-        Vec::new()
-    }
-    fn resolve_url(&self, _url: &str) -> Option<(IssueRef, String)> {
-        None
-    }
-    async fn scopes(&self, _: &[WorkspaceRepository], _: Priority) -> Vec<IssueScopeEntry> {
-        Vec::new()
-    }
-    async fn list(&self, _: ListQuery<'_>, _: Priority) -> IssueListing {
-        IssueListing::default()
-    }
-    async fn detail(&self, _: &IssueRef, _: bool, _: Priority) -> Result<IssueDetail, IssueError> {
-        Err(unsupported())
-    }
-    async fn statuses(&self, issues: &[IssueRef], _: Priority) -> Vec<IssueStatus> {
-        issues
-            .iter()
-            .map(|issue| IssueStatus {
-                issue: issue.clone(),
-                title: None,
-                state: None,
-                error: Some(IssueErrorKind::UnsupportedFeature),
+        self.known_hosts()
+            .into_iter()
+            .map(|host| IssueUrlPattern {
+                tracker: IssueTrackerKind::GitHub,
+                pattern: format!("https://{host}/{{scope}}/issues/{{key}}"),
+                host: host.as_str().to_owned(),
             })
             .collect()
     }
+
+    fn resolve_url(&self, url: &str) -> Option<(IssueRef, String)> {
+        scopes::resolve_url(url, &self.known_hosts())
+    }
+
+    async fn scopes(
+        &self,
+        repositories: &[WorkspaceRepository],
+        priority: Priority,
+    ) -> Vec<IssueScopeEntry> {
+        self.derive_scopes(repositories, priority).await
+    }
+
+    async fn list(&self, query: ListQuery<'_>, priority: Priority) -> IssueListing {
+        self.search(query, priority).await
+    }
+
+    async fn detail(
+        &self,
+        issue: &IssueRef,
+        include_timeline: bool,
+        priority: Priority,
+    ) -> Result<IssueDetail, IssueError> {
+        let mut detail = self.read_issue(issue, priority).await?.detail;
+        if !include_timeline {
+            detail.timeline.clear();
+        }
+        Ok(detail)
+    }
+
+    async fn statuses(&self, issues: &[IssueRef], priority: Priority) -> Vec<IssueStatus> {
+        self.read_statuses(issues, priority).await
+    }
+
     async fn comments(
         &self,
-        _: &IssueRef,
-        _: Option<&str>,
-        _: Priority,
+        issue: &IssueRef,
+        cursor: Option<&str>,
+        priority: Priority,
     ) -> Result<IssueCommentPage, IssueError> {
-        Err(unsupported())
+        self.read_comments(issue, cursor, priority).await
     }
+
     async fn candidates(
         &self,
-        _: &IssueScopeRef,
-        _: Option<&str>,
-        _: Priority,
+        scope: &IssueScopeRef,
+        query: Option<&str>,
+        priority: Priority,
     ) -> Result<IssueCandidates, IssueError> {
-        Err(unsupported())
+        self.read_candidates(scope, query, priority).await
     }
+
     async fn templates(
         &self,
-        _: &IssueScopeRef,
-        _: Priority,
+        scope: &IssueScopeRef,
+        priority: Priority,
     ) -> Result<IssueTemplates, IssueError> {
-        Err(unsupported())
+        self.read_templates(scope, priority).await
     }
-    async fn create(&self, _: &CreateIssueRequest, _: Priority) -> Result<IssueDetail, IssueError> {
-        Err(unsupported())
+
+    async fn create(
+        &self,
+        request: &CreateIssueRequest,
+        priority: Priority,
+    ) -> Result<IssueDetail, IssueError> {
+        self.create_issue(request, priority).await
     }
-    async fn update(&self, _: &UpdateIssueRequest, _: Priority) -> Result<IssueDetail, IssueError> {
-        Err(unsupported())
+
+    async fn update(
+        &self,
+        request: &UpdateIssueRequest,
+        priority: Priority,
+    ) -> Result<IssueDetail, IssueError> {
+        self.update_issue(request, priority).await
     }
+
     async fn set_state(
         &self,
-        _: &SetIssueStateRequest,
-        _: Priority,
+        request: &SetIssueStateRequest,
+        priority: Priority,
     ) -> Result<IssueDetail, IssueError> {
-        Err(unsupported())
+        self.move_issue(request, priority).await
     }
+
     async fn comment(
         &self,
-        _: &CommentOnIssueRequest,
-        _: Priority,
+        request: &CommentOnIssueRequest,
+        priority: Priority,
     ) -> Result<IssueComment, IssueError> {
-        Err(unsupported())
+        self.comment_on_issue(request, priority).await
     }
+
     async fn react(
         &self,
-        _: &IssueReactionRequest,
-        _: Priority,
+        request: &IssueReactionRequest,
+        priority: Priority,
     ) -> Result<IssueReactions, IssueError> {
-        Err(unsupported())
+        self.react_to(request, priority).await
     }
 }
