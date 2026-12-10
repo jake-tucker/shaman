@@ -15,13 +15,17 @@ use std::{
 
 use fs2::FileExt;
 
-use super::{database, disk::ApplyFs, swap::ApplyFailure};
+use super::{
+    database,
+    disk::{ApplyFs, retrying},
+    swap::ApplyFailure,
+};
 use crate::{
     protocol::update::{
         APPLY_JOURNAL_FILE, APPLY_LOCK_FILE, ApplyJournal, ApplyPhase, JournalReplacement,
         NewServer, RollbackNotice,
     },
-    updater::{UpdateStore, store::HANDOFF_FILE},
+    updater::{Platform, UpdateStore, store::HANDOFF_FILE},
 };
 
 /// What a backup of the Session database is kept beneath, in a folder per version it was taken of.
@@ -30,6 +34,8 @@ pub(crate) const BACKUP_DIR: &str = "backup";
 /// The journal of one apply, kept at `path`.
 pub(crate) struct Journal {
     path: PathBuf,
+    /// Whose ways a file is held by.
+    platform: Platform,
     pub(crate) entry: ApplyJournal,
 }
 
@@ -37,11 +43,13 @@ impl Journal {
     pub(crate) fn new(updates_dir: &Path, entry: ApplyJournal) -> Self {
         Self {
             path: updates_dir.join(APPLY_JOURNAL_FILE),
+            platform: Platform::this(),
             entry,
         }
     }
 
-    /// Moves to `phase`, writing the journal whole on `disk`. A journal that cannot be written fails: what the phase
+    /// Moves to `phase`, writing the journal whole on `disk`, tried again for a while where a scan or a reader holds
+    /// the one before it on Windows. A journal that cannot be written fails: what the phase
     /// goes on to change would otherwise be left for a later start to resolve by a journal telling of an earlier one,
     /// so its caller gives up before changing anything more where it can.
     pub(crate) fn enter(
@@ -52,7 +60,10 @@ impl Journal {
         self.entry.phase = phase;
         tracing::info!("phase: {phase:?}");
         let bytes = serde_json::to_vec_pretty(&self.entry).expect("a journal serializes");
-        disk.write_private(&self.path, &bytes).map_err(|error| {
+        retrying(disk, self.platform, || {
+            disk.write_private(&self.path, &bytes)
+        })
+        .map_err(|error| {
             tracing::error!("could not write the apply journal: {error:#}");
             ApplyFailure::from(format!("could not write the update's journal: {error}"))
         })
@@ -234,7 +245,9 @@ pub(crate) fn recover(
     // later start, which opens no storage meanwhile, so the journal never outlives a database it no longer describes.
     if rolling_back
         && let Some(notice) = &entry.rollback_notice
-        && let Err(error) = record_rollback(&UpdateStore::at(data_dir), entry, notice)
+        && let Err(error) = retrying(disk, Platform::this(), || {
+            record_rollback(&UpdateStore::at(data_dir), entry, notice)
+        })
     {
         let kept = format!("could not record the rollback: {error}");
         tracing::error!("what an unfinished update left is kept for a later start: {kept}");
@@ -509,6 +522,77 @@ mod tests {
 
     fn read(path: &Path) -> String {
         std::fs::read_to_string(path).unwrap()
+    }
+
+    /// The journal `left` holds, as a helper on Windows goes on writing it.
+    fn on_windows(left: &Left) -> Journal {
+        journal(left, ApplyPhase::Preparing, None);
+        let path = left.updates.join(APPLY_JOURNAL_FILE);
+        let mut journal = Journal::new(
+            &left.updates,
+            serde_json::from_slice(&std::fs::read(path).unwrap()).unwrap(),
+        );
+        journal.platform = Platform::Windows;
+        journal
+    }
+
+    fn phase(left: &Left) -> ApplyPhase {
+        let written = std::fs::read(left.updates.join(APPLY_JOURNAL_FILE)).unwrap();
+        serde_json::from_slice::<ApplyJournal>(&written)
+            .unwrap()
+            .phase
+    }
+
+    #[test]
+    fn a_journal_held_for_a_moment_is_written_once_it_is_let_go_and_one_held_for_good_fails() {
+        let held = || std::io::Error::from_raw_os_error(32);
+        let left = left();
+        let mut journal = on_windows(&left);
+        let disk = FaultyFs::new().failing(Fault::on(Op::WriteFile, held).times(3));
+        journal.enter(&disk, ApplyPhase::Stopping).unwrap();
+        assert_eq!(disk.pauses.lock().unwrap().len(), 3);
+        assert_eq!(phase(&left), ApplyPhase::Stopping);
+
+        let disk = FaultyFs::new().failing(Fault::on(Op::WriteFile, held).always());
+        journal.enter(&disk, ApplyPhase::Replacing).unwrap_err();
+        let waited: Duration = disk.pauses.lock().unwrap().iter().sum();
+        assert!(waited < Duration::from_secs(6), "{waited:?}");
+
+        // A disk that is full is not one that holds it.
+        let full = || std::io::Error::from(std::io::ErrorKind::StorageFull);
+        let disk = FaultyFs::new().failing(Fault::on(Op::WriteFile, full));
+        journal.enter(&disk, ApplyPhase::Replacing).unwrap_err();
+        assert!(disk.pauses.lock().unwrap().is_empty());
+        assert_eq!(phase(&left), ApplyPhase::Stopping);
+    }
+
+    /// As a scan of the file just written holds it: open, and letting nobody replace it meanwhile.
+    #[cfg(windows)]
+    #[test]
+    fn a_journal_another_process_holds_open_is_replaced_once_it_is_closed() {
+        use std::os::windows::fs::OpenOptionsExt as _;
+
+        let left = left();
+        let mut journal = on_windows(&left);
+        let scan = std::fs::OpenOptions::new()
+            .read(true)
+            .share_mode(0)
+            .open(left.updates.join(APPLY_JOURNAL_FILE))
+            .unwrap();
+        let closing = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let closes = closing.clone();
+        let scanning = std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(120));
+            closes.store(true, std::sync::atomic::Ordering::SeqCst);
+            drop(scan);
+        });
+        journal.enter(&OsFs, ApplyPhase::Stopping).unwrap();
+        assert!(
+            closing.load(std::sync::atomic::Ordering::SeqCst),
+            "not while it was held"
+        );
+        scanning.join().unwrap();
+        assert_eq!(phase(&left), ApplyPhase::Stopping);
     }
 
     #[test]

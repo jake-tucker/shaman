@@ -173,7 +173,7 @@ impl UpdateStore {
     pub(crate) fn save(&self, state: &StoredState) -> std::io::Result<()> {
         let bytes = serde_json::to_vec_pretty(state).expect("the updater's state serializes");
         replace_private_file(&self.directory.join(STATE_FILE), &bytes)
-            .map_err(std::io::Error::other)
+            .map_err(|error| super::apply::as_the_os_said(&error))
     }
 
     /// `staged/<version>/`, emptied of all but the release's notes where `fresh`.
