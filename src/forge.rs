@@ -24,22 +24,26 @@ use tokio::sync::{OnceCell, Semaphore};
 use zeroize::Zeroizing;
 
 pub mod batch;
+pub mod branch_status;
 pub mod cache;
 mod credentials;
 pub(crate) mod gh;
 mod held;
 pub mod host;
 pub(crate) mod media;
+pub mod pull_requests;
 pub mod rate_limit;
 mod tokens;
 pub mod transport;
 
 pub use batch::{BatchNode, BatchPolicy};
+pub use branch_status::{BranchStatusTimings, BranchStatuses};
 pub use cache::{Cached, ReadCache};
 pub use credentials::{ForgeCredential, TokenScope, fingerprint};
 pub use gh::GH_PROCESS_CONCURRENCY;
 pub use host::{ForgeHost, remote_forge_host};
 pub use media::{MEDIA_BYTES, MediaAnswer, MediaFailure};
+pub use pull_requests::{PullRequestDetail, PullRequestReference, parse_pull_request_reference};
 pub use rate_limit::{Priority, RESERVE_RATIO};
 pub use transport::{API_SLOTS, ApiAnswer, ApiRequest, FRESHNESS_CEILING};
 
@@ -212,6 +216,8 @@ impl ForgeAccess {
 
 /// How many tokens' viewers are remembered.
 const VIEWERS_KEPT: usize = 128;
+/// How many pull requests' reads are kept.
+const PULL_REQUESTS_KEPT: usize = 1024;
 
 /// A Server's Forges.
 #[derive(Clone)]
@@ -235,6 +241,8 @@ struct Inner {
     /// quota, until the host answers or refuses it.
     viewers: ReadCache<TokenScope, Option<String>>,
     media: media::SignedUrls,
+    /// The pull requests read lately, by which each is.
+    pull_requests: ReadCache<crate::protocol::PullRequestRef, PullRequestDetail>,
 }
 
 impl Forge {
@@ -288,6 +296,11 @@ impl Forge {
                 // paused or its quota kept back, until a read of it is
                 // answered or refused outright.
                 viewers: ReadCache::new(clock.clone(), VIEWERS_KEPT, Duration::MAX),
+                pull_requests: ReadCache::new(
+                    clock.clone(),
+                    PULL_REQUESTS_KEPT,
+                    cache::ttl::LAST_GOOD,
+                ),
             }),
         }
     }

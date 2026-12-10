@@ -299,6 +299,10 @@ struct SessionStoreState {
     /// is for, whose Agent the orchestrator then delivers it to (see
     /// [`SessionStore::announce_held_reports_to`]).
     report_notices: Option<mpsc::UnboundedSender<SessionId>>,
+    /// Where the store tells of every Worktree whose reading moved, once a
+    /// listener asked to hear of it: what keeps a branch's pull request read
+    /// again as its ref moves (see [`SessionStore::hear_checkout_moves`]).
+    checkout_moves: Option<mpsc::UnboundedSender<crate::protocol::CheckoutSummary>>,
     /// Where the store finds the prices a Lapse Penalty is forecast at, once
     /// Provider orchestration has said it answers them (see
     /// [`SessionStore::forecast_lapse_penalties_through`]).
@@ -681,6 +685,7 @@ impl SessionStore {
             registry_changes: Default::default(),
             worked_order: Vec::new(),
             report_notices: None,
+            checkout_moves: None,
             lapse_rate_source: None,
             cache_declarations,
             effective_selection_names: None,
@@ -1323,6 +1328,15 @@ impl SessionStoreState {
         };
         if moved {
             self.registry_changed();
+        }
+        if let SessionCatalogChange::CheckoutStateChanged {
+            checkout_state: Some(reading),
+            ..
+        } = &change
+            && let Some(moves) = &self.checkout_moves
+            && moves.send(reading.clone()).is_err()
+        {
+            self.checkout_moves = None;
         }
         self.catalog.publish(change);
     }

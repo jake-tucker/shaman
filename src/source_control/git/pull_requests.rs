@@ -103,9 +103,9 @@ fn parse_status(bytes: &[u8], status: &mut LocalWorkingTreeStatus) {
 }
 
 /// The Repository's default branch, from its remote-tracking and local refs
-/// as `for-each-ref` lists them, each a name and the ref it points to: the
-/// one `upstream`'s `HEAD` names, else `origin`'s, else `main` or `master` of
-/// either, else a local `main` or `master`.
+/// as `for-each-ref` lists them, each a name and the ref it points to:
+/// `upstream`'s — the branch its `HEAD` names, else its `main` or `master` —
+/// else `origin`'s alike, else a local `main` or `master`.
 fn default_branch(listed: &str) -> Option<String> {
     let refs = listed
         .lines()
@@ -122,8 +122,6 @@ fn default_branch(listed: &str) -> Option<String> {
         {
             return Some(short.to_owned());
         }
-    }
-    for remote in ["upstream", "origin"] {
         for branch in ["main", "master"] {
             if has(&format!("refs/remotes/{remote}/{branch}")) {
                 return Some(format!("{remote}/{branch}"));
@@ -412,7 +410,7 @@ impl GitSourceControl {
         let branch = pull_request_branch(
             plan.number,
             &plan.head_branch,
-            matches!(plan.push, PullRequestPush::Remote { .. }),
+            plan.same_repository,
             &existing,
             |_| owned,
         );
@@ -714,6 +712,14 @@ mod tests {
             ]))
             .as_deref(),
             Some("origin/master")
+        );
+        assert_eq!(
+            default_branch(&listed(&[
+                "refs/remotes/origin/HEAD\u{1f}refs/remotes/origin/main",
+                "refs/remotes/upstream/main\u{1f}",
+            ]))
+            .as_deref(),
+            Some("upstream/main")
         );
         assert_eq!(
             default_branch(&listed(&["refs/heads/main\u{1f}"])).as_deref(),

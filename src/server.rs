@@ -82,6 +82,7 @@ mod issues;
 mod older_peers;
 pub(crate) mod operations;
 mod providers;
+mod pull_requests;
 mod reads_apart;
 mod reclaim;
 mod registry_standing;
@@ -482,6 +483,10 @@ pub struct ServerTimings {
     /// a test stands a fake GitHub and a fake `gh` in at millisecond scale
     /// (ADR-0109).
     pub forge: crate::forge::ForgeAccess,
+    /// How long which pull request a branch has is believed before it is
+    /// read of its Forge again, and how long a Worktree counts as one someone
+    /// is looking at.
+    pub branch_statuses: crate::forge::BranchStatusTimings,
     /// Where updates come from, if anywhere, what is installed, and how often
     /// the updater checks; injectable so a test stands a release server in
     /// for GitHub's, poses its install, and checks at millisecond scale.
@@ -573,6 +578,7 @@ impl Default for ServerTimings {
             clock: ServerClock::default(),
             acp_registry: crate::provider::AcpRegistryAccess::default(),
             forge: crate::forge::ForgeAccess::default(),
+            branch_statuses: crate::forge::BranchStatusTimings::default(),
             updates: crate::updater::UpdaterAccess::default(),
             build_identity: None,
             wsl_transport: None,
@@ -1894,6 +1900,8 @@ struct AppState {
     issues: crate::issues::IssueTrackers,
     /// The Saved Views its user keeps on it.
     saved_views: crate::storage::SavedViews,
+    /// The pull requests it reads and checks out, and which each branch has.
+    pull_requests: pull_requests::PullRequests,
 }
 
 /// What every way of spawning a Server answers: a launch that, once polled,
@@ -2713,6 +2721,13 @@ async fn start(
         wsl_env_binary,
     );
     wsl_service.spawn_background(wsl_shutdown, updates.committed_self_update_on_start());
+    let pull_requests = pull_requests::PullRequests::new(
+        forge.clone(),
+        source_control.clone(),
+        sessions.clone(),
+        crate::forge::BranchStatuses::new(timings.clock.clone(), timings.branch_statuses),
+    );
+    pull_requests.follow_checkout_moves();
     let state = AppState {
         channel: Arc::<str>::from(config.channel()),
         preparations,
@@ -2755,6 +2770,7 @@ async fn start(
         forge,
         issues,
         saved_views,
+        pull_requests,
     };
     let outlines_served = state.outlines_served.clone();
     tokio::spawn(brokered::forget_gone_peers(
@@ -4285,6 +4301,7 @@ fn served_routes(state: Option<&AppState>) -> Routes<AppState> {
                     crate::protocol::BROKERED_EVENTS_PATH,
                     brokered::brokered_subagent_events,
                 )
+                .merge(pull_requests::session_routes())
                 .get("/v1/sessions/{session_id}/events", session_events)
                 .get(
                     "/v1/sessions/{session_id}/subagent-tree",
@@ -4301,6 +4318,7 @@ fn served_routes(state: Option<&AppState>) -> Routes<AppState> {
         .merge(wsl::routes())
         .merge(forge::routes())
         .merge(issues::routes())
+        .merge(pull_requests::routes())
 }
 
 async fn health(State(state): State<AppState>, headers: HeaderMap) -> impl IntoResponse {
@@ -4537,14 +4555,20 @@ async fn create_session(State(state): State<AppState>, request: Request) -> Resp
     if let Some(refused) = users_act_refused(&state, request.headers()) {
         return refused;
     }
-    let request =
+    let mut request =
         match decode_posture_command::<CreateSessionRequest>(&state, request, "Session creation")
             .await
         {
             Ok(request) => request,
             Err(response) => return response,
         };
-    match state.operations.begin_session(request).await {
+    // A Session begun on a pull request checked out tells its Agent of it at
+    // the head of its first Turn, unseen in its Transcript.
+    let first_turn = state
+        .pull_requests
+        .first_turn_report(&mut request.linked_pull_requests)
+        .await;
+    match state.operations.begin_session(request, first_turn).await {
         Ok(StoreOutcome::Created(snapshot)) => {
             (StatusCode::CREATED, Json(snapshot)).into_response()
         }

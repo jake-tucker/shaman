@@ -52,6 +52,9 @@ mod issues_integration;
 #[path = "login_start.rs"]
 mod login_start;
 
+#[path = "pull_request_checkout.rs"]
+mod pull_request_checkout;
+
 #[path = "server_integration.rs"]
 mod server_integration;
 

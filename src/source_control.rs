@@ -755,26 +755,6 @@ impl SourceControlService {
             .checkout_pull_request(repository, directory, plan)
             .await
     }
-    /// The diff of `directory`'s Worktree against `base`; see
-    /// [`SourceControl::diff_against`].
-    pub(crate) async fn diff_against(
-        &self,
-        directory: &Path,
-        base: &str,
-        max_bytes: usize,
-    ) -> Result<String, String> {
-        self.adapter.diff_against(directory, base, max_bytes).await
-    }
-    /// The commits of `directory`'s branch past `base`; see
-    /// [`SourceControl::log_since`].
-    pub(crate) async fn log_since(
-        &self,
-        directory: &Path,
-        base: &str,
-        max: usize,
-    ) -> Result<Vec<CommitSummary>, String> {
-        self.adapter.log_since(directory, base, max).await
-    }
     pub(crate) fn try_mutation_guard(
         &self,
         id: &RepositoryId,

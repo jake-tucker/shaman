@@ -42,6 +42,15 @@ use shaman_protocol::{
     UsageMetricsQuery, UsageMetricsReport, ViewSessionRequest, WORKSPACE_LISTING_EVENT,
     WorkspaceListing,
 };
+use shaman_protocol::{
+    BranchPullRequestStatus, BranchPullRequestStatusRequest, CheckoutPullRequestRequest,
+    GIT_BRANCH_PR_STATUS_PATH, GIT_CHECKOUT_PR_PATH, GIT_RESOLVE_PR_PATH,
+    GIT_WORKING_TREE_STATUS_PATH, LinkPullRequestRequest, PULL_REQUEST_LINKED_SESSIONS_PATH,
+    PULL_REQUEST_STATUSES_PATH, PullRequestCheckout, PullRequestLinkedSessionsAnswer,
+    PullRequestLinkedSessionsRequest, PullRequestStatuses, PullRequestStatusesRequest,
+    ResolvePullRequestRequest, ResolvedPullRequest, SessionPullRequestLinks,
+    UnlinkPullRequestRequest, WorkingTreeStatus, WorkingTreeStatusRequest,
+};
 
 use crate::{HeaderEncoding, HeaderSent, WireSchema};
 
@@ -167,6 +176,27 @@ fn workspaces(wire: &mut WireSchema) {
     wire.api(&format!("GET {FORGE_MEDIA_PATH}"))
         .query::<ForgeMediaQuery>()
         .bytes_answer(&FORGE_MEDIA_CONTENT_TYPES);
+    // A Worktree's status and its branch's pull request, a pull request
+    // resolved and checked out, and many pull requests' statuses and the
+    // Sessions linking each (ADR-0109).
+    wire.api(&format!("POST {GIT_WORKING_TREE_STATUS_PATH}"))
+        .body::<WorkingTreeStatusRequest>()
+        .answer::<WorkingTreeStatus>();
+    wire.api(&format!("POST {GIT_BRANCH_PR_STATUS_PATH}"))
+        .body::<BranchPullRequestStatusRequest>()
+        .answer::<BranchPullRequestStatus>();
+    wire.api(&format!("POST {GIT_RESOLVE_PR_PATH}"))
+        .body::<ResolvePullRequestRequest>()
+        .answer::<ResolvedPullRequest>();
+    wire.api(&format!("POST {GIT_CHECKOUT_PR_PATH}"))
+        .body::<CheckoutPullRequestRequest>()
+        .answer::<PullRequestCheckout>();
+    wire.api(&format!("POST {PULL_REQUEST_LINKED_SESSIONS_PATH}"))
+        .body::<PullRequestLinkedSessionsRequest>()
+        .answer::<PullRequestLinkedSessionsAnswer>();
+    wire.api(&format!("POST {PULL_REQUEST_STATUSES_PATH}"))
+        .body::<PullRequestStatusesRequest>()
+        .answer::<PullRequestStatuses>();
     // What a Remote of the Serving Server is asked, carried on to it: the
     // same routes again.
     wire.api("ANY /v1/remotes/{name}/{*path}");
@@ -297,6 +327,12 @@ fn session(wire: &mut WireSchema) {
     wire.api(&at("POST /move"))
         .body::<MoveSessionRequest>()
         .answer::<MoveOutcome>();
+    wire.api(&at("POST /pull-requests"))
+        .body::<LinkPullRequestRequest>()
+        .answer::<SessionPullRequestLinks>();
+    wire.api(&at("DELETE /pull-requests"))
+        .body::<UnlinkPullRequestRequest>()
+        .answer::<SessionPullRequestLinks>();
     wire.api(&at("GET /title/proposal"))
         .answer::<SessionTitleProposalOffer>();
     wire.api(&at("POST /title/proposal"))

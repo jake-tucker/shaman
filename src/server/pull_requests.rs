@@ -1,0 +1,1125 @@
+//! The routes a Server answers of pull requests (ADR-0109): a Worktree's
+//! status and the pull request its branch has, a pull request resolved from
+//! what a person wrote and checked out to work on, the Pull Request Links a
+//! Session carries, and many pull requests' statuses read together. All of
+//! them are its Session API, which a Peer may ask over a Pairing as its own
+//! Client does.
+//!
+//! Which pull request a branch has is kept in memory alone, read of the
+//! Forge as it falls due — on the background tier where no one waits on it —
+//! and again whenever the branch of a Worktree someone looked at lately
+//! moves. A Session links a pull request only for something done: a person
+//! or its Agent linking it, or the Session being begun on it checked out;
+//! never for a branch merely seen.
+
+use std::{
+    collections::HashSet,
+    path::{Path, PathBuf},
+    sync::{Arc, Mutex},
+};
+
+use axum::{
+    Json,
+    extract::{Path as AxumPath, Request, State},
+    http::StatusCode,
+    response::{IntoResponse, Response},
+};
+
+use super::{
+    AppState, decode_session_command, forge::forge_error_response, session_error_response,
+};
+use crate::{
+    forge::{
+        BatchPolicy, BranchStatuses, Forge, ForgeError, ForgeHost, Priority, PullRequestDetail,
+        parse_pull_request_reference,
+    },
+    protocol::{
+        BranchPullRequest, BranchPullRequestStatus, BranchPullRequestStatusRequest,
+        CheckoutAssociation, CheckoutPullRequestRequest, CheckoutRevision, ExecutionDirectory,
+        ForgeErrorKind, ForgeKind, GIT_BRANCH_PR_STATUS_PATH, GIT_CHECKOUT_PR_PATH,
+        GIT_RESOLVE_PR_PATH, GIT_WORKING_TREE_STATUS_PATH, LinkPullRequestRequest,
+        PULL_REQUEST_LINKED_SESSIONS_PATH, PULL_REQUEST_STATUSES_PATH, PullRequestCheckout,
+        PullRequestCheckoutMode, PullRequestLinkSource, PullRequestLinkedSessions,
+        PullRequestLinkedSessionsAnswer, PullRequestLinkedSessionsRequest, PullRequestRef,
+        PullRequestState, PullRequestStatus, PullRequestStatuses, PullRequestStatusesRequest,
+        Repository, RepositoryId, ResolvePullRequestRequest, ResolvedPullRequest, SessionErrorCode,
+        SessionId, SessionPullRequestLink, SessionPullRequestLinks, UnlinkPullRequestRequest,
+        WorkingTreeStatus, WorkingTreeStatusRequest,
+    },
+    sessions::{PullRequestLinkError, SessionStore},
+    source_control::{
+        LocalWorkingTreeStatus, PullRequestCheckoutPlace, PullRequestCheckoutPlan,
+        PullRequestCheckoutRefusal, PullRequestPush, SourceControlService, naming,
+        sibling_repository_url,
+    },
+};
+
+pub(super) fn routes() -> crate::route_table::Routes<AppState> {
+    crate::route_table::Routes::new()
+        .post(GIT_WORKING_TREE_STATUS_PATH, working_tree_status)
+        .post(GIT_BRANCH_PR_STATUS_PATH, branch_pull_request_status)
+        .post(GIT_RESOLVE_PR_PATH, resolve_pull_request)
+        .post(GIT_CHECKOUT_PR_PATH, checkout_pull_request)
+        .post(PULL_REQUEST_LINKED_SESSIONS_PATH, linked_sessions)
+        .post(PULL_REQUEST_STATUSES_PATH, pull_request_statuses)
+}
+
+/// The routes of one Session's Pull Request Links, which join the Session
+/// routes that hydrate the Session they name first.
+pub(super) fn session_routes() -> crate::route_table::Routes<AppState> {
+    crate::route_table::Routes::new()
+        .post("/v1/sessions/{session_id}/pull-requests", link_pull_request)
+        .delete(
+            "/v1/sessions/{session_id}/pull-requests",
+            unlink_pull_request,
+        )
+}
+
+/// A remote of a Repository naming a repository on a Forge Host.
+#[derive(Clone, Debug)]
+struct ForgeRemote {
+    name: String,
+    url: String,
+    host: ForgeHost,
+    repository: String,
+}
+
+impl ForgeRemote {
+    fn names(&self, host: &ForgeHost, repository: &str) -> bool {
+        self.host == *host && self.repository.eq_ignore_ascii_case(repository)
+    }
+
+    fn owner(&self) -> &str {
+        self.repository
+            .split_once('/')
+            .map_or(self.repository.as_str(), |(owner, _)| owner)
+    }
+}
+
+/// Why something asked of pull requests was not done.
+#[derive(Debug)]
+enum Failure {
+    /// What was asked cannot be read as asked.
+    Invalid(String),
+    /// The directory is in no Repository this can be done in.
+    Workspace(String),
+    /// The pull request was not checked out, as this says.
+    Refused(String),
+    /// A Session works in the Worktree to be switched.
+    Working,
+    Forge(ForgeError),
+}
+
+impl Failure {
+    fn response(self, state: &AppState) -> Response {
+        match self {
+            Self::Invalid(why) => session_error_response(
+                StatusCode::BAD_REQUEST,
+                SessionErrorCode::InvalidCommand,
+                why,
+            ),
+            Self::Workspace(why) => session_error_response(
+                StatusCode::UNPROCESSABLE_ENTITY,
+                SessionErrorCode::InvalidWorkspace,
+                why,
+            ),
+            Self::Refused(why) => session_error_response(
+                StatusCode::CONFLICT,
+                SessionErrorCode::PullRequestCheckoutRefused,
+                why,
+            ),
+            Self::Working => session_error_response(
+                StatusCode::CONFLICT,
+                SessionErrorCode::WorkingSession,
+                "a session is working in this Worktree; check the pull request out in a Worktree \
+                 of its own, or wait for it to finish",
+            ),
+            Self::Forge(error) => forge_error_response(state, &error),
+        }
+    }
+}
+
+impl From<PullRequestCheckoutRefusal> for Failure {
+    fn from(refusal: PullRequestCheckoutRefusal) -> Self {
+        match refusal {
+            PullRequestCheckoutRefusal::Failed(why) => Self::Workspace(why),
+            refusal => Self::Refused(refusal.to_string()),
+        }
+    }
+}
+
+/// `status`, the local status of a Worktree of `repository_id`, beside what
+/// was last read of its branch's pull request: its commits counted against
+/// the default branch as none where that pull request was merged into the
+/// default branch from the very commit it stands at.
+fn working_tree_status_of(
+    repository_id: RepositoryId,
+    status: LocalWorkingTreeStatus,
+    pull_request: Option<BranchPullRequestStatus>,
+) -> WorkingTreeStatus {
+    let default_short = status
+        .default_base_branch
+        .as_deref()
+        .map(|default| default.split_once('/').map_or(default, |(_, short)| short));
+    let shipped_by_merged_pr = pull_request
+        .as_ref()
+        .and_then(|status| status.pull_request.as_ref())
+        .is_some_and(|merged| {
+            merged.snapshot.state == PullRequestState::Merged
+                && Some(merged.snapshot.base_branch.as_str()) == default_short
+                && status.head_sha.as_deref() == Some(merged.head_sha.as_str())
+        });
+    WorkingTreeStatus {
+        repository_id,
+        branch: status.branch,
+        head_sha: status.head_sha,
+        staged: status.staged,
+        unstaged: status.unstaged,
+        untracked: status.untracked,
+        is_default_branch: status.is_default_branch,
+        has_upstream: status.upstream_ref.is_some(),
+        upstream_ref: status.upstream_ref,
+        ahead_count: status.ahead_count,
+        behind_count: status.behind_count,
+        ahead_of_default_count: if shipped_by_merged_pr {
+            0
+        } else {
+            status.ahead_of_default_count
+        },
+        default_base_branch: status.default_base_branch,
+        shipped_by_merged_pr,
+        pull_request,
+    }
+}
+
+/// What a read of a pull request says of it, as a branch's status carries
+/// it.
+fn branch_pull_request(detail: &PullRequestDetail) -> BranchPullRequest {
+    BranchPullRequest {
+        pull_request: detail.pull_request.clone(),
+        url: detail.url.clone(),
+        head_sha: detail.head_sha.clone(),
+        snapshot: detail.snapshot.clone(),
+    }
+}
+
+/// `url`, a remote's URL with any credential put out of sight, with no user
+/// information at all: what a URL-valued push remote is configured as.
+fn without_user(url: &str) -> String {
+    match url.split_once("://") {
+        Some((scheme, rest)) => match rest.split_once('@') {
+            Some((user, rest)) if !user.contains('/') => format!("{scheme}://{rest}"),
+            _ => url.to_owned(),
+        },
+        None => url.to_owned(),
+    }
+}
+
+/// `mutex`, locked, whatever a panic elsewhere left it holding.
+fn held<T>(mutex: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
+    mutex
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+}
+
+/// The pull requests a Server reads and checks out, and which each branch
+/// has.
+#[derive(Clone)]
+pub(super) struct PullRequests {
+    forge: Forge,
+    source_control: SourceControlService,
+    sessions: SessionStore,
+    branches: BranchStatuses,
+    /// The branches being read again behind a reader, so none is read twice
+    /// at once.
+    refreshing: Arc<Mutex<HashSet<(RepositoryId, String)>>>,
+}
+
+impl PullRequests {
+    pub(super) fn new(
+        forge: Forge,
+        source_control: SourceControlService,
+        sessions: SessionStore,
+        branches: BranchStatuses,
+    ) -> Self {
+        Self {
+            forge,
+            source_control,
+            sessions,
+            branches,
+            refreshing: Arc::default(),
+        }
+    }
+
+    /// Reads a branch's pull request again whenever the branch of a Worktree
+    /// someone looked at lately moves — a commit, a push, a switch, a Turn
+    /// that ended having moved it — for as long as the Server runs.
+    pub(super) fn follow_checkout_moves(&self) {
+        let mut moves = self.sessions.hear_checkout_moves();
+        let this = self.clone();
+        tokio::spawn(async move {
+            while let Some(reading) = moves.recv().await {
+                let Some(CheckoutRevision::Branch { name, .. }) = &reading.revision else {
+                    continue;
+                };
+                if this.branches.recently_observed(&reading.association.id) {
+                    this.refresh_behind(
+                        reading.association.root.clone(),
+                        reading.association.repository.clone(),
+                        name.clone(),
+                    );
+                }
+            }
+        });
+    }
+
+    /// The Repository `directory` is in, and the Worktree.
+    async fn locate(
+        &self,
+        directory: &Path,
+    ) -> Result<(Repository, Option<CheckoutAssociation>), Failure> {
+        let reading = self.source_control.resolve(directory, None).await;
+        let repository = reading.workspace.repository.ok_or_else(|| {
+            Failure::Workspace(format!("{} is in no Git repository", directory.display()))
+        })?;
+        Ok((*repository, reading.checkout))
+    }
+
+    /// Every remote of the Repository `directory` is in that names a
+    /// repository on a Forge Host: `upstream` first, then `origin`, then the
+    /// rest by name.
+    async fn forge_remotes(&self, directory: &Path) -> Result<Vec<ForgeRemote>, Failure> {
+        let mut remotes = self
+            .source_control
+            .remotes(directory)
+            .await
+            .map_err(Failure::Workspace)?
+            .into_iter()
+            .filter_map(|remote| {
+                let (host, repository) = self.forge.remote_target(&remote.url)?;
+                Some(ForgeRemote {
+                    name: remote.name,
+                    url: remote.url,
+                    host,
+                    repository,
+                })
+            })
+            .collect::<Vec<_>>();
+        remotes.sort_by_key(|remote| {
+            let rank = match remote.name.as_str() {
+                "upstream" => 0,
+                "origin" => 1,
+                _ => 2,
+            };
+            (rank, remote.name.clone())
+        });
+        Ok(remotes)
+    }
+
+    /// The pull request `reference` names, read against the Repository
+    /// `directory` is in: a number alone is looked for in `upstream`'s
+    /// repository first, then `origin`'s. Answers what was read of it, the
+    /// remote naming its base repository where one does, and the
+    /// Repository's remotes.
+    async fn resolve(
+        &self,
+        directory: &Path,
+        reference: &str,
+    ) -> Result<(PullRequestDetail, Option<ForgeRemote>, Vec<ForgeRemote>), Failure> {
+        let parsed = parse_pull_request_reference(reference).ok_or_else(|| {
+            Failure::Invalid(format!(
+                "{reference:?} names no pull request: write its URL, #123, 123 or \
+                 owner/repo#123"
+            ))
+        })?;
+        let remotes = self.forge_remotes(directory).await?;
+        let candidates = match (&parsed.host, &parsed.repository) {
+            (Some(host), Some(repository)) => ForgeHost::parse(host)
+                .map(|host| vec![(host, repository.clone())])
+                .unwrap_or_default(),
+            (None, Some(repository)) => {
+                let host = remotes
+                    .iter()
+                    .find(|remote| remote.repository.eq_ignore_ascii_case(repository))
+                    .or(remotes.first())
+                    .map_or_else(ForgeHost::github, |remote| remote.host.clone());
+                vec![(host, repository.clone())]
+            }
+            _ => {
+                let named = remotes
+                    .iter()
+                    .filter(|remote| remote.name == "upstream" || remote.name == "origin")
+                    .collect::<Vec<_>>();
+                let chosen = if named.is_empty() {
+                    remotes.iter().collect()
+                } else {
+                    named
+                };
+                let mut candidates: Vec<(ForgeHost, String)> = Vec::new();
+                for remote in chosen {
+                    if !candidates
+                        .iter()
+                        .any(|(host, repository)| remote.names(host, repository))
+                    {
+                        candidates.push((remote.host.clone(), remote.repository.clone()));
+                    }
+                }
+                candidates
+            }
+        };
+        if candidates.is_empty() {
+            return Err(Failure::Workspace(
+                "no remote of the Repository names a GitHub repository".to_owned(),
+            ));
+        }
+        let mut not_found = None;
+        for (host, repository) in candidates {
+            let pull_request = PullRequestRef {
+                forge: ForgeKind::GitHub,
+                host: host.as_str().to_owned(),
+                repository: repository.clone(),
+                number: parsed.number,
+            };
+            match self
+                .forge
+                .pull_request(
+                    &pull_request,
+                    Priority::Interactive,
+                    BatchPolicy::INTERACTIVE,
+                )
+                .await
+            {
+                Ok(read) => {
+                    let detail = read.into_value();
+                    self.sessions.record_pull_request_snapshot(
+                        &detail.pull_request,
+                        Some(&detail.url),
+                        &detail.snapshot,
+                    );
+                    let base = remotes
+                        .iter()
+                        .find(|remote| remote.names(&host, &repository))
+                        .cloned();
+                    return Ok((detail, base, remotes));
+                }
+                Err(error) if error.kind == ForgeErrorKind::NotFound => not_found = Some(error),
+                Err(error) => return Err(Failure::Forge(error)),
+            }
+        }
+        Err(Failure::Forge(not_found.unwrap_or_else(|| {
+            ForgeError::new(ForgeErrorKind::NotFound, "no such pull request")
+        })))
+    }
+
+    fn resolved(detail: &PullRequestDetail, base: Option<&ForgeRemote>) -> ResolvedPullRequest {
+        ResolvedPullRequest {
+            pull_request: detail.pull_request.clone(),
+            url: detail.url.clone(),
+            snapshot: detail.snapshot.clone(),
+            head_sha: detail.head_sha.clone(),
+            head_repository: detail.head_repository.clone(),
+            is_cross_repository: detail.is_cross_repository,
+            maintainer_can_modify: detail.maintainer_can_modify,
+            base_remote: base.map(|remote| remote.name.clone()),
+            body: detail.body.clone(),
+        }
+    }
+
+    async fn checkout(
+        &self,
+        request: CheckoutPullRequestRequest,
+    ) -> Result<PullRequestCheckout, Failure> {
+        let (repository, checkout) = self.locate(&request.directory).await?;
+        let (detail, base, remotes) = self.resolve(&request.directory, &request.reference).await?;
+        let base = base.ok_or_else(|| {
+            Failure::Refused(format!(
+                "no remote of the Repository names {}; add one to check the pull request out",
+                detail.pull_request.repository
+            ))
+        })?;
+        let push = if !detail.is_cross_repository {
+            PullRequestPush::Remote {
+                remote: base.name.clone(),
+            }
+        } else if let (true, Some(head)) = (
+            detail.maintainer_can_modify,
+            detail.head_repository.as_ref(),
+        ) {
+            match remotes.iter().find(|remote| remote.names(&base.host, head)) {
+                Some(named) => PullRequestPush::Remote {
+                    remote: named.name.clone(),
+                },
+                None => sibling_repository_url(&without_user(&base.url), &base.repository, head)
+                    .map_or(PullRequestPush::ReadOnly, |url| PullRequestPush::Url {
+                        url,
+                    }),
+            }
+        } else {
+            PullRequestPush::ReadOnly
+        };
+        let place = match request.mode {
+            PullRequestCheckoutMode::Local => {
+                let checkout = checkout.ok_or_else(|| {
+                    Failure::Workspace("the directory is in no Worktree".to_owned())
+                })?;
+                if self.sessions.checkout_activity(&checkout).working != 0 {
+                    return Err(Failure::Working);
+                }
+                PullRequestCheckoutPlace::Local {
+                    root: checkout.root,
+                }
+            }
+            PullRequestCheckoutMode::Worktree => PullRequestCheckoutPlace::Worktree {
+                fragment: format!(
+                    "pr-{}-{}",
+                    detail.pull_request.number,
+                    naming::name_fragment(&detail.snapshot.title)
+                ),
+            },
+        };
+        let pushable = !matches!(push, PullRequestPush::ReadOnly);
+        let plan = PullRequestCheckoutPlan {
+            number: detail.pull_request.number,
+            base_remote: base.name.clone(),
+            base_branch: detail.snapshot.base_branch.clone(),
+            head_branch: detail.snapshot.head_branch.clone(),
+            head_sha: detail.head_sha.clone(),
+            same_repository: !detail.is_cross_repository,
+            push,
+            place,
+        };
+        let checked = self
+            .source_control
+            .checkout_pull_request(&repository, &request.directory, &plan)
+            .await?;
+        // The branch it is on has this pull request, as just read.
+        let (status, changed) = self.branches.record_read(
+            &repository.id,
+            &checked.branch,
+            Some(branch_pull_request(&detail)),
+        );
+        if changed {
+            self.sessions.publish_branch_pull_request(status);
+        }
+        let now = crate::protocol::SessionTimestamp::now();
+        Ok(PullRequestCheckout {
+            pull_request: Self::resolved(&detail, Some(&base)),
+            execution_directory: ExecutionDirectory { path: checked.root },
+            branch: checked.branch,
+            is_on_pr_head: checked.is_on_pr_head,
+            reused_worktree: checked.reused_worktree,
+            pushable,
+            link: SessionPullRequestLink {
+                pull_request: detail.pull_request.clone(),
+                url: Some(detail.url.clone()),
+                source: PullRequestLinkSource::Checkout,
+                linked_at: now,
+                snapshot: Some(detail.snapshot.clone()),
+            },
+            suggested_prompt: format!(
+                "Work on PR #{}: {}",
+                detail.pull_request.number, detail.snapshot.title
+            ),
+        })
+    }
+
+    async fn working_tree_status(&self, directory: &Path) -> Result<WorkingTreeStatus, Failure> {
+        let (repository, checkout) = self.locate(directory).await?;
+        let local = self
+            .source_control
+            .working_tree_status(directory)
+            .await
+            .map_err(Failure::Workspace)?;
+        if let Some(checkout) = &checkout {
+            self.branches.observe(&checkout.id);
+        }
+        let pull_request = local.branch.as_ref().and_then(|branch| {
+            if self.branches.is_due(&repository.id, branch) {
+                self.refresh_behind(directory.to_owned(), repository.id.clone(), branch.clone());
+            }
+            self.branches.cached(&repository.id, branch)
+        });
+        Ok(working_tree_status_of(repository.id, local, pull_request))
+    }
+
+    async fn branch_status(
+        &self,
+        request: BranchPullRequestStatusRequest,
+    ) -> Result<BranchPullRequestStatus, Failure> {
+        let (repository, checkout) = self.locate(&request.directory).await?;
+        if let Some(checkout) = &checkout {
+            self.branches.observe(&checkout.id);
+        }
+        let branch = match request.branch {
+            Some(branch) => branch,
+            None => self
+                .source_control
+                .working_tree_status(&request.directory)
+                .await
+                .map_err(Failure::Workspace)?
+                .branch
+                .ok_or_else(|| {
+                    Failure::Invalid("the Worktree's HEAD is detached, on no branch".to_owned())
+                })?,
+        };
+        let cached = self.branches.cached(&repository.id, &branch);
+        let due = self.branches.is_due(&repository.id, &branch);
+        match cached {
+            Some(cached) if !(request.refresh && due) => {
+                if due {
+                    self.refresh_behind(request.directory, repository.id.clone(), branch);
+                }
+                Ok(cached)
+            }
+            _ => {
+                self.read_branch(
+                    &request.directory,
+                    &repository.id,
+                    &branch,
+                    Priority::Interactive,
+                )
+                .await
+            }
+        }
+    }
+
+    /// Reads `branch` of `repository_id` again behind whoever asked, on the
+    /// background tier, unless it is being read already.
+    fn refresh_behind(&self, directory: PathBuf, repository_id: RepositoryId, branch: String) {
+        let key = (repository_id.clone(), branch.clone());
+        if !held(&self.refreshing).insert(key.clone()) {
+            return;
+        }
+        let this = self.clone();
+        tokio::spawn(async move {
+            let _ = this
+                .read_branch(&directory, &repository_id, &branch, Priority::Background)
+                .await;
+            held(&this.refreshing).remove(&key);
+        });
+    }
+
+    /// Reads which pull request `branch` of `repository_id` has of the Forge
+    /// now, keeps it, and announces it where a reader sees it changed. Its
+    /// head is looked for in the repository its upstream is on, or else in
+    /// `origin`'s; the pull request in `upstream`'s repository first, then
+    /// `origin`'s.
+    async fn read_branch(
+        &self,
+        directory: &Path,
+        repository_id: &RepositoryId,
+        branch: &str,
+        priority: Priority,
+    ) -> Result<BranchPullRequestStatus, Failure> {
+        let remotes = self.forge_remotes(directory).await?;
+        if remotes.is_empty() {
+            return Err(Failure::Workspace(
+                "no remote of the Repository names a GitHub repository".to_owned(),
+            ));
+        }
+        let upstream = self
+            .source_control
+            .working_tree_status(directory)
+            .await
+            .ok()
+            .filter(|status| status.branch.as_deref() == Some(branch))
+            .and_then(|status| status.upstream_ref);
+        let (head_remote, head_branch) = upstream
+            .as_deref()
+            .and_then(|upstream| {
+                remotes.iter().find_map(|remote| {
+                    upstream
+                        .strip_prefix(&format!("{}/", remote.name))
+                        .map(|name| (remote, name.to_owned()))
+                })
+            })
+            .unwrap_or_else(|| {
+                let origin = remotes
+                    .iter()
+                    .find(|remote| remote.name == "origin")
+                    .unwrap_or(&remotes[0]);
+                (origin, branch.to_owned())
+            });
+        let head_owner = head_remote.owner().to_owned();
+        let mut targets: Vec<&ForgeRemote> = Vec::new();
+        for remote in remotes
+            .iter()
+            .filter(|remote| remote.name == "upstream" || remote.name == "origin")
+            .chain(std::iter::once(head_remote))
+        {
+            if !targets
+                .iter()
+                .any(|target| target.names(&remote.host, &remote.repository))
+            {
+                targets.push(remote);
+            }
+        }
+        let mut found = Ok(None);
+        for target in targets {
+            match self
+                .forge
+                .branch_pull_request(
+                    &target.host,
+                    &target.repository,
+                    &head_branch,
+                    &head_owner,
+                    priority,
+                )
+                .await
+            {
+                Ok(Some(detail)) => {
+                    found = Ok(Some(detail));
+                    break;
+                }
+                Ok(None) => {}
+                Err(error) => {
+                    found = Err(error);
+                    break;
+                }
+            }
+        }
+        let (status, changed) = match &found {
+            Ok(detail) => {
+                if let Some(detail) = detail {
+                    self.sessions.record_pull_request_snapshot(
+                        &detail.pull_request,
+                        Some(&detail.url),
+                        &detail.snapshot,
+                    );
+                }
+                self.branches.record_read(
+                    repository_id,
+                    branch,
+                    detail.as_ref().map(branch_pull_request),
+                )
+            }
+            Err(error) => self.branches.record_failure(repository_id, branch, error),
+        };
+        if changed {
+            self.sessions.publish_branch_pull_request(status.clone());
+        }
+        Ok(status)
+    }
+
+    async fn statuses(&self, pull_requests: Vec<PullRequestRef>) -> PullRequestStatuses {
+        let read = self
+            .forge
+            .pull_request_statuses(&pull_requests, Priority::Interactive)
+            .await;
+        let statuses = pull_requests
+            .into_iter()
+            .zip(read)
+            .map(|(pull_request, read)| match read {
+                Ok(detail) => {
+                    self.sessions.record_pull_request_snapshot(
+                        &detail.pull_request,
+                        Some(&detail.url),
+                        &detail.snapshot,
+                    );
+                    PullRequestStatus {
+                        pull_request,
+                        url: Some(detail.url),
+                        snapshot: Some(detail.snapshot),
+                        problem: None,
+                    }
+                }
+                Err(error) => PullRequestStatus {
+                    pull_request,
+                    url: None,
+                    snapshot: None,
+                    problem: Some(Box::new(error.kind)),
+                },
+            })
+            .collect();
+        PullRequestStatuses { statuses }
+    }
+
+    /// Reads what each of `links` names behind whoever linked it, and keeps
+    /// it on every Session linking it.
+    fn read_linked_behind(&self, links: &[SessionPullRequestLink]) {
+        let pull_requests = links
+            .iter()
+            .filter(|link| link.snapshot.is_none())
+            .map(|link| link.pull_request.clone())
+            .collect::<Vec<_>>();
+        if pull_requests.is_empty() {
+            return;
+        }
+        let this = self.clone();
+        tokio::spawn(async move {
+            for read in this
+                .forge
+                .pull_request_statuses(&pull_requests, Priority::Background)
+                .await
+                .into_iter()
+                .flatten()
+            {
+                this.sessions.record_pull_request_snapshot(
+                    &read.pull_request,
+                    Some(&read.url),
+                    &read.snapshot,
+                );
+            }
+        });
+    }
+
+    /// What the first Turn of a Session begun with `links` tells its Agent
+    /// of the pull request it was checked out to work on, where it was: its
+    /// snapshot read afresh where it can be, onto its link too, and its
+    /// description beside it.
+    pub(super) async fn first_turn_report(
+        &self,
+        links: &mut [SessionPullRequestLink],
+    ) -> Option<crate::provider::Report> {
+        let link = links
+            .iter_mut()
+            .find(|link| link.source == PullRequestLinkSource::Checkout)?;
+        let body = match self
+            .forge
+            .pull_request(
+                &link.pull_request,
+                Priority::Interactive,
+                BatchPolicy::INTERACTIVE,
+            )
+            .await
+        {
+            Ok(read) => {
+                let detail = read.into_value();
+                link.snapshot = Some(detail.snapshot);
+                link.url = Some(detail.url);
+                detail.body
+            }
+            Err(error) => {
+                tracing::warn!(
+                    "the pull request a Session was begun on could not be read: {error}"
+                );
+                String::new()
+            }
+        };
+        crate::provider::PullRequestContext::of_link(link, &body).map(Into::into)
+    }
+}
+
+async fn working_tree_status(State(state): State<AppState>, request: Request) -> Response {
+    let request = match decode_session_command::<WorkingTreeStatusRequest>(
+        &state,
+        request,
+        "working-tree status",
+    )
+    .await
+    {
+        Ok(request) => request,
+        Err(response) => return response,
+    };
+    match state
+        .pull_requests
+        .working_tree_status(&request.directory)
+        .await
+    {
+        Ok(status) => Json(status).into_response(),
+        Err(failure) => failure.response(&state),
+    }
+}
+
+async fn branch_pull_request_status(State(state): State<AppState>, request: Request) -> Response {
+    let request = match decode_session_command::<BranchPullRequestStatusRequest>(
+        &state,
+        request,
+        "branch pull request status",
+    )
+    .await
+    {
+        Ok(request) => request,
+        Err(response) => return response,
+    };
+    match state.pull_requests.branch_status(request).await {
+        Ok(status) => Json(status).into_response(),
+        Err(failure) => failure.response(&state),
+    }
+}
+
+async fn resolve_pull_request(State(state): State<AppState>, request: Request) -> Response {
+    let request = match decode_session_command::<ResolvePullRequestRequest>(
+        &state,
+        request,
+        "pull request resolution",
+    )
+    .await
+    {
+        Ok(request) => request,
+        Err(response) => return response,
+    };
+    match state
+        .pull_requests
+        .resolve(&request.directory, &request.reference)
+        .await
+    {
+        Ok((detail, base, _)) => {
+            Json(PullRequests::resolved(&detail, base.as_ref())).into_response()
+        }
+        Err(failure) => failure.response(&state),
+    }
+}
+
+async fn checkout_pull_request(State(state): State<AppState>, request: Request) -> Response {
+    let request = match decode_session_command::<CheckoutPullRequestRequest>(
+        &state,
+        request,
+        "pull request checkout",
+    )
+    .await
+    {
+        Ok(request) => request,
+        Err(response) => return response,
+    };
+    match state.pull_requests.checkout(request).await {
+        Ok(checkout) => Json(checkout).into_response(),
+        Err(failure) => failure.response(&state),
+    }
+}
+
+async fn linked_sessions(State(state): State<AppState>, request: Request) -> Response {
+    let request = match decode_session_command::<PullRequestLinkedSessionsRequest>(
+        &state,
+        request,
+        "linked sessions",
+    )
+    .await
+    {
+        Ok(request) => request,
+        Err(response) => return response,
+    };
+    let pull_requests = request
+        .pull_requests
+        .into_iter()
+        .map(|pull_request| PullRequestLinkedSessions {
+            session_ids: state.sessions.sessions_linking(&pull_request),
+            pull_request,
+        })
+        .collect();
+    Json(PullRequestLinkedSessionsAnswer { pull_requests }).into_response()
+}
+
+async fn pull_request_statuses(State(state): State<AppState>, request: Request) -> Response {
+    let request = match decode_session_command::<PullRequestStatusesRequest>(
+        &state,
+        request,
+        "pull request statuses",
+    )
+    .await
+    {
+        Ok(request) => request,
+        Err(response) => return response,
+    };
+    Json(state.pull_requests.statuses(request.pull_requests).await).into_response()
+}
+
+/// Why a link of `session_id` is refused before the store is asked: a
+/// Session not here, a Subagent's, or a Sidekick's own.
+#[allow(clippy::result_large_err)]
+fn linkable(state: &AppState, session_id: SessionId) -> Result<(), Response> {
+    let Some(session) = state.sessions.session(session_id) else {
+        return Err(link_refusal(PullRequestLinkError::SessionNotFound));
+    };
+    if session.is_subagent() {
+        return Err(link_refusal(PullRequestLinkError::SubagentSession));
+    }
+    if state.sidekick_workspace.is_sidekicks(&session) {
+        return Err(session_error_response(
+            StatusCode::CONFLICT,
+            SessionErrorCode::SidekickWorkspaceSession,
+            "a Sidekick's own session links no pull request",
+        ));
+    }
+    Ok(())
+}
+
+fn link_refusal(error: PullRequestLinkError) -> Response {
+    match error {
+        PullRequestLinkError::SessionNotFound => session_error_response(
+            StatusCode::NOT_FOUND,
+            SessionErrorCode::SessionNotFound,
+            "Session does not exist on this server instance",
+        ),
+        PullRequestLinkError::SubagentSession => session_error_response(
+            StatusCode::CONFLICT,
+            SessionErrorCode::SubagentSession,
+            "a Subagent's session links no pull request; its top-level session does",
+        ),
+        PullRequestLinkError::InvalidPullRequest => session_error_response(
+            StatusCode::BAD_REQUEST,
+            SessionErrorCode::InvalidCommand,
+            "a pull request is named by its Forge Host, its owner/name repository and its number",
+        ),
+        PullRequestLinkError::Storage => StatusCode::INTERNAL_SERVER_ERROR.into_response(),
+    }
+}
+
+async fn link_pull_request(
+    State(state): State<AppState>,
+    AxumPath(session_id): AxumPath<SessionId>,
+    request: Request,
+) -> Response {
+    let request = match decode_session_command::<LinkPullRequestRequest>(
+        &state,
+        request,
+        "pull request link",
+    )
+    .await
+    {
+        Ok(request) => request,
+        Err(response) => return response,
+    };
+    if let Err(response) = linkable(&state, session_id) {
+        return response;
+    }
+    if request.source == PullRequestLinkSource::Unknown {
+        return session_error_response(
+            StatusCode::BAD_REQUEST,
+            SessionErrorCode::InvalidCommand,
+            "a pull request is linked for something done: manual, created, checkout or agent",
+        );
+    }
+    let link = SessionPullRequestLink {
+        pull_request: request.pull_request,
+        url: request.url,
+        source: request.source,
+        linked_at: crate::protocol::SessionTimestamp(0),
+        snapshot: None,
+    };
+    match state.sessions.link_pull_request(session_id, link) {
+        Ok(linked_pull_requests) => {
+            state
+                .pull_requests
+                .read_linked_behind(&linked_pull_requests);
+            Json(SessionPullRequestLinks {
+                linked_pull_requests,
+            })
+            .into_response()
+        }
+        Err(error) => link_refusal(error),
+    }
+}
+
+async fn unlink_pull_request(
+    State(state): State<AppState>,
+    AxumPath(session_id): AxumPath<SessionId>,
+    request: Request,
+) -> Response {
+    let request = match decode_session_command::<UnlinkPullRequestRequest>(
+        &state,
+        request,
+        "pull request unlink",
+    )
+    .await
+    {
+        Ok(request) => request,
+        Err(response) => return response,
+    };
+    if let Err(response) = linkable(&state, session_id) {
+        return response;
+    }
+    match state
+        .sessions
+        .unlink_pull_request(session_id, &request.pull_request)
+    {
+        Ok(linked_pull_requests) => Json(SessionPullRequestLinks {
+            linked_pull_requests,
+        })
+        .into_response(),
+        Err(error) => link_refusal(error),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::protocol::{
+        PullRequestChecksState, PullRequestMergeability, PullRequestReviewDecision,
+        PullRequestSnapshot, SessionTimestamp,
+    };
+
+    fn merged(head_sha: &str, base: &str, state: PullRequestState) -> BranchPullRequestStatus {
+        BranchPullRequestStatus {
+            repository_id: RepositoryId("r".into()),
+            branch: "feature".into(),
+            pull_request: Some(BranchPullRequest {
+                pull_request: PullRequestRef {
+                    forge: ForgeKind::GitHub,
+                    host: "github.com".into(),
+                    repository: "o/r".into(),
+                    number: 3,
+                },
+                url: "https://github.com/o/r/pull/3".into(),
+                head_sha: head_sha.into(),
+                snapshot: PullRequestSnapshot {
+                    state,
+                    is_draft: false,
+                    title: "T".into(),
+                    head_branch: "feature".into(),
+                    base_branch: base.into(),
+                    author: None,
+                    checks_state: PullRequestChecksState::Success,
+                    review_decision: PullRequestReviewDecision::Approved,
+                    mergeability: PullRequestMergeability::Mergeable,
+                    additions: 1,
+                    deletions: 0,
+                    changed_files: 1,
+                    updated_at: SessionTimestamp(1),
+                    synced_at: SessionTimestamp(1),
+                },
+            }),
+            checked_at: SessionTimestamp(1),
+            problem: None,
+        }
+    }
+
+    fn local(head: &str) -> LocalWorkingTreeStatus {
+        LocalWorkingTreeStatus {
+            branch: Some("feature".into()),
+            head_sha: Some(head.into()),
+            default_base_branch: Some("origin/main".into()),
+            ahead_of_default_count: 4,
+            ..LocalWorkingTreeStatus::default()
+        }
+    }
+
+    #[test]
+    fn a_branch_merged_from_where_it_stands_is_shipped() {
+        let id = || RepositoryId("r".into());
+        let shipped = working_tree_status_of(
+            id(),
+            local("abc"),
+            Some(merged("abc", "main", PullRequestState::Merged)),
+        );
+        assert!(shipped.shipped_by_merged_pr);
+        assert_eq!(shipped.ahead_of_default_count, 0);
+        for (head, base, state) in [
+            ("def", "main", PullRequestState::Merged),
+            ("abc", "release", PullRequestState::Merged),
+            ("abc", "main", PullRequestState::Open),
+        ] {
+            let status =
+                working_tree_status_of(id(), local("abc"), Some(merged(head, base, state)));
+            assert!(!status.shipped_by_merged_pr, "{head} {base} {state:?}");
+            assert_eq!(status.ahead_of_default_count, 4);
+        }
+        assert!(!working_tree_status_of(id(), local("abc"), None).shipped_by_merged_pr);
+    }
+
+    #[test]
+    fn a_push_url_carries_no_user() {
+        assert_eq!(
+            without_user("https://***@github.com/o/r.git"),
+            "https://github.com/o/r.git"
+        );
+        assert_eq!(
+            without_user("git@github.com:o/r.git"),
+            "git@github.com:o/r.git"
+        );
+        assert_eq!(
+            without_user("https://github.com/o/r.git"),
+            "https://github.com/o/r.git"
+        );
+    }
+}

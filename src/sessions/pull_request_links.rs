@@ -68,7 +68,7 @@ pub(crate) fn beginning_links(
     for link in asked {
         let mut link = link.clone();
         link.linked_at = now;
-        if let Ok(with) = with_link(std::mem::take(&mut links), link.clone()) {
+        if let Ok(with) = with_link(links.clone(), link) {
             links = with;
         } else {
             tracing::warn!(
@@ -202,17 +202,19 @@ impl SessionStore {
         sessions
     }
 
-    /// The pull requests `session_id` links.
-    pub(crate) fn linked_pull_requests(
+    /// The summary `session_id` is listed by, whether or not its history is
+    /// held.
+    #[cfg(test)]
+    pub(crate) fn session_summary(
         &self,
         session_id: SessionId,
-    ) -> Option<Vec<SessionPullRequestLink>> {
+    ) -> Option<crate::protocol::SessionSummary> {
         self.state
             .lock()
             .expect("Session store lock is not poisoned")
             .sessions
             .get(&session_id)
-            .map(|record| record.summary.linked_pull_requests.clone())
+            .map(|record| record.summary.clone())
     }
 
     /// Has `session_id`'s next Turn — its first, where it has none yet —
@@ -231,6 +233,32 @@ impl SessionStore {
         {
             record.held_reports.push_back(report);
         }
+    }
+}
+
+impl SessionStore {
+    /// Tells every reader of the catalog which pull request a branch has now.
+    pub(crate) fn publish_branch_pull_request(
+        &self,
+        status: crate::protocol::BranchPullRequestStatus,
+    ) {
+        self.state
+            .lock()
+            .expect("Session store lock is not poisoned")
+            .publish_catalog_change(SessionCatalogChange::BranchPullRequestChanged { status });
+    }
+
+    /// Where every Worktree reading that moved is told from now on, in
+    /// place of wherever it was told before.
+    pub(crate) fn hear_checkout_moves(
+        &self,
+    ) -> tokio::sync::mpsc::UnboundedReceiver<crate::protocol::CheckoutSummary> {
+        let (moves, heard) = tokio::sync::mpsc::unbounded_channel();
+        self.state
+            .lock()
+            .expect("Session store lock is not poisoned")
+            .checkout_moves = Some(moves);
+        heard
     }
 }
 
@@ -269,8 +297,19 @@ impl super::SessionStoreState {
 
 #[cfg(test)]
 mod tests {
+    use std::{path::Path, time::Duration};
+
     use super::*;
-    use crate::protocol::{ForgeKind, PullRequestLinkSource, SessionTimestamp};
+    use crate::{
+        protocol::{
+            CreateSessionRequest, ExecutionDirectory, ForgeKind, InitialPrompt, PromptId,
+            PullRequestChecksState, PullRequestLinkSource, PullRequestMergeability,
+            PullRequestReviewDecision, PullRequestState, ResolvedWorkspace, SessionTimestamp,
+        },
+        provider::{PullRequestContext, Report},
+        sessions::{DeliveredTurnStatus, ProviderTurnOutcome, StoreOutcome},
+        storage::{StorageRepository, StorageWriter},
+    };
 
     fn link(
         repository: &str,
@@ -288,6 +327,25 @@ mod tests {
             source,
             linked_at: SessionTimestamp(5),
             snapshot: None,
+        }
+    }
+
+    fn snapshot(title: &str, synced_at: u64) -> PullRequestSnapshot {
+        PullRequestSnapshot {
+            state: PullRequestState::Open,
+            is_draft: false,
+            title: title.into(),
+            head_branch: "fix".into(),
+            base_branch: "main".into(),
+            author: Some("octo".into()),
+            checks_state: PullRequestChecksState::Pending,
+            review_decision: PullRequestReviewDecision::ReviewRequired,
+            mergeability: PullRequestMergeability::Mergeable,
+            additions: 3,
+            deletions: 1,
+            changed_files: 2,
+            updated_at: SessionTimestamp(100),
+            synced_at: SessionTimestamp(synced_at),
         }
     }
 
@@ -309,5 +367,269 @@ mod tests {
         assert_eq!(links[0].source, PullRequestLinkSource::Checkout);
         assert_eq!(links[0].linked_at, SessionTimestamp(10));
         assert_eq!(links[1].pull_request.number, 8);
+    }
+
+    /// A store over storage in `data_dir`, as a Server starting there opens
+    /// it, with its writer.
+    async fn store(data_dir: &Path) -> (StorageRepository, StorageWriter, SessionStore) {
+        let repository = StorageRepository::open(data_dir)
+            .await
+            .unwrap()
+            .with_idle_flush_delay(Duration::from_millis(1));
+        let restored = repository.load_sessions().await.unwrap();
+        let (writer, sink) = StorageWriter::spawn(repository.clone());
+        let store = SessionStore::new(restored, sink, Vec::new(), Default::default());
+        (repository, writer, store)
+    }
+
+    fn begin(
+        store: &SessionStore,
+        directory: &Path,
+        linked_pull_requests: Vec<SessionPullRequestLink>,
+    ) -> SessionId {
+        let StoreOutcome::Created(snapshot) = store
+            .create(CreateSessionRequest {
+                linked_pull_requests,
+                session_id: None,
+                preparation_id: None,
+                agent_selection: None,
+                execution_directory: ExecutionDirectory {
+                    path: directory.to_owned(),
+                },
+                prompt: InitialPrompt {
+                    id: PromptId::new(),
+                    text: "Work on PR #7: Fix it".to_owned(),
+                    skill_invocations: Vec::new(),
+                    attachments: Vec::new(),
+                },
+                approval_posture: None,
+            })
+            .unwrap()
+        else {
+            panic!("a fresh Prompt creates a Session");
+        };
+        snapshot.session.id
+    }
+
+    fn complete_first_turn(store: &SessionStore, session_id: SessionId) {
+        let prompt = store.snapshot(session_id).unwrap().prompts[0].id;
+        let delivered = store
+            .deliver_prompt(session_id, prompt, None, DeliveredTurnStatus::Active)
+            .unwrap()
+            .unwrap();
+        store
+            .finish_provider_turn(
+                session_id,
+                delivered.turn_id,
+                ProviderTurnOutcome::Completed {
+                    trailing_output: Default::default(),
+                },
+            )
+            .unwrap();
+    }
+
+    #[tokio::test]
+    async fn links_outlive_a_move_and_a_restart_and_go_with_their_session() {
+        let data_dir = tempfile::tempdir().unwrap();
+        let origin = tempfile::tempdir().unwrap();
+        let destination = tempfile::tempdir().unwrap();
+        let (repository, writer, store) = store(data_dir.path()).await;
+        let mut checked_out = link("Acme/Widget", 7, PullRequestLinkSource::Checkout);
+        checked_out.snapshot = Some(snapshot("Fix it", 1));
+        let session_id = begin(&store, origin.path(), vec![checked_out]);
+        complete_first_turn(&store, session_id);
+        let linked = store
+            .link_pull_request(
+                session_id,
+                link("acme/widget", 9, PullRequestLinkSource::Agent),
+            )
+            .unwrap();
+        assert_eq!(linked.len(), 2);
+        let destination_path = crate::paths::canonical(destination.path()).unwrap();
+        store
+            .move_to(
+                session_id,
+                ResolvedWorkspace::directory(destination_path.clone()),
+                Vec::new(),
+            )
+            .unwrap();
+        let moved = store.session_summary(session_id).unwrap();
+        assert_eq!(moved.session.execution_directory.path, destination_path);
+        assert_eq!(moved.linked_pull_requests, linked);
+        writer.shutdown().await.unwrap();
+        drop(store);
+
+        let (repository, writer, store) = self::store(data_dir.path()).await;
+        assert_eq!(
+            store
+                .session_summary(session_id)
+                .unwrap()
+                .linked_pull_requests,
+            linked
+        );
+        store.hydrate(session_id).await.unwrap();
+        assert_eq!(
+            store.snapshot(session_id).unwrap().linked_pull_requests,
+            linked
+        );
+        assert_eq!(
+            repository.pull_request_links(session_id).await.unwrap(),
+            linked
+        );
+        assert_eq!(
+            store.sessions_linking(
+                &link("ACME/widget", 9, PullRequestLinkSource::Manual).pull_request
+            ),
+            [session_id]
+        );
+        store.delete(session_id).unwrap();
+        writer.shutdown().await.unwrap();
+        assert!(
+            repository
+                .pull_request_links(session_id)
+                .await
+                .unwrap()
+                .is_empty()
+        );
+        drop(repository);
+    }
+
+    #[tokio::test]
+    async fn a_snapshot_is_written_and_announced_only_where_it_says_something_new() {
+        let data_dir = tempfile::tempdir().unwrap();
+        let origin = tempfile::tempdir().unwrap();
+        let (_repository, writer, store) = store(data_dir.path()).await;
+        let linked = link("acme/widget", 7, PullRequestLinkSource::Manual);
+        let session_id = begin(&store, origin.path(), vec![linked.clone()]);
+        let mut feed = store.subscribe(session_id).unwrap().updates;
+        let changes =
+            |feed: &mut tokio::sync::broadcast::Receiver<crate::protocol::SessionUpdate>| {
+                let mut changes = Vec::new();
+                while let Ok(update) = feed.try_recv() {
+                    changes.extend(update.changes.into_iter().filter(|change| {
+                        matches!(change, SessionChange::LinkedPullRequestsChanged { .. })
+                    }));
+                }
+                changes
+            };
+        store.record_pull_request_snapshot(&linked.pull_request, None, &snapshot("Fix it", 1));
+        assert_eq!(changes(&mut feed).len(), 1);
+        // Read again, saying nothing new but when: neither written nor told.
+        store.record_pull_request_snapshot(&linked.pull_request, None, &snapshot("Fix it", 2));
+        assert!(changes(&mut feed).is_empty());
+        store.record_pull_request_snapshot(
+            &linked.pull_request,
+            None,
+            &snapshot("Fix it properly", 3),
+        );
+        let told = changes(&mut feed);
+        assert_eq!(told.len(), 1);
+        let SessionChange::LinkedPullRequestsChanged {
+            linked_pull_requests,
+        } = &told[0]
+        else {
+            unreachable!()
+        };
+        assert_eq!(
+            linked_pull_requests[0].snapshot.as_ref().unwrap().title,
+            "Fix it properly"
+        );
+        // A pull request no Session links moves nothing.
+        store.record_pull_request_snapshot(
+            &link("acme/widget", 8, PullRequestLinkSource::Manual).pull_request,
+            None,
+            &snapshot("Other", 4),
+        );
+        assert!(changes(&mut feed).is_empty());
+        writer.shutdown().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn a_session_is_linked_only_by_something_done() {
+        let data_dir = tempfile::tempdir().unwrap();
+        let origin = tempfile::tempdir().unwrap();
+        let (_repository, writer, store) = store(data_dir.path()).await;
+        let session_id = begin(&store, origin.path(), Vec::new());
+        // Seeing a branch's pull request, as every read of one does, links
+        // nothing.
+        store.record_pull_request_snapshot(
+            &link("acme/widget", 7, PullRequestLinkSource::Manual).pull_request,
+            None,
+            &snapshot("Fix it", 1),
+        );
+        assert!(
+            store
+                .session_summary(session_id)
+                .unwrap()
+                .linked_pull_requests
+                .is_empty()
+        );
+        assert_eq!(
+            store.link_pull_request(session_id, link("bad", 7, PullRequestLinkSource::Manual)),
+            Err(PullRequestLinkError::InvalidPullRequest)
+        );
+        assert_eq!(
+            store.link_pull_request(
+                SessionId::new(),
+                link("a/b", 7, PullRequestLinkSource::Manual)
+            ),
+            Err(PullRequestLinkError::SessionNotFound)
+        );
+        let linked = store
+            .link_pull_request(session_id, link("a/b", 7, PullRequestLinkSource::Manual))
+            .unwrap();
+        assert_eq!(linked.len(), 1);
+        assert!(
+            store
+                .unlink_pull_request(
+                    session_id,
+                    &link("A/B", 7, PullRequestLinkSource::Manual).pull_request
+                )
+                .unwrap()
+                .is_empty()
+        );
+        writer.shutdown().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn the_first_turn_alone_carries_the_pull_request_it_was_begun_on() {
+        let data_dir = tempfile::tempdir().unwrap();
+        let origin = tempfile::tempdir().unwrap();
+        let (_repository, writer, store) = store(data_dir.path()).await;
+        let mut checked_out = link("acme/widget", 7, PullRequestLinkSource::Checkout);
+        checked_out.snapshot = Some(snapshot("Fix it", 1));
+        checked_out.url = Some("https://github.com/acme/widget/pull/7".into());
+        let session_id = begin(&store, origin.path(), vec![checked_out.clone()]);
+        let body = "x".repeat(20 * 1024);
+        let context = PullRequestContext::of_link(&checked_out, &body).unwrap();
+        store.hold_first_turn_report(session_id, Report::from(context));
+        let head = store.take_turn_head(session_id);
+        assert_eq!(head.len(), 1);
+        let said = head[0].to_string();
+        assert!(said.contains("pull request #7 of acme/widget"), "{said}");
+        assert!(said.contains("Branches: main ← fix"), "{said}");
+        assert!(
+            said.contains("https://github.com/acme/widget/pull/7"),
+            "{said}"
+        );
+        assert!(said.len() < 9 * 1024, "{}", said.len());
+        assert!(said.contains("[…cut short]"));
+        // The Message the Prompt becomes is the user's words alone.
+        complete_first_turn(&store, session_id);
+        let snapshot = store.snapshot(session_id).unwrap();
+        assert_eq!(snapshot.prompts[0].text, "Work on PR #7: Fix it");
+        assert!(
+            snapshot
+                .messages
+                .iter()
+                .all(|message| !message.content.contains("Note from Shaman"))
+        );
+        // A Session with Turns already is told nothing more.
+        store.hold_first_turn_report(
+            session_id,
+            Report::from(PullRequestContext::of_link(&checked_out, "").unwrap()),
+        );
+        assert!(store.take_turn_head(session_id).is_empty());
+        writer.shutdown().await.unwrap();
     }
 }

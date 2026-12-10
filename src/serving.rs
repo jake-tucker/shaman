@@ -4550,6 +4550,43 @@ mod tests {
         );
     }
 
+    /// Every route of pull requests — a Worktree's status and its branch's
+    /// pull request, resolving and checking one out, a Session's links, and
+    /// many pull requests read together — is the Session API a Peer asks as
+    /// its own Client does, served and held to the Pairing wire's schema.
+    #[test]
+    fn a_peer_asks_of_pull_requests_as_its_own_client_does() {
+        use crate::protocol::{
+            GIT_BRANCH_PR_STATUS_PATH, GIT_CHECKOUT_PR_PATH, GIT_RESOLVE_PR_PATH,
+            GIT_WORKING_TREE_STATUS_PATH, PULL_REQUEST_LINKED_SESSIONS_PATH,
+            PULL_REQUEST_STATUSES_PATH,
+        };
+        let held = schema_routes("api");
+        let served = crate::server::served_api_routes();
+        let routes = [
+            (Method::POST, GIT_WORKING_TREE_STATUS_PATH),
+            (Method::POST, GIT_BRANCH_PR_STATUS_PATH),
+            (Method::POST, GIT_RESOLVE_PR_PATH),
+            (Method::POST, GIT_CHECKOUT_PR_PATH),
+            (Method::POST, PULL_REQUEST_LINKED_SESSIONS_PATH),
+            (Method::POST, PULL_REQUEST_STATUSES_PATH),
+            (Method::POST, "/v1/sessions/{session_id}/pull-requests"),
+            (Method::DELETE, "/v1/sessions/{session_id}/pull-requests"),
+        ];
+        for (method, path) in routes {
+            let route = served
+                .iter()
+                .find(|route| route.path == path && asked(route).0 == method)
+                .unwrap_or_else(|| panic!("{method} {path} is not served"));
+            let (method, asked_path) = asked(route);
+            assert!(
+                peer_route_class(&method, &asked_path) == PeerRouteClass::Api,
+                "{method} {path}"
+            );
+            assert!(held.contains(&route.named()), "{route:?}");
+        }
+    }
+
     /// The five routes a Peer drives the remote brokered Subagents it owns
     /// here by (ADR-0095) are the Session API a Peer may ask: each is served,
     /// let through to a Peer, and held to the Pairing wire's schema.
