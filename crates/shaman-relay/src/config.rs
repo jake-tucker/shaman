@@ -28,7 +28,7 @@ use std::{
 use anyhow::{Context, Result, bail};
 use clap::Args;
 use serde::Deserialize;
-use shaman_relay_protocol::canonical_address;
+use shaman_relay_protocol::parse_address;
 
 use crate::{
     Admission, CONNECTIONS_AT_ONCE, GitHub, GitHubApp, GitHubAppKey, IDLE_CONNECTIONS_PER_SERVER,
@@ -488,10 +488,9 @@ pub fn settle(
             PUBLIC_ADDRESS.wanted()
         );
     };
-    if canonical_address(&public_address.value).is_none() {
+    if let Err(refusal) = parse_address(&public_address.value) {
         bail!(
-            "{} gives the Relay's public address as `{}`, which is not an https:// or http:// \
-             address naming a host",
+            "{} gives the Relay's public address as `{}`, which cannot be used: {refusal}",
             public_address.named,
             public_address.value
         );

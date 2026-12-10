@@ -495,6 +495,37 @@ fn serve_says_an_invite_has_no_way_to_offer_with_the_listener_off_and_no_relay_s
     }
 }
 
+/// A Relay an earlier Shaman stored at a plain `http://` address elsewhere
+/// than this machine is listed as one an Invite cannot offer, saying why, and
+/// nothing at its row does anything: no choice makes such an address usable
+/// (ADR-0105).
+#[test]
+fn serve_lists_a_relay_at_an_address_that_cannot_be_used_and_offers_the_others() {
+    const PLAIN: &str = "http://relay.home.example";
+    let mut application = serving_application(true);
+    push(&mut application, 1, vec![serving_through(logged_in(PLAIN))]);
+    open_serve(&mut application, vec![direct()]);
+    let row = format!("[-] Relay {PLAIN} · at an address that cannot be used");
+    assert!(
+        prose(&application).contains(&row),
+        "{}",
+        prose(&application)
+    );
+
+    press(&mut application, KeyCode::Down);
+    assert_eq!(
+        press(&mut application, KeyCode::Char(' ')),
+        ApplicationTransition::Continue
+    );
+    assert!(
+        prose(&application).contains(&row),
+        "{}",
+        prose(&application)
+    );
+    let (_, issuance) = issuance(press(&mut application, KeyCode::Enter));
+    assert_eq!(issuance.ways, vec![direct()]);
+}
+
 /// A listener turned on that cannot open — its port taken — offers none of
 /// the machine's addresses to a picker already open, though the Settings in
 /// force now have it on: `/serve` says it is not listening and why, as the

@@ -665,6 +665,16 @@ mod tests {
             "unexpected relay refusal: {bad_relay}"
         );
 
+        // One by plain HTTP elsewhere than this machine says what it must be.
+        assert_eq!(
+            validate_text_list_entry(SERVING_RELAYS_LIST, &[], "http://relay.example.com"),
+            Err(
+                "\"http://relay.example.com\" cannot be used: non-loopback relay addresses must \
+                 use https://"
+                    .to_owned()
+            )
+        );
+
         // Trimmed valid entries are accepted.
         assert_eq!(
             validate_text_list_entry(WORKSPACE_ROOTS_LIST, &[], "  ~/Projects  "),

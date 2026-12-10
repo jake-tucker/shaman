@@ -365,6 +365,22 @@ async fn the_relay_refuses_to_start_on_a_configuration_it_cannot_use_saying_what
             vec!["not told where to listen".to_owned()],
         ),
         (
+            format!("public_address = \"http://relay.example.com\"\n{http}"),
+            vec![],
+            vec![
+                "`public_address` in ".to_owned(),
+                "non-loopback relay addresses must use https://".to_owned(),
+            ],
+        ),
+        (
+            format!("{named}{http}"),
+            vec!["--public-address", "http://10.0.0.8:8080"],
+            vec![
+                "`--public-address`".to_owned(),
+                "non-loopback relay addresses must use https://".to_owned(),
+            ],
+        ),
+        (
             format!(
                 "{named}{http}tls_certificate_chain_file = {}\n",
                 literal(files.certificate_chain())

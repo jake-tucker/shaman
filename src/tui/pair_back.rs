@@ -15,6 +15,7 @@ use crate::{
         HeldOffer, ListenerState, MadeOffer, OfferHeldUp, PairBackOffers, RedemptionFailure,
         Remote, SessionTimestamp,
     },
+    relay_said::RelayWithheld,
     shown_text::{short_fingerprint, shown},
 };
 
@@ -118,17 +119,18 @@ impl PairBackOption {
             return Self::Offerable;
         }
         let held = ways.relays.held_relays();
-        if held
-            .iter()
-            .any(|relay| crate::relay_said::RelayWithheld::of(relay).is_none())
-        {
+        if held.iter().any(|relay| RelayWithheld::of(relay).is_none()) {
             return Self::Offerable;
         }
-        let at_a_relay = held.iter().find_map(|relay| {
-            let withheld = crate::relay_said::RelayWithheld::of(relay)?;
-            let login_under_way = ways.relays.under_way(&relay.address).is_some();
-            Some((relay.address.clone(), withheld, login_under_way))
-        });
+        // One something can be done at comes before one nothing can.
+        let at_a_relay = held
+            .iter()
+            .filter_map(|relay| {
+                let withheld = RelayWithheld::of(relay)?;
+                let login_under_way = ways.relays.under_way(&relay.address).is_some();
+                Some((relay.address.clone(), withheld, login_under_way))
+            })
+            .min_by_key(|(_, withheld, _)| *withheld == RelayWithheld::AddressUnusable);
         match at_a_relay {
             Some((address, withheld, login_under_way)) => Self::Withheld {
                 brief: NO_WAY_TO_OFFER,
@@ -136,7 +138,7 @@ impl PairBackOption {
                     "This machine has no way to offer: {address} is {}",
                     withheld.brief()
                 ),
-                fix: Some(OfferFix::AtRelay {
+                fix: (withheld != RelayWithheld::AddressUnusable).then(|| OfferFix::AtRelay {
                     action: WayAction::of(Some(withheld), login_under_way),
                     address,
                 }),

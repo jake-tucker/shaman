@@ -19,7 +19,7 @@ use tokio_tungstenite::{
     },
 };
 
-use super::{RelayFailure, carried::CarriedStream, carried::Stop, intake};
+use super::{RelayFailure, carried::CarriedStream, carried::Stop, intake, undiallable};
 #[cfg(any(target_os = "android", target_os = "fuchsia", target_os = "linux"))]
 use crate::SOCKET_USER_TIMEOUT;
 use crate::{
@@ -102,7 +102,7 @@ impl DialFailure {
 impl Dialer {
     /// The HTTP client the Relay at `address` is reached with.
     fn http(&self, address: &str) -> &reqwest::Client {
-        if on_loopback(address) {
+        if relay_protocol::on_loopback(address) {
             self.direct.get_or_init(|| relay_http_client(false))
         } else {
             self.proxied.get_or_init(|| relay_http_client(true))
@@ -114,13 +114,18 @@ impl Dialer {
     /// `answer_timeout`: what the Relay then says of the Server's Login — the
     /// Account it stands under, where it stands. Nothing is signed for a Relay
     /// that chose a version the Server did not offer, or that names itself by
-    /// another address than the Server knows it at.
+    /// another address than the Server knows it at, and nothing is asked at all
+    /// of an address no Relay is reached at ([`undiallable`]), which an entry
+    /// stored by an earlier Shaman may have.
     pub(super) async fn open(
         &self,
         address: &str,
         identity: &dyn Identity,
         answer_timeout: Duration,
     ) -> std::result::Result<(Conversation, Option<relay_protocol::Account>), DialFailure> {
+        if let Some(why) = undiallable(address) {
+            return Err(DialFailure::Refused(why));
+        }
         let unanswered = || DialFailure::Unreachable("the Relay did not answer in time".to_owned());
         let unusable =
             || DialFailure::Refused("the Server could not use its identity key".to_owned());
@@ -273,21 +278,6 @@ impl Dialer {
             send_timeout,
         })
     }
-}
-
-/// Whether the Relay at `address` is on this machine's loopback.
-fn on_loopback(address: &str) -> bool {
-    let Ok(url) = reqwest::Url::parse(address) else {
-        return false;
-    };
-    let Some(host) = url.host_str() else {
-        return false;
-    };
-    let host = host.trim_start_matches('[').trim_end_matches(']');
-    host.eq_ignore_ascii_case("localhost")
-        || host
-            .parse::<std::net::IpAddr>()
-            .is_ok_and(|ip| ip.is_loopback())
 }
 
 /// The HTTP client a Server reaches its Relays with: through the system's HTTP
@@ -508,26 +498,6 @@ impl Conversation {
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn a_relay_on_this_machines_loopback_is_told_apart_from_one_elsewhere() {
-        for address in [
-            "http://127.0.0.1:8080",
-            "https://127.4.5.6",
-            "http://[::1]:8080",
-            "https://LocalHost",
-        ] {
-            assert!(on_loopback(address), "{address}");
-        }
-        for address in [
-            "https://relay.example.com",
-            "http://10.0.0.8:8080",
-            "https://[2001:db8::1]",
-            "https://localhost.example.com",
-        ] {
-            assert!(!on_loopback(address), "{address}");
-        }
-    }
 
     #[test]
     fn a_refused_certificate_is_told_apart_however_deeply_it_is_wrapped() {

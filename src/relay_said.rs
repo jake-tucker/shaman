@@ -10,6 +10,9 @@ pub const REACHABLE: &str = "Serving through it makes this machine reachable thr
 /// Why an Invite cannot offer a Relay.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum RelayWithheld {
+    /// It stands at an address no Relay is reached at, as an earlier Shaman
+    /// may have stored, so nothing is asked of it or said of it to a Peer.
+    AddressUnusable,
     /// The Server holds no Login there that stands.
     LoginNeeded,
     /// The Server does not Serve through it.
@@ -21,7 +24,9 @@ impl RelayWithheld {
     /// of a Relay an Invite offers, so every surface that lists one says so
     /// before the Server is asked.
     pub fn of(relay: &Relay) -> Option<Self> {
-        if relay.state == RelayState::LoginNeeded {
+        if unusable(relay) {
+            Some(Self::AddressUnusable)
+        } else if relay.state == RelayState::LoginNeeded {
             Some(Self::LoginNeeded)
         } else if !relay.serve_through {
             Some(Self::NotServedThrough)
@@ -33,10 +38,16 @@ impl RelayWithheld {
     /// What a row says of it.
     pub fn brief(self) -> &'static str {
         match self {
+            Self::AddressUnusable => "at an address that cannot be used",
             Self::LoginNeeded => "login needed",
             Self::NotServedThrough => "not served through",
         }
     }
+}
+
+/// Whether nothing is ever asked of `relay`, for the address it stands at.
+fn unusable(relay: &Relay) -> bool {
+    crate::pairing::relay::undiallable(&relay.address).is_some()
 }
 
 /// What is said of a login that ended.
@@ -122,9 +133,10 @@ pub fn login_stands(relay: &Relay) -> String {
 
 /// What a row says of the Server Serving through `relay`, where it does — and
 /// of what it waits on, where that is anything: a login there, or Serving
-/// itself, which `serving` says is on.
+/// itself, which `serving` says is on. The Server Serves through none at an
+/// address that cannot be used, whatever was chosen of it.
 pub fn serve_through_status(relay: &Relay, serving: bool) -> Option<String> {
-    if !relay.serve_through {
+    if !relay.serve_through || unusable(relay) {
         return None;
     }
     Some(match waits_on(relay, serving) {

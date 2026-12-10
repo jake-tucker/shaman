@@ -3176,6 +3176,9 @@ pub enum WayLeftOut {
     NoRelayAt { address: String, held: Vec<String> },
     /// The Server holds no Relay at all.
     NoRelayHeld,
+    /// The Relay at `address` stands at one nothing is ever asked at, as an
+    /// earlier Shaman may have stored.
+    RelayAddressUnusable { address: String },
     /// It holds no Login that stands at this Relay.
     RelayLoginNeeded { relay: Box<Relay> },
     /// It does not Serve through the Relay at `address`.

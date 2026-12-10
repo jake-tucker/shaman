@@ -51,7 +51,15 @@ use trusted_certificate::TrustedCertificate;
 /// A name nothing resolves, so a Server can reach the Relay by it only
 /// through the proxy, which knows where it is.
 const PROXIED_HOST: &str = "relay-behind-the-proxy.invalid";
-const PROXIED_ADDRESS: &str = "http://relay-behind-the-proxy.invalid:8443";
+const PROXIED_ADDRESS: &str = "https://relay-behind-the-proxy.invalid:8443";
+
+/// Whether a test can add to the trust store this machine verifies a Relay's
+/// certificate against, and so log in at a Relay elsewhere than its loopback,
+/// which is reached by HTTPS alone (ADR-0105): only Linux names its trust store
+/// in the environment. Elsewhere the Relay logged in at is on the loopback, and
+/// that a Relay elsewhere is reached through the proxy is seen of the misnamed
+/// one, refused.
+const TRUST_IS_GIVEN: bool = cfg!(target_os = "linux");
 
 /// A name nothing resolves, by which the Server knows a Relay serving HTTPS
 /// under a certificate for another name: the proxy tunnels to it.
@@ -63,7 +71,7 @@ fn a_server_reaches_its_relays_through_the_system_proxy_and_trust_and_logs_nothi
     let proxy = std::net::TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, 0))
         .expect("bind the system's HTTP proxy");
     proxy.set_nonblocking(true).unwrap();
-    let trust = TrustedCertificate::mint("Relay test authority");
+    let trust = TrustedCertificate::mint_naming("Relay test authority", &[PROXIED_HOST]);
     // SAFETY: nothing else in this process reads or writes the environment
     // while it changes: the binary holds this one test, and no runtime has
     // started yet.
@@ -105,11 +113,17 @@ fn admitting(provider: &Arc<ScriptedProvider>) -> Admission {
 async fn reach_the_relays(proxy: std::net::TcpListener, trust: TrustedCertificate) {
     let relay_directory = tempfile::tempdir().unwrap();
     let provider = Arc::new(ScriptedProvider::new());
+    let route = ObservedTcpProxy::start((std::net::Ipv4Addr::LOCALHOST, 9).into()).await;
+    let address = if TRUST_IS_GIVEN {
+        PROXIED_ADDRESS.to_owned()
+    } else {
+        format!("http://{}", route.address)
+    };
     let relay = shaman_relay::start(
         RelayConfig::new(
             (std::net::Ipv4Addr::LOCALHOST, 0).into(),
             relay_directory.path().join("relay.db"),
-            PROXIED_ADDRESS,
+            address.clone(),
         )
         .with_connection_log(std::io::sink())
         .with_admission(admitting(&provider)),
@@ -118,11 +132,13 @@ async fn reach_the_relays(proxy: std::net::TcpListener, trust: TrustedCertificat
     .await
     .expect("start the Relay");
     let relay_address = relay.address();
+    route.retarget(relay_address);
     let carried = Arc::new(Mutex::new(Vec::<String>::new()));
     let tunnelled = Arc::new(Mutex::new(None));
     let proxying = tokio::spawn(forward_proxy(
         TcpListener::from_std(proxy).unwrap(),
         relay_address,
+        trust.acceptor(),
         tunnelled.clone(),
         carried.clone(),
     ));
@@ -152,12 +168,11 @@ async fn reach_the_relays(proxy: std::net::TcpListener, trust: TrustedCertificat
     .expect("attach a Client, which reaches its Server past the proxy");
     receive_initial_state(&mut client).await;
 
-    let address = PROXIED_ADDRESS.to_owned();
     client.add_relay(address.clone()).await.unwrap();
     let login = client
         .begin_relay_login(&address)
         .await
-        .expect("reach the Relay through the system's proxy");
+        .expect("reach the Relay, through the system's proxy where it is elsewhere");
     assert!(provider.approve(
         &login.user_code,
         Identity {
@@ -176,18 +191,19 @@ async fn reach_the_relays(proxy: std::net::TcpListener, trust: TrustedCertificat
         }
     })
     .await
-    .expect("the Server keeps its connection through the proxy");
-    assert!(
+    .expect("the Server keeps its connection to the Relay");
+    assert_eq!(
         carried
             .lock()
             .unwrap()
             .iter()
-            .any(|target| target.contains(PROXIED_HOST)),
-        "the proxy carried the Server to its Relay"
+            .any(|target| target.starts_with(PROXIED_HOST)),
+        TRUST_IS_GIVEN,
+        "the proxy carried the Server to its Relay, where that is elsewhere"
     );
 
-    // Serving through the Relay, the Server waits there through the proxy,
-    // and takes up a join asked of it on a connection of its own there,
+    // Serving through the Relay, the Server waits there, by the proxy where it
+    // is elsewhere, and takes up a join asked of it on a connection of its own there,
     // handing what the join carries to its acceptor.
     for mutation in [
         SettingMutation::ServingPort { value: Some(0) },
@@ -205,7 +221,7 @@ async fn reach_the_relays(proxy: std::net::TcpListener, trust: TrustedCertificat
         .expect("Serve through the Relay");
     let voice = RelayVoice {
         at: relay_address,
-        known_as: PROXIED_ADDRESS.to_owned(),
+        known_as: address.clone(),
     };
     let asking = rcgen::KeyPair::generate().unwrap();
     voice.log_in(&provider, &asking, "583231", "octocat").await;
@@ -217,7 +233,7 @@ async fn reach_the_relays(proxy: std::net::TcpListener, trust: TrustedCertificat
             .await,
     );
     assert!(
-        carried.lock().unwrap().len() >= proxied_before + 2,
+        !TRUST_IS_GIVEN || carried.lock().unwrap().len() >= proxied_before + 2,
         "the Server waits at its Relay, and takes a join up there, through the proxy"
     );
 
@@ -277,7 +293,7 @@ async fn reach_the_relays(proxy: std::net::TcpListener, trust: TrustedCertificat
             code: live.clone(),
         })
         .await
-        .expect("the code delivers the Invite through the proxy");
+        .expect("the code delivers the Invite");
     assert_eq!(delivered.invite, issued.invite);
     let burned = client.new_short_code().await.unwrap().code;
     let attempted = another_code(&burned);
@@ -348,10 +364,9 @@ async fn reach_the_relays(proxy: std::net::TcpListener, trust: TrustedCertificat
 
     // A Relay serving HTTPS itself, from certificate files, whose
     // certificate the machine's trust store trusts, is logged in at as any
-    // other. Only Linux names its trust store in the environment, so only
-    // there can a test add to it.
-    let mut other_material = vec![loopback_address, loopback_login.user_code];
-    if cfg!(target_os = "linux") {
+    // other.
+    let mut other_material = vec![address, loopback_address, loopback_login.user_code];
+    if TRUST_IS_GIVEN {
         // The Relay is known by the address of a route to it that carries
         // its TLS untouched, which listens before the Relay does.
         let route = ObservedTcpProxy::start((std::net::Ipv4Addr::LOCALHOST, 9).into()).await;
@@ -468,19 +483,21 @@ async fn reach_the_relays(proxy: std::net::TcpListener, trust: TrustedCertificat
     }
 }
 
-/// A forward HTTP proxy carrying every request for [`PROXIED_HOST`] to the
-/// Relay at `relay`, and tunnelling every connection asked for to
-/// [`MISNAMED_HOST`] to wherever `tunnelled` says, noting the target each
-/// request named.
+/// An HTTP proxy tunnelling every connection asked for to [`PROXIED_HOST`] to
+/// the Relay at `relay`, whose HTTPS it ends as `serving_https` does, as a
+/// reverse proxy before a Relay would, and to [`MISNAMED_HOST`] to wherever
+/// `tunnelled` says, noting the target each request named.
 async fn forward_proxy(
     listener: TcpListener,
     relay: std::net::SocketAddr,
+    serving_https: tokio_rustls::TlsAcceptor,
     tunnelled: Arc<Mutex<Option<std::net::SocketAddr>>>,
     carried: Arc<Mutex<Vec<String>>>,
 ) {
     while let Ok((mut inbound, _)) = listener.accept().await {
         let carried = carried.clone();
         let tunnelled = tunnelled.clone();
+        let serving_https = serving_https.clone();
         tokio::spawn(async move {
             let mut head = Vec::new();
             while !head.ends_with(b"\r\n\r\n") {
@@ -491,53 +508,40 @@ async fn forward_proxy(
                 head.push(byte[0]);
             }
             let head = String::from_utf8_lossy(&head).into_owned();
-            let Some((request_line, rest)) = head.split_once("\r\n") else {
-                return;
-            };
-            let mut parts = request_line.split(' ');
-            let (Some(method), Some(target), Some(version)) =
-                (parts.next(), parts.next(), parts.next())
-            else {
+            let mut parts = head.split(' ');
+            let (Some(method), Some(target)) = (parts.next(), parts.next()) else {
                 return;
             };
             carried.lock().unwrap().push(target.to_owned());
-            if method == "CONNECT" {
-                let to = target
+            let to_the_relay = target.starts_with(PROXIED_HOST);
+            let to = if to_the_relay {
+                Some(relay)
+            } else {
+                target
                     .strip_prefix(MISNAMED_HOST)
-                    .and_then(|_| *tunnelled.lock().unwrap());
-                let Some(to) = to else {
-                    let _ = inbound
-                        .write_all(b"HTTP/1.1 502 Bad Gateway\r\ncontent-length: 0\r\n\r\n")
-                        .await;
-                    return;
-                };
-                let Ok(mut outbound) = TcpStream::connect(to).await else {
-                    return;
-                };
-                if inbound
-                    .write_all(b"HTTP/1.1 200 Connection established\r\n\r\n")
-                    .await
-                    .is_ok()
-                {
-                    let _ = tokio::io::copy_bidirectional(&mut inbound, &mut outbound).await;
-                }
-                return;
-            }
-            let Some(path) = target
-                .strip_prefix("http://")
-                .and_then(|target| target.strip_prefix(PROXIED_HOST))
-                .and_then(|target| target.find('/').map(|slash| &target[slash..]))
-            else {
+                    .and_then(|_| *tunnelled.lock().unwrap())
+            };
+            let Some(to) = to.filter(|_| method == "CONNECT") else {
                 let _ = inbound
                     .write_all(b"HTTP/1.1 502 Bad Gateway\r\ncontent-length: 0\r\n\r\n")
                     .await;
                 return;
             };
-            let Ok(mut outbound) = TcpStream::connect(relay).await else {
+            let Ok(mut outbound) = TcpStream::connect(to).await else {
                 return;
             };
-            let forwarded = format!("{method} {path} {version}\r\n{rest}");
-            if outbound.write_all(forwarded.as_bytes()).await.is_ok() {
+            if inbound
+                .write_all(b"HTTP/1.1 200 Connection established\r\n\r\n")
+                .await
+                .is_err()
+            {
+                return;
+            }
+            if to_the_relay {
+                if let Ok(mut inbound) = serving_https.accept(inbound).await {
+                    let _ = tokio::io::copy_bidirectional(&mut inbound, &mut outbound).await;
+                }
+            } else {
                 let _ = tokio::io::copy_bidirectional(&mut inbound, &mut outbound).await;
             }
         });

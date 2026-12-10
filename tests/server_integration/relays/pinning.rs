@@ -524,6 +524,7 @@ async fn an_unusable_address_is_refused_alone_and_the_others_still_apply() {
             42,
             format!("https://{}.example.test", "a".repeat(4096)),
             NOWHERE,
+            "http://plain.example.test",
         ]),
     );
     server
@@ -544,8 +545,8 @@ async fn an_unusable_address_is_refused_alone_and_the_others_still_apply() {
         .iter()
         .filter(|diagnostic| diagnostic.key.as_deref() == Some("serving.relays"))
         .collect::<Vec<_>>();
-    assert_eq!(refused.len(), 4, "{refused:?}");
-    for (diagnostic, entry) in refused.iter().zip(1..) {
+    assert_eq!(refused.len(), 5, "{refused:?}");
+    for (diagnostic, entry) in refused.iter().zip([1, 2, 3, 4, 6]) {
         assert!(
             diagnostic.message.contains(&format!("entry {entry} ")),
             "says which: {diagnostic:?}"
@@ -555,6 +556,18 @@ async fn an_unusable_address_is_refused_alone_and_the_others_still_apply() {
             "and never what it held: {diagnostic:?}"
         );
     }
+    assert!(
+        refused[4]
+            .message
+            .contains("because non-loopback relay addresses must use https://"),
+        "one by plain HTTP elsewhere says what it must be: {refused:?}"
+    );
+
+    // It is so from a start as from a change.
+    server.restart().await;
+    let listed = server.client.list_relays().await.unwrap().relays;
+    assert_eq!(listed.len(), 1, "{listed:?}");
+    assert_eq!(listed[0].address, NOWHERE);
 
     server.shutdown().await;
 }

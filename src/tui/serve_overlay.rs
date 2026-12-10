@@ -471,7 +471,9 @@ pub(super) enum WayAction {
 impl WayAction {
     pub(super) fn of(withheld: Option<RelayWithheld>, login_under_way: bool) -> Self {
         match withheld {
-            None => Self::ToggleOffered,
+            // Nothing at its row puts right the address a Relay stands at,
+            // and one withheld is never toggled.
+            None | Some(RelayWithheld::AddressUnusable) => Self::ToggleOffered,
             Some(RelayWithheld::LoginNeeded) if login_under_way => Self::ShowLogin,
             Some(RelayWithheld::LoginNeeded) => Self::BeginLogin,
             Some(RelayWithheld::NotServedThrough) => Self::ServeThrough,

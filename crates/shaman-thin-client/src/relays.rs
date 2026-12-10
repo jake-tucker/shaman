@@ -315,6 +315,10 @@ impl Relays {
             let shaman_protocol::Way::Relay(relay) = way else {
                 continue;
             };
+            // No login helps a way nothing is ever dialled by.
+            if unusable(relay) {
+                continue;
+            }
             match self.standing(relay) {
                 Standing::NoLogin => {
                     return Some(RelayHint::LoginNeeded {
@@ -362,6 +366,7 @@ impl Relays {
                         .or(held.stored().extension.account.as_ref())
                         .map(account_words),
                     words: match state {
+                        _ if unusable(&address) => UNUSABLE,
                         RelayRowState::LoggedIn => "logged in",
                         RelayRowState::LoginNeeded => "login needed",
                         RelayRowState::LoggingIn => "logging in",
@@ -664,6 +669,16 @@ fn standing(client: &RelayClient<PhoneHooks>, relay: &str) -> Standing {
     }
 }
 
+/// What a row says of a Relay at an address nothing is ever asked at.
+pub(crate) const UNUSABLE: &str = "relay address must use https://";
+
+/// Whether nothing is ever asked of the Relay `relay` names, by plain HTTP
+/// elsewhere than the loopback say, as a Pairing an earlier Shaman stored may
+/// name one (ADR-0105).
+pub(crate) fn unusable(relay: &str) -> bool {
+    shaman_pairing::relay::undiallable(relay).is_some()
+}
+
 /// A Relay's address as a reader reads it: an HTTPS Relay by its host.
 pub(crate) fn shown(relay: &str) -> String {
     relay.strip_prefix("https://").unwrap_or(relay).to_owned()
@@ -786,6 +801,40 @@ mod tests {
     use shaman_pairing::relay;
 
     use super::*;
+
+    /// A Relay an earlier Shaman stored at a plain `http://` address elsewhere
+    /// is kept and says what is wrong with it, with no login offered there,
+    /// which could never be done; nothing is dialled through it (ADR-0105).
+    #[test]
+    fn a_relay_stored_at_a_plain_address_elsewhere_is_offered_no_login() {
+        let runtime = tokio::runtime::Runtime::new().unwrap();
+        let directory = tempfile::tempdir().unwrap();
+        let address = "http://relay.example.com";
+        std::fs::write(
+            directory.path().join(relay::RELAYS_FILE),
+            serde_json::json!([{
+                "address": address,
+                "logged_in": true,
+                "login_needed": true,
+            }])
+            .to_string(),
+        )
+        .unwrap();
+        let relays = Relays::for_tests(directory.path(), runtime.handle());
+
+        let rows = relays.rows();
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].words, UNUSABLE);
+        assert!(rows[0].login.is_none());
+        let plain = shaman_protocol::Way::Relay(address.to_owned());
+        assert!(relays.hint(std::slice::from_ref(&plain)).is_none());
+        assert!(!relays.ways().chosen(address));
+        let secure = shaman_protocol::Way::Relay("https://relay.example.com".to_owned());
+        assert!(matches!(
+            relays.hint(&[plain, secure]),
+            Some(RelayHint::LoginNeeded { relay }) if relay == "https://relay.example.com"
+        ));
+    }
 
     /// The Account the phone stores on an entry rides beside whatever
     /// another stored there, which a write by the phone keeps as it was.

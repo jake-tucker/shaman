@@ -256,6 +256,9 @@ struct ChosenRelays {
 /// Why an Invite cannot offer `relay`, withheld as `withheld` says.
 fn way_withheld(relay: &Relay, withheld: RelayWithheld) -> WayLeftOut {
     match withheld {
+        RelayWithheld::AddressUnusable => WayLeftOut::RelayAddressUnusable {
+            address: relay.address.clone(),
+        },
         RelayWithheld::LoginNeeded => WayLeftOut::RelayLoginNeeded {
             relay: Box::new(relay.clone()),
         },

@@ -393,7 +393,7 @@ fn an_address_that_cannot_be_used_is_refused_where_the_reader_can_see_it() {
 
     type_terminal_text(&mut application, "relay.example.com");
     let request = addition(press(&mut application, KeyCode::Enter), "relay.example.com");
-    let refusal = "a relay's address is an https:// or http:// address";
+    let refusal = "non-loopback relay addresses must use https://";
     application
         .handle_event(ApplicationEvent::RelayAdditionFailed {
             request,

@@ -1,0 +1,265 @@
+//! Relays at plain `http://` addresses elsewhere than this machine's loopback,
+//! which an earlier Shaman took and stored, and this one reaches none of
+//! (ADR-0105): what was stored still loads, reads as what to do about it, is
+//! dialled and told to nobody, and goes when its user removes it.
+
+use serde_json::json;
+use shaman::protocol::{
+    InviteOfferAnswer, InviteRelays, IssueInviteRequest, OfferInviteRequest, Outlook, RemoteStatus,
+    Way, WayLeftOut,
+};
+
+use super::{
+    pairing::{REMOTE, RemoteApi},
+    *,
+};
+
+/// What every surface says of such an address.
+const SAID: &str = "non-loopback relay addresses must use https://";
+
+/// A Relay's address nothing stored holds a Login at, and no test dials.
+const SECURE: &str = "https://relay.example.test";
+
+/// A listener on this machine's loopback, and an address that reaches it
+/// where the system carries an IPv4 address mapped into IPv6 there, though it
+/// is not one of the loopback's own: so a Server that dialled it would be seen
+/// to.
+async fn plain_elsewhere() -> (tokio::net::TcpListener, String) {
+    let listener = tokio::net::TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, 0))
+        .await
+        .expect("listen where a dial would arrive");
+    let port = listener.local_addr().unwrap().port();
+    (listener, format!("http://[::ffff:7f00:1]:{port}"))
+}
+
+/// Fails if anything connects to `listener` within a span far longer than the
+/// Server's injected retry backoff.
+async fn assert_never_dialled(listener: &tokio::net::TcpListener) {
+    let dialled = timeout(Duration::from_millis(100), listener.accept()).await;
+    assert!(dialled.is_err(), "the Relay was dialled by plain HTTP");
+}
+
+impl TestServer {
+    /// Stops the Server, has `edit` write what it stored as `file` again, as
+    /// an earlier Shaman would have left it, and starts it.
+    async fn restart_having_stored(
+        &mut self,
+        file: &str,
+        edit: impl FnOnce(&mut serde_json::Value),
+    ) {
+        self.server
+            .take()
+            .expect("the Server is running")
+            .shutdown()
+            .await
+            .expect("stop the Server");
+        let path = self.config.data_dir().join(file);
+        let mut stored = std::fs::read(&path).map_or_else(
+            |_| json!([]),
+            |bytes| serde_json::from_slice(&bytes).expect("decode what is stored"),
+        );
+        edit(&mut stored);
+        std::fs::create_dir_all(self.config.data_dir()).expect("make the data directory");
+        std::fs::write(&path, stored.to_string()).expect("write what is stored");
+        let (server, client) = run_server(
+            &self.config,
+            &self.timings,
+            &self.provider,
+            self.state.path(),
+            &self.channel,
+        )
+        .await;
+        self.server = Some(server);
+        self.client = client;
+    }
+}
+
+#[tokio::test]
+async fn a_stored_plain_relay_elsewhere_is_kept_undialled_and_offered_to_nobody_until_removed() {
+    let (listener, plain) = plain_elsewhere().await;
+    let relay = TestRelay::start().await;
+    let (mut workstation, laptop) =
+        super::pairing::serving_through(&relay, "plain-stored", relay_timings()).await;
+    let invite = workstation.invite(vec![Way::Relay(relay.address())]).await;
+    laptop.redeem_as(invite, REMOTE).await.expect("pair");
+
+    // One whose Login stood, and one the Relay had come to refuse: either
+    // Served through.
+    let lapsed = "http://relay.example.test";
+    workstation
+        .restart_having_stored("relays.json", |stored| {
+            for (address, login_needed) in [(plain.as_str(), false), (lapsed, true)] {
+                stored.as_array_mut().unwrap().insert(
+                    0,
+                    json!({
+                        "address": address,
+                        "logged_in": true,
+                        "login_needed": login_needed,
+                        "serve_through": true,
+                    }),
+                );
+            }
+        })
+        .await;
+
+    workstation
+        .wait_for_state(&relay.address(), RelayState::LoggedIn)
+        .await;
+    for address in [plain.as_str(), lapsed] {
+        let kept = workstation.relay(address).await.expect("the entry is kept");
+        assert_eq!(kept.state, RelayState::Unreachable, "{kept:?}");
+        let why = kept.unreachable.expect("it says why").message;
+        assert!(why.contains(SAID) && why.contains("remove"), "{why}");
+    }
+    let refused = workstation
+        .client
+        .begin_relay_login(&plain)
+        .await
+        .expect_err("no login is begun there");
+    assert_eq!(error_code(&refused), SessionErrorCode::InvalidRelayAddress);
+    assert_eq!(super::pairing::error_message(&refused), SAID);
+
+    // It is in no Invite, however it is asked for, and a Peer is told of the
+    // others alone.
+    workstation
+        .client
+        .issue_invite(IssueInviteRequest {
+            ways: vec![Way::Relay(plain.clone())],
+        })
+        .await
+        .expect_err("an Invite offers no such Relay");
+    laptop.wait_for_remote(RemoteStatus::Available).await;
+    let _in_view = laptop
+        .client
+        .outlook(Outlook::Remote(REMOTE.to_owned()))
+        .subscribe_catalog();
+    laptop
+        .wait_for_remote_ways(&[Way::Relay(relay.address())])
+        .await;
+    assert_never_dialled(&listener).await;
+
+    for address in [plain.as_str(), lapsed] {
+        let removal = workstation
+            .client
+            .remove_relay(address)
+            .await
+            .expect("remove the entry by its address as it stands");
+        assert_eq!(removal.address, address);
+        assert!(!removal.acknowledged, "its Relay was asked nothing");
+        assert!(workstation.relay(address).await.is_none());
+    }
+    assert_never_dialled(&listener).await;
+    workstation.restart().await;
+    assert_eq!(
+        workstation.client.list_relays().await.unwrap().relays.len(),
+        1,
+        "what was removed stays removed"
+    );
+
+    workstation.shutdown().await;
+    laptop.shutdown().await;
+}
+
+/// `shaman serve invite` offering every Relay held leaves such a one out,
+/// saying so, and offers the rest.
+#[tokio::test]
+async fn an_invite_of_every_relay_leaves_a_stored_plain_one_out() {
+    let relay = TestRelay::start().await;
+    let (mut workstation, laptop) =
+        super::pairing::serving_through(&relay, "plain-every", relay_timings()).await;
+    let plain = "http://relay.example.test";
+    workstation
+        .restart_having_stored("relays.json", |stored| {
+            stored.as_array_mut().unwrap().push(json!({
+                "address": plain,
+                "logged_in": true,
+                "login_needed": false,
+                "serve_through": true,
+            }));
+        })
+        .await;
+    workstation
+        .wait_for_state(&relay.address(), RelayState::LoggedIn)
+        .await;
+
+    let answer = workstation
+        .client
+        .offer_invite(OfferInviteRequest {
+            addresses: false,
+            relays: InviteRelays::Every,
+            wsl: None,
+        })
+        .await
+        .unwrap();
+    let InviteOfferAnswer::Issued(offered) = answer else {
+        panic!("{answer:?}");
+    };
+    assert_eq!(offered.issued.ways, [Way::Relay(relay.address())]);
+    assert_eq!(
+        offered.left_out,
+        [WayLeftOut::RelayAddressUnusable {
+            address: plain.to_owned()
+        }]
+    );
+    assert!(offered.not_answering.is_empty());
+
+    workstation.shutdown().await;
+    laptop.shutdown().await;
+}
+
+#[tokio::test]
+async fn a_pairing_stored_with_a_plain_relay_way_stands_and_is_reached_by_its_others() {
+    let (listener, plain) = plain_elsewhere().await;
+    let workstation = TestServer::start("plain-way-workstation").await;
+    let mut laptop = TestServer::start("plain-way-laptop").await;
+    workstation.serve().await;
+    let direct = workstation.way();
+    let invite = workstation.invite(vec![direct.clone()]).await;
+    laptop.redeem_as(invite, REMOTE).await.expect("pair");
+
+    let ways = [
+        Way::Relay(plain.clone()),
+        Way::Relay(SECURE.to_owned()),
+        direct.clone(),
+    ];
+    // The laptop holds a Login at that Relay too, as it did to pair there.
+    let login = json!({ "address": plain, "logged_in": true, "login_needed": false });
+    std::fs::write(
+        laptop.config.data_dir().join("relays.json"),
+        json!([login]).to_string(),
+    )
+    .unwrap();
+    laptop
+        .restart_having_stored("remotes.json", |stored| {
+            stored[0]["ways"] = serde_json::to_value(&ways).unwrap();
+            stored[0]["answered"] = json!([ways[0]]);
+        })
+        .await;
+
+    assert_eq!(
+        laptop.remote_ways().await,
+        ways,
+        "every way is kept, as it was written"
+    );
+    let sessions = RemoteApi::of(&laptop)
+        .get("/v1/sessions")
+        .send()
+        .await
+        .unwrap();
+    assert!(sessions.status().is_success(), "{}", sessions.status());
+
+    // With no other way left, the Pairing stands, out of reach.
+    laptop
+        .restart_having_stored("remotes.json", |stored| {
+            stored[0]["ways"] = json!([ways[0]]);
+            stored[0]["answered"] = json!([ways[0]]);
+        })
+        .await;
+    let health = laptop.client.probe_remote(REMOTE).await.unwrap();
+    assert_eq!(health.status, RemoteStatus::Unavailable, "{health:?}");
+    assert_eq!(laptop.remote_ways().await, [Way::Relay(plain)]);
+    assert_never_dialled(&listener).await;
+
+    laptop.shutdown().await;
+    workstation.shutdown().await;
+}

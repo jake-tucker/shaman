@@ -9,6 +9,8 @@ use std::collections::HashSet;
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
+pub use shaman_relay_address::RelayAddressError;
+
 /// The event a followed login reports its progress under.
 pub const RELAY_LOGIN_EVENT: &str = "relay_login";
 
@@ -29,8 +31,17 @@ pub const MAX_TOLD_RELAY_LEN: usize = 512;
 /// Document's list is held to, and the settings panel's editor of it, as
 /// everything asked of a Relay by its address is.
 pub fn holdable_relay_address(address: &str) -> Option<String> {
-    shaman_relay_address::canonical_address(address)
-        .filter(|address| address.len() <= MAX_TOLD_RELAY_LEN)
+    parse_relay_address(address).ok()
+}
+
+/// As [`holdable_relay_address`], saying why an address is none an entry can
+/// be held for. One longer than [`MAX_TOLD_RELAY_LEN`] is malformed.
+pub fn parse_relay_address(address: &str) -> Result<String, RelayAddressError> {
+    let address = shaman_relay_address::parse_address(address)?;
+    if address.len() > MAX_TOLD_RELAY_LEN {
+        return Err(RelayAddressError::Malformed);
+    }
+    Ok(address)
 }
 
 /// Of `addresses`, each one an entry can be held for, written the one way a

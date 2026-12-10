@@ -40,7 +40,7 @@ use axum::{
     routing::get,
     serve::{IncomingStream, Listener},
 };
-use shaman_relay_protocol::{ENDPOINT_PATH, SPOKEN, Version, canonical_address};
+use shaman_relay_protocol::{ENDPOINT_PATH, SPOKEN, Version, parse_address};
 use tokio::{
     net::TcpListener,
     sync::{mpsc, watch},
@@ -703,9 +703,9 @@ pub async fn start(
             "the interval the Relay reads its certificate files again at must be longer than nothing"
         );
     }
-    let public_address = canonical_address(&config.public_address).with_context(|| {
+    let public_address = parse_address(&config.public_address).with_context(|| {
         format!(
-            "the Relay's public address `{}` is not an https:// or http:// address naming a host",
+            "the Relay's public address `{}` cannot be used",
             config.public_address
         )
     })?;
@@ -715,9 +715,9 @@ pub async fn start(
         .transpose()?;
     if certificate.is_some() && public_address.starts_with("http://") {
         tracing::warn!(
-            "the Relay serves HTTPS, yet its public address {public_address} has Servers reach \
-             it by plain HTTP, which only something between them carrying it to the Relay's \
-             HTTPS can make work"
+            "the Relay serves HTTPS, yet its public address {public_address} has Servers on this \
+             machine's loopback reach it by plain HTTP, which only something there carrying it to \
+             the Relay's HTTPS can make work"
         );
     }
     // One Relay runs on its records at a time, holding the lock beside them

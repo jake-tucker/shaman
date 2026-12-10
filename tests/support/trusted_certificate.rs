@@ -1,9 +1,9 @@
-//! A test CA and leaf certificate for `127.0.0.1`, shared by the process-isolated TLS
+//! A test CA and leaf certificate for `127.0.0.1` and whatever else a test names, shared by the process-isolated TLS
 //! system tests (`relay_system` and `outbound_tls_system`).
 
 use std::sync::Arc;
 
-/// A certificate for `127.0.0.1` issued by a CA of the test's own, and the bundle holding
+/// A certificate for `127.0.0.1`, and any name given beside it, issued by a CA of the test's own, and the bundle holding
 /// that CA as a trust store would.
 pub(crate) struct TrustedCertificate {
     _directory: tempfile::TempDir,
@@ -13,7 +13,13 @@ pub(crate) struct TrustedCertificate {
 }
 
 impl TrustedCertificate {
+    #[allow(dead_code)]
     pub(crate) fn mint(authority_name: &str) -> Self {
+        Self::mint_naming(authority_name, &[])
+    }
+
+    /// The same, the certificate naming each of `hosts` too.
+    pub(crate) fn mint_naming(authority_name: &str, hosts: &[&str]) -> Self {
         let mut authority = rcgen::CertificateParams::new(Vec::<String>::new()).unwrap();
         authority.is_ca = rcgen::IsCa::Ca(rcgen::BasicConstraints::Unconstrained);
         authority.key_usages = vec![
@@ -27,7 +33,11 @@ impl TrustedCertificate {
             rcgen::CertifiedIssuer::self_signed(authority, rcgen::KeyPair::generate().unwrap())
                 .unwrap();
         let key = rcgen::KeyPair::generate().unwrap();
-        let certificate = rcgen::CertificateParams::new(vec!["127.0.0.1".to_owned()])
+        let names = std::iter::once("127.0.0.1")
+            .chain(hosts.iter().copied())
+            .map(str::to_owned)
+            .collect::<Vec<_>>();
+        let certificate = rcgen::CertificateParams::new(names)
             .unwrap()
             .signed_by(&key, &*authority)
             .unwrap();

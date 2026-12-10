@@ -67,9 +67,12 @@ rather than make one.
 ### `public_address`
 
 The address Servers reach this Relay at, exactly as its users add it in Shaman — such as
-`https://relay.example.com`. It is an `https://` or `http://` address naming a host, with a port and a
-path where they are needed, and no user, query or fragment; an address with no scheme is taken to be
-`https://`. Every Server proves its identity key for the address it knows the Relay by, so this must be
+`https://relay.example.com`. It is an `https://` address naming a host, with a port and a path where they
+are needed, and no user, query or fragment; an address with no scheme is taken to be `https://`. Plain
+`http://` is taken only for a Relay its Servers reach on their own machine's loopback, named as
+`localhost`, an address in `127.0.0.0/8`, or `[::1]`: anywhere else — on a private network too — logins
+would cross the network in the clear, so both the Relay and Shaman refuse such an address, and no setting
+allows one. Every Server proves its identity key for the address it knows the Relay by, so this must be
 that very address: the scheme, host, port and path users are given. Behind a reverse proxy it is the
 proxy's address, not the Relay's own. A Relay is known by its address, so moving it to another means
 each user adding it again and logging in again.
@@ -79,7 +82,7 @@ each user adding it again and logging in again.
 How the Relay listens, given exactly one way:
 
 - **`listen_http`** — listen for plain HTTP at this address, such as `127.0.0.1:8080`, behind a reverse
-  proxy that serves HTTPS for the Relay. The public address is then the proxy's, normally `https://`.
+  proxy that serves HTTPS for the Relay. The public address is then the proxy's, and `https://`.
   No certificate file may be given.
 - **`listen_https`** — serve HTTPS at this address, such as `0.0.0.0:443`, with the certificate in
   `tls_certificate_chain_file` and its private key in `tls_private_key_file`, both PEM. The chain file
@@ -103,8 +106,9 @@ The private key files — this one and `github_private_key_file` — should be r
 alone: owned by it, with mode `0600`. On Unix, the Relay warns as it starts where its group or anyone
 else may read or change either.
 
-A Relay serving HTTPS whose public address is `http://` starts, warning that Servers will reach it by
-plain HTTP, since that works only through something that carries plain HTTP on to the Relay's HTTPS.
+A Relay serving HTTPS whose public address is an `http://` one on the loopback starts, warning that Servers
+there will reach it by plain HTTP, since that works only through something on that machine that carries
+plain HTTP on to the Relay's HTTPS.
 
 ### `trusted_proxies`
 
@@ -239,7 +243,8 @@ All but the last are refused before the Relay opens its database:
 - a key the file does not know, saying which and listing those it does;
 - a value of the wrong kind — a number in quotes, `0` where a number above 0 is wanted, an address or
   network that does not parse — saying which key, and where in the file;
-- no `public_address`, or one that is not an `https://` or `http://` address naming a host;
+- no `public_address`, or one that is not an `https://` address naming a host, or an `http://` one on the
+  loopback;
 - no way to listen, or both `listen_http` and `listen_https`;
 - a certificate file given with `listen_http`, or one missing with `listen_https`;
 - `admit_users`, `admit_organizations` or `github_private_key_file` without `github_client_id`, and

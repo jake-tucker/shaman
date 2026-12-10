@@ -61,7 +61,10 @@ use super::{
     Wanted, WslTransport, crypto_provider, internal_pairing_failure, no_longer_wanted,
     public_key_from_certificate, relay_refusal, small_answer,
 };
-use crate::protocol::{SessionError, SessionErrorCode, Way};
+use crate::{
+    canonical_relay,
+    protocol::{SessionError, SessionErrorCode, Way},
+};
 
 /// The body of every request a redeeming Server asks: each is whole before
 /// it is asked, so it can be asked again by another way.
@@ -1088,12 +1091,17 @@ impl WayDialer {
     /// only on Windows or inside WSL2 Linux, and a Relay way only at a Relay
     /// this Server's user has chosen by adding or pinning it. A Relay way at
     /// any other — one the Remote told of, say — is listed with the Remote,
-    /// and nothing is asked of that Relay.
+    /// and nothing is asked of that Relay. Nor is it of one at an address no
+    /// Relay is reached at, which a Pairing an earlier Shaman stored may hold
+    /// a way through: the Pairing keeps the way, and its others are dialled.
     pub fn dials(&self, way: &Way) -> bool {
         match way {
             Way::Direct(_) => true,
             Way::Wsl { .. } => self.wsl.can_dial(),
-            Way::Relay(relay) => self.relays.get().is_some_and(|relays| relays.chosen(relay)),
+            Way::Relay(relay) => {
+                canonical_relay(relay)
+                    && self.relays.get().is_some_and(|relays| relays.chosen(relay))
+            }
             Way::Unknown => false,
         }
     }
@@ -1418,7 +1426,7 @@ mod tests {
         };
         let client = paired_http_client(identity.public_key(), &identity, None, dialer).unwrap();
         let interest = client.interest.subscribe();
-        let way = Way::Relay("http://relay.invalid".to_owned());
+        let way = Way::Relay("https://relay.invalid".to_owned());
         let connector = WayConnector {
             way,
             tls: client.tls.clone(),
@@ -1526,7 +1534,7 @@ mod tests {
         });
         let dialer = dialling(&identity, relays, tokio::time::Duration::from_millis(100));
         let client = paired_http_client(identity.public_key(), &identity, None, dialer).unwrap();
-        let connector = client.connector(&Way::Relay("http://relay.invalid".to_owned()));
+        let connector = client.connector(&Way::Relay("https://relay.invalid".to_owned()));
 
         let joined = tokio::time::timeout(
             tokio::time::Duration::from_secs(5),
@@ -1714,7 +1722,7 @@ mod tests {
         let mut dialer = dialling(&identity, relays, tokio::time::Duration::from_secs(5));
         dialer.keepalive = TEST_KEEPALIVE;
         let client = paired_http_client(identity.public_key(), &identity, None, dialer).unwrap();
-        let connector = client.connector(&Way::Relay("http://relay.invalid".to_owned()));
+        let connector = client.connector(&Way::Relay("https://relay.invalid".to_owned()));
         let Carrier { mut sender, .. } = make_connection(connector)
             .await
             .expect("the joined stream stands");
@@ -1802,7 +1810,7 @@ mod tests {
             timeout: tokio::time::Duration::from_secs(60),
         };
         let client = paired_http_client(identity.public_key(), &identity, None, dialer).unwrap();
-        let way = Way::Relay("http://relay.invalid".to_owned());
+        let way = Way::Relay("https://relay.invalid".to_owned());
         let health = || {
             Request::get("/health")
                 .body(RequestBody::default())
@@ -2240,6 +2248,52 @@ mod tests {
                 .is_empty(),
             "nothing reached the proxy"
         );
+    }
+
+    /// A Relay way is dialled at a Relay its user has chosen, and at none at
+    /// an address no Relay is reached at, however it was chosen (ADR-0105).
+    #[test]
+    fn a_relay_way_at_a_plain_address_elsewhere_is_never_dialled() {
+        /// Relays every one of which its user has chosen.
+        struct EveryRelay;
+
+        impl RelayWays for EveryRelay {
+            fn served_through(&self, _relay: &str) -> Option<String> {
+                None
+            }
+
+            fn chosen(&self, _relay: &str) -> bool {
+                true
+            }
+
+            fn join(&self, _: String, _: Vec<u8>, _: Wanted) -> crate::RelayJoin {
+                unreachable!("nothing is dialled")
+            }
+        }
+
+        let dialer = WayDialer {
+            proxies: DirectProxies::given("", ""),
+            relays: GivenRelays::default(),
+            wsl: Arc::new(crate::UnsupportedWslTransport),
+            server: IdentityMaterial::fresh().public_key().into(),
+            handshake_timeout: tokio::time::Duration::from_secs(5),
+            direct_head_start: tokio::time::Duration::from_millis(250),
+            direct_retry_interval: tokio::time::Duration::from_secs(5),
+            keepalive: TEST_KEEPALIVE,
+        };
+        assert!(dialer.relays.set(Arc::new(EveryRelay)).is_ok());
+        for (relay, dialled) in [
+            ("https://relay.example.com", true),
+            ("http://127.0.0.1:8080", true),
+            ("http://relay.example.com", false),
+            ("http://10.0.0.8:8080", false),
+        ] {
+            assert_eq!(
+                dialer.dials(&Way::Relay(relay.to_owned())),
+                dialled,
+                "{relay}"
+            );
+        }
     }
 
     #[test]

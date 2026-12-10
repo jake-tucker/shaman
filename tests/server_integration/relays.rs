@@ -58,6 +58,8 @@ mod pairing;
 mod pairing_transport;
 #[path = "relays/pinning.rs"]
 mod pinning;
+#[path = "relays/plain_http.rs"]
+mod plain_http;
 #[path = "relays/serving.rs"]
 mod serving;
 #[path = "relays/short_invite.rs"]

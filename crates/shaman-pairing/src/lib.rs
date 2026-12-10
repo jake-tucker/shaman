@@ -48,7 +48,9 @@ use shaman_protocol as protocol;
 use shaman_text::shown_text;
 
 use crate::{
-    protocol::{InviteText, OfferHeldUp, SessionErrorCode, UnreachableReason, Way},
+    protocol::{
+        InviteText, OfferHeldUp, RelayAddressError, SessionErrorCode, UnreachableReason, Way,
+    },
     signer::IdentitySigner,
 };
 
@@ -1055,6 +1057,19 @@ pub fn parse_invite(invite: &str) -> std::result::Result<ParsedInvite, PairingFa
             "That invite offers only ways a newer Shaman knows; update Shaman here",
         ));
     }
+    let not_https = payload.ways.iter().any(|way| {
+        matches!(way, Way::Relay(relay)
+            if shaman_relay_protocol::parse_address(relay) == Err(RelayAddressError::NotHttps))
+    });
+    if not_https {
+        return Err(PairingFailure::new(
+            SessionErrorCode::InvalidInvite,
+            format!(
+                "That invite cannot be used: {}",
+                RelayAddressError::NotHttps
+            ),
+        ));
+    }
     if !ways_are_unique_and_nonempty(&payload.ways) || !payload.ways.iter().all(well_formed) {
         return Err(PairingFailure::new(
             SessionErrorCode::InvalidInvite,
@@ -1329,6 +1344,17 @@ mod tests {
                 "{written:?}"
             );
         }
+        assert_eq!(
+            parse_invite(&invite("http://relay.example.com"))
+                .err()
+                .map(|refused| (refused.code, refused.message)),
+            Some((
+                SessionErrorCode::InvalidInvite,
+                "That invite cannot be used: non-loopback relay addresses must use https://"
+                    .to_owned()
+            )),
+            "one by plain HTTP elsewhere says what is wrong with it"
+        );
     }
 
     /// A way of a kind this build does not know, from a newer Server's

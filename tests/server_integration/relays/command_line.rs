@@ -626,9 +626,19 @@ async fn a_relay_is_added_written_the_one_way_and_adding_it_again_is_success() {
             .exits(BAD_COMMAND_LINE, &["relay", "add", bad])
             .await;
         let told = said(&refused.stderr);
-        assert!(told.contains("a Relay's address is"), "{told}");
+        assert!(told.contains("a relay's address is"), "{told}");
         assert!(!told.contains("secret"), "{told}");
     }
+    let refused = machine
+        .exits(
+            BAD_COMMAND_LINE,
+            &["relay", "add", "http://relay.example.com"],
+        )
+        .await;
+    assert_eq!(
+        said(&refused.stderr).trim(),
+        "Error: non-loopback relay addresses must use https://"
+    );
 }
 
 #[tokio::test]

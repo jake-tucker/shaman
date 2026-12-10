@@ -24,10 +24,10 @@ use crate::{
     AsideVisibility, AutoReclaim, AutoSettle, ClaudePermissionMode, CodexApprovalPolicy,
     CodexSandboxMode, CommandAutoExpand, CopilotPermissions, DerivationErrand, EffectiveSettings,
     FoldPosture, GroupPosture, LandingPage, NotificationEvents, PenaltyThreshold, ProviderId,
-    ReasoningSummaryDetail, ReasoningVisibility, ScheduledCompactionSessions, SessionContentWidth,
-    SettingMutation, SettingScope, SidebarRowDensity, SidebarScope, SidebarVisibility,
-    TextSelectionCopy, TextSelectionPlainText, ToolCallVisibility, UpdateMode,
-    holdable_relay_address, holdable_relay_addresses,
+    ReasoningSummaryDetail, ReasoningVisibility, RelayAddressError, ScheduledCompactionSessions,
+    SessionContentWidth, SettingMutation, SettingScope, SidebarRowDensity, SidebarScope,
+    SidebarVisibility, TextSelectionCopy, TextSelectionPlainText, ToolCallVisibility, UpdateMode,
+    holdable_relay_address, holdable_relay_addresses, parse_relay_address,
 };
 
 use keys::*;
@@ -389,6 +389,9 @@ pub struct TextListSettingChoice {
     /// What every entry must be, in words that follow "is not".
     entry: &'static str,
     admits: fn(&str) -> bool,
+    /// Why an entry it does not admit is none, where that is more particular
+    /// than what every entry must be.
+    refusal: fn(&str) -> Option<String>,
     seed: fn(&EffectiveSettings) -> Vec<String>,
     pin: fn(Vec<String>) -> SettingMutation,
     /// Whether each entry names a directory on the Server, which the editor
@@ -418,6 +421,7 @@ impl TextListSettingChoice {
             placeholder,
             entry,
             admits,
+            refusal: |_| None,
             seed,
             pin,
             names_directories: false,
@@ -430,6 +434,12 @@ impl TextListSettingChoice {
             names_directories: true,
             ..self
         }
+    }
+
+    /// The same list, saying by `refusal` why an entry it does not admit is
+    /// none, where that is more particular than what every entry must be.
+    pub const fn refusing(self, refusal: fn(&str) -> Option<String>) -> Self {
+        Self { refusal, ..self }
     }
 
     /// Whether each entry names a directory on the Server, so the editor
@@ -459,7 +469,10 @@ impl TextListSettingChoice {
         match entries.iter().position(|entry| !(self.admits)(entry)) {
             Some(index) => Err(RefusedEntry {
                 index,
-                reason: format!("\"{}\" is not {}", entries[index], self.entry),
+                reason: match (self.refusal)(&entries[index]) {
+                    Some(why) => format!("\"{}\" cannot be used: {why}", entries[index]),
+                    None => format!("\"{}\" is not {}", entries[index], self.entry),
+                },
             }),
             None => Ok((self.pin)(entries)),
         }
@@ -468,6 +481,12 @@ impl TextListSettingChoice {
     /// Whether the Setting takes `entry` as one of the list's.
     pub fn admits(self, entry: &str) -> bool {
         (self.admits)(entry)
+    }
+
+    /// Why `entry`, which the Setting does not take, is refused, in words that
+    /// follow "because" and leave out what `entry` says.
+    pub fn refusal(self, entry: &str) -> String {
+        (self.refusal)(entry).unwrap_or_else(|| format!("it is not {}", self.entry))
     }
 
     /// What every entry must be, in words that follow "is not".
@@ -500,14 +519,18 @@ pub const WORKSPACE_ROOTS_LIST: TextListSettingChoice = TextListSettingChoice::n
 pub const SERVING_RELAYS_LIST: TextListSettingChoice = TextListSettingChoice::new(
     "Relays this server holds an entry for",
     "add a relay's address",
-    "an http:// or https:// address of at most 512 characters naming a relay's host, with no \
-     credentials, query or fragment",
+    "an https:// address of at most 512 characters naming a relay's host, or an http:// one on \
+     this machine's loopback, with no credentials, query or fragment",
     |address| holdable_relay_address(address).is_some(),
     |settings| settings.serving.relays.clone(),
     |addresses| SettingMutation::ServingRelays {
         value: Some(holdable_relay_addresses(addresses)),
     },
-);
+)
+.refusing(|address| match parse_relay_address(address) {
+    Err(refusal @ RelayAddressError::NotHttps) => Some(refusal.to_string()),
+    Err(RelayAddressError::Malformed) | Ok(_) => None,
+});
 
 fn spell_session_content_width(maximum: u64) -> String {
     format!("max {maximum} columns")
@@ -2274,7 +2297,7 @@ pub const SCHEMA: &[SettingDescriptor] = &[
         sidekick: SidekickAccess::Hidden,
         values: SettingValues::Open {
             named: &[],
-            accepts: "a list of http:// or https:// addresses each naming a relay's host",
+            accepts: "a list of https:// addresses each naming a relay's host, or http:// ones on this machine's loopback",
             spell: |settings| match settings.serving.relays.as_slice() {
                 [] => "none".to_owned(),
                 relays => relays.join(", "),

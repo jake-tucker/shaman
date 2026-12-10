@@ -46,7 +46,7 @@ use serde::{Deserialize, Deserializer, Serialize, Serializer, de::Error as _};
 mod proof;
 
 pub use proof::{NONCE_LEN, ProofError, fingerprint, proof_message, supports_key, verify_proof};
-pub use shaman_relay_address::canonical_address;
+pub use shaman_relay_address::{RelayAddressError, canonical_address, on_loopback, parse_address};
 
 /// Where beneath a Relay's address a Server opens its WebSocket.
 pub const ENDPOINT_PATH: &str = "/connect";

@@ -45,7 +45,7 @@ use crate::{
         relay::{
             Conversation, Ending, HeldRelay, LoginStanding, Observed, RelayClient,
             RelayClientTimings, RelayFailure, RelayHooks, RelayJoiner, StoredRelay,
-            records_failure, relay_address, relay_not_found,
+            records_failure, relay_address, relay_not_found, undiallable,
         },
     },
     protocol::{
@@ -578,6 +578,11 @@ impl RelayController {
                         false
                     }
                 };
+                // An address nothing is ever asked at stays one, so the entry
+                // is left as it reads until it is removed.
+                if undiallable(&address).is_some() {
+                    return;
+                }
                 // A connection ended because the Server now is, or is no
                 // longer, to wait is opened again at once.
                 if rewished {
@@ -1057,9 +1062,13 @@ fn offered(held: &Held) -> bool {
 /// Login the Relay comes to refuse withdraws nothing, since one fresh login
 /// from any Server of its Account restores it, and the Peers that rely on the
 /// Relay then recover through it on their own; only its user's choice
-/// withdraws it — no longer to Serve through it, or to remove it.
+/// withdraws it — no longer to Serve through it, or to remove it. One at an
+/// address no Relay is reached at, as an earlier Shaman may have stored, is
+/// told to nobody, whatever was chosen of it.
 fn is_told(held: &Held) -> bool {
-    held.stored().extension.serve_through && held.stored().logged_in()
+    held.stored().extension.serve_through
+        && held.stored().logged_in()
+        && undiallable(held.address()).is_none()
 }
 
 /// The Relay of `held`, as the Server's Clients are told of it.
@@ -1185,6 +1194,46 @@ mod tests {
             "{}",
             failure.message
         );
+    }
+
+    /// The connection kept to a Relay stored at an address nothing is ever
+    /// asked at is given up at once rather than tried again, the entry left
+    /// saying why; and it is told to no Peer (ADR-0105).
+    #[tokio::test]
+    async fn a_relay_at_an_address_nothing_is_asked_at_is_not_tried_again() {
+        let directory = tempfile::tempdir().unwrap();
+        std::fs::write(
+            directory.path().join(crate::pairing::relay::RELAYS_FILE),
+            serde_json::json!([{
+                "address": "http://relay.example.com",
+                "logged_in": true,
+                "login_needed": false,
+                "serve_through": true,
+            }])
+            .to_string(),
+        )
+        .unwrap();
+        let relays = controller(directory.path());
+        relays.start();
+        let connection = relays.client.lock()[0]
+            .beside
+            .connection
+            .take()
+            .expect("the Server has logged in there");
+        tokio::time::timeout(Duration::from_secs(60), connection.task)
+            .await
+            .expect("the connection is given up for good")
+            .unwrap();
+
+        let listed = relays.list().relays;
+        assert_eq!(listed[0].state, crate::protocol::RelayState::Unreachable);
+        let why = &listed[0].unreachable.as_ref().unwrap().message;
+        assert!(
+            why.starts_with("non-loopback relay addresses must use https://"),
+            "{why}"
+        );
+        assert!(told(&relays.client.lock()).is_empty());
+        assert!(!offered(&relays.client.lock()[0]));
     }
 
     /// What the Serving layer stores on an entry is written beside the
