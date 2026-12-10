@@ -248,11 +248,12 @@ impl SessionStore {
             .publish_catalog_change(SessionCatalogChange::BranchPullRequestChanged { status });
     }
 
-    /// Where every Worktree reading that moved is told from now on, in
-    /// place of wherever it was told before.
+    /// Where every Worktree whose branch may have moved is told from now on,
+    /// in place of wherever it was told before: one whose reading moved, and
+    /// the one a Turn just settled in.
     pub(crate) fn hear_checkout_moves(
         &self,
-    ) -> tokio::sync::mpsc::UnboundedReceiver<crate::protocol::CheckoutSummary> {
+    ) -> tokio::sync::mpsc::UnboundedReceiver<crate::protocol::CheckoutAssociation> {
         let (moves, heard) = tokio::sync::mpsc::unbounded_channel();
         self.state
             .lock()
@@ -433,7 +434,7 @@ mod tests {
         let data_dir = tempfile::tempdir().unwrap();
         let origin = tempfile::tempdir().unwrap();
         let destination = tempfile::tempdir().unwrap();
-        let (repository, writer, store) = store(data_dir.path()).await;
+        let (_repository, writer, store) = store(data_dir.path()).await;
         let mut checked_out = link("Acme/Widget", 7, PullRequestLinkSource::Checkout);
         checked_out.snapshot = Some(snapshot("Fix it", 1));
         let session_id = begin(&store, origin.path(), vec![checked_out]);
@@ -541,6 +542,42 @@ mod tests {
             &snapshot("Other", 4),
         );
         assert!(changes(&mut feed).is_empty());
+        writer.shutdown().await.unwrap();
+    }
+
+    /// A pull request read while a Session's history waits in storage is
+    /// kept on its link once the history is read in, and the history whole.
+    #[tokio::test]
+    async fn a_snapshot_read_while_a_history_waits_in_storage_stands_once_it_is_read_in() {
+        let data_dir = tempfile::tempdir().unwrap();
+        let origin = tempfile::tempdir().unwrap();
+        let linked = link("acme/widget", 7, PullRequestLinkSource::Manual);
+        let (_repository, writer, first) = store(data_dir.path()).await;
+        let session_id = begin(&first, origin.path(), vec![linked.clone()]);
+        complete_first_turn(&first, session_id);
+        writer.shutdown().await.unwrap();
+        drop(first);
+
+        let (_repository, writer, second) = store(data_dir.path()).await;
+        second.record_pull_request_snapshot(&linked.pull_request, None, &snapshot("Anew", 9));
+        second.hydrate(session_id).await.unwrap();
+        // A later change of the Session takes nothing of it back.
+        second.set_title(session_id, "Renamed").unwrap();
+        let held = second.snapshot(session_id).unwrap();
+        assert_eq!((held.prompts.len(), held.turns.len()), (1, 1));
+        let title = |links: &[SessionPullRequestLink]| {
+            links[0].snapshot.as_ref().map(|read| read.title.clone())
+        };
+        assert_eq!(title(&held.linked_pull_requests).as_deref(), Some("Anew"));
+        writer.shutdown().await.unwrap();
+        drop(second);
+
+        let (_repository, writer, third) = store(data_dir.path()).await;
+        third.hydrate(session_id).await.unwrap();
+        let read = third.snapshot(session_id).unwrap();
+        assert_eq!((read.prompts.len(), read.turns.len()), (1, 1));
+        assert_eq!(read.title, "Renamed");
+        assert_eq!(title(&read.linked_pull_requests).as_deref(), Some("Anew"));
         writer.shutdown().await.unwrap();
     }
 

@@ -231,7 +231,7 @@ impl GitSourceControl {
     /// The ssh command a Clone has Git run, where it must name one for Git
     /// to ask nothing; see [`unasking_ssh`]. Reads what the user names: in
     /// the environment, which a Clone keeps, and in Git's configuration.
-    async fn unasking_ssh(&self, directory: &Path) -> Option<String> {
+    pub(super) async fn unasking_ssh(&self, directory: &Path) -> Option<String> {
         let named = |name: &str| {
             let inherited = std::env::var(name).ok();
             let given = self
@@ -1008,7 +1008,7 @@ fn sh_quoted(text: &str) -> String {
 /// at once rather than leaving it waiting on a prompt nobody sees, and so
 /// does a key or host its ssh would have to ask about, where `ssh` is the
 /// command that ssh is run as (see [`unasking_ssh`]).
-fn unasking_environment(ssh: Option<&str>) -> Vec<(&'static str, &str)> {
+pub(super) fn unasking_environment(ssh: Option<&str>) -> Vec<(&'static str, &str)> {
     let mut environment = vec![
         // An empty askpass is none, whatever `core.askPass` or `SSH_ASKPASS`
         // names, so Git falls back on the terminal prompt that

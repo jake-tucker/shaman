@@ -132,6 +132,12 @@ impl SessionStore {
                     persisted.snapshot.session.working_since = held.snapshot.session.working_since;
                     persisted.snapshot.session.monitoring_since =
                         held.snapshot.session.monitoring_since;
+                    // Linked or read anew while the history waited, they may
+                    // be newer than what storage had when it was read.
+                    persisted
+                        .snapshot
+                        .linked_pull_requests
+                        .clone_from(&held.snapshot.linked_pull_requests);
                     persisted.snapshot.watches = held.snapshot.watches.clone();
                     persisted.snapshot.subagent_usage = held.snapshot.subagent_usage;
                     persisted.snapshot.total_cost = held.snapshot.total_cost;

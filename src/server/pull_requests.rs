@@ -13,9 +13,10 @@
 //! never for a branch merely seen.
 
 use std::{
-    collections::HashSet,
+    collections::{HashMap, HashSet},
     path::{Path, PathBuf},
     sync::{Arc, Mutex},
+    time::Duration,
 };
 
 use axum::{
@@ -35,15 +36,15 @@ use crate::{
     },
     protocol::{
         BranchPullRequest, BranchPullRequestStatus, BranchPullRequestStatusRequest,
-        CheckoutAssociation, CheckoutPullRequestRequest, CheckoutRevision, ExecutionDirectory,
-        ForgeErrorKind, ForgeKind, GIT_BRANCH_PR_STATUS_PATH, GIT_CHECKOUT_PR_PATH,
-        GIT_RESOLVE_PR_PATH, GIT_WORKING_TREE_STATUS_PATH, LinkPullRequestRequest,
-        PULL_REQUEST_LINKED_SESSIONS_PATH, PULL_REQUEST_STATUSES_PATH, PullRequestCheckout,
-        PullRequestCheckoutMode, PullRequestLinkSource, PullRequestLinkedSessions,
-        PullRequestLinkedSessionsAnswer, PullRequestLinkedSessionsRequest, PullRequestRef,
-        PullRequestState, PullRequestStatus, PullRequestStatuses, PullRequestStatusesRequest,
-        Repository, RepositoryId, ResolvePullRequestRequest, ResolvedPullRequest, SessionErrorCode,
-        SessionId, SessionPullRequestLink, SessionPullRequestLinks, UnlinkPullRequestRequest,
+        CheckoutAssociation, CheckoutPullRequestRequest, ExecutionDirectory, ForgeErrorKind,
+        ForgeKind, GIT_BRANCH_PR_STATUS_PATH, GIT_CHECKOUT_PR_PATH, GIT_RESOLVE_PR_PATH,
+        GIT_WORKING_TREE_STATUS_PATH, LinkPullRequestRequest, PULL_REQUEST_LINKED_SESSIONS_PATH,
+        PULL_REQUEST_STATUSES_PATH, PullRequestCheckout, PullRequestCheckoutMode,
+        PullRequestLinkSource, PullRequestLinkedSessions, PullRequestLinkedSessionsAnswer,
+        PullRequestLinkedSessionsRequest, PullRequestRef, PullRequestState, PullRequestStatus,
+        PullRequestStatuses, PullRequestStatusesRequest, Repository, RepositoryId,
+        ResolvePullRequestRequest, ResolvedPullRequest, SessionErrorCode, SessionId,
+        SessionPullRequestLink, SessionPullRequestLinks, UnlinkPullRequestRequest,
         WorkingTreeStatus, WorkingTreeStatusRequest,
     },
     sessions::{PullRequestLinkError, SessionStore},
@@ -215,6 +216,16 @@ fn without_user(url: &str) -> String {
     }
 }
 
+/// Whether `error`, asking one of a Repository's remotes, says only that the
+/// next is the one to ask: it has no such thing, or is a host no credential
+/// speaks for.
+fn looks_further(error: &ForgeError) -> bool {
+    matches!(
+        error.kind,
+        ForgeErrorKind::NotFound | ForgeErrorKind::NotConfigured
+    )
+}
+
 /// `mutex`, locked, whatever a panic elsewhere left it holding.
 fn held<T>(mutex: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
     mutex
@@ -233,6 +244,11 @@ pub(super) struct PullRequests {
     /// The branches being read again behind a reader, so none is read twice
     /// at once.
     refreshing: Arc<Mutex<HashSet<(RepositoryId, String)>>>,
+    /// The commit each branch stood at as its pull request was last read, so
+    /// it is read again only where the branch moved since.
+    read_at: Arc<Mutex<HashMap<(RepositoryId, String), String>>>,
+    /// How long a Session's beginning waits on what its first Turn is told.
+    context_timeout: Duration,
 }
 
 impl PullRequests {
@@ -241,6 +257,7 @@ impl PullRequests {
         source_control: SourceControlService,
         sessions: SessionStore,
         branches: BranchStatuses,
+        context_timeout: Duration,
     ) -> Self {
         Self {
             forge,
@@ -248,6 +265,8 @@ impl PullRequests {
             sessions,
             branches,
             refreshing: Arc::default(),
+            read_at: Arc::default(),
+            context_timeout,
         }
     }
 
@@ -258,16 +277,24 @@ impl PullRequests {
         let mut moves = self.sessions.hear_checkout_moves();
         let this = self.clone();
         tokio::spawn(async move {
-            while let Some(reading) = moves.recv().await {
-                let Some(CheckoutRevision::Branch { name, .. }) = &reading.revision else {
+            while let Some(checkout) = moves.recv().await {
+                if !this.branches.recently_observed(&checkout.id) {
+                    continue;
+                }
+                let Ok(LocalWorkingTreeStatus {
+                    branch: Some(branch),
+                    head_sha: Some(head),
+                    ..
+                }) = this
+                    .source_control
+                    .working_tree_status(&checkout.root)
+                    .await
+                else {
                     continue;
                 };
-                if this.branches.recently_observed(&reading.association.id) {
-                    this.refresh_behind(
-                        reading.association.root.clone(),
-                        reading.association.repository.clone(),
-                        name.clone(),
-                    );
+                let key = (checkout.repository.clone(), branch.clone());
+                if held(&this.read_at).get(&key) != Some(&head) {
+                    this.refresh_behind(checkout.root, checkout.repository, branch);
                 }
             }
         });
@@ -402,7 +429,9 @@ impl PullRequests {
                         .cloned();
                     return Ok((detail, base, remotes));
                 }
-                Err(error) if error.kind == ForgeErrorKind::NotFound => not_found = Some(error),
+                // Nothing there, or a host no credential speaks for — a
+                // remote that is no GitHub at all, say: the next is asked.
+                Err(error) if looks_further(&error) => not_found = Some(error),
                 Err(error) => return Err(Failure::Forge(error)),
             }
         }
@@ -457,17 +486,15 @@ impl PullRequests {
         } else {
             PullRequestPush::ReadOnly
         };
+        let mut switched = None;
         let place = match request.mode {
             PullRequestCheckoutMode::Local => {
                 let checkout = checkout.ok_or_else(|| {
                     Failure::Workspace("the directory is in no Worktree".to_owned())
                 })?;
-                if self.sessions.checkout_activity(&checkout).working != 0 {
-                    return Err(Failure::Working);
-                }
-                PullRequestCheckoutPlace::Local {
-                    root: checkout.root,
-                }
+                let root = checkout.root.clone();
+                switched = Some(checkout);
+                PullRequestCheckoutPlace::Local { root }
             }
             PullRequestCheckoutMode::Worktree => PullRequestCheckoutPlace::Worktree {
                 fragment: format!(
@@ -488,10 +515,19 @@ impl PullRequests {
             push,
             place,
         };
+        // A Turn leases its Worktree under the same guard, so none begins in
+        // one between its being found idle and its being switched.
+        let guard = self.source_control.mutation_guard(&repository.id).await;
+        if let Some(checkout) = &switched
+            && self.sessions.checkout_activity(checkout).working != 0
+        {
+            return Err(Failure::Working);
+        }
         let checked = self
             .source_control
             .checkout_pull_request(&repository, &request.directory, &plan)
             .await?;
+        drop(guard);
         // The branch it is on has this pull request, as just read.
         let (status, changed) = self.branches.record_read(
             &repository.id,
@@ -617,13 +653,16 @@ impl PullRequests {
                 "no remote of the Repository names a GitHub repository".to_owned(),
             ));
         }
-        let upstream = self
+        let local = self
             .source_control
             .working_tree_status(directory)
             .await
             .ok()
-            .filter(|status| status.branch.as_deref() == Some(branch))
-            .and_then(|status| status.upstream_ref);
+            .filter(|status| status.branch.as_deref() == Some(branch));
+        if let Some(head) = local.as_ref().and_then(|status| status.head_sha.clone()) {
+            held(&self.read_at).insert((repository_id.clone(), branch.to_owned()), head);
+        }
+        let upstream = local.and_then(|status| status.upstream_ref);
         let (head_remote, head_branch) = upstream
             .as_deref()
             .and_then(|upstream| {
@@ -655,6 +694,7 @@ impl PullRequests {
             }
         }
         let mut found = Ok(None);
+        let mut answered = false;
         for target in targets {
             match self
                 .forge
@@ -671,12 +711,47 @@ impl PullRequests {
                     found = Ok(Some(detail));
                     break;
                 }
-                Ok(None) => {}
+                Ok(None) => {
+                    answered = true;
+                    found = Ok(None);
+                }
+                Err(error) if looks_further(&error) => {
+                    if !answered {
+                        found = Err(error);
+                    }
+                }
                 Err(error) => {
                     found = Err(error);
                     break;
                 }
             }
+        }
+        // A fork's branch is found by neither its name here nor `origin`:
+        // it says itself which pull request it was checked out for.
+        if matches!(found, Ok(None))
+            && let Ok(Some(checked_out)) = self
+                .source_control
+                .checked_out_pull_request(directory, branch)
+                .await
+            && let Some(base) = remotes
+                .iter()
+                .find(|remote| remote.name == checked_out.remote)
+        {
+            let pull_request = PullRequestRef {
+                forge: ForgeKind::GitHub,
+                host: base.host.as_str().to_owned(),
+                repository: base.repository.clone(),
+                number: checked_out.number,
+            };
+            let policy = match priority {
+                Priority::Background => BatchPolicy::BACKGROUND,
+                _ => BatchPolicy::INTERACTIVE,
+            };
+            found = self
+                .forge
+                .refresh_pull_request(&pull_request, priority, policy)
+                .await
+                .map(|read| Some(read.into_value()));
         }
         let (status, changed) = match &found {
             Ok(detail) => {
@@ -774,15 +849,22 @@ impl PullRequests {
         let link = links
             .iter_mut()
             .find(|link| link.source == PullRequestLinkSource::Checkout)?;
-        let body = match self
-            .forge
-            .pull_request(
+        let read = tokio::time::timeout(
+            self.context_timeout,
+            self.forge.pull_request(
                 &link.pull_request,
                 Priority::Interactive,
                 BatchPolicy::INTERACTIVE,
-            )
-            .await
-        {
+            ),
+        )
+        .await
+        .unwrap_or_else(|_| {
+            Err(ForgeError::new(
+                ForgeErrorKind::UpstreamUnavailable,
+                "the host did not answer in time",
+            ))
+        });
+        let body = match read {
             Ok(read) => {
                 let detail = read.into_value();
                 link.snapshot = Some(detail.snapshot);

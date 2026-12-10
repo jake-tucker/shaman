@@ -1123,6 +1123,7 @@ fn killing_the_server_under_an_open_session_recovers_and_stays_in_it() {
         client
             .create_session(CreateSessionRequest {
                 linked_issues: Vec::new(),
+                linked_pull_requests: Vec::new(),
                 session_id: None,
                 preparation_id: None,
                 agent_selection: None,
@@ -1637,6 +1638,7 @@ printf '%s' "$mark"
         client
             .create_session(CreateSessionRequest {
                 linked_issues: Vec::new(),
+                linked_pull_requests: Vec::new(),
                 session_id: None,
                 preparation_id: None,
                 agent_selection: None,

@@ -605,3 +605,69 @@ async fn a_fork_s_pull_request_is_pushed_by_url_only_where_its_maintainers_may()
         fixture.git(main, &["rev-parse", "upstream/main"])
     );
 }
+
+#[tokio::test]
+async fn a_pull_request_s_branch_is_never_read_as_an_option_of_git() {
+    let fixture = fixture();
+    let head = fixture.publish(7, "main", &fixture.fork);
+    let repository = fixture.repository().await;
+    for branch in ["-D", "--detach", "a..b", ""] {
+        let refused = fixture
+            .adapter
+            .checkout_pull_request(
+                &repository,
+                &fixture.main,
+                &fixture.plan(
+                    7,
+                    branch,
+                    &head,
+                    false,
+                    PullRequestPush::ReadOnly,
+                    PullRequestCheckoutPlace::Worktree {
+                        fragment: "pr-7-x".into(),
+                    },
+                ),
+            )
+            .await;
+        assert!(
+            matches!(refused, Err(PullRequestCheckoutRefusal::Failed(_))),
+            "{branch:?}: {refused:?}"
+        );
+    }
+    assert!(!fixture.main.join(".worktrees").exists());
+}
+
+#[tokio::test]
+async fn a_branch_s_own_commits_and_changes_are_told_against_its_base() {
+    let fixture = fixture();
+    let main = &fixture.main;
+    fixture.git(main, &["switch", "--quiet", "-c", "feature"]);
+    fixture.commit(main, "one.txt", "1\n");
+    let second = fixture.commit(main, "two.txt", "2\n");
+    std::fs::write(main.join("README.md"), "changed\n").unwrap();
+    let log = fixture
+        .adapter
+        .log_since(main, "upstream/main", 10)
+        .await
+        .unwrap();
+    let subjects = log
+        .iter()
+        .map(|commit| commit.subject.as_str())
+        .collect::<Vec<_>>();
+    assert_eq!(subjects, ["write two.txt", "write one.txt"]);
+    assert_eq!(log[0].sha, second);
+    let diff = fixture
+        .adapter
+        .diff_against(main, "upstream/main", 64 * 1024)
+        .await
+        .unwrap();
+    for name in ["one.txt", "two.txt", "README.md"] {
+        assert!(diff.contains(name), "{name} in {diff}");
+    }
+    let cut = fixture
+        .adapter
+        .diff_against(main, "upstream/main", 40)
+        .await
+        .unwrap();
+    assert_eq!(cut.len(), 40);
+}
