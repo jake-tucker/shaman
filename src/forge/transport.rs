@@ -154,10 +154,20 @@ pub struct ApiAnswer {
     pub not_modified: bool,
     /// The next page's URL, from the answer's `Link` header.
     pub next_page: Option<String>,
+    /// When what the body says was last read whole: now, or, for an answer
+    /// revalidated `304`, when it was first read. A poller holds a kept
+    /// answer no longer than its freshness ceiling past this, however often
+    /// the host says it is unchanged — [`FRESHNESS_CEILING`] for checks.
+    pub read_at: SessionTimestamp,
     /// The credential the request was made with, to pin for the steps that
     /// follow.
     pub credential: ForgeCredential,
 }
+
+/// The longest a pull request's checks revalidated `304` are believed
+/// before they are read whole again, since a check run's own state can move
+/// without the representations polled for it changing.
+pub const FRESHNESS_CEILING: Duration = Duration::from_secs(5 * 60);
 
 impl ApiAnswer {
     pub fn json<T: serde::de::DeserializeOwned>(&self) -> Result<T, ForgeError> {
@@ -175,6 +185,7 @@ struct Kept {
     etag: String,
     body: Bytes,
     next_page: Option<String>,
+    read_at: SessionTimestamp,
     used: SessionTimestamp,
 }
 
@@ -217,11 +228,11 @@ impl Etags {
         &self,
         key: &(String, String),
         now: SessionTimestamp,
-    ) -> Option<(Bytes, Option<String>)> {
+    ) -> Option<(Bytes, Option<String>, SessionTimestamp)> {
         let mut kept = self.lock();
         let entry = kept.get_mut(key)?;
         entry.used = now;
-        Some((entry.body.clone(), entry.next_page.clone()))
+        Some((entry.body.clone(), entry.next_page.clone(), entry.read_at))
     }
 
     fn keep(&self, key: (String, String), kept_answer: Kept) {
@@ -431,7 +442,9 @@ impl super::Forge {
         let next = next_page(&headers);
         match status {
             304 if etag.is_some() => {
-                let Some((body, next_page)) = inner.etags.used(&etag_key, inner.clock.now()) else {
+                let Some((body, next_page, read_at)) =
+                    inner.etags.used(&etag_key, inner.clock.now())
+                else {
                     return Err(ForgeError::new(
                         ForgeErrorKind::UpstreamUnavailable,
                         "the answer to revalidate was no longer kept",
@@ -442,6 +455,7 @@ impl super::Forge {
                     body,
                     not_modified: true,
                     next_page,
+                    read_at,
                     credential,
                 })
             }
@@ -455,6 +469,7 @@ impl super::Forge {
                             etag: etag.to_owned(),
                             body: body.clone(),
                             next_page: next.clone(),
+                            read_at: inner.clock.now(),
                             used: inner.clock.now(),
                         },
                     );
@@ -464,6 +479,7 @@ impl super::Forge {
                     body,
                     not_modified: false,
                     next_page: next,
+                    read_at: inner.clock.now(),
                     credential,
                 })
             }
@@ -491,6 +507,7 @@ impl super::Forge {
                 body,
                 not_modified: false,
                 next_page: next,
+                read_at: inner.clock.now(),
                 credential,
             }),
         }

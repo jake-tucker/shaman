@@ -30,11 +30,14 @@ async fn a_poll_the_host_answers_not_modified_spends_nothing_and_reads_what_was_
 
     let first = fixture.forge.call(poll()).await.unwrap();
     assert!(!first.not_modified);
+    let read_at = first.read_at;
     let spent = fake.rate_limit("core").remaining;
     for _ in 0..3 {
         let again = fixture.forge.call(poll()).await.unwrap();
         assert!(again.not_modified);
         assert_eq!(again.json::<Value>().unwrap(), runs);
+        // Read whole when it was first read, however often revalidated.
+        assert_eq!(again.read_at, read_at);
     }
     assert_eq!(
         fake.rate_limit("core").remaining,

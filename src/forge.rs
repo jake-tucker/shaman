@@ -40,7 +40,7 @@ pub use gh::GH_PROCESS_CONCURRENCY;
 pub use host::{ForgeHost, remote_forge_host};
 pub use media::{MEDIA_BYTES, MediaAnswer, MediaFailure};
 pub use rate_limit::{Priority, RESERVE_RATIO};
-pub use transport::{API_SLOTS, ApiAnswer, ApiRequest};
+pub use transport::{API_SLOTS, ApiAnswer, ApiRequest, FRESHNESS_CEILING};
 
 use crate::{
     clock::ServerClock,
