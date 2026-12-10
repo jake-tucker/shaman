@@ -2,7 +2,7 @@
 //! top-level Session, taking a link away, and reading the issues a Session
 //! is begun from, which its first Turn is told of.
 
-use std::time::Duration;
+use std::{collections::HashSet, time::Duration};
 
 use super::SessionOperations;
 use crate::{
@@ -10,15 +10,12 @@ use crate::{
     issues::{IssueError, IssueTrackers, link_to},
     protocol::{
         IssueDetail, IssueErrorKind, IssueLinkRequest, IssueLinkSource, IssueRef,
-        LinkSessionIssueRequest, SessionId, SessionIssueLink, SessionTimestamp,
+        LinkSessionIssueRequest, MAX_ISSUES_STARTED_FROM, SessionId, SessionIssueLink,
+        SessionTimestamp,
     },
     provider::IssueContext,
     sessions::IssueLinkError,
 };
-
-/// The most issues one Session is begun from: each is read as it begins, and
-/// its first Turn tells of them all.
-const MAX_BEGUN_FROM: usize = 20;
 
 /// The Issue Trackers a Session's issues are read through, and the longest
 /// its beginning waits on what they say: past that, it begins knowing what its
@@ -40,20 +37,23 @@ fn no_tracker() -> IssueLinkError {
 impl SessionOperations {
     /// Reads each of `requested` from its tracker, filling in its key, title
     /// and URL as the tracker has them, and answers what the Session's first
-    /// Turn is told of them. An issue its tracker does not answer for in time
+    /// Turn is told of them, one asked for twice left out the second time. An
+    /// issue its tracker does not answer for in time
     /// is told of as its asker described it: a tracker's silence never keeps
     /// a Session from beginning.
     pub(super) async fn read_linked_issues(
         &self,
-        requested: &mut [IssueLinkRequest],
+        requested: &mut Vec<IssueLinkRequest>,
     ) -> Result<Option<IssueContext>, IssueLinkError> {
         if requested.is_empty() {
             return Ok(None);
         }
-        if requested.len() > MAX_BEGUN_FROM {
+        let mut named = HashSet::new();
+        requested.retain(|request| named.insert(request.issue.normalized()));
+        if requested.len() > MAX_ISSUES_STARTED_FROM {
             return Err(IssueLinkError::Issue(IssueError::new(
                 IssueErrorKind::InvalidInput,
-                format!("a session is started from {MAX_BEGUN_FROM} issues at most"),
+                format!("a session is started from {MAX_ISSUES_STARTED_FROM} issues at most"),
             )));
         }
         let IssueReads { trackers, budget } = self.issues.as_ref().ok_or_else(no_tracker)?;

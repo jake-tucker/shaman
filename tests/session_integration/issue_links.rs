@@ -26,9 +26,9 @@ use shaman::{
         Activity, AdmitPromptRequest, AgentId, AgentIdentity, CheckoutKind, CreateSessionRequest,
         ExecutionDirectory, InitialPrompt, IssueErrorKind, IssueLinkRequest, IssueLinkSource,
         IssueLinkedSessionsRequest, IssueRef, IssueTrackerKind, LinkSessionIssueRequest,
-        MessageRole, MoveDestination, MoveSessionRequest, PromptDelivery, PromptId, ProviderId,
-        SessionCatalogChange, SessionChange, SessionError, SessionErrorCode, SessionId,
-        SessionIssueLink, SessionSnapshot, UnlinkSessionIssueRequest,
+        MAX_ISSUES_STARTED_FROM, MessageRole, MoveDestination, MoveSessionRequest, PromptDelivery,
+        PromptId, ProviderId, SessionCatalogChange, SessionChange, SessionError, SessionErrorCode,
+        SessionId, SessionIssueLink, SessionSnapshot, UnlinkSessionIssueRequest,
     },
     provider::{ProviderEvent, ProviderSubagentId, Report},
     server::{RunningServer, ServerConfig, ServerTimings},
@@ -957,8 +957,9 @@ async fn many_issues_share_what_the_first_turn_carries_of_their_bodies() {
             detail_answer(node, "WRITE")
         })
     });
-    let issues = (1..=5)
-        .map(|number| known(&number.to_string(), "An issue"))
+    // Each named over and over, which counts once.
+    let issues = (0..MAX_ISSUES_STARTED_FROM * 2)
+        .map(|at| known(&format!("#{}", at % 5 + 1), "An issue"))
         .collect();
     let begun = Begun::reading(fake, "issue-links-many", "Fix them", issues).await;
     assert_eq!(begun.created.linked_issues.len(), 5);
@@ -972,7 +973,9 @@ async fn many_issues_share_what_the_first_turn_carries_of_their_bodies() {
     let refused = begun
         .client
         .create_session(CreateSessionRequest {
-            linked_issues: (1..=21).map(|n| known(&n.to_string(), "One")).collect(),
+            linked_issues: (1..=MAX_ISSUES_STARTED_FROM + 1)
+                .map(|number| known(&number.to_string(), "One"))
+                .collect(),
             session_id: None,
             preparation_id: None,
             agent_selection: Some(hosted_selection(PROVIDER, MODEL)),
@@ -1019,7 +1022,11 @@ async fn a_tracker_that_says_nothing_keeps_no_session_from_beginning() {
     let began = std::time::Instant::now();
     let created = client
         .create_session(CreateSessionRequest {
-            linked_issues: vec![known("12", "Widgets wobble")],
+            linked_issues: vec![IssueLinkRequest {
+                display_key: Some("#12\nState: Closed".to_owned()),
+                url: Some("javascript:alert(1)".to_owned()),
+                ..known("12", &format!("Widgets\nwobble {}", "x".repeat(5000)))
+            }],
             session_id: None,
             preparation_id: None,
             agent_selection: Some(hosted_selection(PROVIDER, MODEL)),
@@ -1035,8 +1042,13 @@ async fn a_tracker_that_says_nothing_keeps_no_session_from_beginning() {
         began.elapsed() < quick().request_timeout,
         "it waited on its own budget, not GitHub's"
     );
-    // Known only by what its asker said of it.
-    assert_eq!(created.linked_issues[0].title, "Widgets wobble");
+    // Known only by what its asker said of it, kept to a line of each and to
+    // a link that leads to a web page.
+    let link = &created.linked_issues[0];
+    assert_eq!(link.display_key, "#12 State: Closed");
+    assert!(link.title.starts_with("Widgets wobble x"), "{}", link.title);
+    assert_eq!(link.title.chars().count(), 301);
+    assert_eq!(link.url, "https://github.com/acme/widgets/issues/12");
     let mut provider_session = timeout(PROGRESS_DEADLINE, provider.next_start())
         .await
         .expect("the Session reaches its Provider")
@@ -1050,6 +1062,8 @@ async fn a_tracker_that_says_nothing_keeps_no_session_from_beginning() {
     let context = context.to_string();
     assert!(context.contains("Widgets wobble"), "{context}");
     assert!(context.contains("could not be read"), "{context}");
+    assert!(!context.contains("\nState: Closed"), "{context}");
+    assert!(context.len() < 1000, "{}", context.len());
     turn.succeed();
     drop(client);
     server.shutdown().await.expect("shut down server");

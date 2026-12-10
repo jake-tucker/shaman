@@ -12,11 +12,10 @@ use std::fmt;
 
 use serde::{Deserialize, Serialize};
 
-use crate::protocol::{ISSUE_PREAMBLE_BODY_BYTES, IssueDetail, SessionIssueLink};
-
-/// The most characters told of a title, and of a line of labels or
-/// assignees: each tracker allows more than anything reads well past.
-const LINE_CHARS: usize = 300;
+use crate::{
+    issues::{LINE_CHARS, one_line},
+    protocol::{ISSUE_PREAMBLE_BODY_BYTES, IssueDetail, SessionIssueLink},
+};
 
 /// The account of the issues a Session was started from.
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
@@ -125,16 +124,6 @@ fn within(text: &str, bytes: usize) -> &str {
     &text[..end]
 }
 
-/// `text` on one line, cut where it runs past what reads well.
-fn line(text: &str) -> String {
-    let mut words = text.split_whitespace().collect::<Vec<_>>().join(" ");
-    if let Some((end, _)) = words.char_indices().nth(LINE_CHARS) {
-        words.truncate(end);
-        words.push('…');
-    }
-    words
-}
-
 /// The one text the account is delivered as, whichever harness carries it.
 impl fmt::Display for IssueContext {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
@@ -167,7 +156,7 @@ impl fmt::Display for IssueAccount {
             formatter,
             "Issue {}: {}\nURL: {}\n",
             self.display_key,
-            line(&self.title),
+            one_line(&self.title, LINE_CHARS),
             self.url
         )?;
         let Some(read) = &self.read else {
@@ -176,7 +165,11 @@ impl fmt::Display for IssueAccount {
         writeln!(formatter, "State: {}", read.state)?;
         for (name, values) in [("Labels", &read.labels), ("Assignees", &read.assignees)] {
             if !values.is_empty() {
-                writeln!(formatter, "{name}: {}", line(&values.join(", ")))?;
+                writeln!(
+                    formatter,
+                    "{name}: {}",
+                    one_line(&values.join(", "), LINE_CHARS)
+                )?;
             }
         }
         if read.body_bytes == 0 {

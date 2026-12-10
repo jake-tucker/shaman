@@ -158,22 +158,12 @@ impl Planning {
     }
 }
 
-/// What a document asking planning statuses names that a host or an account
-/// without them refuses.
-const PLANNING_FIELDS: [&str; 3] = ["planningStatuses", "status", "viewerCanSetStatus"];
-
-/// Whether GitHub refused planning statuses themselves: by a schema that has
-/// none, or by an error met at one of the fields naming them. Any other
-/// failure — a rate limit, silence, an organisation's single sign-on — says
-/// nothing of whether it offers them.
+/// Whether GitHub refused planning statuses themselves, its schema having none
+/// for whoever asks. An error met at one issue or one repository says nothing
+/// of the rest, and neither does a rate limit, silence or an organisation's
+/// single sign-on.
 fn refuses_planning(errors: &[GraphqlError]) -> bool {
-    errors.iter().any(|error| {
-        error.names_the_unknown()
-            || error
-                .path
-                .iter()
-                .any(|step| PLANNING_FIELDS.contains(&step.as_str()))
-    })
+    errors.iter().any(GraphqlError::names_the_unknown)
 }
 
 impl GitHubIssues {
