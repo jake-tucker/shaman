@@ -12,8 +12,8 @@ use std::{
 use shaman::{
     protocol::WorkingTreeFile,
     source_control::{
-        GitSourceControl, PullRequestCheckoutPlace, PullRequestCheckoutPlan,
-        PullRequestCheckoutRefusal, PullRequestPush, SourceControl,
+        GitSourceControl, PullRequestCheckedOut, PullRequestCheckoutPlace, PullRequestCheckoutPlan,
+        PullRequestCheckoutRefusal, PullRequestPush, SourceControl, WorkingIn,
     },
 };
 
@@ -84,7 +84,6 @@ impl Fixture {
         &self,
         number: u64,
         head_branch: &str,
-        head_sha: &str,
         same_repository: bool,
         push: PullRequestPush,
         place: PullRequestCheckoutPlace,
@@ -94,7 +93,6 @@ impl Fixture {
             base_remote: "upstream".to_owned(),
             base_branch: "main".to_owned(),
             head_branch: head_branch.to_owned(),
-            head_sha: head_sha.to_owned(),
             same_repository,
             push,
             place,
@@ -109,6 +107,66 @@ impl Fixture {
             .workspace
             .repository
             .expect("the clone is a Repository")
+    }
+
+    /// Fetches what `plan` is of and checks it out, no Session working
+    /// anywhere.
+    async fn check_out(
+        &self,
+        plan: &PullRequestCheckoutPlan,
+    ) -> Result<PullRequestCheckedOut, PullRequestCheckoutRefusal> {
+        self.check_out_beside(plan, &|_| false).await
+    }
+
+    async fn check_out_beside(
+        &self,
+        plan: &PullRequestCheckoutPlan,
+        working_in: &WorkingIn<'_>,
+    ) -> Result<PullRequestCheckedOut, PullRequestCheckoutRefusal> {
+        let repository = self.repository().await;
+        let fetched = self.adapter.fetch_pull_request(&self.main, plan).await?;
+        self.adapter
+            .checkout_pull_request(&repository, &self.main, plan, &fetched, working_in)
+            .await
+    }
+
+    /// Pull request 7, `fix`, of the base repository itself, published one
+    /// commit past `main`, and the commit it stands at.
+    fn fix_published(&self) -> String {
+        self.git(&self.seed, &["switch", "--quiet", "-c", "fix"]);
+        self.commit(&self.seed, "fix.txt", "fixed\n");
+        self.publish(7, "fix", &self.upstream)
+    }
+
+    /// Pull request 7 checked out in `place`.
+    fn fix(&self, place: PullRequestCheckoutPlace) -> PullRequestCheckoutPlan {
+        let push = PullRequestPush::Remote {
+            remote: "upstream".into(),
+        };
+        self.plan(7, "fix", true, push, place)
+    }
+
+    fn fix_in_worktree(&self) -> PullRequestCheckoutPlan {
+        self.fix(PullRequestCheckoutPlace::Worktree {
+            fragment: "pr-7-fix".into(),
+        })
+    }
+
+    fn fix_locally(&self) -> PullRequestCheckoutPlan {
+        self.fix(PullRequestCheckoutPlace::Local {
+            root: self.main.clone(),
+        })
+    }
+
+    /// Every branch, Worktree and setting of the user's clone, which a
+    /// checkout that fails leaves as it found them.
+    fn held(&self) -> [String; 4] {
+        [
+            self.git(&self.main, &["for-each-ref", "refs/heads"]),
+            self.git(&self.main, &["worktree", "list", "--porcelain"]),
+            self.git(&self.main, &["symbolic-ref", "HEAD"]),
+            std::fs::read_to_string(self.main.join(".git").join("config")).unwrap(),
+        ]
     }
 
     fn config_of(&self, key: &str) -> Option<String> {
@@ -253,7 +311,7 @@ fn fixture() -> Fixture {
 fn files(files: &[WorkingTreeFile]) -> Vec<String> {
     files
         .iter()
-        .map(|file| format!("{} {}", file.change, file.path))
+        .map(|file| format!("{:?} {}", file.change, file.path))
         .collect()
 }
 
@@ -284,8 +342,8 @@ async fn a_worktree_s_status_is_read_against_its_upstream_and_default_branch() {
     assert_eq!(status.upstream_ref.as_deref(), Some("origin/feature"));
     assert_eq!((status.ahead_count, status.behind_count), (1, 0));
     assert_eq!(status.ahead_of_default_count, 3);
-    assert_eq!(files(&status.staged), ["A staged.txt"]);
-    assert_eq!(files(&status.unstaged), ["M README.md"]);
+    assert_eq!(files(&status.staged), ["Added staged.txt"]);
+    assert_eq!(files(&status.unstaged), ["Modified README.md"]);
     assert_eq!(status.untracked, ["loose.txt"]);
     assert_eq!(
         status.head_sha,
@@ -309,11 +367,9 @@ async fn a_local_checkout_refuses_tracked_changes_and_keeps_untracked_files_out_
     fixture.git(&fixture.seed, &["switch", "--quiet", "-c", "fix"]);
     fixture.commit(&fixture.seed, "fix.txt", "fixed\n");
     let head = fixture.publish(7, "fix", &fixture.upstream);
-    let repository = fixture.repository().await;
     let plan = fixture.plan(
         7,
         "fix",
-        &head,
         true,
         PullRequestPush::Remote {
             remote: "upstream".into(),
@@ -323,10 +379,7 @@ async fn a_local_checkout_refuses_tracked_changes_and_keeps_untracked_files_out_
 
     std::fs::write(main.join("README.md"), "mine\n").unwrap();
     assert_eq!(
-        fixture
-            .adapter
-            .checkout_pull_request(&repository, main, &plan)
-            .await,
+        fixture.check_out(&plan).await,
         Err(PullRequestCheckoutRefusal::TrackedChanges)
     );
     fixture.git(main, &["checkout", "--", "README.md"]);
@@ -334,10 +387,7 @@ async fn a_local_checkout_refuses_tracked_changes_and_keeps_untracked_files_out_
     // An untracked file the pull request has: it stays, and Git refuses.
     std::fs::write(main.join("fix.txt"), "mine\n").unwrap();
     assert!(matches!(
-        fixture
-            .adapter
-            .checkout_pull_request(&repository, main, &plan)
-            .await,
+        fixture.check_out(&plan).await,
         Err(PullRequestCheckoutRefusal::UntrackedCollision(_))
     ));
     assert_eq!(
@@ -355,11 +405,7 @@ async fn a_local_checkout_refuses_tracked_changes_and_keeps_untracked_files_out_
 
     // One it does not have is left where it stands.
     std::fs::write(main.join("notes.txt"), "mine\n").unwrap();
-    let checked = fixture
-        .adapter
-        .checkout_pull_request(&repository, main, &plan)
-        .await
-        .unwrap();
+    let checked = fixture.check_out(&plan).await.unwrap();
     assert_eq!(checked.branch, "fix");
     assert!(checked.is_on_pr_head);
     assert_eq!(fixture.git(main, &["rev-parse", "HEAD"]), head);
@@ -394,12 +440,10 @@ async fn a_worktree_checkout_makes_one_reuses_it_and_never_loses_what_it_holds()
     fixture.git(&fixture.seed, &["switch", "--quiet", "-c", "fix"]);
     fixture.commit(&fixture.seed, "fix.txt", "fixed\n");
     let head = fixture.publish(7, "fix", &fixture.upstream);
-    let repository = fixture.repository().await;
-    let worktree = |head: &str| {
+    let worktree = || {
         fixture.plan(
             7,
             "fix",
-            head,
             true,
             PullRequestPush::Remote {
                 remote: "upstream".into(),
@@ -409,11 +453,7 @@ async fn a_worktree_checkout_makes_one_reuses_it_and_never_loses_what_it_holds()
             },
         )
     };
-    let made = fixture
-        .adapter
-        .checkout_pull_request(&repository, main, &worktree(&head))
-        .await
-        .unwrap();
+    let made = fixture.check_out(&worktree()).await.unwrap();
     let root = shaman::paths::canonical(main.join(".worktrees").join("pr-7-fix-it")).unwrap();
     assert_eq!(made.root, root);
     assert!(!made.reused_worktree);
@@ -440,11 +480,7 @@ async fn a_worktree_checkout_makes_one_reuses_it_and_never_loses_what_it_holds()
     // The pull request moves on: the clean Worktree is moved forward.
     fixture.commit(&fixture.seed, "fix.txt", "fixed again\n");
     let moved = fixture.publish(7, "fix", &fixture.upstream);
-    let reused = fixture
-        .adapter
-        .checkout_pull_request(&repository, main, &worktree(&moved))
-        .await
-        .unwrap();
+    let reused = fixture.check_out(&worktree()).await.unwrap();
     assert!(reused.reused_worktree);
     assert!(reused.is_on_pr_head);
     assert_eq!(reused.root, root);
@@ -453,12 +489,8 @@ async fn a_worktree_checkout_makes_one_reuses_it_and_never_loses_what_it_holds()
     // Uncommitted changes keep it where it is.
     std::fs::write(root.join("README.md"), "mine\n").unwrap();
     fixture.commit(&fixture.seed, "fix.txt", "third\n");
-    let third = fixture.publish(7, "fix", &fixture.upstream);
-    let dirty = fixture
-        .adapter
-        .checkout_pull_request(&repository, main, &worktree(&third))
-        .await
-        .unwrap();
+    fixture.publish(7, "fix", &fixture.upstream);
+    let dirty = fixture.check_out(&worktree()).await.unwrap();
     assert!(dirty.reused_worktree);
     assert!(!dirty.is_on_pr_head);
     assert_eq!(fixture.git(&root, &["rev-parse", "HEAD"]), moved);
@@ -470,11 +502,7 @@ async fn a_worktree_checkout_makes_one_reuses_it_and_never_loses_what_it_holds()
     // So does a commit of its own the pull request does not have.
     fixture.git(&root, &["checkout", "--", "README.md"]);
     let local = fixture.commit(&root, "local.txt", "local\n");
-    let committed = fixture
-        .adapter
-        .checkout_pull_request(&repository, main, &worktree(&third))
-        .await
-        .unwrap();
+    let committed = fixture.check_out(&worktree()).await.unwrap();
     assert!(!committed.is_on_pr_head);
     assert_eq!(fixture.git(&root, &["rev-parse", "HEAD"]), local);
 
@@ -482,25 +510,19 @@ async fn a_worktree_checkout_makes_one_reuses_it_and_never_loses_what_it_holds()
     // there, locally, and never beside it.
     fixture.git(main, &["switch", "--quiet", "-c", "solo"]);
     fixture.git(&fixture.seed, &["switch", "--quiet", "-c", "solo", "main"]);
-    let solo = fixture.publish(9, "solo", &fixture.upstream);
+    fixture.publish(9, "solo", &fixture.upstream);
     let refused = fixture
-        .adapter
-        .checkout_pull_request(
-            &repository,
-            main,
-            &fixture.plan(
-                9,
-                "solo",
-                &solo,
-                true,
-                PullRequestPush::Remote {
-                    remote: "upstream".into(),
-                },
-                PullRequestCheckoutPlace::Worktree {
-                    fragment: "pr-9-solo".into(),
-                },
-            ),
-        )
+        .check_out(&fixture.plan(
+            9,
+            "solo",
+            true,
+            PullRequestPush::Remote {
+                remote: "upstream".into(),
+            },
+            PullRequestCheckoutPlace::Worktree {
+                fragment: "pr-9-solo".into(),
+            },
+        ))
         .await;
     assert!(
         matches!(
@@ -520,25 +542,18 @@ async fn a_fork_s_pull_request_is_pushed_by_url_only_where_its_maintainers_may()
     fixture.git(&fixture.seed, &["switch", "--quiet", "-c", "feature-x"]);
     fixture.commit(&fixture.seed, "x.txt", "x\n");
     let head = fixture.publish(8, "feature-x", &fixture.fork);
-    let repository = fixture.repository().await;
     let checked = fixture
-        .adapter
-        .checkout_pull_request(
-            &repository,
-            main,
-            &fixture.plan(
-                8,
-                "feature-x",
-                &head,
-                false,
-                PullRequestPush::Url {
-                    url: FORK_URL.into(),
-                },
-                PullRequestCheckoutPlace::Worktree {
-                    fragment: "pr-8-x".into(),
-                },
-            ),
-        )
+        .check_out(&fixture.plan(
+            8,
+            "feature-x",
+            false,
+            PullRequestPush::Url {
+                url: FORK_URL.into(),
+            },
+            PullRequestCheckoutPlace::Worktree {
+                fragment: "pr-8-x".into(),
+            },
+        ))
         .await
         .unwrap();
     assert_eq!(checked.branch, "feature-x");
@@ -571,21 +586,15 @@ async fn a_fork_s_pull_request_is_pushed_by_url_only_where_its_maintainers_may()
     fixture.commit(&fixture.seed, "fork.txt", "fork\n");
     let head = fixture.publish(10, "main", &fixture.fork);
     let read_only = fixture
-        .adapter
-        .checkout_pull_request(
-            &repository,
-            main,
-            &fixture.plan(
-                10,
-                "main",
-                &head,
-                false,
-                PullRequestPush::ReadOnly,
-                PullRequestCheckoutPlace::Worktree {
-                    fragment: "pr-10-fork".into(),
-                },
-            ),
-        )
+        .check_out(&fixture.plan(
+            10,
+            "main",
+            false,
+            PullRequestPush::ReadOnly,
+            PullRequestCheckoutPlace::Worktree {
+                fragment: "pr-10-fork".into(),
+            },
+        ))
         .await
         .unwrap();
     assert_eq!(read_only.branch, "pr/10-main");
@@ -609,25 +618,18 @@ async fn a_fork_s_pull_request_is_pushed_by_url_only_where_its_maintainers_may()
 #[tokio::test]
 async fn a_pull_request_s_branch_is_never_read_as_an_option_of_git() {
     let fixture = fixture();
-    let head = fixture.publish(7, "main", &fixture.fork);
-    let repository = fixture.repository().await;
+    fixture.publish(7, "main", &fixture.fork);
     for branch in ["-D", "--detach", "a..b", ""] {
         let refused = fixture
-            .adapter
-            .checkout_pull_request(
-                &repository,
-                &fixture.main,
-                &fixture.plan(
-                    7,
-                    branch,
-                    &head,
-                    false,
-                    PullRequestPush::ReadOnly,
-                    PullRequestCheckoutPlace::Worktree {
-                        fragment: "pr-7-x".into(),
-                    },
-                ),
-            )
+            .check_out(&fixture.plan(
+                7,
+                branch,
+                false,
+                PullRequestPush::ReadOnly,
+                PullRequestCheckoutPlace::Worktree {
+                    fragment: "pr-7-x".into(),
+                },
+            ))
             .await;
         assert!(
             matches!(refused, Err(PullRequestCheckoutRefusal::Failed(_))),
@@ -670,4 +672,204 @@ async fn a_branch_s_own_commits_and_changes_are_told_against_its_base() {
         .await
         .unwrap();
     assert_eq!(cut.len(), 40);
+}
+
+#[tokio::test]
+async fn a_worktree_a_session_works_in_is_neither_switched_nor_moved() {
+    let fixture = fixture();
+    let head = fixture.fix_published();
+    let made = fixture.check_out(&fixture.fix_in_worktree()).await.unwrap();
+    fixture.commit(&fixture.seed, "fix.txt", "fixed again\n");
+    let moved = fixture.publish(7, "fix", &fixture.upstream);
+    let root = made.root.clone();
+    let reused = fixture
+        .check_out_beside(&fixture.fix_in_worktree(), &|asked: &Path| asked == root)
+        .await
+        .unwrap();
+    assert!(reused.reused_worktree);
+    assert!(!reused.is_on_pr_head);
+    assert_eq!(fixture.git(&made.root, &["rev-parse", "HEAD"]), head);
+    let before = fixture.held();
+    let local = fixture.fix_locally();
+    assert_eq!(
+        fixture.check_out_beside(&local, &|_| true).await,
+        Err(PullRequestCheckoutRefusal::Working)
+    );
+    assert_eq!(fixture.held(), before);
+    // Idle, it is moved.
+    let idle = fixture.check_out(&fixture.fix_in_worktree()).await.unwrap();
+    assert!(idle.is_on_pr_head);
+    assert_eq!(fixture.git(&made.root, &["rev-parse", "HEAD"]), moved);
+}
+
+/// Its author rewrote the pull request: a Worktree standing where it was
+/// published follows it, and one holding a commit of its own does not.
+#[tokio::test]
+async fn a_rewritten_pull_request_is_followed_where_nothing_of_the_user_s_is_lost() {
+    let fixture = fixture();
+    let first = fixture.fix_published();
+    let made = fixture.check_out(&fixture.fix_in_worktree()).await.unwrap();
+    let at = || fixture.git(&made.root, &["rev-parse", "HEAD"]);
+    let rewrite = |contents: &str| {
+        std::fs::write(fixture.seed.join("fix.txt"), contents).unwrap();
+        fixture.git(
+            &fixture.seed,
+            &["commit", "--quiet", "--all", "--amend", "-m", contents],
+        );
+        fixture.publish(7, "fix", &fixture.upstream)
+    };
+    let rewritten = rewrite("rewritten");
+    assert_ne!(rewritten, first);
+    let followed = fixture.check_out(&fixture.fix_in_worktree()).await.unwrap();
+    assert!(followed.is_on_pr_head && followed.reused_worktree);
+    assert_eq!(at(), rewritten);
+
+    // Fetched while something stood changed there, and rewritten again
+    // since: what it stands at was published all the same.
+    std::fs::write(made.root.join("README.md"), "mine\n").unwrap();
+    rewrite("again");
+    let dirty = fixture.check_out(&fixture.fix_in_worktree()).await.unwrap();
+    assert!(!dirty.is_on_pr_head);
+    assert_eq!(at(), rewritten);
+    fixture.git(&made.root, &["checkout", "--", "README.md"]);
+    let third = rewrite("a third time");
+    let followed = fixture.check_out(&fixture.fix_in_worktree()).await.unwrap();
+    assert!(followed.is_on_pr_head);
+    assert_eq!(at(), third);
+
+    let own = fixture.commit(&made.root, "own.txt", "own\n");
+    rewrite("a fourth");
+    let kept = fixture.check_out(&fixture.fix_in_worktree()).await.unwrap();
+    assert!(!kept.is_on_pr_head);
+    assert_eq!(at(), own);
+}
+
+#[tokio::test]
+async fn a_worktree_naming_its_registration_relative_to_itself_is_marked_shaman_s() {
+    let fixture = fixture();
+    fixture.fix_published();
+    // Read by a Git new enough to, and passed over by any other.
+    fixture.git(
+        &fixture.main,
+        &["config", "worktree.useRelativePaths", "true"],
+    );
+    let made = fixture.check_out(&fixture.fix_in_worktree()).await.unwrap();
+    let registration = fixture.git(
+        &made.root,
+        &["rev-parse", "--path-format=absolute", "--git-dir"],
+    );
+    assert!(Path::new(&registration).join("shaman-managed").is_file());
+}
+
+/// What a switch says is read for what stands in its way, so Git is run to
+/// say it in English whatever its user speaks. Which languages a machine has
+/// Git speak differs, so it is asked through a hook of the user's, which Git
+/// runs as it was run itself.
+#[tokio::test]
+async fn git_is_switched_in_english_whatever_its_user_speaks() {
+    let mut fixture = fixture();
+    fixture.fix_published();
+    fixture.adapter = GitSourceControl::default()
+        .with_configuration_file(&fixture.config)
+        .with_environment("LC_ALL", "de_DE.UTF-8")
+        .with_environment("LANGUAGE", "de");
+    let hook = fixture
+        .main
+        .join(".git")
+        .join("hooks")
+        .join("post-checkout");
+    std::fs::create_dir_all(hook.parent().unwrap()).unwrap();
+    std::fs::write(
+        &hook,
+        "#!/bin/sh\nprintf '%s/%s' \"$LC_ALL\" \"$LANGUAGE\" > .git/spoken\n",
+    )
+    .unwrap();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt as _;
+        std::fs::set_permissions(&hook, std::fs::Permissions::from_mode(0o755)).unwrap();
+    }
+    fixture.check_out(&fixture.fix_locally()).await.unwrap();
+    let spoken = std::fs::read_to_string(fixture.main.join(".git").join("spoken")).unwrap();
+    assert_eq!(spoken, "C/");
+}
+
+/// What fails once the branch and Worktree are made — here, recording on the
+/// branch which pull request it is for — takes both with it, and puts back
+/// the branch that was checked out.
+#[tokio::test]
+async fn a_checkout_that_fails_part_way_leaves_nothing_it_made() {
+    let fixture = fixture();
+    fixture.fix_published();
+    let lock = fixture.main.join(".git").join("config.lock");
+    let before = fixture.held();
+    for plan in [fixture.fix_in_worktree(), fixture.fix_locally()] {
+        std::fs::write(&lock, "").unwrap();
+        let refused = fixture.check_out(&plan).await;
+        assert!(
+            matches!(refused, Err(PullRequestCheckoutRefusal::Failed(_))),
+            "{refused:?}"
+        );
+        assert_eq!(fixture.held(), before);
+        assert!(!fixture.main.join(".worktrees").join("pr-7-fix").exists());
+        std::fs::remove_file(&lock).unwrap();
+    }
+    // Nothing in the way of the next.
+    let made = fixture.check_out(&fixture.fix_in_worktree()).await.unwrap();
+    assert!(made.root.ends_with("pr-7-fix"));
+}
+
+/// A branch found here is no checkout's to take away, however it fails.
+#[tokio::test]
+async fn a_checkout_that_fails_part_way_keeps_the_branch_it_found() {
+    let fixture = fixture();
+    let head = fixture.fix_published();
+    fixture.git(&fixture.main, &["fetch", "--quiet", "upstream"]);
+    fixture.git(&fixture.main, &["branch", "--no-track", "fix", &head]);
+    let before = fixture.held();
+    let lock = fixture.main.join(".git").join("config.lock");
+    std::fs::write(&lock, "").unwrap();
+    for plan in [fixture.fix_in_worktree(), fixture.fix_locally()] {
+        assert!(fixture.check_out(&plan).await.is_err());
+        assert_eq!(fixture.held(), before);
+    }
+}
+
+#[tokio::test]
+async fn a_branch_that_went_its_own_way_keeps_what_it_tracks() {
+    let fixture = fixture();
+    let main = &fixture.main;
+    fixture.fix_published();
+    fixture.git(main, &["switch", "--quiet", "-c", "fix"]);
+    let own = fixture.commit(main, "own.txt", "own\n");
+    fixture.git(main, &["push", "--quiet", "-u", "origin", "fix"]);
+    fixture.git(main, &["switch", "--quiet", "main"]);
+    let before = fixture.held();
+    let checked = fixture.check_out(&fixture.fix_in_worktree()).await.unwrap();
+    assert_eq!(checked.branch, "fix");
+    assert!(!checked.is_on_pr_head);
+    assert!(!checked.pushable, "it pushes to the user's own fork");
+    assert_eq!(fixture.git(&checked.root, &["rev-parse", "HEAD"]), own);
+    assert_eq!(fixture.held()[3], before[3], "its configuration is its own");
+}
+
+#[tokio::test]
+async fn a_revision_or_remote_is_never_read_as_an_option_of_git() {
+    let fixture = fixture();
+    let main = &fixture.main;
+    let written = fixture.seed.join("written");
+    let option = format!("--output={}", spelled(&written));
+    for base in [option.as_str(), "-1", "", "main..HEAD", "no-such"] {
+        let log = fixture.adapter.log_since(main, base, 1).await;
+        assert!(log.is_err(), "{base:?}");
+        let diff = fixture.adapter.diff_against(main, base, 99).await;
+        assert!(diff.is_err(), "{base:?}");
+    }
+    assert!(!written.exists());
+    let mut plan = fixture.fix_in_worktree();
+    plan.base_remote = "--upload-pack=touch written".into();
+    assert!(matches!(
+        fixture.adapter.fetch_pull_request(main, &plan).await,
+        Err(PullRequestCheckoutRefusal::Failed(why)) if why.contains("is no remote")
+    ));
 }

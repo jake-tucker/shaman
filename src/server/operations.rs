@@ -589,7 +589,7 @@ impl SessionOperations {
         &self,
         mut request: CreateSessionRequest,
         peer: Option<&str>,
-        first_turn: Option<crate::provider::Report>,
+        pull_request: Option<crate::provider::PullRequestContext>,
     ) -> Result<StoreOutcome<SessionSnapshot>, PromptRefusal> {
         if request
             .approval_posture
@@ -834,6 +834,12 @@ impl SessionOperations {
             self.sessions
                 .owe_issue_context(snapshot.session.id, context);
         }
+        // Before anything stores the Session, so none is ever stored without
+        // what it owes its Agent.
+        if let Some(context) = pull_request {
+            self.sessions
+                .owe_pull_request_context(snapshot.session.id, context);
+        }
         let title_guard = title_pending.then(|| {
             crate::sessions::TitleDerivationGuard::new(self.sessions.clone(), snapshot.session.id)
         });
@@ -870,10 +876,6 @@ impl SessionOperations {
         if let Some(guard) = mutation.take() {
             self.providers
                 .hold_checkout_guard(snapshot.session.id, snapshot.prompts[0].id, guard);
-        }
-        if let Some(report) = first_turn {
-            self.sessions
-                .hold_first_turn_report(snapshot.session.id, report);
         }
         self.providers
             .open_session(snapshot.session.id, snapshot.prompts[0].id);

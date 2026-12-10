@@ -68,6 +68,10 @@ struct Repositories {
     _temporary: tempfile::TempDir,
     config: PathBuf,
     main: PathBuf,
+    /// Where pull request 7 is written, and the base repository it is
+    /// published to.
+    seed: PathBuf,
+    upstream: PathBuf,
     /// The commit pull request 7's head stands at.
     head: String,
 }
@@ -164,6 +168,8 @@ impl Repositories {
             _temporary: temporary,
             config,
             main,
+            seed,
+            upstream,
             head,
         }
     }
@@ -171,6 +177,62 @@ impl Repositories {
     fn git(&self, directory: &Path, args: &[&str]) -> String {
         git(&self.config, directory, args)
     }
+
+    /// Commits `file` in `directory`.
+    fn commit(&self, directory: &Path, file: &str) {
+        std::fs::write(directory.join(file), "written\n").unwrap();
+        self.git(directory, &["add", file]);
+        self.git(directory, &["commit", "--quiet", "-m", file]);
+    }
+}
+
+/// The Agent every Session here runs on.
+fn identity() -> AgentIdentity {
+    AgentIdentity {
+        agent: AgentId::new("pull-requests"),
+        selection: AgentSelection {
+            provider: ProviderId::new("controlled"),
+            model: ModelId::new("test"),
+            options: vec![],
+        },
+    }
+}
+
+fn beginning(directory: &Path, text: &str) -> CreateSessionRequest {
+    CreateSessionRequest {
+        linked_pull_requests: Vec::new(),
+        preparation_id: None,
+        agent_selection: None,
+        execution_directory: ExecutionDirectory {
+            path: directory.to_owned(),
+        },
+        prompt: InitialPrompt {
+            id: PromptId::new(),
+            text: text.to_owned(),
+            skill_invocations: Vec::new(),
+            attachments: Vec::new(),
+        },
+        session_id: None,
+        approval_posture: None,
+    }
+}
+
+/// The Session `provider` was just asked to start, at work on its first
+/// Turn.
+async fn at_work(
+    provider: &mut ControlledProvider,
+) -> (
+    crate::support::provider::ControlledProviderSession,
+    crate::support::provider::TurnStart,
+) {
+    let mut session = timeout(PROGRESS_DEADLINE, provider.next_start())
+        .await
+        .expect("the Session asks its Provider to start")
+        .succeed(identity());
+    let turn = timeout(PROGRESS_DEADLINE, session.next_turn())
+        .await
+        .expect("the first Turn begins");
+    (session, turn)
 }
 
 /// A pull request as GitHub's GraphQL answers it.
@@ -585,37 +647,14 @@ async fn a_session_begun_on_a_checked_out_pull_request_is_told_of_it_once() {
 
     let request = CreateSessionRequest {
         linked_pull_requests: vec![checkout.link.clone()],
-        preparation_id: None,
-        agent_selection: None,
-        execution_directory: ExecutionDirectory { path: root.clone() },
-        prompt: InitialPrompt {
-            id: PromptId::new(),
-            text: checkout.suggested_prompt.clone(),
-            skill_invocations: Vec::new(),
-            attachments: Vec::new(),
-        },
-        session_id: None,
-        approval_posture: None,
+        ..beginning(&root, &checkout.suggested_prompt)
     };
     let snapshot: SessionSnapshot = served
         .answer("/v1/sessions", serde_json::to_value(&request).unwrap())
         .await;
     assert_eq!(snapshot.linked_pull_requests.len(), 1);
     assert_eq!(snapshot.linked_pull_requests[0].pull_request.number, 7);
-    let mut session = timeout(PROGRESS_DEADLINE, provider.next_start())
-        .await
-        .expect("the Session asks its Provider to start")
-        .succeed(AgentIdentity {
-            agent: AgentId::new("pull-requests"),
-            selection: AgentSelection {
-                provider: ProviderId::new("controlled"),
-                model: ModelId::new("test"),
-                options: vec![],
-            },
-        });
-    let turn = timeout(PROGRESS_DEADLINE, session.next_turn())
-        .await
-        .expect("the first Turn begins");
+    let (session, turn) = at_work(&mut provider).await;
     assert_eq!(turn.prompt(), "Work on PR #7: Fix it");
     let told = turn
         .reports()
@@ -624,11 +663,11 @@ async fn a_session_begun_on_a_checked_out_pull_request_is_told_of_it_once() {
         .collect::<Vec<_>>();
     assert_eq!(told.len(), 1, "{told:?}");
     assert!(
-        told[0].contains("pull request #7 of acme/widget"),
+        told[0].contains("Pull request #7 of acme/widget"),
         "{}",
         told[0]
     );
-    assert!(told[0].contains("Fixes the widget."), "{}", told[0]);
+    assert!(told[0].contains("\n> Fixes the widget.\n"), "{}", told[0]);
 
     // While it works there, its Worktree is switched to no other branch.
     let refused = served
@@ -641,6 +680,38 @@ async fn a_session_begun_on_a_checked_out_pull_request_is_told_of_it_once() {
     assert_eq!(refused.status(), StatusCode::CONFLICT);
     let error: SessionError = refused.json().await.unwrap();
     assert_eq!(error.code, SessionErrorCode::WorkingSession);
+    assert!(
+        error
+            .message
+            .starts_with("a session is working in this worktree")
+    );
+
+    // Nor, its pull request having moved on, from under its Turn.
+    repositories.commit(&repositories.seed, "later.txt");
+    for published in ["fix", "refs/pull/7/head"] {
+        repositories.git(
+            &repositories.seed,
+            &[
+                "push",
+                "--quiet",
+                &spelled(&repositories.upstream),
+                &format!("fix:{published}"),
+            ],
+        );
+    }
+    let reused: PullRequestCheckout = served
+        .answer(
+            "/v1/git/checkout-pr",
+            json!({"directory": directory, "reference": "7", "mode": "worktree"}),
+        )
+        .await;
+    assert!(reused.reused_worktree);
+    assert!(!reused.is_on_pr_head);
+    assert_eq!(reused.execution_directory.path, root);
+    assert_eq!(
+        repositories.git(&root, &["rev-parse", "HEAD"]),
+        repositories.head
+    );
 
     // The Turn commits and ends: the branch of a Worktree someone looked at
     // is read again then, though no client's catalog is open to observe it.
@@ -654,9 +725,7 @@ async fn a_session_begun_on_a_checked_out_pull_request_is_told_of_it_once() {
             .count()
     };
     assert_eq!(branch_reads(), 0);
-    std::fs::write(root.join("more.txt"), "more\n").unwrap();
-    repositories.git(&root, &["add", "more.txt"]);
-    repositories.git(&root, &["commit", "--quiet", "-m", "more"]);
+    repositories.commit(&root, "more.txt");
     turn.succeed();
     session.emit(shaman::provider::ProviderEvent::TurnCompleted);
     timeout(PROGRESS_DEADLINE, async {
@@ -778,20 +847,119 @@ async fn a_session_begins_on_what_its_link_says_where_the_host_is_silent() {
     .await
     .expect("the Session begins without its host");
     assert_eq!(begun.linked_pull_requests.len(), 1);
-    let mut session = timeout(PROGRESS_DEADLINE, provider.next_start())
-        .await
-        .unwrap()
-        .succeed(AgentIdentity {
-            agent: AgentId::new("pull-requests"),
-            selection: AgentSelection {
-                provider: ProviderId::new("controlled"),
-                model: ModelId::new("test"),
-                options: vec![],
-            },
-        });
-    let turn = timeout(PROGRESS_DEADLINE, session.next_turn())
+    let (_session, turn) = at_work(&mut provider).await;
+    let told = turn.reports()[0].to_string();
+    assert!(told.contains("As linked"), "{told}");
+    assert!(
+        told.ends_with("could not be read when the Session began.)"),
+        "{told}"
+    );
+    served.server.shutdown().await.unwrap();
+}
+
+/// A Turn that pushes its branch and opens the pull request moves nothing a
+/// Worktree stands on: the branch, read as having none a moment before, is
+/// read again as the Turn ends rather than five minutes later.
+#[tokio::test]
+async fn a_pull_request_opened_by_a_turn_is_found_as_the_turn_ends() {
+    let fake = FakeGithub::start(Flavor::DotCom).await;
+    let repositories = Repositories::new();
+    let main = &repositories.main;
+    repositories.git(main, &["switch", "--quiet", "-c", "topic"]);
+    repositories.commit(main, "topic.txt");
+    repositories.git(main, &["push", "--quiet", "-u", "origin", "topic"]);
+    let opened = Arc::new(Mutex::new(false));
+    let answering = Arc::clone(&opened);
+    fake.on_graphql_field("repository", move |field, variables| {
+        let (repository, _, _) = asked(field, variables);
+        let nodes = if *answering.lock().unwrap() && repository == "acme/widget" {
+            vec![pull_request("acme/widget", 12, "OPEN", "abc", "me")]
+        } else {
+            Vec::new()
+        };
+        json!({"pullRequests": {"nodes": nodes}})
+    });
+    // Its clock stands still, so nothing falls due.
+    let (clock, _hand) = ServerClock::manual();
+    let (served, mut provider) = Served::start(&fake, &repositories, clock).await;
+    let begun = serde_json::to_value(beginning(main, "Open a pull request")).unwrap();
+    let _: SessionSnapshot = served.answer("/v1/sessions", begun).await;
+    let (session, turn) = at_work(&mut provider).await;
+    let ask = || json!({"directory": main, "refresh": true});
+    let absent: BranchPullRequestStatus = served.answer("/v1/git/branch-pr-status", ask()).await;
+    assert!(absent.pull_request.is_none());
+
+    *opened.lock().unwrap() = true;
+    turn.succeed();
+    session.emit(shaman::provider::ProviderEvent::TurnCompleted);
+    let found = timeout(PROGRESS_DEADLINE, async {
+        loop {
+            let status: BranchPullRequestStatus =
+                served.answer("/v1/git/branch-pr-status", ask()).await;
+            if let Some(found) = status.pull_request {
+                break found;
+            }
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    })
+    .await
+    .expect("the pull request is found as the Turn ends");
+    assert_eq!(found.pull_request.number, 12);
+    served.server.shutdown().await.unwrap();
+}
+
+/// A remote that takes the fetch and says nothing holds up the checkout
+/// alone: a Turn of the same Repository begins meanwhile.
+#[tokio::test]
+async fn a_fetch_under_way_keeps_no_turn_of_its_repository_waiting() {
+    let fake = FakeGithub::start(Flavor::DotCom).await;
+    let repositories = Repositories::new();
+    let head = repositories.head.clone();
+    fake.on_graphql_field(
+        "repository",
+        move |_, _| json!({"pullRequest": pull_request("acme/widget", 7, "OPEN", &head, "acme")}),
+    );
+    let silent = tokio::net::TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, 0))
         .await
         .unwrap();
-    assert!(turn.reports()[0].to_string().contains("As linked"));
+    // Spelled without `.git`, which the fixture's own rewriting passes over.
+    let unanswered = "https://github.com/acme/widget";
+    for (key, value) in [
+        ("remote.upstream.url".to_owned(), unanswered),
+        (
+            format!("url.git://{}/w.insteadOf", silent.local_addr().unwrap()),
+            unanswered,
+        ),
+    ] {
+        repositories.git(&repositories.main, &["config", &key, value]);
+    }
+    let (served, mut provider) = Served::start(&fake, &repositories, ServerClock::default()).await;
+    let checkout = served.ask(
+        Method::POST,
+        "/v1/git/checkout-pr",
+        json!({"directory": repositories.main, "reference": "7", "mode": "worktree"}),
+    );
+    let working = async {
+        let (mut connection, _) = timeout(PROGRESS_DEADLINE, silent.accept())
+            .await
+            .expect("Git reaches for the remote")
+            .unwrap();
+        let mut asked = [0];
+        tokio::io::AsyncReadExt::read_exact(&mut connection, &mut asked)
+            .await
+            .unwrap();
+        let begun = serde_json::to_value(beginning(&repositories.main, "Go")).unwrap();
+        // Well before Git itself gives the remote up.
+        let _: SessionSnapshot = timeout(PROGRESS_DEADLINE, served.answer("/v1/sessions", begun))
+            .await
+            .expect("the Session begins while the fetch is under way");
+        let at_work = at_work(&mut provider).await;
+        // Let go, the fetch fails and nothing is checked out.
+        drop(connection);
+        at_work
+    };
+    let (refused, _at_work) = tokio::join!(checkout, working);
+    assert_eq!(refused.status(), StatusCode::UNPROCESSABLE_ENTITY);
+    assert!(!repositories.main.join(".worktrees").exists());
     served.server.shutdown().await.unwrap();
 }

@@ -82,6 +82,7 @@ diesel::table! {
         prompt_cache -> Nullable<Text>,
         heard_peers -> Nullable<Text>,
         issue_context -> Nullable<Text>,
+        pull_request_context -> Nullable<Text>,
     }
 }
 
@@ -276,6 +277,9 @@ pub(crate) struct PersistedSession {
     /// What its Agent is owed of the issues it was started from, until its
     /// first Turn begins (ADR-0110).
     pub(crate) issue_context: Option<crate::provider::IssueContext>,
+    /// What its Agent is owed of the pull request it was begun on, until its
+    /// first Turn begins.
+    pub(crate) pull_request_context: Option<crate::provider::PullRequestContext>,
 }
 
 impl PersistedSession {
@@ -293,6 +297,7 @@ impl PersistedSession {
             moved_from: None,
             heard_peers: Default::default(),
             issue_context: None,
+            pull_request_context: None,
         }
     }
 }
@@ -1202,6 +1207,7 @@ fn load_sessions(repository: StorageRepository) -> Result<RestoredSessions, Stor
         let moved_from = row.moved_from();
         let heard_peers = row.heard_peers();
         let issue_context = row.issue_context();
+        let pull_request_context = row.pull_request_context();
         let result = (|| {
             let heard_peers = heard_peers?;
             let (mut summary, revision) = row.into_summary_and_revision()?;
@@ -1249,6 +1255,7 @@ fn load_sessions(repository: StorageRepository) -> Result<RestoredSessions, Stor
                 moved_from,
                 heard_peers,
                 issue_context,
+                pull_request_context,
             })
         })();
         match result {
@@ -1282,6 +1289,7 @@ fn load_session(
     let moved_from = row.moved_from();
     let heard_peers = row.heard_peers()?;
     let issue_context = row.issue_context();
+    let pull_request_context = row.pull_request_context();
     let (mut summary, revision) = row.into_summary_and_revision()?;
     let prompt_rows = prompts::table
         .filter(prompts::session_id.eq(&stored_session_id))
@@ -1436,6 +1444,7 @@ fn load_session(
         moved_from,
         heard_peers,
         issue_context,
+        pull_request_context,
     })
 }
 
@@ -1502,6 +1511,9 @@ fn save_rows(connection: &mut SqliteConnection, rows: &StoredRows) -> Result<(),
             .execute(connection)?;
         if let Some(links) = &rows.linked_issues {
             issue_tables::write_links(connection, session, links)?;
+        }
+        if let Some(links) = &rows.linked_pull_requests {
+            pull_request_link_table::write_links(connection, session, links)?;
         }
         if rows.whole {
             diesel::delete(prompts::table.filter(prompts::session_id.eq(session)))

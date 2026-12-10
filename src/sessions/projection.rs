@@ -964,6 +964,7 @@ impl SessionRecord {
             moved_from: self.moved_from.as_ref(),
             heard_peers: &self.heard_peers,
             issue_context: self.issue_context.as_ref(),
+            pull_request_context: self.pull_request_context.as_ref(),
             file_diffs: &self.file_diffs,
         })?;
         if let Some(save) = &save {

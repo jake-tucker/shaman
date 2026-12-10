@@ -167,6 +167,14 @@ impl PullRequestRef {
         })
     }
 
+    /// The pull request's page on its Forge Host.
+    pub fn page(&self) -> String {
+        format!(
+            "https://{}/{}/pull/{}",
+            self.host, self.repository, self.number
+        )
+    }
+
     /// Whether `other` names the same pull request, case aside.
     pub fn same_as(&self, other: &Self) -> bool {
         self.normalized().is_some() && self.normalized() == other.normalized()
@@ -262,13 +270,33 @@ pub struct BranchPullRequestStatus {
     pub problem: Option<Box<ForgeErrorKind>>,
 }
 
-/// One changed file of a working tree, by its path from the Worktree's root
-/// and Git's one-letter account of the change (`M`, `A`, `D`, `R`, …).
+/// How a file of a working tree changed.
+#[derive(Clone, Copy, Debug, Deserialize, Eq, Hash, PartialEq, Serialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
+#[cfg_attr(feature = "schema", schemars(extend("x-unknown-kinds" = "tolerated")))]
+#[serde(rename_all = "snake_case")]
+pub enum WorkingTreeChange {
+    Added,
+    Modified,
+    Deleted,
+    Renamed,
+    Copied,
+    /// A file became a symbolic link or a submodule, or the other way.
+    TypeChanged,
+    /// Left in conflict by a merge.
+    Unmerged,
+    /// A change this build does not know, from a side newer than it.
+    #[serde(other)]
+    Unknown,
+}
+
+/// One changed file of a working tree, by its path from the Worktree's
+/// root.
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
 #[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 pub struct WorkingTreeFile {
     pub path: String,
-    pub change: String,
+    pub change: WorkingTreeChange,
 }
 
 /// What `POST /v1/git/working-tree-status` is asked: a directory in a
@@ -324,7 +352,11 @@ pub struct WorkingTreeStatus {
 
 /// What `POST /v1/git/branch-pr-status` is asked: the branch a directory's
 /// Worktree has checked out, or `branch` of its Repository, and whether to
-/// ask the Forge again whatever was read of it lately.
+/// wait on the Forge where what was last read of it has fallen due — a
+/// minute after for an open pull request, five for none or a settled one,
+/// longer while the Forge fails. What has not fallen due is answered as it
+/// was read either way; without `refresh`, what has is answered so too, and
+/// read again behind the answer.
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
 #[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 pub struct BranchPullRequestStatusRequest {
@@ -410,8 +442,9 @@ pub struct PullRequestCheckout {
     /// Whether a Worktree that had the branch already was reused.
     #[serde(default)]
     pub reused_worktree: bool,
-    /// Whether `git push` from the branch reaches the pull request's head:
-    /// not for a fork whose maintainers may not push to it.
+    /// Whether what is pushed from the branch, as it is configured, goes to
+    /// the pull request's head: not for a fork whose maintainers may not push
+    /// to it, nor from a branch that was here already and tracks another.
     #[serde(default)]
     pub pushable: bool,
     /// The link to begin a Session on it with, as `CreateSessionRequest`
@@ -539,6 +572,10 @@ mod tests {
         assert_eq!(
             serde_json::from_str::<PullRequestLinkSource>("\"watch\"").unwrap(),
             PullRequestLinkSource::Unknown
+        );
+        assert_eq!(
+            serde_json::from_str::<WorkingTreeChange>("\"ignored\"").unwrap(),
+            WorkingTreeChange::Unknown
         );
         assert_eq!(
             serde_json::to_string(&PullRequestReviewDecision::ChangesRequested).unwrap(),

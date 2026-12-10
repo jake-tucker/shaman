@@ -918,9 +918,23 @@ impl SourceControl for GitSourceControl {
         repository: &Repository,
         directory: &Path,
         plan: &super::PullRequestCheckoutPlan,
+        fetched: &super::FetchedPullRequest,
+        working_in: &super::WorkingIn<'_>,
     ) -> Result<super::PullRequestCheckedOut, super::PullRequestCheckoutRefusal> {
-        self.check_out_pull_request(repository, directory, plan)
+        self.check_out_pull_request(repository, directory, plan, fetched, working_in)
             .await
+    }
+
+    async fn branch_standing(&self, directory: &Path) -> Result<super::BranchStanding, String> {
+        self.standing(directory).await
+    }
+
+    async fn fetch_pull_request(
+        &self,
+        directory: &Path,
+        plan: &super::PullRequestCheckoutPlan,
+    ) -> Result<super::FetchedPullRequest, super::PullRequestCheckoutRefusal> {
+        self.fetch_head(directory, plan).await
     }
 
     async fn checked_out_pull_request(

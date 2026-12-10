@@ -200,11 +200,10 @@ enum WriterCommand {
         session_id: SessionId,
         breakdown: Option<crate::protocol::ContextBreakdown>,
     },
-    /// Every pull request a Session links, in place of what it linked
-    /// before, landed after any save the Session owed so its foreign key
-    /// resolves. Best-effort.
+    /// Every pull request a Session whose history waits in storage links, in
+    /// place of what it linked before; one whose history is held lands its
+    /// links with its own save. Best-effort.
     SavePullRequestLinks {
-        save: Option<SessionSave>,
         session_id: SessionId,
         links: Vec<crate::protocol::SessionPullRequestLink>,
     },
@@ -546,17 +545,9 @@ impl Writer {
                     );
                 }
             }
-            WriterCommand::SavePullRequestLinks {
-                save,
-                session_id,
-                links,
-            } => {
-                self.hand_over(save);
-                let result = self
-                    .land()
-                    .and_then(|()| repository.write_pull_request_links(session_id, &links));
-                if let Err(error) = result {
-                    tracing::warn!(%session_id, "could not save Pull Request Links: {error}");
+            WriterCommand::SavePullRequestLinks { session_id, links } => {
+                if let Err(error) = repository.write_pull_request_links(session_id, &links) {
+                    tracing::warn!(%session_id, "could not save pull request links: {error}");
                 }
             }
             WriterCommand::Shutdown => return ControlFlow::Break(()),
@@ -770,6 +761,7 @@ impl StorageSink {
                 moved_from: persisted.moved_from.as_ref(),
                 heard_peers: &persisted.heard_peers,
                 issue_context: persisted.issue_context.as_ref(),
+                pull_request_context: persisted.pull_request_context.as_ref(),
                 file_diffs: &std::collections::HashMap::new(),
             })
             .expect("a fixture encodes");
@@ -957,19 +949,16 @@ impl StorageSink {
             .map_err(StorageError::WriterTask)
     }
 
-    /// Best-effort persistence of every pull request a Session links,
-    /// ordered behind `save` where one is handed over.
+    /// Best-effort persistence of every pull request a Session whose history
+    /// waits in storage links.
     pub(crate) fn save_pull_request_links(
         &self,
-        save: Option<SessionSave>,
         session_id: SessionId,
         links: Vec<crate::protocol::SessionPullRequestLink>,
     ) {
-        let _ = self.commands.send(WriterCommand::SavePullRequestLinks {
-            save,
-            session_id,
-            links,
-        });
+        let _ = self
+            .commands
+            .send(WriterCommand::SavePullRequestLinks { session_id, links });
     }
 
     /// Best-effort persistence (or clearing) of a Session's latest Context
@@ -1096,6 +1085,7 @@ mod tests {
                 moved_from: persisted.moved_from.as_ref(),
                 heard_peers: &persisted.heard_peers,
                 issue_context: persisted.issue_context.as_ref(),
+                pull_request_context: persisted.pull_request_context.as_ref(),
                 file_diffs: &std::collections::HashMap::new(),
             })
             .unwrap()
