@@ -10,12 +10,13 @@ use shaman_client_model::issues::{
     FilterChoice, InboxRow, InboxStanding, Involvement, IssueAt, IssuesFocus, OriginScope,
     TextField, plain,
 };
+use shaman_client_model::status::StatusRole;
 use shaman_protocol::{IssueListSort, IssueListState, Outlook};
 
 use super::{IssuesAct, does, parts, popovers};
 use crate::chords::list_step;
 use crate::composer::bare;
-use crate::theme::Styles;
+use crate::theme::{self, Styles};
 use crate::window::Window;
 
 pub(crate) const INBOX_KEY: &str = "issues-inbox";
@@ -24,6 +25,8 @@ pub(crate) const REFRESH_KEY: &str = "issues-refresh";
 pub(crate) const NEW_KEY: &str = "issues-new";
 pub(crate) const SEARCH_KEY: &str = "issues-search";
 pub(crate) const VIEWS_KEY: &str = "issues-views";
+/// The mark of a view whose filters were changed since it was turned to.
+pub(crate) const EDITED_KEY: &str = "issues-view-edited";
 pub(crate) const ORIGINS_KEY: &str = "issues-origins";
 pub(crate) const FILTERS_KEY: &str = "issues-filters";
 pub(crate) const FILTERS_PANEL_KEY: &str = "issues-filters-panel";
@@ -184,6 +187,7 @@ fn search_key(window: &mut Window, ev: &KeyEvent, tx: &mut Tx) -> bool {
 /// A control of the inbox's head opening something: `words`, cut to the room there is, and a chevron.
 fn trigger(
     words: String,
+    mark: Option<El>,
     label: String,
     key: &'static str,
     open: bool,
@@ -209,6 +213,7 @@ fn trigger(
                     .truncate()
                     .min_w(0.0),
             )
+            .children(mark)
             .child(icon(kit.glyph.chevron_down, 12.0).color(kit.c.icon_muted)),
     )
     .role("button")
@@ -220,16 +225,18 @@ fn trigger(
 
 fn views(window: &Window, kit: &Kit, layer: &mut Vec<El>) -> El {
     let (name, changed) = window.browsed().view_label();
-    let words = if changed {
-        format!("{name} · edited")
+    let label = if changed {
+        format!("View: {name}, edited")
     } else {
-        name
+        format!("View: {name}")
     };
     popovers::views(
         window,
         trigger(
-            words.clone(),
-            format!("View: {words}"),
+            name,
+            // A mark the name never crowds out: its filters were changed since it was turned to.
+            changed.then(|| parts::dot(6.0, theme::role(kit, StatusRole::Info)).key(EDITED_KEY)),
+            label,
             VIEWS_KEY,
             popovers::views_open(window),
             IssuesAct::OpenViews,
@@ -249,6 +256,7 @@ fn origins(window: &Window, kit: &Kit, layer: &mut Vec<El>) -> El {
         .trigger(
             trigger(
                 label.clone(),
+                None,
                 format!("Issues from: {label}"),
                 ORIGINS_KEY,
                 window.issues.origins_open,
@@ -284,6 +292,7 @@ fn filters_trigger(window: &Window, kit: &Kit) -> El {
     };
     trigger(
         words,
+        None,
         label,
         FILTERS_KEY,
         window.issues.filters_open,

@@ -26,7 +26,7 @@ use crate::window::Window;
 
 /// The CommonMark extensions matched by both the Server's picture reader and
 /// Rune's Markdown view.
-const MARKDOWN_OPTIONS: Options = Options::ENABLE_TABLES
+pub(crate) const MARKDOWN_OPTIONS: Options = Options::ENABLE_TABLES
     .union(Options::ENABLE_STRIKETHROUGH)
     .union(Options::ENABLE_TASKLISTS);
 
@@ -211,6 +211,36 @@ fn escape_link_label(label: &str) -> String {
     out
 }
 
+/// Has `markdown` draw each image as `frame` draws it: handed what Rune would draw, its place among the images drawn,
+/// and how it was written. `picture` answers, of an image's address, whether it is one of the caller's, and the picture
+/// to draw of it where there is one; an address that is not is left to Rune, and counted no place.
+pub(crate) fn framed_images(
+    markdown: Markdown,
+    sentinel: rune::Image,
+    picture: impl Fn(&str) -> Option<Option<rune::Image>> + 'static,
+    frame: impl Fn(El, usize, &rune_kit::ImageFrame<'_>) -> El + 'static,
+) -> Markdown {
+    let occurrence = Cell::new(0usize);
+    markdown
+        // Workaround for Rune: return the synchronously ready 1×1 transparent sentinel where there is no picture yet, so
+        // `image_frame` runs and puts the caller's own frame (loading, failed, a link) in its place instead of Rune's
+        // broken-image placeholder. Removed once `rune_kit::Markdown` invokes `image_frame` (or a missing/loading-image
+        // callback) when `images(src)` returns `None` or an unready/errored `Image`.
+        .images(move |src: &str| Some(picture(src)?.unwrap_or_else(|| sentinel.clone())))
+        .image_frame(move |image, written| {
+            let place = occurrence.get();
+            occurrence.set(place + 1);
+            // Workaround for Rune: wrap in an outer block container because `rune_kit::Markdown` overwrites the
+            // top-level key on the element returned by `image_frame` with its own `b{i}` block key; keeping the caller's
+            // keyed element inside preserves its key, natural width, role, and label. Removed once `rune_kit::Markdown`
+            // preserves a caller-supplied key on `image_frame`'s returned element.
+            col()
+                .w_full()
+                .min_w(0.0)
+                .child(frame(image, place, written))
+        })
+}
+
 /// Builds an Agent Message's Markdown and any deduplicated link/code-span
 /// picture tiles standing beneath it.
 pub(crate) fn agent_message_view(
@@ -235,7 +265,6 @@ pub(crate) fn agent_message_view(
 
     if !message.pictures.is_empty() {
         let entries: Rc<[MessagePicture]> = Rc::from(message.pictures.as_slice());
-        let sentinel = window.pictures.sentinel();
         let ready_by_name: Rc<Vec<(String, rune::Image)>> = Rc::new(
             entries
                 .iter()
@@ -262,23 +291,6 @@ pub(crate) fn agent_message_view(
 
         let lookup_entries = entries.clone();
         let lookup_ready = ready_by_name.clone();
-        let lookup_sentinel = sentinel.clone();
-        md = md.images(move |src: &str| {
-            let entry = lookup_entries
-                .iter()
-                .find(|entry| entry.named_as() == PictureNaming::Image && entry.name() == src)?;
-            if let Some((_, image)) = lookup_ready.iter().find(|(name, _)| name == entry.name()) {
-                return Some(image.clone());
-            }
-            // Workaround for Rune: return the synchronously ready 1×1
-            // transparent sentinel so `image_frame` runs and replaces it with
-            // the sized loading/failed/oversize/not-kept frame instead of
-            // Rune's broken-image placeholder. Removed once `rune_kit::Markdown`
-            // invokes `image_frame` (or a missing/loading-image callback) when
-            // `images(src)` returns `None` or an unready/errored `Image`.
-            Some(lookup_sentinel.clone())
-        });
-
         let frame_entries = entries;
         let frame_ready = ready_by_name;
         let frame_failed = failed_ids;
@@ -286,20 +298,23 @@ pub(crate) fn agent_message_view(
         let frame_row = row_key.to_owned();
         let frame_origin = origin.clone();
         let message_id = message.id;
-        let occurrence = Rc::new(Cell::new(0usize));
-        md = md.image_frame(move |image_el, frame| {
-            let index = occurrence.get();
-            occurrence.set(index + 1);
-            let key = inline_image_key(&frame_row, index);
-            let label = accessible_name(Some(frame.alt), frame.src);
-
-            // Workaround for Rune: wrap in an outer block container because
-            // `rune_kit::Markdown` overwrites the top-level key on the element
-            // returned by `image_frame` with its own `b{i}` block key; keeping
-            // our keyed element inside preserves its key, natural width, role,
-            // and label. Removed once `rune_kit::Markdown` preserves a
-            // caller-supplied key on `image_frame`'s returned element.
-            let inner = (|| {
+        md = framed_images(
+            md,
+            window.pictures.sentinel(),
+            move |src| {
+                let entry = lookup_entries.iter().find(|entry| {
+                    entry.named_as() == PictureNaming::Image && entry.name() == src
+                })?;
+                Some(
+                    lookup_ready
+                        .iter()
+                        .find(|(name, _)| name == entry.name())
+                        .map(|(_, image)| image.clone()),
+                )
+            },
+            move |image_el, index, frame| {
+                let key = inline_image_key(&frame_row, index);
+                let label = accessible_name(Some(frame.alt), frame.src);
                 let Some(entry) = frame_entries.iter().find(|entry| {
                     entry.named_as() == PictureNaming::Image && entry.name() == frame.src
                 }) else {
@@ -351,10 +366,8 @@ pub(crate) fn agent_message_view(
                 }
 
                 loading_inline_frame(key, label, dimensions, source, &frame_kit)
-            })();
-
-            col().w_full().min_w(0.0).child(inner)
-        });
+            },
+        );
     }
 
     let body = md

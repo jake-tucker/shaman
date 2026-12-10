@@ -8,24 +8,29 @@
 //! - Raw HTML draws as its words alone, but for an `<img>`, which is how GitHub writes an image pasted at a size.
 
 use std::cell::RefCell;
+use std::collections::HashMap;
+use std::hash::{Hash as _, Hasher as _};
 use std::ops::Range;
 use std::rc::Rc;
 
-use pulldown_cmark::{Event, Options, Parser, Tag};
-use rune::{El, IntersectionSpec, Tx, col};
-use rune_kit::Markdown;
+use pulldown_cmark::{Event, Parser, Tag};
+use rune::{El, IntersectionSpec, Tx, col, memo};
+use rune_kit::{Kit, Markdown, MarkdownStyle};
 use shaman_client_model::forge_media::ForgeMedia;
 use shaman_client_model::issues::{IssueAt, plain};
 use shaman_protocol::IssueTrackerKind;
 
 use super::parts;
 use crate::forge_media;
-use crate::pictures::markdown::drawn_images;
-use crate::theme::Styles;
+use crate::pictures::markdown::{MARKDOWN_OPTIONS, drawn_images, framed_images};
 use crate::window::Window;
 
 /// How far past the window's edge an image is already fetched for, in points.
 const NEAR: f32 = 400.0;
+
+/// How many bodies are kept ready to draw again: more than a window shows of any thread, and few enough that a long
+/// one leaves little behind.
+const BODIES_KEPT: usize = 128;
 
 /// A body made ready to draw.
 pub(crate) struct Readable {
@@ -33,17 +38,134 @@ pub(crate) struct Readable {
     pub(crate) markdown: String,
     /// The images it draws, in order: each one's address and what its author called it.
     pub(crate) images: Vec<(String, String)>,
+    /// Names `markdown` apart from any other, for a drawing kept against it.
+    revision: u64,
 }
 
 impl Readable {
     pub(crate) fn of(source: &str) -> Readable {
         // A tab keeps its width, which the model's cleaning of a line makes one space.
-        let markdown = without_html(&plain::drawn_lines(&source.replace('\t', "    ")));
+        let cleaned = plain::drawn_lines(&source.replace('\t', "    "));
+        // A reference is read before the HTML around it, and again for what that HTML's attributes held.
+        let markdown =
+            without_hidden_references(&without_html(&without_hidden_references(&cleaned)));
+        let mut hasher = std::hash::DefaultHasher::new();
+        markdown.hash(&mut hasher);
         Readable {
             images: drawn_images(&markdown),
+            revision: hasher.finish(),
             markdown,
         }
     }
+}
+
+/// The bodies last drawn, made ready to draw, those longest since drawn let go of past [`BODIES_KEPT`].
+#[derive(Default)]
+pub(crate) struct Bodies {
+    drawn: u64,
+    held: HashMap<String, (u64, Rc<Readable>)>,
+}
+
+impl Bodies {
+    pub(crate) fn of(&mut self, source: &str) -> Rc<Readable> {
+        self.drawn += 1;
+        if let Some((drawn, readable)) = self.held.get_mut(source) {
+            *drawn = self.drawn;
+            return readable.clone();
+        }
+        while self.held.len() >= BODIES_KEPT {
+            let Some(oldest) = self
+                .held
+                .iter()
+                .min_by_key(|(_, (drawn, _))| *drawn)
+                .map(|(source, _)| source.clone())
+            else {
+                break;
+            };
+            self.held.remove(&oldest);
+        }
+        let readable = Rc::new(Readable::of(source));
+        self.held
+            .insert(source.to_owned(), (self.drawn, readable.clone()));
+        readable
+    }
+
+    pub(crate) fn clear(&mut self) {
+        self.held.clear();
+    }
+}
+
+/// `source` without the character references (`&#x202E;`, `&zwj;`) that stand for something no reader sees, or that
+/// turns the text around it about: Markdown reads them as that character once the source is already clean. Code reads
+/// none, and keeps its own.
+fn without_hidden_references(source: &str) -> String {
+    let mut source = source.to_owned();
+    // One taken out may leave another behind, its halves now side by side.
+    while let Some(cleaned) = without_references_read(&source) {
+        source = cleaned;
+    }
+    source
+}
+
+/// `source` with each such reference it holds taken out once, or nothing where it holds none.
+fn without_references_read(source: &str) -> Option<String> {
+    if !source.contains('&') {
+        return None;
+    }
+    let mut code: Vec<Range<usize>> = Vec::new();
+    for (event, range) in Parser::new_ext(source, MARKDOWN_OPTIONS).into_offset_iter() {
+        if matches!(event, Event::Code(_) | Event::Start(Tag::CodeBlock(_))) {
+            code.push(range);
+        }
+    }
+    let mut out = String::with_capacity(source.len());
+    let mut at = 0;
+    let mut code = code.into_iter().peekable();
+    for (start, _) in source.match_indices('&') {
+        while code.next_if(|range| range.end <= start).is_some() {}
+        if code.peek().is_some_and(|range| range.contains(&start)) {
+            continue;
+        }
+        // The longest name HTML has for a character is 33 letters.
+        let Some(end) = source[start..]
+            .bytes()
+            .take(40)
+            .position(|byte| byte == b';')
+            .map(|length| start + length + 1)
+        else {
+            continue;
+        };
+        let reference = &source[start..end];
+        if !hides(reference) {
+            continue;
+        }
+        out.push_str(&source[at..start]);
+        at = end;
+    }
+    (at > 0).then(|| {
+        out.push_str(&source[at..]);
+        out
+    })
+}
+
+/// Whether `reference` is one Markdown reads as something nothing is drawn for.
+fn hides(reference: &str) -> bool {
+    let inside = &reference[1..reference.len() - 1];
+    if !inside
+        .bytes()
+        .all(|byte| byte.is_ascii_alphanumeric() || byte == b'#')
+    {
+        return false;
+    }
+    // A joiner alone is drawn as nothing, so one written by reference is taken out with the rest: an emoji's parts are
+    // joined by the character itself.
+    let read = Parser::new(reference)
+        .filter_map(|event| match event {
+            Event::Text(text) => Some(text.into_string()),
+            _ => None,
+        })
+        .collect::<String>();
+    read != reference && plain::drawn(&read).is_empty()
 }
 
 /// `source` with each run of HTML in it replaced by what it says.
@@ -52,7 +174,7 @@ fn without_html(source: &str) -> String {
         return source.to_owned();
     }
     let mut spans: Vec<(Range<usize>, bool)> = Vec::new();
-    for (event, range) in Parser::new_ext(source, Options::ENABLE_TABLES).into_offset_iter() {
+    for (event, range) in Parser::new_ext(source, MARKDOWN_OPTIONS).into_offset_iter() {
         match event {
             Event::Start(Tag::HtmlBlock) => spans.push((range, true)),
             // Within a block already taken whole, or on its own in a line.
@@ -206,25 +328,78 @@ fn escaped(words: &str) -> String {
     escaped
 }
 
-/// `source`, which issue `at` or one of its comments says, drawn under `key` no wider than `width`.
+/// What a body is drawn in, held once for every one of a thread.
+pub(crate) struct Drawing {
+    pub(crate) kit: Kit,
+    pub(crate) markdown: MarkdownStyle,
+    /// Names the styles above, so a body kept drawn is drawn again in others.
+    pub(crate) version: u64,
+    /// The widest an image in one is drawn.
+    pub(crate) width: f32,
+}
+
+/// Where in an issue a body is said: in its own description, or in the comment named.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub(crate) enum Said {
+    Issue,
+    Comment(String),
+}
+
+/// Element key of the image at `place` of the body keyed `key`.
+pub(crate) fn image_key(key: &str, place: usize) -> String {
+    format!("{key}-image-{place}")
+}
+
+/// `readable`'s image at `place`, as the Server reaching issue `at` is asked for it, where it is one any page may show.
+pub(crate) fn media_of(at: &IssueAt, readable: &Readable, place: usize) -> Option<ForgeMedia> {
+    let (src, _) = readable.images.get(place)?;
+    plain::web_url(src)?;
+    Some(ForgeMedia {
+        origin: at.origin.clone(),
+        url: src.clone(),
+        repo: (at.issue.tracker == IssueTrackerKind::GitHub).then(|| at.issue.scope.clone()),
+    })
+}
+
+/// `source`, which issue `at` says where `said` is, drawn under `key`: kept as it was drawn until what it says, what it
+/// is drawn in or how one of its images stands is another.
 pub(crate) fn view(
     window: &Window,
     at: &IssueAt,
+    said: &Said,
     source: &str,
     key: &str,
-    width: f32,
-    styles: &Styles,
+    drawing: &Drawing,
 ) -> El {
-    let readable = window
-        .issues
-        .bodies
-        .borrow_mut()
-        .entry(source.to_owned())
-        .or_insert_with(|| Rc::new(Readable::of(source)))
-        .clone();
-    let kit = &styles.kit;
-    let mut markdown = Markdown::new(readable.markdown.clone())
-        .style(styles.markdown.clone())
+    let readable = window.issues.bodies.borrow_mut().of(source);
+    let images = (0..readable.images.len())
+        .map(|place| {
+            media_of(at, &readable, place).map(|media| forge_media::standing(window, &media))
+        })
+        .collect::<Vec<_>>();
+    memo(
+        key,
+        (
+            readable.revision,
+            drawing.version,
+            drawing.width.to_bits(),
+            images,
+        ),
+        || built(window, at, said, &readable, key, drawing),
+    )
+}
+
+fn built(
+    window: &Window,
+    at: &IssueAt,
+    said: &Said,
+    readable: &Readable,
+    key: &str,
+    drawing: &Drawing,
+) -> El {
+    let kit = &drawing.kit;
+    let mut markdown = Markdown::new(readable.markdown.as_str())
+        .style(drawing.markdown.clone())
         .selectable(true)
         .wrap_anywhere(true)
         .on_link_tx(|window: &mut Window, url: &str, tx: &mut Tx| {
@@ -241,30 +416,25 @@ pub(crate) fn view(
             .images
             .iter()
             .enumerate()
-            .map(|(place, (src, alt))| {
+            .map(|(place, (_, alt))| {
                 Some(image_of(
-                    window,
-                    at,
-                    src,
-                    alt,
-                    format!("{key}-image-{place}"),
-                    width,
-                    styles,
+                    window, at, said, readable, place, alt, key, drawing,
                 ))
             })
             .collect::<Vec<Option<El>>>();
-        // Rune draws what `image_frame` returns in an image's place, in order, where `images` has a picture for it
-        // that is ready: one blank pixel is, as a Transcript's pictures have it (`crate::pictures::markdown`).
-        let blank = window.pictures.sentinel();
-        let drawn = RefCell::new((0, drawn));
-        markdown = markdown
-            .images(move |_| Some(blank.clone()))
-            .image_frame(move |_, _| {
-                let (place, drawn) = &mut *drawn.borrow_mut();
-                let image = drawn.get_mut(*place).and_then(Option::take);
-                *place += 1;
-                col().w_full().min_w(0.0).items_start().children(image)
-            });
+        let drawn = RefCell::new(drawn);
+        markdown = framed_images(
+            markdown,
+            window.pictures.sentinel(),
+            |_| Some(None),
+            move |shown, place, _| {
+                drawn
+                    .borrow_mut()
+                    .get_mut(place)
+                    .and_then(Option::take)
+                    .unwrap_or(shown)
+            },
+        );
     }
     col()
         .key(key.to_owned())
@@ -274,26 +444,33 @@ pub(crate) fn view(
 }
 
 /// One image of a body: what the Forge's media store has of it, which is told as it nears view and as it leaves.
+#[allow(
+    clippy::too_many_arguments,
+    reason = "which image it is and what it is drawn in"
+)]
 fn image_of(
     window: &Window,
     at: &IssueAt,
-    src: &str,
+    said: &Said,
+    readable: &Readable,
+    place: usize,
     alt: &str,
-    key: String,
-    width: f32,
-    styles: &Styles,
+    key: &str,
+    drawing: &Drawing,
 ) -> El {
+    let kit = &drawing.kit;
     let called = plain::one_line(alt);
-    let media = ForgeMedia {
-        origin: at.origin.clone(),
-        url: src.to_owned(),
-        repo: (at.issue.tracker == IssueTrackerKind::GitHub).then(|| at.issue.scope.clone()),
+    let key = image_key(key, place);
+    let Some(media) = media_of(at, readable, place) else {
+        // What no page could show names itself, and is asked of nobody.
+        let named = ForgeMedia {
+            origin: at.origin.clone(),
+            url: readable.images[place].0.clone(),
+            repo: None,
+        };
+        return parts::quiet(plain::one_line(&named.name(&called)), kit).key(key);
     };
-    // What no page could show names itself, and is asked of nobody.
-    if plain::web_url(src).is_none() {
-        return parts::quiet(plain::one_line(&media.name(&called)), &styles.kit).key(key);
-    }
-    let seen = (key.clone(), at.clone(), media.clone());
+    let seen = (key.clone(), at.clone(), said.clone());
     col()
         .key(format!("{key}-place"))
         .min_w(0.0)
@@ -301,8 +478,8 @@ fn image_of(
         .on_intersection(
             IntersectionSpec::new().root_margin_all(NEAR),
             move |window: &mut Window, entry, _| {
-                let (key, at, media) = seen.clone();
-                window.issue_image_seen(key, at, media, entry.is_intersecting);
+                let (key, at, said) = seen.clone();
+                window.issue_image_seen(key, (at, said, place), entry.is_intersecting);
             },
         )
         .child(forge_media::image(
@@ -310,8 +487,8 @@ fn image_of(
             &media,
             &called,
             key,
-            width,
-            &styles.kit,
+            drawing.width,
+            kit,
         ))
 }
 
@@ -366,6 +543,74 @@ mod tests {
         assert!(readable.markdown.contains("<img src=\"x\">\n    indented"));
         assert!(readable.markdown.ends_with("abc"));
         assert!(readable.images.is_empty());
+    }
+
+    /// What `source` says once Markdown has read it, as a reader is shown it.
+    fn read(source: &str) -> String {
+        let readable = Readable::of(source);
+        Parser::new_ext(&readable.markdown, MARKDOWN_OPTIONS)
+            .filter_map(|event| match event {
+                Event::Text(text) | Event::Code(text) => Some(text.into_string()),
+                _ => None,
+            })
+            .collect()
+    }
+
+    #[test]
+    fn a_hidden_character_written_by_reference_is_drawn_no_more_than_one_written_as_itself() {
+        for hidden in [
+            "&#x202E;",
+            "&#8238;",
+            "&#x200B;",
+            "&ZeroWidthSpace;",
+            "&zwj;",
+            "&rlm;",
+            "&shy;",
+            "&#xE0041;",
+            "&#x1b;",
+            "&#X0202e;",
+            "&#x20&#x200B;2E;",
+            "&#x2&shy;02&zwj;E;",
+        ] {
+            for (source, said) in [
+                (format!("pay {hidden}evil"), "pay evil"),
+                (
+                    format!("**pay** [{hidden}evil](https://a.test)"),
+                    "pay evil",
+                ),
+                (format!("<b>pay {hidden}evil</b>"), "pay evil"),
+                (format!("<div>pay {hidden}evil</div>"), "pay evil"),
+                (
+                    format!("![pay {hidden}evil](https://a.test/b.png)"),
+                    "pay evil",
+                ),
+                (
+                    format!("<img src=\"https://a.test/b.png\" alt=\"pay {hidden}evil\">"),
+                    "pay evil",
+                ),
+            ] {
+                assert_eq!(read(&source).trim(), said, "{source}");
+            }
+            // Code shows a reference as it is written, and reads none.
+            assert_eq!(read(&format!("`a{hidden}b`")), format!("a{hidden}b"));
+        }
+        assert_eq!(
+            read("a &amp; b &lt; c &copy; &eacute; &nosuch; &#x1F680;"),
+            "a & b < c © é &nosuch; 🚀"
+        );
+        let alt = Readable::of("<img alt=\"a&amp;#x202E;b\" src=\"https://a.test/b.png\">");
+        assert_eq!(alt.images[0].1, "ab", "whatever it was wrapped in");
+    }
+
+    #[test]
+    fn only_so_many_bodies_are_kept_those_last_drawn_among_them() {
+        let mut bodies = Bodies::default();
+        let first = bodies.of("first");
+        for at in 0..BODIES_KEPT * 2 {
+            bodies.of(&format!("body {at}"));
+            assert!(Rc::ptr_eq(&bodies.of("first"), &first));
+        }
+        assert_eq!(bodies.held.len(), BODIES_KEPT);
     }
 
     #[test]

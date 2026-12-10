@@ -133,6 +133,8 @@ pub(crate) struct Panes {
     sidebar_gave_way: bool,
     /// Whether the window closed the Aside for want of room.
     aside_gave_way: bool,
+    /// Whether the Aside showed, or would have with room for it, before a view was lent it.
+    aside_lent: Option<bool>,
     /// The window's width as it was last laid out, in whole points, once it has been.
     width: Option<f32>,
     /// The window and the panes as they were last fitted to each other.
@@ -175,6 +177,7 @@ impl Panes {
             aside: ASIDE.pane(aside),
             sidebar_gave_way: false,
             aside_gave_way: false,
+            aside_lent: None,
             width: None,
             fitted: None,
         }
@@ -225,14 +228,23 @@ impl Panes {
         self.fitted = Some(Fitted::of(self, width));
     }
 
-    /// Whether the Aside shows, or would were there room for it.
-    pub(crate) fn aside_wanted(&self) -> bool {
-        self.aside.is_open() || self.aside_gave_way
+    /// Shows the Aside for a view that stands in the panes for a while, remembering whether it showed before.
+    pub(crate) fn lend_aside(&mut self) {
+        self.aside_lent
+            .get_or_insert(self.aside.is_open() || self.aside_gave_way);
+        self.want_aside(true);
+    }
+
+    /// Puts the Aside back as it was before it was [lent](Panes::lend_aside), where it was.
+    pub(crate) fn return_aside(&mut self) {
+        if let Some(wanted) = self.aside_lent.take() {
+            self.want_aside(wanted);
+        }
     }
 
     /// Has the Aside show where `wanted` and the window has room for it, as the window itself asks: one it has no room
     /// for gives way as any other, where one the reader opens stands whatever the room. The Sidebar stands as it did.
-    pub(crate) fn want_aside(&mut self, wanted: bool) {
+    fn want_aside(&mut self, wanted: bool) {
         let beside = if self.sidebar.is_open() {
             self.sidebar.width()
         } else {

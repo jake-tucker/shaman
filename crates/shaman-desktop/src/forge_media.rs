@@ -301,6 +301,15 @@ impl Window {
     }
 }
 
+/// How `media` is drawn as it now stands, for a drawing kept against it: on its way, in its place, or as a link.
+pub(crate) fn standing(window: &Window, media: &ForgeMedia) -> (u8, Option<[u32; 2]>) {
+    match window.forge_media.held.state_of(media) {
+        PictureState::Loading => (0, None),
+        PictureState::Ready(image) => (1, image.size()),
+        PictureState::Failed => (2, None),
+    }
+}
+
 /// `natural` drawn whole within `max_width` points and the most an image takes of a body's height, never larger than
 /// it is.
 fn fitted([width, height]: [u32; 2], max_width: f32) -> [f32; 2] {

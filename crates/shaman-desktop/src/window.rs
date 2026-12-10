@@ -818,7 +818,7 @@ fn panes(
     let kit = &styles.kit;
     let issues = window.issues_open();
     let main_body = if issues {
-        crate::issues::reader::view(window, styles, layer)
+        crate::issues::reader::view(window, styles, version, layer)
     } else if window.metrics.is_open() {
         crate::metrics::view::view_main(window, styles)
     } else {

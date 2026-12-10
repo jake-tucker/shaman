@@ -294,8 +294,6 @@ impl<T, C> RangeReads<T, C> {
 #[derive(Clone, Debug, Default)]
 pub(crate) struct MetricsView {
     pub(crate) open: bool,
-    /// Whether the Aside pane was open before Metrics opened, so closing Metrics restores it.
-    aside_before_open: Option<bool>,
     pub(crate) lens: MetricsLens,
     pub(crate) range: MetricsRange,
     pub(crate) measure: MetricsMeasure,
@@ -690,9 +688,6 @@ impl Window {
     /// the Server for both the Usage Metrics report and the Insights + Workspaces reports.
     pub(crate) fn open_metrics(&mut self) {
         self.close_issues_quietly();
-        if !self.metrics.open {
-            self.metrics.aside_before_open = Some(self.panes.aside.is_open());
-        }
         self.metrics.open = true;
         self.metrics.lens = MetricsLens::Spending;
         self.metrics.forget_usage();
@@ -702,8 +697,7 @@ impl Window {
         self.metrics.earliest = EarliestWork::Unknown;
         self.composer.focused = false;
         self.sidebar.search.focused = false;
-        self.panes.aside.set_open(true);
-        self.panes.settle();
+        self.panes.lend_aside();
 
         let asks = self.ask_metrics_reads(true);
         if !asks.is_empty() {
@@ -718,10 +712,7 @@ impl Window {
         }
         self.metrics.open = false;
         self.metrics.clear_in_flight();
-        if let Some(was_open) = self.metrics.aside_before_open.take() {
-            self.panes.aside.set_open(was_open);
-            self.panes.settle();
-        }
+        self.panes.return_aside();
     }
 
     /// Closes the Metrics view, restores the Aside pane to its prior open/closed state, and

@@ -113,8 +113,9 @@ pub(crate) fn view(window: &Window, styles: &Styles, layer: &mut Vec<El>) -> El 
         ));
         page = page.child(section(
             "Labels",
-            labels
-                .map(|trigger| popovers::choices(window, PickerKind::Labels, trigger, kit, layer)),
+            labels.map(|trigger| {
+                popovers::choices(window, PickerKind::Labels, false, trigger, kit, layer)
+            }),
             held(
                 summary
                     .labels
@@ -128,7 +129,7 @@ pub(crate) fn view(window: &Window, styles: &Styles, layer: &mut Vec<El>) -> El 
         page = page.child(section(
             "Assignees",
             assignees.map(|trigger| {
-                popovers::choices(window, PickerKind::Assignees, trigger, kit, layer)
+                popovers::choices(window, PickerKind::Assignees, false, trigger, kit, layer)
             }),
             held(
                 summary
@@ -149,7 +150,10 @@ pub(crate) fn view(window: &Window, styles: &Styles, layer: &mut Vec<El>) -> El 
             col()
                 .w_full()
                 .gap(6.0)
-                .children(named.into_iter().map(|named| pull_request(named, kit))),
+                .children(named.into_iter().map(|named| {
+                    let checks = window.model.linked_checks(&reading.at.origin, named);
+                    pull_request(named, checks, kit)
+                })),
             kit,
         ));
     }
@@ -254,7 +258,11 @@ fn held(pills: Vec<El>, kit: &Kit) -> El {
 }
 
 /// A pull request the issue names, and whether merging it closes the issue.
-fn pull_request(named: &IssueLinkedPullRequest, kit: &Kit) -> El {
+fn pull_request(
+    named: &IssueLinkedPullRequest,
+    checks: Option<(&'static str, StatusRole)>,
+    kit: &Kit,
+) -> El {
     let (mark, state) = match named.state {
         PullRequestState::Open => (theme::role(kit, StatusRole::Success), "open"),
         PullRequestState::Merged => (theme::role(kit, StatusRole::Info), "merged"),
@@ -266,12 +274,16 @@ fn pull_request(named: &IssueLinkedPullRequest, kit: &Kit) -> El {
     } else {
         "Mentions this issue"
     };
+    let mut about = format!("{tie} · {state}");
+    if let Some((checks, _)) = checks {
+        about.push_str(&format!(" · {checks}"));
+    }
     let item = InspectorItem::PullRequest(named.url.clone());
     let card = card(&item, kit)
         .child(parts::dot(7.0, mark).mt(5.0))
         .child(words(
             format!("{} {}", named.display_key, named.title),
-            format!("{tie} · {state}"),
+            about.clone(),
             kit,
         ));
     if named.url.is_empty() {
@@ -281,7 +293,7 @@ fn pull_request(named: &IssueLinkedPullRequest, kit: &Kit) -> El {
         .role("link")
         .focusable(true)
         .label(format!("{} {}", named.display_key, named.title))
-        .description(format!("{tie} · {state}"))
+        .description(about)
         .on_press(does(IssuesAct::Inspect(item)))
 }
 

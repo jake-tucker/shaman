@@ -11,7 +11,7 @@
 use rune::{ChordKey, ChordMod, Color, El, Key as RuneKey, KeyEvent, TextStyle, Tx, row, text};
 use shaman_client_model::chord::{self, Chord, Key, Modifiers};
 use shaman_client_model::client::CommandAvailability;
-use shaman_client_model::commands::{SemanticCommandId, descriptor, window_chords};
+use shaman_client_model::commands::{OverIssues, SemanticCommandId, descriptor, window_chords};
 use shaman_client_model::destination::DestinationPurpose;
 use shaman_client_model::directory_browser::DirectoryBrowserProvenance;
 use shaman_client_model::entrance::{ClientEvent, ReaderAct, SemanticSessionCommand};
@@ -193,27 +193,6 @@ pub(crate) fn pressed(platform: Platform, ev: &KeyEvent) -> Option<SemanticComma
     window_chords(chord_platform(platform))
         .find(|(_, chord)| rune_chord(*chord).matches_on(ev, keys))
         .map(|(id, _)| id)
-}
-
-/// Whether `id` leaves the Issues browser standing: it is the browser's own, the window's, or opens over it.
-const fn stands_over_issues(id: SemanticCommandId) -> bool {
-    matches!(
-        id,
-        SemanticCommandId::IssuesToggle
-            | SemanticCommandId::CommandPaletteOpen
-            | SemanticCommandId::SidebarToggle
-            | SemanticCommandId::AsideToggle
-            | SemanticCommandId::SettingsOpen
-            | SemanticCommandId::SettingsIntegrationsOpen
-            | SemanticCommandId::UpdateOpen
-            | SemanticCommandId::UpdateCheck
-            | SemanticCommandId::WslOpen
-            | SemanticCommandId::ServerRestart
-            | SemanticCommandId::RemoteRetry
-            | SemanticCommandId::ApplicationExit
-            // Its picker opens over it, and choosing one leaves it.
-            | SemanticCommandId::WorkspaceList
-    )
 }
 
 impl Window {
@@ -424,7 +403,7 @@ impl Window {
             return true;
         }
         // What acts on the Sessions is not done beneath the Issues browser, where its reader could not see it.
-        if self.issues_open() && !stands_over_issues(id) {
+        if self.issues_open() && descriptor(id).over_issues == OverIssues::Leaves {
             self.close_issues_quietly();
         }
         match id {

@@ -315,7 +315,7 @@ unless the user asks.
 1. **Before the pin moves**, on the Mac, at the pin as committed: every scene's picture in both forms, taken with the
    smoke into a directory of its own, and the frame-cost harness's medians, from a release build. The harness is an
    ignored test of this crate's, [`src/frame_cost.rs`](src/frame_cost.rs), that streams a long Message and scrolls a
-   long Transcript through the headless runtime, as `tests/transcript_perf.rs` is for the TUI:
+   long Transcript and a long issue's thread through the headless runtime, as `tests/transcript_perf.rs` is for the TUI:
    `cargo nextest run --release -p shaman-desktop --run-ignored only frame_cost --no-capture`.
 2. **`scripts/bump-rune.sh <rev>`.** Its header says what it does, in order, and what each exit status means.
 3. **The toolchain.** Where the script says Rune's toolchain is above Shaman's, or that it cannot compare the two,
