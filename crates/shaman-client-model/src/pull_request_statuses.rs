@@ -190,6 +190,7 @@ mod tests {
         PullRequestStatus {
             pull_request: pull_request(number),
             url: None,
+            checks: None,
             problem: checks.is_none().then(|| Box::new(ForgeErrorKind::NotFound)),
             snapshot: checks.map(|checks_state| PullRequestSnapshot {
                 state: PullRequestState::Open,

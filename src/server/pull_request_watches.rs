@@ -27,7 +27,7 @@ use tokio::sync::{Semaphore, mpsc, watch};
 use crate::{
     clock::ServerClock,
     forge::{
-        FRESHNESS_CEILING, Forge, ForgeError, ForgeHost, PullRequestWatchTimings,
+        FRESHNESS_CEILING, Forge, ForgeError, ForgeHost, Priority, PullRequestWatchTimings,
         pr_watch::{self, NO_CHECKS_AFTER, reads::Fingerprint},
     },
     protocol::{
@@ -462,7 +462,11 @@ impl PullRequestWatcher {
                 _ => None,
             }
         };
-        let (read, remarks) = tokio::join!(self.forge.watched_pull_request(pull_request), remarks);
+        let (read, remarks) = tokio::join!(
+            self.forge
+                .watched_pull_request(pull_request, Priority::Background),
+            remarks
+        );
         let now = self.clock.now();
         let read = match read {
             Ok(read) => read,

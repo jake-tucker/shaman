@@ -23,7 +23,10 @@ use std::{collections::HashSet, time::Duration};
 use serde::{Deserialize, Serialize};
 
 use super::held::millis;
-use crate::protocol::{PullRequestMergeability, PullRequestWatchUntil, SessionTimestamp};
+use crate::protocol::{
+    PullRequestCheck, PullRequestCheckState, PullRequestMergeability, PullRequestWatchUntil,
+    SessionTimestamp,
+};
 
 /// How many wakes in a row may be for comments alone: past it a Watch ends,
 /// so an Agent and a bot answering one another stop.
@@ -82,6 +85,25 @@ pub(crate) struct WatchedCheck {
     pub(crate) url: Option<String>,
     /// Whether the pull request cannot merge without it.
     pub(crate) required: bool,
+}
+
+impl From<WatchedCheck> for PullRequestCheck {
+    fn from(check: WatchedCheck) -> Self {
+        Self {
+            state: match check.status {
+                CheckStatus::Pending => PullRequestCheckState::Pending,
+                CheckStatus::Success => PullRequestCheckState::Success,
+                CheckStatus::Failure => PullRequestCheckState::Failure,
+                CheckStatus::Cancelled => PullRequestCheckState::Cancelled,
+                CheckStatus::Skipped => PullRequestCheckState::Skipped,
+                CheckStatus::Neutral => PullRequestCheckState::Neutral,
+                CheckStatus::ActionRequired => PullRequestCheckState::ActionRequired,
+            },
+            name: check.name,
+            url: check.url,
+            required: check.required,
+        }
+    }
 }
 
 impl WatchedCheck {

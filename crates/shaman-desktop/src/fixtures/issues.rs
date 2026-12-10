@@ -661,6 +661,7 @@ impl World {
             .map(|pull_request| PullRequestStatus {
                 pull_request: pull_request.clone(),
                 url: None,
+                checks: None,
                 problem: None,
                 snapshot: Some(PullRequestSnapshot {
                     state: PullRequestState::Open,

@@ -294,6 +294,7 @@ pub async fn walk_every_command(judge: impl Fn(&'static str, Vec<(Method, http::
         "pull_request_statuses" => commands
             .pull_request_statuses(&PullRequestStatusesRequest {
                 pull_requests: Vec::new(),
+                include_checks: false,
             })
             .await,
         "issue_comments" => commands.issue_comments(&IssueCommentsRequest {

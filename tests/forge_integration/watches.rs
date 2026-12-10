@@ -21,10 +21,10 @@ use shaman::{
     protocol::{
         Activity, AgentId, AgentIdentity, AgentSelection, GIT_ACTION_EVENT,
         GIT_STACKED_ACTIONS_PATH, GitActionEvent, GitActionEventKind, ModelId, PromptId,
-        ProviderId, PullRequestRef, PullRequestState, PullRequestWatchSummary,
-        PullRequestWatchUntil, SessionError, SessionErrorCode, SessionId, SessionListItem,
-        SessionListing, SessionPullRequestLink, SessionPullRequestLinks, SessionSnapshot,
-        SessionSummary, SettingMutation, StackedGitActionStarted, TurnStatus,
+        ProviderId, PullRequestCheckState, PullRequestRef, PullRequestState, PullRequestStatuses,
+        PullRequestWatchSummary, PullRequestWatchUntil, SessionError, SessionErrorCode, SessionId,
+        SessionListItem, SessionListing, SessionPullRequestLink, SessionPullRequestLinks,
+        SessionSnapshot, SessionSummary, SettingMutation, StackedGitActionStarted, TurnStatus,
         UnwatchPullRequestRequest, WatchKind, WatchOutcomeStatus, WatchPullRequestAnswer,
         WatchPullRequestRequest, git_stacked_action_events_path,
     },
@@ -1745,5 +1745,59 @@ async fn a_stacked_push_has_its_pull_request_read_at_once() {
         })
         .await;
     assert!(held.session.monitoring_since.is_some());
+    watching.stop().await;
+}
+
+/// A person asking what a pull request's checks are is told each by its name,
+/// and one who asks only how it stands is not.
+#[tokio::test]
+async fn a_pull_requests_checks_are_listed_by_name_where_they_are_asked_for() {
+    let mut watching = Watching::start(|timings| timings).await;
+    watching.widget.stands(|standing| {
+        standing.checks = vec![
+            ("build / linux", "IN_PROGRESS", None),
+            ("lint", "COMPLETED", Some("FAILURE")),
+            ("docs", "COMPLETED", Some("SKIPPED")),
+        ];
+    });
+    for include_checks in [None, Some(true)] {
+        let mut body = json!({ "pull_requests": [pull_request(7)] });
+        if let Some(include_checks) = include_checks {
+            body["include_checks"] = json!(include_checks);
+        }
+        let answer = watching
+            .ask(Method::POST, "/v1/pull-requests/statuses", Some(body))
+            .await;
+        assert_eq!(answer.status(), StatusCode::OK);
+        let statuses: PullRequestStatuses = answer.json().await.unwrap();
+        let status = &statuses.statuses[0];
+        assert_eq!(status.snapshot.as_ref().unwrap().title, "Fix it");
+        let listed = status.checks.as_ref().map(|checks| {
+            checks
+                .iter()
+                .map(|check| (check.name.as_str(), check.state, check.url.as_deref()))
+                .collect::<Vec<_>>()
+        });
+        let expected = include_checks.map(|_| {
+            vec![
+                (
+                    "build / linux",
+                    PullRequestCheckState::Pending,
+                    Some("https://ci.example/build / linux"),
+                ),
+                (
+                    "docs",
+                    PullRequestCheckState::Skipped,
+                    Some("https://ci.example/docs"),
+                ),
+                (
+                    "lint",
+                    PullRequestCheckState::Failure,
+                    Some("https://ci.example/lint"),
+                ),
+            ]
+        });
+        assert_eq!(listed, expected);
+    }
     watching.stop().await;
 }
