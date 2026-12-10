@@ -360,6 +360,7 @@ mod tests {
         Ok(refusal(
             http::StatusCode::NOT_FOUND,
             &SessionError {
+                issue: None,
                 code: SessionErrorCode::SessionNotFound,
                 message: "Session does not exist on this server instance".to_owned(),
                 unreachable: None,

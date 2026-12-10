@@ -109,6 +109,7 @@ fn planned(result: &PrepareCheckoutResult, container: &Path) -> (String, PathBuf
 }
 fn creation(preparation: &PreparedCheckout, text: &str) -> CreateSessionRequest {
     CreateSessionRequest {
+        linked_issues: Vec::new(),
         session_id: None,
         preparation_id: Some(preparation.id),
         agent_selection: None,

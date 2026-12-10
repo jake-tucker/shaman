@@ -1791,6 +1791,7 @@ mod tests {
     impl Fixture {
         fn new() -> Self {
             Self(SessionSnapshot {
+                linked_issues: Vec::new(),
                 title: "Fix the flaky test".to_owned(),
                 title_pending: false,
                 icon: None,

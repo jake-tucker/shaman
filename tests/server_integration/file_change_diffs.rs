@@ -22,6 +22,7 @@ async fn a_file_changes_diffs_are_answered_locally_and_through_a_remote_alike() 
         .outlook(Outlook::Remote("workstation".to_owned()));
     let session_id = local
         .create_session(CreateSessionRequest {
+            linked_issues: Vec::new(),
             session_id: None,
             preparation_id: None,
             agent_selection: None,
@@ -133,6 +134,7 @@ async fn a_remote_stopping_mid_answer_fails_the_diff_ask_cleanly() {
         .outlook(Outlook::Remote("workstation".to_owned()));
     let session_id = local
         .create_session(CreateSessionRequest {
+            linked_issues: Vec::new(),
             session_id: None,
             preparation_id: None,
             agent_selection: None,

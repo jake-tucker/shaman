@@ -301,6 +301,7 @@ impl TestServer {
     pub(crate) async fn begin(&self, workspace: &Path, text: &str) -> SessionId {
         self.user
             .create_session(CreateSessionRequest {
+                linked_issues: Vec::new(),
                 session_id: None,
                 preparation_id: None,
                 agent_selection: None,

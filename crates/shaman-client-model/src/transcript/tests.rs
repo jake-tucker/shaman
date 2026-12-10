@@ -57,6 +57,7 @@ impl View {
 fn session(status: TurnStatus, entries: Vec<Entry>) -> SessionSnapshot {
     let turn_id = TurnId::new();
     let mut snapshot = SessionSnapshot {
+        linked_issues: Vec::new(),
         title: String::new(),
         title_pending: false,
         icon: None,

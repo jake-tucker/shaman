@@ -108,6 +108,7 @@ async fn a_server_whose_state_directory_is_removed_stops_and_shuts_its_providers
         .post(format!("{}/v1/sessions", descriptor.base_url))
         .bearer_auth(&descriptor.token)
         .json(&CreateSessionRequest {
+            linked_issues: Vec::new(),
             session_id: None,
             preparation_id: None,
             agent_selection: None,

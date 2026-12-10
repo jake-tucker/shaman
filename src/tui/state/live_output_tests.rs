@@ -71,6 +71,7 @@ fn session_running(commands: &[(&str, ActivityStatus)]) -> (SessionSnapshot, Vec
         .collect::<Vec<_>>();
     let ids = activities.iter().map(Activity::id).collect::<Vec<_>>();
     let snapshot = SessionSnapshot {
+        linked_issues: Vec::new(),
         title: String::new(),
         title_pending: false,
         icon: None,

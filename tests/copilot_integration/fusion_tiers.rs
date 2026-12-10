@@ -116,6 +116,7 @@ pub(super) fn prompt(text: &str) -> InitialPrompt {
 async fn opened_session(client: &ManagedClient, workspace: &Path) -> SessionId {
     let session_id = client
         .create_session(CreateSessionRequest {
+            linked_issues: Vec::new(),
             session_id: None,
             preparation_id: None,
             agent_selection: None,

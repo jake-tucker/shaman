@@ -377,6 +377,8 @@ pub(super) struct UnsavedRows {
     /// new to storage or not: a File Change's diffs are written whole,
     /// wherever its row stands.
     pub(super) file_diffs: HashSet<ActivityId>,
+    /// Whether the Session's Issue Links changed since storage took them.
+    pub(super) links: bool,
 }
 
 impl UnsavedRows {
@@ -390,6 +392,7 @@ impl UnsavedRows {
             messages: BTreeSet::new(),
             activities: BTreeSet::new(),
             file_diffs: HashSet::new(),
+            links: false,
         }
     }
 
@@ -403,6 +406,7 @@ impl UnsavedRows {
             messages: BTreeSet::new(),
             activities: BTreeSet::new(),
             file_diffs: HashSet::new(),
+            links: false,
         }
     }
 
@@ -441,6 +445,9 @@ impl UnsavedRows {
             return;
         }
         debug_assert_eq!(changes.len(), landed.len());
+        self.links |= changes
+            .iter()
+            .any(|change| matches!(change, SessionChange::LinkedIssuesChanged { .. }));
         self.file_diffs
             .extend(changes.iter().filter_map(|change| match change {
                 SessionChange::FileChangeDiffSummaryChanged { activity_id, .. } => {
@@ -540,6 +547,7 @@ fn moved_row(change: &SessionChange) -> Option<Table> {
         | SessionChange::AgentSelectionChanged { .. }
         | SessionChange::AgentSelectionAvailabilityChanged { .. }
         | SessionChange::ApprovalPostureChanged { .. }
+        | SessionChange::LinkedIssuesChanged { .. }
         | SessionChange::AttachmentsDescribed { .. }
         | SessionChange::SubagentInterventionsChanged { .. }
         | SessionChange::SubagentUsageChanged { .. }

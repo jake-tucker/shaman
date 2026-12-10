@@ -3059,6 +3059,7 @@ mod tests {
                 .expect("a conflict")
         };
         let mismatch = serde_json::to_vec(&SessionError {
+            issue: None,
             code: SessionErrorCode::PairingPeerBehind,
             message: "Update Shaman here".to_owned(),
             unreachable: None,
@@ -3202,6 +3203,7 @@ mod tests {
                                             StatusCode::CONFLICT,
                                             "application/json",
                                             serde_json::to_vec(&SessionError {
+                                                issue: None,
                                                 code: SessionErrorCode::PairingServerBehind,
                                                 message: "Update Shaman on this Server".to_owned(),
                                                 unreachable: None,

@@ -120,6 +120,7 @@ async fn read_across_a_restart(
     client.list_models().await.expect("discover Copilot Models");
     let created = client
         .create_session(CreateSessionRequest {
+            linked_issues: Vec::new(),
             session_id: None,
             preparation_id: None,
             agent_selection: selection,

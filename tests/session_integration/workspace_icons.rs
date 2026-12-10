@@ -27,6 +27,7 @@ const MODEL: &str = "controlled-default";
 
 fn create_request(workspace: &std::path::Path, prompt: &str) -> CreateSessionRequest {
     CreateSessionRequest {
+        linked_issues: Vec::new(),
         session_id: None,
         preparation_id: None,
         agent_selection: Some(hosted_selection(PROVIDER, MODEL)),

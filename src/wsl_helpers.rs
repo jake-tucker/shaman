@@ -306,6 +306,7 @@ async fn run_wsl_enable_serving_io(
             ..
         } => {
             return Err(crate::protocol::SessionError {
+                issue: None,
                 forge: None,
                 code: crate::protocol::SessionErrorCode::ServingListenerFailed,
                 message,

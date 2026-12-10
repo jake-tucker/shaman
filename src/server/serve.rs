@@ -224,6 +224,7 @@ fn serving_not_adopted_response(state: &AppState, not_adopted: ServingNotAdopted
     super::error_response(
         StatusCode::CONFLICT,
         crate::protocol::SessionError {
+            issue: None,
             forge: None,
             code: SessionErrorCode::ServingListenerFailed,
             message: not_adopted.detail(),

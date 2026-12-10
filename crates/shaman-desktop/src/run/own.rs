@@ -298,6 +298,7 @@ mod tests {
     #[test]
     fn a_failure_says_what_the_server_answered_and_only_a_lost_request_says_it_isnt_answering() {
         let answered = anyhow::Error::new(SessionError {
+            issue: None,
             code: SessionErrorCode::Other,
             message: "every provider is being read already".to_owned(),
             unreachable: None,

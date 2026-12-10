@@ -32,6 +32,7 @@ fn summary(id: SessionId, title: &str, rooted_in: &str) -> SessionSummary {
     let mut session = Session::for_tests(workspace(rooted_in));
     session.id = id;
     SessionSummary {
+        linked_issues: Vec::new(),
         checkout_state: None,
         session,
         title: title.to_owned(),

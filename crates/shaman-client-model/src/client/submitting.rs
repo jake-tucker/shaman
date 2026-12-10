@@ -356,6 +356,7 @@ impl ClientModel {
             .cloned();
         if let Some(prepared) = prepared {
             let (attempt, request) = self.ask_creation(CreateSessionRequest {
+                linked_issues: Vec::new(),
                 session_id: self.claimed_session_id(),
                 preparation_id: Some(prepared.id),
                 agent_selection: self.landing_agent_selection().cloned(),
@@ -395,6 +396,7 @@ impl ClientModel {
             return ClientTransition::Continue;
         };
         let (attempt, request) = self.ask_creation(CreateSessionRequest {
+            linked_issues: Vec::new(),
             session_id: self.claimed_session_id(),
             preparation_id: None,
             agent_selection: self.landing_agent_selection().cloned(),
@@ -472,6 +474,7 @@ impl ClientModel {
             .clone();
         self.submissions.begin_creating();
         let (attempt, request) = self.ask_creation(CreateSessionRequest {
+            linked_issues: Vec::new(),
             session_id: self.claimed_session_id(),
             preparation_id: Some(id),
             agent_selection: self.landing_agent_selection().cloned(),
@@ -1198,6 +1201,7 @@ impl ClientModel {
     ) -> Option<SessionSnapshot> {
         let provisional = self.provisional()?;
         Some(SessionSnapshot {
+            linked_issues: Vec::new(),
             title: provisional.prompt().text.trim().to_owned(),
             title_pending: matches!(provisional.state(), ClaimState::Claimed { .. }),
             icon: None,

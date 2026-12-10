@@ -34,6 +34,7 @@ mod tests {
 
     fn refused(code: SessionErrorCode, message: &str) -> SessionError {
         SessionError {
+            issue: None,
             code,
             message: message.to_owned(),
             unreachable: None,

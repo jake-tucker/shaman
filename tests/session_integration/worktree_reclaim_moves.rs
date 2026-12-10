@@ -371,6 +371,7 @@ async fn session_with_a_settled_native_subagent(
     let session = support::create_session(
         server.descriptor(),
         &CreateSessionRequest {
+            linked_issues: Vec::new(),
             session_id: None,
             preparation_id: None,
             agent_selection: None,

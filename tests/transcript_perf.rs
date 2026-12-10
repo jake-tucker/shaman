@@ -38,6 +38,7 @@ fn command_output() -> String {
 
 fn session_snapshot(workspace: &std::path::Path, sections: usize) -> SessionSnapshot {
     let mut snapshot = SessionSnapshot {
+        linked_issues: Vec::new(),
         title: String::new(),
         title_pending: false,
         icon: None,

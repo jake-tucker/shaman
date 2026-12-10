@@ -846,6 +846,7 @@ async fn a_session_whose_tree_could_not_be_read_joins_it_once_another_reads_it()
             shaman_client::testing::refusal(
                 http::StatusCode::NOT_FOUND,
                 &shaman_protocol::SessionError {
+                    issue: None,
                     code: shaman_protocol::SessionErrorCode::SessionNotFound,
                     message: "No such session".to_owned(),
                     unreachable: None,

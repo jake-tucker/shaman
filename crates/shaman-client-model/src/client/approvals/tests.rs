@@ -51,6 +51,7 @@ fn make_snapshot(
         })
         .collect();
     SessionSnapshot {
+        linked_issues: Vec::new(),
         title: "Approval test".to_owned(),
         title_pending: false,
         icon: None,

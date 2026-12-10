@@ -284,6 +284,7 @@ mod tests {
 
     fn failure(code: SessionErrorCode, message: &str) -> SessionError {
         SessionError {
+            issue: None,
             code,
             message: message.to_owned(),
             unreachable: None,

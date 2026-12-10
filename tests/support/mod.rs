@@ -200,6 +200,7 @@ pub async fn begin_sidekick(client: &ManagedClient) -> SessionId {
         .path;
     client
         .create_session(CreateSessionRequest {
+            linked_issues: Vec::new(),
             session_id: None,
             preparation_id: None,
             agent_selection: None,

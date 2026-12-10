@@ -13,6 +13,7 @@ mod file_diffs;
 pub mod forge;
 mod identity_admin;
 mod invite_qr;
+pub mod issues;
 pub mod logging;
 pub mod login_start;
 mod memories;

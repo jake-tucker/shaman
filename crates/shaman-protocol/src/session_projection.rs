@@ -123,6 +123,9 @@ impl ValidatedChanges {
                 SessionChange::ApprovalPostureChanged { approval_posture } => {
                     next.session.approval_posture.clone_from(approval_posture);
                 }
+                SessionChange::LinkedIssuesChanged { linked_issues } => {
+                    next.linked_issues.clone_from(linked_issues);
+                }
                 SessionChange::AttachmentsDescribed { attachments } => {
                     describe_attachments(&mut next.attachments, attachments.iter().cloned());
                 }
@@ -781,6 +784,7 @@ impl<'a> Validation<'a> {
             | SessionChange::AgentSelectionChanged { .. }
             | SessionChange::AgentSelectionAvailabilityChanged { .. }
             | SessionChange::ApprovalPostureChanged { .. }
+            | SessionChange::LinkedIssuesChanged { .. }
             | SessionChange::AttachmentsDescribed { .. }
             | SessionChange::ContextFillChanged { .. }
             | SessionChange::PromptCacheChanged { .. }
@@ -2040,6 +2044,7 @@ mod tests {
     /// about on top of.
     fn empty_snapshot(session_id: SessionId) -> SessionSnapshot {
         SessionSnapshot {
+            linked_issues: Vec::new(),
             title: String::new(),
             title_pending: false,
             icon: None,

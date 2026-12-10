@@ -168,6 +168,7 @@ async fn merged_managed_branch_is_previewed_deleted_and_recovers_its_session_det
     let snapshot = support::create_session(
         server.descriptor(),
         &CreateSessionRequest {
+            linked_issues: Vec::new(),
             session_id: None,
             preparation_id: Some(prepared.preparation.id),
             agent_selection: None,
@@ -328,6 +329,7 @@ async fn removal_waits_for_native_startup_and_force_cannot_remove_surviving_suba
     let snapshot = support::create_session(
         server.descriptor(),
         &CreateSessionRequest {
+            linked_issues: Vec::new(),
             session_id: None,
             preparation_id: None,
             agent_selection: None,
@@ -755,6 +757,7 @@ async fn removal_retires_an_interrupted_admission_and_restart_keeps_its_prompt_c
         .post(format!("{}/v1/sessions", server.descriptor().base_url))
         .bearer_auth(&server.descriptor().token)
         .json(&CreateSessionRequest {
+            linked_issues: Vec::new(),
             session_id: None,
             preparation_id: Some(prepared.preparation.id),
             agent_selection: None,

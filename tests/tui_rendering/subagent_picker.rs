@@ -125,6 +125,7 @@ fn child_with_working_subagent(
     let grandchild_id = SessionId::new();
     let activity_id = ActivityId::new();
     let snapshot = SessionSnapshot {
+        linked_issues: Vec::new(),
         title: String::new(),
         title_pending: false,
         icon: None,

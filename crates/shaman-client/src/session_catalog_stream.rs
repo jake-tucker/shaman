@@ -1103,6 +1103,7 @@ mod tests {
     async fn a_catalog_whose_pairing_is_refused_fails_without_trying_again() {
         let transport = Arc::new(ScriptedTransport::new(vec![Err(
             crate::protocol::SessionError {
+                issue: None,
                 code: crate::protocol::SessionErrorCode::PairingAuthenticationFailed,
                 message: "refused".to_owned(),
                 unreachable: None,
@@ -1139,6 +1140,7 @@ mod tests {
     async fn a_catalog_whose_remote_is_not_found_ends_as_removed_without_recovering() {
         let transport = Arc::new(ScriptedTransport::new(vec![Err(
             crate::protocol::SessionError {
+                issue: None,
                 code: crate::protocol::SessionErrorCode::RemoteNotFound,
                 message: "Remote not found".to_owned(),
                 unreachable: None,

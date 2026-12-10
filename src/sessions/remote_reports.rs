@@ -1935,6 +1935,7 @@ mod tests {
     fn working(store: &SessionStore, workspace: &Path, text: &str) -> (SessionId, TurnId) {
         let StoreOutcome::Created(snapshot) = store
             .create(CreateSessionRequest {
+                linked_issues: Vec::new(),
                 session_id: None,
                 preparation_id: None,
                 agent_selection: None,

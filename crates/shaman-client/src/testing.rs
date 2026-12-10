@@ -166,6 +166,7 @@ pub fn refusal(status: http::StatusCode, error: &SessionError) -> TransportRespo
 /// The failure a transport answers when it cannot reach its Server.
 pub fn unreachable() -> SessionError {
     SessionError {
+        issue: None,
         code: crate::protocol::SessionErrorCode::ServerUnreachable,
         message: "nothing answered".to_owned(),
         unreachable: None,
@@ -178,6 +179,7 @@ pub fn unreachable() -> SessionError {
 /// `revision`.
 pub fn session_snapshot(session_id: SessionId, revision: u64) -> SessionSnapshot {
     SessionSnapshot {
+        linked_issues: Vec::new(),
         title: String::new(),
         title_pending: false,
         icon: None,

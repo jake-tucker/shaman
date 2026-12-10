@@ -172,6 +172,7 @@ mod tests {
         let prompt_id = PromptId::new();
         let StoreOutcome::Created(snapshot) = store
             .create(CreateSessionRequest {
+                linked_issues: Vec::new(),
                 session_id: None,
                 preparation_id: None,
                 agent_selection: None,

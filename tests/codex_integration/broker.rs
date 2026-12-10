@@ -128,6 +128,7 @@ impl ResumedThread {
         receive_initial_state(&mut client).await;
         let created = client
             .create_session(CreateSessionRequest {
+                linked_issues: Vec::new(),
                 session_id: None,
                 preparation_id: None,
                 agent_selection: None,
@@ -434,6 +435,7 @@ async fn first_thread_start(channel: &str, sidekick: bool) -> (Value, Vec<String
     };
     client
         .create_session(CreateSessionRequest {
+            linked_issues: Vec::new(),
             session_id: None,
             preparation_id: None,
             agent_selection: None,
@@ -696,6 +698,7 @@ async fn a_codex_subagent_of_a_claude_session_set_to_bypass_permissions_starts_i
     receive_initial_state(&mut client).await;
     client
         .create_session(CreateSessionRequest {
+            linked_issues: Vec::new(),
             session_id: None,
             preparation_id: None,
             agent_selection: Some(opus.clone()),
@@ -826,6 +829,7 @@ async fn a_report_leaves_as_the_input_of_a_turn_start_waking_the_idle_parent() {
     receive_initial_state(&mut client).await;
     let parent_id = client
         .create_session(CreateSessionRequest {
+            linked_issues: Vec::new(),
             session_id: None,
             preparation_id: None,
             agent_selection: None,
@@ -947,6 +951,7 @@ async fn a_sidekick_report_leaves_as_the_input_of_a_turn_start_waking_the_idle_s
         .path;
     let sidekick_id = client
         .create_session(CreateSessionRequest {
+            linked_issues: Vec::new(),
             session_id: None,
             preparation_id: None,
             agent_selection: None,
@@ -984,6 +989,7 @@ async fn a_sidekick_report_leaves_as_the_input_of_a_turn_start_waking_the_idle_s
     // The user begins a Session, which answers and settles.
     let prompted_id = client
         .create_session(CreateSessionRequest {
+            linked_issues: Vec::new(),
             session_id: None,
             preparation_id: None,
             agent_selection: None,
@@ -1116,6 +1122,7 @@ async fn a_report_reaching_a_working_parent_leaves_as_a_turn_steer_pinned_to_its
     receive_initial_state(&mut client).await;
     let parent_id = client
         .create_session(CreateSessionRequest {
+            linked_issues: Vec::new(),
             session_id: None,
             preparation_id: None,
             agent_selection: None,
@@ -1344,6 +1351,7 @@ impl NativeCodexChild {
         receive_initial_state(&mut client).await;
         let session_id = client
             .create_session(CreateSessionRequest {
+                linked_issues: Vec::new(),
                 session_id: None,
                 preparation_id: None,
                 agent_selection: Some(AgentSelection {

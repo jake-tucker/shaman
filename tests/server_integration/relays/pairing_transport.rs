@@ -202,6 +202,7 @@ fn commands_over(transport: Arc<PairingTransport>, backoff: Duration) -> Session
 /// A Session to be begun in `workspace`.
 fn new_session(workspace: &Path, text: &str) -> CreateSessionRequest {
     CreateSessionRequest {
+        linked_issues: Vec::new(),
         session_id: None,
         preparation_id: None,
         agent_selection: None,

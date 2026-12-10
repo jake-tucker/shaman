@@ -1633,6 +1633,7 @@ fn local_working_sessions_counts_only_this_machines_working_sessions_whatever_th
             session.working_since = Some(SessionTimestamp(1_000));
         }
         SessionListItem::Readable(Box::new(SessionSummary {
+            linked_issues: Vec::new(),
             checkout_state: None,
             session,
             title: "Task".to_owned(),
@@ -1716,6 +1717,7 @@ fn local_working_sessions_tracks_finished_and_newly_created_local_sessions_while
     model.sidebar_mut().load(
         &requests[0],
         vec![SessionListItem::Readable(Box::new(SessionSummary {
+            linked_issues: Vec::new(),
             checkout_state: None,
             session: existing,
             title: "Already listed".to_owned(),
@@ -1839,6 +1841,7 @@ fn local_working_sessions_clears_listed_and_unlisted_working_rows_when_local_ser
     model.sidebar_mut().load(
         &requests[0],
         vec![SessionListItem::Readable(Box::new(SessionSummary {
+            linked_issues: Vec::new(),
             checkout_state: None,
             session: listed_session,
             title: "Working before restart".to_owned(),

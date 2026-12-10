@@ -1694,6 +1694,7 @@ mod tests {
 
     fn summary(title: &str, updated_at: u64) -> SessionListItem {
         SessionListItem::Readable(Box::new(SessionSummary {
+            linked_issues: Vec::new(),
             checkout_state: None,
             session: Session {
                 pending_move: None,

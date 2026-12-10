@@ -22,6 +22,7 @@ use tokio::time::timeout;
 
 fn create_request(workspace: &std::path::Path, prompt: &str) -> CreateSessionRequest {
     CreateSessionRequest {
+        linked_issues: Vec::new(),
         session_id: None,
         preparation_id: None,
         // No Agent Selection, so no Title Errand runs and the catalog stream

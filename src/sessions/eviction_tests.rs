@@ -52,6 +52,7 @@ async fn store_over(
 fn working(store: &SessionStore, workspace: &Path) -> (SessionId, TurnId) {
     let StoreOutcome::Created(snapshot) = store
         .create(CreateSessionRequest {
+            linked_issues: Vec::new(),
             session_id: None,
             preparation_id: None,
             agent_selection: None,
@@ -531,6 +532,7 @@ async fn retrying_a_creation_after_its_tree_was_evicted_finds_the_session_it_mad
     let workspace = tempfile::tempdir().unwrap();
     let (_repository, writer, store) = store(data_dir.path()).await;
     let request = CreateSessionRequest {
+        linked_issues: Vec::new(),
         session_id: None,
         preparation_id: None,
         agent_selection: Some(crate::protocol::AgentSelection {
@@ -793,6 +795,7 @@ async fn prices_answered_while_a_tree_stood_evicted_are_taken_for_its_next_read_
     };
     let StoreOutcome::Created(created) = store
         .create(CreateSessionRequest {
+            linked_issues: Vec::new(),
             session_id: None,
             preparation_id: None,
             agent_selection: Some(selection.clone()),

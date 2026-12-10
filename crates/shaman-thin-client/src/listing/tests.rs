@@ -31,6 +31,7 @@ fn root() -> PathBuf {
 /// last moved at `moved`.
 pub(crate) fn session(title: &str, workspace: &str, created: u64, moved: u64) -> SessionSummary {
     SessionSummary {
+        linked_issues: Vec::new(),
         checkout_state: None,
         session: Session::for_tests(Workspace::directory(root().join("work").join(workspace))),
         title: title.to_owned(),
@@ -1490,6 +1491,7 @@ fn fable() -> shaman_protocol::AgentSelection {
 /// A Server's refusal, in its own words.
 fn refusal(message: &str) -> anyhow::Error {
     anyhow::Error::new(SessionError {
+        issue: None,
         code: SessionErrorCode::InvalidWorkspace,
         message: message.to_owned(),
         unreachable: None,
@@ -1699,6 +1701,7 @@ fn an_act_a_server_refuses_as_from_an_app_too_old_for_it_is_refused_in_the_serve
     let reference = reference(&desk.fingerprint, desk.sessions.as_ref().unwrap()[0].id());
     let message = "Update Shaman on this client to change this provider's approval posture.";
     let body = serde_json::to_vec(&SessionError {
+        issue: None,
         code: SessionErrorCode::ClientTooOld,
         message: message.to_owned(),
         unreachable: None,

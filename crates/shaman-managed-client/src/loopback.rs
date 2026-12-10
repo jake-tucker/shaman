@@ -86,6 +86,7 @@ impl Transport for LoopbackTransport {
         let descriptor = self.descriptor.borrow().clone();
         if self.replaced(&descriptor) {
             return Err(SessionError {
+                issue: None,
                 code: SessionErrorCode::ServerReplaced,
                 message: "The local server this stream was opened against has been replaced"
                     .to_owned(),
@@ -139,6 +140,7 @@ fn with_causes(error: &(dyn std::error::Error + 'static)) -> String {
 
 fn unreachable(message: String) -> SessionError {
     SessionError {
+        issue: None,
         code: SessionErrorCode::ServerUnreachable,
         message,
         unreachable: None,

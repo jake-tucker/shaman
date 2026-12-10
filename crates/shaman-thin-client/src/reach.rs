@@ -294,6 +294,7 @@ impl Transport for Reaching {
         if !self.network.has_path() {
             self.reach.unreached(Unreached::NoNetwork);
             return Err(SessionError {
+                issue: None,
                 code: SessionErrorCode::PairingConnectionFailed,
                 message: NO_NETWORK.to_owned(),
                 unreachable: None,
@@ -443,6 +444,7 @@ mod tests {
     #[tokio::test]
     async fn what_each_request_finds_is_noted_in_the_remotes_reading() {
         let refused = SessionError {
+            issue: None,
             code: SessionErrorCode::PairingAuthenticationFailed,
             message: "unknown peer".to_owned(),
             unreachable: None,
@@ -450,6 +452,7 @@ mod tests {
             forge: None,
         };
         let undelivered = SessionError {
+            issue: None,
             code: SessionErrorCode::PairingConnectionFailed,
             message: "could not reach Remote at any paired address".to_owned(),
             unreachable: None,

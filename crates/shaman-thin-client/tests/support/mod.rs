@@ -419,6 +419,7 @@ impl ServingServer {
     ) -> SessionId {
         self.client
             .create_session(CreateSessionRequest {
+                linked_issues: Vec::new(),
                 session_id: session,
                 preparation_id: None,
                 agent_selection: None,

@@ -20,6 +20,7 @@ use crate::{Client, OwnRequestContext, tasks::SessionTasks};
 
 fn refused(code: SessionErrorCode) -> anyhow::Error {
     anyhow::Error::new(SessionError {
+        issue: None,
         code,
         message: "the server's own words".to_owned(),
         unreachable: None,
@@ -78,6 +79,7 @@ fn each_typed_refusal_of_a_compaction_is_explained_and_anything_else_said_as_it_
 #[tokio::test]
 async fn a_refused_upload_is_worded_as_the_server_refused_it_and_any_other_failure_plainly() {
     let refused = anyhow::Error::new(SessionError {
+        issue: None,
         code: SessionErrorCode::UnsupportedAttachment,
         message: "Only PNG, JPEG, GIF, and WebP images can be attached".to_owned(),
         unreachable: None,
@@ -195,6 +197,7 @@ async fn a_context_breakdown_that_reaches_no_server_says_why_it_failed() {
 #[test]
 fn an_unavailable_context_breakdown_maps_to_unavailable_not_failed() {
     let error = anyhow::Error::new(shaman_protocol::SessionError {
+        issue: None,
         code: shaman_protocol::SessionErrorCode::ContextBreakdownUnavailable,
         message: "This session's provider is not running".to_owned(),
         unreachable: None,
@@ -353,6 +356,7 @@ async fn a_refused_promotion_says_why() {
                 Ok(refusal(
                     http::StatusCode::CONFLICT,
                     &SessionError {
+                        issue: None,
                         code,
                         message: "Claude does not support Skill Invocations for Steer Prompts; \
                                   queue this Prompt instead"

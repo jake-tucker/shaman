@@ -27,6 +27,7 @@ async fn the_latest_reported_lapse_of_the_sessions_conversation_becomes_its_laps
     let (server, client) = hosting(&copilot, "copilot-prompt-cache", state.path()).await;
     let created = client
         .create_session(CreateSessionRequest {
+            linked_issues: Vec::new(),
             session_id: None,
             preparation_id: None,
             agent_selection: None,

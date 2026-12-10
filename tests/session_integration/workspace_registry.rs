@@ -33,6 +33,7 @@ use crate::session_integration::{
 /// Errand and its Workspace carries only what a test gives it.
 pub(super) fn quiet_request(directory: &Path, prompt: &str) -> CreateSessionRequest {
     CreateSessionRequest {
+        linked_issues: Vec::new(),
         session_id: None,
         preparation_id: None,
         agent_selection: None,

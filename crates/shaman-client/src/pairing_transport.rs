@@ -97,6 +97,7 @@ impl Transport for PairingTransport {
 fn too_large(upload: bool) -> TransportResponse {
     let body = if upload {
         let refusal = SessionError {
+            issue: None,
             code: SessionErrorCode::AttachmentTooLarge,
             message: format!(
                 "An image may be at most {} MiB",
@@ -120,6 +121,7 @@ fn too_large(upload: bool) -> TransportResponse {
 /// where its user can do something about it.
 fn unreached(failure: PairingFailure) -> SessionError {
     SessionError {
+        issue: None,
         code: failure.code,
         message: failure.message,
         unreachable: failure.unreachable,
@@ -160,6 +162,7 @@ mod tests {
         assert_eq!(
             unreached(failure),
             SessionError {
+                issue: None,
                 code: SessionErrorCode::PairingConnectionFailed,
                 message: "no way to the Remote answered".to_owned(),
                 unreachable: Some(UnreachableReason::RelayLoginNeeded {

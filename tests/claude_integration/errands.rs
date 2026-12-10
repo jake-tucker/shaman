@@ -77,6 +77,7 @@ async fn titled_session_with_timings(
     let client = connect(state_dir, name).await;
     let created = client
         .create_session(CreateSessionRequest {
+            linked_issues: Vec::new(),
             session_id: None,
             preparation_id: None,
             agent_selection: Some(conversation_selection()),

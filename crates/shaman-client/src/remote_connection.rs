@@ -99,6 +99,7 @@ fn failure_of(error: SessionError, server_error: bool) -> RemoteConnectionFailur
 /// the route says in a Session error what it did not find (ADR-0078).
 pub(crate) fn too_old_for_this() -> SessionError {
     SessionError {
+        issue: None,
         code: SessionErrorCode::ServerTooOld,
         message: crate::protocol::TOO_OLD_FOR_THIS.to_owned(),
         unreachable: None,
@@ -163,6 +164,7 @@ mod tests {
     #[tokio::test]
     async fn a_remote_no_longer_held_is_refused_however_the_failure_came_back() {
         let error = || SessionError {
+            issue: None,
             code: SessionErrorCode::RemoteNotFound,
             message: "Remote not found".to_owned(),
             unreachable: None,
@@ -198,6 +200,7 @@ mod tests {
     async fn a_client_too_old_for_one_command_is_refused_it_alone_in_the_servers_words() {
         let message = "Update Shaman on this client to change this provider's approval posture.";
         let error = || SessionError {
+            issue: None,
             code: SessionErrorCode::ClientTooOld,
             message: message.to_owned(),
             unreachable: None,
@@ -289,6 +292,7 @@ mod tests {
         );
 
         let replaced = classify(Err(SessionError {
+            issue: None,
             code: SessionErrorCode::ServerReplaced,
             message: "replaced".to_owned(),
             unreachable: None,

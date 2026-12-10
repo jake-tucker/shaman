@@ -633,6 +633,7 @@ mod tests {
         let transport = Arc::new(ScriptedTransport::new(vec![
             Ok(snapshot_stream(session_id, 3)),
             Err(SessionError {
+                issue: None,
                 code: SessionErrorCode::ServerReplaced,
                 message: "replaced".to_owned(),
                 unreachable: None,
@@ -709,6 +710,7 @@ mod tests {
             Ok(crate::testing::refusal(
                 http::StatusCode::NOT_FOUND,
                 &SessionError {
+                    issue: None,
                     code: SessionErrorCode::SessionNotFound,
                     message: "Session does not exist on this server instance".to_owned(),
                     unreachable: None,
@@ -805,6 +807,7 @@ mod tests {
             Ok(crate::testing::refusal(
                 http::StatusCode::NOT_FOUND,
                 &SessionError {
+                    issue: None,
                     code: SessionErrorCode::RemoteNotFound,
                     message: "Remote not found".to_owned(),
                     unreachable: None,

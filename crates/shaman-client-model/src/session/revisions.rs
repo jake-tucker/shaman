@@ -138,6 +138,7 @@ impl Moved {
             | SessionChange::AgentSelectionChanged { .. }
             | SessionChange::AgentSelectionAvailabilityChanged { .. }
             | SessionChange::ApprovalPostureChanged { .. }
+            | SessionChange::LinkedIssuesChanged { .. }
             | SessionChange::PromptAdded { .. }
             | SessionChange::PromptDeliveryChanged { .. }
             | SessionChange::PromptStatusChanged { .. }

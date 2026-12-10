@@ -592,6 +592,7 @@ pub fn failed_session_snapshot(
     let delivered = FailedTurnFixture::new(prompt_id, text, PromptOrder::INITIAL);
     let transcript = delivered.transcript();
     SessionSnapshot {
+        linked_issues: Vec::new(),
         title: String::new(),
         title_pending: false,
         icon: None,
@@ -660,6 +661,7 @@ pub fn selected_session_snapshot(
     selection: AgentSelection,
 ) -> SessionSnapshot {
     SessionSnapshot {
+        linked_issues: Vec::new(),
         title: String::new(),
         title_pending: false,
         icon: None,
@@ -709,6 +711,7 @@ pub fn navigable_session_snapshot(
     section_count: usize,
 ) -> SessionSnapshot {
     let mut snapshot = SessionSnapshot {
+        linked_issues: Vec::new(),
         title: String::new(),
         title_pending: false,
         icon: None,
@@ -1021,6 +1024,7 @@ pub fn listed_session(
     updated_at: u64,
 ) -> SessionListItem {
     SessionListItem::Readable(Box::new(SessionSummary {
+        linked_issues: Vec::new(),
         checkout_state: None,
         session: Session {
             pending_move: None,

@@ -353,6 +353,7 @@ fn both_pickers_use_the_remote_home_even_without_a_remote_badge() {
                 ApplicationTransition::ListSessions(request) => ApplicationEvent::SessionsListed {
                     request,
                     sessions: vec![SessionListItem::Readable(Box::new(SessionSummary {
+                        linked_issues: Vec::new(),
                         checkout_state: None,
                         session: snapshot.session,
                         title: "Remote work".into(),

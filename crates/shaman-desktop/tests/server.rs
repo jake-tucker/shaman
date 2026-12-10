@@ -1122,6 +1122,7 @@ fn killing_the_server_under_an_open_session_recovers_and_stays_in_it() {
             .expect("attach test client to Server #1");
         client
             .create_session(CreateSessionRequest {
+                linked_issues: Vec::new(),
                 session_id: None,
                 preparation_id: None,
                 agent_selection: None,
@@ -1635,6 +1636,7 @@ printf '%s' "$mark"
             .expect("attach test client to Server #1");
         client
             .create_session(CreateSessionRequest {
+                linked_issues: Vec::new(),
                 session_id: None,
                 preparation_id: None,
                 agent_selection: None,

@@ -2814,6 +2814,7 @@ fn workspace_in(root: &Path, name: &str) -> PathBuf {
 /// what the picker's ordering is derived from.
 fn rooted(title: &str, workspace: &Path, updated_at: u64) -> SessionListItem {
     SessionListItem::Readable(Box::new(SessionSummary {
+        linked_issues: Vec::new(),
         checkout_state: None,
         session: Session {
             pending_move: None,

@@ -128,6 +128,7 @@ pub(super) fn forge_error_response(state: &AppState, error: &ForgeError) -> Resp
     let mut response = error_response(
         status,
         SessionError {
+            issue: None,
             code: SessionErrorCode::ForgeUnavailable,
             message: error.message.clone(),
             unreachable: None,

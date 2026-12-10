@@ -787,6 +787,7 @@ mod tests {
         messages: Vec<Message>,
     ) -> SessionSnapshot {
         SessionSnapshot {
+            linked_issues: Vec::new(),
             title: String::new(),
             title_pending: false,
             icon: None,
@@ -1231,6 +1232,7 @@ mod tests {
             SessionStore::new(Default::default(), storage, Vec::new(), Default::default());
         let StoreOutcome::Created(caller) = sessions
             .create(CreateSessionRequest {
+                linked_issues: Vec::new(),
                 session_id: None,
                 preparation_id: None,
                 agent_selection: None,

@@ -14,6 +14,7 @@ pub(super) async fn own_session(server: &mut HostedServer) -> SessionId {
     let created = crate::session_integration::support::create_session(
         &server.descriptor(),
         &CreateSessionRequest {
+            linked_issues: Vec::new(),
             preparation_id: None,
             agent_selection: Some(haiku()),
             execution_directory: ExecutionDirectory {

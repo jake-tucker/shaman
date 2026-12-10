@@ -1124,6 +1124,7 @@ async fn a_session_is_created_prompted_and_streamed_through_a_relay_as_directly(
         .post(format!("{remote_api}/v1/sessions"))
         .bearer_auth(&descriptor.token)
         .json(&CreateSessionRequest {
+            linked_issues: Vec::new(),
             session_id: None,
             preparation_id: None,
             agent_selection: None,
@@ -2508,6 +2509,7 @@ impl RemoteApi {
     ) -> shaman::protocol::SessionId {
         self.post("/v1/sessions")
             .json(&CreateSessionRequest {
+                linked_issues: Vec::new(),
                 session_id: None,
                 preparation_id: None,
                 agent_selection: None,

@@ -636,6 +636,7 @@ async fn a_stored_transcript_reads_back_the_same() {
     let (server, client) = host().await;
     let session_id = client
         .create_session(shaman::protocol::CreateSessionRequest {
+            linked_issues: Vec::new(),
             session_id: None,
             preparation_id: None,
             agent_selection: None,

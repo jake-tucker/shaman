@@ -3595,6 +3595,7 @@ mod tests {
             let turn_id = TurnId::new();
             application
                 .handle_event(ApplicationEvent::SessionAttached(SessionSnapshot {
+                    linked_issues: Vec::new(),
                     title: String::new(),
                     title_pending: false,
                     icon: None,
@@ -4798,6 +4799,7 @@ mod ready_event_tests {
     /// An idle Session at its first revision with nothing in it.
     fn streamed_snapshot(workspace: &std::path::Path) -> SessionSnapshot {
         SessionSnapshot {
+            linked_issues: Vec::new(),
             title: String::new(),
             title_pending: false,
             icon: None,

@@ -2351,6 +2351,7 @@ mod tests {
             listings.downgrade().pairing_ended(fingerprint, 0);
         }
         let revoked = SessionError {
+            issue: None,
             code: SessionErrorCode::PairingAuthenticationFailed,
             message: "unknown peer".to_owned(),
             unreachable: None,
@@ -2400,6 +2401,7 @@ mod tests {
             let (desk, reference) = listed_on("desk", "Map the workspace");
             listings.hold(desk);
             let behind = SessionError {
+                issue: None,
                 code,
                 message: "update Shaman somewhere".to_owned(),
                 unreachable: None,
@@ -3262,6 +3264,7 @@ mod tests {
                     Ok(shaman_client::testing::refusal(
                         http::StatusCode::NOT_FOUND,
                         &SessionError {
+                            issue: None,
                             code: SessionErrorCode::SessionNotFound,
                             message: "No such session".to_owned(),
                             unreachable: None,
@@ -3292,6 +3295,7 @@ mod tests {
                         Ok(shaman_client::testing::refusal(
                             http::StatusCode::CONFLICT,
                             &SessionError {
+                                issue: None,
                                 code: SessionErrorCode::SubagentStopUnsupported,
                                 message: "This provider cannot stop one subagent alone".to_owned(),
                                 unreachable: None,
@@ -3415,6 +3419,7 @@ mod tests {
                     counted.fetch_add(1, Ordering::AcqRel);
                     return Box::pin(async {
                         Err(SessionError {
+                            issue: None,
                             code: SessionErrorCode::PairingOutcomeUnknown,
                             message: "Remote API request was delivered, and its answer was lost"
                                 .to_owned(),

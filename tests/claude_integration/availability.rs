@@ -363,6 +363,7 @@ async fn a_turn_reaching_an_unavailable_claude_fails_with_the_condition_leading_
 
     let created = client
         .create_session(CreateSessionRequest {
+            linked_issues: Vec::new(),
             session_id: None,
             preparation_id: None,
             agent_selection: None,

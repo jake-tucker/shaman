@@ -1044,6 +1044,7 @@ mod tests {
     /// A Session's snapshot with no history, as `session` stands.
     fn snapshot_of(session: Session) -> SessionSnapshot {
         SessionSnapshot {
+            linked_issues: Vec::new(),
             title: "Map the seams".to_owned(),
             title_pending: false,
             icon: None,

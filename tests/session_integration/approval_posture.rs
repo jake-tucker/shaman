@@ -39,6 +39,7 @@ async fn active_posture_update_reports_next_turn_and_leaves_existing_approval_an
     receive_managed_client_initial_state(&mut client).await;
     let created = client
         .create_session(CreateSessionRequest {
+            linked_issues: Vec::new(),
             session_id: None,
             preparation_id: None,
             agent_selection: Some(hosted_selection("codex", "gpt-test")),
@@ -186,6 +187,7 @@ async fn an_unpinned_active_session_adopts_server_posture_without_losing_its_del
     receive_managed_client_initial_state(&mut client).await;
     let created = client
         .create_session(CreateSessionRequest {
+            linked_issues: Vec::new(),
             session_id: None,
             preparation_id: None,
             agent_selection: Some(hosted_selection("codex", "gpt-test")),
@@ -276,6 +278,7 @@ async fn a_late_settings_batch_ack_cannot_restore_a_delay_after_the_next_turn_ap
     receive_managed_client_initial_state(&mut turn_client).await;
 
     let create = |text: &str| CreateSessionRequest {
+        linked_issues: Vec::new(),
         session_id: None,
         preparation_id: None,
         agent_selection: Some(hosted_selection("codex", "gpt-test")),
@@ -420,6 +423,7 @@ async fn approval_posture_pins_resets_follows_settings_and_reaches_session_and_t
 
     let created = client
         .create_session(CreateSessionRequest {
+            linked_issues: Vec::new(),
             session_id: None,
             preparation_id: None,
             agent_selection: None,
@@ -599,6 +603,7 @@ async fn an_override_for_another_provider_is_rejected() {
     receive_managed_client_initial_state(&mut client).await;
     let created = client
         .create_session(CreateSessionRequest {
+            linked_issues: Vec::new(),
             session_id: None,
             preparation_id: None,
             agent_selection: Some(hosted_selection("codex", "gpt-test")),
@@ -656,6 +661,7 @@ async fn a_pinned_approval_posture_survives_server_restart() {
     receive_managed_client_initial_state(&mut client).await;
     let created = client
         .create_session(CreateSessionRequest {
+            linked_issues: Vec::new(),
             session_id: None,
             preparation_id: None,
             agent_selection: Some(hosted_selection("codex", "gpt-test")),
@@ -744,6 +750,7 @@ async fn subagent_posture_is_inherited_and_cannot_be_independently_mutated() {
     receive_managed_client_initial_state(&mut client).await;
     let created = client
         .create_session(CreateSessionRequest {
+            linked_issues: Vec::new(),
             session_id: None,
             preparation_id: None,
             agent_selection: Some(hosted_selection("codex", "gpt-test")),
@@ -905,6 +912,7 @@ async fn a_request_naming_a_kind_this_server_does_not_know_is_refused_as_too_old
     receive_managed_client_initial_state(&mut client).await;
     let created = client
         .create_session(CreateSessionRequest {
+            linked_issues: Vec::new(),
             session_id: None,
             preparation_id: None,
             agent_selection: Some(hosted_selection("codex", "gpt-test")),
@@ -1012,6 +1020,7 @@ async fn a_session_begun_under_an_approval_posture_pins_it_before_opening_and_su
 
     let created = client
         .create_session(CreateSessionRequest {
+            linked_issues: Vec::new(),
             session_id: None,
             preparation_id: None,
             agent_selection: Some(hosted_selection("codex", "gpt-test")),
@@ -1231,6 +1240,7 @@ async fn beginning_a_session_with_unknown_or_mismatched_posture_is_refused_and_m
         .post(format!("{}/v1/sessions", descriptor.base_url))
         .bearer_auth(&descriptor.token)
         .json(&CreateSessionRequest {
+            linked_issues: Vec::new(),
             session_id: None,
             preparation_id: None,
             agent_selection: Some(hosted_selection("codex", "gpt-test")),
@@ -1261,6 +1271,7 @@ async fn beginning_a_session_with_unknown_or_mismatched_posture_is_refused_and_m
         .post(format!("{}/v1/sessions", descriptor.base_url))
         .bearer_auth(&descriptor.token)
         .json(&CreateSessionRequest {
+            linked_issues: Vec::new(),
             session_id: None,
             preparation_id: None,
             agent_selection: None,
@@ -1299,6 +1310,7 @@ async fn beginning_a_session_with_unknown_or_mismatched_posture_is_refused_and_m
     };
     let created = client
         .create_session(CreateSessionRequest {
+            linked_issues: Vec::new(),
             session_id: None,
             preparation_id: None,
             agent_selection: None,
@@ -1356,6 +1368,7 @@ async fn retrying_a_session_beginning_under_a_posture_answers_with_the_existing_
         sandbox_mode: CodexSandboxMode::DangerFullAccess,
     };
     let request = CreateSessionRequest {
+        linked_issues: Vec::new(),
         session_id: Some(session_id),
         preparation_id: None,
         agent_selection: Some(hosted_selection("codex", "gpt-test")),
@@ -1607,6 +1620,7 @@ async fn a_posture_sent_back_unread_is_refused_as_the_clients_to_update() {
     receive_managed_client_initial_state(&mut client).await;
     let created = client
         .create_session(CreateSessionRequest {
+            linked_issues: Vec::new(),
             session_id: None,
             preparation_id: None,
             agent_selection: Some(hosted_selection("codex", "gpt-test")),
@@ -1716,6 +1730,7 @@ async fn an_acp_posture_naming_a_native_provider_is_refused_as_another_providers
         permissions: AcpPermissions::AllowAll,
     };
     let beginning = |posture: Option<ApprovalPosture>| CreateSessionRequest {
+        linked_issues: Vec::new(),
         session_id: None,
         preparation_id: None,
         agent_selection: Some(hosted_selection("codex", "gpt-test")),
@@ -1810,6 +1825,7 @@ async fn a_provider_takes_the_posture_of_the_kind_it_is_hosted_as_not_of_its_id(
             .unwrap();
     receive_managed_client_initial_state(&mut client).await;
     let begin = |provider: &str| CreateSessionRequest {
+        linked_issues: Vec::new(),
         session_id: None,
         preparation_id: None,
         agent_selection: Some(hosted_selection(provider, "model")),

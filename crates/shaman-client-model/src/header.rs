@@ -180,6 +180,7 @@ mod tests {
         let sidebar = model.sidebar_mut();
         sidebar.ask_for_sessions();
         let summary = shaman_protocol::SessionSummary {
+            linked_issues: Vec::new(),
             checkout_state: None,
             session: session.session.clone(),
             title: "  Draw\tthe band ".to_owned(),

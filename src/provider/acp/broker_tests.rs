@@ -63,6 +63,7 @@ async fn begin_in(
     running
         .client
         .create_session(CreateSessionRequest {
+            linked_issues: Vec::new(),
             session_id: None,
             preparation_id: None,
             agent_selection: Some(default_selection()),
