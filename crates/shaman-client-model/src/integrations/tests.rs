@@ -1667,3 +1667,118 @@ fn a_refused_alias_save_clears_what_the_last_one_said() {
         other => panic!("{other:?}"),
     }
 }
+
+/// A Client whose field edits its text itself hands the whole of it over on
+/// each edit, which is typing over it; the same text again is no edit.
+#[test]
+fn a_field_s_whole_text_is_taken_as_typed_over_it() {
+    let mut settings = read(vec![host("github.com")]);
+    focus_host(&mut settings, "github.com");
+    settings.focus_item(HostItem::Token);
+    settings.activate_item();
+
+    settings.set_draft("ghp_abc\n");
+    assert_eq!(token_sheet(&settings).draft, TokenText::new("ghp_abc"));
+    settings.submit();
+    let asks = settings.take_asks();
+    settings.take_answer(check_answer(
+        &asks[0],
+        Ok(ForgeTokenCheck {
+            login: "octocat".to_owned(),
+        }),
+    ));
+
+    settings.set_draft("ghp_abc");
+    assert_eq!(
+        token_sheet(&settings).check,
+        TokenCheck::Valid {
+            login: "octocat".to_owned()
+        },
+        "nothing was typed"
+    );
+    settings.set_draft("ghp_ab");
+    assert_eq!(token_sheet(&settings).check, TokenCheck::Unchecked);
+
+    settings.close_sheet();
+    settings.open_add_host();
+    settings.set_draft("https://ghe.example.com");
+    assert!(
+        matches!(settings.sheet(), Some(IntegrationsSheet::AddHost(sheet)) if sheet.refusal.is_some())
+    );
+    settings.set_draft("ghe.example.com");
+    assert!(
+        matches!(settings.sheet(), Some(IntegrationsSheet::AddHost(sheet)) if sheet.refusal.is_none())
+    );
+}
+
+#[test]
+fn adding_a_host_by_pointing_leaves_focus_on_the_host_it_stood_on() {
+    let mut settings = read(vec![host("github.com"), custom("ghe.example.com")]);
+    focus_host(&mut settings, "ghe.example.com");
+    settings.remove_host("ghe.example.com");
+    settings.open_add_host();
+    assert_eq!(
+        settings.removal_confirmation("ghe.example.com"),
+        None,
+        "a removal asked is taken back"
+    );
+    assert_eq!(
+        settings.sheet().map(|sheet| (sheet.host(), sheet.title())),
+        Some((None, ADD_GITHUB_HOST_TITLE))
+    );
+    settings.close_sheet();
+    assert_eq!(
+        settings.selection(),
+        IntegrationsRow::Host("ghe.example.com".to_owned())
+    );
+}
+
+#[test]
+fn pointing_at_the_token_s_field_takes_back_a_removal_asked() {
+    let mut settings = read(vec![saved(
+        signed_in("github.com", "octocat", ForgeAuthSource::Settings),
+        ForgeStorageTier::Keychain,
+    )]);
+    focus_host(&mut settings, "github.com");
+    settings.focus_item(HostItem::Token);
+    settings.activate_item();
+    settings.focus_token(TokenFocus::Remove);
+    settings.submit();
+    assert!(token_sheet(&settings).remove_armed);
+    settings.focus_token(TokenFocus::Remove);
+    assert!(token_sheet(&settings).remove_armed, "focus never moved");
+    settings.focus_token(TokenFocus::Input);
+    assert!(!token_sheet(&settings).remove_armed);
+    assert_eq!(settings.take_asks(), []);
+
+    // With no token saved there is none to remove.
+    let mut settings = read(vec![host("github.com")]);
+    focus_host(&mut settings, "github.com");
+    settings.focus_item(HostItem::Token);
+    settings.activate_item();
+    settings.focus_token(TokenFocus::Remove);
+    assert_eq!(token_sheet(&settings).focus, TokenFocus::Input);
+}
+
+/// Whatever a run ended owing is never answered, so the next arrival asks
+/// afresh rather than waiting on it.
+#[test]
+fn a_run_that_ended_leaves_nothing_waiting_on_its_answers() {
+    let mut settings = read(vec![host("github.com")]);
+    settings.recheck("github.com");
+    settings.read();
+    settings.read_status(Outlook::Remote("studio".into()));
+    focus_host(&mut settings, "github.com");
+    settings.focus_item(HostItem::Token);
+    settings.activate_item();
+    settings.set_draft("ghp_abc");
+
+    settings.note_run_ended();
+
+    assert_eq!(settings.sheet(), None);
+    assert_eq!(settings.take_asks(), []);
+    assert_eq!(reading(&settings, "github.com").busy, None);
+    assert_eq!(settings.status(&Outlook::Remote("studio".into())), None);
+    settings.arrive();
+    assert_eq!(settings.take_asks(), [ForgeAsk::Administration]);
+}

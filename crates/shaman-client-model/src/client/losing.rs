@@ -111,6 +111,7 @@ impl ClientModel {
     pub fn note_run_ended(&mut self) {
         self.note_own_server_lost();
         self.submissions.cut_off_creation();
+        self.integrations.note_run_ended();
     }
 
     /// A Server answers again, as another instance than the one that went

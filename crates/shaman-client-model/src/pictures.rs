@@ -6,6 +6,7 @@
 //! and gallery entries a Session's Transcript presents.
 
 use std::collections::{BTreeMap, HashMap, HashSet};
+use std::hash::Hash;
 use std::sync::Arc;
 
 use shaman_protocol::{
@@ -432,25 +433,25 @@ struct CacheEntry {
     last_shown: u64,
 }
 
-/// In-memory byte LRU cache keyed by [`AttachmentId`], capped at a byte budget
-/// (64 MiB by default). Nothing is ever written to disk; least recently shown
+/// In-memory byte LRU cache keyed by what each entry is fetched as, capped at
+/// a byte budget (64 MiB by default). Nothing is ever written to disk; least recently shown
 /// entries are dropped first.
 #[derive(Debug)]
-pub struct PictureByteCache {
+pub struct ByteCache<K> {
     budget: usize,
     total_bytes: usize,
     tick: u64,
-    entries: HashMap<AttachmentId, CacheEntry>,
-    by_recency: BTreeMap<u64, AttachmentId>,
+    entries: HashMap<K, CacheEntry>,
+    by_recency: BTreeMap<u64, K>,
 }
 
-impl Default for PictureByteCache {
+impl<K: Clone + Eq + Hash> Default for ByteCache<K> {
     fn default() -> Self {
         Self::new()
     }
 }
 
-impl PictureByteCache {
+impl<K: Clone + Eq + Hash> ByteCache<K> {
     /// Creates an empty cache with the default 64 MiB budget.
     pub fn new() -> Self {
         Self::with_budget(DEFAULT_PICTURE_CACHE_BYTES)
@@ -483,17 +484,17 @@ impl PictureByteCache {
         self.entries.is_empty()
     }
 
-    pub fn contains(&self, id: &AttachmentId) -> bool {
+    pub fn contains(&self, id: &K) -> bool {
         self.entries.contains_key(id)
     }
 
     /// Reads cached bytes without updating recency (for immutable views).
-    pub fn peek(&self, id: &AttachmentId) -> Option<&Arc<[u8]>> {
+    pub fn peek(&self, id: &K) -> Option<&Arc<[u8]>> {
         self.entries.get(id).map(|entry| &entry.bytes)
     }
 
     /// Marks `id` as most recently shown. Returns `true` if `id` is cached.
-    pub fn touch(&mut self, id: &AttachmentId) -> bool {
+    pub fn touch(&mut self, id: &K) -> bool {
         let Some(entry) = self.entries.get_mut(id) else {
             return false;
         };
@@ -513,7 +514,7 @@ impl PictureByteCache {
     ///
     /// If `bytes.len() > budget`, nothing is inserted and the existing cache is
     /// left untouched.
-    pub fn insert(&mut self, id: AttachmentId, bytes: Arc<[u8]>) -> Vec<AttachmentId> {
+    pub fn insert(&mut self, id: K, bytes: Arc<[u8]>) -> Vec<K> {
         if bytes.len() > self.budget {
             return Vec::new();
         }
@@ -550,7 +551,7 @@ impl PictureByteCache {
 
     /// Removes `id` from the cache if present, freeing its byte budget.
     /// Returns `true` if an entry was removed.
-    pub fn remove(&mut self, id: &AttachmentId) -> bool {
+    pub fn remove(&mut self, id: &K) -> bool {
         let Some(existing) = self.entries.remove(id) else {
             return false;
         };
@@ -567,9 +568,12 @@ impl PictureByteCache {
     }
 }
 
+/// The bytes of pictures and attachments a Client fetched, each by its id.
+pub type PictureByteCache = ByteCache<AttachmentId>;
+
 /// Decodes `%XX` sequences in `input` when the result is valid UTF-8, leaving
 /// invalid sequences untouched.
-fn percent_decode_utf8(input: &str) -> String {
+pub(crate) fn percent_decode_utf8(input: &str) -> String {
     let bytes = input.as_bytes();
     let mut out = Vec::with_capacity(bytes.len());
     let mut i = 0;
