@@ -3,15 +3,18 @@
 //! to 64 MiB of their own ([`HeldImages`]), least recently shown dropped first, apart from a Transcript's pictures.
 //!
 //! Whoever writes an issue chooses its images, so what one costs decoded is bounded too: one past [`MOST_PIXELS`], by
-//! its header, is never decoded; a body draws previews, which take at most [`PREVIEWS_BUDGET`] between them; and the
-//! lightbox alone decodes one whole, and lets go of it as it shuts.
+//! its header, is never decoded; a body draws still previews, which take at most [`PREVIEWS_BUDGET`] between them beside
+//! those in view; and the lightbox alone decodes one whole, plays it where it moves, and lets go of it as it shuts.
 //!
-//! A surface showing a body's images asks for those in and near view with [`Window::show_forge_media`], each time it
-//! shows them, as the Transcript does its own, and draws each with [`image`]. One that is here opens in a lightbox over
+//! A surface showing a body's images says which are in and near view with [`Window::show_forge_media`], all of them each
+//! time that changes and none as it goes, and draws each with [`image`]. One that is here opens in a lightbox over
 //! the window when pressed; one that is not says it is on its way. Whatever its Server passes nothing on of — no PNG,
 //! JPEG, GIF or WebP, one past 10 MiB, one the Forge would not give — or that is not drawn stands as a link by its name,
 //! which opens it in the browser, where the reader's own sign-in may reach it. One that may yet be fetched, a rate limit
-//! having passed or a Server come back, is asked for again as it is next shown ([`ForgeMediaFailure::retry`]).
+//! having passed or a Server come back, is asked for again while it is in view, or as it next is
+//! ([`ForgeMediaFailure::retry`]).
+
+use std::time::Duration;
 
 use rune::{Cursor, El, Image, ImageCache, ImageLimits, KeyEvent, Tx, el, row, text};
 use rune_kit::{ImageZoom, Kit, Link, LinkUnderline, Spinner};
@@ -30,23 +33,61 @@ use crate::window::Window;
 /// the lightbox shows it at its size.
 const INLINE_MAX_HEIGHT: f32 = 420.0;
 
-/// The most pixels an image may measure to be drawn at all: a 6K display's whole picture, and four bytes each of memory
-/// while the lightbox shows it.
+/// The most pixels an image may measure to be drawn at all: somewhat past a 6K display's whole picture. Decoded whole,
+/// with the smaller copies of itself it is drawn from, one takes some 128 MB while the lightbox shows it.
 const MOST_PIXELS: u64 = 24_000_000;
 
-/// The most a preview's longer side measures, in pixels: twice over what a body draws it at.
+/// The most a frame may measure for the lightbox to play an animation, in pixels: somewhat past a 1440p display's. Three
+/// frames are held at once as one plays, some 64 MB of the largest; a larger one stands still on its first.
+const MOST_MOVING_PIXELS: u64 = 4_000_000;
+
+/// The most a preview's longer side measures, in pixels: twice over what a body draws it at. The largest, a square, takes
+/// some 9 MB decoded.
 const PREVIEW_SIDE: f32 = 1_280.0;
 
-/// The most bytes the previews decoded take between them: some twenty of the largest there are.
+/// The most bytes the previews decoded take between them, beside those in view: some fifteen of the largest there are.
 const PREVIEWS_BUDGET: usize = 128 * 1024 * 1024;
 
-/// Past this, an animation is decoded as it plays rather than held whole.
+/// Past this, an animation in the lightbox is decoded as it plays rather than held whole.
 const STREAM_ANIMATIONS_OVER: u64 = 8 * 1024 * 1024;
 
-/// What an image may measure and take, read from its header before any of it is decoded.
-const LIMITS: ImageLimits = ImageLimits::new()
-    .with_max_pixels(MOST_PIXELS)
-    .with_stream_animations_over(STREAM_ANIMATIONS_OVER);
+/// What an image may measure, read from its header before any of it is decoded.
+const LIMITS: ImageLimits = ImageLimits::new().with_max_pixels(MOST_PIXELS);
+
+/// How the lightbox decodes `bytes`: whole, and playing where they are of an animation small enough to.
+fn whole_limits(bytes: &[u8]) -> ImageLimits {
+    if frame_pixels(bytes).is_some_and(|pixels| pixels <= MOST_MOVING_PIXELS) {
+        LIMITS.with_stream_animations_over(STREAM_ANIMATIONS_OVER)
+    } else {
+        LIMITS.with_first_frame_only(true)
+    }
+}
+
+/// How many pixels a frame measures by the header of `bytes`, where they are of a format that may move: GIF, PNG or an
+/// extended WebP.
+fn frame_pixels(bytes: &[u8]) -> Option<u64> {
+    let at = |from: usize, len: usize| bytes.get(from..from + len);
+    let little = |bytes: &[u8]| {
+        bytes
+            .iter()
+            .rev()
+            .fold(0, |value, byte| value << 8 | u64::from(*byte))
+    };
+    let big = |bytes: &[u8]| {
+        bytes
+            .iter()
+            .fold(0, |value, byte| value << 8 | u64::from(*byte))
+    };
+    if bytes.starts_with(b"GIF8") {
+        Some(little(at(6, 2)?) * little(at(8, 2)?))
+    } else if bytes.starts_with(b"\x89PNG") {
+        Some(big(at(16, 4)?) * big(at(20, 4)?))
+    } else if bytes.starts_with(b"RIFF") && at(12, 4)? == b"VP8X" {
+        Some((little(at(24, 3)?) + 1) * (little(at(27, 3)?) + 1))
+    } else {
+        None
+    }
+}
 
 /// Element keys of the lightbox: its backdrop and its image.
 pub(crate) const LIGHTBOX_SCRIM_KEY: &str = "forge-media-scrim";
@@ -82,7 +123,7 @@ impl Default for ForgeMediaStore {
                 DEFAULT_PICTURE_CACHE_BYTES,
                 Decoding::Previews {
                     side: PREVIEW_SIDE,
-                    limits: LIMITS,
+                    limits: LIMITS.with_first_frame_only(true),
                     budget: PREVIEWS_BUDGET,
                 },
                 ForgeMediaRequest::numbered,
@@ -138,26 +179,31 @@ impl ForgeMediaStore {
 }
 
 impl Window {
-    /// Marks each of `shown` as shown now, and asks its Server for those not held, those among them that could not be
-    /// fetched before and now may be.
+    /// Takes `shown` as every image now in or near view, none once the surface showing them goes, and asks its Server
+    /// for each not held, those among them that could not be fetched before and now may be.
     pub(crate) fn show_forge_media(&mut self, shown: impl IntoIterator<Item = ForgeMedia>) {
+        // With no run to ask, what is in view is asked for as one begins.
+        let now = self.session_clock.now();
         if self.replier.is_none() {
+            self.forge_media.held.say_in_view(shown);
             return;
         }
-        let now = self.session_clock.now();
-        let asks: Vec<Ask> = shown
-            .into_iter()
-            .filter_map(|media| {
-                let request = self.forge_media.held.want(&media, now)?;
-                Some(Ask::Runtime(RuntimeRequest::FetchForgeMedia {
-                    request,
-                    media,
-                }))
-            })
-            .collect();
-        if !asks.is_empty() {
-            self.reply(asks);
+        let wanted = self.forge_media.held.show_only(shown, now);
+        self.fetch_forge_media(wanted);
+    }
+
+    fn fetch_forge_media(&mut self, wanted: Vec<(ForgeMediaRequest, ForgeMedia)>) {
+        if wanted.is_empty() {
+            return;
         }
+        self.reply(
+            wanted
+                .into_iter()
+                .map(|(request, media)| {
+                    Ask::Runtime(RuntimeRequest::FetchForgeMedia { request, media })
+                })
+                .collect(),
+        );
     }
 
     /// Lands what `request` came to.
@@ -179,16 +225,18 @@ impl Window {
         );
     }
 
-    /// Opens the lightbox on `media`, called `name`, where it is held.
+    /// Opens the lightbox on `media`, called `name`, where there is something of it to show: whole, or as its preview
+    /// where its bytes were dropped from under it.
     pub(crate) fn open_forge_media(&mut self, media: ForgeMedia, name: String, tx: &mut Tx) {
-        let Some(bytes) = self.forge_media.held.bytes_of(&media) else {
-            return;
+        let held = &self.forge_media.held;
+        let whole = match (held.bytes_of(&media), held.state_of(&media)) {
+            (Some(bytes), _) => {
+                let limits = whole_limits(&bytes);
+                held.cache().load_with_limits(bytes, limits)
+            }
+            (None, PictureState::Ready(preview)) => preview.clone(),
+            (None, PictureState::Failed | PictureState::Loading) => return,
         };
-        let whole = self
-            .forge_media
-            .held
-            .cache()
-            .load_with_limits(bytes, LIMITS);
         self.forge_media.zoom.reset();
         self.forge_media.lightbox = Some(Lightbox {
             media,
@@ -213,7 +261,8 @@ impl Window {
         }
     }
 
-    /// What moves of its own accord at the start of a frame: the lightbox's zoom, and images that finished decoding.
+    /// What moves of its own accord at the start of a frame: the lightbox's zoom, images that finished decoding, and
+    /// those in view that may by now be asked for again, the window woken as the next of them may.
     pub(crate) fn poll_forge_media(&mut self, clock: f64, tx: &mut Tx) -> bool {
         let store = &mut self.forge_media;
         let mut changed = false;
@@ -226,7 +275,16 @@ impl Window {
                 changed = true;
             }
         }
-        changed | store.held.poll_decoded()
+        changed |= store.held.poll_decoded();
+        if self.replier.is_some() {
+            let now = self.session_clock.now();
+            let wanted = self.forge_media.held.show_again(now);
+            self.fetch_forge_media(wanted);
+            if let Some(at) = self.forge_media.held.next_retry(now) {
+                tx.wake_after(Duration::from_millis(at.0 - now.0));
+            }
+        }
+        changed
     }
 }
 

@@ -1,4 +1,5 @@
 use std::cell::Cell;
+use std::collections::HashSet;
 use std::rc::Rc;
 use std::sync::Arc;
 
@@ -11,9 +12,9 @@ use shaman_protocol::{ForgeErrorKind, Outlook, SessionTimestamp};
 
 use super::{
     INLINE_MAX_HEIGHT, LIGHTBOX_IMAGE_KEY, LIGHTBOX_SCRIM_KEY, MOST_PIXELS, PREVIEW_SIDE,
-    PREVIEWS_BUDGET, fitted,
+    PREVIEWS_BUDGET, fitted, frame_pixels, whole_limits,
 };
-use crate::pictures::assets::solid_png;
+use crate::pictures::assets::{animated_gif, animated_webp, solid_png};
 use crate::pictures::{PictureState, VIEWER_PILL_TEXT_KEY};
 use crate::platform::Platform;
 use crate::run::Ask;
@@ -460,6 +461,8 @@ fn previews_past_their_budget_are_let_go_and_decoded_again_as_shown() {
     let each = rt.state.forge_media.held.decoded_bytes();
     assert!(each > 0 && each * 8 < PREVIEWS_BUDGET);
     rt.update(move |window, _| window.forge_media.held().set_preview_budget(each * 2));
+    // Only the last is in view by the time the rest come.
+    show(rt, &[numbered(3)]);
     // Each of its own size, so Rune decodes each for itself.
     for (index, (request, _)) in asked.iter().enumerate().skip(1) {
         land(rt, *request, compressed_png(2_000, 1_000 - index as u32));
@@ -550,13 +553,16 @@ fn a_run_that_ended_leaves_what_it_owed_to_the_next() {
     fail(rt, before[2].0, ForgeMediaFailure::Refused);
     rt.update(|window, _| window.end_run());
     let mut replies = running(rt);
-    asked(&mut replies);
-
-    show(rt, &[shot(), numbered(1), numbered(2)]);
+    // Asked for as the next begins, since they are in view still, with nothing said of them again.
     let after = fetches(&mut replies);
-    let named: Vec<_> = after.iter().map(|(_, media)| media.clone()).collect();
-    assert_eq!(named, [shot(), numbered(1)]);
-    assert_ne!(after[0].0, before[0].0);
+    let named: HashSet<_> = after.iter().map(|(_, media)| media.clone()).collect();
+    assert_eq!(after.len(), 2);
+    assert_eq!(named, HashSet::from([shot(), numbered(1)]));
+    assert!(
+        after
+            .iter()
+            .all(|(request, _)| before.iter().all(|(was, _)| was != request))
+    );
     land(rt, before[0].0, solid_png(8, 8, [1, 2, 3]));
     assert!(matches!(
         rt.state.forge_media.held.state_of(&shot()),
@@ -564,18 +570,140 @@ fn a_run_that_ended_leaves_what_it_owed_to_the_next() {
     ));
 }
 
+/// What is in view is asked for again by itself as its wait ends, the window woken for it, and no more once the surface
+/// showing it went.
 #[test]
-fn no_more_than_so_many_failures_are_remembered() {
+fn an_image_in_view_is_asked_for_again_as_its_wait_ends() {
+    let (mut opened, mut replies) = opened();
+    let rt = &mut opened.rt;
+    let clock = clocked(rt);
+    show(rt, &[numbered(0), numbered(1)]);
+    for (request, _) in fetches(&mut replies) {
+        fail(rt, request, ForgeMediaFailure::Unanswered);
+    }
+    let next = |rt: &Runtime<Window>| {
+        rt.state
+            .forge_media
+            .held
+            .next_retry(SessionTimestamp(clock.get()))
+            .map(|at| at.0)
+    };
+    assert_eq!(next(rt), Some(NOW + 15_000));
+    show(rt, &[numbered(1)]);
+    clock.set(NOW + 15_000);
+    rt.frame(15.0);
+    let again = fetches(&mut replies);
+    assert_eq!(again.len(), 1);
+    assert_eq!(again[0].1, numbered(1), "the one still in view");
+    settle(rt);
+    assert_eq!(fetches(&mut replies), [], "it is on its way");
+    fail(rt, again[0].0, ForgeMediaFailure::Unanswered);
+
+    show(rt, &[]);
+    assert_eq!(next(rt), None);
+    clock.set(NOW + 3_600_000);
+    settle(rt);
+    assert_eq!(fetches(&mut replies), [], "no one looks at it");
+}
+
+/// Too many failures forget those that lapse before any that last: what will never be drawn is not fetched again to make
+/// room for what may be.
+#[test]
+fn what_lapses_is_forgotten_before_what_lasts() {
     let (mut opened, mut replies) = opened();
     let rt = &mut opened.rt;
     rt.update(|window, _| {
-        for index in 0..2_000 {
+        for index in 0..600 {
             window.forge_media.held().seed_failed(numbered(index));
         }
-        assert_eq!(window.forge_media.held().failures(), 512);
     });
-    show(rt, &[numbered(0), numbered(1_999)]);
+    let lapsing: Vec<_> = (1_000..1_600).map(numbered).collect();
+    show(rt, &lapsing);
     let asked = fetches(&mut replies);
-    assert_eq!(asked.len(), 1);
-    assert_eq!(asked[0].1, numbered(0), "the one longest so is forgotten");
+    show(rt, &[]);
+    rt.update(move |window, _| {
+        for (request, _) in asked {
+            window.land_forge_media(request, Err(ForgeMediaFailure::Unanswered));
+        }
+        assert_eq!(window.forge_media.held().failures(), 600 + 512);
+    });
+    let lasting: Vec<_> = (0..600).map(numbered).collect();
+    show(rt, &lasting);
+    assert_eq!(fetches(&mut replies), [], "none that lasts was forgotten");
+}
+
+/// All that is in view stays drawn however much it takes, its bytes and its previews alike, and showing it again and
+/// again draws nothing afresh.
+#[test]
+fn what_is_in_view_is_never_let_go_for_want_of_room() {
+    let (mut opened, mut replies) = opened();
+    let rt = &mut opened.rt;
+    let images: Vec<_> = (0..5).map(numbered).collect();
+    let png = |index: usize| compressed_png(2_000, 1_000 - index as u32);
+    let room = png(0).len() * 2;
+    rt.update(move |window, _| {
+        let held = window.forge_media.held();
+        held.set_budget(room);
+        held.set_preview_budget(1);
+    });
+    show(rt, &images);
+    for (index, (request, _)) in fetches(&mut replies).into_iter().enumerate() {
+        land(rt, request, png(index));
+    }
+    let all_drawn = |rt: &Runtime<Window>| {
+        let held = &rt.state.forge_media.held;
+        images
+            .iter()
+            .all(|media| matches!(held.state_of(media), PictureState::Ready(_)))
+    };
+    assert!(all_drawn(rt));
+    assert!(
+        !rt.state.forge_media.held.contains(&images[0]),
+        "its bytes were dropped"
+    );
+
+    let revision = rt.state.forge_media.held.revision();
+    for _ in 0..10 {
+        show(rt, &images);
+        rt.frame(1.0 / 60.0);
+    }
+    assert!(all_drawn(rt));
+    assert_eq!(rt.state.forge_media.held.revision(), revision);
+    assert_eq!(fetches(&mut replies), []);
+
+    // Out of view, what is past the budget goes.
+    show(rt, &images[4..]);
+    rt.update(|window, _| {
+        let held = window.forge_media.held();
+        assert!(held.image(&numbered(0)).is_none());
+        assert!(held.image(&numbered(4)).is_some());
+    });
+}
+
+/// A body's previews stand still, and so does the lightbox on an animation whose frames are too large to play; a
+/// smaller one plays there.
+#[test]
+fn an_animation_plays_in_the_lightbox_alone_and_only_where_its_frames_are_small() {
+    let (mut opened, mut replies) = opened();
+    let rt = &mut opened.rt;
+    show(rt, &[shot()]);
+    let request = fetches(&mut replies)[0].0;
+    let gif = animated_gif(320, 200, [1, 2, 3], [200, 100, 50]);
+    land(rt, request, gif.clone());
+    let preview = rt.state.forge_media.held.image(&shot()).unwrap();
+    assert!(!preview.is_animated());
+    press(rt, SHOT);
+    let whole = &rt.state.forge_media.lightbox.as_ref().unwrap().whole;
+    whole.wait().unwrap();
+    assert!(whole.is_animated());
+
+    assert_eq!(frame_pixels(&gif), Some(64_000));
+    let webp = animated_webp(320, 200, [1, 2, 3, 255], [200, 100, 50, 255]);
+    assert_eq!(frame_pixels(&webp), Some(64_000));
+    assert_eq!(frame_pixels(&solid_png(30, 20, [1, 2, 3])), Some(600));
+    assert_eq!(frame_pixels(b"GIF89a"), None);
+    let mut large = gif;
+    large[6..10].copy_from_slice(&[0x70, 0x17, 0xa0, 0x0f]); // 6000 by 4000
+    assert_eq!(frame_pixels(&large), Some(24_000_000));
+    assert!(whole_limits(&large).first_frame_only());
 }

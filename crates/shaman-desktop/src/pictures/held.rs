@@ -11,9 +11,13 @@ use shaman_client_model::forge_media::MediaRetry;
 use shaman_client_model::pictures::ByteCache;
 use shaman_protocol::SessionTimestamp;
 
-/// The most images remembered as having come to nothing: past it the one longest so is forgotten, and may be fetched
-/// again.
-const FAILURES_KEPT: usize = 512;
+/// The most images remembered as not fetched yet, each of which is asked for again in any case: past it the one longest
+/// so is forgotten.
+const LAPSING_FAILURES_KEPT: usize = 512;
+
+/// The most remembered as coming to nothing for good, each of which cost a fetch to learn and would cost another to
+/// learn again. So many are some megabytes of addresses; past it the one longest so, of those not in view, is forgotten.
+const LASTING_FAILURES_KEPT: usize = 16_384;
 
 /// What the view draws for an image right now.
 pub(crate) enum PictureState<'a> {
@@ -33,8 +37,8 @@ pub(crate) enum Decoding {
         side: f32,
         /// What an image may measure at all, read from its header before any of it is decoded.
         limits: ImageLimits,
-        /// The most bytes the previews take between them. Past it those least recently shown are let go, and decoded
-        /// again from the bytes held as they are next shown.
+        /// The most bytes the previews take between them, but for those in view, which are all kept whatever they take.
+        /// Past it those least recently shown are let go, and decoded again from the bytes held as they are next shown.
         budget: usize,
     },
 }
@@ -63,6 +67,9 @@ pub(crate) struct HeldImages<K, R> {
     decoded: HashMap<K, Decoded>,
     fetching: HashMap<R, K>,
     failed: HashMap<K, Failure>,
+    /// What was in view as it was last said ([`Self::show_only`]): never let go for want of room, since it would only be
+    /// wanted again as it is next drawn.
+    in_view: HashSet<K>,
     number: fn(u64) -> R,
     next_request: u64,
     showings: u64,
@@ -81,6 +88,7 @@ impl<K: Clone + Eq + Hash, R: Copy + Eq + Hash> HeldImages<K, R> {
             decoded: HashMap::new(),
             fetching: HashMap::new(),
             failed: HashMap::new(),
+            in_view: HashSet::new(),
             number,
             next_request: 1,
             showings: 0,
@@ -135,7 +143,7 @@ impl<K: Clone + Eq + Hash, R: Copy + Eq + Hash> HeldImages<K, R> {
         self.trim_decoded();
     }
 
-    /// Lets go of the previews least recently shown until what is left is within their budget, or is the one last shown.
+    /// Lets go of the previews least recently shown until what is left is within their budget, or is all in view.
     fn trim_decoded(&mut self) {
         let Decoding::Previews { budget, .. } = self.decoding else {
             return;
@@ -149,7 +157,7 @@ impl<K: Clone + Eq + Hash, R: Copy + Eq + Hash> HeldImages<K, R> {
             let oldest = self
                 .decoded
                 .iter()
-                .filter(|(_, entry)| entry.image.is_ready() && entry.shown < self.showings)
+                .filter(|(id, entry)| entry.image.is_ready() && !self.in_view.contains(*id))
                 .min_by_key(|(_, entry)| entry.shown)
                 .map(|(id, _)| id.clone());
             let Some(let_go) = oldest.and_then(|id| self.decoded.remove(&id)) else {
@@ -205,33 +213,88 @@ impl<K: Clone + Eq + Hash, R: Copy + Eq + Hash> HeldImages<K, R> {
         self.failed.get(id).map_or(0, |failure| failure.times)
     }
 
-    /// Marks `id` as the most recently shown, answering whether its bytes are held.
+    /// Marks `id` as the most recently shown, answering whether there is something of it to draw or to decode.
     pub(crate) fn show(&mut self, id: &K) -> bool {
-        if !self.bytes.touch(id) {
-            return false;
-        }
+        let held = self.bytes.touch(id);
         self.showings += 1;
         if let Some(entry) = self.decoded.get_mut(id) {
             entry.shown = self.showings;
-        } else if let Some(bytes) = self.bytes_of(id) {
+            return true;
+        }
+        if held && let Some(bytes) = self.bytes_of(id) {
             let image = self.decode(bytes);
             self.keep_decoded(id.clone(), image);
             self.changed();
         }
-        true
+        held
+    }
+
+    /// Takes `shown` as all that is in view, fetching nothing of it.
+    pub(crate) fn say_in_view(&mut self, shown: impl IntoIterator<Item = K>) {
+        self.in_view = shown.into_iter().collect();
+        self.trim_decoded();
+    }
+
+    /// Takes `shown` as all that is in view, at `now`, and marks each as shown, answering the request to fetch each
+    /// under that [`Self::want`] answers. What left the view is let go as room is wanted.
+    pub(crate) fn show_only(
+        &mut self,
+        shown: impl IntoIterator<Item = K>,
+        now: SessionTimestamp,
+    ) -> Vec<(R, K)> {
+        let shown: Vec<K> = shown.into_iter().collect();
+        self.in_view = shown.iter().cloned().collect();
+        let wanted = shown
+            .into_iter()
+            .filter_map(|id| Some((self.want(&id, now)?, id)))
+            .collect();
+        self.trim_decoded();
+        wanted
+    }
+
+    /// The requests to fetch under what is in view and may be asked for at `now` as it might not before: what could not
+    /// be fetched and has waited long enough, or was owed by a run that ended.
+    pub(crate) fn show_again(&mut self, now: SessionTimestamp) -> Vec<(R, K)> {
+        let missing: Vec<K> = self
+            .in_view
+            .iter()
+            .filter(|id| !self.decoded.contains_key(*id) && !self.waits(id, now))
+            .cloned()
+            .collect();
+        missing
+            .into_iter()
+            .filter_map(|id| Some((self.want(&id, now)?, id)))
+            .collect()
+    }
+
+    /// The next moment after `now` something in view may be asked for again.
+    pub(crate) fn next_retry(&self, now: SessionTimestamp) -> Option<SessionTimestamp> {
+        self.in_view
+            .iter()
+            .filter_map(|id| match self.failed.get(id)?.retry {
+                MediaRetry::From(at) if at.0 > now.0 => Some(at),
+                MediaRetry::From(_) | MediaRetry::Never => None,
+            })
+            .min_by_key(|at| at.0)
+    }
+
+    /// Whether `id` came to nothing and is not to be asked for again at `now`.
+    fn waits(&self, id: &K, now: SessionTimestamp) -> bool {
+        self.failed
+            .get(id)
+            .is_some_and(|failure| match failure.retry {
+                MediaRetry::Never => true,
+                MediaRetry::From(at) => now.0 < at.0,
+            })
     }
 
     /// Marks `id` as shown at `now`, answering the request to fetch it under where it is neither held, on its way, nor
     /// one that came to nothing and is not yet to be asked for again.
     pub(crate) fn want(&mut self, id: &K, now: SessionTimestamp) -> Option<R> {
-        let waits = self
-            .failed
-            .get(id)
-            .is_some_and(|failure| match failure.retry {
-                MediaRetry::Never => true,
-                MediaRetry::From(at) => now.0 < at.0,
-            });
-        if self.show(id) || waits || self.fetching.values().any(|fetched| fetched == id) {
+        if self.show(id)
+            || self.waits(id, now)
+            || self.fetching.values().any(|fetched| fetched == id)
+        {
             return None;
         }
         let request = (self.number)(self.next_request);
@@ -265,10 +328,12 @@ impl<K: Clone + Eq + Hash, R: Copy + Eq + Hash> HeldImages<K, R> {
     }
 
     /// Holds `bytes` as `id`'s, drawn as `decoded` already shows them where it does. What they push past the budget is
-    /// dropped, with what was decoded of it.
+    /// dropped, with what was decoded of it but for what is in view.
     pub(crate) fn hold(&mut self, id: K, bytes: Arc<[u8]>, decoded: Option<Image>) {
         for old in self.bytes.insert(id.clone(), bytes.clone()) {
-            self.decoded.remove(&old);
+            if !self.in_view.contains(&old) {
+                self.decoded.remove(&old);
+            }
         }
         if self.bytes.contains(&id) {
             let image = decoded.unwrap_or_else(|| self.decode(bytes));
@@ -284,7 +349,8 @@ impl<K: Clone + Eq + Hash, R: Copy + Eq + Hash> HeldImages<K, R> {
         self.changed();
     }
 
-    /// Remembers that `id` came to nothing, forgetting the one that did longest ago where too many have.
+    /// Remembers that `id` came to nothing, forgetting the one that did so longest ago where too many have, of those as
+    /// lasting as it is: one that would only come to the same is never asked for again to make room for one that lapses.
     fn fail(&mut self, id: K, retry: MediaRetry) {
         self.bytes.remove(&id);
         self.decoded.remove(&id);
@@ -295,13 +361,30 @@ impl<K: Clone + Eq + Hash, R: Copy + Eq + Hash> HeldImages<K, R> {
             at: self.failures,
         };
         self.failed.insert(id, failure);
-        if self.failed.len() > FAILURES_KEPT
-            && let Some(oldest) = self
+        let lasting = retry == MediaRetry::Never;
+        let alike = |failure: &Failure| (failure.retry == MediaRetry::Never) == lasting;
+        let most = if lasting {
+            LASTING_FAILURES_KEPT
+        } else {
+            LAPSING_FAILURES_KEPT
+        };
+        if self.failed.len() <= most
+            || self
                 .failed
-                .iter()
-                .min_by_key(|(_, failure)| failure.at)
-                .map(|(id, _)| id.clone())
+                .values()
+                .filter(|failure| alike(failure))
+                .count()
+                <= most
         {
+            return;
+        }
+        let oldest = self
+            .failed
+            .iter()
+            .filter(|(id, failure)| alike(failure) && !self.in_view.contains(*id))
+            .min_by_key(|(_, failure)| failure.at)
+            .map(|(id, _)| id.clone());
+        if let Some(oldest) = oldest {
             self.failed.remove(&oldest);
         }
     }
