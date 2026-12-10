@@ -608,6 +608,9 @@ pub struct TuiState {
     pub(super) rename_dialog: RenameDialog,
     /// The guarded modal over this machine's own Server's identity key.
     pub(super) identity_modal: IdentityModal,
+    /// PROTOTYPE: the step in which this machine first gets its identity.
+    pub(super) identity_chooser_prototype:
+        super::identity_chooser_prototype::IdentityChooserPrototype,
     /// Where the last frame drew the Session header's Title text, so a press
     /// there opens the rename dialog over the open Session.
     pub(super) header_title_area: RefCell<Option<PointableSpan>>,
@@ -804,6 +807,7 @@ impl TuiState {
             icon_picker: IconPicker::default(),
             rename_dialog: RenameDialog::default(),
             identity_modal: IdentityModal::default(),
+            identity_chooser_prototype: Default::default(),
             header_title_area: RefCell::new(None),
             header_icon_area: RefCell::new(None),
             unreachable_banner_area: RefCell::new(None),
@@ -5231,6 +5235,7 @@ impl Application {
         let theme_name = self.state.model.settings().appearance.theme.clone();
         self.state.remember_agent_selection_presentation();
         let transition = self.handle_event_inner(event)?;
+        let transition = self.prototype_hold(transition);
         self.state.hand_on_relay_outcome();
         if let (Some(session), Some(projection)) = (
             self.state.model.open().reference(),
@@ -5375,7 +5380,13 @@ impl Application {
             }
             ApplicationEvent::SpinnerTick => {
                 self.advance_spinner();
-                Ok(ApplicationTransition::Continue)
+                // PROTOTYPE: the use the step held goes on once the
+                // identity is made.
+                Ok(self
+                    .state
+                    .identity_chooser_prototype
+                    .tick()
+                    .unwrap_or(ApplicationTransition::Continue))
             }
             ApplicationEvent::OpeningLoadingDelayElapsed => {
                 let moment = self.state.moment();
@@ -7048,6 +7059,57 @@ impl Application {
         ApplicationTransition::RetryCatalogOrigin(
             self.state.model.sidebar_mut().retry_origin(outlook),
         )
+    }
+
+    /// PROTOTYPE: holds a first use of the identity key behind the step in
+    /// which this machine gets its identity, where it has none yet.
+    fn prototype_hold(&mut self, transition: ApplicationTransition) -> ApplicationTransition {
+        let (host, resumes) = match &transition {
+            ApplicationTransition::BeginServing { .. } => (" Serve ", "serving".to_owned()),
+            ApplicationTransition::IssueInvite { .. } => (" Serve ", "your invite".to_owned()),
+            ApplicationTransition::FetchShortInvite { .. } => {
+                (" Connect ", "pairing by the code you typed".to_owned())
+            }
+            ApplicationTransition::RedeemInvite { .. } => (" Connect ", "pairing".to_owned()),
+            ApplicationTransition::BeginRelayLogin { address, .. } => {
+                (" Relay ", format!("logging in at {address}"))
+            }
+            _ => return transition,
+        };
+        if self.state.identity_chooser_prototype.has_identity() {
+            return transition;
+        }
+        self.state
+            .identity_chooser_prototype
+            .open(host, resumes, transition);
+        ApplicationTransition::Continue
+    }
+
+    /// PROTOTYPE: refuses the use the step held, where its overlay says so,
+    /// as the Server refusing it would.
+    fn prototype_refuse(&mut self, held: ApplicationTransition) {
+        let why = || "This machine has no identity yet, and none was chosen".to_owned();
+        match held {
+            ApplicationTransition::BeginServing { request } => {
+                self.state.serve_overlay.fail_preparation(request, why());
+            }
+            ApplicationTransition::IssueInvite { request, .. } => {
+                self.state.serve_overlay.issuance_failed(request, why());
+            }
+            ApplicationTransition::FetchShortInvite { request, .. } => {
+                self.state
+                    .connect_overlay
+                    .short_invite_failed(request, why(), false);
+            }
+            ApplicationTransition::RedeemInvite { request, .. } => {
+                self.state.connect_overlay.redemption_failed(request, why());
+            }
+            ApplicationTransition::BeginRelayLogin { request, .. } => {
+                self.state.connect_overlay.login_not_begun(request, &why());
+                self.state.relay_overlay.login_not_begun(request, &why());
+            }
+            _ => {}
+        }
     }
 
     /// What the identity modal's button pressed asks for.
@@ -13058,6 +13120,38 @@ impl Application {
                 });
             }
         }
+        // PROTOTYPE: the step takes every key while it stands, and the keys
+        // of its switcher always.
+        match &event {
+            InputEvent::Key(key) => {
+                use super::identity_chooser_prototype::Taken;
+                match self.state.identity_chooser_prototype.key(*key) {
+                    Taken::NotOurs => {}
+                    Taken::Redraw => {
+                        return Ok(TerminalEventTaken {
+                            changed: true,
+                            transition: ApplicationTransition::Continue,
+                        });
+                    }
+                    Taken::Cancelled(held) => {
+                        self.prototype_refuse(held);
+                        return Ok(TerminalEventTaken {
+                            changed: true,
+                            transition: ApplicationTransition::Continue,
+                        });
+                    }
+                }
+            }
+            InputEvent::Mouse(_) | InputEvent::Paste(_)
+                if self.state.identity_chooser_prototype.is_open() =>
+            {
+                return Ok(TerminalEventTaken {
+                    changed: false,
+                    transition: ApplicationTransition::Continue,
+                });
+            }
+            _ => {}
+        }
         let mut changed = self.note_interaction(&event);
         let interaction = is_reader_interaction(&event);
         let now = self.state.presentation_clock.now();
@@ -13947,6 +14041,9 @@ impl Application {
     /// ticks only while animation can be drawn and animation costs an idle
     /// TUI no wakeups.
     pub fn wants_spinner(&self) -> bool {
+        if self.state.identity_chooser_prototype.is_animating() {
+            return true;
+        }
         // The updater checking, downloading or applying moves the footer's
         // indicator and the overlay an apply is watched through.
         self.state.model.update().animates()

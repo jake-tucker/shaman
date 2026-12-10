@@ -191,6 +191,12 @@ async fn main() -> Result<ExitCode> {
     if let Some(code) = shaman::updater::test_seam::instead() {
         return Ok(code);
     }
+    // PROTOTYPE: what a command with no one at its screen says in place of
+    // the step in which this machine first gets its identity.
+    if std::env::var_os("SHAMAN_PROTOTYPE_NO_TERMINAL").is_some() {
+        eprint!("{}", tui::no_terminal_said());
+        return Ok(ExitCode::SUCCESS);
+    }
     let finished: Result<()> = match parse_cli().command {
         // These alone say how they exit.
         Some(CliCommand::BrokerStdio) => return Ok(shaman::broker_stdio::run().await),

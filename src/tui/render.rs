@@ -529,6 +529,7 @@ pub(super) fn render_with_slots(
     if state.identity_modal.is_open() && !state.reconnect_overlay_visible() {
         render_identity_modal(frame, state, main, theme);
     }
+    render_identity_chooser_prototype(frame, state, main, theme);
     if state.reconnect_overlay_visible() {
         state.selection_frames.borrow_mut().clear();
         // The modal dims the whole frame, so it covers every strip.
@@ -2224,6 +2225,15 @@ const DISMISS_IDENTITY_NOTICE_KEY: &str = "d don't remind me again";
 /// they are offered: nothing where it is hardware-backed, or the Server
 /// warns of nothing.
 fn serve_identity_lines(state: &TuiState, width: u16, theme: &Theme) -> Vec<Line<'static>> {
+    // PROTOTYPE: the identity the step made is the one `/serve` speaks of.
+    if let Some((said, warns)) = state.identity_chooser_prototype.standing() {
+        let style = if warns {
+            theme.feedback.warning
+        } else {
+            theme.text.subdued
+        };
+        return wrapped_lines(&said, width, style);
+    }
     let Some((tier, _)) = state.software_identity() else {
         return Vec::new();
     };
@@ -2241,6 +2251,48 @@ fn serve_identity_lines(state: &TuiState, width: u16, theme: &Theme) -> Vec<Line
         said.push_str(&format!(" · {DISMISS_IDENTITY_NOTICE_KEY}"));
     }
     wrapped_lines(&said, width, theme.feedback.warning)
+}
+
+/// PROTOTYPE: the step in which this machine first gets its identity, over
+/// the overlay whose use of the key it holds, and the bar that switches
+/// between its variants along the bottom of the frame.
+fn render_identity_chooser_prototype(
+    frame: &mut Frame<'_>,
+    state: &TuiState,
+    main: Rect,
+    theme: &Theme,
+) {
+    let prototype = &state.identity_chooser_prototype;
+    if let Some(drawn) = prototype.view(main.width, theme, state.spinner_frame) {
+        let height = u16::try_from(drawn.lines.len() + 2)
+            .unwrap_or(u16::MAX)
+            .max(drawn.min_height.min(main.height.saturating_sub(2)));
+        let area = centered_rect(main, drawn.width, height);
+        render_overlay_box(
+            frame,
+            state,
+            SelectionSurface::IdentityModal,
+            area,
+            drawn.lines,
+            &drawn.title,
+            theme,
+        );
+        // The overlay beneath keeps no caret while the step stands over it.
+        state.caret.forget_frame();
+    }
+    let bar = prototype.switcher();
+    let whole = frame.area();
+    let width = u16::try_from(bar.width())
+        .unwrap_or(u16::MAX)
+        .min(whole.width);
+    let area = Rect::new(
+        whole.x + (whole.width - width) / 2,
+        whole.bottom().saturating_sub(1),
+        width,
+        1,
+    );
+    frame.render_widget(Clear, area);
+    frame.render_widget(Paragraph::new(bar), area);
 }
 
 /// The identity modal, centred over the main view and over every overlay:

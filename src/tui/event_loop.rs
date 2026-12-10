@@ -1494,7 +1494,8 @@ impl RunLoop {
                     .application
                     .handle_event(ApplicationEvent::SpinnerTick)
                     .expect("a presentation tick is infallible");
-                debug_assert_eq!(transition, ApplicationTransition::Continue);
+                // PROTOTYPE: a tick lets through the use the identity step held.
+                self.asks_for(transition, asks);
             }
         }
         Ok(())

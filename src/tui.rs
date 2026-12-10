@@ -25,6 +25,7 @@ mod found_machines;
 mod fuzzy;
 mod hyperlink;
 mod icon_picker;
+mod identity_chooser_prototype;
 mod identity_modal;
 mod keymap;
 mod list_editor;
@@ -83,6 +84,7 @@ pub use connect_overlay::ConnectRequest;
 pub use context_overlay::ContextBreakdownRefusal;
 pub use directory_browser::DirectoryListingId;
 pub use event_loop::run;
+pub use identity_chooser_prototype::no_terminal_said;
 pub use identity_modal::{IdentityAct, IdentityRequest};
 pub use keymap::command_for_terminal_event;
 pub use metrics::{
