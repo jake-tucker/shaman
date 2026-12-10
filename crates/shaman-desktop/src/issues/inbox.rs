@@ -41,6 +41,9 @@ pub(crate) const MORE_KEY: &str = "issues-more";
 /// The way back to the Sessions, here and in the band.
 pub(crate) const SESSIONS: &str = "← Sessions";
 
+/// The widest the Server read is named in the inbox's head, in points.
+const ORIGIN_WIDTH: f32 = 112.0;
+
 /// How many of a row's labels its dots stand for.
 const DOTS: usize = 5;
 
@@ -158,9 +161,10 @@ fn head(window: &Window, kit: &Kit, layer: &mut Vec<El>) -> El {
                 .min_w(0.0)
                 .gap(4.0)
                 .center_y()
+                // A view's name may be as long as its reader likes, and gives way to the rest.
                 .child(views(window, kit, layer))
-                .child(origins(window, kit, layer))
-                .child(filters_trigger(window, kit)),
+                .child(row().child(origins(window, kit, layer)))
+                .child(row().child(filters_trigger(window, kit))),
         )
 }
 
@@ -242,14 +246,17 @@ fn origins(window: &Window, kit: &Kit, layer: &mut Vec<El>) -> El {
     let label = plain::one_line(&scope.label());
     let mut menu = Menu::new("issues-origins-menu")
         .label("Show issues from")
-        .trigger(trigger(
-            label.clone(),
-            format!("Issues from: {label}"),
-            ORIGINS_KEY,
-            window.issues.origins_open,
-            IssuesAct::Origins,
-            kit,
-        ))
+        .trigger(
+            trigger(
+                label.clone(),
+                format!("Issues from: {label}"),
+                ORIGINS_KEY,
+                window.issues.origins_open,
+                IssuesAct::Origins,
+                kit,
+            )
+            .max_w(ORIGIN_WIDTH),
+        )
         .open(window.issues.origins_open)
         .min_width(180.0)
         .on_close_tx(|window: &mut Window, _| window.issues.origins_open = false);

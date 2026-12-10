@@ -400,45 +400,45 @@ fn issue_pill(window: &Window, kit: &Kit) -> Option<El> {
     } else {
         format!("{} {}", issue.key, issue.title)
     };
-    Some(
-        row()
-            .key(ISSUE_KEY)
-            .role("group")
-            .label(format!("Starting from {called}"))
-            .max_w(WIDTH)
-            .min_w(0.0)
-            .gap(7.0)
-            .pl(10.0)
-            .pr(3.0)
-            .py(3.0)
-            .center_y()
-            .radius(999.0)
-            .fill(kit.c.layer_02)
-            .border(1.0, kit.c.border_base)
-            .child(rune::icon(&crate::issues::ISSUES_ICON, 13.0).color(kit.c.icon_base))
-            .child(
-                text(called)
-                    .key("landing-issue-words")
-                    .font(kit.ty.small)
-                    .color(kit.c.text_base)
-                    .truncate()
-                    .min_w(0.0)
-                    .shrink(),
-            )
-            .child(
-                IconButton::new(kit.glyph.close)
-                    .variant(IconButtonVariant::GhostMuted)
-                    .control_size(ControlSize::Small)
-                    .label(format!("Detach {}", issue.key))
-                    .help("Detach issue")
-                    .on_press(|window: &mut Window, tx: &mut Tx| {
-                        let _ = window.run_command(SemanticCommandId::LandingIssueDetach, tx);
-                    })
-                    .build(kit)
-                    .key(DETACH_ISSUE_KEY)
-                    .preserve_focus_on_press(true),
-            ),
-    )
+    let pill = row()
+        .key(ISSUE_KEY)
+        .role("group")
+        .label(format!("Starting from {called}"))
+        .max_w(WIDTH)
+        .min_w(0.0)
+        .gap(7.0)
+        .pl(10.0)
+        .pr(3.0)
+        .py(3.0)
+        .center_y()
+        .radius(999.0)
+        .fill(kit.c.layer_02)
+        .border(1.0, kit.c.border_base)
+        .child(rune::icon(&crate::issues::ISSUES_ICON, 13.0).color(kit.c.icon_base))
+        .child(
+            text(called)
+                .key("landing-issue-words")
+                .font(kit.ty.small)
+                .color(kit.c.text_base)
+                .truncate()
+                .min_w(0.0)
+                .shrink(),
+        )
+        .child(
+            IconButton::new(kit.glyph.close)
+                .variant(IconButtonVariant::GhostMuted)
+                .control_size(ControlSize::Small)
+                .label(format!("Detach {}", issue.key))
+                .help("Detach issue")
+                .on_press(|window: &mut Window, tx: &mut Tx| {
+                    let _ = window.run_command(SemanticCommandId::LandingIssueDetach, tx);
+                })
+                .build(kit)
+                .key(DETACH_ISSUE_KEY)
+                .preserve_focus_on_press(true),
+        );
+    // As wide as what it says, at the composer's leading edge.
+    Some(row().w_full().min_w(0.0).child(pill.shrink()))
 }
 
 /// The readings, one line beneath the composer, each led by its glyph and parted from the next by a dot.

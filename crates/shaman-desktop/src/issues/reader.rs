@@ -4,7 +4,7 @@
 use rune::{El, Key, KeyEvent, ScrollSpec, TextStyle, Tx, col, icon, row, text};
 use rune_kit::{Button, ButtonVariant, ControlSize, Kit, Spinner, TextArea, TextInput};
 use shaman_client_model::issues::{
-    InspectorItem, IssueChange, IssueReading, IssueStanding, IssuesFocus, READING_ISSUE,
+    InspectorItem, IssueAt, IssueChange, IssueReading, IssueStanding, IssuesFocus, READING_ISSUE,
     START_A_SESSION, TextField, ThreadItem, event_words, plain, reaction_glyph,
 };
 use shaman_client_model::status::StatusRole;
@@ -19,7 +19,6 @@ use crate::theme::{self, Styles};
 use crate::window::Window;
 
 pub(crate) const READER_KEY: &str = "issues-reader";
-pub(crate) const SCROLL_KEY: &str = "issue-scroll";
 pub(crate) const NOTICE_KEY: &str = "issues-notice";
 pub(crate) const NOTICE_WORDS_KEY: &str = "issues-notice-words";
 pub(crate) const DISMISS_KEY: &str = "issues-notice-dismiss";
@@ -51,6 +50,11 @@ const COLUMN: f32 = 820.0;
 const SIDES: f32 = 24.0;
 /// What a card's border and padding take of that width.
 const CARD: f32 = 2.0 * 14.0 + 2.0;
+
+/// Element key of what scrolls issue `at`.
+pub(crate) fn scroll_key(at: &IssueAt) -> String {
+    format!("issue-scroll-{}", super::inbox::row_key(at))
+}
 
 /// Element key of one of the strips over the reader.
 pub(crate) fn banner_key(place: usize) -> String {
@@ -153,10 +157,7 @@ pub(crate) fn view(window: &Window, styles: &Styles, layer: &mut Vec<El>) -> El 
     reader.child(head(window, &reading, kit)).child(
         col()
             // Another issue is read from its top.
-            .key(format!(
-                "{SCROLL_KEY}-{}",
-                super::inbox::row_key(&reading.at)
-            ))
+            .key(scroll_key(&reading.at))
             .w_full()
             .grow(1.0)
             .min_h(0.0)
@@ -638,7 +639,7 @@ fn happened(window: &Window, event: &IssueEvent, place: usize, kit: &Kit) -> El 
         .min_w(0.0)
         .gap(8.0)
         .px(14.0)
-        .child(parts::dot(6.0, mark).mt(6.0))
+        .child(parts::dot(6.0, mark).mt(5.0))
         .child(words)
         .child(parts::quiet(
             format!("{} ago", parts::age(event.at, window.browsed().now())),

@@ -170,7 +170,7 @@ pub(crate) fn said(role: StatusRole, words: &str, kit: &Kit) -> El {
         .gap(7.0)
         .role("status")
         .live_region(LiveRegion::Polite)
-        .child(icon(mark, 14.0).color(theme::role(kit, role)).mt(1.0))
+        .child(icon(mark, 14.0).color(theme::role(kit, role)))
         .child(
             text(words.to_owned())
                 .font(kit.ty.small)
