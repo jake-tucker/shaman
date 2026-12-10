@@ -637,6 +637,7 @@ impl Window {
             return;
         }
         self.close_pickers_and_focus_composer();
+        self.close_issues_quietly();
         let mut asks = self.leave_for_landing();
         let request_id = self.resolution.begin(WorkspaceResolutionSurface::Sidekick);
         asks.push(Ask::Runtime(RuntimeRequest::ResolveSidekickWorkspace {

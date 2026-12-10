@@ -138,6 +138,9 @@ pub(crate) struct Window {
     /// active range/measure/breakdown/lens choices, cached Usage/Insights/Workspaces reports,
     /// and chart drill-down selection.
     pub(crate) metrics: crate::metrics::MetricsView,
+    /// What the window holds of the Issues browser beside the shared model's state: its fields' text, its menus, and
+    /// the images in view.
+    pub(crate) issues: crate::issues::IssuesView,
     /// What the window holds of the desktop onboarding flow: whether it is open, which step is on show, and its drafts.
     pub(crate) onboarding: crate::onboarding::OnboardingView,
     /// Whether the window's title has been set to name its Channel. A workaround: Rune's `AppSpec::title` is a
@@ -283,6 +286,7 @@ impl Window {
             palette: crate::palette::PaletteViewState::default(),
             settings: crate::settings::SettingsView::default(),
             metrics: crate::metrics::MetricsView::default(),
+            issues: crate::issues::IssuesView::default(),
             onboarding: crate::onboarding::OnboardingView::default(),
             titled: false,
             resolution: Resolution::default(),
@@ -342,6 +346,7 @@ impl Window {
             || self.model.wsl().is_open()
             || self.viewer_open()
             || self.forge_media.lightbox_open()
+            || self.issue_dialog_open()
             || self.model.command_palette().is_open()
     }
 
@@ -532,6 +537,7 @@ fn poll(window: &mut Window, clock: f64, tx: &mut Tx) -> bool {
     let diffs = window.sync_diffs();
     let update = window.poll_update(clock, tx);
     let integrations = window.poll_integrations(tx);
+    let issues = window.poll_issues(tx);
     let mut focus = sync_focus(window, tx);
     focus |= crate::restricted::poll(window, tx);
     window.speak_announcements(tx);
@@ -548,13 +554,14 @@ fn poll(window: &mut Window, clock: f64, tx: &mut Tx) -> bool {
         || diffs
         || update
         || integrations
+        || issues
         || focus
 }
 
 /// Keeps Rune's focus aligned whenever the model moves [`KeySurface`], and rescues focus if a pane that held the
 /// keyboard closes (e.g. via its toggle button or window resize).
 fn sync_focus(window: &mut Window, tx: &mut Tx) -> bool {
-    if window.metrics.is_open() {
+    if window.metrics.is_open() || window.issues_open() {
         window.synced_surface = None;
         return false;
     }
@@ -757,6 +764,7 @@ pub(crate) fn view(window: &Window, cx: &mut Cx<Window>) -> El {
             crate::forge_media::posed(window, kit, &mut layer);
             crate::palette::view(window, kit, &mut layer);
             diff_sheet::view(window, &styles, &mut layer);
+            crate::issues::create::view(window, &styles, &mut layer);
             crate::dialogs::view(window, kit, &mut layer);
             crate::settings::view(window, kit, &mut layer);
             crate::pickers::view(window, kit, &mut layer);
@@ -812,15 +820,25 @@ fn panes(
     layer: &mut Vec<El>,
 ) -> El {
     let kit = &styles.kit;
-    let main_body = if window.metrics.is_open() {
+    let issues = window.issues_open();
+    let main_body = if issues {
+        crate::issues::reader::view(window, styles, layer)
+    } else if window.metrics.is_open() {
         crate::metrics::view::view_main(window, styles)
     } else {
         transcript::view(window, styles, version)
     };
-    let aside_body = if window.metrics.is_open() {
+    let aside_body = if issues {
+        crate::issues::inspector::view(window, styles, layer)
+    } else if window.metrics.is_open() {
         crate::metrics::view::view_inspector(window, styles)
     } else {
         aside::view(window, kit)
+    };
+    let sidebar_body = if issues {
+        crate::issues::inbox::view(window, styles, layer)
+    } else {
+        sessions::view(window, kit, layer)
     };
 
     let mut main = col()
@@ -851,7 +869,7 @@ fn panes(
         .sidebar(
             &window.panes.sidebar,
             |window: &mut Window| &mut window.panes.sidebar,
-            sessions::view(window, kit, layer),
+            sidebar_body,
         )
         .inspector(
             &window.panes.aside,

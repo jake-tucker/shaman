@@ -464,7 +464,8 @@ impl Window {
     /// Intervention covering the composer, or a Remote that takes nothing from
     /// this side, whose line in the composer's place says why).
     pub(crate) fn composer_accepts_drops(&self) -> bool {
-        !self.model.is_subagent_session()
+        !self.issues_open()
+            && !self.model.is_subagent_session()
             && !self.model.has_open_intervention()
             && self.model.subagent_bar().is_none()
             && self.model.why_no_composer().is_none()

@@ -169,6 +169,19 @@ impl ForgeMediaStore {
         &mut self.held
     }
 
+    /// Holds `bytes` as what `media`'s Server answered, with no run behind it.
+    #[cfg(any(debug_assertions, test))]
+    pub(crate) fn pose(
+        &mut self,
+        media: ForgeMedia,
+        bytes: Vec<u8>,
+        now: shaman_protocol::SessionTimestamp,
+    ) {
+        for (request, _) in self.held.show_only([media], now) {
+            self.held.land(request, Ok(bytes.clone().into()));
+        }
+    }
+
     /// Stands `whole` in the open lightbox, as one still decoding, or that came to nothing, would stand.
     #[cfg(test)]
     pub(crate) fn pose_whole(&mut self, whole: Image) {

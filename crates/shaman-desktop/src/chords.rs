@@ -195,6 +195,27 @@ pub(crate) fn pressed(platform: Platform, ev: &KeyEvent) -> Option<SemanticComma
         .map(|(id, _)| id)
 }
 
+/// Whether `id` leaves the Issues browser standing: it is the browser's own, the window's, or opens over it.
+const fn stands_over_issues(id: SemanticCommandId) -> bool {
+    matches!(
+        id,
+        SemanticCommandId::IssuesToggle
+            | SemanticCommandId::CommandPaletteOpen
+            | SemanticCommandId::SidebarToggle
+            | SemanticCommandId::AsideToggle
+            | SemanticCommandId::SettingsOpen
+            | SemanticCommandId::SettingsIntegrationsOpen
+            | SemanticCommandId::UpdateOpen
+            | SemanticCommandId::UpdateCheck
+            | SemanticCommandId::WslOpen
+            | SemanticCommandId::ServerRestart
+            | SemanticCommandId::RemoteRetry
+            | SemanticCommandId::ApplicationExit
+            // Its picker opens over it, and choosing one leaves it.
+            | SemanticCommandId::WorkspaceList
+    )
+}
+
 impl Window {
     /// Whether any desktop menu (Sidebar scope selector, Sidebar row menu, or Workspace Picker row menu) is open.
     pub(crate) fn has_open_menu(&self) -> bool {
@@ -202,6 +223,7 @@ impl Window {
             || self.sidebar.menu.is_some()
             || self.sidebar.unreachable_menu.is_some()
             || self.pickers.workspace_menu.is_some()
+            || self.issues_menu_open()
     }
 
     /// App-level fallback key handler (`AppSpec::on_key`): handles macOS `⌘Q` and `⌘W` everywhere (including under
@@ -226,7 +248,7 @@ impl Window {
             }
             return true;
         }
-        if self.handle_metrics_key(ev, tx) {
+        if self.handle_metrics_key(ev, tx) || self.handle_issues_key(ev, tx) {
             return true;
         }
         if matches!(self.server, ServerStanding::Attached)
@@ -401,7 +423,19 @@ impl Window {
             self.model.say(reason);
             return true;
         }
+        // What acts on the Sessions is not done beneath the Issues browser, where its reader could not see it.
+        if self.issues_open() && !stands_over_issues(id) {
+            self.close_issues_quietly();
+        }
         match id {
+            SemanticCommandId::IssuesToggle => {
+                self.toggle_issues(tx);
+                true
+            }
+            SemanticCommandId::LandingIssueDetach => {
+                self.model.landing_mut().detach_issues();
+                true
+            }
             SemanticCommandId::CommandPaletteOpen => {
                 if !tx.key_repeat() {
                     self.toggle_palette(tx);

@@ -872,6 +872,39 @@ impl IssuesBrowser {
         self.given_back.retain(|sheet| !dropped(sheet));
     }
 
+    /// Has the sheet writing a comment on the selected issue be the open one,
+    /// as it was left, where another now is.
+    pub fn open_comment_sheet_again(&mut self) {
+        let selected = self.selected();
+        if !matches!(&self.sheet, Some(IssuesSheet::Comment(sheet)) if Some(&sheet.at) == selected.as_ref())
+        {
+            self.open_comment_sheet();
+        }
+    }
+
+    /// Has the sheet editing the selected issue be the open one, as
+    /// [`Self::open_comment_sheet_again`] does.
+    pub fn open_edit_sheet_again(&mut self) {
+        let selected = self.selected();
+        if !matches!(&self.sheet, Some(IssuesSheet::Edit(sheet)) if Some(&sheet.at) == selected.as_ref())
+        {
+            self.open_edit_sheet();
+        }
+    }
+
+    /// Types `text` into the search, over no sheet: what is being written is
+    /// set aside.
+    pub fn type_search(&mut self, text: String) {
+        self.set_aside_writing();
+        if self.sheet.is_some() {
+            return;
+        }
+        if !self.is_searching() {
+            self.begin_search();
+        }
+        self.set_text(text);
+    }
+
     /// Types `text` into `field` of the open sheet, focus moving to it: what
     /// a Client showing every field of a sheet at once does.
     pub fn type_into(&mut self, field: TextField, text: String) {

@@ -452,7 +452,8 @@ impl IssuesBrowser {
                 });
             }
             TemplateRow::Template(template) => (
-                plain::one_line(&template.title),
+                // One ending "Bug: " is there to be typed after.
+                plain::drawn(&template.title).trim_start().to_owned(),
                 plain::prose(&template.body),
                 template.labels.clone(),
                 template.assignees.clone(),
