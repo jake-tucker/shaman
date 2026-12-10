@@ -134,3 +134,21 @@ async fn an_https_lookalike_of_an_alias_draws_no_credential() {
         shaman::protocol::ForgeErrorKind::NotConfigured
     );
 }
+
+/// A host Shaman finds for itself — `github.com`, or the one `GH_HOST` names
+/// — is told apart from one only Settings name, which is all removing it
+/// from them takes away.
+#[tokio::test]
+async fn a_host_found_for_itself_is_told_apart_from_one_settings_alone_name() {
+    let fake = FakeGithub::start(Flavor::Enterprise).await;
+    let fixture = Fixture::new(access_to(&fake, &[("GH_HOST", "ghe.example.test")]));
+    fixture.name_hosts(["ghe.example.test", "corp.example.test"]);
+    for (name, discovered) in [
+        ("github.com", true),
+        ("ghe.example.test", true),
+        ("corp.example.test", false),
+    ] {
+        let diagnostics = fixture.forge.diagnostics(&host(name)).await;
+        assert_eq!(diagnostics.discovered, discovered, "{name}");
+    }
+}
