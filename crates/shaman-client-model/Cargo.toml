@@ -25,6 +25,8 @@ shaman-icons = { path = "../shaman-icons" }
 shaman-text = { path = "../shaman-text" }
 # The ids a rollback's Notice is claimed by, which the protocol already links.
 uuid = "1.18.1"
+# Wipes a personal access token typed into Settings → Integrations once it is dropped; the protocol already links it.
+zeroize = "1.9.0"
 
 [dev-dependencies]
 # The protocol's fixtures, such as `Session::for_tests`, which the model's tests build Sessions from.

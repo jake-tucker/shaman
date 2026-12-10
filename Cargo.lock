@@ -6015,6 +6015,7 @@ dependencies = [
  "shaman-protocol",
  "shaman-text",
  "uuid",
+ "zeroize",
 ]
 
 [[package]]
@@ -6035,6 +6036,7 @@ dependencies = [
  "tokio",
  "tracing",
  "uuid",
+ "zeroize",
 ]
 
 [[package]]
