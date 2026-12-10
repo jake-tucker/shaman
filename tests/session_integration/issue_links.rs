@@ -746,7 +746,7 @@ async fn the_first_turn_is_told_of_the_issues_ahead_of_the_users_words_and_no_la
     // its head, as Shaman's own words.
     assert_eq!(begun.first_turn.0, text);
     let context = told(&begun);
-    assert!(context.contains("Issue #12: Widgets wobble"), "{context}");
+    assert!(context.contains("Title: Widgets wobble"), "{context}");
     assert!(
         context.contains("https://github.com/acme/widgets/issues/12"),
         "{context}"
@@ -935,7 +935,7 @@ async fn what_the_first_turn_is_owed_outlives_a_restart_before_it_begins() {
     let [Report::IssueContext(context)] = reports.as_slice() else {
         panic!("the first Turn there ever was is told of the issue: {reports:?}");
     };
-    assert!(context.to_string().contains("Issue #12: Widgets wobble"));
+    assert!(context.to_string().contains("Title: Widgets wobble"));
     assert_eq!(read(), before, "as it was read when the Session began");
     let ((_, reports), _) = begin("And again", Some(running)).await;
     assert!(reports.is_empty(), "{reports:?}");
@@ -965,7 +965,7 @@ async fn many_issues_share_what_the_first_turn_carries_of_their_bodies() {
     assert_eq!(begun.created.linked_issues.len(), 5);
     let context = told(&begun);
     assert!(context.contains("Body:\nShort."), "{context}");
-    assert_eq!(context.matches("cut short here").count(), 4);
+    assert_eq!(context.matches("The body was cut short").count(), 4);
     let carried = context.matches('~').count();
     assert!((8100..=8192).contains(&carried), "{carried}");
 
@@ -1063,7 +1063,7 @@ async fn a_tracker_that_says_nothing_keeps_no_session_from_beginning() {
     assert!(context.contains("Widgets wobble"), "{context}");
     assert!(context.contains("could not be read"), "{context}");
     assert!(!context.contains("\nState: Closed"), "{context}");
-    assert!(context.len() < 1000, "{}", context.len());
+    assert!(context.len() < 1500, "{}", context.len());
     turn.succeed();
     drop(client);
     server.shutdown().await.expect("shut down server");
