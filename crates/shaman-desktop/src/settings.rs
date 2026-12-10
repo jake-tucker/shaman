@@ -1,13 +1,15 @@
-//! The desktop app's settings view: a unified `920×680 pt` modal sheet over a scrim across all seven Setting groups
-//! (`General`, `Providers`, `Appearance`, `Transcript`, `Source control`, `Orchestration`, `Experimental`), navigated
-//! by a `196 pt` left vertical category rail that collapses monotonically at `760 pt` into a fixed `44 pt`
-//! horizontally scrollable single-row pill strip and stacks Setting rows / `Providers` master-detail below `560 pt`.
+//! The desktop app's settings view: a unified `920×680 pt` modal sheet over a scrim across all eight Setting groups
+//! (`General`, `Providers`, `Integrations`, `Appearance`, `Transcript`, `Source control`, `Orchestration`,
+//! `Experimental`), navigated by a `196 pt` left vertical category rail that collapses monotonically at `760 pt` into a
+//! fixed `44 pt` horizontally scrollable single-row pill strip and stacks Setting rows and either master-detail below
+//! `560 pt`.
 //!
 //! `General` is headed by the "Software update" card (`update::card`), split visually so the summary and action button
 //! stand above the list while `updates.mode` renders through the shared Setting row component as row `0` of `General`
 //! (and is excluded from `General`'s generic rows so it never duplicates).
 //!
-//! Every non-Providers group picks rows purely by [`lists_setting`] over a `&'static [SettingDescriptor]` table
+//! `Providers` and `Integrations` are master-details of their own ([`providers`], [`integrations`], over [`split`]).
+//! Every other group picks rows purely by [`lists_setting`] over a `&'static [SettingDescriptor]` table
 //! (defaulting to [`SCHEMA`]), chooses each row's control purely by [`control_kind`], drives pinned indicators,
 //! `Reset`, and rail pinned counts from `ClientModel`'s retained pinned Config Document map, and applies or resets
 //! changes through the same Server administration call the TUI's settings panel makes. `Orchestration`'s rows, the
@@ -60,15 +62,17 @@ use crate::whole_window::ServerStanding;
 use crate::window::Window;
 
 mod confirmation;
+pub(crate) mod integrations;
 pub(crate) mod peers;
 pub(crate) mod providers;
+pub(crate) mod split;
 #[cfg(test)]
 mod tests;
 
-/// Unified maximum width of the settings modal sheet across all seven groups, in points.
+/// Unified maximum width of the settings modal sheet across all eight groups, in points.
 pub(crate) const SHEET_MAX_WIDTH: f32 = 920.0;
 
-/// Unified maximum height of the settings modal sheet across all seven groups, in points.
+/// Unified maximum height of the settings modal sheet across all eight groups, in points.
 pub(crate) const SHEET_MAX_HEIGHT: f32 = 680.0;
 
 /// Minimum clearance between the settings modal sheet and any window edge, in points.
@@ -103,6 +107,7 @@ pub(crate) const SETTINGS_LIST_KEY: &str = "settings-list";
 pub(crate) const SETTINGS_ROWS_KEY: &str = "settings-rows";
 pub(crate) const SETTINGS_FOOT_KEY: &str = "settings-foot";
 pub(crate) const SETTINGS_BACK_KEY: &str = "settings-back";
+pub(crate) const SETTINGS_WITHIN_KEY: &str = "settings-within";
 pub(crate) const SETTINGS_FILE_ERRORS_KEY: &str = "settings-file-errors";
 pub(crate) const SETTINGS_FILE_ERRORS_SCROLL_KEY: &str = "settings-file-errors-scroll";
 
@@ -528,16 +533,21 @@ fn software_update_mode_in(
         .find(|d| d.group == SettingGroup::General && d.key == mode_key && lists_setting(d))
 }
 
+/// Whether `group` is drawn as a master-detail of its own ([`split`]) rather than as rows of Settings.
+fn is_master_detail(group: SettingGroup) -> bool {
+    matches!(group, SettingGroup::Providers | SettingGroup::Integrations)
+}
+
 /// Every listed row of `schema` belonging to `group` in top-to-bottom display order.
 ///
 /// On `General`, `updates.mode` stands as row `0` (rendered visually inside the bottom half of the Software update
-/// card) and is excluded from the generic rows beneath it so it never duplicates. `Providers` is rendered by
-/// [`providers`] rather than as a flat list of rows.
+/// card) and is excluded from the generic rows beneath it so it never duplicates. `Providers` and
+/// `Integrations` are rendered by [`providers`] and [`integrations`] rather than as flat lists of rows.
 pub(crate) fn group_rows(
     schema: &'static [SettingDescriptor],
     group: SettingGroup,
 ) -> Vec<&'static SettingDescriptor> {
-    if group == SettingGroup::Providers {
+    if is_master_detail(group) {
         return Vec::new();
     }
     let mode_key = crate::update::card::mode_descriptor().key;
@@ -654,6 +664,8 @@ pub(crate) struct SettingsView {
     pub(crate) providers: providers::ProvidersView,
     /// What "Paired peers" holds beneath the Orchestration group's rows.
     pub(crate) peers: peers::PeersView,
+    /// What the Integrations group holds beside the shared model's state.
+    pub(crate) integrations: integrations::IntegrationsView,
     /// Per-group selected row index while the sheet stays open (reset to `0` on close/reopen).
     selected_by_group: [usize; PANEL_GROUPS.len()],
     /// Setting keys whose inline `i` metadata disclosure is currently expanded (cleared when Settings closes).
@@ -697,6 +709,7 @@ impl Default for SettingsView {
             group: SettingGroup::General,
             providers: providers::ProvidersView::default(),
             peers: peers::PeersView::default(),
+            integrations: integrations::IntegrationsView::default(),
             selected_by_group: [0; PANEL_GROUPS.len()],
             expanded_info: HashSet::new(),
             list_inputs: HashMap::new(),
@@ -728,10 +741,10 @@ impl SettingsView {
 
     /// Scroll viewport key hosting Setting rows in the currently active group.
     fn active_scroll_container_key(&self) -> &'static str {
-        if self.group == SettingGroup::Providers {
-            providers::DETAIL_KEY
-        } else {
-            SETTINGS_LIST_KEY
+        match self.group {
+            SettingGroup::Providers => providers::DETAIL_KEY,
+            SettingGroup::Integrations => integrations::detail::DETAIL_KEY,
+            _ => SETTINGS_LIST_KEY,
         }
     }
 
@@ -1419,16 +1432,17 @@ impl Window {
         self.focus_main_foot(tx);
     }
 
-    /// Whether a Providers subview (`Registry` or `ManualForm`) is currently open, hiding the category rail and
-    /// suppressing group cycling.
-    fn in_providers_subview(&self) -> bool {
-        self.settings.group == SettingGroup::Providers
-            && self.settings.providers.subview != providers::ProvidersSubview::Detail
+    /// Whether a subview of Providers (`Registry` or `ManualForm`) or of Integrations (a token, a host to add, an
+    /// account, SSH aliases) is open, hiding the category rail and suppressing group cycling.
+    fn in_settings_subview(&self) -> bool {
+        (self.settings.group == SettingGroup::Providers
+            && self.settings.providers.subview != providers::ProvidersSubview::Detail)
+            || self.in_integrations_subview()
     }
 
-    /// Whether group cycling (`Ctrl+Tab` / `Ctrl+Shift+Tab`) is suppressed by a Providers subview or removal dialog.
+    /// Whether group cycling (`Ctrl+Tab` / `Ctrl+Shift+Tab`) is suppressed by a subview or a Provider's removal dialog.
     fn group_cycling_suppressed(&self) -> bool {
-        self.in_providers_subview()
+        self.in_settings_subview()
             || (self.settings.group == SettingGroup::Providers
                 && self.settings.providers.removal.is_some())
             || self.settings.peers.removal.is_some()
@@ -1461,6 +1475,10 @@ impl Window {
             self.focus_providers_list(tx);
             return;
         }
+        if self.settings.group == SettingGroup::Integrations {
+            self.focus_integrations_list(tx);
+            return;
+        }
         let rows = group_rows(self.settings.schema, self.settings.group);
         let idx = self.settings.selected_row(self.settings.group);
         let target = rows
@@ -1489,7 +1507,7 @@ impl Window {
     }
 
     /// Answers the settings view's semantic commands of its own: cycling groups (`SettingsTabNext` /
-    /// `SettingsTabPrevious`, wrapping across all 7 `PANEL_GROUPS` and suppressed inside Providers subviews or removal
+    /// `SettingsTabPrevious`, wrapping across all 8 `PANEL_GROUPS` and suppressed inside Providers subviews or removal
     /// confirmation), toggling a row's inline metadata disclosure (`SettingsRowDetailsToggle`), copying a row's Config
     /// Document key (`SettingsRowKeyCopy`), and the Providers group's commands. Answers whether `command` did anything.
     pub(crate) fn run_settings_command(&mut self, command: SemanticCommandId, tx: &mut Tx) -> bool {
@@ -1527,7 +1545,7 @@ impl Window {
         key: &str,
         tx: &mut Tx,
     ) -> bool {
-        if !self.settings.open || self.in_providers_subview() {
+        if !self.settings.open || self.in_settings_subview() {
             return false;
         }
         match command {
@@ -2300,6 +2318,13 @@ impl Window {
         }
     }
 
+    /// Steps back from whatever the active group stands a level in: a removal asked and not confirmed, then a subview.
+    /// Answers whether there was anything to step back from.
+    fn step_back_in_settings(&mut self, tx: &mut Tx) -> bool {
+        self.step_back_in_integrations(tx)
+            || self.run_settings_command(SemanticCommandId::SettingsProviderLeave, tx)
+    }
+
     /// Returns the currently selected Setting descriptor in the active non-Providers group, if any.
     fn selected_setting_descriptor(&self) -> Option<&'static SettingDescriptor> {
         let rows = group_rows(self.settings.schema, self.settings.group);
@@ -2336,9 +2361,7 @@ fn sheet_key_preview(window: &mut Window, ev: &KeyEvent, tx: &mut Tx) -> bool {
                 .map(str::to_owned)
             {
                 window.revert_numeric_draft(&setting_key, tx);
-            } else if !window.cancel_peer_edit(tx)
-                && !window.run_settings_command(SemanticCommandId::SettingsProviderLeave, tx)
-            {
+            } else if !window.cancel_peer_edit(tx) && !window.step_back_in_settings(tx) {
                 window.close_settings(tx);
             }
         }
@@ -2373,8 +2396,7 @@ fn sheet_key_preview(window: &mut Window, ev: &KeyEvent, tx: &mut Tx) -> bool {
     if ev.key == RuneKey::Enter && bare(ev.mods) {
         let focused = tx.focused();
         let allow_return = tx.focus_within(SETTINGS_RAIL_KEY)
-            || (window.settings.group == SettingGroup::Providers
-                && focused != Some(SETTINGS_CLOSE_KEY))
+            || (is_master_detail(window.settings.group) && focused != Some(SETTINGS_CLOSE_KEY))
             || focused.is_some_and(|key| {
                 key.starts_with(ROW_COPY_KEY_PREFIX)
                     || key.starts_with(peers::KEY_PREFIX)
@@ -2570,15 +2592,20 @@ pub(crate) fn view(window: &Window, kit: &Kit, layer: &mut Vec<El>) {
         .on_press(Window::close_settings)
         // Keep the sheet's Close button in Tab order even when macOS Keyboard Navigation is off.
         .on_key(|_: &mut Window, _, _| false);
-    if window.settings.group != SettingGroup::Providers {
+    if !is_master_detail(window.settings.group) {
         close_button = close_button.tab_index(MAIN_TAB_INDEX);
     }
 
-    let in_subview = window.in_providers_subview();
-    let header = if in_subview {
-        providers::breadcrumb(window, kit, close_button)
-    } else {
-        header(kit, close_button)
+    let in_subview = window.in_settings_subview();
+    let integrations_sheet = window
+        .model
+        .integrations()
+        .sheet()
+        .filter(|_| window.in_integrations_subview());
+    let header = match integrations_sheet {
+        Some(sheet) => integrations::sheets::breadcrumb(sheet, kit, close_button),
+        None if in_subview => providers::breadcrumb(window, kit, close_button),
+        None => header(kit, close_button),
     };
 
     let wide = sheet_width >= RAIL_BREAKPOINT;
@@ -2593,7 +2620,10 @@ pub(crate) fn view(window: &Window, kit: &Kit, layer: &mut Vec<El>) {
     let local_paths = local_workspace_paths(window);
     let file_errors = format_whole_file_errors(window.model.settings_diagnostics(), &local_paths);
 
-    let content = if window.settings.group == SettingGroup::Providers {
+    let content = if is_master_detail(window.settings.group) {
+        // Only Providers has a footer of its own: what Integrations checks, it checks a host at a time.
+        let on_providers = window.settings.group == SettingGroup::Providers;
+        let footer_height = if on_providers { FOOTER_HEIGHT } else { 0.0 };
         let banner_reserve = if !file_errors.is_empty() {
             let estimated = PROVIDERS_FILE_ERROR_BANNER_BASE
                 + file_errors.len() as f32 * PROVIDERS_FILE_ERROR_LINE_HEIGHT;
@@ -2602,17 +2632,17 @@ pub(crate) fn view(window: &Window, kit: &Kit, layer: &mut Vec<El>) {
             // Prefer keeping `PROVIDERS_BODY_MIN_HEIGHT` above the footer (drawn by `providers::footer` in Detail
             // and by `manual::body` inside the ManualForm subview), falling back to the 44 pt banner floor in very
             // short viewports so active config errors never disappear.
-            let target_cap = (content_height - FOOTER_HEIGHT - PROVIDERS_BODY_MIN_HEIGHT)
+            let target_cap = (content_height - footer_height - PROVIDERS_BODY_MIN_HEIGHT)
                 .max(PROVIDERS_FILE_ERROR_BANNER_MIN)
                 .min(max_banner);
             desired.min(target_cap)
         } else {
             0.0
         };
-        let providers_height = (content_height - banner_reserve).max(0.0);
-        let geometry = providers::Geometry {
-            body_height: (providers_height - FOOTER_HEIGHT).max(0.0),
-            narrow: sheet_width < providers::TWO_COLUMN_FLOOR,
+        let pane_height = (content_height - banner_reserve).max(0.0);
+        let geometry = split::Geometry {
+            body_height: (pane_height - footer_height).max(0.0),
+            narrow: sheet_width < split::TWO_COLUMN_FLOOR,
         };
         let mut pane = col()
             .grow(1.0)
@@ -2629,11 +2659,15 @@ pub(crate) fn view(window: &Window, kit: &Kit, layer: &mut Vec<El>) {
                 kit,
             ));
         }
-        pane = pane.child(providers::body(window, kit, geometry));
-        if !in_subview {
-            pane = pane.child(providers::footer(window, kit));
+        if on_providers {
+            pane = pane.child(providers::body(window, kit, geometry));
+            if !in_subview {
+                pane = pane.child(providers::footer(window, kit));
+            }
+            pane
+        } else {
+            pane.child(integrations::body(window, kit, geometry))
         }
-        pane
     } else {
         group_content(
             window,
@@ -2730,6 +2764,60 @@ fn header(kit: &Kit, close_button: El) -> El {
         .child(close_button)
 }
 
+/// The header a group's subview stands under: what steps back to the group, named `back`, then where the subview
+/// stands in it, `within` one thing there where it is of one, and its title.
+fn breadcrumb_header(
+    (back, leave): (&str, impl Fn(&mut Window, &mut Tx) + 'static),
+    within: Option<String>,
+    title: &str,
+    close: El,
+    kit: &Kit,
+) -> El {
+    let c = &kit.c;
+    let title_font = TextStyle { ..kit.ty.ui_medium }.lh(18.0);
+    let slash = || text("/").font(kit.ty.small).color(c.text_faint);
+    let mut crumbs = row()
+        .key(SETTINGS_HEADER_KEY)
+        .w_full()
+        .h(HEADER_HEIGHT)
+        .px(16.0)
+        .center_y()
+        .gap(8.0)
+        .border_sides([0.0, 0.0, 1.0, 0.0], c.border_base)
+        .child(
+            Button::new(format!("← {back}"))
+                .variant(ButtonVariant::Ghost)
+                .control_size(ControlSize::Small)
+                .on_press(leave)
+                .build(kit)
+                .key(SETTINGS_BACK_KEY),
+        )
+        .child(slash());
+    if let Some(within) = within {
+        crumbs = crumbs
+            .child(
+                text(within)
+                    .key(SETTINGS_WITHIN_KEY)
+                    .font(title_font)
+                    .color(c.text_muted)
+                    .truncate()
+                    .min_w(0.0),
+            )
+            .child(slash());
+    }
+    crumbs
+        .child(
+            text(title.to_owned())
+                .key(SETTINGS_TITLE_KEY)
+                .font(title_font)
+                .color(c.text_base)
+                .truncate()
+                .min_w(0.0),
+        )
+        .child(el().grow(1.0))
+        .child(close)
+}
+
 /// Summary of pinned Settings and per-key diagnostics in `group` for desktop, reconciled with optimistic in-flight
 /// edits.
 fn rail_group_summary(
@@ -2808,7 +2896,7 @@ fn category_nav_item(
         .cursor(Cursor::Pointer)
         .hover_fill(c.hover)
         .child(label);
-    if window.settings.group != SettingGroup::Providers {
+    if !is_master_detail(window.settings.group) {
         item = item.tab_index(MAIN_TAB_INDEX);
     }
 
@@ -2966,9 +3054,8 @@ fn whole_file_error_banner_pane(
             let was = window.settings.file_error_banner_overflowing();
             let prev = window.settings.file_error_content_h;
             window.settings.file_error_content_h = h;
-            let resized_providers =
-                window.settings.group == SettingGroup::Providers && (prev - h).abs() > 0.5;
-            if !resized_providers && window.settings.file_error_banner_overflowing() == was {
+            let resized_split = is_master_detail(window.settings.group) && (prev - h).abs() > 0.5;
+            if !resized_split && window.settings.file_error_banner_overflowing() == was {
                 tx.live_only();
             }
         })

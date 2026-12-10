@@ -1139,6 +1139,10 @@ fn the_tab_s_words_are_sentence_case() {
         PERSONAL_ACCESS_TOKEN.to_owned(),
         TOKEN_SCOPES.to_owned(),
         NO_PREFERRED_USER.to_owned(),
+        ADD_GITHUB_HOST_TITLE.to_owned(),
+        ADD_GITHUB_HOST_ABOUT.to_owned(),
+        PREFERRED_GH_USER_ABOUT.to_owned(),
+        SSH_ALIASES_ABOUT.to_owned(),
     ];
     for standing in [
         HostStanding::Checking,

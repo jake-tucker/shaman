@@ -531,6 +531,7 @@ fn poll(window: &mut Window, clock: f64, tx: &mut Tx) -> bool {
     let forge_media = window.poll_forge_media(clock, tx);
     let diffs = window.sync_diffs();
     let update = window.poll_update(clock, tx);
+    let integrations = window.poll_integrations(tx);
     let mut focus = sync_focus(window, tx);
     focus |= crate::restricted::poll(window, tx);
     window.speak_announcements(tx);
@@ -546,6 +547,7 @@ fn poll(window: &mut Window, clock: f64, tx: &mut Tx) -> bool {
         || forge_media
         || diffs
         || update
+        || integrations
         || focus
 }
 

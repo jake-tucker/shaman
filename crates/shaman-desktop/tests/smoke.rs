@@ -110,7 +110,7 @@ fn the_smoke_pictures_every_surface_of_the_software_update() {
 }
 
 /// Every settings parity surface is a scene the smoke pictures: wide/medium/narrow views, diagnostics, Source control,
-/// Orchestration, Experimental, and Providers diagnostics/loading states.
+/// Orchestration, Experimental, Providers diagnostics/loading states, and Integrations.
 #[test]
 fn the_smoke_pictures_every_settings_parity_scene() {
     let scenes = scenes();
@@ -126,6 +126,9 @@ fn the_smoke_pictures_every_settings_parity_scene() {
         "settings-providers-narrow",
         "settings-providers-diagnostics",
         "settings-providers-loading",
+        "settings-integrations",
+        "settings-integrations-token",
+        "settings-integrations-narrow",
     ] {
         assert!(
             scenes.iter().any(|listed| listed == scene),

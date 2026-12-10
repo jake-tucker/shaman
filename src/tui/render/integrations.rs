@@ -13,9 +13,10 @@ use ratatui::{
     widgets::Paragraph,
 };
 use shaman_client_model::integrations::{
-    ADD_GITHUB_HOST, BACK_TO_GITHUB_HOSTS, HostItemReading, HostReading, HostStanding,
-    IntegrationsEntry, IntegrationsLevel, IntegrationsRow, IntegrationsSettings, IntegrationsSheet,
-    SAVING, TOKEN_SCOPES, TokenCheck, TokenFocus, TokenSheet,
+    ADD_GITHUB_HOST, ADD_GITHUB_HOST_ABOUT, BACK_TO_GITHUB_HOSTS, HostItemReading, HostReading,
+    HostStanding, IntegrationsEntry, IntegrationsLevel, IntegrationsRow, IntegrationsSettings,
+    IntegrationsSheet, PREFERRED_GH_USER_ABOUT, SAVING, SSH_ALIASES_ABOUT, TOKEN_SCOPES,
+    TokenCheck, TokenFocus, TokenSheet,
 };
 use shaman_client_model::status::StatusRole;
 use unicode_width::UnicodeWidthStr;
@@ -35,10 +36,6 @@ use crate::{
 
 /// How wide an item's label column is, so its values line up.
 const ITEM_LABEL_WIDTH: usize = 20;
-
-/// What the pane says while focus stands on the row adding a host.
-const ADD_HOST_ABOUT: &str = "Add a GitHub Enterprise host this machine reaches — a *.ghe.com \
-                              host or your own server — by its name. github.com needs no adding.";
 
 /// Draws the panel on the Integrations tab.
 pub(super) fn render_integrations_panel(
@@ -409,7 +406,7 @@ fn item_line(
 
 /// What the pane says while focus stands on the row adding a host.
 fn add_host_lines(tab: &IntegrationsSettings, width: usize, theme: &Theme) -> Vec<Line<'static>> {
-    let mut lines = wrapped(ADD_HOST_ABOUT, width, theme.text.subdued);
+    let mut lines = wrapped(ADD_GITHUB_HOST_ABOUT, width, theme.text.subdued);
     if let Some(failure) = tab.read_failure() {
         lines.push(Line::default());
         lines.extend(wrapped(&failure, width, theme.feedback.error));
@@ -441,7 +438,7 @@ fn sheet_lines(
                 lines.push(Line::styled("Adding…", theme.text.subdued));
             }
             lines.push(Line::default());
-            lines.extend(wrapped(ADD_HOST_ABOUT, width, theme.text.subdued));
+            lines.extend(wrapped(ADD_GITHUB_HOST_ABOUT, width, theme.text.subdued));
         }
         IntegrationsSheet::PreferredUser(user) => {
             lines.push(field_line("Account", &user.draft, true, width, theme));
@@ -451,12 +448,7 @@ fn sheet_lines(
                 lines.push(Line::styled(SAVING, theme.text.subdued));
             }
             lines.push(Line::default());
-            lines.extend(wrapped(
-                "The account gh is asked for a token of, where it's signed in to this host as \
-                 more than one. Leave it empty for gh's active account.",
-                width,
-                theme.text.subdued,
-            ));
+            lines.extend(wrapped(PREFERRED_GH_USER_ABOUT, width, theme.text.subdued));
         }
         // What was refused or failed is said in the list editor the aliases
         // are edited in, which takes it back as the reader types on.
@@ -464,12 +456,7 @@ fn sheet_lines(
             if aliases.saving {
                 lines.push(Line::styled(SAVING, theme.text.subdued));
             }
-            lines.extend(wrapped(
-                "The SSH host aliases a remote may name this host by, as your SSH config's Host \
-                 entries name them.",
-                width,
-                theme.text.subdued,
-            ));
+            lines.extend(wrapped(SSH_ALIASES_ABOUT, width, theme.text.subdued));
         }
     }
     lines

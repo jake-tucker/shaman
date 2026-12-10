@@ -1939,7 +1939,7 @@ pub(crate) fn spawn_forge_media(
     commands: SessionCommands,
     request: ForgeMediaRequest,
     query: shaman_protocol::ForgeMediaQuery,
-    arrivals: UnboundedSender<Arrival>,
+    arrivals: Arrivals,
 ) -> JoinHandle<()> {
     tokio::spawn(async move {
         let result = match commands.forge_media(&query).await {

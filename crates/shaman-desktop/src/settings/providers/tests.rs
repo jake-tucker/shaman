@@ -15,6 +15,7 @@ use crate::run::Desktop;
 use crate::run::own::{
     CatalogRead, OwnAnswer, OwnRequest, ProviderFailure, ProvidersAnswer, ProvidersRequest,
 };
+use crate::settings::split::{LIST_PANE_WIDTH, TWO_COLUMN_FLOOR};
 use crate::settings::{
     SETTINGS_CLOSE_KEY, SETTINGS_FOOT_KEY, SETTINGS_HEADER_KEY, SETTINGS_RAIL_KEY,
     SETTINGS_SHEET_KEY, SETTINGS_TITLE_KEY, SHEET_MAX_HEIGHT, SHEET_MAX_WIDTH, nav_count_key,

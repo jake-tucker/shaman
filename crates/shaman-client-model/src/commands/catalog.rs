@@ -3542,7 +3542,9 @@ pub(crate) const SEMANTIC_COMMANDS: &[SemanticCommandDescriptor] = &[
         description: "Manage GitHub hosts and sign-ins on this machine",
         only: None,
         // What guidance's `Open Integrations settings` invokes; the reader
-        // reaches the tab itself through Settings, so it is listed nowhere.
+        // reaches the tab itself through Settings, so it is listed nowhere:
+        // no other tab of Settings is, and listing one stands it in a
+        // window's menu bar beside Settings itself.
         listed: None,
         slash: None,
         terminal: None,

@@ -279,12 +279,17 @@ fn srgb(red: u8, green: u8, blue: u8) -> Color {
 
 /// The colour a status role is painted in, as an icon or a mark shows it: the kit's own for each.
 pub(crate) fn role(kit: &Kit, role: StatusRole) -> Color {
+    role_tone(kit, role).icon
+}
+
+/// The palette tone a status role paints a box in: its fill, border, ink and icon.
+pub(crate) fn role_tone(kit: &Kit, role: StatusRole) -> &StateColors {
     let c = &kit.c;
     match role {
-        StatusRole::Info => c.info.icon,
-        StatusRole::Warning => c.warning.icon,
-        StatusRole::Error => c.danger.icon,
-        StatusRole::Success => c.success.icon,
+        StatusRole::Info => &c.info,
+        StatusRole::Warning => &c.warning,
+        StatusRole::Error => &c.danger,
+        StatusRole::Success => &c.success,
     }
 }
 
