@@ -1990,7 +1990,7 @@ pub(crate) fn forge_failure(error: anyhow::Error) -> ForgeFailure {
 pub(crate) fn spawn_issues_ask(
     commands: SessionCommands,
     ask: shaman_client_model::issues::IssuesAsk,
-    arrivals: UnboundedSender<Arrival>,
+    arrivals: Arrivals,
 ) {
     tokio::spawn(async move {
         let result = carry_out_issues_request(&commands, ask.request)

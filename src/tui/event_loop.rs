@@ -149,8 +149,8 @@ struct RunLoop {
     /// nothing (ADR 0075).
     caret_blink: Option<(Instant, Pin<Box<tokio::time::Sleep>>)>,
     /// The wakeup at the next moment the line above the open Session's
-    /// composer, or a countdown on Settings → Integrations, changes of its
-    /// own accord, paired with that moment. For the line: once when
+    /// composer, or a countdown on Settings → Integrations or in the Issues
+    /// browser, changes of its own accord, paired with that moment. For the line: once when
     /// a countdown comes to stand, once a second while it counts, and once
     /// when what it counts to arrives; one wakeup before each countdown
     /// stands and none once the last has ended. The once-a-second wakeups
@@ -187,11 +187,7 @@ async fn run_loop(
     let mut clipboard = clipboard_thread::ClipboardThread::new(native_clipboard);
     let mut delivery = ClipboardDelivery::default();
     loop {
-        run.sync_move_follow();
-        run.sync_title_proposal();
-        run.sync_update();
-        run.sync_wsl();
-        run.sync_forge();
+        run.sync();
         // Before the frame, so a line the wall clock has moved past while no
         // wakeup came — as across a suspend — is drawn by this frame.
         run.redraw_passed_composer_top_change();
@@ -278,6 +274,53 @@ async fn run_loop(
                 .application
                 .update_handoff()
                 .unwrap_or(super::update::RunEnd::Left));
+        }
+    }
+}
+
+/// The run loop with no terminal around it: the Application and the runtime
+/// reading its Servers, driven by a test that presses keys and reads frames.
+/// Everything between a key and what a Server answers is what a terminal's
+/// loop does.
+#[doc(hidden)]
+pub struct HeadlessRun(RunLoop);
+
+impl HeadlessRun {
+    pub fn new(application: Application, client: ManagedClient) -> Self {
+        Self(RunLoop::with_own(
+            application,
+            client,
+            TuiClient::new(),
+            None,
+        ))
+    }
+
+    pub fn application(&self) -> &Application {
+        &self.0.application
+    }
+
+    /// Delivers one key, paste or pointer event.
+    pub fn deliver(&mut self, event: crossterm::event::Event) -> Result<()> {
+        let transition = self.0.application.handle_terminal_event(event)?;
+        // A test's run ends by being dropped.
+        let _ = self.0.dispatch_transition(transition);
+        Ok(())
+    }
+
+    /// Takes what the Servers answer until `ready` answers something of the
+    /// Application.
+    pub async fn until<T>(
+        &mut self,
+        mut ready: impl FnMut(&Application) -> Option<T>,
+    ) -> Result<T> {
+        loop {
+            self.0.sync();
+            self.0.keep(Vec::new());
+            if let Some(answer) = ready(&self.0.application) {
+                return Ok(answer);
+            }
+            let handed = self.0.runtime.next().await?;
+            let _ = self.0.receive(Some(handed.ticket), handed.event)?;
         }
     }
 }
@@ -747,6 +790,21 @@ impl RunLoop {
                 let read = self.application.take_metrics_read_after_turn();
                 self.asks_for(read, asks);
             }
+            Transition::TurnOutlookAndResolveWorkspace {
+                outlook,
+                catalog_origins,
+                request_id,
+                request,
+            } => {
+                asks.push(runtime(RuntimeRequest::TurnOutlook { catalog_origins }));
+                self.pending_listing_after_turn(asks);
+                asks.push(runtime(RuntimeRequest::ResolveWorkspace {
+                    outlook,
+                    surface: WorkspaceResolutionSurface::WorkspacePicker,
+                    request_id,
+                    request,
+                }));
+            }
             Transition::TurnOutlookAndViewAndAttach {
                 session,
                 catalog_origins,
@@ -944,6 +1002,29 @@ impl RunLoop {
             .take_forge_asks()
             .into_iter()
             .map(|ask| Ask::Runtime(RuntimeRequest::Forge(ask)))
+            .collect();
+        if !asks.is_empty() {
+            let _ = self.carry_out(asks);
+        }
+    }
+
+    /// Carries out what the Application's surfaces have asked since the last
+    /// turn of the loop, ahead of the frame.
+    fn sync(&mut self) {
+        self.sync_move_follow();
+        self.sync_title_proposal();
+        self.sync_update();
+        self.sync_wsl();
+        self.sync_forge();
+        self.sync_issues();
+    }
+
+    fn sync_issues(&mut self) {
+        let asks: Vec<_> = self
+            .application
+            .take_issues_asks()
+            .into_iter()
+            .map(|ask| Ask::Runtime(RuntimeRequest::Issues(ask)))
             .collect();
         if !asks.is_empty() {
             let _ = self.carry_out(asks);
@@ -1467,6 +1548,10 @@ impl RunLoop {
             }
             // Nor is one ever asked for here.
             RuntimeEvent::ForgeMediaFetched { .. } => {}
+            RuntimeEvent::Issues(answer) => {
+                self.needs_redraw = true;
+                self.apply(ApplicationEvent::Issues(*answer), asks)?;
+            }
             RuntimeEvent::UsageMetricsRead { request_id, result } => {
                 self.needs_redraw = true;
                 let result = result.map(|report| *report);
@@ -1559,6 +1644,7 @@ impl RunLoop {
             // The Remotes listed anew may have taken away, or renamed, the
             // one the Outlook was turned toward.
             | ApplicationTransition::TurnOutlook { .. }
+            | ApplicationTransition::TurnOutlookAndResolveWorkspace { .. }
             | ApplicationTransition::TurnOutlookAndViewAndAttach { .. }
             | ApplicationTransition::FollowRenamedSession { .. }) => {
                 self.asks_for(transition, asks);
@@ -2635,11 +2721,20 @@ mod tests {
     struct AnsiTranscriptBackend<W = Vec<u8>> {
         sink: W,
         refuses_to_draw: bool,
+        size: Size,
     }
 
     impl AnsiTranscriptBackend {
         fn new() -> Self {
             Self::over(Vec::new())
+        }
+
+        /// A terminal `size` large, for a frame an Application draws whole.
+        fn new_sized(size: Size) -> Self {
+            Self {
+                size,
+                ..Self::new()
+            }
         }
 
         /// Stands in for a terminal that goes away mid-frame.
@@ -2665,6 +2760,7 @@ mod tests {
             Self {
                 sink,
                 refuses_to_draw: false,
+                size: Self::SIZE,
             }
         }
 
@@ -2715,12 +2811,12 @@ mod tests {
         }
 
         fn size(&self) -> std::io::Result<Size> {
-            Ok(Self::SIZE)
+            Ok(self.size)
         }
 
         fn window_size(&mut self) -> std::io::Result<WindowSize> {
             Ok(WindowSize {
-                columns_rows: Self::SIZE,
+                columns_rows: self.size,
                 pixels: Size {
                     width: 0,
                     height: 0,
@@ -2961,6 +3057,76 @@ mod tests {
             Some("https://example.test/one"),
         );
         assert_eq!(idle, "\x1b[?2026h\x1b[?2026l");
+    }
+
+    /// What an issue pictures reaches the terminal as a link to it, and an
+    /// address no browser should open as none.
+    #[test]
+    fn an_issues_pictures_are_osc8_links_to_web_pages_alone() {
+        use crate::tui::{Application, ApplicationEvent, IssuesAnswer, SemanticCommandId};
+        use shaman_client_model::issues::{IssuesRequest, IssuesResponse};
+
+        let mut application = Application::default();
+        application
+            .invoke_semantic(SemanticCommandId::IssuesToggle)
+            .expect("open the browser");
+        let summary = serde_json::json!({
+            "issue": {
+                "tracker": "github", "host": "github.com", "scope": "acme/widgets", "key": "7",
+            },
+            "display_key": "#7",
+            "title": "Menu wobbles",
+            "state": { "category": "open", "name": "Open" },
+            "url": "https://github.com/acme/widgets/issues/7",
+            "created_at": 1,
+            "updated_at": 1,
+            "writable": true,
+        });
+        let mut detail = summary.clone();
+        detail["body"] = "![Shot](https://github.com/user-attachments/assets/shot.png) \
+                          ![Trap](javascript:alert) [esc](https://a.test/\u{1b}]8;;x)"
+            .into();
+        detail["states"] = serde_json::json!([]);
+        detail["capabilities"] = serde_json::json!({});
+        detail["viewer_permissions"] = serde_json::json!({});
+        while let Some((id, response)) =
+            application
+                .take_issues_asks()
+                .into_iter()
+                .find_map(|ask| match ask.request {
+                    IssuesRequest::List(_) => Some((
+                        ask.id,
+                        IssuesResponse::List(
+                            serde_json::from_value(serde_json::json!({ "entries": [summary] }))
+                                .expect("a listing"),
+                        ),
+                    )),
+                    IssuesRequest::Detail(_) => Some((
+                        ask.id,
+                        IssuesResponse::Detail(Box::new(
+                            serde_json::from_value(detail.clone()).expect("an issue"),
+                        )),
+                    )),
+                    _ => None,
+                })
+        {
+            application
+                .handle_event(ApplicationEvent::Issues(IssuesAnswer {
+                    id,
+                    result: Ok(response),
+                }))
+                .expect("the answer lands");
+        }
+        let mut terminal = recording_terminal(AnsiTranscriptBackend::new_sized(Size::new(120, 24)));
+        draw_frame(&mut terminal, true, |frame| application.render(frame))
+            .expect("an ANSI transcript never fails to record");
+        let drawn = terminal.backend().inner().transcript().to_owned();
+        assert!(
+            drawn.contains("\x1b]8;;https://github.com/user-attachments/assets/shot.png\x1b\\"),
+            "{drawn:?}"
+        );
+        assert!(!drawn.contains("\x1b]8;;javascript"), "{drawn:?}");
+        assert!(!drawn.contains("\x1b]8;;x"), "{drawn:?}");
     }
 
     #[test]

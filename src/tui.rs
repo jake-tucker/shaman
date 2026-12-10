@@ -28,6 +28,7 @@ mod hyperlink;
 mod icon_picker;
 mod identity_modal;
 mod integrations;
+mod issues;
 mod keymap;
 mod list_editor;
 mod list_window;
@@ -84,11 +85,12 @@ pub use completion::CompletionMode;
 pub use connect_overlay::ConnectRequest;
 pub use context_overlay::ContextBreakdownRefusal;
 pub use directory_browser::DirectoryListingId;
-pub use event_loop::run;
+pub use event_loop::{HeadlessRun, run};
 pub use identity_modal::{IdentityAct, IdentityRequest};
 pub use integrations::{
     ForgeAnswer, ForgeAsk, IntegrationsInputCommand, IntegrationsTarget, TypedText,
 };
+pub use issues::{IssuesAnswer, IssuesAsk, IssuesInputCommand, IssuesKey, IssuesTarget, TextEdit};
 pub use keymap::command_for_terminal_event;
 pub use metrics::{
     MetricsReadRefusal, MetricsTab, calendar::MetricsRange, chart::MetricsMeasure,

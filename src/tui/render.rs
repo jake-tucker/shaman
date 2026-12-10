@@ -167,6 +167,7 @@ impl ResponsiveDetail {
 }
 
 mod integrations;
+pub(super) mod issues;
 mod serve;
 mod update;
 mod wsl;
@@ -270,6 +271,20 @@ pub(super) fn render_with_slots(
         if state.reconnect_overlay_visible() {
             render_reconnect_overlay(frame, theme);
         }
+        return;
+    }
+    // The Issues browser stands in the columns' and the main view's place,
+    // and whatever is opened over it is centered on the whole frame.
+    state.issues.forget_frame();
+    if state.model.issues().is_open() {
+        let main = render_application_notice(frame, state, frame.area(), slots, theme);
+        issues::render_issues(frame, state, main, theme);
+        let nothing = RenderedComposer {
+            area: Rect::new(main.x, main.bottom(), main.width, 0),
+            cursor: None,
+            banner: 0,
+        };
+        render_overlays(frame, state, main, &nothing, theme, truecolor);
         return;
     }
     // The frame is laid out as Sidebar | main view | Aside, the main view's
@@ -421,6 +436,20 @@ pub(super) fn render_with_slots(
     if state.composer_completion.is_visible() && !state.reconnect_overlay_visible() {
         render_composer_completion(frame, state, composer.area, theme);
     }
+    render_overlays(frame, state, main, &composer, theme, truecolor);
+}
+
+/// Draws whatever the reader opened over the main view, which `main` is, the
+/// composer standing as `composer` says, and the marks a selection leaves:
+/// the last of a frame.
+fn render_overlays(
+    frame: &mut Frame<'_>,
+    state: &TuiState,
+    main: Rect,
+    composer: &RenderedComposer,
+    theme: &Theme,
+    truecolor: bool,
+) {
     // The Subagent Picker docks over the composer the way the completion list
     // does: it belongs to the composer's place on screen, not to the main
     // view's center.
@@ -7577,10 +7606,15 @@ fn render_landing(
         });
     let error_height = u16::try_from(error.len()).unwrap_or(u16::MAX);
     let workspace_height = 1;
+    // What the next Session begins from stands on the composer, where there
+    // is a row to spare for it.
+    let issue = issues::landing_issue_line(state, usize::from(72_u16.min(content.width)), theme)
+        .filter(|_| content.height > composer_height.min(3) + error_height + workspace_height);
+    let issue_height = u16::from(issue.is_some());
     let composer_height = composer_height.min(
         content
             .height
-            .saturating_sub(error_height + workspace_height)
+            .saturating_sub(error_height + issue_height + workspace_height)
             .max(1),
     );
     let logo_width = LANDING_LOGO
@@ -7592,10 +7626,12 @@ fn render_landing(
     let brand_height = logo_height + 1;
     let show_brand = state.settings().appearance.landing_page == LandingPage::Fancy
         && content.width >= logo_width
-        && content.height >= composer_height + error_height + workspace_height + brand_height;
+        && content.height
+            >= composer_height + error_height + issue_height + workspace_height + brand_height;
     let panel_height = composer_height
         .saturating_add(if show_brand { brand_height } else { 0 })
         .saturating_add(error_height)
+        .saturating_add(issue_height)
         .saturating_add(workspace_height);
     let panel = centered_rect(content, 72, panel_height);
     let mut row = panel.y;
@@ -7614,6 +7650,19 @@ fn render_landing(
             Rect::new(panel.x, row, panel.width, error_height),
         );
         row = row.saturating_add(error_height);
+    }
+    if let Some((line, detach)) = issue {
+        frame.render_widget(
+            Paragraph::new(line),
+            Rect::new(panel.x, row, panel.width, 1),
+        );
+        record_readings(
+            state,
+            row,
+            panel.x,
+            vec![(detach, SemanticCommandId::LandingIssueDetach.into())],
+        );
+        row = row.saturating_add(1);
     }
     let composer_area = Rect::new(panel.x, row, panel.width, composer_height);
     let cursor = draw_composer_place(

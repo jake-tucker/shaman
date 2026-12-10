@@ -26,6 +26,8 @@ mod identity;
 mod image_paste;
 mod integrations;
 mod interventions;
+mod issues;
+mod issues_served;
 mod landing_notice;
 mod limited_remotes;
 mod metrics;
