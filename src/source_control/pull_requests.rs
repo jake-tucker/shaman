@@ -119,13 +119,14 @@ pub struct PullRequestCheckedOut {
     pub pushable: bool,
 }
 
-/// A pull request's head, fetched and not yet checked out.
+/// A pull request's head, fetched and not yet checked out. Where it stands
+/// is read as it is checked out, since another fetch may have moved it on by
+/// then.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct FetchedPullRequest {
-    /// The commit its head stands at.
-    pub head_sha: String,
-    /// Where its head stood as it was fetched or pushed here before, so
-    /// commits its author has since rewritten are known to have been its own.
+    /// Where its head stands as fetched, and stood as it was fetched or
+    /// pushed here before, so commits its author has since rewritten are known
+    /// to have been its own.
     pub published: Vec<String>,
 }
 

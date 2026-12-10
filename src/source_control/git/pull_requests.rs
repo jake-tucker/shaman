@@ -556,7 +556,8 @@ fn local_branch(
 struct Made {
     /// The branch it made, and the commit it made it at.
     branch: Option<(String, String)>,
-    worktree: Option<PathBuf>,
+    /// Where it had Git add a Worktree, and on which branch.
+    worktree: Option<(PathBuf, String)>,
     /// The Worktree it switched, and where that stood.
     switched: Option<(PathBuf, Standing)>,
     /// What it configured of a branch it found, as it was before.
@@ -732,11 +733,7 @@ impl GitSourceControl {
         )
         .await
         .map_err(|why| failed(format!("Git could not fetch the pull request: {why}")))?;
-        let head_sha = self
-            .commit_of(directory, &private)
-            .await
-            .map_err(failed)?
-            .ok_or_else(|| failed("the pull request's head was not fetched".to_owned()))?;
+        published.push(self.fetched_head(directory, plan).await?);
         if let (Some(remote), Some(tracking)) = (plan.push.remote(), &tracking) {
             // Best-effort: a head branch deleted since it was merged is none
             // to track.
@@ -751,10 +748,20 @@ impl GitSourceControl {
                 tracing::debug!("a pull request's head branch was not fetched: {why}");
             }
         }
-        Ok(FetchedPullRequest {
-            head_sha,
-            published,
-        })
+        Ok(FetchedPullRequest { published })
+    }
+
+    /// The commit the last fetch of `plan`'s pull request found its head at.
+    async fn fetched_head(
+        &self,
+        directory: &Path,
+        plan: &PullRequestCheckoutPlan,
+    ) -> Result<String, PullRequestCheckoutRefusal> {
+        let failed = PullRequestCheckoutRefusal::Failed;
+        self.commit_of(directory, &fetched_ref(&plan.base_remote, plan.number))
+            .await
+            .map_err(failed)?
+            .ok_or_else(|| failed("the pull request's head was not fetched".to_owned()))
     }
 
     /// Checks `fetched` out as `plan` says, putting back whatever it made
@@ -795,9 +802,13 @@ impl GitSourceControl {
             failed("no free name is left for the pull request's branch".to_owned())
         })?;
         let before = settings.get(&branch).cloned().unwrap_or_default();
+        // Read now, not as this checkout fetched it: one that fetched after
+        // and was checked out before it left the branch there, and moving it
+        // back would undo that.
+        let head = self.fetched_head(directory, plan).await?;
         let target = Target {
             branch: &branch,
-            head: &fetched.head_sha,
+            head: &head,
             exists: existing.contains(&branch),
             published: fetched
                 .published
@@ -860,13 +871,21 @@ impl GitSourceControl {
                 left("the worktree switched", why);
             }
         }
-        if let Some(worktree) = made.worktree.as_deref().filter(|path| path.exists())
+        if let Some((worktree, branch)) = made.worktree.filter(|(path, _)| path.exists())
             && let Some(path) = worktree.to_str()
-            && let Err(why) = self
-                .mutate(directory, &["worktree", "remove", "--force", "--", path])
-                .await
         {
-            left("its worktree", why);
+            // Somebody else may have taken the place just before Git was to,
+            // which is then what failed: only one on the branch it was added
+            // for is this call's.
+            let removed = if self.stands_on(&worktree, &branch).await {
+                self.mutate(directory, &["worktree", "remove", "--force", "--", path])
+                    .await
+            } else {
+                Err("what stands there is not what it added".to_owned())
+            };
+            if let Err(why) = removed {
+                left("its worktree", why);
+            }
         }
         if let Some((branch, commit)) = &made.branch {
             let reference = format!("refs/heads/{branch}");
@@ -903,12 +922,19 @@ impl GitSourceControl {
             .await
             .map_err(failed)?;
         let args = if target.exists {
-            vec!["switch", "--quiet", "--", target.branch]
+            vec![
+                "switch",
+                "--quiet",
+                "--no-overwrite-ignore",
+                "--",
+                target.branch,
+            ]
         } else {
             vec![
                 "switch",
                 "--quiet",
                 "--no-track",
+                "--no-overwrite-ignore",
                 "-c",
                 target.branch,
                 target.head,
@@ -980,19 +1006,48 @@ impl GitSourceControl {
                 .await?;
             return Ok(true);
         };
-        if self.has_tracked_changes(root).await? {
+        // Read again as late as can be: whoever works there by hand is held
+        // by no guard, and their other branch is not this one to move.
+        if self.has_tracked_changes(root).await? || !self.stands_on(root, target.branch).await {
             return Ok(false);
         }
         // Refuses, moving nothing, rather than write over a file changed
-        // since, or one untracked in its way.
-        let moved = self
-            .command_with_timeout(
-                root,
-                &["reset", "--quiet", "--keep", target.head],
-                self.mutation_timeout,
-            )
-            .await?;
-        Ok(moved.status.success())
+        // since, or one in its way that is untracked, ignored or not.
+        self.command_with_timeout(
+            root,
+            &[
+                "switch",
+                "--quiet",
+                "--no-track",
+                "--no-overwrite-ignore",
+                "-C",
+                target.branch,
+                target.head,
+            ],
+            self.mutation_timeout,
+        )
+        .await?;
+        // Asked of the branch: a hook of the user's may fail a move made.
+        let stands_at = self.commit_of(directory, &reference).await?;
+        Ok(stands_at.as_deref() == Some(target.head))
+    }
+
+    /// Whether the Worktree at `root` has `branch` checked out; not where
+    /// Git says nothing of it.
+    async fn stands_on(&self, root: &Path, branch: &str) -> bool {
+        let root_of = self
+            .text(root, &["rev-parse", "--show-toplevel"])
+            .await
+            .ok()
+            .flatten();
+        let on = self
+            .text(root, &["symbolic-ref", "--quiet", "--short", "HEAD"])
+            .await
+            .ok()
+            .flatten();
+        root_of.is_some_and(|top| {
+            canonical_checkout_path(Path::new(&top)) == canonical_checkout_path(root)
+        }) && on.as_deref() == Some(branch)
     }
 
     /// Checks the target out in a linked Worktree: the one that has its
@@ -1057,9 +1112,9 @@ impl GitSourceControl {
         let text = destination
             .to_str()
             .ok_or_else(|| failed("the worktree's path is not text Git can take".to_owned()))?;
-        // Nothing stood there a moment ago, so whatever Git leaves there —
-        // a Worktree its user's hook then failed among it — is this call's.
-        made.worktree = Some(destination.clone());
+        // Noted before it is tried: a hook of the user's may fail what Git
+        // added all the same.
+        made.worktree = Some((destination.clone(), target.branch.to_owned()));
         self.mutate(
             &root,
             &["worktree", "add", "--quiet", "--", text, target.branch],
@@ -1307,5 +1362,87 @@ mod tests {
             checkout_refusal("fatal: something else"),
             PullRequestCheckoutRefusal::Failed("fatal: something else".into())
         );
+    }
+
+    /// A Repository with a commit, and a linked Worktree of it on `theirs`.
+    async fn with_a_worktree() -> (tempfile::TempDir, PathBuf, PathBuf, GitSourceControl) {
+        let temporary = tempfile::tempdir().unwrap();
+        let root = crate::paths::canonical(temporary.path()).unwrap();
+        let (main, linked) = (root.join("main"), root.join("linked"));
+        std::fs::create_dir(&main).unwrap();
+        let mut git = GitSourceControl::default();
+        for role in ["AUTHOR", "COMMITTER"] {
+            git = git
+                .with_environment(format!("GIT_{role}_NAME"), "Shaman Test")
+                .with_environment(format!("GIT_{role}_EMAIL"), "shaman@example.invalid");
+        }
+        for args in [
+            &["init", "--quiet", "-b", "main"][..],
+            &["config", "commit.gpgsign", "false"],
+            &["commit", "--quiet", "--allow-empty", "-m", "begin"],
+            &["branch", "fix"],
+            &["commit", "--quiet", "--allow-empty", "-m", "on"],
+            &[
+                "worktree",
+                "add",
+                "--quiet",
+                "-b",
+                "theirs",
+                "../linked",
+                "fix",
+            ],
+        ] {
+            git.mutate(&main, args).await.unwrap();
+        }
+        (temporary, main, linked, git)
+    }
+
+    /// Another process may take the very place a checkout was about to.
+    #[tokio::test]
+    async fn a_worktree_on_another_branch_is_never_taken_for_one_s_own() {
+        let (_temporary, main, linked, git) = with_a_worktree().await;
+        let made = |branch: &str| Made {
+            worktree: Some((linked.clone(), branch.to_owned())),
+            ..Made::default()
+        };
+        git.unmake(&main, made("fix")).await;
+        assert!(linked.join(".git").exists(), "somebody else's is left");
+        git.unmake(&main, made("theirs")).await;
+        assert!(!linked.exists());
+        // Nor is a directory beneath the main Worktree that is no Worktree.
+        let plain = main.join("plain");
+        std::fs::create_dir(&plain).unwrap();
+        git.unmake(
+            &main,
+            Made {
+                worktree: Some((plain.clone(), "main".into())),
+                ..Made::default()
+            },
+        )
+        .await;
+        assert!(plain.exists());
+    }
+
+    /// Whoever works in a Worktree may switch it between its being listed
+    /// and its being moved.
+    #[tokio::test]
+    async fn a_worktree_switched_meanwhile_is_not_moved() {
+        let (_temporary, main, linked, git) = with_a_worktree().await;
+        let head = git.commit_of(&main, "main").await.unwrap().unwrap();
+        let before = git.commit_of(&main, "theirs").await.unwrap();
+        let target = |branch| Target {
+            branch,
+            head: &head,
+            exists: true,
+            published: Vec::new(),
+        };
+        let moved = git.advance(&main, &target("fix"), Some(&linked)).await;
+        assert_eq!(moved, Ok(false));
+        assert!(git.stands_on(&linked, "theirs").await);
+        assert_eq!(git.commit_of(&main, "theirs").await.unwrap(), before);
+        assert_eq!(git.commit_of(&main, "fix").await.unwrap(), before);
+        let moved = git.advance(&main, &target("theirs"), Some(&linked)).await;
+        assert_eq!(moved, Ok(true));
+        assert_eq!(git.commit_of(&main, "theirs").await.unwrap(), Some(head));
     }
 }

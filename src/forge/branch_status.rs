@@ -133,6 +133,16 @@ impl BranchStatuses {
             .is_none_or(|entry| entry.due_at <= now)
     }
 
+    /// Whether the last read of `branch` failed and its backoff has yet to
+    /// pass: however its branch moves, its Forge is not asked again till then.
+    pub fn is_backing_off(&self, branch: &BranchKey) -> bool {
+        let now = self.clock.now();
+        lock(&self.state)
+            .branches
+            .get(branch)
+            .is_some_and(|entry| entry.failures != 0 && entry.due_at > now)
+    }
+
     /// Records that `branch` has `pull_request`, as just read, answering its
     /// status and whether a reader sees it changed.
     pub fn record_read(
@@ -306,8 +316,11 @@ mod tests {
         let (status, changed) = statuses.record_failure(&branch("b"), &silent);
         assert!(changed);
         assert!(status.pull_request.is_some());
+        assert!(statuses.is_backing_off(&branch("b")));
+        assert!(!statuses.is_backing_off(&branch("never read")));
         manual.advance(Duration::from_secs(30));
         assert!(statuses.is_due(&branch("b")));
+        assert!(!statuses.is_backing_off(&branch("b")));
         statuses.record_failure(&branch("b"), &silent);
         manual.advance(Duration::from_secs(30));
         assert!(!statuses.is_due(&branch("b")));
