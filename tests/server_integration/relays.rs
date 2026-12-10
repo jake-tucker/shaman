@@ -60,6 +60,8 @@ mod pairing;
 mod pairing_transport;
 #[path = "relays/peer_activity.rs"]
 mod peer_activity;
+#[path = "relays/peers_command_line.rs"]
+mod peers_command_line;
 #[path = "relays/pinning.rs"]
 mod pinning;
 #[path = "relays/plain_http.rs"]

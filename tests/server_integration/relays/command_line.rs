@@ -45,14 +45,14 @@ const INTERRUPTED: i32 = cli::INTERRUPTED as i32;
 /// A machine with no one at its screen: a home and a Channel of its own, whose
 /// Config Document has it Serve on a loopback port of the system's choosing, so
 /// that no test takes a port from another or from the Server on this machine.
-struct Machine {
+pub(super) struct Machine {
     // Declared first, so what it launched is gone before anything else is.
-    servers: DetachedServers,
-    channel: &'static str,
+    pub(super) servers: DetachedServers,
+    pub(super) channel: &'static str,
 }
 
 impl Machine {
-    fn new(channel: &'static str) -> Self {
+    pub(super) fn new(channel: &'static str) -> Self {
         let machine = Self {
             servers: DetachedServers::new(),
             channel,
@@ -101,7 +101,7 @@ impl Machine {
     }
 
     /// Runs `shaman <arguments>`, failing the test should it not succeed.
-    async fn succeed(&self, arguments: &[&str]) -> Output {
+    pub(super) async fn succeed(&self, arguments: &[&str]) -> Output {
         let output = self.run(arguments).await;
         assert_eq!(
             output.status.code(),
@@ -113,7 +113,7 @@ impl Machine {
     }
 
     /// Runs `shaman <arguments>`, failing the test should it not exit `code`.
-    async fn exits(&self, code: i32, arguments: &[&str]) -> Output {
+    pub(super) async fn exits(&self, code: i32, arguments: &[&str]) -> Output {
         let output = self.run(arguments).await;
         assert_eq!(
             output.status.code(),
@@ -163,7 +163,7 @@ impl Machine {
 
     /// Adds the Relay at `address` and logs in there through the command line,
     /// the Relay approving it as `octocat`.
-    async fn log_in(&self, relay: &TestRelay, address: &str) {
+    pub(super) async fn log_in(&self, relay: &TestRelay, address: &str) {
         self.succeed(&["relay", "add", address]).await;
         let mut login = self.begin_login(address);
         let (_, code) = shown_login(&mut login).await;
@@ -198,7 +198,7 @@ impl Machine {
     }
 }
 
-fn said(bytes: &[u8]) -> String {
+pub(super) fn said(bytes: &[u8]) -> String {
     String::from_utf8_lossy(bytes).into_owned()
 }
 
@@ -250,7 +250,7 @@ fn ways_of(invite: &Value) -> Vec<String> {
 
 /// Waits for a Server the Client of `server` is logged in beside to be waiting
 /// at the Relay at `address`, so an Invite offering it can be redeemed.
-async fn wait_for_a_machine_waiting(server: &TestServer, address: &str) {
+pub(super) async fn wait_for_a_machine_waiting(server: &TestServer, address: &str) {
     timeout(PROGRESS_DEADLINE * 2, async {
         loop {
             if let RelayMachinesAnswer::Listed { machines, .. } = server
@@ -411,6 +411,10 @@ fn the_docs_show_the_commands_and_the_statuses_that_are_tested() {
         "#   Visit https://github.com/login/device and enter the code WDJB-MJHT",
         "shaman relay serve-through https://relay.example.com on",
         "INVITE=$(shaman serve invite --no-addresses)",
+        "shaman serve peers [--json]",
+        "shaman serve peers list [--json]",
+        "shaman serve peers remove <peer>",
+        "shaman serve peers remove --all --yes",
     ] {
         assert!(docs.lines().any(|shown| shown == line), "{line}");
     }
@@ -461,7 +465,17 @@ async fn a_short_code_comes_on_standard_output_with_json_and_is_left_out_of_a_pi
     let invite: Value = serde_json::from_slice(&issued.stdout).expect("the Invite as JSON");
     let mut fields = invite.as_object().unwrap().keys().collect::<Vec<_>>();
     fields.sort();
-    assert_eq!(fields, vec!["invite", "short_code", "ways"], "{invite}");
+    assert_eq!(
+        fields,
+        vec![
+            "capabilities",
+            "invite",
+            "posture_ceiling",
+            "short_code",
+            "ways"
+        ],
+        "{invite}"
+    );
     assert_eq!(ways_of(&invite), vec![format!("relay {address}")]);
     let code = invite["short_code"].as_str().expect("a short code");
     assert_eq!(code.len(), 9, "two groups: {code}");

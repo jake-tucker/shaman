@@ -9,6 +9,7 @@
 //! short code reach no Log (ADR-0008) and are never taken as arguments. How each
 //! command exits is [`EXIT_STATUSES`], which `docs/relay/README.md` repeats.
 
+mod peers;
 mod update;
 mod wsl;
 
@@ -26,13 +27,14 @@ use crate::{
     invite_qr::InviteQrCode,
     managed_client::{ManagedClient, ManagedClientConfig},
     protocol::{
-        InviteOfferAnswer, InviteRelays, OfferInviteRequest, OfferedInvite, Relay, RelayLogin,
-        RelayLoginOutcome, RelayLoginRefusal, RelayLoginStanding, RelayState, ServingChange,
-        SessionError, SessionErrorCode, Way, WayLeftOut,
+        InviteOfferAnswer, InviteRelays, OfferInviteRequest, OfferedInvite, PeerGrant, Relay,
+        RelayLogin, RelayLoginOutcome, RelayLoginRefusal, RelayLoginStanding, RelayState,
+        ServingChange, SessionError, SessionErrorCode, Way, WayLeftOut,
     },
     relay_said,
 };
 
+pub use peers::{InviteGrantArguments, PeersArguments};
 pub use update::{
     NOT_UPDATED, UPDATE_EXIT_STATUSES, UpdateArguments, update, update_exit_status_help,
 };
@@ -136,6 +138,10 @@ pub enum ServeCommand {
     /// before it, so running this twice kills the first.
     #[command(after_help = exit_status_help())]
     Invite(InviteArguments),
+    /// Lists the servers paired with this one that it lets in, ends their
+    /// pairings, and changes what each may do here.
+    #[command(after_help = exit_status_help())]
+    Peers(PeersArguments),
 }
 
 #[derive(Args, Debug)]
@@ -154,7 +160,10 @@ pub struct InviteArguments {
     /// Offers the host-only WSL way (Hyper-V / vsock) when WSL serving is enabled.
     #[arg(long)]
     wsl: bool,
-    /// Prints the Invite, its ways and its short code as JSON on standard output.
+    #[command(flatten)]
+    grant: InviteGrantArguments,
+    /// Prints the Invite, its ways, its short code and what it grants as JSON on
+    /// standard output.
     #[arg(long)]
     json: bool,
     /// Draws the Invite as a QR code on standard error too, once, for a phone
@@ -184,7 +193,7 @@ impl InviteArguments {
                 InviteRelays::Only(self.relay.clone())
             },
             wsl: self.wsl.then_some(true),
-            grant: Default::default(),
+            grant: self.grant.grant().into(),
         })
     }
 }
@@ -210,8 +219,14 @@ pub async fn relay(config: ManagedClientConfig, command: RelayCommand) -> u8 {
 
 /// Runs `command` against the Channel's Server, as [`relay`] does.
 pub async fn serve(config: ManagedClientConfig, command: ServeCommand) -> u8 {
+    match command {
+        ServeCommand::Invite(arguments) => invite(config, arguments).await,
+        ServeCommand::Peers(arguments) => peers::peers(config, arguments).await,
+    }
+}
+
+async fn invite(config: ManagedClientConfig, arguments: InviteArguments) -> u8 {
     let (mut out, mut err) = (std::io::stdout(), std::io::stderr());
-    let ServeCommand::Invite(arguments) = command;
     // Nothing needs a Server to tell this, so none is started for it.
     let request = match arguments.request() {
         Ok(request) => request,
@@ -226,6 +241,7 @@ pub async fn serve(config: ManagedClientConfig, command: ServeCommand) -> u8 {
     match client.offer_invite(request).await {
         Ok(InviteOfferAnswer::Issued(offered)) => print_invite(
             &offered,
+            &arguments.grant.grant(),
             Printing {
                 json: arguments.json,
                 qr: arguments.qr,
@@ -793,6 +809,8 @@ struct PrintedInvite<'a> {
     invite: &'a str,
     ways: Vec<PrintedWay>,
     short_code: Option<String>,
+    capabilities: Vec<&'static str>,
+    posture_ceiling: &'static str,
 }
 
 #[derive(Debug, Serialize)]
@@ -875,13 +893,14 @@ fn draws_colour() -> bool {
     }
 }
 
-/// Prints what the Server issued. The Invite alone goes to standard output, and
+/// Prints what the Server issued, granting `grant`. The Invite alone goes to standard output, and
 /// its short code goes to standard error only where that is a terminal: it is as
 /// secret as the Invite, and what a provisioning script keeps is its standard
 /// error. `--json` carries both on standard output for whoever wants them. Its QR
 /// code holds the Invite as well, so it is drawn on the same terms, last of all.
 fn print_invite(
     offered: &OfferedInvite,
+    grant: &PeerGrant,
     printing: Printing,
     standard_error: StandardError,
     out: &mut dyn Write,
@@ -912,6 +931,13 @@ fn print_invite(
     say(
         err,
         &format!(
+            "What whoever redeems it may do here is {}; `shaman serve peers update` changes that",
+            grant.summary()
+        ),
+    );
+    say(
+        err,
+        &format!(
             "It can be redeemed once, within {} minutes, and replaces any invite issued before it",
             offered.expires_in_seconds / 60
         ),
@@ -922,6 +948,8 @@ fn print_invite(
             invite: &issued.invite,
             ways: issued.ways.iter().map(printed_way).collect(),
             short_code: short_code.clone(),
+            capabilities: peers::capability_names(grant),
+            posture_ceiling: grant.posture_ceiling().wire_name(),
         };
         serde_json::to_string(&printed).expect("what is printed always serializes")
     } else {
@@ -1153,6 +1181,10 @@ mod tests {
         }
     }
 
+    fn operate() -> PeerGrant {
+        crate::protocol::PeerGrantPreset::Operate.grant()
+    }
+
     fn a_short_code() -> ShortCode {
         ShortCode::parse("K7QF2MXP").expect("a code from the alphabet")
     }
@@ -1162,6 +1194,7 @@ mod tests {
         let (mut out, mut err) = (Vec::new(), Vec::new());
         let status = print_invite(
             &offered(Some(a_short_code())),
+            &operate(),
             Printing {
                 json: false,
                 qr: false,
@@ -1181,6 +1214,7 @@ mod tests {
         let (mut out, mut err) = (Vec::new(), Vec::new());
         print_invite(
             &offered(Some(a_short_code())),
+            &operate(),
             Printing {
                 json: false,
                 qr: false,
@@ -1202,6 +1236,7 @@ mod tests {
         let (mut out, mut err) = (Vec::new(), Vec::new());
         print_invite(
             &offered(Some(a_short_code())),
+            &operate(),
             Printing {
                 json: true,
                 qr: false,
@@ -1219,6 +1254,13 @@ mod tests {
                 "invite": "shaman-v1-secret",
                 "ways": [{ "kind": "relay", "address": "https://a.example" }],
                 "short_code": "K7QF-2MXP",
+                "capabilities": [
+                    "sessions:read",
+                    "sessions:operate",
+                    "filesystem:read",
+                    "usage:read",
+                ],
+                "posture_ceiling": "routine",
             })
         );
         assert!(said(&out).ends_with('\n'));
@@ -1243,6 +1285,7 @@ mod tests {
         let mut err = Vec::new();
         let status = print_invite(
             &offered(Some(a_short_code())),
+            &operate(),
             Printing {
                 json: false,
                 qr: false,
@@ -1295,6 +1338,7 @@ mod tests {
         let (mut out, mut err) = (Vec::new(), Vec::new());
         let status = print_invite(
             &offered_long(),
+            &operate(),
             QR,
             a_terminal(Some((200, 80))),
             &mut out,
@@ -1320,6 +1364,7 @@ mod tests {
         let (mut out, mut err) = (Vec::new(), Vec::new());
         print_invite(
             &offered_long(),
+            &operate(),
             Printing {
                 json: true,
                 qr: true,
@@ -1346,6 +1391,7 @@ mod tests {
             let size = (size.0 as u16, size.1 as u16);
             let status = print_invite(
                 &offered_long(),
+                &operate(),
                 QR,
                 a_terminal(Some(size)),
                 &mut out,
@@ -1368,6 +1414,7 @@ mod tests {
         let size = (columns as u16, rows as u16);
         print_invite(
             &offered_long(),
+            &operate(),
             QR,
             a_terminal(Some(size)),
             &mut out,
@@ -1389,7 +1436,14 @@ mod tests {
             ),
         ] {
             let (mut out, mut err) = (Vec::new(), Vec::new());
-            print_invite(&offered_long(), QR, standard_error, &mut out, &mut err);
+            print_invite(
+                &offered_long(),
+                &operate(),
+                QR,
+                standard_error,
+                &mut out,
+                &mut err,
+            );
             assert_eq!(said(&out), format!("{LONG_INVITE}\n"));
             let err = said(&err);
             assert!(!err.contains('\x1b'), "{err}");
@@ -1412,7 +1466,14 @@ mod tests {
         let mut offered = offered_long();
         offered.issued.invite = "x".repeat(4000).into();
         let (mut out, mut err) = (Vec::new(), Vec::new());
-        let status = print_invite(&offered, QR, a_terminal(None), &mut out, &mut err);
+        let status = print_invite(
+            &offered,
+            &operate(),
+            QR,
+            a_terminal(None),
+            &mut out,
+            &mut err,
+        );
         assert_eq!(status, SUCCESS);
         let err = said(&err);
         assert!(
@@ -1427,6 +1488,7 @@ mod tests {
         let (mut out, mut err) = (Vec::new(), Vec::new());
         print_invite(
             &offered_long(),
+            &operate(),
             Printing::default(),
             a_terminal(Some((200, 80))),
             &mut out,
@@ -1467,6 +1529,7 @@ mod tests {
             no_relays: true,
             relay: Vec::new(),
             wsl: false,
+            grant: InviteGrantArguments::default(),
             json: false,
             qr: false,
         };
@@ -1480,6 +1543,7 @@ mod tests {
             no_relays: true,
             relay: Vec::new(),
             wsl: true,
+            grant: InviteGrantArguments::default(),
             json: false,
             qr: false,
         };
@@ -1493,6 +1557,7 @@ mod tests {
             no_relays: false,
             relay: Vec::new(),
             wsl: false,
+            grant: InviteGrantArguments::default(),
             json: false,
             qr: false,
         };

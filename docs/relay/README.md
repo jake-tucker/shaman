@@ -689,9 +689,10 @@ takes up to 69 columns by 35 rows, and each address or Relay more makes it large
 needs. Once the Invite is redeemed the code closes on the overlay, which says which peer paired and lists it. Ended any
 other way, the code is taken down and the view says why.
 
-The Invite on screen can end from elsewhere: `shaman serve invite` or another Shaman attached to this Server replaces it,
-someone redeems it, it runs out, every peer is removed at once, or Serving stops. `/serve` then says it no longer works, and why, in its place. Neither it
-nor its code is shown any more, `Ctrl+C` copies nothing, and closing this and running `/serve` issues another.
+The Invite on screen can end from elsewhere: `shaman serve invite` or another Shaman attached to this Server replaces
+it, someone redeems it, it runs out, every peer is removed at once, or Serving stops. `/serve` then says it no longer
+works, and why, in its place. Neither it nor its code is shown any more, `Ctrl+C` copies nothing, and closing this and
+running `/serve` issues another.
 
 A Relay an Invite cannot offer is marked `[-]` and says why, and Space on its row puts that right where you stand:
 
@@ -932,6 +933,15 @@ shaman relay login <address>
 shaman relay serve-through <address> on|off
 shaman relay remove <address>
 shaman serve invite [--no-addresses] [--no-relays] [--relay <address>]... [--json] [--qr]
+                    [--preset observe|operate|full | --capability <cap>...]
+                    [--posture-ceiling ask|routine|contained|unrestricted]
+shaman serve peers [--json]
+shaman serve peers list [--json]
+shaman serve peers remove <peer>
+shaman serve peers remove --all --yes
+shaman serve peers update <peer> [--preset observe|operate|full | --capability <cap>... | --clear-capabilities]
+                    [--add-capability <cap>...] [--remove-capability <cap>...]
+                    [--posture-ceiling ask|routine|contained|unrestricted] [--json]
 ```
 
 A headless set-up, from nothing to an issued Invite:
@@ -954,9 +964,10 @@ Client would and says so on standard error, even one stopped by `shaman server s
 person running a command. A command from a build other than the running Server's replaces that Server, as any Client
 does, so keep to one install. `SHAMAN_CONFIG_DIR` matters only where a command starts a Server.
 
-**What goes where.** What was asked for goes to standard output, and only that: the listing, the Invite, or the line
-saying where to log in. Everything else goes to standard error, including that Serving was turned on, what Serving
-through a Relay does, and why something was left out. Nothing carries colour but an Invite's QR code.
+**What goes where.** What was asked for goes to standard output, and only that: the listing, the Invite, the peer as it
+was changed, or the line saying where to log in. Everything else goes to standard error, including that Serving was
+turned on, what Serving through a Relay does, and why something was left out. Nothing carries colour but an Invite's QR
+code.
 
 - **`relay add`** writes the address the one way a Relay's is written, as `/relay` does. Adding one held already, or
   pinned, is success, because running a script twice is normal.
@@ -981,6 +992,28 @@ through a Relay does, and why something was left out. Nothing carries colour but
   for a phone to scan, as `/serve` does, last of all on standard error, so standard output stays the Invite alone, then
   leaves. The code holds the Invite, so it is drawn only where standard error is a terminal; a terminal too small for it
   says what size it needs instead. Either way the Invite is issued and printed, and the command exits 0.
+  What whoever redeems it may do here is said by `--preset` or `--capability`, and how far an Agent may run on its own
+  there by `--posture-ceiling`, as [below](#what-a-paired-server-may-do); it is `operate` and `routine` where neither says.
+- **`serve peers`** lists the Servers paired with this one that it lets in, its **peers**, and whether Serving is on:
+  each by the name it goes by here, whether it is connected, what it may do, whether Shaman there is too old to be let
+  in, when it paired and was last seen, and its key's fingerprint. `serve peers list` is the same. A peer is seen as it
+  connects, asks anything, and goes. When one paired is not recorded for those paired before Shaman kept it.
+- **`serve peers remove <peer>`** ends that peer's Pairing at once, and does not ask: what it holds open is cut, and
+  what its Agents have running here is stopped and deleted. `--all --yes` ends every Pairing a peer has here the same
+  way, all of them or none, and discards an Invite that could still be redeemed, its short code with it, even where
+  there is no peer; a Server with none is success, as running it twice is. Serving stays on. Without `--yes` it does
+  nothing and exits 2. The Pairings this Server made the other way, to the machines it reaches, are left as they are,
+  and so is an offer to pair back it made one of them: both are removed in `/connect`.
+- **`serve peers update <peer>`** changes what a peer may do, at once and all together, with nothing to pair again. Only
+  what is named changes: `--preset` sets what it may do and how far, `--capability` sets exactly what it may do,
+  `--clear-capabilities` pauses it, and `--add-capability` and `--remove-capability` change what it holds already, or
+  what a `--preset` beside them gives. The last two do not go with `--capability` or `--clear-capabilities`, and naming
+  nothing to change exits 2.
+
+**Which peer.** `<peer>` is a peer's name, in any case, or what its fingerprint begins with, at least 6 characters of
+it. One that names no peer, or more than one, as where a peer is named what another's fingerprint begins with, exits 1
+having changed nothing; where it names several they are listed on standard error, each with enough of its fingerprint to
+name it alone. The whole of a fingerprint always names its peer.
 
 An Invite lasts ten minutes, is redeemed once, and **replaces any issued before it**, so running `serve invite` twice kills
 the first, and an open `/serve` showing it says so. Standard output closed outright (`>&-`) cannot be told from
@@ -988,6 +1021,27 @@ the first, and an open `/serve` showing it says so. Standard output closed outri
 by its reader does fail. Its **short code** goes to standard error only where that is a terminal, because it is as secret as
 the Invite and standard error is what a script's log keeps; `--json` carries it on standard output for whoever wants it. An Invite and
 its code reach no Log, and neither is ever an argument.
+
+#### What a paired server may do
+
+| Capability | What it allows a peer to do here |
+| --- | --- |
+| `sessions:read` | Read Sessions and follow them |
+| `sessions:operate` | Begin, prompt, interrupt and change Sessions, and answer what they ask |
+| `filesystem:read` | Browse this machine's directories |
+| `usage:read` | Read usage metrics |
+| `agents:remote` | Have Agents there act here, and run Subagents here |
+
+| Preset | Capabilities | Posture ceiling |
+| --- | --- | --- |
+| `observe` | `sessions:read` | `ask` |
+| `operate` | all but `agents:remote` | `routine` |
+| `full` | all of them | `unrestricted` |
+
+A preset stands for these as it is named, and is stored as them, so a capability a later Shaman adds is held by no peer
+until it is given. The **posture ceiling** is how far an Agent may run on its own at that peer's asking: `ask`,
+`routine`, `contained` or `unrestricted`, the least first. `--capability`, `--add-capability` and `--remove-capability`
+each take several, or may be repeated, so name the peer ahead of them.
 
 #### Exit status
 
@@ -1041,21 +1095,51 @@ Document pinning it. A login's code is never listed: `login_under_way` says ther
     { "kind": "direct", "address": "192.0.2.8:7777" },
     { "kind": "relay", "address": "https://relay.example.com" }
   ],
-  "short_code": "K7QF-2MXP"
+  "short_code": "K7QF-2MXP",
+  "capabilities": ["sessions:read", "sessions:operate", "filesystem:read", "usage:read"],
+  "posture_ceiling": "routine"
 }
 ```
 
-`short_code` is null where the Invite offers no Relay. Fields may be added; those here keep their meanings. These shapes belong to
-the command line and do not follow the Server's own API.
+`short_code` is null where the Invite offers no Relay. `capabilities` and `posture_ceiling` are what whoever redeems it
+may do here, however that was asked for: no preset is named.
+
+`shaman serve peers --json`, and `shaman serve peers list --json`, prints one line:
+
+```json
+{
+  "serving": true,
+  "peers": [
+    {
+      "name": "laptop",
+      "fingerprint": "3f9a6c0d52b84e71a9c3d8e06b17f4253f9a6c0d52b84e71a9c3d8e06b17f425",
+      "connected": true,
+      "behind": false,
+      "capabilities": ["sessions:read", "sessions:operate", "filesystem:read", "usage:read"],
+      "posture_ceiling": "routine",
+      "paired_at": "2026-01-31T09:15:02.481Z",
+      "last_seen_at": "2026-02-03T17:40:11.006Z"
+    }
+  ]
+}
+```
+
+`behind` says Shaman there is too old to be let in until it is updated. An empty `capabilities` is a peer that is
+paused. `paired_at` and `last_seen_at` are RFC 3339 moments in UTC, each null where it is not recorded.
+`shaman serve peers update <peer> --json` prints one line too, the peer as it then is: an object as `peers` holds.
+
+Fields may be added; those here keep their meanings. These shapes belong to the command line and do not follow the
+Server's own API.
 
 #### Agents
 
-These commands are bound by what any process of your user can do, and an Agent's shell is one: it can read the same token,
-so it could already issue an Invite by asking the Server directly, and now has one obvious command for it. An Agent that runs
-`shaman serve invite` gets an Invite it can send anywhere, and whoever redeems it can run commands here. It also lands in the
-Agent's Transcript and goes to its Provider. Shaman's Tools withhold all this from a Sidekick, and that bound stops at the
-shell: what stands in the way is the Provider's own gate on the command. Shaman cannot tell an Agent's shell from yours. ADR-0068
-says what is known and what is not.
+These commands are bound by what any process of your user can do, and an Agent's shell is one: it can read the same
+token, so it could already issue an Invite by asking the Server directly, and now has one obvious command for it. An
+Agent that runs `shaman serve invite` gets an Invite it can send anywhere, and whoever redeems it can run commands here;
+with `shaman serve peers` it can let a paired Server do more, or end its Pairing. The Invite also lands in the Agent's
+Transcript and goes to its Provider. Shaman's Tools withhold all this from a Sidekick, and that bound stops at the
+shell: what stands in the way is the Provider's own gate on the command. Shaman cannot tell an Agent's shell from yours.
+ADR-0068 says what is known and what is not.
 
 #### The server's identity key
 
