@@ -16,9 +16,11 @@ use crossterm::event::{
 };
 use ratatui::layout::Position;
 use shaman_client_model::integrations::{
-    Activated, HostItem, IntegrationsLevel, IntegrationsRow, IntegrationsSettings,
+    Activated, AliasesRefused, HostItem, IntegrationsLevel, IntegrationsRow, IntegrationsSettings,
     IntegrationsSheet, SSH_ALIASES,
 };
+use zeroize::Zeroizing;
+
 pub use shaman_client_model::integrations::{ForgeAnswer, ForgeAsk};
 
 use super::{
@@ -26,8 +28,6 @@ use super::{
     pointer_targets::PointerTargets,
     state::{Application, ApplicationTransition, CommandId},
 };
-use zeroize::Zeroizing;
-
 use crate::protocol::SessionTimestamp;
 
 /// What the row a new SSH alias is added at reads.
@@ -162,8 +162,10 @@ fn command_for_key(key: KeyEvent, level: IntegrationsLevel) -> Option<Keyed> {
 }
 
 /// The next moment the countdown the last frame drew on the tab reads
-/// differently, and how long until then on the Session clock: none where the
-/// frame drew none, so a countdown nobody can see wakes nothing.
+/// differently, and how long until then on the Session clock — none at all
+/// where that moment has already come since the model was last told the
+/// time — and none where the frame drew no countdown, so one nobody can see
+/// wakes nothing.
 pub(super) fn countdown_due(
     state: &super::state::TuiState,
 ) -> Option<(SessionTimestamp, std::time::Duration)> {
@@ -171,10 +173,7 @@ pub(super) fn countdown_due(
         return None;
     }
     let changes_at = state.model.integrations().countdown_changes_at()?;
-    let ahead = changes_at
-        .0
-        .checked_sub(state.session_now().0)
-        .filter(|ahead| *ahead > 0)?;
+    let ahead = changes_at.0.saturating_sub(state.session_now().0);
     Some((changes_at, std::time::Duration::from_millis(ahead)))
 }
 
@@ -213,9 +212,10 @@ impl Application {
         }
         // Told the time before every frame, so a countdown is drawn as it
         // stands whatever woke the loop.
+        let now = self.state.session_now();
         let tab = self.state.model.integrations_mut();
         if shown {
-            tab.tick(SessionTimestamp::now());
+            tab.tick(now);
         }
         tab.take_asks()
     }
@@ -230,22 +230,28 @@ impl Application {
     /// aliases editor once what it saved is in, or saying which entry was
     /// refused.
     pub(super) fn take_forge_answer(&mut self, answer: ForgeAnswer) {
+        let saving_aliases = |tab: &IntegrationsSettings| matches!(tab.sheet(), Some(IntegrationsSheet::SshAliases(sheet)) if sheet.saving);
+        let now = self.state.session_now();
         let tab = self.state.model.integrations_mut();
-        tab.tick(SessionTimestamp::now());
+        let was_saving = saving_aliases(tab);
+        tab.tick(now);
         tab.take_answer(answer);
         if !self.state.settings_panel.list_editor_is_open()
             || !self.state.settings_panel.shows_integrations()
         {
             return;
         }
-        match self.state.model.integrations().sheet() {
-            Some(IntegrationsSheet::SshAliases(sheet)) => {
+        let tab = self.state.model.integrations();
+        match tab.sheet() {
+            // Only the answer to the aliases' own save says anything of it.
+            Some(IntegrationsSheet::SshAliases(sheet)) if was_saving && !saving_aliases(tab) => {
                 if let (Some(failure), Some(editor)) =
-                    (&sheet.failure, self.state.settings_panel.edit_list())
+                    (sheet.failure.clone(), self.state.settings_panel.edit_list())
                 {
-                    editor.report(failure.clone());
+                    editor.report(failure);
                 }
             }
+            Some(IntegrationsSheet::SshAliases(_)) => {}
             _ => self.state.settings_panel.cancel_list_edit(),
         }
     }
@@ -261,7 +267,8 @@ impl Application {
     }
 
     /// Saves the SSH aliases editor's entries, leaving it open on the entry
-    /// refused, or until what it saved is in.
+    /// refused, saying why none may be saved now, or until what it saved is
+    /// in.
     pub(super) fn save_ssh_aliases(&mut self) {
         let Some(entries) = self
             .state
@@ -271,14 +278,18 @@ impl Application {
         else {
             return;
         };
-        if let Err(refusal) = self
+        let saved = self
             .state
             .model
             .integrations_mut()
-            .save_ssh_aliases(&entries)
-            && let Some(editor) = self.state.settings_panel.edit_list()
-        {
-            editor.refuse(refusal.index, refusal.reason);
+            .save_ssh_aliases(&entries);
+        let Some(editor) = self.state.settings_panel.edit_list() else {
+            return;
+        };
+        match saved {
+            Ok(()) => editor.clear_error(),
+            Err(AliasesRefused::Entry(refusal)) => editor.refuse(refusal.index, refusal.reason),
+            Err(AliasesRefused::Unsaved(why)) => editor.report(why),
         }
     }
 

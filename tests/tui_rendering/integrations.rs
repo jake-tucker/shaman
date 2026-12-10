@@ -148,7 +148,29 @@ fn row_with<'a>(rows: &'a [String], needle: &str) -> &'a str {
 /// of the hosts answered with `hosts` and `gh`.
 fn integrations_showing(hosts: Vec<ForgeHostDiagnostics>, gh: GhDiagnostics) -> Application {
     let workspace = workspace_dir();
-    let mut application = connected_application(workspace.path());
+    let application = connected_application(workspace.path());
+    showing(application, hosts, gh)
+}
+
+/// [`integrations_showing`] on a Session clock reading `clock`, in
+/// milliseconds, which the test moves.
+fn integrations_showing_at(
+    clock: &std::sync::Arc<std::sync::atomic::AtomicU64>,
+    hosts: Vec<ForgeHostDiagnostics>,
+) -> Application {
+    let workspace = workspace_dir();
+    let clock = clock.clone();
+    let application = connected_application(workspace.path()).with_session_clock(move || {
+        shaman::protocol::SessionTimestamp(clock.load(std::sync::atomic::Ordering::SeqCst))
+    });
+    showing(application, hosts, gh("2.81.0", false))
+}
+
+fn showing(
+    mut application: Application,
+    hosts: Vec<ForgeHostDiagnostics>,
+    gh: GhDiagnostics,
+) -> Application {
     application
         .handle_event(ApplicationEvent::Command(CommandId::InvokeSemantic(
             SemanticCommandId::SettingsIntegrationsOpen,
@@ -722,5 +744,113 @@ fn github_com_unread_offers_nothing_it_is_configured_by() {
     assert!(
         !text.contains("Enabled") && !text.contains("SSH aliases"),
         "{text}"
+    );
+}
+
+/// A countdown whose next change came between the model being told the time
+/// and the wakeup being armed is due at once, rather than never: the
+/// countdown keeps running down.
+#[test]
+fn a_countdown_change_already_come_is_due_at_once() {
+    use std::sync::{
+        Arc,
+        atomic::{AtomicU64, Ordering},
+    };
+    let start = 50_000_000;
+    let clock = Arc::new(AtomicU64::new(start));
+    let mut limited = signed_in("github.com", "octocat", ForgeAuthSource::GhCli);
+    limited.problem = Some(ForgeErrorKind::RateLimited {
+        retry_at: Some(shaman::protocol::SessionTimestamp(start + 4 * 60_000)),
+        secondary: false,
+    });
+    let mut application = integrations_showing_at(&clock, vec![limited]);
+    assert!(joined(&application, WIDE).contains("resuming in 4m"));
+    assert_eq!(
+        application.integrations_wakeup(),
+        Some(std::time::Duration::from_secs(60))
+    );
+
+    // The minute passes before the model is told the time again.
+    clock.store(start + 60_500, Ordering::SeqCst);
+    assert_eq!(
+        application.integrations_wakeup(),
+        Some(std::time::Duration::ZERO),
+        "a moment come is due now"
+    );
+    application.take_forge_asks();
+    assert!(joined(&application, WIDE).contains("resuming in 3m"));
+    assert_eq!(
+        application.integrations_wakeup(),
+        Some(std::time::Duration::from_millis(59_500))
+    );
+}
+
+fn aliases_editor_on(application: &mut Application) {
+    press(application, KeyCode::Down);
+    press(application, KeyCode::Enter);
+    for _ in 0..4 {
+        press(application, KeyCode::Down);
+    }
+    press(application, KeyCode::Enter);
+    assert!(joined(application, WIDE).contains("Add an alias"));
+}
+
+/// Aliases that may not be saved now say why in the list editor itself, and
+/// what a save that failed said is not said again by a later answer.
+#[test]
+fn an_alias_save_refused_or_failed_is_said_in_the_editor_once() {
+    let mut application = integrations_showing(
+        vec![host("github.com"), custom("ghe.example.com", "me")],
+        gh("2.81.0", false),
+    );
+    aliases_editor_on(&mut application);
+    type_text(&mut application, "corp");
+    // The host is gone by the time the aliases are saved.
+    answer(
+        &mut application,
+        ForgeAnswer::Administration(Ok(Box::new(ForgeAdministration {
+            hosts: vec![host("github.com")],
+            gh: gh("2.81.0", false),
+        }))),
+    );
+    press(&mut application, KeyCode::Enter);
+    let text = joined(&application, WIDE);
+    assert!(
+        text.contains("ghe.example.com is no longer listed"),
+        "the editor says why:
+{text}"
+    );
+    assert!(application.take_forge_asks().is_empty());
+
+    // A save the Server fails is said once; an answer after it says
+    // nothing more of it once the reader has typed on.
+    let mut application = integrations_showing(
+        vec![host("github.com"), custom("ghe.example.com", "me")],
+        gh("2.81.0", false),
+    );
+    aliases_editor_on(&mut application);
+    type_text(&mut application, "corp");
+    press(&mut application, KeyCode::Enter);
+    let asked = application.take_forge_asks();
+    answer(
+        &mut application,
+        host_answer(
+            &asked[0],
+            Err(ForgeFailure::new(None, "the settings could not be written")),
+        ),
+    );
+    assert!(joined(&application, WIDE).contains("Couldn't save: the settings could not"));
+    type_text(&mut application, "x");
+    assert!(!joined(&application, WIDE).contains("Couldn't save"));
+    answer(
+        &mut application,
+        ForgeAnswer::Administration(Ok(Box::new(ForgeAdministration {
+            hosts: vec![host("github.com"), custom("ghe.example.com", "me")],
+            gh: gh("2.81.0", false),
+        }))),
+    );
+    assert!(
+        !joined(&application, WIDE).contains("Couldn't save"),
+        "an answer to something else says nothing of the failed save"
     );
 }

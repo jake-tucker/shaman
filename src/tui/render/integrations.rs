@@ -458,15 +458,10 @@ fn sheet_lines(
                 theme.text.subdued,
             ));
         }
+        // What was refused or failed is said in the list editor the aliases
+        // are edited in, which takes it back as the reader types on.
         IntegrationsSheet::SshAliases(aliases) => {
-            let said = aliases
-                .refusal
-                .as_ref()
-                .map(|refusal| refusal.reason.as_str())
-                .or(aliases.failure.as_deref());
-            if let Some(said) = said {
-                lines.extend(wrapped(said, width, theme.feedback.error));
-            } else if aliases.saving {
+            if aliases.saving {
                 lines.push(Line::styled(SAVING, theme.text.subdued));
             }
             lines.extend(wrapped(
