@@ -1,0 +1,311 @@
+//! What a reader is told when a Forge could not do what was asked, said one
+//! way for every Client (ADR-0084, ADR-0109): each [`ForgeErrorKind`] turned
+//! into a plain sentence, the act that fixes it where one is the reader's to
+//! take here, and whether it stands in for what was asked or sits as a strip
+//! above what is still worth reading.
+//!
+//! A Forge Host belongs to the Server reaching it, so the words depend on
+//! whose it is. One on this machine's own Server is fixed from its
+//! Integrations settings, which the guidance offers to open; one on a Remote
+//! is fixed on the Remote, which the guidance names, since a Client never
+//! edits a Remote's credentials.
+//!
+//! [`ErrorGuidance`] is the seam every error a Forge-backed surface shows
+//! passes through: an Issue Tracker's own error kinds implement it beside
+//! [`ForgeErrorKind`], deferring to it for whatever their Forge said, so no
+//! surface words an error for itself.
+
+use shaman_protocol::{ForgeErrorKind, SessionTimestamp};
+
+use crate::{commands::SemanticCommandId, status::StatusRole};
+
+/// What the act fixing a Forge Host on this machine is called.
+pub const OPEN_INTEGRATIONS_SETTINGS: &str = "Open Integrations settings";
+
+/// What tells the reader their own data is shown while a Forge pauses.
+pub const SHOWING_CACHED_DATA: &str = "Showing cached data";
+
+/// What marks an issue read from outside every local Workspace, which may be
+/// read and not changed.
+pub const READ_ONLY_OUTSIDE_WORKSPACES: &str = "Read-only · outside local workspaces";
+
+/// The Forge Host every GitHub user has, which needs no configuring.
+pub const GITHUB_DOT_COM: &str = "github.com";
+
+/// Whose Server reaches the Forge Host an error came from.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum ForgeOwner<'a> {
+    /// This machine's own Server, whose Integrations settings fix it.
+    ThisMachine,
+    /// A Remote, by the name this Client knows it by.
+    Remote(&'a str),
+}
+
+impl ForgeOwner<'_> {
+    /// Where the host is, as a sentence ends: "on this machine", "on studio".
+    fn on(self) -> String {
+        match self {
+            Self::ThisMachine => "on this machine".to_owned(),
+            Self::Remote(name) => format!("on {name}"),
+        }
+    }
+}
+
+/// What an error is worded against.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct GuidanceContext<'a> {
+    pub owner: ForgeOwner<'a>,
+    /// The Forge Host the error came from, where known.
+    pub host: Option<&'a str>,
+    /// When the guidance is read, which a countdown counts from.
+    pub now: SessionTimestamp,
+    /// Whether the surface still holds what it last read, which it keeps
+    /// showing beneath a strip rather than giving way to the error.
+    pub cached: bool,
+}
+
+impl<'a> GuidanceContext<'a> {
+    /// An error from a host on this machine's own Server.
+    pub fn local(host: Option<&'a str>, now: SessionTimestamp) -> Self {
+        Self {
+            owner: ForgeOwner::ThisMachine,
+            host,
+            now,
+            cached: false,
+        }
+    }
+
+    /// An error from a host on the Remote known as `remote`.
+    pub fn remote(remote: &'a str, host: Option<&'a str>, now: SessionTimestamp) -> Self {
+        Self {
+            owner: ForgeOwner::Remote(remote),
+            host,
+            now,
+            cached: false,
+        }
+    }
+
+    /// The same, with what was last read still shown.
+    pub fn with_cached(self, cached: bool) -> Self {
+        Self { cached, ..self }
+    }
+
+    /// How the Forge is named: plain "GitHub" for `github.com` or no host
+    /// known, and "GitHub at <host>" for any other.
+    fn forge(&self) -> String {
+        match self.host {
+            Some(host) if host != GITHUB_DOT_COM => format!("GitHub at {host}"),
+            _ => "GitHub".to_owned(),
+        }
+    }
+}
+
+/// An act a reader may take from where the guidance is shown.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum GuidanceAction {
+    /// Opens this machine's Settings on its Integrations.
+    OpenIntegrationsSettings,
+}
+
+impl GuidanceAction {
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::OpenIntegrationsSettings => OPEN_INTEGRATIONS_SETTINGS,
+        }
+    }
+
+    /// The command carrying the act out, so a link, a key and a palette row
+    /// invoke the same thing.
+    pub const fn command(self) -> SemanticCommandId {
+        match self {
+            Self::OpenIntegrationsSettings => SemanticCommandId::SettingsIntegrationsOpen,
+        }
+    }
+}
+
+/// How guidance is shown.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum GuidancePresentation {
+    /// In place of what was asked for, which there is nothing of to show.
+    Blocking,
+    /// As a strip above what is still shown, which stays readable.
+    Strip,
+}
+
+/// What a reader is told of an error.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct Guidance {
+    /// The sentence, plain and in sentence case.
+    pub message: String,
+    pub role: StatusRole,
+    pub presentation: GuidancePresentation,
+    /// The act fixing it here, where it is the reader's to take.
+    pub action: Option<GuidanceAction>,
+    /// Another way to fix it, read after the action: "or run gh auth login".
+    pub alternative: Option<String>,
+    /// When what was paused resumes, where it does, so a Client draws the
+    /// countdown again as it runs down.
+    pub resumes_at: Option<SessionTimestamp>,
+    /// What says the surface shows what it last read, where it does.
+    pub cached_cue: Option<&'static str>,
+}
+
+impl Guidance {
+    fn blocking(message: String, role: StatusRole) -> Self {
+        Self {
+            message,
+            role,
+            presentation: GuidancePresentation::Blocking,
+            action: None,
+            alternative: None,
+            resumes_at: None,
+            cached_cue: None,
+        }
+    }
+
+    /// The same, shown as a strip above what was last read where there is
+    /// any, saying so.
+    fn over_cache(mut self, cached: bool) -> Self {
+        if cached {
+            self.presentation = GuidancePresentation::Strip;
+            self.cached_cue = Some(SHOWING_CACHED_DATA);
+        }
+        self
+    }
+}
+
+/// An error a Forge-backed surface shows, worded for its reader. Every error
+/// kind such a surface may meet implements it, so each is worded once, here,
+/// for every Client.
+pub trait ErrorGuidance {
+    fn guidance(&self, context: &GuidanceContext<'_>) -> Guidance;
+}
+
+impl ErrorGuidance for ForgeErrorKind {
+    fn guidance(&self, context: &GuidanceContext<'_>) -> Guidance {
+        let forge = context.forge();
+        let on = context.owner.on();
+        match *self {
+            Self::NotConfigured | Self::Unauthenticated => {
+                let said = if *self == Self::NotConfigured {
+                    format!("{forge} isn't signed in {on}")
+                } else {
+                    format!(
+                        "{forge} refused the sign-in {on} — it may have expired or been revoked"
+                    )
+                };
+                match context.owner {
+                    ForgeOwner::ThisMachine => Guidance {
+                        action: Some(GuidanceAction::OpenIntegrationsSettings),
+                        alternative: Some(gh_auth_login(context.host)),
+                        ..Guidance::blocking(said, StatusRole::Warning)
+                    },
+                    ForgeOwner::Remote(remote) => Guidance::blocking(
+                        format!("{said} — sign in with gh or add a token in {remote}'s settings"),
+                        StatusRole::Warning,
+                    ),
+                }
+            }
+            Self::HostDisabled => {
+                let host = context.host.unwrap_or(GITHUB_DOT_COM);
+                match context.owner {
+                    ForgeOwner::ThisMachine => Guidance {
+                        action: Some(GuidanceAction::OpenIntegrationsSettings),
+                        ..Guidance::blocking(
+                            format!("{host} is turned off {on}"),
+                            StatusRole::Warning,
+                        )
+                    },
+                    ForgeOwner::Remote(remote) => Guidance::blocking(
+                        format!("{host} is turned off {on} — turn it on in {remote}'s settings"),
+                        StatusRole::Warning,
+                    ),
+                }
+            }
+            Self::RateLimited {
+                retry_at,
+                secondary,
+            } => {
+                let place = match context.owner {
+                    ForgeOwner::ThisMachine => String::new(),
+                    ForgeOwner::Remote(_) => format!(" {on}"),
+                };
+                let when = match retry_at {
+                    Some(at) if at.0 > context.now.0 => {
+                        format!("in {}", countdown(at.0 - context.now.0))
+                    }
+                    Some(_) => "now".to_owned(),
+                    None => "shortly".to_owned(),
+                };
+                let message = if secondary {
+                    format!("{forge} secondary rate limit{place} — try again {when}")
+                } else {
+                    format!("{forge} rate limit reached{place} — resuming {when}")
+                };
+                Guidance {
+                    presentation: GuidancePresentation::Strip,
+                    resumes_at: retry_at,
+                    cached_cue: context.cached.then_some(SHOWING_CACHED_DATA),
+                    ..Guidance::blocking(message, StatusRole::Warning)
+                }
+            }
+            Self::Forbidden => Guidance::blocking(
+                format!("{forge} won't let the account signed in {on} do that"),
+                StatusRole::Error,
+            ),
+            Self::NotFound => Guidance::blocking(
+                format!(
+                    "{forge} has nothing there, or doesn't show it to the account signed in {on}"
+                ),
+                StatusRole::Error,
+            ),
+            Self::UnsupportedHostFeature => Guidance::blocking(
+                format!("{forge} doesn't offer this — an older GitHub Enterprise Server may not"),
+                StatusRole::Error,
+            ),
+            Self::UpstreamUnavailable => Guidance::blocking(
+                format!("{forge} isn't answering — try again shortly"),
+                StatusRole::Error,
+            )
+            .over_cache(context.cached),
+            Self::Unknown => Guidance::blocking(
+                format!(
+                    "{forge} couldn't do that, for a reason this app doesn't recognise — update \
+                     Shaman on this machine"
+                ),
+                StatusRole::Error,
+            )
+            .over_cache(context.cached),
+        }
+    }
+}
+
+/// The command that signs `gh` in to `host`, as another way to fix a host
+/// on this machine.
+fn gh_auth_login(host: Option<&str>) -> String {
+    match host {
+        Some(host) if host != GITHUB_DOT_COM => format!("or run gh auth login --hostname {host}"),
+        _ => "or run gh auth login".to_owned(),
+    }
+}
+
+/// How long is left of a wait, at the coarsest precision that still says
+/// something, rounded up so it never reads as over before it is: `45s`,
+/// `4m`, `1h 5m`.
+pub fn countdown(remaining_ms: u64) -> String {
+    let seconds = remaining_ms.div_ceil(1_000).max(1);
+    if seconds < 60 {
+        return format!("{seconds}s");
+    }
+    let minutes = seconds.div_ceil(60);
+    if minutes < 60 {
+        return format!("{minutes}m");
+    }
+    match minutes % 60 {
+        0 => format!("{}h", minutes / 60),
+        rest => format!("{}h {rest}m", minutes / 60),
+    }
+}
+
+#[cfg(test)]
+mod tests;

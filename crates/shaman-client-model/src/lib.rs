@@ -71,9 +71,11 @@ pub mod figures;
 pub mod file_diffs;
 #[cfg(test)]
 mod fixtures;
+pub mod forge_guidance;
 pub mod header;
 pub mod icon_picker;
 pub mod identity_copy;
+pub mod integrations;
 pub mod keys;
 pub mod landing;
 pub mod listing;

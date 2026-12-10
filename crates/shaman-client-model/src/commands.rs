@@ -526,6 +526,10 @@ pub enum SemanticCommandId {
     AsideOpen,
     RemoteRetry,
     SettingsOpen,
+    /// Opens the settings on Integrations, where this machine's GitHub hosts
+    /// and sign-ins are managed: what an error's `Open Integrations settings`
+    /// invokes.
+    SettingsIntegrationsOpen,
     /// Opens `/update`, this machine's software update: the release an
     /// update moves to, its notes, and what may be done about it.
     UpdateOpen,
@@ -1030,6 +1034,7 @@ impl SemanticCommandId {
             Self::AsideOpen => "aside.open",
             Self::RemoteRetry => "remote.retry",
             Self::SettingsOpen => "settings.open",
+            Self::SettingsIntegrationsOpen => "settings.integrations.open",
             Self::UpdateOpen => "update.open",
             Self::WslOpen => "wsl.open",
             Self::UpdateCheck => "update.check",

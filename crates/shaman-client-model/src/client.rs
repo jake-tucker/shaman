@@ -201,6 +201,8 @@ pub struct ClientModel {
     /// Shared pure Windows WSL2 management and bootstrap flow state, whichever
     /// way the Outlook is turned.
     pub(crate) wsl: crate::wsl::WslFlow,
+    /// Settings → Integrations, and the standing of Remotes' Forge Hosts.
+    pub(crate) integrations: crate::integrations::IntegrationsSettings,
     /// Which top-level Sessions call a reader who is not looking, with the
     /// model's whole-Server Session listing(s).
     notifications: Notifications,
@@ -315,6 +317,7 @@ impl ClientModel {
             notices: ModelNotices::default(),
             update: crate::update::UpdateStanding::default(),
             wsl: crate::wsl::WslFlow::default(),
+            integrations: crate::integrations::IntegrationsSettings::default(),
             notifications: Notifications::new(current_workspace),
             announcements: OpenSessionAnnouncements::default(),
             local_onboarded: None,
@@ -1301,6 +1304,16 @@ impl ClientModel {
     /// Mutable access to the shared WSL2 flow state machine.
     pub fn wsl_mut(&mut self) -> &mut crate::wsl::WslFlow {
         &mut self.wsl
+    }
+
+    /// How this machine's Forge Hosts stand, as Settings → Integrations
+    /// manages them, and what Remotes said of theirs.
+    pub fn integrations(&self) -> &crate::integrations::IntegrationsSettings {
+        &self.integrations
+    }
+
+    pub fn integrations_mut(&mut self) -> &mut crate::integrations::IntegrationsSettings {
+        &mut self.integrations
     }
 
     /// Takes what one of this Client's asks of the updater came to, raising
