@@ -118,7 +118,7 @@ const TOTAL_BYTES: u64 = 32 * 1024 * 1024;
 
 /// The files whose contents are no one's to send anywhere, by what they are
 /// called: each is named in what is read of a change, and no more.
-const KEPT_TO_THEMSELVES: [&str; 16] = [
+const KEPT_TO_THEMSELVES: [&str; 15] = [
     ".env*",
     "*.env",
     "*.pem",
@@ -130,19 +130,46 @@ const KEPT_TO_THEMSELVES: [&str; 16] = [
     "*.keystore",
     "*.ppk",
     "*.tfvars",
-    "id_*",
     ".netrc",
     ".npmrc",
     ".pypirc",
     ".git-credentials",
 ];
 
-/// The pathspecs leaving [`KEPT_TO_THEMSELVES`] out, wherever they are and
-/// whatever their case.
+/// What SSH calls the private keys it makes, each of which may be followed by
+/// more, as in `id_rsa.bak` and `id_ed25519_old`: `id_ecdsa_sk` is one of
+/// `id_ecdsa`, and `id_map.rs` is none.
+const PRIVATE_KEYS: [&str; 5] = ["id_rsa", "id_dsa", "id_ecdsa", "id_ed25519", "id_xmss"];
+
+/// The files called as those kept to themselves are that are there to be
+/// read, beside the public half of each private key.
+const THERE_TO_BE_READ: [&str; 3] = [".env.example", ".env.sample", ".env.template"];
+
+/// The pathspecs leaving out the files kept to themselves, wherever they are
+/// and whatever their case.
 fn leaving_out_secrets() -> Vec<String> {
+    let keys = PRIVATE_KEYS
+        .iter()
+        .flat_map(|key| [(*key).to_owned(), format!("{key}[._-]*")]);
     KEPT_TO_THEMSELVES
         .iter()
+        .map(|name| (*name).to_owned())
+        .chain(keys)
         .map(|name| format!(":(exclude,icase,glob)**/{name}"))
+        .collect()
+}
+
+/// The pathspecs of what [`leaving_out_secrets`] leaves out and need not have:
+/// a pathspec that leaves out has no exceptions, so these are read after.
+fn let_through() -> Vec<String> {
+    let public_halves = PRIVATE_KEYS
+        .iter()
+        .flat_map(|key| [format!("{key}.pub"), format!("{key}[._-]*.pub")]);
+    THERE_TO_BE_READ
+        .iter()
+        .map(|name| (*name).to_owned())
+        .chain(public_halves)
+        .map(|name| format!(":(icase,glob)**/{name}"))
         .collect()
 }
 
@@ -436,15 +463,23 @@ impl GitSourceControl {
         environment: &[(&str, &OsStr)],
         budget: ChangeBudget,
     ) -> Result<String, GitActionError> {
-        let left_out = leaving_out_secrets();
-        let between = between
-            .iter()
-            .copied()
-            .chain(left_out.iter().map(String::as_str))
-            .collect::<Vec<_>>();
-        self.diff(root, &["--patch"], &between, environment, budget.patch)
-            .await
-            .map(Captured::text)
+        let among = |paths: Vec<String>, most: usize| async move {
+            let between = between
+                .iter()
+                .copied()
+                .chain(paths.iter().map(String::as_str))
+                .collect::<Vec<_>>();
+            self.diff(root, &["--patch"], &between, environment, most)
+                .await
+        };
+        let mut read = among(leaving_out_secrets(), budget.patch).await?;
+        if !read.cut {
+            let left = budget.patch.saturating_sub(read.bytes.len());
+            let more = among(let_through(), left).await?;
+            read.bytes.extend(more.bytes);
+            read.cut = more.cut;
+        }
+        Ok(read.text())
     }
 
     async fn diff(
