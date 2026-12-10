@@ -215,9 +215,17 @@ async fn the_picker_lists_every_remotes_workspaces_and_choosing_one_turns_the_ou
     let landing = choose(&phone, Some("desk"), "shaman").await;
     assert_eq!(landing.place, "desk · shaman");
     assert_eq!(landing.elsewhere.as_deref(), Some("Begin somewhere else"));
-    phone
-        .landing_until(|landing| landing.agent.as_deref() == Some("none · Scripted"))
+    // Where its Server names an Agent, the selector says it, in the Agent
+    // line's place.
+    let landing = phone
+        .landing_until(|landing| landing.models.is_some())
         .await;
+    assert_eq!(landing.agent, None);
+    let tile = &landing.models.expect("a selector").tiles[0];
+    assert_eq!(
+        (tile.name.as_str(), tile.detail.as_str(), tile.chosen),
+        ("Scripted", "none · default", true)
+    );
     let picker = phone
         .workspaces_until("", |picker| {
             row(picker, Some("desk"), "shaman").is_some_and(|row| row.chosen)
@@ -386,7 +394,7 @@ async fn a_session_begun_in_a_new_worktree_has_it_prepared_first() {
     desk.set_workspace_roots(&[&root]).await;
     choose(&phone, None, WORKING).await;
     phone
-        .landing_until(|landing| landing.worktree.is_some() && landing.agent.is_some())
+        .landing_until(|landing| landing.worktree.is_some() && landing.models.is_some())
         .await;
 
     // The Server is not reached until the way opens, so the preparation is
@@ -505,7 +513,7 @@ async fn refused_preparation(desk: &ServingServer, phone: &Phone) -> (tempfile::
     desk.set_workspace_roots(&[&root]).await;
     choose(phone, None, WORKING).await;
     phone
-        .landing_until(|landing| landing.worktree.is_some() && landing.agent.is_some())
+        .landing_until(|landing| landing.worktree.is_some() && landing.models.is_some())
         .await;
     desk.refuse_skills(true);
     (holder, main)
@@ -574,4 +582,150 @@ async fn a_prompt_written_instead_of_a_refused_preparation_resumes_it_too() {
 
     desk.shutdown().await;
     phone.shutdown();
+}
+
+/// Each tile of the Landing's selector as its name, its detail and whether
+/// it is chosen.
+fn tiles(landing: &Landing) -> Vec<(String, String, bool)> {
+    landing
+        .models
+        .iter()
+        .flat_map(|selector| &selector.tiles)
+        .map(|tile| (tile.name.clone(), tile.detail.clone(), tile.chosen))
+        .collect()
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_session_begun_runs_on_the_agent_chosen_which_is_kept_among_the_tiles_from_then_on() {
+    let desk = ServingServer::start_offering_a_model("thin-choose-model").await;
+    let gate = support::Gate::open(desk.serving_address()).await;
+    let phone = Phone::new();
+    let invite = desk.invite(vec![Way::Direct(gate.address())]).await;
+    assert!(matches!(
+        phone
+            .window
+            .confirm_pairing(invite, "desk".to_owned(), "Pocket".to_owned())
+            .await,
+        PairingOutcome::Paired { .. }
+    ));
+    let (_holder, root) = roots();
+    repository(&root, WORKING, "main");
+    desk.set_workspace_roots(&[&root]).await;
+    choose(&phone, None, WORKING).await;
+    let landing = phone
+        .landing_until(|landing| landing.models.is_some())
+        .await;
+    let own = ("Scripted".to_owned(), "none · default".to_owned());
+    assert_eq!(tiles(&landing), [(own.0.clone(), own.1.clone(), true)]);
+    let sheet = landing.models.expect("a selector").sheet;
+    assert_eq!(
+        sheet.providers[0]
+            .models
+            .iter()
+            .map(|row| (row.name.as_str(), row.about.as_deref(), row.chosen))
+            .collect::<Vec<_>>(),
+        [
+            ("Scripted", None, true),
+            ("Thorough", Some("Slower, for hard work"), false)
+        ]
+    );
+
+    // Chosen in the sheet, a Model stands among the tiles at once, and its
+    // options at the sheet's foot.
+    let thorough = sheet.providers[0].models[1].id.clone();
+    phone.window.choose_model(thorough).expect("chosen");
+    phone
+        .window
+        .choose_model_option("effort".to_owned(), "high".to_owned())
+        .expect("set");
+    let chosen = ("Thorough".to_owned(), "none · high".to_owned());
+    let landing = phone
+        .landing_until(|landing| tiles(landing).len() == 2 && tiles(landing)[1].1 == chosen.1)
+        .await;
+    assert_eq!(
+        tiles(&landing),
+        [
+            (own.0.clone(), own.1.clone(), false),
+            (chosen.0.clone(), chosen.1.clone(), true)
+        ]
+    );
+
+    // Another new-session screen starts on the Server's own, the choice not
+    // kept: no Session was begun with it.
+    let (sender, mut heard) = tokio::sync::watch::channel(None);
+    let another = phone
+        .window
+        .watch_landing("another".to_owned(), Arc::new(Told(sender)));
+    let landing = heard
+        .wait_for(|landing: &Option<Landing>| {
+            landing
+                .as_ref()
+                .is_some_and(|landing| landing.models.is_some())
+        })
+        .await
+        .expect("heard")
+        .clone()
+        .expect("a Landing");
+    assert_eq!(tiles(&landing), [(own.0.clone(), own.1.clone(), true)]);
+    drop(another);
+
+    // Begun with it, the Session runs on it, in a Worktree prepared for it.
+    let landing = phone
+        .landing_until(|landing| landing.models.is_some())
+        .await;
+    let thorough = landing.models.expect("a selector").sheet.providers[0].models[1]
+        .id
+        .clone();
+    phone.window.choose_model(thorough).expect("chosen");
+    phone
+        .window
+        .choose_model_option("effort".to_owned(), "high".to_owned())
+        .expect("set");
+    let reading = phone.begin_in_new_worktree("Tidy the build");
+    reading
+        .frame_until(|frame| frame.bar.as_ref().is_some_and(|bar| bar.since.is_some()))
+        .await;
+    let held = desk.read(session_id(&reading.session.reference())).await;
+    let selection = held.session.agent_selection.expect("an Agent");
+    assert_eq!(selection.model.as_str(), "thorough");
+    assert_eq!(
+        serde_json::to_value(&selection.options).expect("options"),
+        serde_json::json!([{"id": "effort", "value": {"type": "select", "choice": "high"}}])
+    );
+
+    // What was begun with is kept by the phone, and stands among the tiles
+    // after a relaunch: beside the Server's own, or as the Server's own
+    // where the Server has come to give a new Session what its last ran on.
+    drop(reading);
+    let phone = phone.relaunched();
+    let landing = phone
+        .landing_until(|landing| tiles(landing).iter().any(|tile| tile.0 == chosen.0))
+        .await;
+    if tiles(&landing)[0].0 == own.0 {
+        assert_eq!(
+            tiles(&landing),
+            [
+                (own.0.clone(), own.1.clone(), true),
+                (chosen.0.clone(), chosen.1.clone(), false),
+            ]
+        );
+    } else {
+        assert_eq!(
+            tiles(&landing),
+            [(chosen.0.clone(), "none · high · default".to_owned(), true)],
+            "once, as the Server's own"
+        );
+    }
+
+    desk.shutdown().await;
+    phone.shutdown();
+}
+
+/// Sends on each Landing it is told.
+struct Told(tokio::sync::watch::Sender<Option<Landing>>);
+
+impl shaman_thin_client::LandingListener for Told {
+    fn changed(&self, landing: Landing) {
+        self.0.send_replace(Some(landing));
+    }
 }

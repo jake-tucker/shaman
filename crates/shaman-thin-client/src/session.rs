@@ -1106,8 +1106,9 @@ impl Acting {
     }
 
     /// Prepares the new Worktree the Session being begun is to begin in,
-    /// where it has one yet to be prepared, for the Provider of the Agent its
-    /// Server says a Session would get: until the Server answers or the
+    /// where it has one yet to be prepared, for the Provider of the Agent
+    /// chosen for it, or of the one its Server says a Session would get:
+    /// until the Server answers or the
     /// act's bound passes, a preparation that resumes however often it is
     /// asked. Once it stands ready the Session is begun there, its bar
     /// reading "Starting"; otherwise the beginning stands refused, why in
@@ -1126,19 +1127,32 @@ impl Acting {
         {
             return Ok(());
         }
-        let health = acts::deliver_again(self.asking, try_now, || {
-            let commands = commands.clone();
-            async move { commands.health().await }
-        })
-        .await
-        .map_err(|unanswered| match unanswered {
-            Unanswered::NotDone(refused) => Progress::Refused(refused.to_string()),
-            Unanswered::MaybeDone => {
-                Progress::Refused(beginning::PREPARATION_UNANSWERED.to_owned())
+        let chosen = self
+            .local
+            .borrow()
+            .provisional
+            .as_ref()
+            .and_then(Provisional::chosen_provider);
+        let provider = match chosen {
+            Some(provider) => provider,
+            // Left to its Server, it runs on the Agent the Server would give
+            // it, which is asked.
+            None => {
+                let health = acts::deliver_again(self.asking, try_now, || {
+                    let commands = commands.clone();
+                    async move { commands.health().await }
+                })
+                .await
+                .map_err(|unanswered| match unanswered {
+                    Unanswered::NotDone(refused) => Progress::Refused(refused.to_string()),
+                    Unanswered::MaybeDone => {
+                        Progress::Refused(beginning::PREPARATION_UNANSWERED.to_owned())
+                    }
+                })?;
+                beginning::worktree_provider(&health)
+                    .ok_or_else(|| Progress::Refused(beginning::NO_AGENT_FOR_WORKTREE.to_owned()))?
             }
-        })?;
-        let provider = beginning::worktree_provider(&health)
-            .ok_or_else(|| Progress::Refused(beginning::NO_AGENT_FOR_WORKTREE.to_owned()))?;
+        };
         let Some(request) = self
             .local
             .borrow()

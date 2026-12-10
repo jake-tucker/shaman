@@ -1,0 +1,571 @@
+//! Choosing the Agent a Session begun from the Landing gets: the model
+//! selector that stands on the Landing where its Server names an Agent and
+//! its Model Catalog is in hand.
+//!
+//! A few whole combinations stand on the Landing as tiles, each a Model with
+//! a value for each of its Model Options: the Server's own first, then the
+//! ones this phone most recently began a Session with there, three at most.
+//! One tap takes a tile whole. "Other model" opens a sheet listing every
+//! Provider's Models, searched by name, with the Model Options of the Model
+//! chosen at its foot; what is chosen there stands among the tiles at once,
+//! and is kept as a recent only once a Session is begun with it.
+//!
+//! What is chosen is a window's, for as long as its new-session screen is
+//! up and its Outlook stands at the same Remote: the screen starts on the
+//! Server's own each time it opens. Nothing is chosen where the Server names
+//! no Agent, has yet to say, or is too old to say, or before its catalog is
+//! in hand: the Landing shows what it says, or nothing, as it did.
+
+use shaman_client_model::model_picker::{compact_count, in_picker_order, price_glyph};
+use shaman_protocol::{
+    AgentSelection, ModelAvailability, ModelDescriptor, ModelOptionDescriptor, ModelOptionKind,
+    ModelOptionSelection, ModelOptionValue, ModelPriceCategory, NewSessionAgent,
+    ProviderCatalogStatus, ProviderModelCatalog,
+};
+
+use crate::{ActError, beginning::selection_parts, providers::Providers};
+
+/// How many tiles stand on the Landing at most.
+const TILES: usize = 3;
+
+/// How many combinations are kept for each Remote: more than stand, so that
+/// one its catalog no longer offers leaves another in its place.
+const KEPT: usize = 8;
+
+/// What the offer beneath the tiles reads.
+const OTHER: &str = "Other model";
+
+/// What marks the tile of the Server's own combination.
+const DEFAULT: &str = "default";
+
+/// What the sheet's search field says while empty.
+const SEARCH: &str = "Models";
+
+/// What the sheet says where no Model matches what it is searched for.
+const NOTHING_MATCHES: &str = "No models match";
+
+/// Why a Model reads unavailable where its catalog says no more than that.
+const UNAVAILABLE: &str = "Unavailable";
+
+/// The model selector of the Landing, whole on every change.
+#[derive(Clone, Debug, PartialEq, Eq, uniffi::Record)]
+pub struct ModelSelector {
+    /// The combinations one tap chooses, the Server's own first: three at
+    /// most, one of them chosen.
+    pub tiles: Vec<ModelTile>,
+    /// What the offer to choose any other Model reads: "Other model".
+    pub other: String,
+    /// What that offer's sheet lists.
+    pub sheet: ModelSheet,
+}
+
+/// A whole combination, a Model and a value for each of its Model Options,
+/// as a tile of the Landing.
+#[derive(Clone, Debug, PartialEq, Eq, uniffi::Record)]
+pub struct ModelTile {
+    /// Which combination it is, as Swift hands it back to choose it.
+    pub id: String,
+    /// The glyph of its Provider, where it has one.
+    pub glyph: Option<String>,
+    /// Its Model's name.
+    pub name: String,
+    /// Its Provider's name and what is chosen of its Model Options, as the
+    /// Agent line words them, ending "default" where it is the Server's own.
+    pub detail: String,
+    pub chosen: bool,
+}
+
+/// What the sheet behind "Other model" lists: every Provider's Models, as
+/// searched, and the Model Options of the Model chosen.
+#[derive(Clone, Debug, PartialEq, Eq, uniffi::Record)]
+pub struct ModelSheet {
+    /// What its search field says while empty.
+    pub search: String,
+    /// Each Provider with a Model to list, in its catalog's order.
+    pub providers: Vec<ModelSection>,
+    /// Said where it is searched for something no Model matches.
+    pub nothing: Option<String>,
+    /// The Model Options of the Model chosen, as its foot stands them.
+    pub options: Vec<ModelOptionRow>,
+}
+
+/// A Provider's Models, as a section of the sheet.
+#[derive(Clone, Debug, PartialEq, Eq, uniffi::Record)]
+pub struct ModelSection {
+    /// Which Provider it is.
+    pub id: String,
+    /// Its glyph, where it has one.
+    pub glyph: Option<String>,
+    pub name: String,
+    pub models: Vec<ModelRow>,
+}
+
+/// A Model, as a row of the sheet.
+#[derive(Clone, Debug, PartialEq, Eq, uniffi::Record)]
+pub struct ModelRow {
+    /// Which Model it is, as Swift hands it back to choose it.
+    pub id: String,
+    pub name: String,
+    /// What its Provider says of it, where it says anything.
+    pub about: Option<String>,
+    /// Its price category and context window, as far as its catalog says
+    /// either: "$$$ · 1M".
+    pub facts: Option<String>,
+    pub chosen: bool,
+    /// Why it cannot be chosen, where it cannot.
+    pub unavailable: Option<String>,
+}
+
+/// A Model Option of the Model chosen, as a row at the sheet's foot.
+#[derive(Clone, Debug, PartialEq, Eq, uniffi::Record)]
+pub struct ModelOptionRow {
+    /// Which option it is, as Swift hands it back to set it.
+    pub id: String,
+    pub label: String,
+    pub control: ModelOptionControl,
+}
+
+/// How a Model Option is set.
+#[derive(Clone, Debug, PartialEq, Eq, uniffi::Enum)]
+pub enum ModelOptionControl {
+    /// One of several, from a menu.
+    Select {
+        choices: Vec<ModelOptionChoiceRow>,
+        /// The choice made, by its `id`.
+        chosen: String,
+    },
+    /// On or off, by a switch.
+    Toggle { on: bool },
+}
+
+/// One choice of a Model Option chosen from a menu.
+#[derive(Clone, Debug, PartialEq, Eq, uniffi::Record)]
+pub struct ModelOptionChoiceRow {
+    /// Which choice it is, as Swift hands it back to make it.
+    pub id: String,
+    pub label: String,
+    /// Whether it can be made now.
+    pub available: bool,
+}
+
+/// What a window holds of the choosing, as its Landing is drawn.
+#[derive(Clone, Copy, Debug, Default)]
+pub(crate) struct Choosing<'a> {
+    /// The combination chosen, where one was: none stands for the Server's
+    /// own.
+    pub chosen: Option<&'a AgentSelection>,
+    /// The combinations Sessions were most recently begun with on the
+    /// Remote, the latest first.
+    pub recents: &'a [AgentSelection],
+    /// What the sheet is searched for.
+    pub query: &'a str,
+}
+
+/// What a Remote offers a Session begun on it to run on: the Agent it would
+/// give one that names none, and its Model Catalog.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct Offer {
+    default: AgentSelection,
+    providers: Providers,
+}
+
+impl Offer {
+    /// What a Remote that says a new Session would get `agent`, and whose
+    /// catalog reads `providers`, offers; none where it names no Agent or
+    /// has yet to say, or where its catalog is not in hand or does not list
+    /// that Agent's Model.
+    pub fn of(agent: Option<&NewSessionAgent>, providers: &Providers) -> Option<Self> {
+        let NewSessionAgent::Agent(default) = agent? else {
+            return None;
+        };
+        providers
+            .catalog()?
+            .model(&default.provider, &default.model)?;
+        Some(Self {
+            default: default.clone(),
+            providers: providers.clone(),
+        })
+    }
+
+    fn sections(&self) -> &[ProviderModelCatalog] {
+        self.providers
+            .catalog()
+            .map_or(&[], |catalog| catalog.providers.as_slice())
+    }
+
+    fn model(&self, selection: &AgentSelection) -> Option<&ModelDescriptor> {
+        self.providers
+            .catalog()?
+            .model(&selection.provider, &selection.model)
+    }
+
+    /// The Model of `selection`, where the catalog still offers the whole
+    /// combination to be chosen.
+    fn offered(&self, selection: &AgentSelection) -> Option<&ModelDescriptor> {
+        let hosted = self
+            .sections()
+            .iter()
+            .find(|hosted| hosted.provider == selection.provider)?;
+        let model = self.model(selection)?;
+        (unavailable(hosted, model).is_none()
+            && selection.options.iter().all(|chosen| {
+                model
+                    .options
+                    .iter()
+                    .find(|option| option.id == chosen.id)
+                    .is_some_and(|option| takes(option, &chosen.value))
+            }))
+        .then_some(model)
+    }
+
+    /// Which combination `selection` is, however it spells it: its Model
+    /// and the value each of that Model's options stands at, its own where
+    /// `selection` names none.
+    fn key(&self, selection: &AgentSelection) -> String {
+        let mut key = model_id(&selection.provider, &selection.model);
+        for option in self
+            .model(selection)
+            .into_iter()
+            .flat_map(|model| &model.options)
+        {
+            let value = match value(option, selection) {
+                Some(ModelOptionValue::Select { choice }) => choice.as_str().to_owned(),
+                Some(ModelOptionValue::Toggle { enabled }) => enabled.to_string(),
+                _ => continue,
+            };
+            key.push_str(&format!(";{}={value}", option.id.as_str()));
+        }
+        key
+    }
+
+    /// `chosen`, where the catalog still offers it: what a Session begun now
+    /// names as its Agent, none leaving it to its Server.
+    pub fn named<'a>(&self, chosen: Option<&'a AgentSelection>) -> Option<&'a AgentSelection> {
+        chosen.filter(|chosen| self.offered(chosen).is_some())
+    }
+
+    /// The combination a Session begun now begins with: `chosen`, where
+    /// the catalog still offers it, and the Server's own otherwise.
+    pub fn standing<'a>(&'a self, chosen: Option<&'a AgentSelection>) -> &'a AgentSelection {
+        self.named(chosen).unwrap_or(&self.default)
+    }
+
+    /// The combinations the tiles stand, the Server's own first, then the
+    /// ones kept that the catalog still offers; what is chosen stands second
+    /// where it would not stand otherwise.
+    fn combinations<'a>(&'a self, choosing: Choosing<'a>) -> Vec<&'a AgentSelection> {
+        let mut keys = Vec::new();
+        let mut tiles = Vec::new();
+        let kept = choosing
+            .recents
+            .iter()
+            .filter(|recent| self.offered(recent).is_some());
+        for selection in std::iter::once(&self.default).chain(kept) {
+            let key = self.key(selection);
+            if !keys.contains(&key) {
+                keys.push(key);
+                tiles.push(selection);
+            }
+        }
+        tiles.truncate(TILES);
+        keys.truncate(TILES);
+        let standing = self.standing(choosing.chosen);
+        if !keys.contains(&self.key(standing)) {
+            tiles.insert(1, standing);
+            tiles.truncate(TILES);
+        }
+        tiles
+    }
+
+    /// The selector as `choosing` stands.
+    pub fn selector(&self, choosing: Choosing<'_>) -> ModelSelector {
+        let standing = self.standing(choosing.chosen);
+        let chosen = self.key(standing);
+        let tiles = self
+            .combinations(choosing)
+            .into_iter()
+            .enumerate()
+            .map(|(index, selection)| {
+                let parts = selection_parts(selection, &self.providers);
+                let id = self.key(selection);
+                ModelTile {
+                    chosen: id == chosen,
+                    id,
+                    glyph: parts.provider.glyph,
+                    name: parts.model,
+                    detail: std::iter::once(parts.provider.name)
+                        .chain(parts.choices)
+                        .chain((index == 0).then(|| DEFAULT.to_owned()))
+                        .collect::<Vec<_>>()
+                        .join(" · "),
+                }
+            })
+            .collect();
+        let query = choosing.query.trim().to_lowercase();
+        let providers = self
+            .sections()
+            .iter()
+            .filter_map(|hosted| {
+                let named = self.providers.named(&hosted.provider);
+                let provider_matches = named.name.to_lowercase().contains(&query);
+                let models = hosted
+                    .models
+                    .iter()
+                    .filter(|model| {
+                        provider_matches || model.display_name.to_lowercase().contains(&query)
+                    })
+                    .map(|model| ModelRow {
+                        id: model_id(&model.provider, &model.id),
+                        name: model.display_name.clone(),
+                        about: Some(model.description.trim().to_owned())
+                            .filter(|about| !about.is_empty()),
+                        facts: facts(model),
+                        chosen: model.provider == standing.provider && model.id == standing.model,
+                        unavailable: unavailable(hosted, model),
+                    })
+                    .collect::<Vec<_>>();
+                (!models.is_empty()).then_some(ModelSection {
+                    id: hosted.provider.as_str().to_owned(),
+                    glyph: named.glyph,
+                    name: named.name,
+                    models,
+                })
+            })
+            .collect::<Vec<_>>();
+        ModelSelector {
+            tiles,
+            other: OTHER.to_owned(),
+            sheet: ModelSheet {
+                search: SEARCH.to_owned(),
+                nothing: providers.is_empty().then(|| NOTHING_MATCHES.to_owned()),
+                providers,
+                options: self.option_rows(standing),
+            },
+        }
+    }
+
+    /// The options of the Model of `standing` as the sheet's foot stands
+    /// them, in the order every option picker lists them, leaving out any of
+    /// a kind this build does not know.
+    fn option_rows(&self, standing: &AgentSelection) -> Vec<ModelOptionRow> {
+        let Some(model) = self.model(standing) else {
+            return Vec::new();
+        };
+        in_picker_order(&model.options)
+            .into_iter()
+            .filter_map(|option| {
+                let control = match (&option.kind, value(option, standing)?) {
+                    (
+                        ModelOptionKind::Select { choices, .. },
+                        ModelOptionValue::Select { choice },
+                    ) => ModelOptionControl::Select {
+                        choices: choices
+                            .iter()
+                            .map(|offered| ModelOptionChoiceRow {
+                                id: offered.id.as_str().to_owned(),
+                                label: offered.label.clone(),
+                                available: offered.availability == ModelAvailability::Available,
+                            })
+                            .collect(),
+                        chosen: choice.as_str().to_owned(),
+                    },
+                    (ModelOptionKind::Toggle { .. }, ModelOptionValue::Toggle { enabled }) => {
+                        ModelOptionControl::Toggle { on: enabled }
+                    }
+                    _ => return None,
+                };
+                Some(ModelOptionRow {
+                    id: option.id.as_str().to_owned(),
+                    label: option.label.clone(),
+                    control,
+                })
+            })
+            .collect()
+    }
+
+    /// What choosing the tile `id` names chooses, as the tiles stand for
+    /// `choosing`: none for the Server's own, which a Session that names no
+    /// Agent gets.
+    pub fn tile(
+        &self,
+        id: &str,
+        choosing: Choosing<'_>,
+    ) -> Result<Option<AgentSelection>, ActError> {
+        let chosen = self
+            .combinations(choosing)
+            .into_iter()
+            .find(|selection| self.key(selection) == id)
+            .ok_or_else(no_longer_offered)?;
+        Ok((self.key(chosen) != self.key(&self.default)).then(|| chosen.clone()))
+    }
+
+    /// What choosing the Model the sheet's row `id` names chooses, where
+    /// `chosen` was chosen before: that Model with each of its options at
+    /// its own value, or what was chosen, where it is that Model already.
+    pub fn choosing_model(
+        &self,
+        id: &str,
+        chosen: Option<&AgentSelection>,
+    ) -> Result<AgentSelection, ActError> {
+        let (hosted, model) = self
+            .sections()
+            .iter()
+            .flat_map(|hosted| hosted.models.iter().map(move |model| (hosted, model)))
+            .find(|(_, model)| model_id(&model.provider, &model.id) == id)
+            .ok_or_else(no_longer_offered)?;
+        if let Some(why) = unavailable(hosted, model) {
+            return Err(ActError::Invalid { message: why });
+        }
+        let standing = self.standing(chosen);
+        if standing.provider == model.provider && standing.model == model.id {
+            return Ok(standing.clone());
+        }
+        let mut selection = model.default_agent_selection();
+        // An option of a kind this build does not know is left to its
+        // Server.
+        selection
+            .options
+            .retain(|option| option.value != ModelOptionValue::Unknown);
+        Ok(selection)
+    }
+
+    /// What was `chosen` with its Model's option `option` set to `value`.
+    pub fn setting(
+        &self,
+        chosen: Option<&AgentSelection>,
+        option: &str,
+        value: OptionSet<'_>,
+    ) -> Result<AgentSelection, ActError> {
+        let standing = self.standing(chosen);
+        let descriptor = self
+            .model(standing)
+            .and_then(|model| {
+                model
+                    .options
+                    .iter()
+                    .find(|offered| offered.id.as_str() == option)
+            })
+            .ok_or_else(no_longer_offered)?;
+        let value = match (&descriptor.kind, value) {
+            (ModelOptionKind::Select { choices, .. }, OptionSet::Choice(choice)) => choices
+                .iter()
+                .find(|offered| offered.id.as_str() == choice)
+                .filter(|offered| offered.availability == ModelAvailability::Available)
+                .map(|offered| ModelOptionValue::Select {
+                    choice: offered.id.clone(),
+                }),
+            (ModelOptionKind::Toggle { .. }, OptionSet::Toggle(enabled)) => {
+                Some(ModelOptionValue::Toggle { enabled })
+            }
+            _ => None,
+        }
+        .ok_or_else(no_longer_offered)?;
+        let mut selection = standing.clone();
+        match selection
+            .options
+            .iter_mut()
+            .find(|held| held.id == descriptor.id)
+        {
+            Some(held) => held.value = value,
+            None => selection.options.push(ModelOptionSelection {
+                id: descriptor.id.clone(),
+                value,
+            }),
+        }
+        Ok(selection)
+    }
+}
+
+/// What a Model Option is set to.
+#[derive(Clone, Copy, Debug)]
+pub(crate) enum OptionSet<'a> {
+    /// The choice of this identity.
+    Choice(&'a str),
+    Toggle(bool),
+}
+
+/// `recents` with `used`, the combination a Session was just begun with,
+/// first among them, and no more of them than are kept.
+pub(crate) fn used(recents: &mut Vec<AgentSelection>, used: AgentSelection) {
+    recents.retain(|recent| *recent != used);
+    recents.insert(0, used);
+    recents.truncate(KEPT);
+}
+
+fn no_longer_offered() -> ActError {
+    ActError::Gone {
+        message: "That is no longer offered".to_owned(),
+    }
+}
+
+/// Which Model a row is, by its Provider and its own identity.
+fn model_id(provider: &shaman_protocol::ProviderId, model: &shaman_protocol::ModelId) -> String {
+    format!("{}/{}", provider.as_str(), model.as_str())
+}
+
+/// The value `option` stands at in `selection`: the one it names, where it
+/// is of the option's kind, and the option's own otherwise.
+fn value(option: &ModelOptionDescriptor, selection: &AgentSelection) -> Option<ModelOptionValue> {
+    selection
+        .options
+        .iter()
+        .find(|chosen| chosen.id == option.id)
+        .map(|chosen| chosen.value.clone())
+        .filter(|value| {
+            matches!(
+                (&option.kind, value),
+                (
+                    ModelOptionKind::Select { .. },
+                    ModelOptionValue::Select { .. }
+                ) | (
+                    ModelOptionKind::Toggle { .. },
+                    ModelOptionValue::Toggle { .. }
+                )
+            )
+        })
+        .or_else(|| Some(option.default_selection().value))
+        .filter(|value| *value != ModelOptionValue::Unknown)
+}
+
+/// Whether `option` can be set to `value` now.
+fn takes(option: &ModelOptionDescriptor, value: &ModelOptionValue) -> bool {
+    match (&option.kind, value) {
+        (ModelOptionKind::Toggle { .. }, ModelOptionValue::Toggle { .. }) => true,
+        (ModelOptionKind::Select { choices, .. }, ModelOptionValue::Select { choice }) => {
+            choices.iter().any(|offered| {
+                offered.id == *choice && offered.availability == ModelAvailability::Available
+            })
+        }
+        _ => false,
+    }
+}
+
+/// Why `model` cannot be chosen, where it cannot: what its Provider's
+/// catalog says keeps the whole Provider from use, or that it is
+/// unavailable, which is all a catalog says of one Model.
+fn unavailable(hosted: &ProviderModelCatalog, model: &ModelDescriptor) -> Option<String> {
+    if let ProviderCatalogStatus::Unavailable { message, .. } = &hosted.status {
+        return Some(message.clone());
+    }
+    (model.availability != ModelAvailability::Available).then(|| UNAVAILABLE.to_owned())
+}
+
+/// What the catalog says of the price category and the context window of
+/// `model`, as far as it says either.
+fn facts(model: &ModelDescriptor) -> Option<String> {
+    let price = model
+        .details
+        .price_category
+        .filter(|category| *category != ModelPriceCategory::Unknown)
+        .map(|category| price_glyph(category).to_owned());
+    let context = model.details.context_window_tokens.map(compact_count);
+    let facts = price
+        .into_iter()
+        .chain(context)
+        .collect::<Vec<_>>()
+        .join(" · ");
+    (!facts.is_empty()).then_some(facts)
+}
+
+#[cfg(test)]
+mod tests;

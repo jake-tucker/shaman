@@ -1,0 +1,476 @@
+use serde_json::json;
+use shaman_protocol::ModelCatalog;
+
+use super::*;
+use crate::providers::UNCATALOGUED;
+
+fn effort(default: &str) -> serde_json::Value {
+    json!({
+        "id": "effort",
+        "label": "Effort",
+        "description": null,
+        "role": "reasoning_effort",
+        "kind": {
+            "type": "select",
+            "default": default,
+            "choices": [
+                {"id": "medium", "label": "medium", "description": null,
+                 "availability": "available"},
+                {"id": "high", "label": "high", "description": null,
+                 "availability": "available"},
+                {"id": "max", "label": "max", "description": null,
+                 "availability": "unavailable"}
+            ]
+        }
+    })
+}
+
+fn model(provider: &str, id: &str, name: &str, options: serde_json::Value) -> serde_json::Value {
+    json!({
+        "provider": provider,
+        "id": id,
+        "display_name": name,
+        "description": "",
+        "is_default": false,
+        "availability": "available",
+        "details": serde_json::to_value(shaman_protocol::ModelDetails::default()).unwrap(),
+        "options": options
+    })
+}
+
+/// A catalog of three Providers: Claude, with Fable 5.2, whose effort is
+/// chosen and which may be made fast, and Haiku 5.5, which has no options;
+/// Codex, with one Model that can be chosen and one that cannot; and Copilot,
+/// which is not signed in.
+fn catalog() -> ModelCatalog {
+    let mut fable = model(
+        "claude",
+        "fable",
+        "Fable 5.2",
+        json!([
+            {"id": "fast", "label": "Fast", "description": null, "role": "speed",
+             "kind": {"type": "toggle", "default": false}},
+            effort("high"),
+            {"id": "later", "label": "Later", "description": null, "role": "other",
+             "kind": {"type": "dial", "default": 3}}
+        ]),
+    );
+    fable["description"] = json!("Most capable, for long and hard work");
+    fable["details"]["price_category"] = json!("high");
+    fable["details"]["context_window_tokens"] = json!(1_000_000);
+    let mut haiku = model("claude", "haiku", "Haiku 5.5", json!([]));
+    haiku["details"]["context_window_tokens"] = json!(200_000);
+    let mut retired = model("codex", "retired", "GPT-4", json!([]));
+    retired["availability"] = json!("unavailable");
+    serde_json::from_value(json!({
+        "providers": [
+            {"provider": "claude", "display_name": "Claude", "status": {"state": "fresh"},
+             "models": [fable, haiku]},
+            {"provider": "codex", "display_name": "Codex", "status": {"state": "fresh"},
+             "models": [model("codex", "gpt", "GPT-5.2 Codex", json!([effort("medium")])), retired]},
+            {"provider": "copilot", "display_name": "Copilot",
+             "status": {"state": "unavailable", "reason": "not_signed_in",
+                        "message": "Copilot is not signed in", "fix": "run `copilot login`"},
+             "models": [model("copilot", "sonnet", "Sonnet 5.5", json!([]))]}
+        ]
+    }))
+    .expect("a Model Catalog")
+}
+
+fn selection(provider: &str, model: &str, options: serde_json::Value) -> AgentSelection {
+    serde_json::from_value(json!({"provider": provider, "model": model, "options": options}))
+        .expect("an Agent Selection")
+}
+
+fn fable(effort: &str, fast: bool) -> AgentSelection {
+    selection(
+        "claude",
+        "fable",
+        json!([
+            {"id": "fast", "value": {"type": "toggle", "enabled": fast}},
+            {"id": "effort", "value": {"type": "select", "choice": effort}}
+        ]),
+    )
+}
+
+fn haiku() -> AgentSelection {
+    selection("claude", "haiku", json!([]))
+}
+
+fn codex(effort: &str) -> AgentSelection {
+    selection(
+        "codex",
+        "gpt",
+        json!([{"id": "effort", "value": {"type": "select", "choice": effort}}]),
+    )
+}
+
+/// What a Server whose own Agent is Fable 5.2 at high offers.
+fn offer() -> Offer {
+    Offer::of(
+        Some(&NewSessionAgent::Agent(fable("high", false))),
+        &Providers::of(catalog()),
+    )
+    .expect("an Agent to choose")
+}
+
+fn choosing<'a>(chosen: Option<&'a AgentSelection>, recents: &'a [AgentSelection]) -> Choosing<'a> {
+    Choosing {
+        chosen,
+        recents,
+        query: "",
+    }
+}
+
+/// Each tile as its name, its detail and whether it is chosen.
+fn tiles(selector: &ModelSelector) -> Vec<(&str, &str, bool)> {
+    selector
+        .tiles
+        .iter()
+        .map(|tile| (tile.name.as_str(), tile.detail.as_str(), tile.chosen))
+        .collect()
+}
+
+#[test]
+fn no_agent_is_chosen_where_the_server_names_none_or_its_catalog_is_not_in_hand() {
+    let models = Providers::of(catalog());
+    assert_eq!(Offer::of(None, &models), None, "it has yet to say");
+    assert_eq!(Offer::of(Some(&NewSessionAgent::NoAgent), &models), None);
+    assert_eq!(
+        Offer::of(
+            Some(&NewSessionAgent::Agent(fable("high", false))),
+            &UNCATALOGUED
+        ),
+        None,
+        "no catalog names what there is to choose"
+    );
+    assert_eq!(
+        Offer::of(
+            Some(&NewSessionAgent::Agent(selection(
+                "claude",
+                "opus",
+                json!([])
+            ))),
+            &models
+        ),
+        None,
+        "the catalog does not list the Server's own Model"
+    );
+}
+
+#[test]
+fn the_servers_own_agent_stands_first_and_chosen_then_the_ones_most_recently_begun_with() {
+    let recents = [
+        codex("high"),
+        fable("high", false),
+        haiku(),
+        codex("medium"),
+    ];
+    let selector = offer().selector(choosing(None, &recents));
+    assert_eq!(
+        tiles(&selector),
+        [
+            ("Fable 5.2", "Claude · high · default", true),
+            ("GPT-5.2 Codex", "Codex · high", false),
+            ("Haiku 5.5", "Claude", false),
+        ],
+        "three at most, the Server's own once"
+    );
+    assert_eq!(
+        selector.tiles[0].glyph,
+        shaman_icons::provider_glyph("claude").map(String::from)
+    );
+    assert_eq!(selector.other, "Other model");
+}
+
+#[test]
+fn a_recent_the_catalog_no_longer_offers_stands_as_no_tile() {
+    let recents = [
+        selection("claude", "opus", json!([])),
+        selection("codex", "retired", json!([])),
+        selection("copilot", "sonnet", json!([])),
+        codex("max"),
+        fable("turbo", false),
+        haiku(),
+    ];
+    assert_eq!(
+        tiles(&offer().selector(choosing(None, &recents))),
+        [
+            ("Fable 5.2", "Claude · high · default", true),
+            ("Haiku 5.5", "Claude", false),
+        ]
+    );
+}
+
+#[test]
+fn a_tile_chooses_its_model_and_its_options_together_and_the_servers_own_names_none() {
+    let offer = offer();
+    let recents = [fable("medium", true)];
+    let selector = offer.selector(choosing(None, &recents));
+    assert_eq!(
+        tiles(&selector)[1],
+        ("Fable 5.2", "Claude · Fast · medium", false)
+    );
+
+    let chosen = offer
+        .tile(&selector.tiles[1].id, choosing(None, &recents))
+        .expect("chosen");
+    assert_eq!(chosen, Some(fable("medium", true)));
+    let selector = offer.selector(choosing(chosen.as_ref(), &recents));
+    assert_eq!(
+        tiles(&selector)
+            .iter()
+            .map(|tile| tile.2)
+            .collect::<Vec<_>>(),
+        [false, true]
+    );
+
+    assert_eq!(
+        offer
+            .tile(&selector.tiles[0].id, choosing(chosen.as_ref(), &recents))
+            .expect("chosen"),
+        None,
+        "left to the Server, which gives its own"
+    );
+    assert!(matches!(
+        offer.tile("claude/opus", choosing(None, &recents)),
+        Err(ActError::Gone { .. })
+    ));
+}
+
+#[test]
+fn a_model_chosen_in_the_sheet_stands_second_among_the_tiles_at_once_with_its_own_options() {
+    let offer = offer();
+    let recents = [haiku(), codex("high")];
+    let chosen = offer.choosing_model("codex/gpt", None).expect("chosen");
+    assert_eq!(chosen, codex("medium"), "each option at its own value");
+    let selector = offer.selector(choosing(Some(&chosen), &recents));
+    assert_eq!(
+        tiles(&selector),
+        [
+            ("Fable 5.2", "Claude · high · default", false),
+            ("GPT-5.2 Codex", "Codex · medium", true),
+            ("Haiku 5.5", "Claude", false),
+        ]
+    );
+
+    // Chosen again, a Model keeps what its options were set to.
+    let set = offer
+        .setting(Some(&chosen), "effort", OptionSet::Choice("high"))
+        .expect("set");
+    assert_eq!(
+        offer.choosing_model("codex/gpt", Some(&set)).expect("kept"),
+        codex("high")
+    );
+    // An option of a kind this build does not know is left to the Server.
+    assert_eq!(
+        offer
+            .choosing_model("claude/fable", Some(&chosen))
+            .expect("chosen"),
+        fable("high", false)
+    );
+}
+
+#[test]
+fn a_model_that_cannot_be_chosen_is_refused_saying_why() {
+    let offer = offer();
+    let Err(ActError::Invalid { message }) = offer.choosing_model("codex/retired", None) else {
+        panic!("an unavailable Model was chosen");
+    };
+    assert_eq!(message, "Unavailable");
+    let Err(ActError::Invalid { message }) = offer.choosing_model("copilot/sonnet", None) else {
+        panic!("a Model of a Provider that cannot be used was chosen");
+    };
+    assert_eq!(message, "Copilot is not signed in");
+    assert!(matches!(
+        offer.choosing_model("claude/opus", None),
+        Err(ActError::Gone { .. })
+    ));
+}
+
+#[test]
+fn the_sheet_lists_every_providers_models_with_what_the_catalog_says_of_each() {
+    let sheet = offer().selector(choosing(Some(&haiku()), &[])).sheet;
+    assert_eq!(
+        sheet
+            .providers
+            .iter()
+            .map(|section| (
+                section.name.as_str(),
+                section
+                    .models
+                    .iter()
+                    .map(|row| row.name.as_str())
+                    .collect::<Vec<_>>()
+            ))
+            .collect::<Vec<_>>(),
+        [
+            ("Claude", vec!["Fable 5.2", "Haiku 5.5"]),
+            ("Codex", vec!["GPT-5.2 Codex", "GPT-4"]),
+            ("Copilot", vec!["Sonnet 5.5"]),
+        ]
+    );
+    assert_eq!(
+        sheet.providers[0].glyph,
+        shaman_icons::provider_glyph("claude").map(String::from)
+    );
+    assert_eq!(
+        sheet.providers[0].models[0],
+        ModelRow {
+            id: "claude/fable".to_owned(),
+            name: "Fable 5.2".to_owned(),
+            about: Some("Most capable, for long and hard work".to_owned()),
+            facts: Some("$$$ · 1M".to_owned()),
+            chosen: false,
+            unavailable: None,
+        }
+    );
+    assert_eq!(
+        sheet.providers[0].models[1],
+        ModelRow {
+            id: "claude/haiku".to_owned(),
+            name: "Haiku 5.5".to_owned(),
+            about: None,
+            facts: Some("200K".to_owned()),
+            chosen: true,
+            unavailable: None,
+        }
+    );
+    let codex = &sheet.providers[1].models;
+    assert_eq!(codex[0].facts, None, "the catalog says neither");
+    assert_eq!(codex[1].unavailable.as_deref(), Some("Unavailable"));
+    assert_eq!(
+        sheet.providers[2].models[0].unavailable.as_deref(),
+        Some("Copilot is not signed in")
+    );
+    assert_eq!(sheet.nothing, None);
+    assert_eq!(sheet.search, "Models");
+}
+
+#[test]
+fn the_sheet_is_searched_by_the_name_of_a_model_or_of_its_provider() {
+    let offer = offer();
+    let names = |query: &str| {
+        let sheet = offer
+            .selector(Choosing {
+                query,
+                ..Choosing::default()
+            })
+            .sheet;
+        (
+            sheet
+                .providers
+                .into_iter()
+                .flat_map(|section| section.models)
+                .map(|row| row.name)
+                .collect::<Vec<_>>(),
+            sheet.nothing,
+        )
+    };
+    assert_eq!(names(" gpt-5 "), (vec!["GPT-5.2 Codex".to_owned()], None));
+    assert_eq!(
+        names("CLAUDE"),
+        (vec!["Fable 5.2".to_owned(), "Haiku 5.5".to_owned()], None)
+    );
+    assert_eq!(
+        names("llama"),
+        (Vec::new(), Some("No models match".to_owned()))
+    );
+}
+
+#[test]
+fn the_options_of_the_model_chosen_stand_at_the_sheets_foot_but_those_of_a_kind_not_known() {
+    let offer = offer();
+    let choice = |id: &str, available: bool| ModelOptionChoiceRow {
+        id: id.to_owned(),
+        label: id.to_owned(),
+        available,
+    };
+    assert_eq!(
+        offer.selector(Choosing::default()).sheet.options,
+        [
+            ModelOptionRow {
+                id: "effort".to_owned(),
+                label: "Effort".to_owned(),
+                control: ModelOptionControl::Select {
+                    choices: vec![
+                        choice("medium", true),
+                        choice("high", true),
+                        choice("max", false)
+                    ],
+                    chosen: "high".to_owned(),
+                },
+            },
+            ModelOptionRow {
+                id: "fast".to_owned(),
+                label: "Fast".to_owned(),
+                control: ModelOptionControl::Toggle { on: false },
+            },
+        ],
+        "in the order every option picker lists them"
+    );
+    assert_eq!(
+        offer.selector(choosing(Some(&haiku()), &[])).sheet.options,
+        []
+    );
+}
+
+#[test]
+fn an_option_set_changes_what_is_chosen_and_one_not_offered_is_refused() {
+    let offer = offer();
+    let fast = offer
+        .setting(None, "fast", OptionSet::Toggle(true))
+        .expect("turned on");
+    assert_eq!(fast, fable("high", true), "from the Server's own");
+    let medium = offer
+        .setting(Some(&fast), "effort", OptionSet::Choice("medium"))
+        .expect("chosen");
+    assert_eq!(medium, fable("medium", true));
+    assert_eq!(
+        tiles(&offer.selector(choosing(Some(&medium), &[]))),
+        [
+            ("Fable 5.2", "Claude · high · default", false),
+            ("Fable 5.2", "Claude · Fast · medium", true),
+        ]
+    );
+    // Set back to the Server's own, it is the Server's own tile again.
+    let back = offer
+        .setting(Some(&fast), "fast", OptionSet::Toggle(false))
+        .expect("turned off");
+    assert_eq!(
+        tiles(&offer.selector(choosing(Some(&back), &[]))),
+        [("Fable 5.2", "Claude · high · default", true)]
+    );
+
+    for refused in [
+        offer.setting(None, "effort", OptionSet::Choice("max")),
+        offer.setting(None, "effort", OptionSet::Choice("turbo")),
+        offer.setting(None, "effort", OptionSet::Toggle(true)),
+        offer.setting(None, "later", OptionSet::Choice("3")),
+        offer.setting(None, "verbosity", OptionSet::Choice("terse")),
+    ] {
+        assert!(matches!(refused, Err(ActError::Gone { .. })), "{refused:?}");
+    }
+}
+
+#[test]
+fn what_was_chosen_and_is_no_longer_offered_gives_way_to_the_servers_own() {
+    let offer = offer();
+    let gone = selection("claude", "opus", json!([]));
+    assert_eq!(offer.named(Some(&gone)), None);
+    assert_eq!(offer.standing(Some(&gone)), &fable("high", false));
+    assert_eq!(offer.named(Some(&haiku())), Some(&haiku()));
+    assert_eq!(offer.named(None), None, "nothing chosen names nothing");
+}
+
+#[test]
+fn a_combination_begun_with_stands_first_among_those_kept_once() {
+    let mut kept = vec![haiku(), codex("high")];
+    used(&mut kept, codex("high"));
+    assert_eq!(kept, [codex("high"), haiku()]);
+    for effort in 0..12 {
+        used(&mut kept, codex(&effort.to_string()));
+    }
+    assert_eq!(kept.len(), 8, "no more are kept than could ever stand");
+    assert_eq!(kept[0], codex("11"));
+}

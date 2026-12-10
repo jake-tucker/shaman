@@ -673,12 +673,14 @@ async fn a_turn_on_an_acp_provider_that_takes_no_steer_has_sends_queued_behind_i
     // The new-session screen names the Provider as its catalog does, led by
     // the plug every ACP Provider shares.
     let landing = phone
-        .landing_until(|landing| landing.agent.as_deref() == Some("Gemini CLI · Scripted"))
+        .landing_until(|landing| landing.models.is_some())
         .await;
+    let tile = &landing.models.expect("a selector").tiles[0];
     assert_eq!(
-        landing.provider_glyph,
-        Some(shaman_icons::ACP_PROVIDER.to_string())
+        (tile.name.as_str(), tile.detail.as_str()),
+        ("Scripted", "Gemini CLI · default")
     );
+    assert_eq!(tile.glyph, Some(shaman_icons::ACP_PROVIDER.to_string()));
 
     let listing = phone
         .listing_until(|listing| listing.active.len() == 1)

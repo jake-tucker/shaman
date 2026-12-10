@@ -19,10 +19,11 @@ use shaman::{
     protocol::{
         AdmitPromptRequest, AgentId, AgentIdentity, AgentSelection, ApprovalId, ApprovalPosture,
         CreateSessionRequest, Decision, ExecutionDirectory, InitialPrompt, IssueInviteRequest,
-        ModelAvailability, ModelDescriptor, ModelDetails, ModelId, Peer, PromptDelivery, PromptId,
-        ProviderId, ProviderKind, QuestionnaireId, QuestionnaireSubmission, RedeemInviteRequest,
-        SessionId, SettingMutation, SkillCatalog, SkillCatalogCapabilities, SkillCatalogStatus,
-        Way,
+        ModelAvailability, ModelDescriptor, ModelDetails, ModelId, ModelOptionChoice,
+        ModelOptionChoiceId, ModelOptionDescriptor, ModelOptionId, ModelOptionKind,
+        ModelOptionRole, Peer, PromptDelivery, PromptId, ProviderId, ProviderKind, QuestionnaireId,
+        QuestionnaireSubmission, RedeemInviteRequest, SessionId, SettingMutation, SkillCatalog,
+        SkillCatalogCapabilities, SkillCatalogStatus, Way,
     },
     provider::{
         AttributedProviderEvent, BrokerHandoff, ErrandFuture, ProviderDecisionDelivery,
@@ -135,9 +136,10 @@ impl ServingServer {
         Self::starting(channel, Starting::default()).await
     }
 
-    /// A Server whose Provider offers one Model, so that a Session begun with
-    /// no Agent Selection would get it, as its health says; and Skills, so a
-    /// new Worktree can be prepared for it.
+    /// A Server whose Provider offers its Models, Scripted, which a Session
+    /// begun with no Agent Selection would get, as its health says, and
+    /// Thorough, whose effort is chosen; and Skills, so a new Worktree can be
+    /// prepared for it.
     pub async fn start_offering_a_model(channel: &str) -> Self {
         Self::starting(
             channel,
@@ -1260,7 +1262,10 @@ impl Window {
     /// What the Landing shows once it shows what `shown` looks for.
     pub async fn landing_until(&self, shown: impl Fn(&Landing) -> bool) -> Landing {
         let (sender, mut heard) = watch::channel(None);
-        let _subscription = self.window.watch_landing(Arc::new(Heard(sender)));
+        // One new-session screen, however often it is followed.
+        let _subscription = self
+            .window
+            .watch_landing("screen".to_owned(), Arc::new(Heard(sender)));
         let heard = timeout(
             PROGRESS_DEADLINE,
             heard.wait_for(|landing| landing.as_ref().is_some_and(&shown)),
@@ -1785,16 +1790,44 @@ impl ProviderRuntime for TestProvider {
             if !offers {
                 return Err(ProviderError::new("Model discovery is unavailable."));
             }
-            Ok(ProviderModelDiscovery::new(vec![ModelDescriptor {
-                provider: ProviderId::new("none"),
-                id: ModelId::new("scripted"),
-                display_name: "Scripted".to_owned(),
-                description: String::new(),
-                is_default: true,
+            let choice = |id: &str| ModelOptionChoice {
+                id: ModelOptionChoiceId::new(id),
+                label: id.to_owned(),
+                description: None,
                 availability: ModelAvailability::Available,
-                options: Vec::new(),
-                details: ModelDetails::default(),
-            }]))
+            };
+            Ok(ProviderModelDiscovery::new(vec![
+                ModelDescriptor {
+                    provider: ProviderId::new("none"),
+                    id: ModelId::new("scripted"),
+                    display_name: "Scripted".to_owned(),
+                    description: String::new(),
+                    is_default: true,
+                    availability: ModelAvailability::Available,
+                    options: Vec::new(),
+                    details: ModelDetails::default(),
+                },
+                // One a phone may choose in its place, its effort chosen.
+                ModelDescriptor {
+                    provider: ProviderId::new("none"),
+                    id: ModelId::new("thorough"),
+                    display_name: "Thorough".to_owned(),
+                    description: "Slower, for hard work".to_owned(),
+                    is_default: false,
+                    availability: ModelAvailability::Available,
+                    options: vec![ModelOptionDescriptor {
+                        id: ModelOptionId::new("effort"),
+                        label: "Effort".to_owned(),
+                        description: None,
+                        role: ModelOptionRole::ReasoningEffort,
+                        kind: ModelOptionKind::Select {
+                            choices: vec![choice("low"), choice("high")],
+                            default: ModelOptionChoiceId::new("low"),
+                        },
+                    }],
+                    details: ModelDetails::default(),
+                },
+            ]))
         })
     }
 

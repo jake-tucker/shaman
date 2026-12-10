@@ -8,6 +8,7 @@ use std::{
 
 use anyhow::{Context, Result};
 use serde::{Deserialize, Serialize};
+use shaman_protocol::AgentSelection;
 
 use crate::identity::KeptKey;
 
@@ -79,6 +80,11 @@ pub(crate) struct DeviceRecord {
     /// Remote's name: where a Session begun there in a new window begins.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub workspaces: BTreeMap<String, RememberedWorkspace>,
+    /// The Agents Sessions were most recently begun with from the Landing on
+    /// each Remote, by the Remote's name, the latest first: the combinations
+    /// its model selector stands as tiles.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub agents: BTreeMap<String, Vec<AgentSelection>>,
 }
 
 /// A Workspace of a Remote, as the Outlook remembers it.
@@ -99,6 +105,7 @@ impl DeviceRecord {
             pair_again: false,
             turned: Vec::new(),
             workspaces: BTreeMap::new(),
+            agents: BTreeMap::new(),
         }
     }
 
@@ -127,12 +134,22 @@ impl DeviceRecord {
         if let Some(workspace) = self.workspaces.remove(from) {
             self.workspaces.insert(to.to_owned(), workspace);
         }
+        if let Some(agents) = self.agents.remove(from) {
+            self.agents.insert(to.to_owned(), agents);
+        }
     }
 
     /// Forgets whatever was remembered of the Remote `remote`.
     pub fn forget(&mut self, remote: &str) {
         self.turned.retain(|turned| turned != remote);
         self.workspaces.remove(remote);
+        self.agents.remove(remote);
+    }
+
+    /// Keeps `agent`, which a Session was just begun with on the Remote
+    /// `remote`, first among the ones begun with there.
+    pub fn began_with(&mut self, remote: &str, agent: AgentSelection) {
+        crate::models::used(self.agents.entry(remote.to_owned()).or_default(), agent);
     }
 }
 
@@ -248,6 +265,38 @@ mod tests {
             "turning toward the Remote alone keeps its Workspace"
         );
         assert_eq!(record.workspaces.get("lab"), None);
+    }
+
+    fn agent(model: &str) -> AgentSelection {
+        AgentSelection {
+            provider: shaman_protocol::ProviderId::new("claude"),
+            model: shaman_protocol::ModelId::new(model),
+            options: Vec::new(),
+        }
+    }
+
+    #[test]
+    fn the_agents_sessions_were_begun_with_are_kept_for_each_remote_the_latest_first() {
+        let mut record = DeviceRecord::default();
+        record.began_with("desk", agent("fable"));
+        record.began_with("lab", agent("haiku"));
+        record.began_with("desk", agent("opus"));
+        record.began_with("desk", agent("fable"));
+        assert_eq!(record.agents["desk"], [agent("fable"), agent("opus")]);
+
+        // Kept in the file, and read from one written before any was.
+        let kept: DeviceRecord =
+            serde_json::from_str(&serde_json::to_string(&record).unwrap()).unwrap();
+        assert_eq!(kept.agents, record.agents);
+        let before: DeviceRecord = serde_json::from_str("{}").unwrap();
+        assert!(before.agents.is_empty());
+
+        record.rename("desk", "study");
+        assert_eq!(record.agents["study"], [agent("fable"), agent("opus")]);
+        assert!(!record.agents.contains_key("desk"));
+        record.forget("study");
+        assert!(!record.agents.contains_key("study"));
+        assert_eq!(record.agents["lab"], [agent("haiku")]);
     }
 
     #[test]

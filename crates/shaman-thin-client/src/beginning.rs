@@ -6,7 +6,10 @@
 //! Outlook stands in on its Remote, and whether send is offered there: not
 //! where no Workspace is remembered for that Remote, and not while it is
 //! Unreachable, when the composer takes a draft and nothing begins. Its
-//! composer keeps a draft of its own.
+//! composer keeps a draft of its own. Where its Server names the Agent a
+//! Session would get and its Model Catalog is in hand, the Landing stands a
+//! model selector ([`crate::models`]) by which another is chosen; otherwise
+//! it shows what the Server says, and the Session is left to it.
 //!
 //! Sending begins the Session on that Workspace's main Worktree, under an
 //! identity the core chose, and opens it at once as the Provisional Session:
@@ -42,6 +45,7 @@ use shaman_protocol::{
 use crate::{
     behind::Behind,
     device::RememberedWorkspace,
+    models::{Choosing, ModelSelector, Offer},
     providers::{Named, Providers},
 };
 
@@ -81,9 +85,14 @@ pub struct Landing {
     /// Said where its Workspace is a bare Repository, which has no main
     /// Worktree to begin on: send is not offered.
     pub working_copy: Option<String>,
-    /// The Agent a Session begun here would get, shown and not chosen, as its
-    /// Server's health last said: "Agent unavailable" where it says none,
-    /// and none where it has yet to say, or is too old to.
+    /// The model selector, by which the Agent a Session begun here gets is
+    /// chosen: where its Server names one and its Model Catalog is in hand.
+    /// Not kept; the screen starts on the Server's own every time.
+    pub models: Option<ModelSelector>,
+    /// The Agent a Session begun here would get, shown and not chosen, where
+    /// no selector stands, as its Server's health last said: "Agent
+    /// unavailable" where it says none, and none where it has yet to say, or
+    /// is too old to.
     pub agent: Option<String>,
     /// The glyph leading `agent`, its Provider's: a Native Provider's own,
     /// or the plug every ACP Provider shares. None where that Provider has
@@ -150,6 +159,9 @@ pub(crate) struct Known {
     pub origin_named: bool,
     /// The Agent a Session begun there would get, as the Landing shows it.
     pub agent: Option<AgentShown>,
+    /// What its Remote offers a Session begun there to run on, where an
+    /// Agent can be chosen for it.
+    pub offer: Option<Offer>,
     /// What it may begin on there.
     pub worktrees: Worktrees,
 }
@@ -258,11 +270,13 @@ pub(crate) const WORKING_COPY: &str = "This workspace is a bare repository. A se
 
 /// The Landing where the Outlook stands at the Remote `remote`, in the
 /// Workspace `workspace` remembered for it, as the listing knows it, saying
-/// `note` beneath its composer; or where it stands nowhere.
+/// `note` beneath its composer, its model selector as `choosing` stands; or
+/// where it stands nowhere.
 pub(crate) fn landing(
     at: Option<(&str, Option<&RememberedWorkspace>)>,
     known: &Known,
     note: Option<String>,
+    choosing: Choosing<'_>,
 ) -> Landing {
     let Some((remote, workspace)) = at else {
         return Landing {
@@ -273,6 +287,7 @@ pub(crate) fn landing(
             elsewhere: None,
             worktree: None,
             working_copy: None,
+            models: None,
             agent: None,
             provider_glyph: None,
             unreachable: None,
@@ -313,6 +328,8 @@ pub(crate) fn landing(
         ),
         (Some(_), Worktrees::Bare) => (None, Some(WORKING_COPY.to_owned())),
     };
+    // The selector says the Agent where it stands.
+    let shown = known.agent.as_ref().filter(|_| known.offer.is_none());
     Landing {
         title: TITLE.to_owned(),
         place,
@@ -327,8 +344,9 @@ pub(crate) fn landing(
             .is_none()
             .then(|| asks(known.origin_named.then_some(remote))),
         elsewhere: Some(ELSEWHERE.to_owned()),
-        agent: known.agent.as_ref().map(|agent| agent.words.clone()),
-        provider_glyph: known.agent.as_ref().and_then(|agent| agent.glyph.clone()),
+        models: known.offer.as_ref().map(|offer| offer.selector(choosing)),
+        agent: shown.map(|agent| agent.words.clone()),
+        provider_glyph: shown.and_then(|agent| agent.glyph.clone()),
         can_send: workspace.is_some() && unreachable.is_none() && working_copy.is_none(),
         worktree,
         working_copy,
@@ -367,45 +385,68 @@ pub(crate) fn agent_words(agent: &NewSessionAgent, providers: &Providers) -> Age
     }
 }
 
-/// `selection` as "Claude · Fable 5.2 · high", by the names the catalog
-/// `providers` holds gives, each choice of an Option by its label and each
-/// Option turned on by its own, and by its identities where it gives none, a
-/// Native Provider by its own name; led by its Provider's glyph.
+/// `selection` as "Claude · Fable 5.2 · high", by its parts; led by its
+/// Provider's glyph.
 fn selection_words(selection: &AgentSelection, providers: &Providers) -> AgentShown {
+    let SelectionParts {
+        provider: Named { name, glyph },
+        model,
+        choices,
+    } = selection_parts(selection, providers);
+    let words = [name, model]
+        .into_iter()
+        .chain(choices)
+        .collect::<Vec<_>>()
+        .join(" · ");
+    AgentShown { words, glyph }
+}
+
+/// What an Agent Selection is worded from: its Provider, its Model's name,
+/// and each choice made of its Options.
+pub(crate) struct SelectionParts {
+    pub provider: Named,
+    pub model: String,
+    pub choices: Vec<String>,
+}
+
+/// The parts of `selection`, by the names the catalog `providers` holds
+/// gives, each choice of an Option by its label and each Option turned on by
+/// its own, and by its identities where it gives none, a Native Provider by
+/// its own name.
+pub(crate) fn selection_parts(selection: &AgentSelection, providers: &Providers) -> SelectionParts {
     let model = providers
         .catalog()
         .and_then(|models| models.model(&selection.provider, &selection.model));
-    let choices = selection.options.iter().filter_map(|chosen| {
-        let option = model?
-            .options
-            .iter()
-            .find(|option| option.id == chosen.id)?;
-        match (&option.kind, &chosen.value) {
-            (ModelOptionKind::Select { choices, .. }, ModelOptionValue::Select { choice }) => {
-                choices
-                    .iter()
-                    .find(|candidate| candidate.id == *choice)
-                    .map(|candidate| candidate.label.clone())
+    let choices = selection
+        .options
+        .iter()
+        .filter_map(|chosen| {
+            let option = model?
+                .options
+                .iter()
+                .find(|option| option.id == chosen.id)?;
+            match (&option.kind, &chosen.value) {
+                (ModelOptionKind::Select { choices, .. }, ModelOptionValue::Select { choice }) => {
+                    choices
+                        .iter()
+                        .find(|candidate| candidate.id == *choice)
+                        .map(|candidate| candidate.label.clone())
+                }
+                (ModelOptionKind::Toggle { .. }, ModelOptionValue::Toggle { enabled: true }) => {
+                    Some(option.label.clone())
+                }
+                _ => None,
             }
-            (ModelOptionKind::Toggle { .. }, ModelOptionValue::Toggle { enabled: true }) => {
-                Some(option.label.clone())
-            }
-            _ => None,
-        }
-    });
-    let Named { name, glyph } = providers.named(&selection.provider);
-    let words = [
-        name,
-        model.map_or_else(
+        })
+        .collect();
+    SelectionParts {
+        provider: providers.named(&selection.provider),
+        model: model.map_or_else(
             || selection.model.as_str().to_owned(),
             |model| model.display_name.clone(),
         ),
-    ]
-    .into_iter()
-    .chain(choices)
-    .collect::<Vec<_>>()
-    .join(" · ");
-    AgentShown { words, glyph }
+        choices,
+    }
 }
 
 /// How a Session being begun stands, until its Server is seen holding it.
@@ -436,6 +477,9 @@ pub(crate) struct Provisional {
     pub progress: Progress,
     /// The new Worktree it begins in, where one was chosen.
     pub worktree: Option<NewWorktree>,
+    /// The Agent chosen for it on the Landing, where one was: none leaves
+    /// it to its Server, which gives it its own.
+    pub agent: Option<AgentSelection>,
     /// The Session its Server holds, once it is seen, which replaces it.
     pub created: Option<Box<SessionSnapshot>>,
     /// Its Prompt as the Landing's draft keeps it on its way, where it was
@@ -468,6 +512,7 @@ impl Provisional {
             place,
             progress: Progress::Starting,
             worktree: None,
+            agent: None,
             created: None,
             sent: None,
             may_have_reached: false,
@@ -481,6 +526,18 @@ impl Provisional {
             sent: Some(sent),
             ..self
         }
+    }
+
+    /// The same, to run on the Agent `agent`, chosen on the Landing, or on
+    /// its Server's own, given none.
+    pub fn on(self, agent: Option<AgentSelection>) -> Self {
+        Self { agent, ..self }
+    }
+
+    /// The Provider of the Agent chosen for it, which its new Worktree is
+    /// prepared for; none where its Server is left to say.
+    pub fn chosen_provider(&self) -> Option<ProviderId> {
+        self.agent.as_ref().map(|agent| agent.provider.clone())
     }
 
     /// The same, in a new Worktree of the Repository at `directory`.
@@ -542,8 +599,8 @@ impl Provisional {
         });
         CreateSessionRequest {
             preparation_id: prepared.map(|(preparation, _)| preparation),
-            // The Server's own Agent Selection: a phone chooses none.
-            agent_selection: None,
+            // The Agent chosen on the Landing, or the Server's own.
+            agent_selection: self.agent.clone(),
             execution_directory: ExecutionDirectory {
                 path: prepared.map_or_else(|| self.directory.clone(), |(_, at)| at.clone()),
             },
@@ -610,9 +667,9 @@ fn prompt(text: String) -> InitialPrompt {
     }
 }
 
-/// The Provider a new Worktree is prepared for, as `health` says it: that of
-/// the Agent a Session begun with none would get; none where the Server names
-/// no Agent.
+/// The Provider a new Worktree is prepared for where no Agent was chosen, as
+/// `health` says it: that of the Agent a Session begun with none would get;
+/// none where the Server names no Agent.
 pub(crate) fn worktree_provider(health: &Health) -> Option<ProviderId> {
     match health.new_session_agent() {
         NewSessionAgent::Agent(selection) => Some(selection.provider),
@@ -660,6 +717,15 @@ mod tests {
 
     use crate::providers::UNCATALOGUED;
 
+    /// The Landing with nothing chosen on it.
+    fn landing(
+        at: Option<(&str, Option<&RememberedWorkspace>)>,
+        known: &Known,
+        note: Option<String>,
+    ) -> Landing {
+        super::landing(at, known, note, Choosing::default())
+    }
+
     fn remembered(name: &str) -> RememberedWorkspace {
         RememberedWorkspace {
             path: PathBuf::from(name),
@@ -677,6 +743,7 @@ mod tests {
             behind: None,
             origin_named: true,
             agent: None,
+            offer: None,
             worktrees: Worktrees::Directory,
         };
         let landing = landing(Some(("desk", Some(&workspace))), &known, None);
@@ -945,7 +1012,10 @@ mod tests {
         let request = provisional.request();
         assert_eq!(request.session_id, Some(provisional.session_id));
         assert_eq!(request.prompt.id, provisional.prompt.id);
-        assert_eq!(request.agent_selection, None, "a phone chooses no Agent");
+        assert_eq!(
+            request.agent_selection, None,
+            "nothing chosen, its Agent is left to its Server"
+        );
         assert_eq!(request.preparation_id, None, "on the main Worktree");
         assert_eq!(request.execution_directory.path, PathBuf::from("shaman"));
     }
@@ -1161,7 +1231,62 @@ mod tests {
             request.execution_directory.path,
             PathBuf::from("shaman/.worktrees/tidy")
         );
-        assert_eq!(request.agent_selection, None, "a phone names no Agent");
+        assert_eq!(
+            request.agent_selection, None,
+            "nothing chosen, its Agent is left to its Server"
+        );
+        assert_eq!(provisional.chosen_provider(), None);
+    }
+
+    #[test]
+    fn a_session_begun_with_an_agent_chosen_names_it_and_prepares_a_worktree_for_its_provider() {
+        let chosen = AgentSelection {
+            provider: ProviderId::new("codex"),
+            ..fable("high")
+        };
+        let provisional = Provisional::new(
+            SessionId::new(),
+            PathBuf::from("shaman"),
+            "Tidy the build".to_owned(),
+            "shaman".to_owned(),
+        )
+        .in_new_worktree()
+        .on(Some(chosen.clone()));
+        assert_eq!(
+            provisional.chosen_provider(),
+            Some(ProviderId::new("codex"))
+        );
+        assert_eq!(provisional.request().agent_selection, Some(chosen));
+    }
+
+    #[test]
+    fn where_an_agent_can_be_chosen_the_selector_stands_in_place_of_the_agent_line() {
+        let models = Providers::of(catalog());
+        let agent = NewSessionAgent::Agent(fable("high"));
+        let known = Known {
+            agent: Some(agent_words(&agent, &models)),
+            offer: Offer::of(Some(&agent), &models),
+            ..Known::default()
+        };
+        let at = remembered("shaman");
+        let landing = landing(Some(("desk", Some(&at))), &known, None);
+        assert_eq!((landing.agent, landing.provider_glyph), (None, None));
+        let selector = landing.models.expect("a selector");
+        assert_eq!(selector.tiles.len(), 1);
+        assert_eq!(selector.tiles[0].name, "Fable 5.2");
+        assert_eq!(selector.tiles[0].detail, "Claude · high · default");
+        assert!(selector.tiles[0].chosen);
+
+        // Before the catalog is in hand nothing can be chosen, and the line
+        // says what the Server says.
+        let known = Known {
+            agent: Some(agent_words(&agent, &UNCATALOGUED)),
+            offer: Offer::of(Some(&agent), &UNCATALOGUED),
+            ..Known::default()
+        };
+        let landing = super::landing(Some(("desk", Some(&at))), &known, None, Choosing::default());
+        assert_eq!(landing.models, None);
+        assert_eq!(landing.agent.as_deref(), Some("Claude · claude-fable-5-2"));
     }
 
     fn health(protocol_version: u32) -> Health {

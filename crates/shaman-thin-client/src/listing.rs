@@ -1740,6 +1740,7 @@ impl Listings {
                 .agent
                 .as_ref()
                 .map(|agent| crate::beginning::agent_words(agent, &remote.providers)),
+            offer: crate::models::Offer::of(remote.agent.as_ref(), &remote.providers),
             worktrees: crate::beginning::worktrees(
                 listed,
                 remote

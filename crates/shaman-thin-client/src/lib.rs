@@ -16,7 +16,7 @@
 //! compatibility promise: the app and its core are always built together.
 
 use std::{
-    collections::HashMap,
+    collections::{BTreeMap, HashMap},
     fmt,
     path::PathBuf,
     sync::{Arc, Mutex, Weak},
@@ -25,6 +25,7 @@ use std::{
 
 use shaman_client::SessionCommandTimings;
 use shaman_pairing::{GivenIdentity, IdentityMaterial, PairingProtocol, Redeemer, RedeemerTimings};
+use shaman_protocol::AgentSelection;
 use tokio::{
     runtime::Runtime,
     sync::{Mutex as AsyncMutex, watch},
@@ -43,6 +44,7 @@ mod frame;
 mod identity;
 mod intervention;
 mod listing;
+mod models;
 mod notices;
 mod pairing;
 mod picker;
@@ -74,6 +76,10 @@ use listing::Listings;
 pub use listing::{
     ActiveRow, CheckoutLine, FoundRow, Listing, ScopeChoice, ScopeKind, ScopeSection, SettledRow,
     Slot, Standing, UnreachableHint, UnreachableRow, UnreachableSheet,
+};
+pub use models::{
+    ModelOptionChoiceRow, ModelOptionControl, ModelOptionRow, ModelRow, ModelSection,
+    ModelSelector, ModelSheet, ModelTile,
 };
 pub use notices::Notice;
 pub use pairing::{InviteReading, OfferedWay, PairingOutcome, ReadInvite, ScanWords, TryInstead};
@@ -170,6 +176,9 @@ pub(crate) struct Inner {
     /// What the thin Client's own file holds, held to the end of each change
     /// to it, so one change never undoes another and the last asked is kept.
     record: AsyncMutex<DeviceRecord>,
+    /// The Agents Sessions were most recently begun with on each Remote, by
+    /// its name, as that file holds them, for every Landing to read.
+    agents: watch::Sender<BTreeMap<String, Vec<AgentSelection>>>,
     identity: IdentityMaterial,
     device: watch::Sender<ThisDevice>,
     /// Redeems Invites and holds the Remotes they form, in `remotes.json`.
@@ -245,6 +254,9 @@ impl ThinClient {
             notices: inner.listing.notices().window(),
             landing_note: Arc::new(watch::Sender::new(landing_note)),
             workspace_query: watch::Sender::new(String::new()),
+            landing_screen: std::sync::Mutex::default(),
+            chosen: watch::Sender::new(None),
+            model_query: watch::Sender::new(String::new()),
             handed_back: kept.is_some(),
         });
         // Handed back as it is made, so nothing that ends meanwhile finds it
@@ -572,6 +584,7 @@ impl ThinClient {
         let trees = tree::Trees::new(runtime.handle().clone(), listing.notices());
         let inner = Arc::new(Inner {
             records,
+            agents: watch::Sender::new(record.agents.clone()),
             record: AsyncMutex::new(record),
             identity,
             device,
@@ -1098,13 +1111,57 @@ impl Inner {
                         workspace.as_ref().map(|workspace| workspace.path.as_path()),
                     )
                 });
+        let chosen = self.chosen(window, standing.as_ref().map(|(remote, _)| remote.as_str()));
+        let recents = standing
+            .as_ref()
+            .and_then(|(remote, _)| self.agents.borrow().get(remote).cloned())
+            .unwrap_or_default();
+        let query = window.model_query.borrow().clone();
         beginning::landing(
             standing
                 .as_ref()
                 .map(|(remote, workspace)| (remote.as_str(), workspace.as_ref())),
             &known,
             window.landing_note.borrow().clone(),
+            models::Choosing {
+                chosen: chosen.as_ref(),
+                recents: &recents,
+                query: &query,
+            },
         )
+    }
+
+    /// The Agent chosen on `window`'s Landing, where one was chosen while
+    /// its Outlook stood at the Remote `remote`, where it stands now.
+    fn chosen(&self, window: &window::Window, remote: Option<&str>) -> Option<AgentSelection> {
+        let fingerprint = self.listing.fingerprint(remote?)?;
+        window
+            .chosen
+            .borrow()
+            .as_ref()
+            .filter(|chosen| chosen.remote == fingerprint)
+            .map(|chosen| chosen.agent.clone())
+    }
+
+    /// What `window`'s model selector chooses among, where its Landing
+    /// stands one: the Remote its Outlook stands at, by name and by its
+    /// key's fingerprint, what that Remote offers, what is chosen, and the
+    /// combinations kept for it.
+    fn choosing(&self, window: &window::Window) -> Option<window::ModelsChosenAmong> {
+        let (remote, _) = self.remotes.standing(&window.outlook)?;
+        let offer = self.listing.landing(&remote, None).offer?;
+        Some(window::ModelsChosenAmong {
+            fingerprint: self.listing.fingerprint(&remote)?,
+            chosen: self.chosen(window, Some(&remote)),
+            recents: self
+                .agents
+                .borrow()
+                .get(&remote)
+                .cloned()
+                .unwrap_or_default(),
+            offer,
+            remote,
+        })
     }
 
     /// Changes the thin Client's own file by `change`, keeping it before
@@ -1147,6 +1204,13 @@ impl Inner {
             self.device
                 .send_replace(ThisDevice::of(&changed, self.redeemer.protocol()));
             self.remotes.show(&changed.turned, &changed.workspaces);
+            self.agents.send_if_modified(|agents| {
+                let moved = *agents != changed.agents;
+                if moved {
+                    changed.agents.clone_into(agents);
+                }
+                moved
+            });
             *held = changed;
         }
         kept

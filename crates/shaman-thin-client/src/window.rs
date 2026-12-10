@@ -13,11 +13,18 @@ use std::sync::Arc;
 
 use tokio::sync::watch;
 
+use shaman_protocol::AgentSelection;
+
 use crate::{
     ActError, Draft, DraftListener, LandingListener, ListingListener, NoticeListener, OpenSession,
     OutlookListener, PairingOutcome, Subscription, ThinClient, TryInstead, WorkspacesListener,
-    beginning, frame, listing::ListingView, notices::WindowNotices, pairing,
-    remotes::WindowOutlook, session,
+    beginning, frame,
+    listing::ListingView,
+    models::{Choosing, Offer, OptionSet},
+    notices::WindowNotices,
+    pairing,
+    remotes::WindowOutlook,
+    session,
 };
 
 /// What one window holds for itself, while it lives.
@@ -33,8 +40,49 @@ pub(crate) struct Window {
     pub(crate) landing_note: Arc<watch::Sender<Option<String>>>,
     /// What its Workspace Picker is searched for, until it is opened again.
     pub(crate) workspace_query: watch::Sender<String>,
+    /// The new-session screen its Landing was last followed for, as Swift
+    /// tells one from another: what is chosen and searched for is that
+    /// screen's.
+    pub(crate) landing_screen: std::sync::Mutex<String>,
+    /// The Agent chosen on its Landing, where one was, until another
+    /// new-session screen follows it or its Outlook turns to another Remote.
+    pub(crate) chosen: watch::Sender<Option<ChosenAgent>>,
+    /// What its model selector's sheet is searched for.
+    pub(crate) model_query: watch::Sender<String>,
     /// Whether it was handed back an Outlook its scene kept, as it was made.
     pub(crate) handed_back: bool,
+}
+
+/// The Agent chosen on a window's Landing, for the Remote its Outlook stood
+/// at then.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct ChosenAgent {
+    /// That Remote, by its key's fingerprint, which no renaming changes.
+    pub remote: String,
+    pub agent: AgentSelection,
+}
+
+/// What a window's model selector chooses among.
+pub(crate) struct ModelsChosenAmong {
+    /// The Remote the window's Outlook stands at, by name.
+    pub remote: String,
+    /// The same, by its key's fingerprint.
+    pub fingerprint: String,
+    pub offer: Offer,
+    /// What is chosen there, where anything is.
+    pub chosen: Option<AgentSelection>,
+    /// The combinations kept for the Remote, the latest first.
+    pub recents: Vec<AgentSelection>,
+}
+
+impl ModelsChosenAmong {
+    fn choosing(&self) -> Choosing<'_> {
+        Choosing {
+            chosen: self.chosen.as_ref(),
+            recents: &self.recents,
+            query: "",
+        }
+    }
 }
 
 /// One window of the app over the device's core, which it holds open.
@@ -47,6 +95,37 @@ pub struct ThinClientWindow {
 impl ThinClientWindow {
     pub(crate) fn new(device: Arc<ThinClient>, window: Arc<Window>) -> Arc<Self> {
         Arc::new(Self { device, window })
+    }
+}
+
+impl ThinClientWindow {
+    /// What this window's model selector chooses among; gone where its
+    /// Landing stands none.
+    fn models(&self) -> Result<ModelsChosenAmong, ActError> {
+        self.device
+            .inner
+            .choosing(&self.window)
+            .ok_or_else(|| ActError::Gone {
+                message: "No model can be chosen here now".to_owned(),
+            })
+    }
+
+    /// Holds `chosen` as what is chosen on this window's Landing, none
+    /// standing for the Server's own.
+    fn choose(&self, among: &ModelsChosenAmong, chosen: Option<AgentSelection>) {
+        self.window
+            .chosen
+            .send_replace(chosen.map(|agent| ChosenAgent {
+                remote: among.fingerprint.clone(),
+                agent,
+            }));
+    }
+
+    fn set_option(&self, option: &str, value: OptionSet<'_>) -> Result<(), ActError> {
+        let among = self.models()?;
+        let chosen = among.offer.setting(among.chosen.as_ref(), option, value)?;
+        self.choose(&among, Some(chosen));
+        Ok(())
     }
 }
 
@@ -144,13 +223,34 @@ impl ThinClientWindow {
 
     /// Tells `listener` what this window's Landing shows now, where its
     /// Outlook stands, and again on every change, until the subscription is
-    /// cancelled.
-    pub fn watch_landing(&self, listener: Arc<dyn LandingListener>) -> Arc<Subscription> {
+    /// cancelled; for the new-session screen `screen` names, as Swift tells
+    /// one from another. What is chosen on the Landing is that screen's,
+    /// followed again or not: another starts on the Server's own Agent, its
+    /// sheet searched for nothing.
+    pub fn watch_landing(
+        &self,
+        screen: String,
+        listener: Arc<dyn LandingListener>,
+    ) -> Arc<Subscription> {
         let inner = self.device.inner.clone();
         let window = self.window.clone();
+        {
+            let mut followed = window
+                .landing_screen
+                .lock()
+                .unwrap_or_else(|poison| poison.into_inner());
+            if *followed != screen {
+                *followed = screen;
+                window.chosen.send_replace(None);
+                window.model_query.send_replace(String::new());
+            }
+        }
         let mut outlook = window.outlook.outlook();
         let mut moved = inner.listing.moved();
         let mut noted = window.landing_note.subscribe();
+        let mut chosen = window.chosen.subscribe();
+        let mut searched = window.model_query.subscribe();
+        let mut kept = inner.agents.subscribe();
         let task = self.device.runtime().spawn(async move {
             // Held for as long as the Landing is answered, so a Workspace is
             // resolved for it only while it is up.
@@ -161,6 +261,9 @@ impl ThinClientWindow {
                 outlook.borrow_and_update();
                 moved.borrow_and_update();
                 noted.borrow_and_update();
+                chosen.borrow_and_update();
+                searched.borrow_and_update();
+                kept.borrow_and_update();
                 // What a new Session would get, and what its Workspace may
                 // begin on, are read again as the screen opens and as it
                 // turns elsewhere; and as the Remote comes back, by its
@@ -172,6 +275,21 @@ impl ThinClientWindow {
                     {
                         inner.listing.ask_for_agent(remote);
                     }
+                    // What was chosen for another Remote is chosen no more,
+                    // wherever the Outlook turns after.
+                    let stands_at = standing
+                        .as_ref()
+                        .and_then(|(remote, _)| inner.listing.fingerprint(remote));
+                    window.chosen.send_if_modified(|chosen| {
+                        let elsewhere = chosen
+                            .as_ref()
+                            .is_some_and(|chosen| Some(&chosen.remote) != stands_at.as_ref());
+                        if elsewhere {
+                            *chosen = None;
+                        }
+                        elsewhere
+                    });
+                    chosen.borrow_and_update();
                     up.aim(standing.as_ref().and_then(|(remote, workspace)| {
                         workspace
                             .as_ref()
@@ -188,10 +306,56 @@ impl ThinClientWindow {
                     changed = outlook.changed() => if changed.is_err() { break },
                     changed = moved.changed() => if changed.is_err() { break },
                     changed = noted.changed() => if changed.is_err() { break },
+                    changed = chosen.changed() => if changed.is_err() { break },
+                    changed = searched.changed() => if changed.is_err() { break },
+                    changed = kept.changed() => if changed.is_err() { break },
                 }
             }
         });
         Subscription::of(task)
+    }
+
+    /// Chooses the combination the tile `tile` of this window's Landing
+    /// names, its Model and its Model Options together, for the Session
+    /// begun from it next. Gone where the Landing no longer stands that
+    /// tile.
+    pub fn choose_model_tile(&self, tile: String) -> Result<(), ActError> {
+        let among = self.models()?;
+        let chosen = among.offer.tile(&tile, among.choosing())?;
+        self.choose(&among, chosen);
+        Ok(())
+    }
+
+    /// Chooses the Model the row `model` of the model selector's sheet
+    /// names, each of its Model Options at its own value, for the Session
+    /// begun from this window's Landing next; the Model chosen already keeps
+    /// what its options were set to. Refused where it cannot be chosen,
+    /// saying why, and gone where it is no longer listed.
+    pub fn choose_model(&self, model: String) -> Result<(), ActError> {
+        let among = self.models()?;
+        let chosen = among.offer.choosing_model(&model, among.chosen.as_ref())?;
+        self.choose(&among, Some(chosen));
+        Ok(())
+    }
+
+    /// Sets the Model Option `option` of the Model chosen on this window's
+    /// Landing to its choice `choice`. Gone where that Model no longer
+    /// offers it.
+    pub fn choose_model_option(&self, option: String, choice: String) -> Result<(), ActError> {
+        self.set_option(&option, OptionSet::Choice(&choice))
+    }
+
+    /// Turns the Model Option `option` of the Model chosen on this window's
+    /// Landing on or off. Gone where that Model no longer offers it.
+    pub fn toggle_model_option(&self, option: String, on: bool) -> Result<(), ActError> {
+        self.set_option(&option, OptionSet::Toggle(on))
+    }
+
+    /// Searches the model selector's sheet by name, of Model or Provider,
+    /// for `text`, until another new-session screen follows the Landing; an
+    /// empty one searches for nothing.
+    pub fn search_models(&self, text: String) {
+        self.window.model_query.send_replace(text);
     }
 
     /// Tells `listener` what this window's Workspace Picker shows now,
@@ -329,6 +493,28 @@ impl ThinClientWindow {
         } else {
             provisional
         };
+        // On the Agent chosen, where the Landing stands a selector and its
+        // Remote still offers what was chosen; left to its Server otherwise.
+        let provisional = match inner.choosing(&self.window) {
+            Some(among) => {
+                // Begun with, the combination is kept among the Remote's
+                // latest, which its tiles stand from then on.
+                let used = among.offer.standing(among.chosen.as_ref()).clone();
+                let (keeping, remote) = (inner.clone(), among.remote.clone());
+                self.device.runtime().spawn(async move {
+                    if let Err(error) = keeping
+                        .change_record(move |record| record.began_with(&remote, used))
+                        .await
+                    {
+                        tracing::warn!("the agent a session began with was not kept: {error}");
+                    }
+                });
+                provisional.on(among.offer.named(among.chosen.as_ref()).cloned())
+            }
+            None => provisional,
+        };
+        // The next new-session screen starts on the Server's own.
+        self.window.chosen.send_replace(None);
         // A Session begun anew says nothing more of one left before.
         self.window.landing_note.send_replace(None);
         Ok(session::begin(
