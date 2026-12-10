@@ -292,7 +292,8 @@ impl SessionStore {
         &self,
         session_id: SessionId,
     ) -> Result<Option<String>, String> {
-        self.hydrate(session_id)
+        let _in_use = self
+            .hydrate(session_id)
             .await
             .map_err(|error| error.to_string())?;
         Ok(self.snapshot(session_id).and_then(|snapshot| {
@@ -308,7 +309,8 @@ impl SessionStore {
         &self,
         session_id: SessionId,
     ) -> Result<(), String> {
-        self.hydrate(session_id)
+        let _in_use = self
+            .hydrate(session_id)
             .await
             .map_err(|error| error.to_string())?;
         let mut state = self

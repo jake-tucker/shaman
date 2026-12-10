@@ -1208,7 +1208,7 @@ impl AgentOutputSink {
         if *self.session_events.lifecycle.borrow() != LifecycleState::Ready {
             anyhow::bail!("server is not accepting Session updates");
         }
-        self.session_events.sessions.hydrate(session_id).await?;
+        let _in_use = self.session_events.sessions.hydrate(session_id).await?;
         if *self.session_events.lifecycle.borrow() != LifecycleState::Ready {
             anyhow::bail!("server is not accepting Session updates");
         }
@@ -1225,7 +1225,7 @@ impl AgentOutputSink {
         if *self.session_events.lifecycle.borrow() != LifecycleState::Ready {
             anyhow::bail!("server is not accepting Session updates");
         }
-        self.session_events.sessions.hydrate(session_id).await?;
+        let _in_use = self.session_events.sessions.hydrate(session_id).await?;
         if *self.session_events.lifecycle.borrow() != LifecycleState::Ready {
             anyhow::bail!("server is not accepting Session updates");
         }
@@ -1276,7 +1276,7 @@ impl SessionEventSink {
         if *self.lifecycle.borrow() != LifecycleState::Ready {
             anyhow::bail!("server is not accepting Session updates");
         }
-        self.sessions.hydrate(session_id).await?;
+        let _in_use = self.sessions.hydrate(session_id).await?;
         if *self.lifecycle.borrow() != LifecycleState::Ready {
             anyhow::bail!("server is not accepting Session updates");
         }
@@ -5882,16 +5882,21 @@ async fn hydrate_session_request(
     if !is_authenticated(request.headers(), &state.descriptor.token) {
         return StatusCode::UNAUTHORIZED.into_response();
     }
+    // Held until it is answered, however long the act it asks for waits.
+    let mut _in_use = None;
     if request.method() != axum::http::Method::DELETE {
         let session_id = parameters
             .get("session_id")
             .and_then(|id| Uuid::parse_str(id).ok())
             .map(SessionId::from_uuid);
-        if let Some(id) = session_id
-            && let Err(error) = state.sessions.hydrate(id).await
-        {
-            tracing::warn!("Session hydration failed: {error}");
-            return StatusCode::INTERNAL_SERVER_ERROR.into_response();
+        if let Some(id) = session_id {
+            match state.sessions.hydrate(id).await {
+                Ok(in_use) => _in_use = Some(in_use),
+                Err(error) => {
+                    tracing::warn!(session_id = %id, "Session hydration failed: {error}");
+                    return StatusCode::INTERNAL_SERVER_ERROR.into_response();
+                }
+            }
         }
     }
     next.run(request).await

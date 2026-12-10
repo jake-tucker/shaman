@@ -91,7 +91,7 @@ async fn hydration_brings_an_unpinned_posture_up_to_the_current_settings() {
     let child_id = child.snapshot.session.id;
     let (repository, writer, store) = deferred_store(directory.path(), vec![root, child]).await;
 
-    store.hydrate(child_id).await.unwrap();
+    drop(store.hydrate(child_id).await.unwrap());
 
     let expected = claude_posture(ClaudePermissionMode::Auto);
     assert_eq!(
@@ -128,7 +128,7 @@ async fn a_settings_change_refreshes_loaded_sessions_and_passes_over_deferred_on
     let (repository, writer, store) =
         deferred_store(directory.path(), vec![opened, deferred]).await;
 
-    store.hydrate(opened_id).await.unwrap();
+    drop(store.hydrate(opened_id).await.unwrap());
     let mut settings = EffectiveSettings::default();
     settings.provider.claude.permission_mode = ClaudePermissionMode::DontAsk;
     let updates = store.reconcile_approval_postures(&settings);
@@ -176,8 +176,8 @@ async fn reconciling_one_session_refreshes_its_tree_and_no_other() {
     let other_id = other.snapshot.session.id;
     let (_repository, writer, store) =
         deferred_store(directory.path(), vec![root, child, other]).await;
-    store.hydrate(root_id).await.unwrap();
-    store.hydrate(other_id).await.unwrap();
+    drop(store.hydrate(root_id).await.unwrap());
+    drop(store.hydrate(other_id).await.unwrap());
     let mut settings = EffectiveSettings::default();
     settings.provider.claude.permission_mode = ClaudePermissionMode::DontAsk;
 
@@ -273,7 +273,7 @@ async fn a_brokered_subagent_read_back_by_the_next_process_keeps_its_own_actor_a
         Some(child_id),
         "a brokered Subagent owns its actor before its history is read"
     );
-    store.hydrate(child_id).await.unwrap();
+    drop(store.hydrate(child_id).await.unwrap());
     assert_eq!(store.actor_owner(child_id), Some(child_id), "and after");
     assert_eq!(
         snapshot(&store, root_id).session.approval_posture,
@@ -345,7 +345,7 @@ async fn each_level_of_a_tree_derives_from_the_level_above_it() {
     let (_repository, writer, store) =
         deferred_store(directory.path(), vec![root, codex, copilot, claude, native]).await;
 
-    store.hydrate(native_id).await.unwrap();
+    drop(store.hydrate(native_id).await.unwrap());
 
     let reading = |value, pinned| {
         Some(SessionApprovalPosture {
@@ -406,7 +406,7 @@ async fn a_settings_change_rederives_a_brokered_subagent_and_owes_its_own_actor_
     );
     let child_id = child.snapshot.session.id;
     let (_repository, writer, store) = deferred_store(directory.path(), vec![root, child]).await;
-    store.hydrate(child_id).await.unwrap();
+    drop(store.hydrate(child_id).await.unwrap());
 
     let mut settings = EffectiveSettings::default();
     settings.provider.claude.permission_mode = ClaudePermissionMode::BypassPermissions;

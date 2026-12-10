@@ -1094,10 +1094,13 @@ impl Run {
             return false;
         };
         let sessions = &self.actions.parts.sessions;
-        if let Err(error) = sessions.hydrate(session).await {
-            tracing::warn!(%session, %error, "a pull request was not linked to its Session");
-            return false;
-        }
+        let _in_use = match sessions.hydrate(session).await {
+            Ok(in_use) => in_use,
+            Err(error) => {
+                tracing::warn!(%session, %error, "a pull request was not linked to its Session");
+                return false;
+            }
+        };
         sessions
             .link_pull_request(
                 session,

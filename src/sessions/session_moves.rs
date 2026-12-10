@@ -1151,7 +1151,7 @@ mod tests {
         let restored = repository.load_sessions().await.expect("read Sessions");
         let (writer, storage) = StorageWriter::spawn(repository);
         let store = SessionStore::new(restored, storage, Vec::new(), Default::default());
-        store.hydrate(session_id).await.expect("read its history");
+        drop(store.hydrate(session_id).await.expect("read its history"));
         (writer, store)
     }
 

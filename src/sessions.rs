@@ -39,6 +39,7 @@ mod eviction;
 pub(crate) use eviction::{
     ProviderActors, Released, SESSION_EVICTION_INTERVAL, SESSION_IDLE_EVICTION,
 };
+pub(crate) use hydration::InUse;
 #[cfg(test)]
 mod eviction_tests;
 mod file_diffs;
@@ -248,6 +249,9 @@ struct SessionStoreState {
     /// written over what the guarded one recorded.
     guarded_checkout_recordings: HashMap<crate::protocol::CheckoutId, u64>,
     deferred: Option<DeferredSessions>,
+    /// How many acts upon each Session are under way, which keep its tree in
+    /// memory (see [`hydration::InUse`]).
+    in_use: HashMap<SessionId, usize>,
     /// The Sessions whose undelivered Prompt a stored Worktree preparation can
     /// still deliver, so restoring their history leaves that Prompt standing
     /// where it withdraws every other one nothing is left to deliver.
@@ -706,6 +710,7 @@ impl SessionStore {
             observed_checkouts: HashMap::new(),
             guarded_checkout_recordings: HashMap::new(),
             deferred,
+            in_use: HashMap::new(),
             resumable_preparations: resumable_preparations.into_iter().collect(),
             posture_generations: HashMap::new(),
             provider_kinds: None,

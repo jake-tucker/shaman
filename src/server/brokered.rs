@@ -181,10 +181,13 @@ pub(super) async fn spawn_brokered_subagent(
         Err(PeerAnswer::Spawn(answer)) => return Json(answer).into_response(),
         Err(PeerAnswer::Delegation(_)) => unreachable!("a spawn is answered as a spawn"),
     };
-    if let Err(error) = state.sessions.hydrate(spawn.session_id).await {
-        tracing::warn!("Session hydration failed: {error}");
-        return StatusCode::INTERNAL_SERVER_ERROR.into_response();
-    }
+    let _in_use = match state.sessions.hydrate(spawn.session_id).await {
+        Ok(in_use) => in_use,
+        Err(error) => {
+            tracing::warn!("Session hydration failed: {error}");
+            return StatusCode::INTERNAL_SERVER_ERROR.into_response();
+        }
+    };
     let retried = match state.sessions.owning_peer(spawn.session_id) {
         Some(owner) if owner == peer.fingerprint => true,
         Some(_) => return not_owning_peer("spawn it"),

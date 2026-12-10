@@ -1871,13 +1871,16 @@ impl ProviderOrchestrator {
             _ = super::wait_for_shutdown(&mut shutdown) => return,
             hydrated = self.sessions.hydrate(session_id) => hydrated,
         };
-        if let Err(error) = hydrated {
-            self.sessions.watch_wake_failed(
-                session_id,
-                &format!("its history could not be read back in: {error}"),
-            );
-            return;
-        }
+        let _in_use = match hydrated {
+            Ok(in_use) => in_use,
+            Err(error) => {
+                self.sessions.watch_wake_failed(
+                    session_id,
+                    &format!("its history could not be read back in: {error}"),
+                );
+                return;
+            }
+        };
         if !self.sessions.owes_watch_wake(session_id) {
             return;
         }
@@ -9322,7 +9325,7 @@ running 1 test",
             .await
             .expect("read the store back");
         let sessions = SessionStore::new(restored, storage, Vec::new(), Default::default());
-        sessions.hydrate(owning).await.expect("hydrate the tree");
+        drop(sessions.hydrate(owning).await.expect("hydrate the tree"));
         let resuming = sessions
             .begin_continuation(owning, provider_identity())
             .expect("the resumed conversation works again");

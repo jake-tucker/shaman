@@ -1419,7 +1419,7 @@ mod tests {
 
         let (writer, third) = store(data_dir.path()).await;
         assert!(third.sessions_owing_watch_wakes().is_empty());
-        third.hydrate(session_id).await.unwrap();
+        drop(third.hydrate(session_id).await.unwrap());
         let directory = third.session(session_id).unwrap().execution_directory.path;
         let Ok(ReportContinuation::Began(turn_id, reports)) =
             third.begin_report_continuation(session_id, agent(), &directory)
@@ -1486,7 +1486,7 @@ mod tests {
 
         let (writer, second) = store(data_dir.path()).await;
         assert_eq!(second.sessions_owing_watch_wakes(), [(session_id, 0)]);
-        second.hydrate(session_id).await.unwrap();
+        drop(second.hydrate(session_id).await.unwrap());
         let again = second.take_held_reports(session_id);
         let told = Report::from(PullRequestWatchReport {
             updates: vec![merged],
@@ -1801,7 +1801,7 @@ mod tests {
         // Moved with no history read, and again once it is.
         second.record_watch_findings(session_id, vec![found(&target(&second, 7), false, None)]);
         assert_eq!(monitoring(&second, session_id), None);
-        second.hydrate(session_id).await.unwrap();
+        drop(second.hydrate(session_id).await.unwrap());
         assert_eq!(target(&second, 7).watch.checks_pending, Some(false));
         assert!(!watched(&second, session_id)[0].unwrap().holding);
         second.end_pull_request_watches(session_id);
@@ -1826,7 +1826,7 @@ mod tests {
             .watch_pull_request(session_id, link(7), None, false)
             .unwrap();
         assert!(target(&third, 7).watch.failed_checks.is_empty());
-        third.hydrate(session_id).await.unwrap();
+        drop(third.hydrate(session_id).await.unwrap());
         third.delete(session_id).unwrap();
         writer.shutdown().await.unwrap();
         drop(third);

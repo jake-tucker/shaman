@@ -332,10 +332,13 @@ impl CopyWriter {
         let Some(session) = session else {
             return Work::default();
         };
-        if let Err(error) = self.sessions.hydrate(session).await {
-            tracing::warn!(%session, %error, "copy is written without the Session it is of");
-            return Work::default();
-        }
+        let _in_use = match self.sessions.hydrate(session).await {
+            Ok(in_use) => in_use,
+            Err(error) => {
+                tracing::warn!(%session, %error, "copy is written without the Session it is of");
+                return Work::default();
+            }
+        };
         let Some(snapshot) = self.sessions.snapshot(session) else {
             return Work::default();
         };
