@@ -45,7 +45,7 @@ use shaman_protocol::{
 use zeroize::Zeroizing;
 
 use crate::{
-    forge_guidance::{ErrorGuidance, GITHUB_DOT_COM, GuidanceContext},
+    forge_guidance::{ErrorGuidance, GITHUB_DOT_COM, GuidanceContext, countdown_changes_at},
     status::StatusRole,
 };
 
@@ -735,16 +735,7 @@ impl IntegrationsSettings {
         else {
             return None;
         };
-        let remaining = retry_at.0.checked_sub(self.now).filter(|left| *left > 0)?;
-        // As `countdown` words it: whole seconds rounded up, then whole
-        // minutes past the first.
-        let seconds = remaining.div_ceil(1_000);
-        let left_when_changed = match seconds {
-            61.. => (seconds.div_ceil(60) - 1) * 60,
-            60 => 59,
-            _ => seconds - 1,
-        };
-        Some(SessionTimestamp(retry_at.0 - left_when_changed * 1_000))
+        countdown_changes_at(retry_at, self.now())
     }
 
     fn now(&self) -> SessionTimestamp {
