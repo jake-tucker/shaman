@@ -48,6 +48,11 @@ pub const BROKERED_SUBAGENT_EVENT: &str = "brokered_subagent_event";
 pub struct InheritedApprovalPosture {
     pub value: ApprovalPosture,
     pub pinned: bool,
+    /// Whether the spawner, or any Session above it, may change nothing,
+    /// which the posture read from `value` on another Provider cannot say
+    /// (ADR-0112, added at protocol 153).
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub read_only: bool,
 }
 
 /// What `POST /v1/brokered-subagents` asks: a brokered Subagent to spawn on

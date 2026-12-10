@@ -381,12 +381,16 @@ pub enum OpenedPullRequest {
 }
 
 impl Forge {
-    /// Opens `asked` in `repository` on `host`, as a person waits on it.
+    /// Opens `asked` in `repository` on `host`, for whoever `priority` says
+    /// waits on it. One renamed since its remote was is opened in by the name
+    /// it goes by now: its host sends what is written to the old one away,
+    /// having done nothing.
     pub async fn open_pull_request(
         &self,
         host: &ForgeHost,
         repository: &str,
         asked: &PullRequestToOpen,
+        priority: Priority,
     ) -> Result<OpenedPullRequest, ForgeError> {
         let (owner, _) = owner_and_name(repository)?;
         let (head_owner, head_name) = owner_and_name(&asked.head_repository)?;
@@ -406,14 +410,23 @@ impl Forge {
         if crosses && head_owner.eq_ignore_ascii_case(owner) {
             body["head_repo"] = Value::String(head_name.to_owned());
         }
-        let answer = self
-            .call(ApiRequest::send(
-                host.clone(),
-                Method::POST,
-                &format!("/repos/{repository}/pulls"),
-                Some(body),
-            ))
-            .await?;
+        let open_in = |repository: &str| {
+            self.call(
+                ApiRequest::send(
+                    host.clone(),
+                    Method::POST,
+                    &format!("/repos/{repository}/pulls"),
+                    Some(body.clone()),
+                )
+                .priority(priority),
+            )
+        };
+        let mut repository = repository.to_owned();
+        let mut answer = open_in(&repository).await?;
+        if (300..400).contains(&answer.status) {
+            repository = self.goes_by(host, &repository, priority).await?;
+            answer = open_in(&repository).await?;
+        }
         let said: Value = answer.json()?;
         if !(200..300).contains(&answer.status) {
             return Ok(OpenedPullRequest::Refused(refusal_words(&said)));
@@ -440,7 +453,7 @@ impl Forge {
             "headRepository": { "nameWithOwner": of("/head/repo/full_name") },
             "headRepositoryOwner": { "login": of("/head/repo/owner/login") },
         });
-        detail_of(&node, host, repository, answer.read_at)
+        detail_of(&node, host, &repository, answer.read_at)
             .map(|detail| OpenedPullRequest::Opened(Box::new(detail)))
     }
 }

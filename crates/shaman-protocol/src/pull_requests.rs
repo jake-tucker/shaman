@@ -14,7 +14,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::{
     ExecutionDirectory, ForgeErrorKind, ForgeKind, RepositoryId, SessionId, SessionTimestamp,
-    forge::readable_forge_error, forge_host_name,
+    WorkspaceId, forge::readable_forge_error, forge_host_name,
 };
 
 /// Where a Server answers the working-tree status of a directory's branch.
@@ -29,6 +29,12 @@ pub const GIT_CHECKOUT_PR_PATH: &str = "/v1/git/checkout-pr";
 pub const PULL_REQUEST_LINKED_SESSIONS_PATH: &str = "/v1/pull-requests/linked-sessions";
 /// Where a Server reads many pull requests' statuses at once.
 pub const PULL_REQUEST_STATUSES_PATH: &str = "/v1/pull-requests/statuses";
+/// Where a Server reads one pull request, as a Sidekick reads a Remote's.
+pub const PULL_REQUEST_READ_PATH: &str = "/v1/pull-requests/read";
+/// Where a Server lists a repository's pull requests.
+pub const PULL_REQUEST_LIST_PATH: &str = "/v1/pull-requests/list";
+/// Where a Server reads the logs of a pull request's checks.
+pub const PULL_REQUEST_CI_LOGS_PATH: &str = "/v1/pull-requests/ci-logs";
 
 /// Where a Session is made to watch a pull request, and to watch it no more.
 pub const SESSION_PULL_REQUEST_WATCH_PATH: &str = "/v1/sessions/{session_id}/pull-requests/watch";
@@ -724,6 +730,276 @@ pub struct PullRequestStatuses {
     pub statuses: Vec<PullRequestStatus>,
 }
 
+/// Which pull request is asked of, or which repository's: by its URL; or by
+/// its number in `repository`, as `owner/name`, on `host`, each read of the
+/// Workspace `workspace_id` names where it goes unsaid — the repository its
+/// `upstream` remote names, or else its `origin`'s.
+#[derive(Clone, Debug, Default, Deserialize, Eq, PartialEq, Serialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
+pub struct PullRequestTarget {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub url: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub host: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub repository: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub number: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub workspace_id: Option<WorkspaceId>,
+}
+
+/// A part of a pull request read only where it is asked for.
+#[derive(Clone, Copy, Debug, Deserialize, Eq, Hash, PartialEq, Serialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
+#[cfg_attr(feature = "schema", schemars(extend("x-unknown-kinds" = "tolerated")))]
+#[serde(rename_all = "snake_case")]
+pub enum PullRequestSection {
+    /// Its description.
+    Body,
+    /// Each check of its head commit.
+    Checks,
+    /// Its reviews' threads, unresolved alone unless asked otherwise.
+    Threads,
+    /// Its comments, and what its reviews say of themselves.
+    Comments,
+    Diff,
+    /// A part this build does not know, from a side newer than it, which
+    /// reads as none.
+    #[serde(other)]
+    Unknown,
+}
+
+/// What `POST /v1/pull-requests/read` is asked: a pull request, how it
+/// stands, and the parts of it named — or, by `cursor`, what followed where
+/// an earlier answer ended, of the part that ended there alone.
+#[derive(Clone, Debug, Default, Deserialize, Eq, PartialEq, Serialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
+pub struct ReadPullRequestRequest {
+    pub target: PullRequestTarget,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub include: Vec<PullRequestSection>,
+    /// Whether resolved threads are read too.
+    #[serde(default)]
+    pub include_resolved: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cursor: Option<String>,
+}
+
+/// How many of a pull request's checks stand each way.
+#[derive(Clone, Copy, Debug, Default, Deserialize, Eq, PartialEq, Serialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
+pub struct PullRequestCheckCounts {
+    pub passed: u64,
+    pub pending: u64,
+    pub failed: u64,
+    /// Whether some could not be read, so there may be more than these.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub incomplete: bool,
+}
+
+/// Something somebody wrote on a pull request.
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
+pub struct PullRequestRemark {
+    pub id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub author: Option<String>,
+    pub body: String,
+    /// Whether `body` was cut short.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub truncated: bool,
+    pub created_at: SessionTimestamp,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub url: Option<String>,
+    /// What a review decided, in its Forge's word.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub review_state: Option<String>,
+}
+
+/// A thread of a review: where it stands in the change, and what was said.
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
+pub struct PullRequestThread {
+    /// What replying to it or resolving it names it by.
+    pub id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub path: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub line: Option<u64>,
+    #[serde(default)]
+    pub resolved: bool,
+    /// Whether the lines it is on have changed since.
+    #[serde(default)]
+    pub outdated: bool,
+    pub comments: Vec<PullRequestRemark>,
+    /// Whether more was said in it than `comments` holds.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub truncated: bool,
+}
+
+/// Text of a pull request, as much of it as is told.
+#[derive(Clone, Debug, Default, Deserialize, Eq, PartialEq, Serialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
+pub struct PullRequestText {
+    pub text: String,
+    /// Whether there is more of it.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub truncated: bool,
+}
+
+/// What `POST /v1/pull-requests/read` answers: how the pull request stands,
+/// and each part of it that was asked for. Everything its Forge's users
+/// wrote is held to what a reader can see, with no credential in it.
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
+pub struct PullRequestReading {
+    pub pull_request: PullRequestRef,
+    pub url: String,
+    pub head_sha: String,
+    pub snapshot: PullRequestSnapshot,
+    /// How many commits its base has that its head does not, where the Forge
+    /// said.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub behind_by: Option<u64>,
+    /// Whether its Forge merges it by itself once it may be.
+    #[serde(default)]
+    pub auto_merge_enabled: bool,
+    #[serde(default)]
+    pub checks: PullRequestCheckCounts,
+    #[serde(default)]
+    pub unresolved_threads: u64,
+    /// Whether there are more threads than were counted.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub unresolved_threads_truncated: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub body: Option<PullRequestText>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub check_runs: Option<Vec<PullRequestCheck>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub threads: Option<Vec<PullRequestThread>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub comments: Option<Vec<PullRequestRemark>>,
+    /// What reads the threads and comments after these, where there are any.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub conversation_cursor: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub diff: Option<PullRequestText>,
+    /// What reads the rest of the diff, where there is more.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub diff_cursor: Option<String>,
+}
+
+/// Which pull requests a listing reads.
+#[derive(Clone, Copy, Debug, Default, Deserialize, Eq, PartialEq, Serialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
+#[cfg_attr(feature = "schema", schemars(extend("x-unknown-kinds" = "tolerated")))]
+#[serde(rename_all = "snake_case")]
+pub enum PullRequestListState {
+    #[default]
+    Open,
+    /// Closed without being merged.
+    Closed,
+    Merged,
+    All,
+    /// A choice this build does not know, from a side newer than it, which
+    /// reads as every one.
+    #[serde(other)]
+    Unknown,
+}
+
+/// What `POST /v1/pull-requests/list` is asked: the pull requests of the
+/// repository `target` names, its number and any pull request its URL names
+/// passed over, those most lately changed first.
+#[derive(Clone, Debug, Default, Deserialize, Eq, PartialEq, Serialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
+pub struct PullRequestListRequest {
+    pub target: PullRequestTarget,
+    #[serde(default)]
+    pub state: PullRequestListState,
+    /// Words to find, searched as words.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub text: String,
+    /// Those opened by this login, or by the viewer where it is `@me`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub author: Option<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub labels: Vec<String>,
+    /// Those whose head is this branch, and those to merge into this one.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub head: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub base: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub page_size: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cursor: Option<String>,
+}
+
+/// One pull request as a listing read it.
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
+pub struct ListedPullRequest {
+    pub pull_request: PullRequestRef,
+    pub url: String,
+    pub snapshot: PullRequestSnapshot,
+}
+
+/// What `POST /v1/pull-requests/list` answers.
+#[derive(Clone, Debug, Default, Deserialize, Eq, PartialEq, Serialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
+pub struct PullRequestListing {
+    pub host: String,
+    pub repository: String,
+    pub pull_requests: Vec<ListedPullRequest>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub next_cursor: Option<String>,
+}
+
+/// What `POST /v1/pull-requests/ci-logs` is asked: the logs of the check
+/// named, or of those that failed, each its last `tail_lines` lines.
+#[derive(Clone, Debug, Default, Deserialize, Eq, PartialEq, Serialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
+pub struct PullRequestCiLogsRequest {
+    pub target: PullRequestTarget,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub check: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tail_lines: Option<u32>,
+}
+
+/// What one check's log ends with.
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
+pub struct PullRequestCiLog {
+    pub name: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub url: Option<String>,
+    /// Its log, or what the check reported of itself where it has none;
+    /// none where neither could be read.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub log: Option<String>,
+    /// Whether there is more of it, before what is here.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub truncated: bool,
+    /// What its reader should know of the log, or why there is none.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub detail: Option<String>,
+}
+
+/// What `POST /v1/pull-requests/ci-logs` answers.
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
+pub struct PullRequestCiLogs {
+    pub pull_request: PullRequestRef,
+    pub url: String,
+    pub head_sha: String,
+    pub checks: Vec<PullRequestCiLog>,
+    /// How many more checks failed than are here.
+    #[serde(default)]
+    pub omitted: u64,
+}
+
 /// A Session's Pull Request Links as they stand now, carried to a client
 /// that may be listing that Session without having it open.
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
@@ -780,6 +1056,14 @@ mod tests {
         assert_eq!(
             serde_json::from_str::<PullRequestWatchUntil>("\"approved\"").unwrap(),
             PullRequestWatchUntil::Unknown
+        );
+        assert_eq!(
+            serde_json::from_str::<PullRequestSection>("\"commits\"").unwrap(),
+            PullRequestSection::Unknown
+        );
+        assert_eq!(
+            serde_json::from_str::<PullRequestListState>("\"draft\"").unwrap(),
+            PullRequestListState::Unknown
         );
         assert_eq!(
             serde_json::from_str::<WorkingTreeChange>("\"ignored\"").unwrap(),

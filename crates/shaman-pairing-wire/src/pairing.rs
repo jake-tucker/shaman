@@ -44,13 +44,15 @@ use shaman_protocol::{
 };
 use shaman_protocol::{
     BranchPullRequestStatus, BranchPullRequestStatusRequest, CheckoutPullRequestRequest,
-    GIT_BRANCH_PR_STATUS_PATH, GIT_CHECKOUT_PR_PATH, GIT_RESOLVE_PR_PATH,
-    GIT_WORKING_TREE_STATUS_PATH, LinkPullRequestRequest, PULL_REQUEST_LINKED_SESSIONS_PATH,
-    PULL_REQUEST_STATUSES_PATH, PullRequestCheckout, PullRequestLinkedSessionsAnswer,
-    PullRequestLinkedSessionsRequest, PullRequestStatuses, PullRequestStatusesRequest,
-    ResolvePullRequestRequest, ResolvedPullRequest, SessionPullRequestLinks,
-    UnlinkPullRequestRequest, UnwatchPullRequestRequest, WatchPullRequestAnswer,
-    WatchPullRequestRequest, WorkingTreeStatus, WorkingTreeStatusRequest,
+    FOR_AGENT_HEADER, GIT_BRANCH_PR_STATUS_PATH, GIT_CHECKOUT_PR_PATH, GIT_RESOLVE_PR_PATH,
+    GIT_WORKING_TREE_STATUS_PATH, LinkPullRequestRequest, PULL_REQUEST_CI_LOGS_PATH,
+    PULL_REQUEST_LINKED_SESSIONS_PATH, PULL_REQUEST_LIST_PATH, PULL_REQUEST_READ_PATH,
+    PULL_REQUEST_STATUSES_PATH, PullRequestCheckout, PullRequestCiLogs, PullRequestCiLogsRequest,
+    PullRequestLinkedSessionsAnswer, PullRequestLinkedSessionsRequest, PullRequestListRequest,
+    PullRequestListing, PullRequestReading, PullRequestStatuses, PullRequestStatusesRequest,
+    ReadPullRequestRequest, ResolvePullRequestRequest, ResolvedPullRequest,
+    SessionPullRequestLinks, UnlinkPullRequestRequest, UnwatchPullRequestRequest,
+    WatchPullRequestAnswer, WatchPullRequestRequest, WorkingTreeStatus, WorkingTreeStatusRequest,
 };
 
 use crate::{HeaderEncoding, HeaderSent, WireSchema};
@@ -85,6 +87,7 @@ fn headers(wire: &mut WireSchema) {
         .header::<SessionErrorCode>(SESSION_ERROR_CODE_HEADER, Text, Answer, false)
         .header::<Author>(AUTHOR_HEADER, Base64UrlJson, Request, false)
         .header::<ActId>(ACT_HEADER, Text, Request, false)
+        .header::<String>(FOR_AGENT_HEADER, Text, Request, false)
         .header::<PromptAdmission>(PROMPT_ADMISSION_HEADER, Text, Answer, false)
         // A Peer may ask for what the Session API answers gzipped, and is
         // answered so where it is JSON or an event stream; one that does not
@@ -199,6 +202,15 @@ fn workspaces(wire: &mut WireSchema) {
         .body::<PullRequestStatusesRequest>()
         .answer::<PullRequestStatuses>();
     git_actions(wire);
+    wire.api(&format!("POST {PULL_REQUEST_READ_PATH}"))
+        .body::<ReadPullRequestRequest>()
+        .answer::<PullRequestReading>();
+    wire.api(&format!("POST {PULL_REQUEST_LIST_PATH}"))
+        .body::<PullRequestListRequest>()
+        .answer::<PullRequestListing>();
+    wire.api(&format!("POST {PULL_REQUEST_CI_LOGS_PATH}"))
+        .body::<PullRequestCiLogsRequest>()
+        .answer::<PullRequestCiLogs>();
     // What a Remote of the Serving Server is asked, carried on to it: the
     // same routes again.
     wire.api("ANY /v1/remotes/{name}/{*path}");

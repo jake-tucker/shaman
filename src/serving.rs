@@ -4560,7 +4560,8 @@ mod tests {
     fn a_peer_asks_of_pull_requests_as_its_own_client_does() {
         use crate::protocol::{
             GIT_BRANCH_PR_STATUS_PATH, GIT_CHECKOUT_PR_PATH, GIT_RESOLVE_PR_PATH,
-            GIT_WORKING_TREE_STATUS_PATH, PULL_REQUEST_LINKED_SESSIONS_PATH,
+            GIT_WORKING_TREE_STATUS_PATH, PULL_REQUEST_CI_LOGS_PATH,
+            PULL_REQUEST_LINKED_SESSIONS_PATH, PULL_REQUEST_LIST_PATH, PULL_REQUEST_READ_PATH,
             PULL_REQUEST_STATUSES_PATH,
         };
         let held = schema_routes("api");
@@ -4572,6 +4573,9 @@ mod tests {
             (Method::POST, GIT_CHECKOUT_PR_PATH),
             (Method::POST, PULL_REQUEST_LINKED_SESSIONS_PATH),
             (Method::POST, PULL_REQUEST_STATUSES_PATH),
+            (Method::POST, PULL_REQUEST_READ_PATH),
+            (Method::POST, PULL_REQUEST_LIST_PATH),
+            (Method::POST, PULL_REQUEST_CI_LOGS_PATH),
             (Method::POST, "/v1/sessions/{session_id}/pull-requests"),
             (Method::DELETE, "/v1/sessions/{session_id}/pull-requests"),
             (

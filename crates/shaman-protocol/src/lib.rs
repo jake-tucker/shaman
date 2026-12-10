@@ -94,7 +94,7 @@ pub use workspace_paths::{MANAGED_WORKTREE_DIRECTORY, PathStyle, WorkspacePaths}
 /// The protocol version this build speaks: stated on every request a Peer
 /// makes of a Serving Server and on every answer that Server gives, and
 /// moved with every change to the wire (ADR-0078).
-pub const PROTOCOL_VERSION: u32 = 152;
+pub const PROTOCOL_VERSION: u32 = 153;
 
 /// The first protocol version whose issue listings take
 /// [`IssueFilter::mentions`] and [`IssueFilter::sort`]: a Server speaking an
@@ -4394,6 +4394,13 @@ pub const AUTHOR_HEADER: &str = "x-shaman-author";
 /// act left there can be told for that act's by the Peer that sent it.
 pub const ACT_HEADER: &str = "x-shaman-act";
 
+/// The header a Server says a request it makes of a Remote is for one of its
+/// own Agents in, whatever it holds, rather than for a person at a Client: a
+/// Forge Host asked for it is asked as an Agent asks, waiting out its rate
+/// limit (ADR-0109, ADR-0112). One older than the saying of it is taken for a
+/// person's.
+pub const FOR_AGENT_HEADER: &str = "x-shaman-for-agent";
+
 /// The header a newly admitted Prompt's answer says how the Session took it
 /// in: `new_turn` where it begins a Turn of its own, `steer` where it steers
 /// the Turn working, and `queued` where it waits behind that Turn — which a
@@ -6200,6 +6207,12 @@ pub struct RemoteParent {
     /// How many brokered Subagents the Peer allows to work at once in one
     /// tree.
     pub origin_max_concurrent: u32,
+    /// Whether the spawner, or any Session above it on the Peer, may change
+    /// nothing, as the Peer last said: the Subagent may then change nothing
+    /// on a Forge either, whatever posture it reads from its spawner's
+    /// (ADR-0112, added at protocol 153).
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub read_only: bool,
 }
 
 impl Author {

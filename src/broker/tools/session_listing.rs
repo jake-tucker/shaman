@@ -25,7 +25,9 @@ use time::{
 };
 
 use super::{
-    BrokerTool, ToolRefusal, limit_argument, listed, moment_argument,
+    BrokerTool, ToolRefusal,
+    forge::{linked_issue_key, linked_pull_request_key},
+    limit_argument, listed, moment_argument,
     origins::{self, Unanswered},
     takes_only,
 };
@@ -41,6 +43,9 @@ use crate::{
 /// Sidekick may ask for any number of rows more or fewer; none at all is no
 /// listing, so it is refused.
 const DEFAULT_LIMIT: usize = 20;
+/// How many of the pull requests, and of the issues, a Session links its row
+/// names: read_session gives them all.
+const MOST_LINKS: usize = 20;
 
 pub(super) const DESCRIPTION: &str = "\
 List the Sessions on this Shaman server — the user's work in every Workspace — \
@@ -74,7 +79,10 @@ may wake it, or null; \"waiting\", only beside \"needs_intervention\", of the \
 shape {\"approvals\": n, \"questionnaires\": n}, counting what waits in it \
 and its Subagents at any depth — read_session finds a Questionnaire you may \
 answer, while an Approval is the user's alone to decide; \"last_active\", the RFC 3339 moment it last moved; and \
-\"settled\", whether it is set aside. A row for a Session Shaman could not read \
+\"settled\", whether it is set aside; and, where it links any, \
+\"linked_pull_requests\", each with its \"key\" such as owner/name#12, its \
+\"state\" and whether the session is \"watching\" it, and \"linked_issues\", \
+each such as owner/name#12. A row for a Session Shaman could not read \
 also carries \"unreadable\": true. A Subagent's Session is never listed. A \
 listing \"everywhere\" lists only what each server answered with now: one \
 with a Remote that did not answer also has \"unanswered\", a list naming each \
@@ -409,6 +417,12 @@ struct ListedSession {
     waiting: Option<Waiting>,
     last_active: String,
     settled: bool,
+    /// The pull requests and issues it links, each in as little as tells it
+    /// from others, and nothing where it links none.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    linked_pull_requests: Vec<Value>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    linked_issues: Vec<Value>,
     /// Set only for a Session Shaman could not read, which nothing but a
     /// listing can do anything with.
     #[serde(skip_serializing_if = "std::ops::Not::not")]
@@ -458,6 +472,7 @@ pub(super) fn listing(
 
 fn listed_session(origin: Outlook, session: &SessionListItem, settled: bool) -> ListedSession {
     let standing = StandingReading::of(session).standing();
+    let links = session.readable();
     ListedSession {
         session_id: session.id(),
         origin: origins::row_origin(origin),
@@ -472,6 +487,18 @@ fn listed_session(origin: Outlook, session: &SessionListItem, settled: bool) -> 
         },
         last_active: spelled(session.updated_at()),
         settled,
+        linked_pull_requests: links
+            .into_iter()
+            .flat_map(|summary| &summary.linked_pull_requests)
+            .take(MOST_LINKS)
+            .map(linked_pull_request_key)
+            .collect(),
+        linked_issues: links
+            .into_iter()
+            .flat_map(|summary| &summary.linked_issues)
+            .take(MOST_LINKS)
+            .map(linked_issue_key)
+            .collect(),
         unreadable: session.readable().is_none(),
     }
 }

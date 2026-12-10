@@ -109,6 +109,8 @@ pub(crate) struct GhCli {
     running: Semaphore,
     tokens: Mutex<Tokens>,
     accounts: Mutex<Expiring<(), Result<GhAccounts, GhFailure>>>,
+    /// The hosts it listed whenever it last did, however long ago.
+    listed: Mutex<Vec<ForgeHost>>,
     standing: Mutex<GhStanding>,
 }
 
@@ -142,6 +144,7 @@ impl GhCli {
             running: Semaphore::new(GH_PROCESS_CONCURRENCY),
             tokens: Mutex::new(Expiring::new(TOKENS_KEPT)),
             accounts: Mutex::new(Expiring::new(1)),
+            listed: Mutex::default(),
             standing: Mutex::default(),
         }
     }
@@ -252,9 +255,22 @@ impl GhCli {
             Ok(_) => self.token_ttl,
             Err(_) => self.missing_ttl,
         };
+        if let Ok(accounts) = &answer {
+            *lock(&self.listed) = accounts
+                .hosts
+                .iter()
+                .map(|(host, _)| host.clone())
+                .collect();
+        }
         let answered = self.clock.now();
         lock(&self.accounts).insert((), answer.clone(), after(answered, ttl), answered);
         answer
+    }
+
+    /// The hosts `gh` listed whenever it last did: what is known of it
+    /// without running it.
+    pub(crate) fn hosts_last_listed(&self) -> Vec<ForgeHost> {
+        lock(&self.listed).clone()
     }
 
     /// Runs `gh` with `args` in its sandbox, once fewer than

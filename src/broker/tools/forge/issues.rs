@@ -1,0 +1,970 @@
+//! The Tools reading and changing issues (ADR-0110, ADR-0112): through the
+//! Issue Trackers this Server reaches, or for a Sidekick a Remote's, read
+//! with that Server's own sign-in.
+//!
+//! A change is refused wherever the issue's scope is none of the calling
+//! Session's own Workspace's, though another of this Server's Workspaces may
+//! hold it ([`IssueTrackers::for_agent_of`]): the trackers themselves hold an
+//! Agent to that, so no Tool here can forget to.
+
+use std::collections::BTreeMap;
+
+use base64::{Engine as _, engine::general_purpose::URL_SAFE_NO_PAD};
+use serde::{Deserialize, Serialize};
+use serde_json::{Value, json};
+
+use super::{
+    Asked, ForgeServices,
+    arguments::{MOST_NAMES, TITLE_CHARS},
+    reading::AGENT,
+    telling::{self, ISSUE, MOST_LISTED},
+};
+use crate::{
+    broker::tools::{BrokerTools, ToolRefusal, origins},
+    forge::pull_request_reading::{BODY_BYTES, CONVERSATION_BYTES, REMARK_BYTES},
+    issues::IssueTrackers,
+    protocol::{
+        CommentOnIssueRequest, CreateIssueRequest, ISSUE_COMMENTS_LIST_PATH, ISSUE_DETAIL_PATH,
+        ISSUE_LIST_PATH, ISSUE_RESOLVE_URL_PATH, ISSUE_SCOPES_PATH, IssueComment, IssueCommentPage,
+        IssueCommentsRequest, IssueDetail, IssueDetailRequest, IssueErrorKind, IssueFilter,
+        IssueListRequest, IssueListState, IssueListing, IssueRef, IssueScopeRef, IssueScopes,
+        IssueSummary, IssueTrackerKind, IssueUrlRequest, Outlook, ResolvedIssueUrl,
+        SetIssueStateRequest, UpdateIssueRequest, WorkspaceId,
+    },
+    server::operations::Origins,
+    sessions::ForgeStand,
+};
+
+/// The most cursors a listing goes on from at once.
+const MOST_CURSORS: usize = 200;
+/// What a comment costs beside its words.
+const COMMENT_OVERHEAD: usize = 160;
+
+/// Where an answer's comments go on from: the page its tracker gave by
+/// `page`, or the latest, before the comment `before` of it where that is
+/// given.
+#[derive(Debug, Deserialize, Eq, PartialEq, Serialize)]
+struct CommentsCursor {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    page: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    before: Option<String>,
+}
+
+impl CommentsCursor {
+    fn spelled(&self) -> String {
+        URL_SAFE_NO_PAD.encode(serde_json::to_vec(self).expect("a cursor always serializes"))
+    }
+
+    fn read(text: &str) -> Option<Self> {
+        serde_json::from_slice(&URL_SAFE_NO_PAD.decode(text).ok()?).ok()
+    }
+}
+
+/// `origin` as the first part of a cursor's key, with nothing in it that ends
+/// it: none for this Server's own.
+fn origin_key(origin: &Outlook) -> String {
+    match origin {
+        Outlook::Local => String::new(),
+        Outlook::Remote(name) => URL_SAFE_NO_PAD.encode(name),
+    }
+}
+
+fn told_comment(comment: &IssueComment) -> Value {
+    let (body, cut) = telling::quoted(ISSUE, &comment.body, REMARK_BYTES);
+    let mut told = json!({
+        "author": comment.author.as_ref().map(|author| telling::name(&author.login)),
+        "created_at": telling::moment(comment.created_at),
+        "body": body,
+    });
+    telling::with(
+        &mut told,
+        "url",
+        comment.url.as_deref().and_then(telling::link),
+    );
+    telling::marked(&mut told, "internal", comment.internal);
+    telling::marked(&mut told, "truncated", cut);
+    told
+}
+
+/// The latest of `page`'s comments — those before `before`, where that is
+/// given — within [`CONVERSATION_BYTES`], oldest first, and what reads those
+/// before them. `read_by` is what `page` itself was read by.
+fn told_comments(
+    page: &IssueCommentPage,
+    read_by: Option<&str>,
+    before: Option<&str>,
+) -> Result<(Vec<Value>, Option<String>), ToolRefusal> {
+    let end = match before {
+        None => page.comments.len(),
+        Some(before) => page
+            .comments
+            .iter()
+            .position(|comment| comment.id == before)
+            .ok_or_else(|| {
+                ToolRefusal::new(
+                    "The place that cursor was given for is gone; leave it out to read the latest \
+                     comments.",
+                )
+            })?,
+    };
+    let comments = &page.comments[..end];
+    let mut spent = 0;
+    let mut from = comments.len();
+    while from > 0 {
+        spent += comments[from - 1].body.len().min(REMARK_BYTES) + COMMENT_OVERHEAD;
+        if from < comments.len() && spent > CONVERSATION_BYTES {
+            break;
+        }
+        from -= 1;
+    }
+    let cursor = if from > 0 {
+        Some(CommentsCursor {
+            page: read_by.map(str::to_owned),
+            before: Some(comments[from].id.clone()),
+        })
+    } else {
+        page.cursor.clone().map(|page| CommentsCursor {
+            page: Some(page),
+            before: None,
+        })
+    };
+    Ok((
+        comments[from..].iter().map(told_comment).collect(),
+        cursor.map(|cursor| cursor.spelled()),
+    ))
+}
+
+fn told_summary(summary: &IssueSummary) -> Value {
+    let mut told = json!({
+        "tracker": summary.issue.tracker.as_str(),
+        "host": telling::name(&summary.issue.host),
+        "scope": telling::name(&summary.issue.scope),
+        "key": telling::name(&summary.issue.key),
+        "display_key": telling::name(&summary.display_key),
+        "url": telling::link(&summary.url),
+        "title": telling::title(ISSUE, &summary.title),
+        "state": telling::name(&summary.state.name),
+        "author": summary.author.as_ref().map(|author| telling::name(&author.login)),
+        "labels": summary
+            .labels
+            .iter()
+            .take(MOST_LISTED)
+            .map(|label| telling::name(&label.name))
+            .collect::<Vec<_>>(),
+        "assignees": summary
+            .assignees
+            .iter()
+            .take(MOST_LISTED)
+            .map(|assignee| telling::name(&assignee.login))
+            .collect::<Vec<_>>(),
+        "comment_count": summary.comment_count,
+        "updated_at": telling::moment(summary.updated_at),
+        "writable": summary.writable,
+    });
+    if !summary.issue.site.is_empty() {
+        told["site"] = json!(telling::name(&summary.issue.site));
+    }
+    told
+}
+
+fn told_detail(
+    detail: &IssueDetail,
+    timeline: bool,
+    comments: Vec<Value>,
+    cursor: Option<String>,
+) -> Value {
+    let mut told = told_summary(&detail.summary);
+    let (body, cut) = telling::quoted(ISSUE, &detail.body, BODY_BYTES);
+    told["note"] = json!(telling::note(ISSUE, "on its tracker"));
+    told["body"] = json!(body);
+    telling::marked(&mut told, "body_truncated", cut);
+    told["created_at"] = json!(telling::moment(detail.summary.created_at));
+    told["states"] = detail
+        .states
+        .iter()
+        .take(MOST_LISTED)
+        .map(|state| {
+            let mut told = json!({
+                "name": telling::name(&state.name),
+                "category": telling::word(&state.category),
+            });
+            telling::marked(&mut told, "current", state.current);
+            told
+        })
+        .collect();
+    told["capabilities"] = telling::word(&detail.capabilities);
+    let closed_at = detail
+        .timeline
+        .iter()
+        .rev()
+        .find(|event| event.kind == crate::protocol::IssueEventKind::Closed)
+        .filter(|_| detail.summary.state.category == crate::protocol::IssueStateCategory::Closed);
+    telling::with(
+        &mut told,
+        "closed_at",
+        closed_at.map(|event| telling::moment(event.at)),
+    );
+    told["linked_pull_requests"] = detail
+        .linked_pull_requests
+        .iter()
+        .take(MOST_LISTED)
+        .map(|linked| {
+            json!({
+                "display_key": telling::name(&linked.display_key),
+                "url": telling::link(&linked.url),
+                "title": telling::title(ISSUE, &linked.title),
+                "state": telling::word(&linked.state),
+                "closes_issue": linked.closes_issue,
+            })
+        })
+        .collect();
+    told["comments"] = json!(comments);
+    telling::with(&mut told, "comments_cursor", cursor);
+    if timeline {
+        told["timeline"] = detail
+            .timeline
+            .iter()
+            .take(MOST_LISTED)
+            .map(|event| {
+                let mut told = json!({
+                    "kind": telling::word(&event.kind),
+                    "at": telling::moment(event.at),
+                });
+                let named = [
+                    ("actor", event.actor.as_ref().map(|actor| &actor.login)),
+                    ("label", event.label.as_ref()),
+                    ("assignee", event.assignee.as_ref()),
+                    ("state", event.state.as_ref().map(|state| &state.name)),
+                ];
+                for (field, value) in named {
+                    telling::with(&mut told, field, value.map(|value| telling::name(value)));
+                }
+                let titled = [
+                    ("previous_title", &event.previous_title),
+                    ("title", &event.title),
+                    ("source_title", &event.source_title),
+                ];
+                for (field, value) in titled {
+                    telling::with(
+                        &mut told,
+                        field,
+                        value.as_deref().map(|value| telling::title(ISSUE, value)),
+                    );
+                }
+                telling::with(
+                    &mut told,
+                    "source_url",
+                    event.source_url.as_deref().and_then(telling::link),
+                );
+                told
+            })
+            .collect();
+    }
+    told
+}
+
+/// How an issue stands once it was changed.
+fn told_changed(detail: &IssueDetail) -> Value {
+    let mut told = told_summary(&detail.summary);
+    told["note"] = json!(telling::note(ISSUE, "on its tracker"));
+    told
+}
+
+/// `held` with `add` and without `remove`, names compared in any case.
+fn changed_names(held: Vec<String>, add: &[String], remove: &[String]) -> Vec<String> {
+    let among = |names: &[String], name: &str| {
+        names
+            .iter()
+            .any(|known| known.to_lowercase() == name.to_lowercase())
+    };
+    let mut names = held
+        .into_iter()
+        .filter(|name| !among(remove, name))
+        .collect::<Vec<_>>();
+    for name in add {
+        if !among(&names, name) && !among(remove, name) {
+            names.push(name.clone());
+        }
+    }
+    names
+}
+
+impl BrokerTools {
+    /// The trackers as the calling Agent reads them, held to its own
+    /// Workspace's scopes in what they say may be changed, and to none for a
+    /// Sidekick, which is offered nothing that changes any.
+    fn own_trackers(&self, services: &ForgeServices, stand: Option<&ForgeStand>) -> IssueTrackers {
+        match stand {
+            Some(stand) => services.issues.for_agent_of(stand.workspace.id.clone()),
+            None => services.issues.clone(),
+        }
+    }
+
+    /// The issue a call names: by its URL, or else by its key in the scope it
+    /// names, or in those of a Workspace — its own unless another is named —
+    /// the primary first.
+    pub(super) async fn issue_meant(
+        &self,
+        services: &ForgeServices,
+        asked: &Asked<'_>,
+    ) -> Result<IssueRef, ToolRefusal> {
+        let given = asked.given;
+        let origin = asked.origin()?;
+        let stand = self.own_stand(asked)?;
+        let trackers = self.own_trackers(services, stand.as_ref());
+        if let Some(url) = given.reference("url")? {
+            let resolved: ResolvedIssueUrl = match &origin {
+                Outlook::Remote(remote) => self
+                    .operations
+                    .ask_forge_at(remote, ISSUE_RESOLVE_URL_PATH, &IssueUrlRequest { url })
+                    .await
+                    .map_err(telling::remote_refusal)?,
+                Outlook::Local => trackers
+                    .resolve_url_for(&url, AGENT)
+                    .await
+                    .map_err(|error| telling::issue_refusal(&error))?,
+            };
+            return Ok(resolved.issue);
+        }
+        let key = given
+            .line("key", 64)?
+            .ok_or_else(|| given.needs("url", "the issue's page, or its `key` in a repository"))?;
+        let digits = key.strip_prefix('#').unwrap_or(&key);
+        if digits.is_empty() || !digits.bytes().all(|byte| byte.is_ascii_digit()) {
+            return Err(given.refused("key", "an issue's number, such as 12 or #12"));
+        }
+        let scopes = self
+            .scopes_meant(services, asked, &origin, stand.as_ref())
+            .await?;
+        let [scope] = &scopes[..] else {
+            // Its upstream's and its origin's: the first that has it.
+            let mut unread = None;
+            for scope in &scopes {
+                let issue = scope.issue(&key);
+                let read = match &origin {
+                    Outlook::Local => trackers
+                        .detail(&issue, false, AGENT)
+                        .await
+                        .map(drop)
+                        .map_err(|error| {
+                            (
+                                error.kind == IssueErrorKind::NotFound,
+                                telling::issue_refusal(&error),
+                            )
+                        }),
+                    Outlook::Remote(remote) => self
+                        .detail_at(remote, &issue, false)
+                        .await
+                        .map(drop)
+                        .map_err(|refusal| (true, telling::remote_refusal(refusal))),
+                };
+                match read {
+                    Ok(()) => return Ok(issue),
+                    Err((true, refusal)) => unread = Some(refusal),
+                    Err((false, refusal)) => return Err(refusal),
+                }
+            }
+            return Err(unread.unwrap_or_else(|| {
+                ToolRefusal::new(format!(
+                    "None of the workspace's repositories has an issue {}.",
+                    telling::name(&key)
+                ))
+            }));
+        };
+        Ok(scope.issue(&key))
+    }
+
+    /// The Issue Scopes a call may mean: the one it names, or a Workspace's.
+    async fn scopes_meant(
+        &self,
+        services: &ForgeServices,
+        asked: &Asked<'_>,
+        origin: &Outlook,
+        stand: Option<&ForgeStand>,
+    ) -> Result<Vec<IssueScopeRef>, ToolRefusal> {
+        let given = asked.given;
+        let workspace = given
+            .workspace()?
+            .or_else(|| stand.map(|stand| stand.workspace.id.clone()));
+        let named = match given.line("scope", 200)? {
+            None => None,
+            Some(scope) => {
+                let words = scope.split_once('/').filter(|(owner, name)| {
+                    crate::forge::is_repository_word(owner)
+                        && crate::forge::is_repository_word(name)
+                });
+                if words.is_none() {
+                    return Err(given.refused("scope", "a repository, written owner/name"));
+                }
+                Some(scope.to_ascii_lowercase())
+            }
+        };
+        let own = match &workspace {
+            Some(workspace) => self.scopes_of(services, origin, workspace).await?,
+            None => Vec::new(),
+        };
+        if let Some(scope) = named {
+            let host = own
+                .iter()
+                .find(|own| own.scope.eq_ignore_ascii_case(&scope))
+                .or(own.first())
+                .map_or_else(|| "github.com".to_owned(), |own| own.host.clone());
+            return Ok(vec![IssueScopeRef {
+                tracker: IssueTrackerKind::GitHub,
+                host,
+                site: String::new(),
+                scope,
+                connection_id: None,
+            }]);
+        }
+        if own.is_empty() {
+            return Err(ToolRefusal::new(if workspace.is_some() {
+                "The workspace has no repository whose issues Shaman reads, so name one as \
+                 `scope`, or give the issue's `url`."
+            } else {
+                "Name the repository as `scope`, a workspace as `workspace_id`, or the issue by \
+                 its `url`."
+            }));
+        }
+        Ok(own)
+    }
+
+    async fn scopes_of(
+        &self,
+        services: &ForgeServices,
+        origin: &Outlook,
+        workspace: &WorkspaceId,
+    ) -> Result<Vec<IssueScopeRef>, ToolRefusal> {
+        let entries = match origin {
+            Outlook::Local => services.issues.scopes_of(workspace, AGENT).await,
+            Outlook::Remote(remote) => {
+                let mut scopes = self
+                    .operations
+                    .read_forge_at::<IssueScopes>(remote, ISSUE_SCOPES_PATH)
+                    .await
+                    .map_err(telling::remote_refusal)?
+                    .scopes;
+                scopes.retain(|entry| entry.workspace_id == *workspace);
+                scopes
+            }
+        };
+        Ok(entries.into_iter().map(|entry| entry.scope).collect())
+    }
+
+    async fn detail_at(
+        &self,
+        remote: &str,
+        issue: &IssueRef,
+        include_timeline: bool,
+    ) -> Result<IssueDetail, crate::server::operations::RemoteActRefusal> {
+        self.operations
+            .ask_forge_at(
+                remote,
+                ISSUE_DETAIL_PATH,
+                &IssueDetailRequest {
+                    issue: issue.clone(),
+                    include_timeline,
+                },
+            )
+            .await
+    }
+
+    pub(super) async fn read_issue(
+        &self,
+        services: &ForgeServices,
+        asked: &Asked<'_>,
+    ) -> Result<Value, ToolRefusal> {
+        let given = asked.given;
+        let timeline = given.flag("include_timeline")?.unwrap_or_default();
+        let cursor = match given.reference("comments_cursor")? {
+            None => None,
+            Some(cursor) => Some(CommentsCursor::read(&cursor).ok_or_else(|| {
+                given.refused(
+                    "comments_cursor",
+                    "one an earlier answer gave for the issue",
+                )
+            })?),
+        };
+        let issue = self.issue_meant(services, asked).await?;
+        let origin = asked.origin()?;
+        let stand = self.own_stand(asked)?;
+        let trackers = self.own_trackers(services, stand.as_ref());
+        if let Some(cursor) = cursor {
+            let page: IssueCommentPage = match &origin {
+                Outlook::Local => trackers
+                    .comments(&issue, cursor.page.as_deref(), AGENT)
+                    .await
+                    .map_err(|error| telling::issue_refusal(&error))?,
+                Outlook::Remote(remote) => self
+                    .operations
+                    .ask_forge_at(
+                        remote,
+                        ISSUE_COMMENTS_LIST_PATH,
+                        &IssueCommentsRequest {
+                            issue: issue.clone(),
+                            cursor: cursor.page.clone(),
+                        },
+                    )
+                    .await
+                    .map_err(telling::remote_refusal)?,
+            };
+            let (comments, next) =
+                told_comments(&page, cursor.page.as_deref(), cursor.before.as_deref())?;
+            let mut told = json!({
+                "scope": telling::name(&issue.scope),
+                "key": telling::name(&issue.key),
+                "note": telling::note(ISSUE, "on its tracker"),
+                "comments": comments,
+            });
+            telling::with(&mut told, "comments_cursor", next);
+            return Ok(told);
+        }
+        let detail = match &origin {
+            // Its timeline says when it was closed, so it is always read.
+            Outlook::Local => trackers
+                .detail(&issue, true, AGENT)
+                .await
+                .map_err(|error| telling::issue_refusal(&error))?,
+            Outlook::Remote(remote) => self
+                .detail_at(remote, &issue, true)
+                .await
+                .map_err(telling::remote_refusal)?,
+        };
+        let (comments, next) = told_comments(
+            &IssueCommentPage {
+                comments: detail.comments.clone(),
+                cursor: detail.comments_cursor.clone(),
+            },
+            None,
+            None,
+        )?;
+        Ok(told_detail(&detail, timeline, comments, next))
+    }
+
+    pub(super) async fn list_issues(
+        &self,
+        services: &ForgeServices,
+        asked: &Asked<'_>,
+    ) -> Result<Value, ToolRefusal> {
+        let given = asked.given;
+        let origins = if asked.call.profile.is_sidekick() {
+            origins::origins(asked.tool.into(), &asked.call.arguments)?
+        } else {
+            Origins::One(Outlook::Local)
+        };
+        let stand = self.own_stand(asked)?;
+        let workspace = given
+            .workspace()?
+            .or_else(|| stand.as_ref().map(|stand| stand.workspace.id.clone()));
+        if origins == Origins::Everywhere && workspace.is_some() {
+            return Err(ToolRefusal::new(
+                "list_issues' `workspace_id` names a workspace of one server; pass that server's \
+                 `origin` beside it rather than everywhere.",
+            ));
+        }
+        let mut request = IssueListRequest {
+            workspace_ids: workspace.into_iter().collect(),
+            hide_workspaces: Vec::new(),
+            filter: IssueFilter {
+                text: given.line("text", 200)?.unwrap_or_default(),
+                state: match given.choice("state", &["open", "closed", "all"])? {
+                    None | Some("open") => IssueListState::Open,
+                    Some("closed") => IssueListState::Closed,
+                    Some(_) => IssueListState::All,
+                },
+                labels: given.names("labels")?,
+                assignee: given.line("assignee", 100)?,
+                author: given.line("author", 100)?,
+                ..IssueFilter::default()
+            },
+            cursors: BTreeMap::new(),
+            page_size: given
+                .whole("limit", 1, 100)?
+                .and_then(|limit| u32::try_from(limit).ok()),
+        };
+        let cursors = given.mapped("cursors", MOST_CURSORS)?;
+        let trackers = self.own_trackers(services, stand.as_ref());
+        let mut told = json!({ "note": telling::note(ISSUE, "on its tracker") });
+        let (listings, unanswered) = match &origins {
+            Origins::One(origin) => {
+                request.cursors = cursors
+                    .into_iter()
+                    .map(|(key, value)| (key.to_owned(), value.to_owned()))
+                    .collect();
+                let listing: IssueListing = match origin {
+                    Outlook::Local => trackers.list(&request, AGENT).await,
+                    Outlook::Remote(remote) => self
+                        .operations
+                        .ask_forge_at(remote, ISSUE_LIST_PATH, &request)
+                        .await
+                        .map_err(telling::remote_refusal)?,
+                };
+                (vec![(origin.clone(), listing)], Vec::new())
+            }
+            Origins::Everywhere => {
+                let here = std::iter::once(Outlook::Local);
+                let remotes = self.operations.remote_names();
+                let mut parts = here
+                    .chain(remotes.into_iter().map(Outlook::Remote))
+                    .map(|origin| (origin_key(&origin), origin, request.clone()))
+                    .collect::<Vec<_>>();
+                for (key, value) in &cursors {
+                    let part = key.split_once(':').and_then(|(origin, rest)| {
+                        let part = parts.iter_mut().find(|(known, ..)| known == origin)?;
+                        Some((part, rest))
+                    });
+                    let Some((part, rest)) = part else {
+                        return Err(given.refused(
+                            "cursors",
+                            "the object a listing of everywhere gave as `next_cursors`, with the \
+                             same remotes paired",
+                        ));
+                    };
+                    part.2.cursors.insert(rest.to_owned(), (*value).to_owned());
+                }
+                // A listing gone on with asks only who had more to give.
+                if !cursors.is_empty() {
+                    parts.retain(|(.., request)| !request.cursors.is_empty());
+                }
+                let mut own = None;
+                let mut asked = Vec::new();
+                for (_, origin, request) in parts {
+                    match origin {
+                        Outlook::Local => own = Some(request),
+                        Outlook::Remote(name) => asked.push((name, request)),
+                    }
+                }
+                let (here, there) = tokio::join!(
+                    async {
+                        match &own {
+                            Some(request) => Some(trackers.list(request, AGENT).await),
+                            None => None,
+                        }
+                    },
+                    self.operations.issues_listed_by(asked)
+                );
+                let mut listings = here
+                    .map(|listing| (Outlook::Local, listing))
+                    .into_iter()
+                    .collect::<Vec<_>>();
+                listings.extend(there.answered);
+                (listings, there.unanswered)
+            }
+        };
+        let everywhere = origins == Origins::Everywhere;
+        let mut issues = Vec::new();
+        let mut next = BTreeMap::new();
+        let mut errors = Vec::new();
+        for (origin, listing) in listings {
+            let key = origin_key(&origin);
+            let named = match &origin {
+                Outlook::Local => None,
+                Outlook::Remote(name) => Some(name.clone()),
+            };
+            issues.extend(listing.entries.iter().take(MOST_LISTED).map(|entry| {
+                let mut told = told_summary(entry);
+                telling::with(&mut told, "origin", named.clone());
+                (entry.updated_at, told)
+            }));
+            next.extend(listing.next_cursors.into_iter().map(|(part, cursor)| {
+                let part = if everywhere {
+                    format!("{key}:{part}")
+                } else {
+                    part
+                };
+                (part, cursor)
+            }));
+            errors.extend(listing.errors.iter().take(MOST_LISTED).map(|error| {
+                let mut told = json!({
+                    "scopes": error
+                        .scopes
+                        .iter()
+                        .take(MOST_LISTED)
+                        .map(|scope| telling::name(scope))
+                        .collect::<Vec<_>>(),
+                    "why": telling::issue_refusal(&crate::issues::IssueError::new(
+                        error.kind.clone(),
+                        error.message.clone(),
+                    ))
+                    .to_string(),
+                });
+                telling::with(&mut told, "origin", named.clone());
+                told
+            }));
+        }
+        // One listing, whichever Server each is of.
+        issues.sort_by_key(|(updated_at, _)| std::cmp::Reverse(*updated_at));
+        told["issues"] = issues.into_iter().map(|(_, told)| told).collect();
+        if !next.is_empty() {
+            told["next_cursors"] = json!(next);
+        }
+        if !errors.is_empty() {
+            told["errors"] = json!(errors);
+        }
+        if !unanswered.is_empty() {
+            told["unanswered"] = json!(
+                unanswered
+                    .into_iter()
+                    .map(origins::Unanswered::from)
+                    .collect::<Vec<_>>()
+            );
+        }
+        Ok(told)
+    }
+
+    /// How the calling Session stands, where it may change issues, and the
+    /// trackers holding it to its own Workspace's.
+    async fn changing(
+        &self,
+        services: &ForgeServices,
+        asked: &Asked<'_>,
+    ) -> Result<(ForgeStand, IssueTrackers), ToolRefusal> {
+        self.may_write(asked, false).await?;
+        let stand = self
+            .own_stand(asked)?
+            .ok_or_else(|| ToolRefusal::new("A sidekick changes nothing on a tracker itself."))?;
+        let trackers = services.issues.for_agent_of(stand.workspace.id.clone());
+        Ok((stand, trackers))
+    }
+
+    pub(super) async fn create_issue(
+        &self,
+        services: &ForgeServices,
+        asked: &Asked<'_>,
+    ) -> Result<Value, ToolRefusal> {
+        let given = asked.given;
+        let title = given
+            .line("title", TITLE_CHARS)?
+            .ok_or_else(|| given.needs("title", "what the issue is, on one line"))?;
+        let body = given
+            .text("body")?
+            .ok_or_else(|| given.needs("body", "what there is to know of it"))?;
+        let labels = given.names("labels")?;
+        let assignees = given.names("assignees")?;
+        let subagent = asked.call.profile.forge().subagent;
+        let link = !subagent && given.flag("link")?.unwrap_or(true);
+        let (stand, trackers) = self.changing(services, asked).await?;
+        let scopes = self
+            .scopes_meant(services, asked, &Outlook::Local, Some(&stand))
+            .await?;
+        self.may_write(asked, false).await?;
+        let request = CreateIssueRequest {
+            scope: scopes[0].clone(),
+            title,
+            body,
+            labels,
+            assignees,
+            session_id: None,
+        };
+        let session_id = asked.call.caller.session_id();
+        let operations = self.operations.clone();
+        let (detail, linked) = super::writing::seen_through(async move {
+            let detail = trackers.create(&request, AGENT).await?;
+            let linked = !link
+                || operations
+                    .link_filed_issue(session_id, &detail)
+                    .await
+                    .is_ok();
+            Ok::<_, crate::issues::IssueError>((detail, linked))
+        })
+        .await?
+        .map_err(|error| telling::issue_refusal(&error))?;
+        let mut told = told_changed(&detail);
+        told["created"] = json!(true);
+        if !linked {
+            told["detail"] = json!("It was filed, but could not be linked to your session.");
+        }
+        if subagent {
+            told["next"] = json!(
+                "Give this URL in your report, so that the session you work for can link it."
+            );
+        }
+        Ok(told)
+    }
+
+    pub(super) async fn update_issue(
+        &self,
+        services: &ForgeServices,
+        asked: &Asked<'_>,
+    ) -> Result<Value, ToolRefusal> {
+        let given = asked.given;
+        let title = given.line("title", TITLE_CHARS)?;
+        let body = given.text("body")?;
+        let [add_labels, remove_labels, add_assignees, remove_assignees] = [
+            given.names("add_labels")?,
+            given.names("remove_labels")?,
+            given.names("add_assignees")?,
+            given.names("remove_assignees")?,
+        ];
+        let labels = !add_labels.is_empty() || !remove_labels.is_empty();
+        let assignees = !add_assignees.is_empty() || !remove_assignees.is_empty();
+        if title.is_none() && body.is_none() && !labels && !assignees {
+            return Err(ToolRefusal::new(
+                "update_issue needs something to change: a title, a body, or labels or assignees \
+                 to add or remove.",
+            ));
+        }
+        let (_, trackers) = self.changing(services, asked).await?;
+        let issue = self.issue_meant(services, asked).await?;
+        let mut request = UpdateIssueRequest {
+            issue: issue.clone(),
+            title,
+            body,
+            labels: None,
+            assignees: None,
+        };
+        if labels || assignees {
+            // A tracker takes them whole, so what is there now is read to its
+            // end and changed, and nothing of it lost.
+            let held = trackers
+                .detail_to_change(&issue, AGENT)
+                .await
+                .map_err(|error| telling::issue_refusal(&error))?;
+            if labels {
+                let held = held.summary.labels.into_iter().map(|label| label.name);
+                request.labels = Some(changed_names(held.collect(), &add_labels, &remove_labels));
+            }
+            if assignees {
+                let held = held.summary.assignees.into_iter().map(|user| user.login);
+                request.assignees = Some(changed_names(
+                    held.collect(),
+                    &add_assignees,
+                    &remove_assignees,
+                ));
+            }
+        }
+        self.may_write(asked, false).await?;
+        let detail =
+            super::writing::seen_through(async move { trackers.update(&request, AGENT).await })
+                .await?
+                .map_err(|error| telling::issue_refusal(&error))?;
+        Ok(told_changed(&detail))
+    }
+
+    pub(super) async fn comment_on_issue(
+        &self,
+        services: &ForgeServices,
+        asked: &Asked<'_>,
+    ) -> Result<Value, ToolRefusal> {
+        let given = asked.given;
+        let body = given
+            .words("body")?
+            .ok_or_else(|| given.needs("body", "what to say"))?;
+        let (_, trackers) = self.changing(services, asked).await?;
+        let issue = self.issue_meant(services, asked).await?;
+        self.may_write(asked, false).await?;
+        let request = CommentOnIssueRequest {
+            issue: issue.clone(),
+            body,
+            audience: None,
+        };
+        let comment =
+            super::writing::seen_through(async move { trackers.comment(&request, AGENT).await })
+                .await?
+                .map_err(|error| telling::issue_refusal(&error))?;
+        let mut told = json!({
+            "scope": telling::name(&issue.scope),
+            "key": telling::name(&issue.key),
+            "commented": true,
+        });
+        telling::with(
+            &mut told,
+            "comment_url",
+            comment.url.as_deref().and_then(telling::link),
+        );
+        Ok(told)
+    }
+
+    pub(super) async fn set_issue_state(
+        &self,
+        services: &ForgeServices,
+        asked: &Asked<'_>,
+    ) -> Result<Value, ToolRefusal> {
+        let given = asked.given;
+        let state = given.line("state", 100)?.ok_or_else(|| {
+            given.needs(
+                "state",
+                "the state to move it to, as read_issue's `states` name it",
+            )
+        })?;
+        let (_, trackers) = self.changing(services, asked).await?;
+        let issue = self.issue_meant(services, asked).await?;
+        self.may_write(asked, false).await?;
+        let request = SetIssueStateRequest { issue, state };
+        let detail =
+            super::writing::seen_through(async move { trackers.set_state(&request, AGENT).await })
+                .await?
+                .map_err(|error| telling::issue_refusal(&error))?;
+        Ok(told_changed(&detail))
+    }
+}
+
+const _: () = assert!(MOST_NAMES <= MOST_LISTED);
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::protocol::SessionTimestamp;
+
+    fn comment(id: &str, bytes: usize) -> IssueComment {
+        IssueComment {
+            id: id.into(),
+            author: None,
+            body: "x".repeat(bytes),
+            created_at: SessionTimestamp(1),
+            updated_at: None,
+            url: None,
+            internal: false,
+            reactions: Vec::new(),
+        }
+    }
+
+    #[test]
+    fn the_latest_comments_come_first_and_the_rest_by_cursor() {
+        let page = IssueCommentPage {
+            comments: (0..10)
+                .map(|at| comment(&format!("c{at}"), 7 * 1024))
+                .collect(),
+            cursor: Some("older".into()),
+        };
+        let (latest, next) = told_comments(&page, None, None).unwrap();
+        assert_eq!(latest.len(), 4, "as many as the budget holds");
+        let next = CommentsCursor::read(&next.unwrap()).unwrap();
+        assert_eq!(
+            next,
+            CommentsCursor {
+                page: None,
+                before: Some("c6".into())
+            }
+        );
+        let (_, next) = told_comments(&page, None, Some("c3")).unwrap();
+        assert_eq!(
+            CommentsCursor::read(&next.unwrap())
+                .unwrap()
+                .page
+                .as_deref(),
+            Some("older"),
+            "the page is told to its start, so its tracker's own cursor goes on"
+        );
+        assert!(told_comments(&page, None, Some("gone")).is_err());
+        assert!(CommentsCursor::read("%%").is_none());
+    }
+
+    #[test]
+    fn labels_are_changed_by_name_and_every_other_kept() {
+        let held = vec!["Bug".to_owned(), "p1".to_owned()];
+        assert_eq!(
+            changed_names(
+                held.clone(),
+                &["triage".into(), "BUG".into()],
+                &["P1".into()]
+            ),
+            ["Bug", "triage"]
+        );
+        assert_eq!(
+            changed_names(held, &["x".into()], &["x".into()]),
+            ["Bug", "p1"]
+        );
+    }
+}

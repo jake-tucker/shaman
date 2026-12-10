@@ -271,6 +271,7 @@ pub fn remote_parent(
         ancestor_depth: 1,
         origin_max_depth: 3,
         origin_max_concurrent: 4,
+        read_only: false,
     }
 }
 

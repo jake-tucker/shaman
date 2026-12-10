@@ -55,7 +55,9 @@ use tokio::sync::watch;
 
 use super::{
     BROKER_PATH, BrokerAccess, BrokerCaller, BrokerProfile,
-    tools::{BrokerTool, BrokerTools, ProgressReporter, ToolCall, ToolProgress},
+    tools::{
+        BrokerTool, BrokerTools, ProgressReporter, ToolCall, ToolProgress, any_forge_tool_offered,
+    },
 };
 use crate::provider::{ProviderSubagentId, wait_for_shutdown};
 
@@ -82,6 +84,12 @@ wait_subagents only when you must have a subagent's result before your turn ends
 Call list_workspaces to learn where the user's other work lives: the workspaces \
 they work in (often called \"projects\"), each with what it is for. Call move_session to change where a \
 session works; its description says which sessions and directories you reach.";
+
+/// What the Broker adds to [`INSTRUCTIONS`] for an Agent offered any Tool
+/// reaching a Forge as the MCP session opens (ADR-0112).
+const FORGE_INSTRUCTIONS: &str = "The Broker also offers tools for GitHub pull requests, their checks \
+and issues; each one's description says what it reaches, and they share the user's rate limit, \
+so ask for no more than you need.";
 
 type Transport = StreamableHttpService<BrokerServer, NeverSessionManager>;
 
@@ -159,6 +167,24 @@ impl BrokerServer {
     fn new(tools: BrokerTools) -> Self {
         Self { tools }
     }
+
+    /// What `initialize` gives the caller as the server's instructions: its
+    /// Agent's note, where the gate in [`serve`] carried one, and otherwise
+    /// the brief [`INSTRUCTIONS`].
+    async fn instructions(&self, context: &RequestContext<RoleServer>) -> String {
+        if let Some(note) = caller_note(context) {
+            return note.to_string();
+        }
+        let reaches_a_forge = match caller(context) {
+            Some(caller) => any_forge_tool_offered(self.tools.profile(caller).await),
+            None => false,
+        };
+        if reaches_a_forge {
+            format!("{INSTRUCTIONS} {FORGE_INSTRUCTIONS}")
+        } else {
+            INSTRUCTIONS.to_owned()
+        }
+    }
 }
 
 /// `tool` as a caller offered what `profile` offers is shown it.
@@ -172,7 +198,9 @@ fn described(tool: BrokerTool, profile: BrokerProfile) -> Tool {
     .with_annotations(
         ToolAnnotations::with_title(tool.title())
             .read_only(tool.is_read_only())
-            .open_world(false),
+            .destructive(tool.is_destructive())
+            .idempotent(tool.is_idempotent())
+            .open_world(tool.is_open_world()),
     )
 }
 
@@ -186,16 +214,13 @@ fn caller(context: &RequestContext<RoleServer>) -> Option<BrokerCaller> {
         .copied()
 }
 
-/// What `initialize` gives the caller as the server's instructions: its Agent's note, where the
-/// gate in [`serve`] carried one, and otherwise the brief [`INSTRUCTIONS`].
-fn caller_instructions(context: &RequestContext<RoleServer>) -> String {
+/// The Agent's own note, where the gate in [`serve`] carried one.
+fn caller_note(context: &RequestContext<RoleServer>) -> Option<Arc<str>> {
     context
         .extensions
         .get::<Parts>()
         .and_then(|parts| parts.extensions.get::<CallerNote>())
-        .and_then(|note| note.0.as_deref())
-        .unwrap_or(INSTRUCTIONS)
-        .to_owned()
+        .and_then(|note| note.0.clone())
 }
 
 /// The Provider's own identity for the Agent making a call, where the call's
@@ -231,7 +256,7 @@ impl ServerHandler for BrokerServer {
     ) -> Result<InitializeResult, ErrorData> {
         context.peer.set_peer_info(request.clone());
         let mut answer = self.negotiate_initialize(&request)?;
-        answer.instructions = Some(caller_instructions(&context));
+        answer.instructions = Some(self.instructions(&context).await);
         Ok(answer)
     }
 
@@ -245,7 +270,7 @@ impl ServerHandler for BrokerServer {
             self.supported_protocol_versions().into_owned(),
             self.get_info(),
         );
-        answer.instructions = Some(caller_instructions(&context));
+        answer.instructions = Some(self.instructions(&context).await);
         Ok(answer)
     }
 
@@ -269,7 +294,7 @@ impl ServerHandler for BrokerServer {
         let Some(caller) = caller(&context) else {
             return Err(unidentified_caller());
         };
-        let profile = self.tools.profile(caller);
+        let profile = self.tools.profile(caller).await;
         Ok(ListToolsResult::with_all_items(
             BrokerTool::offered_to(profile)
                 .map(|tool| described(tool, profile))
@@ -302,10 +327,18 @@ impl ServerHandler for BrokerServer {
         // change reaches the very next call. A Tool the caller is not offered
         // is no Tool of the Broker's as far as that caller can tell, so the
         // refusal says no more than it would of a name the Broker never had.
-        let profile = self.tools.profile(caller);
-        let Some(tool) =
-            BrokerTool::named(&request.name).filter(|tool| tool.is_offered_to(profile))
-        else {
+        let profile = self.tools.profile(caller).await;
+        let named = BrokerTool::named(&request.name);
+        // One reaching a Forge that a Setting, a posture or a Workspace keeps
+        // from a caller it might otherwise be offered to says which: a list
+        // read a moment ago may well have named it (ADR-0112).
+        if let Some(withheld) = named
+            .and_then(BrokerTool::forge)
+            .and_then(|tool| tool.withheld(profile))
+        {
+            return Ok(CallToolResult::error(vec![ContentBlock::text(withheld)]).into());
+        }
+        let Some(tool) = named.filter(|tool| tool.is_offered_to(profile)) else {
             return Err(ErrorData::invalid_params(
                 format!("The Broker offers no Tool named `{}`", request.name),
                 None,

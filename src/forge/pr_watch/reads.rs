@@ -6,7 +6,7 @@ use std::collections::{HashMap, HashSet};
 
 use serde_json::Value;
 
-use super::{CheckStatus, QueueRemoval, Remark, WatchedCheck, WatchedPullRequest};
+use super::{CheckRun, CheckStatus, QueueRemoval, Remark, WatchedCheck, WatchedPullRequest};
 use crate::{
     forge::{
         ApiRequest, BatchNode, BatchPolicy, Cached, FRESHNESS_CEILING, Forge, ForgeError,
@@ -33,8 +33,8 @@ fn check_fields(host: &ForgeHost) -> String {
     format!(
         "pageInfo {{ hasNextPage endCursor }} nodes {{ __typename \
          ... on StatusContext {{ context state targetUrl createdAt {required} }} \
-         ... on CheckRun {{ name status conclusion startedAt completedAt detailsUrl {required} \
-         checkSuite {{ workflowRun {{ event runNumber workflow {{ id name }} }} }} }} }}"
+         ... on CheckRun {{ databaseId name status conclusion startedAt completedAt detailsUrl {required} \
+         checkSuite {{ workflowRun {{ databaseId event runNumber workflow {{ id name }} }} }} }} }}"
     )
 }
 
@@ -48,7 +48,7 @@ fn first_checks(host: &ForgeHost) -> String {
     )
 }
 
-const COMMENT_FIELDS: &str =
+pub(crate) const COMMENT_FIELDS: &str =
     "id body createdAt updatedAt lastEditedAt url isMinimized author { login }";
 
 /// What moved in a pull request since it was last read shows as one of these
@@ -101,7 +101,7 @@ fn string(node: &Value, field: &str) -> Option<String> {
         .map(str::to_owned)
 }
 
-fn nodes(connection: &Value) -> impl Iterator<Item = &Value> {
+pub(crate) fn nodes(connection: &Value) -> impl Iterator<Item = &Value> {
     connection["nodes"]
         .as_array()
         .into_iter()
@@ -110,7 +110,7 @@ fn nodes(connection: &Value) -> impl Iterator<Item = &Value> {
 }
 
 /// Where the next page of `connection` begins, where it has one.
-fn next_page(connection: &Value) -> Option<String> {
+pub(crate) fn next_page(connection: &Value) -> Option<String> {
     let page = &connection["pageInfo"];
     page["hasNextPage"]
         .as_bool()
@@ -129,7 +129,7 @@ fn no_pull_request(pull_request: &PullRequestRef) -> ForgeError {
     )
 }
 
-fn host_of(pull_request: &PullRequestRef) -> Result<ForgeHost, ForgeError> {
+pub(crate) fn host_of(pull_request: &PullRequestRef) -> Result<ForgeHost, ForgeError> {
     ForgeHost::parse(&pull_request.host).ok_or_else(|| {
         ForgeError::new(
             ForgeErrorKind::NotConfigured,
@@ -141,7 +141,7 @@ fn host_of(pull_request: &PullRequestRef) -> Result<ForgeHost, ForgeError> {
 impl Forge {
     /// Reads `selection` of `pull_request`, with `after` as its `$after`, in
     /// a batch with whatever else is asked of its host meanwhile.
-    async fn watched_field(
+    pub(crate) async fn pull_request_field(
         &self,
         pull_request: &PullRequestRef,
         selection: &str,
@@ -190,7 +190,7 @@ impl Forge {
             ""
         };
         let read = self
-            .watched_field(
+            .pull_request_field(
                 pull_request,
                 &format!(
                     "state mergeable mergeStateStatus headRefOid \
@@ -217,6 +217,19 @@ impl Forge {
         pull_request: &PullRequestRef,
         priority: Priority,
     ) -> Result<WatchRead, ForgeError> {
+        self.looked_at(pull_request, "", priority)
+            .await
+            .map(|(read, _)| read)
+    }
+
+    /// [`Self::watched_pull_request`] for a reader of `priority`, selecting
+    /// `more` beside, which is answered as the host gave it.
+    pub(crate) async fn looked_at(
+        &self,
+        pull_request: &PullRequestRef,
+        more: &str,
+        priority: Priority,
+    ) -> Result<(WatchRead, Value), ForgeError> {
         let host = host_of(pull_request)?;
         let queue = if host.is_github_cloud() {
             "mergeQueueRemovals: timelineItems(last: 1, itemTypes: \
@@ -226,10 +239,10 @@ impl Forge {
             ""
         };
         let read = self
-            .watched_field(
+            .pull_request_field(
                 pull_request,
                 &format!(
-                    "{PULL_REQUEST_FIELDS} mergeStateStatus mergeCommit {{ oid }} {queue} {}",
+                    "{PULL_REQUEST_FIELDS} {more} mergeStateStatus mergeCommit {{ oid }} {queue} {}",
                     first_checks(&host)
                 ),
                 None,
@@ -281,11 +294,14 @@ impl Forge {
             author: detail.snapshot.author.clone(),
             viewer,
         };
-        Ok(WatchRead {
-            detail,
-            watched,
-            merge_commit,
-        })
+        Ok((
+            WatchRead {
+                detail,
+                watched,
+                merge_commit,
+            },
+            read,
+        ))
     }
 
     /// Every check of the head commit of `pull_request`, `read` holding the
@@ -315,7 +331,7 @@ impl Forge {
             };
             pages += 1;
             let page = self
-                .watched_field(
+                .pull_request_field(
                     pull_request,
                     &format!(
                         "headRefOid head: commits(last: 1) {{ nodes {{ commit {{ \
@@ -403,7 +419,7 @@ impl Forge {
     ) -> Result<PullRequestChecks, ForgeError> {
         let host = host_of(pull_request)?;
         let read = self
-            .watched_field(
+            .pull_request_field(
                 pull_request,
                 &format!("{PULL_REQUEST_FIELDS} {}", first_checks(&host)),
                 None,
@@ -570,7 +586,7 @@ impl Forge {
         cursor: Option<String>,
     ) -> Result<Value, ForgeError> {
         let mut read = self
-            .watched_field(
+            .pull_request_field(
                 pull_request,
                 selection,
                 cursor.as_deref(),
@@ -610,7 +626,7 @@ impl Forge {
 /// page as `read` reads it and handed to `take`, which says whether any
 /// further is wanted. Answers whether it was read as far as it was wanted: not
 /// where it was gone, or ran past [`MOST_PAGES`].
-async fn every_page<P: Future<Output = Result<Value, ForgeError>>>(
+pub(crate) async fn every_page<P: Future<Output = Result<Value, ForgeError>>>(
     mut cursor: Option<String>,
     read: impl Fn(Option<String>) -> P,
     mut take: impl FnMut(&Value) -> bool,
@@ -676,7 +692,7 @@ fn fingerprint_of(read: &Value) -> Fingerprint {
 
 /// What a comment, on the pull request or on `path` in a review's thread,
 /// says; none for one a maintainer hid, which the host collapses.
-fn comment_of(node: &Value, path: Option<&str>) -> Option<Remark> {
+pub(crate) fn comment_of(node: &Value, path: Option<&str>) -> Option<Remark> {
     if node["isMinimized"].as_bool().unwrap_or_default() {
         return None;
     }
@@ -697,7 +713,7 @@ fn comment_of(node: &Value, path: Option<&str>) -> Option<Remark> {
 
 /// What a review says; none for one not yet submitted, or hidden, or with no
 /// word and no verdict of its own, which only holds what its threads say.
-fn review_of(node: &Value) -> Option<Remark> {
+pub(crate) fn review_of(node: &Value) -> Option<Remark> {
     let state = string(node, "state");
     let verdict = matches!(
         state.as_deref(),
@@ -784,6 +800,12 @@ fn checks_of(contexts: &[Value]) -> Vec<WatchedCheck> {
                 status,
                 url: string(context, "detailsUrl").or_else(|| string(context, "targetUrl")),
                 required,
+                run: context["databaseId"].as_u64().map(|id| CheckRun {
+                    id,
+                    workflow_run: context
+                        .pointer("/checkSuite/workflowRun/databaseId")
+                        .and_then(Value::as_u64),
+                }),
             },
             workflow: context
                 .pointer("/checkSuite/workflowRun/workflow/name")
@@ -897,6 +919,7 @@ fn with_workflow_runs(
             status,
             url: string(run, "html_url"),
             required: false,
+            run: None,
         });
     }
 }

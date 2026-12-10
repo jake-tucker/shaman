@@ -685,6 +685,7 @@ mod tests {
             status,
             url: Some(format!("https://ci.example/{name}")),
             required: false,
+            run: None,
         }
     }
 
@@ -698,6 +699,14 @@ mod tests {
             url: Some("https://github.com/acme/widget/pull/7#r".into()),
             path: Some("src/lib.rs".into()),
             review_state: None,
+        }
+    }
+
+    /// The Tools a report sends its Agent to are ones the Broker has.
+    #[test]
+    fn the_tools_a_report_names_are_the_brokers() {
+        for tool in ["watch_pull_request", "unwatch_pull_request"] {
+            assert!(crate::broker::tool_named(tool).is_some(), "{tool}");
         }
     }
 

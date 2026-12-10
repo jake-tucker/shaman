@@ -44,6 +44,10 @@ pub struct PullRequestContext {
     pub head_branch: String,
     /// Its description; none where its Forge did not say.
     pub description: Option<PullRequestDescription>,
+    /// Whether the Agent is offered the Broker, whose `read_pull_request`
+    /// and `read_ci_logs` read the rest.
+    #[serde(default)]
+    pub broker: bool,
 }
 
 /// A pull request's description, as much of it as is told.
@@ -60,6 +64,7 @@ impl PullRequestContext {
     pub fn of_link(
         link: &SessionPullRequestLink,
         description: Option<PullRequestDescription>,
+        broker: bool,
     ) -> Option<Self> {
         let snapshot = link.snapshot.as_ref()?;
         Some(Self {
@@ -75,6 +80,7 @@ impl PullRequestContext {
             base_branch: one_line(&snapshot.base_branch, LINE_CHARS),
             head_branch: one_line(&snapshot.head_branch, LINE_CHARS),
             description,
+            broker,
         })
     }
 }
@@ -157,7 +163,15 @@ impl fmt::Display for PullRequestContext {
                 description.bytes
             ),
             Some(_) => Ok(()),
+        }?;
+        if self.broker {
+            formatter.write_str(
+                "\n\nRead its review threads, comments and diff, or anything cut short above, with \
+                 the read_pull_request tool, and the logs of a check that failed with the \
+                 read_ci_logs tool.",
+            )?;
         }
+        Ok(())
     }
 }
 
@@ -166,6 +180,14 @@ mod tests {
     use super::*;
 
     fn told(title: &str, description: Option<PullRequestDescription>) -> String {
+        context(title, description, false).to_string()
+    }
+
+    fn context(
+        title: &str,
+        description: Option<PullRequestDescription>,
+        broker: bool,
+    ) -> PullRequestContext {
         PullRequestContext {
             number: 7,
             repository: "acme/widget".into(),
@@ -179,8 +201,23 @@ mod tests {
             base_branch: "main".into(),
             head_branch: "fix".into(),
             description,
+            broker,
         }
-        .to_string()
+    }
+
+    /// An Agent offered the Broker is sent to the Tools reading the rest, and
+    /// no other is told of them.
+    #[test]
+    fn an_agent_offered_the_broker_is_sent_to_the_tools_that_read_the_rest() {
+        let told = |broker| context("Fix it", whole("Why"), broker).to_string();
+        assert!(told(true).ends_with(
+            "with the read_pull_request tool, and the logs of a check that failed with the \
+             read_ci_logs tool."
+        ));
+        assert!(!told(false).contains("read_pull_request"));
+        for tool in ["read_pull_request", "read_ci_logs"] {
+            assert!(crate::broker::tool_named(tool).is_some(), "{tool}");
+        }
     }
 
     fn whole(text: &str) -> Option<PullRequestDescription> {

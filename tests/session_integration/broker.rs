@@ -585,10 +585,7 @@ async fn a_session_lists_every_hosted_provider_through_the_broker_with_the_token
     let tools = client.request("tools/list", json!({})).await;
     let tools = tools["tools"].as_array().expect("tools/list lists Tools");
     assert_eq!(
-        tools
-            .iter()
-            .map(|tool| tool["name"].as_str().expect("every Tool is named"))
-            .collect::<Vec<_>>(),
+        client.listed_tools().await,
         [
             "list_providers",
             "spawn_subagent",
@@ -755,12 +752,7 @@ async fn a_harness_speaking_the_2026_07_28_revision_is_answered_a_tool_list_it_c
         "the list says who may cache it: {fields:?}"
     );
     assert_eq!(
-        listed["tools"]
-            .as_array()
-            .expect("tools/list lists Tools")
-            .iter()
-            .map(|tool| tool["name"].as_str().expect("every Tool is named"))
-            .collect::<Vec<_>>(),
+        client.listed_tools().await,
         [
             "list_providers",
             "spawn_subagent",

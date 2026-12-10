@@ -734,6 +734,7 @@ mod tests {
         let context = PullRequestContext::of_link(
             &checked_out,
             Some(PullRequestDescription::of("It wobbled.", 11)),
+            false,
         )
         .unwrap();
         let (_repository, writer, first) = store(data_dir.path()).await;
@@ -811,7 +812,7 @@ mod tests {
             }],
             broker: false,
         };
-        let pull_request = PullRequestContext::of_link(&checked_out, None).unwrap();
+        let pull_request = PullRequestContext::of_link(&checked_out, None, false).unwrap();
         let (_repository, writer, first) = store(data_dir.path()).await;
         let asked = IssueLinkRequest {
             issue: issue("3"),

@@ -57,6 +57,17 @@ impl SessionStore {
         self.may_hold_links(session_id).map_err(Into::into)
     }
 
+    /// Every issue `session_id` links, whether or not its history is held.
+    pub(crate) fn issue_links(&self, session_id: SessionId) -> Vec<SessionIssueLink> {
+        self.state
+            .lock()
+            .expect("Session store lock is not poisoned")
+            .sessions
+            .get(&session_id)
+            .map(|record| record.summary.linked_issues.clone())
+            .unwrap_or_default()
+    }
+
     /// Links `link` to `session_id`, whose history must be held, answering
     /// every link it holds after. An issue it already links stays as it was
     /// linked.

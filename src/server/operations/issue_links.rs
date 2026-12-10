@@ -108,6 +108,7 @@ impl SessionOperations {
         &self,
         session_id: SessionId,
         request: LinkSessionIssueRequest,
+        priority: Priority,
     ) -> Result<Vec<SessionIssueLink>, IssueLinkError> {
         self.sessions.may_link_issues(session_id)?;
         let source = match request.source {
@@ -119,12 +120,7 @@ impl SessionOperations {
             .as_ref()
             .ok_or_else(no_tracker)?
             .trackers
-            .read_link(
-                &request.link,
-                source,
-                SessionTimestamp::now(),
-                Priority::Interactive,
-            )
+            .read_link(&request.link, source, SessionTimestamp::now(), priority)
             .await
             .map_err(IssueLinkError::Issue)?;
         self.hold_issue_link(session_id, link).await

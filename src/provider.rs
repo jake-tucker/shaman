@@ -66,6 +66,7 @@ pub(crate) use orchestration::{
 };
 pub(crate) use registry::same_runtime;
 pub use registry::{AcpRuntimeFactory, HostedProviders, ProviderRegistry, RuntimeLease};
+pub(crate) use report::quoted;
 pub(crate) use report::quoted::{Quoted, within as quoted_within};
 pub use report::{
     FinalMessage, IssueAccount, IssueContext, IssueReading, LeftRunning, MoveNote,

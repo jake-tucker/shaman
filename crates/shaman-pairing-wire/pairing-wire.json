@@ -1,5 +1,5 @@
 {
-  "protocol_version": 152,
+  "protocol_version": 153,
   "protocol_floor": 136,
   "headers": {
     "accept-encoding": {
@@ -51,6 +51,16 @@
       "required": false,
       "value": {
         "$ref": "#/$defs/SessionErrorCode"
+      }
+    },
+    "x-shaman-for-agent": {
+      "encoding": "text",
+      "sent": [
+        "request"
+      ],
+      "required": false,
+      "value": {
+        "type": "string"
       }
     },
     "x-shaman-prompt-admission": {
@@ -723,6 +733,18 @@
       }
     },
     "POST /v1/models/warm": {},
+    "POST /v1/pull-requests/ci-logs": {
+      "body": {
+        "json": {
+          "$ref": "#/$defs/PullRequestCiLogsRequest"
+        }
+      },
+      "answer": {
+        "json": {
+          "$ref": "#/$defs/PullRequestCiLogs"
+        }
+      }
+    },
     "POST /v1/pull-requests/linked-sessions": {
       "body": {
         "json": {
@@ -732,6 +754,30 @@
       "answer": {
         "json": {
           "$ref": "#/$defs/PullRequestLinkedSessionsAnswer"
+        }
+      }
+    },
+    "POST /v1/pull-requests/list": {
+      "body": {
+        "json": {
+          "$ref": "#/$defs/PullRequestListRequest"
+        }
+      },
+      "answer": {
+        "json": {
+          "$ref": "#/$defs/PullRequestListing"
+        }
+      }
+    },
+    "POST /v1/pull-requests/read": {
+      "body": {
+        "json": {
+          "$ref": "#/$defs/ReadPullRequestRequest"
+        }
+      },
+      "answer": {
+        "json": {
+          "$ref": "#/$defs/PullRequestReading"
         }
       }
     },
@@ -6128,6 +6174,9 @@
         },
         "pinned": {
           "type": "boolean"
+        },
+        "read_only": {
+          "type": "boolean"
         }
       },
       "required": [
@@ -8299,6 +8348,25 @@
         }
       }
     },
+    "ListedPullRequest": {
+      "type": "object",
+      "properties": {
+        "pull_request": {
+          "$ref": "#/$defs/PullRequestRef"
+        },
+        "url": {
+          "type": "string"
+        },
+        "snapshot": {
+          "$ref": "#/$defs/PullRequestSnapshot"
+        }
+      },
+      "required": [
+        "pull_request",
+        "url",
+        "snapshot"
+      ]
+    },
     "ManualCompaction": {
       "oneOf": [
         {
@@ -10204,6 +10272,34 @@
         "required"
       ]
     },
+    "PullRequestCheckCounts": {
+      "type": "object",
+      "properties": {
+        "passed": {
+          "type": "integer",
+          "format": "uint64",
+          "minimum": 0
+        },
+        "pending": {
+          "type": "integer",
+          "format": "uint64",
+          "minimum": 0
+        },
+        "failed": {
+          "type": "integer",
+          "format": "uint64",
+          "minimum": 0
+        },
+        "incomplete": {
+          "type": "boolean"
+        }
+      },
+      "required": [
+        "passed",
+        "pending",
+        "failed"
+      ]
+    },
     "PullRequestCheckState": {
       "oneOf": [
         {
@@ -10310,6 +10406,102 @@
       ],
       "x-unknown-kinds": "tolerated"
     },
+    "PullRequestCiLog": {
+      "type": "object",
+      "properties": {
+        "name": {
+          "type": "string"
+        },
+        "url": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "log": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "truncated": {
+          "type": "boolean"
+        },
+        "detail": {
+          "type": [
+            "string",
+            "null"
+          ]
+        }
+      },
+      "required": [
+        "name"
+      ]
+    },
+    "PullRequestCiLogs": {
+      "type": "object",
+      "properties": {
+        "pull_request": {
+          "$ref": "#/$defs/PullRequestRef"
+        },
+        "url": {
+          "type": "string"
+        },
+        "head_sha": {
+          "type": "string"
+        },
+        "checks": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/PullRequestCiLog"
+          }
+        },
+        "omitted": {
+          "type": "integer",
+          "format": "uint64",
+          "minimum": 0,
+          "default": 0
+        }
+      },
+      "required": [
+        "pull_request",
+        "url",
+        "head_sha",
+        "checks"
+      ],
+      "x-always-written": [
+        "pull_request",
+        "url",
+        "head_sha",
+        "checks",
+        "omitted"
+      ]
+    },
+    "PullRequestCiLogsRequest": {
+      "type": "object",
+      "properties": {
+        "target": {
+          "$ref": "#/$defs/PullRequestTarget"
+        },
+        "check": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "tail_lines": {
+          "type": [
+            "integer",
+            "null"
+          ],
+          "format": "uint32",
+          "minimum": 0
+        }
+      },
+      "required": [
+        "target"
+      ]
+    },
     "PullRequestLinkSource": {
       "oneOf": [
         {
@@ -10382,6 +10574,115 @@
         "pull_requests"
       ]
     },
+    "PullRequestListRequest": {
+      "type": "object",
+      "properties": {
+        "target": {
+          "$ref": "#/$defs/PullRequestTarget"
+        },
+        "state": {
+          "$ref": "#/$defs/PullRequestListState",
+          "default": "open"
+        },
+        "text": {
+          "type": "string"
+        },
+        "author": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "labels": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          }
+        },
+        "head": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "base": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "page_size": {
+          "type": [
+            "integer",
+            "null"
+          ],
+          "format": "uint32",
+          "minimum": 0
+        },
+        "cursor": {
+          "type": [
+            "string",
+            "null"
+          ]
+        }
+      },
+      "required": [
+        "target"
+      ],
+      "x-always-written": [
+        "target",
+        "state"
+      ]
+    },
+    "PullRequestListState": {
+      "oneOf": [
+        {
+          "type": "string",
+          "enum": [
+            "open",
+            "merged",
+            "all"
+          ]
+        },
+        {
+          "type": "string",
+          "const": "closed"
+        },
+        {
+          "type": "string",
+          "const": "unknown"
+        }
+      ],
+      "x-unknown-kinds": "tolerated"
+    },
+    "PullRequestListing": {
+      "type": "object",
+      "properties": {
+        "host": {
+          "type": "string"
+        },
+        "repository": {
+          "type": "string"
+        },
+        "pull_requests": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/ListedPullRequest"
+          }
+        },
+        "next_cursor": {
+          "type": [
+            "string",
+            "null"
+          ]
+        }
+      },
+      "required": [
+        "host",
+        "repository",
+        "pull_requests"
+      ]
+    },
     "PullRequestMergeability": {
       "oneOf": [
         {
@@ -10401,6 +10702,126 @@
         }
       ],
       "x-unknown-kinds": "tolerated"
+    },
+    "PullRequestReading": {
+      "type": "object",
+      "properties": {
+        "pull_request": {
+          "$ref": "#/$defs/PullRequestRef"
+        },
+        "url": {
+          "type": "string"
+        },
+        "head_sha": {
+          "type": "string"
+        },
+        "snapshot": {
+          "$ref": "#/$defs/PullRequestSnapshot"
+        },
+        "behind_by": {
+          "type": [
+            "integer",
+            "null"
+          ],
+          "format": "uint64",
+          "minimum": 0
+        },
+        "auto_merge_enabled": {
+          "type": "boolean",
+          "default": false
+        },
+        "checks": {
+          "$ref": "#/$defs/PullRequestCheckCounts",
+          "default": {
+            "passed": 0,
+            "pending": 0,
+            "failed": 0
+          }
+        },
+        "unresolved_threads": {
+          "type": "integer",
+          "format": "uint64",
+          "minimum": 0,
+          "default": 0
+        },
+        "unresolved_threads_truncated": {
+          "type": "boolean"
+        },
+        "body": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/PullRequestText"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "check_runs": {
+          "type": [
+            "array",
+            "null"
+          ],
+          "items": {
+            "$ref": "#/$defs/PullRequestCheck"
+          }
+        },
+        "threads": {
+          "type": [
+            "array",
+            "null"
+          ],
+          "items": {
+            "$ref": "#/$defs/PullRequestThread"
+          }
+        },
+        "comments": {
+          "type": [
+            "array",
+            "null"
+          ],
+          "items": {
+            "$ref": "#/$defs/PullRequestRemark"
+          }
+        },
+        "conversation_cursor": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "diff": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/PullRequestText"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "diff_cursor": {
+          "type": [
+            "string",
+            "null"
+          ]
+        }
+      },
+      "required": [
+        "pull_request",
+        "url",
+        "head_sha",
+        "snapshot"
+      ],
+      "x-always-written": [
+        "pull_request",
+        "url",
+        "head_sha",
+        "snapshot",
+        "auto_merge_enabled",
+        "checks",
+        "unresolved_threads"
+      ]
     },
     "PullRequestRef": {
       "type": "object",
@@ -10427,6 +10848,46 @@
         "number"
       ]
     },
+    "PullRequestRemark": {
+      "type": "object",
+      "properties": {
+        "id": {
+          "type": "string"
+        },
+        "author": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "body": {
+          "type": "string"
+        },
+        "truncated": {
+          "type": "boolean"
+        },
+        "created_at": {
+          "$ref": "#/$defs/SessionTimestamp"
+        },
+        "url": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "review_state": {
+          "type": [
+            "string",
+            "null"
+          ]
+        }
+      },
+      "required": [
+        "id",
+        "body",
+        "created_at"
+      ]
+    },
     "PullRequestReviewDecision": {
       "oneOf": [
         {
@@ -10440,6 +10901,37 @@
         {
           "type": "string",
           "const": "none"
+        },
+        {
+          "type": "string",
+          "const": "unknown"
+        }
+      ],
+      "x-unknown-kinds": "tolerated"
+    },
+    "PullRequestSection": {
+      "oneOf": [
+        {
+          "type": "string",
+          "enum": [
+            "diff"
+          ]
+        },
+        {
+          "type": "string",
+          "const": "body"
+        },
+        {
+          "type": "string",
+          "const": "checks"
+        },
+        {
+          "type": "string",
+          "const": "threads"
+        },
+        {
+          "type": "string",
+          "const": "comments"
         },
         {
           "type": "string",
@@ -10631,6 +11123,106 @@
       "x-always-written": [
         "pull_requests",
         "include_checks"
+      ]
+    },
+    "PullRequestTarget": {
+      "type": "object",
+      "properties": {
+        "url": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "host": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "repository": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "number": {
+          "type": [
+            "integer",
+            "null"
+          ],
+          "format": "uint64",
+          "minimum": 0
+        },
+        "workspace_id": {
+          "type": [
+            "string",
+            "null"
+          ]
+        }
+      }
+    },
+    "PullRequestText": {
+      "type": "object",
+      "properties": {
+        "text": {
+          "type": "string"
+        },
+        "truncated": {
+          "type": "boolean"
+        }
+      },
+      "required": [
+        "text"
+      ]
+    },
+    "PullRequestThread": {
+      "type": "object",
+      "properties": {
+        "id": {
+          "type": "string"
+        },
+        "path": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "line": {
+          "type": [
+            "integer",
+            "null"
+          ],
+          "format": "uint64",
+          "minimum": 0
+        },
+        "resolved": {
+          "type": "boolean",
+          "default": false
+        },
+        "outdated": {
+          "type": "boolean",
+          "default": false
+        },
+        "comments": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/PullRequestRemark"
+          }
+        },
+        "truncated": {
+          "type": "boolean"
+        }
+      },
+      "required": [
+        "id",
+        "comments"
+      ],
+      "x-always-written": [
+        "id",
+        "resolved",
+        "outdated",
+        "comments"
       ]
     },
     "PullRequestWatchSummary": {
@@ -11049,6 +11641,37 @@
       ],
       "x-unknown-kinds": "tolerated"
     },
+    "ReadPullRequestRequest": {
+      "type": "object",
+      "properties": {
+        "target": {
+          "$ref": "#/$defs/PullRequestTarget"
+        },
+        "include": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/PullRequestSection"
+          }
+        },
+        "include_resolved": {
+          "type": "boolean",
+          "default": false
+        },
+        "cursor": {
+          "type": [
+            "string",
+            "null"
+          ]
+        }
+      },
+      "required": [
+        "target"
+      ],
+      "x-always-written": [
+        "target",
+        "include_resolved"
+      ]
+    },
     "ReadRefusal": {
       "oneOf": [
         {
@@ -11270,6 +11893,9 @@
           "type": "integer",
           "format": "uint32",
           "minimum": 0
+        },
+        "read_only": {
+          "type": "boolean"
         }
       },
       "required": [

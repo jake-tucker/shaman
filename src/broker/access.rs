@@ -26,9 +26,9 @@ use uuid::Uuid;
 
 use crate::{
     memories::{MemoryIndex, MemoryStore},
-    protocol::{Session, SessionId, SettingsSnapshot},
+    protocol::{BrokerForgeWrites, Session, SessionId, SettingsSnapshot},
     provider::ProviderSubagentId,
-    server::operations::CloneRoots,
+    server::{PullRequests, operations::CloneRoots},
     sessions::SessionStore,
     sidekick::SidekickWorkspace,
 };
@@ -138,20 +138,143 @@ impl BrokerRole {
 ///   and neither while it is off.
 /// - A Subagent a Peer spawned here, and any beneath it, reaches other
 ///   Workspaces of this Server as the Setting here says, and never a Remote.
+/// - What it is offered of the Tools that reach a Forge is a reading of its
+///   own ([`ForgeReach`], ADR-0112).
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(crate) struct BrokerProfile {
     role: BrokerRole,
     cross_workspace_subagents: bool,
+    forge: ForgeReach,
+}
+
+/// How far a caller reaches a Forge's pull requests, checks and issues
+/// (ADR-0112), read as each request is: at every `tools/list` and every
+/// `tools/call`, without running anything or asking any host.
+///
+/// Whatever could not be read of it withholds: a caller Shaman cannot place
+/// reaches nothing.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) struct ForgeReach {
+    /// Whether any Forge Host is turned on here.
+    pub(crate) hosts: bool,
+    /// Whether this Server is paired with any Remote, whose own hosts a
+    /// Sidekick reaches through it.
+    pub(crate) remotes: bool,
+    /// Whether the caller's Workspace has a repository of its own on a Forge
+    /// Host turned on: the only ones it may change.
+    pub(crate) own_repository: bool,
+    /// Whether the caller is a Subagent, which holds no links and no Watches.
+    pub(crate) subagent: bool,
+    /// What `broker.forgeWrites` holds Agents to.
+    pub(crate) writes: BrokerForgeWrites,
+    /// Whether the caller's own Approval Posture, or that of any Session
+    /// above it, lets it change nothing.
+    pub(crate) read_only: bool,
+}
+
+impl ForgeReach {
+    /// Of a caller reaching no Forge at all.
+    pub(crate) const NONE: Self = Self {
+        hosts: false,
+        remotes: false,
+        own_repository: false,
+        subagent: true,
+        writes: BrokerForgeWrites::ReadOnly,
+        read_only: true,
+    };
+
+    /// Whether the caller may change anything on a Forge.
+    pub(crate) const fn may_write(self) -> bool {
+        self.hosts
+            && self.own_repository
+            && !self.read_only
+            && !matches!(self.writes, BrokerForgeWrites::ReadOnly)
+    }
+
+    /// Whether the caller may merge and approve pull requests.
+    pub(crate) const fn may_approve(self) -> bool {
+        self.may_write() && matches!(self.writes, BrokerForgeWrites::Full)
+    }
+}
+
+/// What a caller's [`ForgeReach`] is read from: the Forge Hosts as they stand,
+/// the Workspace its Session works in, and how that Session stands.
+#[derive(Clone)]
+pub(crate) struct ForgeStanding {
+    pull_requests: PullRequests,
+    sessions: SessionStore,
+    /// Whether this Server is paired with any Remote.
+    paired: Arc<dyn Fn() -> bool + Send + Sync>,
+}
+
+impl ForgeStanding {
+    pub(crate) fn new(
+        pull_requests: PullRequests,
+        sessions: SessionStore,
+        paired: impl Fn() -> bool + Send + Sync + 'static,
+    ) -> Self {
+        Self {
+            pull_requests,
+            sessions,
+            paired: Arc::new(paired),
+        }
+    }
+
+    /// How far the Agent of `session_id` reaches as `settings` stand.
+    async fn reach(
+        &self,
+        session_id: SessionId,
+        role: BrokerRole,
+        settings: &SettingsSnapshot,
+    ) -> ForgeReach {
+        let Some(stand) = self.sessions.forge_stand(session_id) else {
+            return ForgeReach::NONE;
+        };
+        // A Sidekick works on no repository of its own.
+        let own_repository = role != BrokerRole::Sidekick
+            && !self
+                .pull_requests
+                .own_repositories(&stand.workspace)
+                .await
+                .is_empty();
+        ForgeReach {
+            hosts: own_repository || self.pull_requests.forge().any_host_enabled(),
+            remotes: role == BrokerRole::Sidekick && (self.paired)(),
+            own_repository,
+            subagent: stand.subagent || role == BrokerRole::PeersSubagent,
+            writes: settings.settings.broker.forge_writes,
+            read_only: stand.read_only,
+        }
+    }
+
+    /// Has what only `gh` can say of the hosts `session`'s Workspace names
+    /// learnt behind a Provider's start, so that no listing need ask it.
+    fn learn(&self, session: &Session) {
+        let pull_requests = self.pull_requests.clone();
+        let workspace = session.workspace.clone();
+        tokio::spawn(async move { pull_requests.learn_hosts_of(&workspace).await });
+    }
 }
 
 impl BrokerProfile {
     /// A Sidekick's, which no Setting narrows.
     pub(crate) const SIDEKICK: Self = Self::new(BrokerRole::Sidekick, true);
 
-    /// What an Agent that is `role` to the Broker is offered as `settings`
-    /// stand.
-    pub(crate) fn reading(role: BrokerRole, settings: &SettingsSnapshot) -> Self {
-        Self::new(role, settings.settings.broker.cross_workspace_subagents)
+    /// What the Agent of `session_id`, which is `role` to the Broker, is
+    /// offered now, as `settings` stand: nothing of a Forge where `forge`
+    /// cannot say.
+    pub(crate) async fn reading(
+        session_id: SessionId,
+        role: BrokerRole,
+        settings: &watch::Receiver<SettingsSnapshot>,
+        forge: Option<&ForgeStanding>,
+    ) -> Self {
+        let settings = settings.borrow().clone();
+        let profile = Self::new(role, settings.settings.broker.cross_workspace_subagents);
+        match forge {
+            Some(forge) => profile.reaching(forge.reach(session_id, role, &settings).await),
+            None => profile,
+        }
     }
 
     /// What an Agent that is `role` to the Broker is offered while
@@ -160,7 +283,18 @@ impl BrokerProfile {
         Self {
             role,
             cross_workspace_subagents,
+            forge: ForgeReach::NONE,
         }
+    }
+
+    /// This profile, reaching Forges as `forge` says.
+    pub(crate) const fn reaching(mut self, forge: ForgeReach) -> Self {
+        self.forge = forge;
+        self
+    }
+
+    pub(crate) const fn forge(self) -> ForgeReach {
+        self.forge
     }
 
     pub(crate) const fn role(self) -> BrokerRole {
@@ -429,6 +563,9 @@ pub(crate) struct BrokerAccess {
     /// How a Sidekick's handoff tells the Workspace Roots its Clones may go
     /// in from those they may not.
     clone_roots: CloneRoots,
+    /// What a caller's reach of a Forge is read from, for the note its Agent
+    /// is told; none for a Server built without one.
+    forge: Option<ForgeStanding>,
     live: Arc<Mutex<LiveTokens>>,
 }
 
@@ -459,6 +596,7 @@ impl BrokerAccess {
             sidekick,
             memories,
             clone_roots: CloneRoots::new(None, None, std::time::Duration::ZERO),
+            forge: None,
             live: Arc::default(),
         }
     }
@@ -468,6 +606,13 @@ impl BrokerAccess {
     /// directory.
     pub(crate) fn with_clone_roots(mut self, clone_roots: CloneRoots) -> Self {
         self.clone_roots = clone_roots;
+        self
+    }
+
+    /// Reads how far each Agent reaches a Forge, as it is started, from
+    /// `forge`.
+    pub(crate) fn with_forge(mut self, forge: ForgeStanding) -> Self {
+        self.forge = Some(forge);
         self
     }
 
@@ -497,7 +642,11 @@ impl BrokerAccess {
         }
         let session_id = session.id;
         let role = BrokerRole::of(session, &self.sidekick, head);
-        let profile = BrokerProfile::reading(role, &self.settings.borrow());
+        if let Some(forge) = &self.forge {
+            forge.learn(session);
+        }
+        let profile =
+            BrokerProfile::reading(session_id, role, &self.settings, self.forge.as_ref()).await;
         let (memories, roots) = match role {
             BrokerRole::Sidekick => {
                 let roots = self.settings.borrow().settings.workspace.roots.clone();
@@ -958,6 +1107,7 @@ mod tests {
             ancestor_depth: 1,
             origin_max_depth: 4,
             origin_max_concurrent: 10,
+            read_only: false,
         };
         peers.snapshot.session.remote_parent = Some(remote_parent.clone());
         peers.summary.session.remote_parent = Some(remote_parent);
@@ -1010,7 +1160,13 @@ mod tests {
                 access.settings.send_modify(|snapshot| {
                     snapshot.settings.broker.cross_workspace_subagents = setting;
                 });
-                let profile = BrokerProfile::reading(caller.role(), &access.settings.borrow());
+                let profile = BrokerProfile::reading(
+                    caller.session_id(),
+                    caller.role(),
+                    &access.settings.subscribe(),
+                    None,
+                )
+                .await;
                 assert!(!BrokerTool::ListRemotes.is_offered_to(profile));
                 let properties =
                     |tool: BrokerTool| tool.input_schema(profile)["properties"].clone();

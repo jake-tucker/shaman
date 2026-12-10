@@ -1639,6 +1639,7 @@ fn a_remote_subagent_names_its_remote_parent_and_its_row_names_its_remote() {
         ancestor_depth: 1,
         origin_max_depth: 4,
         origin_max_concurrent: 10,
+        read_only: false,
     };
     let spawned = Session {
         remote_parent: Some(remote_parent),

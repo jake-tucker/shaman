@@ -32,12 +32,14 @@ fn check(name: &str, status: CheckStatus) -> WatchedCheck {
         status,
         url: Some(format!("https://ci.example/{name}")),
         required: false,
+        run: None,
     }
 }
 
 fn required(name: &str, status: CheckStatus) -> WatchedCheck {
     WatchedCheck {
         required: true,
+        run: None,
         ..check(name, status)
     }
 }
@@ -116,6 +118,7 @@ fn checks_already_passed_are_taken_in_and_told_again_only_past_a_failure_or_a_pu
     for is_required in [false, true] {
         let test = |status| WatchedCheck {
             required: is_required,
+            run: None,
             ..check("test", status)
         };
         let green = read(&[test(Success)]);
@@ -143,6 +146,7 @@ fn checks_running_as_it_started_that_settle_by_the_first_read_are_told_once() {
     for is_required in [false, true] {
         let green = read(&[WatchedCheck {
             required: is_required,
+            run: None,
             ..check("test", Success)
         }]);
         for baseline in [Baseline::All, Baseline::Checks] {

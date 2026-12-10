@@ -426,6 +426,17 @@ impl IssueTrackerService for GitHubIssues {
         Ok(detail)
     }
 
+    async fn detail_to_change(
+        &self,
+        issue: &IssueRef,
+        priority: Priority,
+    ) -> Result<IssueDetail, IssueError> {
+        let coordinates = Coordinates::of(issue)?;
+        let asking = self.asking(&coordinates.host, priority).await?;
+        self.forget_issue(&asking, &coordinates);
+        Ok(self.read_written(issue, priority).await?.detail)
+    }
+
     async fn statuses(&self, issues: &[IssueRef], priority: Priority) -> Vec<IssueStatus> {
         self.read_statuses(issues, priority).await
     }

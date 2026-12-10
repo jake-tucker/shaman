@@ -13,6 +13,37 @@ use shaman::{protocol::SessionId, provider::BrokerHandoff};
 /// The MCP revision the client speaks, as the harnesses Shaman hosts do today.
 pub const MCP_PROTOCOL_VERSION: &str = "2025-06-18";
 
+/// The Tools reaching a Forge (ADR-0112). Who is offered which follows the
+/// Forge Hosts, the Workspace and the Settings as they stand, which the
+/// suite driving them against a fake GitHub tests whole; a test of the
+/// Broker's other Tools passes over them ([`McpClient::listed_tools`]).
+pub const FORGE_TOOLS: [&str; 24] = [
+    "read_pull_request",
+    "list_pull_requests",
+    "create_pull_request",
+    "update_pull_request",
+    "respond_to_pull_request",
+    "review_pull_request",
+    "merge_pull_request",
+    "link_pull_request",
+    "link_pull_requests",
+    "unlink_pull_request",
+    "list_session_pull_requests",
+    "watch_pull_request",
+    "unwatch_pull_request",
+    "read_ci_logs",
+    "rerun_ci_checks",
+    "list_issues",
+    "read_issue",
+    "create_issue",
+    "update_issue",
+    "comment_on_issue",
+    "set_issue_state",
+    "link_issue",
+    "unlink_issue",
+    "list_session_issues",
+];
+
 /// The MCP revision Claude 2.1.283 speaks to a server whose `server/discover`
 /// offers it, as the Broker's does: no `initialize`, each request naming the
 /// revision and the client's capabilities in its own `_meta`
@@ -184,6 +215,32 @@ impl McpClient {
             .await;
         assert_eq!(initialized.status(), StatusCode::ACCEPTED);
         result
+    }
+
+    /// The names `tools/list` answers with, in the order listed, but for
+    /// those of [`FORGE_TOOLS`].
+    pub async fn listed_tools(&mut self) -> Vec<String> {
+        self.request("tools/list", json!({})).await["tools"]
+            .as_array()
+            .expect("tools/list lists Tools")
+            .iter()
+            .map(|tool| {
+                tool["name"]
+                    .as_str()
+                    .expect("every Tool is named")
+                    .to_owned()
+            })
+            .filter(|name| !FORGE_TOOLS.contains(&name.as_str()))
+            .collect()
+    }
+
+    /// The whole JSON-RPC answer to a call of `name`, a result or an error.
+    pub async fn call_tool_raw(&mut self, name: &str, arguments: Value) -> Value {
+        let params = self.call_params(name, arguments);
+        let (id, message) = self.request_message("tools/call", params);
+        let response = self.post(&message).await;
+        assert_eq!(response.status(), StatusCode::OK, "{name} is answered");
+        json_rpc_response(response, id).await
     }
 
     pub async fn call_tool(&mut self, name: &str, arguments: Value) -> Value {
@@ -378,7 +435,7 @@ impl McpClient {
     /// Calls `name`, asking for progress against `progress_token` where one
     /// is given, and reads the answer as it streams. A plain JSON answer
     /// carries no progress.
-    async fn observe_tool(
+    pub async fn observe_tool(
         &mut self,
         name: &str,
         arguments: Value,
