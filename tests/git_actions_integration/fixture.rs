@@ -134,10 +134,13 @@ impl UserClone {
         } else {
             output.stderr
         };
-        (
-            output.status.success(),
-            String::from_utf8_lossy(&said).trim_end().to_owned(),
-        )
+        let said = String::from_utf8_lossy(&said).trim_end().to_owned();
+        if output.status.success() {
+            (true, said)
+        } else {
+            // One ended from outside says nothing of itself but this.
+            (false, format!("{said} ({})", output.status))
+        }
     }
 
     /// Has the clone itself say what the configuration its tests run Git with
