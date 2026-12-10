@@ -1914,10 +1914,24 @@ mod tests {
         assert!(is_staging_name(
             staging.file_name().unwrap().to_str().unwrap()
         ));
+        // Windows has the lock keep every other handle from reading it, so it
+        // is read there as its Clone holds it, which is the file it names.
+        let held = staged.marker.as_ref().expect("its Clone holds its marker");
         assert_eq!(
-            std::fs::read_to_string(staging.join(MARKER)).unwrap(),
-            "this run"
+            held.metadata().unwrap().len(),
+            std::fs::metadata(staging.join(MARKER)).unwrap().len()
         );
+        let marked = if cfg!(windows) {
+            assert!(std::fs::read_to_string(staging.join(MARKER)).is_err());
+            let mut held = held.try_clone().unwrap();
+            let mut marked = String::new();
+            std::io::Seek::rewind(&mut held).unwrap();
+            held.read_to_string(&mut marked).unwrap();
+            marked
+        } else {
+            std::fs::read_to_string(staging.join(MARKER)).unwrap()
+        };
+        assert_eq!(marked, "this run");
         let marker = std::fs::File::open(staging.join(MARKER)).unwrap();
         assert!(
             marker.try_lock_exclusive().is_err(),
