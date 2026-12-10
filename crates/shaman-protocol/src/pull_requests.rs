@@ -164,6 +164,11 @@ pub struct PullRequestWatchSummary {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub checks_pending: Option<bool>,
     pub started_at: SessionTimestamp,
+    /// Since when it has held its Session Monitoring, where it holds it now: a
+    /// push begins it again. None from a Server that does not say (added at
+    /// protocol 151).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub holding_since: Option<SessionTimestamp>,
     /// When the Forge last answered for it. What moves nothing else is told
     /// only every few minutes, so it may have been asked since.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -649,8 +654,9 @@ pub struct PullRequestCheck {
 #[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 pub struct PullRequestStatusesRequest {
     pub pull_requests: Vec<PullRequestRef>,
-    /// Whether to list each one's checks by name, which costs a read of each
-    /// (added at protocol 151).
+    /// Whether to list each one's checks by name (added at protocol 151). It
+    /// costs a read of each, so a Server lists them of so many alone, and
+    /// answers the rest with none.
     #[serde(default)]
     pub include_checks: bool,
 }

@@ -24,6 +24,7 @@ use axum::{
     http::StatusCode,
     response::{IntoResponse, Response},
 };
+use futures_util::{StreamExt as _, stream};
 
 use super::{
     AppState, decode_session_command, forge::forge_error_response, session_error_response,
@@ -79,6 +80,13 @@ pub(super) fn session_routes() -> crate::route_table::Routes<AppState> {
         .put(SESSION_PULL_REQUEST_WATCH_PATH, watch_pull_request)
         .delete(SESSION_PULL_REQUEST_WATCH_PATH, unwatch_pull_request)
 }
+
+/// The most pull requests one request has the checks of listed by name: those
+/// past it are answered with how they stand alone.
+const CHECKS_LISTED: usize = 20;
+/// How many of them are read at a time, so that one request never spends a
+/// host's quota in one go.
+const CHECKS_AT_ONCE: usize = 4;
 
 /// A remote of a Repository naming a repository on a Forge Host.
 #[derive(Clone, Debug)]
@@ -1026,31 +1034,42 @@ impl PullRequests {
         Ok(status)
     }
 
-    /// How each of `pull_requests` stands, its checks listed by name where
-    /// `with_checks`: a person has asked to see them, so each is read now.
+    /// How each of `pull_requests` stands, the checks of the first
+    /// [`CHECKS_LISTED`] listed by name where `with_checks`: a person is
+    /// reading them, so no more than [`CHECKS_AT_ONCE`] are read at a time, and
+    /// each is kept while its checks stay fresh.
     async fn statuses(
         &self,
         pull_requests: Vec<PullRequestRef>,
         with_checks: bool,
     ) -> PullRequestStatuses {
-        let read = if with_checks {
-            futures_util::future::join_all(pull_requests.iter().map(|pull_request| async move {
-                let read = self
-                    .forge
-                    .watched_pull_request(pull_request, Priority::Interactive)
-                    .await?;
-                let checks = read.watched.checks.into_iter().map(Into::into).collect();
-                Ok((read.detail, Some(checks)))
-            }))
-            .await
+        let listed = if with_checks {
+            pull_requests.len().min(CHECKS_LISTED)
         } else {
-            self.forge
-                .pull_request_statuses(&pull_requests, Priority::Interactive)
-                .await
-                .into_iter()
-                .map(|read| read.map(|detail| (detail, None)))
-                .collect::<Vec<_>>()
+            0
         };
+        let (listed, rest) = pull_requests.split_at(listed);
+        let checks = stream::iter(listed.to_vec())
+            .map(|pull_request| async move {
+                self.forge
+                    .pull_request_checks(&pull_request, Priority::Interactive)
+                    .await
+                    .map(|read| {
+                        let checks = read.checks.into_iter().map(Into::into).collect();
+                        (read.detail, Some(checks))
+                    })
+            })
+            .buffered(CHECKS_AT_ONCE)
+            .collect::<Vec<_>>();
+        let (mut read, rest) = tokio::join!(
+            checks,
+            self.forge
+                .pull_request_statuses(rest, Priority::Interactive)
+        );
+        read.extend(
+            rest.into_iter()
+                .map(|read| read.map(|detail| (detail, None))),
+        );
         let statuses = pull_requests
             .into_iter()
             .zip(read)
