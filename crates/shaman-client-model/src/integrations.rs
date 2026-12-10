@@ -421,15 +421,30 @@ impl IntegrationsSheet {
     /// The way back, and where the subview stands: `← Integrations /
     /// github.com / Personal access token`.
     pub fn breadcrumb(&self) -> String {
-        let (host, title) = match self {
-            Self::Token(sheet) => (Some(sheet.host.as_str()), PERSONAL_ACCESS_TOKEN),
-            Self::AddHost(_) => (None, ADD_GITHUB_HOST_TITLE),
-            Self::PreferredUser(sheet) => (Some(sheet.host.as_str()), PREFERRED_GH_USER),
-            Self::SshAliases(sheet) => (Some(sheet.host.as_str()), SSH_ALIASES),
-        };
-        match host {
+        let title = self.title();
+        match self.host() {
             Some(host) => format!("← {INTEGRATIONS} / {host} / {title}"),
             None => format!("← {INTEGRATIONS} / {title}"),
+        }
+    }
+
+    /// The host it is of, where it is of one already listed.
+    pub fn host(&self) -> Option<&str> {
+        match self {
+            Self::Token(sheet) => Some(&sheet.host),
+            Self::AddHost(_) => None,
+            Self::PreferredUser(sheet) => Some(&sheet.host),
+            Self::SshAliases(sheet) => Some(&sheet.host),
+        }
+    }
+
+    /// What it is called.
+    pub const fn title(&self) -> &'static str {
+        match self {
+            Self::Token(_) => PERSONAL_ACCESS_TOKEN,
+            Self::AddHost(_) => ADD_GITHUB_HOST_TITLE,
+            Self::PreferredUser(_) => PREFERRED_GH_USER,
+            Self::SshAliases(_) => SSH_ALIASES,
         }
     }
 }
@@ -633,6 +648,20 @@ impl IntegrationsSettings {
         self.in_host = false;
         self.sheet = None;
         self.armed = None;
+    }
+
+    /// The run carrying out what was asked ended, and with it every answer
+    /// still owed: nothing is under way any longer, and whatever a subview
+    /// held goes, as on [`Self::leave`]. What was read stays.
+    pub fn note_run_ended(&mut self) {
+        self.leave();
+        self.asks.clear();
+        self.reading = false;
+        self.reread = false;
+        self.answered_since_read.clear();
+        self.busy.clear();
+        self.remotes
+            .retain(|_, status| *status != RemoteForgeStatus::Reading);
     }
 
     /// Reads every host again: at once, or, where a read is under way and
@@ -1176,7 +1205,10 @@ impl IntegrationsSettings {
         }));
     }
 
-    fn open_add_host(&mut self) {
+    /// Opens the subview adding a host, focus staying on the row it stands
+    /// on until one is added.
+    pub fn open_add_host(&mut self) {
+        self.armed = None;
         self.notice = None;
         self.sheet = Some(IntegrationsSheet::AddHost(AddHostSheet::default()));
     }
@@ -1222,11 +1254,7 @@ impl IntegrationsSettings {
     /// Types `text` into the subview's field, where it has one and focus
     /// stands on it. A line break is no part of any.
     pub fn insert(&mut self, text: &str) {
-        let text = Zeroizing::new(
-            text.chars()
-                .filter(|character| !character.is_control())
-                .collect::<String>(),
-        );
+        let text = typed(text);
         if text.is_empty() {
             return;
         }
@@ -1243,6 +1271,30 @@ impl IntegrationsSettings {
             }
             Some(IntegrationsSheet::PreferredUser(sheet)) => {
                 sheet.draft.push_str(&text);
+                sheet.failure = None;
+            }
+            _ => {}
+        }
+    }
+
+    /// Takes `text` as the whole of what the subview's field holds, as a
+    /// Client whose field edits its text itself hands it over on each edit.
+    /// The same text again changes nothing.
+    pub fn set_draft(&mut self, text: &str) {
+        let text = typed(text);
+        match &mut self.sheet {
+            Some(IntegrationsSheet::Token(sheet)) if sheet.draft.expose() != text.as_str() => {
+                sheet.draft = TokenText::new(&text);
+                sheet.check = TokenCheck::Unchecked;
+                sheet.failure = None;
+            }
+            Some(IntegrationsSheet::AddHost(sheet)) if sheet.draft != *text => {
+                sheet.draft.clone_from(&text);
+                sheet.failure = None;
+                sheet.refusal = add_host_refusal(&sheet.draft, self.administration.as_ref());
+            }
+            Some(IntegrationsSheet::PreferredUser(sheet)) if sheet.draft != *text => {
+                sheet.draft.clone_from(&text);
                 sheet.failure = None;
             }
             _ => {}
@@ -1281,6 +1333,21 @@ impl IntegrationsSettings {
                 TokenFocus::Input if saved => TokenFocus::Remove,
                 _ => TokenFocus::Input,
             };
+        }
+    }
+
+    /// Puts the token subview's focus on `focus`, as pointing at it does:
+    /// removing the token saved only where one is. Moving takes back a
+    /// removal asked but not confirmed.
+    pub fn focus_token(&mut self, focus: TokenFocus) {
+        if focus == TokenFocus::Remove && !self.offers_token_removal() {
+            return;
+        }
+        if let Some(IntegrationsSheet::Token(sheet)) = &mut self.sheet
+            && sheet.focus != focus
+        {
+            sheet.remove_armed = false;
+            sheet.focus = focus;
         }
     }
 
@@ -1792,6 +1859,14 @@ pub fn standing_problem(
             retry_at: Some(until),
             secondary: false,
         })
+}
+
+/// `text` as a subview's field takes it: a line break is no part of any.
+/// Wiped once dropped, since it may be a token.
+fn typed(text: &str) -> Zeroizing<String> {
+    let mut typed = Zeroizing::new(String::with_capacity(text.len()));
+    typed.extend(text.chars().filter(|character| !character.is_control()));
+    typed
 }
 
 const BARE_HOST: &str = "Enter a host name, like ghe.example.com, with no scheme or path";
