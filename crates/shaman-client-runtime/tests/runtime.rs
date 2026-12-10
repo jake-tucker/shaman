@@ -1123,7 +1123,8 @@ async fn a_client_browses_and_changes_issues_everywhere_through_the_runtime() {
     let rows = client
         .until("both servers' issues are listed", |held| {
             let rows = held.model.issues().rows();
-            (rows.len() == 3).then_some(rows)
+            // Each is placed by its Workspace's name once that is read too.
+            (rows.len() == 3 && rows.iter().all(|row| !row.place.contains('/'))).then_some(rows)
         })
         .await;
     assert_eq!(

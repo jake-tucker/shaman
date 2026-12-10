@@ -13,11 +13,12 @@ use axum::{
 };
 
 use super::{
-    AppState, decode_session_command, error_response, is_authenticated, session_error_response,
+    AppState, asked_by_own_client, decode_session_command, error_response, is_authenticated,
+    session_error_response,
 };
 use crate::{
     forge::Priority,
-    issues::IssueError,
+    issues::{IssueError, IssueTrackers},
     protocol::{
         CommentOnIssueRequest, CreateIssueRequest, ISSUE_CANDIDATES_PATH, ISSUE_COMMENTS_LIST_PATH,
         ISSUE_COMMENTS_PATH, ISSUE_CREATE_PATH, ISSUE_DETAIL_PATH, ISSUE_LINKED_SESSIONS_PATH,
@@ -120,32 +121,44 @@ fn answered<T: serde::Serialize>(state: &AppState, answer: Result<T, IssueError>
     }
 }
 
+/// The Issue Trackers as whoever `headers` are of may read them.
+fn trackers(state: &AppState, headers: &HeaderMap) -> IssueTrackers {
+    if asked_by_own_client(state, headers) {
+        state.issues.for_own_client()
+    } else {
+        state.issues.clone()
+    }
+}
+
 async fn issue_scopes(State(state): State<AppState>, headers: HeaderMap) -> Response {
     if !is_authenticated(&headers, &state.descriptor.token) {
         return StatusCode::UNAUTHORIZED.into_response();
     }
-    Json(state.issues.scopes().await).into_response()
+    Json(trackers(&state, &headers).scopes().await).into_response()
 }
 
 async fn list_issues(State(state): State<AppState>, request: Request) -> Response {
+    let issues = trackers(&state, request.headers());
     let request =
         match decode_session_command::<IssueListRequest>(&state, request, "Issue listing").await {
             Ok(request) => request,
             Err(response) => return response,
         };
-    Json(state.issues.list(&request, ASKED).await).into_response()
+    Json(issues.list(&request, ASKED).await).into_response()
 }
 
 async fn resolve_issue_url(State(state): State<AppState>, request: Request) -> Response {
+    let issues = trackers(&state, request.headers());
     let request =
         match decode_session_command::<IssueUrlRequest>(&state, request, "Issue URL").await {
             Ok(request) => request,
             Err(response) => return response,
         };
-    answered(&state, state.issues.resolve_url(&request.url).await)
+    answered(&state, issues.resolve_url(&request.url).await)
 }
 
 async fn issue_detail(State(state): State<AppState>, request: Request) -> Response {
+    let issues = trackers(&state, request.headers());
     let request =
         match decode_session_command::<IssueDetailRequest>(&state, request, "Issue detail").await {
             Ok(request) => request,
@@ -153,14 +166,14 @@ async fn issue_detail(State(state): State<AppState>, request: Request) -> Respon
         };
     answered(
         &state,
-        state
-            .issues
+        issues
             .detail(&request.issue, request.include_timeline, ASKED)
             .await,
     )
 }
 
 async fn issue_statuses(State(state): State<AppState>, request: Request) -> Response {
+    let issues = trackers(&state, request.headers());
     let request =
         match decode_session_command::<IssueStatusesRequest>(&state, request, "Issue statuses")
             .await
@@ -169,12 +182,13 @@ async fn issue_statuses(State(state): State<AppState>, request: Request) -> Resp
             Err(response) => return response,
         };
     Json(IssueStatuses {
-        statuses: state.issues.statuses(&request.issues, ASKED).await,
+        statuses: issues.statuses(&request.issues, ASKED).await,
     })
     .into_response()
 }
 
 async fn issue_comments(State(state): State<AppState>, request: Request) -> Response {
+    let issues = trackers(&state, request.headers());
     let request =
         match decode_session_command::<IssueCommentsRequest>(&state, request, "Issue comments")
             .await
@@ -184,14 +198,14 @@ async fn issue_comments(State(state): State<AppState>, request: Request) -> Resp
         };
     answered(
         &state,
-        state
-            .issues
+        issues
             .comments(&request.issue, request.cursor.as_deref(), ASKED)
             .await,
     )
 }
 
 async fn issue_candidates(State(state): State<AppState>, request: Request) -> Response {
+    let issues = trackers(&state, request.headers());
     let request =
         match decode_session_command::<IssueCandidatesRequest>(&state, request, "Issue candidates")
             .await
@@ -201,14 +215,14 @@ async fn issue_candidates(State(state): State<AppState>, request: Request) -> Re
         };
     answered(
         &state,
-        state
-            .issues
+        issues
             .candidates(&request.scope, request.query.as_deref(), ASKED)
             .await,
     )
 }
 
 async fn issue_templates(State(state): State<AppState>, request: Request) -> Response {
+    let issues = trackers(&state, request.headers());
     let request =
         match decode_session_command::<IssueTemplatesRequest>(&state, request, "Issue templates")
             .await
@@ -216,11 +230,12 @@ async fn issue_templates(State(state): State<AppState>, request: Request) -> Res
             Ok(request) => request,
             Err(response) => return response,
         };
-    answered(&state, state.issues.templates(&request.scope, ASKED).await)
+    answered(&state, issues.templates(&request.scope, ASKED).await)
 }
 
 /// Files an issue, linking it to the Session named, as created from it.
 async fn create_issue(State(state): State<AppState>, request: Request) -> Response {
+    let issues = trackers(&state, request.headers());
     let request =
         match decode_session_command::<CreateIssueRequest>(&state, request, "Issue creation").await
         {
@@ -232,7 +247,7 @@ async fn create_issue(State(state): State<AppState>, request: Request) -> Respon
     {
         return link_error_response(&state, &refusal);
     }
-    let detail = match state.issues.create(&request, ASKED).await {
+    let detail = match issues.create(&request, ASKED).await {
         Ok(detail) => detail,
         Err(error) => return issue_error_response(&state, &error),
     };
@@ -246,15 +261,17 @@ async fn create_issue(State(state): State<AppState>, request: Request) -> Respon
 }
 
 async fn update_issue(State(state): State<AppState>, request: Request) -> Response {
+    let issues = trackers(&state, request.headers());
     let request =
         match decode_session_command::<UpdateIssueRequest>(&state, request, "Issue update").await {
             Ok(request) => request,
             Err(response) => return response,
         };
-    answered(&state, state.issues.update(&request, ASKED).await)
+    answered(&state, issues.update(&request, ASKED).await)
 }
 
 async fn set_issue_state(State(state): State<AppState>, request: Request) -> Response {
+    let issues = trackers(&state, request.headers());
     let request = match decode_session_command::<SetIssueStateRequest>(
         &state,
         request,
@@ -265,10 +282,11 @@ async fn set_issue_state(State(state): State<AppState>, request: Request) -> Res
         Ok(request) => request,
         Err(response) => return response,
     };
-    answered(&state, state.issues.set_state(&request, ASKED).await)
+    answered(&state, issues.set_state(&request, ASKED).await)
 }
 
 async fn comment_on_issue(State(state): State<AppState>, request: Request) -> Response {
+    let issues = trackers(&state, request.headers());
     let request =
         match decode_session_command::<CommentOnIssueRequest>(&state, request, "Issue comment")
             .await
@@ -276,13 +294,14 @@ async fn comment_on_issue(State(state): State<AppState>, request: Request) -> Re
             Ok(request) => request,
             Err(response) => return response,
         };
-    match state.issues.comment(&request, ASKED).await {
+    match issues.comment(&request, ASKED).await {
         Ok(comment) => (StatusCode::CREATED, Json(comment)).into_response(),
         Err(error) => issue_error_response(&state, &error),
     }
 }
 
 async fn react_to_issue(State(state): State<AppState>, request: Request) -> Response {
+    let issues = trackers(&state, request.headers());
     let request =
         match decode_session_command::<IssueReactionRequest>(&state, request, "Issue reaction")
             .await
@@ -290,7 +309,7 @@ async fn react_to_issue(State(state): State<AppState>, request: Request) -> Resp
             Ok(request) => request,
             Err(response) => return response,
         };
-    answered(&state, state.issues.react(&request, ASKED).await)
+    answered(&state, issues.react(&request, ASKED).await)
 }
 
 async fn issue_linked_sessions(State(state): State<AppState>, request: Request) -> Response {

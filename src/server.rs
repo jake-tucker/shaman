@@ -2592,23 +2592,13 @@ async fn started(
             timings.clock.clone(),
             // Every Workspace the Registry lists, one Cloned or discovered
             // but never worked in among them, each Repository as source
-            // control last read it or as its entry presents it; and each
-            // a Client has come to work in, as a TUI opened in one has,
-            // before its first Session enters it in the Registry.
+            // control last read it or as its entry presents it. One source
+            // control has read that the Registry does not list is left out:
+            // a Peer may have had it read.
             move || {
                 let read = source_control.repositories();
-                let listed = sessions.listed_workspaces();
-                let come_to = read
-                    .iter()
-                    .map(|repository| (repository.id.workspace_id(), repository))
-                    .filter(|(id, _)| !listed.iter().any(|workspace| workspace.id == *id))
-                    .map(
-                        |(workspace_id, repository)| crate::issues::WorkspaceRepository {
-                            metadata_directory: repository.metadata_directory.clone(),
-                            workspace_id,
-                        },
-                    );
-                listed
+                sessions
+                    .listed_workspaces()
                     .iter()
                     .filter_map(|workspace| {
                         let repository = read
@@ -2620,7 +2610,6 @@ async fn started(
                             workspace_id: workspace.id.clone(),
                         })
                     })
-                    .chain(come_to)
                     .collect()
             },
         )
@@ -5678,6 +5667,7 @@ fn client_author_refusal() -> Response {
 }
 
 async fn resolve_workspace(State(state): State<AppState>, request: Request) -> Response {
+    let own_client = asked_by_own_client(&state, request.headers());
     let request = match decode_session_command::<ResolveWorkspaceRequest>(
         &state,
         request,
@@ -5689,8 +5679,30 @@ async fn resolve_workspace(State(state): State<AppState>, request: Request) -> R
         Err(response) => return response,
     };
     match resolved_workspace(&state, &request).await {
-        Ok(resolved) => Json(resolved).into_response(),
+        Ok(resolved) => {
+            if own_client {
+                opened_by_own_client(&state, &resolved);
+            }
+            Json(resolved).into_response()
+        }
         Err(response) => response,
+    }
+}
+
+/// Whether `headers` are those of this machine's own Client, and no Peer's
+/// the Serving listener carried here.
+fn asked_by_own_client(state: &AppState, headers: &HeaderMap) -> bool {
+    matches!(state.serving.forwarded_peer(headers), Ok(None))
+}
+
+/// Has the issues of the Repository this machine's own Client opened offered
+/// to it, whether or not a Session has yet worked there.
+fn opened_by_own_client(state: &AppState, resolved: &crate::protocol::ResolvedWorkspace) {
+    if let Some(repository) = &resolved.workspace.repository {
+        state.issues.open(crate::issues::WorkspaceRepository {
+            workspace_id: resolved.workspace.id.clone(),
+            metadata_directory: repository.metadata_directory.clone(),
+        });
     }
 }
 
@@ -5771,6 +5783,7 @@ async fn resolved_workspace(
 /// plain directory the Client named, which is all the Client took it for
 /// before it asked, rather than refused or waited on.
 async fn resolve_recent_workspace(State(state): State<AppState>, request: Request) -> Response {
+    let own_client = asked_by_own_client(&state, request.headers());
     let request = match decode_session_command::<crate::protocol::RecentWorkspaceRequest>(
         &state,
         request,
@@ -5807,7 +5820,12 @@ async fn resolve_recent_workspace(State(state): State<AppState>, request: Reques
     )
     .await
     {
-        Ok(Ok(Ok(resolved))) => Json(resolved).into_response(),
+        Ok(Ok(Ok(resolved))) => {
+            if own_client {
+                opened_by_own_client(&state, &resolved);
+            }
+            Json(resolved).into_response()
+        }
         Ok(Ok(Err(refusal))) => refusal,
         Ok(Err(_)) | Err(_) => {
             Json(crate::protocol::ResolvedWorkspace::directory(fallback.path)).into_response()

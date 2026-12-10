@@ -6014,6 +6014,7 @@ dependencies = [
  "shaman-icons",
  "shaman-protocol",
  "shaman-text",
+ "unicode-segmentation",
  "uuid",
  "zeroize",
 ]

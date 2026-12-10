@@ -14,7 +14,13 @@
 //!
 //! Nothing read of a tracker is kept anywhere but in memory.
 
-use std::{collections::BTreeMap, fmt, path::PathBuf, sync::Arc, time::Duration};
+use std::{
+    collections::BTreeMap,
+    fmt,
+    path::PathBuf,
+    sync::{Arc, Mutex, MutexGuard, PoisonError},
+    time::Duration,
+};
 
 use async_trait::async_trait;
 
@@ -262,15 +268,21 @@ pub trait IssueTrackerService: Send + Sync {
 /// their scopes needs them.
 type Repositories = dyn Fn() -> Vec<WorkspaceRepository> + Send + Sync;
 
-/// A Server's Issue Trackers.
+/// A Server's Issue Trackers, as one asker may read them.
 #[derive(Clone)]
 pub struct IssueTrackers {
     inner: Arc<Inner>,
+    /// Whether the scopes of what this machine's own Client has only opened
+    /// are offered too (see [`Self::for_own_client`]).
+    own_client: bool,
 }
 
 struct Inner {
     trackers: Vec<Arc<dyn IssueTrackerService>>,
     repositories: Box<Repositories>,
+    /// The Repositories this machine's own Client has opened, most of them
+    /// listed by the Workspace Registry once a Session works there.
+    opened: Mutex<Vec<WorkspaceRepository>>,
     /// By the Repositories they were derived from, so a Workspace added is
     /// never judged by what was derived without it.
     scopes: ReadCache<Vec<WorkspaceRepository>, Vec<IssueScopeEntry>>,
@@ -296,8 +308,36 @@ impl IssueTrackers {
             inner: Arc::new(Inner {
                 trackers,
                 repositories: Box::new(repositories),
+                opened: Mutex::default(),
                 scopes: ReadCache::new(clock, SCOPE_SETS_KEPT, SCOPES_TTL),
             }),
+            own_client: false,
+        }
+    }
+
+    /// Remembers that this machine's own Client opened `repository`, as a
+    /// TUI started in one has before any Session works there.
+    pub fn open(&self, repository: WorkspaceRepository) {
+        let mut opened = self.opened();
+        opened.retain(|known| known.workspace_id != repository.workspace_id);
+        opened.push(repository);
+    }
+
+    fn opened(&self) -> MutexGuard<'_, Vec<WorkspaceRepository>> {
+        self.inner
+            .opened
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// These trackers as this machine's own Client reads them: the scopes of
+    /// what it has only opened beside every listed Workspace's. No one else
+    /// is told of those, a Peer least of all, nor may write to them.
+    #[must_use]
+    pub fn for_own_client(&self) -> Self {
+        Self {
+            own_client: true,
+            ..self.clone()
         }
     }
 
@@ -343,6 +383,17 @@ impl IssueTrackers {
     async fn derived_scopes(&self, priority: Priority) -> Vec<IssueScopeEntry> {
         let tracker = self.clone();
         let mut repositories = (self.inner.repositories)();
+        if self.own_client {
+            let opened = self.opened().clone();
+            for repository in opened {
+                if !repositories
+                    .iter()
+                    .any(|listed| listed.workspace_id == repository.workspace_id)
+                {
+                    repositories.push(repository);
+                }
+            }
+        }
         repositories.sort_by(|left, right| left.workspace_id.cmp(&right.workspace_id));
         self.inner
             .scopes

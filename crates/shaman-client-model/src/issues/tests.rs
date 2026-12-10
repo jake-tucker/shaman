@@ -2000,33 +2000,26 @@ fn a_comment_left_as_it_is_sent_comes_back_should_it_fail() {
         Err(failure(IssueErrorKind::UpstreamUnavailable, "down")),
     );
     assert_eq!(
-        desk.issues.text_field(),
-        Some((TextField::Comment, "Long thoughts")),
-        "with nothing else open it stands open again, and may be sent again"
+        desk.issues.sheet(),
+        None,
+        "nothing opens over what now has the keys"
     );
     assert!(
-        desk.sheet_failure()
-            .unwrap()
-            .starts_with("Couldn't add the comment: ")
+        desk.notice()
+            .ends_with("What you wrote is kept — comment on it again to go on with it"),
+        "{}",
+        desk.notice()
     );
-
-    // With something else open, it waits for the reader to comment again.
-    desk.issues.sheet_submit();
-    let ask = desk.change_ask();
-    desk.issues.sheet_back();
-    desk.issues.open_views_sheet();
-    desk.settle(
-        &ask,
-        Err(failure(IssueErrorKind::UpstreamUnavailable, "down")),
-    );
-    assert!(matches!(desk.issues.sheet(), Some(IssuesSheet::Views(_))));
-    assert!(desk.notice().ends_with("What you wrote is kept"));
-    desk.issues.sheet_back();
     desk.reads(detail(summary("acme/widgets", "12", 500)));
     desk.issues.open_comment_sheet();
     assert_eq!(
         desk.issues.text_field(),
         Some((TextField::Comment, "Long thoughts"))
+    );
+    assert!(
+        desk.sheet_failure()
+            .unwrap()
+            .starts_with("Couldn't add the comment: ")
     );
     // Sent at last, nothing of it is left to come back.
     desk.issues.sheet_submit();
@@ -2054,12 +2047,22 @@ fn an_issue_left_as_it_is_filed_comes_back_should_it_fail() {
         matches!(ask.request, IssuesRequest::Create(_))
     });
     desk.issues.sheet_back();
-    desk.issues.leave();
+    desk.issues.begin_search();
+    desk.issues.set_text("wob".to_owned());
     desk.settle(
         &create,
         Err(failure(IssueErrorKind::UpstreamUnavailable, "down")),
     );
-    desk.issues.arrive([]);
+    assert_eq!(
+        desk.issues.text_field(),
+        Some((TextField::Search, "wob")),
+        "the search being typed keeps the keys"
+    );
+    assert!(
+        desk.notice()
+            .ends_with("begin a new issue to go on with it")
+    );
+    desk.issues.clear_search();
     desk.issues.open_create(None);
     assert_eq!(
         desk.issues.text_field(),
@@ -2110,7 +2113,16 @@ fn a_remote_too_old_to_know_who_is_mentioned_is_left_out_and_named() {
     desk.issues.refresh();
     desk.speaks(Some(shaman_protocol::ISSUE_MENTIONS_AND_SORT_SINCE));
     desk.lists(&studio(), vec![summary("acme/gears", "3", 30)]);
+    desk.lists(&Outlook::Local, Vec::new());
     assert_eq!(desk.keys(), ["#3"]);
+    // Read afresh, what it listed shows while it is asked what it speaks.
+    desk.issues.refresh();
+    assert_eq!(desk.keys(), ["#3"]);
+    assert!(desk.issues.is_reading());
+    desk.speaks(Some(shaman_protocol::ISSUE_MENTIONS_AND_SORT_SINCE));
+    assert_eq!(desk.keys(), ["#3"]);
+    desk.lists(&studio(), vec![summary("acme/gears", "4", 40)]);
+    assert_eq!(desk.keys(), ["#4"]);
 }
 
 #[test]
@@ -2146,6 +2158,19 @@ fn a_remote_that_cannot_be_asked_what_it_speaks_answers_for_itself() {
     assert_eq!(
         desk.issues.banners()[0].guidance.message,
         "studio couldn't answer: unreachable"
+    );
+    // Answering after all, it may have passed the filter over.
+    desk.asked.clear();
+    desk.issues.refresh();
+    desk.gather();
+    let ask = desk.expect("what it speaks", |ask| ask.request == IssuesRequest::Speaks);
+    desk.settle(&ask, Err(IssueFailure::new(None, "unreachable")));
+    desk.lists(&studio(), vec![summary("acme/gears", "2", 20)]);
+    assert_eq!(desk.keys(), ["#2"]);
+    assert_eq!(
+        desk.issues.banners()[0].guidance.message,
+        "Couldn't check that studio understands this filter, so what it lists may not match — \
+         refresh to check again"
     );
 }
 
