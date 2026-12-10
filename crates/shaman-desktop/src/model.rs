@@ -544,6 +544,12 @@ impl Window {
                 self.sync_wsl_after_update(tx);
                 return Vec::new();
             }
+            // The shared Integrations state holds what a Forge answered; the
+            // settings view draws it.
+            RuntimeEvent::Forge(answer) => {
+                self.model.integrations_mut().take_answer(answer);
+                return Vec::new();
+            }
             RuntimeEvent::InsightsRead { request_id, result } => {
                 self.take_insights_read(request_id, result.map(|r| *r));
                 return Vec::new();

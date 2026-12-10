@@ -686,6 +686,10 @@ pub struct TuiState {
     pub(super) update: super::update::UpdateSurface,
     /// Windows-only `/wsl` overlay surface state (driven by `model.wsl()`).
     pub(super) wsl: super::wsl::WslSurface,
+    /// Whether the settings panel showed Integrations when its Forge asks
+    /// were last drained, so arriving on the tab and leaving it are each
+    /// noticed once.
+    pub(super) integrations_shown: bool,
     /// Value-based host platform for gating Windows-only WSL surfaces while
     /// remaining injectable in cross-platform tests.
     pub(super) platform: shaman_client_model::chord::Platform,
@@ -828,6 +832,7 @@ impl TuiState {
             context_overlay: ContextOverlay::default(),
             update: super::update::UpdateSurface::default(),
             wsl: super::wsl::WslSurface::default(),
+            integrations_shown: false,
             platform: shaman_client_model::chord::Platform::current(),
             update_handoff: None,
             metrics_view: MetricsView::default(),
@@ -4261,6 +4266,8 @@ pub enum ApplicationEvent {
     Update(super::update::UpdateAnswer),
     /// What one of `/wsl`'s asks of the local Windows Server came to.
     Wsl(super::wsl::WslAnswer),
+    /// What one of Settings → Integrations' asks of a Forge came to.
+    Forge(super::integrations::ForgeAnswer),
     /// The Server answered this Client's claim of the Notice of the offer `id`:
     /// `claimed` where it gave this Client that Notice, which it then raises.
     OfferNoticeClaimed {
@@ -4509,6 +4516,8 @@ pub enum CommandId {
     InvokeSemanticText(SemanticCommandId, String),
     /// An input command scoped to the Windows-only `/wsl` overlay.
     Wsl(super::wsl::WslInputCommand),
+    /// An input command scoped to the settings panel's Integrations tab.
+    Integrations(super::integrations::IntegrationsInputCommand),
     /// Quiet Windows Onboarding Step 1 escape hatch: marks local onboarding
     /// handled and opens `/wsl`.
     OnboardingSkipToWsl,
@@ -5371,6 +5380,10 @@ impl Application {
             ApplicationEvent::Update(answer) => Ok(self.hear_update_answer(answer)),
             ApplicationEvent::Wsl(answer) => {
                 self.take_wsl_answer(answer);
+                Ok(ApplicationTransition::Continue)
+            }
+            ApplicationEvent::Forge(answer) => {
+                self.take_forge_answer(answer);
                 Ok(ApplicationTransition::Continue)
             }
             ApplicationEvent::SpinnerTick => {
@@ -6699,6 +6712,7 @@ impl Application {
                 self.invoke_semantic(command.on_text(text))
             }
             CommandId::Wsl(command) => Ok(self.handle_wsl_command(command)),
+            CommandId::Integrations(command) => Ok(self.handle_integrations_command(command)),
             CommandId::OnboardingSkipToWsl => {
                 if self.state.onboarding.is_open() && self.state.wsl_escape_hatch() {
                     let transition = self.state.take_onboarding();
@@ -11281,6 +11295,7 @@ impl Application {
                 self.handle_model_options_command(command)
             }
             command @ (SemanticCommandId::SettingsOpen
+            | SemanticCommandId::SettingsIntegrationsOpen
             | SemanticCommandId::SettingsPrevious
             | SemanticCommandId::SettingsNext
             | SemanticCommandId::SettingsTabPrevious
@@ -12199,6 +12214,14 @@ impl Application {
                 self.state.close_composer_mode();
                 None
             }
+            // What an error's `Open Integrations settings` asks: the panel,
+            // on this machine's GitHub hosts.
+            SemanticCommandId::SettingsIntegrationsOpen => {
+                self.state.settings_panel.open();
+                self.state.settings_panel.show_integrations();
+                self.state.close_composer_mode();
+                None
+            }
             SemanticCommandId::SettingsPrevious => {
                 self.state
                     .settings_panel
@@ -12390,6 +12413,21 @@ impl Application {
         command: SemanticCommandId,
         subject: SemanticSubject,
     ) -> ApplicationTransition {
+        // The SSH aliases of a Forge Host are saved through the host, not a
+        // Setting of their own.
+        if self.edits_ssh_aliases() {
+            match command {
+                SemanticCommandId::SettingsListSave => {
+                    self.save_ssh_aliases();
+                    return ApplicationTransition::Continue;
+                }
+                SemanticCommandId::SettingsListCancel => {
+                    self.cancel_ssh_aliases();
+                    return ApplicationTransition::Continue;
+                }
+                _ => {}
+            }
+        }
         let panel = &mut self.state.settings_panel;
         match command {
             SemanticCommandId::SettingsListSave => {
@@ -13537,6 +13575,12 @@ impl Application {
                     return command_for_numeric_editor_event(event);
                 }
                 SelectionSurface::ListEditor => return command_for_list_editor_event(event),
+                SelectionSurface::Settings if self.state.settings_panel.shows_integrations() => {
+                    return super::integrations::command_for_integrations_event(
+                        event,
+                        self.state.model.integrations(),
+                    );
+                }
                 SelectionSurface::Settings => {
                     return command_for_settings_panel_event(
                         event,

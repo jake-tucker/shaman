@@ -1068,6 +1068,17 @@ impl SettingsPanel {
         self.open
     }
 
+    /// Whether the panel is showing Integrations, whose hosts the shared
+    /// Integrations state holds rather than the panel's rows.
+    pub(super) fn shows_integrations(&self) -> bool {
+        self.open && self.tab == SettingsTab::Integrations
+    }
+
+    /// Shows Integrations.
+    pub(super) fn show_integrations(&mut self) {
+        self.tab = SettingsTab::Integrations;
+    }
+
     /// Whether the panel is showing the Providers tab, whose rows follow the
     /// Server's inventory and answer the keys that add Providers.
     pub(super) fn lists_providers(&self) -> bool {
@@ -1162,6 +1173,17 @@ impl SettingsPanel {
         settings: &EffectiveSettings,
     ) {
         self.list_editor = Some(ListEditor::open(choice, settings));
+    }
+
+    /// Opens a list editor on `entries`, a list no Setting holds, whose
+    /// entries the surface that opened it reads back and saves itself.
+    pub(super) fn open_list_draft(
+        &mut self,
+        label: &'static str,
+        placeholder: &'static str,
+        entries: Vec<String>,
+    ) {
+        self.list_editor = Some(ListEditor::draft(label, placeholder, entries));
     }
 
     pub(super) fn list_editor(&self) -> Option<ListEditorView<'_>> {

@@ -24,6 +24,7 @@ mod finding_machines;
 mod icon_picker;
 mod identity;
 mod image_paste;
+mod integrations;
 mod interventions;
 mod landing_notice;
 mod metrics;
