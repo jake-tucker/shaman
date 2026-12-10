@@ -1513,17 +1513,18 @@ impl<C: Client> Runtime<C> {
                 self.arrivals.clone(),
             ),
             RuntimeRequest::Forge(ask) => {
-                // A Remote's Forge is read through its Pairing as any Peer
-                // may; everything else is this machine's administration.
-                let status = match &ask {
+                // A Server's Forge standing is its Session API, read from a
+                // Remote through its Pairing as any Peer may; everything else
+                // is this machine's administration.
+                let reached = match &ask {
                     shaman_client_model::integrations::ForgeAsk::Status { origin } => {
-                        Some(self.commands_for(origin.clone()))
+                        origin.clone()
                     }
-                    _ => None,
+                    _ => Outlook::Local,
                 };
                 crate::spawn::spawn_forge_ask(
                     self.managed.administration(),
-                    status,
+                    self.commands_for(reached),
                     ask,
                     self.arrivals.clone(),
                 );

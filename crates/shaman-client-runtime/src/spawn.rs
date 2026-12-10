@@ -1841,88 +1841,86 @@ pub(crate) fn spawn_wsl_ask(
 }
 
 /// Carries out one ask of a Forge: this machine's local Server's
-/// administration of its Forge Hosts (`/v1/forge/hosts/...`), or, through
-/// `status`, the redacted `GET /v1/forge/status` of the Server an Outlook
-/// names.
+/// administration of its Forge Hosts (`/v1/forge/hosts/...`), or the
+/// redacted `GET /v1/forge/status` of the Server `commands` reach — the one
+/// the ask's Outlook names. A token an ask carries is wiped once sent, and
+/// no answer carries it back.
 pub(crate) fn spawn_forge_ask(
-    commands: Administration,
-    status: Option<SessionCommands>,
+    administration: Administration,
+    commands: SessionCommands,
     ask: shaman_client_model::integrations::ForgeAsk,
     arrivals: UnboundedSender<Arrival>,
 ) {
-    use shaman_client_model::integrations::{ForgeAnswer, ForgeAsk};
+    use shaman_client_model::integrations::{ForgeAnswer, ForgeAsk, HostAct, Removal, TokenText};
     use shaman_protocol::ForgeTokenRequest;
-    tokio::spawn(async move {
-        let token = |token: &shaman_client_model::integrations::TokenText| ForgeTokenRequest {
+    use zeroize::Zeroizing;
+    let request = |token: &TokenText| {
+        Zeroizing::new(ForgeTokenRequest {
             token: token.expose().to_owned(),
-        };
-        let answer = match ask.clone() {
+        })
+    };
+    tokio::spawn(async move {
+        let answer = match ask {
             ForgeAsk::Administration => ForgeAnswer::Administration(
-                commands
+                administration
                     .forge_hosts()
                     .await
                     .map(Box::new)
                     .map_err(forge_failure),
             ),
             ForgeAsk::Recheck { host } => ForgeAnswer::Host {
-                ask,
-                result: commands
+                result: administration
                     .forge_recheck_host(&host)
                     .await
                     .map(Box::new)
                     .map_err(forge_failure),
+                host,
+                act: HostAct::Recheck,
             },
             ForgeAsk::PutHost { host, config } => ForgeAnswer::Host {
-                ask,
-                result: commands
+                result: administration
                     .forge_put_host(&host, &config)
                     .await
                     .map(Box::new)
                     .map_err(forge_failure),
-            },
-            ForgeAsk::SaveToken {
                 host,
-                token: ref typed,
-            } => ForgeAnswer::Host {
-                result: commands
-                    .forge_save_token(&host, &token(typed))
+                act: HostAct::Put,
+            },
+            ForgeAsk::SaveToken { host, token } => ForgeAnswer::Host {
+                result: administration
+                    .forge_save_token(&host, &request(&token))
                     .await
                     .map(Box::new)
                     .map_err(forge_failure),
-                ask,
-            },
-            ForgeAsk::CheckToken {
                 host,
-                token: ref typed,
-            } => ForgeAnswer::TokenChecked {
-                result: commands
-                    .forge_check_token(&host, &token(typed))
+                act: HostAct::SaveToken,
+            },
+            ForgeAsk::CheckToken { host, token, check } => ForgeAnswer::TokenChecked {
+                result: administration
+                    .forge_check_token(&host, &request(&token))
                     .await
                     .map_err(forge_failure),
-                ask,
+                host,
+                check,
             },
             ForgeAsk::RemoveHost { host } => ForgeAnswer::Removed {
-                ask,
-                result: commands
+                result: administration
                     .forge_remove_host(&host)
                     .await
                     .map_err(forge_failure),
+                host,
+                removal: Removal::Host,
             },
             ForgeAsk::RemoveToken { host } => ForgeAnswer::Removed {
-                ask,
-                result: commands
+                result: administration
                     .forge_remove_token(&host)
                     .await
                     .map_err(forge_failure),
+                host,
+                removal: Removal::Token,
             },
             ForgeAsk::Status { origin } => ForgeAnswer::Status {
-                result: match status {
-                    Some(commands) => commands.forge_status().await.map_err(forge_failure),
-                    None => Err(shaman_client_model::integrations::ForgeFailure::new(
-                        None,
-                        "no Server was named to read",
-                    )),
-                },
+                result: commands.forge_status().await.map_err(forge_failure),
                 origin,
             },
         };

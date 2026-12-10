@@ -17,9 +17,9 @@ use shaman::{
     managed_client::{ManagedClient, ManagedClientConfig},
     protocol::{
         AgentId, AgentIdentity, AgentSelection, ApprovalId, ApprovalPosture, CreateSessionRequest,
-        Decision, ExecutionDirectory, InitialPrompt, ModelId, PromptId, ProviderId,
-        QuestionnaireId, QuestionnaireSubmission, ServerShutdown, SessionId, ShutdownReason,
-        SkillCatalog, Workspace,
+        Decision, ExecutionDirectory, InitialPrompt, IssueInviteRequest, ModelId, PromptId,
+        ProviderId, QuestionnaireId, QuestionnaireSubmission, RedeemInviteRequest, ServerShutdown,
+        SessionId, SettingMutation, ShutdownReason, SkillCatalog, Way, Workspace,
     },
     provider::{
         AttributedProviderEvent, ErrandFuture, ProviderDecisionDelivery, ProviderErrand,
@@ -102,6 +102,51 @@ impl TestServer {
     /// would reach it.
     pub async fn connect(&self) -> ManagedClient {
         connect(&client_config(&self.state, &self.channel)).await
+    }
+
+    /// Has this Server Serve on loopback, at whatever port is free, and
+    /// answers where.
+    pub async fn serve(&self) -> std::net::SocketAddr {
+        for mutation in [
+            SettingMutation::ServingPort { value: Some(0) },
+            SettingMutation::ServingBindAddress {
+                value: Some(std::net::IpAddr::V4(std::net::Ipv4Addr::LOCALHOST)),
+            },
+            SettingMutation::ServingEnabled { value: Some(true) },
+        ] {
+            self.user
+                .mutate_setting(mutation)
+                .await
+                .expect("the Serving Setting is taken");
+        }
+        self.server
+            .as_ref()
+            .and_then(RunningServer::serving_address)
+            .expect("the Server Serves")
+    }
+
+    /// Pairs this Server with `serving`, which it then knows as the Remote
+    /// `name`, redeeming an Invite `serving` issued.
+    pub async fn pair_with(&self, serving: &TestServer, name: &str) {
+        let address = serving.serve().await;
+        let invite = serving
+            .user
+            .issue_invite(IssueInviteRequest {
+                ways: vec![Way::Direct(address)],
+            })
+            .await
+            .expect("an Invite is issued");
+        let remote = self
+            .user
+            .redeem_invite(RedeemInviteRequest {
+                invite: invite.invite,
+                name: Some(name.to_owned()),
+                ways: Vec::new(),
+                pair_back: false,
+            })
+            .await
+            .expect("the Pairing forms");
+        assert_eq!(remote.name, name);
     }
 
     /// Begins a Session in `workspace` with the Prompt `text`, as the
