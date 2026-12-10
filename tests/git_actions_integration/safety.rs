@@ -316,6 +316,50 @@ async fn a_commit_of_more_files_than_are_listed_is_followed_whole_or_told_of() {
     assert_eq!(clone.git(&clone.main, &["show", ":lib/aside.txt"]), "aside");
 }
 
+/// A first commit lets go of nothing staged beside it either, however many
+/// files are listed.
+#[tokio::test]
+async fn a_first_commit_leaves_what_else_is_staged() {
+    for listing_bytes in [None, Some("has/1.txt\0ha".len())] {
+        let clone = UserClone::new();
+        let served = Served::with(
+            &clone,
+            Setup {
+                listing_bytes,
+                ..Setup::default()
+            },
+        )
+        .await;
+        // On a branch with no commit yet, all that was checked out is staged.
+        clone.git(&clone.main, &["symbolic-ref", "HEAD", "refs/heads/fresh"]);
+        for file in ["has/1.txt", "has/2.txt", "has/3.txt"] {
+            clone.write(file, "new\n");
+        }
+        let mut asked = commit(&clone);
+        asked["file_paths"] = json!(["has"]);
+
+        let made = served.run(asked).await.finished().commit.unwrap();
+
+        assert_eq!(subjects(&clone), "Improve");
+        assert_eq!(clone.committed().len(), 3);
+        assert_eq!(
+            clone.git(&clone.main, &["show", ":README.md"]),
+            "widget",
+            "it is staged still"
+        );
+        match listing_bytes {
+            None => {
+                assert_eq!(made.index_problem, None);
+                assert_eq!(clone.status(), "A  README.md");
+            }
+            Some(_) => {
+                let problem = made.index_problem.expect("it says so");
+                assert!(problem.contains("unstages all that is staged"), "{problem}");
+            }
+        }
+    }
+}
+
 /// A hook asked to end puts away what it has begun, and is given time to.
 #[tokio::test]
 async fn a_hook_is_asked_to_end_before_it_is_ended() {

@@ -3044,7 +3044,8 @@ async fn started(
             .is_err()
         {
             tracing::warn!(
-                "a commit was still being made as the server's stop overran; run `git reset` in                  its worktree if its changes read as though they were undone"
+                "a commit was still being made as the server's stop overran; run `git reset` in \
+                 its worktree if its changes read as though they were undone"
             );
         }
         if let Err(error) = &result {
