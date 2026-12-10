@@ -342,7 +342,9 @@ impl Served {
         let (codex_runtime, codex) = double("codex");
         codex_runtime.set_unavailable(setup.codex);
         let (claude_runtime, claude) = double("claude");
-        let mut source_control = GitSourceControl::default().with_configuration_file(&clone.config);
+        let mut source_control = GitSourceControl::default()
+            .with_configuration_file(&clone.config)
+            .with_shaman(env!("CARGO_BIN_EXE_shaman"));
         if let Some(bytes) = setup.listing_bytes {
             source_control = source_control.with_listing_bytes(bytes);
         }

@@ -13,6 +13,8 @@ mod file_diffs;
 pub mod forge;
 mod git_actions;
 mod identity_admin;
+#[cfg(windows)]
+pub mod interrupt;
 mod invite_qr;
 pub mod issues;
 pub mod logging;

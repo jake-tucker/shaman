@@ -398,7 +398,7 @@ impl GitSourceControl {
         O: AsyncRead + Unpin,
         E: AsyncRead + Unpin,
     {
-        let asked = tree.ask_to_end().await;
+        let asked = tree.ask_to_end(self.shaman.as_deref()).await;
         #[cfg(windows)]
         let asked = {
             // A hook asked to end reads to a Git still there as one that
