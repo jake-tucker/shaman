@@ -623,8 +623,9 @@ impl IssuedToken {
     /// that may redeem it, or comes too late and is to be told why. The key
     /// that spent it has had what the token gives, so it is let in as a Peer
     /// or not at all.
-    fn lets_in(&self, key: &[u8]) -> bool {
-        let spent_it = matches!(&self.state, TokenState::Spent { by } if by.as_slice() == key);
+    fn admits_to_handshake(&self, key: &[u8]) -> bool {
+        let spent_it =
+            matches!(&self.state, TokenState::Spent { by } if bool::from(by.as_slice().ct_eq(key)));
         self.admits(key) && !spent_it
     }
 }
@@ -3788,7 +3789,9 @@ impl ClientCertVerifier for PinnedPeers {
                 .expect("Invite ledger lock is not poisoned")
                 .issued
                 .iter()
-                .any(|issued| bool::from(issued.token.ct_eq(&token)) && issued.lets_in(&key))
+                .any(|issued| {
+                    bool::from(issued.token.ct_eq(&token)) && issued.admits_to_handshake(&key)
+                })
         });
         // Read after the Invites: enrolling records the Peer before it spends
         // the token, so the key doing so is always found by one or the other.

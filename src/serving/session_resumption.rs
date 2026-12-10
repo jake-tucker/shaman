@@ -188,6 +188,15 @@ impl Serving {
         URL_SAFE_NO_PAD.encode(parsed.token)
     }
 
+    /// Enrolls `identity` by a fresh Invite: the dialer that did, presenting
+    /// the Invite's certificate, and the token it spent.
+    async fn enrolls(&self, by: Reached, identity: &IdentityMaterial) -> (Dialer<'_>, String) {
+        let token = self.invites().await;
+        let invited = Dialer::of_invite(self, by, identity, &token);
+        assert_eq!(invited.enrolls(&token).await, StatusCode::OK, "{by:?}");
+        (invited, token)
+    }
+
     /// A connection to it, before its TLS handshake.
     async fn reached(&self, by: Reached) -> Box<dyn ByteStream> {
         match by {
@@ -412,9 +421,7 @@ async fn a_withdrawn_peer_is_refused_in_the_handshake_though_it_keeps_tickets() 
         let data = tempfile::tempdir().unwrap();
         let serving = Serving::start(data.path()).await;
         let identity = IdentityMaterial::fresh();
-        let token = serving.invites().await;
-        let invited = Dialer::of_invite(&serving, by, &identity, &token);
-        assert_eq!(invited.enrolls(&token).await, StatusCode::OK);
+        serving.enrolls(by, &identity).await;
 
         let peer = Dialer::of_peer(&serving, by, &identity);
         assert_eq!(peer.health().await, StatusCode::OK);
@@ -432,14 +439,12 @@ async fn a_withdrawn_peer_is_refused_in_the_handshake_though_it_keeps_tickets() 
 /// token. A machine that comes to the same Invite too late is let in as far
 /// as being told it is spent.
 #[tokio::test]
-async fn a_spent_invites_certificate_is_refused_in_the_handshake_though_it_keeps_tickets() {
+async fn a_spent_invites_certificate_is_refused_in_the_handshake_once_its_peer_withdraws() {
     for by in EITHER_WAY {
         let data = tempfile::tempdir().unwrap();
         let serving = Serving::start(data.path()).await;
         let identity = IdentityMaterial::fresh();
-        let token = serving.invites().await;
-        let invited = Dialer::of_invite(&serving, by, &identity, &token);
-        assert_eq!(invited.enrolls(&token).await, StatusCode::OK);
+        let (invited, token) = serving.enrolls(by, &identity).await;
         assert_eq!(
             invited.health().await,
             StatusCode::OK,
@@ -457,6 +462,28 @@ async fn a_spent_invites_certificate_is_refused_in_the_handshake_though_it_keeps
     }
 }
 
+/// Withdrawing leaves nothing against the key: it pairs again by a fresh
+/// Invite, and is let in as the Peer it then is.
+#[tokio::test]
+async fn a_withdrawn_key_pairs_again_by_a_fresh_invite() {
+    for by in EITHER_WAY {
+        let data = tempfile::tempdir().unwrap();
+        let serving = Serving::start(data.path()).await;
+        let identity = IdentityMaterial::fresh();
+        serving.enrolls(by, &identity).await;
+        let peer = Dialer::of_peer(&serving, by, &identity);
+        assert_eq!(peer.withdraws().await, StatusCode::NO_CONTENT);
+        peer.is_refused_in_the_handshake().await;
+
+        serving.enrolls(by, &identity).await;
+
+        assert_eq!(peer.health().await, StatusCode::OK);
+        assert_eq!(serving.controller.list_peers().len(), 1);
+
+        serving.controller.shutdown().await;
+    }
+}
+
 /// A Peer its Serving Server removed is let through the handshake by its
 /// tombstone, to be told it was revoked, in a full handshake of its own.
 #[tokio::test]
@@ -465,9 +492,7 @@ async fn a_removed_peer_is_told_401_over_a_full_handshake_though_it_keeps_ticket
         let data = tempfile::tempdir().unwrap();
         let serving = Serving::start(data.path()).await;
         let identity = IdentityMaterial::fresh();
-        let token = serving.invites().await;
-        let invited = Dialer::of_invite(&serving, by, &identity, &token);
-        assert_eq!(invited.enrolls(&token).await, StatusCode::OK);
+        serving.enrolls(by, &identity).await;
         let peer = Dialer::of_peer(&serving, by, &identity);
         assert_eq!(peer.health().await, StatusCode::OK);
 
