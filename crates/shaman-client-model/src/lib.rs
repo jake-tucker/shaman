@@ -37,7 +37,8 @@
 //! Server's metrics ([`metrics`]), so each answer reaches what asked for it.
 //! Beside them, new here rather than
 //! moved: which side to update where a Server is of another release, with the
-//! words each Client says it in ([`another_release`]), why a promotion to steer was
+//! words each Client says it in ([`another_release`]), what a Remote lets this side do
+//! there, with the words it is said in ([`remote_access`]), why a promotion to steer was
 //! refused ([`promotion`]), and the Remotes the Client's own Server is paired
 //! with, with what each listing it pushes changed ([`remotes`]), and which
 //! Server a Session another Server names lives on, as this Client reaches it
@@ -90,6 +91,7 @@ pub mod promotion;
 pub mod provider_management;
 pub mod providers;
 pub mod questionnaire;
+pub mod remote_access;
 pub mod remotes;
 pub mod rename_dialog;
 pub mod session;
