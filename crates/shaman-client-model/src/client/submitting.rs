@@ -396,6 +396,7 @@ impl ClientModel {
             // The owning Server names the Worktree from the Prompt as bound,
             // leaving out its Skill markers and Attachment labels itself.
             request.prompt = PreparationPrompt {
+                linked_issues: Vec::new(),
                 text: prompt.text.clone(),
                 skill_invocations: prompt.skill_invocations.clone(),
                 attachments: prompt.attachments.clone(),

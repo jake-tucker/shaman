@@ -3081,6 +3081,7 @@ fn a_preparation_prompt_carries_its_attachment_bindings_and_keeps_them_off_the_w
             path: PathBuf::from("workspace"),
         },
         prompt: PreparationPrompt {
+            linked_issues: Vec::new(),
             text: "[Image 1] fix flicker".to_owned(),
             skill_invocations: Vec::new(),
             attachments: vec![AttachmentBinding {

@@ -249,6 +249,7 @@ impl Derivation {
         execution_directory: std::path::PathBuf,
         provider: Option<ProviderId>,
         prompt: &Prompt,
+        linked_issues: &[crate::protocol::SessionIssueLink],
         workspace: &Workspace,
         mut title_guard: Option<TitleDerivationGuard>,
     ) {
@@ -260,8 +261,16 @@ impl Derivation {
         let Some(derived_from) = self.sessions.title_standing(session_id) else {
             return;
         };
-        let title_prompt =
-            errand_prompt(&prompt.text, &prompt.skill_invocations, &prompt.attachments);
+        let title_prompt = errand_prompt(
+            &prompt.text,
+            &prompt.skill_invocations,
+            &prompt.attachments,
+            &issue_lines(
+                linked_issues
+                    .iter()
+                    .map(|link| (&link.display_key, &link.title)),
+            ),
+        );
         let workspace_errand = self.workspace_errand(workspace);
         let errands = self.errands.clone();
         let models = self.models.clone();
@@ -1022,6 +1031,7 @@ fn errand_prompt(
     prompt: &str,
     skill_invocations: &[SkillInvocation],
     attachments: &[AttachmentBinding],
+    issues: &str,
 ) -> String {
     let prompt = titling_text(prompt, skill_invocations, attachments);
     let mut characters = prompt.chars();
@@ -1036,8 +1046,33 @@ fn errand_prompt(
          do not address the reader, and do not end with a full stop. Answer also with an \
          Icon standing for the work, chosen from the offered names alongside the title \
          rather than fitted to it afterwards.\n\n\
-         The request:\n{opening}"
+         The request:\n{opening}{issues}"
     )
+}
+
+/// What an Errand is told of the issues a Session is started from, by each
+/// one's key and title: nothing where there are none.
+fn issue_lines<'a>(issues: impl IntoIterator<Item = (&'a String, &'a String)>) -> String {
+    let lines = issues
+        .into_iter()
+        .map(|(key, title)| {
+            let title = title.chars().take(200).collect::<String>();
+            if title.trim().is_empty() {
+                format!("- {key}")
+            } else {
+                format!("- {key}: {title}")
+            }
+        })
+        .collect::<Vec<_>>();
+    if lines.is_empty() {
+        String::new()
+    } else {
+        format!(
+            "\n\nThe request works on the issue{} below:\n{}",
+            if lines.len() == 1 { "" } else { "s" },
+            lines.join("\n")
+        )
+    }
 }
 
 /// The Prompts of `snapshot`'s Session so far, as an Errand reads them.
@@ -1125,10 +1160,16 @@ const WORKTREE_NAME_ASKED: &str = "Answer with a branch name of 2 to 5 plain wor
 /// write, and the opening of the Prompt the Session is about to begin with.
 fn beginning_worktree_prompt(prompt: &PreparationPrompt) -> String {
     let requested = titling_text(&prompt.text, &prompt.skill_invocations, &prompt.attachments);
+    let issues = issue_lines(
+        prompt
+            .linked_issues
+            .iter()
+            .filter_map(|link| Some((link.display_key.as_ref()?, link.title.as_ref()?))),
+    );
     format!(
         "Name the branch for the piece of work the request below begins.\n\n\
          {WORKTREE_NAME_ASKED}\n\n\
-         The request:\n{}",
+         The request:\n{}{issues}",
         carried_texts(vec![requested])
     )
 }
@@ -1384,7 +1425,7 @@ mod tests {
     fn a_title_errand_asks_for_no_branch() {
         let schema = reply_schema();
         assert!(schema["properties"].get("branch").is_none());
-        assert!(!errand_prompt("Fix the flicker", &[], &[]).contains("branch"));
+        assert!(!errand_prompt("Fix the flicker", &[], &[], "").contains("branch"));
     }
 
     #[test]
@@ -1405,6 +1446,7 @@ mod tests {
             span: crate::protocol::TextSpan { start: 0, end: 7 },
         };
         let carried = beginning_worktree_prompt(&PreparationPrompt {
+            linked_issues: Vec::new(),
             text,
             skill_invocations: vec![skill],
             attachments: Vec::new(),
@@ -1617,7 +1659,7 @@ mod tests {
     #[test]
     fn an_errand_carries_only_the_opening_of_a_long_prompt() {
         let prompt = "x".repeat(MAX_ERRAND_PROMPT_CHARS + 500);
-        let carried = errand_prompt(&prompt, &[], &[]);
+        let carried = errand_prompt(&prompt, &[], &[], "");
         assert!(carried.contains(&"x".repeat(MAX_ERRAND_PROMPT_CHARS)));
         assert!(!carried.contains(&"x".repeat(MAX_ERRAND_PROMPT_CHARS + 1)));
     }
@@ -1639,7 +1681,12 @@ mod tests {
                 span: crate::protocol::TextSpan::from(start..start + label.len()),
             }
         };
-        let carried = errand_prompt(text, &[skill], &[label("[Image 2]"), label("[Image 1]")]);
+        let carried = errand_prompt(
+            text,
+            &[skill],
+            &[label("[Image 2]"), label("[Image 1]")],
+            "",
+        );
         assert!(
             carried.ends_with("The request:\nreview  against "),
             "the Skill keeps its name and each label goes whole: {carried}"

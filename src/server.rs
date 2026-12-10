@@ -79,6 +79,7 @@ mod cutoff;
 mod election;
 mod forge;
 mod identity;
+mod issues;
 mod older_peers;
 pub(crate) mod operations;
 mod providers;
@@ -1883,6 +1884,10 @@ struct AppState {
     updates: updates::UpdateService,
     /// The Forge Hosts this Server reaches (ADR-0109).
     forge: crate::forge::Forge,
+    /// The Issue Trackers this Server reaches through them (ADR-0110).
+    issues: crate::issues::IssueTrackers,
+    /// Where its Saved Views are kept.
+    saved_views: StorageRepository,
 }
 
 /// What every way of spawning a Server answers: a launch that, once polled,
@@ -2259,6 +2264,7 @@ async fn start(
     // what one left when its Server died is what the next start removes.
     let clone_staging = crate::source_control::CloneStaging::new(Arc::new(repository.clone()));
     let remote_subagent_records = repository.clone();
+    let saved_views = repository.clone();
     let (storage_writer, storage) = StorageWriter::spawn(repository);
     let preparations = crate::source_control::PreparationStore::new(config.data_dir());
     let declaring = registry.clone();
@@ -2516,6 +2522,36 @@ async fn start(
 
     let detached_clones = operations::DetachedClones::new(provider_shutdown_rx.clone());
     let orphan_checks = reclaim::OrphanChecks::new(reclaimer, provider_shutdown_rx.clone());
+    let forge = {
+        let settings = settings.subscribe();
+        crate::forge::Forge::new(
+            timings.forge.clone(),
+            timings.clock.clone(),
+            config.data_dir(),
+            move || settings.borrow().settings.forge.clone(),
+        )
+    };
+    let issues = {
+        let source_control = source_control.clone();
+        crate::issues::IssueTrackers::new(
+            vec![std::sync::Arc::new(
+                crate::issues::github::GitHubIssues::new(forge.clone(), timings.clock.clone()),
+            )],
+            timings.clock.clone(),
+            move || {
+                source_control
+                    .workspaces()
+                    .into_iter()
+                    .filter_map(|workspace| {
+                        Some(crate::issues::WorkspaceRepository {
+                            metadata_directory: workspace.repository?.metadata_directory,
+                            workspace_id: workspace.id,
+                        })
+                    })
+                    .collect()
+            },
+        )
+    };
     let operations = SessionOperations::new(
         sessions.clone(),
         providers.clone(),
@@ -2593,6 +2629,7 @@ async fn start(
         }
         None => operations,
     };
+    let operations = operations.with_issues(issues.clone());
     // A pending Move settles as its Session's Turn does, asked for by that
     // Session's Provider actor, and as this Server starts.
     let (move_settlements, asked_move_settlements) = tokio::sync::mpsc::unbounded_channel();
@@ -2661,15 +2698,6 @@ async fn start(
         wsl_env_binary,
     );
     wsl_service.spawn_background(wsl_shutdown, updates.committed_self_update_on_start());
-    let forge = {
-        let settings = settings.subscribe();
-        crate::forge::Forge::new(
-            timings.forge.clone(),
-            timings.clock.clone(),
-            config.data_dir(),
-            move || settings.borrow().settings.forge.clone(),
-        )
-    };
     let state = AppState {
         channel: Arc::<str>::from(config.channel()),
         preparations,
@@ -2710,6 +2738,8 @@ async fn start(
         cache_rates: crate::provider::HostedCacheRates::new(registry.clone()),
         updates,
         forge,
+        issues,
+        saved_views,
     };
     let outlines_served = state.outlines_served.clone();
     tokio::spawn(brokered::forget_gone_peers(
@@ -4382,6 +4412,7 @@ fn served_routes(state: Option<&AppState>) -> Routes<AppState> {
         .merge(serve::routes())
         .merge(wsl::routes())
         .merge(forge::routes())
+        .merge(issues::routes())
 }
 
 async fn health(State(state): State<AppState>, headers: HeaderMap) -> impl IntoResponse {

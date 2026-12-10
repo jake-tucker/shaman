@@ -1108,6 +1108,9 @@ impl SessionRecord {
         self.summary.title_pending = self.snapshot.title_pending;
         self.summary.icon.clone_from(&self.snapshot.icon);
         self.summary
+            .linked_issues
+            .clone_from(&self.snapshot.linked_issues);
+        self.summary
             .standing_inputs
             .subagent_interventions
             .clone_from(&self.snapshot.subagent_interventions);

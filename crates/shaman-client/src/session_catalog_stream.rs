@@ -17,10 +17,10 @@ use crate::protocol::{
     RemoteStatus, SESSION_CATALOG_SNAPSHOT_EVENT, SESSION_CATALOG_UPDATED_EVENT,
     SKILL_CATALOG_UPDATED_EVENT, SessionCatalogChange, SessionCatalogRevision,
     SessionCatalogSnapshot, SessionCatalogUpdate, SessionCreated, SessionDeleted, SessionId,
-    SessionMonitoringChanged, SessionSettlementChanged, SessionStandingInputsChanged,
-    SessionTitleChanged, SessionTitlePendingChanged, SessionUsageChanged, SessionWorkingChanged,
-    SkillCatalog, UnreachableReason, WORKSPACE_LISTING_EVENT, WorkspaceDescriptionChanged,
-    WorkspaceIconChanged, WorkspaceListing,
+    SessionLinkedIssuesChanged, SessionMonitoringChanged, SessionSettlementChanged,
+    SessionStandingInputsChanged, SessionTitleChanged, SessionTitlePendingChanged,
+    SessionUsageChanged, SessionWorkingChanged, SkillCatalog, UnreachableReason,
+    WORKSPACE_LISTING_EVENT, WorkspaceDescriptionChanged, WorkspaceIconChanged, WorkspaceListing,
 };
 
 // What the managed Client hands a Client of a catalog's events, which the conversion below is the managed Client's
@@ -79,6 +79,8 @@ pub enum SessionCatalogEvent {
     SessionMonitoringChanged(SessionMonitoringChanged),
     SessionStandingInputsChanged(SessionStandingInputsChanged),
     SessionUsageChanged(SessionUsageChanged),
+    /// A Session's Issue Links changed.
+    SessionLinkedIssuesChanged(SessionLinkedIssuesChanged),
     /// A Workspace's Icon changed. It names no Session: a Workspace may hold
     /// none the reader lists.
     WorkspaceIconChanged(WorkspaceIconChanged),
@@ -140,6 +142,9 @@ impl From<SessionCatalogEvent> for ManagedEvent {
             }
             SessionCatalogEvent::SessionUsageChanged(changed) => {
                 ManagedEvent::SessionUsageChanged(changed)
+            }
+            SessionCatalogEvent::SessionLinkedIssuesChanged(changed) => {
+                ManagedEvent::SessionLinkedIssuesChanged(changed)
             }
             SessionCatalogEvent::WorkspaceIconChanged(changed) => {
                 ManagedEvent::WorkspaceIconChanged(changed)
@@ -657,6 +662,20 @@ fn apply_update(
                 description,
             },
         )),
+        SessionCatalogChange::LinkedIssuesChanged {
+            session_id,
+            linked_issues,
+        } => {
+            if !known.contains(&session_id) {
+                bail!("Session catalog linked issues to an unknown Session");
+            }
+            Ok(SessionCatalogEvent::SessionLinkedIssuesChanged(
+                SessionLinkedIssuesChanged {
+                    session_id,
+                    linked_issues,
+                },
+            ))
+        }
         // A newer Server's change moves nothing this client knows the catalog
         // holds, and its reader hears that one was passed over.
         SessionCatalogChange::Unknown => Ok(SessionCatalogEvent::ChangeSkipped),

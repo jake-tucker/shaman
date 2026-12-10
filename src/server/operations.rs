@@ -69,6 +69,7 @@ use crate::storage::StorageError;
 
 mod acts_at;
 mod clones;
+mod issue_links;
 mod memories;
 mod origins;
 mod provider_detection;
@@ -461,6 +462,9 @@ pub(crate) struct SessionOperations {
     /// The brokered Subagents this Server's Sessions spawned on Remotes,
     /// driven from here (ADR-0095).
     remote_subagents: RemoteSubagents,
+    /// The Issue Trackers a Session begun from issues reads them from
+    /// (ADR-0110); none for a Server built without them.
+    issues: Option<crate::issues::IssueTrackers>,
 }
 
 impl SessionOperations {
@@ -520,7 +524,14 @@ impl SessionOperations {
             memories,
             remote_following,
             remote_subagents,
+            issues: None,
         }
+    }
+
+    /// Reads the issues a Session is begun from through `issues`.
+    pub(super) fn with_issues(mut self, issues: crate::issues::IssueTrackers) -> Self {
+        self.issues = Some(issues);
+        self
     }
 
     /// The Session store, for a test standing a Session in that no Provider
@@ -749,6 +760,19 @@ impl SessionOperations {
             (Some(plan), _) => Some(plan.intended_session),
             (None, chosen) => chosen,
         };
+        // A Session begun from issues links them as it is made: what each
+        // says is read first, so the links stand complete and its first Turn
+        // carries them.
+        let issue_context = if request.linked_issues.is_empty() {
+            None
+        } else {
+            if self.sidekick_workspace.holds(&location.workspace) {
+                return Err(invalid_workspace(
+                    "A sidekick's own session holds no issue links",
+                ));
+            }
+            self.read_linked_issues(&mut request.linked_issues).await
+        };
         let title_pending = self.derivation.will_derive(
             request
                 .agent_selection
@@ -827,6 +851,10 @@ impl SessionOperations {
             self.providers
                 .hold_checkout_guard(snapshot.session.id, snapshot.prompts[0].id, guard);
         }
+        if let Some(context) = issue_context {
+            self.sessions
+                .owe_issue_context(snapshot.session.id, context);
+        }
         self.providers
             .open_session(snapshot.session.id, snapshot.prompts[0].id);
         if let Some(plan) = &preparation {
@@ -849,6 +877,7 @@ impl SessionOperations {
                 .as_ref()
                 .map(|selection| selection.provider.clone()),
             &snapshot.prompts[0],
+            &snapshot.linked_issues,
             &snapshot.session.workspace,
             title_guard,
         );

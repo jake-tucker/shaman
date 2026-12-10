@@ -289,6 +289,10 @@ pub struct PreparationPrompt {
     pub skill_invocations: Vec<super::SkillInvocation>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub attachments: Vec<super::AttachmentBinding>,
+    /// The issues the Session about to begin is started from, whose keys
+    /// and titles the Worktree is named from beside the Prompt (ADR-0110).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub linked_issues: Vec<super::IssueLinkRequest>,
 }
 
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]

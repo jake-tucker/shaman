@@ -18,13 +18,18 @@ use crate::{
         AdmitPromptRequest, AgentSelection, AgentSelectionOperationId, ApprovalId, AttachmentId,
         CheckoutAssociation, CheckoutBranchOutcome, CheckoutId, CheckoutKind,
         CheckoutRemovalInspection, CheckoutRemovalPreview, CheckoutRemovalTarget, CheckoutSummary,
-        CompactSessionRequest, CreateSessionRequest, Decision, ExecutionDirectory, InitialPrompt,
-        InsightsQuery, ListDirectoryRequest, ModelId, MoveDestination, MoveSessionRequest,
-        PeerCapability, PreparationId, PrepareCheckoutRequest, PromptDelivery, PromptId,
-        ProviderId, QuestionnaireId, QuestionnaireSubmission, RemoveCheckoutRequest, Repository,
-        RepositoryId, RepositoryLocation, ResolveWorkspaceRequest, SessionError, SessionId,
-        SessionTimestamp, SkillCatalogRequest, SourceControlAvailability,
-        SourceControlCapabilities, UpdateAgentSelectionRequest, UpdateApprovalPostureRequest,
+        CommentOnIssueRequest, CompactSessionRequest, CreateIssueRequest, CreateSessionRequest,
+        Decision, ExecutionDirectory, InitialPrompt, InsightsQuery, IssueCandidatesRequest,
+        IssueCommentsRequest, IssueDetailRequest, IssueLinkRequest, IssueLinkSource,
+        IssueLinkedSessionsRequest, IssueReactionKind, IssueReactionRequest, IssueRef,
+        IssueSavedViewInput, IssueStatusesRequest, IssueTemplatesRequest, IssueTrackerKind,
+        LinkSessionIssueRequest, ListDirectoryRequest, ModelId, MoveDestination,
+        MoveSessionRequest, PeerCapability, PreparationId, PrepareCheckoutRequest, PromptDelivery,
+        PromptId, ProviderId, QuestionnaireId, QuestionnaireSubmission, RemoveCheckoutRequest,
+        Repository, RepositoryId, RepositoryLocation, ResolveWorkspaceRequest, SessionError,
+        SessionId, SessionTimestamp, SetIssueStateRequest, SkillCatalogRequest,
+        SourceControlAvailability, SourceControlCapabilities, UnlinkSessionIssueRequest,
+        UpdateAgentSelectionRequest, UpdateApprovalPostureRequest, UpdateIssueRequest,
         UsageMetricsBreakdown, UsageMetricsInterval, UsageMetricsQuery, ViewSessionOperationId,
         ViewSessionRequest, WorkspaceId,
     },
@@ -115,6 +120,19 @@ pub async fn walk_every_command(judge: impl Fn(&'static str, Vec<(Method, http::
         },
     );
     let session = SessionId::new();
+    let issue = IssueRef {
+        tracker: IssueTrackerKind::GitHub,
+        host: "github.com".to_owned(),
+        site: String::new(),
+        scope: "o/r".to_owned(),
+        key: "1".to_owned(),
+        connection_id: None,
+    };
+    let view = IssueSavedViewInput {
+        name: "Mine".to_owned(),
+        filter: Default::default(),
+        hide_workspaces: Vec::new(),
+    };
     let root = PathBuf::from("worktree");
     let directory = ExecutionDirectory { path: root.clone() };
     let provider = ProviderId::new("codex");
@@ -253,6 +271,79 @@ pub async fn walk_every_command(judge: impl Fn(&'static str, Vec<(Method, http::
         "fetch_attachment" => commands.fetch_attachment(&attachment).await,
         "attachment_exists" => commands.attachment_exists(&attachment).await,
         "forge_status" => commands.forge_status().await,
+        "issue_scopes" => commands.issue_scopes().await,
+        "list_issues" => commands.list_issues(&Default::default()).await,
+        "resolve_issue_url" => commands
+            .resolve_issue_url("https://github.com/o/r/issues/1")
+            .await,
+        "issue_detail" => commands.issue_detail(&IssueDetailRequest {
+            issue: issue.clone(),
+            include_timeline: true,
+        }).await,
+        "issue_statuses" => commands.issue_statuses(&IssueStatusesRequest {
+            issues: vec![issue.clone()],
+        }).await,
+        "issue_comments" => commands.issue_comments(&IssueCommentsRequest {
+            issue: issue.clone(),
+            cursor: None,
+        }).await,
+        "issue_candidates" => commands.issue_candidates(&IssueCandidatesRequest {
+            scope: issue.scope_ref(),
+            query: None,
+        }).await,
+        "issue_templates" => commands.issue_templates(&IssueTemplatesRequest {
+            scope: issue.scope_ref(),
+        }).await,
+        "create_issue" => commands.create_issue(&CreateIssueRequest {
+            scope: issue.scope_ref(),
+            title: "Title".to_owned(),
+            body: String::new(),
+            labels: Vec::new(),
+            assignees: Vec::new(),
+            session_id: Some(session),
+        }).await,
+        "update_issue" => commands.update_issue(&UpdateIssueRequest {
+            issue: issue.clone(),
+            title: Some("Title".to_owned()),
+            body: None,
+            labels: None,
+            assignees: None,
+        }).await,
+        "set_issue_state" => commands.set_issue_state(&SetIssueStateRequest {
+            issue: issue.clone(),
+            state: "Completed".to_owned(),
+        }).await,
+        "comment_on_issue" => commands.comment_on_issue(&CommentOnIssueRequest {
+            issue: issue.clone(),
+            body: "Comment".to_owned(),
+            audience: None,
+        }).await,
+        "react_to_issue" => commands.react_to_issue(&IssueReactionRequest {
+            issue: issue.clone(),
+            comment_id: None,
+            reaction: IssueReactionKind::Heart,
+            add: true,
+        }).await,
+        "issue_linked_sessions" => commands.issue_linked_sessions(&IssueLinkedSessionsRequest {
+            issues: vec![issue.clone()],
+        }).await,
+        "link_session_issue" => commands.link_session_issue(session, &LinkSessionIssueRequest {
+            link: IssueLinkRequest {
+                issue: issue.clone(),
+                display_key: None,
+                title: None,
+                url: None,
+            },
+            source: IssueLinkSource::Manual,
+        }).await,
+        "unlink_session_issue" => commands.unlink_session_issue(
+            session,
+            &UnlinkSessionIssueRequest { issue: issue.clone() },
+        ).await,
+        "saved_views" => commands.saved_views().await,
+        "add_saved_view" => commands.add_saved_view(&view).await,
+        "replace_saved_view" => commands.replace_saved_view("view", &view).await,
+        "remove_saved_view" => commands.remove_saved_view("view").await,
         "forge_media" => commands.forge_media(&crate::protocol::ForgeMediaQuery {
             url: "https://github.com/user-attachments/assets/a".to_owned(),
             repo: None,

@@ -6702,6 +6702,13 @@ pub enum SessionCatalogChange {
         workspace_id: WorkspaceId,
         description: Option<WorkspaceDescription>,
     },
+    /// A Session's Issue Links changed (ADR-0110). It rides the catalog
+    /// stream for the reason a Title does: every client lists the Session,
+    /// and only some have it open. It carries every link the Session holds.
+    LinkedIssuesChanged {
+        session_id: SessionId,
+        linked_issues: Vec<SessionIssueLink>,
+    },
     /// A change of a kind this build was built without, from a Server newer
     /// than it (ADR-0078), passed over as [`SessionChange::Unknown`] is. No
     /// Server sends one of its own.
@@ -9781,6 +9788,15 @@ pub struct SessionTitleChanged {
 pub struct SessionTitlePendingChanged {
     pub session_id: SessionId,
     pub title_pending: bool,
+}
+
+/// A Session's Issue Links as they stand after a change, carried to every
+/// client listing it (ADR-0110).
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
+pub struct SessionLinkedIssuesChanged {
+    pub session_id: SessionId,
+    pub linked_issues: Vec<SessionIssueLink>,
 }
 
 /// A Workspace's Icon as a derivation — or, later, a choice — left it, carried

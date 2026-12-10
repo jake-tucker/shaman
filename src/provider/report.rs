@@ -8,7 +8,9 @@
 //! [`SubagentQuestionnaire`]) — the Sidekick Report a Sidekick is given of a
 //! Session it set to work (see [`SidekickReport`]), and the note of a Move an
 //! Agent is given at the head of its first Turn after its Session Moved (see
-//! [`MoveNote`]).
+//! [`MoveNote`]); and beside them what a Session started from issues tells
+//! its Agent of them, at the head of its first Turn alone (see
+//! [`IssueContext`]).
 //!
 //! The Session store builds a Report where what it tells of happens; it is
 //! rendered here, once, into the words every harness sends, so an Agent reads
@@ -45,6 +47,9 @@ pub enum Report {
     /// Of the Session's own Move, to its Agent, ahead of everything else its
     /// first Turn after the Move carries.
     Move(MoveNote),
+    /// Of the issues a Session was started from, to its Agent, at the head
+    /// of its first Turn alone (ADR-0110).
+    IssueContext(IssueContext),
 }
 
 impl From<SubagentReport> for Report {
@@ -77,6 +82,26 @@ impl From<MoveNote> for Report {
     }
 }
 
+impl From<IssueContext> for Report {
+    fn from(context: IssueContext) -> Self {
+        Self::IssueContext(context)
+    }
+}
+
+/// What a Session started from issues tells its Agent of them, as
+/// [`crate::issues::preamble`] wrote it when the Session began: each issue's
+/// key, title, URL, state, labels, assignees and body, cut short where long.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct IssueContext {
+    pub text: String,
+}
+
+impl fmt::Display for IssueContext {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter.write_str(&self.text)
+    }
+}
+
 impl fmt::Display for Report {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
@@ -85,6 +110,7 @@ impl fmt::Display for Report {
             Self::SubagentQuestionnaire(report) => report.fmt(formatter),
             Self::Sidekick(report) => report.fmt(formatter),
             Self::Move(note) => note.fmt(formatter),
+            Self::IssueContext(context) => context.fmt(formatter),
         }
     }
 }

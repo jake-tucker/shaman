@@ -739,6 +739,12 @@ impl SessionListing {
                 self.set_title_pending_origin(origin, changed.session_id, changed.title_pending);
                 ListingChange::Retitled
             }
+            ManagedEvent::SessionLinkedIssuesChanged(changed) => {
+                if let Some(summary) = self.readable_mut(&origin, changed.session_id) {
+                    summary.linked_issues.clone_from(&changed.linked_issues);
+                }
+                ListingChange::Revised
+            }
             ManagedEvent::SessionDeleted(deleted) => {
                 self.remove_origin(origin, deleted.session_id);
                 ListingChange::Dropped

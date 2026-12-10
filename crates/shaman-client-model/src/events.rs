@@ -14,11 +14,11 @@ use crate::another_release::AnotherRelease;
 
 use shaman_protocol::{
     CheckoutStateChanged, Health, ModelCatalog, ServerShutdown, SessionCatalogSnapshot,
-    SessionCreated, SessionDeleted, SessionId, SessionMonitoringChanged, SessionSettlementChanged,
-    SessionSnapshot, SessionStandingInputsChanged, SessionTitleChanged, SessionTitlePendingChanged,
-    SessionUpdate, SessionUsageChanged, SessionWorkingChanged, SettingsSnapshot, SkillCatalog,
-    SubagentTreeChange, SubagentTreeSnapshot, UnreachableReason, WorkspaceDescriptionChanged,
-    WorkspaceIconChanged,
+    SessionCreated, SessionDeleted, SessionId, SessionLinkedIssuesChanged,
+    SessionMonitoringChanged, SessionSettlementChanged, SessionSnapshot,
+    SessionStandingInputsChanged, SessionTitleChanged, SessionTitlePendingChanged, SessionUpdate,
+    SessionUsageChanged, SessionWorkingChanged, SettingsSnapshot, SkillCatalog, SubagentTreeChange,
+    SubagentTreeSnapshot, UnreachableReason, WorkspaceDescriptionChanged, WorkspaceIconChanged,
 };
 
 #[cfg(test)]
@@ -216,6 +216,10 @@ pub enum ManagedEvent {
     SessionTitleChanged(SessionTitleChanged),
     /// A Session's initial Title derivation settled without replacing the Title.
     SessionTitlePendingChanged(SessionTitlePendingChanged),
+    /// A Session's Issue Links changed. It arrives on the same terms as a
+    /// Title change, and for the same reason: every client lists the
+    /// Session, and only some have it open.
+    SessionLinkedIssuesChanged(SessionLinkedIssuesChanged),
     /// A Session was set aside as done for now, or brought back. It arrives on
     /// the same terms as a Title change, and for the same reason: every client
     /// lists the Session, and only some have it open.
@@ -293,6 +297,7 @@ impl ManagedEvent {
                 | Self::SessionDeleted(_)
                 | Self::SessionTitleChanged(_)
                 | Self::SessionTitlePendingChanged(_)
+                | Self::SessionLinkedIssuesChanged(_)
                 | Self::SessionSettlementChanged(_)
                 | Self::SessionWorkingChanged(_)
                 | Self::SessionMonitoringChanged(_)

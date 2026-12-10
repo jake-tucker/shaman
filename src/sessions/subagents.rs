@@ -679,6 +679,7 @@ impl SessionStoreState {
                 work_interrupted_at: None,
                 stopped_by_ancestor: None,
                 held_reports: Default::default(),
+                issue_context: None,
                 moved_from: None,
                 heard_peers: Default::default(),
                 // Storage has never held it, so its first save writes it

@@ -630,12 +630,17 @@ pub struct IssueScopes {
 /// Which of open and closed a listing reads.
 #[derive(Clone, Copy, Debug, Default, Deserialize, Eq, PartialEq, Serialize)]
 #[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
+#[cfg_attr(feature = "schema", schemars(extend("x-unknown-kinds" = "tolerated")))]
 #[serde(rename_all = "snake_case")]
 pub enum IssueListState {
     #[default]
     Open,
     Closed,
     All,
+    /// A choice this build does not know, from a side newer than it: a
+    /// listing reads it as every issue, open or closed.
+    #[serde(other)]
+    Unknown,
 }
 
 /// What a listing reads: the filters a Saved View keeps, beside where it

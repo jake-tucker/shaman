@@ -44,6 +44,8 @@ mod eviction_tests;
 mod file_diffs;
 mod followed_work;
 mod hydration;
+mod issue_links;
+pub(crate) use issue_links::IssueLinkError;
 mod message_pictures;
 mod outline;
 mod output;
@@ -465,6 +467,10 @@ struct SessionRecord {
     /// Never stored: a restart loses what was held, and only the repair of a
     /// brokered Subagent's stretch the stop left open is reported afresh.
     held_reports: VecDeque<Report>,
+    /// What the Session's Agent is told of the issues it was started from,
+    /// owed to the head of its first Turn alone, and never stored: a restart
+    /// before that Turn begins leaves the Agent to read the issues itself.
+    issue_context: Option<crate::provider::IssueContext>,
     /// Where this Session's Agent last worked, while the Session has Moved
     /// since and its Agent is still owed the note saying so: the head of its
     /// next Turn's input carries it (see [`SessionStore::take_turn_head`]).
@@ -1319,6 +1325,7 @@ impl SessionStoreState {
             SessionCatalogChange::WorkspaceIconChanged { .. }
             | SessionCatalogChange::WorkspaceDescriptionChanged { .. } => true,
             SessionCatalogChange::UsageChanged { .. }
+            | SessionCatalogChange::LinkedIssuesChanged { .. }
             | SessionCatalogChange::CheckoutStateChanged { .. } => false,
             _ => {
                 let order = self.worked_order();

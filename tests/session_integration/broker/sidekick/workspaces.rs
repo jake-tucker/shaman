@@ -589,6 +589,7 @@ async fn in_a_new_worktree(descriptor: &RuntimeDescriptor, main: &Path, text: &s
                 path: main.to_owned(),
             },
             prompt: PreparationPrompt {
+                linked_issues: Vec::new(),
                 text: text.to_owned(),
                 skill_invocations: Vec::new(),
                 attachments: Vec::new(),
