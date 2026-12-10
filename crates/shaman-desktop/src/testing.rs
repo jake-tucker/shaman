@@ -91,11 +91,6 @@ impl Opening {
 
     /// The window as it opens, its runtime built from the app's real spec and framed once.
     pub(crate) fn open(self) -> Opened {
-        self.open_in(app)
-    }
-
-    /// The window as it opens, in the app `app` makes of it: a test of a piece no surface draws yet draws it alone.
-    pub(crate) fn open_in(self, app: impl FnOnce(Window) -> rune::App<Window>) -> Opened {
         let (start, requests) = StartRequests::channel();
         let (services, recorded) = match self.poster {
             Some((poster, recorded_notifications)) => {

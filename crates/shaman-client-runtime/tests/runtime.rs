@@ -860,7 +860,7 @@ async fn a_client_administers_its_forge_hosts_through_the_runtime() {
 /// says so.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_client_fetches_a_forge_s_images_through_its_server() {
-    use shaman_client_model::forge_media::ForgeMediaRequest;
+    use shaman_client_model::forge_media::{ForgeMediaFailure, ForgeMediaRequest};
     use shaman_protocol::ForgeErrorKind;
 
     const PNG: &[u8] = b"\x89PNG\r\n\x1a\nnot much of a picture";
@@ -902,13 +902,16 @@ async fn a_client_fetches_a_forge_s_images_through_its_server() {
 
     client.act(fetch(3, "clip")).await;
     let clip = client.until("the clip is refused", answered(3)).await;
-    assert_eq!(clip.expect_err("a clip is no image").kind, None);
+    assert_eq!(
+        clip.expect_err("a clip is no image"),
+        ForgeMediaFailure::Refused
+    );
 
     client.act(fetch(4, "gone")).await;
     let gone = client.until("the lost image is refused", answered(4)).await;
     assert_eq!(
-        gone.expect_err("nothing there").kind,
-        Some(ForgeErrorKind::NotFound)
+        gone.expect_err("nothing there"),
+        ForgeMediaFailure::Forge(ForgeErrorKind::NotFound)
     );
 
     client.stop().await;

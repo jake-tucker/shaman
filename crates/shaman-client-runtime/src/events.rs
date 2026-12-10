@@ -7,8 +7,7 @@ use shaman_client_model::{
     directory_browser::DirectoryListingId,
     events::{ManagedEvent, SessionEvent, SubagentTreeEvent},
     file_diffs::FileChangeDiffFailure,
-    forge_media::{ForgeMediaBytes, ForgeMediaRequest},
-    integrations::ForgeFailure,
+    forge_media::{ForgeMediaBytes, ForgeMediaFailure, ForgeMediaRequest},
     listing::SessionListRequest,
     metrics::MetricsReadRefusal,
     model_picker::ModelListRequest,
@@ -289,7 +288,7 @@ pub enum RuntimeEvent {
     /// passed none on.
     ForgeMediaFetched {
         request: ForgeMediaRequest,
-        result: Result<ForgeMediaBytes, ForgeFailure>,
+        result: Result<ForgeMediaBytes, ForgeMediaFailure>,
     },
     UsageMetricsRead {
         request_id: uuid::Uuid,

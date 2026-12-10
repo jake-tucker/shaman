@@ -60,7 +60,8 @@ shaman = { path = "../.." }
 shaman-build-id = { path = "../shaman-build-id" }
 # The Server-backed tests' Servers run on a runtime of the test's own.
 tokio = { version = "1.47.1", features = ["rt-multi-thread"] }
-# Reads the smoke's pictures back, to tell one that is blank. The version Rune already builds.
+# Reads the smoke's pictures back, to tell one that is blank, and makes a test's images of few bytes and many pixels.
+# The version Rune already builds.
 png = "0.18.1"
 # Reads `cargo metadata`, which says which crates of the workspace the app depends on.
 serde_json = "1.0.143"

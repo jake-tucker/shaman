@@ -559,7 +559,7 @@ impl Window {
             }
             // Why one came to nothing is the runtime's Log's: the image stands as a link.
             RuntimeEvent::ForgeMediaFetched { request, result } => {
-                self.forge_media.land(request, result.ok());
+                self.land_forge_media(request, result);
                 return Vec::new();
             }
             RuntimeEvent::InsightsRead { request_id, result } => {

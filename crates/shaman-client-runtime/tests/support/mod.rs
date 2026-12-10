@@ -34,8 +34,7 @@ use shaman::{
 use shaman_client_model::{
     client::ClientModel,
     entrance::{Applied, ClientEvent, ReaderAct},
-    forge_media::{ForgeMedia, ForgeMediaBytes, ForgeMediaRequest},
-    integrations::ForgeFailure,
+    forge_media::{ForgeMedia, ForgeMediaBytes, ForgeMediaFailure, ForgeMediaRequest},
     listing::{SessionListScope, SessionListSurface, SessionListing},
 };
 use shaman_client_runtime::{
@@ -494,7 +493,10 @@ pub struct Held {
     /// The fetches of a Forge's images the Client waits on.
     pub awaited_media: HashSet<ForgeMediaRequest>,
     /// What each fetch of a Forge's image came to.
-    pub media: Vec<(ForgeMediaRequest, Result<ForgeMediaBytes, ForgeFailure>)>,
+    pub media: Vec<(
+        ForgeMediaRequest,
+        Result<ForgeMediaBytes, ForgeMediaFailure>,
+    )>,
     /// The one route every reply the model makes takes back to the runtime.
     replier: Replier<Supplied>,
 }

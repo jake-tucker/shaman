@@ -28,13 +28,16 @@ use rune::{Image, ImageCache, Tx};
 use rune_kit::ImageZoom;
 use shaman_client_model::attachments::ThumbnailRequest;
 use shaman_client_model::client::ClientModel;
+use shaman_client_model::forge_media::MediaRetry;
 use shaman_client_model::pictures::{
     GalleryPicture, PictureSource, message_tiles, readable_dimensions, session_gallery,
 };
 use shaman_client_model::transcript::{Opening, TranscriptUnit};
-use shaman_protocol::{Activity, AttachmentId, MessageRole, Outlook, SessionReference};
+use shaman_protocol::{
+    Activity, AttachmentId, MessageRole, Outlook, SessionReference, SessionTimestamp,
+};
 
-pub(crate) use held::{HeldImages, PictureState};
+pub(crate) use held::{Decoding, HeldImages, PictureState};
 
 use crate::run::Ask;
 use crate::window::Window;
@@ -131,7 +134,7 @@ impl PictureStore {
     }
 
     pub(crate) fn with_budget(budget: usize) -> Self {
-        let held = HeldImages::with_budget(budget, ThumbnailRequest::numbered);
+        let held = HeldImages::new(budget, Decoding::Whole, ThumbnailRequest::numbered);
         let sentinel = make_sentinel(held.cache());
         Self {
             held,
@@ -176,7 +179,8 @@ impl PictureStore {
     /// Ensures `id` is cached or queued to fetch from `origin`. Returns an
     /// [`Ask::Thumbnail`] when a new fetch should be dispatched.
     pub(crate) fn ensure_fetched(&mut self, origin: Outlook, id: AttachmentId) -> Option<Ask> {
-        let request = self.held.want(&id)?;
+        // No failure of these lapses by itself: "Try again" is the reader's.
+        let request = self.held.want(&id, SessionTimestamp(0))?;
         Some(Ask::Thumbnail {
             request,
             origin,
@@ -198,7 +202,8 @@ impl PictureStore {
         id: AttachmentId,
         bytes: Option<Arc<[u8]>>,
     ) -> bool {
-        self.held.awaits(request) == Some(&id) && self.held.land(request, bytes)
+        self.held.awaits(request) == Some(&id)
+            && self.held.land(request, bytes.ok_or(MediaRetry::Never))
     }
 
     /// Checks background Rune decodes that completed since the last frame,
@@ -210,7 +215,7 @@ impl PictureStore {
     /// Clears in-flight fetch tracking when a Server run ends so a subsequent
     /// run can fetch visible pictures afresh.
     pub(crate) fn clear_in_flight(&mut self) {
-        self.held.clear_fetches();
+        self.held.end_run();
     }
 
     /// Re-keys the open viewer's Session and recorded visible Transcript row
