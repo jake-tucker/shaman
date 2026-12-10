@@ -1552,6 +1552,81 @@ mod tests {
         }
     }
 
+    /// A Session's Issue Links land with the Session written whole, are
+    /// replaced whole by a save after they change, read back with the
+    /// Session's listing and its history alike, and go with the Session when
+    /// it is deleted (ADR-0110).
+    #[tokio::test]
+    async fn issue_links_are_saved_with_their_session_and_deleted_with_it() {
+        use crate::protocol::{IssueLinkSource, IssueRef, IssueTrackerKind, SessionIssueLink};
+
+        let link = |key: &str, source| SessionIssueLink {
+            issue: IssueRef {
+                tracker: IssueTrackerKind::GitHub,
+                host: "github.com".to_owned(),
+                site: String::new(),
+                scope: "acme/widgets".to_owned(),
+                key: key.to_owned(),
+                connection_id: None,
+            },
+            display_key: format!("#{key}"),
+            title: format!("Issue {key}"),
+            url: format!("https://github.com/acme/widgets/issues/{key}"),
+            source,
+            linked_at: SessionTimestamp(7),
+        };
+        let directory = tempfile::tempdir().unwrap();
+        let repository = StorageRepository::open(directory.path()).await.unwrap();
+        let mut created = session(directory.path());
+        created.snapshot.linked_issues = vec![link("12", IssueLinkSource::Created)];
+        created.summary.linked_issues = created.snapshot.linked_issues.clone();
+        let mut held = stored(&repository, created).await;
+        let session_id = held.snapshot.session.id;
+        assert_eq!(
+            held.snapshot.linked_issues,
+            [link("12", IssueLinkSource::Created)]
+        );
+        assert_eq!(held.summary.linked_issues, held.snapshot.linked_issues);
+
+        let (writer, sink) = StorageWriter::spawn(repository.clone());
+        let holder = Held::hydrated(&sink, held.clone(), Vec::new());
+        let relinked = vec![
+            link("13", IssueLinkSource::Agent),
+            link("12", IssueLinkSource::Created),
+        ];
+        let changed = update(
+            &held.snapshot,
+            vec![SessionChange::LinkedIssuesChanged {
+                linked_issues: relinked.clone(),
+            }],
+        );
+        apply_update(&mut held.snapshot, &changed).unwrap();
+        held.summary.linked_issues = relinked.clone();
+        holder.commit(&sink, &held.summary, &changed);
+        holder.save(&sink);
+        let reloaded = repository.session(session_id).await.unwrap().unwrap();
+        assert_eq!(reloaded.snapshot.linked_issues, relinked, "in their order");
+        let listed = repository.load_sessions().await.unwrap();
+        assert_eq!(
+            listed
+                .readable
+                .iter()
+                .find(|session| session.summary.session.id == session_id)
+                .unwrap()
+                .summary
+                .linked_issues,
+            relinked
+        );
+
+        sink.deleted(Vec::new(), session_id).unwrap();
+        writer.shutdown().await.unwrap();
+        let mut connection = super::super::connect(&repository.database_path).unwrap();
+        let rows = diesel::sql_query("SELECT COUNT(*) AS value FROM session_issue_links")
+            .get_result::<super::super::CountRow>(&mut connection)
+            .unwrap();
+        assert_eq!(rows.value, 0, "no link outlives its Session");
+    }
+
     /// The writer stopping finds storage out of step with a Session and
     /// writes it whole before it stops, rather than stopping on a save it
     /// let go of.
