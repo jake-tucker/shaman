@@ -801,6 +801,12 @@ fn a_snapshot_repaints_an_open_view_and_its_overlay_in_the_named_theme() {
             KeyCode::Right,
             KeyModifiers::NONE,
         )))
+        .expect("pass integrations");
+    application
+        .handle_terminal_event(InputEvent::Key(KeyEvent::new(
+            KeyCode::Right,
+            KeyModifiers::NONE,
+        )))
         .expect("show Appearance");
 
     let after = rendered_application_buffer(&application, 100, 20);

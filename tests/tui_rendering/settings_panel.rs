@@ -522,11 +522,19 @@ fn the_tab_bar_names_the_active_tab_and_left_and_right_switch_between_them_with_
     );
 
     press(&mut application, KeyCode::Right, KeyModifiers::NONE);
+    let integrations = rendered_application_buffer(&application, 80, 15);
+    assert_eq!(
+        styling(&integrations, "Integrations"),
+        active,
+        "Right moves on again, to Integrations"
+    );
+
+    press(&mut application, KeyCode::Right, KeyModifiers::NONE);
     let appearance = rendered_application_buffer(&application, 80, 15);
     assert_eq!(
         styling(&appearance, "Appearance"),
         active,
-        "Right moves on again, to Appearance"
+        "Appearance follows Integrations"
     );
 
     press(&mut application, KeyCode::Right, KeyModifiers::NONE);
@@ -649,7 +657,7 @@ fn the_transcript_tab_presents_image_previews_on_by_default_beside_the_other_tra
     let transcript = rendered_application_buffer(&application, 80, 15);
     assert_ne!(
         styling(&transcript, "Transcript"),
-        styling(&transcript, "General"),
+        styling(&transcript, "Providers"),
         "the transcript tab is drawn as the active one"
     );
     let previews = shown(&application, "Image previews");
@@ -1550,8 +1558,7 @@ fn the_appearance_theme_row_opens_the_picker_and_cancel_returns_to_the_row() {
     };
     let mut application = client_showing(workspace.path(), settings, &["appearance.theme"]);
     open_panel(&mut application);
-    press(&mut application, KeyCode::Right, KeyModifiers::NONE);
-    press(&mut application, KeyCode::Right, KeyModifiers::NONE);
+    click_tab(&mut application, "Appearance");
 
     let theme = shown(&application, "Theme");
     assert_eq!(
@@ -1601,8 +1608,7 @@ fn space_cycles_appearance_mode_through_system_dark_and_light_then_wraps() {
     let workspace = workspace_dir();
     let mut application = client_showing(workspace.path(), EffectiveSettings::default(), &[]);
     open_panel(&mut application);
-    press(&mut application, KeyCode::Right, KeyModifiers::NONE);
-    press(&mut application, KeyCode::Right, KeyModifiers::NONE);
+    click_tab(&mut application, "Appearance");
     focus_setting(&mut application, "appearance.mode");
 
     assert!(row(&application, "Mode").contains("system"));
@@ -2130,12 +2136,12 @@ fn panel_clicks_keep_prose_and_chrome_inert_and_dismiss_outside() {
     let (tabs_column, tabs_row) = text_position(&buffer, "Providers");
     let (headline_column, headline_row) = text_position(&buffer, "transcript.defaultFoldPosture");
     let (footer_column, footer_row) = text_position(&buffer, "Esc close");
-    let (general_column, general_row) = text_position(&buffer, "General");
     let listed_row = row_index(
         &rendered_application_rows(&application),
         "Reasoning visibility",
     );
     let before = rendered_application_rows(&application);
+    let border = panel_left(&before) as u16;
 
     for (column, row) in [
         // Past the end of the last tab label, which is tab bar and nothing more.
@@ -2143,8 +2149,8 @@ fn panel_clicks_keep_prose_and_chrome_inert_and_dismiss_outside() {
         (headline_column, headline_row),
         (footer_column, footer_row),
         // The box's own left border, beside the tab bar and beside a row.
-        (general_column - 1, general_row),
-        (general_column - 1, listed_row as u16),
+        (border, tabs_row),
+        (border, listed_row as u16),
     ] {
         assert_eq!(
             click(&mut application, column, row),
@@ -2401,6 +2407,13 @@ fn entering_the_providers_tab_reads_availability_every_time() {
             ApplicationTransition::Continue
         ),
         "crossing Appearance reads no provider"
+    );
+    assert!(
+        matches!(
+            press(&mut application, KeyCode::Left, KeyModifiers::NONE),
+            ApplicationTransition::Continue
+        ),
+        "crossing Integrations reads no provider"
     );
     assert!(
         matches!(
