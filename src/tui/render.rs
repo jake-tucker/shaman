@@ -166,6 +166,7 @@ impl ResponsiveDetail {
     }
 }
 
+mod integrations;
 mod serve;
 mod update;
 mod wsl;
@@ -4760,6 +4761,10 @@ const SETTINGS_PANEL_SPLIT_LIST: u16 = 10;
 /// decided here. A pointer is resolved against that record, so the reader can
 /// only ever click something this frame actually drew.
 fn render_settings_panel(frame: &mut Frame<'_>, state: &TuiState, main: Rect, theme: &Theme) {
+    if state.settings_panel.shows_integrations() {
+        integrations::render_integrations_panel(frame, state, main, theme);
+        return;
+    }
     let panel = &state.settings_panel;
     let inventory = &state.provider_inventory;
     let rows = panel.rows(state.settings(), state.pinned_settings(), inventory);

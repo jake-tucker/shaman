@@ -547,7 +547,7 @@ impl Window {
                 self.retry_unreachable_outlook();
                 true
             }
-            SemanticCommandId::SettingsOpen => {
+            SemanticCommandId::SettingsOpen | SemanticCommandId::SettingsIntegrationsOpen => {
                 if !tx.key_repeat() {
                     self.open_settings(tx);
                 }

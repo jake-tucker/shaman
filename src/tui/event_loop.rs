@@ -190,6 +190,7 @@ async fn run_loop(
         run.sync_title_proposal();
         run.sync_update();
         run.sync_wsl();
+        run.sync_forge();
         // Before the frame, so a line the wall clock has moved past while no
         // wakeup came — as across a suspend — is drawn by this frame.
         run.redraw_passed_composer_top_change();
@@ -934,6 +935,18 @@ impl RunLoop {
         }
     }
 
+    fn sync_forge(&mut self) {
+        let asks: Vec<_> = self
+            .application
+            .take_forge_asks()
+            .into_iter()
+            .map(|ask| Ask::Runtime(RuntimeRequest::Forge(ask)))
+            .collect();
+        if !asks.is_empty() {
+            let _ = self.carry_out(asks);
+        }
+    }
+
     fn sync_wsl(&mut self) {
         let asks: Vec<_> = self
             .application
@@ -1444,6 +1457,10 @@ impl RunLoop {
             RuntimeEvent::Wsl(answer) => {
                 self.needs_redraw = true;
                 self.apply(ApplicationEvent::Wsl(answer), asks)?;
+            }
+            RuntimeEvent::Forge(answer) => {
+                self.needs_redraw = true;
+                self.apply(ApplicationEvent::Forge(answer), asks)?;
             }
             RuntimeEvent::UsageMetricsRead { request_id, result } => {
                 self.needs_redraw = true;
