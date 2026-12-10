@@ -8,7 +8,11 @@
 //! One tap takes a tile whole. "Other model" opens a sheet listing every
 //! Provider's Models, searched by name, with the Model Options of the Model
 //! chosen at its foot; what is chosen there stands among the tiles at once,
-//! and is kept as a recent only once a Session is begun with it.
+//! and is kept as a recent only once a Session is begun with it: once its
+//! Server answers with the Session it made, or is found holding it after an
+//! asking whose answer never came, and never for one refused. The Server's
+//! own combination, however it is come back to, is nothing chosen, and a
+//! Session begun with it names no Agent.
 //!
 //! What is chosen is a window's, for as long as its new-session screen is
 //! up and its Outlook stands at the same Remote: the screen starts on the
@@ -37,6 +41,9 @@ const OTHER: &str = "Other model";
 
 /// What marks the tile of the Server's own combination.
 const DEFAULT: &str = "default";
+
+/// What the sheet's navigation bar reads.
+const SHEET_TITLE: &str = "Model";
 
 /// What the sheet's search field says while empty.
 const SEARCH: &str = "Models";
@@ -79,6 +86,8 @@ pub struct ModelTile {
 /// searched, and the Model Options of the Model chosen.
 #[derive(Clone, Debug, PartialEq, Eq, uniffi::Record)]
 pub struct ModelSheet {
+    /// What its navigation bar reads: "Model".
+    pub title: String,
     /// What its search field says while empty.
     pub search: String,
     /// Each Provider with a Model to list, in its catalog's order.
@@ -106,14 +115,16 @@ pub struct ModelRow {
     /// Which Model it is, as Swift hands it back to choose it.
     pub id: String,
     pub name: String,
-    /// What its Provider says of it, where it says anything.
-    pub about: Option<String>,
+    /// The line beneath its name: why it cannot be chosen, where it cannot,
+    /// and otherwise what its Provider says of it, where it says anything.
+    pub line: Option<String>,
     /// Its price category and context window, as far as its catalog says
     /// either: "$$$ · 1M".
     pub facts: Option<String>,
     pub chosen: bool,
-    /// Why it cannot be chosen, where it cannot.
-    pub unavailable: Option<String>,
+    /// Whether it can be chosen: where not, its row is dimmed and takes no
+    /// tap.
+    pub available: bool,
 }
 
 /// A Model Option of the Model chosen, as a row at the sheet's foot.
@@ -314,14 +325,20 @@ impl Offer {
                     .filter(|model| {
                         provider_matches || model.display_name.to_lowercase().contains(&query)
                     })
-                    .map(|model| ModelRow {
-                        id: model_id(&model.provider, &model.id),
-                        name: model.display_name.clone(),
-                        about: Some(model.description.trim().to_owned())
-                            .filter(|about| !about.is_empty()),
-                        facts: facts(model),
-                        chosen: model.provider == standing.provider && model.id == standing.model,
-                        unavailable: unavailable(hosted, model),
+                    .map(|model| {
+                        let unavailable = unavailable(hosted, model);
+                        ModelRow {
+                            id: model_id(&model.provider, &model.id),
+                            name: model.display_name.clone(),
+                            available: unavailable.is_none(),
+                            line: unavailable.or_else(|| {
+                                Some(model.description.trim().to_owned())
+                                    .filter(|about| !about.is_empty())
+                            }),
+                            facts: facts(model),
+                            chosen: model.provider == standing.provider
+                                && model.id == standing.model,
+                        }
                     })
                     .collect::<Vec<_>>();
                 (!models.is_empty()).then_some(ModelSection {
@@ -336,6 +353,7 @@ impl Offer {
             tiles,
             other: OTHER.to_owned(),
             sheet: ModelSheet {
+                title: SHEET_TITLE.to_owned(),
                 search: SEARCH.to_owned(),
                 nothing: providers.is_empty().then(|| NOTHING_MATCHES.to_owned()),
                 providers,
@@ -396,17 +414,42 @@ impl Offer {
             .into_iter()
             .find(|selection| self.key(selection) == id)
             .ok_or_else(no_longer_offered)?;
-        Ok((self.key(chosen) != self.key(&self.default)).then(|| chosen.clone()))
+        Ok(self.choice(chosen.clone()))
+    }
+
+    /// `selection` without any option of a kind this build does not know,
+    /// which is left to its Server.
+    fn known(&self, mut selection: AgentSelection) -> AgentSelection {
+        let model = self.model(&selection);
+        selection.options.retain(|chosen| {
+            chosen.value != ModelOptionValue::Unknown
+                && !model.is_some_and(|model| {
+                    model.options.iter().any(|option| {
+                        option.id == chosen.id && option.kind == ModelOptionKind::Unknown
+                    })
+                })
+        });
+        selection
+    }
+
+    /// What choosing `selection` holds as chosen, by whichever way it was
+    /// chosen: it, without what this build does not know of it, or none
+    /// where it is the Server's own combination, which a Session that names
+    /// no Agent gets.
+    fn choice(&self, selection: AgentSelection) -> Option<AgentSelection> {
+        let selection = self.known(selection);
+        (self.key(&selection) != self.key(&self.default)).then_some(selection)
     }
 
     /// What choosing the Model the sheet's row `id` names chooses, where
     /// `chosen` was chosen before: that Model with each of its options at
-    /// its own value, or what was chosen, where it is that Model already.
+    /// its own value, or what was chosen, where it is that Model already;
+    /// none where that is the Server's own combination.
     pub fn choosing_model(
         &self,
         id: &str,
         chosen: Option<&AgentSelection>,
-    ) -> Result<AgentSelection, ActError> {
+    ) -> Result<Option<AgentSelection>, ActError> {
         let (hosted, model) = self
             .sections()
             .iter()
@@ -418,24 +461,31 @@ impl Offer {
         }
         let standing = self.standing(chosen);
         if standing.provider == model.provider && standing.model == model.id {
-            return Ok(standing.clone());
+            return Ok(self.choice(standing.clone()));
         }
-        let mut selection = model.default_agent_selection();
-        // An option of a kind this build does not know is left to its
-        // Server.
-        selection
-            .options
-            .retain(|option| option.value != ModelOptionValue::Unknown);
-        Ok(selection)
+        Ok(self.choice(model.default_agent_selection()))
     }
 
-    /// What was `chosen` with its Model's option `option` set to `value`.
+    /// `recents` with `used`, the combination a Session was just begun
+    /// with, first among them, and no more of them than are kept.
+    /// The same combination spelled another way is the same one, and an
+    /// option of a kind this build does not know is not kept.
+    pub fn used(&self, recents: &mut Vec<AgentSelection>, used: AgentSelection) {
+        let used = self.known(used);
+        let key = self.key(&used);
+        recents.retain(|recent| self.key(recent) != key);
+        recents.insert(0, used);
+        recents.truncate(KEPT);
+    }
+
+    /// What was `chosen` with its Model's option `option` set to `value`;
+    /// none where that is the Server's own combination.
     pub fn setting(
         &self,
         chosen: Option<&AgentSelection>,
         option: &str,
         value: OptionSet<'_>,
-    ) -> Result<AgentSelection, ActError> {
+    ) -> Result<Option<AgentSelection>, ActError> {
         let standing = self.standing(chosen);
         let descriptor = self
             .model(standing)
@@ -472,7 +522,19 @@ impl Offer {
                 value,
             }),
         }
-        Ok(selection)
+        Ok(self.choice(selection))
+    }
+}
+
+#[cfg(test)]
+impl Offer {
+    /// What a Remote whose own Agent is `default` offers, its catalog not
+    /// looked at.
+    pub(crate) fn naming(default: AgentSelection) -> Self {
+        Self {
+            default,
+            providers: crate::providers::UNCATALOGUED.clone(),
+        }
     }
 }
 
@@ -482,14 +544,6 @@ pub(crate) enum OptionSet<'a> {
     /// The choice of this identity.
     Choice(&'a str),
     Toggle(bool),
-}
-
-/// `recents` with `used`, the combination a Session was just begun with,
-/// first among them, and no more of them than are kept.
-pub(crate) fn used(recents: &mut Vec<AgentSelection>, used: AgentSelection) {
-    recents.retain(|recent| *recent != used);
-    recents.insert(0, used);
-    recents.truncate(KEPT);
 }
 
 fn no_longer_offered() -> ActError {

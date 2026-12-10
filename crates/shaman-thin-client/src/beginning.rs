@@ -480,6 +480,10 @@ pub(crate) struct Provisional {
     /// The Agent chosen for it on the Landing, where one was: none leaves
     /// it to its Server, which gives it its own.
     pub agent: Option<AgentSelection>,
+    /// What keeps the Agent it runs on among the ones Sessions were begun
+    /// with, once its Server is seen holding it, and not before: taken as it
+    /// is, so it is kept once.
+    pub keeping: Option<Keeping>,
     /// The Session its Server holds, once it is seen, which replaces it.
     pub created: Option<Box<SessionSnapshot>>,
     /// Its Prompt as the Landing's draft keeps it on its way, where it was
@@ -488,6 +492,31 @@ pub(crate) struct Provisional {
     /// Whether any asking to begin it may have reached its Server, so that it
     /// may have begun however a later asking is refused: once so, for good.
     pub may_have_reached: bool,
+}
+
+/// What keeps the Agent a Session being begun runs on, once it is begun.
+#[derive(Clone)]
+pub(crate) struct Keeping {
+    /// The Agent it runs on: the one chosen, or its Server's own.
+    used: AgentSelection,
+    keep: std::sync::Arc<dyn Fn(AgentSelection) + Send + Sync>,
+}
+
+impl PartialEq for Keeping {
+    fn eq(&self, other: &Self) -> bool {
+        self.used == other.used && std::sync::Arc::ptr_eq(&self.keep, &other.keep)
+    }
+}
+
+impl Eq for Keeping {}
+
+impl std::fmt::Debug for Keeping {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter
+            .debug_struct("Keeping")
+            .field("used", &self.used)
+            .finish_non_exhaustive()
+    }
 }
 
 /// A new Worktree a Session being begun is to begin in, which its Server
@@ -513,6 +542,7 @@ impl Provisional {
             progress: Progress::Starting,
             worktree: None,
             agent: None,
+            keeping: None,
             created: None,
             sent: None,
             may_have_reached: false,
@@ -532,6 +562,32 @@ impl Provisional {
     /// its Server's own, given none.
     pub fn on(self, agent: Option<AgentSelection>) -> Self {
         Self { agent, ..self }
+    }
+
+    /// The same, the Agent `used`, which it runs on, kept by `keep` once
+    /// its Server is seen holding it.
+    pub fn keeping(
+        self,
+        used: AgentSelection,
+        keep: impl Fn(AgentSelection) + Send + Sync + 'static,
+    ) -> Self {
+        Self {
+            keeping: Some(Keeping {
+                used,
+                keep: std::sync::Arc::new(keep),
+            }),
+            ..self
+        }
+    }
+
+    /// Takes `created` as the Session its Server holds, which replaces it:
+    /// answered with as it was asked for, or found held after an asking
+    /// whose answer never came. Begun, the Agent it runs on is kept.
+    pub fn made(&mut self, created: SessionSnapshot) {
+        self.created = Some(Box::new(created));
+        if let Some(Keeping { used, keep }) = self.keeping.take() {
+            keep(used);
+        }
     }
 
     /// The Provider of the Agent chosen for it, which its new Worktree is
@@ -1257,6 +1313,44 @@ mod tests {
             Some(ProviderId::new("codex"))
         );
         assert_eq!(provisional.request().agent_selection, Some(chosen));
+        // The Worktree is prepared for the chosen Agent's Provider, whatever
+        // its Server's own is.
+        let provider = provisional.chosen_provider().expect("chosen");
+        assert_eq!(
+            provisional
+                .preparation(provider)
+                .expect("to prepare")
+                .provider,
+            ProviderId::new("codex")
+        );
+    }
+
+    #[test]
+    fn the_agent_a_session_runs_on_is_kept_once_its_server_holds_it_and_not_before() {
+        let kept = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        let keeper = kept.clone();
+        let mut provisional = Provisional::new(
+            SessionId::new(),
+            PathBuf::from("shaman"),
+            "Tidy the build".to_owned(),
+            "shaman".to_owned(),
+        )
+        .keeping(fable("high"), move |used| keeper.lock().unwrap().push(used));
+        // Refused, unanswered and asked again, nothing has begun.
+        provisional.progress = Progress::Refused("no".to_owned());
+        provisional.ask_again();
+        provisional.progress = Progress::MayHaveBegun;
+        provisional.replace("Tidy the lint".to_owned());
+        assert_eq!(*kept.lock().unwrap(), []);
+
+        let held = shaman_client::testing::session_snapshot(SessionId::new(), 1);
+        provisional.made(held.clone());
+        assert_eq!(*kept.lock().unwrap(), [fable("high")]);
+        assert!(provisional.created.is_some());
+        // Seen held again, as by the listing after its answer, it is kept
+        // once.
+        provisional.made(held);
+        assert_eq!(kept.lock().unwrap().len(), 1);
     }
 
     #[test]

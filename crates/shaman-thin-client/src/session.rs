@@ -1207,7 +1207,7 @@ impl Acting {
                     } else {
                         begun = provisional.sent;
                     }
-                    provisional.created = Some(Box::new(created));
+                    provisional.made(created);
                 }
                 Err(standing) if closed => {
                     provisional.progress = standing;
@@ -1839,7 +1839,7 @@ impl Reader {
         if let Some(local) = self.local.upgrade() {
             local.send_modify(|local| {
                 if let Some(provisional) = local.provisional.as_mut() {
-                    provisional.created = Some(Box::new(held));
+                    provisional.made(held);
                 }
             });
         }

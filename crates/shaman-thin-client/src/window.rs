@@ -124,7 +124,7 @@ impl ThinClientWindow {
     fn set_option(&self, option: &str, value: OptionSet<'_>) -> Result<(), ActError> {
         let among = self.models()?;
         let chosen = among.offer.setting(among.chosen.as_ref(), option, value)?;
-        self.choose(&among, Some(chosen));
+        self.choose(&among, chosen);
         Ok(())
     }
 }
@@ -334,7 +334,7 @@ impl ThinClientWindow {
     pub fn choose_model(&self, model: String) -> Result<(), ActError> {
         let among = self.models()?;
         let chosen = among.offer.choosing_model(&model, among.chosen.as_ref())?;
-        self.choose(&among, Some(chosen));
+        self.choose(&among, chosen);
         Ok(())
     }
 
@@ -497,19 +497,37 @@ impl ThinClientWindow {
         // Remote still offers what was chosen; left to its Server otherwise.
         let provisional = match inner.choosing(&self.window) {
             Some(among) => {
-                // Begun with, the combination is kept among the Remote's
-                // latest, which its tiles stand from then on.
+                // Once its Server holds it, the combination it runs on is
+                // kept among the Remote's latest, which its tiles stand from
+                // then on: a beginning refused, or never answered, keeps
+                // nothing.
                 let used = among.offer.standing(among.chosen.as_ref()).clone();
-                let (keeping, remote) = (inner.clone(), among.remote.clone());
-                self.device.runtime().spawn(async move {
-                    if let Err(error) = keeping
-                        .change_record(move |record| record.began_with(&remote, used))
-                        .await
-                    {
-                        tracing::warn!("the agent a session began with was not kept: {error}");
-                    }
-                });
-                provisional.on(among.offer.named(among.chosen.as_ref()).cloned())
+                let (keeping, remote, offer) = (
+                    Arc::downgrade(inner),
+                    among.remote.clone(),
+                    among.offer.clone(),
+                );
+                let runtime = self.device.runtime().handle().clone();
+                provisional
+                    .on(among.offer.named(among.chosen.as_ref()).cloned())
+                    .keeping(used, move |used| {
+                        let Some(keeping) = keeping.upgrade() else {
+                            return;
+                        };
+                        let (remote, offer) = (remote.clone(), offer.clone());
+                        runtime.spawn(async move {
+                            if let Err(error) = keeping
+                                .change_record(move |record| {
+                                    record.began_with(&remote, used, &offer);
+                                })
+                                .await
+                            {
+                                tracing::warn!(
+                                    "the agent a session began with was not kept: {error}"
+                                );
+                            }
+                        });
+                    })
             }
             None => provisional,
         };

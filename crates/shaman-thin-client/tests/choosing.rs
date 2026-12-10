@@ -622,7 +622,7 @@ async fn a_session_begun_runs_on_the_agent_chosen_which_is_kept_among_the_tiles_
         sheet.providers[0]
             .models
             .iter()
-            .map(|row| (row.name.as_str(), row.about.as_deref(), row.chosen))
+            .map(|row| (row.name.as_str(), row.line.as_deref(), row.chosen))
             .collect::<Vec<_>>(),
         [
             ("Scripted", None, true),
@@ -718,6 +718,128 @@ async fn a_session_begun_runs_on_the_agent_chosen_which_is_kept_among_the_tiles_
     }
 
     desk.shutdown().await;
+    phone.shutdown();
+}
+
+/// A phone paired with `desk`, which offers its Models, standing in its
+/// Workspace [`WORKING`], a Repository, and its directory.
+async fn choosing_on(desk: &ServingServer) -> (Phone, tempfile::TempDir, PathBuf) {
+    let phone = Phone::new();
+    pair(&phone, desk, "desk").await;
+    let (holder, root) = roots();
+    let working = repository(&root, WORKING, "main");
+    desk.set_workspace_roots(&[&root]).await;
+    choose(&phone, None, WORKING).await;
+    (phone, holder, working)
+}
+
+/// Chooses the Model named `name` in the sheet of the Landing's selector.
+async fn choose_model(phone: &Phone, name: &str) {
+    let landing = phone
+        .landing_until(|landing| landing.models.is_some())
+        .await;
+    let row = landing
+        .models
+        .expect("a selector")
+        .sheet
+        .providers
+        .into_iter()
+        .flat_map(|section| section.models)
+        .find(|row| row.name == name)
+        .expect("listed");
+    phone.window.choose_model(row.id).expect("chosen");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn an_agent_is_kept_among_the_tiles_only_once_a_session_is_begun_with_it() {
+    let desk = ServingServer::start_offering_a_model("thin-choose-refused").await;
+    let (phone, _holder, working) = choosing_on(&desk).await;
+    choose_model(&phone, "Thorough").await;
+    phone
+        .landing_until(|landing| tiles(landing).len() == 2)
+        .await;
+
+    // Its Workspace's directory gone, the beginning is refused: nothing
+    // began, so what it was to run on is not kept, and the Landing stands
+    // on the Server's own alone.
+    std::fs::remove_dir_all(&working).expect("take the Workspace's directory away");
+    let reading = phone.begin("Tidy the build");
+    reading
+        .conversation_until(|items| refused(items).is_some())
+        .await;
+    phone.acts_until(false).await;
+    let landing = phone
+        .landing_until(|landing| landing.models.is_some())
+        .await;
+    assert_eq!(
+        tiles(&landing),
+        [("Scripted".to_owned(), "none · default".to_owned(), true)],
+        "a refused beginning keeps nothing"
+    );
+
+    // Tried again where it can begin, it begins, and is kept from then on.
+    std::fs::create_dir_all(&working).expect("make the Workspace again");
+    reading.session.try_again().await.expect("asked again");
+    reading
+        .frame_until(|frame| frame.bar.as_ref().is_some_and(|bar| bar.since.is_some()))
+        .await;
+    let landing = phone
+        .landing_until(|landing| tiles(landing).iter().any(|tile| tile.0 == "Thorough"))
+        .await;
+    assert!(
+        tiles(&landing)
+            .iter()
+            .any(|tile| tile.0 == "Thorough" && tile.1.starts_with("none · low")),
+        "{:?}",
+        tiles(&landing)
+    );
+
+    desk.shutdown().await;
+    phone.shutdown();
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn turning_to_another_remote_and_back_starts_on_the_servers_own_again() {
+    let desk = ServingServer::start_offering_a_model("thin-choose-turn-desk").await;
+    let lab = ServingServer::start_offering_a_model("thin-choose-turn-lab").await;
+    let phone = Phone::new();
+    pair(&phone, &desk, "desk").await;
+    pair(&phone, &lab, "lab").await;
+    let (_desk_holder, desk_root) = roots();
+    let (_lab_holder, lab_root) = roots();
+    repository(&desk_root, "shaman", "main");
+    repository(&lab_root, "assistant", "main");
+    desk.set_workspace_roots(&[&desk_root]).await;
+    lab.set_workspace_roots(&[&lab_root]).await;
+
+    choose(&phone, Some("desk"), "shaman").await;
+    choose_model(&phone, "Thorough").await;
+    let landing = phone
+        .landing_until(|landing| tiles(landing).len() == 2)
+        .await;
+    assert!(tiles(&landing)[1].2, "chosen on the desk");
+    // The same screen followed again keeps what it chose.
+    let landing = phone
+        .landing_until(|landing| landing.models.is_some())
+        .await;
+    assert!(tiles(&landing)[1].2, "{:?}", tiles(&landing));
+
+    // Turned to the lab, nothing is chosen there; and turned back, what was
+    // chosen on the desk is chosen no more.
+    choose(&phone, Some("lab"), "assistant").await;
+    let landing = phone
+        .landing_until(|landing| landing.models.is_some())
+        .await;
+    let own = [("Scripted".to_owned(), "none · default".to_owned(), true)];
+    assert_eq!(tiles(&landing), own);
+    choose(&phone, Some("desk"), "shaman").await;
+    let landing = phone
+        .landing_until(|landing| landing.models.is_some())
+        .await;
+    assert_eq!(tiles(&landing), own);
+
+    desk.shutdown().await;
+    lab.shutdown().await;
     phone.shutdown();
 }
 

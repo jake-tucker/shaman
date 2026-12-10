@@ -147,9 +147,15 @@ impl DeviceRecord {
     }
 
     /// Keeps `agent`, which a Session was just begun with on the Remote
-    /// `remote`, first among the ones begun with there.
-    pub fn began_with(&mut self, remote: &str, agent: AgentSelection) {
-        crate::models::used(self.agents.entry(remote.to_owned()).or_default(), agent);
+    /// `remote`, first among the ones begun with there, as `offer`, what
+    /// that Remote offers, tells one combination from another.
+    pub fn began_with(
+        &mut self,
+        remote: &str,
+        agent: AgentSelection,
+        offer: &crate::models::Offer,
+    ) {
+        offer.used(self.agents.entry(remote.to_owned()).or_default(), agent);
     }
 }
 
@@ -278,10 +284,11 @@ mod tests {
     #[test]
     fn the_agents_sessions_were_begun_with_are_kept_for_each_remote_the_latest_first() {
         let mut record = DeviceRecord::default();
-        record.began_with("desk", agent("fable"));
-        record.began_with("lab", agent("haiku"));
-        record.began_with("desk", agent("opus"));
-        record.began_with("desk", agent("fable"));
+        let offer = crate::models::Offer::naming(agent("sonnet"));
+        record.began_with("desk", agent("fable"), &offer);
+        record.began_with("lab", agent("haiku"), &offer);
+        record.began_with("desk", agent("opus"), &offer);
+        record.began_with("desk", agent("fable"), &offer);
         assert_eq!(record.agents["desk"], [agent("fable"), agent("opus")]);
 
         // Kept in the file, and read from one written before any was.

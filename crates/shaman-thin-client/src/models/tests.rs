@@ -242,7 +242,10 @@ fn a_tile_chooses_its_model_and_its_options_together_and_the_servers_own_names_n
 fn a_model_chosen_in_the_sheet_stands_second_among_the_tiles_at_once_with_its_own_options() {
     let offer = offer();
     let recents = [haiku(), codex("high")];
-    let chosen = offer.choosing_model("codex/gpt", None).expect("chosen");
+    let chosen = offer
+        .choosing_model("codex/gpt", None)
+        .expect("chosen")
+        .expect("another than the Server's own");
     assert_eq!(chosen, codex("medium"), "each option at its own value");
     let selector = offer.selector(choosing(Some(&chosen), &recents));
     assert_eq!(
@@ -257,17 +260,19 @@ fn a_model_chosen_in_the_sheet_stands_second_among_the_tiles_at_once_with_its_ow
     // Chosen again, a Model keeps what its options were set to.
     let set = offer
         .setting(Some(&chosen), "effort", OptionSet::Choice("high"))
-        .expect("set");
+        .expect("set")
+        .expect("another than the Server's own");
     assert_eq!(
         offer.choosing_model("codex/gpt", Some(&set)).expect("kept"),
-        codex("high")
+        Some(codex("high"))
     );
-    // An option of a kind this build does not know is left to the Server.
+    // The Server's own Model, chosen in the sheet, is the Server's own
+    // combination again: nothing is chosen, as by its tile.
     assert_eq!(
         offer
             .choosing_model("claude/fable", Some(&chosen))
             .expect("chosen"),
-        fable("high", false)
+        None
     );
 }
 
@@ -319,10 +324,10 @@ fn the_sheet_lists_every_providers_models_with_what_the_catalog_says_of_each() {
         ModelRow {
             id: "claude/fable".to_owned(),
             name: "Fable 5.2".to_owned(),
-            about: Some("Most capable, for long and hard work".to_owned()),
+            line: Some("Most capable, for long and hard work".to_owned()),
             facts: Some("$$$ · 1M".to_owned()),
             chosen: false,
-            unavailable: None,
+            available: true,
         }
     );
     assert_eq!(
@@ -330,19 +335,27 @@ fn the_sheet_lists_every_providers_models_with_what_the_catalog_says_of_each() {
         ModelRow {
             id: "claude/haiku".to_owned(),
             name: "Haiku 5.5".to_owned(),
-            about: None,
+            line: None,
             facts: Some("200K".to_owned()),
             chosen: true,
-            unavailable: None,
+            available: true,
         }
     );
     let codex = &sheet.providers[1].models;
     assert_eq!(codex[0].facts, None, "the catalog says neither");
-    assert_eq!(codex[1].unavailable.as_deref(), Some("Unavailable"));
     assert_eq!(
-        sheet.providers[2].models[0].unavailable.as_deref(),
-        Some("Copilot is not signed in")
+        (codex[1].line.as_deref(), codex[1].available),
+        (Some("Unavailable"), false),
+        "why it cannot be chosen, in the line's place"
     );
+    assert_eq!(
+        (
+            sheet.providers[2].models[0].line.as_deref(),
+            sheet.providers[2].models[0].available
+        ),
+        (Some("Copilot is not signed in"), false)
+    );
+    assert_eq!(sheet.title, "Model");
     assert_eq!(sheet.nothing, None);
     assert_eq!(sheet.search, "Models");
 }
@@ -420,11 +433,13 @@ fn an_option_set_changes_what_is_chosen_and_one_not_offered_is_refused() {
     let offer = offer();
     let fast = offer
         .setting(None, "fast", OptionSet::Toggle(true))
-        .expect("turned on");
+        .expect("turned on")
+        .expect("another than the Server's own");
     assert_eq!(fast, fable("high", true), "from the Server's own");
     let medium = offer
         .setting(Some(&fast), "effort", OptionSet::Choice("medium"))
-        .expect("chosen");
+        .expect("chosen")
+        .expect("another than the Server's own");
     assert_eq!(medium, fable("medium", true));
     assert_eq!(
         tiles(&offer.selector(choosing(Some(&medium), &[]))),
@@ -433,12 +448,14 @@ fn an_option_set_changes_what_is_chosen_and_one_not_offered_is_refused() {
             ("Fable 5.2", "Claude · Fast · medium", true),
         ]
     );
-    // Set back to the Server's own, it is the Server's own tile again.
+    // Set back to the Server's own, nothing is chosen, as by its tile: a
+    // Session begun then names no Agent.
     let back = offer
         .setting(Some(&fast), "fast", OptionSet::Toggle(false))
         .expect("turned off");
+    assert_eq!(back, None);
     assert_eq!(
-        tiles(&offer.selector(choosing(Some(&back), &[]))),
+        tiles(&offer.selector(choosing(back.as_ref(), &[]))),
         [("Fable 5.2", "Claude · high · default", true)]
     );
 
@@ -465,12 +482,73 @@ fn what_was_chosen_and_is_no_longer_offered_gives_way_to_the_servers_own() {
 
 #[test]
 fn a_combination_begun_with_stands_first_among_those_kept_once() {
+    let offer = offer();
     let mut kept = vec![haiku(), codex("high")];
-    used(&mut kept, codex("high"));
+    offer.used(&mut kept, codex("high"));
     assert_eq!(kept, [codex("high"), haiku()]);
     for effort in 0..12 {
-        used(&mut kept, codex(&effort.to_string()));
+        offer.used(&mut kept, codex(&effort.to_string()));
     }
     assert_eq!(kept.len(), 8, "no more are kept than could ever stand");
     assert_eq!(kept[0], codex("11"));
+}
+
+/// Fable 5.2 at high, as a Server spells it that also names the option of a
+/// kind this build does not know.
+fn fable_with_one_not_known() -> AgentSelection {
+    selection(
+        "claude",
+        "fable",
+        json!([
+            {"id": "fast", "value": {"type": "toggle", "enabled": false}},
+            {"id": "effort", "value": {"type": "select", "choice": "high"}},
+            {"id": "later", "value": {"type": "dial", "turns": 3}}
+        ]),
+    )
+}
+
+#[test]
+fn an_option_set_takes_where_the_servers_own_names_one_of_a_kind_not_known() {
+    let offer = Offer::of(
+        Some(&NewSessionAgent::Agent(fable_with_one_not_known())),
+        &Providers::of(catalog()),
+    )
+    .expect("an Agent to choose");
+    let fast = offer
+        .setting(None, "fast", OptionSet::Toggle(true))
+        .expect("turned on")
+        .expect("another than the Server's own");
+    assert_eq!(
+        offer.named(Some(&fast)),
+        Some(&fable("high", true)),
+        "it stands, the option not known left to the Server"
+    );
+    assert_eq!(
+        tiles(&offer.selector(choosing(Some(&fast), &[]))),
+        [
+            ("Fable 5.2", "Claude · high · default", false),
+            ("Fable 5.2", "Claude · Fast · high", true),
+        ]
+    );
+}
+
+#[test]
+fn a_combination_spelled_another_way_is_kept_once() {
+    let offer = offer();
+    let mut kept = vec![haiku()];
+    // Fast left out is Fast at its own value, off.
+    let short = selection(
+        "claude",
+        "fable",
+        json!([{"id": "effort", "value": {"type": "select", "choice": "medium"}}]),
+    );
+    offer.used(&mut kept, fable("medium", false));
+    offer.used(&mut kept, short.clone());
+    assert_eq!(kept, [short, haiku()]);
+    offer.used(&mut kept, fable_with_one_not_known());
+    assert_eq!(
+        kept[0],
+        fable("high", false),
+        "kept without the option of a kind not known"
+    );
 }
