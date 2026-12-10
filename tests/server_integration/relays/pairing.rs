@@ -551,10 +551,10 @@ async fn redeeming_through_a_relay_under_another_account_is_refused_saying_what_
         error_reason(&refused),
         Some(UnreachableReason::RelayDifferentAccounts {
             relay: relay.address(),
-            account: shaman::protocol::RelayAccount {
+            account: Box::new(shaman::protocol::RelayAccount {
                 provider: "scripted".to_owned(),
                 username: "someone-else".to_owned(),
-            },
+            }),
         }),
         "why is said typed, as Accounts that differ rather than a login needed: logging in \
          again where this Server already stands is no way past it"
@@ -749,7 +749,7 @@ async fn a_remote_whose_server_logs_in_under_another_account_reads_unreachable_s
     let paired = PairedThrough::start("relay-pairing-accounts-differ").await;
     let differ = Some(UnreachableReason::RelayDifferentAccounts {
         relay: paired.relay.address(),
-        account: scripted("octocat"),
+        account: Box::new(scripted("octocat")),
     });
 
     paired
@@ -853,7 +853,7 @@ async fn accounts_differing_at_one_relay_are_said_over_a_cap_reached_at_another_
 
     let differ = Some(UnreachableReason::RelayDifferentAccounts {
         relay: switched.address(),
-        account: scripted("octocat"),
+        account: Box::new(scripted("octocat")),
     });
     assert_eq!(
         unreachable_for(&laptop, &differ).await.status,

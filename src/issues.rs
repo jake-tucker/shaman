@@ -24,10 +24,11 @@ use crate::{
     protocol::{
         CommentOnIssueRequest, CreateIssueRequest, ForgeErrorKind, IssueCandidates, IssueComment,
         IssueCommentAudience, IssueCommentPage, IssueDetail, IssueErrorKind, IssueFilter,
-        IssueLinkRequest, IssueListError, IssueListRequest, IssueListing, IssueReactionRequest,
-        IssueReactions, IssueRef, IssueScopeEntry, IssueScopeRef, IssueScopes, IssueStatus,
-        IssueTemplates, IssueTrackerKind, IssueUrlPattern, IssueViewerPermissions,
-        ResolvedIssueUrl, SetIssueStateRequest, UpdateIssueRequest, WorkspaceId,
+        IssueLinkRequest, IssueLinkSource, IssueListError, IssueListRequest, IssueListing,
+        IssueReactionRequest, IssueReactions, IssueRef, IssueScopeEntry, IssueScopeRef,
+        IssueScopes, IssueStatus, IssueTemplates, IssueTrackerKind, IssueUrlPattern,
+        IssueViewerPermissions, ResolvedIssueUrl, SessionIssueLink, SessionTimestamp,
+        SetIssueStateRequest, UpdateIssueRequest, WorkspaceId,
     },
 };
 
@@ -42,6 +43,9 @@ pub const MAX_PAGE_SIZE: u32 = 100;
 /// How long the Issue Scopes the Workspaces derive are kept before they are
 /// derived again.
 const SCOPES_TTL: Duration = Duration::from_secs(30);
+/// How many sets of Workspaces' scopes are kept: those standing now, and the
+/// last few before a Workspace came or went.
+const SCOPE_SETS_KEPT: usize = 4;
 
 /// Why an Issue Tracker could not do what was asked of it: its kind, and a
 /// sentence a person can read, which names no token.
@@ -103,7 +107,7 @@ impl From<ForgeError> for IssueError {
 
 /// One Workspace's Repository, as Issue Scopes are derived from it: where
 /// its Git metadata — its `config` among it — lies.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub struct WorkspaceRepository {
     pub workspace_id: WorkspaceId,
     pub metadata_directory: PathBuf,
@@ -145,7 +149,7 @@ pub trait IssueTrackerService: Send + Sync {
 
     /// The issue `url` names, and its display key, where it names one on a
     /// host this tracker reaches.
-    fn resolve_url(&self, url: &str) -> Option<(IssueRef, String)>;
+    async fn resolve_url(&self, url: &str) -> Option<(IssueRef, String)>;
 
     /// The Issue Scopes each of `repositories` derives, primary first.
     async fn scopes(
@@ -238,7 +242,9 @@ pub struct IssueTrackers {
 struct Inner {
     trackers: Vec<Arc<dyn IssueTrackerService>>,
     repositories: Box<Repositories>,
-    scopes: ReadCache<(), Vec<IssueScopeEntry>>,
+    /// By the Repositories they were derived from, so a Workspace added is
+    /// never judged by what was derived without it.
+    scopes: ReadCache<Vec<WorkspaceRepository>, Vec<IssueScopeEntry>>,
 }
 
 impl fmt::Debug for IssueTrackers {
@@ -261,7 +267,7 @@ impl IssueTrackers {
             inner: Arc::new(Inner {
                 trackers,
                 repositories: Box::new(repositories),
-                scopes: ReadCache::new(clock, 1, SCOPES_TTL),
+                scopes: ReadCache::new(clock, SCOPE_SETS_KEPT, SCOPES_TTL),
             }),
         }
     }
@@ -289,13 +295,14 @@ impl IssueTrackers {
     /// short while.
     async fn derived_scopes(&self, priority: Priority) -> Vec<IssueScopeEntry> {
         let tracker = self.clone();
+        let mut repositories = (self.inner.repositories)();
+        repositories.sort_by(|left, right| left.workspace_id.cmp(&right.workspace_id));
         self.inner
             .scopes
             .get(
-                (),
+                repositories.clone(),
                 |_| SCOPES_TTL,
                 move || async move {
-                    let repositories = (tracker.inner.repositories)();
                     let mut scopes = Vec::new();
                     for service in &tracker.inner.trackers {
                         scopes.extend(service.scopes(&repositories, priority).await);
@@ -306,12 +313,6 @@ impl IssueTrackers {
             .await
             .map(Cached::into_value)
             .unwrap_or_default()
-    }
-
-    /// Forgets the scopes derived, so the next asker derives them afresh: a
-    /// Workspace was added, or its remotes changed.
-    pub fn invalidate_scopes(&self) {
-        self.inner.scopes.invalidate_all();
     }
 
     /// What `GET /v1/issues/scopes` answers.
@@ -428,17 +429,19 @@ impl IssueTrackers {
 
     /// What `POST /v1/issues/resolve-url` answers.
     pub async fn resolve_url(&self, url: &str) -> Result<ResolvedIssueUrl, IssueError> {
-        let (issue, display_key) = self
-            .inner
-            .trackers
-            .iter()
-            .find_map(|tracker| tracker.resolve_url(url))
-            .ok_or_else(|| {
-                IssueError::new(
-                    IssueErrorKind::InvalidInput,
-                    "that URL names no issue on any tracker this server reaches",
-                )
-            })?;
+        let mut resolved = None;
+        for tracker in &self.inner.trackers {
+            resolved = tracker.resolve_url(url).await;
+            if resolved.is_some() {
+                break;
+            }
+        }
+        let (issue, display_key) = resolved.ok_or_else(|| {
+            IssueError::new(
+                IssueErrorKind::InvalidInput,
+                "that URL names no issue on any tracker this server reaches",
+            )
+        })?;
         let workspace_ids = self.owners(&issue.scope_ref(), Priority::Interactive).await;
         Ok(ResolvedIssueUrl {
             writable: !workspace_ids.is_empty(),
@@ -641,42 +644,25 @@ impl IssueTrackers {
             .await
     }
 
-    /// What a Session links of `request`: its display key, title and URL
-    /// as asked, and whatever was left out read from the tracker, or made
-    /// from the issue's own coordinates where the tracker does not answer.
-    pub async fn link_snapshot(
+    /// The link `request` asks for, as a Session holds it: what its asker
+    /// said of the issue, and whatever they left out read from its tracker,
+    /// which must answer for it, so no link stands to an issue nobody read.
+    pub async fn read_link(
         &self,
         request: &IssueLinkRequest,
+        source: IssueLinkSource,
+        linked_at: SessionTimestamp,
         priority: Priority,
-    ) -> (String, String, String) {
-        let issue = request.issue.normalized();
-        let complete =
+    ) -> Result<SessionIssueLink, IssueError> {
+        check_named(&request.issue)?;
+        let said =
             request.display_key.is_some() && request.title.is_some() && request.url.is_some();
-        let detail = if complete {
+        let detail = if said {
             None
         } else {
-            self.detail(&issue, false, priority).await.ok()
+            Some(self.detail(&request.issue, false, priority).await?)
         };
-        let display_key = request
-            .display_key
-            .clone()
-            .or_else(|| {
-                detail
-                    .as_ref()
-                    .map(|detail| detail.summary.display_key.clone())
-            })
-            .unwrap_or_else(|| default_display_key(&issue));
-        let title = request
-            .title
-            .clone()
-            .or_else(|| detail.as_ref().map(|detail| detail.summary.title.clone()))
-            .unwrap_or_default();
-        let url = request
-            .url
-            .clone()
-            .or_else(|| detail.as_ref().map(|detail| detail.summary.url.clone()))
-            .unwrap_or_default();
-        (display_key, title, url)
+        Ok(issue_link(request, detail.as_ref(), source, linked_at))
     }
 
     /// The list error for `scopes` of `tracker` on `host` failing as `error`.
@@ -704,9 +690,77 @@ fn same_scope(left: &IssueScopeRef, right: &IssueScopeRef) -> bool {
         && left.scope == right.scope
 }
 
+/// Refuses a reference naming no issue: one on a tracker this Server does
+/// not know, which a newer side sent, or with a part missing.
+pub(crate) fn check_named(issue: &IssueRef) -> Result<(), IssueError> {
+    if issue.tracker == IssueTrackerKind::Unknown {
+        return Err(IssueError::new(
+            IssueErrorKind::NotConfigured,
+            "this server knows no such issue tracker",
+        ));
+    }
+    let issue = issue.normalized();
+    if issue.host.is_empty() || issue.scope.is_empty() || issue.key.is_empty() {
+        return Err(IssueError::new(
+            IssueErrorKind::InvalidInput,
+            "an issue is named by its host, its scope and its key",
+        ));
+    }
+    Ok(())
+}
+
+/// The link `request` asks for, as a Session holds it: what its asker said of
+/// the issue, then what `detail` says where it was read, then what its own
+/// coordinates tell.
+pub(crate) fn issue_link(
+    request: &IssueLinkRequest,
+    detail: Option<&IssueDetail>,
+    source: IssueLinkSource,
+    linked_at: SessionTimestamp,
+) -> SessionIssueLink {
+    let issue = request.issue.normalized();
+    let summary = detail.map(|detail| &detail.summary);
+    let said = |said: &Option<String>, read: Option<&String>| {
+        said.as_ref()
+            .or(read)
+            .filter(|text| !text.trim().is_empty())
+            .cloned()
+    };
+    SessionIssueLink {
+        display_key: said(
+            &request.display_key,
+            summary.map(|summary| &summary.display_key),
+        )
+        .unwrap_or_else(|| default_display_key(&issue)),
+        title: said(&request.title, summary.map(|summary| &summary.title)).unwrap_or_default(),
+        // A link is opened by whoever reads it, so it leads to a web page or
+        // where the issue's own coordinates say.
+        url: said(&request.url, summary.map(|summary| &summary.url))
+            .filter(|url| url.starts_with("https://") || url.starts_with("http://"))
+            .unwrap_or_else(|| default_url(&issue)),
+        issue,
+        source,
+        linked_at,
+    }
+}
+
+/// Where an issue is read on the web, as its coordinates alone say; empty
+/// where they do not.
+fn default_url(issue: &IssueRef) -> String {
+    match issue.tracker {
+        IssueTrackerKind::GitHub => {
+            format!(
+                "https://{}/{}/issues/{}",
+                issue.host, issue.scope, issue.key
+            )
+        }
+        IssueTrackerKind::Unknown => String::new(),
+    }
+}
+
 /// How an issue's key is shown where nothing better is known: `#123` for a
 /// GitHub issue, the key itself elsewhere.
-pub fn default_display_key(issue: &IssueRef) -> String {
+fn default_display_key(issue: &IssueRef) -> String {
     match issue.tracker {
         IssueTrackerKind::GitHub => format!("#{}", issue.key),
         IssueTrackerKind::Unknown => issue.key.clone(),

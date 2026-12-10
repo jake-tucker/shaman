@@ -550,7 +550,8 @@ impl FakeGithub {
         self
     }
 
-    /// Refuses any query naming `planningStatuses`, whatever else would
+    /// Refuses any query naming planning statuses — `planningStatuses`, or
+    /// the `PlanningStatus` type of an issue's own — whatever else would
     /// answer it, as a host without them does, with
     /// [`FakeResponse::graphql_field_not_found`], until
     /// [`Self::accept_planning_statuses`].
@@ -740,7 +741,9 @@ async fn answer(State(shared): State<Arc<Shared>>, request: Request) -> Response
 
 /// How the fake answers a GraphQL request.
 fn answer_graphql(programmed: &mut Programmed, request: &GraphqlRequest) -> FakeResponse {
-    if programmed.reject_planning_statuses && request.query.contains("planningStatuses") {
+    if programmed.reject_planning_statuses
+        && (request.query.contains("planningStatuses") || request.query.contains("PlanningStatus"))
+    {
         return FakeResponse::graphql_field_not_found("Issue", "planningStatuses");
     }
     if let Some(response) = programmed.answers.iter().find_map(|answer| answer(request)) {

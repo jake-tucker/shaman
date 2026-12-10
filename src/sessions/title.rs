@@ -1422,6 +1422,34 @@ mod tests {
     }
 
     #[test]
+    fn a_session_begun_from_an_issue_has_its_title_and_worktree_named_with_it_in_view() {
+        let link = |key: &str, title: &str| crate::protocol::IssueLinkRequest {
+            issue: crate::protocol::IssueRef {
+                tracker: crate::protocol::IssueTrackerKind::GitHub,
+                host: "github.com".to_owned(),
+                site: String::new(),
+                scope: "acme/widgets".to_owned(),
+                key: key.to_owned(),
+                connection_id: None,
+            },
+            display_key: Some(format!("#{key}")),
+            title: Some(title.to_owned()),
+            url: None,
+        };
+        let worktree = beginning_worktree_prompt(&PreparationPrompt {
+            text: "Fix it".to_owned(),
+            linked_issues: vec![link("12", "Widgets wobble"), link("13", "Gears grind")],
+            ..Default::default()
+        });
+        assert!(worktree.contains("- #12: Widgets wobble\n- #13: Gears grind"));
+        let (key, title) = ("#12".to_owned(), "Widgets wobble".to_owned());
+        let titled = errand_prompt("Fix it", &[], &[], &issue_lines([(&key, &title)]));
+        assert!(titled.contains("Fix it"), "{titled}");
+        assert!(titled.ends_with("- #12: Widgets wobble"), "{titled}");
+        assert_eq!(issue_lines([]), "");
+    }
+
+    #[test]
     fn a_title_errand_asks_for_no_branch() {
         let schema = reply_schema();
         assert!(schema["properties"].get("branch").is_none());

@@ -700,8 +700,9 @@ pub struct IssueTrackerStanding {
     pub capabilities: IssueCapabilities,
 }
 
-/// Part of a listing that could not be read, and why: the rest of the
-/// listing stands without it.
+/// Part of a listing that could not be read now, and why: the rest of the
+/// listing stands beside it, and so does what was last read of the part
+/// itself, where that was lately enough to show.
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
 #[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 pub struct IssueListError {

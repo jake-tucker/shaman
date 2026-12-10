@@ -6,9 +6,9 @@ use time::{OffsetDateTime, format_description::well_known::Rfc3339};
 use crate::{
     forge::ForgeHost,
     protocol::{
-        IssueComment, IssueLabel, IssueReactionGroup, IssueReactionKind, IssueRef, IssueState,
-        IssueStateCategory, IssueStateOption, IssueSummary, IssueTrackerKind, IssueUser,
-        SessionTimestamp,
+        IssueComment, IssueDetail, IssueLabel, IssueReactionGroup, IssueReactionKind, IssueRef,
+        IssueState, IssueStateCategory, IssueStateOption, IssueSummary, IssueTrackerKind,
+        IssueUser, IssueViewerPermissions, SessionTimestamp,
     },
 };
 
@@ -153,10 +153,12 @@ pub(super) fn summary(node: &Value, host: &ForgeHost) -> Option<IssueSummary> {
         },
         display_key: format!("#{number}"),
         title: text(&node["title"]),
-        state: state(
-            node["state"].as_str().unwrap_or("OPEN"),
-            node["stateReason"].as_str(),
-        ),
+        state: super::planning::status_state(&node["status"]).unwrap_or_else(|| {
+            state(
+                node["state"].as_str().unwrap_or("OPEN"),
+                node["stateReason"].as_str(),
+            )
+        }),
         url: text(&node["url"]),
         author: user(&node["author"]),
         labels: nodes(&node["labels"]).iter().filter_map(label).collect(),
@@ -233,6 +235,61 @@ pub(super) fn comment(node: &Value) -> Option<IssueComment> {
         internal: false,
         reactions: reaction_groups(&node["reactionGroups"]),
     })
+}
+
+/// An issue as REST answers one it wrote: what its reader is shown where it
+/// cannot be read again at once. What REST does not say — its comments, its
+/// timeline, what names it, what this viewer may do beyond what they just
+/// did — is left out rather than guessed.
+pub(super) fn rest_detail(value: &Value, issue: IssueRef) -> IssueDetail {
+    let people = |field: &str| {
+        value[field]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter_map(user)
+            .collect()
+    };
+    let state = state(
+        value["state"].as_str().unwrap_or("open"),
+        value["state_reason"].as_str(),
+    );
+    IssueDetail {
+        states: standard_states(&state),
+        summary: IssueSummary {
+            display_key: format!("#{}", issue.key),
+            issue,
+            title: text(&value["title"]),
+            state,
+            url: text(&value["html_url"]),
+            author: user(&value["user"]),
+            labels: value["labels"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .filter_map(label)
+                .collect(),
+            assignees: people("assignees"),
+            comment_count: value["comments"].as_u64().unwrap_or_default(),
+            created_at: timestamp(&value["created_at"]),
+            updated_at: timestamp(&value["updated_at"]),
+            writable: false,
+        },
+        body: text(&value["body"]),
+        capabilities: super::capabilities(),
+        viewer_permissions: IssueViewerPermissions {
+            can_edit: true,
+            can_comment: true,
+            can_react: true,
+            ..IssueViewerPermissions::default()
+        },
+        comment_audiences: Vec::new(),
+        linked_pull_requests: Vec::new(),
+        reactions: Vec::new(),
+        comments: Vec::new(),
+        comments_cursor: None,
+        timeline: Vec::new(),
+    }
 }
 
 /// A comment, as REST answers one it made: named by its GraphQL node id, as

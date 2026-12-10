@@ -3,16 +3,25 @@
 //! cursor of its own and failing alone; and typed words never read as
 //! GitHub's search syntax.
 
-use std::collections::BTreeMap;
+use std::{
+    collections::BTreeMap,
+    sync::{
+        Arc,
+        atomic::{AtomicBool, Ordering},
+    },
+};
 
+use reqwest::Method;
 use serde_json::{Value, json};
 use shaman::{
     forge::Priority,
     issues::{IssueTrackerService, ListGrouping, ListQuery},
-    protocol::{IssueErrorKind, IssueFilter, IssueListRequest, IssueScopeRef},
+    protocol::{
+        CommentOnIssueRequest, IssueErrorKind, IssueFilter, IssueListRequest, IssueScopeRef,
+    },
 };
 
-use super::fixture::{Fixture, is, issue_node, repository, scope};
+use super::fixture::{Fixture, is, issue, issue_node, planning_status, repository, scope};
 use crate::support::fake_github::{FakeResponse, GraphqlRequest};
 
 /// The repositories a search names, by its `repo:` qualifiers.
@@ -46,6 +55,7 @@ fn answer_searches(
         let first = repositories.first().cloned().unwrap_or_default();
         let next = more(request);
         Some(FakeResponse::graphql_data(json!({
+            "viewer": { "login": "octocat" },
             "search": {
                 "pageInfo": { "hasNextPage": next.is_some(), "endCursor": next },
                 "nodes": [
@@ -224,4 +234,91 @@ async fn two_workspaces_share_one_search_and_typed_words_stay_words() {
     assert!(!query.contains(" repo:other/x"), "{query}");
     assert!(query.starts_with("is:issue is:open "), "{query}");
     let _: &Value = &asked[0].variables["first"];
+}
+
+#[tokio::test]
+async fn a_listing_github_will_not_read_again_stands_as_last_read_and_says_why() {
+    let fixture = Fixture::new().await;
+    answer_searches(&fixture, |_| None);
+    let silent = Arc::new(AtomicBool::new(false));
+    let asked = Arc::clone(&silent);
+    fixture.fake.on_graphql_request(move |request| {
+        (asked.load(Ordering::SeqCst) && is(request, "IssueSearch"))
+            .then(|| FakeResponse::status(502))
+    });
+    fixture.fake.on(
+        Method::POST,
+        "/repos/acme/widgets/issues/1/comments",
+        FakeResponse::status(201).with_json(json!({
+            "node_id": "IC_9", "body": "Hello", "created_at": "2026-01-01T00:00:00Z",
+        })),
+    );
+    let directory = tempfile::tempdir().unwrap();
+    let trackers = fixture.trackers(vec![repository(
+        directory.path(),
+        "w",
+        &[("origin", "https://github.com/acme/widgets")],
+    )]);
+    let request = IssueListRequest::default();
+    let first = trackers.list(&request, Priority::Interactive).await;
+    assert_eq!(first.entries.len(), 1);
+    assert_eq!(first.trackers[0].viewer_login.as_deref(), Some("octocat"));
+    assert!(first.errors.is_empty());
+
+    // A write makes what was listed stale, and GitHub then goes silent.
+    fixture
+        .issues
+        .comment(
+            &CommentOnIssueRequest {
+                issue: issue("acme/widgets", 1),
+                body: "Hello".into(),
+                audience: None,
+            },
+            Priority::Interactive,
+        )
+        .await
+        .unwrap();
+    silent.store(true, Ordering::SeqCst);
+    let stale = trackers.list(&request, Priority::Interactive).await;
+    assert_eq!(stale.entries, first.entries);
+    assert_eq!(stale.errors.len(), 1);
+    assert_eq!(stale.errors[0].kind, IssueErrorKind::UpstreamUnavailable);
+    assert_eq!(stale.errors[0].scopes, ["acme/widgets"]);
+}
+
+#[tokio::test]
+async fn planning_statuses_are_listed_where_offered_and_listed_without_where_refused() {
+    for refuses in [false, true] {
+        let fixture = Fixture::new().await;
+        if refuses {
+            fixture.fake.reject_planning_statuses();
+        }
+        fixture
+            .fake
+            .on_graphql_request(|request| {
+                is(request, "IssueSearch").then(|| {
+                    let mut node = issue_node("acme/widgets", 1, "OPEN", None);
+                    if request.query.contains("PlanningStatus") {
+                        node["status"] = planning_status("In progress", "started", "OPEN", None);
+                    }
+                    FakeResponse::graphql_data(json!({ "search": { "nodes": [node] } }))
+                })
+            })
+            .on_graphql_field("repository", |_, _| json!({ "hasIssuesEnabled": true }));
+        let directory = tempfile::tempdir().unwrap();
+        let trackers = fixture.trackers(vec![repository(
+            directory.path(),
+            "w",
+            &[("origin", "https://github.com/acme/widgets")],
+        )]);
+        let listing = trackers
+            .list(&IssueListRequest::default(), Priority::Interactive)
+            .await;
+        assert!(listing.errors.is_empty(), "{:?}", listing.errors);
+        assert_eq!(
+            listing.entries[0].state.name,
+            if refuses { "Open" } else { "In progress" }
+        );
+        assert_eq!(searches(&fixture).len(), if refuses { 2 } else { 1 });
+    }
 }

@@ -1378,10 +1378,10 @@ fn different_accounts(relay: &str, account: &relay_protocol::Account) -> std::io
         ),
         unreachable: Some(UnreachableReason::RelayDifferentAccounts {
             relay: relay.to_owned(),
-            account: RelayAccount {
+            account: Box::new(RelayAccount {
                 provider: provider.clone(),
                 username: username.clone(),
-            },
+            }),
         }),
     })
 }

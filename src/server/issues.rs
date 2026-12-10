@@ -68,7 +68,24 @@ const ASKED: Priority = Priority::Interactive;
 
 /// `error` as every Issue route answers it: its kind beside its words, and
 /// for a rate limit when to ask again.
-pub(super) fn issue_error_response(state: &AppState, error: &IssueError) -> Response {
+fn issue_error_response(state: &AppState, error: &IssueError) -> Response {
+    let mut response = issue_refusal_response(error);
+    if let IssueErrorKind::RateLimited {
+        retry_at: Some(retry_at),
+        ..
+    } = error.kind
+    {
+        let now = state.timings.clock.now();
+        let seconds = retry_at.0.saturating_sub(now.0).div_ceil(1000);
+        response
+            .headers_mut()
+            .insert(header::RETRY_AFTER, HeaderValue::from(seconds));
+    }
+    response
+}
+
+/// `error` as its kind beside its words.
+fn issue_refusal_response(error: &IssueError) -> Response {
     let status = match &error.kind {
         IssueErrorKind::NotConfigured | IssueErrorKind::HostDisabled => StatusCode::CONFLICT,
         IssueErrorKind::Forbidden | IssueErrorKind::ReadOnly => StatusCode::FORBIDDEN,
@@ -87,7 +104,7 @@ pub(super) fn issue_error_response(state: &AppState, error: &IssueError) -> Resp
         | IssueErrorKind::UpstreamUnavailable
         | IssueErrorKind::Unknown => StatusCode::BAD_GATEWAY,
     };
-    let mut response = error_response(
+    error_response(
         status,
         SessionError {
             issue: Some(Box::new(error.kind.clone())),
@@ -97,19 +114,7 @@ pub(super) fn issue_error_response(state: &AppState, error: &IssueError) -> Resp
             identity_problem: None,
             forge: None,
         },
-    );
-    if let IssueErrorKind::RateLimited {
-        retry_at: Some(retry_at),
-        ..
-    } = error.kind
-    {
-        let now = state.timings.clock.now();
-        let seconds = retry_at.0.saturating_sub(now.0).div_ceil(1000);
-        response
-            .headers_mut()
-            .insert(header::RETRY_AFTER, HeaderValue::from(seconds));
-    }
-    response
+    )
 }
 
 /// `answer` as JSON, or the refusal it is.
@@ -297,7 +302,7 @@ async fn issue_linked_sessions(State(state): State<AppState>, request: Request) 
 }
 
 /// A refusal to change a Session's Issue Links.
-fn link_error_response(error: &IssueLinkError) -> Response {
+pub(super) fn link_error_response(error: &IssueLinkError) -> Response {
     let (status, code) = match error {
         IssueLinkError::SessionNotFound => {
             (StatusCode::NOT_FOUND, SessionErrorCode::SessionNotFound)
@@ -305,7 +310,9 @@ fn link_error_response(error: &IssueLinkError) -> Response {
         IssueLinkError::Subagent | IssueLinkError::Sidekick => {
             (StatusCode::CONFLICT, SessionErrorCode::IssueLinkRefused)
         }
+        IssueLinkError::Issue(error) => return issue_refusal_response(error),
         IssueLinkError::Unrecorded(_) => {
+            tracing::warn!("{}", error.message());
             return StatusCode::INTERNAL_SERVER_ERROR.into_response();
         }
     };

@@ -622,7 +622,7 @@ impl RelayWays for Joining {
                     (
                         SessionErrorCode::RelayDifferentAccounts,
                         Some(UnreachableReason::RelayDifferentAccounts { account, .. }),
-                    ) => other_account(&client, &relay, Some(account)),
+                    ) => other_account(&client, &relay, Some(*account)),
                     _ => {}
                 },
                 None => {}
