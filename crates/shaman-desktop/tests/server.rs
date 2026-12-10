@@ -79,7 +79,6 @@ const EXIT_MESSAGE: &str = "this shaman exits before it serves";
 
 /// Set in a launched Server's environment on Unix, writes its NUL-delimited `KEY=VALUE` environment
 /// to that path before serving so tests can inspect what the launched Server inherited.
-#[cfg(unix)]
 const DUMP_ENV_VARIABLE: &str = "SHAMAN_DESKTOP_TEST_DUMP_ENV";
 
 const TESTS: &[(&str, fn())] = &[
@@ -248,14 +247,12 @@ fn run(arguments: &[String]) -> ExitCode {
 
 /// Serves the Channel the launcher names, as `shaman __server` does, until the Server is stopped.
 fn serve(arguments: &[String]) -> ExitCode {
-    #[cfg(unix)]
     if let Some(dump_path) = std::env::var_os(DUMP_ENV_VARIABLE) {
-        use std::os::unix::ffi::OsStrExt;
         let mut bytes = Vec::new();
         for (key, value) in std::env::vars_os() {
-            bytes.extend_from_slice(key.as_bytes());
+            bytes.extend_from_slice(key.as_encoded_bytes());
             bytes.push(b'=');
-            bytes.extend_from_slice(value.as_bytes());
+            bytes.extend_from_slice(value.as_encoded_bytes());
             bytes.push(0);
         }
         std::fs::write(dump_path, bytes).expect("write dumped server environment");
@@ -1279,7 +1276,6 @@ fn write_stand_in_shell(dir: &Path, name: &str, body: &str) -> PathBuf {
     path
 }
 
-#[cfg(unix)]
 fn read_dumped_env(path: &Path) -> std::collections::HashMap<String, String> {
     let bytes = std::fs::read(path).expect("dumped env file exists");
     let mut map = std::collections::HashMap::new();
@@ -1567,9 +1563,7 @@ fn restarting_the_server_replaces_it_so_an_attached_tui_follows_and_a_keeper_sta
     // Configure the desktop app's start (with a stand-in shell on Unix that checks Server #1 is
     // still registered and serving during the shell read, and injects a fresh env marker).
     let carried = std::env::current_exe().expect("this executable");
-    #[cfg(unix)]
     let scratch = tempfile::tempdir().unwrap();
-    #[cfg(unix)]
     let dump_file = scratch.path().join("dumped-restart-env");
     #[cfg(unix)]
     let served_during_read_marker = scratch.path().join("old-server-still-registered");
@@ -1613,6 +1607,7 @@ printf '%s' "$mark"
     let desktop_start_config = {
         let client_config = plain_config
             .clone()
+            .with_server_env(DUMP_ENV_VARIABLE, &dump_file)
             .with_server_env("SHAMAN_LAUNCHED_BY", "desktop");
         StartConfig::new(client_config, carried)
     };
@@ -1761,11 +1756,6 @@ printf '%s' "$mark"
             Some("restarted-fresh"),
             "Server #2 inherited the freshly read shell environment"
         );
-        assert_eq!(
-            env2.get("SHAMAN_LAUNCHED_BY").map(String::as_str),
-            Some("desktop"),
-            "Server #2 was launched by the desktop app, not by the Keeper"
-        );
     }
     #[cfg(not(unix))]
     {
@@ -1775,6 +1765,13 @@ printf '%s' "$mark"
         );
         assert!(desktop.shell_env_outcomes.is_empty());
     }
+    assert_eq!(
+        read_dumped_env(&dump_file)
+            .get("SHAMAN_LAUNCHED_BY")
+            .map(String::as_str),
+        Some("desktop"),
+        "Server #2 was launched by the desktop app, not by the Keeper"
+    );
 
     // Desktop stays in its open Session with its draft and raises NO "server restarted" notice.
     assert_eq!(desktop.model.open().reference(), Some(&reference));
