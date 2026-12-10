@@ -247,6 +247,11 @@ pub async fn walk_every_command(judge: impl Fn(&'static str, Vec<(Method, http::
         "upload_attachment" => commands.upload_attachment(vec![0_u8; 8]).await,
         "fetch_attachment" => commands.fetch_attachment(&attachment).await,
         "attachment_exists" => commands.attachment_exists(&attachment).await,
+        "forge_status" => commands.forge_status().await,
+        "forge_media" => commands.forge_media(&crate::protocol::ForgeMediaQuery {
+            url: "https://github.com/user-attachments/assets/a".to_owned(),
+            repo: None,
+        }).await,
         "update_agent_selection" => commands.update_agent_selection(
             session,
             UpdateAgentSelectionRequest {

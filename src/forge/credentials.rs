@@ -135,7 +135,7 @@ impl Credentials {
         if !self.recognised(host, settings) && !gh_accounts_known(host) {
             return Err(ForgeError::new(
                 ForgeErrorKind::NotConfigured,
-                format!("{host} is no Forge Host this server knows of"),
+                format!("{host} is no forge host this server knows of"),
             ));
         }
         match self.saved.get(host).await {

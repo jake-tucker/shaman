@@ -178,7 +178,7 @@ async fn put_host(
     request: Request,
 ) -> Response {
     let config =
-        match decode_session_command::<ForgeHostConfig>(&state, request, "Forge Host update").await
+        match decode_session_command::<ForgeHostConfig>(&state, request, "Forge host update").await
         {
             Ok(config) => config,
             Err(response) => return response,
