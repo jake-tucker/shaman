@@ -1771,6 +1771,28 @@ impl PromptOwner {
     }
 }
 
+/// The Issue Links a Session begun from `requested` issues holds from its
+/// first moment, each recorded as linked by its creation, an issue asked
+/// twice linked once.
+fn created_links(
+    requested: &[crate::protocol::IssueLinkRequest],
+    linked_at: crate::protocol::SessionTimestamp,
+) -> Vec<crate::protocol::SessionIssueLink> {
+    let mut links: Vec<crate::protocol::SessionIssueLink> = Vec::new();
+    for request in requested {
+        let link = crate::issues::issue_link(
+            request,
+            None,
+            crate::protocol::IssueLinkSource::Created,
+            linked_at,
+        );
+        if !links.iter().any(|held| held.issue.same_issue(&link.issue)) {
+            links.push(link);
+        }
+    }
+    links
+}
+
 #[cfg(test)]
 mod promotion_tests {
     use crate::{
@@ -2081,26 +2103,4 @@ mod promotion_tests {
         assert_eq!(stamp(&store), Some(first), "the first stamp stands");
         writer.shutdown().await.unwrap();
     }
-}
-
-/// The Issue Links a Session begun from `requested` issues holds from its
-/// first moment, each recorded as linked by its creation, an issue asked
-/// twice linked once.
-fn created_links(
-    requested: &[crate::protocol::IssueLinkRequest],
-    linked_at: crate::protocol::SessionTimestamp,
-) -> Vec<crate::protocol::SessionIssueLink> {
-    let mut links: Vec<crate::protocol::SessionIssueLink> = Vec::new();
-    for request in requested {
-        let link = crate::issues::issue_link(
-            request,
-            None,
-            crate::protocol::IssueLinkSource::Created,
-            linked_at,
-        );
-        if !links.iter().any(|held| held.issue.same_issue(&link.issue)) {
-            links.push(link);
-        }
-    }
-    links
 }

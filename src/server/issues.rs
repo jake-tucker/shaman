@@ -11,7 +11,6 @@ use axum::{
     http::{HeaderMap, HeaderValue, StatusCode, header},
     response::{IntoResponse, Response},
 };
-use serde::de::DeserializeOwned;
 
 use super::{
     AppState, decode_session_command, error_response, is_authenticated, session_error_response,
@@ -127,15 +126,6 @@ fn answered<T: serde::Serialize>(state: &AppState, answer: Result<T, IssueError>
     }
 }
 
-/// The command `request` carries, or the answer refusing it.
-async fn command<T: DeserializeOwned>(
-    state: &AppState,
-    request: Request,
-    name: &str,
-) -> Result<T, Response> {
-    decode_session_command::<T>(state, request, name).await
-}
-
 async fn issue_scopes(State(state): State<AppState>, headers: HeaderMap) -> Response {
     if !is_authenticated(&headers, &state.descriptor.token) {
         return StatusCode::UNAUTHORIZED.into_response();
@@ -144,26 +134,29 @@ async fn issue_scopes(State(state): State<AppState>, headers: HeaderMap) -> Resp
 }
 
 async fn list_issues(State(state): State<AppState>, request: Request) -> Response {
-    let request = match command::<IssueListRequest>(&state, request, "Issue listing").await {
-        Ok(request) => request,
-        Err(response) => return response,
-    };
+    let request =
+        match decode_session_command::<IssueListRequest>(&state, request, "Issue listing").await {
+            Ok(request) => request,
+            Err(response) => return response,
+        };
     Json(state.issues.list(&request, ASKED).await).into_response()
 }
 
 async fn resolve_issue_url(State(state): State<AppState>, request: Request) -> Response {
-    let request = match command::<IssueUrlRequest>(&state, request, "Issue URL").await {
-        Ok(request) => request,
-        Err(response) => return response,
-    };
+    let request =
+        match decode_session_command::<IssueUrlRequest>(&state, request, "Issue URL").await {
+            Ok(request) => request,
+            Err(response) => return response,
+        };
     answered(&state, state.issues.resolve_url(&request.url).await)
 }
 
 async fn issue_detail(State(state): State<AppState>, request: Request) -> Response {
-    let request = match command::<IssueDetailRequest>(&state, request, "Issue detail").await {
-        Ok(request) => request,
-        Err(response) => return response,
-    };
+    let request =
+        match decode_session_command::<IssueDetailRequest>(&state, request, "Issue detail").await {
+            Ok(request) => request,
+            Err(response) => return response,
+        };
     answered(
         &state,
         state
@@ -174,10 +167,13 @@ async fn issue_detail(State(state): State<AppState>, request: Request) -> Respon
 }
 
 async fn issue_statuses(State(state): State<AppState>, request: Request) -> Response {
-    let request = match command::<IssueStatusesRequest>(&state, request, "Issue statuses").await {
-        Ok(request) => request,
-        Err(response) => return response,
-    };
+    let request =
+        match decode_session_command::<IssueStatusesRequest>(&state, request, "Issue statuses")
+            .await
+        {
+            Ok(request) => request,
+            Err(response) => return response,
+        };
     Json(IssueStatuses {
         statuses: state.issues.statuses(&request.issues, ASKED).await,
     })
@@ -185,10 +181,13 @@ async fn issue_statuses(State(state): State<AppState>, request: Request) -> Resp
 }
 
 async fn issue_comments(State(state): State<AppState>, request: Request) -> Response {
-    let request = match command::<IssueCommentsRequest>(&state, request, "Issue comments").await {
-        Ok(request) => request,
-        Err(response) => return response,
-    };
+    let request =
+        match decode_session_command::<IssueCommentsRequest>(&state, request, "Issue comments")
+            .await
+        {
+            Ok(request) => request,
+            Err(response) => return response,
+        };
     answered(
         &state,
         state
@@ -199,11 +198,13 @@ async fn issue_comments(State(state): State<AppState>, request: Request) -> Resp
 }
 
 async fn issue_candidates(State(state): State<AppState>, request: Request) -> Response {
-    let request = match command::<IssueCandidatesRequest>(&state, request, "Issue candidates").await
-    {
-        Ok(request) => request,
-        Err(response) => return response,
-    };
+    let request =
+        match decode_session_command::<IssueCandidatesRequest>(&state, request, "Issue candidates")
+            .await
+        {
+            Ok(request) => request,
+            Err(response) => return response,
+        };
     answered(
         &state,
         state
@@ -214,19 +215,24 @@ async fn issue_candidates(State(state): State<AppState>, request: Request) -> Re
 }
 
 async fn issue_templates(State(state): State<AppState>, request: Request) -> Response {
-    let request = match command::<IssueTemplatesRequest>(&state, request, "Issue templates").await {
-        Ok(request) => request,
-        Err(response) => return response,
-    };
+    let request =
+        match decode_session_command::<IssueTemplatesRequest>(&state, request, "Issue templates")
+            .await
+        {
+            Ok(request) => request,
+            Err(response) => return response,
+        };
     answered(&state, state.issues.templates(&request.scope, ASKED).await)
 }
 
 /// Files an issue, linking it to the Session named, as created from it.
 async fn create_issue(State(state): State<AppState>, request: Request) -> Response {
-    let request = match command::<CreateIssueRequest>(&state, request, "Issue creation").await {
-        Ok(request) => request,
-        Err(response) => return response,
-    };
+    let request =
+        match decode_session_command::<CreateIssueRequest>(&state, request, "Issue creation").await
+        {
+            Ok(request) => request,
+            Err(response) => return response,
+        };
     if let Some(session_id) = request.session_id
         && let Err(refusal) = state.sessions.may_link_issues(session_id)
     {
@@ -256,15 +262,22 @@ async fn create_issue(State(state): State<AppState>, request: Request) -> Respon
 }
 
 async fn update_issue(State(state): State<AppState>, request: Request) -> Response {
-    let request = match command::<UpdateIssueRequest>(&state, request, "Issue update").await {
-        Ok(request) => request,
-        Err(response) => return response,
-    };
+    let request =
+        match decode_session_command::<UpdateIssueRequest>(&state, request, "Issue update").await {
+            Ok(request) => request,
+            Err(response) => return response,
+        };
     answered(&state, state.issues.update(&request, ASKED).await)
 }
 
 async fn set_issue_state(State(state): State<AppState>, request: Request) -> Response {
-    let request = match command::<SetIssueStateRequest>(&state, request, "Issue state").await {
+    let request = match decode_session_command::<SetIssueStateRequest>(
+        &state,
+        request,
+        "Issue state",
+    )
+    .await
+    {
         Ok(request) => request,
         Err(response) => return response,
     };
@@ -272,10 +285,13 @@ async fn set_issue_state(State(state): State<AppState>, request: Request) -> Res
 }
 
 async fn comment_on_issue(State(state): State<AppState>, request: Request) -> Response {
-    let request = match command::<CommentOnIssueRequest>(&state, request, "Issue comment").await {
-        Ok(request) => request,
-        Err(response) => return response,
-    };
+    let request =
+        match decode_session_command::<CommentOnIssueRequest>(&state, request, "Issue comment")
+            .await
+        {
+            Ok(request) => request,
+            Err(response) => return response,
+        };
     match state.issues.comment(&request, ASKED).await {
         Ok(comment) => (StatusCode::CREATED, Json(comment)).into_response(),
         Err(error) => issue_error_response(&state, &error),
@@ -283,20 +299,27 @@ async fn comment_on_issue(State(state): State<AppState>, request: Request) -> Re
 }
 
 async fn react_to_issue(State(state): State<AppState>, request: Request) -> Response {
-    let request = match command::<IssueReactionRequest>(&state, request, "Issue reaction").await {
-        Ok(request) => request,
-        Err(response) => return response,
-    };
-    answered(&state, state.issues.react(&request, ASKED).await)
-}
-
-async fn issue_linked_sessions(State(state): State<AppState>, request: Request) -> Response {
     let request =
-        match command::<IssueLinkedSessionsRequest>(&state, request, "Issue linked sessions").await
+        match decode_session_command::<IssueReactionRequest>(&state, request, "Issue reaction")
+            .await
         {
             Ok(request) => request,
             Err(response) => return response,
         };
+    answered(&state, state.issues.react(&request, ASKED).await)
+}
+
+async fn issue_linked_sessions(State(state): State<AppState>, request: Request) -> Response {
+    let request = match decode_session_command::<IssueLinkedSessionsRequest>(
+        &state,
+        request,
+        "Issue linked sessions",
+    )
+    .await
+    {
+        Ok(request) => request,
+        Err(response) => return response,
+    };
     Json(IssueLinkedSessions {
         entries: state.sessions.sessions_linking(&request.issues),
     })
@@ -334,7 +357,13 @@ async fn link_session_issue(
     Path(session_id): Path<SessionId>,
     request: Request,
 ) -> Response {
-    let request = match command::<LinkSessionIssueRequest>(&state, request, "Issue link").await {
+    let request = match decode_session_command::<LinkSessionIssueRequest>(
+        &state,
+        request,
+        "Issue link",
+    )
+    .await
+    {
         Ok(request) => request,
         Err(response) => return response,
     };
@@ -353,11 +382,13 @@ async fn unlink_session_issue(
     Path(session_id): Path<SessionId>,
     request: Request,
 ) -> Response {
-    let request = match command::<UnlinkSessionIssueRequest>(&state, request, "Issue unlink").await
-    {
-        Ok(request) => request,
-        Err(response) => return response,
-    };
+    let request =
+        match decode_session_command::<UnlinkSessionIssueRequest>(&state, request, "Issue unlink")
+            .await
+        {
+            Ok(request) => request,
+            Err(response) => return response,
+        };
     match state
         .operations
         .unlink_session_issue(session_id, &request.issue)
@@ -408,10 +439,11 @@ async fn list_saved_views(State(state): State<AppState>, headers: HeaderMap) -> 
 }
 
 async fn add_saved_view(State(state): State<AppState>, request: Request) -> Response {
-    let input = match command::<IssueSavedViewInput>(&state, request, "Saved view").await {
-        Ok(input) => input,
-        Err(response) => return response,
-    };
+    let input =
+        match decode_session_command::<IssueSavedViewInput>(&state, request, "Saved view").await {
+            Ok(input) => input,
+            Err(response) => return response,
+        };
     let input = match checked_view(input) {
         Ok(input) => input,
         Err(response) => return response,
@@ -427,10 +459,11 @@ async fn replace_saved_view(
     Path(view_id): Path<String>,
     request: Request,
 ) -> Response {
-    let input = match command::<IssueSavedViewInput>(&state, request, "Saved view").await {
-        Ok(input) => input,
-        Err(response) => return response,
-    };
+    let input =
+        match decode_session_command::<IssueSavedViewInput>(&state, request, "Saved view").await {
+            Ok(input) => input,
+            Err(response) => return response,
+        };
     let input = match checked_view(input) {
         Ok(input) => input,
         Err(response) => return response,

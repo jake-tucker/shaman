@@ -245,14 +245,17 @@ impl Derivation {
     /// absence.
     pub(crate) fn derive(
         &self,
-        session_id: SessionId,
-        execution_directory: std::path::PathBuf,
-        provider: Option<ProviderId>,
-        prompt: &Prompt,
-        linked_issues: &[crate::protocol::SessionIssueLink],
-        workspace: &Workspace,
+        snapshot: &SessionSnapshot,
         mut title_guard: Option<TitleDerivationGuard>,
     ) {
+        let session = &snapshot.session;
+        let session_id = session.id;
+        let execution_directory = session.execution_directory.path.clone();
+        let provider = session
+            .agent_selection
+            .as_ref()
+            .map(|selection| selection.provider.clone());
+        let prompt = &snapshot.prompts[0];
         let Some(errand_at) = self.errand_at(session_id, provider) else {
             return;
         };
@@ -266,12 +269,13 @@ impl Derivation {
             &prompt.skill_invocations,
             &prompt.attachments,
             &issue_lines(
-                linked_issues
+                snapshot
+                    .linked_issues
                     .iter()
                     .map(|link| (&link.display_key, &link.title)),
             ),
         );
-        let workspace_errand = self.workspace_errand(workspace);
+        let workspace_errand = self.workspace_errand(&session.workspace);
         let errands = self.errands.clone();
         let models = self.models.clone();
         let sessions = self.sessions.clone();
