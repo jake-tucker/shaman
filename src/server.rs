@@ -2533,18 +2533,28 @@ async fn start(
     };
     let issues = {
         let source_control = source_control.clone();
+        let sessions = sessions.clone();
         crate::issues::IssueTrackers::new(
-            vec![std::sync::Arc::new(
-                crate::issues::github::GitHubIssues::new(forge.clone(), timings.clock.clone()),
-            )],
+            vec![Arc::new(crate::issues::github::GitHubIssues::new(
+                forge.clone(),
+                timings.clock.clone(),
+            ))],
             timings.clock.clone(),
+            // Every Workspace the Registry lists, one Cloned or discovered
+            // but never worked in among them, each Repository as source
+            // control last read it or as its entry presents it.
             move || {
-                source_control
-                    .workspaces()
+                let read = source_control.repositories();
+                sessions
+                    .listed_workspaces()
                     .into_iter()
                     .filter_map(|workspace| {
+                        let repository = read
+                            .iter()
+                            .find(|repository| repository.id.workspace_id() == workspace.id)
+                            .or(workspace.repository.as_deref())?;
                         Some(crate::issues::WorkspaceRepository {
-                            metadata_directory: workspace.repository?.metadata_directory,
+                            metadata_directory: repository.metadata_directory.clone(),
                             workspace_id: workspace.id,
                         })
                     })
@@ -4970,6 +4980,7 @@ async fn admit_prompt(
 fn prompt_refusal_response(refusal: PromptRefusal) -> Response {
     let message = refusal.to_string();
     let (status, code) = match refusal {
+        PromptRefusal::IssueLink(refusal) => return issues::link_error_response(&refusal),
         PromptRefusal::SessionNotFound => {
             (StatusCode::NOT_FOUND, SessionErrorCode::SessionNotFound)
         }

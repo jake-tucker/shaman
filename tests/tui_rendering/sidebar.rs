@@ -6707,10 +6707,10 @@ fn an_unreachable_row_whose_relay_accounts_differ_offers_to_try_again_however_na
     let workspace = workspace_dir();
     let accounts_differ = || shaman::protocol::UnreachableReason::RelayDifferentAccounts {
         relay: "https://relay.company.example".to_owned(),
-        account: shaman::protocol::RelayAccount {
+        account: Box::new(shaman::protocol::RelayAccount {
             provider: "github".to_owned(),
             username: "octocat".to_owned(),
-        },
+        }),
     };
     for columns in [24, 32] {
         let mut application =

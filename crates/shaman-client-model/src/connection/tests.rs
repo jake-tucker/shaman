@@ -432,10 +432,10 @@ fn the_three_actionable_reasons_match_the_tuis_exact_sentences_and_login_command
 
     let accounts = UnreachableReason::RelayDifferentAccounts {
         relay: "relay.example".to_owned(),
-        account: RelayAccount {
+        account: Box::new(RelayAccount {
             provider: "github".to_owned(),
             username: "octocat".to_owned(),
-        },
+        }),
     };
     assert_eq!(
         unreachable_reason_actionable_in_full(&accounts).as_deref(),

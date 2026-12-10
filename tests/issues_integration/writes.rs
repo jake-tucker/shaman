@@ -13,7 +13,9 @@ use shaman::{
     },
 };
 
-use super::fixture::{Fixture, detail_answer, is, issue, issue_node, scope};
+use super::fixture::{
+    Fixture, detail_answer, is, issue, issue_node, planning_answer, planning_status, scope,
+};
 use crate::support::fake_github::FakeResponse;
 
 const PATH: &str = "/repos/acme/widgets/issues/7";
@@ -262,4 +264,157 @@ async fn an_issue_is_filed_commented_on_and_reacted_to() {
     assert_eq!(reactions.reactions.len(), 1);
     assert_eq!(reactions.reactions[0].kind, IssueReactionKind::Heart);
     assert!(reactions.reactions[0].viewer_reacted);
+}
+
+#[tokio::test]
+async fn a_move_between_planning_statuses_is_made_by_the_statuss_id_and_never_by_rest() {
+    let fixture = Fixture::new().await;
+    fixture.fake.on_graphql_request(|request| {
+        if is(request, "SetIssueStatus") {
+            return Some(FakeResponse::graphql_data(json!({
+                "setIssueStatus": { "clientMutationId": null },
+            })));
+        }
+        if is(request, "IssuePlanningStatuses") {
+            return Some(planning_answer(planning_status(
+                "Todo", "planned", "OPEN", None,
+            )));
+        }
+        is(request, "IssueDetail")
+            .then(|| detail_answer(issue_node("acme/widgets", 7, "OPEN", None), "READ"))
+    });
+    // Both statuses are open, which REST has no way to tell apart.
+    let moved = fixture
+        .issues
+        .set_state(
+            &SetIssueStateRequest {
+                issue: issue("acme/widgets", 7),
+                state: "in progress".into(),
+            },
+            Priority::Interactive,
+        )
+        .await
+        .unwrap();
+    assert!(moved.viewer_permissions.can_set_state);
+    let requests = fixture.fake.graphql_requests();
+    let mutation = requests
+        .iter()
+        .find(|request| is(request, "SetIssueStatus"))
+        .expect("the status is set by its id");
+    assert_eq!(
+        mutation.variables,
+        json!({ "issue": "I_7", "status": "PS_started" })
+    );
+    assert_eq!(fixture.fake.rest_calls_to(Method::PATCH, PATH), 0);
+
+    // Closing as a duplicate names no original, so GitHub is left to find
+    // the status.
+    fixture.fake.on(
+        Method::PATCH,
+        PATH,
+        FakeResponse::json(json!({ "number": 7, "state": "closed", "state_reason": "duplicate" })),
+    );
+    fixture
+        .issues
+        .set_state(
+            &SetIssueStateRequest {
+                issue: issue("acme/widgets", 7),
+                state: "Duplicate".into(),
+            },
+            Priority::Interactive,
+        )
+        .await
+        .unwrap();
+    assert_eq!(fixture.fake.rest_calls_to(Method::PATCH, PATH), 1);
+}
+
+#[tokio::test]
+async fn a_reaction_reaches_only_a_comment_of_the_issue_named() {
+    let fixture = Fixture::new().await;
+    fixture.fake.on_graphql_request(|request| {
+        if is(request, "IssueCommentScope") {
+            let of = if request.variables["comment"] == "IC_here" {
+                "I_7"
+            } else {
+                "I_of_another_repository"
+            };
+            return Some(FakeResponse::graphql_data(json!({
+                "repository": { "issue": { "id": "I_7" } },
+                "node": { "__typename": "IssueComment", "issue": { "id": of } },
+            })));
+        }
+        is(request, "AddIssueReaction").then(|| {
+            FakeResponse::graphql_data(json!({
+                "addReaction": { "subject": { "reactionGroups": [
+                    { "content": "HEART", "viewerHasReacted": true, "reactors": { "totalCount": 1 } },
+                ] } },
+            }))
+        })
+    });
+    let react = |comment: &str| IssueReactionRequest {
+        issue: issue("acme/widgets", 7),
+        comment_id: Some(comment.to_owned()),
+        reaction: IssueReactionKind::Heart,
+        add: true,
+    };
+    let refused = fixture
+        .issues
+        .react(&react("IC_elsewhere"), Priority::Interactive)
+        .await
+        .unwrap_err();
+    assert_eq!(refused.kind, IssueErrorKind::InvalidInput);
+    let mutations = || {
+        fixture
+            .fake
+            .graphql_requests()
+            .iter()
+            .filter(|request| request.query.contains("mutation"))
+            .count()
+    };
+    assert_eq!(mutations(), 0, "nothing elsewhere was written");
+    let reacted = fixture
+        .issues
+        .react(&react("IC_here"), Priority::Interactive)
+        .await
+        .unwrap();
+    assert_eq!(reacted.reactions.len(), 1);
+    assert_eq!(mutations(), 1);
+}
+
+#[tokio::test]
+async fn an_issue_filed_but_not_read_back_is_answered_as_filed() {
+    let fixture = Fixture::new().await;
+    // GraphQL, a moment behind, does not know of the issue REST just made.
+    fixture.fake.on_graphql_request(|request| {
+        is(request, "IssueDetail")
+            .then(|| FakeResponse::graphql_data(json!({ "repository": { "issue": null } })))
+    });
+    fixture.fake.on(
+        Method::POST,
+        "/repos/acme/widgets/issues",
+        FakeResponse::status(201).with_json(json!({
+            "number": 31, "title": "New", "body": "Words", "state": "open",
+            "html_url": "https://github.com/acme/widgets/issues/31",
+            "labels": [{ "name": "bug" }], "assignees": [], "user": { "login": "octocat" },
+            "created_at": "2026-01-01T00:00:00Z", "updated_at": "2026-01-01T00:00:00Z",
+        })),
+    );
+    let filed = fixture
+        .issues
+        .create(
+            &CreateIssueRequest {
+                scope: scope("acme/widgets"),
+                title: "New".into(),
+                body: "Words".into(),
+                labels: vec!["bug".into()],
+                assignees: Vec::new(),
+                session_id: None,
+            },
+            Priority::Interactive,
+        )
+        .await
+        .expect("a filed issue is never told as a failure, to be filed again");
+    assert_eq!(filed.summary.issue, issue("acme/widgets", 31));
+    assert_eq!(filed.summary.labels[0].name, "bug");
+    assert_eq!(filed.body, "Words");
 }

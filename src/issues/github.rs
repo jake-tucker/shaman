@@ -15,8 +15,8 @@
 //! what GitHub answers as success yet does not do ([`writes`]): a pull
 //! request written as an issue, labels or assignees dropped for want of
 //! permission, a closed issue's reason left as it was. Planning statuses are
-//! asked apart, on `github.com` alone, and forgotten for a while where it
-//! refuses them ([`planning`]).
+//! asked apart, on `github.com` alone, and not asked again for a while where
+//! it refuses them ([`planning`]).
 
 use std::{sync::Arc, time::Duration};
 
@@ -337,7 +337,9 @@ impl IssueTrackerService for GitHubIssues {
     }
 
     async fn url_patterns(&self) -> Vec<IssueUrlPattern> {
-        self.known_hosts()
+        self.forge()
+            .enabled_hosts()
+            .await
             .into_iter()
             .map(|host| IssueUrlPattern {
                 tracker: IssueTrackerKind::GitHub,
@@ -347,8 +349,8 @@ impl IssueTrackerService for GitHubIssues {
             .collect()
     }
 
-    fn resolve_url(&self, url: &str) -> Option<(IssueRef, String)> {
-        scopes::resolve_url(url, &self.known_hosts())
+    async fn resolve_url(&self, url: &str) -> Option<(IssueRef, String)> {
+        scopes::resolve_url(url, &self.forge().enabled_hosts().await)
     }
 
     async fn scopes(

@@ -1863,10 +1863,10 @@ mod redemption_refusal_tests {
                 SessionErrorCode::RelayDifferentAccounts,
                 Some(UnreachableReason::RelayDifferentAccounts {
                     relay: RELAY.to_owned(),
-                    account: crate::protocol::RelayAccount {
+                    account: Box::new(crate::protocol::RelayAccount {
                         provider: "github".to_owned(),
                         username: "octocat".to_owned(),
-                    },
+                    }),
                 }),
             )),
             None

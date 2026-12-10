@@ -259,10 +259,10 @@ fn three_actionable_reasons_wrap_in_full_in_tuis_sentences_and_non_actionable_br
         },
         UnreachableReason::RelayDifferentAccounts {
             relay: "relay.example".to_owned(),
-            account: RelayAccount {
+            account: Box::new(RelayAccount {
                 username: "alice".to_owned(),
                 provider: "github".to_owned(),
-            },
+            }),
         },
     ];
     for reason in actionable {

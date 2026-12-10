@@ -18,9 +18,9 @@ use std::collections::BTreeMap;
 use futures_util::future::join_all;
 use serde_json::json;
 
-use super::{GitHubIssues, capabilities, forge_error, parse};
+use super::{GitHubIssues, capabilities, forge_error, parse, planning::STATUS_FIELDS};
 use crate::{
-    forge::{ForgeHost, Priority, cache::ttl},
+    forge::{Cached, ForgeHost, Priority, cache::ttl},
     issues::{IssueError, IssueTrackers, ListGrouping, ListQuery},
     protocol::{
         IssueFilter, IssueListState, IssueListing, IssueScopeRef, IssueSummary, IssueTrackerKind,
@@ -32,6 +32,7 @@ use crate::{
 pub const CHUNK_REPOSITORIES: usize = 50;
 
 const SEARCH_QUERY: &str = "query IssueSearch($query: String!, $first: Int!, $after: String) { \
+     viewer { login } \
      search(type: ISSUE, query: $query, first: $first, after: $after) { \
      pageInfo { hasNextPage endCursor } \
      nodes { __typename ... on Issue { SUMMARY } } } }";
@@ -191,6 +192,8 @@ pub(super) struct PageKey {
 pub(super) struct SearchPage {
     entries: Vec<IssueSummary>,
     next: Option<String>,
+    /// Whom it was read as.
+    viewer: Option<String>,
 }
 
 impl GitHubIssues {
@@ -208,32 +211,39 @@ impl GitHubIssues {
         .await;
         let mut listing = IssueListing::default();
         for (part, page) in parts.iter().zip(pages) {
-            if !listing
+            let host = part.host.as_str();
+            let (page, problem) = match page {
+                Ok((page, stale)) => (Some(page), stale),
+                Err(error) => (None, Some(error)),
+            };
+            let viewer = page.as_ref().and_then(|page| page.viewer.clone());
+            match listing
                 .trackers
-                .iter()
-                .any(|standing| standing.host == part.host.as_str())
+                .iter_mut()
+                .find(|standing| standing.host == host)
             {
-                listing.trackers.push(IssueTrackerStanding {
+                Some(standing) => standing.viewer_login = standing.viewer_login.take().or(viewer),
+                None => listing.trackers.push(IssueTrackerStanding {
                     tracker: IssueTrackerKind::GitHub,
-                    host: part.host.as_str().to_owned(),
+                    host: host.to_owned(),
                     site: String::new(),
-                    viewer_login: None,
+                    viewer_login: viewer,
                     capabilities: capabilities(),
-                });
+                }),
             }
-            match page {
-                Ok(page) => {
-                    if let Some(next) = page.next {
-                        listing.next_cursors.insert(part.key.clone(), next);
-                    }
-                    listing.entries.extend(page.entries);
+            if let Some(page) = page {
+                if let Some(next) = page.next {
+                    listing.next_cursors.insert(part.key.clone(), next);
                 }
-                Err(error) => listing.errors.push(IssueTrackers::list_error(
+                listing.entries.extend(page.entries);
+            }
+            if let Some(problem) = problem {
+                listing.errors.push(IssueTrackers::list_error(
                     IssueTrackerKind::GitHub,
-                    part.host.as_str(),
+                    host,
                     &part.scopes,
-                    &error,
-                )),
+                    &problem,
+                ));
             }
         }
         listing
@@ -242,7 +252,8 @@ impl GitHubIssues {
         listing
     }
 
-    /// A page of one part, from `after` where it goes on.
+    /// A page of one part, from `after` where it goes on, and why it is what
+    /// was last read rather than what stands now, where it is.
     async fn search_part(
         &self,
         part: &Part,
@@ -250,7 +261,7 @@ impl GitHubIssues {
         after: Option<String>,
         first: u32,
         priority: Priority,
-    ) -> Result<SearchPage, IssueError> {
+    ) -> Result<(SearchPage, Option<IssueError>), IssueError> {
         let credential = self.forge().credential(&part.host, None).await?;
         let repositories = part
             .scopes
@@ -273,17 +284,32 @@ impl GitHubIssues {
                 key,
                 |_| ttl::LISTS,
                 move || async move {
-                    let document = SEARCH_QUERY.replace("SUMMARY", parse::SUMMARY_FIELDS);
-                    let data = this
-                        .graphql(
+                    let variables = json!({ "query": query, "first": first, "after": after });
+                    let with_status =
+                        format!("{} status {{ {STATUS_FIELDS} }}", parse::SUMMARY_FIELDS);
+                    let planned = this
+                        .with_planning(
                             &host,
-                            &document,
-                            json!({ "query": query, "first": first, "after": after }),
+                            &SEARCH_QUERY.replace("SUMMARY", &with_status),
+                            variables.clone(),
                             priority,
-                            None,
+                            &credential,
                         )
                         .await
                         .map_err(forge_error)?;
+                    let data = match planned {
+                        Some(data) => data,
+                        None => this
+                            .graphql(
+                                &host,
+                                &SEARCH_QUERY.replace("SUMMARY", parse::SUMMARY_FIELDS),
+                                variables,
+                                priority,
+                                Some(&credential),
+                            )
+                            .await
+                            .map_err(forge_error)?,
+                    };
                     let search = &data["search"];
                     let entries = parse::nodes(search)
                         .iter()
@@ -294,11 +320,19 @@ impl GitHubIssues {
                     let next = (info["hasNextPage"].as_bool() == Some(true))
                         .then(|| info["endCursor"].as_str().map(str::to_owned))
                         .flatten();
-                    Ok(SearchPage { entries, next })
+                    let viewer = parse::optional_text(&data["viewer"]["login"]);
+                    Ok(SearchPage {
+                        entries,
+                        next,
+                        viewer,
+                    })
                 },
             )
             .await?;
-        Ok(page.into_value())
+        Ok(match page {
+            Cached::Stale { value, because } => (value, Some(because.into())),
+            page => (page.into_value(), None),
+        })
     }
 }
 

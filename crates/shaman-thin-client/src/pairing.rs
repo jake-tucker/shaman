@@ -378,7 +378,10 @@ fn refused_at(failure: &PairingFailure) -> Option<RelayHint> {
     match failure.unreachable.clone()? {
         UnreachableReason::RelayLoginNeeded { relay } => Some(RelayHint::LoginNeeded { relay }),
         UnreachableReason::RelayDifferentAccounts { relay, account } => {
-            Some(RelayHint::OtherAccount { relay, account })
+            Some(RelayHint::OtherAccount {
+                relay,
+                account: *account,
+            })
         }
         _ => None,
     }

@@ -446,6 +446,16 @@ impl Forge {
                 .is_ok_and(|accounts| accounts.hosts.iter().any(|(known, _)| known == host))
     }
 
+    /// Every Forge Host this Server knows of and its Settings leave on.
+    pub async fn enabled_hosts(&self) -> Vec<ForgeHost> {
+        let hosts = self.known_hosts(true).await;
+        let settings = self.settings();
+        hosts
+            .into_iter()
+            .filter(|host| host_config(&settings, host).enabled)
+            .collect()
+    }
+
     /// How `host` stands, redacted, and the credential found for it, where
     /// one was, and why it cannot be used, where it cannot.
     async fn host_standing(

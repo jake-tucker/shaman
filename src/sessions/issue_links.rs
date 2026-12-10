@@ -23,6 +23,8 @@ pub(crate) enum IssueLinkError {
     Subagent,
     /// The Session is a Sidekick's own, which holds no links.
     Sidekick,
+    /// The issue could not be read to link it, or the request names none.
+    Issue(crate::issues::IssueError),
     /// The change could not be recorded.
     Unrecorded(anyhow::Error),
 }
@@ -34,6 +36,7 @@ impl IssueLinkError {
             Self::SessionNotFound => "Session does not exist on this server instance".into(),
             Self::Subagent => "A subagent's session holds no issue links: link its parent".into(),
             Self::Sidekick => "A sidekick's own session holds no issue links".into(),
+            Self::Issue(error) => error.message.clone(),
             Self::Unrecorded(error) => format!("The issue link could not be recorded: {error:#}"),
         }
     }

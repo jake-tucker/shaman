@@ -3610,7 +3610,8 @@ pub enum UnreachableReason {
     /// since another way may answer.
     RelayDifferentAccounts {
         relay: String,
-        account: RelayAccount,
+        /// Boxed so an error naming it stays small enough to pass about.
+        account: Box<RelayAccount>,
     },
     /// The Relay at `relay`, through which the Remote was tried, joins
     /// nothing for this Server until it logs in there: it holds no Login

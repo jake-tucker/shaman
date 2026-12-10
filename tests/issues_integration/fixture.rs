@@ -24,7 +24,7 @@ use crate::support::fake_github::{FakeGithub, FakeResponse, Flavor, GraphqlReque
 
 /// Timings of milliseconds, but for how long what was learnt is remembered,
 /// which a test moves past on a manual clock.
-fn quick() -> ForgeTimings {
+pub fn quick() -> ForgeTimings {
     ForgeTimings {
         request_timeout: Duration::from_secs(5),
         long_request_timeout: Duration::from_secs(5),
@@ -35,7 +35,7 @@ fn quick() -> ForgeTimings {
 }
 
 /// A `gh` that is not installed.
-fn missing_gh() -> std::path::PathBuf {
+pub fn missing_gh() -> std::path::PathBuf {
     std::env::temp_dir()
         .join("shaman-issues-tests-no-gh")
         .join("gh")
@@ -207,5 +207,31 @@ pub fn issue_node(repository: &str, number: u64, state: &str, reason: Option<&st
 pub fn detail_answer(node: Value, permission: &str) -> FakeResponse {
     FakeResponse::graphql_data(json!({
         "repository": { "viewerPermission": permission, "issue": node },
+    }))
+}
+
+/// A planning status as GitHub answers it, in a category of `key` standing
+/// as `state`, closed for `reason`.
+pub fn planning_status(name: &str, key: &str, state: &str, reason: Option<&str>) -> Value {
+    json!({
+        "id": format!("PS_{key}"),
+        "name": name,
+        "category": { "key": key, "state": state, "stateReason": reason },
+    })
+}
+
+/// GraphQL's answer of `acme/widgets`' planning statuses, its issue standing
+/// in `current`.
+pub fn planning_answer(current: Value) -> FakeResponse {
+    FakeResponse::graphql_data(json!({
+        "repository": {
+            "planningStatuses": { "nodes": [
+                planning_status("Todo", "planned", "OPEN", None),
+                planning_status("In progress", "started", "OPEN", None),
+                planning_status("Done", "completed", "CLOSED", Some("COMPLETED")),
+                planning_status("Duplicate", "duplicate", "CLOSED", Some("DUPLICATE")),
+            ] },
+            "issue": { "viewerCanSetStatus": true, "status": current },
+        },
     }))
 }

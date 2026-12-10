@@ -2092,21 +2092,15 @@ fn created_links(
 ) -> Vec<crate::protocol::SessionIssueLink> {
     let mut links: Vec<crate::protocol::SessionIssueLink> = Vec::new();
     for request in requested {
-        let issue = request.issue.normalized();
-        if links.iter().any(|held| held.issue.same_issue(&issue)) {
-            continue;
-        }
-        links.push(crate::protocol::SessionIssueLink {
-            display_key: request
-                .display_key
-                .clone()
-                .unwrap_or_else(|| crate::issues::default_display_key(&issue)),
-            title: request.title.clone().unwrap_or_default(),
-            url: request.url.clone().unwrap_or_default(),
-            issue,
-            source: crate::protocol::IssueLinkSource::Created,
+        let link = crate::issues::issue_link(
+            request,
+            None,
+            crate::protocol::IssueLinkSource::Created,
             linked_at,
-        });
+        );
+        if !links.iter().any(|held| held.issue.same_issue(&link.issue)) {
+            links.push(link);
+        }
     }
     links
 }

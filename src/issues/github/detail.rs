@@ -11,9 +11,9 @@
 use futures_util::future::join_all;
 use serde_json::{Value, json};
 
-use super::{Coordinates, GitHubIssues, forge_error, parse};
+use super::{Coordinates, GitHubIssues, forge_error, parse, planning::Planning};
 use crate::{
-    forge::{BatchNode, ForgeCredential, Priority, cache::ttl},
+    forge::{BatchNode, Cached, ForgeCredential, Priority, cache::ttl},
     issues::IssueError,
     protocol::{
         IssueCandidates, IssueCommentPage, IssueDetail, IssueErrorKind, IssueEvent, IssueEventKind,
@@ -29,12 +29,13 @@ pub(super) struct DetailKey {
     issue: IssueRef,
 }
 
-/// An issue as read: its detail, timeline and all, and its GraphQL node id,
-/// which a reaction names it by.
+/// An issue as read: its detail, timeline and all; its GraphQL node id,
+/// which a reaction names it by; and its planning status, where it has one.
 #[derive(Clone, Debug)]
 pub(super) struct ReadIssue {
     pub(super) detail: IssueDetail,
     pub(super) node_id: String,
+    pub(super) planning: Option<Planning>,
 }
 
 const ACTOR: &str = "actor { login avatarUrl ... on User { id name } }";
@@ -170,6 +171,27 @@ impl GitHubIssues {
         issue: &IssueRef,
         priority: Priority,
     ) -> Result<ReadIssue, IssueError> {
+        Ok(self.cached_issue(issue, priority).await?.into_value())
+    }
+
+    /// `issue` as GitHub stands by it since it was last written: never the
+    /// answer a read before that write gave, should this one fail.
+    pub(super) async fn read_written(
+        &self,
+        issue: &IssueRef,
+        priority: Priority,
+    ) -> Result<ReadIssue, IssueError> {
+        match self.cached_issue(issue, priority).await? {
+            Cached::Stale { because, .. } => Err(because.into()),
+            read => Ok(read.into_value()),
+        }
+    }
+
+    async fn cached_issue(
+        &self,
+        issue: &IssueRef,
+        priority: Priority,
+    ) -> Result<Cached<ReadIssue>, IssueError> {
         let coordinates = Coordinates::of(issue)?;
         let credential = self.forge().credential(&coordinates.host, None).await?;
         let key = DetailKey {
@@ -196,7 +218,7 @@ impl GitHubIssues {
                 },
             )
             .await?;
-        Ok(read.into_value())
+        Ok(read)
     }
 
     /// Forgets what was read of `issue` with `credential`, and every
@@ -218,15 +240,12 @@ impl GitHubIssues {
     ) -> Result<ReadIssue, IssueError> {
         let host = &coordinates.host;
         let variables = coordinates.variables();
-        let data = self
-            .graphql(
-                host,
-                &detail_query(),
-                variables.clone(),
-                priority,
-                Some(credential),
-            )
-            .await?;
+        let query = detail_query();
+        let (data, planning) = tokio::join!(
+            self.graphql(host, &query, variables.clone(), priority, Some(credential)),
+            self.planning(coordinates, credential, priority),
+        );
+        let data = data?;
         let repository = &data["repository"];
         let node = &repository["issue"];
         if node.is_null() {
@@ -303,21 +322,24 @@ impl GitHubIssues {
         let viewer_permissions = IssueViewerPermissions {
             can_edit: node["viewerCanUpdate"].as_bool().unwrap_or(false),
             can_comment: !locked || triage,
-            can_set_state: triage || authored,
+            can_set_state: match &planning {
+                Some(planning) => planning.settable,
+                None => triage || authored,
+            },
             can_label: triage,
             can_assign: triage,
             can_react: node["viewerCanReact"].as_bool().unwrap_or(false),
         };
-        let (state, states) = match self.planning(coordinates, credential, priority).await {
-            Some(planning) => (planning.current, planning.states),
-            None => {
-                let states = parse::standard_states(&summary.state);
-                (summary.state.clone(), states)
+        let states = match &planning {
+            Some(planning) => {
+                summary.state = planning.current.clone();
+                planning.states()
             }
+            None => parse::standard_states(&summary.state),
         };
-        summary.state = state;
         Ok(ReadIssue {
             node_id: parse::text(&node["id"]),
+            planning,
             detail: IssueDetail {
                 summary,
                 body: parse::text(&node["body"]),
@@ -375,7 +397,9 @@ impl GitHubIssues {
     }
 
     /// How each of `issues` stands, each read as a node of an aliased batch
-    /// so many go out as one request, and each failing alone.
+    /// so many go out as one request, and each failing alone. Each stands as
+    /// one of the standard states: a planning status named in a batch would
+    /// have a host without them refuse the whole of it.
     pub(super) async fn read_statuses(
         &self,
         issues: &[IssueRef],

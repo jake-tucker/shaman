@@ -5,8 +5,9 @@
 //! with credentials lent and never written.
 
 mod detail;
-mod fixture;
+pub mod fixture;
 mod listing;
+mod paired;
 mod scopes;
 mod templates;
 mod writes;

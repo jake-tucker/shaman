@@ -7,13 +7,20 @@
 
 use std::path::{Path, PathBuf};
 
+use crate::issues_integration::fixture::{detail_answer, is, issue_node, missing_gh, quick};
 use crate::session_integration::{
     provider_support::{ControlledProvider, ControlledProviderRuntime, ControlledProviderSession},
+    repositories::git,
     server_support::{next_catalog_change_matching, open_catalog_stream},
     support::{hosted_model, hosted_selection, receive_managed_client_initial_state},
+    workspace_discovery::{name_roots, spelled},
 };
-use crate::support::PROGRESS_DEADLINE;
+use crate::support::{
+    PROGRESS_DEADLINE,
+    fake_github::{FakeGithub, Flavor},
+};
 use shaman::{
+    forge::ForgeAccess,
     managed_client::{ManagedClient, ManagedClientConfig, SessionEvent},
     protocol::{
         AdmitPromptRequest, AgentId, AgentIdentity, CreateSessionRequest, ExecutionDirectory,
@@ -101,16 +108,39 @@ async fn spawn(
     home: &Path,
     channel: &str,
     runtime: &std::sync::Arc<ControlledProviderRuntime>,
+    timings: ServerTimings,
 ) -> RunningServer {
     crate::support::enabled_server::spawn_with_provider_and_timings(
         ServerConfig::new(state_dir, channel)
             .expect("configure server")
             .with_home_dir(home),
         runtime.clone(),
-        ServerTimings::default(),
+        timings,
     )
     .await
     .expect("spawn server")
+}
+
+/// A Server's timings, reaching its Forge Hosts by `access`.
+fn on_forge(access: ForgeAccess) -> ServerTimings {
+    ServerTimings::default().with_forge(access)
+}
+
+/// No GitHub at all: no credential of whoever runs the tests is ever read,
+/// and nothing is asked of the real one.
+fn no_github() -> ForgeAccess {
+    ForgeAccess::default()
+        .for_loopback_fixtures()
+        .with_environment::<String, String>([])
+        .with_gh_program(missing_gh())
+        .with_timings(quick())
+}
+
+/// `fake` standing in for `github.com`, a token speaking for the user there.
+fn github_at(fake: &FakeGithub) -> ForgeAccess {
+    no_github()
+        .with_origin("api.github.com", fake.origin())
+        .with_environment([("GH_TOKEN", "ghp_token")])
 }
 
 /// A Server with one Session begun from issues, its first Turn under way at
@@ -126,11 +156,24 @@ struct Begun {
     provider_session: ControlledProviderSession,
     session_id: SessionId,
     created: SessionSnapshot,
-    first_turn: crate::support::provider::TurnStart,
+    /// The Prompt its first Turn reached the Provider with, and the Reports
+    /// at that Turn's head.
+    first_turn: (String, Vec<Report>),
 }
 
 impl Begun {
     async fn with(channel: &'static str, text: &str, issues: Vec<IssueLinkRequest>) -> Self {
+        Self::reading(channel, text, issues, on_forge(no_github())).await
+    }
+
+    /// Begins it on a Server running by `timings`, whose Forge Hosts the
+    /// issues are read from.
+    async fn reading(
+        channel: &'static str,
+        text: &str,
+        issues: Vec<IssueLinkRequest>,
+        timings: ServerTimings,
+    ) -> Self {
         let state_dir = tempfile::tempdir().expect("create isolated state directory");
         let home = tempfile::tempdir().expect("create the Server's home");
         let origin = home.path().join("origin");
@@ -140,7 +183,7 @@ impl Begun {
             ProviderId::new(PROVIDER),
             vec![hosted_model(PROVIDER, MODEL)],
         );
-        let server = spawn(state_dir.path(), home.path(), channel, &runtime).await;
+        let server = spawn(state_dir.path(), home.path(), channel, &runtime, timings).await;
         let client = connected_client(state_dir.path(), channel).await;
         let created = client
             .create_session(CreateSessionRequest {
@@ -161,6 +204,11 @@ impl Begun {
         let first_turn = timeout(PROGRESS_DEADLINE, provider_session.next_turn())
             .await
             .expect("the first Turn reaches its Provider");
+        let carried = (
+            first_turn.prompt().to_owned(),
+            first_turn.reports().to_vec(),
+        );
+        first_turn.succeed();
         Self {
             session_id: created.session.id,
             state_dir,
@@ -172,7 +220,7 @@ impl Begun {
             provider,
             provider_session,
             created,
-            first_turn,
+            first_turn: carried,
         }
     }
 
@@ -245,7 +293,14 @@ impl Begun {
         } = self;
         drop(client);
         server.shutdown().await.expect("shut down server");
-        let server = spawn(state_dir.path(), home.path(), channel, &runtime).await;
+        let server = spawn(
+            state_dir.path(),
+            home.path(),
+            channel,
+            &runtime,
+            on_forge(no_github()),
+        )
+        .await;
         let client = connected_client(state_dir.path(), channel).await;
         Self {
             state_dir,
@@ -495,7 +550,7 @@ async fn a_sidekicks_own_session_holds_no_links() {
         })
         .await
         .expect_err("a Sidekick is not begun from an issue");
-    assert_eq!(refusal(&refused).code, SessionErrorCode::InvalidWorkspace);
+    assert_eq!(refusal(&refused).code, SessionErrorCode::IssueLinkRefused);
 
     let mut provider = begun.provider;
     let sidekick = begun
@@ -542,6 +597,69 @@ async fn a_sidekicks_own_session_holds_no_links() {
     begun.server.shutdown().await.expect("shut down server");
 }
 
+/// What `begun`'s first Turn was told of its issues, and nothing else.
+fn told(begun: &Begun) -> String {
+    match begun.first_turn.1.as_slice() {
+        [Report::IssueContext(context)] => context.text.clone(),
+        other => panic!("the first Turn is told of its issues alone: {other:?}"),
+    }
+}
+
+#[tokio::test]
+async fn the_first_turn_is_told_what_the_tracker_says_its_body_cut_at_eight_kibibytes() {
+    let fake = FakeGithub::start(Flavor::DotCom).await;
+    let body = "wobble ".repeat(3000);
+    let whole = body.len();
+    fake.on_graphql_request(move |request| {
+        is(request, "IssueDetail").then(|| {
+            let mut node = issue_node("acme/widgets", 12, "OPEN", None);
+            node["title"] = "Widgets wobble".into();
+            node["body"] = body.clone().into();
+            node["labels"]["nodes"] = serde_json::json!([{ "name": "bug" }]);
+            node["assignees"]["nodes"] = serde_json::json!([{ "id": "U_1", "login": "octocat" }]);
+            detail_answer(node, "WRITE")
+        })
+    });
+    // Only the issue is named: the rest is read from the tracker.
+    let begun = Begun::reading(
+        "issue-links-read",
+        "Fix it",
+        vec![IssueLinkRequest {
+            issue: issue("12"),
+            display_key: None,
+            title: None,
+            url: None,
+        }],
+        on_forge(github_at(&fake)),
+    )
+    .await;
+    let link = &begun.created.linked_issues[0];
+    assert_eq!(
+        (link.display_key.as_str(), link.title.as_str()),
+        ("#12", "Widgets wobble")
+    );
+    assert_eq!(link.url, "https://github.com/acme/widgets/issues/12");
+    assert_eq!(begun.first_turn.0, "Fix it");
+    let context = told(&begun);
+    for said in [
+        "State: Open",
+        "Labels: bug",
+        "Assignees: octocat",
+        "read_issue",
+    ] {
+        assert!(context.contains(said), "{said}: {context}");
+    }
+    assert!(whole > 8192);
+    let carried = context.matches("wobble ").count() * "wobble ".len();
+    assert!((8180..=8192).contains(&carried), "{carried}");
+    assert!(
+        context.contains("cut short"),
+        "the Agent is told it was cut"
+    );
+    begun.settle().await;
+    begun.shutdown().await;
+}
+
 #[tokio::test]
 async fn the_first_turn_is_told_of_the_issues_ahead_of_the_users_words_and_no_later_turn_is() {
     let text = "Make the widgets stop wobbling";
@@ -553,11 +671,8 @@ async fn the_first_turn_is_told_of_the_issues_ahead_of_the_users_words_and_no_la
     .await;
     // The Prompt reaches the Agent as the user wrote it, and the issue at
     // its head, as Shaman's own words.
-    assert_eq!(begun.first_turn.prompt(), text);
-    let context = match begun.first_turn.reports() {
-        [Report::IssueContext(context)] => context.text.clone(),
-        other => panic!("the first Turn is told of the issue alone: {other:?}"),
-    };
+    assert_eq!(begun.first_turn.0, text);
+    let context = told(&begun);
     assert!(context.contains("Issue #12: Widgets wobble"), "{context}");
     assert!(
         context.contains("https://github.com/acme/widgets/issues/12"),
@@ -568,17 +683,14 @@ async fn the_first_turn_is_told_of_the_issues_ahead_of_the_users_words_and_no_la
 
     // The Transcript shows the user's words alone.
     let snapshot = begun.read().await;
+    assert_eq!(snapshot.prompts[0].text, text);
     let user_messages = snapshot
         .messages
         .iter()
         .filter(|message| message.role == MessageRole::User)
         .map(|message| message.content.clone())
         .collect::<Vec<_>>();
-    assert_eq!(user_messages.len(), 1, "{user_messages:?}");
-    assert!(
-        !format!("{:?}", user_messages[0]).contains("Widgets wobble"),
-        "{user_messages:?}"
-    );
+    assert_eq!(user_messages, [text]);
 
     // A second Turn carries nothing of it.
     begun
@@ -596,14 +708,78 @@ async fn the_first_turn_is_told_of_the_issues_ahead_of_the_users_words_and_no_la
         .await
         .expect("the second Turn reaches its Provider");
     assert_eq!(second.prompt(), "And the gears too");
+    let second_reports = second.reports().to_vec();
+    second.succeed();
     assert!(
-        !second
-            .reports()
+        !second_reports
             .iter()
             .any(|report| matches!(report, Report::IssueContext(_))),
         "{:?}",
-        second.reports()
+        second_reports
     );
     begun.settle().await;
     begun.shutdown().await;
+}
+
+#[tokio::test]
+async fn a_workspace_no_session_has_worked_in_has_its_issues_all_the_same() {
+    let fake = FakeGithub::start(Flavor::DotCom).await;
+    fake.on_graphql_field(
+        "repository",
+        |_, _| serde_json::json!({ "hasIssuesEnabled": true }),
+    );
+    let home = tempfile::tempdir().expect("create the Server's home");
+    let root = home.path().join("root");
+    let repository = root.join("widgets");
+    std::fs::create_dir_all(&repository).expect("create a Repository's directory");
+    git(&repository, &["init", "--quiet"]);
+    git(
+        &repository,
+        &["remote", "add", "origin", "git@github.com:acme/widgets.git"],
+    );
+    let root = canonical(&root);
+    name_roots(&home.path().join("config"), &[spelled(&root)]);
+    let channel = "issue-links-discovered";
+    let (runtime, _provider) = ControlledProvider::with_provider(
+        ProviderId::new(PROVIDER),
+        vec![hosted_model(PROVIDER, MODEL)],
+    );
+    let server = crate::support::enabled_server::spawn_with_provider_and_timings(
+        ServerConfig::new(home.path().join("state"), channel)
+            .expect("configure server")
+            .with_config_dir(home.path().join("config"))
+            .with_home_dir(home.path()),
+        runtime,
+        on_forge(github_at(&fake)),
+    )
+    .await
+    .expect("spawn server");
+    let client = connected_client(&home.path().join("state"), channel).await;
+    // Discovered beneath its Root, behind a listing of the Workspaces.
+    let workspace = timeout(PROGRESS_DEADLINE, async {
+        loop {
+            let listing = client.list_workspaces().await.expect("list Workspaces");
+            if let Some(workspace) = listing
+                .workspaces
+                .into_iter()
+                .find(|workspace| workspace.path.ends_with("widgets"))
+            {
+                return workspace;
+            }
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .expect("the Repository is discovered");
+    let scopes = client
+        .session_commands()
+        .issue_scopes()
+        .await
+        .expect("read the Issue Scopes");
+    assert_eq!(scopes.scopes.len(), 1, "{scopes:?}");
+    assert_eq!(scopes.scopes[0].scope.scope, "acme/widgets");
+    assert_eq!(scopes.scopes[0].workspace_id, workspace.id);
+    assert!(scopes.scopes[0].writable);
+    drop(client);
+    server.shutdown().await.expect("shut down server");
 }

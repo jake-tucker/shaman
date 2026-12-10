@@ -91,25 +91,6 @@ struct Derived {
 }
 
 impl GitHubIssues {
-    /// The hosts whose issues this tracker recognises: `github.com`, and
-    /// every host the Forge Settings name and leave on.
-    pub(super) fn known_hosts(&self) -> Vec<ForgeHost> {
-        let settings = self.forge().settings();
-        let mut hosts = vec![ForgeHost::github()];
-        for (name, config) in &settings.hosts {
-            if let Some(host) = ForgeHost::parse(name)
-                && !hosts.contains(&host)
-            {
-                if config.enabled {
-                    hosts.push(host);
-                } else if host == ForgeHost::github() {
-                    hosts.retain(|known| *known != host);
-                }
-            }
-        }
-        hosts
-    }
-
     /// The scope `remote` derives, where it names a repository on a Forge
     /// Host turned on that Shaman reaches as GitHub.
     async fn derived(&self, remote: &remotes::Remote) -> Option<Derived> {

@@ -200,10 +200,10 @@ fn a_remote_its_relay_joins_nothing_more_for_says_which_cap_and_what_to_do_until
 fn relay_accounts_differ() -> UnreachableReason {
     UnreachableReason::RelayDifferentAccounts {
         relay: "https://relay.company.example".to_owned(),
-        account: RelayAccount {
+        account: Box::new(RelayAccount {
             provider: "github".to_owned(),
             username: "octocat".to_owned(),
-        },
+        }),
     }
 }
 

@@ -19,7 +19,9 @@ use shaman::{
     server::ServerClock,
 };
 
-use super::fixture::{Fixture, detail_answer, is, issue, issue_node, scope};
+use super::fixture::{
+    Fixture, detail_answer, is, issue, issue_node, planning_answer, planning_status, scope,
+};
 use crate::support::fake_github::FakeResponse;
 
 /// A page of a connection, `next` its end cursor where more follows.
@@ -335,16 +337,12 @@ async fn planning_statuses_github_offers_stand_in_for_the_standard_states() {
     let fixture = Fixture::new().await;
     fixture.fake.on_graphql_request(|request| {
         if is(request, "IssuePlanningStatuses") {
-            return Some(FakeResponse::graphql_data(json!({
-                "repository": {
-                    "planningStatuses": { "nodes": [
-                        { "name": "Todo", "category": "OPEN", "stateReason": null },
-                        { "name": "In progress", "category": "OPEN", "stateReason": null },
-                        { "name": "Done", "category": "CLOSED", "stateReason": "COMPLETED" },
-                    ] },
-                    "issue": { "planningStatus": { "name": "In progress" } },
-                },
-            })));
+            return Some(planning_answer(planning_status(
+                "In progress",
+                "started",
+                "OPEN",
+                None,
+            )));
         }
         is(request, "IssueDetail")
             .then(|| detail_answer(issue_node("acme/widgets", 4, "OPEN", None), "WRITE"))
@@ -365,6 +363,7 @@ async fn planning_statuses_github_offers_stand_in_for_the_standard_states() {
             ("Todo", IssueStateCategory::Open, false),
             ("In progress", IssueStateCategory::Open, true),
             ("Done", IssueStateCategory::Closed, false),
+            ("Duplicate", IssueStateCategory::Closed, false),
         ]
     );
     // Asked in a document of its own, never within the detail's.
@@ -406,4 +405,61 @@ async fn many_issues_standing_is_read_in_one_batch_each_failing_alone() {
     assert_eq!(statuses[1].error, Some(IssueErrorKind::NotFound));
     assert_eq!(statuses[2].issue, issue("acme/gadgets", 2));
     assert!(statuses[2].error.is_none());
+}
+
+#[tokio::test]
+async fn a_repository_without_planning_statuses_says_nothing_of_the_next() {
+    let fixture = Fixture::new().await;
+    fixture.fake.on_graphql_request(|request| {
+        if is(request, "IssuePlanningStatuses") {
+            // As GitHub answers where a repository has none.
+            return Some(if request.variables["name"] == "plain" {
+                FakeResponse::graphql_data(json!({
+                    "repository": {
+                        "planningStatuses": null,
+                        "issue": { "viewerCanSetStatus": false, "status": null },
+                    },
+                }))
+            } else {
+                planning_answer(planning_status("Todo", "planned", "OPEN", None))
+            });
+        }
+        is(request, "IssueDetail").then(|| {
+            let repository = format!("acme/{}", request.variables["name"].as_str().unwrap());
+            detail_answer(issue_node(&repository, 4, "OPEN", None), "WRITE")
+        })
+    });
+    let state = async |name: &str| {
+        fixture
+            .issues
+            .detail(&issue(name, 4), false, Priority::Interactive)
+            .await
+            .unwrap()
+            .summary
+            .state
+            .name
+    };
+    assert_eq!(state("acme/plain").await, "Open");
+    assert_eq!(state("acme/widgets").await, "Todo");
+}
+
+#[tokio::test]
+async fn an_issue_url_on_a_host_turned_off_is_recognised_no_longer() {
+    let fixture = Fixture::new().await;
+    let trackers = fixture.trackers(Vec::new());
+    let url = "https://github.com/acme/widgets/issues/3";
+    assert!(trackers.resolve_url(url).await.is_ok());
+    assert_eq!(trackers.scopes().await.url_patterns.len(), 1);
+    fixture.configure(
+        "github.com",
+        shaman::protocol::ForgeHostConfig {
+            enabled: false,
+            ..Default::default()
+        },
+    );
+    assert_eq!(
+        trackers.resolve_url(url).await.unwrap_err().kind,
+        IssueErrorKind::InvalidInput
+    );
+    assert!(trackers.scopes().await.url_patterns.is_empty());
 }

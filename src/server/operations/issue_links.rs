@@ -7,7 +7,10 @@ use std::time::Duration;
 use super::SessionOperations;
 use crate::{
     forge::Priority,
-    issues::preamble::{PreambleIssue, preamble},
+    issues::{
+        check_named, issue_link,
+        preamble::{PreambleIssue, preamble},
+    },
     protocol::{
         IssueLinkRequest, IssueLinkSource, IssueRef, LinkSessionIssueRequest, SessionId,
         SessionIssueLink, SessionTimestamp,
@@ -24,59 +27,50 @@ impl SessionOperations {
     /// Reads each of `requested` from its tracker, filling in what its asker
     /// left out of its key, title and URL, and answers what the Session's
     /// first Turn is told of them. An issue its tracker does not answer for
-    /// in time is told of as its asker described it.
+    /// in time is told of as its asker described it: a tracker's silence
+    /// never keeps a Session from beginning.
     pub(super) async fn read_linked_issues(
         &self,
         requested: &mut [IssueLinkRequest],
-    ) -> Option<IssueContext> {
-        let issues = self.issues.as_ref()?;
-        let reads = requested.iter().map(|request| {
-            let issue = request.issue.normalized();
-            async move {
-                tokio::time::timeout(
-                    ISSUE_READ_BUDGET,
-                    issues.detail(&issue, false, Priority::Interactive),
-                )
-                .await
-                .ok()
-                .and_then(Result::ok)
+    ) -> Result<Option<IssueContext>, IssueLinkError> {
+        for request in &*requested {
+            check_named(&request.issue).map_err(IssueLinkError::Issue)?;
+        }
+        let Some(issues) = self.issues.as_ref().filter(|_| !requested.is_empty()) else {
+            return Ok(None);
+        };
+        let details = futures_util::future::join_all(requested.iter().map(|request| async move {
+            let read = issues.detail(&request.issue, false, Priority::Interactive);
+            match tokio::time::timeout(ISSUE_READ_BUDGET, read).await {
+                Ok(read) => read
+                    .inspect_err(|error| {
+                        tracing::info!("a Session begins without its issue's details: {error}");
+                    })
+                    .ok(),
+                Err(_) => None,
             }
-        });
-        let details = futures_util::future::join_all(reads).await;
-        let mut told = Vec::with_capacity(requested.len());
+        }))
+        .await;
+        let mut told: Vec<PreambleIssue> = Vec::with_capacity(requested.len());
         for (request, detail) in requested.iter_mut().zip(details) {
-            if let Some(detail) = &detail {
-                let summary = &detail.summary;
-                request
-                    .display_key
-                    .get_or_insert_with(|| summary.display_key.clone());
-                request.title.get_or_insert_with(|| summary.title.clone());
-                request.url.get_or_insert_with(|| summary.url.clone());
-            }
-            let issue = request.issue.normalized();
-            if told
+            let link = issue_link(
+                request,
+                detail.as_ref(),
+                IssueLinkSource::Created,
+                SessionTimestamp::now(),
+            );
+            request.display_key = Some(link.display_key.clone());
+            request.title = Some(link.title.clone());
+            request.url = Some(link.url.clone());
+            if !told
                 .iter()
-                .any(|known: &PreambleIssue| known.link.issue.same_issue(&issue))
+                .any(|known| known.link.issue.same_issue(&link.issue))
             {
-                continue;
+                told.push(PreambleIssue { link, detail });
             }
-            told.push(PreambleIssue {
-                link: SessionIssueLink {
-                    display_key: request
-                        .display_key
-                        .clone()
-                        .unwrap_or_else(|| crate::issues::default_display_key(&issue)),
-                    title: request.title.clone().unwrap_or_default(),
-                    url: request.url.clone().unwrap_or_default(),
-                    issue,
-                    source: IssueLinkSource::Created,
-                    linked_at: SessionTimestamp(0),
-                },
-                detail,
-            });
         }
         let broker = self.settings.borrow().settings.broker.enabled;
-        preamble(&told, broker).map(|text| IssueContext { text })
+        Ok(preamble(&told, broker).map(|text| IssueContext { text }))
     }
 
     /// Links the issue `request` names to `session_id`, answering every link
@@ -88,41 +82,25 @@ impl SessionOperations {
         request: LinkSessionIssueRequest,
     ) -> Result<Vec<SessionIssueLink>, IssueLinkError> {
         self.sessions.may_link_issues(session_id)?;
-        self.hydrate(session_id)
-            .await
-            .map_err(|error| IssueLinkError::Unrecorded(anyhow::anyhow!("{error}")))?;
-        let issue = request.link.issue.normalized();
-        let (display_key, title, url) = match &self.issues {
-            Some(issues) => {
-                issues
-                    .link_snapshot(&request.link, Priority::Interactive)
-                    .await
-            }
-            None => (
-                request
-                    .link
-                    .display_key
-                    .clone()
-                    .unwrap_or_else(|| crate::issues::default_display_key(&issue)),
-                request.link.title.clone().unwrap_or_default(),
-                request.link.url.clone().unwrap_or_default(),
-            ),
-        };
         let source = match request.source {
             IssueLinkSource::Unknown => IssueLinkSource::Manual,
             source => source,
         };
-        self.sessions.link_issue(
-            session_id,
-            SessionIssueLink {
-                issue,
-                display_key,
-                title,
-                url,
-                source,
-                linked_at: SessionTimestamp::now(),
-            },
-        )
+        let now = SessionTimestamp::now();
+        let link = match &self.issues {
+            Some(issues) => issues
+                .read_link(&request.link, source, now, Priority::Interactive)
+                .await
+                .map_err(IssueLinkError::Issue)?,
+            None => {
+                check_named(&request.link.issue).map_err(IssueLinkError::Issue)?;
+                issue_link(&request.link, None, source, now)
+            }
+        };
+        self.hydrate(session_id)
+            .await
+            .map_err(|error| IssueLinkError::Unrecorded(anyhow::anyhow!("{error}")))?;
+        self.sessions.link_issue(session_id, link)
     }
 
     /// Takes the link to `issue` from `session_id`, answering every link it

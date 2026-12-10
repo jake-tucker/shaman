@@ -1026,10 +1026,10 @@ fn a_remote_its_relay_joins_under_another_account_says_so_on_its_row_and_why_ben
                     status: RemoteStatus::Unavailable,
                     unreachable: Some(UnreachableReason::RelayDifferentAccounts {
                         relay: "https://relay.company.example".to_owned(),
-                        account: shaman::protocol::RelayAccount {
+                        account: Box::new(shaman::protocol::RelayAccount {
                             provider: "github".to_owned(),
                             username: "octocat".to_owned(),
-                        },
+                        }),
                     }),
                     host: None,
                 }),

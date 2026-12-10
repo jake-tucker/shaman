@@ -58,9 +58,9 @@ use crate::provider::{AcpInstalls, ProviderOrchestrator, ProviderRegistry, Sessi
 use crate::questionnaire::AnswerMismatch;
 use crate::sessions::{
     AdmitPromptError, ApprovalPostureUpdate, CreateSessionError, Derivation, InterruptSessionError,
-    PastCeiling, PeerBeginning, PeerSelection, PromotionCandidate, PromptAdmissionDisposition,
-    PromptMutationError, ProposalRefusal, SessionStore, SetTitleError, SettleSessionError,
-    StoreOutcome,
+    IssueLinkError, PastCeiling, PeerBeginning, PeerSelection, PromotionCandidate,
+    PromptAdmissionDisposition, PromptMutationError, ProposalRefusal, SessionStore, SetTitleError,
+    SettleSessionError, StoreOutcome,
 };
 use crate::sidekick::SidekickWorkspace;
 use crate::skill_catalog::{SkillCatalogError, SkillCatalogService};
@@ -126,6 +126,8 @@ const STORAGE_FAILED: &str = "Shaman's own storage failed, so nothing was done; 
 /// [`Self::SidekickWorkspace`]; admitting a Prompt the other way round.
 #[derive(Debug)]
 pub(crate) enum PromptRefusal {
+    /// An issue the Session was to begin from cannot be linked to it.
+    IssueLink(IssueLinkError),
     /// The Session the Prompt was sent to does not exist on this Server.
     SessionNotFound,
     /// The Session the Prompt was sent to is a Subagent's, which is offered
@@ -206,6 +208,7 @@ impl std::fmt::Display for PromptRefusal {
             Self::SidekickWorkspace => formatter.write_str(SIDEKICK_WORKSPACE_REFUSAL),
             Self::PastCeiling(past) => write!(formatter, "{past}"),
             Self::Storage => formatter.write_str(STORAGE_FAILED),
+            Self::IssueLink(refusal) => formatter.write_str(&refusal.message()),
         }
     }
 }
@@ -589,6 +592,14 @@ impl SessionOperations {
             return Err(PromptRefusal::UnknownApprovalPosture);
         }
         self.check_prompt_attachments(&request.prompt).await?;
+        // A Session begun from issues links them as it is made: what each
+        // says is read before any lock is taken, since its tracker may be
+        // slow to say, so the links stand complete and its first Turn carries
+        // them.
+        let issue_context = self
+            .read_linked_issues(&mut request.linked_issues)
+            .await
+            .map_err(PromptRefusal::IssueLink)?;
 
         let _preparation_serial = if request.preparation_id.is_some() {
             Some(self.preparations.serial.lock().await)
@@ -760,19 +771,9 @@ impl SessionOperations {
             (Some(plan), _) => Some(plan.intended_session),
             (None, chosen) => chosen,
         };
-        // A Session begun from issues links them as it is made: what each
-        // says is read first, so the links stand complete and its first Turn
-        // carries them.
-        let issue_context = if request.linked_issues.is_empty() {
-            None
-        } else {
-            if self.sidekick_workspace.holds(&location.workspace) {
-                return Err(invalid_workspace(
-                    "A sidekick's own session holds no issue links",
-                ));
-            }
-            self.read_linked_issues(&mut request.linked_issues).await
-        };
+        if !request.linked_issues.is_empty() && self.sidekick_workspace.holds(&location.workspace) {
+            return Err(PromptRefusal::IssueLink(IssueLinkError::Sidekick));
+        }
         let title_pending = self.derivation.will_derive(
             request
                 .agent_selection
