@@ -43,6 +43,9 @@ mod copilot_integration;
 #[path = "fake_github_harness.rs"]
 mod fake_github_harness;
 
+#[path = "forge_integration/main.rs"]
+mod forge_integration;
+
 #[path = "login_start.rs"]
 mod login_start;
 
