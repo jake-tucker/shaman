@@ -173,6 +173,8 @@
     /// How a beginning stands where the fake's Server did not answer with the Session.
     private enum Outcome {
       case refused
+      /// Its Server does not let the phone begin it, which asking again would not change.
+      case forbidden
       /// Its answer never came, so it may have begun.
       case unanswered
     }
@@ -198,11 +200,55 @@
       var beneath: Bar?
       /// The Session being begun, until the fake's Server answers with it.
       var provisional: Provisional?
+      /// What its Remote lets the phone do, and what the Remote is called mid-sentence.
+      var access = FakeAccess.full
+      var named = "the server"
+      /// Whether it runs unrestricted, past the routine work a Remote may hold the phone to.
+      var unrestricted = false
+
+      /// Whether its conversation has landed, rather than a mark standing in for it.
+      var landed: Bool { items.first.map { !$0.isMark } ?? false }
+
+      /// The mark its conversation stands as until it lands: why, where its Remote withholds it.
+      var mark: ConversationItem {
+        ConversationItem(
+          id: "loading",
+          kind: access == .paused
+            ? .unread(words: access.withheld(named) ?? "", withheld: true)
+            : .loading(words: "Loading the conversation"))
+      }
 
       /// The frame as the core shows it: the oldest Intervention not dismissed presented while the Origin answers;
       /// and otherwise, once that is answered or dismissed, the orange bar of a Subagent's waiting, or of the oldest of
       /// its own, with "Review" where there is anything to lead to. Nothing is reviewed on an Unreachable Origin.
       func shown(unreachable: Bool) -> SessionFrame {
+        var shown = answering(unreachable: unreachable || access.withheld(named) != nil)
+        guard shown.gone == nil else { return shown }
+        shown.tags += [access.tag].compactMap(\.self)
+        guard let withheld = access.withheld(named) else {
+          if unrestricted, shown.composer != nil, let past = access.pastCeiling(named) {
+            shown.composer?.pastCeiling = past
+            shown.composer?.canSend = false
+            for index in shown.queued.indices {
+              shown.queued[index].steerNow = nil
+            }
+          }
+          return shown
+        }
+        // A Subagent's Session takes no Prompt in any case, and one not read says why where its conversation would be.
+        let subagent = shown.composer == nil
+        shown.withheld = access == .paused ? (landed ? FakeAccess.stale(named) : nil) : subagent ? nil : withheld
+        shown.composer = nil
+        shown.bar?.stop = nil
+        for index in shown.queued.indices {
+          shown.queued[index].steerNow = nil
+          shown.queued[index].cancel = nil
+        }
+        return shown
+      }
+
+      /// The frame with the Intervention it presents, or the bar of those waiting out of sight.
+      private func answering(unreachable: Bool) -> SessionFrame {
         var shown = frame
         shown.waiting = pending.map(\.reference)
         var beneath = beneath
@@ -306,7 +352,7 @@
     init(
       session: String, frame: SessionFrame, scenario: FakeConversation.Scenario?, unreachable: Bool = false,
       steers: Bool = true, acts: FakeActs, tree: FakeTree? = nil, sidekick: Bool = false, unread: String? = nil,
-      apart: Bool = false
+      apart: Bool = false, access: FakeAccess = .full, named: String = "the server", unrestricted: Bool = false
     ) {
       self.session = session
       self.scenario = scenario
@@ -323,9 +369,18 @@
           frame: frame,
           items: [
             ConversationItem(
-              id: "loading", kind: unread.map { .unread(words: $0) } ?? .loading(words: "Loading the conversation"))
+              id: "loading",
+              kind: unread.map { .unread(words: $0, withheld: false) } ?? .loading(words: "Loading the conversation"))
           ])
       )
+      state.withLock { state in
+        state.access = access
+        state.named = named
+        state.unrestricted = unrestricted
+        if unread == nil {
+          state.items = [state.mark]
+        }
+      }
       guard let scenario else { return }
       if let tree {
         // A stop anywhere in the tree reaches this screen too.
@@ -333,7 +388,7 @@
           for await _ in tree.changed() {
             guard let self, !Task.isCancelled else { return }
             // Once the conversation has landed, it moves with the tree, and so do the Interventions it waits on.
-            let landed = state.withLock { $0.items.first?.id != "loading" }
+            let landed = state.withLock { $0.landed }
             changeState { state in
               state.frame = tree.frame(of: session, top: state.frame, apart: apart)
               state.beneath = tree.waitingBeneath(session)
@@ -349,6 +404,10 @@
         following.withLock { $0 = follow }
       }
       let task = Task { [weak self] in
+        // Withheld, it is not read until its Remote lets it be.
+        while self?.state.withLock({ $0.access == .paused }) == true, !Task.isCancelled {
+          try? await Task.sleep(for: .milliseconds(50))
+        }
         try? await Task.sleep(for: .milliseconds(600))
         self?.change {
           $0 =
@@ -374,6 +433,24 @@
     }
 
     var isClosed: Bool { closed.load(ordering: .relaxed) }
+
+    /// Hears that its Remote lets the phone do what `access` says from now on: what was read stands, and one not read
+    /// says why, or goes back to being read.
+    func limit(to access: FakeAccess) {
+      changeState { $0.access = access }
+      let (landed, mark) = state.withLock { ($0.landed, $0.mark) }
+      if !landed && scenario != nil {
+        change { $0 = [mark] }
+      }
+    }
+
+    func lowerPosture() async throws(ActError) {
+      try await acts.during { () async throws(ActError) in
+        try reachable()
+        try? await Task.sleep(for: .milliseconds(400))
+        changeState { $0.unrestricted = false }
+      }
+    }
 
     var reference: String { session }
 
@@ -415,7 +492,11 @@
       try? await Task.sleep(for: .milliseconds(2_500))
       let lowered = text.lowercased()
       let outcome: Outcome? =
-        again ? nil : lowered.contains("refuse") ? .refused : lowered.contains("unanswered") ? .unanswered : nil
+        again
+        ? nil
+        : lowered.contains("refuse")
+          ? .refused
+          : lowered.contains("forbidden") ? .forbidden : lowered.contains("unanswered") ? .unanswered : nil
       if let outcome {
         let left = state.withLock { state -> Bool in
           guard !isClosed else {
@@ -460,7 +541,7 @@
       let title =
         text.split(separator: "\n").map { $0.trimmingCharacters(in: .whitespaces) }.first { !$0.isEmpty } ?? ""
       return SessionFrame(
-        title: title, place: place, gone: nil,
+        title: title, place: place, tags: [], gone: nil,
         bar: answered
           ? nil
           : Bar(
@@ -468,8 +549,8 @@
             review: nil),
         composer: Composer(
           placeholder: answered ? "Write a new prompt instead" : "Message", queue: nil, unreachable: nil, note: nil,
-          canSend: answered),
-        queued: [], intervention: nil, tree: nil, waiting: [], steppedBack: false)
+          pastCeiling: nil, canSend: answered),
+        withheld: nil, queued: [], intervention: nil, tree: nil, waiting: [], steppedBack: false)
     }
 
     private static func provisionalItems(_ provisional: Provisional) -> [ConversationItem] {
@@ -482,6 +563,13 @@
             kind: .refused(
               words: "Could not create session: the workspace's directory could not be read", mayHaveBegun: false,
               tryAgain: "Try again"))
+        case .forbidden:
+          ConversationItem(
+            id: "refused",
+            kind: .refused(
+              words: "Could not create session: How far that provider's agent works on its own is not known, and that "
+                + "server limits it to `routine` here. Its owner can raise the limit there.", mayHaveBegun: false,
+              tryAgain: nil))
         case .unanswered:
           ConversationItem(
             id: "refused",
@@ -496,9 +584,9 @@
     /// What frames the Session the fake's Server made from the Prompt `text`: Working, with Stop.
     private static func begunFrame(_ text: String, place: String) -> SessionFrame {
       SessionFrame(
-        title: text, place: place, gone: nil,
+        title: text, place: place, tags: [], gone: nil,
         bar: Bar(kind: .working, words: "Working", since: Date(), watching: nil, stop: "Stop", review: nil),
-        composer: composer(working: true, unreachable: nil), queued: [], intervention: nil, tree: nil,
+        composer: composer(working: true, unreachable: nil), withheld: nil, queued: [], intervention: nil, tree: nil,
         waiting: [], steppedBack: false)
     }
 
@@ -587,7 +675,7 @@
             let unread: String? =
               switch conversation.marks.first?.kind {
               case .loading: "Loading"
-              case .unread(let words): words
+              case .unread(let words, _): words
               default: nil
               }
             let gone = state.withLock { $0.frame.gone }
@@ -697,6 +785,14 @@
           acts.giveBack(text, to: session)
           changeFrame { $0.composer?.note = "The server did not answer, so this prompt may have been sent" }
           throw .Unreachable(message: "The server did not answer")
+        }
+        if lowered.contains("forbidden") {
+          // Its work under way still runs past the limit, which only its Server can say.
+          change { $0.removeAll { $0.id == id } }
+          acts.giveBack(text, to: session)
+          throw .Forbidden(
+            message: "This session is still working under an approval posture above the `routine` limit that server "
+              + "sets here. Stop it, or wait until it is done, to go on.")
         }
         if lowered.contains("fail") || lowered.contains("gone") {
           change { $0.removeAll { $0.id == id } }
@@ -895,7 +991,7 @@
       Composer(
         placeholder: working ? (steers ? "Steer, or hold send to queue" : "Queue for after this turn") : "Message",
         queue: working && steers ? "Queue for after this turn" : nil, unreachable: unreachable, note: nil,
-        canSend: true)
+        pastCeiling: nil, canSend: true)
     }
 
     /// `text` as a Prompt is sent, or why it is not.
@@ -909,6 +1005,9 @@
     private func reachable() throws(ActError) {
       if unreachable {
         throw .Unreachable(message: "The server did not answer in time")
+      }
+      if let withheld = state.withLock({ $0.access.withheld($0.named) }) {
+        throw .Forbidden(message: withheld)
       }
     }
 

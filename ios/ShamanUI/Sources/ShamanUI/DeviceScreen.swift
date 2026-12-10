@@ -140,6 +140,12 @@ public struct DeviceScreen: View {
               .foregroundStyle(.red)
               .accessibilityIdentifier("server.\(remote.name).refusal")
           }
+          if let access = remote.access {
+            Text(verbatim: access)
+              .font(.footnote)
+              .foregroundStyle(.secondary)
+              .accessibilityIdentifier("server.\(remote.name).access")
+          }
           ForEach(Array(remote.ways.enumerated()), id: \.offset) { index, way in
             HStack {
               Text(verbatim: way.address)

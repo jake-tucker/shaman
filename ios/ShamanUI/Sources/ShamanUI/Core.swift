@@ -263,6 +263,10 @@ public protocol OpenedSession: AnyObject, Sendable {
   /// Withdraws the queued Prompt `prompt` names.
   func cancelQueued(_ prompt: String) async throws(ActError)
 
+  /// Lowers the Session's Approval Posture to the highest its Remote lets this phone's work run under, as the banner
+  /// over its composer offers, once its Server has answered.
+  func lowerPosture() async throws(ActError)
+
   /// Stops the Session's work. A Session Working only for a Prompt not yet delivered has that Prompt withdrawn, and
   /// the core gives its text back to the composer's draft, ahead of what is written there.
   func stop() async throws(ActError)
@@ -291,7 +295,8 @@ extension ActError {
   /// The words the core wrote for the failure.
   public var message: String {
     switch self {
-    case .Unreachable(let message), .Refused(let message), .Gone(let message), .Invalid(let message):
+    case .Unreachable(let message), .Refused(let message), .Forbidden(let message), .Gone(let message),
+      .Invalid(let message):
       message
     }
   }

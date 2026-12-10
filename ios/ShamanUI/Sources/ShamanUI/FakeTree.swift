@@ -199,15 +199,20 @@
     /// Whether the tree spans Servers.
     private let spansServers: Bool
 
+    /// Whether the home lab holds Parser to less than the workstation would have it take, so its header says what it
+    /// runs under.
+    private let held: Bool
+
     init(
       opened: Date = Date(), reading: Reading = .lands, waits: Waits = .none, refusesStops: Bool = false,
-      spansServers: Bool = false
+      spansServers: Bool = false, held: Bool = false
     ) {
       self.opened = opened
       self.reading = reading
       self.waits = waits
       self.refusesStops = refusesStops
       self.spansServers = spansServers
+      self.held = held
     }
 
     /// The name `member` goes by in this tree.
@@ -504,9 +509,11 @@
       // A Subagent's Session takes no Prompt, so it has no composer at all.
       return SessionFrame(
         title: member.title,
-        place: ([name(member), member.model] + [member.place.map(Self.words), from].compactMap { $0 }).joined(
-          separator: " · "),
-        gone: nil, bar: bar, composer: nil, queued: [],
+        place: ([name(member), member.model]
+          + [member.place.map(Self.words), from]
+          .compactMap { $0 }).joined(separator: " · "),
+        tags: held && member.place != nil ? ["Accept edits (capped)"] : [], gone: nil, bar: bar, composer: nil,
+        withheld: nil, queued: [],
         intervention: nil, tree: button, waiting: [], steppedBack: false)
     }
 

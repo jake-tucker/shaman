@@ -89,7 +89,8 @@
     static func frame(of session: String) -> SessionFrame? {
       guard let subagent = subagent(session) else { return nil }
       return SessionFrame(
-        title: subagent.title, place: "\(subagent.name) · \(subagent.model)", gone: nil, bar: nil, composer: nil,
+        title: subagent.title, place: "\(subagent.name) · \(subagent.model)", tags: [], gone: nil, bar: nil,
+        composer: nil, withheld: nil,
         queued: [], intervention: nil, tree: button, waiting: [], steppedBack: false)
     }
 

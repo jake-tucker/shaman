@@ -16,7 +16,9 @@ import SwiftUI
 /// stands for are shown there, which a button in the bar shows and takes down, and the card whose work is on screen
 /// there is marked; where it has none, the tree is a sheet, and the work pushed. Sat like a laptop, the conversation
 /// ends at the fold with the bar at its foot, and the Aside stands below the fold over the composer, whatever is shown
-/// beside.
+/// beside. Where the Session's Remote does not let this phone work with it, a line in the composer's place says so, and
+/// nothing is offered; and one running past how far the phone's work may says so over its composer, with the one tap
+/// that lowers it.
 struct SessionScreen: View {
   let model: SessionModel
   /// What is open, which the Session is of, and an entry chosen in its tree is shown on.
@@ -28,7 +30,9 @@ struct SessionScreen: View {
     ConversationView(
       model: model, turnInAside: { stack?.turnInAside(of: model) }, push: { pushed in stack?.lead(to: pushed) }
     )
-    .composerFoot(model.frame.flatMap { $0.bar == nil && $0.composer == nil ? nil : $0 }, pose: stack?.pose) { frame in
+    .composerFoot(
+      model.frame.flatMap { $0.bar == nil && $0.composer == nil && $0.withheld == nil ? nil : $0 }, pose: stack?.pose
+    ) { frame in
       if let line = frame.composer?.unreachable {
         UnreachableLine(line: line)
       }
@@ -40,9 +44,19 @@ struct SessionScreen: View {
         }
         .readingSides()
       }
+      if let past = frame.composer?.pastCeiling {
+        CeilingBannerView(banner: past, lowering: model.lowering) {
+          Task { await model.lowerPosture() }
+        }
+        .readingSides()
+      }
     } field: { frame in
       if let composer = frame.composer {
         ComposerView(composer: composer, model: model)
+          .readingSides()
+      } else if let withheld = frame.withheld {
+        WithheldLine(words: withheld)
+          .accessibilityIdentifier("session.withheld")
           .readingSides()
       }
     } below: {
@@ -395,7 +409,7 @@ extension Intervention {
   }
 }
 
-/// The Title over "origin · workspace · branch".
+/// The Title over "origin · workspace · branch", with what the Session's Remote limits this phone to beside that.
 private struct SessionHeader: View {
   let frame: SessionFrame?
 
@@ -405,13 +419,19 @@ private struct SessionHeader: View {
         .font(.headline)
         .lineLimit(1)
         .accessibilityIdentifier("session.title")
-      if let place = frame?.place, !place.isEmpty {
-        Text(verbatim: place)
-          .font(.caption)
-          .foregroundStyle(.secondary)
-          .lineLimit(1)
-          .truncationMode(.middle)
-          .accessibilityIdentifier("session.place")
+      HStack(spacing: 4) {
+        if let place = frame?.place, !place.isEmpty {
+          Text(verbatim: place)
+            .font(.caption)
+            .foregroundStyle(.secondary)
+            .lineLimit(1)
+            .truncationMode(.middle)
+            .accessibilityIdentifier("session.place")
+        }
+        ForEach(frame?.tags ?? [], id: \.self) { tag in
+          AccessTag(words: tag)
+            .accessibilityIdentifier("session.tag")
+        }
       }
     }
     .accessibilityElement(children: .contain)
@@ -431,10 +451,10 @@ private struct ItemView: View {
 
   var body: some View {
     switch item.kind {
-    case .unread(let words):
+    case .unread(let words, let withheld):
       // Centred over what the conversation will fill, once it can be read.
       VStack(spacing: 12) {
-        Image(systemName: "arrow.down.app")
+        Image(systemName: withheld ? "lock" : "arrow.down.app")
           .font(.largeTitle)
           .accessibilityHidden(true)
         Text(verbatim: words)
@@ -515,11 +535,12 @@ private struct ItemView: View {
 }
 
 /// Where the work of a Session being begun would be, once its Server refused it, in red, or never answered so that
-/// it may have begun, in orange: what is known, and "Try again", which asks again with the same Prompt.
+/// it may have begun, in orange: what is known, and "Try again", which asks again with the same Prompt, but where the
+/// Server does not let this phone begin it.
 private struct RefusedRow: View {
   let words: String
   let mayHaveBegun: Bool
-  let tryAgain: String
+  let tryAgain: String?
   let model: SessionModel
 
   var body: some View {
@@ -532,15 +553,17 @@ private struct RefusedRow: View {
         Image(systemName: mayHaveBegun ? "questionmark.circle.fill" : "exclamationmark.triangle.fill")
       }
       .foregroundStyle(tint)
-      Button {
-        Task { await model.tryAgain() }
-      } label: {
-        Text(verbatim: tryAgain)
+      if let tryAgain {
+        Button {
+          Task { await model.tryAgain() }
+        } label: {
+          Text(verbatim: tryAgain)
+        }
+        .buttonStyle(.bordered)
+        .controlSize(.small)
+        .disabled(model.retrying)
+        .accessibilityIdentifier("session.tryAgain")
       }
-      .buttonStyle(.bordered)
-      .controlSize(.small)
-      .disabled(model.retrying)
-      .accessibilityIdentifier("session.tryAgain")
     }
     .font(.footnote)
     .padding(10)
@@ -754,6 +777,43 @@ private struct BarView: View {
     .background(tint.opacity(0.12), in: Capsule())
     .accessibilityElement(children: .contain)
     .accessibilityIdentifier("session.bar")
+  }
+}
+
+/// Why nothing is sent to a Session running past how far this phone's work may, and the one tap that lowers it, which
+/// asks nothing first.
+private struct CeilingBannerView: View {
+  let banner: CeilingBanner
+  let lowering: Bool
+  let lower: () -> Void
+
+  var body: some View {
+    VStack(alignment: .leading, spacing: 8) {
+      Label {
+        Text(verbatim: banner.words)
+          .fixedSize(horizontal: false, vertical: true)
+          .accessibilityIdentifier("session.pastCeilingWords")
+      } icon: {
+        Image(systemName: "exclamationmark.shield")
+          .foregroundStyle(.orange)
+      }
+      if let label = banner.lower {
+        Button(action: lower) {
+          Text(verbatim: label)
+        }
+        .buttonStyle(.bordered)
+        .controlSize(.small)
+        .tint(.orange)
+        .disabled(lowering)
+        .accessibilityIdentifier("session.lowerPosture")
+      }
+    }
+    .font(.footnote)
+    .padding(10)
+    .frame(maxWidth: .infinity, alignment: .leading)
+    .background(Color.orange.opacity(0.1), in: RoundedRectangle(cornerRadius: 12))
+    .accessibilityElement(children: .contain)
+    .accessibilityIdentifier("session.pastCeiling")
   }
 }
 
@@ -1014,6 +1074,8 @@ final class SessionModel {
   private(set) var popped = false
   /// Whether a stop is under way, which dims Stop until it returns.
   private(set) var stopping = false
+  /// Whether the Session's Approval Posture is being lowered, which dims the offer until it returns.
+  private(set) var lowering = false
   /// Whether a refused beginning is being asked again, which dims its "Try again" until it returns.
   private(set) var retrying = false
   /// The queued Prompts an act is under way on.
@@ -1101,6 +1163,18 @@ final class SessionModel {
     do {
       try await opened.stop()
       take(core.draft(for: session))
+    } catch {
+      failed(error)
+    }
+  }
+
+  /// Lowers the Session to the highest posture its Remote lets this phone's work run under; the composer sends again as
+  /// the frame says so.
+  func lowerPosture() async {
+    lowering = true
+    defer { lowering = false }
+    do {
+      try await opened.lowerPosture()
     } catch {
       failed(error)
     }
@@ -1233,7 +1307,7 @@ final class SessionModel {
     switch error {
     case .Gone: popped = true
     case .Invalid(let message): invalid = message
-    case .Unreachable(let message), .Refused(let message): show(message)
+    case .Unreachable(let message), .Refused(let message), .Forbidden(let message): show(message)
     }
   }
 

@@ -91,6 +91,18 @@
       /// the phone is not paired with, Indexer on the home lab while the workstation hears nothing from it, and Mapper
       /// on a Server the workstation is too old to give the key of open nothing.
       case remoteSubagents
+      /// The `remoteSubagents` phone whose home lab holds Parser to less than the workstation's Agent would have it take,
+      /// so its header says "Accept edits (capped)".
+      case cappedSubagent
+      /// The `several` phone held to something by each of its servers: the workstation, where the Outlook stands, lets it
+      /// only read; the laptop lets it work up to routine work, and its Sessions `/4`, waiting on two Approvals, and
+      /// `/5`, at rest, run unrestricted, past that; and the home lab has paused it, so one subdued row stands in place
+      /// of its Sessions. A Prompt holding "forbidden" is refused as one to work still running past the limit is, and a
+      /// Session begun with one as its server never lets it begin.
+      case limited
+      /// The `paired` phone whose workstation pauses it a moment after the app opens, and lets it go on again a while
+      /// after that.
+      case pausedThere
     }
 
     /// The relay the fake's workstation is reached through in the relay scenarios, and its Invite offers.
@@ -133,6 +145,11 @@
     /// Whether the workstation's Agents run on an ACP Provider that takes no steer.
     private let onAnAcpProvider: Bool
 
+    /// What each Remote held lets the phone do, by its name: everything, where nothing is said of it here.
+    private let limits: Mutex<[String: FakeAccess]>
+    /// The Sessions that run unrestricted, past the routine work their Remote holds the phone to.
+    private let unrestricted: Set<String>
+
     /// How this phone stands at each relay it is logged in at, by its address.
     private let relayStandings: Mutex<[String: FakeRelayStanding]>
     /// The Remotes, by name, also reached through `relay`.
@@ -152,6 +169,11 @@
     public init(_ scenario: Scenario, loginConfirmsAfter: Duration? = nil, keepingDraftsIn drafts: URL? = nil) {
       acts = FakeActs(keepingDraftsIn: drafts)
       device = Mutex(Self.device(in: scenario))
+      // The laptop is too old to say, as it is to say which Agent a new Session would get, but where it limits the phone.
+      limits = Mutex(
+        scenario == .limited
+          ? ["workstation": .observe, "laptop": .operate, "homelab": .paused] : ["laptop": .unsaid])
+      unrestricted = scenario == .limited ? ["laptop-key/4", "laptop-key/5"] : []
       let relayScenarios: [Scenario] = [.relayLogin, .relayed, .loginNeeded, .otherAccount, .relayTurnedOff]
       relayed = Mutex(relayScenarios.contains(scenario) ? ["workstation"] : [])
       let standings: [String: FakeRelayStanding] =
@@ -187,16 +209,18 @@
         }
       tree = FakeTree(
         reading: scenario == .unreadTree ? .never : scenario == .unreadableTree ? .fails : .lands, waits: waits,
-        refusesStops: scenario == .subagentStopRefused, spansServers: scenario == .remoteSubagents)
+        refusesStops: scenario == .subagentStopRefused,
+        spansServers: scenario == .remoteSubagents || scenario == .cappedSubagent, held: scenario == .cappedSubagent)
       let remotes: [ServerRow] =
         switch scenario {
         case .fresh, .named, .pairAgain: []
         case .paired, .offline, .unreadTree, .unreadableTree, .subagentStopRefused, .subagentWaits, .subagentsWait,
           .longSubagentName, .composing, .acpProvider, .relayLogin, .relayed, .loginNeeded, .otherAccount,
           .relayTurnedOn,
-          .relayTurnedOff, .lastRemovedThere, .longSession:
+          .relayTurnedOff, .lastRemovedThere, .longSession, .pausedThere:
           [Self.workstation(named: "workstation")]
-        case .several, .reaching, .unreachable, .sidekick, .releases, .removedThere, .remoteSubagents:
+        case .several, .reaching, .unreachable, .sidekick, .releases, .removedThere, .remoteSubagents, .cappedSubagent,
+          .limited:
           [Self.workstation(named: "workstation"), Self.laptop, Self.homelab]
         case .emptyServer: [Self.scratch]
         }
@@ -218,7 +242,7 @@
         scenario == .releases
         ? Notice(id: 1, words: "workstation runs a newer Shaman; some things may not show") : nil
       if scenario == .several || scenario == .reaching || scenario == .unreachable || scenario == .sidekick
-        || scenario == .releases || scenario == .remoteSubagents
+        || scenario == .releases || scenario == .remoteSubagents || scenario == .cappedSubagent || scenario == .limited
       {
         turn("workstation")
       }
@@ -240,7 +264,23 @@
           self.forget(row, removedThere: true)
         }
       }
-      if scenario == .composing || scenario == .acpProvider {
+      if scenario == .pausedThere {
+        // `--paused-after <seconds>` and `--resumed-after <seconds>` make each moment as long as a UI test needs.
+        func after(_ flag: String, or otherwise: Double) -> Duration {
+          guard let at = arguments.firstIndex(of: flag), arguments.indices.contains(at + 1),
+            let seconds = Double(arguments[at + 1])
+          else { return .seconds(otherwise) }
+          return .seconds(seconds)
+        }
+        let (pausing, resuming) = (after("--paused-after", or: 3), after("--resumed-after", or: 10))
+        Task { [weak self] in
+          try? await Task.sleep(for: pausing)
+          self?.limit("workstation", to: .paused)
+          try? await Task.sleep(for: resuming)
+          self?.limit("workstation", to: .full)
+        }
+      }
+      if scenario == .composing || scenario == .acpProvider || scenario == .pausedThere || scenario == .limited {
         turnedWorkspace.withLock { $0["workstation"] = "shaman" }
       }
       if sidekick {
@@ -256,6 +296,28 @@
           try? await Task.sleep(for: after)
           self?.workstationServesThroughRelay(on)
         }
+      }
+    }
+
+    /// What the Remote `name` lets the phone do now.
+    func access(of name: String) -> FakeAccess {
+      limits.withLock { $0[name] ?? .full }
+    }
+
+    /// Whether any Remote held lets the phone begin a Session.
+    func canBegin() -> Bool {
+      heldNames().contains { access(of: $0).withheld("") == nil }
+    }
+
+    /// The Remote `name` tells the phone it lets it do what `access` says from now on, as the core follows it: whatever
+    /// shows it shows it again, and every Session open on it says so.
+    func limit(_ name: String, to access: FakeAccess) {
+      limits.withLock { $0[name] = access }
+      tellServers()
+      tellWindows { window in
+        window.limitSessions(on: name, to: access)
+        window.turnedOutlook()
+        window.tellListing()
       }
     }
 
@@ -393,6 +455,8 @@
       let named = held.withLock { $0.count > 1 }
       let listed = workspace.flatMap { FakeWorkspace.find(remote, $0) }
       let cut = unreachable.withLock { $0[remote] != nil }
+      let access = access(of: remote)
+      let withheld = access.withheld(named ? remote : "the server")
       let workingCopy = workspace != nil && listed.map({ if case .bare = $0.source { true } else { false } }) == true
       return Landing(
         title: "New session",
@@ -420,8 +484,8 @@
               : "\(named) runs a Shaman too old to work with this app: update Shaman there. Nothing begins there "
                 + "until then."
           },
-        note: note, placeholder: "Message",
-        canSend: workspace != nil && !cut && !workingCopy && behind[remote] == nil,
+        note: note, tag: access.tag, withheld: withheld, placeholder: "Message",
+        canSend: workspace != nil && !cut && !workingCopy && behind[remote] == nil && withheld == nil,
         draft: FakeOpenedSession.landingDraft)
     }
 
@@ -430,7 +494,8 @@
     func picker(chosen: (String, String)?, query: String) -> WorkspacePicker {
       FakeWorkspace.picker(
         on: held.withLock { $0.map(\.name) }, unanswered: unanswered,
-        unreachable: Set(unreachable.withLock { $0.keys }), chosen: chosen, query: query)
+        unreachable: Set(unreachable.withLock { $0.keys }), chosen: chosen, query: query,
+        access: limits.withLock { $0 })
     }
 
     /// The Agent the fake's Remote `remote` says a new Session would get, in words and led by its Provider's glyph:
@@ -460,7 +525,8 @@
       // A Subagent's Session is listed nowhere, and is read from its tree.
       let delegated = FakeTree.member(session) != nil && remotes.contains("workstation")
       let gone = SessionFrame(
-        title: "", place: "", gone: "This session no longer exists", bar: nil, composer: nil, queued: [],
+        title: "", place: "", tags: [], gone: "This session no longer exists", bar: nil, composer: nil, withheld: nil,
+        queued: [],
         intervention: nil, tree: nil, waiting: [], steppedBack: false)
       // Only the workstation's Agents run on the ACP Provider.
       let steers = !(onAnAcpProvider && found?.remote == "workstation")
@@ -500,7 +566,10 @@
       let opened = FakeOpenedSession(
         session: session, frame: frame, scenario: read, unreachable: cut,
         steers: steers, acts: acts, tree: FakeTree.holds(session) && read != nil ? tree : nil,
-        sidekick: sidekick && FakeSidekick.holds(session), apart: apart)
+        sidekick: sidekick && FakeSidekick.holds(session), apart: apart,
+        access: session.split(separator: "/").first.map { access(of: String($0.dropLast(4))) } ?? .full,
+        named: remotes.count > 1 ? String(session.prefix { $0 != "/" }.dropLast(4)) : "the server",
+        unrestricted: unrestricted.contains(session))
       return (opened, found)
     }
 
@@ -616,7 +685,7 @@
       var listing = FakeSession.listing(
         of: sessions.withLock { $0 }, on: remotes, unanswered: unanswered,
         unreachable: unreachable.withLock { $0 }.merging(behind) { held, _ in held }, showing: showing,
-        scope: scope, query: query, now: Date())
+        scope: scope, query: query, access: limits.withLock { $0 }, now: Date())
       // A Remote renamed is named so where a row names its Origin.
       for (was, now) in renamed.withLock({ $0 }) {
         for index in listing.active.indices where listing.active[index].place.hasPrefix("\(was) · ") {
@@ -643,6 +712,7 @@
         var row = held
         row.name = shown(held.name)
         row.removal = Self.removal(of: row.name)
+        row.access = access(of: held.name).summary
         if relayed.contains(held.name) {
           row.ways.append(Self.relayWay(standings[Self.relay]))
         }
@@ -996,7 +1066,7 @@
 
     private static func workstation(named name: String) -> ServerRow {
       ServerRow(
-        remote: fingerprint, name: name, fingerprint: fingerprint,
+        remote: fingerprint, name: name, fingerprint: fingerprint, access: "Full",
         ways: [
           WayRow(address: "192.168.1.20:7791", state: .answering, words: "answering", login: nil),
           WayRow(address: "100.64.0.7:7791", state: .notAnswering, words: "not answering", login: nil),
@@ -1012,19 +1082,19 @@
     /// The scratch Server of `emptyServer`, which holds nothing.
     private static let scratch = ServerRow(
       remote: "0a1b2c3d4e5f60718293a4b5c6d7e8f90a1b2c3d4e5f60718293a4b5c6d7e8f9", name: "scratch",
-      fingerprint: "0a1b2c3d4e5f60718293a4b5c6d7e8f90a1b2c3d4e5f60718293a4b5c6d7e8f9",
+      fingerprint: "0a1b2c3d4e5f60718293a4b5c6d7e8f90a1b2c3d4e5f60718293a4b5c6d7e8f9", access: "Full",
       ways: [WayRow(address: "192.168.1.50:7791", state: .answering, words: "answering", login: nil)],
       removal: removal(of: "scratch"))
 
     private static let laptop = ServerRow(
       remote: "5d1e8f0a2c4b6d8e0f1a3c5e7b9d2f4a6c8e0b1d3f5a7c9e2b4d6f8a0c1e3b5d", name: "laptop",
-      fingerprint: "5d1e8f0a2c4b6d8e0f1a3c5e7b9d2f4a6c8e0b1d3f5a7c9e2b4d6f8a0c1e3b5d",
+      fingerprint: "5d1e8f0a2c4b6d8e0f1a3c5e7b9d2f4a6c8e0b1d3f5a7c9e2b4d6f8a0c1e3b5d", access: "Full",
       ways: [WayRow(address: "100.84.12.7:7791", state: .answering, words: "answering", login: nil)],
       removal: removal(of: "laptop"))
 
     private static let homelab = ServerRow(
       remote: "e2b4d6f8a0c1e3b55d1e8f0a2c4b6d8e0f1a3c5e7b9d2f4a6c8e0b1d3f5a7c9a", name: "homelab",
-      fingerprint: "e2b4d6f8a0c1e3b55d1e8f0a2c4b6d8e0f1a3c5e7b9d2f4a6c8e0b1d3f5a7c9a",
+      fingerprint: "e2b4d6f8a0c1e3b55d1e8f0a2c4b6d8e0f1a3c5e7b9d2f4a6c8e0b1d3f5a7c9a", access: "Full",
       ways: [WayRow(address: "192.168.1.40:7791", state: .answering, words: "answering", login: nil)],
       removal: removal(of: "homelab"))
 

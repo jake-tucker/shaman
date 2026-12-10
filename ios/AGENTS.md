@@ -104,55 +104,63 @@ xcrun simctl launch --terminate-running-process "$UDID" com.jaketucker.shaman --
 ```
 
 `--open <session>` opens the Session a listing row names at launch, however the columns stand, so a screenshot needs no
-tap. Over the fake each Session reads as one of `FakeConversation.Scenario`'s cases: in `paired`, `workstation-key/1`
-is a working Turn, `/7` a settled one, `/8` a stopped one, `/9` a failed one and `/11` a Session Working only for a
-Prompt not yet delivered, which Stop withdraws and gives back to the composer, `/3` waits on an Approval of a command,
-its sheet presenting itself, `/13` waits on a Questionnaire of three Questions (one choice with additional text, several
+tap. Over the fake each Session reads as one of `FakeConversation.Scenario`'s cases: in `paired`, `workstation-key/1` is
+a working Turn, `/7` a settled one, `/8` a stopped one, `/9` a failed one and `/11` a Session Working only for a Prompt
+not yet delivered, which Stop withdraws and gives back to the composer, `/3` waits on an Approval of a command, its
+sheet presenting itself, `/13` waits on a Questionnaire of three Questions (one choice with additional text, several
 choices or a written answer, and a secret), and `/12` is a Session whose Agent only waits on its Subagents, whose rows
 among its Turn's work push their own Sessions (`/12.1` and the others `FakeTree` holds, one spawning `/12.4`, which
-cannot be stopped alone), beside a read whose whole each of them pushes too, and whose tree its navigation bar opens
-as a sheet, read a moment after the first of its
-Sessions opens; in `several`, `homelab-key/6` is Monitoring, its bar naming its Watch, and `laptop-key/4` waits on two
-Approvals, presented one by one; in `reaching`, `homelab-key/2` is never read, so its loading mark stands; and in
-`unreachable`, the home lab no longer answers, so `homelab-key/2` opens with its composer taking nothing and saying why.
-In `unreachable` the home lab, every way to which is on the local network, stands as a slim row at the foot of the
-listing and answers once tried again; in `offline` the phone has no network, so its one Remote reads Unreachable however
-often it is tried; in `unreadTree` and `unreadableTree` the `paired` phone's trees are never read, or cannot be, so
-`/12`'s sheet stands at "Loading" or says why; and in `subagentStopRefused` every Subagent's stop is refused, which
-`/12`'s sheet says in its own banner. In `releases` the `several` phone pairs across releases: the laptop no
-longer works with an app as old as this one and the home lab's Shaman is too old for the app, so each stands at the
-listing's foot where an Unreachable row would, naming the side to update, and trying either again is refused saying so;
-a Session on either opens unread, saying why where its conversation would be, its composer taking nothing; and the
-workstation is newer, which a quiet banner beneath the bar says once, at launch, until it is tapped away or has stood
-on screen a while, a sheet over it stopping that while; `--notice-stands <seconds>` makes the while as long as a UI test
-needs.
-In `subagentWaits` `/12` waits on an Approval of its own, its sheet presenting itself, and Explorer, `/12.1`, on
-another, which marks `/12`'s bar once its own is swiped away and whose "Review" pushes `/12.1`, where its sheet presents
-itself; in `subagentsWait` Explorer waits on an Approval and Grepper, `/12.4`, on a Questionnaire, so `/12`'s bar counts
-them and its "Review" opens the tree; and in `longSubagentName` Explorer alone waits, on an Approval, under a name
-longer than any bar has room for. In `remoteSubagents` the `several` phone's `/12` tree spans Servers: Parser,
-`homelab-key/12.7`, works on the home lab, which its entry names and opens it on, inside the workstation's tree and with
-the Outlook left on the workstation, its bar saying "Working · 1 queued", and opened apart from that tree says it is
-the workstation's, "from workstation"; Lights, in an attic the phone is not paired
-with, opens nothing and says so, its row among `/12`'s work pushing what is known of it, and waits on an Approval there,
-so `/12`'s bar names it and its "Review" opens the tree; Indexer stands dimmed, not answering; and Mapper's Server is
-too old to give the key of. In `sidekick` the `several` phone also lists a Sidekick's Session, `workstation-key/20`,
-whose tree, headed "Subagents" as every tree is, stands the Subagents it spawned alone, `/20.2` working and `/20.1`
-settled, which its card's rows open too; the Session it acted on, `laptop-key/22`, is listed as a row of its own. In
-`longSession` the `paired` phone also lists two long Sessions, `FakeLong`'s, of some 600 items of very uneven height,
-short bubbles among long Markdown answers with code blocks and tables, Turn cards and Compactions, each item's words
-numbered so that one can be told from another: `workstation-key/30` has settled, its last item the line "That's
-everything", and in `/31` the last answer streams on for minutes. `LongSessionTests` reads them from screenshots,
-dragging by where the conversation stands on the screen. There too `/32`'s answer is written again every few seconds,
-long under the Model's name and then short without it, and `/33` is `/30` ending in eight one-line answers, which
-Textual draws empty first, so it shrinks under its foot as it opens. A card pushes its Turn's work from `FakeWork`, and
-a row its Activity's whole: in `/7` the work holds a settled Approval, File Changes and the placeholder for a kind a
-newer Server sent, and in `/1` the running command's output grows a line at a time while its screen is up. Every act a
-fake Session is asked is answered as the core would answer it, after a moment: a Prompt holding "fail" is refused, one
-holding "gone" finds the Session gone, which pops its screen, and one holding "unanswered" is never answered, so its
-text stays in the composer with the line saying it may have been sent; answers to a Questionnaire holding "fail" are
-refused. A Prompt sent to a Session at rest, as `/7` is, begins a Turn a moment later, which does nothing until it is
-stopped, so a test sees a new Turn begin; `/11` has none until its Prompt is stopped and sent again.
+cannot be stopped alone), beside a read whose whole each of them pushes too, and whose tree its navigation bar opens as
+a sheet, read a moment after the first of its Sessions opens; in `several`, `homelab-key/6` is Monitoring, its bar
+naming its Watch, and `laptop-key/4` waits on two Approvals, presented one by one; in `reaching`, `homelab-key/2` is
+never read, so its loading mark stands; and in `unreachable`, the home lab no longer answers, so `homelab-key/2` opens
+with its composer taking nothing and saying why. In `unreachable` the home lab, every way to which is on the local
+network, stands as a slim row at the foot of the listing and answers once tried again; in `offline` the phone has no
+network, so its one Remote reads Unreachable however often it is tried; in `unreadTree` and `unreadableTree` the
+`paired` phone's trees are never read, or cannot be, so `/12`'s sheet stands at "Loading" or says why; and in
+`subagentStopRefused` every Subagent's stop is refused, which `/12`'s sheet says in its own banner. In `releases` the
+`several` phone pairs across releases: the laptop no longer works with an app as old as this one and the home lab's
+Shaman is too old for the app, so each stands at the listing's foot where an Unreachable row would, naming the side to
+update, and trying either again is refused saying so; a Session on either opens unread, saying why where its
+conversation would be, its composer taking nothing; and the workstation is newer, which a quiet banner beneath the bar
+says once, at launch, until it is tapped away or has stood on screen a while, a sheet over it stopping that while;
+`--notice-stands <seconds>` makes the while as long as a UI test needs. In `subagentWaits` `/12` waits on an Approval of
+its own, its sheet presenting itself, and Explorer, `/12.1`, on another, which marks `/12`'s bar once its own is swiped
+away and whose "Review" pushes `/12.1`, where its sheet presents itself; in `subagentsWait` Explorer waits on an
+Approval and Grepper, `/12.4`, on a Questionnaire, so `/12`'s bar counts them and its "Review" opens the tree; and in
+`longSubagentName` Explorer alone waits, on an Approval, under a name longer than any bar has room for. In
+`remoteSubagents` the `several` phone's `/12` tree spans Servers: Parser, `homelab-key/12.7`, works on the home lab,
+which its entry names and opens it on, inside the workstation's tree and with the Outlook left on the workstation, its
+bar saying "Working · 1 queued", and opened apart from that tree says it is the workstation's, "from workstation";
+Lights, in an attic the phone is not paired with, opens nothing and says so, its row among `/12`'s work pushing what is
+known of it, and waits on an Approval there, so `/12`'s bar names it and its "Review" opens the tree; Indexer stands
+dimmed, not answering; and Mapper's Server is too old to give the key of. `cappedSubagent` is that phone but that the
+home lab holds Parser to less than its spawner would have it take, which its header says in a tag, "Accept edits
+(capped)". In `limited` each of the `several` phone's servers limits it: the workstation, where the Outlook stands, lets
+it only read, so a Session there has a line in its composer's place and `/3`'s Approval presents no sheet; the laptop
+holds it to routine work, which `laptop-key/4`, waiting on two Approvals, and `/5`, at rest, run past, so a banner over
+the composer lowers each in one tap; and the home lab has paused it, so "homelab [access paused]" stands in place of its
+Sessions and `homelab-key/2` opens saying why it cannot be read. In `pausedThere` the `paired` phone's workstation
+pauses it a few seconds after launch, or after `--paused-after <seconds>`, and lets it go on a while after that, or
+after `--resumed-after <seconds>`, so a Session open stays readable and then heals by itself. In `sidekick` the
+`several` phone also lists a Sidekick's Session, `workstation-key/20`, whose tree, headed "Subagents" as every tree is,
+stands the Subagents it spawned alone, `/20.2` working and `/20.1` settled, which its card's rows open too; the Session
+it acted on, `laptop-key/22`, is listed as a row of its own. In `longSession` the `paired` phone also lists two long
+Sessions, `FakeLong`'s, of some 600 items of very uneven height, short bubbles among long Markdown answers with code
+blocks and tables, Turn cards and Compactions, each item's words numbered so that one can be told from another:
+`workstation-key/30` has settled, its last item the line "That's everything", and in `/31` the last answer streams on
+for minutes. `LongSessionTests` reads them from screenshots, dragging by where the conversation stands on the screen.
+There too `/32`'s answer is written again every few seconds, long under the Model's name and then short without it, and
+`/33` is `/30` ending in eight one-line answers, which Textual draws empty first, so it shrinks under its foot as it
+opens. A card pushes its Turn's work from `FakeWork`, and a row its Activity's whole: in `/7` the work holds a settled
+Approval, File Changes and the placeholder for a kind a newer Server sent, and in `/1` the running command's output
+grows a line at a time while its screen is up. Every act a fake Session is asked is answered as the core would answer
+it, after a moment: a Prompt holding "fail" is refused, one holding "gone" finds the Session gone, which pops its
+screen, and one holding "unanswered" is never answered, so its text stays in the composer with the line saying it may
+have been sent, and one holding "forbidden" is refused as work still running past what its server lets this phone do is;
+answers to a Questionnaire holding "fail" are refused. A Prompt sent to a Session at rest, as `/7` is, begins a Turn a
+moment later, which does nothing until it is stopped, so a test sees a new Turn begin; `/11` has none until its Prompt
+is stopped and sent again.
 
 ```sh
 xcrun simctl launch --terminate-running-process "$UDID" com.jaketucker.shaman --fake paired --open workstation-key/1
@@ -167,7 +175,8 @@ the Outlook stands: in `composing`, the `paired` phone whose Outlook remembers t
 offers send, and a first Prompt turns it into the Provisional Session, reading "Starting", and a moment later into the
 Session the fake began, which the listing then carries; a Prompt holding "refuse" is refused the first time it is asked,
 and one holding "unanswered" is never answered, so it may have begun, which the Landing says once it is left; each begins
-when tried again. In `acpProvider` the `composing` phone's workstation runs its Agents on an ACP Provider that takes
+when tried again; and one holding "forbidden" its server does not let this phone begin, so nothing offers to try
+again. In `acpProvider` the `composing` phone's workstation runs its Agents on an ACP Provider that takes
 no steer, so the Landing's one tile reads "Gemini 3 Pro" over "Gemini CLI · default · default", led by the plug, its
 sheet listing that Provider's two Models with Mode at its foot, and while `/1` works, send queues what is
 written behind the Turn, offering nothing on holding it, and the Prompt queued offers no "Steer now". In `paired` no
@@ -515,6 +524,10 @@ If the phone is locked, stop and ask for it to be unlocked.
   presented by "Other model" alone, and the new-session screen never takes the keyboard by itself. A combination is
   kept once its Server is seen holding the Session, never for a beginning refused or unanswered, and the Server's own
   combination, however it is come back to, is nothing chosen, so a Session begun with it names no Agent.
+- What a server lets this phone do, its Grant (ADR-0106, ADR-0107), the core says and Swift judges nothing of. A frame
+  with `withheld` has no composer, and that line stands in its place, in the same part of the foot; what the composer
+  held is kept. A header's `tags` are short and never cut before the place beside them is. The words are kept for
+  every Client in `shaman-client-model`'s `remote_access`.
 - A listener the core tells of changes becomes an `AsyncStream` through `listened`, whose ending cancels the core's
   subscription.
 - What is the app's and no window's, the front, background time and the network path, is followed once by `AppFollower`,

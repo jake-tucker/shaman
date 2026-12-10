@@ -295,6 +295,10 @@ final class LiveOpenedSession: OpenedSession {
     try await acted { try await session.cancelQueued(prompt: prompt) }
   }
 
+  func lowerPosture() async throws(ActError) {
+    try await acted { try await session.lowerPosture() }
+  }
+
   func stop() async throws(ActError) {
     try await acted { try await session.stop() }
   }

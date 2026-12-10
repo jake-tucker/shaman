@@ -101,10 +101,14 @@
         return .nowhere
       }
       let shown = fake.shown(name)
-      let place = turnedWorkspace.withLock { $0[name] }.map { "\(shown) · \($0)" } ?? shown
+      let access = fake.access(of: name)
+      let withheld = access.withheld(shown) != nil
+      let lead = withheld ? "No new sessions on" : "New sessions begin in"
+      let after = withheld ? access.tag : turnedWorkspace.withLock { $0[name] }
+      let place = after.map { "\(shown) · \($0)" } ?? shown
       return .remote(
         name: shown,
-        beginsIn: BeginsIn(lead: "New sessions begin in", place: place, said: "New sessions begin in \(place)"))
+        beginsIn: BeginsIn(lead: lead, place: place, said: "\(lead) \(place)", canBegin: fake.canBegin()))
     }
 
     /// Where this window's Outlook stands now.
@@ -269,6 +273,9 @@
       guard let remote = currentRemote(), let workspace = landing.workspace else {
         throw .Invalid(message: landing.asks ?? "Pair with a server to begin a session there")
       }
+      if let withheld = landing.withheld {
+        throw .Forbidden(message: withheld)
+      }
       if let workingCopy = landing.workingCopy {
         throw .Invalid(message: workingCopy)
       }
@@ -316,7 +323,7 @@
           title: "New session", place: "", workspace: nil, asks: "Pair with a server to begin a session there",
           elsewhere: nil, worktree: nil, workingCopy: nil, models: nil, agent: nil, providerGlyph: nil,
           unreachable: nil,
-          note: note,
+          note: note, tag: nil, withheld: nil,
           placeholder: "Message", canSend: false,
           draft: FakeOpenedSession.landingDraft)
       }
@@ -387,6 +394,13 @@
         steppingBack.withLock { $0.append(opened) }
       }
       return opened
+    }
+
+    /// Has every Session this window has open on the Remote `name` say what it lets the phone do now, `access`.
+    func limitSessions(on name: String, to access: FakeAccess) {
+      for session in opened.withLock({ $0 }) where session.reference.hasPrefix("\(name)-key/") {
+        session.limit(to: access)
+      }
     }
 
     /// Ends every Session this window has open on the Remote `name` names, which is held no more.

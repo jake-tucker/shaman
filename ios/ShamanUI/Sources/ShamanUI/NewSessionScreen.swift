@@ -12,7 +12,8 @@ import SwiftUI
 /// Worktree, chosen as the screen opens, or a new one. Where its Server names the Agent a Session would get and lists
 /// its Models, the model selector chooses another, the Server's own chosen as the screen opens. Where nothing can
 /// begin, as on an Unreachable Remote, a bare Repository or where no Workspace is remembered, the composer takes a
-/// draft and send is disabled.
+/// draft and send is disabled; and where the Remote does not let this phone begin one, a line in the composer's place
+/// says why, what it held kept.
 struct NewSessionScreen: View {
   let model: NewSessionModel
   let stack: SessionStack
@@ -66,7 +67,13 @@ private struct LandingView: View {
         LandingUnreachable(line: line)
       }
     } field: { landing in
-      LandingField(landing: landing, model: model, writing: $writing)
+      if let withheld = landing.withheld {
+        WithheldLine(words: withheld)
+          .accessibilityIdentifier("landing.withheld")
+          .readingSides()
+      } else {
+        LandingField(landing: landing, model: model, writing: $writing)
+      }
     } below: {
       // With no Session open there is nothing to stand there.
       Spacer(minLength: 0)
@@ -88,13 +95,19 @@ private struct LandingView: View {
           Text(verbatim: model.landing?.title ?? "")
             .font(.headline)
             .accessibilityIdentifier("landing.title")
-          if let place = model.landing?.place, !place.isEmpty {
-            Text(verbatim: place)
-              .font(.caption)
-              .foregroundStyle(.secondary)
-              .lineLimit(1)
-              .truncationMode(.middle)
-              .accessibilityIdentifier("landing.place")
+          HStack(spacing: 4) {
+            if let place = model.landing?.place, !place.isEmpty {
+              Text(verbatim: place)
+                .font(.caption)
+                .foregroundStyle(.secondary)
+                .lineLimit(1)
+                .truncationMode(.middle)
+                .accessibilityIdentifier("landing.place")
+            }
+            if let tag = model.landing?.tag {
+              AccessTag(words: tag)
+                .accessibilityIdentifier("landing.tag")
+            }
           }
         }
         .accessibilityElement(children: .contain)
@@ -410,7 +423,8 @@ final class NewSessionModel {
     } catch {
       switch error {
       case .Invalid(let message): invalid = message
-      case .Unreachable(let message), .Refused(let message), .Gone(let message): banner = message
+      case .Unreachable(let message), .Refused(let message), .Forbidden(let message), .Gone(let message):
+        banner = message
       }
     }
   }

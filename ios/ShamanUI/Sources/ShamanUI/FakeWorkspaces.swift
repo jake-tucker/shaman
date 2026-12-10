@@ -86,10 +86,11 @@
     }
 
     /// The Workspace Picker over the Remotes `remotes`, of which those `unanswered` have yet to list their Workspaces
-    /// and those `unreachable` read Unreachable, the Outlook standing in `chosen`, searched for `query`.
+    /// and those `unreachable` read Unreachable, each letting the phone do what `access` says, the Outlook standing in
+    /// `chosen`, searched for `query`.
     static func picker(
       on remotes: [String], unanswered: [String], unreachable: Set<String>, chosen: (remote: String, name: String)?,
-      query: String
+      query: String, access: [String: FakeAccess] = [:]
     ) -> WorkspacePicker {
       let originNamed = remotes.count > 1
       let query = query.trimmingCharacters(in: .whitespaces)
@@ -110,7 +111,7 @@
         return WorkspaceSection(
           header: originNamed ? remote : nil,
           unreachable: unreachable.contains(remote) ? (originNamed ? "Unreachable" : "The server is unreachable") : nil,
-          rows: rows,
+          rows: rows, note: access[remote]?.pickerNote(originNamed ? remote : "the server"),
           line: rows.isEmpty ? (unanswered.contains(remote) ? "Loading workspaces…" : "No workspaces") : nil)
       }
       return WorkspacePicker(

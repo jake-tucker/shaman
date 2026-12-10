@@ -27,21 +27,25 @@
 
     /// The listing `sessions` make on the Remotes `remotes`, of which those `unanswered` have yet to answer and those
     /// `unreachable` read Unreachable for the reason each says, with as many as `onShow` of the shelf's rows on show,
-    /// narrowed to `scope` and searched for `query`.
+    /// narrowed to `scope` and searched for `query`, each letting the phone do what `access` says.
     static func listing(
       of sessions: [FakeSession], on remotes: [String], unanswered: [String],
       unreachable: [String: UnreachableHint] = [:], showing onShow: Int, scope: FakeScope = .everywhere,
-      query: String = "", now: Date
+      query: String = "", access: [String: FakeAccess] = [:], now: Date
     ) -> Listing {
       let scope = scope.within(remotes, sessions: sessions)
       let originNamed = remotes.count > 1
-      let held = sessions.filter { remotes.contains($0.remote) && !unanswered.contains($0.remote) }
+      let held = sessions.filter {
+        remotes.contains($0.remote) && !unanswered.contains($0.remote) && access[$0.remote] != .paused
+      }
       let inScope = held.filter { scope.holds($0) }
       let active = inScope.filter { !$0.settled }.map {
-        $0.active(originNamed: originNamed, dimmed: unreachable[$0.remote] != nil, now: now)
+        $0.active(
+          originNamed: originNamed, dimmed: unreachable[$0.remote] != nil, settles: access[$0.remote] != .observe,
+          now: now)
       }
       let settled = inScope.filter(\.settled).sorted { $0.moved < $1.moved }.map {
-        $0.settledRow(dimmed: unreachable[$0.remote] != nil, now: now)
+        $0.settledRow(dimmed: unreachable[$0.remote] != nil, unsettles: access[$0.remote] != .observe, now: now)
       }
       let found: [FoundRow]? =
         query.isEmpty
@@ -52,10 +56,11 @@
       let slim = remotes.filter { scope.reaches($0) }.compactMap { remote in
         unreachable[remote].map { Self.unreachableRow(remote, hint: $0, originNamed: originNamed) }
       }
+      let withheld = remotes.filter { scope.reaches($0) && unreachable[$0] == nil && access[$0] == .paused }
       let nothing = found.map(\.isEmpty) ?? (active.isEmpty && settled.isEmpty)
       let empty: String?
       // A search says it found nothing while it goes on saying who is being reached.
-      if !nothing || (!waiting.isEmpty && found == nil) {
+      if !nothing || (!(waiting.isEmpty && withheld.isEmpty) && found == nil) {
         empty = nil
       } else {
         empty =
@@ -75,6 +80,10 @@
         active: found == nil ? active : [],
         waiting: reaching(waiting, originNamed: originNamed),
         unreachable: slim,
+        withheld: withheld.map {
+          WithheldRow(
+            remote: FakeCore.fingerprint(of: $0), words: "\(originNamed ? $0 : "Server") [access paused]")
+        },
         settledHeader: "Settled",
         settled: found == nil ? Array(settled.prefix(onShow)) : [],
         showMore: found == nil && hidden > 0 ? "Show \(min(hidden, shelfBatch)) more" : nil,
@@ -187,7 +196,7 @@
       return "Reaching \(named)…"
     }
 
-    private func active(originNamed: Bool, dimmed: Bool, now: Date) -> ActiveRow {
+    private func active(originNamed: Bool, dimmed: Bool, settles: Bool, now: Date) -> ActiveRow {
       let slot: Slot =
         switch standing {
         case .working: .running(words: "Working", since: now.addingTimeInterval(-running))
@@ -199,13 +208,13 @@
         }
       return ActiveRow(
         session: id, place: originNamed ? "\(remote) · \(workspace)" : workspace, glyph: glyph, title: title,
-        checkout: checkout, standing: standing, slot: slot, settle: "Settle", dimmed: dimmed)
+        checkout: checkout, standing: standing, slot: slot, settle: settles ? "Settle" : nil, dimmed: dimmed)
     }
 
-    private func settledRow(dimmed: Bool, now: Date) -> SettledRow {
+    private func settledRow(dimmed: Bool, unsettles: Bool, now: Date) -> SettledRow {
       SettledRow(
-        session: id, glyph: glyph, title: title, ended: now.addingTimeInterval(-moved), unsettle: "Unsettle",
-        dimmed: dimmed)
+        session: id, glyph: glyph, title: title, ended: now.addingTimeInterval(-moved),
+        unsettle: unsettles ? "Unsettle" : nil, dimmed: dimmed)
     }
 
     private static let branch = "\u{ec6f}"
@@ -255,10 +264,10 @@
         "\(originNamed ? "\(remote) is unreachable" : "The server is unreachable"). Nothing sent goes anywhere until it "
         + "answers."
       return SessionFrame(
-        title: title, place: place, gone: nil, bar: bar,
+        title: title, place: place, tags: [], gone: nil, bar: bar,
         composer: FakeOpenedSession.composer(
           working: bar?.kind == .working, unreachable: unreachable ? line : nil, steers: steers),
-        queued: [], intervention: nil, tree: nil, waiting: [], steppedBack: false)
+        withheld: nil, queued: [], intervention: nil, tree: nil, waiting: [], steppedBack: false)
     }
 
     static let canned: [FakeSession] =

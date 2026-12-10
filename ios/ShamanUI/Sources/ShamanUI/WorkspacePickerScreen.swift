@@ -30,6 +30,17 @@ struct WorkspacePickerScreen: View {
                 .foregroundStyle(.secondary)
                 .accessibilityIdentifier("picker.line")
             }
+            if let note = section.note {
+              Label {
+                Text(verbatim: note)
+              } icon: {
+                Image(systemName: "lock")
+              }
+              .font(.caption)
+              .foregroundStyle(.secondary)
+              .accessibilityElement(children: .combine)
+              .accessibilityIdentifier("picker.note")
+            }
           } header: {
             SectionHeader(section: section)
           }
@@ -205,7 +216,8 @@ final class WorkspacePickerModel {
     } catch {
       switch error {
       case .Invalid(let message): invalid = (row.workspace, message)
-      case .Unreachable(let message), .Refused(let message), .Gone(let message): banner = message
+      case .Unreachable(let message), .Refused(let message), .Forbidden(let message), .Gone(let message):
+        banner = message
       }
       return false
     }

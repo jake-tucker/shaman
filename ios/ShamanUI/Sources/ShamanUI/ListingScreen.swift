@@ -112,6 +112,7 @@ struct ListingScreen: View {
         waitingRow(waiting)
       }
       unreachableRows(listing)
+      withheldRows(listing)
     } else {
       shelves(listing)
     }
@@ -125,6 +126,7 @@ struct ListingScreen: View {
         waitingRow(waiting)
       }
       unreachableRows(listing)
+      withheldRows(listing)
     }
     if !listing.settled.isEmpty {
       Section {
@@ -177,6 +179,22 @@ struct ListingScreen: View {
     }
   }
 
+  /// A subdued row at the foot of the active rows for each Remote that lets this phone read none of its Sessions, which
+  /// stands for all of them and offers nothing.
+  private func withheldRows(_ listing: Listing) -> some View {
+    ForEach(listing.withheld, id: \.remote) { row in
+      HStack(spacing: 8) {
+        Image(systemName: "lock")
+          .accessibilityHidden(true)
+        Text(verbatim: row.words)
+      }
+      .font(.footnote)
+      .foregroundStyle(.secondary)
+      .accessibilityElement(children: .combine)
+      .accessibilityIdentifier("listing.withheld")
+    }
+  }
+
   private func active(_ row: ActiveRow) -> some View {
     RowButton {
       stack.open(row.session)
@@ -200,8 +218,10 @@ struct ListingScreen: View {
     }
     .accessibilityIdentifier("listing.settled")
     .swipeActions(edge: .trailing) {
-      Button(row.unsettle) { Task { await model.unsettle(row.session) } }
-        .tint(.indigo)
+      if let unsettle = row.unsettle {
+        Button(unsettle) { Task { await model.unsettle(row.session) } }
+          .tint(.indigo)
+      }
     }
   }
 
@@ -236,6 +256,7 @@ struct ListingScreen: View {
       } label: {
         Label("New session", systemImage: "square.and.pencil")
       }
+      .disabled(!beginsIn.canBegin)
       .accessibilityIdentifier("home.compose")
     }
     .visibilityPriority(.high)

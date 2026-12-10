@@ -115,7 +115,7 @@ struct PushedScreen: View {
     ColumnsScreen(
       core: FakeWindow(.paired), appVersion: "0.1.0 (1)",
       beginsIn: BeginsIn(
-        lead: "New sessions begin in", place: "workstation", said: "New sessions begin in workstation"),
+        lead: "New sessions begin in", place: "workstation", said: "New sessions begin in workstation", canBegin: true),
       invite: nil)
   }
 
@@ -123,7 +123,7 @@ struct PushedScreen: View {
     ColumnsScreen(
       core: FakeWindow(.several), appVersion: "0.1.0 (1)",
       beginsIn: BeginsIn(
-        lead: "New sessions begin in", place: "workstation", said: "New sessions begin in workstation"),
+        lead: "New sessions begin in", place: "workstation", said: "New sessions begin in workstation", canBegin: true),
       invite: nil)
   }
 #endif

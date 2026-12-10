@@ -1318,6 +1318,7 @@ private final class CountedSession: OpenedSession {
   func queue(_ text: String) async throws(ActError) { try await opened.queue(text) }
   func steerNow(_ prompt: String) async throws(ActError) { try await opened.steerNow(prompt) }
   func cancelQueued(_ prompt: String) async throws(ActError) { try await opened.cancelQueued(prompt) }
+  func lowerPosture() async throws(ActError) { try await opened.lowerPosture() }
   func stop() async throws(ActError) { try await opened.stop() }
   func decide(_ approval: String, _ decision: DecisionKind) async throws(ActError) {
     try await opened.decide(approval, decision)
