@@ -36,8 +36,9 @@ const CHECKS_KEPT: usize = 64;
 /// How long a Server keeps a pull request's checks before it reads them
 /// afresh, in milliseconds: asked again sooner, it would say the same.
 const CHECKS_FRESH_FOR: u64 = 15_000;
-/// How long until those that could not be read are asked for again.
-const CHECKS_RETRIED_AFTER: u64 = 60_000;
+/// How long until those that could not be read, or that only wait on somebody's
+/// approval, are asked for again.
+const CHECKS_READ_SELDOM: u64 = 60_000;
 
 /// What the list of a Session's links is called.
 pub const LINKS_AND_WATCHES: &str = "Links and watches";
@@ -246,15 +247,19 @@ impl HeldChecks {
     /// where they could not be read.
     fn due_at(&self) -> Option<SessionTimestamp> {
         let read_at = self.read_at?;
+        let stands = |state| {
+            self.checks
+                .iter()
+                .flatten()
+                .any(|check| check.state == state)
+        };
         let after = if self.failure.is_some() {
-            CHECKS_RETRIED_AFTER
-        } else if self.checks.iter().flatten().any(|check| {
-            matches!(
-                check.state,
-                PullRequestCheckState::Pending | PullRequestCheckState::ActionRequired
-            )
-        }) {
+            CHECKS_READ_SELDOM
+        } else if stands(PullRequestCheckState::Pending) {
             CHECKS_FRESH_FOR
+        } else if stands(PullRequestCheckState::ActionRequired) {
+            // Somebody has yet to approve it, who may be hours about it.
+            CHECKS_READ_SELDOM
         } else {
             return None;
         };

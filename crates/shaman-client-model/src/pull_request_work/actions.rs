@@ -1117,6 +1117,7 @@ impl PullRequestWork {
             commit_message: said(&draft.message).filter(|_| commits),
             pr_title: said(&draft.title).filter(|_| opens),
             pr_body: said(&draft.body).filter(|_| opens),
+            // Said of what it is confirmed at: see `ActionPlan::of`.
             expected_branch: None,
             expected_head: None,
         })
