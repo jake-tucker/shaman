@@ -66,7 +66,8 @@ use crate::protocol::{
     BrokeredSubagentEvent, BrokeredSubagentReading, BrokeredSubagentSnapshotEvent, PeerCapability,
     REMOTE_PARENT_POSTURE_PATH, SendBrokeredDelegationRequest, SendBrokeredDelegationResponse,
     SequencedBrokeredEvent, SessionErrorCode, SessionId, SessionTimestamp,
-    SpawnBrokeredSubagentRequest, SpawnBrokeredSubagentResponse, UpdateRemoteParentPostureRequest,
+    SpawnBrokeredSubagentRequest, SpawnBrokeredSubagentResponse, SubagentTreeChange,
+    UpdateRemoteParentPostureRequest,
 };
 use crate::sessions::{
     BrokeredReadError, BrokeredSpawnCap, BrokeredSpawnError, Persist, RemoteDeletions,
@@ -1053,6 +1054,11 @@ impl SessionOperations {
                             else {
                                 continue;
                             };
+                            if let BrokeredSubagentEvent::TreeChanged { update } = &event.event
+                                && update.change == SubagentTreeChange::TreeDeleted
+                            {
+                                return Followed::Gone(self.why_deleted(target).await);
+                            }
                             let reading = matches!(
                                 event.event,
                                 BrokeredSubagentEvent::ReadingChanged { .. }
@@ -1106,6 +1112,37 @@ impl SessionOperations {
             if self.sessions.remote_follow_wanted(subagent) != Some(true) {
                 return Followed::Ended;
             }
+        }
+    }
+
+    /// Why `target`'s Remote deleted it, which this Server did not ask. One
+    /// whose Pairing with this Server ended, on either side, deletes all it
+    /// ran for it, and says so on the streams it has yet to close: asked
+    /// again, it knows this Server no longer, where one that only deleted the
+    /// Subagent still does.
+    async fn why_deleted(&self, target: &RemoteTarget) -> RemoteEnding {
+        let path = format!("{SESSIONS_PATH}/{}", target.session_id);
+        let asked = self
+            .remotes
+            .ask_as_peer(
+                &target.remote_name,
+                Method::GET,
+                &path,
+                None::<&serde_json::Value>,
+            )
+            .await;
+        let revoked = matches!(
+            asked,
+            Err(RemoteActRefusal::Origin(OriginRefusal::Silent(silent))) if silent.is_revoked()
+        );
+        let paired = self
+            .remotes
+            .paired_by_fingerprint()
+            .contains_key(&target.fingerprint);
+        if revoked || !paired {
+            RemoteEnding::PairingEnded
+        } else {
+            RemoteEnding::Gone
         }
     }
 
