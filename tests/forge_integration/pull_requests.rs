@@ -200,6 +200,7 @@ fn identity() -> AgentIdentity {
 
 fn beginning(directory: &Path, text: &str) -> CreateSessionRequest {
     CreateSessionRequest {
+        linked_issues: Vec::new(),
         linked_pull_requests: Vec::new(),
         preparation_id: None,
         agent_selection: None,
@@ -667,7 +668,7 @@ async fn a_session_begun_on_a_checked_out_pull_request_is_told_of_it_once() {
         "{}",
         told[0]
     );
-    assert!(told[0].contains("\n> Fixes the widget.\n"), "{}", told[0]);
+    assert!(told[0].contains("\nFixes the widget.\n"), "{}", told[0]);
 
     // While it works there, its Worktree is switched to no other branch.
     let refused = served

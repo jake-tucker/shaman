@@ -43,7 +43,8 @@ pub enum PullRequestState {
     Open,
     Closed,
     Merged,
-    /// A state this build does not know, from a side newer than it.
+    /// A state this build does not know, from a side newer than it, or one
+    /// its Forge named that Shaman does not.
     #[serde(other)]
     Unknown,
 }
@@ -151,7 +152,7 @@ impl PullRequestRef {
         let repository = self.repository.trim().to_ascii_lowercase();
         let (owner, name) = repository.split_once('/')?;
         let part = |part: &str| {
-            !part.is_empty()
+            !matches!(part, "" | "." | "..")
                 && part
                     .bytes()
                     .all(|byte| byte.is_ascii_alphanumeric() || b"-_.".contains(&byte))

@@ -22,8 +22,8 @@ use std::fmt;
 use crate::protocol::{ExecutionDirectory, QuestionnaireId, SessionId};
 
 mod issues;
-mod quoted;
 mod pull_requests;
+mod quoted;
 mod sidekick;
 
 pub use issues::{IssueAccount, IssueContext, IssueReading};

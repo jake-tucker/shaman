@@ -13,7 +13,15 @@ use tokio::{
 };
 
 use crate::protocol::{
-    CheckoutStateChanged, CheckoutSummary, MODEL_CATALOG_EVENT, ModelCatalog, RemoteStatus, SESSION_CATALOG_SNAPSHOT_EVENT, SESSION_CATALOG_UPDATED_EVENT, SKILL_CATALOG_UPDATED_EVENT, SessionCatalogChange, SessionCatalogRevision, SessionCatalogSnapshot, SessionCatalogUpdate, SessionCreated, SessionDeleted, SessionId, SessionLinkedIssuesChanged, SessionMonitoringChanged, SessionSettlementChanged, SessionStandingInputsChanged, SessionTitleChanged, SessionTitlePendingChanged, SessionUsageChanged, SessionWorkingChanged, SkillCatalog, UnreachableReason, WORKSPACE_LISTING_EVENT, WorkspaceDescriptionChanged, WorkspaceIconChanged, WorkspaceListing, BranchPullRequestStatus, SessionLinkedPullRequestsChanged,
+    BranchPullRequestStatus, CheckoutStateChanged, CheckoutSummary, MODEL_CATALOG_EVENT,
+    ModelCatalog, RemoteStatus, SESSION_CATALOG_SNAPSHOT_EVENT, SESSION_CATALOG_UPDATED_EVENT,
+    SKILL_CATALOG_UPDATED_EVENT, SessionCatalogChange, SessionCatalogRevision,
+    SessionCatalogSnapshot, SessionCatalogUpdate, SessionCreated, SessionDeleted, SessionId,
+    SessionLinkedIssuesChanged, SessionLinkedPullRequestsChanged, SessionMonitoringChanged,
+    SessionSettlementChanged, SessionStandingInputsChanged, SessionTitleChanged,
+    SessionTitlePendingChanged, SessionUsageChanged, SessionWorkingChanged, SkillCatalog,
+    UnreachableReason, WORKSPACE_LISTING_EVENT, WorkspaceDescriptionChanged, WorkspaceIconChanged,
+    WorkspaceListing,
 };
 
 // What the managed Client hands a Client of a catalog's events, which the conversion below is the managed Client's

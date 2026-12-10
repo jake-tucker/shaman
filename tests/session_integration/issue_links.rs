@@ -211,6 +211,7 @@ impl Begun {
         let client = connected_client(state_dir.path(), channel).await;
         let created = client
             .create_session(CreateSessionRequest {
+                linked_pull_requests: Vec::new(),
                 linked_issues: issues,
                 session_id: None,
                 preparation_id: None,
@@ -618,6 +619,7 @@ async fn a_sidekicks_own_session_holds_no_links() {
     let refused = begun
         .client
         .create_session(CreateSessionRequest {
+            linked_pull_requests: Vec::new(),
             linked_issues: vec![known("12", "Widgets wobble")],
             session_id: None,
             preparation_id: None,
@@ -634,6 +636,7 @@ async fn a_sidekicks_own_session_holds_no_links() {
     let sidekick = begun
         .client
         .create_session(CreateSessionRequest {
+            linked_pull_requests: Vec::new(),
             linked_issues: Vec::new(),
             session_id: None,
             preparation_id: None,
@@ -872,6 +875,7 @@ async fn what_the_first_turn_is_owed_outlives_a_restart_before_it_begins() {
     let client = connected_client(state_dir.path(), channel).await;
     let created = client
         .create_session(CreateSessionRequest {
+            linked_pull_requests: Vec::new(),
             linked_issues: vec![known("12", "Widgets wobble")],
             session_id: None,
             preparation_id: None,
@@ -973,6 +977,7 @@ async fn many_issues_share_what_the_first_turn_carries_of_their_bodies() {
     let refused = begun
         .client
         .create_session(CreateSessionRequest {
+            linked_pull_requests: Vec::new(),
             linked_issues: (1..=MAX_ISSUES_STARTED_FROM + 1)
                 .map(|number| known(&number.to_string(), "One"))
                 .collect(),
@@ -1022,6 +1027,7 @@ async fn a_tracker_that_says_nothing_keeps_no_session_from_beginning() {
     let began = std::time::Instant::now();
     let created = client
         .create_session(CreateSessionRequest {
+            linked_pull_requests: Vec::new(),
             linked_issues: vec![IssueLinkRequest {
                 display_key: Some("#12\nState: Closed".to_owned()),
                 url: Some("javascript:alert(1)".to_owned()),

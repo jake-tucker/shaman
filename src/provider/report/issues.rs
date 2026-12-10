@@ -15,7 +15,7 @@ use std::fmt;
 
 use serde::{Deserialize, Serialize};
 
-use super::quoted::{Quoted, written_by_others};
+use super::quoted::{Quoted, within, written_by_others};
 use crate::{
     issues::{LINE_CHARS, one_line},
     protocol::{ISSUE_PREAMBLE_BODY_BYTES, IssueDetail, SessionIssueLink},
@@ -120,15 +120,6 @@ fn shares(bodies: &[usize]) -> Vec<usize> {
         left -= shares[at];
     }
     shares
-}
-
-/// The most of `text` within `bytes`, ending on a character's boundary.
-fn within(text: &str, bytes: usize) -> &str {
-    let mut end = bytes.min(text.len());
-    while !text.is_char_boundary(end) {
-        end -= 1;
-    }
-    &text[..end]
 }
 
 /// The one text the account is delivered as, whichever harness carries it.

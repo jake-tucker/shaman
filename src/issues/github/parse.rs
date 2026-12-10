@@ -6,21 +6,11 @@ use time::{OffsetDateTime, format_description::well_known::Rfc3339};
 use crate::{
     forge::ForgeHost,
     protocol::{
-        IssueComment, IssueDetail, IssueLabel, IssuePullRequestState, IssueReactionGroup,
-        IssueReactionKind, IssueRef, IssueState, IssueStateCategory, IssueStateOption,
-        IssueSummary, IssueTrackerKind, IssueUser, IssueViewerPermissions, SessionTimestamp,
+        IssueComment, IssueDetail, IssueLabel, IssueReactionGroup, IssueReactionKind, IssueRef,
+        IssueState, IssueStateCategory, IssueStateOption, IssueSummary, IssueTrackerKind,
+        IssueUser, IssueViewerPermissions, SessionTimestamp,
     },
 };
-
-/// How a pull request GitHub names stands.
-pub(super) fn pull_request_state(value: &Value) -> IssuePullRequestState {
-    match value.as_str() {
-        Some("OPEN") => IssuePullRequestState::Open,
-        Some("CLOSED") => IssuePullRequestState::Closed,
-        Some("MERGED") => IssuePullRequestState::Merged,
-        _ => IssuePullRequestState::Unknown,
-    }
-}
 
 /// The state names GitHub's own issues move between, in workflow order.
 pub(super) const OPEN: &str = "Open";

@@ -2,10 +2,8 @@
 //! about, held in its snapshot and summary, changed by a commit like any
 //! other, and saved with the Session itself. A link names no Workspace, so
 //! it stands however the Session Moves.
-//!
-//! Only a top-level Session holds links: a Subagent's Session, here or a
-//! Peer's, is part of the work its parent's links already name, and a
-//! Sidekick's own Session works across Shaman rather than on an issue.
+//! Which Sessions hold any, and how a change of them lands, is
+//! [`links`](super::links)'s.
 
 use crate::protocol::{
     IssueLinkedSession, IssueLinkedSessionsEntry, IssueRef, SessionCatalogChange, SessionChange,
@@ -13,7 +11,7 @@ use crate::protocol::{
 };
 use crate::provider::IssueContext;
 
-use super::SessionStore;
+use super::{HoldsNoLinks, SessionStore};
 
 /// Why a Session's Issue Links could not be changed.
 #[derive(Debug)]
@@ -27,6 +25,16 @@ pub(crate) enum IssueLinkError {
     Issue(crate::issues::IssueError),
     /// The change could not be recorded.
     Unrecorded(anyhow::Error),
+}
+
+impl From<HoldsNoLinks> for IssueLinkError {
+    fn from(refusal: HoldsNoLinks) -> Self {
+        match refusal {
+            HoldsNoLinks::SessionNotFound => Self::SessionNotFound,
+            HoldsNoLinks::Subagent => Self::Subagent,
+            HoldsNoLinks::Sidekick => Self::Sidekick,
+        }
+    }
 }
 
 impl IssueLinkError {
@@ -46,25 +54,7 @@ impl SessionStore {
     /// Whether `session_id` may hold Issue Links: it is a top-level Session,
     /// and not a Sidekick's own.
     pub(crate) fn may_link_issues(&self, session_id: SessionId) -> Result<(), IssueLinkError> {
-        let state = self
-            .state
-            .lock()
-            .expect("Session store lock is not poisoned");
-        let Some(record) = state.sessions.get(&session_id) else {
-            return Err(IssueLinkError::SessionNotFound);
-        };
-        let session = &record.summary.session;
-        if session.is_subagent() {
-            return Err(IssueLinkError::Subagent);
-        }
-        if state
-            .sidekick_workspace
-            .as_ref()
-            .is_some_and(|sidekick| sidekick.is_sidekicks(session))
-        {
-            return Err(IssueLinkError::Sidekick);
-        }
-        Ok(())
+        self.may_hold_links(session_id).map_err(Into::into)
     }
 
     /// Links `link` to `session_id`, whose history must be held, answering
@@ -114,27 +104,26 @@ impl SessionStore {
             .state
             .lock()
             .expect("Session store lock is not poisoned");
-        let state = &mut *state;
-        let Some(record) = state.sessions.get_mut(&session_id) else {
+        let Some(record) = state.sessions.get(&session_id) else {
             return Err(IssueLinkError::SessionNotFound);
         };
         let mut links = record.snapshot.linked_issues.clone();
         if !change(&mut links) {
             return Ok(links);
         }
-        record
-            .commit_derived(
+        state
+            .commit_links(
                 &self.storage,
                 session_id,
-                vec![SessionChange::LinkedIssuesChanged {
+                SessionChange::LinkedIssuesChanged {
                     linked_issues: links.clone(),
-                }],
+                },
+                SessionCatalogChange::LinkedIssuesChanged {
+                    session_id,
+                    linked_issues: links.clone(),
+                },
             )
             .map_err(IssueLinkError::Unrecorded)?;
-        state.publish_catalog_change(SessionCatalogChange::LinkedIssuesChanged {
-            session_id,
-            linked_issues: links.clone(),
-        });
         Ok(links)
     }
 
