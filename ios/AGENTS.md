@@ -161,18 +161,29 @@ xcrun simctl launch --terminate-running-process "$UDID" com.jaketucker.shaman --
 `--aside work` or `--aside tree`, with `--open <session>` and nothing without it, shows the Aside beside that Session at
 launch, where it has room: at its latest Turn's work, or at its tree.
 
-`--compose` opens the new-session screen at launch, however the columns stand, as its button does. It begins wherever
+`--compose` opens the new-session screen at launch, however the columns stand, as its button does. It opens with its
+keyboard down, so its middle is seen whole, and its field takes the keyboard once touched. It begins wherever
 the Outlook stands: in `composing`, the `paired` phone whose Outlook remembers the workstation's `shaman` Workspace, it
 offers send, and a first Prompt turns it into the Provisional Session, reading "Starting", and a moment later into the
 Session the fake began, which the listing then carries; a Prompt holding "refuse" is refused the first time it is asked,
 and one holding "unanswered" is never answered, so it may have begun, which the Landing says once it is left; each begins
 when tried again. In `acpProvider` the `composing` phone's workstation runs its Agents on an ACP Provider that takes
-no steer, so the Landing says "Gemini CLI · Gemini 3 Pro", led by the plug, and while `/1` works, send queues what is
+no steer, so the Landing's one tile reads "Gemini 3 Pro" over "Gemini CLI · default · default", led by the plug, its
+sheet listing that Provider's two Models with Mode at its foot, and while `/1` works, send queues what is
 written behind the Turn, offering nothing on holding it, and the Prompt queued offers no "Steer now". In `paired` no
 Workspace is remembered, so the screen asks for one and send is disabled;
 in `unreachable`, opening `homelab-key/2` turns the Outlook toward the home lab, where nothing begins until it answers.
-The workstation says a new Session would get "Claude · Fable 5.2 · high", the home lab that none would serve, and the
-laptop says nothing, as a Server too old to say does. "Begin somewhere else" pushes the Workspace Picker over
+The workstation names the Agent a new Session would get and lists its Models, `FakeModels`' catalog of Claude, Codex
+and Copilot, so the Landing stands the model selector there: three tiles, the workstation's own first, "Fable 5.2" over
+"Claude · high · default", chosen as the screen opens, then the two combinations `FakeModels.recents` holds as last
+begun with, "Opus 5.5" over "Claude · xhigh · Fast" and "GPT-5.2 Codex" over "Codex · medium · normal". A tap takes a
+tile whole. "Other model" opens the sheet, and nothing else does: every Provider's Models, searched by the name of a
+Model or of its Provider, Copilot's "Gemini 3 Pro" dimmed as "Unavailable", and at its foot the Model Options of the
+Model chosen, Effort a menu, Fast a switch and Codex's Verbosity a second menu. What is chosen there stands second
+among the tiles at once, however the sheet goes; a Session begun keeps the combination it was begun with first among
+the recent ones, for the fake's life, and each new-session screen starts on the workstation's own again. The home lab
+says that none would serve, "Agent unavailable", and the laptop says nothing, as a Server too old to say does, so
+neither stands a selector. "Begin somewhere else" pushes the Workspace Picker over
 `FakeWorkspace.canned`: the workstation's `shaman` and `dotfiles` are Repositories offering the main Worktree or a new
 one, which a Prompt sent there has made, its bar reading "Creating worktree", before "Starting"; `notes` is outside
 source control, `mirror.git` a bare Repository, which offers no send, and `photo-archive` cannot be read. In `reaching`
@@ -478,8 +489,9 @@ If the phone is locked, stop and ask for it to be unlocked.
   as it is first drawn, and holds while the window lives. `RootScreen` hands the device's the Outlook its scene kept as
   it asks, by `window(kept:)`, and claims the launch arguments from `LaunchArguments` as its first task runs, the first
   root to run one taking them all and every other none; `DeviceRoot` hands back and claims nothing. A window's holds its
-  Outlook, its listing's scope, search and shelf, its Landing, its Workspace Picker's search and which notices it has
-  said, and reaches the device's by `device`; drafts are the device's, read and written through a window's. A composer's
+  Outlook, its listing's scope, search and shelf, its Landing, what is chosen on the Landing's model selector and what
+  that selector's sheet is searched for, its Workspace Picker's search and which notices it has said, and reaches the
+  device's by `device`; drafts are the device's, read and written through a window's. A composer's
   field takes the kept draft whole as it opens, and after that only what `Draft.taken` gives it: each Prompt the core
   gave back, ahead of its own text, and, shown again, the text kept where its own window wrote it last, never another
   window's typing. A Questionnaire's half-given answers are kept in the device's core as well, in memory alone, and a
@@ -491,6 +503,14 @@ If the phone is locked, stop and ask for it to be unlocked.
   The exception is what is said before the core is open, which Swift writes: why the identity key could not be found
   or made, and why the core's directory could not be made. An act's failure is `ActError`: `Invalid` is shown beside
   the input, the rest in a banner over the screen that asked.
+- The Agent a Session begun from the Landing gets is chosen on the Landing's model selector, which the core writes
+  whole, tiles, sheet and options, as `Landing.models`, and stands only where the Outlook's Server names an Agent and
+  its Model Catalog is in hand; elsewhere the Landing shows `agent`, or nothing, and the Session is left to its Server.
+  What is chosen is the window's and one new-session screen's: `NewSessionModel` names its screen as it follows the
+  Landing (`landing(for:)`), so a screen followed again, as after the Workspace Picker or a turn, keeps its choice,
+  and another starts on the Server's own. It is never kept by the scene. The combinations Sessions were begun with are
+  the device's, kept for each Remote in the core's own file, and stand as tiles in every window. The sheet is
+  presented by "Other model" alone, and the new-session screen never takes the keyboard by itself.
 - A listener the core tells of changes becomes an `AsyncStream` through `listened`, whose ending cancels the core's
   subscription.
 - What is the app's and no window's, the front, background time and the network path, is followed once by `AppFollower`,

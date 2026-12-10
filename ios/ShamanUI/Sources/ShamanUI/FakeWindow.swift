@@ -24,6 +24,11 @@
     private let landingNote = Mutex<String?>(nil)
     /// What its Workspace Picker is searched for, until it is opened again.
     private let workspaceQuery = Mutex("")
+    /// The new-session screen its Landing was last followed for, and what that screen chose, on which Remote, and
+    /// searched its sheet for.
+    private let landingScreen = Mutex("")
+    private let chosenModel = Mutex<(remote: String, combination: FakeModels.Combination)?>(nil)
+    private let modelQuery = Mutex("")
     /// What the core says of its own accord in this window, until it is seen.
     private let notice: Mutex<Notice?>
 
@@ -195,8 +200,61 @@
 
     // MARK: The Landing
 
-    public func landing() -> AsyncStream<Landing> {
-      landingListeners.stream(now: currentLanding())
+    public func landing(for screen: String) -> AsyncStream<Landing> {
+      let another = landingScreen.withLock { followed in
+        defer { followed = screen }
+        return followed != screen
+      }
+      if another {
+        chosenModel.withLock { $0 = nil }
+        modelQuery.withLock { $0 = "" }
+      }
+      return landingListeners.stream(now: currentLanding())
+    }
+
+    /// What this window chooses its Agent among, where its Landing stands a selector: what was chosen for another
+    /// Remote is chosen no more.
+    private func currentModels() -> FakeModels.Choosing? {
+      guard let remote = currentRemote(), var models = fake.models(on: remote) else { return nil }
+      models.chosen = chosenModel.withLock { chosen in
+        if chosen?.remote != remote {
+          chosen = nil
+        }
+        return chosen?.combination
+      }
+      models.query = modelQuery.withLock { $0 }
+      return models
+    }
+
+    /// Holds what `choose` makes of what this window chooses among as what is chosen, and tells the Landing.
+    private func choose(_ choose: (FakeModels.Choosing) throws(ActError) -> FakeModels.Combination?) throws(ActError) {
+      guard let remote = currentRemote(), let models = currentModels() else {
+        throw .Gone(message: "No model can be chosen here now")
+      }
+      let chosen = try choose(models)
+      chosenModel.withLock { $0 = chosen.map { (remote, $0) } }
+      tellLanding()
+    }
+
+    public func chooseModelTile(_ tile: String) throws(ActError) {
+      try choose { models throws(ActError) in try models.tile(tile) }
+    }
+
+    public func chooseModel(_ model: String) throws(ActError) {
+      try choose { models throws(ActError) in try models.model(model) }
+    }
+
+    public func chooseModelOption(_ option: String, choice: String) throws(ActError) {
+      try choose { models throws(ActError) in try models.setting(option, to: choice) }
+    }
+
+    public func toggleModelOption(_ option: String, on: Bool) throws(ActError) {
+      try choose { models throws(ActError) in try models.setting(option, to: on ? "on" : "off") }
+    }
+
+    public func searchModels(_ text: String) {
+      modelQuery.withLock { $0 = text }
+      tellLanding()
     }
 
     /// Tells this window's Landing's listeners what it shows now.
@@ -221,6 +279,11 @@
       let place = ((fake.heldNames().count > 1 ? [remote] : []) + [workspace.name]).joined(separator: " · ")
       // A Session begun anew says nothing more of one left before.
       landingNote.withLock { $0 = nil }
+      // Begun with, what is chosen is kept among the tiles, and the next screen starts on the Server's own.
+      if let models = currentModels() {
+        chosenModel.withLock { $0 = nil }
+        fake.beganWith(models.standing)
+      }
       tellLanding()
       let opened = FakeOpenedSession(
         beginning: session, text: text, place: place, newWorktree: newWorktree, acts: fake.acts
@@ -248,12 +311,14 @@
       guard let remote = currentRemote() else {
         return Landing(
           title: "New session", place: "", workspace: nil, asks: "Pair with a server to begin a session there",
-          elsewhere: nil, worktree: nil, workingCopy: nil, agent: nil, providerGlyph: nil, unreachable: nil,
+          elsewhere: nil, worktree: nil, workingCopy: nil, models: nil, agent: nil, providerGlyph: nil,
+          unreachable: nil,
           note: note,
           placeholder: "Message", canSend: false,
           draft: FakeOpenedSession.landingDraft)
       }
-      return fake.landing(on: remote, in: turnedWorkspace.withLock { $0[remote] }, note: note)
+      return fake.landing(
+        on: remote, in: turnedWorkspace.withLock { $0[remote] }, note: note, models: currentModels())
     }
 
     // MARK: The Workspace Picker

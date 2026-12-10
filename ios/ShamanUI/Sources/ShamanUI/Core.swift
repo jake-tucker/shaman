@@ -130,14 +130,35 @@ public protocol WindowCore: AnyObject, Sendable {
   /// notice says. Closing it cancels nothing on the Server.
   func openSession(_ session: String, within: String) -> any OpenedSession
 
-  /// What the Landing shows, where the Outlook stands, now and on every change: the screen a Session is begun from.
-  func landing() -> AsyncStream<Landing>
+  /// What the Landing shows, where the Outlook stands, now and on every change: the screen a Session is begun from,
+  /// followed for the new-session screen `screen` names. What is chosen on its model selector is that screen's,
+  /// followed again or not; another screen starts on the Server's own Agent, its sheet searched for nothing.
+  func landing(for screen: String) -> AsyncStream<Landing>
+
+  /// Chooses the combination a tile of the Landing's model selector carries, its Model and its Model Options
+  /// together, for the Session begun next.
+  func chooseModelTile(_ tile: String) throws(ActError)
+
+  /// Chooses the Model a row of the model selector's sheet carries, each of its Model Options at its own value; the
+  /// Model chosen already keeps what its options were set to. Refused, saying why, where it cannot be chosen.
+  func chooseModel(_ model: String) throws(ActError)
+
+  /// Sets the Model Option `option` of the Model chosen to the choice `choice`, as its row of the sheet carries them.
+  func chooseModelOption(_ option: String, choice: String) throws(ActError)
+
+  /// Turns the Model Option `option` of the Model chosen on or off.
+  func toggleModelOption(_ option: String, on: Bool) throws(ActError)
+
+  /// Searches the model selector's sheet by the name of a Model or of its Provider; an empty text searches for
+  /// nothing.
+  func searchModels(_ text: String)
 
   /// Begins a Session with the Prompt `text` where the Outlook stands, on its Workspace's main Worktree or, where
   /// `newWorktree`, in a new one its Server makes first, under an identity the core chooses, and opens it at once as the
   /// Provisional Session the Landing's screen turns into: its Server's answer, the Session made or why it was refused,
   /// arrives by the frame and the conversation. The beginning goes on whatever becomes of the screen. Refused at once,
-  /// in the core's words, where nothing is written or there is nowhere to begin.
+  /// in the core's words, where nothing is written or there is nowhere to begin. It runs on the Agent chosen on the
+  /// Landing's model selector, which is kept from then on among the combinations its tiles stand.
   func beginSession(_ text: String, newWorktree: Bool) throws(ActError) -> any OpenedSession
 
   /// What the Workspace Picker shows, opened unsearched, now and on every change: every Remote's Workspaces, the

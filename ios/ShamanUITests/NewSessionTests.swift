@@ -31,12 +31,14 @@ final class NewSessionTests: XCTestCase {
     XCTAssertTrue(element("landing.title", in: app).waitForExistence(timeout: 5))
   }
 
-  /// Writes `text` in the new-session screen's composer, whose keyboard is up on arrival.
+  /// Writes `text` in the new-session screen's composer, which takes the keyboard once it is touched.
   @MainActor
   private func write(_ text: String, in app: XCUIApplication) {
     let composer = element("landing.composer", in: app)
     XCTAssertTrue(composer.waitForExistence(timeout: 5))
-    XCTAssertTrue(app.keyboards.firstMatch.waitForExistence(timeout: 5), "the keyboard is up on arrival")
+    // At its trailing end, so the cursor stands after whatever it holds.
+    composer.coordinate(withNormalizedOffset: CGVector(dx: 0.95, dy: 0.5)).tap()
+    XCTAssertTrue(app.keyboards.firstMatch.waitForExistence(timeout: 5), "touching its field raises the keyboard")
     composer.typeText(text)
   }
 
@@ -56,7 +58,16 @@ final class NewSessionTests: XCTestCase {
     XCTAssertEqual(element("landing.workspace", in: app).label, "shaman")
     XCTAssertEqual(element("landing.origin", in: app).label, "workstation")
     XCTAssertTrue(element("landing.description", in: app).label.hasPrefix("A terminal client for coding agents"))
-    XCTAssertEqual(element("landing.agent", in: app).label, "Claude · Fable 5.2 · high", "the Agent it will get")
+    let own = app.buttons.matching(identifier: "landing.models.tile").firstMatch
+    XCTAssertTrue(own.waitForExistence(timeout: 5), "the Agent it will get, the Server's own")
+    XCTAssertEqual(own.label, "Fable 5.2, Claude · high · default")
+    XCTAssertTrue(own.isSelected)
+    XCTAssertFalse(element("landing.agent", in: app).exists, "which the selector says")
+    // The push has ended, and with it whatever would raise the keyboard.
+    XCTAssertFalse(app.keyboards.firstMatch.waitForExistence(timeout: 2), "it opens with its keyboard down")
+    XCTAssertNotEqual(
+      element("landing.composer", in: app).value(forKey: "hasKeyboardFocus") as? Bool, true,
+      "its field takes the keyboard only once touched")
     XCTAssertFalse(app.buttons["landing.send"].isEnabled, "nothing written yet")
     attach("The new-session screen where the Outlook stands")
 
@@ -159,7 +170,7 @@ final class NewSessionTests: XCTestCase {
     XCTAssertEqual(element("landing.composer", in: app).value as? String, "Refuse this one", "kept as the draft")
 
     // Whatever is written there is the new-session screen's own draft.
-    element("landing.composer", in: app).typeText(" again")
+    write(" again", in: app)
     back(app)
     compose(app)
     XCTAssertEqual(element("landing.composer", in: app).value as? String, "Refuse this one again")

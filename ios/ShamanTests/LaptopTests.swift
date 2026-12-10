@@ -507,7 +507,7 @@ import UIKit
     #expect(laptop.field != nil)
   }
 
-  /// The new-session screen at rest, as the main view holds it while nothing is open, which does not arrive writing.
+  /// The new-session screen at rest, as the main view holds it while nothing is open.
   @Test func theNewSessionScreensFieldStandsOnTheHalfBelowWithItsLineAboveTheFoldAndNothingElse() async throws {
     let laptop = try await Laptop([], scenario: .offline)
     defer { laptop.close() }

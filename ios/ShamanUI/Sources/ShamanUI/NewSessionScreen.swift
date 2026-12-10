@@ -1,27 +1,29 @@
+import Foundation
 import ShamanCore
 import SwiftUI
 
 /// The new-session screen, which the listing's compose button opens, and which the main view holds at rest while nothing
 /// is open: the Landing, shaped as an empty open Session.
-/// The navigation bar reads "New session" over where it will begin, the middle names the Workspace, and the composer
-/// at its foot is up with the keyboard on arrival, but where the display is short, as the keyboard would cover the
-/// middle. A first Prompt turns this same screen into the Session: the Provisional Session at once, and the real one in
-/// its place once its Server answers, back still leading to the listing. "Begin somewhere else" pushes the Workspace
-/// Picker over it, and where the Workspace is a Repository the Worktree choice offers its main Worktree, chosen as the
-/// screen opens, or a new one. Where nothing can begin, as on an Unreachable Remote, a bare Repository or where no
-/// Workspace is remembered, the composer takes a draft and send is disabled.
+/// The navigation bar reads "New session" over where it will begin, the middle names the Workspace and stands the
+/// model selector, and the composer at its foot takes the keyboard when it is touched, never as the screen opens, so
+/// the middle is seen whole. A first Prompt turns this same screen into the Session: the Provisional Session at once,
+/// and the real one in its place once its Server answers, back still leading to the listing. "Begin somewhere else"
+/// pushes the Workspace Picker over it, and where the Workspace is a Repository the Worktree choice offers its main
+/// Worktree, chosen as the screen opens, or a new one. Where its Server names the Agent a Session would get and lists
+/// its Models, the model selector chooses another, the Server's own chosen as the screen opens. Where nothing can
+/// begin, as on an Unreachable Remote, a bare Repository or where no Workspace is remembered, the composer takes a
+/// draft and send is disabled.
 struct NewSessionScreen: View {
   let model: NewSessionModel
   let stack: SessionStack
-  /// What the stack names it while it is at rest, nothing being open, so that the reader does not arrive writing, as
-  /// one beginning a Session does. Touching its field opens it.
+  /// What the stack names it while it is at rest, nothing being open. Touching its field opens it.
   var atRest: LandingRoute?
 
   var body: some View {
     if let begun = model.begun {
       SessionScreen(model: begun, stack: stack)
     } else {
-      LandingView(model: model, pose: stack.pose, arrivesWriting: atRest == nil) {
+      LandingView(model: model, pose: stack.pose) {
         if let atRest {
           stack.openRest(atRest)
         }
@@ -34,12 +36,12 @@ struct NewSessionScreen: View {
 private struct LandingView: View {
   @Bindable var model: NewSessionModel
   let pose: Pose
-  let arrivesWriting: Bool
   /// Told as the cursor is put in the field.
   let touched: () -> Void
   @FocusState private var writing: Bool
+  /// Whether the model selector's sheet is up: only once "Other model" asked for it.
+  @State private var choosesModel = false
   @Environment(\.pushScreen) private var pushScreen
-  @Environment(\.verticalSizeClass) private var height
 
   var body: some View {
     ScrollView {
@@ -47,6 +49,10 @@ private struct LandingView: View {
         LandingMiddle(landing: landing, model: model) {
           // The Workspace Picker, pushed over the screen, which the path does not name.
           pushScreen(WorkspacePickerScreen(model: model.picker()).noticeBanner())
+        } otherModel: {
+          // The sheet stands whole, with no keyboard under it.
+          writing = false
+          choosesModel = true
         }
         .padding(.horizontal, 24)
         .padding(.vertical, 28)
@@ -95,10 +101,9 @@ private struct LandingView: View {
       }
     }
     .task { await model.follow() }
-    .onAppear {
-      if arrivesWriting, height != .compact {
-        writing = true
-      }
+    .sheet(isPresented: $choosesModel) {
+      ModelSheetView(model: model)
+        .presentationDetents([.medium, .large])
     }
     .onChange(of: writing) {
       if writing {
@@ -110,12 +115,14 @@ private struct LandingView: View {
 
 /// The middle of the Landing: the Workspace the Session will begin in, by its Icon, name, Origin and Description, or,
 /// where none is remembered for the Outlook's Remote, the line asking for one; the offer to begin somewhere else; the
-/// Worktree choice, or why a bare Repository offers none; and the Agent a Session begun here would get, where its
-/// Server says.
+/// Worktree choice, or why a bare Repository offers none; and the model selector, by which the Agent a Session begun
+/// here gets is chosen, or, where none stands, the Agent its Server says it would get.
 private struct LandingMiddle: View {
   let landing: Landing
   @Bindable var model: NewSessionModel
   let elsewhere: () -> Void
+  /// Told as "Other model" is tapped.
+  let otherModel: () -> Void
 
   var body: some View {
     VStack(spacing: 10) {
@@ -201,8 +208,18 @@ private struct LandingMiddle: View {
         .accessibilityElement(children: .combine)
         .accessibilityIdentifier("landing.workingCopy")
       }
-      // Shown, not chosen: what the Server says a Session begun here would get, led by its Provider's glyph where it
-      // has one.
+      if let models = landing.models {
+        ModelTiles(models: models, model: model, other: otherModel)
+          .padding(.top, 8)
+      }
+      agentLine
+    }
+  }
+
+  /// Shown, not chosen, where no selector stands: what the Server says a Session begun here would get, led by its
+  /// Provider's glyph where it has one.
+  @ViewBuilder private var agentLine: some View {
+    Group {
       if let agent = landing.agent {
         Label {
           Text(verbatim: agent)
@@ -315,8 +332,13 @@ final class NewSessionModel {
   private(set) var invalid: String?
   /// Why beginning failed otherwise, in the core's words, shown over the screen.
   private(set) var banner: String?
+  /// Why the model selector's last choice was refused, in the core's words, until one is taken.
+  private(set) var refusedModel: String?
   /// Told of the Session begun, so what is open holds it as it holds a Session pushed.
   @ObservationIgnored var adopted: ((SessionModel) -> Void)?
+  /// Which new-session screen this is, as the core tells one from another: what is chosen on the model selector is
+  /// this screen's, and another's starts on the Server's own.
+  @ObservationIgnored private let screen = UUID().uuidString
 
   init(core: any WindowCore) {
     self.core = core
@@ -328,7 +350,7 @@ final class NewSessionModel {
   func follow() async {
     var drafts: Task<Void, Never>?
     defer { drafts?.cancel() }
-    for await landing in core.landing() {
+    for await landing in core.landing(for: screen) {
       if !Self.sameWorkspace(self.landing, landing) || landing.worktree == nil {
         newWorktree = false
       }
@@ -396,6 +418,44 @@ final class NewSessionModel {
   /// Takes the banner away.
   func dismissBanner() {
     banner = nil
+  }
+
+  /// Chooses the combination a tile of the model selector carries.
+  func chooseTile(_ tile: String) {
+    choosing { core throws(ActError) in try core.chooseModelTile(tile) }
+  }
+
+  /// Chooses the Model a row of the selector's sheet carries.
+  func chooseModel(_ model: String) {
+    choosing { core throws(ActError) in try core.chooseModel(model) }
+  }
+
+  /// Sets a Model Option of the Model chosen to one of its choices.
+  func chooseOption(_ option: String, choice: String) {
+    choosing { core throws(ActError) in try core.chooseModelOption(option, choice: choice) }
+  }
+
+  /// Turns a Model Option of the Model chosen on or off.
+  func toggleOption(_ option: String, on: Bool) {
+    choosing { core throws(ActError) in try core.toggleModelOption(option, on: on) }
+  }
+
+  /// Searches the selector's sheet.
+  func searchModels(_ text: String) {
+    core.searchModels(text)
+  }
+
+  /// Runs `act` of the model selector's, saying why over the selector where the core refuses it.
+  private func choosing(_ act: (any WindowCore) throws(ActError) -> Void) {
+    do {
+      try act(core)
+      refusedModel = nil
+    } catch {
+      switch error {
+      case .Invalid(let message), .Unreachable(let message), .Refused(let message), .Gone(let message):
+        refusedModel = message
+      }
+    }
   }
 }
 

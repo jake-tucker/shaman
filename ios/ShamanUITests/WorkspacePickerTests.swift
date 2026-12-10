@@ -109,6 +109,7 @@ final class WorkspacePickerTests: XCTestCase {
     XCTAssertEqual(element("landing.place", in: app).label, "laptop · billing-api")
     XCTAssertEqual(element("landing.workspace", in: app).label, "billing-api")
     XCTAssertFalse(element("landing.agent", in: app).exists, "the laptop is too old to say which Agent")
+    XCTAssertFalse(app.buttons["landing.models.tile"].exists, "so it offers none to choose")
 
     beginElsewhere(app)
     XCTAssertTrue(app.scrolled(to: row("laptop", "billing-api", in: app)).isSelected)

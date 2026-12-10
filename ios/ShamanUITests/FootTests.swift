@@ -42,12 +42,13 @@ final class FootTests: XCTestCase {
   @MainActor
   func testTheNewSessionScreensFieldStandsThereToo() {
     let app = launched(["composing", "--compose"])
-    fieldStandsOnTheKeyboard(in: app, "landing.composer", "on arrival,")
-    attach("The new-session screen's foot, the keyboard up")
-    dragTheKeyboardDown(in: app)
-    fieldStands(28, aboveTheEdgeIn: app, "landing.composer")
+    // It opens with its keyboard down, and takes it once touched.
+    fieldStands(28, aboveTheEdgeIn: app, "landing.composer", "on arrival,")
     attach("The new-session screen's foot, the keyboard down")
     app.descendants(matching: .any)["landing.composer"].tap()
     fieldStandsOnTheKeyboard(in: app, "landing.composer")
+    attach("The new-session screen's foot, the keyboard up")
+    dragTheKeyboardDown(in: app)
+    fieldStands(28, aboveTheEdgeIn: app, "landing.composer")
   }
 }

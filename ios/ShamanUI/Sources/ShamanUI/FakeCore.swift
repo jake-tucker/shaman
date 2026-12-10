@@ -362,9 +362,32 @@
       tellWindows { $0.tellListing() }
     }
 
+    /// The combinations Sessions were last begun with on the workstation, the latest first: `FakeModels.recents`, and
+    /// ahead of them each one a Session has been begun with since.
+    private let recentModels = Mutex(FakeModels.recents)
+
+    /// What a window whose Outlook stands at `remote` chooses its Agent among, where that Remote names one and lists
+    /// its Models, as the workstation alone does: an ACP Provider's two Models where it runs its Agents on one, with
+    /// nothing kept, and three Native Providers' otherwise.
+    func models(on remote: String) -> FakeModels.Choosing? {
+      guard remote == "workstation" else { return nil }
+      return onAnAcpProvider
+        ? FakeModels.Choosing(catalog: FakeModels.acp, recents: [])
+        : FakeModels.Choosing(catalog: FakeModels.native, recents: recentModels.withLock { $0 })
+    }
+
+    /// Keeps `combination`, which a Session was just begun with, first among the ones kept.
+    func beganWith(_ combination: FakeModels.Combination) {
+      recentModels.withLock { recents in
+        recents.removeAll { $0 == combination }
+        recents.insert(combination, at: 0)
+      }
+      tellWindows { $0.tellLanding() }
+    }
+
     /// The Landing of a window whose Outlook stands at `remote`, in `workspace` where it remembers one, saying `note`,
-    /// as the core would show it: naming the Remote only beside others.
-    func landing(on remote: String, in workspace: String?, note: String?) -> Landing {
+    /// its model selector as `models` stands, as the core would show it: naming the Remote only beside others.
+    func landing(on remote: String, in workspace: String?, note: String?, models: FakeModels.Choosing?) -> Landing {
       let named = held.withLock { $0.count > 1 }
       let listed = workspace.flatMap { FakeWorkspace.find(remote, $0) }
       let cut = unreachable.withLock { $0[remote] != nil }
@@ -381,8 +404,10 @@
         elsewhere: "Begin somewhere else",
         worktree: workspace == nil ? nil : listed?.worktree,
         workingCopy: workingCopy ? FakeWorkspace.workingCopy : nil,
-        agent: agent(on: remote)?.words,
-        providerGlyph: agent(on: remote)?.glyph,
+        models: models?.selector,
+        // The selector says the Agent where it stands.
+        agent: models == nil ? agent(on: remote)?.words : nil,
+        providerGlyph: models == nil ? agent(on: remote)?.glyph : nil,
         unreachable: cut
           ? "\(named ? remote : "The server") is unreachable. Nothing begins there until it answers."
           : behind[remote].map { apart in

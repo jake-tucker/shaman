@@ -141,7 +141,7 @@ private struct Hosting: UIViewControllerRepresentable {
     return try HostedFoot(SessionScreen(model: stack.model(for: route), stack: stack), reading: stack.pose)
   }
 
-  /// The new-session screen at rest, which does not arrive writing.
+  /// The new-session screen at rest.
   private func landing() throws -> HostedFoot {
     let core = FakeWindow(.composing)
     let stack = SessionStack(core: core)

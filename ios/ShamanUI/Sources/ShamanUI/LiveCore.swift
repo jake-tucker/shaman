@@ -139,8 +139,39 @@ final class LiveWindow: WindowCore {
     LiveOpenedSession(window.openSessionWithin(session: session, within: within))
   }
 
-  public func landing() -> AsyncStream<Landing> {
-    listened { send in window.watchLanding(listener: Forwarder(send)) }
+  public func landing(for screen: String) -> AsyncStream<Landing> {
+    listened { send in window.watchLanding(screen: screen, listener: Forwarder(send)) }
+  }
+
+  public func chooseModelTile(_ tile: String) throws(ActError) {
+    try choosing { try window.chooseModelTile(tile: tile) }
+  }
+
+  public func chooseModel(_ model: String) throws(ActError) {
+    try choosing { try window.chooseModel(model: model) }
+  }
+
+  public func chooseModelOption(_ option: String, choice: String) throws(ActError) {
+    try choosing { try window.chooseModelOption(option: option, choice: choice) }
+  }
+
+  public func toggleModelOption(_ option: String, on: Bool) throws(ActError) {
+    try choosing { try window.toggleModelOption(option: option, on: on) }
+  }
+
+  public func searchModels(_ text: String) {
+    window.searchModels(text: text)
+  }
+
+  /// Runs `act`, an act of the model selector's the core answers at once, its failure as the core's own.
+  private func choosing(_ act: () throws -> Void) throws(ActError) {
+    do {
+      try act()
+    } catch let error as ActError {
+      throw error
+    } catch {
+      throw .Refused(message: "This phone could not do that: \(error)")
+    }
   }
 
   public func beginSession(_ text: String, newWorktree: Bool) throws(ActError) -> any OpenedSession {

@@ -2,7 +2,7 @@ import XCTest
 
 /// Turning, which is a change of size alone and changes nothing the reader did: on an iPhone 18 Pro, whose one column
 /// is as wide or as short as the display, and on an iPhone 18 Pro Max, where the width class changes each turn and the
-/// columns expand and collapse. And where the height is compact, the new-session screen opening with its keyboard down.
+/// columns expand and collapse. And the new-session screen opening with its keyboard down, however the iPhone is held.
 final class TurningTests: TurningTestCase {
   /// On its side and upright again, twice.
   private let twiceEachWay: [UIDeviceOrientation] = [.landscapeLeft, .portrait, .landscapeRight, .portrait]
@@ -177,7 +177,7 @@ final class TurningTests: TurningTestCase {
   }
 
   @MainActor
-  func testTheNewSessionScreenOpensWithItsKeyboardDownWhereTheHeightIsCompact() {
+  func testTheNewSessionScreenOpensWithItsKeyboardDownHoweverItIsHeld() {
     let app = launched("composing", turned: true)
     let composer = element("landing.composer", in: app)
     // By the compose button, and once a touch has put the field's keyboard up, it stays so as it is turned.
@@ -201,19 +201,16 @@ final class TurningTests: TurningTestCase {
       waitForKeyboard(true, on: composer, "and no turn lowers it")
     }
 
-    // Upright it opens typing, at launch too, and turned it is not.
+    // At launch too it opens with its keyboard down, upright as on its side, and a turn raises nothing.
     app.terminate()
     for turned in [false, true] {
       let app = launched("composing", ["--compose"], turned: turned)
       XCTAssertTrue(composer.waitForExistence(timeout: 10))
-      if turned {
-        XCTAssertFalse(app.keyboards.firstMatch.waitForExistence(timeout: 2))
-        XCTAssertFalse(holdsTheKeyboard(composer))
-      } else {
-        waitForKeyboard(true, on: composer, "elsewhere it opens typing")
-        turn(.landscapeLeft, app)
-        waitForKeyboard(true, on: composer, "and goes on as it is turned")
-      }
+      XCTAssertFalse(app.keyboards.firstMatch.waitForExistence(timeout: 2))
+      XCTAssertFalse(holdsTheKeyboard(composer), "it opens with its keyboard down")
+      turn(turned ? .portrait : .landscapeLeft, app)
+      XCTAssertFalse(app.keyboards.firstMatch.waitForExistence(timeout: 2))
+      XCTAssertFalse(holdsTheKeyboard(composer), "and no turn raises it")
       app.terminate()
     }
   }

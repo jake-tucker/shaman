@@ -2808,7 +2808,8 @@ private final class HeldTime: BackgroundTasks {
     defer { following.cancel() }
     try await until(model) { $0.landing != nil }
     #expect(model.landing?.place == "shaman", "with one Remote no Origin is named")
-    #expect(model.landing?.agent == "Claude · Fable 5.2 · high")
+    #expect(model.landing?.agent == nil, "the selector says the Agent where it stands")
+    #expect(model.landing?.models?.tiles.first?.detail == "Claude · high · default")
     #expect(model.text == "half a thought")
     model.text = "half a thought, finished"
     #expect(core.draft(for: FakeOpenedSession.landingDraft).text == "half a thought, finished")
@@ -2847,6 +2848,117 @@ private final class HeldTime: BackgroundTasks {
     #expect(begun.session.hasPrefix("workstation-key/"), "under the identity the core chose")
     #expect(model.text == "")
     #expect(core.draft(for: FakeOpenedSession.landingDraft).text == "")
+  }
+
+  /// The tiles of `model`'s selector as they read, the one chosen marked.
+  private func tiles(_ model: NewSessionModel) -> [String] {
+    (model.landing?.models?.tiles ?? []).map { "\($0.chosen ? "> " : "")\($0.name), \($0.detail)" }
+  }
+
+  @Test func aTileChoosesItsCombinationWholeAndAModelChosenInTheSheetStandsAmongTheTiles() async throws {
+    let model = NewSessionModel(core: FakeWindow(.composing))
+    let following = Task { await model.follow() }
+    defer { following.cancel() }
+    try await until(model) { $0.landing != nil }
+    #expect(
+      tiles(model) == [
+        "> Fable 5.2, Claude · high · default", "Opus 5.5, Claude · xhigh · Fast",
+        "GPT-5.2 Codex, Codex · medium · normal",
+      ])
+    #expect(model.landing?.models?.other == "Other model")
+
+    let opus = try #require(model.landing?.models?.tiles[1].id)
+    model.chooseTile(opus)
+    try await until(model) { tiles($0)[1].hasPrefix("> ") }
+    #expect(tiles(model).filter { $0.hasPrefix("> ") }.count == 1)
+
+    model.chooseModel("claude/sonnet-5-5")
+    try await until(model) { tiles($0)[1] == "> Sonnet 5.5, Claude · medium" }
+    #expect(tiles(model)[2] == "Opus 5.5, Claude · xhigh · Fast", "what was chosen stands second")
+    let sheet = try #require(model.landing?.models?.sheet)
+    #expect(sheet.providers.map(\.name) == ["Claude", "Codex", "Copilot"])
+    #expect(sheet.providers[0].models.filter(\.chosen).map(\.name) == ["Sonnet 5.5"])
+    #expect(sheet.options.map(\.label) == ["Effort"], "the options of the Model chosen")
+
+    model.chooseOption("effort", choice: "high")
+    try await until(model) { tiles($0)[1] == "> Sonnet 5.5, Claude · high" }
+    model.chooseModel("claude/fable-5-2")
+    model.toggleOption("fast", on: true)
+    try await until(model) { tiles($0)[1] == "> Fable 5.2, Claude · high · Fast" }
+    #expect(model.refusedModel == nil)
+  }
+
+  @Test func aModelThatCannotBeChosenIsRefusedSayingWhyAndTheSheetIsSearched() async throws {
+    let model = NewSessionModel(core: FakeWindow(.composing))
+    let following = Task { await model.follow() }
+    defer { following.cancel() }
+    try await until(model) { $0.landing != nil }
+    let copilot = try #require(model.landing?.models?.sheet.providers.last)
+    #expect(copilot.models.last?.unavailable == "Unavailable")
+    model.chooseModel("copilot/gemini")
+    #expect(model.refusedModel == "Unavailable")
+    #expect(tiles(model).first?.hasPrefix("> ") == true, "what was chosen stays chosen")
+    model.chooseModel("codex/gpt")
+    #expect(model.refusedModel == nil, "until a choice is taken")
+
+    model.searchModels("codex")
+    try await until(model) { $0.landing?.models?.sheet.providers.map(\.name) == ["Codex"] }
+    model.searchModels("5.2 MINI")
+    try await until(model) { $0.landing?.models?.sheet.providers.flatMap(\.models).map(\.name) == ["GPT-5.2 mini"] }
+    model.searchModels("nothing like it")
+    try await until(model) { $0.landing?.models?.sheet.nothing == "No models match" }
+  }
+
+  @Test func aSessionBegunKeepsItsCombinationAndAnotherScreenStartsOnTheServersOwn() async throws {
+    let core = FakeWindow(.composing)
+    let model = NewSessionModel(core: core)
+    let following = Task { await model.follow() }
+    try await until(model) { $0.landing != nil }
+    model.chooseModel("claude/haiku-5-5")
+    try await until(model) { tiles($0)[1] == "> Haiku 5.5, Claude" }
+
+    // Another new-session screen of the window starts on the Server's own; nothing was begun, so nothing is kept.
+    following.cancel()
+    await following.value
+    let another = NewSessionModel(core: core)
+    let followingAnother = Task { await another.follow() }
+    defer { followingAnother.cancel() }
+    try await until(another) { $0.landing != nil }
+    #expect(tiles(another).first == "> Fable 5.2, Claude · high · default")
+    #expect(!tiles(another).contains { $0.contains("Haiku") })
+
+    // Begun with, it is kept, the latest first, and the screen after starts on the Server's own again.
+    another.chooseModel("claude/haiku-5-5")
+    another.text = "Tidy the build"
+    another.send()
+    #expect(another.begun != nil)
+    let next = NewSessionModel(core: core)
+    let followingNext = Task { await next.follow() }
+    defer { followingNext.cancel() }
+    try await until(next) { $0.landing != nil }
+    #expect(
+      tiles(next) == [
+        "> Fable 5.2, Claude · high · default", "Haiku 5.5, Claude", "Opus 5.5, Claude · xhigh · Fast",
+      ])
+  }
+
+  @Test func whereTheServerNamesNoAgentOrCannotSayNoSelectorStands() async throws {
+    // The laptop is too old to say, and the home lab says none would serve.
+    let core = FakeWindow(.several)
+    let model = NewSessionModel(core: core)
+    let following = Task { await model.follow() }
+    defer { following.cancel() }
+    try await until(model) { $0.landing != nil }
+    for (remote, workspace, agent) in [
+      ("laptop", "billing-api", nil), ("homelab", "home-assistant", "Agent unavailable"),
+    ]
+      as [(String, String, String?)]
+    {
+      try await core.chooseWorkspace(FakeWorkspace.reference(remote, workspace))
+      try await until(model) { $0.landing?.workspace?.name == workspace }
+      #expect(model.landing?.models == nil)
+      #expect(model.landing?.agent == agent)
+    }
   }
 
   @Test func whereNothingCanBeginSendDoesNothing() async throws {

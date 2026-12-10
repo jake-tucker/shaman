@@ -194,9 +194,13 @@ final class LivePairingTests: XCTestCase {
     XCTAssertTrue(workspace.waitForExistence(timeout: 10), "the Landing names where it begins")
     XCTAssertEqual(workspace.label, "workspace")
     XCTAssertEqual(app.descendants(matching: .any)["landing.place"].label, "workspace", "with one Remote no Origin")
-    XCTAssertTrue(app.keyboards.firstMatch.waitForExistence(timeout: 10), "the keyboard is up on arrival")
-    let agent = app.descendants(matching: .any)["landing.agent"]
+    // The Agent its Server would give a new Session: as the selector's first tile where its catalog is in hand, and
+    // as a line where it names none.
+    let agent = app.descendants(matching: .any).matching(
+      NSPredicate(format: "identifier IN %@", ["landing.models.tile", "landing.agent"])
+    ).firstMatch
     XCTAssertTrue(agent.waitForExistence(timeout: 15), "the scratch Server says what a new Session would get")
+    XCTAssertFalse(app.keyboards.firstMatch.exists, "it opens with its keyboard down")
     XCTAssertFalse(app.segmentedControls["landing.worktree"].exists, "its Workspace is outside source control")
     attach("The new-session screen on the scratch Server")
 
