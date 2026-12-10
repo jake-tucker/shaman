@@ -489,6 +489,11 @@ fn the_filters_show_every_value_and_take_each_at_once() {
         "the Remote's Workspace is left out"
     );
     assert_eq!(desk.text(&down(inbox::FILTERS_KEY)), "Filters · 2");
+    assert!(
+        rect(&desk.rt, inbox::FILTERS_KEY).right()
+            <= rect(&desk.rt, inbox::SEARCH_KEY).right() + 0.5,
+        "the view's name gives way to what stands after it"
+    );
     assert_eq!(
         element(&desk.rt, inbox::FILTERS_KEY).label.as_deref(),
         Some("Filters, 2 on")
