@@ -10651,6 +10651,16 @@
         "started_at": {
           "$ref": "#/$defs/SessionTimestamp"
         },
+        "holding_since": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/SessionTimestamp"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
         "last_checked_at": {
           "anyOf": [
             {

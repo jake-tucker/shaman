@@ -9,8 +9,9 @@ use serde_json::Value;
 use super::{CheckStatus, QueueRemoval, Remark, WatchedCheck, WatchedPullRequest};
 use crate::{
     forge::{
-        ApiRequest, BatchNode, BatchPolicy, FRESHNESS_CEILING, Forge, ForgeError, ForgeHost,
-        Priority, PullRequestDetail,
+        ApiRequest, BatchNode, BatchPolicy, Cached, FRESHNESS_CEILING, Forge, ForgeError,
+        ForgeHost, Priority, PullRequestDetail,
+        cache::ttl,
         pull_requests::{PULL_REQUEST_FIELDS, detail_of, moment, owner_and_name},
     },
     protocol::{ForgeErrorKind, PullRequestMergeability, PullRequestRef},
@@ -37,6 +38,16 @@ fn check_fields(host: &ForgeHost) -> String {
     )
 }
 
+/// The first page of the checks of a pull request's head commit, under
+/// `head`.
+fn first_checks(host: &ForgeHost) -> String {
+    format!(
+        "head: commits(last: 1) {{ nodes {{ commit {{ statusCheckRollup {{ contexts(first: 100) \
+         {{ {} }} }} }} }} }}",
+        check_fields(host)
+    )
+}
+
 const COMMENT_FIELDS: &str =
     "id body createdAt updatedAt lastEditedAt url isMinimized author { login }";
 
@@ -58,6 +69,14 @@ pub(crate) struct WatchRead {
     pub(crate) detail: PullRequestDetail,
     pub(crate) watched: WatchedPullRequest,
     pub(crate) merge_commit: Option<String>,
+}
+
+/// A pull request with every check of its head commit, as a person reads
+/// them by name.
+#[derive(Clone, Debug)]
+pub(crate) struct PullRequestChecks {
+    pub(crate) detail: PullRequestDetail,
+    pub(crate) checks: Vec<WatchedCheck>,
 }
 
 impl WatchRead {
@@ -199,7 +218,6 @@ impl Forge {
         priority: Priority,
     ) -> Result<WatchRead, ForgeError> {
         let host = host_of(pull_request)?;
-        let checks = check_fields(&host);
         let queue = if host.is_github_cloud() {
             "mergeQueueRemovals: timelineItems(last: 1, itemTypes: \
              [REMOVED_FROM_MERGE_QUEUE_EVENT]) { nodes { ... on RemovedFromMergeQueueEvent { id \
@@ -211,9 +229,8 @@ impl Forge {
             .watched_field(
                 pull_request,
                 &format!(
-                    "{PULL_REQUEST_FIELDS} mergeStateStatus mergeCommit {{ oid }} {queue} \
-                     head: commits(last: 1) {{ nodes {{ commit {{ statusCheckRollup {{ \
-                     contexts(first: 100) {{ {checks} }} }} }} }} }}"
+                    "{PULL_REQUEST_FIELDS} mergeStateStatus mergeCommit {{ oid }} {queue} {}",
+                    first_checks(&host)
                 ),
                 None,
                 priority,
@@ -229,74 +246,9 @@ impl Forge {
             .pointer("/mergeCommit/oid")
             .and_then(Value::as_str)
             .map(str::to_owned);
-        let mut contexts = Vec::new();
-        let mut connection = read
-            .pointer("/head/nodes/0/commit/statusCheckRollup/contexts")
-            .cloned()
-            .unwrap_or_default();
-        let mut pages = 1;
-        loop {
-            let next = next_page(&connection);
-            contexts.extend(nodes(&connection).cloned());
-            let Some(next) = next.filter(|_| pages < MOST_PAGES) else {
-                break;
-            };
-            pages += 1;
-            let page = self
-                .watched_field(
-                    pull_request,
-                    &format!(
-                        "headRefOid head: commits(last: 1) {{ nodes {{ commit {{ \
-                         statusCheckRollup {{ contexts(first: 100, after: $after) {{ {checks} }} \
-                         }} }} }} }}"
-                    ),
-                    Some(&next),
-                    priority,
-                )
-                .await?;
-            if page["headRefOid"] != read["headRefOid"] {
-                // Pushed between the pages, whose checks are then of two
-                // commits: read again by the next sweep.
-                return Err(ForgeError::new(
-                    ForgeErrorKind::UpstreamUnavailable,
-                    "the pull request was pushed to while its checks were read",
-                ));
-            }
-            connection = page
-                .pointer("/head/nodes/0/commit/statusCheckRollup/contexts")
-                .cloned()
-                .unwrap_or_default();
-        }
-        let mut checks = checks_of(&contexts);
-        let open = detail.snapshot.state == crate::protocol::PullRequestState::Open;
-        let mut approvals_unread = false;
-        if open && !detail.head_sha.is_empty() {
-            match self
-                .workflow_runs(&host, pull_request, &detail.head_sha, priority)
-                .await
-            {
-                Ok(runs) => with_workflow_runs(
-                    &mut checks,
-                    &runs,
-                    pull_request.number,
-                    &detail.snapshot.head_branch,
-                ),
-                // A host that keeps no such runs, or a credential that may
-                // not see them, never will show any: the checks stand as they
-                // read without.
-                Err(error)
-                    if matches!(
-                        error.kind,
-                        ForgeErrorKind::Forbidden
-                            | ForgeErrorKind::NotFound
-                            | ForgeErrorKind::UnsupportedHostFeature
-                    ) => {}
-                Err(error) => {
-                    tracing::debug!(%host, "workflow runs could not be read: {error}");
-                    approvals_unread = true;
-                }
-            }
-        }
+        let (checks, approvals_unread) = self
+            .every_check(&host, pull_request, &read, &detail, priority)
+            .await?;
         // Whom it speaks for is only for telling the Agent's own remarks
         // from others', for which its author stands in.
         let viewer = match self.credential(&host, None).await {
@@ -334,6 +286,140 @@ impl Forge {
             watched,
             merge_commit,
         })
+    }
+
+    /// Every check of the head commit of `pull_request`, `read` holding the
+    /// first page of them and `detail` what else it said: the workflows
+    /// waiting for approval or for a runner among them, and whether those
+    /// could not be read.
+    async fn every_check(
+        &self,
+        host: &ForgeHost,
+        pull_request: &PullRequestRef,
+        read: &Value,
+        detail: &PullRequestDetail,
+        priority: Priority,
+    ) -> Result<(Vec<WatchedCheck>, bool), ForgeError> {
+        let mut contexts = Vec::new();
+        let fields = check_fields(host);
+        let mut connection = read
+            .pointer("/head/nodes/0/commit/statusCheckRollup/contexts")
+            .cloned()
+            .unwrap_or_default();
+        let mut pages = 1;
+        loop {
+            let next = next_page(&connection);
+            contexts.extend(nodes(&connection).cloned());
+            let Some(next) = next.filter(|_| pages < MOST_PAGES) else {
+                break;
+            };
+            pages += 1;
+            let page = self
+                .watched_field(
+                    pull_request,
+                    &format!(
+                        "headRefOid head: commits(last: 1) {{ nodes {{ commit {{ \
+                         statusCheckRollup {{ contexts(first: 100, after: $after) {{ {fields} }} \
+                         }} }} }} }}"
+                    ),
+                    Some(&next),
+                    priority,
+                )
+                .await?;
+            if page["headRefOid"] != read["headRefOid"] {
+                // Pushed between the pages, whose checks are then of two
+                // commits: read again by the next sweep.
+                return Err(ForgeError::new(
+                    ForgeErrorKind::UpstreamUnavailable,
+                    "the pull request was pushed to while its checks were read",
+                ));
+            }
+            connection = page
+                .pointer("/head/nodes/0/commit/statusCheckRollup/contexts")
+                .cloned()
+                .unwrap_or_default();
+        }
+        let mut checks = checks_of(&contexts);
+        let open = detail.snapshot.state == crate::protocol::PullRequestState::Open;
+        let mut approvals_unread = false;
+        if open && !detail.head_sha.is_empty() {
+            match self
+                .workflow_runs(host, pull_request, &detail.head_sha, priority)
+                .await
+            {
+                Ok(runs) => with_workflow_runs(
+                    &mut checks,
+                    &runs,
+                    pull_request.number,
+                    &detail.snapshot.head_branch,
+                ),
+                // A host that keeps no such runs, or a credential that may
+                // not see them, never will show any: the checks stand as they
+                // read without.
+                Err(error)
+                    if matches!(
+                        error.kind,
+                        ForgeErrorKind::Forbidden
+                            | ForgeErrorKind::NotFound
+                            | ForgeErrorKind::UnsupportedHostFeature
+                    ) => {}
+                Err(error) => {
+                    tracing::debug!(%host, "workflow runs could not be read: {error}");
+                    approvals_unread = true;
+                }
+            }
+        }
+        Ok((checks, approvals_unread))
+    }
+
+    /// `pull_request` and every check of its head commit by name, for a person
+    /// reading them: kept for as long as checks stay fresh, however many
+    /// Clients ask meanwhile, and no more asked of its host than that says.
+    pub(crate) async fn pull_request_checks(
+        &self,
+        pull_request: &PullRequestRef,
+        priority: Priority,
+    ) -> Result<PullRequestChecks, ForgeError> {
+        let key = pull_request
+            .normalized()
+            .ok_or_else(|| no_pull_request(pull_request))?;
+        let forge = self.clone();
+        let read = key.clone();
+        self.inner
+            .checks
+            .get(
+                key,
+                |_| ttl::CHECKS,
+                move || async move { forge.read_checks(&read, priority).await },
+            )
+            .await
+            .map(Cached::into_value)
+    }
+
+    async fn read_checks(
+        &self,
+        pull_request: &PullRequestRef,
+        priority: Priority,
+    ) -> Result<PullRequestChecks, ForgeError> {
+        let host = host_of(pull_request)?;
+        let read = self
+            .watched_field(
+                pull_request,
+                &format!("{PULL_REQUEST_FIELDS} {}", first_checks(&host)),
+                None,
+                priority,
+            )
+            .await?;
+        let detail = detail_of(
+            &read,
+            &host,
+            &pull_request.repository,
+            self.inner.clock.now(),
+        )?;
+        let (checks, _) = self
+            .every_check(&host, pull_request, &read, &detail, priority)
+            .await?;
+        Ok(PullRequestChecks { detail, checks })
     }
 
     /// The workflow runs of the commit `head_sha`, whose jobs GitHub adds to

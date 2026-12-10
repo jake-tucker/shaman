@@ -346,6 +346,7 @@ impl SessionRecord {
                 holding,
                 checks_pending: watch.checks_pending,
                 started_at: watch.started_at,
+                holding_since: held.holding_since,
                 last_checked_at: held.last_checked_at,
             });
         }

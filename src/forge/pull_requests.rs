@@ -252,6 +252,7 @@ impl Forge {
     ) -> Result<Cached<PullRequestDetail>, ForgeError> {
         if let Some(key) = pull_request.normalized() {
             self.inner.pull_requests.invalidate(&key);
+            self.inner.checks.invalidate(&key);
         }
         self.pull_request(pull_request, priority, policy).await
     }

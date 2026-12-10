@@ -687,6 +687,7 @@ async fn each_thing_that_comes_of_a_pull_request_wakes_its_idle_agent_once() {
     let watch = watching.watch_and_let_go(session_id, &mut connected).await;
     assert_eq!(watch.until, PullRequestWatchUntil::Checks);
     assert!(watch.holding);
+    assert!(watch.holding_since.is_some(), "its links say since when");
     assert_eq!(watch.checks_pending, Some(true));
     let monitoring = watching
         .session_where(session_id, "it is Monitoring", |snapshot| {
@@ -730,6 +731,7 @@ async fn each_thing_that_comes_of_a_pull_request_wakes_its_idle_agent_once() {
     assert_eq!(quiet.session.monitoring_since, None);
     let watch = watched(&quiet.linked_pull_requests).expect("it is watched on");
     assert!(!watch.holding);
+    assert_eq!(watch.holding_since, None);
     assert_eq!(watch.checks_pending, Some(false));
     timeout(PROGRESS_DEADLINE, connected.next_shutdown())
         .await
@@ -1799,5 +1801,47 @@ async fn a_pull_requests_checks_are_listed_by_name_where_they_are_asked_for() {
         });
         assert_eq!(listed, expected);
     }
+    // Listing them looks no further than at the checks, and they are asked of
+    // the host again only once they may have moved.
+    let asked = |watching: &Watching| {
+        assert_eq!(watching.widget.fake.rest_calls_to(Method::GET, "/user"), 0);
+        watching.widget.fake.graphql_requests().len()
+    };
+    let named = |numbers: std::ops::RangeInclusive<u64>| {
+        json!({
+            "pull_requests": numbers.map(pull_request).collect::<Vec<_>>(),
+            "include_checks": true,
+        })
+    };
+    let before = asked(&watching);
+    let ask = async |watching: &Watching, body: Value| {
+        watching
+            .ask(Method::POST, "/v1/pull-requests/statuses", Some(body))
+            .await
+            .json::<PullRequestStatuses>()
+            .await
+            .unwrap()
+    };
+    ask(&watching, named(7..=7)).await;
+    assert_eq!(asked(&watching), before, "they are fresh still");
+    watching.hand.advance(Duration::from_secs(16));
+    ask(&watching, named(7..=7)).await;
+    assert_eq!(asked(&watching), before + 1);
+
+    // However many are named, so many are read at once, and so many listed.
+    let before = asked(&watching);
+    let many = ask(&watching, named(100..=124)).await;
+    let listed = many
+        .statuses
+        .iter()
+        .filter(|status| status.checks.is_some())
+        .count();
+    assert_eq!((many.statuses.len(), listed), (25, 20));
+    assert!(many.statuses.iter().all(|status| status.snapshot.is_some()));
+    let at_once = watching.widget.fake.graphql_requests()[before..]
+        .iter()
+        .map(|request| request.query.matches("detailsUrl").count())
+        .collect::<Vec<_>>();
+    assert!(at_once.iter().all(|read| *read <= 4), "{at_once:?}");
     watching.stop().await;
 }

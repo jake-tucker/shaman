@@ -224,6 +224,8 @@ impl ForgeAccess {
 const VIEWERS_KEPT: usize = 128;
 /// How many pull requests' reads are kept.
 const PULL_REQUESTS_KEPT: usize = 1024;
+/// How many pull requests' checks are kept, each hundreds of names at most.
+const CHECKS_KEPT: usize = 64;
 
 /// A Server's Forges.
 #[derive(Clone)]
@@ -252,6 +254,8 @@ struct Inner {
     ahead: std::sync::Mutex<BTreeMap<ForgeHost, i64>>,
     /// The pull requests read lately, by which each is.
     pull_requests: ReadCache<crate::protocol::PullRequestRef, PullRequestDetail>,
+    /// The checks of those a person read by name lately.
+    checks: ReadCache<crate::protocol::PullRequestRef, pr_watch::reads::PullRequestChecks>,
 }
 
 impl Forge {
@@ -311,6 +315,7 @@ impl Forge {
                     PULL_REQUESTS_KEPT,
                     cache::ttl::LAST_GOOD,
                 ),
+                checks: ReadCache::new(clock.clone(), CHECKS_KEPT, cache::ttl::LAST_GOOD),
             }),
         }
     }
