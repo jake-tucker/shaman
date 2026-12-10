@@ -287,6 +287,8 @@ pub(super) struct PushedBranch<'a> {
     pub(super) route: &'a PushRoute,
     /// The commit it was pushed at.
     pub(super) head: &'a str,
+    /// Whether it stood there already, so that nothing moved.
+    pub(super) up_to_date: bool,
 }
 
 /// A pull request to open of a branch just pushed.
@@ -389,7 +391,8 @@ impl PullRequests {
     /// Takes word that a stacked git action has pushed a branch: the one
     /// place whatever waits on a push hears of it as soon as it is done,
     /// rather than at its next look. Which pull request the branch has is read
-    /// again behind it, its checks and its head having moved.
+    /// again behind it, its checks and its head having moved, and whoever
+    /// watches a pull request of it waits for the new head's checks from here.
     pub(super) fn branch_pushed(&self, pushed: PushedBranch<'_>) {
         tracing::debug!(
             branch = pushed.branch,
@@ -397,6 +400,11 @@ impl PullRequests {
             head = pushed.head,
             "a branch was pushed"
         );
+        if !pushed.up_to_date {
+            // A pull request knows its head by the name it has on its host.
+            self.sessions
+                .branch_pushed(pushed.repository, &pushed.route.branch);
+        }
         self.refresh_behind(
             pushed.root.to_owned(),
             BranchKey::new(pushed.repository, pushed.branch),
