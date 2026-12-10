@@ -362,7 +362,7 @@ fn gate_cut_all(gates: &[&Gate]) {
 }
 
 #[tokio::test(flavor = "multi_thread")]
-async fn a_redial_signs_once_at_most_and_a_resumed_one_signs_nothing() {
+async fn a_redial_signs_its_handshake_and_no_more() {
     let desk = ServingServer::start("thin-reach-signs").await;
     let gate = Gate::open(desk.serving_address()).await;
     let phone = Phone::with(timings(Duration::from_secs(60)));
@@ -381,11 +381,13 @@ async fn a_redial_signs_once_at_most_and_a_resumed_one_signs_nothing() {
         desk.begin(&workspace(&holder, WORKING), title).await;
         phone.core.came_to_front();
         phone.listing_until(|listing| listed(listing, title)).await;
-        assert!(gate.dialled() > dialled, "round {round} redialled");
-        assert_eq!(
-            phone.signed(),
-            signed,
-            "round {round}: the TLS session resumed, so its handshake signed nothing"
+        // A Serving Server resumes no TLS session, so the phone proves its key
+        // afresh on each connection, and only then.
+        let (signed, dialled) = (phone.signed() - signed, gate.dialled() - dialled);
+        assert!(dialled > 0, "round {round} redialled");
+        assert!(
+            (1..=dialled).contains(&signed),
+            "round {round}: {dialled} dialled, {signed} signed"
         );
     }
 

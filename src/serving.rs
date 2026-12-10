@@ -53,7 +53,10 @@ use rustls::{
     client::danger::HandshakeSignatureValid as ServerHandshakeSignatureValid,
     pki_types::{CertificateDer, UnixTime},
     server::danger::ClientCertVerifier,
-    server::{ClientHello, ResolvesServerCert, WebPkiClientVerifier, danger::ClientCertVerified},
+    server::{
+        ClientHello, NoServerSessionStorage, ResolvesServerCert, WebPkiClientVerifier,
+        danger::ClientCertVerified,
+    },
     sign::CertifiedKey,
 };
 use serde::{Deserialize, Serialize};
@@ -103,6 +106,8 @@ mod identity_store;
 #[cfg(any(windows, target_os = "linux", test))]
 mod p256_der;
 mod pair_back;
+#[cfg(test)]
+mod session_resumption;
 mod short_invite;
 pub(crate) mod wsl;
 
@@ -613,13 +618,24 @@ impl IssuedToken {
             .as_deref()
             .is_none_or(|bound_to| bool::from(bound_to.ct_eq(key)))
     }
+
+    /// Whether `key` may finish its TLS handshake on this token alone: one
+    /// that may redeem it, or comes too late and is to be told why. The key
+    /// that spent it has had what the token gives, so it is let in as a Peer
+    /// or not at all.
+    fn lets_in(&self, key: &[u8]) -> bool {
+        let spent_it = matches!(&self.state, TokenState::Spent { by } if by.as_slice() == key);
+        self.admits(key) && !spent_it
+    }
 }
 
-#[derive(Clone, Copy)]
 enum TokenState {
     Outstanding,
     Superseded,
-    Spent,
+    /// Redeemed, by the key `by`.
+    Spent {
+        by: Vec<u8>,
+    },
 }
 
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
@@ -1929,6 +1945,10 @@ impl ServingController {
                 }))
                 .with_cert_resolver(identity);
             tls.alpn_protocols = protocols.iter().map(|protocol| protocol.to_vec()).collect();
+            // A resumed handshake never asks `PinnedPeers`, so it would let in
+            // a key withdrawn since: none is ever resumed (ADR-0108).
+            tls.session_storage = Arc::new(NoServerSessionStorage {});
+            tls.send_tls13_tickets = 0;
             anyhow::Ok(TlsAcceptor::from(Arc::new(tls)))
         };
         Ok(ServingTls {
@@ -2098,7 +2118,7 @@ impl ServingController {
                     "Invite was superseded by a newer Invite",
                 ));
             }
-            TokenState::Spent => {
+            TokenState::Spent { .. } => {
                 return Err(PairingFailure::new(
                     SessionErrorCode::InviteSpent,
                     "Invite has already been spent",
@@ -2157,7 +2177,7 @@ impl ServingController {
             self.wsl_peers
                 .lock()
                 .expect("WSL peers lock is not poisoned")
-                .insert(public_key);
+                .insert(public_key.clone());
         }
         // It enrolled speaking with this Server, so it is behind no longer.
         self.peers.note_behind(&id, false);
@@ -2194,7 +2214,7 @@ impl ServingController {
         if let Err(error) = self.persist_revoked_peer_ids() {
             tracing::warn!("could not persist revoked Peer tombstones: {error:#}");
         }
-        issued.state = TokenState::Spent;
+        issued.state = TokenState::Spent { by: public_key };
         // A token bound to one key never had a short code, and a code that
         // stands for another Invite stays as it was.
         if issued.bound_to.is_none() {
@@ -3762,20 +3782,22 @@ impl ClientCertVerifier for PinnedPeers {
         _now: UnixTime,
     ) -> std::result::Result<ClientCertVerified, TlsError> {
         let key = public_key_from_certificate(end_entity)?;
-        let known = self
-            .peers
-            .read()
-            .expect("Peer record lock is not poisoned")
-            .iter()
-            .any(|peer| bool::from(peer.public_key.as_slice().ct_eq(&key)));
         let invited = enrollment_token_from_certificate(end_entity).is_some_and(|token| {
             self.invites
                 .lock()
                 .expect("Invite ledger lock is not poisoned")
                 .issued
                 .iter()
-                .any(|issued| bool::from(issued.token.ct_eq(&token)) && issued.admits(&key))
+                .any(|issued| bool::from(issued.token.ct_eq(&token)) && issued.lets_in(&key))
         });
+        // Read after the Invites: enrolling records the Peer before it spends
+        // the token, so the key doing so is always found by one or the other.
+        let known = self
+            .peers
+            .read()
+            .expect("Peer record lock is not poisoned")
+            .iter()
+            .any(|peer| bool::from(peer.public_key.as_slice().ct_eq(&key)));
         // A just-revoked key remains pinned only as a tombstone, allowing the
         // authenticated Serving endpoint to answer 401 on the next health
         // check. That makes revocation distinguishable from a network drop;

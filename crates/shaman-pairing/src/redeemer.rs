@@ -229,8 +229,7 @@ pub struct Redeemer {
     identity_epoch: Arc<AtomicU64>,
     remote_clients: Arc<StdMutex<HashMap<String, Weak<PairingHttpClient>>>>,
     /// The pinned-key TLS each Remote is asked through, by the Remote's
-    /// name, kept from one client to the next so a connection made afresh
-    /// resumes the TLS session an earlier one began and signs nothing.
+    /// name, kept from one client to the next rather than built for each.
     remote_tls: Arc<StdMutex<HashMap<String, KeptTls>>>,
     /// What awaits each Remote's answer, by the Remote's name, for as long as
     /// anything does.

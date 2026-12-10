@@ -1254,9 +1254,9 @@ pub fn paired_http_client(
 }
 
 /// The pinned-key TLS a Serving Server is asked through, presenting one
-/// certificate: one config, so a connection made afresh over it resumes the
-/// TLS session an earlier one began, where the Serving Server still holds
-/// it, and its handshake signs nothing.
+/// certificate, which is minted once however many connections are made over
+/// it. Each connection's handshake signs anew: a Serving Server resumes no
+/// TLS session (ADR-0108).
 #[derive(Clone)]
 pub struct PinnedTls {
     pub tls: TlsConnector,
