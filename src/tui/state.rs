@@ -690,6 +690,10 @@ pub struct TuiState {
     /// were last drained, so arriving on the tab and leaving it are each
     /// noticed once.
     pub(super) integrations_shown: bool,
+    /// What the last frame drew on the Integrations tab that a pointer may
+    /// focus.
+    pub(super) integrations_targets:
+        super::pointer_targets::PointerTargets<super::integrations::IntegrationsTarget>,
     /// Value-based host platform for gating Windows-only WSL surfaces while
     /// remaining injectable in cross-platform tests.
     pub(super) platform: shaman_client_model::chord::Platform,
@@ -833,6 +837,7 @@ impl TuiState {
             update: super::update::UpdateSurface::default(),
             wsl: super::wsl::WslSurface::default(),
             integrations_shown: false,
+            integrations_targets: super::pointer_targets::PointerTargets::default(),
             platform: shaman_client_model::chord::Platform::current(),
             update_handoff: None,
             metrics_view: MetricsView::default(),
@@ -13579,6 +13584,7 @@ impl Application {
                     return super::integrations::command_for_integrations_event(
                         event,
                         self.state.model.integrations(),
+                        &self.state.integrations_targets,
                     );
                 }
                 SelectionSurface::Settings => {
@@ -14017,6 +14023,8 @@ impl Application {
                 .view()
                 .is_some_and(|dialog| dialog.deriving)
             || self.transcript_drag_scroll().is_some()
+            // And a GitHub host's rate limit counting down on Integrations.
+            || super::integrations::counts_down(&self.state)
     }
 
     /// Advances presentation animation one frame. Called from the run loop's
@@ -14030,6 +14038,7 @@ impl Application {
         }
         let moment = self.state.moment();
         self.state.apply_event(ClientEvent::Tick(moment));
+        super::integrations::tick(&mut self.state);
         self.state.spinner_frame = self.state.spinner_frame.wrapping_add(1);
     }
 }

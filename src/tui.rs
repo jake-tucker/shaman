@@ -85,7 +85,7 @@ pub use context_overlay::ContextBreakdownRefusal;
 pub use directory_browser::DirectoryListingId;
 pub use event_loop::run;
 pub use identity_modal::{IdentityAct, IdentityRequest};
-pub use integrations::{ForgeAnswer, ForgeAsk, IntegrationsInputCommand};
+pub use integrations::{ForgeAnswer, ForgeAsk, IntegrationsInputCommand, IntegrationsTarget};
 pub use keymap::command_for_terminal_event;
 pub use metrics::{
     MetricsReadRefusal, MetricsTab, calendar::MetricsRange, chart::MetricsMeasure,

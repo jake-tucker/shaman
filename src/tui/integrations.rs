@@ -14,20 +14,33 @@
 use crossterm::event::{
     Event as InputEvent, KeyCode, KeyEvent, KeyEventKind, KeyModifiers, MouseButton, MouseEventKind,
 };
+use ratatui::layout::Position;
 use shaman_client_model::integrations::{
-    Activated, IntegrationsLevel, IntegrationsSettings, IntegrationsSheet,
+    Activated, HostItem, IntegrationsLevel, IntegrationsRow, IntegrationsSettings,
+    IntegrationsSheet, SSH_ALIASES,
 };
 pub use shaman_client_model::integrations::{ForgeAnswer, ForgeAsk};
 
 use super::{
     commands::SemanticCommandId,
+    pointer_targets::PointerTargets,
     state::{Application, ApplicationTransition, CommandId},
 };
 use crate::protocol::SessionTimestamp;
 
-/// What the label and placeholder of the SSH aliases list editor read.
-const SSH_ALIASES: &str = "SSH aliases";
+/// What the row a new SSH alias is added at reads.
 const ADD_AN_ALIAS: &str = "Add an alias, as your SSH config names the host…";
+
+/// What a frame drew on the Integrations tab that a pointer may focus.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub enum IntegrationsTarget {
+    /// A host's row in the list.
+    Host(String),
+    /// The row adding a host.
+    AddHost,
+    /// One of the focused host's items.
+    Item(HostItem),
+}
 
 /// Terminal commands scoped to Settings → Integrations.
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -47,6 +60,9 @@ pub enum IntegrationsInputCommand {
     DeleteBackward,
     /// Moves the subview's focus to its next field.
     SheetFocusNext,
+    /// Focuses what the reader pointed at, as the arrows would: a click
+    /// never acts.
+    Point(IntegrationsTarget),
 }
 
 /// The command `event` stands for while the settings panel shows
@@ -54,16 +70,25 @@ pub enum IntegrationsInputCommand {
 pub(super) fn command_for_integrations_event(
     event: InputEvent,
     tab: &IntegrationsSettings,
+    targets: &PointerTargets<IntegrationsTarget>,
 ) -> Option<CommandId> {
     let level = tab.level();
     let key = match event {
+        // A host, the row adding one, or an item takes the focus; anything
+        // else — a tab label above all — is the panel's to resolve.
         InputEvent::Mouse(mouse) => {
-            return matches!(mouse.kind, MouseEventKind::Up(MouseButton::Left)).then_some(
-                CommandId::FocusSettingsPanelAt {
+            if !matches!(mouse.kind, MouseEventKind::Up(MouseButton::Left)) {
+                return None;
+            }
+            return Some(match targets.at(Position::new(mouse.column, mouse.row)) {
+                Some(target) if level != IntegrationsLevel::Sheet => {
+                    CommandId::Integrations(IntegrationsInputCommand::Point(target))
+                }
+                _ => CommandId::FocusSettingsPanelAt {
                     column: mouse.column,
                     screen_row: mouse.row,
                 },
-            );
+            });
         }
         InputEvent::Paste(text) if level == IntegrationsLevel::Sheet => {
             return Some(CommandId::Integrations(IntegrationsInputCommand::Insert(
@@ -132,6 +157,19 @@ fn command_for_key(key: KeyEvent, level: IntegrationsLevel) -> Option<Keyed> {
     Some(Keyed::Integrations(command))
 }
 
+/// Whether the tab, shown, counts down to a moment yet to come, so the
+/// run loop's tick keeps telling the model the time.
+pub(super) fn counts_down(state: &super::state::TuiState) -> bool {
+    state.settings_panel.shows_integrations() && state.model.integrations().counts_down()
+}
+
+/// Tells the model the time on the tick, while the tab is shown.
+pub(super) fn tick(state: &mut super::state::TuiState) {
+    if state.settings_panel.shows_integrations() {
+        state.model.integrations_mut().tick(SessionTimestamp::now());
+    }
+}
+
 impl Application {
     /// Drains the Forge asks Settings → Integrations queued, for the runtime
     /// to carry out. Arriving on the tab reads every host afresh, and leaving
@@ -143,6 +181,7 @@ impl Application {
             self.state.integrations_shown = shown;
             let tab = self.state.model.integrations_mut();
             if shown {
+                tab.tick(SessionTimestamp::now());
                 tab.arrive();
             } else {
                 tab.leave();
@@ -165,10 +204,10 @@ impl Application {
         }
         match self.state.model.integrations().sheet() {
             Some(IntegrationsSheet::SshAliases(sheet)) => {
-                if let (Some(refusal), Some(editor)) =
-                    (&sheet.refusal, self.state.settings_panel.edit_list())
+                if let (Some(failure), Some(editor)) =
+                    (&sheet.failure, self.state.settings_panel.edit_list())
                 {
-                    editor.refuse(refusal.index, refusal.reason.clone());
+                    editor.report(failure.clone());
                 }
             }
             _ => self.state.settings_panel.cancel_list_edit(),
@@ -260,6 +299,15 @@ impl Application {
             Command::Insert(text) => tab.insert(&text),
             Command::DeleteBackward => tab.delete_backward(),
             Command::SheetFocusNext => tab.sheet_focus_next(),
+            Command::Point(IntegrationsTarget::Host(host)) => {
+                tab.select(IntegrationsRow::Host(host));
+            }
+            Command::Point(IntegrationsTarget::AddHost) => {
+                tab.select(IntegrationsRow::AddHost);
+            }
+            Command::Point(IntegrationsTarget::Item(item)) => {
+                tab.focus_item(item);
+            }
         }
         ApplicationTransition::Continue
     }
