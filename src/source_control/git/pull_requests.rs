@@ -4,6 +4,8 @@
 //! Worktree stands on and needs no guard; a checkout moves branches and
 //! Worktrees, under its Repository's mutation guard, which its caller holds,
 //! and puts back what it made where it fails part way.
+use std::cmp::Reverse;
+
 use super::*;
 use crate::protocol::BASE_BRANCHES_LISTED;
 use crate::source_control::{
@@ -134,6 +136,8 @@ pub(super) struct ListedRef {
     upstream: Option<String>,
     /// The ref it points to, where it is symbolic.
     points_to: Option<String>,
+    /// When its commit was made, in seconds since the epoch.
+    committed_at: i64,
 }
 
 fn listed_refs(listed: &str) -> Vec<ListedRef> {
@@ -148,6 +152,10 @@ fn listed_refs(listed: &str) -> Vec<ListedRef> {
                 commit: fields.next()?.to_owned(),
                 upstream: fields.next().and_then(some),
                 points_to: fields.next().and_then(some),
+                committed_at: fields
+                    .next()
+                    .and_then(|at| at.parse().ok())
+                    .unwrap_or_default(),
             })
         })
         .collect()
@@ -186,9 +194,26 @@ pub(super) fn default_branch(refs: &[ListedRef]) -> Option<String> {
         .map(str::to_owned)
 }
 
+/// What the bots that open pull requests of their own name their branches
+/// under.
+const BOTS: [&str; 5] = [
+    "dependabot/",
+    "renovate/",
+    "renovate-bot/",
+    "snyk-fix-",
+    "snyk-upgrade-",
+];
+
+/// Whether a bot keeps the branch `name`, by what it is named under.
+fn kept_by_a_bot(name: &str) -> bool {
+    BOTS.into_iter().any(|bot| name.starts_with(bot))
+}
+
 /// The branches a pull request may merge into: those of the remote the default
-/// branch `default` is of, or the local ones where it is of none, the default
-/// first and the rest by name.
+/// branch `default` is of, or the local ones where it is of none. The default is
+/// first, then the rest by how lately each was committed to, those a bot keeps
+/// after all the others: of more than are listed, what is left out is what is
+/// least likely to be merged into.
 fn base_branches(refs: &[ListedRef], default: Option<&str>) -> Vec<String> {
     let Some(default) = default else {
         return Vec::new();
@@ -198,13 +223,18 @@ fn base_branches(refs: &[ListedRef], default: Option<&str>) -> Vec<String> {
         Some((remote, _)) => format!("refs/remotes/{remote}/"),
         None => "refs/heads/".to_owned(),
     };
-    let rest = refs
+    let mut rest = refs
         .iter()
         .filter(|reference| reference.points_to.is_none())
-        .filter_map(|reference| reference.name.strip_prefix(&under))
-        .filter(|name| *name != short);
+        .filter_map(|reference| {
+            let name = reference.name.strip_prefix(&under)?;
+            Some((kept_by_a_bot(name), Reverse(reference.committed_at), name))
+        })
+        .filter(|(.., name)| *name != short)
+        .collect::<Vec<_>>();
+    rest.sort_unstable();
     std::iter::once(short)
-        .chain(rest)
+        .chain(rest.into_iter().map(|(.., name)| name))
         .take(BASE_BRANCHES_LISTED)
         .map(str::to_owned)
         .collect()
@@ -318,7 +348,7 @@ impl GitSourceControl {
                     directory,
                     &[
                         "for-each-ref",
-                        "--format=%(HEAD)%1f%(refname)%1f%(objectname)%1f%(upstream:short)%1f%(symref)",
+                        "--format=%(HEAD)%1f%(refname)%1f%(objectname)%1f%(upstream:short)%1f%(symref)%1f%(committerdate:unix)",
                         "refs/remotes",
                         "refs/heads",
                     ],
@@ -1323,6 +1353,49 @@ mod tests {
         ] {
             assert_eq!(default(&refs).as_deref(), expected, "{refs:?}");
         }
+    }
+
+    #[test]
+    fn a_base_is_offered_by_how_lately_it_was_committed_to_and_a_bots_after_every_other() {
+        let offered = |refs: &[(String, i64)], default: &str| {
+            let listed = refs
+                .iter()
+                .map(|(name, at)| format!(" \u{1f}{name}\u{1f}abc\u{1f}\u{1f}\u{1f}{at}"))
+                .collect::<Vec<_>>();
+            base_branches(&listed_refs(&listed.join("\n")), Some(default))
+        };
+        let there = |name: &str, at| (format!("refs/remotes/origin/{name}"), at);
+        let mut refs = vec![
+            there("dependabot/cargo/serde", 90),
+            there("aged", 10),
+            there("main", 20),
+            there("renovate/tokio", 95),
+            there("release/0.9", 40),
+            there("next", 40),
+            there("renovate-docs", 30),
+            ("refs/heads/here-alone".to_owned(), 99),
+            ("refs/remotes/fork/main".to_owned(), 99),
+        ];
+        assert_eq!(
+            offered(&refs, "origin/main"),
+            [
+                "main",
+                "next",
+                "release/0.9",
+                "renovate-docs",
+                "aged",
+                "renovate/tokio",
+                "dependabot/cargo/serde"
+            ]
+        );
+        assert_eq!(offered(&refs, "trunk"), ["trunk", "here-alone"]);
+        // Of more than are listed, those left out are the bots' and the oldest.
+        refs.extend((0..200).map(|at| there(&format!("dependabot/npm/{at:03}"), 1_000 + at)));
+        refs.extend((0..60).map(|at| there(&format!("a{at:02}"), -at)));
+        let listed = offered(&refs, "origin/main");
+        assert_eq!(listed.len(), BASE_BRANCHES_LISTED);
+        assert_eq!(listed[..3], ["main", "next", "release/0.9"]);
+        assert!(!listed.iter().any(|name| name.starts_with("dependabot/")));
     }
 
     #[test]
