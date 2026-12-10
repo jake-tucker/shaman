@@ -8,7 +8,7 @@
 
 use std::io::Write;
 
-use anyhow::Result;
+use anyhow::{Context as _, Result};
 use clap::{
     Args, Subcommand,
     builder::{PossibleValuesParser, TypedValueParser},
@@ -47,7 +47,7 @@ fn ceilings() -> impl TypedValueParser<Value = PostureCeiling> {
 /// What whoever redeems an Invite may do here.
 #[derive(Args, Debug, Default)]
 pub struct InviteGrantArguments {
-    /// What the server redeeming it may do here: `observe` reads sessions,
+    /// What the peer redeeming it may do here: `observe` reads sessions,
     /// `operate` works with them as you do, and `full` lets agents there act
     /// here too. It is `operate` where nothing is said.
     #[arg(long, value_parser = presets(), conflicts_with = "capability")]
@@ -55,26 +55,24 @@ pub struct InviteGrantArguments {
     /// Allows these and nothing else, in place of a preset; repeatable.
     #[arg(long, value_name = "CAP", num_args = 1.., value_parser = capabilities())]
     capability: Vec<PeerCapability>,
-    /// How far an agent may run on its own at that server's asking: as far as
+    /// How far an agent may run on its own at that peer's asking: as far as
     /// the preset says, or `routine`, where nothing is said.
     #[arg(long, value_parser = ceilings())]
     posture_ceiling: Option<PostureCeiling>,
 }
 
 impl InviteGrantArguments {
-    /// Both parts of what is asked for, so what is granted is what is said of
-    /// it, whatever the Server would give where one were left out.
-    pub(super) fn grant(&self) -> PeerGrant {
-        let preset = self.preset.unwrap_or(PeerGrantPreset::Operate);
-        let capabilities = if self.capability.is_empty() {
-            preset.capabilities()
-        } else {
-            &self.capability
-        };
-        PeerGrant::new(
-            capabilities.iter().copied(),
-            self.posture_ceiling.unwrap_or(preset.posture_ceiling()),
-        )
+    /// What was asked for and nothing else: a preset says both parts, and a
+    /// part nothing says is the Server's to give.
+    pub(super) fn stated(&self) -> StatedGrant {
+        let preset = self.preset.map(PeerGrantPreset::grant);
+        let named = (!self.capability.is_empty()).then(|| self.capability.clone());
+        StatedGrant {
+            capabilities: named.or(preset.as_ref().map(|grant| grant.capabilities().to_vec())),
+            posture_ceiling: self
+                .posture_ceiling
+                .or(preset.map(|grant| grant.posture_ceiling())),
+        }
     }
 }
 
@@ -90,19 +88,20 @@ pub struct PeersArguments {
 
 #[derive(Debug, Subcommand)]
 enum PeersCommand {
-    /// Lists the servers paired with this one that it lets in, what each may
-    /// do here, and when each was last heard from. This is the default.
+    /// Lists this server's peers, the servers and phones that may reach it,
+    /// with what each may do here and when each was last heard from. This is
+    /// the default.
     List {
         /// Prints them as JSON on standard output, as `docs/relay/README.md`
         /// documents it.
         #[arg(long)]
         json: bool,
     },
-    /// Ends a server's pairing with this one, at once and without asking: what
+    /// Ends a peer's pairing with this server, at once and without asking: what
     /// it has open is cut, and what its agents have running here is stopped.
     #[command(alias = "revoke")]
     Remove(RemoveArguments),
-    /// Changes what a paired server may do here, at once and all together,
+    /// Changes what a peer may do here, at once and all together,
     /// without pairing again.
     #[command(override_usage = "shaman serve peers update <PEER> [OPTIONS]")]
     Update(UpdateArguments),
@@ -165,7 +164,7 @@ struct UpdateArguments {
         conflicts_with_all = ["capability", "clear_capabilities"],
     )]
     remove_capability: Vec<PeerCapability>,
-    /// How far an agent may run on its own at that server's asking.
+    /// How far an agent may run on its own at that peer's asking.
     #[arg(long, value_parser = ceilings())]
     posture_ceiling: Option<PostureCeiling>,
     /// Prints it as it then is, as JSON on standard output.
@@ -174,31 +173,32 @@ struct UpdateArguments {
 }
 
 impl UpdateArguments {
-    /// What to ask the Server for of a Peer holding `held`, each part left out
-    /// where nothing asks for it to change.
-    fn asked_of(&self, held: &PeerGrant) -> StatedGrant {
-        let whole = if self.clear_capabilities {
-            Some(&[][..])
-        } else if self.capability.is_empty() {
-            self.preset.map(PeerGrantPreset::capabilities)
-        } else {
-            Some(&self.capability[..])
-        };
-        let in_part = !self.add_capability.is_empty() || !self.remove_capability.is_empty();
-        let capabilities = (whole.is_some() || in_part).then(|| {
-            whole
-                .unwrap_or(held.capabilities())
+    /// What to ask the Server for. What is added or removed is asked for as
+    /// that, for the Server to change whatever the Peer holds by then. Beside a
+    /// preset it changes what the preset gives instead, whatever is held, so
+    /// the two are asked for as the whole they make.
+    fn request(&self) -> UpdatePeerRequest {
+        let (added, removed) = (&self.add_capability, &self.remove_capability);
+        if let Some(preset) = self.preset {
+            let capabilities = preset
+                .capabilities()
                 .iter()
-                .chain(&self.add_capability)
-                .filter(|capability| !self.remove_capability.contains(capability))
-                .copied()
-                .collect()
-        });
-        StatedGrant {
-            capabilities,
-            posture_ceiling: self
-                .posture_ceiling
-                .or(self.preset.map(PeerGrantPreset::posture_ceiling)),
+                .chain(added)
+                .filter(|capability| !removed.contains(capability))
+                .copied();
+            let mut request = UpdatePeerRequest::holding(capabilities);
+            request.grant.posture_ceiling =
+                Some(self.posture_ceiling.unwrap_or(preset.posture_ceiling()));
+            return request;
+        }
+        let whole = self.clear_capabilities || !self.capability.is_empty();
+        UpdatePeerRequest {
+            grant: StatedGrant {
+                capabilities: whole.then(|| self.capability.clone()),
+                posture_ceiling: self.posture_ceiling,
+            },
+            add_capabilities: added.clone(),
+            remove_capabilities: removed.clone(),
         }
     }
 
@@ -214,7 +214,7 @@ impl UpdateArguments {
                 both.wire_name()
             ));
         }
-        (self.asked_of(&PeerGrantPreset::Full.grant()) == StatedGrant::default()).then(|| {
+        (self.request() == UpdatePeerRequest::default()).then(|| {
             "nothing to change: name --preset, --capability, --clear-capabilities, \
              --add-capability, --remove-capability or --posture-ceiling"
                 .to_owned()
@@ -232,7 +232,7 @@ impl PeersCommand {
                 yes: false,
                 ..
             }) => Some(
-                "--all ends the pairing of every server paired with this one; add --yes to do it"
+                "--all ends the pairing of every peer of this server; add --yes to do it"
                     .to_owned(),
             ),
             Self::Update(arguments) => arguments.unaskable(),
@@ -288,11 +288,11 @@ struct PrintedPeers<'a> {
     peers: Vec<PrintedPeer<'a>>,
 }
 
-/// What `peer` may do here. A Server of this build always says.
-fn grant_of(peer: &Peer) -> PeerGrant {
+/// What `peer` may do here, which its own Server always says.
+fn grant_of(peer: &Peer) -> Result<PeerGrant> {
     peer.grant
         .grant()
-        .unwrap_or_else(|| PeerGrantPreset::Full.grant())
+        .with_context(|| format!("the server did not say what {} may do here", peer.name))
 }
 
 /// The Capabilities of `grant`, by the names a user types.
@@ -304,8 +304,8 @@ pub(super) fn capability_names(grant: &PeerGrant) -> Vec<&'static str> {
         .collect()
 }
 
-fn printed(peer: &Peer) -> PrintedPeer<'_> {
-    let grant = grant_of(peer);
+fn printed(peer: &Peer) -> Result<PrintedPeer<'_>> {
+    let grant = grant_of(peer)?;
     let in_utc = |at: Option<SessionTimestamp>| {
         at.and_then(moment)?
             .format(format_description!(
@@ -313,7 +313,7 @@ fn printed(peer: &Peer) -> PrintedPeer<'_> {
             ))
             .ok()
     };
-    PrintedPeer {
+    Ok(PrintedPeer {
         name: &peer.name,
         fingerprint: &peer.fingerprint,
         connected: peer.connected,
@@ -322,7 +322,7 @@ fn printed(peer: &Peer) -> PrintedPeer<'_> {
         posture_ceiling: grant.posture_ceiling().wire_name(),
         paired_at: in_utc(peer.paired_at),
         last_seen_at: in_utc(peer.last_seen_at),
-    }
+    })
 }
 
 /// `at`, in UTC, where it is a moment the calendar reaches.
@@ -331,8 +331,8 @@ fn moment(at: SessionTimestamp) -> Option<OffsetDateTime> {
 }
 
 /// What the plain listing says of `peer`.
-fn listing_lines(peer: &Peer) -> String {
-    let grant = grant_of(peer);
+fn listing_lines(peer: &Peer) -> Result<String> {
+    let grant = grant_of(peer)?;
     let at = |at: Option<SessionTimestamp>| {
         at.and_then(moment)
             .and_then(|at| {
@@ -365,7 +365,7 @@ fn listing_lines(peer: &Peer) -> String {
         at(peer.last_seen_at),
         peer.fingerprint
     ));
-    lines
+    Ok(lines)
 }
 
 async fn list(
@@ -380,7 +380,7 @@ async fn list(
         print_json(
             &PrintedPeers {
                 serving,
-                peers: peers.iter().map(printed).collect(),
+                peers: peers.iter().map(printed).collect::<Result<_>>()?,
             },
             out,
         )?;
@@ -391,9 +391,9 @@ async fn list(
     } else {
         "Serving is off, so no peer can reach this server"
     };
-    let lines = std::iter::once(serving.to_owned())
+    let lines = std::iter::once(Ok(serving.to_owned()))
         .chain(peers.iter().map(listing_lines))
-        .collect::<Vec<_>>()
+        .collect::<Result<Vec<_>>>()?
         .join("\n");
     writeln!(out, "{lines}")?;
     out.flush()?;
@@ -550,16 +550,13 @@ async fn update(
     let Some(peer) = resolved(&peers, &arguments.peer, err) else {
         return Ok(FAILED);
     };
-    let held = grant_of(peer);
-    let request = UpdatePeerRequest {
-        grant: arguments.asked_of(&held),
-    };
-    let updated = client.update_peer(&peer.id, &request).await?;
-    let holds = grant_of(&updated);
+    let held = grant_of(peer)?;
+    let updated = client.update_peer(&peer.id, &arguments.request()).await?;
+    let holds = grant_of(&updated)?;
     say(
         err,
         &format!(
-            "What {} ({}) may do here is now {}",
+            "Changed {} ({})\nAccess: {}",
             updated.name,
             short_fingerprint(&updated.fingerprint),
             holds.summary()
@@ -570,7 +567,7 @@ async fn update(
         say(err, "Whatever its agents had running here is stopped");
     }
     if arguments.json {
-        print_json(&printed(&updated), out)?;
+        print_json(&printed(&updated)?, out)?;
     }
     Ok(SUCCESS)
 }
@@ -661,7 +658,7 @@ mod tests {
         assert_eq!(
             serde_json::to_value(PrintedPeers {
                 serving: true,
-                peers: vec![printed(&standing), printed(&before)],
+                peers: vec![printed(&standing).unwrap(), printed(&before).unwrap()],
             })
             .unwrap(),
             json!({
@@ -697,17 +694,114 @@ mod tests {
         );
 
         assert_eq!(
-            listing_lines(&standing),
+            listing_lines(&standing).unwrap(),
             format!(
                 "laptop\n  Connected · Operate · routine\n  Paired: 2023-11-14 22:13 UTC · Last \
                  seen: 2023-11-14 22:14 UTC\n  Fingerprint {}",
                 standing.fingerprint
             )
         );
-        let lines = listing_lines(&before);
+        let lines = listing_lines(&before).unwrap();
         assert!(lines.contains("Not connected · Custom · ask"), "{lines}");
         assert!(lines.contains("update Shaman there"), "{lines}");
         assert!(lines.contains("Allowed usage:read"), "{lines}");
         assert!(lines.contains("Paired: not recorded"), "{lines}");
+    }
+    #[test]
+    fn a_peer_whose_server_says_nothing_of_its_access_is_an_error_and_never_full() {
+        let unsaid = Peer {
+            grant: StatedGrant::default(),
+            ..peer("laptop", "ab12cd34")
+        };
+        for failed in [printed(&unsaid).map(drop), listing_lines(&unsaid).map(drop)] {
+            let why = failed.unwrap_err().to_string();
+            assert!(why.contains("did not say what laptop may do"), "{why}");
+        }
+    }
+
+    #[derive(Debug, clap::Parser)]
+    struct Updating {
+        #[command(flatten)]
+        update: UpdateArguments,
+    }
+
+    #[derive(Debug, clap::Parser)]
+    struct Inviting {
+        #[command(flatten)]
+        grant: InviteGrantArguments,
+    }
+
+    #[test]
+    fn an_update_asks_to_add_and_remove_as_that_unless_a_preset_makes_it_whole() {
+        use clap::Parser as _;
+
+        for (flags, asks) in [
+            (
+                &["--add-capability", "usage:read"][..],
+                json!({ "add_capabilities": ["usage:read"] }),
+            ),
+            (
+                &[
+                    "--remove-capability",
+                    "agents:remote",
+                    "--posture-ceiling",
+                    "ask",
+                ],
+                json!({ "posture_ceiling": "ask", "remove_capabilities": ["agents:remote"] }),
+            ),
+            (
+                &[
+                    "--preset",
+                    "observe",
+                    "--add-capability",
+                    "usage:read",
+                    "--remove-capability",
+                    "sessions:read",
+                ],
+                json!({ "capabilities": ["usage:read"], "posture_ceiling": "ask" }),
+            ),
+            (&["--clear-capabilities"], json!({ "capabilities": [] })),
+            (
+                &["--capability", "usage:read"],
+                json!({ "capabilities": ["usage:read"] }),
+            ),
+            (
+                &["--posture-ceiling", "ask"],
+                json!({ "posture_ceiling": "ask" }),
+            ),
+        ] {
+            let arguments = [&["update", "laptop"], flags].concat();
+            let request = Updating::parse_from(arguments).update.request();
+            assert_eq!(serde_json::to_value(request).unwrap(), asks, "{flags:?}");
+        }
+    }
+
+    #[test]
+    fn an_invite_is_asked_to_grant_what_was_said_and_the_rest_is_the_servers() {
+        use clap::Parser as _;
+
+        for (flags, asks) in [
+            (&[][..], json!({})),
+            (
+                &["--preset", "observe"],
+                json!({ "capabilities": ["sessions:read"], "posture_ceiling": "ask" }),
+            ),
+            (
+                &["--preset", "observe", "--posture-ceiling", "routine"],
+                json!({ "capabilities": ["sessions:read"], "posture_ceiling": "routine" }),
+            ),
+            (
+                &["--capability", "usage:read"],
+                json!({ "capabilities": ["usage:read"] }),
+            ),
+            (
+                &["--posture-ceiling", "ask"],
+                json!({ "posture_ceiling": "ask" }),
+            ),
+        ] {
+            let arguments = [&["invite"], flags].concat();
+            let stated = Inviting::parse_from(arguments).grant.stated();
+            assert_eq!(serde_json::to_value(stated).unwrap(), asks, "{flags:?}");
+        }
     }
 }

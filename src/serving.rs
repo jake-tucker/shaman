@@ -250,9 +250,8 @@ pub(crate) struct ServingController {
     gone_peers: broadcast::Sender<String>,
 }
 
-/// The Peers' records, kept in `peers.json`: the one way they are changed
-/// once the Server runs is [`PeerRecords::change`], but for when each was last
-/// seen ([`peer_activity`]).
+/// The Peers' records, kept in `peers.json`: the one way they are written
+/// once the Server runs is [`PeerRecords::change`].
 #[derive(Clone)]
 struct PeerRecords {
     file: PathBuf,
@@ -344,7 +343,10 @@ impl PeerRecords {
 
     /// `peer` as this Server's own Clients are told of it now.
     fn listed(&self, peer: &StoredPeer) -> Peer {
-        peer.listed(self.is_behind(&peer.id), self.is_connected(&peer.id))
+        Peer {
+            last_seen_at: self.last_seen(peer),
+            ..peer.listed(self.is_behind(&peer.id), self.is_connected(&peer.id))
+        }
     }
 
     /// Whether the Peer `id` last asked as older than this Server still
@@ -359,6 +361,8 @@ impl PeerRecords {
     /// Changes the records as `change` says: put back as they were where it
     /// refuses or they cannot be stored, and otherwise stored where it changed
     /// anything, answering whether it did along with what `change` answered.
+    /// When each Peer was last seen is stored with them: where that alone
+    /// moved, nothing is said to have changed and nobody is told.
     fn change<T>(
         &self,
         change: impl FnOnce(&mut Vec<StoredPeer>) -> std::result::Result<T, PairingFailure>,
@@ -372,12 +376,18 @@ impl PeerRecords {
                 return Err(refusal);
             }
         };
+        let changed = *held != before;
+        self.take_last_seen(&mut held);
         if *held == before {
             return Ok((answer, false));
         }
         if let Err(error) = write_private_json(&self.file, &*held) {
             *held = before;
+            self.last_seen_not_stored();
             return Err(internal_pairing_failure(error));
+        }
+        if !changed {
+            return Ok((answer, false));
         }
         // A Peer removed, withdrawn or enrolled anew is behind no longer:
         // what it is told next of is what it next asks as.
@@ -723,7 +733,8 @@ struct StoredPeer {
     /// When it last enrolled; none for one enrolled before this was kept.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     paired_at: Option<SessionTimestamp>,
-    /// When it was last heard from, ahead in memory of what is stored.
+    /// When it was last heard from, as of these records last being stored:
+    /// [`PeerRecords::last_seen`] says when it was.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     last_seen_at: Option<SessionTimestamp>,
     /// How many times its Grant was edited since this Server started, so it is
@@ -1368,6 +1379,15 @@ impl ServingController {
         &self,
         request: IssueInviteRequest,
     ) -> std::result::Result<IssuedInvite, PairingFailure> {
+        Ok(self.issue_invite_granting(request).await?.0)
+    }
+
+    /// Issues an Invite as [`Self::issue_invite`] does, answering what it
+    /// grants too.
+    pub(crate) async fn issue_invite_granting(
+        &self,
+        request: IssueInviteRequest,
+    ) -> std::result::Result<(IssuedInvite, PeerGrant), PairingFailure> {
         let grant = granted(PeerGrantPreset::Operate.grant(), &request.grant)?;
         {
             let mut active = self.active.lock().await;
@@ -1426,16 +1446,17 @@ impl ServingController {
                 expires_at,
                 state: TokenState::Outstanding,
                 bound_to: None,
-                grant,
+                grant: grant.clone(),
             });
             (short_code, invites.issuing(expires_at))
         };
-        Ok(IssuedInvite {
+        let issued = IssuedInvite {
             invite: invite.into(),
             serial,
             ways,
             short_code,
-        })
+        };
+        Ok((issued, grant))
     }
 
     /// A fresh short code for the Invite that stands, in place of whatever
@@ -1658,13 +1679,14 @@ impl ServingController {
             peers.remove(index);
             Ok(())
         })?;
-        self.revoke_peers(&[id.to_owned()])
+        self.revoke_peers(&[id.to_owned()]);
+        Ok(())
     }
 
     /// Removes every Peer at once, as [`Self::remove_peer`] removes one, all of
-    /// them or none, and discards whatever Invite stands, where none is
-    /// enrolled too: nothing paired before this reaches this Server after it.
-    /// Serving goes on as it was.
+    /// them or, where it fails, none, and discards whatever Invite stands,
+    /// where none is enrolled too: nothing paired before this reaches this
+    /// Server after it. Serving goes on as it was.
     pub(crate) fn remove_every_peer(&self) -> std::result::Result<PeersRemoved, PairingFailure> {
         // Held throughout, as an enrollment holds it, so no Invite is redeemed
         // between the Peers going and it being discarded.
@@ -1675,7 +1697,7 @@ impl ServingController {
         let removed = self.change_peers(|peers| Ok(std::mem::take(peers)))?;
         let invite_discarded = self.discard_invites_of(&mut invites);
         let ids = removed.into_iter().map(|peer| peer.id).collect::<Vec<_>>();
-        self.revoke_peers(&ids)?;
+        self.revoke_peers(&ids);
         Ok(PeersRemoved {
             removed: ids.len(),
             invite_discarded,
@@ -1686,7 +1708,14 @@ impl ServingController {
     /// connections are cut, what its Agents own here goes (ADR-0095), and it
     /// leaves a tombstone, so it is told it was removed rather than refused
     /// for a stranger.
-    fn revoke_peers(&self, ids: &[String]) -> std::result::Result<(), PairingFailure> {
+    ///
+    /// They are removed by now, so a tombstone that cannot be stored fails
+    /// nothing. It stands while this Server runs; after that, unless another
+    /// change of them has stored it, the Peer is refused for a stranger.
+    /// Storing it ahead of the record going would not do: a Peer both enrolled
+    /// and with a tombstone is also what a removed key enrolling again leaves
+    /// where it is cut short, so a start could not tell which was meant.
+    fn revoke_peers(&self, ids: &[String]) {
         let revoked = {
             let revocations = self
                 .revocations
@@ -1702,8 +1731,9 @@ impl ServingController {
         for id in ids {
             let _ = self.gone_peers.send(id.clone());
         }
-        self.persist_revoked_peer_ids()
-            .map_err(internal_pairing_failure)
+        if let Err(error) = self.persist_revoked_peer_ids() {
+            tracing::warn!("could not persist revoked Peer tombstones: {error:#}");
+        }
     }
 
     /// Changes what the Peer `id` may do here as `request` says, whole or not
@@ -1716,12 +1746,6 @@ impl ServingController {
         id: &str,
         request: &UpdatePeerRequest,
     ) -> std::result::Result<Peer, PairingFailure> {
-        if request.grant == StatedGrant::default() {
-            return Err(PairingFailure::new(
-                SessionErrorCode::InvalidCommand,
-                "Name the capabilities or the posture ceiling to change",
-            ));
-        }
         let (before, after, peer) = self.change_peers(|peers| {
             let Some(peer) = peers.iter_mut().find(|peer| peer.id == id) else {
                 return Err(PairingFailure::new(
@@ -1730,7 +1754,7 @@ impl ServingController {
                 ));
             };
             let before = peer.grant();
-            let after = granted(before.clone(), &request.grant)?;
+            let after = edited(before.clone(), request)?;
             peer.hold(&after);
             Ok((before, after, self.peers.listed(peer)))
         })?;
@@ -2501,6 +2525,48 @@ fn granted(held: PeerGrant, asked: &StatedGrant) -> std::result::Result<PeerGran
         capabilities.iter().copied(),
         posture_ceiling,
     ))
+}
+
+/// The Grant `held` becomes by `request`, refused where [`granted`] refuses
+/// what it names, and where it names nothing or contradicts itself.
+fn edited(
+    held: PeerGrant,
+    request: &UpdatePeerRequest,
+) -> std::result::Result<PeerGrant, PairingFailure> {
+    let refused = |why: &str| {
+        Err(PairingFailure::new(
+            SessionErrorCode::InvalidCommand,
+            format!("{why}, so nothing was changed"),
+        ))
+    };
+    if *request == UpdatePeerRequest::default() {
+        return refused("The request names no capability and no posture ceiling");
+    }
+    let (added, removed) = (&request.add_capabilities, &request.remove_capabilities);
+    if added.is_empty() && removed.is_empty() {
+        return granted(held, &request.grant);
+    }
+    if request.grant.capabilities.is_some() {
+        return refused("Capabilities are either given whole, or added and removed");
+    }
+    if added.iter().any(|capability| removed.contains(capability)) {
+        return refused("The request both adds and removes one capability");
+    }
+    if removed.contains(&PeerCapability::Unknown) {
+        return refused("This server knows no such capability");
+    }
+    let capabilities = held
+        .capabilities()
+        .iter()
+        .chain(added)
+        .filter(|capability| !removed.contains(capability))
+        .copied()
+        .collect();
+    let asked = StatedGrant {
+        capabilities: Some(capabilities),
+        posture_ceiling: request.grant.posture_ceiling,
+    };
+    granted(held, &asked)
 }
 
 /// The Invite a short code delivered, where its key is the one listed for the

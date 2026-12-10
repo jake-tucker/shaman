@@ -359,6 +359,40 @@ async fn removing_every_peer_ends_every_pairing_and_the_standing_invite_and_serv
     workstation.shutdown().await;
 }
 
+/// A removal fails only where nothing was removed: all that is lost where its
+/// tombstone cannot be stored is a Peer being told so after a restart.
+#[tokio::test]
+async fn a_removal_whose_tombstone_cannot_be_stored_is_made_and_answered_as_made() {
+    let workstation = TestServer::start("peers-removed-untold-workstation").await;
+    workstation.serve().await;
+    let laptop = peer_at_rest(&workstation, "peers-removed-untold-laptop").await;
+    let tablet = peer_at_rest(&workstation, "peers-removed-untold-tablet").await;
+    let tombstones = workstation.config.data_dir().join("revoked-peers.json");
+    if tombstones.exists() {
+        std::fs::remove_file(&tombstones).expect("take the tombstones away");
+    }
+    std::fs::create_dir_all(tombstones.join("in-the-way")).expect("stand in their place");
+
+    workstation
+        .client
+        .remove_peer(&laptop.fingerprint())
+        .await
+        .expect("the one is removed");
+    let rest = workstation.client.remove_every_peer().await.unwrap();
+    assert_eq!(rest.removed, 1);
+    assert!(workstation.client.list_peers().await.unwrap().is_empty());
+    for removed in [&laptop, &tablet] {
+        let mut connection = hostile(removed, &workstation).await;
+        assert_eq!(
+            connection.health().await.unwrap(),
+            StatusCode::UNAUTHORIZED,
+            "it is told it was removed while this Server runs"
+        );
+    }
+    assert!(tombstones.is_dir(), "they could not be stored");
+    workstation.shutdown().await;
+}
+
 #[tokio::test]
 async fn removing_every_peer_of_none_still_discards_the_standing_invite() {
     let workstation = TestServer::start("peers-removed-none").await;

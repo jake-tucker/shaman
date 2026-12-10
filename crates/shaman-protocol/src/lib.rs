@@ -3244,6 +3244,9 @@ pub enum WayLeftOut {
 #[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 pub struct OfferedInvite {
     pub issued: IssuedInvite,
+    /// What whoever redeems it may do here, what was left to the Server among
+    /// it.
+    pub grant: PeerGrant,
     /// What issuing it did to Serving, where it did anything.
     pub serving: Option<ServingChange>,
     /// Each way of the kinds asked for that it does not offer.

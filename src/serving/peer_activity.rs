@@ -2,14 +2,14 @@
 //! when each was last heard from.
 //!
 //! Which are connected is known only while the Server runs. When one was last
-//! seen moves in memory with everything it asks and is stored a while after,
-//! however much it asks meanwhile, and as the Server stops. A Peer coming or
-//! going is told as any change of the Peers is; one merely heard from again is
-//! not.
+//! seen moves here, beside the records, with everything it asks. It is stored
+//! in them with whatever next changes them, a while after it first moves at
+//! the latest, and as the Server stops. A Peer coming or going is told as any
+//! change of the Peers is; one merely heard from again is not.
 
 use std::collections::HashMap;
 
-use super::{Arc, PeerRecords, StdMutex, fingerprint, watch, write_private_json};
+use super::{Arc, PeerRecords, StdMutex, StoredPeer, fingerprint, watch};
 use crate::protocol::{Peer, SessionTimestamp};
 
 #[derive(Clone)]
@@ -17,6 +17,9 @@ pub(super) struct PeerActivity {
     /// How many connections each key holds, by its fingerprint, enrolled or
     /// yet to: a connection a key enrolls over goes on as its Peer's.
     connections: Arc<StdMutex<HashMap<String, usize>>>,
+    /// When each Peer, by its id, was last heard from since this Server
+    /// started.
+    seen: Arc<StdMutex<HashMap<String, SessionTimestamp>>>,
     /// Whether any Peer was seen since that was last stored.
     unstored: Arc<watch::Sender<bool>>,
 }
@@ -25,6 +28,7 @@ impl Default for PeerActivity {
     fn default() -> Self {
         Self {
             connections: Arc::default(),
+            seen: Arc::default(),
             unstored: Arc::new(watch::Sender::new(false)),
         }
     }
@@ -89,25 +93,55 @@ impl PeerRecords {
         self.connections().contains_key(id)
     }
 
+    fn holds(&self, id: &str) -> bool {
+        self.read().iter().any(|peer| peer.id == id)
+    }
+
     /// Tells that the Peers moved, where `id` is one of them.
     fn tell_of(&self, id: &str) {
-        if self.read().iter().any(|peer| peer.id == id) {
+        if self.holds(id) {
             self.tell();
         }
+    }
+
+    fn seen(&self) -> std::sync::MutexGuard<'_, HashMap<String, SessionTimestamp>> {
+        self.activity
+            .seen
+            .lock()
+            .expect("last seen Peer lock is not poisoned")
+    }
+
+    /// When `peer` was last heard from.
+    pub(super) fn last_seen(&self, peer: &StoredPeer) -> Option<SessionTimestamp> {
+        peer.last_seen_at.max(self.seen().get(&peer.id).copied())
     }
 
     /// Notes that the Peer `id`, where it is one, was heard from just now. It
     /// is told to nobody, and stored by [`Self::store_seen_every`].
     pub(super) fn note_seen(&self, id: &str) {
-        let seen = {
-            let mut held = self.write();
-            let peer = held.iter_mut().find(|peer| peer.id == id);
-            peer.map(|peer| peer.last_seen_at = Some(SessionTimestamp::now()))
-        };
-        if seen.is_some() {
-            self.activity
-                .unstored
-                .send_if_modified(|unstored| !std::mem::replace(unstored, true));
+        if !self.holds(id) {
+            return;
+        }
+        self.seen().insert(id.to_owned(), SessionTimestamp::now());
+        self.last_seen_not_stored();
+    }
+
+    /// Notes that some Peer was seen since what is stored says it was.
+    pub(super) fn last_seen_not_stored(&self) {
+        self.activity
+            .unstored
+            .send_if_modified(|unstored| !std::mem::replace(unstored, true));
+    }
+
+    /// Brings when each of `peers`, about to be stored, was last seen up to
+    /// now, and lets go of what is held of any other.
+    pub(super) fn take_last_seen(&self, peers: &mut [StoredPeer]) {
+        // Ahead of reading when each was, so one seen after that is stored yet.
+        self.activity.unstored.send_replace(false);
+        let mut seen = self.seen();
+        seen.retain(|id, _| peers.iter().any(|peer| &peer.id == id));
+        for peer in peers {
+            peer.last_seen_at = peer.last_seen_at.max(seen.get(&peer.id).copied());
         }
     }
 
@@ -140,15 +174,12 @@ impl PeerRecords {
     }
 
     fn store_seen(&self) {
-        // Held as a change of the records holds it, so the file is never
-        // written older than one just stored.
-        let held = self.write();
-        if !self.activity.unstored.send_replace(false) {
-            return;
-        }
-        if let Err(error) = write_private_json(&self.file, &*held) {
-            self.activity.unstored.send_replace(true);
-            tracing::warn!("could not store when the Peers were last seen: {error:#}");
+        // Changing nothing stores that alone, where it moved.
+        if let Err(failure) = self.change(|_| Ok(())) {
+            tracing::warn!(
+                "could not store when the Peers were last seen: {}",
+                failure.message
+            );
         }
     }
 }

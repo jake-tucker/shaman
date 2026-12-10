@@ -467,6 +467,7 @@ async fn a_grant_is_edited_whole_or_not_at_all_told_the_peer_and_kept_by_both() 
                 capabilities: None,
                 posture_ceiling: Some(PostureCeiling::Ask),
             },
+            ..UpdatePeerRequest::default()
         })
         .await
         .expect("lower the ceiling alone");
@@ -488,6 +489,7 @@ async fn a_grant_is_edited_whole_or_not_at_all_told_the_peer_and_kept_by_both() 
                 capabilities: Some(vec![PeerCapability::SessionsRead, PeerCapability::Unknown]),
                 posture_ceiling: Some(PostureCeiling::Unrestricted),
             },
+            ..UpdatePeerRequest::default()
         })
         .await;
     assert_eq!(
@@ -516,6 +518,86 @@ async fn a_grant_is_edited_whole_or_not_at_all_told_the_peer_and_kept_by_both() 
     assert_eq!(servers.peer().await.grant.grant(), Some(expected.clone()));
     servers.laptop.restart().await;
     assert_eq!(servers.held_by_the_laptop().await, Some(expected));
+    servers.shutdown().await;
+}
+
+/// What is added to a Grant or removed from it changes what the Peer holds as
+/// the Server makes the edit, so another hand's, made in between or at once,
+/// stands.
+#[tokio::test]
+async fn an_edit_in_part_changes_what_is_held_by_then_and_undoes_no_other() {
+    use PeerCapability::{AgentsRemote, SessionsRead, UsageRead};
+
+    let adding = |capability| UpdatePeerRequest {
+        add_capabilities: vec![capability],
+        ..UpdatePeerRequest::default()
+    };
+    let removing = |capability| UpdatePeerRequest {
+        remove_capabilities: vec![capability],
+        ..UpdatePeerRequest::default()
+    };
+    let servers = Granted::holding(
+        "grants-in-part",
+        &PeerGrant::new([SessionsRead, AgentsRemote], PostureCeiling::Routine),
+    )
+    .await;
+
+    // One hand reads the Peer, another takes its Agents away, and the first
+    // adds what it came to add.
+    let read = servers.peer().await.grant.grant().unwrap();
+    assert!(read.allows(AgentsRemote));
+    servers.update(removing(AgentsRemote)).await.unwrap();
+    let edited = servers.update(adding(UsageRead)).await.unwrap();
+    assert_eq!(
+        edited.grant.grant(),
+        Some(PeerGrant::new(
+            [SessionsRead, UsageRead],
+            PostureCeiling::Routine
+        )),
+        "its Agents are not given back"
+    );
+
+    // As many at once are each made.
+    servers.hold(&[SessionsRead]).await;
+    let others = PeerCapability::ALL
+        .into_iter()
+        .filter(|capability| *capability != SessionsRead)
+        .collect::<Vec<_>>();
+    let edits = others
+        .iter()
+        .map(|capability| adding(*capability))
+        .chain([removing(SessionsRead)])
+        .map(|edit| servers.update(edit));
+    for edited in futures_util::future::join_all(edits).await {
+        edited.expect("each is made");
+    }
+    let held = PeerGrant::new(others, PostureCeiling::Routine);
+    assert_eq!(servers.peer().await.grant.grant(), Some(held.clone()));
+
+    for contradicting in [
+        UpdatePeerRequest {
+            add_capabilities: vec![SessionsRead],
+            ..UpdatePeerRequest::holding([UsageRead])
+        },
+        UpdatePeerRequest {
+            remove_capabilities: vec![UsageRead],
+            ..UpdatePeerRequest::holding([UsageRead])
+        },
+        UpdatePeerRequest {
+            remove_capabilities: vec![SessionsRead],
+            ..adding(SessionsRead)
+        },
+        adding(PeerCapability::Unknown),
+        removing(PeerCapability::Unknown),
+    ] {
+        let refused = servers.update(contradicting.clone()).await;
+        assert_eq!(
+            error_code(&refused.expect_err("it is refused")),
+            SessionErrorCode::InvalidCommand,
+            "{contradicting:?}"
+        );
+    }
+    assert_eq!(servers.peer().await.grant.grant(), Some(held));
     servers.shutdown().await;
 }
 

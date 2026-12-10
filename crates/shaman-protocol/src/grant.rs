@@ -143,6 +143,7 @@ impl PostureCeiling {
 /// how far its work there may run on its own. One holding no Capability is
 /// paused: its Pairing stands, and it may do nothing until it is given some.
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 pub struct PeerGrant {
     /// Each once, in the order of [`PeerCapability::ALL`], and none unknown.
     #[serde(deserialize_with = "known_capabilities")]
@@ -323,11 +324,17 @@ impl From<PeerGrant> for StatedGrant {
 
 /// What to change of an enrolled Peer's Grant, the rest of it staying as it
 /// is: whole, or not at all. Capabilities given take the place of those held,
-/// none of them pausing the Peer.
+/// none of them pausing the Peer. Those to add or remove change whichever it
+/// holds as the Server makes the edit, so one made meanwhile by another hand
+/// stands; they are refused beside Capabilities given.
 #[derive(Clone, Debug, Default, Deserialize, Eq, PartialEq, Serialize)]
 pub struct UpdatePeerRequest {
     #[serde(flatten)]
     pub grant: StatedGrant,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub add_capabilities: Vec<PeerCapability>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub remove_capabilities: Vec<PeerCapability>,
 }
 
 impl UpdatePeerRequest {
@@ -338,6 +345,7 @@ impl UpdatePeerRequest {
                 capabilities: Some(capabilities.into_iter().collect()),
                 posture_ceiling: None,
             },
+            ..Self::default()
         }
     }
 }

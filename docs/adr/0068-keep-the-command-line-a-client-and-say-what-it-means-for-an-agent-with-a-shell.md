@@ -37,6 +37,7 @@ The issue says "there is no new way in". That is true of authority and misleadin
 
 - An Agent able to run commands and reach loopback can issue an Invite and send it anywhere. Whoever redeems it holds a Pairing, and a Peer can begin Sessions here, which run commands here. A Peer's user prompting an Agent here can have it do the same, though Peers cannot manage Peers by any route (ADR-0017): that bound is on routes, and this is the shell.
 - `shaman relay serve-through` and `shaman relay remove` are the same.
+- `shaman serve peers update` lets an Agent with a shell widen a Peer's Grant: giving one its user had held to reading Sessions, or paused, every Capability under an unrestricted Posture Ceiling, with nothing to pair again and nobody asked. `shaman serve peers remove` ends a Pairing the same way.
 - An Invite printed in an Agent's shell lands in its Transcript and goes to its Provider. An Agent's next `shaman serve invite` also kills the user's outstanding Invite.
 
 **What stands in the way** is the Provider's gate, as ADR-0067's table has it for a file write, and it is no more verified here than there: Claude's classifier and Copilot's judge decide on the command, what they do with it was not tested and may change, and Codex's `workspace-write` sandbox was not tested against a loopback connection. `danger-full-access`, `bypassPermissions` and `allowAll` stop nothing.

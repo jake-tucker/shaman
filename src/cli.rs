@@ -27,9 +27,9 @@ use crate::{
     invite_qr::InviteQrCode,
     managed_client::{ManagedClient, ManagedClientConfig},
     protocol::{
-        InviteOfferAnswer, InviteRelays, OfferInviteRequest, OfferedInvite, PeerGrant, Relay,
-        RelayLogin, RelayLoginOutcome, RelayLoginRefusal, RelayLoginStanding, RelayState,
-        ServingChange, SessionError, SessionErrorCode, Way, WayLeftOut,
+        InviteOfferAnswer, InviteRelays, OfferInviteRequest, OfferedInvite, Relay, RelayLogin,
+        RelayLoginOutcome, RelayLoginRefusal, RelayLoginStanding, RelayState, ServingChange,
+        SessionError, SessionErrorCode, Way, WayLeftOut,
     },
     relay_said,
 };
@@ -138,8 +138,8 @@ pub enum ServeCommand {
     /// before it, so running this twice kills the first.
     #[command(after_help = exit_status_help())]
     Invite(InviteArguments),
-    /// Lists the servers paired with this one that it lets in, ends their
-    /// pairings, and changes what each may do here.
+    /// Lists this server's peers, the servers and phones that may reach it,
+    /// removes them, and changes what each may do here.
     #[command(after_help = exit_status_help())]
     Peers(PeersArguments),
 }
@@ -193,7 +193,7 @@ impl InviteArguments {
                 InviteRelays::Only(self.relay.clone())
             },
             wsl: self.wsl.then_some(true),
-            grant: self.grant.grant().into(),
+            grant: self.grant.stated(),
         })
     }
 }
@@ -241,7 +241,6 @@ async fn invite(config: ManagedClientConfig, arguments: InviteArguments) -> u8 {
     match client.offer_invite(request).await {
         Ok(InviteOfferAnswer::Issued(offered)) => print_invite(
             &offered,
-            &arguments.grant.grant(),
             Printing {
                 json: arguments.json,
                 qr: arguments.qr,
@@ -893,14 +892,13 @@ fn draws_colour() -> bool {
     }
 }
 
-/// Prints what the Server issued, granting `grant`. The Invite alone goes to standard output, and
+/// Prints what the Server issued. The Invite alone goes to standard output, and
 /// its short code goes to standard error only where that is a terminal: it is as
 /// secret as the Invite, and what a provisioning script keeps is its standard
 /// error. `--json` carries both on standard output for whoever wants them. Its QR
 /// code holds the Invite as well, so it is drawn on the same terms, last of all.
 fn print_invite(
     offered: &OfferedInvite,
-    grant: &PeerGrant,
     printing: Printing,
     standard_error: StandardError,
     out: &mut dyn Write,
@@ -930,10 +928,7 @@ fn print_invite(
     }
     say(
         err,
-        &format!(
-            "What whoever redeems it may do here is {}; `shaman serve peers update` changes that",
-            grant.summary()
-        ),
+        &format!("Access for whoever redeems it: {}", offered.grant.summary()),
     );
     say(
         err,
@@ -948,8 +943,8 @@ fn print_invite(
             invite: &issued.invite,
             ways: issued.ways.iter().map(printed_way).collect(),
             short_code: short_code.clone(),
-            capabilities: peers::capability_names(grant),
-            posture_ceiling: grant.posture_ceiling().wire_name(),
+            capabilities: peers::capability_names(&offered.grant),
+            posture_ceiling: offered.grant.posture_ceiling().wire_name(),
         };
         serde_json::to_string(&printed).expect("what is printed always serializes")
     } else {
@@ -1174,15 +1169,12 @@ mod tests {
                 ways: vec![Way::Relay("https://a.example".to_owned())],
                 short_code: short_code.map(|code| IssuedShortCode { code, serial: 1 }),
             },
+            grant: crate::protocol::PeerGrantPreset::Operate.grant(),
             serving: Some(ServingChange::TurnedOn),
             left_out: Vec::new(),
             not_answering: Vec::new(),
             expires_in_seconds: 600,
         }
-    }
-
-    fn operate() -> PeerGrant {
-        crate::protocol::PeerGrantPreset::Operate.grant()
     }
 
     fn a_short_code() -> ShortCode {
@@ -1194,7 +1186,6 @@ mod tests {
         let (mut out, mut err) = (Vec::new(), Vec::new());
         let status = print_invite(
             &offered(Some(a_short_code())),
-            &operate(),
             Printing {
                 json: false,
                 qr: false,
@@ -1214,7 +1205,6 @@ mod tests {
         let (mut out, mut err) = (Vec::new(), Vec::new());
         print_invite(
             &offered(Some(a_short_code())),
-            &operate(),
             Printing {
                 json: false,
                 qr: false,
@@ -1236,7 +1226,6 @@ mod tests {
         let (mut out, mut err) = (Vec::new(), Vec::new());
         print_invite(
             &offered(Some(a_short_code())),
-            &operate(),
             Printing {
                 json: true,
                 qr: false,
@@ -1285,7 +1274,6 @@ mod tests {
         let mut err = Vec::new();
         let status = print_invite(
             &offered(Some(a_short_code())),
-            &operate(),
             Printing {
                 json: false,
                 qr: false,
@@ -1338,7 +1326,6 @@ mod tests {
         let (mut out, mut err) = (Vec::new(), Vec::new());
         let status = print_invite(
             &offered_long(),
-            &operate(),
             QR,
             a_terminal(Some((200, 80))),
             &mut out,
@@ -1364,7 +1351,6 @@ mod tests {
         let (mut out, mut err) = (Vec::new(), Vec::new());
         print_invite(
             &offered_long(),
-            &operate(),
             Printing {
                 json: true,
                 qr: true,
@@ -1391,7 +1377,6 @@ mod tests {
             let size = (size.0 as u16, size.1 as u16);
             let status = print_invite(
                 &offered_long(),
-                &operate(),
                 QR,
                 a_terminal(Some(size)),
                 &mut out,
@@ -1414,7 +1399,6 @@ mod tests {
         let size = (columns as u16, rows as u16);
         print_invite(
             &offered_long(),
-            &operate(),
             QR,
             a_terminal(Some(size)),
             &mut out,
@@ -1436,14 +1420,7 @@ mod tests {
             ),
         ] {
             let (mut out, mut err) = (Vec::new(), Vec::new());
-            print_invite(
-                &offered_long(),
-                &operate(),
-                QR,
-                standard_error,
-                &mut out,
-                &mut err,
-            );
+            print_invite(&offered_long(), QR, standard_error, &mut out, &mut err);
             assert_eq!(said(&out), format!("{LONG_INVITE}\n"));
             let err = said(&err);
             assert!(!err.contains('\x1b'), "{err}");
@@ -1466,14 +1443,7 @@ mod tests {
         let mut offered = offered_long();
         offered.issued.invite = "x".repeat(4000).into();
         let (mut out, mut err) = (Vec::new(), Vec::new());
-        let status = print_invite(
-            &offered,
-            &operate(),
-            QR,
-            a_terminal(None),
-            &mut out,
-            &mut err,
-        );
+        let status = print_invite(&offered, QR, a_terminal(None), &mut out, &mut err);
         assert_eq!(status, SUCCESS);
         let err = said(&err);
         assert!(
@@ -1488,7 +1458,6 @@ mod tests {
         let (mut out, mut err) = (Vec::new(), Vec::new());
         print_invite(
             &offered_long(),
-            &operate(),
             Printing::default(),
             a_terminal(Some((200, 80))),
             &mut out,

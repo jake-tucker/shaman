@@ -993,8 +993,8 @@ code.
   leaves. The code holds the Invite, so it is drawn only where standard error is a terminal; a terminal too small for it
   says what size it needs instead. Either way the Invite is issued and printed, and the command exits 0.
   What whoever redeems it may do here is said by `--preset` or `--capability`, and how far an Agent may run on its own
-  there by `--posture-ceiling`, as [below](#what-a-paired-server-may-do); it is `operate` and `routine` where neither says.
-- **`serve peers`** lists the Servers paired with this one that it lets in, its **peers**, and whether Serving is on:
+  there by `--posture-ceiling`, as [below](#what-a-peer-may-do); it is `operate` and `routine` where neither says.
+- **`serve peers`** lists this Server's **peers**, the Servers and phones that may reach it, and whether Serving is on:
   each by the name it goes by here, whether it is connected, what it may do, whether Shaman there is too old to be let
   in, when it paired and was last seen, and its key's fingerprint. `serve peers list` is the same. A peer is seen as it
   connects, asks anything, and goes. When one paired is not recorded for those paired before Shaman kept it.
@@ -1006,9 +1006,9 @@ code.
   and so is an offer to pair back it made one of them: both are removed in `/connect`.
 - **`serve peers update <peer>`** changes what a peer may do, at once and all together, with nothing to pair again. Only
   what is named changes: `--preset` sets what it may do and how far, `--capability` sets exactly what it may do,
-  `--clear-capabilities` pauses it, and `--add-capability` and `--remove-capability` change what it holds already, or
-  what a `--preset` beside them gives. The last two do not go with `--capability` or `--clear-capabilities`, and naming
-  nothing to change exits 2.
+  `--clear-capabilities` pauses it, and `--add-capability` and `--remove-capability` change what it holds by then,
+  undoing no edit made meanwhile elsewhere, or, beside a `--preset`, what that gives in place of what it holds. The last
+  two do not go with `--capability` or `--clear-capabilities`, and naming nothing to change exits 2.
 
 **Which peer.** `<peer>` is a peer's name, in any case, or what its fingerprint begins with, at least 6 characters of
 it. One that names no peer, or more than one, as where a peer is named what another's fingerprint begins with, exits 1
@@ -1022,7 +1022,7 @@ by its reader does fail. Its **short code** goes to standard error only where th
 the Invite and standard error is what a script's log keeps; `--json` carries it on standard output for whoever wants it. An Invite and
 its code reach no Log, and neither is ever an argument.
 
-#### What a paired server may do
+#### What a peer may do
 
 | Capability | What it allows a peer to do here |
 | --- | --- |
@@ -1136,10 +1136,10 @@ Server's own API.
 These commands are bound by what any process of your user can do, and an Agent's shell is one: it can read the same
 token, so it could already issue an Invite by asking the Server directly, and now has one obvious command for it. An
 Agent that runs `shaman serve invite` gets an Invite it can send anywhere, and whoever redeems it can run commands here;
-with `shaman serve peers` it can let a paired Server do more, or end its Pairing. The Invite also lands in the Agent's
-Transcript and goes to its Provider. Shaman's Tools withhold all this from a Sidekick, and that bound stops at the
-shell: what stands in the way is the Provider's own gate on the command. Shaman cannot tell an Agent's shell from yours.
-ADR-0068 says what is known and what is not.
+with `shaman serve peers` it can let a peer do more, or end its Pairing. The Invite also lands in the Agent's Transcript
+and goes to its Provider. Shaman's Tools withhold all this from a Sidekick, and that bound stops at the shell: what
+stands in the way is the Provider's own gate on the command. Shaman cannot tell an Agent's shell from yours. ADR-0068
+says what is known and what is not.
 
 #### The server's identity key
 

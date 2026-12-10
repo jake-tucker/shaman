@@ -187,7 +187,7 @@ async fn an_invite_grants_what_its_flags_say_and_says_it_in_json() {
         .succeed(&["serve", "invite", "--preset", "observe"])
         .await;
     assert!(
-        said(&plain.stderr).contains("Observe · ask"),
+        said(&plain.stderr).contains("Access for whoever redeems it: Observe · ask"),
         "{}",
         said(&plain.stderr)
     );
@@ -507,13 +507,13 @@ async fn what_a_peer_may_do_is_changed_whole_or_in_part_and_said_in_json() {
         ])
         .await;
     assert!(plain.stdout.is_empty());
-    assert!(said(&plain.stderr).contains("is now Full"));
+    assert!(said(&plain.stderr).contains("Access: Full"));
     let stopped = machine
         .succeed(&["serve", "peers", "update", "laptop", "--clear-capabilities"])
         .await;
     let told = said(&stopped.stderr);
     assert!(
-        told.contains("is now Paused") && told.contains("stopped"),
+        told.contains("Access: Paused") && told.contains("stopped"),
         "{told}"
     );
     let peer = machine.peers().await.remove(0);
