@@ -711,7 +711,7 @@ impl Window {
         self.metrics.earliest = EarliestWork::Unknown;
         self.composer.focused = false;
         self.sidebar.search.focused = false;
-        self.panes.lend_aside();
+        self.panes.lend_aside_whatever_the_room();
 
         let asks = self.ask_metrics_reads(true);
         if !asks.is_empty() {

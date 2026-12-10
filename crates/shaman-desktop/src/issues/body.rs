@@ -361,8 +361,8 @@ pub(crate) fn media_of(at: &IssueAt, readable: &Readable, place: usize) -> Optio
     })
 }
 
-/// `source`, which issue `at` says where `said` is, drawn under `key`: kept as it was drawn until what it says, what it
-/// is drawn in or how one of its images stands is another.
+/// `source`, which issue `at` says where `said` is, drawn under `key`: kept as it was drawn until the issue, what it
+/// says, what it is drawn in or how one of its images stands is another.
 pub(crate) fn view(
     window: &Window,
     at: &IssueAt,
@@ -380,6 +380,8 @@ pub(crate) fn view(
     memo(
         key,
         (
+            // What is drawn acts on the issue it is of, and two may say the very same.
+            at,
             readable.revision,
             drawing.version,
             drawing.width.to_bits(),

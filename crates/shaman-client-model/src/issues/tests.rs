@@ -2540,3 +2540,48 @@ fn two_issues_that_could_not_be_filed_are_both_kept() {
         );
     }
 }
+
+#[test]
+fn a_label_keeps_its_colour_as_a_narrower_search_reads_others() {
+    let coloured = |name: &str, color: &str| IssueLabel {
+        color: Some(color.to_owned()),
+        ..label(name)
+    };
+    let candidates = |labels: Vec<IssueLabel>| {
+        IssuesResponse::Candidates(IssueCandidates {
+            labels,
+            ..IssueCandidates::default()
+        })
+    };
+    let mut desk = Desk::arrive(&[]);
+    desk.holds(&Outlook::Local, &[("widgets", &["acme/widgets"])]);
+    desk.lists(&Outlook::Local, Vec::new());
+    desk.issues.open_create(None);
+    let ask = desk.expect("its templates", |ask| {
+        matches!(ask.request, IssuesRequest::Templates(_))
+    });
+    desk.answer(&ask, IssuesResponse::Templates(templates()));
+    desk.issues.sheet_activate();
+    desk.issues.read_draft_labels();
+    for labels in [
+        vec![coloured("bug", "d73a4a"), coloured("docs", "0075ca")],
+        vec![coloured("docs", "ffffff")],
+    ] {
+        let ask = desk
+            .take(|ask| matches!(ask.request, IssuesRequest::Candidates(_)))
+            .unwrap_or_else(|| {
+                desk.issues.focus_create_field(CreateField::Labels);
+                desk.issues.sheet_activate();
+                desk.expect("the labels", |ask| {
+                    matches!(ask.request, IssuesRequest::Candidates(_))
+                })
+            });
+        desk.answer(&ask, candidates(labels));
+    }
+    let Some(IssuesSheet::Create(sheet)) = desk.issues.sheet() else {
+        panic!("the form is open");
+    };
+    let color = |name| sheet.label(name).color;
+    assert_eq!(color("bug").as_deref(), Some("d73a4a"));
+    assert_eq!(color("docs").as_deref(), Some("ffffff"), "as last read");
+}

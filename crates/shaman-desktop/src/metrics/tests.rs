@@ -118,6 +118,28 @@ fn sidebar_button_opens_and_closes_metrics_and_restores_aside_state() {
 }
 
 #[test]
+fn metrics_opens_its_inspector_whatever_the_room_and_puts_the_aside_back_as_it_was() {
+    let (mut rt, _replies) = attached_running();
+    let width = |rt: &mut Runtime<Window>, width: f32| {
+        rt.set_viewport((width, 800.0), 2.0);
+        for _ in 0..6 {
+            rt.frame(0.5);
+        }
+    };
+    width(&mut rt, 960.0);
+    assert!(
+        !rt.state.panes.aside.is_open(),
+        "there is no room for all three"
+    );
+    press(&mut rt, METRICS_BUTTON_KEY);
+    width(&mut rt, 960.0);
+    assert!(rt.state.panes.aside.is_open() && rt.state.panes.sidebar.is_open());
+    press(&mut rt, METRICS_BUTTON_KEY);
+    width(&mut rt, 960.0);
+    assert!(!rt.state.panes.aside.is_open());
+}
+
+#[test]
 fn semantic_command_opens_and_lands_usage_insights_and_workspaces() {
     let (mut rt, mut replies) = attached_running();
     let mut handled = false;

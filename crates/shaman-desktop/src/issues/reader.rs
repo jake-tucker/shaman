@@ -87,7 +87,18 @@ pub(crate) fn comment_body_key(id: &str) -> String {
     format!("issue-comment-{id}-body")
 }
 
-/// Element key of the thing that happened at row `place` of the thread.
+/// Element key of the entry at `place` of `detail`'s thread.
+fn thread_key(place: ThreadPlace, detail: &IssueDetail) -> String {
+    match place {
+        ThreadPlace::Comment(at) => detail
+            .comments
+            .get(at)
+            .map_or_else(String::new, |comment| comment_key(&comment.id)),
+        ThreadPlace::Event(at) => event_key(at),
+    }
+}
+
+/// Element key of the thing that happened at `place` among all that has happened to the issue.
 pub(crate) fn event_key(place: usize) -> String {
     format!("issue-event-{place}")
 }
@@ -559,14 +570,10 @@ fn activity(
     if places.is_empty() {
         return thread.child(parts::quiet("No comments yet", kit).key("issue-no-comments"));
     }
+    // Each by what it is and not by its row, which older comments read in above it move.
     let keys = places
         .iter()
-        .filter_map(|place| place.of(detail))
-        .enumerate()
-        .map(|(at, item)| match item {
-            ThreadItem::Comment(comment) => comment_key(&comment.id),
-            ThreadItem::Event(_) => event_key(at),
-        })
+        .map(|place| thread_key(*place, detail))
         .collect::<Rc<[String]>>();
     let places: Rc<[ThreadPlace]> = places.into();
     let at = reading.at.clone();
@@ -594,7 +601,7 @@ fn activity(
                             held.child(comment(window, &at, said, &drawing, may_react))
                         }
                         Some(ThreadItem::Event(event)) => {
-                            held.child(happened(window, event, row, &drawing.kit))
+                            held.child(happened(window, event, keys[row].clone(), &drawing.kit))
                         }
                         None => el(),
                     }
@@ -657,7 +664,7 @@ fn comment(
 }
 
 /// One thing that happened to the issue, in a line.
-fn happened(window: &Window, event: &IssueEvent, place: usize, kit: &Kit) -> El {
+fn happened(window: &Window, event: &IssueEvent, key: String, kit: &Kit) -> El {
     let mark = match event.kind {
         IssueEventKind::Reopened => theme::role(kit, StatusRole::Success),
         IssueEventKind::StateChanged | IssueEventKind::Referenced => {
@@ -690,7 +697,7 @@ fn happened(window: &Window, event: &IssueEvent, place: usize, kit: &Kit) -> El 
         None => row().min_w(0.0).shrink().child(words),
     };
     row()
-        .key(event_key(place))
+        .key(key)
         .w_full()
         .min_w(0.0)
         .gap(8.0)
