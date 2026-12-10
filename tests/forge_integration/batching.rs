@@ -7,22 +7,38 @@ use std::time::Duration;
 use futures_util::future::join_all;
 use serde_json::{Value, json};
 use shaman::{
-    forge::{BatchPolicy, ForgeHost, Priority},
+    forge::{BatchNode, BatchPolicy, ForgeHost, Priority},
     protocol::ForgeErrorKind,
 };
 
 use super::fixture::{Fixture, access_to};
 use crate::support::fake_github::{FakeGithub, FakeResponse, Flavor};
 
-fn repository(name: &str) -> String {
-    format!("repository(owner: \"o\", name: \"{name}\") {{ name }}")
+/// The node reading the repository `o/<name>`, its names as variables.
+fn repository(name: &str) -> BatchNode {
+    BatchNode::new("repository(owner: $owner, name: $name) { name }")
+        .variable("owner", "String!", "o")
+        .variable("name", "String!", name)
 }
 
 #[tokio::test]
 async fn nodes_read_together_go_out_as_one_aliased_query_each() {
     let fake = FakeGithub::start(Flavor::DotCom).await;
-    // Each node answered with the arguments it was asked with.
-    fake.on_graphql_field("repository", |field, _| json!({ "asked": field.arguments }));
+    // Each node answered with the name it was asked for: the value of the
+    // variable its `name` argument names.
+    fake.on_graphql_field("repository", |field, variables| {
+        let variable = field
+            .arguments
+            .split("name: $")
+            .nth(1)
+            .and_then(|rest| {
+                rest.split(|c: char| !(c.is_alphanumeric() || c == '_'))
+                    .next()
+            })
+            .unwrap_or_default()
+            .to_owned();
+        json!({ "variable": variable, "name": variables[&variable] })
+    });
     let fixture = Fixture::new(access_to(&fake, &[("GH_TOKEN", "ghp_token")]));
     let policy = BatchPolicy {
         nodes: 25,
@@ -38,7 +54,7 @@ async fn nodes_read_together_go_out_as_one_aliased_query_each() {
                     &ForgeHost::github(),
                     Priority::Background,
                     policy,
-                    &selection,
+                    selection,
                     None,
                 )
                 .await
@@ -47,14 +63,19 @@ async fn nodes_read_together_go_out_as_one_aliased_query_each() {
     .await;
     for (name, answer) in names.iter().zip(answers) {
         let answer: Value = answer.expect("every node is answered");
-        let asked = answer["asked"].as_str().unwrap();
-        assert!(asked.contains(&format!("\"{name}\"")), "{name}: {asked}");
+        assert_eq!(answer["name"], name.as_str(), "{answer}");
     }
     let mut sizes = fake.graphql_batch_sizes();
     sizes.sort_unstable();
     assert_eq!(sizes, [5, 25]);
     for request in fake.graphql_requests() {
         assert!(request.fields.iter().all(|field| field.alias.is_some()));
+        // No name was spliced into the query: each rides as a variable.
+        assert!(!request.query.contains("\"r1"), "{}", request.query);
+        assert_eq!(
+            request.variables.as_object().unwrap().len(),
+            request.fields.len() * 2
+        );
     }
 }
 
@@ -79,8 +100,8 @@ async fn a_node_the_host_cannot_answer_fails_alone() {
     let forge = &fixture.forge;
     let github = ForgeHost::github();
     let (found, missing) = tokio::join!(
-        forge.batched(&github, Priority::Interactive, policy, &here, None),
-        forge.batched(&github, Priority::Interactive, policy, &gone, None),
+        forge.batched(&github, Priority::Interactive, policy, here, None),
+        forge.batched(&github, Priority::Interactive, policy, gone, None),
     );
     assert_eq!(found.unwrap(), json!({ "name": "here" }));
     assert_eq!(missing.unwrap_err().kind, ForgeErrorKind::NotFound);
@@ -125,9 +146,21 @@ async fn a_batch_holds_one_token_s_nodes_alone() {
     let forge = &fixture.forge;
     let github = ForgeHost::github();
     let (a, b, c) = tokio::join!(
-        forge.batched(&github, Priority::Broker, policy, &selection, Some(&env)),
-        forge.batched(&github, Priority::Broker, policy, &selection, Some(&saved)),
-        forge.batched(&github, Priority::Broker, policy, &selection, Some(&env)),
+        forge.batched(
+            &github,
+            Priority::Broker,
+            policy,
+            selection.clone(),
+            Some(&env)
+        ),
+        forge.batched(
+            &github,
+            Priority::Broker,
+            policy,
+            selection.clone(),
+            Some(&saved)
+        ),
+        forge.batched(&github, Priority::Broker, policy, selection, Some(&env)),
     );
     a.unwrap();
     b.unwrap();

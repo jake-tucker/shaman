@@ -4,11 +4,7 @@
 //! across every host, each admitted against its host's quota and pause
 //! first, and each answer read for what it says of them (ADR-0109).
 
-use std::{
-    collections::HashMap,
-    sync::{Mutex, MutexGuard},
-    time::Duration,
-};
+use std::{collections::HashMap, sync::Mutex, time::Duration};
 
 use bytes::Bytes;
 use futures_util::StreamExt as _;
@@ -16,7 +12,8 @@ use reqwest::{Method, Url, header::HeaderMap};
 use serde_json::Value;
 
 use super::{
-    ForgeCredential, ForgeError, ForgeHost, Priority,
+    ForgeCredential, ForgeError, ForgeHost, Priority, TokenScope,
+    held::{after, lock},
     rate_limit::{Quota, Refusal, classify, retry_at_from},
 };
 use crate::protocol::{ForgeErrorKind, ForgeKind, SessionTimestamp};
@@ -30,6 +27,9 @@ pub const ANSWER_BYTES: usize = 8 * 1024 * 1024;
 pub const BATCH_ANSWER_BYTES: usize = 16 * 1024 * 1024;
 /// How many conditional answers are kept to revalidate.
 const ETAGS_KEPT: usize = 512;
+/// The most bytes of conditional answers kept to revalidate, across them
+/// all: an answer is kept whole or not at all.
+pub const ETAG_BYTES: usize = 32 * 1024 * 1024;
 
 /// Which of a host's APIs a request is for.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -189,57 +189,86 @@ struct Kept {
     used: SessionTimestamp,
 }
 
+/// Which answer is kept: the token it was read with, and the method and
+/// URL it answered.
+type EtagKey = (TokenScope, String);
+
 /// The answers kept to revalidate, per `(token, URL)`, each for an hour
 /// since it was last used, the least recently used dropped past
-/// [`ETAGS_KEPT`].
+/// [`ETAGS_KEPT`] of them or [`ETAG_BYTES`] of their bodies.
 pub(crate) struct Etags {
-    kept: Mutex<HashMap<(String, String), Kept>>,
+    kept: Mutex<KeptAnswers>,
     ttl: Duration,
+    budget: usize,
+}
+
+#[derive(Default)]
+struct KeptAnswers {
+    answers: HashMap<EtagKey, Kept>,
+    /// The bytes of every body kept.
+    bytes: usize,
+}
+
+impl KeptAnswers {
+    fn remove(&mut self, key: &EtagKey) {
+        if let Some(removed) = self.answers.remove(key) {
+            self.bytes -= removed.body.len();
+        }
+    }
 }
 
 impl Etags {
     pub(crate) fn new(ttl: Duration) -> Self {
+        Self::within(ttl, ETAG_BYTES)
+    }
+
+    /// Answers kept to revalidate, at most `budget` bytes of them.
+    fn within(ttl: Duration, budget: usize) -> Self {
         Self {
             kept: Mutex::default(),
             ttl,
+            budget,
         }
     }
 
-    fn lock(&self) -> MutexGuard<'_, HashMap<(String, String), Kept>> {
-        self.kept
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner())
-    }
-
-    fn etag(&self, key: &(String, String), now: SessionTimestamp) -> Option<String> {
-        let ttl = u64::try_from(self.ttl.as_millis()).unwrap_or(u64::MAX);
-        let mut kept = self.lock();
+    fn etag(&self, key: &EtagKey, now: SessionTimestamp) -> Option<String> {
+        let mut kept = lock(&self.kept);
         let expired = kept
+            .answers
             .get(key)
-            .is_some_and(|entry| entry.used.0.saturating_add(ttl) <= now.0);
+            .is_some_and(|entry| after(entry.used, self.ttl) <= now);
         if expired {
             kept.remove(key);
         }
-        kept.get(key).map(|entry| entry.etag.clone())
+        kept.answers.get(key).map(|entry| entry.etag.clone())
     }
 
     /// The answer kept for `key`, used now, so it is kept another hour.
     fn used(
         &self,
-        key: &(String, String),
+        key: &EtagKey,
         now: SessionTimestamp,
     ) -> Option<(Bytes, Option<String>, SessionTimestamp)> {
-        let mut kept = self.lock();
-        let entry = kept.get_mut(key)?;
+        let mut kept = lock(&self.kept);
+        let entry = kept.answers.get_mut(key)?;
         entry.used = now;
         Some((entry.body.clone(), entry.next_page.clone(), entry.read_at))
     }
 
-    fn keep(&self, key: (String, String), kept_answer: Kept) {
-        let mut kept = self.lock();
-        kept.insert(key, kept_answer);
-        while kept.len() > ETAGS_KEPT {
+    /// Keeps `answer` for `key`, dropping the least recently used to make
+    /// room; one larger than the whole budget is not kept, and what was kept
+    /// for `key` before is dropped with it, as it no longer answers.
+    fn keep(&self, key: EtagKey, answer: Kept) {
+        let mut kept = lock(&self.kept);
+        kept.remove(&key);
+        if answer.body.len() > self.budget {
+            return;
+        }
+        kept.bytes += answer.body.len();
+        kept.answers.insert(key, answer);
+        while kept.answers.len() > ETAGS_KEPT || kept.bytes > self.budget {
             let Some(oldest) = kept
+                .answers
                 .iter()
                 .min_by_key(|(_, entry)| entry.used)
                 .map(|(key, _)| key.clone())
@@ -250,8 +279,17 @@ impl Etags {
         }
     }
 
-    pub(crate) fn forget_scope(&self, scope: &str) {
-        self.lock().retain(|(held, _), _| held != scope);
+    pub(crate) fn forget_scope(&self, scope: &TokenScope) {
+        let mut kept = lock(&self.kept);
+        let forgotten = kept
+            .answers
+            .keys()
+            .filter(|(held, _)| held == scope)
+            .cloned()
+            .collect::<Vec<_>>();
+        for key in forgotten {
+            kept.remove(&key);
+        }
     }
 }
 
@@ -272,37 +310,68 @@ fn next_page(headers: &HeaderMap) -> Option<String> {
     })
 }
 
+/// Why a body was not read whole.
+#[derive(Debug)]
+pub(crate) enum Unread {
+    /// It was longer than the most read of it.
+    TooLarge,
+    /// The host could not be read.
+    Failed(ForgeError),
+}
+
 /// Reads at most `limit` bytes of `response`'s body, failing past it.
 pub(crate) async fn read_capped(
     response: reqwest::Response,
     limit: usize,
-) -> Result<Bytes, ForgeError> {
+) -> Result<Bytes, Unread> {
     if response
         .content_length()
         .is_some_and(|length| length > limit as u64)
     {
-        return Err(too_large(limit));
+        return Err(Unread::TooLarge);
     }
     let mut body = Vec::new();
     let mut stream = response.bytes_stream();
     while let Some(chunk) = stream.next().await {
-        let chunk = chunk.map_err(|error| unavailable(&error))?;
+        let chunk = chunk.map_err(|error| Unread::Failed(unavailable(&error)))?;
         if body.len() + chunk.len() > limit {
-            return Err(too_large(limit));
+            return Err(Unread::TooLarge);
         }
         body.extend_from_slice(&chunk);
     }
     Ok(Bytes::from(body))
 }
 
-fn too_large(limit: usize) -> ForgeError {
-    ForgeError::new(
-        ForgeErrorKind::UpstreamUnavailable,
-        format!(
-            "the host answered with more than {} MiB",
-            limit / (1024 * 1024)
+/// `limit` bytes in whole mebibytes, as a person reads a size.
+pub(crate) fn mebibytes(limit: usize) -> usize {
+    limit / (1024 * 1024)
+}
+
+/// The refusal an answer of `status` from `subject` — a host, as a sentence
+/// names it — stands for, where it is one every request of a host reads
+/// alike: a credential refused, a want of permission, nothing there, or the
+/// host's own failure.
+pub(crate) fn refusal_of(status: u16, subject: &str) -> Option<ForgeError> {
+    let (kind, said) = match status {
+        401 => (
+            ForgeErrorKind::Unauthenticated,
+            format!("{subject} refused the credential"),
         ),
-    )
+        403 => (
+            ForgeErrorKind::Forbidden,
+            format!("{subject} does not let the credential do that"),
+        ),
+        404 | 410 => (
+            ForgeErrorKind::NotFound,
+            format!("{subject} has no such thing, or does not show it"),
+        ),
+        500..=599 => (
+            ForgeErrorKind::UpstreamUnavailable,
+            format!("{subject} failed with status {status}"),
+        ),
+        _ => return None,
+    };
+    Some(ForgeError::new(kind, said))
 }
 
 /// The host could not be asked, or its answer could not be read: said
@@ -330,7 +399,7 @@ impl super::Forge {
         let credential = self
             .credential(&request.host, request.pinned.as_ref())
             .await?;
-        let scope = credential.fingerprint().to_owned();
+        let scope = credential.scope().clone();
         let host = request.host.as_str();
         let resource = request.resource();
 
@@ -340,11 +409,10 @@ impl super::Forge {
             .await
             .map_err(|_| ForgeError::new(ForgeErrorKind::UpstreamUnavailable, "stopping"))?;
         let now = inner.clock.now();
-        if let Err(reset_at) =
-            inner
-                .limits
-                .quotas
-                .admit(host, resource, &scope, request.priority, now)
+        if let Err(reset_at) = inner
+            .limits
+            .quotas
+            .admit(&scope, resource, request.priority, now)
         {
             return Err(ForgeError::new(
                 ForgeErrorKind::RateLimited {
@@ -357,7 +425,7 @@ impl super::Forge {
         let lease = inner
             .limits
             .pauses
-            .check(ForgeKind::GitHub, host, &scope, request.priority)
+            .check(ForgeKind::GitHub, &scope, request.priority)
             .map_err(|until| {
                 ForgeError::new(
                     ForgeErrorKind::RateLimited {
@@ -402,7 +470,19 @@ impl super::Forge {
             let response = sent.send().await.map_err(|error| unavailable(&error))?;
             let status = response.status().as_u16();
             let headers = response.headers().clone();
-            let body = read_capped(response, request.max_bytes).await?;
+            let body =
+                read_capped(response, request.max_bytes)
+                    .await
+                    .map_err(|unread| match unread {
+                        Unread::TooLarge => ForgeError::new(
+                            ForgeErrorKind::UpstreamUnavailable,
+                            format!(
+                                "{host} answered with more than {} MiB",
+                                mebibytes(request.max_bytes)
+                            ),
+                        ),
+                        Unread::Failed(error) => error,
+                    })?;
             Ok::<_, ForgeError>((status, headers, body))
         })
         .await
@@ -415,7 +495,7 @@ impl super::Forge {
         let (status, headers, body) = answered?;
 
         if let Some((resource, quota)) = Quota::from_headers(&headers) {
-            inner.limits.quotas.observe(host, &resource, &scope, quota);
+            inner.limits.quotas.observe(&scope, &resource, quota);
         }
         if let Refusal::RateLimited { secondary } =
             classify(status, &headers, &body, request.api == Api::Graphql)
@@ -425,7 +505,7 @@ impl super::Forge {
                 inner
                     .limits
                     .pauses
-                    .record_rate_limit(ForgeKind::GitHub, host, &scope, lease, said);
+                    .record_rate_limit(ForgeKind::GitHub, &scope, lease, said);
             return Err(ForgeError::new(
                 ForgeErrorKind::RateLimited {
                     retry_at: Some(retry_at),
@@ -437,7 +517,7 @@ impl super::Forge {
         inner
             .limits
             .pauses
-            .record_success(ForgeKind::GitHub, host, &scope, lease);
+            .record_success(ForgeKind::GitHub, &scope, lease);
 
         let next = next_page(&headers);
         match status {
@@ -483,33 +563,22 @@ impl super::Forge {
                     credential,
                 })
             }
-            401 => {
-                self.refused(&credential);
-                Err(ForgeError::new(
-                    ForgeErrorKind::Unauthenticated,
-                    format!("{host} refused the credential"),
-                ))
+            status => {
+                if let Some(refusal) = refusal_of(status, host) {
+                    if refusal.kind == ForgeErrorKind::Unauthenticated {
+                        self.refused(&credential);
+                    }
+                    return Err(refusal);
+                }
+                Ok(ApiAnswer {
+                    status,
+                    body,
+                    not_modified: false,
+                    next_page: next,
+                    read_at: inner.clock.now(),
+                    credential,
+                })
             }
-            403 => Err(ForgeError::new(
-                ForgeErrorKind::Forbidden,
-                format!("{host} does not let the credential do that"),
-            )),
-            404 | 410 => Err(ForgeError::new(
-                ForgeErrorKind::NotFound,
-                format!("{host} has no such thing, or does not show it"),
-            )),
-            500..=599 => Err(ForgeError::new(
-                ForgeErrorKind::UpstreamUnavailable,
-                format!("{host} failed with status {status}"),
-            )),
-            _ => Ok(ApiAnswer {
-                status,
-                body,
-                not_modified: false,
-                next_page: next,
-                read_at: inner.clock.now(),
-                credential,
-            }),
         }
     }
 
@@ -603,6 +672,36 @@ mod tests {
             Some("https://api.github.com/x?page=2")
         );
         assert_eq!(next_page(&HeaderMap::new()), None);
+    }
+
+    #[test]
+    fn answers_kept_to_revalidate_stay_within_their_byte_budget() {
+        let scope = TokenScope::of(&ForgeHost::github(), "ghp_token");
+        let kept = |at: u64, bytes: usize| Kept {
+            etag: format!("\"{at}\""),
+            body: Bytes::from(vec![0; bytes]),
+            next_page: None,
+            read_at: SessionTimestamp(at),
+            used: SessionTimestamp(at),
+        };
+        let key = |at: u64| (scope.clone(), format!("GET /{at}"));
+        let etags = Etags::within(Duration::from_secs(3600), 100);
+        etags.keep(key(1), kept(1, 40));
+        etags.keep(key(2), kept(2, 40));
+        // A third overflows the budget: the least recently used goes.
+        etags.keep(key(3), kept(3, 40));
+        let now = SessionTimestamp(10);
+        assert_eq!(etags.etag(&key(1), now), None);
+        assert!(etags.etag(&key(2), now).is_some());
+        assert!(etags.etag(&key(3), now).is_some());
+        // One larger than the whole budget is never kept, nor what it
+        // replaces.
+        etags.keep(key(2), kept(4, 101));
+        assert_eq!(etags.etag(&key(2), now), None);
+        assert!(etags.etag(&key(3), now).is_some());
+        assert_eq!(lock(&etags.kept).bytes, 40);
+        etags.forget_scope(&scope);
+        assert_eq!(lock(&etags.kept).bytes, 0);
     }
 
     #[test]

@@ -2,19 +2,18 @@
 //! same host with the same token within a short window, go out as one query
 //! repeating each under an alias of its own, so one request — often one
 //! point of the host's limit — answers dozens, and a node the host cannot
-//! answer fails alone.
+//! answer fails alone. What a node reads is never spliced into its text: it
+//! names its values as GraphQL variables, which the batch renames for each
+//! alias and sends beside the query.
 
-use std::{
-    collections::HashMap,
-    sync::{Mutex, MutexGuard},
-    time::Duration,
-};
+use std::{collections::HashMap, sync::Mutex, time::Duration};
 
-use serde_json::Value;
+use serde_json::{Map, Value};
 use tokio::sync::oneshot;
 
 use super::{
-    ApiRequest, Forge, ForgeCredential, ForgeError, ForgeHost, Priority,
+    ApiRequest, Forge, ForgeCredential, ForgeError, ForgeHost, Priority, TokenScope,
+    held::lock,
     transport::{BATCH_ANSWER_BYTES, graphql_error},
 };
 use crate::protocol::ForgeErrorKind;
@@ -48,6 +47,112 @@ impl BatchPolicy {
     };
 }
 
+/// One node of a batch: a top-level GraphQL field, unaliased, such as
+/// `repository(owner: $owner, name: $name) { … }`, and the values of the
+/// variables it names, each declared with its GraphQL type. Its values reach
+/// the host as variables, so no repository or branch name is ever escaped by
+/// hand.
+#[derive(Clone, Debug, PartialEq)]
+pub struct BatchNode {
+    selection: String,
+    variables: Vec<BatchVariable>,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+struct BatchVariable {
+    name: String,
+    graphql_type: String,
+    value: Value,
+}
+
+impl BatchNode {
+    pub fn new(selection: impl Into<String>) -> Self {
+        Self {
+            selection: selection.into(),
+            variables: Vec::new(),
+        }
+    }
+
+    /// The node, with `$name` — a GraphQL name — of `graphql_type`, such as
+    /// `String!`, holding `value`.
+    pub fn variable(mut self, name: &str, graphql_type: &str, value: impl Into<Value>) -> Self {
+        assert!(
+            is_graphql_name(name),
+            "{name:?} is not a GraphQL variable name"
+        );
+        self.variables.push(BatchVariable {
+            name: name.to_owned(),
+            graphql_type: graphql_type.to_owned(),
+            value: value.into(),
+        });
+        self
+    }
+
+    /// The node's selection under `alias`, each of its variables renamed
+    /// `$<alias>_<name>`, and those variables' declarations and values.
+    fn aliased(&self, alias: &str) -> (String, Vec<(String, &BatchVariable)>) {
+        let renamed = |name: &str| format!("{alias}_{name}");
+        let characters = self.selection.chars().collect::<Vec<_>>();
+        let mut selection = String::with_capacity(self.selection.len());
+        let mut at = 0;
+        while at < characters.len() {
+            let character = characters[at];
+            if character == '"' {
+                // A string is copied as it stands, escapes and all.
+                selection.push(character);
+                at += 1;
+                while at < characters.len() {
+                    selection.push(characters[at]);
+                    if characters[at] == '\\' && at + 1 < characters.len() {
+                        selection.push(characters[at + 1]);
+                        at += 2;
+                        continue;
+                    }
+                    at += 1;
+                    if characters[at - 1] == '"' {
+                        break;
+                    }
+                }
+                continue;
+            }
+            if character == '$' {
+                let start = at + 1;
+                let mut end = start;
+                while end < characters.len()
+                    && (characters[end].is_ascii_alphanumeric() || characters[end] == '_')
+                {
+                    end += 1;
+                }
+                let name = characters[start..end].iter().collect::<String>();
+                if self.variables.iter().any(|variable| variable.name == name) {
+                    selection.push('$');
+                    selection.push_str(&renamed(&name));
+                    at = end;
+                    continue;
+                }
+            }
+            selection.push(character);
+            at += 1;
+        }
+        let variables = self
+            .variables
+            .iter()
+            .map(|variable| (renamed(&variable.name), variable))
+            .collect();
+        (selection, variables)
+    }
+}
+
+/// Whether `name` is a GraphQL name: a letter or underscore, then letters,
+/// digits and underscores.
+fn is_graphql_name(name: &str) -> bool {
+    let mut characters = name.chars();
+    characters
+        .next()
+        .is_some_and(|first| first.is_ascii_alphabetic() || first == '_')
+        && characters.all(|rest| rest.is_ascii_alphanumeric() || rest == '_')
+}
+
 type Reply = oneshot::Sender<Result<Value, ForgeError>>;
 
 /// One host and token's nodes waiting to go out together under a policy and
@@ -55,7 +160,7 @@ type Reply = oneshot::Sender<Result<Value, ForgeError>>;
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
 struct BatchKey {
     host: ForgeHost,
-    scope: String,
+    scope: TokenScope,
     policy: BatchPolicy,
     priority: Priority,
 }
@@ -64,7 +169,7 @@ struct BatchKey {
 struct Gathering {
     /// Which gathering this is, so a window closing flushes only its own.
     generation: u64,
-    nodes: Vec<(String, Reply)>,
+    nodes: Vec<(BatchNode, Reply)>,
     credential: Option<ForgeCredential>,
 }
 
@@ -74,40 +179,31 @@ pub(crate) struct Batcher {
     gathering: Mutex<HashMap<BatchKey, Gathering>>,
 }
 
-impl Batcher {
-    fn lock(&self) -> MutexGuard<'_, HashMap<BatchKey, Gathering>> {
-        self.gathering
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner())
-    }
-}
-
 impl Forge {
-    /// Reads the node `selection` — one top-level GraphQL field, unaliased,
-    /// such as `repository(owner: "o", name: "r") { … }` — of `host`, batched
-    /// with others asked within `policy`'s window. Answers that field's
-    /// value, or why the host could not answer it.
+    /// Reads `node` of `host`, batched with others asked within `policy`'s
+    /// window. Answers its field's value, or why the host could not answer
+    /// it.
     pub async fn batched(
         &self,
         host: &ForgeHost,
         priority: Priority,
         policy: BatchPolicy,
-        selection: &str,
+        node: BatchNode,
         pinned: Option<&ForgeCredential>,
     ) -> Result<Value, ForgeError> {
         let credential = self.credential(host, pinned).await?;
         let key = BatchKey {
             host: host.clone(),
-            scope: credential.fingerprint().to_owned(),
+            scope: credential.scope().clone(),
             policy,
             priority,
         };
         let (reply, answer) = oneshot::channel();
         let (full, opened) = {
-            let mut gathering = self.inner.batches.lock();
+            let mut gathering = lock(&self.inner.batches.gathering);
             let batch = gathering.entry(key.clone()).or_default();
             let opened = batch.nodes.is_empty().then_some(batch.generation);
-            batch.nodes.push((selection.to_owned(), reply));
+            batch.nodes.push((node, reply));
             batch.credential.get_or_insert(credential);
             (
                 (batch.nodes.len() >= policy.nodes).then(|| take(batch)),
@@ -123,7 +219,7 @@ impl Forge {
             tokio::spawn(async move {
                 tokio::time::sleep(policy.window).await;
                 let due = {
-                    let mut gathering = forge.inner.batches.lock();
+                    let mut gathering = lock(&forge.inner.batches.gathering);
                     gathering
                         .get_mut(&key)
                         .filter(|batch| batch.generation == generation && !batch.nodes.is_empty())
@@ -147,16 +243,27 @@ impl Forge {
         let Some(credential) = batch.credential else {
             return;
         };
-        let mut query = String::from("query {");
-        for (at, (selection, _)) in batch.nodes.iter().enumerate() {
-            query.push_str(&format!("\n  n{at}: {selection}"));
+        let mut declarations = Vec::new();
+        let mut values = Map::new();
+        let mut fields = String::new();
+        for (at, (node, _)) in batch.nodes.iter().enumerate() {
+            let alias = format!("n{at}");
+            let (selection, variables) = node.aliased(&alias);
+            for (name, variable) in variables {
+                declarations.push(format!("${name}: {}", variable.graphql_type));
+                values.insert(name, variable.value.clone());
+            }
+            fields.push_str(&format!("\n  {alias}: {selection}"));
         }
-        query.push_str("\n}");
-        let request =
-            ApiRequest::graphql(key.host.clone(), &query, Value::Object(Default::default()))
-                .priority(key.priority)
-                .pinned(credential)
-                .max_bytes(BATCH_ANSWER_BYTES);
+        let query = if declarations.is_empty() {
+            format!("query {{{fields}\n}}")
+        } else {
+            format!("query({}) {{{fields}\n}}", declarations.join(", "))
+        };
+        let request = ApiRequest::graphql(key.host.clone(), &query, Value::Object(values))
+            .priority(key.priority)
+            .pinned(credential)
+            .max_bytes(BATCH_ANSWER_BYTES);
         let answered = match self.call(request).await {
             Ok(answer) => answer.json::<Value>(),
             Err(error) => Err(error),
@@ -212,4 +319,42 @@ fn take(batch: &mut Gathering) -> Gathering {
     };
     batch.generation += 1;
     taken
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_node_s_variables_are_renamed_for_its_alias_and_nothing_else_is() {
+        let node = BatchNode::new(
+            "repository(owner: $owner, name: $name) { ref(qualifiedName: $ownerless) \
+             { name } label(name: \"$owner \\\" $name\") { id } }",
+        )
+        .variable("owner", "String!", "o")
+        .variable("name", "String!", "r\"; drop");
+        let (selection, variables) = node.aliased("n3");
+        assert_eq!(
+            selection,
+            "repository(owner: $n3_owner, name: $n3_name) { ref(qualifiedName: $ownerless) \
+             { name } label(name: \"$owner \\\" $name\") { id } }"
+        );
+        let named = variables
+            .iter()
+            .map(|(name, variable)| (name.as_str(), variable.value.clone()))
+            .collect::<Vec<_>>();
+        assert_eq!(
+            named,
+            [
+                ("n3_owner", Value::from("o")),
+                ("n3_name", Value::from("r\"; drop"))
+            ]
+        );
+    }
+
+    #[test]
+    #[should_panic(expected = "is not a GraphQL variable name")]
+    fn a_variable_must_be_a_graphql_name() {
+        let _ = BatchNode::new("viewer { login }").variable("a-b", "String!", "x");
+    }
 }

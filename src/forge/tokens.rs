@@ -103,9 +103,7 @@ impl SavedTokens {
     }
 
     fn lock(&self) -> MutexGuard<'_, State> {
-        self.state
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner())
+        super::held::lock(&self.state)
     }
 
     fn with_records<T>(&self, read: impl FnOnce(&mut Records) -> T) -> T {
