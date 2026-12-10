@@ -301,11 +301,20 @@ fn the_items_read_as_the_host_stands() {
     assert_eq!(
         values,
         [
-            ("Enabled", Some("on".to_owned())),
+            ("Enabled", Some(ItemValue::Held("on".to_owned()))),
             ("Re-check", None),
-            ("Replace token…", Some("ghp_…6789".to_owned())),
-            ("Preferred gh user", Some("octocat".to_owned())),
-            ("SSH aliases", Some("gh-work, gh-home".to_owned())),
+            (
+                "Replace token…",
+                Some(ItemValue::Held("ghp_…6789".to_owned()))
+            ),
+            (
+                "Preferred gh user",
+                Some(ItemValue::Held("octocat".to_owned()))
+            ),
+            (
+                "SSH aliases",
+                Some(ItemValue::Held("gh-work, gh-home".to_owned()))
+            ),
         ]
     );
     let host = settings.selected_host().unwrap();
@@ -315,8 +324,8 @@ fn the_items_read_as_the_host_stands() {
     let settings = read(vec![host_named_unsigned()]);
     let values = settings.items();
     assert_eq!(values[2].label, "Set token…");
-    assert_eq!(values[3].value.as_deref(), Some("gh's active account"));
-    assert_eq!(values[4].value.as_deref(), Some("none"));
+    assert_eq!(values[3].value, Some(ItemValue::Unset(NO_PREFERRED_USER)));
+    assert_eq!(values[4].value, Some(ItemValue::Empty));
 }
 
 fn host_named_unsigned() -> ForgeHostDiagnostics {
@@ -462,7 +471,10 @@ fn toggling_a_host_puts_its_config_with_enablement_flipped() {
     let host = reading(&settings, "ghe.example.com");
     assert_eq!(host.busy, None);
     assert_eq!(host.standing, HostStanding::Off);
-    assert_eq!(settings.items()[0].value.as_deref(), Some("off"));
+    assert_eq!(
+        settings.items()[0].value.as_ref().map(ItemValue::words),
+        Some("off")
+    );
 }
 
 #[test]
@@ -500,7 +512,10 @@ fn a_recheck_reads_as_checking_until_answered() {
         reading(&settings, "github.com").standing,
         HostStanding::Checking
     );
-    assert_eq!(settings.items()[1].value.as_deref(), Some("Checking…"));
+    assert_eq!(
+        settings.items()[1].value.as_ref().map(ItemValue::words),
+        Some("Checking…")
+    );
     // A re-check under way is not asked again.
     settings.recheck("github.com");
     assert!(settings.take_asks().is_empty());
@@ -849,7 +864,10 @@ fn removing_a_custom_host_asks_twice_more_before_it_is_done() {
             host: "ghe.example.com".to_owned()
         }]
     );
-    assert_eq!(settings.items()[5].value.as_deref(), Some("Removing…"));
+    assert_eq!(
+        settings.items()[5].value.as_ref().map(ItemValue::words),
+        Some("Removing…")
+    );
     settings.take_answer(removed_answer(&asked[0].clone(), Ok(())));
     assert_eq!(names(&settings)[1..], ["github.com", "+ Add GitHub host…"]);
     assert_eq!(
@@ -1786,4 +1804,21 @@ fn a_run_that_ended_leaves_nothing_waiting_on_its_answers() {
     assert_eq!(settings.status(&Outlook::Remote("studio".into())), None);
     settings.arrive();
     assert_eq!(settings.take_asks(), [ForgeAsk::Administration]);
+}
+
+/// What the user named reads as they named it, told apart from there being nothing named.
+#[test]
+fn an_alias_named_none_is_held_and_no_alias_is_not() {
+    let aliases = |names: &[&str]| {
+        let mut named = host("github.com");
+        named.config.ssh_aliases = names.iter().map(|name| (*name).to_owned()).collect();
+        let settings = read(vec![named]);
+        settings
+            .items()
+            .into_iter()
+            .find(|item| item.item == HostItem::SshAliases)
+            .and_then(|item| item.value)
+    };
+    assert_eq!(aliases(&[]), Some(ItemValue::Empty));
+    assert_eq!(aliases(&["none"]), Some(ItemValue::Held("none".to_owned())));
 }

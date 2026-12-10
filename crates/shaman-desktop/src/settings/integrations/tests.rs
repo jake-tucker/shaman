@@ -585,6 +585,14 @@ fn a_token_is_typed_masked_checked_live_and_then_saved() {
     );
     assert!(!tab.shows(SAVED_TOKEN_KEY), "none is saved");
     assert_eq!(tab.focused().as_deref(), Some("input"), "ready to type");
+    let form = a11y_node(&tab.rt.accessibility_json(), SUBVIEW_KEY)
+        .expect("the subview is in the tree")["children"]
+        .to_string();
+    assert_eq!(
+        form.matches("Personal access token").count(),
+        1,
+        "the field's name is read once: {form}"
+    );
 
     assert_eq!(tab.text(SUBMIT_KEY), "Check token");
     tab.press(SUBMIT_KEY);
@@ -1006,6 +1014,18 @@ fn ssh_aliases_are_added_judged_removed_and_saved_together() {
         tab.text(&value_key(HostItem::SshAliases)),
         "ghe, github-work, enterprise"
     );
+}
+
+/// An alias is spelled as it is, one that reads as a word of the tab's own among them.
+#[test]
+fn an_alias_named_none_is_not_taken_for_there_being_none() {
+    let value = value_key(HostItem::SshAliases);
+    let mut named = host("github.com");
+    let tab = Tab::reading(vec![named.clone()]);
+    assert_eq!(tab.text(&value), "None");
+    named.config.ssh_aliases = vec!["none".to_owned()];
+    let tab = Tab::reading(vec![named]);
+    assert_eq!(tab.text(&value), "none");
 }
 
 // ---- Words ----

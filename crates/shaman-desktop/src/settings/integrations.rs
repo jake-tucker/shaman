@@ -69,8 +69,10 @@ pub(crate) fn off_key(host: &str) -> String {
 /// What a reader may do on the Integrations tab.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub(crate) enum IntegrationsAct {
-    /// Selects the host named.
+    /// Selects the host named, whose row was pressed.
     Select(String),
+    /// Selects the host named, whose row took the keys.
+    Focused(String),
     /// Moves the list's selection, stopping at either end.
     Step(ListStep),
     /// Reads the hosts again, after a read that failed.
@@ -259,11 +261,10 @@ impl Window {
     }
 
     /// Does `act`, answering whether there was anything to do. What it asks of the Server goes out at once. A key held
-    /// down does nothing again but step through the list, so holding one never confirms what it asked.
+    /// down does nothing again but walk the hosts, so holding one never confirms what it asked.
     pub(crate) fn run_integrations(&mut self, act: IntegrationsAct, tx: &mut Tx) -> bool {
-        if !self.integrations_shown()
-            || (tx.key_repeat() && !matches!(act, IntegrationsAct::Step(_)))
-        {
+        let walks = matches!(act, IntegrationsAct::Step(_) | IntegrationsAct::Focused(_));
+        if !self.integrations_shown() || (tx.key_repeat() && !walks) {
             return false;
         }
         let now = self.session_clock.now();
@@ -282,6 +283,11 @@ impl Window {
                     return false;
                 }
                 tx.focus(key, false);
+            }
+            IntegrationsAct::Focused(host) => {
+                let row = IntegrationsRow::Host(host);
+                // The row already chosen keeps what was asked of its host.
+                return tab.selection() != row && tab.select(row);
             }
             IntegrationsAct::Step(step) => {
                 let hosts = hosts(tab);
@@ -662,11 +668,9 @@ fn host_row(
         .center_y()
         .radius(kit.radius.md)
         .cursor(Cursor::Pointer)
-        .on_focus_change(move |window: &mut Window, has_focus: bool, _| {
-            let row = IntegrationsRow::Host(focused.clone());
-            let tab = window.model.integrations_mut();
-            if has_focus && tab.selection() != row {
-                tab.select(row);
+        .on_focus_change(move |window: &mut Window, has_focus: bool, tx: &mut Tx| {
+            if has_focus {
+                window.run_integrations(IntegrationsAct::Focused(focused.clone()), tx);
             }
         })
         .on_press(does(IntegrationsAct::Select(host.host.clone())))
