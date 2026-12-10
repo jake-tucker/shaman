@@ -4491,6 +4491,7 @@ pub(crate) const SEMANTIC_COMMANDS: &[SemanticCommandDescriptor] = &[
     },
     SemanticCommandDescriptor {
         id: SemanticCommandId::SettingsTextInsert,
+        over_issues: OverIssues::Leaves,
         title: "Insert setting text",
         reach: SemanticReach::Client,
         description: "Put typed or pasted text where the caret stands in the open text setting editor",
@@ -4502,6 +4503,7 @@ pub(crate) const SEMANTIC_COMMANDS: &[SemanticCommandDescriptor] = &[
     },
     SemanticCommandDescriptor {
         id: SemanticCommandId::SettingsTextDeleteBackward,
+        over_issues: OverIssues::Leaves,
         title: "Delete setting text",
         reach: SemanticReach::Client,
         description: "Delete the character before the caret in the open text setting editor",
@@ -4513,6 +4515,7 @@ pub(crate) const SEMANTIC_COMMANDS: &[SemanticCommandDescriptor] = &[
     },
     SemanticCommandDescriptor {
         id: SemanticCommandId::SettingsTextDeleteForward,
+        over_issues: OverIssues::Leaves,
         title: "Delete setting text ahead",
         reach: SemanticReach::Client,
         description: "Delete the character after the caret in the open text setting editor",
@@ -4524,6 +4527,7 @@ pub(crate) const SEMANTIC_COMMANDS: &[SemanticCommandDescriptor] = &[
     },
     SemanticCommandDescriptor {
         id: SemanticCommandId::SettingsTextLeft,
+        over_issues: OverIssues::Leaves,
         title: "Move left in setting text",
         reach: SemanticReach::Client,
         description: "Move the caret back a character in the open text setting editor",
@@ -4535,6 +4539,7 @@ pub(crate) const SEMANTIC_COMMANDS: &[SemanticCommandDescriptor] = &[
     },
     SemanticCommandDescriptor {
         id: SemanticCommandId::SettingsTextRight,
+        over_issues: OverIssues::Leaves,
         title: "Move right in setting text",
         reach: SemanticReach::Client,
         description: "Move the caret on a character in the open text setting editor",
@@ -4546,6 +4551,7 @@ pub(crate) const SEMANTIC_COMMANDS: &[SemanticCommandDescriptor] = &[
     },
     SemanticCommandDescriptor {
         id: SemanticCommandId::SettingsTextUp,
+        over_issues: OverIssues::Leaves,
         title: "Move up in setting text",
         reach: SemanticReach::Client,
         description: "Move the caret up a row in the open text setting editor",
@@ -4557,6 +4563,7 @@ pub(crate) const SEMANTIC_COMMANDS: &[SemanticCommandDescriptor] = &[
     },
     SemanticCommandDescriptor {
         id: SemanticCommandId::SettingsTextDown,
+        over_issues: OverIssues::Leaves,
         title: "Move down in setting text",
         reach: SemanticReach::Client,
         description: "Move the caret down a row in the open text setting editor",
@@ -4568,6 +4575,7 @@ pub(crate) const SEMANTIC_COMMANDS: &[SemanticCommandDescriptor] = &[
     },
     SemanticCommandDescriptor {
         id: SemanticCommandId::SettingsTextLineStart,
+        over_issues: OverIssues::Leaves,
         title: "Start of setting line",
         reach: SemanticReach::Client,
         description: "Move the caret to the start of its line in the open text setting editor",
@@ -4579,6 +4587,7 @@ pub(crate) const SEMANTIC_COMMANDS: &[SemanticCommandDescriptor] = &[
     },
     SemanticCommandDescriptor {
         id: SemanticCommandId::SettingsTextLineEnd,
+        over_issues: OverIssues::Leaves,
         title: "End of setting line",
         reach: SemanticReach::Client,
         description: "Move the caret to the end of its line in the open text setting editor",
@@ -4590,6 +4599,7 @@ pub(crate) const SEMANTIC_COMMANDS: &[SemanticCommandDescriptor] = &[
     },
     SemanticCommandDescriptor {
         id: SemanticCommandId::SettingsTextSave,
+        over_issues: OverIssues::Leaves,
         title: "Save text setting",
         reach: SemanticReach::Client,
         description: "Validate and pin the text in the open text setting editor",
@@ -4601,6 +4611,7 @@ pub(crate) const SEMANTIC_COMMANDS: &[SemanticCommandDescriptor] = &[
     },
     SemanticCommandDescriptor {
         id: SemanticCommandId::SettingsTextCancel,
+        over_issues: OverIssues::Leaves,
         title: "Cancel text setting",
         reach: SemanticReach::Client,
         description: "Discard the edits in the open text setting editor",
