@@ -1496,7 +1496,7 @@ impl Window {
     }
 
     /// Answers the settings view's semantic commands of its own: cycling groups (`SettingsTabNext` /
-    /// `SettingsTabPrevious`, wrapping across all 8 `PANEL_GROUPS` and suppressed inside Providers subviews or removal
+    /// `SettingsTabPrevious`, wrapping across all 8 `PANEL_GROUPS` and suppressed inside a subview or a Provider's removal
     /// confirmation), toggling a row's inline metadata disclosure (`SettingsRowDetailsToggle`), copying a row's Config
     /// Document key (`SettingsRowKeyCopy`), and the Providers group's commands. Answers whether `command` did anything.
     pub(crate) fn run_settings_command(&mut self, command: SemanticCommandId, tx: &mut Tx) -> bool {
@@ -1527,7 +1527,7 @@ impl Window {
 
     /// Runs a row-scoped settings semantic command (`SettingsRowDetailsToggle` / `SettingsRowKeyCopy`) against an
     /// explicit `key` without altering the remembered listbox selection. Works on both non-Providers groups and the
-    /// Providers detail pane (suppressed inside Providers subviews).
+    /// Providers detail pane (suppressed inside subviews).
     pub(crate) fn run_settings_row_command(
         &mut self,
         command: SemanticCommandId,
@@ -2330,9 +2330,9 @@ impl Window {
 }
 
 /// Sheet-level key preview: `Esc` runs 2-step escape out of an active `Numeric` or `TextList` input (reverting /
-/// clearing its draft and returning focus to its parent row) or leaves a Providers subview / shuts the sheet; `⌘,` /
-/// `Ctrl+,` shuts the sheet; `Ctrl+Tab` / `Ctrl+Shift+Tab` cycle groups across `PANEL_GROUPS` (suppressed in Providers
-/// subviews and removal confirmation); `Return` enters content from the category rail, activates inner controls /
+/// clearing its draft and returning focus to its parent row) or steps back a level / shuts the sheet; `⌘,` /
+/// `Ctrl+,` shuts the sheet; `Ctrl+Tab` / `Ctrl+Shift+Tab` cycle groups across `PANEL_GROUPS` (suppressed in
+/// subviews and a Provider's removal confirmation); `Return` enters content from the category rail, activates inner controls /
 /// Open rows with an active input, and otherwise does nothing; bare `Tab` / `Shift+Tab` pass through to Rune's modal
 /// focus trap.
 fn sheet_key_preview(window: &mut Window, ev: &KeyEvent, tx: &mut Tx) -> bool {

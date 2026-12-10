@@ -5,7 +5,7 @@
 use rune::{El, LiveRegion, col, el, row, text};
 use rune_kit::{Badge, BadgeVariant, Button, ButtonVariant, ControlSize, Kit, Spinner, Switch};
 use shaman_client_model::integrations::{
-    AuthBadge, HostBusy, HostItem, HostItemReading, HostReading, HostStanding,
+    AuthBadge, HostBusy, HostItem, HostItemReading, HostReading, HostStanding, ItemValue,
     PERSONAL_ACCESS_TOKEN,
 };
 use shaman_client_model::settings::{diagnostics_for_keys, format_diagnostic};
@@ -262,11 +262,9 @@ fn item_row(item: &HostItemReading, kit: &Kit) -> El {
         HostItem::Token => (PERSONAL_ACCESS_TOKEN, item.label, item.label.to_owned()),
         _ => (item.label, "Edit…", format!("Edit {}…", item.label)),
     };
-    let value = match item.value.as_deref() {
-        // What the model says of an empty value begins a line here, where a hint, an account or an alias is spelled as
-        // it is.
-        Some("none") => "None",
-        Some(value) => value,
+    let value = match &item.value {
+        Some(ItemValue::Empty) => "None",
+        Some(value) => value.words(),
         None => "None saved",
     };
     row()

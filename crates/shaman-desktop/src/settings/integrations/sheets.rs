@@ -199,9 +199,11 @@ fn field(window: &Window, field: Field, trailing: Option<El>, kit: &Kit) -> El {
         .min_w(0.0)
         .gap(4.0)
         .child(
+            // The field says its own name to a screen reader.
             text(field.label)
                 .font(kit.ty.small_medium)
-                .color(kit.c.text_muted),
+                .color(kit.c.text_muted)
+                .a11y_hidden(),
         )
         .child(line)
 }
@@ -432,6 +434,9 @@ fn save(saving: bool) -> Submit {
     }
 }
 
+/// The SSH aliases, edited as a list and saved together. It reads as a `TextList` Setting's row does
+/// (`settings::text_list_controls`) and is not drawn by it: that one is bound to a Setting's descriptor, saves each
+/// entry as it is added, and keeps its controls out of the Tab order until its row is chosen, none of which holds here.
 fn ssh_aliases_sheet(window: &Window, sheet: &SshAliasesSheet, kit: &Kit) -> (El, Submit) {
     let view = &window.settings.integrations;
     let mut column = col();

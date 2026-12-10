@@ -411,12 +411,35 @@ pub enum HostItem {
 pub struct HostItemReading {
     pub item: HostItem,
     pub label: &'static str,
-    /// What it stands at, where it holds a value.
-    pub value: Option<String>,
+    /// What it stands at, where it stands at anything.
+    pub value: Option<ItemValue>,
     /// Whether focus stands on it.
     pub focused: bool,
     /// What confirming it asks, where it was asked once and asks again.
     pub confirming: Option<String>,
+}
+
+/// What one of the focused host's items stands at.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub enum ItemValue {
+    /// What is set, or under way, as it reads: a name the user chose is
+    /// spelled as they spelled it.
+    Held(String),
+    /// Nothing is set, and these words say what that leaves it to.
+    Unset(&'static str),
+    /// It holds a list, and nothing is in it.
+    Empty,
+}
+
+impl ItemValue {
+    /// The value in words, as it reads within a line.
+    pub fn words(&self) -> &str {
+        match self {
+            Self::Held(value) => value,
+            Self::Unset(words) => words,
+            Self::Empty => "none",
+        }
+    }
 }
 
 /// A subview standing in the host's place, stepped into and back out of.
@@ -977,18 +1000,19 @@ impl IntegrationsSettings {
             return Vec::new();
         };
         let focused = self.focused_item();
+        let held = |value: &str| ItemValue::Held(value.to_owned());
         self.offered(&host)
             .into_iter()
             .map(|item| {
                 let (label, value) = match item {
                     HostItem::Enabled => (
                         "Enabled",
-                        Some(if host.enabled { "on" } else { "off" }.to_owned()),
+                        Some(held(if host.enabled { "on" } else { "off" })),
                     ),
                     HostItem::Recheck => (
                         "Re-check",
                         (host.busy == Some(HostBusy::Rechecking))
-                            .then(|| HostBusy::Rechecking.label().to_owned()),
+                            .then(|| held(HostBusy::Rechecking.label())),
                     ),
                     HostItem::Token => (
                         if host.saved_token.is_some() {
@@ -996,28 +1020,27 @@ impl IntegrationsSettings {
                         } else {
                             "Set token…"
                         },
-                        host.saved_token.as_ref().map(|saved| saved.hint.clone()),
+                        host.saved_token.as_ref().map(|saved| held(&saved.hint)),
                     ),
                     HostItem::PreferredUser => (
                         PREFERRED_GH_USER,
-                        Some(
-                            host.preferred_user
-                                .clone()
-                                .unwrap_or_else(|| NO_PREFERRED_USER.to_owned()),
-                        ),
+                        Some(match &host.preferred_user {
+                            Some(user) => held(user),
+                            None => ItemValue::Unset(NO_PREFERRED_USER),
+                        }),
                     ),
                     HostItem::SshAliases => (
                         SSH_ALIASES,
                         Some(if host.ssh_aliases.is_empty() {
-                            "none".to_owned()
+                            ItemValue::Empty
                         } else {
-                            host.ssh_aliases.join(", ")
+                            ItemValue::Held(host.ssh_aliases.join(", "))
                         }),
                     ),
                     HostItem::RemoveHost => (
                         "Remove host",
                         (host.busy == Some(HostBusy::RemovingHost))
-                            .then(|| HostBusy::RemovingHost.label().to_owned()),
+                            .then(|| held(HostBusy::RemovingHost.label())),
                     ),
                 };
                 HostItemReading {

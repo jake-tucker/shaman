@@ -15,7 +15,7 @@ use ratatui::{
 use shaman_client_model::integrations::{
     ADD_GITHUB_HOST, ADD_GITHUB_HOST_ABOUT, BACK_TO_GITHUB_HOSTS, HostItemReading, HostReading,
     HostStanding, IntegrationsEntry, IntegrationsLevel, IntegrationsRow, IntegrationsSettings,
-    IntegrationsSheet, PREFERRED_GH_USER_ABOUT, SAVING, SSH_ALIASES_ABOUT, TOKEN_SCOPES,
+    IntegrationsSheet, ItemValue, PREFERRED_GH_USER_ABOUT, SAVING, SSH_ALIASES_ABOUT, TOKEN_SCOPES,
     TokenCheck, TokenFocus, TokenSheet,
 };
 use shaman_client_model::status::StatusRole;
@@ -392,7 +392,7 @@ fn item_line(
     let focused = item.focused && holds_keys;
     let marker = if focused { "› " } else { "  " };
     let label = format!("{:<ITEM_LABEL_WIDTH$}", item.label);
-    let value = item.value.clone().unwrap_or_default();
+    let value = item.value.as_ref().map_or("", ItemValue::words);
     let text = truncate_to_width(&format!("{marker}{label}{value}"), width);
     Line::styled(
         text,
