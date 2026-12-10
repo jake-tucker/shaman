@@ -1160,6 +1160,7 @@ mod tests {
             [
                 "broker.enabled",
                 "broker.crossWorkspaceSubagents",
+                "broker.forgeWrites",
                 "broker.maxDepth",
                 "broker.maxConcurrentSubagents",
                 "server.description",

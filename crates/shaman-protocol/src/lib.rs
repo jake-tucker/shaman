@@ -2944,6 +2944,11 @@ pub struct BrokerSettings {
     /// other Workspaces and on paired Remotes, rather than in its own
     /// Workspace alone. A Sidekick may whatever this holds.
     pub cross_workspace_subagents: bool,
+    /// How far an Agent may change pull requests, checks and issues on a
+    /// Forge through the Broker. Read at every `tools/list` and every call,
+    /// so a change reaches an Agent already at work (ADR-0112).
+    #[serde(default)]
+    pub forge_writes: BrokerForgeWrites,
     /// How many Sessions deep a tree may stand through the Broker, its
     /// top-level Session counting as the first: a spawn that would place its
     /// Subagent deeper is refused.
@@ -2959,10 +2964,27 @@ impl Default for BrokerSettings {
         Self {
             enabled: true,
             cross_workspace_subagents: true,
+            forge_writes: BrokerForgeWrites::Full,
             max_depth: 4,
             max_concurrent_subagents: 10,
         }
     }
+}
+
+/// What an Agent may change on a Forge through the Broker (ADR-0112): its
+/// pull requests, their checks, and issues. It bounds the Broker's Tools
+/// alone, and never what an Agent does with a shell of its own.
+#[derive(Clone, Copy, Debug, Default, Deserialize, Eq, PartialEq, Serialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
+#[serde(rename_all = "camelCase")]
+pub enum BrokerForgeWrites {
+    /// Everything the Broker offers to change.
+    #[default]
+    Full,
+    /// Everything but merging a pull request and approving one.
+    NoMergeOrApprove,
+    /// Nothing: an Agent reads, links and watches alone.
+    ReadOnly,
 }
 
 /// One way of reaching a Serving Server, as an Invite offers it and a Remote
@@ -4207,6 +4229,9 @@ pub enum SettingMutation {
     },
     BrokerCrossWorkspaceSubagents {
         value: Option<bool>,
+    },
+    BrokerForgeWrites {
+        value: Option<BrokerForgeWrites>,
     },
     BrokerMaxDepth {
         value: Option<u32>,

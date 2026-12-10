@@ -289,6 +289,7 @@ async fn list_settings_lists_every_setting_but_servings_by_key_and_value_in_forc
         [
             "broker.enabled",
             "broker.crossWorkspaceSubagents",
+            "broker.forgeWrites",
             "broker.maxDepth",
             "broker.maxConcurrentSubagents",
             "server.description",
@@ -1263,6 +1264,7 @@ async fn a_setting_a_sidekick_may_only_read_is_listed_and_described_but_never_ch
         "worktree.autoReclaim",
         "workspace.roots",
         "broker.crossWorkspaceSubagents",
+        "broker.forgeWrites",
     ] {
         assert!(keys_read_only.contains(&key), "{keys_read_only:?}");
     }

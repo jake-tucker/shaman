@@ -22,10 +22,10 @@ use shaman::{
     managed_client::ManagedEvent,
     protocol::{
         AfterWorktreeCreation, AgentSelection, AppearanceMode, AppearanceSettings, AsideSettings,
-        AsideVisibility, AutoReclaim, AutoSettle, BrokerSettings, ChildDirectory, CodexSettings,
-        DerivationErrand, DerivationSettings, DirectoryListing, DirectorySourceControl,
-        EffectiveSettings, FoldPosture, ModelAvailability, ModelCatalog, ModelId,
-        ModelOptionChoice, ModelOptionChoiceId, ModelOptionDescriptor, ModelOptionId,
+        AsideVisibility, AutoReclaim, AutoSettle, BrokerForgeWrites, BrokerSettings,
+        ChildDirectory, CodexSettings, DerivationErrand, DerivationSettings, DirectoryListing,
+        DirectorySourceControl, EffectiveSettings, FoldPosture, ModelAvailability, ModelCatalog,
+        ModelId, ModelOptionChoice, ModelOptionChoiceId, ModelOptionDescriptor, ModelOptionId,
         ModelOptionKind, ModelOptionRole, ModelOptionSelection, ModelOptionValue, Outlook,
         ProviderCatalogStatus, ProviderId, ProviderModelCatalog, ProviderSettings,
         ProviderUnavailability, ReasoningSummaryDetail, ReasoningVisibility, SessionContentWidth,
@@ -1679,12 +1679,14 @@ fn the_orchestration_tab_stands_before_the_experimental_one_and_presents_the_ser
         !has_row(&application, "Session content width") && !has_row(&application, "Codex"),
         "the Orchestration tab lists its own settings and nobody else's"
     );
-    for label in [
-        "Serving",
-        "Serving listener",
-        "Serving port",
-        "Serving bind address",
+    for (label, key) in [
+        ("Serving", "serving.enabled"),
+        ("Serving listener", "serving.listener"),
+        ("Serving port", "serving.port"),
+        ("Serving bind address", "serving.bindAddress"),
     ] {
+        // The tab lists more than the panel shows at once.
+        focus_setting(&mut application, key);
         assert!(
             has_row(&application, label),
             "the Orchestration tab presents the {label} server setting"
@@ -1786,6 +1788,26 @@ fn cross_workspace_subagents_stand_under_the_orchestration_tab_and_are_on_by_def
         press(&mut application, KeyCode::Char(' '), KeyModifiers::NONE),
         MutatesSetting(SettingMutation::BrokerCrossWorkspaceSubagents { value: Some(false) }),
         "Space cycles it off, as it cycles any other setting"
+    );
+}
+
+/// What Agents may change on a Forge stands beside the Broker under the
+/// Orchestration tab: everything until the reader holds them to less.
+#[test]
+fn forge_writes_stand_under_the_orchestration_tab_and_are_full_by_default() {
+    let workspace = workspace_dir();
+    let mut application = client_showing(workspace.path(), EffectiveSettings::default(), &[]);
+    open_orchestration_tab(&mut application);
+
+    let shown_value = shown(&application, "Pull request and issue changes");
+    assert_eq!(shown_value, "full", "{shown_value:?}");
+    focus_setting(&mut application, "broker.forgeWrites");
+    assert_eq!(
+        press(&mut application, KeyCode::Char(' '), KeyModifiers::NONE),
+        MutatesSetting(SettingMutation::BrokerForgeWrites {
+            value: Some(BrokerForgeWrites::NoMergeOrApprove)
+        }),
+        "Space cycles it on to the next value, as it cycles any other setting"
     );
 }
 

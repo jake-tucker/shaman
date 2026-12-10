@@ -21,14 +21,14 @@ use std::{
 
 use crate::{
     AcpProviderPin, AcpProviderSettings, AfterWorktreeCreation, AgentSelection, AppearanceMode,
-    AsideVisibility, AutoReclaim, AutoSettle, ClaudePermissionMode, CodexApprovalPolicy,
-    CodexSandboxMode, CommandAutoExpand, CopilotPermissions, DerivationErrand, EffectiveSettings,
-    FoldPosture, GroupPosture, LandingPage, MAX_WRITING_STYLE_INSTRUCTIONS_CHARS,
-    NotificationEvents, PenaltyThreshold, ProviderId, ReasoningSummaryDetail, ReasoningVisibility,
-    RelayAddressError, ScheduledCompactionSessions, SessionContentWidth, SettingMutation,
-    SettingScope, SidebarRowDensity, SidebarScope, SidebarVisibility, TextSelectionCopy,
-    TextSelectionPlainText, ToolCallVisibility, UpdateMode, WritingStyle, holdable_relay_address,
-    holdable_relay_addresses, parse_relay_address,
+    AsideVisibility, AutoReclaim, AutoSettle, BrokerForgeWrites, ClaudePermissionMode,
+    CodexApprovalPolicy, CodexSandboxMode, CommandAutoExpand, CopilotPermissions, DerivationErrand,
+    EffectiveSettings, FoldPosture, GroupPosture, LandingPage,
+    MAX_WRITING_STYLE_INSTRUCTIONS_CHARS, NotificationEvents, PenaltyThreshold, ProviderId,
+    ReasoningSummaryDetail, ReasoningVisibility, RelayAddressError, ScheduledCompactionSessions,
+    SessionContentWidth, SettingMutation, SettingScope, SidebarRowDensity, SidebarScope,
+    SidebarVisibility, TextSelectionCopy, TextSelectionPlainText, ToolCallVisibility, UpdateMode,
+    WritingStyle, holdable_relay_address, holdable_relay_addresses, parse_relay_address,
 };
 
 use keys::*;
@@ -86,6 +86,7 @@ pub mod keys {
     pub const SERVER_DESCRIPTION: &str = "server.description";
     pub const BROKER_ENABLED: &str = "broker.enabled";
     pub const BROKER_CROSS_WORKSPACE_SUBAGENTS: &str = "broker.crossWorkspaceSubagents";
+    pub const BROKER_FORGE_WRITES: &str = "broker.forgeWrites";
     pub const BROKER_MAX_DEPTH: &str = "broker.maxDepth";
     pub const BROKER_MAX_CONCURRENT_SUBAGENTS: &str = "broker.maxConcurrentSubagents";
     pub const COMPACTION_SCHEDULED_ENABLED: &str = "compaction.scheduled.enabled";
@@ -1299,6 +1300,9 @@ fn in_force(mutation: &SettingMutation, settings: &EffectiveSettings) -> Setting
                 value: Some(settings.broker.cross_workspace_subagents),
             }
         }
+        SettingMutation::BrokerForgeWrites { .. } => SettingMutation::BrokerForgeWrites {
+            value: Some(settings.broker.forge_writes),
+        },
         SettingMutation::BrokerMaxDepth { .. } => SettingMutation::BrokerMaxDepth {
             value: Some(settings.broker.max_depth),
         },
@@ -2434,6 +2438,52 @@ pub const SCHEMA: &[SettingDescriptor] = &[
         reset: SettingMutation::BrokerCrossWorkspaceSubagents { value: None },
     },
     SettingDescriptor {
+        key: BROKER_FORGE_WRITES,
+        label: "Pull request and issue changes",
+        description: "What agents may change on GitHub through the broker: pull requests, their checks, and issues",
+        group: SettingGroup::Orchestration,
+        scope: SettingScope::Server,
+        // It bounds what every other Agent may do to the user's repositories
+        // in the user's name.
+        sidekick: SidekickAccess::ReadOnly {
+            why: "it bounds what agents may do on GitHub in the user's name, which is the user's \
+                  alone to allow",
+        },
+        values: SettingValues::Fixed(&[
+            SettingChoice {
+                value: "full",
+                plain: Some(PlainWords {
+                    words: "Everything",
+                    meaning: "Agents may also merge and approve pull requests",
+                }),
+                build_mutation: || SettingMutation::BrokerForgeWrites {
+                    value: Some(BrokerForgeWrites::Full),
+                },
+            },
+            SettingChoice {
+                value: "noMergeOrApprove",
+                plain: Some(PlainWords {
+                    words: "No merging or approving",
+                    meaning: "Agents may open, update and comment, but never merge or approve",
+                }),
+                build_mutation: || SettingMutation::BrokerForgeWrites {
+                    value: Some(BrokerForgeWrites::NoMergeOrApprove),
+                },
+            },
+            SettingChoice {
+                value: "readOnly",
+                plain: Some(PlainWords {
+                    words: "Read only",
+                    meaning: "Agents may read, link and watch, and change nothing",
+                }),
+                build_mutation: || SettingMutation::BrokerForgeWrites {
+                    value: Some(BrokerForgeWrites::ReadOnly),
+                },
+            },
+        ]),
+        reset: SettingMutation::BrokerForgeWrites { value: None },
+    },
+    SettingDescriptor {
         key: BROKER_MAX_DEPTH,
         label: "Broker depth limit",
         description: "How many sessions deep the broker may spawn subagents, the top-level session counting as one",
@@ -3196,6 +3246,7 @@ mod tests {
             [
                 keys::BROKER_ENABLED,
                 keys::BROKER_CROSS_WORKSPACE_SUBAGENTS,
+                keys::BROKER_FORGE_WRITES,
                 keys::BROKER_MAX_DEPTH,
                 keys::BROKER_MAX_CONCURRENT_SUBAGENTS,
                 keys::SERVING_ENABLED,
@@ -3311,6 +3362,27 @@ mod tests {
                 SettingMutation::BrokerCrossWorkspaceSubagents { value: Some(false) },
             ]
         );
+    }
+
+    /// What Agents may change on a Forge is a Server Setting the user alone
+    /// changes, everything until they say otherwise.
+    #[test]
+    fn forge_writes_is_a_server_setting_of_three_values_a_sidekick_only_reads() {
+        let descriptor = setting(keys::BROKER_FORGE_WRITES);
+        assert_eq!(descriptor.scope, SettingScope::Server);
+        assert_eq!(descriptor.group, SettingGroup::Orchestration);
+        assert!(matches!(
+            descriptor.sidekick,
+            SidekickAccess::ReadOnly { .. }
+        ));
+        assert_eq!(descriptor.default_spelling().as_deref(), Some("full"));
+        let spelled = descriptor
+            .values
+            .named()
+            .iter()
+            .map(|choice| choice.value)
+            .collect::<Vec<_>>();
+        assert_eq!(spelled, ["full", "noMergeOrApprove", "readOnly"]);
     }
 
     /// The shared Broker caps every Session's tree is held to: four Sessions
