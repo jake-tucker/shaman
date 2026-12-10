@@ -50,6 +50,7 @@ pub(crate) use host::is_repository_word;
 pub use host::{ForgeHost, remote_forge_host, repository_path};
 pub use media::{MEDIA_BYTES, MediaAnswer, MediaFailure};
 pub use pr_watch::PullRequestWatchTimings;
+pub(crate) use pull_request_writes::BranchGuard;
 pub use pull_requests::{
     OpenedPullRequest, PullRequestDetail, PullRequestReference, PullRequestToOpen,
     parse_pull_request_reference,
@@ -330,32 +331,38 @@ impl Forge {
     /// speaks HTTPS alone but for a test's loopback fixtures, and follows no
     /// redirect by itself.
     pub(crate) async fn client(&self) -> Result<&reqwest::Client, ForgeError> {
-        let loopback = self.inner.access.loopback_fixtures;
         self.inner
             .client
-            .get_or_try_init(|| async move {
-                tokio::task::spawn_blocking(move || {
-                    let builder = reqwest::Client::builder()
-                        .redirect(reqwest::redirect::Policy::none())
-                        .use_preconfigured_tls(crate::outbound_tls::platform_tls_config("GitHub"));
-                    let builder = if loopback {
-                        builder.no_proxy()
-                    } else {
-                        builder.https_only(true)
-                    };
-                    builder.build()
-                })
-                .await
-                .ok()
-                .and_then(Result::ok)
-                .ok_or_else(|| {
-                    ForgeError::new(
-                        ForgeErrorKind::UpstreamUnavailable,
-                        "no HTTP client could be built",
-                    )
-                })
-            })
+            .get_or_try_init(|| self.client_with(|builder| builder))
             .await
+    }
+
+    /// Another such client, built as `building` has it besides.
+    pub(crate) async fn client_with(
+        &self,
+        building: impl FnOnce(reqwest::ClientBuilder) -> reqwest::ClientBuilder + Send + 'static,
+    ) -> Result<reqwest::Client, ForgeError> {
+        let loopback = self.inner.access.loopback_fixtures;
+        tokio::task::spawn_blocking(move || {
+            let builder = reqwest::Client::builder()
+                .redirect(reqwest::redirect::Policy::none())
+                .use_preconfigured_tls(crate::outbound_tls::platform_tls_config("GitHub"));
+            let builder = if loopback {
+                builder.no_proxy()
+            } else {
+                builder.https_only(true)
+            };
+            building(builder).build()
+        })
+        .await
+        .ok()
+        .and_then(Result::ok)
+        .ok_or_else(|| {
+            ForgeError::new(
+                ForgeErrorKind::UpstreamUnavailable,
+                "no HTTP client could be built",
+            )
+        })
     }
 
     /// The Forge Settings as they stand now: each host's configuration, its

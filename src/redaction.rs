@@ -1,8 +1,16 @@
-//! What a Git hook or Git itself wrote, as it is shown to anyone, and what a
-//! Repository holds, as a Provider is sent it to write from: with no control
-//! sequence a terminal would act on, nothing that turns text around, and no
-//! credential in it. A hook's output goes to every Client following an action,
-//! a Peer's among them, so it is cleaned as it is read, before it is kept.
+//! What somebody else wrote, as it may be shown: the one place that says what
+//! a credential looks like.
+//!
+//! A Git hook's output, or Git's own, is shown to anyone, and what a
+//! Repository holds is sent a Provider to write from ([`Secrets`]): with no
+//! control sequence a terminal would act on, nothing that turns text around,
+//! and no credential in it. A hook's output goes to every Client following an
+//! action, a Peer's among them, so it is cleaned as it is read, before it is
+//! kept. What a Forge holds, a check's log above all, is told an Agent the
+//! same way, cleaned of the rest by its own reader ([`masked`], ADR-0112).
+//!
+//! What is looked for is how well-known credentials are spelled, and what is
+//! said to be one. One that looks like nothing and is called nothing is shown.
 
 /// What stands where a credential was.
 const REDACTED: &str = "***";
@@ -22,7 +30,7 @@ const SECRET_NAMES: [&str; 8] = [
 ];
 /// How the tokens of well-known services begin, and the fewest characters that
 /// follow in one.
-const TOKENS: [(&str, usize); 18] = [
+const TOKENS: [(&str, usize); 35] = [
     ("ghp_", 16),
     ("gho_", 16),
     ("ghu_", 16),
@@ -30,6 +38,14 @@ const TOKENS: [(&str, usize); 18] = [
     ("ghr_", 16),
     ("github_pat_", 16),
     ("glpat-", 16),
+    ("gldt-", 16),
+    ("glrt-", 16),
+    ("glcbt-", 16),
+    ("glptt-", 16),
+    ("glft-", 16),
+    ("glsoat-", 16),
+    ("glagent-", 16),
+    ("gloas-", 16),
     ("npm_", 20),
     ("pypi-", 20),
     ("xoxa-", 10),
@@ -37,10 +53,45 @@ const TOKENS: [(&str, usize); 18] = [
     ("xoxp-", 10),
     ("xoxr-", 10),
     ("xoxs-", 10),
+    ("xoxe-", 10),
+    ("xoxe.", 10),
+    ("xapp-", 10),
     ("AKIA", 16),
     ("ASIA", 16),
     ("AIza", 30),
+    ("ya29.", 20),
+    ("hf_", 20),
+    ("sk_live_", 16),
+    ("rk_live_", 16),
+    ("sk_test_", 16),
+    ("whsec_", 16),
     ("sk-", 20),
+];
+/// What the parameters of a query are named that make a URL good by itself for
+/// what it names, lower-cased, beside whatever is named as a secret is.
+const SIGNING_PARAMETERS: [&str; 12] = [
+    "sig",
+    "signature",
+    "x-amz-signature",
+    "x-amz-credential",
+    "x-amz-security-token",
+    "x-goog-signature",
+    "x-goog-credential",
+    "jwt",
+    "key",
+    "apikey",
+    "auth",
+    "code",
+];
+/// How an `Authorization` header's value begins, where it says how it is meant.
+const SCHEMES: [&str; 7] = [
+    "bearer",
+    "basic",
+    "token",
+    "digest",
+    "negotiate",
+    "apikey",
+    "aws4-hmac-sha256",
 ];
 
 /// The secrets looked for by their very value: those this Server's own
@@ -74,16 +125,7 @@ impl Secrets {
 
     /// `text` as anyone may be shown it.
     pub(crate) fn clean(&self, text: &str) -> String {
-        let mut within_key = false;
-        let mut cleaned = text
-            .lines()
-            .map(|line| self.clean_line(line, &mut within_key))
-            .collect::<Vec<_>>()
-            .join("\n");
-        if text.ends_with('\n') {
-            cleaned.push('\n');
-        }
-        cleaned
+        lines_masked(text, |line, within_key| self.clean_line(line, within_key))
     }
 
     /// One `line` of text as anyone may be shown it. `within_key` is kept from
@@ -92,26 +134,71 @@ impl Secrets {
     /// ended by the first line that reads as none of it.
     pub(crate) fn clean_line(&self, line: &str, within_key: &mut bool) -> String {
         let mut text = plain(line);
-        let marks_key = text.contains("PRIVATE KEY") && text.contains("-----");
-        if marks_key {
-            *within_key = text.contains("-----BEGIN") && !text.contains("-----END");
-            return REDACTED.to_owned();
-        }
-        // A diff may skip over the middle of one.
-        if *within_key && !text.starts_with("@@ ") {
-            match within_key_reads(&text) {
-                KeyLine::Blank => return text,
-                KeyLine::Body => return REDACTED.to_owned(),
-                KeyLine::Other => *within_key = false,
-            }
-        }
         for secret in &self.0 {
             if text.contains(secret.as_str()) {
                 text = text.replace(secret.as_str(), REDACTED);
             }
         }
-        redacted(&text)
+        line_masked(&text, within_key, REDACTED)
     }
+}
+
+/// `text`, over as many lines as it runs to, with `mark` where a credential
+/// was.
+pub(crate) fn masked(text: &str, mark: &str) -> String {
+    let mut lines = Vec::<String>::new();
+    let mut within_key = false;
+    for line in text.split('\n') {
+        // The end of a private key whose beginning was cut away: what stands
+        // right before it is the rest of one.
+        if !within_key && marks_key(line) && line.contains("-----END") {
+            for earlier in lines.iter_mut().rev() {
+                if !matches!(within_key_reads(earlier), KeyLine::Body) {
+                    break;
+                }
+                mark.clone_into(earlier);
+            }
+        }
+        lines.push(line_masked(line, &mut within_key, mark));
+    }
+    lines.join("\n")
+}
+
+/// `text` with each of its lines as `masked` has it.
+fn lines_masked(text: &str, masked: impl Fn(&str, &mut bool) -> String) -> String {
+    let mut within_key = false;
+    let mut cleaned = text
+        .lines()
+        .map(|line| masked(line, &mut within_key))
+        .collect::<Vec<_>>()
+        .join("\n");
+    if text.ends_with('\n') {
+        cleaned.push('\n');
+    }
+    cleaned
+}
+
+/// Whether `line` is where a private key begins or ends.
+fn marks_key(line: &str) -> bool {
+    line.contains("PRIVATE KEY") && line.contains("-----")
+}
+
+/// One `line`, with `mark` where a credential was, `within_key` as
+/// [`Secrets::clean_line`] keeps it.
+fn line_masked(line: &str, within_key: &mut bool, mark: &str) -> String {
+    if marks_key(line) {
+        *within_key = line.contains("-----BEGIN") && !line.contains("-----END");
+        return mark.to_owned();
+    }
+    // A diff may skip over the middle of one.
+    if *within_key && !line.starts_with("@@ ") {
+        match within_key_reads(line) {
+            KeyLine::Blank => return line.to_owned(),
+            KeyLine::Body => return mark.to_owned(),
+            KeyLine::Other => *within_key = false,
+        }
+    }
+    redacted(line, mark)
 }
 
 impl std::fmt::Debug for Secrets {
@@ -223,18 +310,29 @@ fn turns_text(character: char) -> bool {
     )
 }
 
+/// How far what stands before a word says that the word is a secret.
+#[derive(Clone, Copy, Eq, PartialEq)]
+enum Owed {
+    No,
+    /// It is one if it looks like one.
+    Perhaps,
+    /// An `Authorization` header: whatever it is.
+    Header,
+}
+
 /// `text` with what reads as a credential put out of sight: the user a URL
-/// names before its host, a well-known service's token, what follows an
-/// authorization's scheme, and a value given to what is named as a secret.
-fn redacted(text: &str) -> String {
+/// names before its host and the query that signs it, a well-known service's
+/// token, an authorization's value, and a value given to what is named as a
+/// secret.
+fn redacted(text: &str, mark: &str) -> String {
     let in_token = |character: char| {
         character.is_ascii_alphanumeric() || matches!(character, '_' | '-' | '.' | '+' | '/' | '=')
     };
-    let text = without_url_users(text);
+    let text = without_url_secrets(text, mark);
     let mut redacted = String::with_capacity(text.len());
     let mut rest = text.as_str();
     // What the word before says of this one.
-    let mut owed = false;
+    let mut owed = Owed::No;
     while !rest.is_empty() {
         let word = rest
             .find(|character| !in_token(character))
@@ -243,8 +341,10 @@ fn redacted(text: &str) -> String {
             let character = rest.chars().next().unwrap_or_default();
             // `token: value`, `token "value"`: what stands between names
             // nothing new. Anything else ends what was being said.
-            owed &= character.is_whitespace() || matches!(character, ':' | '"' | '\'');
-            owed &= character != '\n';
+            let between = character.is_whitespace() || matches!(character, ':' | '"' | '\'');
+            if !between || character == '\n' {
+                owed = Owed::No;
+            }
             redacted.push(character);
             rest = &rest[character.len_utf8()..];
             continue;
@@ -255,31 +355,50 @@ fn redacted(text: &str) -> String {
             Some((name, value)) if !value.is_empty() => (Some(name), value),
             _ => (None, said),
         };
-        let named = owed || name.is_some_and(names_secret);
+        let lowered = said.trim_end_matches('=').to_ascii_lowercase();
+        let named = owed != Owed::No || name.is_some_and(names_secret);
         let from = said.len() - value.len();
-        if named && looks_secret(value) {
+        // `Authorization: Basic …`: what follows the scheme is the credential,
+        // however it looks; with no scheme, it is one if it looks like one.
+        let heads = owed == Owed::Header && !SCHEMES.contains(&lowered.as_str());
+        if heads && said.len() >= SHORTEST_SECRET {
+            redacted.push_str(mark);
+            owed = Owed::No;
+        } else if named && looks_secret(value) {
             redacted.push_str(&said[..from]);
-            redacted.push_str(REDACTED);
-            owed = false;
+            redacted.push_str(mark);
+            owed = Owed::No;
         } else if let Some(at) = token_in(said) {
             redacted.push_str(&said[..at]);
-            redacted.push_str(REDACTED);
-            owed = false;
+            redacted.push_str(mark);
+            owed = Owed::No;
         } else if said.bytes().all(|byte| byte == b'=') {
             // `KEY = value`: what is said of the value still holds.
             redacted.push_str(said);
         } else {
             redacted.push_str(said);
-            let lowered = said.trim_end_matches('=').to_ascii_lowercase();
             let scheme = matches!(lowered.as_str(), "bearer" | "basic" | "authorization");
-            owed = scheme || names_secret(&lowered) || (owed && lowered == "token");
+            let headed = lowered.ends_with("authorization")
+                && rest
+                    .trim_start_matches(['"', '\''])
+                    .trim_start()
+                    .starts_with(':')
+                || owed == Owed::Header && SCHEMES.contains(&lowered.as_str());
+            owed = if headed {
+                Owed::Header
+            } else if scheme || names_secret(&lowered) || (owed != Owed::No && lowered == "token") {
+                Owed::Perhaps
+            } else {
+                Owed::No
+            };
         }
     }
     redacted
 }
 
-/// `text` with the user information of every URL in it put out of sight.
-fn without_url_users(text: &str) -> String {
+/// `text` with the user every URL in it names put out of sight, and the query
+/// of each whose own parameters make it good for what it names.
+fn without_url_secrets(text: &str, mark: &str) -> String {
     let mut shown = String::with_capacity(text.len());
     let mut rest = text;
     while let Some(scheme) = rest.find("://") {
@@ -292,12 +411,45 @@ fn without_url_users(text: &str) -> String {
             })
             .unwrap_or(rest.len());
         if let Some(at) = rest[..authority].rfind('@') {
-            shown.push_str(REDACTED);
+            shown.push_str(mark);
             rest = &rest[at..];
+        }
+        let end = rest.find(ends_a_url).unwrap_or(rest.len());
+        let (url, after) = rest.split_at(end);
+        rest = after;
+        match url.split_once('?') {
+            Some((page, query)) if signs(query) => {
+                shown.push_str(page);
+                shown.push('?');
+                shown.push_str(mark);
+            }
+            // A hook's URL is the whole of what lets whoever holds it post.
+            _ => match url.split_once("hooks.slack.com/") {
+                Some((before, _)) => {
+                    shown.push_str(before);
+                    shown.push_str("hooks.slack.com/");
+                    shown.push_str(mark);
+                }
+                None => shown.push_str(url),
+            },
         }
     }
     shown.push_str(rest);
     shown
+}
+
+/// Whether `character` ends a URL standing in prose or a log.
+fn ends_a_url(character: char) -> bool {
+    character.is_whitespace() || matches!(character, '"' | '\'' | '<' | '>' | '`' | '|' | '\\')
+}
+
+/// Whether any parameter of `query` makes its URL good by itself.
+fn signs(query: &str) -> bool {
+    query.split(['&', ';']).any(|parameter| {
+        let (name, value) = parameter.split_once('=').unwrap_or((parameter, ""));
+        let name = name.to_ascii_lowercase();
+        !value.is_empty() && (SIGNING_PARAMETERS.contains(&name.as_str()) || names_secret(&name))
+    })
 }
 
 /// Whether `name` is what a secret is called.
@@ -390,6 +542,54 @@ mod tests {
                 "Authorization: Bearer abcdef0123456789",
                 "Authorization: Bearer ***",
             ),
+            (
+                "Authorization: Basic dXNlcjpwYXNz",
+                "Authorization: Basic ***",
+            ),
+            (
+                "authorization: token hunterhunter",
+                "authorization: token ***",
+            ),
+            (
+                "\"Authorization\": \"hunterhunter\"",
+                "\"Authorization\": \"***\"",
+            ),
+            (
+                "-H 'Proxy-Authorization: Digest username'",
+                "-H 'Proxy-Authorization: Digest ***'",
+            ),
+            (
+                "authorization is required here",
+                "authorization is required here",
+            ),
+            ("glpat-0123456789abcdefghij", "***"),
+            ("xapp-1-A0123-4567", "***"),
+            ("sk-ant-api03-0123456789abcdefghij", "***"),
+            ("AKIA0123456789ABCDEF", "***"),
+            (
+                "AWS_SECRET_ACCESS_KEY: abc/DEF+0123456789",
+                "AWS_SECRET_ACCESS_KEY: ***",
+            ),
+            (
+                "eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiIxMjM0In0.c2lnbmF0dXJl",
+                "***",
+            ),
+            (
+                "to https://hooks.slack.com/services/T0/B0/abc now",
+                "to https://hooks.slack.com/*** now",
+            ),
+            (
+                "GET https://x.test/log?se=2026&SIG=abc%3D, then",
+                "GET https://x.test/log?*** then",
+            ),
+            (
+                "https://x.test/cb?client_secret=hunter2&a=1",
+                "https://x.test/cb?***",
+            ),
+            (
+                "https://x.test/?page=2&token=",
+                "https://x.test/?page=2&token=",
+            ),
             ("API_KEY=abcdef0123456789 ok", "API_KEY=*** ok"),
             ("password: \"abcdef0123456789\"", "password: \"***\""),
             ("--token abcdef0123456789", "--token ***"),
@@ -439,6 +639,19 @@ mod tests {
         assert_eq!(
             Secrets::default().clean("-----BEGIN CERTIFICATE-----\nMIIE"),
             "-----BEGIN CERTIFICATE-----\nMIIE"
+        );
+    }
+
+    /// The end of a log may begin inside one.
+    #[test]
+    fn the_rest_of_a_private_key_whose_beginning_was_cut_away_is_put_out_of_sight() {
+        assert_eq!(
+            masked(
+                "before it\nb3BlbnNzaC1rZXktdjEAAAAABG5vbmUAAAAEbm9uZQ\nc2hvcnQ=\n\
+                 -----END RSA PRIVATE KEY-----\nafter",
+                "***"
+            ),
+            "before it\n***\n***\n***\nafter"
         );
     }
 

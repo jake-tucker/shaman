@@ -595,6 +595,7 @@ mod tests {
             hosts: true,
             remotes: false,
             own_repository: true,
+            pinned: true,
             subagent: false,
             writes: BrokerForgeWrites::Full,
             read_only: false,

@@ -99,7 +99,7 @@ mod updates;
 mod wsl;
 
 pub(crate) use git_actions::{AgentPullRequest, ForAgent, GitActions};
-pub(crate) use pull_request_tools::{PullRequestRefusal, Within};
+pub(crate) use pull_request_tools::{PullRequestRefusal, REMOTES_MOVED, Within};
 pub(crate) use pull_requests::{PullRequests, WatchRefusal};
 
 use operations::{
@@ -2775,6 +2775,9 @@ async fn started(
         hook_timeout: timings.git_hook_timeout,
         hook_grace: timings.git_hook_grace,
         secrets: git_secrets.clone(),
+        // Where no Agent's sandbox lets it write, as a temporary directory
+        // is open to most.
+        apart: config.data_dir().join("pushes"),
         shutdown: git_action_shutdown,
     });
     let broker_routes = broker::router(
@@ -7901,6 +7904,7 @@ mod tests {
                 ancestor_depth: 1,
                 origin_max_depth: 4,
                 origin_max_concurrent: 4,
+                spawner_forge: crate::protocol::SpawnerForgeReach::default(),
                 selection: AgentSelection {
                     provider: ProviderId::new("never-starting"),
                     model: ModelId::new("any"),

@@ -95,6 +95,21 @@ pub trait BranchActions: Send + Sync {
         route: &PushRoute,
         watch: &HookWatch<'_>,
     ) -> Result<MadePush, GitActionError>;
+    /// Pushes `branch` to `route`'s branch at `url` and nowhere else, for an
+    /// Agent that must have nothing it wrote run for it: from a Repository
+    /// made for the push in `apart`, somewhere no Agent may write, so no hook
+    /// runs and nothing the Repository at `root` names is read. Whether a hook
+    /// would have had a say is for its caller to ask first
+    /// ([`super::SourceControl::programs_run_by`]).
+    async fn push_guarded(
+        &self,
+        root: &Path,
+        branch: &str,
+        route: &PushRoute,
+        url: &str,
+        apart: &Path,
+        watch: &HookWatch<'_>,
+    ) -> Result<MadePush, GitActionError>;
     /// What the branch checked out commits that the branch `base` does not
     /// have, each part of it cut to `budget`.
     async fn branch_changes(
@@ -284,6 +299,37 @@ pub struct PushRoute {
     pub set_upstream: bool,
     /// Where it stood there when last heard of.
     pub known_at: Option<String>,
+    /// The one URL it may go to, whatever `remote` leads to by the time it
+    /// does; none where it goes where that leads.
+    pub only_to: Option<String>,
+}
+
+/// Where a remote leads, each URL as Git would dial it: with any credential
+/// it carries, so never to be shown.
+#[derive(Clone, Eq, PartialEq)]
+pub struct RemoteLeads {
+    pub name: String,
+    /// Its URL as configured, with no credential.
+    pub url: String,
+    /// What it fetches from, and what it pushes to.
+    pub fetches: Vec<String>,
+    pub pushes: Vec<String>,
+    /// Whether it names what it pushes to apart from what it fetches from.
+    pub pushes_apart: bool,
+}
+
+impl std::fmt::Debug for RemoteLeads {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(formatter, "RemoteLeads({:?})", self.name)
+    }
+}
+
+/// Something Git does that runs what a Repository names.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum HookedAct {
+    Push,
+    /// Making a Worktree, and checking its files out.
+    NewWorktree,
 }
 
 /// What is known of a branch of a remote.

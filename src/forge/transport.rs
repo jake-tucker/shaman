@@ -709,6 +709,12 @@ impl super::Forge {
         Ok(GraphqlAnswer::read(&value))
     }
 
+    /// Whether a test stands an origin in for the host of `logical`.
+    pub(crate) fn stands_in_for(&self, logical: &Url) -> bool {
+        self.physical(logical.as_str())
+            .is_ok_and(|physical| physical != *logical)
+    }
+
     /// `logical`, a URL on a host, as it is reached: at the origin a test
     /// stands in for that host, where it stands one in.
     pub(crate) fn physical(&self, logical: &str) -> Result<Url, ForgeError> {

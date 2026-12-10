@@ -5,8 +5,7 @@
 
 mod copy;
 mod log;
-mod output;
 
+pub(crate) use crate::redaction::Secrets;
 pub(crate) use copy::{CHANGE_BUDGET, CopyWriter};
 pub(crate) use log::{ActionLog, Follower};
-pub(crate) use output::Secrets;

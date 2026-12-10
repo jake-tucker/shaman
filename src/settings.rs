@@ -542,12 +542,14 @@ fn server_declaration(setting: &SettingDescriptor) -> ServerDeclaration {
             outside_edit: OutsideEdit::AtNextStart,
             // Whoever pins it means to hold Agents to something, so a value
             // misspelled holds them to the least rather than to nothing.
-            apply: |settings, value| match serde_json::from_value(value.clone()) {
-                Ok(writes) => {
+            apply: |settings, value| match serde_json::from_value::<BrokerForgeWrites>(
+                value.clone(),
+            ) {
+                Ok(writes) if serde_json::to_value(writes).is_ok_and(|said| said == *value) => {
                     settings.broker.forge_writes = writes;
                     Applied::Whole
                 }
-                Err(_) => {
+                _ => {
                     settings.broker.forge_writes = BrokerForgeWrites::ReadOnly;
                     Applied::Partly(vec![
                         "read as readOnly because its value is not \"full\", \

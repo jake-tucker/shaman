@@ -3,6 +3,7 @@
 //! a push run the user's hooks, and perhaps a network, so each runs outside
 //! it.
 use super::{
+    guarded::{OnlyTo, settings_environment},
     hooked::{Stopped, Watched},
     pull_requests::{BASE_BRANCH, default_branch, no_option, short_name},
     *,
@@ -529,6 +530,118 @@ impl GitSourceControl {
     }
 }
 
+/// One push of a branch, as Git is asked for it.
+pub(super) struct Pushed<'a> {
+    /// The Repository Git pushes from.
+    pub(super) directory: &'a Path,
+    /// The Worktree whose branch it is.
+    pub(super) settled_in: &'a Path,
+    pub(super) remote: &'a str,
+    /// What is pushed, as `directory`'s Repository names it.
+    pub(super) from: &'a str,
+    pub(super) sha: &'a str,
+    pub(super) set_upstream: bool,
+    pub(super) environment: &'a [(&'a str, &'a OsStr)],
+}
+
+impl GitSourceControl {
+    /// The commit `branch` stands at, to be pushed.
+    pub(super) async fn commit_to_push(
+        &self,
+        root: &Path,
+        branch: &str,
+    ) -> Result<String, GitActionError> {
+        self.commit_of(root, &format!("refs/heads/{branch}"))
+            .await
+            .map_err(failed)?
+            .ok_or_else(|| {
+                refused(
+                    GitActionErrorKind::InvalidRequest,
+                    "the branch has no commit to push",
+                )
+            })
+    }
+
+    /// Has Git make `push` along `route`, and reads what came of it.
+    pub(super) async fn pushed(
+        &self,
+        push: Pushed<'_>,
+        route: &PushRoute,
+        watch: &HookWatch<'_>,
+    ) -> Result<MadePush, GitActionError> {
+        let (root, sha) = (push.settled_in, push.sha.to_owned());
+        let target = format!("refs/heads/{}", route.branch);
+        let refspec = format!("{}:{target}", push.from);
+        let mut args = cloning::NO_COMMAND_TRANSPORT.to_vec();
+        args.extend(["push", "--porcelain"]);
+        args.extend(push.set_upstream.then_some("--set-upstream"));
+        args.extend(["--", push.remote, &refspec]);
+        let environment = push
+            .environment
+            .iter()
+            .copied()
+            .chain(SPEAKS_PLAINLY.map(|(name, value)| (name, OsStr::new(value))))
+            .collect::<Vec<_>>();
+        let watched = self
+            .run_watched(push.directory, &args, None, &environment, watch)
+            .await
+            .map_err(failed)?;
+        // `<flag>\t<from>:<to>\t<summary>`, one line for each ref.
+        let told = watched.stdout.lines().rev().find_map(|line| {
+            let mut fields = line.splitn(3, '\t');
+            let flag = fields.next()?;
+            let (_, to) = fields.next()?.split_once(':')?;
+            (to == target).then(|| (flag, fields.next().unwrap_or_default()))
+        });
+        if watched.success {
+            return Ok(MadePush {
+                sha,
+                up_to_date: told.is_some_and(|(flag, _)| flag == "="),
+            });
+        }
+        if let Some(stopped) = stopped(&watched, "push") {
+            // Stopped as it was done, perhaps: the remote has said so then.
+            let tracking = format!("refs/remotes/{}/{}", route.remote, route.branch);
+            let known_at = self.commit_of(root, &tracking).await.ok().flatten();
+            if known_at.as_ref() == Some(&sha) && route.known_at != known_at {
+                return Ok(MadePush {
+                    sha,
+                    up_to_date: false,
+                });
+            }
+            return Err(stopped);
+        }
+        if let Some((hook, code)) = &watched.failed_hook {
+            return Err(refused(
+                GitActionErrorKind::HookFailed,
+                format!("the {hook} hook refused the push, ending with code {code}"),
+            ));
+        }
+        if let Some((_, why)) = told.filter(|(flag, _)| *flag == "!") {
+            let behind = ["non-fast-forward", "fetch first", "stale info"]
+                .iter()
+                .any(|said| why.contains(said));
+            return Err(refused(
+                GitActionErrorKind::PushRejected,
+                if behind {
+                    format!(
+                        "{} on {} has commits this branch does not; bring them in and push again",
+                        route.branch,
+                        without_credentials(&route.remote)
+                    )
+                } else {
+                    format!("the remote refused the push: {why}")
+                },
+            ));
+        }
+        Err(failed(if watched.said.is_empty() {
+            "Git did not push and did not say why".to_owned()
+        } else {
+            watched.said
+        }))
+    }
+}
+
 #[async_trait]
 impl BranchActions for GitSourceControl {
     async fn action_standing(&self, root: &Path) -> Result<ActionStanding, GitActionError> {
@@ -876,6 +989,7 @@ impl BranchActions for GitSourceControl {
             set_upstream: named && its_own.is_none() && settings.push_remote.is_none(),
             branch: target,
             remote,
+            only_to: None,
         })
     }
 
@@ -886,86 +1000,39 @@ impl BranchActions for GitSourceControl {
         route: &PushRoute,
         watch: &HookWatch<'_>,
     ) -> Result<MadePush, GitActionError> {
-        let reference = format!("refs/heads/{branch}");
-        let target = format!("refs/heads/{}", route.branch);
-        let sha = self
-            .commit_of(root, &reference)
-            .await
-            .map_err(failed)?
-            .ok_or_else(|| {
-                refused(
-                    GitActionErrorKind::InvalidRequest,
-                    "the branch has no commit to push",
-                )
-            })?;
-        let refspec = format!("{reference}:{target}");
-        let mut args = cloning::NO_COMMAND_TRANSPORT.to_vec();
-        args.extend(["push", "--porcelain"]);
-        args.extend(route.set_upstream.then_some("--set-upstream"));
-        args.extend(["--", &route.remote, &refspec]);
+        let sha = self.commit_to_push(root, branch).await?;
+        let mut settings = Vec::new();
+        if let Some(url) = &route.only_to {
+            let only = OnlyTo::new(url);
+            settings = only.settings;
+            settings.push((format!("remote.{}.pushurl", route.remote), only.name));
+        }
         let ssh = self.unasking_ssh(root).await;
-        let environment = cloning::unasking_environment(ssh.as_deref())
+        let mut environment = cloning::unasking_environment(ssh.as_deref())
             .into_iter()
-            .chain(SPEAKS_PLAINLY)
-            .map(|(name, value)| (name, OsStr::new(value)))
+            .map(|(name, value)| (name.to_owned(), value.to_owned()))
             .collect::<Vec<_>>();
-        let watched = self
-            .run_watched(root, &args, None, &environment, watch)
-            .await
-            .map_err(failed)?;
-        // `<flag>\t<from>:<to>\t<summary>`, one line for each ref.
-        let told = watched.stdout.lines().rev().find_map(|line| {
-            let mut fields = line.splitn(3, '\t');
-            let flag = fields.next()?;
-            let (_, to) = fields.next()?.split_once(':')?;
-            (to == target).then(|| (flag, fields.next().unwrap_or_default()))
-        });
-        if watched.success {
-            return Ok(MadePush {
-                sha,
-                up_to_date: told.is_some_and(|(flag, _)| flag == "="),
-            });
+        if !settings.is_empty() {
+            environment.extend(settings_environment(&settings));
         }
-        if let Some(stopped) = stopped(&watched, "push") {
-            // Stopped as it was done, perhaps: the remote has said so then.
-            let tracking = format!("refs/remotes/{}/{}", route.remote, route.branch);
-            let known_at = self.commit_of(root, &tracking).await.ok().flatten();
-            if known_at.as_ref() == Some(&sha) && route.known_at != known_at {
-                return Ok(MadePush {
-                    sha,
-                    up_to_date: false,
-                });
-            }
-            return Err(stopped);
-        }
-        if let Some((hook, code)) = &watched.failed_hook {
-            return Err(refused(
-                GitActionErrorKind::HookFailed,
-                format!("the {hook} hook refused the push, ending with code {code}"),
-            ));
-        }
-        if let Some((_, why)) = told.filter(|(flag, _)| *flag == "!") {
-            let behind = ["non-fast-forward", "fetch first", "stale info"]
-                .iter()
-                .any(|said| why.contains(said));
-            return Err(refused(
-                GitActionErrorKind::PushRejected,
-                if behind {
-                    format!(
-                        "{} on {} has commits this branch does not; bring them in and push again",
-                        route.branch,
-                        without_credentials(&route.remote)
-                    )
-                } else {
-                    format!("the remote refused the push: {why}")
-                },
-            ));
-        }
-        Err(failed(if watched.said.is_empty() {
-            "Git did not push and did not say why".to_owned()
-        } else {
-            watched.said
-        }))
+        let environment = environment
+            .iter()
+            .map(|(name, value)| (name.as_str(), OsStr::new(value)))
+            .collect::<Vec<_>>();
+        self.pushed(
+            Pushed {
+                directory: root,
+                settled_in: root,
+                remote: &route.remote,
+                from: &format!("refs/heads/{branch}"),
+                sha: &sha,
+                set_upstream: route.set_upstream,
+                environment: &environment,
+            },
+            route,
+            watch,
+        )
+        .await
     }
     async fn remote_branch(
         &self,
@@ -1001,6 +1068,20 @@ impl BranchActions for GitSourceControl {
             RemoteBranch::Unheard
         })
     }
+
+    async fn push_guarded(
+        &self,
+        root: &Path,
+        branch: &str,
+        route: &PushRoute,
+        url: &str,
+        apart: &Path,
+        watch: &HookWatch<'_>,
+    ) -> Result<MadePush, GitActionError> {
+        self.pushed_guarded(root, branch, route, url, apart, watch)
+            .await
+    }
+
     async fn branch_changes(
         &self,
         root: &Path,

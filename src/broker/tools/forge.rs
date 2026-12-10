@@ -81,116 +81,117 @@ pub(in crate::broker) enum ForgeAct {
     Write,
 }
 
+/// What is said of a Tool beside which caller may have it, which its
+/// [`ForgeAct`] decides.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum Trait {
+    /// It only reads, changing nothing Shaman holds and nothing on a Forge.
+    Reads,
+    /// It may undo or replace what was there, rather than only add to it.
+    Undoes,
+    /// Calling it twice alike does it twice.
+    AddsEachTime,
+    /// It has no Forge asked: it only reads or takes away what a Session
+    /// links.
+    AsksNoHost,
+}
+
+/// All there is to say of one Tool, its description and schema aside
+/// ([`schemas`]).
+struct Described {
+    tool: ForgeTool,
+    name: &'static str,
+    title: &'static str,
+    act: ForgeAct,
+    traits: &'static [Trait],
+}
+
+impl Described {
+    const fn new(
+        tool: ForgeTool,
+        name: &'static str,
+        title: &'static str,
+        act: ForgeAct,
+        traits: &'static [Trait],
+    ) -> Self {
+        Self {
+            tool,
+            name,
+            title,
+            act,
+            traits,
+        }
+    }
+}
+
+/// Every Tool, in the order they are listed, which is the order of
+/// [`ForgeTool`] itself.
+#[rustfmt::skip]
+const TOOLS: [Described; 24] = [
+    Described::new(ForgeTool::ReadPullRequest, "read_pull_request", "Read pull request", ForgeAct::Read, &[Trait::Reads]),
+    Described::new(ForgeTool::ListPullRequests, "list_pull_requests", "List pull requests", ForgeAct::List, &[Trait::Reads]),
+    Described::new(ForgeTool::CreatePullRequest, "create_pull_request", "Create pull request", ForgeAct::Write, &[Trait::AddsEachTime]),
+    Described::new(ForgeTool::UpdatePullRequest, "update_pull_request", "Update pull request", ForgeAct::Write, &[Trait::Undoes]),
+    Described::new(ForgeTool::RespondToPullRequest, "respond_to_pull_request", "Respond to pull request", ForgeAct::Write, &[Trait::AddsEachTime]),
+    Described::new(ForgeTool::ReviewPullRequest, "review_pull_request", "Review pull request", ForgeAct::Write, &[Trait::AddsEachTime]),
+    Described::new(ForgeTool::MergePullRequest, "merge_pull_request", "Merge pull request", ForgeAct::Write, &[Trait::Undoes]),
+    Described::new(ForgeTool::LinkPullRequest, "link_pull_request", "Link pull request", ForgeAct::Link, &[]),
+    Described::new(ForgeTool::LinkPullRequests, "link_pull_requests", "Link pull requests", ForgeAct::Link, &[]),
+    Described::new(ForgeTool::UnlinkPullRequest, "unlink_pull_request", "Unlink pull request", ForgeAct::Link, &[Trait::Undoes, Trait::AsksNoHost]),
+    Described::new(ForgeTool::ListSessionPullRequests, "list_session_pull_requests", "List linked pull requests", ForgeAct::Link, &[Trait::Reads, Trait::AsksNoHost]),
+    Described::new(ForgeTool::WatchPullRequest, "watch_pull_request", "Watch pull request", ForgeAct::Watch, &[]),
+    Described::new(ForgeTool::UnwatchPullRequest, "unwatch_pull_request", "Stop watching pull request", ForgeAct::Watch, &[Trait::AsksNoHost]),
+    Described::new(ForgeTool::ReadCiLogs, "read_ci_logs", "Read check logs", ForgeAct::Read, &[Trait::Reads]),
+    Described::new(ForgeTool::RerunCiChecks, "rerun_ci_checks", "Run checks again", ForgeAct::Write, &[Trait::AddsEachTime]),
+    Described::new(ForgeTool::ListIssues, "list_issues", "List issues", ForgeAct::List, &[Trait::Reads]),
+    Described::new(ForgeTool::ReadIssue, "read_issue", "Read issue", ForgeAct::Read, &[Trait::Reads]),
+    Described::new(ForgeTool::CreateIssue, "create_issue", "Create issue", ForgeAct::Write, &[Trait::AddsEachTime]),
+    Described::new(ForgeTool::UpdateIssue, "update_issue", "Update issue", ForgeAct::Write, &[Trait::Undoes]),
+    Described::new(ForgeTool::CommentOnIssue, "comment_on_issue", "Comment on issue", ForgeAct::Write, &[Trait::AddsEachTime]),
+    Described::new(ForgeTool::SetIssueState, "set_issue_state", "Set issue state", ForgeAct::Write, &[Trait::Undoes]),
+    Described::new(ForgeTool::LinkIssue, "link_issue", "Link issue", ForgeAct::Link, &[]),
+    Described::new(ForgeTool::UnlinkIssue, "unlink_issue", "Unlink issue", ForgeAct::Link, &[Trait::Undoes, Trait::AsksNoHost]),
+    Described::new(ForgeTool::ListSessionIssues, "list_session_issues", "List linked issues", ForgeAct::Link, &[Trait::Reads, Trait::AsksNoHost]),
+];
+
 impl ForgeTool {
     /// Every one, in the order they are listed.
-    pub(in crate::broker) const ALL: [Self; 24] = [
-        Self::ReadPullRequest,
-        Self::ListPullRequests,
-        Self::CreatePullRequest,
-        Self::UpdatePullRequest,
-        Self::RespondToPullRequest,
-        Self::ReviewPullRequest,
-        Self::MergePullRequest,
-        Self::LinkPullRequest,
-        Self::LinkPullRequests,
-        Self::UnlinkPullRequest,
-        Self::ListSessionPullRequests,
-        Self::WatchPullRequest,
-        Self::UnwatchPullRequest,
-        Self::ReadCiLogs,
-        Self::RerunCiChecks,
-        Self::ListIssues,
-        Self::ReadIssue,
-        Self::CreateIssue,
-        Self::UpdateIssue,
-        Self::CommentOnIssue,
-        Self::SetIssueState,
-        Self::LinkIssue,
-        Self::UnlinkIssue,
-        Self::ListSessionIssues,
-    ];
+    pub(in crate::broker) const ALL: [Self; TOOLS.len()] = {
+        let mut all = [TOOLS[0].tool; TOOLS.len()];
+        let mut at = 0;
+        while at < all.len() {
+            all[at] = TOOLS[at].tool;
+            at += 1;
+        }
+        all
+    };
+
+    const fn described(self) -> &'static Described {
+        &TOOLS[self as usize]
+    }
 
     pub(in crate::broker) const fn name(self) -> &'static str {
-        match self {
-            Self::ReadPullRequest => "read_pull_request",
-            Self::ListPullRequests => "list_pull_requests",
-            Self::CreatePullRequest => "create_pull_request",
-            Self::UpdatePullRequest => "update_pull_request",
-            Self::RespondToPullRequest => "respond_to_pull_request",
-            Self::ReviewPullRequest => "review_pull_request",
-            Self::MergePullRequest => "merge_pull_request",
-            Self::LinkPullRequest => "link_pull_request",
-            Self::LinkPullRequests => "link_pull_requests",
-            Self::UnlinkPullRequest => "unlink_pull_request",
-            Self::ListSessionPullRequests => "list_session_pull_requests",
-            Self::WatchPullRequest => "watch_pull_request",
-            Self::UnwatchPullRequest => "unwatch_pull_request",
-            Self::ReadCiLogs => "read_ci_logs",
-            Self::RerunCiChecks => "rerun_ci_checks",
-            Self::ListIssues => "list_issues",
-            Self::ReadIssue => "read_issue",
-            Self::CreateIssue => "create_issue",
-            Self::UpdateIssue => "update_issue",
-            Self::CommentOnIssue => "comment_on_issue",
-            Self::SetIssueState => "set_issue_state",
-            Self::LinkIssue => "link_issue",
-            Self::UnlinkIssue => "unlink_issue",
-            Self::ListSessionIssues => "list_session_issues",
-        }
+        self.described().name
     }
 
     pub(in crate::broker) const fn title(self) -> &'static str {
-        match self {
-            Self::ReadPullRequest => "Read pull request",
-            Self::ListPullRequests => "List pull requests",
-            Self::CreatePullRequest => "Create pull request",
-            Self::UpdatePullRequest => "Update pull request",
-            Self::RespondToPullRequest => "Respond to pull request",
-            Self::ReviewPullRequest => "Review pull request",
-            Self::MergePullRequest => "Merge pull request",
-            Self::LinkPullRequest => "Link pull request",
-            Self::LinkPullRequests => "Link pull requests",
-            Self::UnlinkPullRequest => "Unlink pull request",
-            Self::ListSessionPullRequests => "List linked pull requests",
-            Self::WatchPullRequest => "Watch pull request",
-            Self::UnwatchPullRequest => "Stop watching pull request",
-            Self::ReadCiLogs => "Read check logs",
-            Self::RerunCiChecks => "Run checks again",
-            Self::ListIssues => "List issues",
-            Self::ReadIssue => "Read issue",
-            Self::CreateIssue => "Create issue",
-            Self::UpdateIssue => "Update issue",
-            Self::CommentOnIssue => "Comment on issue",
-            Self::SetIssueState => "Set issue state",
-            Self::LinkIssue => "Link issue",
-            Self::UnlinkIssue => "Unlink issue",
-            Self::ListSessionIssues => "List linked issues",
-        }
+        self.described().title
     }
 
     pub(in crate::broker) const fn act(self) -> ForgeAct {
-        match self {
-            Self::ReadPullRequest | Self::ReadCiLogs | Self::ReadIssue => ForgeAct::Read,
-            Self::ListPullRequests | Self::ListIssues => ForgeAct::List,
-            Self::LinkPullRequest
-            | Self::LinkPullRequests
-            | Self::UnlinkPullRequest
-            | Self::ListSessionPullRequests
-            | Self::LinkIssue
-            | Self::UnlinkIssue
-            | Self::ListSessionIssues => ForgeAct::Link,
-            Self::WatchPullRequest | Self::UnwatchPullRequest => ForgeAct::Watch,
-            Self::CreatePullRequest
-            | Self::UpdatePullRequest
-            | Self::RespondToPullRequest
-            | Self::ReviewPullRequest
-            | Self::MergePullRequest
-            | Self::RerunCiChecks
-            | Self::CreateIssue
-            | Self::UpdateIssue
-            | Self::CommentOnIssue
-            | Self::SetIssueState => ForgeAct::Write,
+        self.described().act
+    }
+
+    const fn is(self, of: Trait) -> bool {
+        let traits = self.described().traits;
+        let mut at = 0;
+        while at < traits.len() {
+            if traits[at] as u8 == of as u8 {
+                return true;
+            }
+            at += 1;
         }
+        false
     }
 
     /// What the Tool is to a Sidekick held to a limit (ADR-0107): it reads
@@ -294,6 +295,12 @@ impl ForgeTool {
                 "{name} is not offered: your workspace has no upstream or origin remote on a \
                  GitHub host, and only its own repositories may be changed."
             )
+        } else if !forge.pinned {
+            format!(
+                "{name} is not offered: your workspace's upstream and origin are not what they \
+                 were when your session began, or the session above it, and only what they were \
+                 then may be changed. A new session takes the change up, so tell the user."
+            )
         } else {
             format!(
                 "{name} is not offered: the user's `broker.forgeWrites` setting is \
@@ -302,59 +309,20 @@ impl ForgeTool {
         })
     }
 
-    /// Whether the Tool only reads, changing nothing Shaman holds and nothing
-    /// on a Forge.
     pub(in crate::broker) const fn is_read_only(self) -> bool {
-        matches!(
-            self,
-            Self::ReadPullRequest
-                | Self::ListPullRequests
-                | Self::ListSessionPullRequests
-                | Self::ReadCiLogs
-                | Self::ListIssues
-                | Self::ReadIssue
-                | Self::ListSessionIssues
-        )
+        self.is(Trait::Reads)
     }
 
-    /// Whether the Tool may undo or replace what was there, rather than only
-    /// add to it.
     pub(in crate::broker) const fn is_destructive(self) -> bool {
-        matches!(
-            self,
-            Self::UpdatePullRequest
-                | Self::MergePullRequest
-                | Self::UpdateIssue
-                | Self::SetIssueState
-                | Self::UnlinkPullRequest
-                | Self::UnlinkIssue
-        )
+        self.is(Trait::Undoes)
     }
 
-    /// Whether calling the Tool twice alike leaves what calling it once does.
     pub(in crate::broker) const fn is_idempotent(self) -> bool {
-        !matches!(
-            self,
-            Self::CreatePullRequest
-                | Self::RespondToPullRequest
-                | Self::ReviewPullRequest
-                | Self::RerunCiChecks
-                | Self::CreateIssue
-                | Self::CommentOnIssue
-        )
+        !self.is(Trait::AddsEachTime)
     }
 
-    /// Whether the Tool has a Forge asked: not where it only reads or takes
-    /// away what a Session links.
     pub(in crate::broker) const fn is_open_world(self) -> bool {
-        !matches!(
-            self,
-            Self::UnlinkPullRequest
-                | Self::ListSessionPullRequests
-                | Self::UnwatchPullRequest
-                | Self::UnlinkIssue
-                | Self::ListSessionIssues
-        )
+        !self.is(Trait::AsksNoHost)
     }
 
     pub(in crate::broker) fn description(self, profile: BrokerProfile) -> String {
@@ -492,11 +460,20 @@ mod tests {
     use super::*;
     use crate::broker::access::ForgeReach;
 
+    /// A Tool is found in the table by its own place in the enum.
+    #[test]
+    fn the_table_describes_each_tool_at_its_own_place() {
+        for (at, described) in TOOLS.iter().enumerate() {
+            assert_eq!(described.tool as usize, at, "{}", described.name);
+        }
+    }
+
     /// A caller's reach where nothing withholds anything.
     const WHOLE: ForgeReach = ForgeReach {
         hosts: true,
         remotes: false,
         own_repository: true,
+        pinned: true,
         subagent: false,
         writes: BrokerForgeWrites::Full,
         read_only: false,
@@ -605,6 +582,14 @@ mod tests {
                 all(reading),
             ),
             (
+                "one whose workspace's remotes are not those it was pinned to",
+                agent(ForgeReach {
+                    pinned: false,
+                    ..WHOLE
+                }),
+                all(reading),
+            ),
+            (
                 "one held to a workspace on no forge",
                 confined(no_repository),
                 all(&[&READS, &LINKS, &WATCHES]),
@@ -688,6 +673,13 @@ mod tests {
                     ..WHOLE
                 },
                 "read-only",
+            ),
+            (
+                ForgeReach {
+                    pinned: false,
+                    ..WHOLE
+                },
+                "when your session began",
             ),
             (
                 ForgeReach {

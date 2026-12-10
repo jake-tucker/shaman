@@ -1344,7 +1344,7 @@ fn a_subagent_a_peer_spawned_opened_apart_from_its_tree_says_whose_it_is() {
         ancestor_depth: 1,
         origin_max_depth: 4,
         origin_max_concurrent: 10,
-        read_only: false,
+        forge: Default::default(),
     });
     let state = read(tree);
     let framed = in_tree(

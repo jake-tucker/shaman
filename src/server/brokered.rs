@@ -242,7 +242,14 @@ pub(super) async fn spawn_brokered_subagent(
         Some(name) => {
             match state
                 .operations
-                .worktree_for_peer_subagent(&named, name)
+                .worktree_for_peer_subagent(
+                    &named,
+                    name,
+                    spawn
+                        .spawner_posture
+                        .as_ref()
+                        .is_some_and(|posture| crate::sessions::runs_unrestricted(&posture.value)),
+                )
                 .await
             {
                 Ok(found) => {
@@ -284,9 +291,7 @@ pub(super) async fn spawn_brokered_subagent(
                     ancestor_depth: spawn.ancestor_depth,
                     origin_max_depth: spawn.origin_max_depth,
                     origin_max_concurrent: spawn.origin_max_concurrent,
-                    read_only: crate::sessions::spawner_is_read_only(
-                        spawn.spawner_posture.as_ref(),
-                    ),
+                    forge: Box::new(spawn.spawner_forge),
                 },
                 // Only the user chooses a Mode, and no Agent spawns under one
                 // (ADR-0093): the Peer's own Server leaves none in, and none
@@ -496,7 +501,13 @@ pub(super) async fn send_brokered_delegation(
         .note_peer_concurrency(session_id, sent.origin_max_concurrent);
     // The posture its spawner holds now reaches it before anything it is
     // sent does, so a resume begins under it.
-    adopt_spawners_posture(&state, session_id, sent.spawner_posture.clone()).await;
+    adopt_spawners_posture(
+        &state,
+        session_id,
+        sent.spawner_posture.clone(),
+        sent.spawner_forge,
+    )
+    .await;
     let delivered = state
         .providers
         .send_to_brokered_subagent(
@@ -585,7 +596,14 @@ pub(super) async fn update_remote_parent_posture(
     if let Err(response) = posture_known(update.spawner_posture.as_ref()) {
         return response;
     }
-    if adopt_spawners_posture(&state, session_id, update.spawner_posture).await {
+    if adopt_spawners_posture(
+        &state,
+        session_id,
+        update.spawner_posture,
+        update.spawner_forge,
+    )
+    .await
+    {
         StatusCode::NO_CONTENT.into_response()
     } else {
         StatusCode::INTERNAL_SERVER_ERROR.into_response()

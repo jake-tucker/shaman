@@ -17,8 +17,8 @@ mod preparation;
 mod pull_requests;
 pub use actions::{
     ActionStanding, BranchActions, BranchChanges, Cancellation, Canceller, ChangeBudget,
-    CommitChanges, HookEvent, HookWatch, MadeCommit, MadePush, PullRequestTemplate, PushRoute,
-    RemoteBranch, StagedCommit,
+    CommitChanges, HookEvent, HookWatch, HookedAct, MadeCommit, MadePush, PullRequestTemplate,
+    PushRoute, RemoteBranch, RemoteLeads, StagedCommit,
 };
 pub(crate) use directory_listing::{
     is_directory, is_hidden, list_directory, readable_directory, written_path,
@@ -532,6 +532,22 @@ pub trait SourceControl: Send + Sync {
     async fn remotes(&self, _directory: &Path) -> Result<Vec<GitRemote>, String> {
         Err("Remotes are unsupported".to_owned())
     }
+    /// Where each of `names` that is a remote of the Repository `directory`
+    /// is in leads, every rewrite of its URLs followed. Nothing the Repository
+    /// names is run.
+    async fn remote_leads(
+        &self,
+        _directory: &Path,
+        _names: &[&str],
+    ) -> Result<Vec<RemoteLeads>, String> {
+        Err("Remotes are unsupported".to_owned())
+    }
+    /// The hooks and programs that doing `act` in the Worktree at `root`
+    /// would run, as its Repository names them, each in words: what nobody
+    /// held to a sandbox may have this Server run for them.
+    async fn programs_run_by(&self, _root: &Path, _act: HookedAct) -> Result<Vec<String>, String> {
+        Err("Hooks are unsupported".to_owned())
+    }
     /// The local status of the Worktree `directory` is in: nothing is
     /// fetched and no Forge is asked.
     async fn working_tree_status(
@@ -776,6 +792,52 @@ impl SourceControlService {
     /// [`SourceControl::remotes`].
     pub(crate) async fn remotes(&self, directory: &Path) -> Result<Vec<GitRemote>, String> {
         self.adapter.remotes(directory).await
+    }
+    /// Where remotes of the Repository `directory` is in lead; see
+    /// [`SourceControl::remote_leads`].
+    pub(crate) async fn remote_leads(
+        &self,
+        directory: &Path,
+        names: &[&str],
+    ) -> Result<Vec<RemoteLeads>, String> {
+        self.adapter.remote_leads(directory, names).await
+    }
+    /// Makes a Worktree from `root` by `work` for an Agent, unless doing so
+    /// would run anything its Repository names and the Agent is not
+    /// `unrestricted`: what it could have written must not run outside
+    /// whatever holds it (ADR-0112). Why not, then, in words.
+    pub(crate) async fn making_worktree_for_agent<T>(
+        &self,
+        root: &Path,
+        unrestricted: bool,
+        work: impl Future<Output = T>,
+    ) -> Result<T, String> {
+        if unrestricted {
+            return Ok(work.await);
+        }
+        let programs = self
+            .programs_run_by(root, HookedAct::NewWorktree)
+            .await
+            .map_err(|why| {
+                format!("whether making one would run a hook could not be read: {why}")
+            })?;
+        if programs.is_empty() {
+            return Ok(git::unhooked(work).await);
+        }
+        Err(format!(
+            "making one would run {}, which your session does not let you run unasked, so it is \
+             not run for you here; make the worktree yourself, with git worktree add, and name \
+             its directory instead",
+            programs.join(" and ")
+        ))
+    }
+    /// What `act` would run; see [`SourceControl::programs_run_by`].
+    pub(crate) async fn programs_run_by(
+        &self,
+        root: &Path,
+        act: HookedAct,
+    ) -> Result<Vec<String>, String> {
+        self.adapter.programs_run_by(root, act).await
     }
     /// What the adapter does of stacked git actions; see [`BranchActions`],
     /// whose own words say which of it is asked under

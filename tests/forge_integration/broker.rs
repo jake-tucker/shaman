@@ -15,9 +15,9 @@ use serde_json::{Value, json};
 use shaman::{
     managed_client::{ManagedClient, ManagedClientConfig},
     protocol::{
-        AgentId, AgentIdentity, AgentSelection, BrokerForgeWrites, CodexSandboxMode,
-        ModelAvailability, ModelDescriptor, ModelId, PromptId, ProviderId, SessionId,
-        SessionSnapshot, SettingMutation,
+        AgentId, AgentIdentity, AgentSelection, BrokerForgeWrites, CodexApprovalPolicy,
+        CodexSandboxMode, ModelAvailability, ModelDescriptor, ModelId, PromptId, ProviderId,
+        SessionId, SessionSnapshot, SettingMutation,
     },
     provider::ProviderEvent,
     server::{RunningServer, ServerConfig, ServerTimings},
@@ -99,7 +99,7 @@ pub(super) struct World {
     head: &'static str,
     /// Each check of the head: its name, its conclusion where it has one, and
     /// the Actions job and run it is.
-    checks: Vec<(&'static str, Option<&'static str>, u64, u64)>,
+    pub(super) checks: Vec<(&'static str, Option<&'static str>, u64, u64)>,
     /// Each review thread: its id, whether it is resolved, and what was said.
     threads: Vec<(String, bool, String)>,
     comments: Vec<(String, String)>,
@@ -108,7 +108,7 @@ pub(super) struct World {
     /// What `acme/widget` goes by now, where it was renamed.
     renamed: Option<&'static str>,
     /// The labels issue 12 carries.
-    labels: Vec<&'static str>,
+    pub(super) labels: Vec<&'static str>,
     /// After how many more reads made to change a pull request it is merged.
     merged_at_read: Option<u32>,
 }
@@ -369,7 +369,7 @@ impl Hub {
         }
     }
 
-    fn stands(&self, change: impl FnOnce(&mut World)) {
+    pub(super) fn stands(&self, change: impl FnOnce(&mut World)) {
         change(&mut self.world.lock().unwrap());
     }
 
@@ -391,7 +391,7 @@ impl Hub {
             .collect()
     }
 
-    fn body_of(&self, method: Method, path: &str) -> Value {
+    pub(super) fn body_of(&self, method: Method, path: &str) -> Value {
         let request = self
             .fake
             .requests()
@@ -404,19 +404,19 @@ impl Hub {
 
 /// A clone of `acme/widget`, reached by GitHub's URL at a bare repository
 /// beside it, on the branch `fix`, one commit past `main` and never pushed.
-struct Widget {
+pub(super) struct Widget {
     _temporary: tempfile::TempDir,
     config: PathBuf,
     origin: PathBuf,
-    main: PathBuf,
+    pub(super) main: PathBuf,
 }
 
-fn spelled(path: &Path) -> String {
+pub(super) fn spelled(path: &Path) -> String {
     path.to_string_lossy().replace('\\', "/")
 }
 
 impl Widget {
-    fn new() -> Self {
+    pub(super) fn new() -> Self {
         let temporary = tempfile::tempdir().unwrap();
         let root = shaman::paths::canonical(temporary.path()).unwrap();
         let widget = Self {
@@ -465,7 +465,7 @@ impl Widget {
         widget
     }
 
-    fn configure(&self, key: &str, value: &str) {
+    pub(super) fn configure(&self, key: &str, value: &str) {
         let file = spelled(&self.config);
         self.git(
             self.config.parent().unwrap(),
@@ -473,7 +473,7 @@ impl Widget {
         );
     }
 
-    fn git(&self, directory: &Path, args: &[&str]) -> String {
+    pub(super) fn git(&self, directory: &Path, args: &[&str]) -> String {
         let output = Command::new("git")
             .arg("-C")
             .arg(directory)
@@ -491,14 +491,14 @@ impl Widget {
         String::from_utf8_lossy(&output.stdout).trim().to_owned()
     }
 
-    fn commit(&self, file: &str) {
+    pub(super) fn commit(&self, file: &str) {
         std::fs::write(self.main.join(file), file).unwrap();
         self.git(&self.main, &["add", "."]);
         self.git(&self.main, &["commit", "--quiet", "-m", file]);
     }
 
     /// The branches GitHub's repository holds.
-    fn pushed(&self) -> Vec<String> {
+    pub(super) fn pushed(&self) -> Vec<String> {
         self.git(
             &self.origin,
             &["for-each-ref", "--format=%(refname:short)", "refs/heads"],
@@ -507,6 +507,15 @@ impl Widget {
         .map(str::to_owned)
         .collect()
     }
+}
+
+/// `told`, a name an answer quotes as somebody else's, as they wrote it.
+pub(super) fn unquoted(told: &Value) -> String {
+    let told = told.as_str().unwrap_or_else(|| panic!("{told} is no name"));
+    let (open, rest) = told.split_once('\n').expect("it is quoted");
+    let (within, close) = rest.rsplit_once('\n').expect("it is quoted");
+    assert_eq!(close, format!("</{}", &open[1..]), "{told}");
+    within.to_owned()
 }
 
 /// The Provider the Sessions here run on: the one whose posture may say
@@ -541,11 +550,11 @@ fn model(provider: &str) -> ModelDescriptor {
 
 /// An Agent as its Provider runs it: its Session, its connection, and the
 /// Broker client its start was handed.
-struct Agent {
-    id: SessionId,
+pub(super) struct Agent {
+    pub(super) id: SessionId,
     /// Held, since letting go of it ends its Provider.
     _connected: ControlledProviderSession,
-    broker: McpClient,
+    pub(super) broker: McpClient,
 }
 
 impl Agent {
@@ -562,28 +571,28 @@ impl Agent {
         names
     }
 
-    async fn answer(&mut self, tool: &str, arguments: Value) -> Value {
+    pub(super) async fn answer(&mut self, tool: &str, arguments: Value) -> Value {
         self.broker
             .observe_tool(tool, arguments, None, None)
             .await
             .answer(tool)
     }
 
-    async fn refused(&mut self, tool: &str, arguments: Value) -> String {
+    pub(super) async fn refused(&mut self, tool: &str, arguments: Value) -> String {
         self.broker.refusal(tool, arguments).await
     }
 
     /// Whether a call of `tool` is refused, by the Tool or before any is run.
-    async fn is_refused(&mut self, tool: &str, arguments: Value) -> bool {
+    pub(super) async fn is_refused(&mut self, tool: &str, arguments: Value) -> bool {
         let answered = self.broker.call_tool_raw(tool, arguments).await;
         answered.get("error").is_some() || answered["result"]["isError"] == json!(true)
     }
 }
 
-struct Shaman {
-    hub: Hub,
+pub(super) struct Shaman {
+    pub(super) hub: Hub,
     gh: FakeGh,
-    widget: Widget,
+    pub(super) widget: Widget,
     server: RunningServer,
     client: ManagedClient,
     provider: ControlledProvider,
@@ -594,11 +603,11 @@ struct Shaman {
 }
 
 impl Shaman {
-    async fn start(channel: &str) -> Self {
+    pub(super) async fn start(channel: &str) -> Self {
         Self::with(channel, Widget::new()).await
     }
 
-    async fn with(channel: &str, widget: Widget) -> Self {
+    pub(super) async fn with(channel: &str, widget: Widget) -> Self {
         let hub = Hub::start().await;
         let gh = FakeGh::new();
         let state = tempfile::tempdir().unwrap();
@@ -623,7 +632,11 @@ impl Shaman {
                 .with_config_dir(config.path()),
             vec![runtime, other_runtime],
             timings,
-            Arc::new(GitSourceControl::default().with_configuration_file(&widget.config)),
+            Arc::new(
+                GitSourceControl::default()
+                    .with_configuration_file(&widget.config)
+                    .with_guarded_pushes_on_this_machine(),
+            ),
         )
         .await
         .expect("spawn the Server");
@@ -645,7 +658,12 @@ impl Shaman {
         }
     }
 
-    async fn ask(&self, method: Method, path: &str, body: Option<Value>) -> reqwest::Response {
+    pub(super) async fn ask(
+        &self,
+        method: Method,
+        path: &str,
+        body: Option<Value>,
+    ) -> reqwest::Response {
         let descriptor = self.server.descriptor();
         let request = loopback_client()
             .request(method, format!("{}{path}", descriptor.base_url))
@@ -659,7 +677,7 @@ impl Shaman {
         .expect("ask the Server")
     }
 
-    async fn snapshot(&self, id: SessionId) -> SessionSnapshot {
+    pub(super) async fn snapshot(&self, id: SessionId) -> SessionSnapshot {
         self.ask(Method::GET, &format!("/v1/sessions/{id}"), None)
             .await
             .json()
@@ -667,7 +685,7 @@ impl Shaman {
             .unwrap()
     }
 
-    async fn started(&mut self, id: Option<SessionId>) -> Agent {
+    pub(super) async fn started(&mut self, id: Option<SessionId>) -> Agent {
         let start = timeout(PROGRESS_DEADLINE, self.provider.next_start())
             .await
             .expect("the Provider is started");
@@ -689,7 +707,7 @@ impl Shaman {
     }
 
     /// The Agent of a Session begun in `directory`, at work.
-    async fn agent_in(&mut self, directory: &Path) -> Agent {
+    pub(super) async fn agent_in(&mut self, directory: &Path) -> Agent {
         let snapshot: SessionSnapshot = self
             .ask(
                 Method::POST,
@@ -707,12 +725,12 @@ impl Shaman {
         self.started(Some(snapshot.session.id)).await
     }
 
-    async fn agent(&mut self) -> Agent {
+    pub(super) async fn agent(&mut self) -> Agent {
         let directory = self.widget.main.clone();
         self.agent_in(&directory).await
     }
 
-    async fn subagent_of(&mut self, agent: &mut Agent) -> Agent {
+    pub(super) async fn subagent_of(&mut self, agent: &mut Agent) -> Agent {
         let id = spawned(agent, PROVIDER).await;
         self.started(Some(id)).await
     }
@@ -732,11 +750,24 @@ impl Shaman {
         self.started(Some(id)).await
     }
 
-    async fn set(&self, mutation: SettingMutation) {
+    pub(super) async fn set(&self, mutation: SettingMutation) {
         self.client.mutate_setting(mutation).await.unwrap();
     }
 
-    async fn writes(&self, value: BrokerForgeWrites) {
+    /// Has every Agent run what it likes as its user does, as one whose
+    /// Repository's hooks are run for it must.
+    pub(super) async fn unrestricted(&self) {
+        self.set(SettingMutation::ProviderCodexSandboxMode {
+            value: Some(CodexSandboxMode::DangerFullAccess),
+        })
+        .await;
+        self.set(SettingMutation::ProviderCodexApprovalPolicy {
+            value: Some(CodexApprovalPolicy::Never),
+        })
+        .await;
+    }
+
+    pub(super) async fn writes(&self, value: BrokerForgeWrites) {
         self.set(SettingMutation::BrokerForgeWrites { value: Some(value) })
             .await;
     }
@@ -752,7 +783,7 @@ impl Shaman {
         assert!(answered.status().is_success(), "{}", answered.status());
     }
 
-    async fn stop(self) {
+    pub(super) async fn stop(self) {
         drop(self.client);
         self.server.shutdown().await.unwrap();
     }
@@ -1284,6 +1315,7 @@ async fn a_pull_request_is_opened_from_the_branch_its_hooks_heard_out() {
     widget.configure("core.hooksPath", &spelled(&hooks.hooks_path()));
     hooks.steps("pre-push", &["touch running", "wait go"]);
     let mut shaman = Shaman::with("forge-opening", widget).await;
+    shaman.unrestricted().await;
     let mut agent = shaman.agent().await;
     let (seen, mut progress) = mpsc::unbounded_channel();
     let (observed, ()) = tokio::join!(
@@ -1344,6 +1376,12 @@ async fn a_pull_request_is_opened_from_the_branch_its_hooks_heard_out() {
         )
         .await;
     assert_eq!(again["created"], false);
+    assert!(
+        again["next"]
+            .as_str()
+            .unwrap()
+            .contains("watch_pull_request")
+    );
     assert_eq!(hooks.runs("pre-push").len(), 1);
     assert_eq!(shaman.hub.changes(), before);
 
@@ -1473,6 +1511,7 @@ async fn a_pull_request_given_up_on_mid_hook_is_neither_pushed_nor_opened() {
     widget.configure("core.hooksPath", &spelled(&hooks.hooks_path()));
     hooks.steps("pre-push", &["touch running", "wait never"]);
     let mut shaman = Shaman::with("forge-given-up", widget).await;
+    shaman.unrestricted().await;
     let mut agent = shaman.agent().await;
     let asked = json!({ "title": "Fix it", "body": "Why" });
     tokio::select! {
@@ -1623,7 +1662,12 @@ async fn checks_are_read_from_their_logs_ends_and_run_again() {
         .answer("read_ci_logs", json!({ "number": 7, "tail_lines": 3 }))
         .await;
     let checks = logs["checks"].as_array().unwrap();
-    let named = |name: &str| checks.iter().find(|check| check["name"] == name).unwrap();
+    let named = |name: &str| {
+        checks
+            .iter()
+            .find(|check| unquoted(&check["name"]) == name)
+            .unwrap()
+    };
     assert_eq!(checks.len(), 2, "those that failed: {logs}");
     let log = named("test")["log"].as_str().unwrap();
     assert!(
@@ -1680,14 +1724,33 @@ async fn checks_are_read_from_their_logs_ends_and_run_again() {
         .await;
     assert!(nothing.contains("has failed"), "{nothing}");
     shaman.hub.stands(|world| *world = World::default());
-    let one = agent
-        .answer(
+    // As GitHub has it: what it is asked to run again is under way by the time
+    // it answers.
+    let rerun = at("/actions/jobs/101/rerun");
+    shaman.hub.fake.only_on(
+        Method::POST,
+        &rerun,
+        FakeResponse::status(201).after(Duration::from_millis(100)),
+    );
+    let (one, ()) = tokio::join!(
+        agent.answer(
             "rerun_ci_checks",
             json!({ "number": 7, "checks": ["test", "build"] }),
-        )
-        .await;
-    assert_eq!(one["started"], json!(["test"]), "{one}");
-    assert_eq!(one["not_started"][0]["check"], "build");
+        ),
+        async {
+            while shaman.hub.fake.rest_calls_to(Method::POST, &rerun) == 0 {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+            shaman.hub.stands(|world| world.checks[1].1 = None);
+        }
+    );
+    let started = one["started"].as_array().unwrap();
+    assert_eq!(started.iter().map(unquoted).collect::<Vec<_>>(), ["test"]);
+    assert_eq!(unquoted(&one["not_started"][0]["check"]), "build");
+    // The Watch that found every check finished waits for what they come to
+    // again, with no sweep come due.
+    waits_on_checks(&shaman, agent.id, true).await;
+    shaman.hub.stands(|world| *world = World::default());
     assert_eq!(
         shaman.hub.changes().last().unwrap(),
         "POST /repos/acme/widget/actions/jobs/101/rerun"

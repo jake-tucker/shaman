@@ -16,7 +16,7 @@ use futures_util::future::join_all;
 use tokio::sync::broadcast;
 
 use super::AppState;
-use crate::protocol::{InheritedApprovalPosture, SessionId};
+use crate::protocol::{InheritedApprovalPosture, SessionId, SpawnerForgeReach};
 use crate::sessions::{ApprovalPostureUpdate, InterruptSessionError};
 
 /// Holds what each Peer whose ceiling `lowered` tells of owns here to it, as
@@ -49,10 +49,11 @@ pub(super) async fn adopt_spawners_posture(
     state: &AppState,
     session_id: SessionId,
     spawner: Option<InheritedApprovalPosture>,
+    forge: SpawnerForgeReach,
 ) -> bool {
     let Some(updates) = state
         .sessions
-        .adopt_remote_parent_posture(session_id, spawner)
+        .adopt_remote_parent_posture(session_id, spawner, forge)
     else {
         return false;
     };

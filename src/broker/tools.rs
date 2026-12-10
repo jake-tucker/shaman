@@ -17,8 +17,8 @@
 //! them, and only one reaching other directories is offered one for a
 //! Subagent to work in.
 
-mod held_sidekicks;
 mod forge;
+mod held_sidekicks;
 mod memories;
 mod origins;
 mod session_acts;
@@ -29,8 +29,8 @@ mod settings;
 mod subagent_spawns;
 mod workspaces;
 
-use held_sidekicks::HeldCall;
 pub(super) use forge::{ForgeTool, any_offered as any_forge_tool_offered};
+use held_sidekicks::HeldCall;
 pub(super) use settings::SIDEKICK_SETTINGS_RULE;
 pub(crate) use subagent_spawns::{refused_directory_words, refused_worktree_words};
 use subagent_spawns::{spawn_subagent_description, spawn_subagent_schema};

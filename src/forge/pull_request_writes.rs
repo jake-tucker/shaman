@@ -38,6 +38,16 @@ impl From<ForgeError> for WriteRefusal {
     }
 }
 
+/// What guards a branch against being pushed to directly.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) enum BranchGuard {
+    None,
+    /// It is its repository's default branch.
+    Default,
+    /// Its host says it is protected.
+    Protected,
+}
+
 /// How a pull request is merged.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(crate) enum MergeMethod {
@@ -315,6 +325,73 @@ impl Forge {
         if let Some(key) = pull_request.normalized() {
             self.inner.pull_requests.invalidate(&key);
         }
+    }
+
+    /// What guards `branch` of `repository` on `host` against being pushed to
+    /// directly. One the host does not have yet is guarded where a rule says
+    /// who may make or move it.
+    pub(crate) async fn branch_guard(
+        &self,
+        host: &ForgeHost,
+        repository: &str,
+        branch: &str,
+        priority: Priority,
+    ) -> Result<BranchGuard, ForgeError> {
+        let (owner, name) = super::pull_requests::owner_and_name(repository)?;
+        let node = BatchNode::new(
+            "repository(owner: $owner, name: $name) { nameWithOwner defaultBranchRef { name } }",
+        )
+        .variable("owner", "String!", owner)
+        .variable("name", "String!", name);
+        let read = self
+            .batched(host, priority, BatchPolicy::SUMMARY, node, None)
+            .await?;
+        if read
+            .pointer("/defaultBranchRef/name")
+            .and_then(Value::as_str)
+            == Some(branch)
+        {
+            return Ok(BranchGuard::Default);
+        }
+        // Asked of REST by the name it goes by now, which sends whoever asks
+        // by an old one elsewhere.
+        let holder = read["nameWithOwner"].as_str().unwrap_or(repository);
+        super::pull_requests::owner_and_name(holder)?;
+        let spelled = segment(branch);
+        let get = async |path: String| {
+            let request = ApiRequest::get(host.clone(), &path).priority(priority);
+            match self.call(request).await {
+                Ok(answer) if answer.status == 200 => answer.json::<Value>().map(Some),
+                Ok(answer) if answer.status == 404 => Ok(None),
+                Ok(answer) => Err(ForgeError::new(
+                    ForgeErrorKind::UpstreamUnavailable,
+                    format!("{host} answered with status {}", answer.status),
+                )),
+                Err(error) if error.kind == ForgeErrorKind::NotFound => Ok(None),
+                Err(error) => Err(error),
+            }
+        };
+        let guarded = match get(format!("/repos/{holder}/branches/{spelled}")).await? {
+            // Anything but a plain no is a yes.
+            Some(found) => found["protected"] != Value::Bool(false),
+            None => get(format!("/repos/{holder}/rules/branches/{spelled}"))
+                .await?
+                .as_ref()
+                .and_then(Value::as_array)
+                .into_iter()
+                .flatten()
+                .any(|rule| {
+                    matches!(
+                        rule["type"].as_str(),
+                        Some("creation" | "update" | "pull_request")
+                    )
+                }),
+        };
+        Ok(if guarded {
+            BranchGuard::Protected
+        } else {
+            BranchGuard::None
+        })
     }
 
     /// The name `repository` goes by now on `host`, which may have been given

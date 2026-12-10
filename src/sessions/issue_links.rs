@@ -11,7 +11,7 @@ use crate::protocol::{
 };
 use crate::provider::IssueContext;
 
-use super::{HoldsNoLinks, SessionStore};
+use super::{HoldsNoLinks, SessionStore, links::MOST_LINKS};
 
 /// Why a Session's Issue Links could not be changed.
 #[derive(Debug)]
@@ -21,6 +21,8 @@ pub(crate) enum IssueLinkError {
     Subagent,
     /// The Session is a Sidekick's own, which holds no links.
     Sidekick,
+    /// It links [`MOST_LINKS`] already.
+    TooMany,
     /// The issue could not be read to link it, or the request names none.
     Issue(crate::issues::IssueError),
     /// The change could not be recorded.
@@ -44,6 +46,7 @@ impl IssueLinkError {
             Self::SessionNotFound => "Session does not exist on this server instance".into(),
             Self::Subagent => "A subagent's session holds no issue links: link its parent".into(),
             Self::Sidekick => "A sidekick's own session holds no issue links".into(),
+            Self::TooMany => format!("A session links at most {MOST_LINKS} issues: unlink one"),
             Self::Issue(error) => error.message.clone(),
             Self::Unrecorded(error) => format!("The issue link could not be recorded: {error:#}"),
         }
@@ -80,10 +83,13 @@ impl SessionStore {
         link.issue = link.issue.normalized();
         self.change_links(session_id, move |links| {
             if links.iter().any(|held| held.issue.same_issue(&link.issue)) {
-                return false;
+                return Ok(false);
+            }
+            if links.len() >= MOST_LINKS {
+                return Err(IssueLinkError::TooMany);
             }
             links.push(link);
-            true
+            Ok(true)
         })
     }
 
@@ -100,7 +106,7 @@ impl SessionStore {
         self.change_links(session_id, move |links| {
             let before = links.len();
             links.retain(|held| !held.issue.same_issue(&issue));
-            links.len() != before
+            Ok(links.len() != before)
         })
     }
 
@@ -109,7 +115,7 @@ impl SessionStore {
     fn change_links(
         &self,
         session_id: SessionId,
-        change: impl FnOnce(&mut Vec<SessionIssueLink>) -> bool,
+        change: impl FnOnce(&mut Vec<SessionIssueLink>) -> Result<bool, IssueLinkError>,
     ) -> Result<Vec<SessionIssueLink>, IssueLinkError> {
         let mut state = self
             .state
@@ -119,7 +125,7 @@ impl SessionStore {
             return Err(IssueLinkError::SessionNotFound);
         };
         let mut links = record.snapshot.linked_issues.clone();
-        if !change(&mut links) {
+        if !change(&mut links)? {
             return Ok(links);
         }
         state

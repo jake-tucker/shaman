@@ -1936,7 +1936,7 @@ async fn a_peers_subagent_and_everything_beneath_it_stand_in_the_peers_tree() {
         ancestor_depth: 1,
         origin_max_depth: 4,
         origin_max_concurrent: 10,
-        read_only: false,
+        forge: Default::default(),
     });
     peers.summary.session.remote_parent = peers.snapshot.session.remote_parent.clone();
     let child = persisted(directory.path(), Some(peers.snapshot.session.id));

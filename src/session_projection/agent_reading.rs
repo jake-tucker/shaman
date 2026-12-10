@@ -3767,7 +3767,7 @@ mod tests {
             ancestor_depth: 1,
             origin_max_depth: 4,
             origin_max_concurrent: 10,
-            read_only: false,
+            forge: Default::default(),
         });
         let mut at = at_workstation(&[("studio", "their-key-0123")]);
         at.own_fingerprint = Some("own-key-0123".to_owned());
@@ -3834,7 +3834,7 @@ mod tests {
             ancestor_depth: 1,
             origin_max_depth: 4,
             origin_max_concurrent: 10,
-            read_only: false,
+            forge: Default::default(),
         });
         let turn = fixture.turn(TurnStatus::Active);
         fixture.authored(

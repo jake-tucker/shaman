@@ -14,6 +14,7 @@ use axum::{
 
 use super::{
     AppState, asked_by_own_client, decode_session_command, error_response, is_authenticated,
+    pull_request_tools::{PullRequestRefusal, fits, fits_many},
     session_error_response,
 };
 use crate::{
@@ -148,6 +149,28 @@ async fn issue_scopes(State(state): State<AppState>, headers: HeaderMap) -> Resp
     Json(trackers(&state, &headers).scopes().await).into_response()
 }
 
+/// The most places a listing goes on from, one for each part of it.
+const MOST_CURSORS: usize = 500;
+
+/// Refuses a listing asked for with more than any is, whoever asks.
+fn listing_fits(request: &IssueListRequest) -> Result<(), PullRequestRefusal> {
+    let filter = &request.filter;
+    fits("text", Some(&filter.text), 1000)?;
+    for (name, given) in [("assignee", &filter.assignee), ("author", &filter.author)] {
+        fits(name, given.as_deref(), 300)?;
+    }
+    fits_many("labels", filter.labels.len(), 50)?;
+    for label in &filter.labels {
+        fits("labels", Some(label), 300)?;
+    }
+    fits_many("cursors", request.cursors.len(), MOST_CURSORS)?;
+    for (part, cursor) in &request.cursors {
+        fits("cursors", Some(part), 2048)?;
+        fits("cursors", Some(cursor), 2048)?;
+    }
+    Ok(())
+}
+
 async fn list_issues(State(state): State<AppState>, request: Request) -> Response {
     let asked = asked_for(request.headers());
     let issues = trackers(&state, request.headers());
@@ -156,6 +179,9 @@ async fn list_issues(State(state): State<AppState>, request: Request) -> Respons
             Ok(request) => request,
             Err(response) => return response,
         };
+    if let Err(PullRequestRefusal::Invalid(why)) = listing_fits(&request) {
+        return issue_error_response(&state, &IssueError::new(IssueErrorKind::InvalidInput, why));
+    }
     Json(issues.list(&request, asked).await).into_response()
 }
 
@@ -349,7 +375,7 @@ pub(super) fn link_error_response(state: &AppState, error: &IssueLinkError) -> R
         IssueLinkError::SessionNotFound => {
             (StatusCode::NOT_FOUND, SessionErrorCode::SessionNotFound)
         }
-        IssueLinkError::Subagent | IssueLinkError::Sidekick => {
+        IssueLinkError::Subagent | IssueLinkError::Sidekick | IssueLinkError::TooMany => {
             (StatusCode::CONFLICT, SessionErrorCode::IssueLinkRefused)
         }
         IssueLinkError::Issue(error) => return issue_error_response(state, error),

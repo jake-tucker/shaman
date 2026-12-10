@@ -235,7 +235,8 @@ impl SessionOperations {
                 (session.execution_directory.path, session.workspace)
             }
         };
-        self.worktree_at(source, workspace, named.is_some(), name)
+        let unrestricted = self.sessions.runs_unrestricted(caller);
+        self.worktree_at(source, workspace, named.is_some(), name, unrestricted)
             .await
     }
 
@@ -243,17 +244,20 @@ impl SessionOperations {
     /// Repository the directory `named` lies in, for a remote brokered
     /// Subagent a Peer spawns here to begin at its root, as
     /// [`Self::worktree_for_subagent`] does for a local one naming a
-    /// directory (ADR-0095).
+    /// directory (ADR-0095). `unrestricted` where the Agent spawning it there
+    /// runs whatever it likes.
     pub(crate) async fn worktree_for_peer_subagent(
         &self,
         named: &SubagentDirectory,
         name: &str,
+        unrestricted: bool,
     ) -> Result<SubagentWorktree<'_>, SubagentWorktreeRefusal> {
         self.worktree_at(
             named.directory.clone(),
             named.resolved.workspace.clone(),
             true,
             name,
+            unrestricted,
         )
         .await
     }
@@ -267,6 +271,7 @@ impl SessionOperations {
         workspace: Workspace,
         named: bool,
         name: &str,
+        unrestricted: bool,
     ) -> Result<SubagentWorktree<'_>, SubagentWorktreeRefusal> {
         let Some(repository) = workspace.repository.as_deref() else {
             return Err(if named {
@@ -307,8 +312,13 @@ impl SessionOperations {
             NamedCheckout::Reuse(root) => (root, WorktreeOutcome::Reused),
             NamedCheckout::Recover { checkout, branch } => {
                 self.source_control
-                    .recover_checkout(&repository, &checkout)
+                    .making_worktree_for_agent(
+                        &source,
+                        unrestricted,
+                        self.source_control.recover_checkout(&repository, &checkout),
+                    )
                     .await
+                    .and_then(|recovered| recovered)
                     .map_err(|error| SubagentWorktreeRefusal::NotRecovered {
                         location: checkout.root.clone(),
                         branch,
@@ -327,7 +337,13 @@ impl SessionOperations {
                 preparation.begins_no_session = true;
                 let made = async {
                     self.preparations.save(&preparation)?;
-                    self.create_planned_checkout(&mut preparation).await?;
+                    self.source_control
+                        .making_worktree_for_agent(
+                            &source,
+                            unrestricted,
+                            self.create_planned_checkout(&mut preparation),
+                        )
+                        .await??;
                     preparation.ready = true;
                     self.preparations.save(&preparation)
                 }

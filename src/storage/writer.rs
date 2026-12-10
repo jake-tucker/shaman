@@ -200,6 +200,14 @@ enum WriterCommand {
         session_id: SessionId,
         breakdown: Option<crate::protocol::ContextBreakdown>,
     },
+    /// What a Session's Agents may change on a Forge, pinned once and for all.
+    /// It is handed over before the Session's Provider starts, so everything
+    /// its Agent moves lands behind it, and none of that is ever read back
+    /// without it.
+    PinForgeRemotes {
+        session_id: SessionId,
+        remotes: Vec<crate::sessions::PinnedRemote>,
+    },
     /// Every pull request a Session whose history waits in storage links, in
     /// place of what it linked before; one whose history is held lands its
     /// links with its own save. Best-effort.
@@ -544,6 +552,14 @@ impl Writer {
                         %session_id,
                         "could not save Session Context Breakdown: {error}"
                     );
+                }
+            }
+            WriterCommand::PinForgeRemotes {
+                session_id,
+                remotes,
+            } => {
+                if let Err(error) = repository.pin_forge_remotes(session_id, &remotes) {
+                    tracing::warn!(%session_id, "could not pin what a Session may change: {error}");
                 }
             }
             WriterCommand::SavePullRequestLinks {
@@ -955,6 +971,19 @@ impl StorageSink {
                 StorageError::WriterTask("writer stopped before confirming Resume State".to_owned())
             })?
             .map_err(StorageError::WriterTask)
+    }
+
+    /// Pins `session_id` to `remotes` in storage, unless it is pinned already,
+    /// ahead of whatever is handed over after.
+    pub(crate) fn pin_forge_remotes(
+        &self,
+        session_id: SessionId,
+        remotes: Vec<crate::sessions::PinnedRemote>,
+    ) {
+        let _ = self.commands.send(WriterCommand::PinForgeRemotes {
+            session_id,
+            remotes,
+        });
     }
 
     /// Best-effort persistence of every pull request a Session whose history
@@ -1437,6 +1466,47 @@ mod tests {
         sink.created(persisted);
         writer.shutdown().await.unwrap();
         repository.session(session_id).await.unwrap().unwrap()
+    }
+
+    /// What a Session may change on a Forge is pinned once, whatever says
+    /// otherwise later, and read back as the Server starts; a pin whose
+    /// Session is gone goes, and one that cannot be read pins to nothing.
+    #[tokio::test]
+    async fn a_session_is_pinned_once_and_for_good() {
+        use crate::{protocol::PinnedForgeRepository, sessions::PinnedRemote};
+
+        let remote = |repository: &str| PinnedRemote {
+            repository: PinnedForgeRepository {
+                host: "github.com".to_owned(),
+                repository: repository.to_owned(),
+            },
+            leads_to: vec![format!("github.com/{repository}")],
+        };
+        let directory = tempfile::tempdir().unwrap();
+        let repository = StorageRepository::open(directory.path()).await.unwrap();
+        let held = stored(&repository, session(directory.path())).await;
+        let spoiled = stored(&repository, session(directory.path())).await;
+        let [held, spoiled] = [held, spoiled].map(|stored| stored.snapshot.session.id);
+        let gone = SessionId::new();
+        for (session, named) in [
+            (held, "acme/widget"),
+            (gone, "acme/widget"),
+            (held, "evil/repo"),
+        ] {
+            repository
+                .pin_forge_remotes(session, &[remote(named)])
+                .unwrap();
+        }
+        super::super::connect(&repository.database_path)
+            .unwrap()
+            .batch_execute(&format!(
+                "INSERT INTO session_forge_pins VALUES ('{spoiled}', '{{')"
+            ))
+            .unwrap();
+        let pins = repository.load_sessions().await.unwrap().forge_pins;
+        assert_eq!(pins[&held], [remote("acme/widget")]);
+        assert_eq!(pins[&spoiled], []);
+        assert!(!pins.contains_key(&gone));
     }
 
     #[tokio::test]

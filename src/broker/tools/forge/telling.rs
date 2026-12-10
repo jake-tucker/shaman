@@ -38,6 +38,9 @@ pub(super) const ISSUE: &str = "issue-text";
 pub(super) const CHECK_LOG: &str = "check-log";
 const PUSH_OUTPUT: &str = "push-output";
 
+/// Every one of them.
+pub(super) const KINDS: [&str; 3] = [PULL_REQUEST, ISSUE, CHECK_LOG];
+
 /// The most characters of a name told, and of a title.
 const NAME_CHARS: usize = 200;
 const TITLE_CHARS: usize = 300;
@@ -52,7 +55,8 @@ pub(super) const MOST_LISTED: usize = 200;
 /// `written` says.
 pub(super) fn note(kind: &str, written: &str) -> String {
     format!(
-        "{} Names of branches, checks, labels and people are theirs too.",
+        "{} A name quoted so is given back as it stands between the tags. Names of branches and \
+         repositories are theirs too.",
         news_by_others(kind, written)
     )
 }
@@ -82,7 +86,18 @@ pub(super) fn title(kind: &str, text: &str) -> String {
     .to_string()
 }
 
-/// A name, on one line.
+/// A name somebody else chose, whatever it says, quoted on one line: a
+/// check's, a label's, a person's, a file's.
+pub(super) fn their_name(kind: &str, text: &str) -> String {
+    Quoted {
+        kind,
+        text: &clean_line(text, NAME_CHARS),
+    }
+    .to_string()
+}
+
+/// A name that holds no words of anybody's, on one line: a host's, a
+/// repository's, a branch's, which none may be spelled with a space.
 pub(super) fn name(text: &str) -> String {
     clean_line(text, NAME_CHARS)
 }
@@ -130,7 +145,7 @@ pub(super) fn standing(answer: &mut Value, snapshot: &PullRequestSnapshot) {
         "title": title(PULL_REQUEST, &snapshot.title),
         "state": word(&snapshot.state),
         "is_draft": snapshot.is_draft,
-        "author": snapshot.author.as_deref().map(name),
+        "author": snapshot.author.as_deref().map(|author| their_name(PULL_REQUEST, author)),
         "head_branch": name(&snapshot.head_branch),
         "base_branch": name(&snapshot.base_branch),
         "checks_state": word(&snapshot.checks_state),
@@ -146,7 +161,7 @@ pub(super) fn standing(answer: &mut Value, snapshot: &PullRequestSnapshot) {
 pub(super) fn remark(remark: &PullRequestRemark) -> Value {
     let (body, cut) = quoted(PULL_REQUEST, &remark.body, REMARK_BYTES);
     let mut told = json!({
-        "author": remark.author.as_deref().map(name),
+        "author": remark.author.as_deref().map(|author| their_name(PULL_REQUEST, author)),
         "created_at": moment(remark.created_at),
         "body": body,
     });
@@ -154,7 +169,10 @@ pub(super) fn remark(remark: &PullRequestRemark) -> Value {
     with(
         &mut told,
         "review",
-        remark.review_state.as_deref().map(name),
+        remark
+            .review_state
+            .as_deref()
+            .map(|state| their_name(PULL_REQUEST, state)),
     );
     marked(&mut told, "truncated", cut || remark.truncated);
     told
@@ -163,7 +181,7 @@ pub(super) fn remark(remark: &PullRequestRemark) -> Value {
 pub(super) fn thread(thread: &PullRequestThread) -> Value {
     let mut told = json!({
         "thread_id": name(&thread.id),
-        "path": thread.path.as_deref().map(name),
+        "path": thread.path.as_deref().map(|path| their_name(PULL_REQUEST, path)),
         "line": thread.line,
         "resolved": thread.resolved,
         "comments": thread.comments.iter().take(MOST_LISTED).map(remark).collect::<Vec<_>>(),
@@ -385,7 +403,7 @@ pub(super) fn issue_refusal(error: &IssueError) -> ToolRefusal {
             candidates
                 .iter()
                 .take(MOST_LISTED)
-                .map(|candidate| name(candidate))
+                .map(|candidate| their_name(ISSUE, candidate))
                 .collect::<Vec<_>>()
                 .join(", ")
         ),
@@ -433,9 +451,14 @@ fn holds_none(refusal: HoldsNoLinks) -> &'static str {
     }
 }
 
+/// What is said where a Session links as many of a kind as it may.
+const TOO_MANY_LINKS: &str = "The session links as many as it may already, so nothing was linked; \
+     unlink one it is done with first.";
+
 pub(super) fn pull_request_link_refusal(refusal: PullRequestLinkError) -> ToolRefusal {
     ToolRefusal::new(match refusal {
         PullRequestLinkError::HoldsNone(why) => holds_none(why),
+        PullRequestLinkError::TooMany => TOO_MANY_LINKS,
         PullRequestLinkError::InvalidPullRequest => {
             "That names no pull request: give its URL, or its repository and number."
         }
@@ -452,6 +475,7 @@ pub(super) fn issue_link_refusal(refusal: IssueLinkError) -> ToolRefusal {
         }
         IssueLinkError::Subagent => ToolRefusal::new(holds_none(HoldsNoLinks::Subagent)),
         IssueLinkError::Sidekick => ToolRefusal::new(holds_none(HoldsNoLinks::Sidekick)),
+        IssueLinkError::TooMany => ToolRefusal::new(TOO_MANY_LINKS),
         IssueLinkError::Issue(error) => issue_refusal(&error),
         IssueLinkError::Unrecorded(error) => {
             tracing::warn!("an issue link was not recorded: {error:#}");

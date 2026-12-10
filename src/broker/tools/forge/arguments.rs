@@ -38,6 +38,22 @@ fn is_plain_line(text: &str) -> bool {
     !text.chars().any(crate::shown_text::unseen)
 }
 
+/// `value` without the tags an earlier answer quoted it in, where an Agent
+/// hands a name back as it was told it.
+fn unquoted(value: &str) -> &str {
+    let value = value.trim();
+    let within = || {
+        let (open, rest) = value.split_once('\n')?;
+        let (within, close) = rest.rsplit_once('\n')?;
+        let tag = open.strip_prefix('<')?.strip_suffix('>')?;
+        let ours = super::telling::KINDS
+            .iter()
+            .any(|kind| tag.starts_with(&format!("{kind}-")));
+        (ours && close.strip_prefix("</")?.strip_suffix('>')? == tag).then_some(within.trim())
+    };
+    within().unwrap_or(value)
+}
+
 impl<'a> Arguments<'a> {
     /// `given`, where `tool` takes every one of them of a caller `profile`
     /// offers.
@@ -50,6 +66,20 @@ impl<'a> Arguments<'a> {
         let takes = takes.iter().map(String::as_str).collect::<Vec<_>>();
         takes_only(BrokerTool::Forge(tool), given, &takes)?;
         Ok(Self { tool, given })
+    }
+
+    #[cfg(test)]
+    pub(super) fn for_tests(tool: ForgeTool, given: &'a Map<String, Value>) -> Self {
+        Self { tool, given }
+    }
+
+    /// `object`, one of the objects an argument lists, read as the call's own
+    /// arguments are.
+    pub(super) fn of_one(self, object: &'a Map<String, Value>) -> Self {
+        Self {
+            tool: self.tool,
+            given: object,
+        }
     }
 
     fn given(self, name: &str) -> Option<&'a Value> {
@@ -75,7 +105,7 @@ impl<'a> Arguments<'a> {
         match self.given(name) {
             None => Ok(None),
             Some(Value::String(text)) => {
-                let text = text.trim();
+                let text = unquoted(text);
                 if text.is_empty() {
                     return Ok(None);
                 }
@@ -186,7 +216,7 @@ impl<'a> Arguments<'a> {
     pub(super) fn names(self, name: &str) -> Result<Vec<String>, ToolRefusal> {
         let mut names = Vec::<String>::new();
         for value in self.listed(name, MOST_NAMES)?.unwrap_or_default() {
-            let value = value.trim();
+            let value = unquoted(value);
             if value.is_empty() || value.chars().count() > NAME_CHARS || !is_plain_line(value) {
                 return Err(self.refused(
                     name,
@@ -384,6 +414,28 @@ mod tests {
             json!(7),
         ] {
             assert!(read(refused.clone()).is_err(), "{refused}");
+        }
+    }
+
+    /// A name is taken as an answer quoted it, and nothing else that looks so.
+    #[test]
+    fn a_name_handed_back_quoted_is_read_as_what_was_quoted() {
+        let read = |value: &str| {
+            let map = given(json!({ "checks": [value] }));
+            Arguments {
+                tool: ForgeTool::RerunCiChecks,
+                given: &map,
+            }
+            .names("checks")
+        };
+        let told = super::super::telling::their_name("check-log", "unit tests");
+        assert_eq!(read(&told), Ok(vec!["unit tests".to_owned()]));
+        for forged in [
+            "<check-log-1>\nunit\n</check-log-2>",
+            "<b>\nunit\n</b>",
+            "<check-log-1>\nunit\ntests\n</check-log-1>",
+        ] {
+            assert!(read(forged).is_err(), "{forged}");
         }
     }
 

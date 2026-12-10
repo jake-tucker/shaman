@@ -23,8 +23,8 @@ use crate::{
         CodexSandboxMode, CreateSessionRequest, EffectiveSettings, ExecutionDirectory,
         InheritedApprovalPosture, InitialPrompt, ModelId, Outlook, PostureCeiling, PromptDelivery,
         PromptId, ProviderId, RemoteParent, ResolvedWorkspace, SessionApprovalPosture, SessionId,
-        SessionReference, SessionSnapshot, SettingsSnapshot, UpdateAgentSelectionRequest,
-        UpdateApprovalPostureRequest, Workspace,
+        SessionReference, SessionSnapshot, SettingsSnapshot, SpawnerForgeReach,
+        UpdateAgentSelectionRequest, UpdateApprovalPostureRequest, Workspace,
     },
     provider::{Report, SidekickReport, SidekickReportSubject, SidekickTurnOutcome},
     storage::{RestoredSessions, StorageRepository, StorageWriter},
@@ -179,7 +179,7 @@ impl Fixture {
                         ancestor_depth: 1,
                         origin_max_depth: 4,
                         origin_max_concurrent: 1_000,
-                        read_only: false,
+                        forge: Box::default(),
                     },
                     selection: selection(provider),
                     name: "Researcher".to_owned(),
@@ -240,7 +240,6 @@ fn inherited(value: ApprovalPosture) -> InheritedApprovalPosture {
     InheritedApprovalPosture {
         value,
         pinned: false,
-        read_only: false,
     }
 }
 
@@ -697,7 +696,11 @@ async fn a_peers_subagent_and_everything_beneath_it_are_held_to_the_ceiling() {
     // Its spawner asking for less leaves nothing to hold.
     let updates = fixture
         .store
-        .adopt_remote_parent_posture(head, Some(inherited(claude(AcceptEdits))))
+        .adopt_remote_parent_posture(
+            head,
+            Some(inherited(claude(AcceptEdits))),
+            SpawnerForgeReach::default(),
+        )
         .expect("it is the Peer's");
     assert_eq!(updates.len(), 2);
     assert_eq!(held(head), (claude(AcceptEdits), false));
@@ -713,7 +716,11 @@ async fn a_peers_subagent_and_everything_beneath_it_are_held_to_the_ceiling() {
     );
     fixture
         .store
-        .adopt_remote_parent_posture(head, Some(inherited(claude(BypassPermissions))))
+        .adopt_remote_parent_posture(
+            head,
+            Some(inherited(claude(BypassPermissions))),
+            SpawnerForgeReach::default(),
+        )
         .expect("it is the Peer's");
     assert_eq!(held(head), (claude(DontAsk), true));
     assert_eq!(held(on_codex), (contained, true));
@@ -754,7 +761,11 @@ async fn a_ceiling_lowered_brings_its_peers_subagents_down_and_one_raised_lifts_
     }
     fixture
         .store
-        .adopt_remote_parent_posture(head, Some(inherited(claude(BypassPermissions))))
+        .adopt_remote_parent_posture(
+            head,
+            Some(inherited(claude(BypassPermissions))),
+            SpawnerForgeReach::default(),
+        )
         .expect("it is the Peer's");
     for session_id in [head, child] {
         assert_eq!(value(session_id), claude(BypassPermissions));
@@ -849,7 +860,7 @@ async fn a_peers_subagent_read_back_by_the_next_process_is_held_to_the_ceiling_i
         ancestor_depth: 1,
         origin_max_depth: 4,
         origin_max_concurrent: 10,
-        read_only: false,
+        forge: Box::default(),
     });
     session.approval_posture = Some(SessionApprovalPosture {
         value: claude(BypassPermissions),

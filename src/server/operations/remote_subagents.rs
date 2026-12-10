@@ -502,7 +502,8 @@ impl SessionOperations {
             delegation: ask.delegation,
             directory: ask.directory,
             worktree: ask.worktree.clone(),
-            spawner_posture: terms.spawner_posture.clone(),
+            spawner_posture: terms.inherited.posture.clone(),
+            spawner_forge: terms.inherited.forge.clone(),
         };
         // Making a Worktree there takes as long as it takes here.
         let reach = if ask.worktree.is_some() {
@@ -543,7 +544,7 @@ impl SessionOperations {
                 provider,
                 workspace_path: response.workspace_path.clone(),
                 workspace_icon: response.workspace_icon.clone(),
-                spawner_posture: terms.spawner_posture,
+                inherited: terms.inherited,
             },
         ) {
             // A Subagent no row stands for works where no one here could
@@ -661,7 +662,7 @@ impl SessionOperations {
         delivery: BrokeredDelegationDelivery,
     ) -> Result<BrokeredDelegationOutcome, RemoteSendRefusal> {
         let subagent = target.session_id;
-        let (max_concurrent, spawner_posture) = self
+        let (max_concurrent, inherited) = self
             .sessions
             .remote_delegation_terms(caller, subagent)
             .map_err(RemoteSendRefusal::Capped)?;
@@ -673,7 +674,8 @@ impl SessionOperations {
             message: message.to_owned(),
             origin_max_concurrent: max_concurrent,
             delivery,
-            spawner_posture: spawner_posture.clone(),
+            spawner_posture: inherited.posture.clone(),
+            spawner_forge: inherited.forge.clone(),
         };
         let path = BROKERED_DELEGATIONS_PATH.replace("{session_id}", &subagent.to_string());
         let answer = self
@@ -691,7 +693,7 @@ impl SessionOperations {
                 }
                 RemoteActRefusal::Origin(refusal) => RemoteSendRefusal::Origin(refusal),
             })?;
-        if let Some(persist) = self.sessions.remote_posture_told(subagent, spawner_posture) {
+        if let Some(persist) = self.sessions.remote_inheritance_told(subagent, inherited) {
             self.remote_subagents.write(subagent, persist);
         }
         match (answer.delivered, answer.turn_id) {
@@ -1070,7 +1072,7 @@ impl SessionOperations {
             .subscribe(target.parent)
             .map(|feed| feed.updates);
         let mut changes = self.sessions.remote_subagent_changes();
-        let mut posture = self.sessions.remote_posture(subagent).map(|(now, _)| now);
+        let mut settings = self.sessions.settings_changes();
         let mut heard = false;
         loop {
             tokio::select! {
@@ -1135,13 +1137,10 @@ impl SessionOperations {
                         parent = None;
                         continue;
                     }
-                    // The posture it inherits is told its Remote as it
-                    // changes, and once again on the next reconnect where
-                    // telling it failed.
-                    let now = self.sessions.remote_posture(subagent).map(|(now, _)| now);
-                    if now != posture {
-                        posture = now;
-                        self.tell_posture(target).await;
+                }
+                changed = settings.changed() => {
+                    if changed.is_err() {
+                        return Followed::Ended;
                     }
                 }
                 changed = changes.changed() => {
@@ -1152,6 +1151,12 @@ impl SessionOperations {
             }
             if self.sessions.remote_follow_wanted(subagent) != Some(true) {
                 return Followed::Ended;
+            }
+            // What it inherits is told its Remote as it changes — its
+            // spawner's posture, one further above, or a Setting here — and
+            // again until it has heard.
+            if heard {
+                self.tell_inheritance(target).await;
             }
         }
     }
@@ -1211,16 +1216,17 @@ impl SessionOperations {
     /// the posture it inherits where it was told another.
     async fn tell_owed(&self, target: &RemoteTarget) {
         self.deliver_owed_stop(target).await;
-        self.tell_posture(target).await;
+        self.tell_inheritance(target).await;
     }
 
-    /// Tells `target`'s Remote the Approval Posture it inherits now, where
-    /// it was last told another (ADR-0036).
-    async fn tell_posture(&self, target: &RemoteTarget) {
-        let Some((posture, told)) = self.sessions.remote_posture(target.session_id) else {
+    /// Tells `target`'s Remote what it inherits now, where it was last told
+    /// otherwise: its Approval Posture (ADR-0036), and how far it may change
+    /// things on a Forge (ADR-0112).
+    async fn tell_inheritance(&self, target: &RemoteTarget) {
+        let Some((now, told)) = self.sessions.remote_inheritance(target.session_id) else {
             return;
         };
-        if posture == told {
+        if told.as_ref() == Some(&now) {
             return;
         }
         let path =
@@ -1232,14 +1238,15 @@ impl SessionOperations {
                 Method::PUT,
                 &path,
                 Some(&UpdateRemoteParentPostureRequest {
-                    spawner_posture: posture.clone(),
+                    spawner_posture: now.posture.clone(),
+                    spawner_forge: now.forge.clone(),
                 }),
             )
             .await;
         if told.is_ok()
             && let Some(persist) = self
                 .sessions
-                .remote_posture_told(target.session_id, posture)
+                .remote_inheritance_told(target.session_id, now)
         {
             self.remote_subagents.write(target.session_id, persist);
         }

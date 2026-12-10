@@ -4,7 +4,8 @@
 //! spawn whose answer is lost, and the Pairing ending.
 
 use shaman::protocol::{
-    BrokeredSubagentEvent, SubagentTreeChange, SubagentTreeRevision, SubagentTreeUpdate,
+    BrokeredSubagentEvent, ClaudePermissionMode, SettingMutation, SubagentTreeChange,
+    SubagentTreeRevision, SubagentTreeUpdate,
 };
 
 use super::*;
@@ -407,6 +408,7 @@ async fn a_spawn_whose_answer_is_lost_is_refused_and_what_it_left_on_the_remote_
     )
     .await;
     let held = HeldRepository::on(&paired.serving);
+    runs_what_it_likes(&paired.peer).await;
     let mut delegating = delegating(&mut paired.peer).await;
     let mut spawn = remote_researcher(&held.repository);
     spawn["worktree"] = json!("map-seams");
@@ -660,6 +662,16 @@ async fn next_turns_reports(server: &mut HostedServer, session_id: SessionId) ->
     reports
 }
 
+/// Has the Agents of `server` run what they like, as one must for a filter a
+/// Repository names to be run for it.
+async fn runs_what_it_likes(server: &HostedServer) {
+    server
+        .mutate_setting(SettingMutation::ProviderClaudePermissionMode {
+            value: Some(ClaudePermissionMode::BypassPermissions),
+        })
+        .await;
+}
+
 /// A Repository on a Serving Server whose checkout of one file holds — once
 /// it says it holds — until the test releases it, so a spawn there naming a
 /// Worktree is answered only then. Its filter runs a script whose paths are
@@ -748,6 +760,7 @@ async fn a_spawn_whose_first_answer_is_lost_is_asked_again_and_spawns_once() {
     )
     .await;
     let held = HeldRepository::on(&paired.serving);
+    runs_what_it_likes(&paired.peer).await;
     let mut delegating = delegating(&mut paired.peer).await;
     let mut spawn = remote_researcher(&held.repository);
     spawn["worktree"] = json!("map-seams");

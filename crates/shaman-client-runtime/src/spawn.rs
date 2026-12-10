@@ -2044,11 +2044,7 @@ pub(crate) fn spawn_pull_request_statuses(
 
 /// Carries out one ask of the work on pull requests on the Server `commands`
 /// reach, each apart from every other.
-pub(crate) fn spawn_work_ask(
-    commands: SessionCommands,
-    ask: WorkAsk,
-    arrivals: Arrivals,
-) {
+pub(crate) fn spawn_work_ask(commands: SessionCommands, ask: WorkAsk, arrivals: Arrivals) {
     let WorkAsk { id, request, .. } = ask;
     let answer = move |arrivals: &Arrivals, result| {
         arrivals

@@ -431,8 +431,18 @@ impl SessionOperations {
         }
         let resolved = self.source_control.resolve_read(reading).await;
         let (outcome, mut aftermath) = if new_worktree {
+            let unrestricted = match asker {
+                MoveAsker::Agent(agent) => self.sessions.runs_unrestricted(agent),
+                // A Sidekick's own act. How one on a Peer stands is nothing
+                // this Server can read, so it runs nothing here; with no
+                // author, the user asks.
+                MoveAsker::Reaching {
+                    author: Some(Author::Sidekick { session_id, .. }),
+                } => self.sessions.runs_unrestricted(*session_id),
+                MoveAsker::Reaching { author } => author.is_none(),
+            };
             let made = self
-                .make_worktree(session_id, &session, directory, resolved)
+                .make_worktree(session_id, &session, directory, resolved, unrestricted)
                 .await?;
             self.move_into_made_worktree(session_id, made).await?
         } else {
@@ -540,6 +550,7 @@ impl SessionOperations {
         session: &Session,
         directory: PathBuf,
         named: ResolvedWorkspace,
+        unrestricted: bool,
     ) -> Result<MadeWorktree<'_>, MoveRefusal> {
         if self.sidekick_workspace.holds(&named.workspace) {
             return Err(MoveRefusal::SidekickDestination);
@@ -591,7 +602,13 @@ impl SessionOperations {
         preparation.begins_no_session = true;
         let made = async {
             self.preparations.save(&preparation)?;
-            self.create_planned_checkout(&mut preparation).await?;
+            self.source_control
+                .making_worktree_for_agent(
+                    &source,
+                    unrestricted,
+                    self.create_planned_checkout(&mut preparation),
+                )
+                .await??;
             preparation.ready = true;
             preparation.admitted_session = Some(session_id);
             self.preparations.save(&preparation)

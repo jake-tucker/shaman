@@ -10,6 +10,10 @@ use crate::protocol::{SessionCatalogChange, SessionChange, SessionId};
 
 use super::{SessionStore, SessionStoreState};
 
+/// The most pull requests, and the most issues, one Session links: each is
+/// kept, told every reader, and read again by whatever follows it.
+pub(crate) const MOST_LINKS: usize = 100;
+
 /// Why a Session holds no links.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(crate) enum HoldsNoLinks {

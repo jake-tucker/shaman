@@ -1649,7 +1649,7 @@ fn a_remote_subagent_names_its_remote_parent_and_its_row_names_its_remote() {
         ancestor_depth: 1,
         origin_max_depth: 4,
         origin_max_concurrent: 10,
-        read_only: false,
+        forge: Default::default(),
     };
     let spawned = Session {
         remote_parent: Some(remote_parent),
@@ -1666,7 +1666,8 @@ fn a_remote_subagent_names_its_remote_parent_and_its_row_names_its_remote() {
             "root_session_id": "0198b27e-3a01-7c4c-a83b-a83a4787453f",
             "ancestor_depth": 1,
             "origin_max_depth": 4,
-            "origin_max_concurrent": 10
+            "origin_max_concurrent": 10,
+            "forge": { "read_only": true, "writes": "readOnly" }
         })
     );
     assert_eq!(

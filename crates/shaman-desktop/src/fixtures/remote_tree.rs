@@ -316,6 +316,6 @@ pub(crate) fn remote_parent(peer_name: &str, parent: SessionId) -> shaman_protoc
         ancestor_depth: 1,
         origin_max_depth: 4,
         origin_max_concurrent: 10,
-        read_only: false,
+        forge: Default::default(),
     }
 }
