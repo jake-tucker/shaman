@@ -80,6 +80,9 @@ pub struct GitSourceControl {
     mutation_timeout: Duration,
     /// The most of a listing of changed files that is read.
     listing_bytes: usize,
+    /// The Shaman run where one is needed apart from this process; this very
+    /// program where none is named.
+    shaman: Option<PathBuf>,
     configuration_file: Option<PathBuf>,
     observer: Option<std::sync::Arc<dyn super::PreparationObserver>>,
     /// Worktrees whose identity a prior observation validated with Git. Each
@@ -313,6 +316,7 @@ impl GitSourceControl {
             timeout: Duration::from_secs(5),
             mutation_timeout: Duration::from_secs(120),
             listing_bytes: actions::LISTING_BYTES,
+            shaman: None,
             configuration_file: None,
             observer: None,
             validated_roots: Mutex::new(HashMap::new()),
@@ -363,6 +367,12 @@ impl GitSourceControl {
     }
     pub fn with_mutation_timeout(mut self, timeout: Duration) -> Self {
         self.mutation_timeout = timeout;
+        self
+    }
+    /// Runs the Shaman at `path` where one is needed apart from this process,
+    /// for a Server hosted by a program that is none itself.
+    pub fn with_shaman(mut self, path: impl Into<PathBuf>) -> Self {
+        self.shaman = Some(path.into());
         self
     }
     /// Reads no more than `bytes` of a listing of changed files, where an

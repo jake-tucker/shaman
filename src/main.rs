@@ -83,6 +83,10 @@ enum CliCommand {
     /// its endpoint and token in its environment.
     #[command(name = shaman::broker_stdio::COMMAND, hide = true)]
     BrokerStdio,
+    /// Sends Ctrl-C to all that share the console of a process, for a Server asking a hook to end.
+    #[cfg(windows)]
+    #[command(name = shaman::interrupt::COMMAND, hide = true)]
+    Interrupt { process: u32 },
     /// Prints build, protocol, and ADR-0099 update-eligibility metadata as JSON without starting a Server.
     #[command(name = wsl_helpers::BUILD_INFO_COMMAND, hide = true)]
     BuildInfo,
@@ -217,6 +221,8 @@ async fn carry_out(asked: std::result::Result<Cli, ExitCode>) -> Result<ExitCode
         Some(CliCommand::BrokerStdio) => {
             return Ok(on_the_heap(shaman::broker_stdio::run).await);
         }
+        #[cfg(windows)]
+        Some(CliCommand::Interrupt { process }) => return Ok(shaman::interrupt::run(process)),
         Some(CliCommand::BuildInfo) => return Ok(wsl_helpers::run_build_info()),
         Some(CliCommand::WslKeep(arguments)) => {
             let config = default_client_config()?;

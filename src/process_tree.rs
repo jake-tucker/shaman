@@ -132,9 +132,21 @@ impl ProcessTree {
     /// Whoever asks waits as long as it will for [`ProcessTree::root_has_ended`] and then takes
     /// down what is left with [`ProcessTree::terminate`], which a tree once asked is as it is
     /// dropped too, whatever its [`Descendants`] say and though its root has ended.
-    pub(crate) async fn ask_to_end(&self) -> io::Result<()> {
-        let asking = lock(&self.root).ask_tree()?;
-        asking.await
+    ///
+    /// On Windows `shaman` is the Shaman the Ctrl-C is sent by, or this very one where none is
+    /// named (see [`crate::interrupt`]).
+    pub(crate) async fn ask_to_end(&self, shaman: Option<&std::path::Path>) -> io::Result<()> {
+        #[cfg(windows)]
+        {
+            // Its root is not reaped while the tree is held, so the number stays its own.
+            let root = lock(&self.root).ask_tree()?;
+            console::interrupt(root, shaman).await
+        }
+        #[cfg(not(windows))]
+        {
+            let _ = shaman;
+            lock(&self.root).ask_tree()
+        }
     }
 
     /// Whether the root has ended. It is reaped if it has, and the tree still held.
@@ -515,7 +527,7 @@ impl Root {
 impl Root {
     /// Signals every process in the tree's group to end; see [`ProcessTree::ask_to_end`]. The
     /// anchor ignores it, and so goes on holding the group.
-    fn ask_tree(&mut self) -> io::Result<std::future::Ready<io::Result<()>>> {
+    fn ask_tree(&mut self) -> io::Result<()> {
         self.asked = true;
         let asked = self.containment.signal_group(libc::SIGTERM);
         if let Some(id) = self
@@ -526,7 +538,7 @@ impl Root {
             // Directly as well, in case it left its group. It is unreaped, and so its ID its own.
             unsafe { libc::kill(id, libc::SIGTERM) };
         }
-        Ok(std::future::ready(asked))
+        asked
     }
 }
 
@@ -733,19 +745,13 @@ impl Root {
 
 #[cfg(windows)]
 impl Root {
-    /// Sends the tree Ctrl-C; see [`ProcessTree::ask_to_end`].
-    fn ask_tree(&mut self) -> io::Result<impl Future<Output = io::Result<()>> + use<>> {
+    /// Takes the tree to have been asked to end, answering with the process whose console it
+    /// shares; see [`ProcessTree::ask_to_end`].
+    fn ask_tree(&mut self) -> io::Result<u32> {
         self.asked = true;
-        let root = self
-            .child
+        self.child
             .id()
-            .ok_or_else(|| io::Error::other("the tree's root has ended"))?;
-        Ok(async move {
-            // Waited on for the event to arrive, so on a thread that may wait.
-            tokio::task::spawn_blocking(move || console::interrupt(root))
-                .await
-                .map_err(io::Error::other)?
-        })
+            .ok_or_else(|| io::Error::other("the tree's root has ended"))
     }
 }
 
@@ -802,43 +808,17 @@ impl ProcessTree {
 /// reaches the tree and nothing else.
 #[cfg(windows)]
 pub(crate) mod console {
-    use std::{
-        io,
-        sync::{
-            Mutex, PoisonError,
-            atomic::{AtomicBool, Ordering},
-        },
-        time::{Duration, Instant},
-    };
+    use std::{io, path::Path, process::Stdio, time::Duration};
 
-    use windows_sys::Win32::System::Console::{
-        AttachConsole, CTRL_C_EVENT, FreeConsole, GenerateConsoleCtrlEvent, GetConsoleProcessList,
-        GetStdHandle, STD_ERROR_HANDLE, STD_INPUT_HANDLE, STD_OUTPUT_HANDLE, SetConsoleCtrlHandler,
-        SetStdHandle,
-    };
+    use tokio::process::Command;
+    use windows_sys::Win32::System::Console::{GetConsoleProcessList, SetConsoleCtrlHandler};
 
-    /// How long the event is waited for here, where it is heard as it is in the tree, before the
-    /// console is let go of: one that goes first takes the event with it.
-    const HEARD_WITHIN: Duration = Duration::from_millis(500);
-
-    /// Held by the one interrupt under way: a process has one console at a time.
-    static INTERRUPTING: Mutex<()> = Mutex::new(());
-    static HEARD: AtomicBool = AtomicBool::new(false);
-
-    /// Takes the event for this process, which shares the tree's console as it is sent, so
-    /// nothing of Shaman's own takes it for a request to stop. The last handler added is the
-    /// first asked.
-    unsafe extern "system" fn swallow(event: u32) -> windows_sys::core::BOOL {
-        if event != CTRL_C_EVENT {
-            return 0;
-        }
-        HEARD.store(true, Ordering::Release);
-        1
-    }
+    /// How long the Shaman run to send Ctrl-C may take to have sent it.
+    const SENT_WITHIN: Duration = Duration::from_secs(3);
 
     /// Whether this process has a console of its own, as one run in a terminal does and a
     /// Server in the background does not.
-    pub(crate) fn has_one() -> bool {
+    fn has_one() -> bool {
         let mut first = 0;
         unsafe { GetConsoleProcessList(&raw mut first, 1) != 0 }
     }
@@ -852,43 +832,34 @@ pub(crate) mod console {
         }
     }
 
-    /// Sends Ctrl-C to every process sharing the console of `process`. A process has one console
-    /// at most, so one that has its own cannot reach another's, and is refused.
-    pub(super) fn interrupt(process: u32) -> io::Result<()> {
-        let _one = INTERRUPTING.lock().unwrap_or_else(PoisonError::into_inner);
-        if has_one() {
-            return Err(io::Error::other("this process has a console of its own"));
-        }
-        let kinds = [STD_INPUT_HANDLE, STD_OUTPUT_HANDLE, STD_ERROR_HANDLE];
-        // Attaching may point these at the console, which is then gone.
-        let handles = kinds.map(|kind| unsafe { GetStdHandle(kind) });
-        if unsafe { AttachConsole(process) } == 0 {
-            return Err(io::Error::last_os_error());
-        }
-        HEARD.store(false, Ordering::Release);
-        let added = unsafe { SetConsoleCtrlHandler(Some(swallow), 1) } != 0;
-        let sent = if added {
-            match unsafe { GenerateConsoleCtrlEvent(CTRL_C_EVENT, 0) } {
-                0 => Err(io::Error::last_os_error()),
-                _ => Ok(()),
-            }
-        } else {
-            Err(io::Error::last_os_error())
+    /// Has `shaman`, or this very program, send Ctrl-C to every process sharing the console of
+    /// `process`.
+    pub(super) async fn interrupt(process: u32, shaman: Option<&Path>) -> io::Result<()> {
+        let mut command = match shaman {
+            Some(shaman) => Command::new(shaman),
+            None => Command::new(std::env::current_exe()?),
         };
-        let until = Instant::now() + HEARD_WITHIN;
-        while sent.is_ok() && !HEARD.load(Ordering::Acquire) && Instant::now() < until {
-            std::thread::sleep(Duration::from_millis(1));
+        command
+            .arg(crate::interrupt::COMMAND)
+            .arg(process.to_string());
+        interrupt_by(command).await
+    }
+
+    /// Waits for `command`, which sends it, to have done so.
+    pub(super) async fn interrupt_by(mut command: Command) -> io::Result<()> {
+        command.stdin(Stdio::null());
+        let sent = tokio::time::timeout(SENT_WITHIN, super::output(&mut command))
+            .await
+            .map_err(|_| io::Error::from(io::ErrorKind::TimedOut))??;
+        if sent.status.success() {
+            return Ok(());
         }
-        unsafe {
-            FreeConsole();
-            if added {
-                SetConsoleCtrlHandler(Some(swallow), 0);
-            }
-            for (kind, handle) in kinds.into_iter().zip(handles) {
-                SetStdHandle(kind, handle);
-            }
-        }
-        sent
+        let said = String::from_utf8_lossy(&sent.stderr);
+        Err(io::Error::other(format!(
+            "Ctrl-C was not sent ({}): {}",
+            sent.status,
+            said.trim()
+        )))
     }
 }
 
@@ -909,7 +880,7 @@ impl Root {
         self.child.start_kill()
     }
 
-    fn ask_tree(&mut self) -> io::Result<std::future::Ready<io::Result<()>>> {
+    fn ask_tree(&mut self) -> io::Result<()> {
         self.asked = true;
         Err(io::Error::other("a tree cannot be asked to end here"))
     }
@@ -1747,5 +1718,101 @@ mod windows_tests {
         drop(tree);
 
         assert_ended(&processes);
+    }
+}
+
+/// Asking a tree to end with Ctrl-C, which goes to whatever shares its console.
+#[cfg(all(test, windows))]
+mod interrupt_tests {
+    use std::{
+        path::{Path, PathBuf},
+        process::Stdio,
+        time::{Duration, Instant},
+    };
+
+    use super::{Descendants, ProcessTree, console};
+
+    /// What a process ends with that Ctrl-C ended.
+    const ENDED_BY_CTRL_C: i32 = 0xC000_013A_u32 as i32;
+    /// The directory this very program, run as the Shaman that sends Ctrl-C, waits in.
+    const WAITS_IN: &str = "SHAMAN_INTERRUPT_TEST_WAITS_IN";
+    const INTERRUPTS: &str = "SHAMAN_INTERRUPT_TEST_INTERRUPTS";
+    const DEADLINE: Duration = Duration::from_secs(30);
+
+    fn wait_for(file: &Path) {
+        let until = Instant::now() + DEADLINE;
+        while !file.exists() {
+            assert!(Instant::now() < until, "{} never came", file.display());
+            std::thread::sleep(Duration::from_millis(2));
+        }
+    }
+
+    /// No test of its own: run by the one below as the process that sends Ctrl-C, told when to.
+    #[test]
+    #[ignore = "run by the test that asks a tree to end"]
+    fn sends_ctrl_c_once_it_is_told_to() {
+        let Some(directory) = std::env::var_os(WAITS_IN).map(PathBuf::from) else {
+            return;
+        };
+        let process = std::env::var(INTERRUPTS).unwrap().parse().unwrap();
+        crate::interrupt::interrupt(process, || {
+            std::fs::write(directory.join("joined"), "").unwrap();
+            wait_for(&directory.join("send"));
+        })
+        .unwrap();
+    }
+
+    /// Nothing else this process starts meanwhile hears it, however it is started: not even one
+    /// that shares whatever console this process has.
+    #[tokio::test]
+    async fn a_child_started_as_a_tree_is_asked_to_end_hears_nothing_of_it() {
+        // As a Server in the background, which has no console, and lets its children heed one.
+        unsafe { windows_sys::Win32::System::Console::FreeConsole() };
+        console::let_children_heed_interrupts();
+        let directory = tempfile::tempdir().unwrap();
+        let mut asked = tokio::process::Command::new("ping");
+        asked
+            .args(["-n", "60", "127.0.0.1"])
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null());
+        let (tree, _) = ProcessTree::spawn(&mut asked, Descendants::EndWithRoot)
+            .await
+            .unwrap();
+        let mut sends = tokio::process::Command::new(std::env::current_exe().unwrap());
+        sends
+            .args([
+                "--exact",
+                "process_tree::interrupt_tests::sends_ctrl_c_once_it_is_told_to",
+                "--ignored",
+            ])
+            .env(WAITS_IN, directory.path())
+            .env(
+                INTERRUPTS,
+                super::lock(&tree.root).ask_tree().unwrap().to_string(),
+            );
+        // Waited on for as long as this test holds it up, which it does for a moment.
+        let sending = tokio::spawn(console::interrupt_by(sends));
+        let joined = directory.path().join("joined");
+        tokio::task::spawn_blocking(move || wait_for(&joined))
+            .await
+            .unwrap();
+
+        let mut beside = std::process::Command::new("ping")
+            .args(["-n", "60", "127.0.0.1"])
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+            .unwrap();
+        std::fs::write(directory.path().join("send"), "").unwrap();
+        sending.await.unwrap().expect("it is sent");
+        let ended = tokio::time::timeout(DEADLINE, tree.wait()).await;
+        let untouched = beside.try_wait();
+        let _ = beside.kill();
+        let _ = beside.wait();
+
+        assert_eq!(ended.unwrap().unwrap().code(), Some(ENDED_BY_CTRL_C));
+        assert!(matches!(untouched, Ok(None)), "{untouched:?}");
     }
 }
