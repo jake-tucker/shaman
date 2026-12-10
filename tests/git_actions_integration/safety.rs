@@ -313,6 +313,76 @@ async fn no_credential_and_nothing_of_a_secret_file_reaches_the_provider() {
 }
 
 #[tokio::test]
+async fn a_file_called_much_as_a_secret_one_is_reaches_the_provider_cleaned() {
+    let clone = UserClone::new();
+    let mut served = Served::start(&clone).await;
+    for (kept, name) in [
+        ("env", ".env"),
+        ("env-local", ".env.local"),
+        ("rsa", "keys/ID_RSA"),
+        ("rsa-bak", "id_rsa.bak"),
+        ("ecdsa-sk", "id_ecdsa_sk"),
+        ("ed25519-old", "id_ed25519_old"),
+        ("xmss", "id_xmss"),
+    ] {
+        clone.write(
+            name,
+            &format!(
+                "kept-{kept}
+"
+            ),
+        );
+    }
+    for (told, name) in [
+        ("map", "src/id_map.rs"),
+        ("rsapi", "src/id_rsapi.rs"),
+        ("public", "id_ed25519.pub"),
+        ("old-public", "id_rsa_old.pub"),
+        ("example", "app/.env.example"),
+        ("sample", ".env.sample"),
+        ("template", ".env.template"),
+    ] {
+        clone.write(
+            name,
+            &format!(
+                "told-{told}
+"
+            ),
+        );
+    }
+    clone.write(
+        ".env.example",
+        "told-root
+TOKEN=ghp_0123456789abcdefghijABCDEF
+",
+    );
+    let (_, prompt, _) = written!(
+        served.codex, GIT_GENERATE_COMMIT_MESSAGE_PATH,
+        json!({ "directory": clone.main }),
+        json!({ "subject": "Improve", "body": "" })
+        => GeneratedCommitMessage
+    );
+    assert!(!prompt.contains("kept-"), "{prompt}");
+    assert!(!prompt.contains("ghp_0123"), "{prompt}");
+    for told in [
+        "map",
+        "rsapi",
+        "public",
+        "old-public",
+        "example",
+        "sample",
+        "template",
+        "root",
+    ] {
+        let told = format!(
+            "+told-{told}
+"
+        );
+        assert_eq!(prompt.matches(&told).count(), 1, "{told}: {prompt}");
+    }
+}
+
+#[tokio::test]
 async fn reading_a_change_writes_nothing_to_the_repository() {
     let clone = UserClone::new();
     let mut served = Served::start(&clone).await;
