@@ -5,6 +5,7 @@
 //! Worktrees, under its Repository's mutation guard, which its caller holds,
 //! and puts back what it made where it fails part way.
 use super::*;
+use crate::protocol::BASE_BRANCHES_LISTED;
 use crate::source_control::{
     BranchStanding, CheckedOutPullRequest, CommitSummary, FetchedPullRequest, GitRemote,
     LocalWorkingTreeStatus, PullRequestCheckedOut, PullRequestCheckoutPlace,
@@ -185,6 +186,30 @@ pub(super) fn default_branch(refs: &[ListedRef]) -> Option<String> {
         .map(str::to_owned)
 }
 
+/// The branches a pull request may merge into: those of the remote the default
+/// branch `default` is of, or the local ones where it is of none, the default
+/// first and the rest by name.
+fn base_branches(refs: &[ListedRef], default: Option<&str>) -> Vec<String> {
+    let Some(default) = default else {
+        return Vec::new();
+    };
+    let short = short_name(default);
+    let under = match default.split_once('/') {
+        Some((remote, _)) => format!("refs/remotes/{remote}/"),
+        None => "refs/heads/".to_owned(),
+    };
+    let rest = refs
+        .iter()
+        .filter(|reference| reference.points_to.is_none())
+        .filter_map(|reference| reference.name.strip_prefix(&under))
+        .filter(|name| *name != short);
+    std::iter::once(short)
+        .chain(rest)
+        .take(BASE_BRANCHES_LISTED)
+        .map(str::to_owned)
+        .collect()
+}
+
 impl GitSourceControl {
     /// What `args` printed, or what Git said refusing them.
     pub(super) async fn output_of(
@@ -267,6 +292,7 @@ impl GitSourceControl {
         parse_status(&output.stdout, &mut status);
         let listed = self.listed_refs(directory).await?;
         status.default_base_branch = default_branch(&listed);
+        status.base_branches = base_branches(&listed, status.default_base_branch.as_deref());
         if let Some(default) = &status.default_base_branch {
             status.is_default_branch = status.branch.as_deref() == Some(short_name(default));
             if status.head_sha.is_some() {

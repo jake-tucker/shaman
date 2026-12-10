@@ -1,5 +1,5 @@
 {
-  "protocol_version": 151,
+  "protocol_version": 152,
   "protocol_floor": 136,
   "headers": {
     "accept-encoding": {
@@ -18883,6 +18883,12 @@
               "type": "null"
             }
           ]
+        },
+        "base_branches": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          }
         }
       },
       "required": [

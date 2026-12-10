@@ -383,6 +383,9 @@ pub struct WorkingTreeStatusRequest {
     pub directory: PathBuf,
 }
 
+/// The most branches a [`WorkingTreeStatus`] names to merge into.
+pub const BASE_BRANCHES_LISTED: usize = 50;
+
 /// A Worktree's status as its branch's actions are offered from: what is
 /// changed, staged and untracked, how its branch stands against its upstream
 /// and its default branch, and the pull request it has, as last read.
@@ -431,6 +434,12 @@ pub struct WorkingTreeStatus {
     pub push_target: Option<PushTarget>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub new_branch_push_target: Option<PushTarget>,
+    /// The branches a pull request from here may merge into, by the name each
+    /// has in its own repository, as they were last heard of and no more than
+    /// [`BASE_BRANCHES_LISTED`]: to be offered, not to be held to. None from a
+    /// Server that does not say (added at protocol 152).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub base_branches: Vec<String>,
 }
 
 /// Where a push goes.

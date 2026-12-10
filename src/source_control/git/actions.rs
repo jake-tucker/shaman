@@ -9,7 +9,7 @@ use super::{
 };
 use crate::source_control::{
     ActionStanding, BranchActions, BranchChanges, ChangeBudget, CommitChanges, HookWatch,
-    MadeCommit, MadePush, PullRequestTemplate, PushRoute, StagedCommit, naming,
+    MadeCommit, MadePush, PullRequestTemplate, PushRoute, RemoteBranch, StagedCommit, naming,
     without_credentials,
 };
 use std::ffi::OsStr;
@@ -966,6 +966,40 @@ impl BranchActions for GitSourceControl {
         } else {
             watched.said
         }))
+    }
+    async fn remote_branch(
+        &self,
+        root: &Path,
+        remote: &str,
+        branch: &str,
+    ) -> Result<RemoteBranch, GitActionError> {
+        self.check_branch_name(root, branch).await?;
+        if no_option(remote) {
+            let reference = format!("refs/heads/{branch}");
+            let mut args = cloning::NO_COMMAND_TRANSPORT.to_vec();
+            args.extend(["ls-remote", "--exit-code", "--", remote, &reference]);
+            let ssh = self.unasking_ssh(root).await;
+            let environment = cloning::unasking_environment(ssh.as_deref());
+            let asked = self
+                .run(root, &args, self.timeout, None, &environment)
+                .await;
+            // Git answers 2 where the remote has no such ref, and anything
+            // else where it could not be asked.
+            match asked.ok().and_then(|output| output.status.code()) {
+                Some(0) => return Ok(RemoteBranch::There),
+                Some(2) => return Ok(RemoteBranch::Missing),
+                _ => {}
+            }
+        }
+        let known = self
+            .commit_of(root, &format!("refs/remotes/{remote}/{branch}"))
+            .await
+            .map_err(failed)?;
+        Ok(if known.is_some() {
+            RemoteBranch::There
+        } else {
+            RemoteBranch::Unheard
+        })
     }
     async fn branch_changes(
         &self,

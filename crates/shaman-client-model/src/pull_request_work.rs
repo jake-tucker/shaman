@@ -62,7 +62,7 @@ pub use actions::{
     ACTIONS, ActionPlan, ActionRun, ActionsReading, ActionsSheet, CONFIRMS_AFTER_MS, CopyReading,
     CopyStanding, FileRow, FilesReading, GIT_ACTIONS, HookOutput, NextTry, OUTPUT_BYTES,
     OUTPUT_LINES, OutputKind, OutputLine, PhaseStanding, PhaseStep, RunStanding, WRITING,
-    WRITTEN_AS_IT_RUNS, action_label, action_verb, phase_label,
+    WRITTEN_AS_IT_RUNS, action_label, action_of, action_verb, phase_label,
 };
 pub use asks::{WorkAnswer, WorkAsk, WorkFailure, WorkRequest, WorkResponse};
 pub use branches::{ChangedFile, Workplace, WorktreeAt, changed_files, smart_action, unpushed};

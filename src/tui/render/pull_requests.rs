@@ -1021,6 +1021,7 @@ fn actions_sheet(
         );
         field = Some((drawn.len(), LABEL.width(), caret));
         drawn.extend(rows);
+        drawn.extend(suggested_bases(reading, width, theme));
         drawn.push(Row::default());
     }
     if let Some((_, files)) = reading
@@ -1186,7 +1187,9 @@ fn actions_sheet(
         )
         .acting(WorkTarget::Submit),
     );
-    let keys = if field.is_some() {
+    let keys = if reading.editing_base.is_some() {
+        "Enter or Esc done"
+    } else if field.is_some() {
         "Tab next field · Ctrl+S or Esc done"
     } else if reading
         .files
@@ -1212,6 +1215,20 @@ fn actions_sheet(
         }),
         foot: noticed_foot(work, said, keys, width, theme),
     }
+}
+
+/// The branches known to be there to merge into, beneath the field one is
+/// written in: Tab takes the first.
+fn suggested_bases(reading: &ActionsReading<'_>, width: usize, theme: &Theme) -> Vec<Row> {
+    if reading.base_suggestions.is_empty() {
+        return Vec::new();
+    }
+    let mut chips = vec![chip("Tab takes the first:", theme.text.subdued)];
+    chips.extend(reading.base_suggestions.iter().map(|branch| {
+        chip(truncate_to_width(branch, width), theme.accent.primary)
+            .acting(WorkTarget::Base(branch.clone()))
+    }));
+    chip_rows(chips, "  ", theme.text.subdued, width)
 }
 
 fn titled(reading: &ActionsReading<'_>) -> String {
@@ -1441,6 +1458,9 @@ fn run_sheet(
             rows::field_rows(text, caret, "  ", width, &state.work.field_width, theme);
         let mut rows = vec![Row::styled(label, theme.text.subdued)];
         rows.extend(field);
+        if which == WorkField::BaseBranch {
+            rows.extend(suggested_bases(reading, width, theme));
+        }
         return DrawnSheet {
             title: titled(reading),
             head,
@@ -1455,7 +1475,11 @@ fn run_sheet(
             foot: noticed_foot(
                 work,
                 Vec::new(),
-                "Tab next field · Ctrl+S or Esc done",
+                if which == WorkField::BaseBranch {
+                    "Enter or Esc done"
+                } else {
+                    "Tab next field · Ctrl+S or Esc done"
+                },
                 width,
                 theme,
             ),

@@ -57,7 +57,8 @@ use crate::{
     sessions::SessionStore,
     source_control::{
         ActionStanding, BranchActions, BranchChanges, Cancellation, Canceller, CommitChanges,
-        HookEvent, HookWatch, PushRoute, SourceControlService, naming, without_credentials,
+        HookEvent, HookWatch, PushRoute, RemoteBranch, SourceControlService, naming,
+        without_credentials,
     },
 };
 
@@ -381,6 +382,11 @@ impl GitActions {
         };
         self.refuse_unready(&place, &asked, &standing, base.as_deref())
             .await?;
+        if asked.action.creates_pull_request()
+            && let Some(base) = &base
+        {
+            self.refuse_no_base(&place, &standing, base).await?;
+        }
 
         let (canceller, cancellation) = Canceller::new();
         let log = ActionLog::new(self.parts.clock.clone());
@@ -451,6 +457,37 @@ impl GitActions {
             });
         });
         Ok(id)
+    }
+
+    /// Refuses a pull request into a branch `base` that the repository it is
+    /// opened in does not have, before anything is committed or pushed for it.
+    /// The default branch is there as surely as the repository is.
+    async fn refuse_no_base(
+        &self,
+        place: &Place,
+        standing: &ActionStanding,
+        base: &str,
+    ) -> Result<(), GitActionError> {
+        if standing.default_branch.as_deref() == Some(base) {
+            return Ok(());
+        }
+        let root = &place.checkout.root;
+        // With none of its remotes on a Forge Host, opening it says so.
+        let Some((remote, repository)) = self.parts.pull_requests.base_remote(root).await else {
+            return Ok(());
+        };
+        let why = match self.git()?.remote_branch(root, &remote, base).await? {
+            RemoteBranch::There => return Ok(()),
+            RemoteBranch::Missing => format!("{repository} has no branch {base}"),
+            RemoteBranch::Unheard => format!(
+                "{remote} could not be asked whether {repository} has a branch {base}, and none \
+                 is known here"
+            ),
+        };
+        Err(refused(
+            GitActionErrorKind::InvalidRequest,
+            format!("{why}, so nothing was done: name another base branch to merge into"),
+        ))
     }
 
     /// Refuses an action that can be told not to do what it is asked before

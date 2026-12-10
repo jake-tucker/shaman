@@ -11919,18 +11919,10 @@ impl Application {
             | SemanticCommandId::GitPullRequest
             | SemanticCommandId::GitCommitPush
             | SemanticCommandId::GitCommitPushPullRequest => {
-                use crate::protocol::GitStackedAction as Action;
                 if self.refuse_if_unavailable(command) {
                     return Ok(ApplicationTransition::Continue);
                 }
-                self.toggle_git_actions(match command {
-                    SemanticCommandId::GitCommit => Some(Action::Commit),
-                    SemanticCommandId::GitPush => Some(Action::Push),
-                    SemanticCommandId::GitPullRequest => Some(Action::CreatePr),
-                    SemanticCommandId::GitCommitPush => Some(Action::CommitPush),
-                    SemanticCommandId::GitCommitPushPullRequest => Some(Action::CommitPushPr),
-                    _ => None,
-                });
+                self.toggle_git_actions(shaman_client_model::pull_request_work::action_of(command));
                 Ok(self.spend_slash_command())
             }
             SemanticCommandId::PullRequestCheckout => {

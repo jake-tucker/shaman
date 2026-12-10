@@ -201,6 +201,7 @@ pub(crate) fn tree(changed: &[&str]) -> WorkingTreeStatus {
         pull_request: None,
         push_target: Some(to_origin(Some("steady-menu"))),
         new_branch_push_target: Some(to_origin(None)),
+        base_branches: vec!["main".to_owned(), "release/0.9".to_owned()],
     }
 }
 
@@ -429,6 +430,44 @@ fn a_session_is_told_by_the_pull_request_holding_it_then_an_open_one() {
             .number,
         2
     );
+}
+
+#[test]
+fn a_base_is_suggested_by_what_is_written_of_it_and_one_written_whole_is_left_alone() {
+    let mut work = work();
+    let place = place();
+    let mut status = tree(&["menu.rs"]);
+    status.base_branches = [
+        "main",
+        "steady-menu",
+        "maintenance",
+        "Release/0.9",
+        "sly\u{202e}",
+    ]
+    .map(str::to_owned)
+    .to_vec();
+    work.open_actions(place, Some(GitStackedAction::CommitPushPr), &[]);
+    let ask = asked(&mut work, is_tree);
+    answer(&mut work, &ask, WorkResponse::WorkingTree(Box::new(status)));
+    let suggested = |work: &PullRequestWork| work.actions_reading().unwrap().base_suggestions;
+    assert_eq!(
+        suggested(&work),
+        ["main", "maintenance", "Release/0.9"],
+        "neither the branch itself nor one that is not drawn as it is named"
+    );
+    work.edit_field(WorkField::BaseBranch);
+    work.set_text("rel".to_owned());
+    assert_eq!(suggested(&work), ["Release/0.9"]);
+    assert!(work.take_base(None));
+    assert_eq!(
+        work.text_field(),
+        Some((WorkField::BaseBranch, "Release/0.9"))
+    );
+    work.set_text("main".to_owned());
+    assert!(!work.take_base(None), "it is one, whatever else holds it");
+    assert!(work.take_base(Some("maintenance".to_owned())));
+    work.choose_action(GitStackedAction::Commit);
+    assert!(suggested(&work).is_empty(), "nothing is merged");
 }
 
 #[test]

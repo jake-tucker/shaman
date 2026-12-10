@@ -152,6 +152,7 @@ fn tree(repository: RepositoryId, changed: &[&str]) -> WorkingTreeStatus {
             host: Some("github.com".to_owned()),
         }),
         new_branch_push_target: None,
+        base_branches: vec!["main".to_owned(), "release/0.9".to_owned()],
     }
 }
 
@@ -996,6 +997,31 @@ fn an_action_is_set_out_file_by_file_with_words_its_reader_may_change() {
         Some("Change bar.rs and menu.rs!")
     );
     assert_eq!(request.pr_title.as_deref(), Some("Steady the menu"));
+}
+
+#[test]
+fn a_base_is_taken_from_the_branches_known_to_be_there() {
+    let mut desk = Desk::open();
+    desk.changes(&["menu.rs"]);
+    desk.leader('c');
+    desk.changes(&["menu.rs"]);
+    desk.press(KeyCode::Char('B'));
+    assert_shows(
+        &desk.frame(WIDE),
+        &["Merge into:", "Tab takes the first:  main  release/0.9"],
+    );
+    desk.write("rel");
+    assert_shows(&desk.frame(WIDE), &["Tab takes the first:  release/0.9"]);
+    desk.press(KeyCode::Tab);
+    let frame = desk.frame(WIDE);
+    assert_shows(
+        &frame,
+        &["Merge into: release/0.9", "pull request into release/0.9"],
+    );
+    assert_hides(&frame, &["Tab takes the first"]);
+    // What is taken is written on from its end.
+    desk.write("1");
+    assert_shows(&desk.frame(WIDE), &["Merge into: release/0.91"]);
 }
 
 #[test]
