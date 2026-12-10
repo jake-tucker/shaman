@@ -1244,5 +1244,36 @@ async fn a_client_browses_and_changes_issues_everywhere_through_the_runtime() {
             (held.model.issues().view_label() == ("Everything".to_owned(), false)).then_some(())
         })
         .await;
+
+    // A filter an older Server would pass over in silence is asked of the
+    // Remote once it has said what it speaks.
+    client
+        .act(|held| {
+            held.issues(|issues| {
+                issues.refresh();
+                issues.open_filters_sheet();
+                issues.sheet_move(1);
+                for _ in 0..3 {
+                    issues.sheet_toggle();
+                }
+                issues.sheet_back();
+            })
+        })
+        .await;
+    client
+        .until("both servers' issues are listed by it", |held| {
+            let issues = held.model.issues();
+            (!issues.is_reading() && issues.rows().len() == 3 && issues.banners().is_empty())
+                .then_some(())
+        })
+        .await;
+    assert!(
+        there.graphql_requests().iter().any(|request| {
+            request.variables["query"]
+                .as_str()
+                .is_some_and(|query| query.contains("mentions:@me"))
+        }),
+        "the Remote searched for who is mentioned"
+    );
     client.stop().await;
 }

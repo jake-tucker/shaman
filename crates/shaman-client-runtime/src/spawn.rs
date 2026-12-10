@@ -1988,14 +1988,22 @@ pub(crate) fn forge_failure(error: anyhow::Error) -> ForgeFailure {
 /// a Remote's through its Pairing, as any Peer may ask it. Each ask is
 /// carried out apart, so one Server slow to answer holds back no other's.
 pub(crate) fn spawn_issues_ask(
+    administration: Administration,
     commands: SessionCommands,
     ask: shaman_client_model::issues::IssuesAsk,
     arrivals: Arrivals,
 ) {
     tokio::spawn(async move {
-        let result = carry_out_issues_request(&commands, ask.request)
-            .await
-            .map_err(issue_failure);
+        let result = match (&ask.request, ask.origin.remote_name()) {
+            // What a Remote speaks is this machine's Server's to find out.
+            (shaman_client_model::issues::IssuesRequest::Speaks, Some(remote)) => {
+                administration.probe_remote(remote).await.map(|health| {
+                    shaman_client_model::issues::IssuesResponse::Speaks(health.protocol_version)
+                })
+            }
+            _ => carry_out_issues_request(&commands, ask.request).await,
+        }
+        .map_err(issue_failure);
         let _ = arrivals.send(Arrival::Answer(RuntimeEvent::Issues(Box::new(
             shaman_client_model::issues::IssuesAnswer { id: ask.id, result },
         ))));
@@ -2008,6 +2016,7 @@ async fn carry_out_issues_request(
 ) -> anyhow::Result<shaman_client_model::issues::IssuesResponse> {
     use shaman_client_model::issues::{IssuesRequest as Request, IssuesResponse as Response};
     Ok(match request {
+        Request::Speaks => Response::Speaks(Some(shaman_protocol::PROTOCOL_VERSION)),
         Request::Scopes => Response::Scopes(commands.issue_scopes().await?),
         Request::Workspaces => Response::Workspaces(commands.list_workspaces().await?.workspaces),
         Request::Sessions => Response::Sessions(
