@@ -8,14 +8,10 @@ use std::collections::HashMap;
 
 use diesel::prelude::*;
 
-use super::{
-    StorageError,
-    pull_request_link_table::{PullRequestKeyColumns, read_word, word},
-    stamp_column,
-};
+use super::{StorageError, pull_request_link_table::PullRequestKeyColumns, stamp_column};
 use crate::{
     forge::pr_watch::PullRequestWatch,
-    protocol::{PullRequestRef, PullRequestWatchUntil, SessionTimestamp},
+    protocol::{PullRequestRef, SessionTimestamp},
     provider::PullRequestWatchUpdate,
 };
 
@@ -32,6 +28,10 @@ pub(crate) struct StoredPullRequestWatch {
     pub(crate) holding_since: Option<SessionTimestamp>,
     /// What the Agent is owed, oldest first.
     pub(crate) owed: Vec<PullRequestWatchUpdate>,
+    /// How many of those, from the oldest, a Provider is being handed now.
+    /// Never stored: a Server that stops meanwhile never learns whether it
+    /// took them, and owes them still.
+    pub(crate) handed: usize,
     /// How many times in a row waking the Agent to be told has failed.
     pub(crate) failed_wakes: u32,
     pub(crate) last_checked_at: Option<SessionTimestamp>,
@@ -46,6 +46,7 @@ impl StoredPullRequestWatch {
             ended: None,
             holding_since: None,
             owed: Vec::new(),
+            handed: 0,
             failed_wakes: 0,
             last_checked_at: None,
         }
@@ -59,8 +60,6 @@ diesel::table! {
         host -> Text,
         repository -> Text,
         number -> BigInt,
-        active -> Bool,
-        until -> Text,
         holding_since -> Nullable<BigInt>,
         watch_json -> Nullable<Text>,
         ended_watch_json -> Nullable<Text>,
@@ -79,8 +78,6 @@ pub(super) struct PullRequestWatchRow {
     host: String,
     repository: String,
     number: i64,
-    active: bool,
-    until: String,
     holding_since: Option<i64>,
     watch_json: Option<String>,
     ended_watch_json: Option<String>,
@@ -116,15 +113,12 @@ impl PullRequestWatchRow {
 
     fn of(session_id: &str, watch: &StoredPullRequestWatch) -> Option<Self> {
         let key = PullRequestKeyColumns::of(&watch.pull_request)?;
-        let known = watch.active.as_ref().or(watch.ended.as_ref());
         Some(Self {
             session_id: session_id.to_owned(),
             forge: key.forge,
             host: key.host,
             repository: key.repository,
             number: key.number,
-            active: watch.active.is_some(),
-            until: word(&known.map(|watch| watch.until).unwrap_or_default()),
             holding_since: watch.holding_since.map(stamp_column),
             watch_json: watch.active.as_ref().and_then(json),
             ended_watch_json: watch.ended.as_ref().and_then(json),
@@ -145,20 +139,15 @@ impl PullRequestWatchRow {
             number: self.number,
         }
         .read()?;
-        let mut active = read_json::<PullRequestWatch>(self.watch_json.as_deref(), "watch")
-            .filter(|_| self.active);
-        if let Some(watch) = &mut active {
-            // The column is what is asked of it, whatever it remembers.
-            watch.until = read_word(&self.until).unwrap_or(PullRequestWatchUntil::Checks);
-        }
         Some((
             self.session_id,
             StoredPullRequestWatch {
                 pull_request,
                 holding_since: self.holding_since.map(stamp),
-                active,
+                active: read_json(self.watch_json.as_deref(), "watch"),
                 ended: read_json(self.ended_watch_json.as_deref(), "watch that ended"),
                 owed: read_json(self.pending_wake_json.as_deref(), "update").unwrap_or_default(),
+                handed: 0,
                 failed_wakes: u32::try_from(self.pending_wake_attempts).unwrap_or_default(),
                 last_checked_at: self.last_checked_at.map(stamp),
             },

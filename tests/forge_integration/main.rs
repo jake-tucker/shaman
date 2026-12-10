@@ -7,7 +7,7 @@
 mod batching;
 mod conditional;
 mod credentials;
-mod fixture;
+pub(crate) mod fixture;
 mod gh;
 mod hosts;
 mod last_good;
@@ -16,4 +16,4 @@ mod paired;
 mod pull_requests;
 mod rate_limits;
 mod server;
-mod watches;
+pub(crate) mod watches;

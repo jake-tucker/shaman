@@ -11,9 +11,12 @@
 //! under which a person or an Agent stops a Watch, so whichever came last
 //! stands.
 //!
-//! What a Watch finds for its Agent is owed it from here until a Provider
-//! takes it, through any restart: it heads the Session's next Turn, whatever
-//! begins that, and the Turn says so in a Watch Outcome.
+//! What a Watch finds for its Agent is owed it from here until a Provider has
+//! taken it, through any restart: it heads the Session's next Turn, whatever
+//! begins that, or steers the one at work, and once the Provider has it the
+//! Turn says so in a Watch Outcome. It stays stored while a Provider is being
+//! handed it, so a Server that dies there tells it again rather than never;
+//! and whatever stops the Watch meanwhile takes back what it had to say.
 
 use crate::{
     forge::pr_watch::{
@@ -38,8 +41,8 @@ use super::{
 /// How many times in a row waking an Agent may fail before what it was to be
 /// told waits for its Session's next Turn instead.
 pub(crate) const WAKE_ATTEMPTS: u32 = 3;
-/// The most updates of one pull request an Agent is owed at once: past it the
-/// oldest goes, its news since overtaken.
+/// The most updates of one pull request an Agent is owed apart: past it the
+/// oldest are told as one.
 const OWED_UPDATES: usize = 5;
 /// How much later a Forge must have answered for that alone to be told, and
 /// stored: a Watch is polled far more often than anything comes of it.
@@ -65,16 +68,86 @@ pub(crate) enum PullRequestWatchNotice {
     WakeFailed(SessionId),
 }
 
-/// A pull request a Session's Agent merges or closes itself, which it is not
-/// woken to hear of.
+/// A merge or close of a pull request a Session's Agent makes itself, which it
+/// is not woken to hear of: from when it begins until the pull request has
+/// been read past it, so whichever look first finds it ended says nothing.
 #[derive(Debug)]
 pub(super) struct Closing {
-    /// The Command doing it.
-    activity: ActivityId,
-    /// Which it names.
+    by: ClosingBy,
     closes: ClosedPullRequests,
     /// Whether it has finished, having done so as far as it says.
     finished: bool,
+}
+
+/// What an Agent merges or closes a pull request by.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) enum ClosingBy {
+    /// A Command its Provider ran.
+    Command(ActivityId),
+    /// A Tool of the Broker's, by a number of its own.
+    Tool(u64),
+}
+
+/// Whether `update`, of a Watch that `ends` with it, tells the Agent only of
+/// what one of `closings` did: a merge or a close it made itself. One it left
+/// the host to make later, by `--auto`, is made by none that still stands.
+fn tells_of_its_own_act(closings: &[Closing], update: &PullRequestWatchUpdate) -> bool {
+    update.tells_of_an_end()
+        && closings
+            .iter()
+            .any(|closing| closing.closes.includes(&update.pull_request))
+}
+
+/// A Tool of the Broker's merging or closing a pull request for a Session's
+/// Agent, from before the host is asked: see
+/// [`SessionStore::agent_closes_pull_request`].
+#[cfg_attr(
+    not(test),
+    expect(
+        dead_code,
+        reason = "#1101's Broker tools are what close pull requests"
+    )
+)]
+#[must_use = "dropped, the pull request was neither merged nor closed"]
+pub(crate) struct AgentClosing {
+    sessions: SessionStore,
+    session_id: SessionId,
+    pull_request: PullRequestRef,
+    by: ClosingBy,
+}
+
+#[cfg_attr(
+    not(test),
+    expect(
+        dead_code,
+        reason = "#1101's Broker tools are what close pull requests"
+    )
+)]
+impl AgentClosing {
+    /// The host has merged or closed it: its Watch ends here, with nothing
+    /// told of it.
+    pub(crate) fn done(self) {
+        let mut state = self
+            .sessions
+            .state
+            .lock()
+            .expect("Session store lock is not poisoned");
+        let ended = state
+            .sessions
+            .get_mut(&self.session_id)
+            .and_then(|record| record.watch_of(&self.pull_request))
+            .is_some_and(StoredPullRequestWatch::stop);
+        if ended {
+            state.sync_pull_request_watches(&self.sessions.storage, self.session_id);
+        }
+    }
+}
+
+impl Drop for AgentClosing {
+    fn drop(&mut self) {
+        self.sessions
+            .forget_agent_closings(self.session_id, &[self.by]);
+    }
 }
 
 /// One Watch following a pull request now, as it stood when asked of.
@@ -83,8 +156,9 @@ pub(crate) struct WatchedTarget {
     pub(crate) session_id: SessionId,
     pub(crate) pull_request: PullRequestRef,
     pub(crate) watch: PullRequestWatch,
-    /// The branch its head is, as last read.
+    /// The branch its head is, and the one it is to merge into, as last read.
     pub(crate) head_branch: Option<String>,
+    pub(crate) base_branch: Option<String>,
     /// Whether the pull request was last read as merged, so that nothing more
     /// need be read of it to say so.
     pub(crate) merged: bool,
@@ -150,11 +224,48 @@ impl StoredPullRequestWatch {
         true
     }
 
+    /// Ends whatever follows the pull request and takes back all it had still
+    /// to say, a Provider being handed that now or not. Answers whether there
+    /// was anything to stop.
+    fn stop(&mut self) -> bool {
+        let owed = !self.owed.is_empty();
+        self.owed.clear();
+        self.handed = 0;
+        self.end(None) || owed
+    }
+
     fn owe(&mut self, update: PullRequestWatchUpdate) {
         self.owed.push(update);
-        let past = self.owed.len().saturating_sub(OWED_UPDATES);
-        self.owed.drain(..past);
         self.failed_wakes = 0;
+        self.condense();
+    }
+
+    /// Has the Agent owed no more updates apart than it is told of at once:
+    /// what was said on the pull request is told together, and then the
+    /// oldest with what came next. Nothing is let go of but the checks of a
+    /// commit since pushed over, and nothing a Provider is being handed is
+    /// moved.
+    fn condense(&mut self) {
+        let waiting = self.handed;
+        let newest = self.owed.len().saturating_sub(1);
+        if newest > waiting
+            && self.owed[newest].tells_of_comments_alone()
+            && let Some(earlier) =
+                (waiting..newest).find(|at| self.owed[*at].tells_of_comments_alone())
+        {
+            let earlier = self.owed.remove(earlier);
+            let newest = self.owed.len() - 1;
+            self.owed[newest].follow(earlier);
+        }
+        while self.owed.len() - waiting > OWED_UPDATES {
+            let Some(at) = (waiting + 1..self.owed.len())
+                .find(|at| self.owed[*at].goes_on_from(&self.owed[*at - 1]))
+            else {
+                return;
+            };
+            let earlier = self.owed.remove(at - 1);
+            self.owed[at - 1].follow(earlier);
+        }
     }
 }
 
@@ -283,6 +394,7 @@ impl SessionStore {
         let Some(record) = state.sessions.get_mut(&session_id) else {
             return Err(PullRequestLinkError::Storage);
         };
+        let before = record.pull_request_watches.clone();
         if record.watch_of(&pull_request).is_none() {
             record
                 .pull_request_watches
@@ -311,10 +423,11 @@ impl SessionStore {
                 // What the last Watch still had to say of it is said by its
                 // being watched again.
                 held.owed.clear();
+                held.handed = 0;
                 held.failed_wakes = 0;
             }
         }
-        let links = state.change_pull_request_links(&self.storage, session_id, links)?;
+        let links = state.change_watched_links(&self.storage, session_id, links, before)?;
         if starts {
             state.tell_pull_request_watcher(PullRequestWatchNotice::Read(pull_request));
         }
@@ -333,19 +446,17 @@ impl SessionStore {
             .lock()
             .expect("Session store lock is not poisoned");
         let links = state.linked_pull_requests(session_id)?;
-        let ended = state
-            .sessions
-            .get_mut(&session_id)
-            .and_then(|record| record.watch_of(pull_request))
-            .is_some_and(|held| {
-                let owed = !held.owed.is_empty();
-                held.owed.clear();
-                held.end(None) || owed
-            });
-        if !ended {
+        let Some(record) = state.sessions.get_mut(&session_id) else {
+            return Ok(links);
+        };
+        let before = record.pull_request_watches.clone();
+        if !record
+            .watch_of(pull_request)
+            .is_some_and(StoredPullRequestWatch::stop)
+        {
             return Ok(links);
         }
-        state.change_pull_request_links(&self.storage, session_id, links)
+        state.change_watched_links(&self.storage, session_id, links, before)
     }
 
     /// Stops every Watch of a pull request `session_id` has, its Agent told
@@ -412,6 +523,7 @@ impl SessionStore {
                         pull_request: held.pull_request.clone(),
                         watch: held.active.clone()?,
                         head_branch: snapshot.map(|snapshot| snapshot.head_branch.clone()),
+                        base_branch: snapshot.map(|snapshot| snapshot.base_branch.clone()),
                         merged: snapshot
                             .is_some_and(|snapshot| snapshot.state == PullRequestState::Merged),
                     })
@@ -442,11 +554,10 @@ impl SessionStore {
         let mut landed = false;
         let mut owes = false;
         for finding in findings {
-            let number = finding.pull_request.number;
-            let by_the_agent = record
-                .pull_request_closings
-                .iter()
-                .any(|closing| closing.closes.includes(number));
+            // The Agent needs no telling of what it did itself.
+            let update = finding
+                .update
+                .filter(|update| !tells_of_its_own_act(&record.pull_request_closings, update));
             let Some(held) = record.watch_of(&finding.pull_request) else {
                 continue;
             };
@@ -465,7 +576,7 @@ impl SessionStore {
             // That it was looked at and nothing came of it is kept, and told,
             // only every so often.
             if nothing_new
-                && finding.update.is_none()
+                && update.is_none()
                 && held.last_checked_at.is_some_and(|before| {
                     finding.checked_at.0.saturating_sub(before.0) < CHECKED_AT_STEP_MS
                 })
@@ -474,7 +585,6 @@ impl SessionStore {
             }
             landed = true;
             held.last_checked_at = Some(finding.checked_at);
-            let ends = matches!(finding.outcome, WatchOutcome::Ends(_));
             match finding.outcome {
                 WatchOutcome::Unmoved => {}
                 WatchOutcome::GoesOn(next) => {
@@ -498,11 +608,7 @@ impl SessionStore {
                     held.end(last.map(|last| *last));
                 }
             }
-            if let Some(update) = finding.update {
-                // The Agent needs no telling of what it did itself.
-                if ends && by_the_agent && update.tells_of_an_end() {
-                    continue;
-                }
+            if let Some(update) = update {
                 held.owe(update);
                 owes = true;
             }
@@ -558,7 +664,7 @@ impl SessionStore {
     /// Lets go of what `session_id`'s Agent had finished merging or closing
     /// by `seen`, now that each was read past it: whatever ends from here, a
     /// merge it left to land by itself among them, is news.
-    pub(crate) fn forget_agent_closings(&self, session_id: SessionId, seen: &[ActivityId]) {
+    pub(crate) fn forget_agent_closings(&self, session_id: SessionId, seen: &[ClosingBy]) {
         if let Some(record) = self
             .state
             .lock()
@@ -568,13 +674,55 @@ impl SessionStore {
         {
             record
                 .pull_request_closings
-                .retain(|closing| !seen.contains(&closing.activity));
+                .retain(|closing| !seen.contains(&closing.by));
+        }
+    }
+
+    /// Takes up that `session_id`'s Agent is about to merge or close
+    /// `pull_request` itself, through a Tool of the Broker's: what a Tool
+    /// calls before it asks the host, saying it is [`AgentClosing::done`] once
+    /// the host has, and dropping it where the host would not. The Agent is
+    /// not woken to hear of it, however soon the poller sees it. A merge the
+    /// host is left to make once it can (`auto`) is not the Agent's to have
+    /// seen, so a Tool asking for one calls nothing here.
+    #[cfg_attr(
+        not(test),
+        expect(
+            dead_code,
+            reason = "#1101's Broker tools are what close pull requests"
+        )
+    )]
+    pub(crate) fn agent_closes_pull_request(
+        &self,
+        session_id: SessionId,
+        pull_request: &PullRequestRef,
+    ) -> AgentClosing {
+        static TOOLS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+        let by = ClosingBy::Tool(TOOLS.fetch_add(1, std::sync::atomic::Ordering::Relaxed));
+        if let Some(record) = self
+            .state
+            .lock()
+            .expect("Session store lock is not poisoned")
+            .sessions
+            .get_mut(&session_id)
+        {
+            record.pull_request_closings.push(Closing {
+                by,
+                closes: ClosedPullRequests::This(pull_request.clone()),
+                finished: false,
+            });
+        }
+        AgentClosing {
+            sessions: self.clone(),
+            session_id,
+            pull_request: pull_request.clone(),
+            by,
         }
     }
 
     /// The Commands by which `session_id`'s Agent has finished merging or
     /// closing pull requests, not yet read past.
-    pub(crate) fn finished_agent_closings(&self, session_id: SessionId) -> Vec<ActivityId> {
+    pub(crate) fn finished_agent_closings(&self, session_id: SessionId) -> Vec<ClosingBy> {
         self.state
             .lock()
             .expect("Session store lock is not poisoned")
@@ -583,7 +731,7 @@ impl SessionStore {
             .into_iter()
             .flat_map(|record| &record.pull_request_closings)
             .filter(|closing| closing.finished)
-            .map(|closing| closing.activity)
+            .map(|closing| closing.by)
             .collect()
     }
 
@@ -724,6 +872,25 @@ impl SessionStoreState {
         }
     }
 
+    /// Has `session_id` link `links` with its Watches as they now stand, or,
+    /// where that cannot be recorded, leaves both as they were, its Watches
+    /// `before`.
+    fn change_watched_links(
+        &mut self,
+        storage: &StorageSink,
+        session_id: SessionId,
+        links: Vec<SessionPullRequestLink>,
+        before: Vec<StoredPullRequestWatch>,
+    ) -> Result<Vec<SessionPullRequestLink>, PullRequestLinkError> {
+        let changed = self.change_pull_request_links(storage, session_id, links);
+        if changed.is_err()
+            && let Some(record) = self.sessions.get_mut(&session_id)
+        {
+            record.pull_request_watches = before;
+        }
+        changed
+    }
+
     pub(super) fn end_pull_request_watches(
         &mut self,
         storage: &StorageSink,
@@ -734,8 +901,7 @@ impl SessionStoreState {
         };
         let mut ended = false;
         for held in &mut record.pull_request_watches {
-            ended |= held.end(None) || !held.owed.is_empty();
-            held.owed.clear();
+            ended |= held.stop();
         }
         record.pull_request_closings.clear();
         if ended {
@@ -743,43 +909,49 @@ impl SessionStoreState {
         }
     }
 
-    /// Takes everything the Watches of `session_id` have for its Agent, as
-    /// the one Report of it, owed no longer from here.
-    pub(super) fn take_watch_report(
-        &mut self,
-        storage: &StorageSink,
-        session_id: SessionId,
-    ) -> Option<Report> {
+    /// Everything the Watches of `session_id` have for its Agent, as the one
+    /// Report of it, for a Provider about to be handed it. All of it is owed
+    /// still, until [`Self::watch_report_taken`] or
+    /// [`Self::watch_report_refused`] says what came of that; asked again
+    /// with neither said, the handing over came to nothing anyone saw, and it
+    /// is handed over again.
+    pub(super) fn hand_over_watch_report(&mut self, session_id: SessionId) -> Option<Report> {
         let record = self.sessions.get_mut(&session_id)?;
         let mut updates = Vec::new();
-        // How often waking it failed stands until there is more to tell, as
-        // what is taken may yet be put back.
         for held in &mut record.pull_request_watches {
-            updates.append(&mut held.owed);
+            held.handed = held.owed.len();
+            updates.extend(held.owed.iter().cloned());
         }
-        if updates.is_empty() {
-            return None;
-        }
-        self.sync_pull_request_watches(storage, session_id);
-        Some(PullRequestWatchReport { updates }.into())
+        (!updates.is_empty()).then(|| PullRequestWatchReport { updates }.into())
     }
 
-    /// Owes `report`, which no Provider took, to `session_id`'s Agent again,
-    /// ahead of anything found since: but for what is of a pull request it
-    /// links no more.
-    pub(super) fn owe_watch_report_again(
-        &mut self,
-        storage: &StorageSink,
-        session_id: SessionId,
-        report: PullRequestWatchReport,
-    ) {
+    /// Takes up that a Provider has what was handed over of `session_id`'s
+    /// Watches, owed no longer: but for what was found since, or of a Watch
+    /// stopped meanwhile, which had nothing left to take.
+    pub(super) fn watch_report_taken(&mut self, storage: &StorageSink, session_id: SessionId) {
         let Some(record) = self.sessions.get_mut(&session_id) else {
             return;
         };
-        for update in report.updates.into_iter().rev() {
-            if let Some(held) = record.watch_of(&update.pull_request) {
-                held.owed.insert(0, update);
-            }
+        let mut taken = false;
+        for held in &mut record.pull_request_watches {
+            let handed = std::mem::take(&mut held.handed);
+            taken |= handed > 0;
+            held.owed.drain(..handed);
+        }
+        if taken {
+            self.sync_pull_request_watches(storage, session_id);
+        }
+    }
+
+    /// Takes up that no Provider took what was handed over: it waits as it
+    /// did, with whatever was found since behind it.
+    pub(super) fn watch_report_refused(&mut self, storage: &StorageSink, session_id: SessionId) {
+        let Some(record) = self.sessions.get_mut(&session_id) else {
+            return;
+        };
+        for held in &mut record.pull_request_watches {
+            held.handed = 0;
+            held.condense();
         }
         self.sync_pull_request_watches(storage, session_id);
     }
@@ -815,7 +987,7 @@ impl SessionStoreState {
                         continue;
                     };
                     record.pull_request_closings.push(Closing {
-                        activity: *id,
+                        by: ClosingBy::Command(*id),
                         closes,
                         finished: false,
                     });
@@ -828,9 +1000,9 @@ impl SessionStoreState {
                 } => Some((*activity_id, *status, *exit_status)),
                 // Nothing a settled Turn left running will say it finished.
                 SessionChange::TurnStatusChanged { status, .. } if status.is_terminal() => {
-                    record
-                        .pull_request_closings
-                        .retain(|closing| closing.finished);
+                    record.pull_request_closings.retain(|closing| {
+                        closing.finished || matches!(closing.by, ClosingBy::Tool(_))
+                    });
                     None
                 }
                 _ => None,
@@ -844,7 +1016,7 @@ impl SessionStoreState {
             let Some(at) = record
                 .pull_request_closings
                 .iter()
-                .position(|closing| closing.activity == activity)
+                .position(|closing| closing.by == ClosingBy::Command(activity))
             else {
                 continue;
             };
@@ -1216,7 +1388,7 @@ mod tests {
                 .watch_pull_request(session_id, link(number), None, false)
                 .unwrap();
         }
-        let merged = PullRequestWatchUpdate::merged(pull_request(7), None);
+        let merged = PullRequestWatchUpdate::merged(pull_request(7), "main", None);
         let closed = PullRequestWatchUpdate::closed(pull_request(8));
         assert!(first.record_watch_findings(
             session_id,
@@ -1257,6 +1429,16 @@ mod tests {
             updates: vec![merged.clone(), closed.clone()],
         });
         assert_eq!(reports, std::slice::from_ref(&whole));
+        assert!(
+            third.snapshot(session_id).unwrap().activities.is_empty(),
+            "nothing was told until a Provider has it"
+        );
+        // Its Provider does not take it, so it is owed still, but for what is
+        // of a pull request since unlinked.
+        third.hold_reports_again(session_id, reports.clone());
+        third.watch_wake_failed(session_id, "busy");
+        assert_eq!(third.take_held_reports(session_id), reports);
+        third.reports_delivered(session_id, turn_id, &reports);
         let outcomes = third
             .snapshot(session_id)
             .unwrap()
@@ -1274,18 +1456,317 @@ mod tests {
             [(turn_id, changes(&merged)), (turn_id, changes(&closed))]
         );
         assert!(third.take_held_reports(session_id).is_empty());
-        // Its Provider never took it, so it is owed still, but for what is of
-        // a pull request since unlinked.
-        third
-            .unlink_pull_request(session_id, &pull_request(8))
+        writer.shutdown().await.unwrap();
+    }
+
+    /// What a Provider was being handed as the Server died is told by the
+    /// next: at least once, never not at all.
+    #[tokio::test]
+    async fn what_was_being_handed_over_as_the_server_stopped_is_owed_still() {
+        let data_dir = tempfile::tempdir().unwrap();
+        let origin = tempfile::tempdir().unwrap();
+        let (writer, first) = store(data_dir.path()).await;
+        let session_id = idle(&first, origin.path());
+        first
+            .watch_pull_request(session_id, link(7), None, false)
             .unwrap();
-        third.hold_reports_again(session_id, reports);
+        let merged = PullRequestWatchUpdate::merged(pull_request(7), "main", None);
+        first.record_watch_findings(session_id, vec![ended(&target(&first, 7), merged.clone())]);
+        let directory = origin.path().to_owned();
+        let directory = first
+            .session(session_id)
+            .map_or(directory, |session| session.execution_directory.path);
+        assert!(matches!(
+            first.begin_report_continuation(session_id, agent(), &directory),
+            Ok(ReportContinuation::Began(..))
+        ));
+        writer.shutdown().await.unwrap();
+        drop(first);
+
+        let (writer, second) = store(data_dir.path()).await;
+        assert_eq!(second.sessions_owing_watch_wakes(), [(session_id, 0)]);
+        second.hydrate(session_id).await.unwrap();
+        let again = second.take_held_reports(session_id);
+        let told = Report::from(PullRequestWatchReport {
+            updates: vec![merged],
+        });
+        assert_eq!(again, [told]);
+        let turn_id = second.snapshot(session_id).unwrap().turns[1].id;
+        second.reports_delivered(session_id, turn_id, &again);
+        writer.shutdown().await.unwrap();
+        drop(second);
+
+        let (writer, third) = store(data_dir.path()).await;
+        assert!(third.sessions_owing_watch_wakes().is_empty());
+        writer.shutdown().await.unwrap();
+    }
+
+    /// Whatever stops a Watch while a Provider is handed what it found takes
+    /// that back, whether the Provider then takes it or not.
+    #[tokio::test]
+    async fn a_watch_stopped_while_its_news_is_handed_over_wakes_nobody() {
+        let data_dir = tempfile::tempdir().unwrap();
+        let origin = tempfile::tempdir().unwrap();
+        let (writer, store) = store(data_dir.path()).await;
+        let session_id = idle(&store, origin.path());
+        let told = |changes: &str| {
+            let mut reading = crate::forge::pr_watch::WatchReading {
+                changes: vec![crate::forge::pr_watch::WatchChange::Conflicting],
+                next: PullRequestWatch::starting(
+                    SessionTimestamp(1),
+                    PullRequestWatchUntil::Checks,
+                    None,
+                    false,
+                ),
+                exhausted: false,
+            };
+            reading.next.head_sha = Some(changes.repeat(10));
+            PullRequestWatchUpdate::changed(pull_request(7), "main", &reading)
+        };
+        type Stop = fn(&SessionStore, SessionId);
+        let stops: [(&str, Stop); 4] = [
+            ("interrupted", |store, session_id| {
+                store.end_pull_request_watches(session_id);
+            }),
+            ("settled", |store, session_id| {
+                store.settle(session_id, true).unwrap();
+                store.settle(session_id, false).unwrap();
+            }),
+            ("unwatched", |store, session_id| {
+                store
+                    .unwatch_pull_request(session_id, &pull_request(7))
+                    .unwrap();
+            }),
+            ("watched again", |store, session_id| {
+                store
+                    .unwatch_pull_request(session_id, &pull_request(7))
+                    .unwrap();
+                store
+                    .watch_pull_request(session_id, link(7), None, false)
+                    .unwrap();
+            }),
+        ];
+        for (how, stop) in stops {
+            store
+                .watch_pull_request(session_id, link(7), None, false)
+                .unwrap();
+            let finding = found(&target(&store, 7), false, Some(told("a")));
+            assert!(store.record_watch_findings(session_id, vec![finding]));
+            let handed = store.take_held_reports(session_id);
+            assert_eq!(handed.len(), 1, "{how}");
+            stop(&store, session_id);
+            store.hold_reports_again(session_id, handed);
+            store.watch_wake_failed(session_id, "refused");
+            assert!(!store.owes_watch_wake(session_id), "{how}");
+            assert!(store.take_held_reports(session_id).is_empty(), "{how}");
+            store.end_pull_request_watches(session_id);
+        }
+        // What the next Watch finds meanwhile is no part of what was taken.
+        store
+            .watch_pull_request(session_id, link(7), None, false)
+            .unwrap();
+        let finding = |found_in: &str| {
+            let target = target(&store, 7);
+            store.record_watch_findings(
+                session_id,
+                vec![found(&target, false, Some(told(found_in)))],
+            );
+        };
+        finding("a");
+        let handed = store.take_held_reports(session_id);
+        finding("b");
+        let turn_id = store.snapshot(session_id).unwrap().turns[0].id;
+        store.reports_delivered(session_id, turn_id, &handed);
         assert_eq!(
-            third.take_held_reports(session_id),
+            store.take_held_reports(session_id),
             [Report::from(PullRequestWatchReport {
-                updates: vec![merged]
+                updates: vec![told("b")]
             })]
         );
+        writer.shutdown().await.unwrap();
+    }
+
+    /// An Agent nobody can wake is owed no heap of updates, and loses none of
+    /// what came of its pull request.
+    #[tokio::test]
+    async fn updates_past_what_is_told_apart_are_told_as_one() {
+        use crate::forge::pr_watch::{
+            CheckStatus, Remark, WatchChange, WatchReading, WatchedCheck,
+        };
+        let data_dir = tempfile::tempdir().unwrap();
+        let origin = tempfile::tempdir().unwrap();
+        let (writer, store) = store(data_dir.path()).await;
+        let session_id = idle(&store, origin.path());
+        store
+            .watch_pull_request(session_id, link(7), None, false)
+            .unwrap();
+        let update = |change: WatchChange| {
+            let next = target(&store, 7).watch;
+            PullRequestWatchUpdate::changed(
+                pull_request(7),
+                "main",
+                &WatchReading {
+                    changes: vec![change],
+                    next,
+                    exhausted: false,
+                },
+            )
+        };
+        let remark = |number: u64| {
+            WatchChange::Remarks(vec![Remark {
+                id: number.to_string(),
+                author: Some("octo".into()),
+                body: format!("Remark {number}."),
+                created_at: SessionTimestamp(number),
+                edited_at: None,
+                url: None,
+                path: None,
+                review_state: None,
+            }])
+        };
+        let failed = |number: u64| {
+            WatchChange::ChecksFailed(vec![WatchedCheck {
+                name: format!("job {number}"),
+                status: CheckStatus::Failure,
+                url: None,
+                required: false,
+            }])
+        };
+        let owed = || {
+            let state = store.state.lock().unwrap();
+            state.sessions[&session_id].pull_request_watches[0]
+                .owed
+                .clone()
+        };
+        let finds = |change| {
+            let target = target(&store, 7);
+            store.record_watch_findings(
+                session_id,
+                vec![found(&target, true, Some(update(change)))],
+            );
+        };
+        finds(WatchChange::Conflicting);
+        for number in 1..=8 {
+            finds(remark(number));
+        }
+        assert_eq!(owed().len(), 2, "comments are told together");
+        for number in 1..=8 {
+            finds(failed(number));
+            finds(remark(10 + number));
+        }
+        assert!(owed().len() <= OWED_UPDATES, "{}", owed().len());
+        let reports = store.take_held_reports(session_id);
+        let told = reports[0].to_string();
+        assert!(told.contains("conflicts with its base branch"), "{told}");
+        for number in 1..=8 {
+            assert!(
+                told.contains(&format!("- job {number}\n")),
+                "{number}: {told}"
+            );
+        }
+        assert!(told.contains("- 16 new comments:"), "{told}");
+        writer.shutdown().await.unwrap();
+    }
+
+    /// A Watch that cannot be recorded leaves nothing watched, linked or
+    /// stopped that was not.
+    #[tokio::test]
+    async fn a_watch_that_cannot_be_recorded_changes_nothing() {
+        let data_dir = tempfile::tempdir().unwrap();
+        let origin = tempfile::tempdir().unwrap();
+        let (writer, store) = store(data_dir.path()).await;
+        let session_id = idle(&store, origin.path());
+        store
+            .watch_pull_request(session_id, link(7), None, false)
+            .unwrap();
+        let before = (
+            target(&store, 7).watch,
+            store.session_summary(session_id).unwrap(),
+        );
+        writer.shutdown().await.unwrap();
+        let until = Some(PullRequestWatchUntil::Merged);
+        for number in [7, 8] {
+            assert_eq!(
+                store.watch_pull_request(session_id, link(number), until, false),
+                Err(PullRequestLinkError::Storage)
+            );
+        }
+        assert_eq!(
+            store.unwatch_pull_request(session_id, &pull_request(7)),
+            Err(PullRequestLinkError::Storage)
+        );
+        let after = store.session_summary(session_id).unwrap();
+        assert_eq!(store.watched_pull_requests().len(), 1);
+        assert_eq!((target(&store, 7).watch, after), before);
+    }
+
+    /// What an Agent did itself it needs no telling of; what it left the host
+    /// to do, by `--auto`, is none of its acts by then.
+    #[test]
+    fn an_agent_is_told_only_of_ends_that_are_none_of_its_own_acts() {
+        let by_command = |command: &str| Closing {
+            by: ClosingBy::Command(ActivityId::new()),
+            closes: closed_by(command).unwrap(),
+            finished: true,
+        };
+        let by_tool = |number| Closing {
+            by: ClosingBy::Tool(number),
+            closes: ClosedPullRequests::This(pull_request(number)),
+            finished: false,
+        };
+        let merged = PullRequestWatchUpdate::merged(pull_request(7), "main", None);
+        let closed = PullRequestWatchUpdate::closed(pull_request(7));
+        let unreadable = PullRequestWatchUpdate::unreadable(
+            pull_request(7),
+            8,
+            crate::protocol::ForgeErrorKind::NotFound,
+        );
+        for (closings, silent) in [
+            (vec![by_command("gh pr merge 7 --squash")], true),
+            (vec![by_command("gh pr close")], true),
+            (vec![by_command("gh pr merge 8")], false),
+            (vec![by_tool(8), by_tool(7)], true),
+            (vec![by_tool(8)], false),
+            // Asked of with `--auto`, its act was over once the host took it,
+            // and was read past with the pull request open.
+            (Vec::new(), false),
+        ] {
+            assert_eq!(tells_of_its_own_act(&closings, &merged), silent);
+            assert_eq!(tells_of_its_own_act(&closings, &closed), silent);
+            assert!(!tells_of_its_own_act(&closings, &unreadable));
+        }
+    }
+
+    #[tokio::test]
+    async fn a_pull_request_a_tool_closes_ends_its_watch_in_silence_once_done() {
+        let data_dir = tempfile::tempdir().unwrap();
+        let origin = tempfile::tempdir().unwrap();
+        let (writer, store) = store(data_dir.path()).await;
+        let session_id = idle(&store, origin.path());
+        let watch = || {
+            store
+                .watch_pull_request(session_id, link(7), None, false)
+                .unwrap();
+            target(&store, 7)
+        };
+        let merged = || PullRequestWatchUpdate::merged(pull_request(7), "main", None);
+        // Seen merged before the host's answer reached the Tool.
+        let watched_now = watch();
+        let closing = store.agent_closes_pull_request(session_id, &pull_request(7));
+        assert!(!store.record_watch_findings(session_id, vec![ended(&watched_now, merged())]));
+        closing.done();
+        assert_eq!(watched(&store, session_id), [None]);
+        // Or after it.
+        watch();
+        store
+            .agent_closes_pull_request(session_id, &pull_request(7))
+            .done();
+        assert_eq!(watched(&store, session_id), [None]);
+        assert_eq!(monitoring(&store, session_id), None);
+        // The host would not, so whoever merges it later is news.
+        let watched_now = watch();
+        drop(store.agent_closes_pull_request(session_id, &pull_request(7)));
+        assert!(store.record_watch_findings(session_id, vec![ended(&watched_now, merged())]));
         writer.shutdown().await.unwrap();
     }
 

@@ -317,6 +317,11 @@ impl super::SessionStoreState {
         session_id: SessionId,
         mut links: Vec<SessionPullRequestLink>,
     ) -> Result<Vec<SessionPullRequestLink>, PullRequestLinkError> {
+        // Asked first, so that what could never be stored moves nothing here.
+        storage.running().map_err(|error| {
+            tracing::warn!(%session_id, "pull request links could not be recorded: {error}");
+            PullRequestLinkError::Storage
+        })?;
         let now = self.next_timestamp();
         let record = self
             .sessions

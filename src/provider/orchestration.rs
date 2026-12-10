@@ -4513,7 +4513,7 @@ async fn run_provider_session(
                 );
             }
             if !reports.is_empty() {
-                let _ = updates.apply(|| sessions.reports_delivered(session_id));
+                let _ = updates.apply(|| sessions.reports_delivered(session_id, turn_id, &reports));
             }
             active = Some(ActiveProviderTurn::new(turn_id));
             carried_steers_owed = carried_steers_bound;
@@ -4948,10 +4948,8 @@ async fn run_provider_session(
                 match steered {
                     Ok(()) => {
                         let turn_id = current.turn_id;
-                        let _ = updates.apply(|| {
-                            sessions.watches_steered(session_id, turn_id, &reports);
-                            sessions.reports_delivered(session_id);
-                        });
+                        let _ = updates
+                            .apply(|| sessions.reports_delivered(session_id, turn_id, &reports));
                     }
                     Err(error) => {
                         // The Provider's Turn ended before the steer reached
@@ -5972,7 +5970,7 @@ async fn begin_delegated_turn(
         );
     }
     if !reports.is_empty() {
-        let _ = updates.apply(|| sessions.reports_delivered(session_id));
+        let _ = updates.apply(|| sessions.reports_delivered(session_id, turn_id, &reports));
     }
     match updates.apply(|| {
         sessions.publish(
@@ -6182,7 +6180,7 @@ async fn wake_idle_agent(
             crate::protocol::ApprovalPostureApplication::Applied,
         );
     }
-    let _ = updates.apply(|| sessions.reports_delivered(session_id));
+    let _ = updates.apply(|| sessions.reports_delivered(session_id, turn_id, &reports));
     AgentWake::Began(turn_id)
 }
 
@@ -6217,7 +6215,7 @@ async fn deliver_to_native_subagent(
         .await
     {
         Ok(()) => {
-            let _ = updates.apply(|| sessions.reports_delivered(target));
+            let _ = updates.apply(|| sessions.subagent_reports_delivered(target));
             wake_subagent(sessions, updates, subagents, subagent);
         }
         Err(error) => tracing::warn!(

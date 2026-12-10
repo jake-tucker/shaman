@@ -333,7 +333,7 @@ pub(crate) fn retry_at_from(
 
 /// An HTTP date, `Sun, 06 Nov 1994 08:49:37 GMT`, in milliseconds since the
 /// Unix epoch.
-fn httpdate_millis(text: &str) -> Result<u64, ()> {
+pub(super) fn httpdate_millis(text: &str) -> Result<u64, ()> {
     let format = time::macros::format_description!(
         "[weekday repr:short], [day] [month repr:short] [year] [hour]:[minute]:[second] GMT"
     );

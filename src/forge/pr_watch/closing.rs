@@ -3,19 +3,25 @@
 
 use std::collections::BTreeSet;
 
-/// The pull requests a command names to merge or close.
+use crate::protocol::PullRequestRef;
+
+/// The pull requests an Agent merges or closes by one act.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub(crate) enum ClosedPullRequests {
     /// The one of the branch checked out, say: the command names none.
     Any,
+    /// Those of these numbers, in whichever repository the command runs.
     Numbered(BTreeSet<u64>),
+    /// This one, as a Tool is asked for one.
+    This(PullRequestRef),
 }
 
 impl ClosedPullRequests {
-    pub(crate) fn includes(&self, number: u64) -> bool {
+    pub(crate) fn includes(&self, pull_request: &PullRequestRef) -> bool {
         match self {
             Self::Any => true,
-            Self::Numbered(numbers) => numbers.contains(&number),
+            Self::Numbered(numbers) => numbers.contains(&pull_request.number),
+            Self::This(this) => this.same_as(pull_request),
         }
     }
 }
@@ -231,7 +237,12 @@ mod tests {
         ] {
             let closed = closed_by(command);
             assert_eq!(closed, Some(ClosedPullRequests::Any), "{command}");
-            assert!(closed.unwrap().includes(3));
+            assert!(closed.unwrap().includes(&PullRequestRef {
+                forge: crate::protocol::ForgeKind::GitHub,
+                host: "github.com".into(),
+                repository: "acme/widget".into(),
+                number: 3,
+            }));
         }
         for command in [
             "gh pr view 19",

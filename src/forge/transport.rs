@@ -14,7 +14,7 @@ use serde_json::Value;
 use super::{
     ForgeCredential, ForgeError, ForgeHost, Priority, TokenScope,
     held::{after, lock},
-    rate_limit::{Quota, Refusal, classify, retry_at_from},
+    rate_limit::{Quota, Refusal, classify, httpdate_millis, retry_at_from},
 };
 use crate::protocol::{ForgeErrorKind, ForgeKind, SessionTimestamp};
 
@@ -526,6 +526,7 @@ impl super::Forge {
         });
         let (status, headers, body) = answered?;
 
+        self.note_clock(&request.host, &headers);
         if let Some((resource, quota)) = Quota::from_headers(&headers) {
             inner.limits.quotas.observe(&scope, &resource, quota);
         }
@@ -625,6 +626,35 @@ impl super::Forge {
         }
         self.inner.etags.forget(&answer.credential, &request);
         self.call(request).await
+    }
+
+    /// Notes how far `host`'s clock stands from this Server's, as an answer
+    /// it just gave is dated. It is dated to the second, as it was sent, so
+    /// the host's clock is never taken for later than it is.
+    fn note_clock(&self, host: &ForgeHost, headers: &HeaderMap) {
+        let dated = headers
+            .get("date")
+            .and_then(|date| date.to_str().ok())
+            .and_then(|date| httpdate_millis(date).ok())
+            .and_then(|date| i64::try_from(date).ok());
+        let now = i64::try_from(self.inner.clock.now().0).unwrap_or(i64::MAX);
+        if let Some(dated) = dated {
+            lock(&self.inner.ahead).insert(host.clone(), dated.saturating_sub(now));
+        }
+    }
+
+    /// What `host`'s clock read as this Server's read `at`, as near as it
+    /// ever said, and `at` itself where it never did.
+    pub(crate) fn on_the_hosts_clock(
+        &self,
+        host: &ForgeHost,
+        at: SessionTimestamp,
+    ) -> SessionTimestamp {
+        let ahead = lock(&self.inner.ahead)
+            .get(host)
+            .copied()
+            .unwrap_or_default();
+        SessionTimestamp(at.0.saturating_add_signed(ahead))
     }
 
     /// The GraphQL `query` on `host`, answering its `data`, or why not:

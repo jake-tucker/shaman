@@ -1079,7 +1079,7 @@ impl PromptOrder {
 }
 
 /// Milliseconds since the Unix epoch.
-#[derive(Clone, Copy, Debug, Deserialize, Eq, Ord, PartialEq, PartialOrd, Serialize)]
+#[derive(Clone, Copy, Debug, Deserialize, Eq, Hash, Ord, PartialEq, PartialOrd, Serialize)]
 #[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 #[serde(transparent)]
 pub struct SessionTimestamp(pub u64);
@@ -4551,6 +4551,19 @@ pub enum WatchOutcomeStatus {
     /// A kind this build does not know, from a side newer than it.
     #[serde(other)]
     Unknown,
+}
+
+impl WatchOutcomeStatus {
+    /// The one word it is said in, wherever it is.
+    pub const fn word(self) -> &'static str {
+        match self {
+            Self::Completed => "completed",
+            Self::Failed => "failed",
+            Self::Stopped => "stopped",
+            Self::Updated => "updated",
+            Self::Unknown => "ended",
+        }
+    }
 }
 
 /// Whether a Compaction was the Provider's choice, the user's request, or

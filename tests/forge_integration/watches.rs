@@ -146,13 +146,13 @@ impl Standing {
 
 /// A fake GitHub on which every pull request of `acme/widget` stands as a
 /// test says.
-struct Widget {
-    fake: FakeGithub,
+pub struct Widget {
+    pub fake: FakeGithub,
     standing: Arc<Mutex<Standing>>,
 }
 
 impl Widget {
-    async fn start() -> Self {
+    pub async fn start() -> Self {
         let fake = FakeGithub::start(Flavor::DotCom).await;
         let standing = Arc::new(Mutex::new(Standing::default()));
         let answering = Arc::clone(&standing);
@@ -385,6 +385,11 @@ impl Watching {
         turn: TurnStart,
     ) {
         turn.succeed();
+        self.settles(session_id, connected).await;
+    }
+
+    /// Ends the Turn the Provider has taken.
+    async fn settles(&self, session_id: SessionId, connected: &ControlledProviderSession) {
         connected.emit(ProviderEvent::TurnCompleted);
         self.session_where(session_id, "the Turn settles", |snapshot| {
             snapshot.turns.iter().all(|turn| turn.status.is_terminal())
@@ -521,15 +526,19 @@ impl Watching {
     /// The moment `seconds` past now on the Server's clock, as GitHub writes
     /// one.
     fn moment(&self, seconds: u64) -> String {
-        let at = self.clock.now().0 / 1_000 + seconds;
-        time::OffsetDateTime::from_unix_timestamp(i64::try_from(at).unwrap())
-            .unwrap()
-            .format(&time::format_description::well_known::Rfc3339)
-            .unwrap()
+        moment(self.clock.now().0 / 1_000 + seconds)
     }
 }
 
-fn pull_request(number: u64) -> Value {
+/// The moment `at`, in seconds since the Unix epoch, as GitHub writes one.
+fn moment(at: u64) -> String {
+    time::OffsetDateTime::from_unix_timestamp(i64::try_from(at).unwrap())
+        .unwrap()
+        .format(&time::format_description::well_known::Rfc3339)
+        .unwrap()
+}
+
+pub fn pull_request(number: u64) -> Value {
     json!({ "forge": "github", "host": "github.com", "repository": "acme/widget",
             "number": number })
 }
@@ -667,6 +676,7 @@ async fn each_thing_that_comes_of_a_pull_request_wakes_its_idle_agent_once() {
         failed.contains("- test https://ci.example/test"),
         "{failed}"
     );
+    turn.succeed();
     let during = watching
         .session_where(session_id, "the Continuation works", |snapshot| {
             snapshot.turns.len() == 2 && !outcomes(snapshot).is_empty()
@@ -678,7 +688,7 @@ async fn each_thing_that_comes_of_a_pull_request_wakes_its_idle_agent_once() {
         activity,
         Activity::WatchOutcome { turn_id, .. } if *turn_id == continuation
     )));
-    watching.finish(session_id, &connected, turn).await;
+    watching.settles(session_id, &connected).await;
     let quiet = watching.listed(session_id).await;
     assert_eq!(quiet.session.monitoring_since, None);
     let watch = watched(&quiet.linked_pull_requests).expect("it is watched on");
@@ -826,7 +836,7 @@ async fn what_comes_of_a_pull_request_steers_a_turn_at_work() {
     assert!(
         steer.reports()[0]
             .to_string()
-            .contains("- The branch now conflicts with its base branch.")
+            .contains("- The branch now conflicts with its base branch:\n<pull-request-text-")
     );
     steer.succeed();
     let steered = watching
@@ -918,21 +928,22 @@ async fn a_wake_that_fails_is_tried_three_times_and_then_waits_for_the_next_turn
             .expect("the Provider is tried")
             .fail("no such file");
     };
-    fail(&mut watching).await;
     // The second comes once its backoff has passed, not before.
-    tokio::time::sleep(Duration::from_millis(50)).await;
-    assert!(watching.provider.try_next_start().is_none());
+    let failed_at = watching.clock.now();
+    fail(&mut watching).await;
     timeout(PROGRESS_DEADLINE, async {
         while watching.provider.try_next_start().is_none_or(|start| {
             start.fail("no such file");
             false
         }) {
-            watching.hand.advance(Duration::from_secs(30));
-            tokio::time::sleep(Duration::from_millis(10)).await;
+            watching.hand.advance(Duration::from_secs(5));
+            watching.listed(session_id).await;
         }
     })
     .await
     .expect("the Provider is tried again");
+    let waited = watching.clock.now().0 - failed_at.0;
+    assert!(waited >= 30_000, "{waited}");
     // What was owed, and how often it failed, is stored.
     watching
         .session_where(session_id, "no Turn began", |snapshot| {
@@ -971,6 +982,51 @@ async fn a_wake_that_fails_is_tried_three_times_and_then_waits_for_the_next_turn
             !outcomes(snapshot).is_empty()
         })
         .await;
+    assert_eq!(outcomes(&told).len(), 1);
+    watching.stop().await;
+}
+
+/// A Turn its Provider would not take says nothing of what it was begun for:
+/// that stands once, in the Turn that told the Agent.
+#[tokio::test]
+async fn a_turn_its_provider_refuses_records_no_watch_outcome() {
+    let mut watching = Watching::start(|timings| timings).await;
+    let (session_id, mut connected) = watching.idle().await;
+    watching.watch_and_let_go(session_id, &mut connected).await;
+    watching.widget.checks(Some("FAILURE"));
+    watching.sweep().await;
+    let (mut connected, turn) = watching.woken().await;
+    turn.fail("overloaded");
+    let refused = watching
+        .session_where(session_id, "the Turn fails", |snapshot| {
+            snapshot.turns.len() == 2 && snapshot.turns[1].status == TurnStatus::Failed
+        })
+        .await;
+    assert_eq!(outcomes(&refused), []);
+    timeout(PROGRESS_DEADLINE, async {
+        loop {
+            watching.hand.advance(Duration::from_secs(5));
+            if let Some(turn) = connected.try_next_turn() {
+                assert!(told(&turn).contains("- Checks failed on"));
+                turn.succeed();
+                return;
+            }
+            watching.listed(session_id).await;
+        }
+    })
+    .await
+    .expect("the Agent is woken again");
+    watching.settles(session_id, &connected).await;
+    let told = watching
+        .session_where(session_id, "the Turn says so", |snapshot| {
+            !outcomes(snapshot).is_empty()
+        })
+        .await;
+    assert_eq!(told.turns.len(), 3);
+    assert!(matches!(
+        &told.activities.iter().rfind(|activity| matches!(activity, Activity::WatchOutcome { .. })),
+        Some(Activity::WatchOutcome { turn_id, .. }) if *turn_id == told.turns[2].id
+    ));
     assert_eq!(outcomes(&told).len(), 1);
     watching.stop().await;
 }
@@ -1113,12 +1169,9 @@ async fn checks_still_running_are_read_whole_again_past_five_minutes() {
         }] }))
         .with_etag("\"anew\""),
     );
-    watching.sweep().await;
-    watching.sweep().await;
-    tokio::time::sleep(Duration::from_millis(30)).await;
-    let fake = &watching.widget.fake;
-    assert_eq!(fake.rest_calls_to(Method::GET, runs), 1, "nothing moved");
-    watching.sweep().await;
+    for _ in 0..3 {
+        watching.sweep().await;
+    }
     let (connected, turn) = watching.woken().await;
     let waiting = told(&turn);
     assert!(
@@ -1137,7 +1190,41 @@ async fn checks_still_running_are_read_whole_again_past_five_minutes() {
             )
         })
         .collect::<Vec<_>>();
+    // As the Watch started, and then at the third sweep alone: told nothing
+    // had changed, and asked again all the same.
     assert_eq!(asked, [(false, 200), (true, 304), (false, 200)]);
+    watching.finish(session_id, &connected, turn).await;
+    watching.stop().await;
+}
+
+/// What is said is told by when the host says it was, whose clock may stand
+/// well apart from this Server's.
+#[tokio::test]
+async fn a_comment_is_told_though_the_hosts_clock_runs_behind() {
+    const BEHIND: Duration = Duration::from_secs(10 * 60);
+    let mut watching = Watching::start(|timings| timings).await;
+    watching.widget.fake.dates_answers_by(|| {
+        (time::OffsetDateTime::now_utc() - BEHIND)
+            .format(time::macros::format_description!(
+                "[weekday repr:short], [day] [month repr:short] [year] [hour]:[minute]:[second] GMT"
+            ))
+            .unwrap()
+    });
+    let before = moment(watching.clock.now().0 / 1_000 - BEHIND.as_secs() - 60);
+    let since = moment(watching.clock.now().0 / 1_000 - BEHIND.as_secs() + 60);
+    watching
+        .widget
+        .stands(|standing| standing.comments = vec![("octo", "Long since.", before.clone())]);
+    let (session_id, mut connected) = watching.idle().await;
+    watching.watch_and_let_go(session_id, &mut connected).await;
+    watching.widget.stands(|standing| {
+        standing.comments.push(("octo", "Just now.", since));
+    });
+    watching.sweep().await;
+    let (connected, turn) = watching.woken().await;
+    let said = told(&turn);
+    assert!(said.contains("- 1 new comment:"), "{said}");
+    assert!(said.contains("Just now."), "{said}");
     watching.finish(session_id, &connected, turn).await;
     watching.stop().await;
 }
@@ -1197,7 +1284,6 @@ async fn a_pull_request_refused_eight_times_is_given_up_and_the_agent_told_why()
         watching
             .until("the host is asked twice", || asked() >= before + 2)
             .await;
-        tokio::time::sleep(Duration::from_millis(20)).await;
     }
     let (connected, turn) = watching.woken().await;
     let given_up = told(&turn);
@@ -1222,29 +1308,26 @@ async fn a_paused_host_is_not_asked_and_counts_for_nothing() {
     let mut watching = Watching::start(|timings| timings).await;
     let (session_id, mut connected) = watching.idle().await;
     watching.watch_and_let_go(session_id, &mut connected).await;
-    let limited = Arc::new(Mutex::new(true));
-    let answering = Arc::clone(&limited);
+    // How often it has said so, for as long as it does.
+    let refused = Arc::new(Mutex::new(Some(0)));
+    let answering = Arc::clone(&refused);
     watching.widget.fake.on_graphql_request(move |_| {
-        answering
-            .lock()
-            .unwrap()
-            .then(|| FakeResponse::secondary_rate_limit(60 * 60))
+        let mut refused = answering.lock().unwrap();
+        *refused.as_mut()? += 1;
+        Some(FakeResponse::secondary_rate_limit(60 * 60))
     });
-    let asked = || watching.widget.fake.graphql_requests().len();
-    let before = asked();
     watching.hand.advance(SWEEP);
     watching
-        .until("the host says to wait", || asked() > before)
+        .until("the host says to wait", || {
+            *refused.lock().unwrap() > Some(0)
+        })
         .await;
-    tokio::time::sleep(Duration::from_millis(30)).await;
-    let paused = asked();
     for _ in 0..10 {
         watching.hand.advance(SWEEP);
-        tokio::time::sleep(Duration::from_millis(5)).await;
+        let listed = watching.listed(session_id).await;
+        assert!(watched(&listed.linked_pull_requests).is_some());
     }
-    assert_eq!(asked(), paused);
-    assert!(watched(&watching.listed(session_id).await.linked_pull_requests).is_some());
-    *limited.lock().unwrap() = false;
+    assert_eq!(refused.lock().unwrap().take(), Some(1));
     watching.widget.checks(Some("SUCCESS"));
     watching.hand.advance(Duration::from_secs(60 * 60));
     let (_connected, turn) = watching.woken().await;
@@ -1456,8 +1539,10 @@ fn git(directory: &Path, args: &[&str]) -> String {
     String::from_utf8_lossy(&output.stdout).trim().to_owned()
 }
 
-/// A Repository with a Managed Worktree on the branch `fix`.
-fn repository_with_a_managed_worktree(root: &Path) -> PathBuf {
+/// A Repository's Worktrees on the branches `fix` and `spare`, to be marked as
+/// Managed once a Session works in each: one no Session does is Reclaimed at
+/// once.
+fn worktrees(root: &Path) -> [PathBuf; 2] {
     let main = shaman::paths::canonical(root).unwrap().join("main");
     std::fs::create_dir(&main).unwrap();
     git(&main, &["init", "--quiet", "-b", "main"]);
@@ -1465,20 +1550,12 @@ fn repository_with_a_managed_worktree(root: &Path) -> PathBuf {
         &main,
         &["commit", "--quiet", "--allow-empty", "-m", "begin"],
     );
-    let managed = main.join(".worktrees").join("fix");
-    git(
-        &main,
-        &[
-            "worktree",
-            "add",
-            "--quiet",
-            "-b",
-            "fix",
-            managed.to_str().unwrap(),
-        ],
-    );
-    mark_managed(&managed);
-    managed
+    ["fix", "spare"].map(|branch| {
+        let managed = main.join(".worktrees").join(branch);
+        let path = managed.to_str().unwrap();
+        git(&main, &["worktree", "add", "--quiet", "-b", branch, path]);
+        managed
+    })
 }
 
 /// A Turn that moves its branch has its pull request read as it ends, the
@@ -1493,9 +1570,10 @@ async fn a_worktree_s_branch_is_followed_and_its_worktree_brought_back() {
             .with_worktree_reclaim_day(Duration::from_millis(100))
     })
     .await;
-    let managed = repository_with_a_managed_worktree(watching.directory.path());
+    let [managed, spare] = worktrees(watching.directory.path());
     watching.widget.checks(Some("SUCCESS"));
     let session_id = watching.begin(&managed).await;
+    mark_managed(&managed);
     let (mut connected, turn) = watching.woken().await;
     turn.succeed();
     watching.watch(session_id, 7).await;
@@ -1528,8 +1606,15 @@ async fn a_worktree_s_branch_is_followed_and_its_worktree_brought_back() {
     timeout(PROGRESS_DEADLINE, connected.next_shutdown())
         .await
         .unwrap();
-    // Held, its Worktree stands however long ago it was last used.
-    tokio::time::sleep(Duration::from_millis(400)).await;
+    // Held, its Worktree stands however long ago it was last used: longer
+    // than one Reclaimed beside it, of a Session that watches nothing.
+    let beside = watching.begin(&spare).await;
+    mark_managed(&spare);
+    let (other, turn) = watching.woken().await;
+    watching.finish(beside, &other, turn).await;
+    watching
+        .until("the Worktree beside it is Reclaimed", || !spare.exists())
+        .await;
     assert!(managed.is_dir());
 
     watching.widget.checks(Some("SUCCESS"));

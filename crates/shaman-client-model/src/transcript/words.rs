@@ -154,13 +154,7 @@ pub fn watch_outcome_line(
     description: &str,
     summary: Option<&str>,
 ) -> String {
-    let ended = match status {
-        WatchOutcomeStatus::Completed => "completed",
-        WatchOutcomeStatus::Failed => "failed",
-        WatchOutcomeStatus::Stopped => "stopped",
-        WatchOutcomeStatus::Updated => "reported news",
-        WatchOutcomeStatus::Unknown => "ended",
-    };
+    let ended = status.word();
     let one_line = |text: &str| text.split_whitespace().collect::<Vec<_>>().join(" ");
     match (
         summary.map(one_line).filter(|summary| !summary.is_empty()),

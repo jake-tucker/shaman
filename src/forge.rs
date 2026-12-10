@@ -244,6 +244,9 @@ struct Inner {
     /// quota, until the host answers or refuses it.
     viewers: ReadCache<TokenScope, Option<String>>,
     media: media::SignedUrls,
+    /// How far each host's clock was last seen ahead of this Server's, in
+    /// milliseconds, or behind it.
+    ahead: std::sync::Mutex<BTreeMap<ForgeHost, i64>>,
     /// The pull requests read lately, by which each is.
     pull_requests: ReadCache<crate::protocol::PullRequestRef, PullRequestDetail>,
 }
@@ -294,6 +297,7 @@ impl Forge {
                 credentials,
                 client: OnceCell::new(),
                 slots: Semaphore::new(API_SLOTS),
+                ahead: std::sync::Mutex::default(),
                 batches: batch::Batcher::default(),
                 // Whom a token spoke for stands however long its host is
                 // paused or its quota kept back, until a read of it is
