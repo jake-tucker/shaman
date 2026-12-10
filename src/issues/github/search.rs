@@ -23,8 +23,8 @@ use crate::{
     forge::{Cached, ForgeHost, Priority, cache::ttl},
     issues::{IssueError, IssueTrackers, ListGrouping, ListQuery},
     protocol::{
-        IssueFilter, IssueListState, IssueListing, IssueScopeRef, IssueSummary, IssueTrackerKind,
-        IssueTrackerStanding,
+        IssueFilter, IssueListSort, IssueListState, IssueListing, IssueScopeRef, IssueSummary,
+        IssueTrackerKind, IssueTrackerStanding,
     },
 };
 
@@ -61,7 +61,7 @@ fn person(value: &str) -> String {
 }
 
 /// The search finding the issues in `repositories` that `filter` keeps,
-/// most recently changed first.
+/// in the order it asks for.
 pub fn search_query(repositories: &[&str], filter: &IssueFilter) -> String {
     let mut terms = vec!["is:issue".to_owned()];
     // Any other state — every one, or one this build does not know — is
@@ -103,7 +103,20 @@ pub fn search_query(repositories: &[&str], filter: &IssueFilter) -> String {
     {
         terms.push(format!("author:{}", person(author)));
     }
-    terms.push("sort:updated-desc".to_owned());
+    if let Some(mentioned) = filter
+        .mentions
+        .as_deref()
+        .filter(|value| !value.trim().is_empty())
+    {
+        terms.push(format!("mentions:{}", person(mentioned)));
+    }
+    terms.push(
+        match filter.sort {
+            IssueListSort::Created => "sort:created-desc",
+            IssueListSort::Updated | IssueListSort::Unknown => "sort:updated-desc",
+        }
+        .to_owned(),
+    );
     terms.extend(
         filter
             .text
@@ -236,9 +249,13 @@ impl GitHubIssues {
                 ));
             }
         }
-        listing
-            .entries
-            .sort_by_key(|entry| std::cmp::Reverse(entry.updated_at));
+        listing.entries.sort_by_key(|entry| {
+            std::cmp::Reverse(if query.filter.sort == IssueListSort::Created {
+                entry.created_at
+            } else {
+                entry.updated_at
+            })
+        });
         listing
     }
 
@@ -327,6 +344,20 @@ mod tests {
             "is:issue is:open repo:acme/widgets label:\"good first issue\" label:\"ab\" \
              assignee:@me author:\"someone else\" sort:updated-desc \"repo:other/x\" \
              \"is:closed\" \"quote\" \"label:bug\""
+        );
+    }
+
+    #[test]
+    fn a_search_finds_who_is_mentioned_and_reads_the_newest_first_where_asked() {
+        let filter = IssueFilter {
+            state: IssueListState::All,
+            mentions: Some("@me".into()),
+            sort: IssueListSort::Created,
+            ..IssueFilter::default()
+        };
+        assert_eq!(
+            search_query(&["acme/widgets"], &filter),
+            "is:issue repo:acme/widgets mentions:@me sort:created-desc"
         );
     }
 }

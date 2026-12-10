@@ -1,5 +1,5 @@
 {
-  "protocol_version": 147,
+  "protocol_version": 148,
   "protocol_floor": 136,
   "headers": {
     "accept-encoding": {
@@ -6336,6 +6336,15 @@
             "string",
             "null"
           ]
+        },
+        "mentions": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "sort": {
+          "$ref": "#/$defs/IssueListSort"
         }
       },
       "x-always-written": [
@@ -6581,6 +6590,23 @@
       "x-always-written": [
         "filter"
       ]
+    },
+    "IssueListSort": {
+      "oneOf": [
+        {
+          "type": "string",
+          "const": "updated"
+        },
+        {
+          "type": "string",
+          "const": "created"
+        },
+        {
+          "type": "string",
+          "const": "unknown"
+        }
+      ],
+      "x-unknown-kinds": "tolerated"
     },
     "IssueListState": {
       "oneOf": [
