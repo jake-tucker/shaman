@@ -549,6 +549,7 @@ fn planned(plan: &Rc<ActionPlan>, kit: &Kit) -> El {
                     text(format!("{}.", place + 1))
                         .font(kit.ty.small)
                         .color(kit.c.text_muted)
+                        .w(12.0)
                         .a11y_hidden(),
                 )
                 .child(
