@@ -322,8 +322,8 @@ async fn list_settings_lists_every_setting_but_servings_by_key_and_value_in_forc
     assert_eq!(
         refusal,
         "list_settings' `group` must be one of `appearance`, `general`, `transcript`, \
-         `providers`, `source_control`, `orchestration`, `experimental`; `serving` is none of \
-         them."
+         `providers`, `integrations`, `source_control`, `orchestration`, `experimental`; \
+         `serving` is none of them."
     );
 
     server.shutdown().await.expect("shut down server");
