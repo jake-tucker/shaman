@@ -1984,6 +1984,107 @@ pub(crate) fn forge_failure(error: anyhow::Error) -> ForgeFailure {
     ForgeFailure::new(kind, message)
 }
 
+/// Carries out one ask of the Issues browser on the Server `commands` reach:
+/// a Remote's through its Pairing, as any Peer may ask it. Each ask is
+/// carried out apart, so one Server slow to answer holds back no other's.
+pub(crate) fn spawn_issues_ask(
+    commands: SessionCommands,
+    ask: shaman_client_model::issues::IssuesAsk,
+    arrivals: UnboundedSender<Arrival>,
+) {
+    tokio::spawn(async move {
+        let result = carry_out_issues_request(&commands, ask.request)
+            .await
+            .map_err(issue_failure);
+        let _ = arrivals.send(Arrival::Answer(RuntimeEvent::Issues(Box::new(
+            shaman_client_model::issues::IssuesAnswer { id: ask.id, result },
+        ))));
+    });
+}
+
+async fn carry_out_issues_request(
+    commands: &SessionCommands,
+    request: shaman_client_model::issues::IssuesRequest,
+) -> anyhow::Result<shaman_client_model::issues::IssuesResponse> {
+    use shaman_client_model::issues::{IssuesRequest as Request, IssuesResponse as Response};
+    Ok(match request {
+        Request::Scopes => Response::Scopes(commands.issue_scopes().await?),
+        Request::Workspaces => Response::Workspaces(commands.list_workspaces().await?.workspaces),
+        Request::Sessions => Response::Sessions(
+            commands
+                .list_sessions(None)
+                .await?
+                .into_iter()
+                .filter_map(|item| match item {
+                    shaman_protocol::SessionListItem::Readable(summary) => Some(*summary),
+                    shaman_protocol::SessionListItem::Unreadable(_) => None,
+                })
+                .collect(),
+        ),
+        Request::List(request) => Response::List(commands.list_issues(&request).await?),
+        Request::ResolveUrl(url) => Response::ResolvedUrl(commands.resolve_issue_url(&url).await?),
+        Request::Detail(request) => {
+            Response::Detail(Box::new(commands.issue_detail(&request).await?))
+        }
+        Request::OlderComments(request) => {
+            Response::OlderComments(commands.issue_comments(&request).await?)
+        }
+        Request::LinkedSessions(request) => {
+            Response::LinkedSessions(commands.issue_linked_sessions(&request).await?)
+        }
+        Request::Candidates(request) => {
+            Response::Candidates(commands.issue_candidates(&request).await?)
+        }
+        Request::Templates(request) => {
+            Response::Templates(commands.issue_templates(&request).await?)
+        }
+        Request::Create(request) => {
+            Response::Detail(Box::new(commands.create_issue(&request).await?))
+        }
+        Request::Update(request) => {
+            Response::Detail(Box::new(commands.update_issue(&request).await?))
+        }
+        Request::SetState(request) => {
+            Response::Detail(Box::new(commands.set_issue_state(&request).await?))
+        }
+        Request::Comment(request) => {
+            Response::Comment(Box::new(commands.comment_on_issue(&request).await?))
+        }
+        Request::React(request) => Response::Reactions(commands.react_to_issue(&request).await?),
+        Request::Link {
+            session_id,
+            request,
+        } => Response::Links(commands.link_session_issue(session_id, &request).await?),
+        Request::Unlink {
+            session_id,
+            request,
+        } => Response::Links(commands.unlink_session_issue(session_id, &request).await?),
+        Request::SavedViews => Response::SavedViews(commands.saved_views().await?),
+        Request::AddView(input) => {
+            Response::SavedView(Box::new(commands.add_saved_view(&input).await?))
+        }
+        Request::ReplaceView { view_id, input } => Response::SavedView(Box::new(
+            commands.replace_saved_view(&view_id, &input).await?,
+        )),
+        Request::RemoveView { view_id } => {
+            commands.remove_saved_view(&view_id).await?;
+            Response::ViewRemoved
+        }
+    })
+}
+
+/// `error` as an ask of the Issues browser failed: the kind the Issue Tracker
+/// said, where the Server answered with one, beside its words.
+fn issue_failure(error: anyhow::Error) -> shaman_client_model::issues::IssueFailure {
+    match error.downcast_ref::<SessionError>() {
+        Some(refusal) => shaman_client_model::issues::IssueFailure::new(
+            refusal.issue.as_deref().cloned(),
+            refusal.message.clone(),
+        ),
+        None => shaman_client_model::issues::IssueFailure::new(None, format!("{error:#}")),
+    }
+}
+
 /// Spawns, with `spawn`, the apply helper the Server handed this Client to spawn, where it handed one: it names the
 /// helper and its handoff only where the Client asked to spawn it.
 fn spawn_handed_helper(

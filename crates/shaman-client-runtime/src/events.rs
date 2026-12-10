@@ -290,6 +290,8 @@ pub enum RuntimeEvent {
         request: ForgeMediaRequest,
         result: Result<ForgeMediaBytes, ForgeMediaFailure>,
     },
+    /// What one of the Issues browser's asks came to.
+    Issues(Box<shaman_client_model::issues::IssuesAnswer>),
     UsageMetricsRead {
         request_id: uuid::Uuid,
         result: Result<Box<UsageMetricsReport>, MetricsReadRefusal>,

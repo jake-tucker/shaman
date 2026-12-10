@@ -1596,6 +1596,7 @@ fn an_issue_is_linked_to_a_top_level_session_of_any_server() {
     desk.answer(
         &ask,
         IssuesResponse::Sessions(vec![shaman_protocol::SessionSummary {
+            linked_pull_requests: Vec::new(),
             checkout_state: None,
             session: snapshot.session,
             title: "Fix the menu".to_owned(),

@@ -29,6 +29,10 @@ uuid = { version = "1.18.1", features = ["v4"] }
 zeroize = "1.9.0"
 
 [dev-dependencies]
+# What the fake GitHub Shaman's own suites share is served with, and what it digests a Git LFS
+# object by.
+axum = "0.8.4"
+ring = "0.17.14"
 # The status a test's stand-in Server refuses with.
 http = "1.5.0"
 # What a test's scripted Provider streams its events as.
