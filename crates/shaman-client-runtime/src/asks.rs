@@ -307,6 +307,11 @@ pub enum RuntimeRequest {
     /// WSL2 discovery, bootstrap, consent, lifecycle, pair-back, update, or
     /// removal, answering with [`crate::RuntimeEvent::Wsl`].
     Wsl(shaman_client_model::wsl::WslAsk),
+    /// Carry out what the model asks of a Forge: this machine's Server's
+    /// administration of its Forge Hosts, or the redacted standing of the
+    /// Server an Outlook names, answering with
+    /// [`crate::RuntimeEvent::Forge`].
+    Forge(shaman_client_model::integrations::ForgeAsk),
     /// List Sessions as `request` asks, superseding the listing in flight for
     /// its surface and Origin.
     ListSessions(SessionListRequest),

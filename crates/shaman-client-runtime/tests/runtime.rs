@@ -581,3 +581,204 @@ async fn a_client_is_ticked_only_while_it_wants_to_be() {
     );
     client.stop().await;
 }
+
+/// A GitHub API that refuses every token it is shown, as `GET /user` does a
+/// revoked one, at the origin answered.
+fn refusing_github() -> String {
+    use std::io::{Read, Write};
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind the fake GitHub");
+    let origin = format!("http://{}", listener.local_addr().unwrap());
+    std::thread::spawn(move || {
+        for stream in listener.incoming() {
+            let Ok(mut stream) = stream else { continue };
+            let mut request = Vec::new();
+            let mut buffer = [0; 4096];
+            while !request.windows(4).any(|window| window == b"\r\n\r\n") {
+                match stream.read(&mut buffer) {
+                    Ok(0) | Err(_) => break,
+                    Ok(read) => request.extend_from_slice(&buffer[..read]),
+                }
+            }
+            let body = r#"{"message":"Bad credentials"}"#;
+            let _ = write!(
+                stream,
+                "HTTP/1.1 401 Unauthorized\r\ncontent-type: application/json\r\n\
+                 content-length: {}\r\nconnection: close\r\n\r\n{body}",
+                body.len()
+            );
+        }
+    });
+    origin
+}
+
+/// A Client manages its own Server's Forge Hosts through the runtime, the
+/// Integrations state taking every answer and asking what follows: the
+/// hosts read, one added, turned off and removed, a token refused by the
+/// host live, and a Server's redacted standing read — its own, and none of
+/// a Remote it is not paired with.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_client_administers_its_forge_hosts_and_reads_redacted_standing() {
+    use shaman_client_model::integrations::{
+        HostItem, HostStanding, IntegrationsRow, IntegrationsSheet, RemoteForgeStatus, TokenCheck,
+    };
+    use shaman_protocol::Outlook;
+
+    let github = refusing_github();
+    let server = TestServer::start_reaching(
+        "runtime-forge",
+        support::hermetic_forge()
+            .for_loopback_fixtures()
+            .with_origin("api.github.com", &github),
+    )
+    .await;
+    let holder = tempfile::tempdir().expect("make the Workspaces' directory");
+    let client = TestClient::start(server.connect().await, &workspace(&holder));
+    let standing = |held: &support::Held, name: &'static str| {
+        held.model
+            .integrations()
+            .entries()
+            .into_iter()
+            .find_map(|entry| match entry {
+                shaman_client_model::integrations::IntegrationsEntry::Host(host)
+                    if host.host == name =>
+                {
+                    Some(host.standing)
+                }
+                _ => None,
+            })
+    };
+
+    client
+        .act(|held| held.integrations(|tab| tab.arrive()))
+        .await;
+    let github_com = client
+        .until("the hosts are read", move |held| {
+            standing(held, "github.com").filter(|standing| *standing != HostStanding::Checking)
+        })
+        .await;
+    assert_eq!(github_com, HostStanding::NotSignedIn);
+
+    client
+        .act(|held| {
+            held.integrations(|tab| {
+                tab.select(IntegrationsRow::AddHost);
+                tab.open_selected();
+                tab.insert("ghe.example.com");
+                tab.submit();
+            })
+        })
+        .await;
+    client
+        .until("the host is added and focused", |held| {
+            let tab = held.model.integrations();
+            (tab.sheet().is_none()
+                && tab.selected_host().is_some_and(|host| {
+                    host.host == "ghe.example.com" && host.custom && host.enabled
+                }))
+            .then_some(())
+        })
+        .await;
+
+    client
+        .act(|held| {
+            held.integrations(|tab| {
+                tab.focus_item(HostItem::Enabled);
+                tab.activate_item();
+            })
+        })
+        .await;
+    client
+        .until("the host is turned off", move |held| {
+            (standing(held, "ghe.example.com") == Some(HostStanding::Off)).then_some(())
+        })
+        .await;
+
+    client
+        .act(|held| {
+            held.integrations(|tab| {
+                tab.focus_item(HostItem::RemoveHost);
+                for _ in 0..3 {
+                    tab.activate_item();
+                }
+            })
+        })
+        .await;
+    client
+        .until(
+            "the host is removed and the hosts read again",
+            move |held| {
+                (standing(held, "ghe.example.com").is_none()
+                    && held
+                        .model
+                        .integrations()
+                        .notice()
+                        .is_some_and(|notice| notice.text == "Removed ghe.example.com"))
+                .then_some(())
+            },
+        )
+        .await;
+
+    client
+        .act(|held| {
+            held.integrations(|tab| {
+                tab.select(IntegrationsRow::Host("github.com".to_owned()));
+                tab.open_selected();
+                tab.focus_item(HostItem::Token);
+                tab.activate_item();
+                tab.insert("ghp_revoked_0123456789");
+                tab.submit();
+            })
+        })
+        .await;
+    let refused = client
+        .until("the host refuses the token", |held| {
+            match held.model.integrations().sheet() {
+                Some(IntegrationsSheet::Token(sheet)) => match &sheet.check {
+                    TokenCheck::Invalid { message } => Some(message.clone()),
+                    _ => None,
+                },
+                _ => None,
+            }
+        })
+        .await;
+    assert_eq!(
+        refused,
+        "github.com didn't accept this token — check it was copied whole and hasn't expired",
+        "the Forge's own kind crossed back, not just its words"
+    );
+
+    client
+        .act(|held| {
+            held.integrations(|tab| {
+                tab.read_status(Outlook::Local);
+                tab.read_status(Outlook::Remote("studio".to_owned()));
+            })
+        })
+        .await;
+    let local = client
+        .until("this Server's standing is read", |held| {
+            match held.model.integrations().status(&Outlook::Local) {
+                Some(RemoteForgeStatus::Read(status)) => Some(status.clone()),
+                _ => None,
+            }
+        })
+        .await;
+    let dot_com = local
+        .hosts
+        .iter()
+        .find(|host| host.host == "github.com")
+        .expect("github.com is listed");
+    assert!(dot_com.enabled && !dot_com.authenticated);
+    client
+        .until("a Remote not paired is not read", |held| {
+            matches!(
+                held.model
+                    .integrations()
+                    .status(&Outlook::Remote("studio".to_owned())),
+                Some(RemoteForgeStatus::Failed(_))
+            )
+            .then_some(())
+        })
+        .await;
+    client.stop().await;
+}

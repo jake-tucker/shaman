@@ -1512,6 +1512,22 @@ impl<C: Client> Runtime<C> {
                 ask,
                 self.arrivals.clone(),
             ),
+            RuntimeRequest::Forge(ask) => {
+                // A Remote's Forge is read through its Pairing as any Peer
+                // may; everything else is this machine's administration.
+                let status = match &ask {
+                    shaman_client_model::integrations::ForgeAsk::Status { origin } => {
+                        Some(self.commands_for(origin.clone()))
+                    }
+                    _ => None,
+                };
+                crate::spawn::spawn_forge_ask(
+                    self.managed.administration(),
+                    status,
+                    ask,
+                    self.arrivals.clone(),
+                );
+            }
             RuntimeRequest::ReadUsageMetrics {
                 origin,
                 request_id,

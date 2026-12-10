@@ -13,6 +13,7 @@ use std::{
 };
 
 use shaman::{
+    forge::ForgeAccess,
     managed_client::{ManagedClient, ManagedClientConfig},
     protocol::{
         AgentId, AgentIdentity, AgentSelection, ApprovalId, ApprovalPosture, CreateSessionRequest,
@@ -70,10 +71,22 @@ pub struct TestServer {
 
 impl TestServer {
     pub async fn start(channel: &str) -> Self {
+        Self::start_reaching(channel, hermetic_forge()).await
+    }
+
+    /// A Server reaching its Forge Hosts as `forge` says.
+    pub async fn start_reaching(channel: &str, forge: ForgeAccess) -> Self {
         let state = tempfile::tempdir().expect("create the Server's state directory");
         let config_root = tempfile::tempdir().expect("create the Server's config root");
         let provider = Arc::new(Scripted::default());
-        let server = spawn(&state, &config_root, channel, provider.clone()).await;
+        let server = spawn(
+            &state,
+            &config_root,
+            channel,
+            provider.clone(),
+            forge.clone(),
+        )
+        .await;
         let user = connect(&client_config(&state, channel)).await;
         Self {
             state,
@@ -163,10 +176,19 @@ impl TestServer {
                 &self.config_root,
                 &self.channel,
                 self.provider.clone(),
+                hermetic_forge(),
             )
             .await,
         );
     }
+}
+
+/// Forge access touching nothing of the machine the test runs on: no `gh`,
+/// and no token from its environment.
+pub fn hermetic_forge() -> ForgeAccess {
+    ForgeAccess::default()
+        .with_environment(std::iter::empty::<(&str, &str)>())
+        .with_gh_program(std::env::temp_dir().join("shaman-runtime-tests-no-gh"))
 }
 
 async fn spawn(
@@ -174,6 +196,7 @@ async fn spawn(
     config_root: &tempfile::TempDir,
     channel: &str,
     provider: Arc<Scripted>,
+    forge: ForgeAccess,
 ) -> RunningServer {
     // It stands in the OS's temporary directory rather than this process's, which is the
     // developer's checkout: a relative path sent without a base is read there.
@@ -185,7 +208,8 @@ async fn spawn(
         shutdown_grace: Duration::from_millis(5),
         ..ServerTimings::default()
     }
-    .without_scheduled_worktree_reclaim();
+    .without_scheduled_worktree_reclaim()
+    .with_forge(forge);
     server::spawn_with_provider_and_timings(config, provider, timings)
         .await
         .expect("spawn the Server")
@@ -516,6 +540,12 @@ impl Held {
                 self.ticks += 1;
                 RuntimeEvent::Tick
             }
+            // What a Forge answered is the Integrations state's to take, and
+            // whatever it asks next goes straight back out.
+            RuntimeEvent::Forge(answer) => {
+                self.model.integrations_mut().take_answer(answer);
+                return self.forge_asks();
+            }
             // The Server's own Session catalog rides on its lifecycle stream, and keeps the listing true.
             RuntimeEvent::Lifecycle(event) => {
                 self.listing
@@ -553,6 +583,25 @@ impl Held {
 
     fn apply(&mut self, event: ClientEvent) -> Applied {
         self.model.apply(event).expect("the event lands")
+    }
+
+    /// Does `act` to the Integrations state, as a reader on Settings →
+    /// Integrations would, asking what it queued.
+    pub fn integrations(
+        &mut self,
+        act: impl FnOnce(&mut shaman_client_model::integrations::IntegrationsSettings),
+    ) -> Vec<TestAsk> {
+        act(self.model.integrations_mut());
+        self.forge_asks()
+    }
+
+    fn forge_asks(&mut self) -> Vec<TestAsk> {
+        self.model
+            .integrations_mut()
+            .take_asks()
+            .into_iter()
+            .map(|ask| Ask::Runtime(RuntimeRequest::Forge(ask)))
+            .collect()
     }
 
     /// Asks for the Sessions listed.
