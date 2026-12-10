@@ -540,6 +540,10 @@ fn views_are_turned_to_saved_renamed_updated_and_removed_once_asked() {
     desk.write("Mine");
     desk.key(Key::Enter);
     assert_eq!(desk.world.views.last().unwrap().name, "Mine");
+    // Esc gives up a name, and then the menu.
+    desk.press(popovers::NEW_VIEW_KEY);
+    desk.key(Key::Escape);
+    assert!(!desk.shows(popovers::VIEW_NAME_KEY) && desk.shows(popovers::POPOVER_KEY));
     desk.press(&popovers::rename_key(4));
     assert_eq!(desk.rt.state.issues.fields.view_name.text, "Mine");
     desk.write("!");
@@ -602,6 +606,22 @@ fn an_issue_is_read_whole_with_its_thread_and_what_happened_to_it() {
         *desk.recorded.opened.borrow(),
         ["https://github.com/acme/widgets/issues/128"]
     );
+}
+
+#[test]
+fn the_reader_is_paged_by_the_keys_that_turn_a_page() {
+    let mut desk = Desk::open();
+    desk.press(&desk.row("128"));
+    desk.rt
+        .update(|_, tx| tx.focus_when_shown(reader::READER_KEY, false));
+    desk.settle();
+    let top = rect(&desk.rt, reader::TITLE_KEY).y;
+    desk.key(Key::PageDown);
+    desk.settle();
+    assert!(rect(&desk.rt, reader::TITLE_KEY).y < top - 100.0);
+    desk.key(Key::Home);
+    desk.settle();
+    assert_eq!(rect(&desk.rt, reader::TITLE_KEY).y, top);
 }
 
 #[test]
@@ -1242,6 +1262,52 @@ fn a_session_begins_on_a_landing_that_shows_exactly_what_it_sends() {
     desk.press(crate::landing::DETACH_ISSUE_KEY);
     assert!(!desk.shows(crate::landing::ISSUE_KEY));
     assert_eq!(desk.unwritten(), crate::composer::PLACEHOLDER);
+}
+
+#[test]
+fn a_remotes_issue_begins_on_the_remote() {
+    let mut desk = Desk::open();
+    desk.press(&desk.row("9"));
+    desk.press(&inspector::item_key(&InspectorItem::Start));
+    assert_eq!(*desk.rt.state.model.outlook(), studio());
+    assert!(
+        desk.text("landing-issue-words")
+            .starts_with("#9 The render")
+    );
+    let resolved = desk.others.iter().rev().find_map(|other| match other {
+        RuntimeRequest::ResolveWorkspace {
+            outlook, request, ..
+        } => Some((outlook.clone(), format!("{request:?}"))),
+        _ => None,
+    });
+    let (outlook, request) = resolved.expect("the Landing's Workspace is resolved there");
+    assert_eq!(outlook, studio());
+    assert!(request.contains("studio-tools"), "{request}");
+}
+
+#[test]
+fn a_picker_stands_beside_what_opened_it() {
+    let mut desk = Desk::open();
+    for item in [
+        InspectorItem::State,
+        InspectorItem::Labels,
+        InspectorItem::Assignees,
+        InspectorItem::Link,
+    ] {
+        let key = inspector::item_key(&item);
+        desk.press(&key);
+        let (opener, picker) = (rect(&desk.rt, &key), rect(&desk.rt, popovers::POPOVER_KEY));
+        assert!(
+            picker.y > opener.y && picker.y < opener.y + 60.0 && picker.right() > opener.x,
+            "{key}: {opener:?} {picker:?}"
+        );
+        desk.key(Key::Escape);
+        assert!(
+            !desk.shows(popovers::POPOVER_KEY),
+            "{key} closes: {:?}",
+            desk.rt.state.model.issues().sheet()
+        );
+    }
 }
 
 #[test]

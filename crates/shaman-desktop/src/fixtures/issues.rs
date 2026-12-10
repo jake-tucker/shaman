@@ -30,11 +30,14 @@ pub(crate) const SHOT: &str = "https://github.com/user-attachments/assets/5d1c";
 #[cfg(test)]
 pub(crate) const SHOT_ALT: &str = "The menu over the band";
 
+/// The repositories a Workspace tracks issues in, and whether each takes any.
+type Tracked = Vec<(&'static str, bool)>;
+
 /// Every Server's issues, and what each would answer.
 pub(crate) struct World {
     pub(crate) now: u64,
     /// The Workspaces of each Server, with the repositories each tracks issues in and whether each takes any.
-    pub(crate) workspaces: BTreeMap<Outlook, Vec<(Workspace, Vec<(&'static str, bool)>)>>,
+    pub(crate) workspaces: BTreeMap<Outlook, Vec<(Workspace, Tracked)>>,
     /// The issues each Server reaches, whole.
     pub(crate) issues: BTreeMap<Outlook, Vec<IssueDetail>>,
     /// What each Server could not list.

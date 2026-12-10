@@ -400,7 +400,11 @@ impl Window {
             IssuesAct::Search => browser.confirm_search(),
             IssuesAct::OpenViews => browser.open_views_sheet(),
             IssuesAct::View(view) => {
+                // A name being typed is stepped back from first.
                 browser.sheet_back();
+                if matches!(browser.sheet(), Some(IssuesSheet::Views(_))) {
+                    browser.sheet_back();
+                }
                 browser.apply_view(&view);
             }
             IssuesAct::Origins => {
@@ -825,7 +829,12 @@ impl Window {
                 changes_at.0.saturating_sub(now.0).max(1),
             ));
         }
-        let asked = self.issues_asks();
+        // With no run there is nobody to ask, and the next reads it all.
+        let asked = if self.replier.is_some() {
+            self.issues_asks()
+        } else {
+            Vec::new()
+        };
         let moved = !asked.is_empty();
         if moved {
             self.settle_issues();
@@ -906,6 +915,21 @@ impl Window {
             self.panes.open_or_peek_sidebar();
             self.issues.fields.search.focused = true;
             tx.focus_when_shown(inbox::SEARCH_KEY, false);
+            return true;
+        }
+        // The issue is read by the keys that turn a page, wherever in the reader they rest.
+        if bare(ev.mods)
+            && self.model.issues().focus() == IssuesFocus::Reader
+            && let Some(at) = self.model.issues().selected()
+        {
+            let scroll = reader::scroll_key(&at);
+            match ev.key {
+                RuneKey::PageUp => tx.scroll_page(scroll, -1),
+                RuneKey::PageDown => tx.scroll_page(scroll, 1),
+                RuneKey::Home => tx.scroll_to_y(scroll, 0.0),
+                RuneKey::End => tx.scroll_to_bottom(scroll),
+                _ => return false,
+            }
             return true;
         }
         false

@@ -2011,6 +2011,10 @@ pub(crate) const SCENES: &[Scene] = &[
             },
             workspace: None,
         });
+        // No agent is chosen here to make one with, as a Landing with its Server behind it has.
+        w.model
+            .landing_mut()
+            .set_new_worktree(Some(fixtures::worktree_intent()));
     }),
     // Windows Sidebar "Look into" menu with zero paired WSL remotes: active "Set up WSL…" directly above dimmed PAIR_HINT.
     ("wsl-look-into-setup", |w| {

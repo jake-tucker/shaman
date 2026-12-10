@@ -115,8 +115,10 @@ pub(crate) fn first_focus(browser: &IssuesBrowser) -> Option<String> {
     focused_row(browser)
 }
 
-/// A picker by `trigger`, holding `body` where `open`.
+/// A picker by `trigger`, holding `body` where `open`. `by` names the trigger apart from every other drawn, since it is
+/// how the picker finds what it stands beside.
 fn popover(
+    by: &str,
     trigger: El,
     open: bool,
     label: &str,
@@ -124,17 +126,23 @@ fn popover(
     kit: &Kit,
     layer: &mut Vec<El>,
 ) -> El {
-    let mut popover = Popover::new(POPOVER_KEY)
+    let popover = Popover::new(format!("issues-popover-{by}"))
         .trigger(trigger)
         .open(open)
         .label(label.to_owned())
         .placement(Placement::BottomStart)
         .width(WIDTH)
         .padding(6.0)
-        .on_close_tx(does(IssuesAct::SheetBack));
-    for part in body {
-        popover = popover.child(part);
-    }
+        .on_close_tx(does(IssuesAct::SheetBack))
+        .child(
+            col()
+                .key(POPOVER_KEY)
+                .w_full()
+                .min_w(0.0)
+                .min_h(0.0)
+                .shrink()
+                .children(body),
+        );
     if open {
         popover.build(kit, layer)
     } else {
@@ -268,6 +276,9 @@ fn query_key(window: &mut Window, ev: &KeyEvent, tx: &mut Tx) -> bool {
         window.run_issues(IssuesAct::SheetStep(step), tx);
         return true;
     }
+    if stepped_back(window, ev, tx) {
+        return true;
+    }
     if sends(window, ev) {
         window.run_issues(IssuesAct::SheetSubmit, tx);
         return true;
@@ -277,6 +288,15 @@ fn query_key(window: &mut Window, ev: &KeyEvent, tx: &mut Tx) -> bool {
         return true;
     }
     false
+}
+
+/// Steps back out of the picker on Esc, which its field would otherwise take to give up the keys alone.
+fn stepped_back(window: &mut Window, ev: &KeyEvent, tx: &mut Tx) -> bool {
+    let steps = ev.key == Key::Escape && bare(ev.mods);
+    if steps {
+        window.run_issues(IssuesAct::SheetBack, tx);
+    }
+    steps
 }
 
 /// Whether `ev` is the chord sending what is written: ⌘Return on a Mac, Ctrl+Return elsewhere.
@@ -294,6 +314,7 @@ fn failed(words: Option<&str>, kit: &Kit) -> Option<El> {
 
 fn busy(words: &'static str, kit: &Kit) -> El {
     row()
+        .key("issues-popover-busy")
         .role("status")
         .gap(8.0)
         .px(8.0)
@@ -312,7 +333,7 @@ pub(crate) fn views_open(window: &Window) -> bool {
 pub(crate) fn views(window: &Window, trigger: El, kit: &Kit, layer: &mut Vec<El>) -> El {
     let browser = window.browsed();
     let Some(IssuesSheet::Views(sheet)) = browser.sheet() else {
-        return popover(trigger, false, "Views", Vec::new(), kit, layer);
+        return popover("views", trigger, false, "Views", Vec::new(), kit, layer);
     };
     let changing = browser.is_changing_views();
     let mut list = Vec::new();
@@ -411,6 +432,7 @@ pub(crate) fn views(window: &Window, trigger: El, kit: &Kit, layer: &mut Vec<El>
                 .on_edit(|window: &mut Window| &mut window.issues.fields.view_name)
                 .on_change(|window: &mut Window, _| window.issue_field_edited(TextField::ViewName))
                 .on_submit(does(IssuesAct::SheetActivate))
+                .on_key(stepped_back)
                 .build(kit)
                 .key(VIEW_NAME_KEY),
         )
@@ -458,13 +480,13 @@ pub(crate) fn views(window: &Window, trigger: El, kit: &Kit, layer: &mut Vec<El>
         )
     };
     body.push(foot.children(failed(sheet.failure.as_deref(), kit)));
-    popover(trigger, true, "Views", body, kit, layer)
+    popover("views", trigger, true, "Views", body, kit, layer)
 }
 
 /// The states the issue may be moved to, by `trigger`.
 pub(crate) fn state(window: &Window, trigger: El, kit: &Kit, layer: &mut Vec<El>) -> El {
     let Some(IssuesSheet::State(sheet)) = window.browsed().sheet() else {
-        return popover(trigger, false, "State", Vec::new(), kit, layer);
+        return popover("state", trigger, false, "State", Vec::new(), kit, layer);
     };
     let list = sheet
         .states
@@ -488,7 +510,7 @@ pub(crate) fn state(window: &Window, trigger: El, kit: &Kit, layer: &mut Vec<El>
         body.push(busy("Changing the state…", kit));
     }
     body.extend(failed(sheet.failure.as_deref(), kit));
-    popover(trigger, true, "State", body, kit, layer)
+    popover("state", trigger, true, "State", body, kit, layer)
 }
 
 /// The labels or the assignees of the issue shown, by `trigger`.
@@ -501,6 +523,7 @@ pub(crate) fn choices(
 ) -> El {
     match window.browsed().sheet() {
         Some(IssuesSheet::Choices(sheet)) if sheet.kind == kind => popover(
+            kind.title(),
             trigger,
             true,
             kind.title(),
@@ -508,7 +531,15 @@ pub(crate) fn choices(
             kit,
             layer,
         ),
-        _ => popover(trigger, false, kind.title(), Vec::new(), kit, layer),
+        _ => popover(
+            kind.title(),
+            trigger,
+            false,
+            kind.title(),
+            Vec::new(),
+            kit,
+            layer,
+        ),
     }
 }
 
@@ -522,6 +553,7 @@ pub(crate) fn draft_choices(
 ) -> El {
     match window.browsed().choices() {
         Some(sheet) if sheet.kind == kind => popover(
+            &format!("draft-{}", kind.title()),
             trigger,
             true,
             kind.title(),
@@ -529,7 +561,15 @@ pub(crate) fn draft_choices(
             kit,
             layer,
         ),
-        _ => popover(trigger, false, kind.title(), Vec::new(), kit, layer),
+        _ => popover(
+            &format!("draft-{}", kind.title()),
+            trigger,
+            false,
+            kind.title(),
+            Vec::new(),
+            kit,
+            layer,
+        ),
     }
 }
 
@@ -564,11 +604,16 @@ fn choices_body(window: &Window, sheet: &ChoicesSheet, kit: &Kit) -> Vec<El> {
     if sheet.is_reading() {
         body.push(busy("Reading…", kit));
     } else if none {
-        body.push(parts::quiet("Nothing matches", kit).padding(8.0));
+        body.push(
+            parts::quiet("Nothing matches", kit)
+                .key("issues-popover-none")
+                .padding(8.0),
+        );
     }
     body.extend(failed(sheet.failure.as_deref(), kit));
     body.push(
         row()
+            .key("issues-popover-foot")
             .w_full()
             .mt(6.0)
             .pt(8.0)
@@ -610,7 +655,17 @@ pub(crate) fn reactions(
     let browser = window.browsed();
     let sheet = match browser.sheet() {
         Some(IssuesSheet::Reactions(sheet)) if sheet.comment.as_deref() == comment => sheet,
-        _ => return popover(trigger, false, "Reactions", Vec::new(), kit, layer),
+        _ => {
+            return popover(
+                &format!("react-{}", comment.unwrap_or("issue")),
+                trigger,
+                false,
+                "Reactions",
+                Vec::new(),
+                kit,
+                layer,
+            );
+        }
     };
     let list = browser
         .reaction_rows()
@@ -641,14 +696,30 @@ pub(crate) fn reactions(
         body.push(busy("Changing the reaction…", kit));
     }
     body.extend(failed(sheet.failure.as_deref(), kit));
-    popover(trigger, true, "Reactions", body, kit, layer)
+    popover(
+        &format!("react-{}", comment.unwrap_or("issue")),
+        trigger,
+        true,
+        "Reactions",
+        body,
+        kit,
+        layer,
+    )
 }
 
 /// The top-level Sessions the issue may be linked to, by `trigger`: pressing one links it or takes its link away.
 pub(crate) fn link(window: &Window, trigger: El, kit: &Kit, layer: &mut Vec<El>) -> El {
     let browser = window.browsed();
     let Some(IssuesSheet::Link(sheet)) = browser.sheet() else {
-        return popover(trigger, false, "Link to session", Vec::new(), kit, layer);
+        return popover(
+            "link",
+            trigger,
+            false,
+            "Link to session",
+            Vec::new(),
+            kit,
+            layer,
+        );
     };
     let offered = browser.link_rows();
     let none = offered.is_empty() && !browser.is_reading_sessions();
@@ -687,7 +758,11 @@ pub(crate) fn link(window: &Window, trigger: El, kit: &Kit, layer: &mut Vec<El>)
     if browser.is_reading_sessions() {
         body.push(busy("Reading sessions…", kit));
     } else if none {
-        body.push(parts::quiet("No sessions match", kit).padding(8.0));
+        body.push(
+            parts::quiet("No sessions match", kit)
+                .key("issues-popover-none")
+                .padding(8.0),
+        );
     }
     for problem in browser.session_problems() {
         body.push(
@@ -701,7 +776,7 @@ pub(crate) fn link(window: &Window, trigger: El, kit: &Kit, layer: &mut Vec<El>)
         );
     }
     body.extend(failed(sheet.failure.as_deref(), kit));
-    popover(trigger, true, "Link to session", body, kit, layer)
+    popover("link", trigger, true, "Link to session", body, kit, layer)
 }
 
 /// What opens the labels or assignees on the form of an issue being filed.
