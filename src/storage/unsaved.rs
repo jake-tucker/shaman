@@ -50,6 +50,8 @@ pub(crate) struct SessionRows<'a> {
     /// Where the Session's Agent last worked, while it is owed the note of a
     /// Move (ADR 0059).
     pub(crate) moved_from: Option<&'a crate::protocol::ExecutionDirectory>,
+    /// What its Agent is owed of the issues it was started from (ADR-0110).
+    pub(crate) issue_context: Option<&'a crate::provider::IssueContext>,
     /// The diffs of its File Changes it holds, by their Activities
     /// (ADR-0085).
     pub(crate) file_diffs: &'a HashMap<ActivityId, HeldDiffs>,

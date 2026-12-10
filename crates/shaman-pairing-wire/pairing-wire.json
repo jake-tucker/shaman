@@ -6220,7 +6220,7 @@
           "type": "string"
         },
         "state": {
-          "type": "string"
+          "$ref": "#/$defs/IssuePullRequestState"
         },
         "closes_issue": {
           "type": "boolean"
@@ -6422,6 +6422,23 @@
       "required": [
         "entries"
       ]
+    },
+    "IssuePullRequestState": {
+      "oneOf": [
+        {
+          "type": "string",
+          "enum": [
+            "open",
+            "closed",
+            "merged"
+          ]
+        },
+        {
+          "type": "string",
+          "const": "unknown"
+        }
+      ],
+      "x-unknown-kinds": "tolerated"
     },
     "IssueReactionGroup": {
       "type": "object",
@@ -13231,10 +13248,7 @@
       "type": "object",
       "properties": {
         "session_id": {
-          "type": [
-            "string",
-            "null"
-          ],
+          "type": "string",
           "format": "uuid"
         },
         "links": {
@@ -13245,9 +13259,6 @@
         }
       },
       "required": [
-        "links"
-      ],
-      "x-always-written": [
         "session_id",
         "links"
       ]

@@ -33,6 +33,7 @@ mod clone_staging_table;
 mod errand_table;
 pub(crate) use errand_table::ErrandReading;
 mod issue_tables;
+pub(crate) use issue_tables::SavedViews;
 mod memory_table;
 mod remote_subagent_table;
 pub(crate) use remote_subagent_table::RemoteSubagentRow;
@@ -78,6 +79,7 @@ diesel::table! {
         brokered -> Bool,
         remote_parent -> Nullable<Text>,
         prompt_cache -> Nullable<Text>,
+        issue_context -> Nullable<Text>,
     }
 }
 
@@ -266,6 +268,9 @@ pub(crate) struct PersistedSession {
     /// Where the Session's Agent last worked, while the Session has Moved
     /// since and its Agent has yet to be told (ADR 0059).
     pub(crate) moved_from: Option<crate::protocol::ExecutionDirectory>,
+    /// What its Agent is owed of the issues it was started from, until its
+    /// first Turn begins (ADR-0110).
+    pub(crate) issue_context: Option<crate::provider::IssueContext>,
 }
 
 impl PersistedSession {
@@ -281,6 +286,7 @@ impl PersistedSession {
             subagent_identity: None,
             brokered: false,
             moved_from: None,
+            issue_context: None,
         }
     }
 }
@@ -1186,6 +1192,7 @@ fn load_sessions(repository: StorageRepository) -> Result<RestoredSessions, Stor
         let linked_issues = links.remove(&row.id).unwrap_or_default();
         let brokered = row.brokered();
         let moved_from = row.moved_from();
+        let issue_context = row.issue_context();
         let result = (|| {
             let (mut summary, revision) = row.into_summary_and_revision()?;
             let turns = turns
@@ -1228,6 +1235,7 @@ fn load_sessions(repository: StorageRepository) -> Result<RestoredSessions, Stor
                 subagent_identity: None,
                 brokered,
                 moved_from,
+                issue_context,
             })
         })();
         match result {
@@ -1259,6 +1267,7 @@ fn load_session(
     let stored_session_id = row.id.clone();
     let brokered = row.brokered();
     let moved_from = row.moved_from();
+    let issue_context = row.issue_context();
     let (mut summary, revision) = row.into_summary_and_revision()?;
     let prompt_rows = prompts::table
         .filter(prompts::session_id.eq(&stored_session_id))
@@ -1406,6 +1415,7 @@ fn load_session(
         subagent_identity: subagent_identity_row.map(ProviderSubagentIdentityRow::into_identity),
         brokered,
         moved_from,
+        issue_context,
     })
 }
 

@@ -24,12 +24,11 @@ use crate::{
         ISSUE_LIST_PATH, ISSUE_REACTIONS_PATH, ISSUE_RESOLVE_URL_PATH, ISSUE_SAVED_VIEW_PATH,
         ISSUE_SAVED_VIEWS_PATH, ISSUE_SCOPES_PATH, ISSUE_STATE_PATH, ISSUE_STATUSES_PATH,
         ISSUE_TEMPLATES_PATH, ISSUE_UPDATE_PATH, IssueCandidatesRequest, IssueCommentsRequest,
-        IssueDetailRequest, IssueErrorKind, IssueLinkSource, IssueLinkedSessions,
-        IssueLinkedSessionsRequest, IssueListRequest, IssueReactionRequest, IssueSavedViewInput,
-        IssueSavedViews, IssueStatuses, IssueStatusesRequest, IssueTemplatesRequest,
-        IssueUrlRequest, LinkSessionIssueRequest, SESSION_ISSUES_PATH, SessionError,
-        SessionErrorCode, SessionId, SessionIssueLinks, SetIssueStateRequest,
-        UnlinkSessionIssueRequest, UpdateIssueRequest,
+        IssueDetailRequest, IssueErrorKind, IssueLinkedSessions, IssueLinkedSessionsRequest,
+        IssueListRequest, IssueReactionRequest, IssueSavedViewInput, IssueSavedViews,
+        IssueStatuses, IssueStatusesRequest, IssueTemplatesRequest, IssueUrlRequest,
+        LinkSessionIssueRequest, SESSION_ISSUES_PATH, SessionError, SessionErrorCode, SessionId,
+        SessionIssueLinks, SetIssueStateRequest, UnlinkSessionIssueRequest, UpdateIssueRequest,
     },
     sessions::IssueLinkError,
 };
@@ -68,23 +67,6 @@ const ASKED: Priority = Priority::Interactive;
 /// `error` as every Issue route answers it: its kind beside its words, and
 /// for a rate limit when to ask again.
 fn issue_error_response(state: &AppState, error: &IssueError) -> Response {
-    let mut response = issue_refusal_response(error);
-    if let IssueErrorKind::RateLimited {
-        retry_at: Some(retry_at),
-        ..
-    } = error.kind
-    {
-        let now = state.timings.clock.now();
-        let seconds = retry_at.0.saturating_sub(now.0).div_ceil(1000);
-        response
-            .headers_mut()
-            .insert(header::RETRY_AFTER, HeaderValue::from(seconds));
-    }
-    response
-}
-
-/// `error` as its kind beside its words.
-fn issue_refusal_response(error: &IssueError) -> Response {
     let status = match &error.kind {
         IssueErrorKind::NotConfigured | IssueErrorKind::HostDisabled => StatusCode::CONFLICT,
         IssueErrorKind::Forbidden | IssueErrorKind::ReadOnly => StatusCode::FORBIDDEN,
@@ -103,7 +85,7 @@ fn issue_refusal_response(error: &IssueError) -> Response {
         | IssueErrorKind::UpstreamUnavailable
         | IssueErrorKind::Unknown => StatusCode::BAD_GATEWAY,
     };
-    error_response(
+    let mut response = error_response(
         status,
         SessionError {
             issue: Some(Box::new(error.kind.clone())),
@@ -113,7 +95,19 @@ fn issue_refusal_response(error: &IssueError) -> Response {
             identity_problem: None,
             forge: None,
         },
-    )
+    );
+    if let IssueErrorKind::RateLimited {
+        retry_at: Some(retry_at),
+        ..
+    } = error.kind
+    {
+        let now = state.timings.clock.now();
+        let seconds = retry_at.0.saturating_sub(now.0).div_ceil(1000);
+        response
+            .headers_mut()
+            .insert(header::RETRY_AFTER, HeaderValue::from(seconds));
+    }
+    response
 }
 
 /// `answer` as JSON, or the refusal it is.
@@ -234,27 +228,17 @@ async fn create_issue(State(state): State<AppState>, request: Request) -> Respon
     if let Some(session_id) = request.session_id
         && let Err(refusal) = state.sessions.may_link_issues(session_id)
     {
-        return link_error_response(&refusal);
+        return link_error_response(&state, &refusal);
     }
     let detail = match state.issues.create(&request, ASKED).await {
         Ok(detail) => detail,
         Err(error) => return issue_error_response(&state, &error),
     };
-    if let Some(session_id) = request.session_id {
-        let summary = &detail.summary;
-        let link = LinkSessionIssueRequest {
-            link: crate::protocol::IssueLinkRequest {
-                issue: summary.issue.clone(),
-                display_key: Some(summary.display_key.clone()),
-                title: Some(summary.title.clone()),
-                url: Some(summary.url.clone()),
-            },
-            source: IssueLinkSource::Created,
-        };
-        if let Err(refusal) = state.operations.link_session_issue(session_id, link).await {
-            // The issue stands filed whatever became of its link.
-            tracing::warn!(%session_id, "a new issue was not linked: {}", refusal.message());
-        }
+    if let Some(session_id) = request.session_id
+        && let Err(refusal) = state.operations.link_filed_issue(session_id, &detail).await
+    {
+        // The issue stands filed whatever became of its link.
+        tracing::warn!(%session_id, "a new issue was not linked: {}", refusal.message());
     }
     (StatusCode::CREATED, Json(detail)).into_response()
 }
@@ -325,7 +309,7 @@ async fn issue_linked_sessions(State(state): State<AppState>, request: Request) 
 }
 
 /// A refusal to change a Session's Issue Links.
-pub(super) fn link_error_response(error: &IssueLinkError) -> Response {
+pub(super) fn link_error_response(state: &AppState, error: &IssueLinkError) -> Response {
     let (status, code) = match error {
         IssueLinkError::SessionNotFound => {
             (StatusCode::NOT_FOUND, SessionErrorCode::SessionNotFound)
@@ -333,7 +317,7 @@ pub(super) fn link_error_response(error: &IssueLinkError) -> Response {
         IssueLinkError::Subagent | IssueLinkError::Sidekick => {
             (StatusCode::CONFLICT, SessionErrorCode::IssueLinkRefused)
         }
-        IssueLinkError::Issue(error) => return issue_refusal_response(error),
+        IssueLinkError::Issue(error) => return issue_error_response(state, error),
         IssueLinkError::Unrecorded(_) => {
             tracing::warn!("{}", error.message());
             return StatusCode::INTERNAL_SERVER_ERROR.into_response();
@@ -343,11 +327,7 @@ pub(super) fn link_error_response(error: &IssueLinkError) -> Response {
 }
 
 fn links_answer(session_id: SessionId, links: Vec<crate::protocol::SessionIssueLink>) -> Response {
-    Json(SessionIssueLinks {
-        session_id: Some(session_id),
-        links,
-    })
-    .into_response()
+    Json(SessionIssueLinks { session_id, links }).into_response()
 }
 
 async fn link_session_issue(
@@ -371,7 +351,7 @@ async fn link_session_issue(
         .await
     {
         Ok(links) => links_answer(session_id, links),
-        Err(error) => link_error_response(&error),
+        Err(error) => link_error_response(&state, &error),
     }
 }
 
@@ -393,7 +373,7 @@ async fn unlink_session_issue(
         .await
     {
         Ok(links) => links_answer(session_id, links),
-        Err(error) => link_error_response(&error),
+        Err(error) => link_error_response(&state, &error),
     }
 }
 
@@ -430,7 +410,7 @@ async fn list_saved_views(State(state): State<AppState>, headers: HeaderMap) -> 
     if !is_authenticated(&headers, &state.descriptor.token) {
         return StatusCode::UNAUTHORIZED.into_response();
     }
-    match state.saved_views.saved_views().await {
+    match state.saved_views.list().await {
         Ok(views) => Json(IssueSavedViews { views }).into_response(),
         Err(error) => storage_failure(&error),
     }
@@ -446,7 +426,7 @@ async fn add_saved_view(State(state): State<AppState>, request: Request) -> Resp
         Ok(input) => input,
         Err(response) => return response,
     };
-    match state.saved_views.add_saved_view(input).await {
+    match state.saved_views.add(input).await {
         Ok(view) => (StatusCode::CREATED, Json(view)).into_response(),
         Err(error) => storage_failure(&error),
     }
@@ -466,7 +446,7 @@ async fn replace_saved_view(
         Ok(input) => input,
         Err(response) => return response,
     };
-    match state.saved_views.replace_saved_view(view_id, input).await {
+    match state.saved_views.replace(view_id, input).await {
         Ok(Some(view)) => Json(view).into_response(),
         Ok(None) => view_not_found(),
         Err(error) => storage_failure(&error),
@@ -481,7 +461,7 @@ async fn remove_saved_view(
     if !is_authenticated(&headers, &state.descriptor.token) {
         return StatusCode::UNAUTHORIZED.into_response();
     }
-    match state.saved_views.remove_saved_view(view_id).await {
+    match state.saved_views.remove(view_id).await {
         Ok(true) => StatusCode::NO_CONTENT.into_response(),
         Ok(false) => view_not_found(),
         Err(error) => storage_failure(&error),

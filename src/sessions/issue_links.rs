@@ -182,7 +182,7 @@ impl SessionStore {
             .sessions
             .get_mut(&session_id)
         {
-            record.issue_context = Some(context);
+            record.owe_issue_context(context);
         }
     }
 }

@@ -9,9 +9,10 @@
 //! repository takes issues at all is read from GitHub, batched, since a fork
 //! usually does not.
 
+use std::collections::HashSet;
+
 use futures_util::future::join_all;
 use reqwest::Url;
-use serde_json::Value;
 
 use super::{GitHubIssues, search::is_repository_word};
 use crate::{
@@ -126,9 +127,22 @@ impl GitHubIssues {
         repositories: &[WorkspaceRepository],
         priority: Priority,
     ) -> Vec<IssueScopeEntry> {
+        // Each is a file read off the disk, which a mount gone quiet may hold
+        // up for as long as it likes: never on the runtime's own threads.
+        let directories = repositories
+            .iter()
+            .map(|repository| repository.metadata_directory.clone())
+            .collect::<Vec<_>>();
+        let read = tokio::task::spawn_blocking(move || {
+            directories
+                .iter()
+                .map(|directory| remotes::remotes(directory))
+                .collect::<Vec<_>>()
+        })
+        .await
+        .unwrap_or_default();
         let mut entries = Vec::new();
-        for repository in repositories {
-            let remotes = remotes::remotes(&repository.metadata_directory);
+        for (repository, remotes) in repositories.iter().zip(read) {
             let named = |name: &str| remotes.iter().find(|remote| remote.name == name);
             let upstream = match named("upstream") {
                 Some(remote) => self.derived(remote).await,
@@ -169,32 +183,69 @@ impl GitHubIssues {
                     }),
             );
         }
-        let enabled = join_all(
+        let standings = join_all(
             entries
                 .iter()
-                .map(|entry| self.issues_enabled(&entry.scope, priority)),
+                .map(|entry| self.repository_standing(&entry.scope, priority)),
         )
         .await;
-        for (entry, enabled) in entries.iter_mut().zip(enabled) {
-            entry.issues_enabled = enabled;
+        for (entry, standing) in entries.iter_mut().zip(standings) {
+            let Some(standing) = standing else {
+                continue;
+            };
+            entry.issues_enabled = standing.issues_enabled;
+            // A repository renamed since the remote was added still answers
+            // to its old name, as it does to Git: the scope is the one it
+            // goes by now, which is what its issues and every write of them
+            // are judged by.
+            if let Some(name) = standing.name {
+                entry.scope.scope = name;
+            }
         }
+        // Two remotes of one Workspace may turn out to be one repository.
+        let mut seen = HashSet::new();
+        entries.retain(|entry| seen.insert((entry.workspace_id.clone(), entry.scope.clone())));
         entries
     }
 
-    /// Whether `scope` takes issues, as GitHub says, batched with the
-    /// others asked at once; none where it did not say.
-    async fn issues_enabled(&self, scope: &IssueScopeRef, priority: Priority) -> Option<bool> {
+    /// What `scope`'s repository goes by now and whether it takes issues, as
+    /// GitHub says, batched with the others asked at once; none where it did
+    /// not answer.
+    async fn repository_standing(
+        &self,
+        scope: &IssueScopeRef,
+        priority: Priority,
+    ) -> Option<RepositoryStanding> {
         let (host, owner, name) = super::repository_of(scope).ok()?;
-        let node = BatchNode::new("repository(owner: $owner, name: $name) { hasIssuesEnabled }")
-            .variable("owner", "String!", owner)
-            .variable("name", "String!", name);
-        self.forge()
+        let node = BatchNode::new(
+            "repository(owner: $owner, name: $name) { nameWithOwner hasIssuesEnabled }",
+        )
+        .variable("owner", "String!", owner)
+        .variable("name", "String!", name);
+        let repository = self
+            .forge()
             .batched(&host, priority, Self::policy(priority), node, None)
             .await
-            .ok()
-            .as_ref()
-            .and_then(|repository: &Value| repository["hasIssuesEnabled"].as_bool())
+            .ok()?;
+        Some(RepositoryStanding {
+            name: repository["nameWithOwner"]
+                .as_str()
+                .filter(|name| {
+                    name.split_once('/').is_some_and(|(owner, name)| {
+                        is_repository_word(owner) && is_repository_word(name)
+                    })
+                })
+                .map(str::to_ascii_lowercase),
+            issues_enabled: repository["hasIssuesEnabled"].as_bool(),
+        })
     }
+}
+
+/// What GitHub says of a repository a remote names.
+struct RepositoryStanding {
+    /// What it goes by now, `owner/name`.
+    name: Option<String>,
+    issues_enabled: Option<bool>,
 }
 
 #[cfg(test)]

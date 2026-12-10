@@ -21,8 +21,10 @@ use std::fmt;
 
 use crate::protocol::{ExecutionDirectory, QuestionnaireId, SessionId};
 
+mod issues;
 mod sidekick;
 
+pub use issues::{IssueAccount, IssueContext, IssueReading};
 pub use sidekick::{
     FinalMessage, SettledMessage, SidekickIntervention, SidekickOriginLoss, SidekickOriginLost,
     SidekickReport, SidekickReportOccasion, SidekickReportSubject, SidekickTurnOutcome,
@@ -85,20 +87,6 @@ impl From<MoveNote> for Report {
 impl From<IssueContext> for Report {
     fn from(context: IssueContext) -> Self {
         Self::IssueContext(context)
-    }
-}
-
-/// What a Session started from issues tells its Agent of them, as
-/// [`crate::issues::preamble`] wrote it when the Session began: each issue's
-/// key, title, URL, state, labels, assignees and body, cut short where long.
-#[derive(Clone, Debug, Eq, PartialEq)]
-pub struct IssueContext {
-    pub text: String,
-}
-
-impl fmt::Display for IssueContext {
-    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
-        formatter.write_str(&self.text)
     }
 }
 

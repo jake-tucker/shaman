@@ -14,7 +14,8 @@
 //! Writes are REST where GitHub writes issues by REST, each guarded against
 //! what GitHub answers as success yet does not do ([`writes`]): a pull
 //! request written as an issue, labels or assignees dropped for want of
-//! permission, a closed issue's reason left as it was. Planning statuses are
+//! permission, a closed issue's reason left as it was, and an issue that has
+//! moved to another repository than the one found writable. Planning statuses are
 //! asked apart, on `github.com` alone, and not asked again for a while where
 //! it refuses them ([`planning`]).
 
@@ -102,40 +103,46 @@ impl GitHubIssues {
         &self.inner.forge
     }
 
-    /// The GraphQL `query` on `host`, with `variables`, made with `pinned`
-    /// where a write holds a credential across its steps.
-    async fn graphql(
-        &self,
-        host: &ForgeHost,
-        query: &str,
-        variables: Value,
-        priority: Priority,
-        pinned: Option<&ForgeCredential>,
-    ) -> Result<Value, IssueError> {
-        let mut request = ApiRequest::graphql(host.clone(), query, variables).priority(priority);
-        if let Some(credential) = pinned {
-            request = request.pinned(credential.clone());
-        }
-        Ok(self.forge().graphql(request).await?)
+    /// How an operation beginning now asks `host`, at `priority`: with the
+    /// credential that speaks for the user there as it begins.
+    async fn asking(&self, host: &ForgeHost, priority: Priority) -> Result<Asking, IssueError> {
+        Ok(Asking {
+            credential: self.forge().credential(host, None).await?,
+            host: host.clone(),
+            priority,
+        })
     }
 
-    /// `method` of the REST `path` on `host` with `body`, answering its JSON,
-    /// or why the host would not.
+    /// The GraphQL `query` with `variables`, as `asking` asks.
+    async fn graphql(
+        &self,
+        asking: &Asking,
+        query: &str,
+        variables: Value,
+    ) -> Result<Value, IssueError> {
+        Ok(self
+            .forge()
+            .graphql(asking.graphql(query, variables))
+            .await?)
+    }
+
+    /// `method` of the REST `path` with `body`, as `asking` asks, answering
+    /// its JSON, or why the host would not. No redirect is followed, so a
+    /// write reaches the repository its path names or none.
     async fn rest(
         &self,
-        host: &ForgeHost,
+        asking: &Asking,
         method: Method,
         path: &str,
         body: Option<Value>,
-        priority: Priority,
-        pinned: &ForgeCredential,
     ) -> Result<Value, IssueError> {
+        let host = &asking.host;
         let answer = self
             .forge()
             .call(
                 ApiRequest::send(host.clone(), method, path, body)
-                    .priority(priority)
-                    .pinned(pinned.clone()),
+                    .priority(asking.priority)
+                    .pinned(asking.credential.clone()),
             )
             .await?;
         let said = || {
@@ -164,20 +171,13 @@ impl GitHubIssues {
         Ok(answer.json::<Value>()?)
     }
 
-    /// Drains the connection `first` — one page of it, as the query that
-    /// read it answered — reading each next page with `query`, whose
-    /// connection lies at `pointer` in its data and which takes `$after`
-    /// beside `variables`: every node, in order.
-    #[allow(clippy::too_many_arguments)]
+    /// Every node of the connection whose first page is `first`, in order,
+    /// each next page read as `rest` says.
     async fn drain(
         &self,
-        host: &ForgeHost,
-        query: &str,
-        variables: &Value,
-        pointer: &str,
+        asking: &Asking,
         first: &Value,
-        priority: Priority,
-        pinned: Option<&ForgeCredential>,
+        rest: Pages<'_>,
     ) -> Result<Vec<Value>, IssueError> {
         let mut nodes = parse::nodes(first);
         let mut page = first.clone();
@@ -189,10 +189,10 @@ impl GitHubIssues {
             let Some(after) = info["endCursor"].as_str() else {
                 break;
             };
-            let mut asked = variables.clone();
-            asked["after"] = json!(after);
-            let data = self.graphql(host, query, asked, priority, pinned).await?;
-            page = data.pointer(pointer).cloned().unwrap_or(Value::Null);
+            let mut variables = rest.variables.clone();
+            variables["after"] = json!(after);
+            let data = self.graphql(asking, rest.query, variables).await?;
+            page = data.pointer(rest.pointer).cloned().unwrap_or(Value::Null);
             if page.is_null() {
                 return Err(IssueError::new(
                     IssueErrorKind::NotFound,
@@ -213,6 +213,31 @@ impl GitHubIssues {
     }
 }
 
+/// How one operation asks GitHub, every step of it alike: of which host, with
+/// the one credential its first step resolved, and how urgently.
+#[derive(Clone)]
+struct Asking {
+    host: ForgeHost,
+    credential: ForgeCredential,
+    priority: Priority,
+}
+
+impl Asking {
+    fn graphql(&self, query: &str, variables: Value) -> ApiRequest {
+        ApiRequest::graphql(self.host.clone(), query, variables)
+            .priority(self.priority)
+            .pinned(self.credential.clone())
+    }
+}
+
+/// How a connection's pages past its first are read: by `query`, which takes
+/// `$after` beside `variables`, the connection lying at `pointer` in its data.
+struct Pages<'a> {
+    query: &'a str,
+    variables: &'a Value,
+    pointer: &'a str,
+}
+
 /// An issue's place on GitHub: its host, its repository's owner and name,
 /// and its number.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -226,17 +251,12 @@ struct Coordinates {
 impl Coordinates {
     fn of(issue: &IssueRef) -> Result<Self, IssueError> {
         let (host, owner, name) = repository_of(&issue.scope_ref())?;
-        let number = issue
-            .key
-            .trim()
-            .trim_start_matches('#')
-            .parse::<u64>()
-            .map_err(|_| {
-                IssueError::new(
-                    IssueErrorKind::InvalidInput,
-                    format!("{:?} is no GitHub issue number", issue.key),
-                )
-            })?;
+        let number = issue.normalized().key.parse::<u64>().map_err(|_| {
+            IssueError::new(
+                IssueErrorKind::InvalidInput,
+                format!("{:?} is no GitHub issue number", issue.key),
+            )
+        })?;
         Ok(Self {
             host,
             owner,
@@ -255,10 +275,15 @@ impl Coordinates {
             tracker: IssueTrackerKind::GitHub,
             host: self.host.as_str().to_owned(),
             site: String::new(),
-            scope: format!("{}/{}", self.owner, self.name).to_ascii_lowercase(),
+            scope: self.repository(),
             key: self.number.to_string(),
             connection_id: None,
         }
+    }
+
+    /// Its repository, `owner/name`, as its Issue Scope spells it.
+    fn repository(&self) -> String {
+        format!("{}/{}", self.owner, self.name).to_ascii_lowercase()
     }
 
     fn issue_path(&self) -> String {
@@ -334,6 +359,17 @@ fn forge_error(error: IssueError) -> ForgeError {
 impl IssueTrackerService for GitHubIssues {
     fn kind(&self) -> IssueTrackerKind {
         IssueTrackerKind::GitHub
+    }
+
+    fn display_key(&self, issue: &IssueRef) -> String {
+        format!("#{}", issue.key)
+    }
+
+    fn web_url(&self, issue: &IssueRef) -> String {
+        format!(
+            "https://{}/{}/issues/{}",
+            issue.host, issue.scope, issue.key
+        )
     }
 
     async fn url_patterns(&self) -> Vec<IssueUrlPattern> {

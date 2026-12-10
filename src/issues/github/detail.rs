@@ -11,9 +11,9 @@
 use futures_util::future::join_all;
 use serde_json::{Value, json};
 
-use super::{Coordinates, GitHubIssues, forge_error, parse, planning::Planning};
+use super::{Asking, Coordinates, GitHubIssues, Pages, forge_error, parse, planning::Planning};
 use crate::{
-    forge::{BatchNode, Cached, ForgeCredential, Priority, cache::ttl},
+    forge::{BatchNode, Cached, Priority, cache::ttl},
     issues::IssueError,
     protocol::{
         IssueCandidates, IssueCommentPage, IssueDetail, IssueErrorKind, IssueEvent, IssueEventKind,
@@ -41,6 +41,26 @@ pub(super) struct ReadIssue {
 const ACTOR: &str = "actor { login avatarUrl ... on User { id name } }";
 const PULL_REQUEST: &str = "number title url state repository { nameWithOwner }";
 
+/// What else happens to an issue that its reader should see happened, though
+/// Shaman has no kind of its own for it: each by its timeline item type and
+/// its GraphQL type, and each one every GitHub Enterprise Server still
+/// supported knows, since one it did not would have it refuse the whole read.
+/// What is left out — comments, read on their own, and who was mentioned or
+/// subscribed — would crowd the rest from a timeline read a hundred at a time.
+const OTHER_EVENTS: [(&str, &str); 11] = [
+    ("MILESTONED_EVENT", "MilestonedEvent"),
+    ("DEMILESTONED_EVENT", "DemilestonedEvent"),
+    ("LOCKED_EVENT", "LockedEvent"),
+    ("UNLOCKED_EVENT", "UnlockedEvent"),
+    ("PINNED_EVENT", "PinnedEvent"),
+    ("UNPINNED_EVENT", "UnpinnedEvent"),
+    ("TRANSFERRED_EVENT", "TransferredEvent"),
+    ("MARKED_AS_DUPLICATE_EVENT", "MarkedAsDuplicateEvent"),
+    ("UNMARKED_AS_DUPLICATE_EVENT", "UnmarkedAsDuplicateEvent"),
+    ("CONNECTED_EVENT", "ConnectedEvent"),
+    ("DISCONNECTED_EVENT", "DisconnectedEvent"),
+];
+
 /// The issue whole, but its connections' later pages and its planning
 /// statuses.
 fn detail_query() -> String {
@@ -59,7 +79,7 @@ fn detail_query() -> String {
          comments(last: 100) {{ totalCount pageInfo {{ hasPreviousPage startCursor }} nodes {{ {comment} }} }} \
          timelineItems(last: 100, itemTypes: [CLOSED_EVENT, REOPENED_EVENT, LABELED_EVENT, \
          UNLABELED_EVENT, ASSIGNED_EVENT, UNASSIGNED_EVENT, RENAMED_TITLE_EVENT, REFERENCED_EVENT, \
-         CROSS_REFERENCED_EVENT]) {{ nodes {{ __typename \
+         CROSS_REFERENCED_EVENT, {OTHER_EVENTS}]) {{ nodes {{ __typename \
          ... on ClosedEvent {{ {ACTOR} createdAt stateReason }} \
          ... on ReopenedEvent {{ {ACTOR} createdAt }} \
          ... on LabeledEvent {{ {ACTOR} createdAt label {{ name }} }} \
@@ -70,7 +90,11 @@ fn detail_query() -> String {
          ... on ReferencedEvent {{ {ACTOR} createdAt commit {{ url messageHeadline }} }} \
          ... on CrossReferencedEvent {{ {ACTOR} createdAt source {{ __typename \
          ... on PullRequest {{ {PULL_REQUEST} }} ... on Issue {{ number title url repository {{ nameWithOwner }} }} }} }} \
-         }} }} }} }} }}",
+         {others} }} }} }} }} }}",
+        OTHER_EVENTS = OTHER_EVENTS.map(|(item, _)| item).join(", "),
+        others = OTHER_EVENTS
+            .map(|(_, event)| format!("... on {event} {{ {ACTOR} createdAt }}"))
+            .join(" "),
         reactions = parse::REACTION_FIELDS,
         comment = parse::COMMENT_FIELDS,
     )
@@ -106,7 +130,10 @@ fn triages(permission: &str) -> bool {
     matches!(permission, "ADMIN" | "MAINTAIN" | "WRITE" | "TRIAGE")
 }
 
-/// A timeline event as the protocol shows it; none for one it does not.
+/// A timeline event as the protocol shows it: one Shaman has no kind for as
+/// [`IssueEventKind::Unknown`], saying who did something and when. None is
+/// ever [`IssueEventKind::StateChanged`]: GitHub's timeline has no item for
+/// an issue's planning status changing.
 fn event(node: &Value) -> Option<IssueEvent> {
     let kind = match node["__typename"].as_str()? {
         "ClosedEvent" => IssueEventKind::Closed,
@@ -154,10 +181,7 @@ fn pull_request(node: &Value, scope: &str, closes_issue: bool) -> Option<IssueLi
             format!("{repository}#{number}")
         },
         title: parse::text(&node["title"]),
-        state: node["state"]
-            .as_str()
-            .unwrap_or("open")
-            .to_ascii_lowercase(),
+        state: parse::pull_request_state(&node["state"]),
         closes_issue,
     })
 }
@@ -193,9 +217,9 @@ impl GitHubIssues {
         priority: Priority,
     ) -> Result<Cached<ReadIssue>, IssueError> {
         let coordinates = Coordinates::of(issue)?;
-        let credential = self.forge().credential(&coordinates.host, None).await?;
+        let asking = self.asking(&coordinates.host, priority).await?;
         let key = DetailKey {
-            fingerprint: credential.fingerprint().to_owned(),
+            fingerprint: asking.credential.fingerprint().to_owned(),
             issue: issue.normalized(),
         };
         let this = self.clone();
@@ -212,7 +236,7 @@ impl GitHubIssues {
                     }
                 },
                 move || async move {
-                    this.load_issue(&coordinates, &credential, priority)
+                    this.load_issue(&asking, &coordinates)
                         .await
                         .map_err(forge_error)
                 },
@@ -221,12 +245,12 @@ impl GitHubIssues {
         Ok(read)
     }
 
-    /// Forgets what was read of `issue` with `credential`, and every
-    /// listing, after it was written.
-    pub(super) fn forget_issue(&self, issue: &IssueRef, credential: &ForgeCredential) {
+    /// Forgets what was read of the issue at `coordinates` with `asking`'s
+    /// credential, and every listing, after it was written.
+    pub(super) fn forget_issue(&self, asking: &Asking, coordinates: &Coordinates) {
         self.inner.details.invalidate(&DetailKey {
-            fingerprint: credential.fingerprint().to_owned(),
-            issue: issue.normalized(),
+            fingerprint: asking.credential.fingerprint().to_owned(),
+            issue: coordinates.issue(),
         });
         self.inner.pages.invalidate_all();
     }
@@ -234,16 +258,14 @@ impl GitHubIssues {
     /// Reads the issue at `coordinates` now, its connections drained.
     pub(super) async fn load_issue(
         &self,
+        asking: &Asking,
         coordinates: &Coordinates,
-        credential: &ForgeCredential,
-        priority: Priority,
     ) -> Result<ReadIssue, IssueError> {
-        let host = &coordinates.host;
         let variables = coordinates.variables();
         let query = detail_query();
         let (data, planning) = tokio::join!(
-            self.graphql(host, &query, variables.clone(), priority, Some(credential)),
-            self.planning(coordinates, credential, priority),
+            self.graphql(asking, &query, variables.clone()),
+            self.planning(asking, coordinates),
         );
         let data = data?;
         let repository = &data["repository"];
@@ -257,22 +279,17 @@ impl GitHubIssues {
                 ),
             ));
         }
-        let scope = format!("{}/{}", coordinates.owner, coordinates.name).to_ascii_lowercase();
+        let scope = coordinates.repository();
         let drain = |field: &'static str, arguments: &'static str, nodes: String| {
             let first = node[field].clone();
             let variables = variables.clone();
             async move {
-                let query = issue_page_query(field, arguments, &nodes);
-                self.drain(
-                    host,
-                    &query,
-                    &variables,
-                    &format!("/repository/issue/{field}"),
-                    &first,
-                    priority,
-                    Some(credential),
-                )
-                .await
+                let rest = Pages {
+                    query: &issue_page_query(field, arguments, &nodes),
+                    variables: &variables,
+                    pointer: &format!("/repository/issue/{field}"),
+                };
+                self.drain(asking, &first, rest).await
             }
         };
         let labels = drain("labels", "", "name color description".to_owned()).await?;
@@ -284,7 +301,7 @@ impl GitHubIssues {
         )
         .await?;
 
-        let mut summary: IssueSummary = parse::summary(node, host).ok_or_else(|| {
+        let mut summary: IssueSummary = parse::summary(node, &asking.host).ok_or_else(|| {
             IssueError::new(
                 IssueErrorKind::UpstreamUnavailable,
                 "GitHub answered no issue",
@@ -374,11 +391,9 @@ impl GitHubIssues {
         variables["before"] = json!(cursor);
         let data = self
             .graphql(
-                &coordinates.host,
+                &self.asking(&coordinates.host, priority).await?,
                 &COMMENTS_QUERY.replace("COMMENT", parse::COMMENT_FIELDS),
                 variables,
-                priority,
-                None,
             )
             .await?;
         let comments = &data["repository"]["issue"]["comments"];
@@ -456,13 +471,12 @@ impl GitHubIssues {
     ) -> Result<IssueCandidates, IssueError> {
         let (host, owner, name) = super::repository_of(scope)?;
         let query = query.map(str::trim).filter(|query| !query.is_empty());
+        let asking = self.asking(&host, priority).await?;
         let data = self
             .graphql(
-                &host,
+                &asking,
                 CANDIDATES_QUERY,
                 json!({ "owner": owner, "name": name, "query": query }),
-                priority,
-                None,
             )
             .await?;
         let repository = &data["repository"];
@@ -474,13 +488,13 @@ impl GitHubIssues {
         }
         let labels = self
             .drain(
-                &host,
-                LABELS_PAGE,
-                &json!({ "owner": owner, "name": name }),
-                "/repository/labels",
+                &asking,
                 &repository["labels"],
-                priority,
-                None,
+                Pages {
+                    query: LABELS_PAGE,
+                    variables: &json!({ "owner": owner, "name": name }),
+                    pointer: "/repository/labels",
+                },
             )
             .await?;
         Ok(IssueCandidates {

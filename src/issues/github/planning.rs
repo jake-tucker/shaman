@@ -16,9 +16,9 @@ use std::{collections::HashMap, sync::Mutex, time::Duration};
 
 use serde_json::{Value, json};
 
-use super::{Coordinates, GitHubIssues, parse};
+use super::{Asking, Coordinates, GitHubIssues, parse};
 use crate::{
-    forge::{ForgeCredential, ForgeHost, Priority},
+    forge::{ForgeHost, transport::GraphqlError},
     issues::IssueError,
     protocol::{
         IssueErrorKind, IssueState, IssueStateCategory, IssueStateOption, SessionTimestamp,
@@ -29,8 +29,7 @@ use crate::{
 pub(super) const REJECTION_TTL: Duration = Duration::from_secs(10 * 60);
 
 /// A planning status's fields, in a GraphQL selection.
-pub(super) const STATUS_FIELDS: &str =
-    "... on PlanningStatus { id name category { key state stateReason } }";
+const STATUS_FIELDS: &str = "... on PlanningStatus { id name category { key state stateReason } }";
 
 const SET_STATUS: &str = "mutation SetIssueStatus($issue: ID!, $status: ID!) { \
      setIssueStatus(input: { issueId: $issue, statusId: $status }) { clientMutationId } }";
@@ -159,64 +158,84 @@ impl Planning {
     }
 }
 
-/// Whether `error` is GitHub refusing the document for naming planning
-/// statuses, rather than failing to answer it: a rate limit, silence or an
-/// organisation's single sign-on says nothing of them.
-fn refuses_planning(error: &IssueError) -> bool {
-    error.kind == IssueErrorKind::UnsupportedFeature
-        || (error.kind == IssueErrorKind::UpstreamUnavailable
-            && [
-                "planningStatus",
-                "PlanningStatus",
-                "viewerCanSetStatus",
-                "'status'",
-            ]
-            .iter()
-            .any(|named| error.message.contains(named)))
+/// What a document asking planning statuses names that a host or an account
+/// without them refuses.
+const PLANNING_FIELDS: [&str; 3] = ["planningStatuses", "status", "viewerCanSetStatus"];
+
+/// Whether GitHub refused planning statuses themselves: by a schema that has
+/// none, or by an error met at one of the fields naming them. Any other
+/// failure — a rate limit, silence, an organisation's single sign-on — says
+/// nothing of whether it offers them.
+fn refuses_planning(errors: &[GraphqlError]) -> bool {
+    errors.iter().any(|error| {
+        error.names_the_unknown()
+            || error
+                .path
+                .iter()
+                .any(|step| PLANNING_FIELDS.contains(&step.as_str()))
+    })
 }
 
 impl GitHubIssues {
-    /// What a refusal of `credential`'s on `host` is remembered by, where
-    /// planning statuses may be asked of it now: never but on `github.com`,
-    /// nor while it is remembered to have refused them.
-    fn planning_key(
-        &self,
-        host: &ForgeHost,
-        credential: &ForgeCredential,
-    ) -> Option<(String, String)> {
+    /// What `query`, a document asking planning statuses and nothing a
+    /// reader cannot do without, answers: none where `asking`'s host is not
+    /// `github.com`, lately refused them, refuses them now — which is
+    /// remembered — or does not answer. It is never an error, since what is
+    /// read stands in the standard states without it.
+    async fn ask_planning(&self, asking: &Asking, query: &str, variables: Value) -> Option<Value> {
         let key = (
-            host.as_str().to_owned(),
-            credential.fingerprint().to_owned(),
+            asking.host.as_str().to_owned(),
+            asking.credential.fingerprint().to_owned(),
         );
-        (*host == ForgeHost::github()
-            && !self.inner.planning.rejected(&key, self.inner.clock.now()))
-        .then_some(key)
+        if asking.host != ForgeHost::github()
+            || self.inner.planning.rejected(&key, self.inner.clock.now())
+        {
+            return None;
+        }
+        let answer = self
+            .forge()
+            .graphql_answer(asking.graphql(query, variables))
+            .await
+            .ok()?;
+        if refuses_planning(&answer.errors) {
+            self.inner.planning.reject(key, self.inner.clock.now());
+            return None;
+        }
+        (!answer.data.is_null()).then_some(answer.data)
     }
 
-    /// The answer to `query`, which names planning statuses: none where
-    /// they may not be asked of `host` now, or it refuses them, in which case
-    /// the caller asks without them.
-    pub(super) async fn with_planning(
-        &self,
-        host: &ForgeHost,
-        query: &str,
-        variables: Value,
-        priority: Priority,
-        credential: &ForgeCredential,
-    ) -> Result<Option<Value>, IssueError> {
-        let Some(key) = self.planning_key(host, credential) else {
-            return Ok(None);
-        };
-        match self
-            .graphql(host, query, variables, priority, Some(credential))
+    /// Puts each of `issues` — nodes of a listing, each with its `id` — in
+    /// the planning status it stands in, where GitHub says: asked of them all
+    /// at once in a document of its own, so the listing never fails for it.
+    pub(super) async fn plan_listed(&self, asking: &Asking, issues: &mut [Value]) {
+        let ids = issues
+            .iter()
+            .filter_map(|issue| issue["id"].as_str())
+            .collect::<Vec<_>>();
+        if ids.is_empty() {
+            return;
+        }
+        let query = format!(
+            "query IssueListPlanning($ids: [ID!]!) {{ nodes(ids: $ids) {{ \
+             ... on Issue {{ id status {{ {STATUS_FIELDS} }} }} }} }}"
+        );
+        let Some(data) = self
+            .ask_planning(asking, &query, json!({ "ids": ids }))
             .await
-        {
-            Ok(data) => Ok(Some(data)),
-            Err(error) if refuses_planning(&error) => {
-                self.inner.planning.reject(key, self.inner.clock.now());
-                Ok(None)
+        else {
+            return;
+        };
+        let planned = data["nodes"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter_map(|node| Some((node["id"].as_str()?, &node["status"])))
+            .collect::<HashMap<_, _>>();
+        for issue in issues {
+            let status = issue["id"].as_str().and_then(|id| planned.get(id));
+            if let Some(status) = status {
+                issue["status"] = (*status).clone();
             }
-            Err(error) => Err(error),
         }
     }
 
@@ -225,20 +244,12 @@ impl GitHubIssues {
     /// read.
     pub(super) async fn planning(
         &self,
+        asking: &Asking,
         coordinates: &Coordinates,
-        credential: &ForgeCredential,
-        priority: Priority,
     ) -> Option<Planning> {
         let data = self
-            .with_planning(
-                &coordinates.host,
-                &planning_query(),
-                coordinates.variables(),
-                priority,
-                credential,
-            )
-            .await
-            .ok()??;
+            .ask_planning(asking, &planning_query(), coordinates.variables())
+            .await?;
         Planning::read(&data)
     }
 
@@ -246,19 +257,15 @@ impl GitHubIssues {
     /// `status_id`.
     pub(super) async fn set_status(
         &self,
-        host: &ForgeHost,
+        asking: &Asking,
         issue_id: &str,
         status_id: &str,
-        priority: Priority,
-        credential: &ForgeCredential,
     ) -> Result<(), IssueError> {
         let data = self
             .graphql(
-                host,
+                asking,
                 SET_STATUS,
                 json!({ "issue": issue_id, "status": status_id }),
-                priority,
-                Some(credential),
             )
             .await?;
         if data["setIssueStatus"].is_null() {

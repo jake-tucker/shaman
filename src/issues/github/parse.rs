@@ -6,11 +6,21 @@ use time::{OffsetDateTime, format_description::well_known::Rfc3339};
 use crate::{
     forge::ForgeHost,
     protocol::{
-        IssueComment, IssueDetail, IssueLabel, IssueReactionGroup, IssueReactionKind, IssueRef,
-        IssueState, IssueStateCategory, IssueStateOption, IssueSummary, IssueTrackerKind,
-        IssueUser, IssueViewerPermissions, SessionTimestamp,
+        IssueComment, IssueDetail, IssueLabel, IssuePullRequestState, IssueReactionGroup,
+        IssueReactionKind, IssueRef, IssueState, IssueStateCategory, IssueStateOption,
+        IssueSummary, IssueTrackerKind, IssueUser, IssueViewerPermissions, SessionTimestamp,
     },
 };
+
+/// How a pull request GitHub names stands.
+pub(super) fn pull_request_state(value: &Value) -> IssuePullRequestState {
+    match value.as_str() {
+        Some("OPEN") => IssuePullRequestState::Open,
+        Some("CLOSED") => IssuePullRequestState::Closed,
+        Some("MERGED") => IssuePullRequestState::Merged,
+        _ => IssuePullRequestState::Unknown,
+    }
+}
 
 /// The state names GitHub's own issues move between, in workflow order.
 pub(super) const OPEN: &str = "Open";
@@ -19,7 +29,7 @@ pub(super) const NOT_PLANNED: &str = "Not planned";
 pub(super) const DUPLICATE: &str = "Duplicate";
 
 /// The fields of an issue a listing shows, in a GraphQL selection.
-pub(super) const SUMMARY_FIELDS: &str = "number title state stateReason url createdAt updatedAt \
+pub(super) const SUMMARY_FIELDS: &str = "id number title state stateReason url createdAt updatedAt \
      author { login avatarUrl ... on User { id name } } \
      labels(first: 20) { nodes { name color description } } \
      assignees(first: 10) { nodes { id login name avatarUrl } } \

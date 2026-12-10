@@ -23,7 +23,9 @@ use shaman::{
     server::ServerTimings,
 };
 
-use super::fixture::{detail_answer, is, issue, issue_node, missing_gh, quick, repository, scope};
+use super::fixture::{
+    detail_answer, is, issue, issue_node, kind_answer, missing_gh, quick, repository, scope,
+};
 use crate::support::{
     fake_github::{FakeGithub, FakeResponse, Flavor},
     paired_servers::{HostedServer, REMOTE},
@@ -64,7 +66,7 @@ fn answer_as_github(fake: &FakeGithub) {
             return Some(detail_answer(node(), "WRITE"));
         }
         if is(request, "IssueNodeKind") {
-            return repository(json!({ "issueOrPullRequest": { "__typename": "Issue" } }));
+            return Some(kind_answer("acme/widgets", 7));
         }
         if is(request, "IssueComments") {
             return repository(json!({ "issue": { "comments": {

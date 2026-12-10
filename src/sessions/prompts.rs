@@ -1699,7 +1699,8 @@ impl PromptOwner {
 }
 
 /// The Issue Links a Session begun from `requested` issues holds from its
-/// first moment, each recorded as linked by its creation, an issue asked
+/// first moment, each as `requested` was filled in from its tracker before
+/// the Session was made, and recorded as linked by its creation, an issue asked
 /// twice linked once.
 fn created_links(
     requested: &[crate::protocol::IssueLinkRequest],
@@ -1707,14 +1708,19 @@ fn created_links(
 ) -> Vec<crate::protocol::SessionIssueLink> {
     let mut links: Vec<crate::protocol::SessionIssueLink> = Vec::new();
     for request in requested {
-        let link = crate::issues::issue_link(
-            request,
-            None,
-            crate::protocol::IssueLinkSource::Created,
-            linked_at,
-        );
-        if !links.iter().any(|held| held.issue.same_issue(&link.issue)) {
-            links.push(link);
+        let issue = request.issue.normalized();
+        if !links.iter().any(|held| held.issue.same_issue(&issue)) {
+            links.push(crate::protocol::SessionIssueLink {
+                display_key: request
+                    .display_key
+                    .clone()
+                    .unwrap_or_else(|| issue.key.clone()),
+                title: request.title.clone().unwrap_or_default(),
+                url: request.url.clone().unwrap_or_default(),
+                issue,
+                source: crate::protocol::IssueLinkSource::Created,
+                linked_at,
+            });
         }
     }
     links

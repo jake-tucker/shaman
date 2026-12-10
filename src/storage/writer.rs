@@ -747,6 +747,7 @@ impl StorageSink {
                 subagent_identity: persisted.subagent_identity.as_ref(),
                 brokered: persisted.brokered,
                 moved_from: persisted.moved_from.as_ref(),
+                issue_context: persisted.issue_context.as_ref(),
                 file_diffs: &std::collections::HashMap::new(),
             })
             .expect("a fixture encodes");
@@ -1056,6 +1057,7 @@ mod tests {
                 subagent_identity: persisted.subagent_identity.as_ref(),
                 brokered: persisted.brokered,
                 moved_from: persisted.moved_from.as_ref(),
+                issue_context: persisted.issue_context.as_ref(),
                 file_diffs: &std::collections::HashMap::new(),
             })
             .unwrap()

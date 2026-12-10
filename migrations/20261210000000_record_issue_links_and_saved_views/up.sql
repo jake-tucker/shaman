@@ -24,9 +24,11 @@ CREATE TABLE session_issue_links (
     PRIMARY KEY (session_id, tracker, host, site, scope, issue_key)
 );
 
--- Which Sessions link an issue, read from the issue's side.
-CREATE INDEX session_issue_links_by_issue
-    ON session_issue_links (tracker, host, site, scope, issue_key);
+-- What a Session started from issues still owes its Agent of them, at the
+-- head of its first Turn (ADR-0110), as JSON of an IssueContext: as its
+-- trackers told it when the Session began, so a restart before that Turn
+-- still owes it. Cleared as the Turn carrying it begins.
+ALTER TABLE sessions ADD COLUMN issue_context TEXT;
 
 -- The Saved Views the user keeps on this Server (ADR-0110): a name, the
 -- filter it lists by, and the Workspaces it leaves out, so a Workspace added
