@@ -350,7 +350,7 @@ async fn a_peer_reads_writes_and_links_issues_and_shares_saved_views() {
     let kept: IssueSavedViews = ask
         .answered(Method::GET, ISSUE_SAVED_VIEWS_PATH, None)
         .await;
-    assert_eq!(kept.views, [replaced.clone()]);
+    assert_eq!(kept.views, std::slice::from_ref(&replaced));
 
     let serving = serving.restart().await;
     let kept: IssueSavedViews = serving

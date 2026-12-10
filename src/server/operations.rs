@@ -830,19 +830,7 @@ impl SessionOperations {
         // freshly created Session reaches here, which is what makes the
         // derivation once-per-Session — a retried creation answers with the
         // Session it already made and asks for nothing.
-        self.derivation.derive(
-            snapshot.session.id,
-            snapshot.session.execution_directory.path.clone(),
-            snapshot
-                .session
-                .agent_selection
-                .as_ref()
-                .map(|selection| selection.provider.clone()),
-            &snapshot.prompts[0],
-            &snapshot.linked_issues,
-            &snapshot.session.workspace,
-            title_guard,
-        );
+        self.derivation.derive(&snapshot, title_guard);
         Ok(StoreOutcome::Created(snapshot))
     }
 
