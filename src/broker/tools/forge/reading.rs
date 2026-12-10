@@ -215,7 +215,7 @@ impl BrokerTools {
             .iter()
             .take(MOST_LISTED)
             .map(|check| {
-                let mut told = json!({ "name": telling::name(&check.name) });
+                let mut told = json!({ "name": telling::their_name(CHECK_LOG, &check.name) });
                 telling::with(
                     &mut told,
                     "url",
@@ -276,7 +276,7 @@ fn told_reading(reading: &PullRequestReading, goes_on: bool) -> Value {
             .take(MOST_LISTED)
             .map(|check| {
                 let mut told = json!({
-                    "name": telling::name(&check.name),
+                    "name": telling::their_name(PULL_REQUEST, &check.name),
                     "status": telling::word(&check.state),
                 });
                 telling::marked(&mut told, "required", check.required);

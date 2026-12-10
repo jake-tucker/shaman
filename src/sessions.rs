@@ -28,7 +28,7 @@ mod actor_owner;
 mod brokered;
 mod brokered_events;
 pub(crate) use brokered_events::BrokeredEventsFeed;
-pub(crate) use forge_stand::{ForgeStand, spawner_is_read_only};
+pub(crate) use forge_stand::{ForgeStand, PinnedRemote};
 mod catalog;
 mod checkouts;
 pub(crate) use checkouts::CheckoutActivity;
@@ -50,7 +50,7 @@ mod hydration;
 mod issue_links;
 pub(crate) use issue_links::IssueLinkError;
 mod links;
-pub(crate) use links::HoldsNoLinks;
+pub(crate) use links::{HoldsNoLinks, MOST_LINKS};
 mod message_pictures;
 mod outline;
 mod output;
@@ -62,6 +62,7 @@ pub(crate) use peer_owned::{
 mod owed_output;
 mod posture;
 pub(crate) use posture::ProviderKinds;
+pub(crate) use posture::runs_unrestricted;
 pub(crate) use pull_request_links::PullRequestLinkError;
 pub(crate) use pull_request_watches::{
     AgentClosing, PullRequestWatchNotice, WatchFinding, WatchOutcome, WatchedTarget,
@@ -368,6 +369,10 @@ struct SessionStoreState {
     /// The brokered Subagents this Server's Sessions spawned on Remotes, and
     /// what their Remotes last said of each (ADR-0095).
     remote_subagents: remote_subagents::RemoteSubagents,
+    /// What the Agents of each top-level Session here may change on a Forge,
+    /// and of every Subagent beneath it: the remotes its Repository had before
+    /// its first Turn (ADR-0112). Stored as each is pinned, and never moved.
+    forge_pins: HashMap<SessionId, Vec<PinnedRemote>>,
 }
 
 /// A Session's recorded Context Breakdown as held in memory: unloaded until
@@ -656,6 +661,7 @@ impl SessionStore {
             readable: persisted_sessions,
             unreadable,
             deferred,
+            forge_pins,
         } = restored;
         // Every stored moment the store itself minted, so the clock resumes
         // past all of them. A Settle is minted without a commit, so it can
@@ -740,6 +746,7 @@ impl SessionStore {
             brokered_event_logs: Default::default(),
             peer_acts: Default::default(),
             remote_subagents: Default::default(),
+            forge_pins,
         };
         state.worked_order = state.worked_order();
         // A history still waiting in storage has nothing a save could be
@@ -780,6 +787,11 @@ impl SessionStore {
             hydration: Arc::new(tokio::sync::Mutex::new(())),
             settings,
         }
+    }
+
+    /// What moves on with every change of the Server's Settings.
+    pub(crate) fn settings_changes(&self) -> watch::Receiver<SettingsSnapshot> {
+        self.settings.clone()
     }
 
     /// Follows the live Server Settings rather than the built-in defaults a

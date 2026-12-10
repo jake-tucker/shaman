@@ -63,11 +63,11 @@ use crate::{
         StackedGitActionRequest, StackedGitActionStarted, Workspace,
     },
     provider::wait_for_shutdown,
-    sessions::SessionStore,
+    sessions::{ForgeStand, SessionStore},
     source_control::{
         ActionStanding, BranchActions, BranchChanges, Cancellation, Canceller, CommitChanges,
-        HookEvent, HookWatch, PushRoute, RemoteBranch, SourceControlService, naming,
-        without_credentials,
+        HookEvent, HookWatch, HookedAct, MadePush, PushRoute, RemoteBranch, SourceControlService,
+        naming, without_credentials,
     },
 };
 
@@ -103,6 +103,8 @@ pub(super) struct GitActionParts {
     /// How long either is given to end once it is asked to.
     pub(super) hook_grace: Duration,
     pub(super) secrets: Arc<Secrets>,
+    /// Where a push is made apart from what an Agent may write.
+    pub(super) apart: PathBuf,
     pub(super) shutdown: watch::Receiver<bool>,
 }
 
@@ -192,12 +194,14 @@ struct Asked {
 
 /// The Agent an action is run for, and what holds it.
 pub(crate) struct ForAgent {
-    /// Its own Workspace, whose repositories alone it changes.
+    /// The Workspace it works in, in whose Repository alone it acts.
     pub(crate) workspace: Workspace,
-    /// Asked just before each change made on a Forge: why it may make none
-    /// now, where it may not.
-    pub(crate) may_still: Box<dyn Fn() -> BoxFuture<'static, Result<(), String>> + Send + Sync>,
+    /// Asked just before each change made on a Forge: how its Session stands
+    /// now, or why it may make none.
+    pub(crate) may_still: MayStill,
 }
+
+type MayStill = Box<dyn Fn() -> BoxFuture<'static, Result<ForgeStand, String>> + Send + Sync>;
 
 /// The pull request an Agent asks for, of the branch checked out where it
 /// works.
@@ -359,6 +363,12 @@ impl Asked {
 
 impl GitActions {
     pub(super) fn new(parts: GitActionParts) -> Self {
+        // What a push made apart left behind, its Server having died.
+        if let Err(error) = std::fs::remove_dir_all(&parts.apart)
+            && error.kind() != std::io::ErrorKind::NotFound
+        {
+            tracing::warn!("what an earlier push left could not be removed: {error}");
+        }
         Self {
             parts: Arc::new(parts),
             actions: Arc::default(),
@@ -937,11 +947,11 @@ impl Run {
             })
             .await
             .map_err(|error| (Push, error))?;
+        self.refuse_landing(&route)
+            .await
+            .map_err(|error| (Push, error))?;
         if action.pushes() || route.known_at.is_none() || route.known_at != self.standing.head {
             self.begin(Push)?;
-            self.agent_may(Some(&route))
-                .await
-                .map_err(|error| (Push, error))?;
             self.push(&branch, &route)
                 .await
                 .map_err(|error| (Push, error))?;
@@ -964,26 +974,122 @@ impl Run {
         Ok(())
     }
 
-    /// Refuses what the Agent the action is run for may not do: pushing to
-    /// `route`, or opening the pull request where there is none. Whether it
-    /// still may change anything is asked last, right before it does.
-    async fn agent_may(&self, route: Option<&PushRoute>) -> Result<(), GitActionError> {
-        let Some(agent) = &self.asked.agent else {
+    /// Refuses an Agent's action before anything of it is done where its
+    /// branch is one that what is pushed to has landed on, whether or not there
+    /// is anything to push, or where its pull request would be opened in a
+    /// repository that is not its to change.
+    async fn refuse_landing(&self, route: &PushRoute) -> Result<(), GitActionError> {
+        let Some(stand) = self.agent_stands().await? else {
             return Ok(());
         };
-        let may = async {
+        self.opens_in_its_own(&stand).await?;
+        let pull_requests = &self.actions.parts.pull_requests;
+        let root = &self.place.checkout.root;
+        self.unless_cancelled(async {
+            pull_requests
+                .agent_lands_on(root, route, self.priority())
+                .await
+                .map_err(|why| refused(GitActionErrorKind::NotPushable, why))
+        })
+        .await
+    }
+
+    /// Refuses to open the pull request anywhere the Agent whose Session stands
+    /// as `stand` may not change.
+    async fn opens_in_its_own(&self, stand: &ForgeStand) -> Result<(), GitActionError> {
+        self.unless_cancelled(async {
             self.actions
                 .parts
                 .pull_requests
-                .refuse_foreign(&agent.workspace, &self.place.checkout.root, route)
-                .await?;
-            (agent.may_still)().await
-        };
-        self.unless_cancelled(async {
-            may.await
+                .agent_opens_in(stand, &self.place.checkout.root)
+                .await
                 .map_err(|why| refused(GitActionErrorKind::InvalidRequest, why))
         })
         .await
+    }
+
+    /// How the Session of the Agent the action is run for stands now; none
+    /// where it is run for the user. Asked again last before what it allows:
+    /// what else is asked before that takes a while.
+    async fn agent_stands(&self) -> Result<Option<ForgeStand>, GitActionError> {
+        let Some(agent) = &self.asked.agent else {
+            return Ok(None);
+        };
+        self.unless_cancelled(async {
+            (agent.may_still)()
+                .await
+                .map(Some)
+                .map_err(|why| refused(GitActionErrorKind::InvalidRequest, why))
+        })
+        .await
+    }
+
+    /// Pushes for the Agent whose Session stands as `stand`: to the one URL its
+    /// route was found to lead to, and where the Agent is not one that runs
+    /// what it likes, with nothing run that it could have written.
+    async fn push_for(
+        &self,
+        stand: &ForgeStand,
+        branch: &str,
+        route: &PushRoute,
+        watch: &HookWatch<'_>,
+    ) -> Result<MadePush, GitActionError> {
+        let parts = &self.actions.parts;
+        let root = &self.place.checkout.root;
+        let not_pushable = |why| refused(GitActionErrorKind::NotPushable, why);
+        let leads = self
+            .unless_cancelled(async {
+                parts
+                    .pull_requests
+                    .agent_pushes_to(stand, root, route)
+                    .await
+                    .map_err(not_pushable)
+            })
+            .await?;
+        let url = leads.pushes.into_iter().next().unwrap_or_default();
+        if stand.unrestricted {
+            self.stands_as(stand).await?;
+            let route = PushRoute {
+                // One it names apart is already the one checked, and naming it
+                // twice would push twice.
+                only_to: (!leads.pushes_apart).then_some(url),
+                ..route.clone()
+            };
+            return self.git()?.push(root, branch, &route, watch).await;
+        }
+        let programs = parts
+            .source_control
+            .programs_run_by(root, HookedAct::Push)
+            .await
+            .map_err(|why| {
+                not_pushable(format!(
+                    "whether a hook runs for the push could not be read, so it was not made: {why}"
+                ))
+            })?;
+        if !programs.is_empty() {
+            return Err(not_pushable(format!(
+                "the push would run {}, which your session does not let you run unasked, so it is \
+                 not run for you here; push the branch yourself, with git push, and call this \
+                 again",
+                programs.join(" and ")
+            )));
+        }
+        self.stands_as(stand).await?;
+        self.git()?
+            .push_guarded(root, branch, route, &url, &parts.apart, watch)
+            .await
+    }
+
+    /// Refuses where the Agent's Session may change nothing now, or runs under
+    /// another posture than it did as `stand` was read.
+    async fn stands_as(&self, stand: &ForgeStand) -> Result<(), GitActionError> {
+        match self.agent_stands().await? {
+            Some(now) if now.unrestricted != stand.unrestricted => Err(refused(
+                GitActionErrorKind::InvalidRequest,
+                "what your session may do was changed meanwhile; call this again",
+            )),
+            _ => Ok(()),
+        }
     }
 
     /// Who waits on what is asked of a Forge Host.
@@ -1179,10 +1285,11 @@ impl Run {
     async fn push(&mut self, branch: &str, route: &PushRoute) -> Result<(), GitActionError> {
         let root = &self.place.checkout.root;
         let tell = |event| self.tell(event);
-        let made = self
-            .git()?
-            .push(root, branch, route, &self.watch(&tell))
-            .await?;
+        let watch = self.watch(&tell);
+        let made = match self.agent_stands().await? {
+            Some(stand) => self.push_for(&stand, branch, route, &watch).await?,
+            None => self.git()?.push(root, branch, route, &watch).await?,
+        };
         self.actions
             .parts
             .pull_requests
@@ -1245,7 +1352,10 @@ impl Run {
                         )
                     }
                 };
-                self.agent_may(None).await?;
+                if let Some(stand) = self.agent_stands().await? {
+                    self.opens_in_its_own(&stand).await?;
+                    self.agent_stands().await?;
+                }
                 if self.cancellation.is_cancelled() {
                     return Err(cancelled());
                 }

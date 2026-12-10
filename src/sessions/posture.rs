@@ -2,7 +2,8 @@
 
 use crate::protocol::{
     ApprovalPosture, ApprovalPostureApplication, EffectiveSettings, ProviderId, ProviderKind,
-    SessionApprovalPosture, SessionChange, SessionId, UpdateApprovalPostureRequest,
+    SessionApprovalPosture, SessionChange, SessionId, SpawnerForgeReach,
+    UpdateApprovalPostureRequest,
 };
 
 mod table;
@@ -12,6 +13,13 @@ use std::collections::{HashMap, HashSet};
 use super::{SessionStore, SessionStoreState};
 use crate::storage::StorageSink;
 use table::{PostureColumn, PostureLevel};
+
+/// Whether an Agent under `posture` runs whatever it likes as its user does,
+/// asking no one and held in by nothing: the top of the one scale every
+/// Provider's is read on.
+pub(crate) fn runs_unrestricted(posture: &ApprovalPosture) -> bool {
+    PostureLevel::of(posture) == PostureLevel::RunsUnrestricted
+}
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(crate) enum ApprovalPostureMutationError {
@@ -311,11 +319,9 @@ impl SessionStore {
         &self,
         session_id: SessionId,
         spawner: Option<crate::protocol::InheritedApprovalPosture>,
+        forge: SpawnerForgeReach,
     ) -> Option<Vec<ApprovalPostureUpdate>> {
-        self.note_spawner_read_only(
-            session_id,
-            super::forge_stand::spawner_is_read_only(spawner.as_ref()),
-        );
+        self.note_spawner_forge_reach(session_id, forge);
         let settings = self.settings.borrow().settings.clone();
         let mut state = self
             .state
@@ -761,7 +767,12 @@ impl SessionStoreState {
             session_id,
             vec![SessionChange::ApprovalPostureChanged { approval_posture }],
         ) {
-            Ok(_) => true,
+            Ok(_) => {
+                // A Subagent on a Remote is held to every posture above it,
+                // which may move where none of its spawner's own does.
+                self.remote_subagents.changed();
+                true
+            }
             Err(error) => {
                 tracing::warn!(session = %session_id, "could not reconcile Approval Posture: {error:#}");
                 false

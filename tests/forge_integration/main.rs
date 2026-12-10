@@ -6,6 +6,7 @@
 
 mod batching;
 mod broker;
+mod broker_attacks;
 mod broker_remotes;
 mod conditional;
 mod credentials;

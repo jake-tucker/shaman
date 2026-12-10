@@ -2660,6 +2660,23 @@
         "refresh"
       ]
     },
+    "BrokerForgeWrites": {
+      "oneOf": [
+        {
+          "type": "string",
+          "const": "full"
+        },
+        {
+          "type": "string",
+          "const": "noMergeOrApprove"
+        },
+        {
+          "type": "string",
+          "const": "readOnly"
+        }
+      ],
+      "x-unknown-kinds": "tolerated"
+    },
     "BrokeredDelegationDelivery": {
       "oneOf": [
         {
@@ -6174,9 +6191,6 @@
         },
         "pinned": {
           "type": "boolean"
-        },
-        "read_only": {
-          "type": "boolean"
         }
       },
       "required": [
@@ -9552,6 +9566,21 @@
         }
       }
     },
+    "PinnedForgeRepository": {
+      "type": "object",
+      "properties": {
+        "host": {
+          "type": "string"
+        },
+        "repository": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "host",
+        "repository"
+      ]
+    },
     "Position": {
       "type": "string"
     },
@@ -11894,8 +11923,12 @@
           "format": "uint32",
           "minimum": 0
         },
-        "read_only": {
-          "type": "boolean"
+        "forge": {
+          "$ref": "#/$defs/SpawnerForgeReach",
+          "default": {
+            "read_only": true,
+            "writes": "readOnly"
+          }
         }
       },
       "required": [
@@ -11906,6 +11939,16 @@
         "ancestor_depth",
         "origin_max_depth",
         "origin_max_concurrent"
+      ],
+      "x-always-written": [
+        "peer_fingerprint",
+        "peer_name",
+        "parent_session_id",
+        "root_session_id",
+        "ancestor_depth",
+        "origin_max_depth",
+        "origin_max_concurrent",
+        "forge"
       ]
     },
     "RemoveCheckoutRequest": {
@@ -12530,6 +12573,13 @@
               "type": "null"
             }
           ]
+        },
+        "spawner_forge": {
+          "$ref": "#/$defs/SpawnerForgeReach",
+          "default": {
+            "read_only": true,
+            "writes": "readOnly"
+          }
         }
       },
       "required": [
@@ -12543,7 +12593,8 @@
         "delegator_session_id",
         "message",
         "origin_max_concurrent",
-        "delivery"
+        "delivery",
+        "spawner_forge"
       ]
     },
     "SendBrokeredDelegationResponse": {
@@ -16934,6 +16985,13 @@
               "type": "null"
             }
           ]
+        },
+        "spawner_forge": {
+          "$ref": "#/$defs/SpawnerForgeReach",
+          "default": {
+            "read_only": true,
+            "writes": "readOnly"
+          }
         }
       },
       "required": [
@@ -16948,6 +17006,20 @@
         "description",
         "delegation",
         "directory"
+      ],
+      "x-always-written": [
+        "session_id",
+        "parent_session_id",
+        "root_session_id",
+        "ancestor_depth",
+        "origin_max_depth",
+        "origin_max_concurrent",
+        "selection",
+        "name",
+        "description",
+        "delegation",
+        "directory",
+        "spawner_forge"
       ]
     },
     "SpawnBrokeredSubagentResponse": {
@@ -17012,6 +17084,29 @@
         "directory",
         "branch",
         "outcome"
+      ]
+    },
+    "SpawnerForgeReach": {
+      "type": "object",
+      "properties": {
+        "read_only": {
+          "type": "boolean",
+          "default": true
+        },
+        "writes": {
+          "$ref": "#/$defs/BrokerForgeWrites",
+          "default": "readOnly"
+        },
+        "repositories": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/PinnedForgeRepository"
+          }
+        }
+      },
+      "x-always-written": [
+        "read_only",
+        "writes"
       ]
     },
     "StackedGitActionRequest": {
@@ -18568,8 +18663,18 @@
               "type": "null"
             }
           ]
+        },
+        "spawner_forge": {
+          "$ref": "#/$defs/SpawnerForgeReach",
+          "default": {
+            "read_only": true,
+            "writes": "readOnly"
+          }
         }
-      }
+      },
+      "x-always-written": [
+        "spawner_forge"
+      ]
     },
     "Usage": {
       "type": "object",

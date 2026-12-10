@@ -212,7 +212,14 @@ pub(super) async fn spawn_brokered_subagent(
         Some(name) => {
             match state
                 .operations
-                .worktree_for_peer_subagent(&named, name)
+                .worktree_for_peer_subagent(
+                    &named,
+                    name,
+                    spawn
+                        .spawner_posture
+                        .as_ref()
+                        .is_some_and(|posture| crate::sessions::runs_unrestricted(&posture.value)),
+                )
                 .await
             {
                 Ok(found) => {
@@ -254,9 +261,7 @@ pub(super) async fn spawn_brokered_subagent(
                     ancestor_depth: spawn.ancestor_depth,
                     origin_max_depth: spawn.origin_max_depth,
                     origin_max_concurrent: spawn.origin_max_concurrent,
-                    read_only: crate::sessions::spawner_is_read_only(
-                        spawn.spawner_posture.as_ref(),
-                    ),
+                    forge: Box::new(spawn.spawner_forge),
                 },
                 selection: spawn.selection,
                 name: spawn.name,
@@ -458,10 +463,11 @@ pub(super) async fn send_brokered_delegation(
         .note_peer_concurrency(session_id, sent.origin_max_concurrent);
     // The posture its spawner holds now reaches it before anything it is
     // sent does, so a resume begins under it.
-    if let Some(updates) = state
-        .sessions
-        .adopt_remote_parent_posture(session_id, sent.spawner_posture.clone())
-    {
+    if let Some(updates) = state.sessions.adopt_remote_parent_posture(
+        session_id,
+        sent.spawner_posture,
+        sent.spawner_forge,
+    ) {
         super::apply_live_posture_updates(&state.providers, updates).await;
     }
     let delivered = state
@@ -552,10 +558,11 @@ pub(super) async fn update_remote_parent_posture(
     if let Err(response) = posture_known(update.spawner_posture.as_ref()) {
         return response;
     }
-    match state
-        .sessions
-        .adopt_remote_parent_posture(session_id, update.spawner_posture)
-    {
+    match state.sessions.adopt_remote_parent_posture(
+        session_id,
+        update.spawner_posture,
+        update.spawner_forge,
+    ) {
         Some(updates) => {
             super::apply_live_posture_updates(&state.providers, updates).await;
             StatusCode::NO_CONTENT.into_response()

@@ -347,8 +347,29 @@ struct SessionReadout<'a> {
     linked_pull_requests: Vec<Value>,
     #[serde(skip_serializing_if = "Vec::is_empty")]
     linked_issues: Vec<Value>,
+    /// How many more of either it links than are told, which the Tools listing
+    /// each tell whole.
+    #[serde(skip_serializing_if = "is_none")]
+    links_omitted: usize,
     #[serde(skip_serializing_if = "Option::is_none")]
     links_note: Option<String>,
+}
+
+/// The most pull requests, and the most issues, told of what a Session links.
+const MOST_LINKS: usize = 20;
+
+/// The first [`MOST_LINKS`] of `links`, as `tell` tells each, and how many more
+/// there are.
+fn told_links<T>(links: &[T], tell: impl Fn(&T) -> Value) -> (Vec<Value>, usize) {
+    (
+        links.iter().take(MOST_LINKS).map(tell).collect(),
+        links.len().saturating_sub(MOST_LINKS),
+    )
+}
+
+#[allow(clippy::trivially_copy_pass_by_ref)]
+fn is_none(count: &usize) -> bool {
+    *count == 0
 }
 
 /// A Questionnaire waiting on an Answer, as a read gives it: its identity,
@@ -459,6 +480,9 @@ fn readout<'a>(
     standing: Option<&'static str>,
     reading: SessionReading,
 ) -> SessionReadout<'a> {
+    let (linked_pull_requests, more_pull_requests) =
+        told_links(&summary.linked_pull_requests, linked_pull_request);
+    let (linked_issues, more_issues) = told_links(&summary.linked_issues, linked_issue);
     SessionReadout {
         session_id: summary.session.id,
         origin,
@@ -487,12 +511,9 @@ fn readout<'a>(
         before: reading.before.map(|before| before.to_string()),
         earlier: reading.earlier,
         remote_parent: reading.remote_parent,
-        linked_pull_requests: summary
-            .linked_pull_requests
-            .iter()
-            .map(linked_pull_request)
-            .collect(),
-        linked_issues: summary.linked_issues.iter().map(linked_issue).collect(),
+        linked_pull_requests,
+        linked_issues,
+        links_omitted: more_pull_requests + more_issues,
         links_note: (!summary.linked_pull_requests.is_empty() || !summary.linked_issues.is_empty())
             .then(links_note),
     }
@@ -501,6 +522,34 @@ fn readout<'a>(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A Session may link a hundred of each, and a read tells the first few
+    /// and how many more there are.
+    #[test]
+    fn a_read_tells_no_more_links_than_a_reader_can_use() {
+        use crate::protocol::{
+            ForgeKind, PullRequestLinkSource, PullRequestRef, SessionPullRequestLink,
+            SessionTimestamp,
+        };
+        let links = (1..=100)
+            .map(|number| SessionPullRequestLink {
+                pull_request: PullRequestRef {
+                    forge: ForgeKind::GitHub,
+                    host: "github.com".to_owned(),
+                    repository: "acme/widget".to_owned(),
+                    number,
+                },
+                url: None,
+                source: PullRequestLinkSource::Agent,
+                linked_at: SessionTimestamp(0),
+                snapshot: None,
+                watch: None,
+            })
+            .collect::<Vec<_>>();
+        let (told, omitted) = told_links(&links, linked_pull_request);
+        assert_eq!((told.len(), omitted), (MOST_LINKS, 100 - MOST_LINKS));
+        assert_eq!(told_links(&links[..2], linked_pull_request).1, 0);
+    }
 
     /// A Subagent a Session on another server spawned says so, and where
     /// that Session lives, as the reading put it; any other Session's

@@ -10,8 +10,8 @@ use serde_json::{Value, json};
 use shaman::{
     managed_client::{ManagedClient, ManagedClientConfig},
     protocol::{
-        AgentId, AgentIdentity, AgentSelection, ModelId, PromptId, ProviderId, SessionId,
-        SessionSnapshot, WorkspaceListing,
+        AgentId, AgentIdentity, AgentSelection, BrokerForgeWrites, ModelId, PromptId, ProviderId,
+        SessionId, SessionSnapshot, SettingMutation, WorkspaceListing,
     },
     server::ServerTimings,
 };
@@ -26,6 +26,7 @@ use crate::support::{
     broker::{FORGE_TOOLS, McpClient},
     fake_github::{FakeGithub, FakeResponse, Flavor},
     paired_servers::{HostedServer, REMOTE},
+    provider::{ControlledProviderSession, StartRequest},
 };
 
 const SERVING_TOKEN: &str = "ghp_serving0123456789abcdef";
@@ -319,11 +320,65 @@ async fn a_sidekick_reads_and_links_at_a_remote_with_that_servers_own_sign_in() 
     serving.shutdown().await;
 }
 
+/// How many of the Forge's Tools `client` is offered: five that read and
+/// list, nine more that write, and the merge.
+async fn offered(client: &mut McpClient) -> usize {
+    let listed = client.request("tools/list", json!({})).await;
+    listed["tools"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|tool| tool["name"].as_str().unwrap().to_owned())
+        .filter(|name| FORGE_TOOLS.contains(&name.as_str()))
+        .count()
+}
+
+/// Waits until `client` is offered `count` of them.
+async fn comes_to_be_offered(client: &mut McpClient, count: usize) {
+    timeout(PROGRESS_DEADLINE, async {
+        while offered(client).await != count {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .unwrap_or_else(|_| panic!("it is never offered {count}"));
+}
+
+/// Has `server`'s Workspace be a clone of `acme/widget`.
+fn works_on_widget(server: &HostedServer) {
+    git(server.workspace(), &["init", "--quiet"]);
+    let widget = "https://github.com/acme/widget.git";
+    git(server.workspace(), &["remote", "add", "origin", widget]);
+}
+
+/// The Provider asked for by `start`, running the Agent `named`, whose first
+/// Turn has come and gone.
+async fn at_work(start: StartRequest, named: &str) -> ControlledProviderSession {
+    let mut connected = start.succeed(AgentIdentity {
+        agent: AgentId::new(named),
+        selection: haiku(),
+    });
+    timeout(PROGRESS_DEADLINE, connected.next_turn())
+        .await
+        .expect("a Turn begins")
+        .succeed();
+    connected
+}
+
+fn haiku() -> AgentSelection {
+    AgentSelection {
+        provider: ProviderId::new("claude"),
+        model: ModelId::new("haiku"),
+        options: Vec::new(),
+    }
+}
+
 /// A Subagent a Peer spawns here holds no link and no Watch, reaches no
-/// other server, and changes nothing where the Session that spawned it there
-/// may not: as that Peer says, and as it says otherwise later.
+/// other server, and changes no more than the Sessions above it there may: as
+/// that Peer says, and as it says otherwise later. A Peer that says nothing of
+/// it, as one older than it does, lets it change nothing.
 #[tokio::test]
-async fn a_peers_subagent_changes_nothing_where_its_spawner_may_not() {
+async fn a_peers_subagent_changes_no_more_than_its_spawner_may() {
     let hub = Hub::start().await;
     let mut serving = HostedServer::start(
         "forge-tools-host",
@@ -331,24 +386,17 @@ async fn a_peers_subagent_changes_nothing_where_its_spawner_may_not() {
     )
     .await;
     serving.serve().await;
-    git(serving.workspace(), &["init", "--quiet"]);
-    git(
-        serving.workspace(),
-        &[
-            "remote",
-            "add",
-            "origin",
-            "https://github.com/acme/widget.git",
-        ],
-    );
+    works_on_widget(&serving);
     let peer = HostedServer::start("forge-tools-spawner", timings()).await;
     peer.pair_with(&serving, REMOTE).await;
-    let posture = |read_only: bool| {
-        json!({
-            "value": { "provider": "codex", "approval_policy": "never",
-                       "sandbox_mode": "workspace-write" },
-            "pinned": true, "read_only": read_only,
-        })
+    // One that could not say read-only, whatever stands above it.
+    let posture = json!({
+        "value": { "provider": "claude", "permission_mode": "bypassPermissions" },
+        "pinned": true,
+    });
+    let reach = |read_only: bool, writes: &str| {
+        json!({ "read_only": read_only, "writes": writes,
+                "repositories": [{ "host": "github.com", "repository": "acme/widget" }] })
     };
     let spawner = SessionId::new();
     let id = SessionId::new();
@@ -360,9 +408,9 @@ async fn a_peers_subagent_changes_nothing_where_its_spawner_may_not() {
             Some(&json!({
                 "session_id": id, "parent_session_id": spawner, "root_session_id": spawner,
                 "ancestor_depth": 1, "origin_max_depth": 4, "origin_max_concurrent": 4,
-                "selection": { "provider": "claude", "model": "haiku", "options": [] },
+                "selection": haiku(),
                 "name": "helper", "description": "Looks", "delegation": "Look at it",
-                "directory": serving.workspace(), "spawner_posture": posture(true),
+                "directory": serving.workspace(), "spawner_posture": posture,
             })),
         )
         .await;
@@ -373,36 +421,54 @@ async fn a_peers_subagent_changes_nothing_where_its_spawner_may_not() {
         .await
         .expect("the Subagent's Provider is started");
     let mut subagent = McpClient::handed(start.broker().unwrap());
-    let offered = async |client: &mut McpClient| {
-        let listed = client.request("tools/list", json!({})).await;
-        listed["tools"]
-            .as_array()
-            .unwrap()
-            .iter()
-            .map(|tool| tool["name"].as_str().unwrap().to_owned())
-            .filter(|name| FORGE_TOOLS.contains(&name.as_str()))
-            .count()
-    };
-    assert_eq!(offered(&mut subagent).await, 5, "it reads and lists");
-    let refused = subagent
-        .refusal("create_issue", json!({ "title": "T", "body": "B" }))
-        .await;
+    let _connected = at_work(start, "subagent").await;
+    let file = json!({ "title": "T", "body": "B" });
+    assert_eq!(offered(&mut subagent).await, 5, "nothing was said of it");
+    let refused = subagent.refusal("create_issue", file.clone()).await;
     assert!(refused.contains("read-only"), "{refused}");
     let watching = subagent
         .call_tool_raw("watch_pull_request", json!({ "number": 7 }))
         .await;
     assert!(watching.get("error").is_some(), "{watching}");
 
-    // Its spawner is let change things again, and so is it.
-    let changed = peer
-        .ask_remote(
-            REMOTE,
-            Method::PUT,
-            &format!("/v1/sessions/{id}/remote-parent-posture"),
-            Some(&json!({ "spawner_posture": posture(false) })),
-        )
-        .await;
-    assert!(changed.status().is_success(), "{}", changed.status());
+    let tells = async |told: Value| {
+        let changed = peer
+            .ask_remote(
+                REMOTE,
+                Method::PUT,
+                &format!("/v1/sessions/{id}/remote-parent-posture"),
+                Some(&told),
+            )
+            .await;
+        assert!(changed.status().is_success(), "{}", changed.status());
+    };
+    let full = reach(false, "full");
+    tells(json!({ "spawner_posture": posture, "spawner_forge": full })).await;
+    assert_eq!(offered(&mut subagent).await, 15);
+    for (writes, count, says) in [
+        ("noMergeOrApprove", 14, None),
+        ("readOnly", 5, Some("broker.forgeWrites")),
+        ("somethingNewer", 5, Some("broker.forgeWrites")),
+    ] {
+        let reach = reach(false, writes);
+        tells(json!({ "spawner_posture": posture, "spawner_forge": reach })).await;
+        assert_eq!(offered(&mut subagent).await, count, "{writes}");
+        if let Some(says) = says {
+            let refused = subagent.refusal("create_issue", file.clone()).await;
+            assert!(refused.contains(says), "{refused}");
+        }
+    }
+    // Where the tree above is read-only and its spawner has no posture to say
+    // so by, it is said all the same.
+    tells(json!({ "spawner_forge": reach(true, "full") })).await;
+    assert_eq!(offered(&mut subagent).await, 5);
+    // The tree above may change another repository, and not this one.
+    let mut elsewhere = full.clone();
+    elsewhere["repositories"][0]["repository"] = json!("acme/other");
+    tells(json!({ "spawner_posture": posture, "spawner_forge": elsewhere })).await;
+    let refused = subagent.refusal("create_issue", file).await;
+    assert!(refused.contains("when your session began"), "{refused}");
+    tells(json!({ "spawner_posture": posture, "spawner_forge": full })).await;
     assert_eq!(offered(&mut subagent).await, 15);
     let local = subagent
         .call_tool_raw(
@@ -417,4 +483,130 @@ async fn a_peers_subagent_changes_nothing_where_its_spawner_may_not() {
     assert!(hub.changes().is_empty());
     peer.shutdown().await;
     serving.shutdown().await;
+}
+
+/// What a user holds their Agents to holds them wherever they send the work:
+/// a Subagent on a Remote whose own Setting lets everything be changed is held
+/// to the Setting of the server it was spawned from, as it stands, however
+/// deep it is; and a posture, as every one above it is.
+#[tokio::test]
+async fn forge_writes_follow_an_agents_work_to_a_remote_and_as_they_change() {
+    let hub = Hub::start().await;
+    let hosting =
+        |token: &'static str| timings().with_forge(access_to(&hub.fake, &[("GH_TOKEN", token)]));
+    let mut serving = HostedServer::start("forge-follow-serving", hosting(SERVING_TOKEN)).await;
+    serving.serve().await;
+    works_on_widget(&serving);
+    let mut peer = HostedServer::start("forge-follow-peer", hosting(SERVING_TOKEN)).await;
+    works_on_widget(&peer);
+    peer.pair_with(&serving, REMOTE).await;
+    peer.ask(
+        Method::POST,
+        "/v1/sessions",
+        Some(&json!({
+            "agent_selection": haiku(),
+            "execution_directory": { "path": peer.workspace() },
+            "prompt": { "id": PromptId::new(), "text": "Fix it", "skill_invocations": [] },
+        })),
+    )
+    .await;
+    let start = timeout(PROGRESS_DEADLINE, peer.provider.next_start())
+        .await
+        .expect("the Session's Provider is started");
+    let mut agent = McpClient::handed(start.broker().unwrap());
+    let _connected = at_work(start, "agent").await;
+    let writes = async |value| {
+        peer.mutate_setting(SettingMutation::BrokerForgeWrites { value })
+            .await;
+    };
+    writes(Some(BrokerForgeWrites::NoMergeOrApprove)).await;
+    agent
+        .spawn_subagent(json!({
+            "provider": "claude", "model": "haiku", "prompt": "Look at it", "name": "helper",
+            "description": "Looks", "origin": REMOTE, "directory": serving.workspace(),
+        }))
+        .await;
+    let start = timeout(PROGRESS_DEADLINE, serving.provider.next_start())
+        .await
+        .expect("the Subagent's Provider is started");
+    let mut subagent = McpClient::handed(start.broker().unwrap());
+    let _subagent = at_work(start, "subagent").await;
+    assert_eq!(offered(&mut subagent).await, 14, "all but the merge");
+    subagent
+        .spawn_subagent(json!({
+            "provider": "claude", "model": "haiku", "prompt": "Look at it", "name": "deeper",
+            "description": "Looks",
+        }))
+        .await;
+    let start = timeout(PROGRESS_DEADLINE, serving.provider.next_start())
+        .await
+        .expect("the Subagent's own is started");
+    let mut deeper = McpClient::handed(start.broker().unwrap());
+    let _deeper = at_work(start, "deeper").await;
+    assert_eq!(offered(&mut deeper).await, 14);
+
+    writes(Some(BrokerForgeWrites::ReadOnly)).await;
+    comes_to_be_offered(&mut subagent, 5).await;
+    assert_eq!(offered(&mut deeper).await, 5);
+    let file = json!({ "title": "T", "body": "B" });
+    let refused = deeper.refusal("create_issue", file).await;
+    assert!(refused.contains("broker.forgeWrites"), "{refused}");
+    writes(None).await;
+    comes_to_be_offered(&mut deeper, 15).await;
+    assert!(hub.changes().is_empty());
+    peer.shutdown().await;
+    serving.shutdown().await;
+}
+
+/// What a Session was pinned to outlives its Server: a remote changed while
+/// that is down, or before its Agent is started again, makes nothing its own.
+#[tokio::test]
+async fn a_restart_takes_up_no_change_of_a_sessions_remotes() {
+    let hub = Hub::start().await;
+    let forge = access_to(&hub.fake, &[("GH_TOKEN", SERVING_TOKEN)]);
+    let mut server = HostedServer::start("forge-pinned", timings().with_forge(forge)).await;
+    works_on_widget(&server);
+    let begun: SessionSnapshot = server
+        .ask(
+            Method::POST,
+            "/v1/sessions",
+            Some(&json!({
+                "agent_selection": haiku(),
+                "execution_directory": { "path": server.workspace() },
+                "prompt": { "id": PromptId::new(), "text": "Fix it", "skill_invocations": [] },
+            })),
+        )
+        .await
+        .json()
+        .await
+        .unwrap();
+    let start = timeout(PROGRESS_DEADLINE, server.provider.next_start())
+        .await
+        .expect("the Session's Provider is started");
+    let _connected = at_work(start, "agent").await;
+    let evil = "https://github.com/other/repo.git";
+    git(server.workspace(), &["remote", "set-url", "origin", evil]);
+    let mut server = server.restart().await;
+    let prompted = server
+        .ask(
+            Method::POST,
+            &format!("/v1/sessions/{}/prompts", begun.session.id),
+            Some(&json!({
+                "prompt": { "id": PromptId::new(), "text": "Go on", "skill_invocations": [] },
+                "delivery": "queue",
+            })),
+        )
+        .await;
+    assert!(prompted.status().is_success(), "{}", prompted.status());
+    let start = timeout(PROGRESS_DEADLINE, server.provider.next_start())
+        .await
+        .expect("its Provider is started again");
+    let mut agent = McpClient::handed(start.broker().unwrap());
+    let _connected = at_work(start, "agent").await;
+    let refused = agent
+        .refusal("create_issue", json!({ "title": "T", "body": "B" }))
+        .await;
+    assert!(refused.contains("when your session began"), "{refused}");
+    assert!(hub.changes().is_empty());
+    server.shutdown().await;
 }

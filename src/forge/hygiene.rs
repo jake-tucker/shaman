@@ -1,6 +1,7 @@
 //! What a Forge's users wrote, as it may leave this Server for an Agent
-//! (ADR-0112): nothing in it a person reading it would not see, no credential
-//! and no signed URL, and no more of it than is asked for.
+//! (ADR-0112): nothing in it a person reading it would not see, nothing that
+//! reads as a credential or signs a URL ([`crate::redaction`]), and no more of
+//! it than is asked for.
 //!
 //! Anyone may write on a pull request, and a check prints what it likes, so
 //! all of it is held to this as it is read; and again as it is told to an
@@ -13,26 +14,6 @@ use shaman_text::{
 
 /// What stands where a credential was.
 const WITHHELD: &str = "[credential withheld]";
-
-/// How each of GitHub's tokens begins.
-const TOKEN_PREFIXES: [&str; 6] = ["ghp_", "gho_", "ghu_", "ghs_", "ghr_", "github_pat_"];
-/// The fewest characters after its prefix that make a token of one.
-const TOKEN_CHARS: usize = 16;
-
-/// The parameters of a query that make a URL good by itself for what it
-/// names, lower-cased.
-const SIGNING_PARAMETERS: [&str; 10] = [
-    "sig",
-    "signature",
-    "x-amz-signature",
-    "x-amz-credential",
-    "x-amz-security-token",
-    "x-goog-signature",
-    "jwt",
-    "token",
-    "access_token",
-    "private_token",
-];
 
 /// `text` over as many lines as it was written: what terminals act on and
 /// what nobody sees taken out, and no credential in it.
@@ -89,81 +70,10 @@ pub(crate) fn clean_url(url: &str) -> Option<String> {
     (url.len() <= 512).then_some(url)
 }
 
-/// `text` with every token of GitHub's, every user a URL in it names, and
-/// every query that signs one put out of sight.
+/// `text` with what reads as a credential put out of sight, as
+/// [`crate::redaction`] knows one.
 pub(crate) fn masked(text: &str) -> String {
-    without_tokens(&without_signatures(text))
-}
-
-fn without_tokens(text: &str) -> String {
-    let mut masked = String::with_capacity(text.len());
-    let mut rest = text;
-    loop {
-        let found = TOKEN_PREFIXES
-            .iter()
-            .filter_map(|prefix| rest.find(prefix).map(|at| (at, *prefix)))
-            .min_by_key(|(at, _)| *at);
-        let Some((at, prefix)) = found else {
-            masked.push_str(rest);
-            return masked;
-        };
-        let after = at + prefix.len();
-        let length = rest[after..]
-            .bytes()
-            .take_while(|byte| byte.is_ascii_alphanumeric() || *byte == b'_')
-            .count();
-        if length >= TOKEN_CHARS {
-            masked.push_str(&rest[..at]);
-            masked.push_str(WITHHELD);
-            rest = &rest[after + length..];
-        } else {
-            masked.push_str(&rest[..after]);
-            rest = &rest[after..];
-        }
-    }
-}
-
-/// Whether `character` ends a URL standing in prose or a log.
-fn ends_a_url(character: char) -> bool {
-    character.is_whitespace() || matches!(character, '"' | '\'' | '<' | '>' | '`' | '|' | '\\')
-}
-
-fn without_signatures(text: &str) -> String {
-    let mut masked = String::with_capacity(text.len());
-    let mut rest = text;
-    while let Some(at) = rest.find("://") {
-        let begins = at + "://".len();
-        masked.push_str(&rest[..begins]);
-        let url = &rest[begins..];
-        let end = url.find(ends_a_url).unwrap_or(url.len());
-        masked.push_str(&unsigned(&url[..end]));
-        rest = &url[end..];
-    }
-    masked.push_str(rest);
-    masked
-}
-
-/// `url`, what follows a URL's `://`, with no user in it, and no query where
-/// that signs it.
-fn unsigned(url: &str) -> String {
-    let authority = url.find(['/', '?', '#']).unwrap_or(url.len());
-    let url = match url[..authority].rfind('@') {
-        Some(user) => format!("{WITHHELD}{}", &url[user..]),
-        None => url.to_owned(),
-    };
-    let Some((page, query)) = url.split_once('?') else {
-        return url;
-    };
-    let signs = query.split(['&', ';']).any(|parameter| {
-        let name = parameter.split('=').next().unwrap_or_default();
-        let name = name.to_ascii_lowercase();
-        SIGNING_PARAMETERS.contains(&name.as_str())
-    });
-    if signs {
-        format!("{page}?{WITHHELD}")
-    } else {
-        url
-    }
+    crate::redaction::masked(text, WITHHELD)
 }
 
 #[cfg(test)]

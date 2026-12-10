@@ -611,6 +611,9 @@ impl SessionOperations {
         // is asked may be slow to say, so the links stand complete and its
         // first Turn carries them. All are read at once, so it waits on the
         // slowest alone, and not at all past an issue it is refused for.
+        if request.linked_issues.len() > crate::sessions::MOST_LINKS {
+            return Err(PromptRefusal::IssueLink(IssueLinkError::TooMany));
+        }
         let (issue_context, pull_request) = tokio::try_join!(
             async {
                 self.read_linked_issues(&mut request.linked_issues)

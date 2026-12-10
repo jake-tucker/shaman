@@ -369,6 +369,13 @@ impl HeldGit {
 
 #[async_trait::async_trait]
 impl SourceControl for HeldGit {
+    async fn programs_run_by(
+        &self,
+        root: &Path,
+        act: shaman::source_control::HookedAct,
+    ) -> Result<Vec<String>, String> {
+        self.git.programs_run_by(root, act).await
+    }
     fn clone_capability(&self) -> shaman::protocol::SourceControlCapability {
         self.git.clone_capability()
     }

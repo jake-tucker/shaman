@@ -43,12 +43,13 @@ use serde::{Deserialize, Serialize};
 use tokio::sync::{mpsc, watch};
 
 use crate::protocol::{
-    ActId, Activity, ActivityId, ActivityStatus, BrokerSettings, BrokeredStillRunning,
-    BrokeredSubagentEvent, BrokeredSubagentReading as RemoteReading, BrokeredSubagentSnapshotEvent,
-    BrokeredSubagentStatus, InheritedApprovalPosture, LeftRunning as RemoteLeftRunning, ProviderId,
-    SessionChange, SessionId, SessionTimestamp, SubagentInterventions,
-    SubagentReportOutcome as RemoteOutcome, SubagentStretch as RemoteStretch, SubagentTreeChange,
-    SubagentTreeEntry, TurnId, WorkEnding as RemoteWorkEnding,
+    ActId, Activity, ActivityId, ActivityStatus, BrokerForgeWrites, BrokerSettings,
+    BrokeredStillRunning, BrokeredSubagentEvent, BrokeredSubagentReading as RemoteReading,
+    BrokeredSubagentSnapshotEvent, BrokeredSubagentStatus, InheritedApprovalPosture,
+    LeftRunning as RemoteLeftRunning, ProviderId, SessionChange, SessionId, SessionTimestamp,
+    SpawnerForgeReach, SubagentInterventions, SubagentReportOutcome as RemoteOutcome,
+    SubagentStretch as RemoteStretch, SubagentTreeChange, SubagentTreeEntry, TurnId,
+    WorkEnding as RemoteWorkEnding,
 };
 use crate::provider::{
     LeftRunning, SubagentQuestionnaire, SubagentReport, SubagentReportOutcome, SubagentStretch,
@@ -82,15 +83,24 @@ struct RemoteMeta {
     /// no open row is told to.
     #[serde(default)]
     last_delegator: Option<SessionId>,
-    /// The Approval Posture its Remote was last told it inherits.
+    /// What its Remote was last told it inherits; none where nothing is known
+    /// of that.
     #[serde(default)]
-    posture_told: Option<InheritedApprovalPosture>,
+    told: Option<Inherited>,
     /// How its work stood as this Server let go of it, where it did: an
     /// interrupt from above stopped it, or a restart failed it. Whatever its
     /// Remote says of that work afterwards reports nothing and sets no one
     /// Working, until a Delegation takes it up again.
     #[serde(default)]
     let_go: Option<BrokeredSubagentStatus>,
+}
+
+/// What a brokered Subagent on a Remote inherits from the Session here that
+/// spawned it, as its Remote is told it.
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+pub(crate) struct Inherited {
+    pub(crate) posture: Option<InheritedApprovalPosture>,
+    pub(crate) forge: SpawnerForgeReach,
 }
 
 /// A row standing open in a delegating Transcript for a stretch of a remote
@@ -346,7 +356,7 @@ impl Default for RemoteSubagents {
 }
 
 impl RemoteSubagents {
-    fn changed(&self) {
+    pub(super) fn changed(&self) {
         self.changes
             .send_modify(|count| *count = count.wrapping_add(1));
     }
@@ -362,7 +372,7 @@ pub(crate) struct RemoteSpawnTerms {
     pub(crate) ancestor_depth: u32,
     pub(crate) max_depth: u32,
     pub(crate) max_concurrent: u32,
-    pub(crate) spawner_posture: Option<InheritedApprovalPosture>,
+    pub(crate) inherited: Inherited,
 }
 
 /// A brokered Subagent its Remote spawned, as its Server tells the store.
@@ -376,7 +386,7 @@ pub(crate) struct RemoteSpawned {
     pub(crate) provider: ProviderId,
     pub(crate) workspace_path: PathBuf,
     pub(crate) workspace_icon: Option<String>,
-    pub(crate) spawner_posture: Option<InheritedApprovalPosture>,
+    pub(crate) inherited: Inherited,
 }
 
 /// A remote brokered Subagent as this Server reaches it: its Session, the
@@ -637,7 +647,7 @@ impl SessionStore {
             ancestor_depth,
             max_depth: broker.max_depth,
             max_concurrent: broker.max_concurrent_subagents,
-            spawner_posture: state.spawner_posture(caller),
+            inherited: state.inherited_from(caller, broker.forge_writes),
         };
         state.remote_subagents.reserved.insert(subagent, caller);
         Ok(terms)
@@ -664,7 +674,7 @@ impl SessionStore {
         &self,
         caller: SessionId,
         subagent: SessionId,
-    ) -> Result<(u32, Option<InheritedApprovalPosture>), BrokeredSpawnCap> {
+    ) -> Result<(u32, Inherited), BrokeredSpawnCap> {
         let broker = self.settings.borrow().settings.broker;
         let state = self
             .state
@@ -678,8 +688,11 @@ impl SessionStore {
         {
             return Err(cap);
         }
-        let posture = link.and_then(|link| state.spawner_posture(link.parent));
-        Ok((broker.max_concurrent_subagents, posture))
+        let spawner = link.map_or(caller, |link| link.parent);
+        Ok((
+            broker.max_concurrent_subagents,
+            state.inherited_from(spawner, broker.forge_writes),
+        ))
     }
 
     /// Stands the remote brokered Subagent its Remote spawned for the Agent
@@ -728,7 +741,7 @@ impl SessionStore {
                 },
                 open_rows: Vec::new(),
                 last_delegator: Some(caller),
-                posture_told: spawned.spawner_posture,
+                told: Some(spawned.inherited),
                 let_go: None,
             },
             last_seq: 0,
@@ -1024,41 +1037,40 @@ impl SessionStore {
             .map(|link| link.last_seq)
     }
 
-    /// The posture the remote brokered Subagent `subagent` inherits now from
-    /// its spawner here, and the one its Remote was last told.
-    pub(crate) fn remote_posture(
+    /// What the remote brokered Subagent `subagent` inherits now from its
+    /// spawner here, and what its Remote was last told it does.
+    pub(crate) fn remote_inheritance(
         &self,
         subagent: SessionId,
-    ) -> Option<(
-        Option<InheritedApprovalPosture>,
-        Option<InheritedApprovalPosture>,
-    )> {
+    ) -> Option<(Inherited, Option<Inherited>)> {
+        let forge_writes = self.settings.borrow().settings.broker.forge_writes;
         let state = self
             .state
             .lock()
             .expect("Session store lock is not poisoned");
         let link = state.remote_subagents.links.get(&subagent)?;
         Some((
-            state.spawner_posture(link.parent),
-            link.meta.posture_told.clone(),
+            state.inherited_from(link.parent, forge_writes),
+            link.meta.told.clone(),
         ))
     }
 
-    /// Takes up that the Remote of `subagent` was told it inherits `posture`.
-    pub(crate) fn remote_posture_told(
+    /// Takes up that the Remote of `subagent` was told it inherits
+    /// `inherited`.
+    pub(crate) fn remote_inheritance_told(
         &self,
         subagent: SessionId,
-        posture: Option<InheritedApprovalPosture>,
+        inherited: Inherited,
     ) -> Option<Persist> {
         let mut state = self
             .state
             .lock()
             .expect("Session store lock is not poisoned");
         let link = state.remote_subagents.links.get_mut(&subagent)?;
-        if link.meta.posture_told == posture {
+        if link.meta.told.as_ref() == Some(&inherited) {
             return None;
         }
-        link.meta.posture_told = posture;
+        link.meta.told = Some(inherited);
         Some(Persist::Later)
     }
 
@@ -1366,21 +1378,23 @@ impl SessionStore {
 }
 
 impl SessionStoreState {
-    /// The posture a brokered Subagent spawned or delegated to by the Agent
-    /// of `spawner` inherits, as its Remote is told it (ADR-0036).
-    fn spawner_posture(&self, spawner: SessionId) -> Option<InheritedApprovalPosture> {
-        let read_only = self.tree_is_read_only(spawner);
-        self.sessions
-            .get(&spawner)?
-            .snapshot
-            .session
-            .approval_posture
-            .as_ref()
-            .map(|posture| InheritedApprovalPosture {
-                value: posture.value.clone(),
-                pinned: posture.pinned,
-                read_only,
-            })
+    /// What a brokered Subagent spawned or delegated to by the Agent of
+    /// `spawner` inherits, as its Remote is told it: its posture, where it has
+    /// one (ADR-0036), and how far the whole tree above may change things on a
+    /// Forge whatever that posture says, or where there is none to say it
+    /// (ADR-0112), `forge_writes` being this Server's own Setting.
+    fn inherited_from(&self, spawner: SessionId, forge_writes: BrokerForgeWrites) -> Inherited {
+        Inherited {
+            posture: self
+                .sessions
+                .get(&spawner)
+                .and_then(|record| record.snapshot.session.approval_posture.as_ref())
+                .map(|posture| InheritedApprovalPosture {
+                    value: posture.value.clone(),
+                    pinned: posture.pinned,
+                }),
+            forge: self.forge_reach_beneath(spawner, forge_writes),
+        }
     }
 
     /// Where the next Subagent `spawner` spawns stands among its Subagents.
@@ -2345,7 +2359,7 @@ mod tests {
                 })
                 .collect(),
             last_delegator: Some(parent),
-            posture_told: None,
+            told: None,
             let_go: None,
         };
         RemoteSubagentRow {

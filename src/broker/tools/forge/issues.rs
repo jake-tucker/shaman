@@ -22,7 +22,7 @@ use super::{
 use crate::{
     broker::tools::{BrokerTools, ToolRefusal, origins},
     forge::pull_request_reading::{BODY_BYTES, CONVERSATION_BYTES, REMARK_BYTES},
-    issues::IssueTrackers,
+    issues::{AgentScopes, IssueTrackers},
     protocol::{
         CommentOnIssueRequest, CreateIssueRequest, ISSUE_COMMENTS_LIST_PATH, ISSUE_DETAIL_PATH,
         ISSUE_LIST_PATH, ISSUE_RESOLVE_URL_PATH, ISSUE_SCOPES_PATH, IssueComment, IssueCommentPage,
@@ -73,7 +73,7 @@ fn origin_key(origin: &Outlook) -> String {
 fn told_comment(comment: &IssueComment) -> Value {
     let (body, cut) = telling::quoted(ISSUE, &comment.body, REMARK_BYTES);
     let mut told = json!({
-        "author": comment.author.as_ref().map(|author| telling::name(&author.login)),
+        "author": comment.author.as_ref().map(|author| telling::their_name(ISSUE, &author.login)),
         "created_at": telling::moment(comment.created_at),
         "body": body,
     });
@@ -145,18 +145,18 @@ fn told_summary(summary: &IssueSummary) -> Value {
         "url": telling::link(&summary.url),
         "title": telling::title(ISSUE, &summary.title),
         "state": telling::name(&summary.state.name),
-        "author": summary.author.as_ref().map(|author| telling::name(&author.login)),
+        "author": summary.author.as_ref().map(|author| telling::their_name(ISSUE, &author.login)),
         "labels": summary
             .labels
             .iter()
             .take(MOST_LISTED)
-            .map(|label| telling::name(&label.name))
+            .map(|label| telling::their_name(ISSUE, &label.name))
             .collect::<Vec<_>>(),
         "assignees": summary
             .assignees
             .iter()
             .take(MOST_LISTED)
-            .map(|assignee| telling::name(&assignee.login))
+            .map(|assignee| telling::their_name(ISSUE, &assignee.login))
             .collect::<Vec<_>>(),
         "comment_count": summary.comment_count,
         "updated_at": telling::moment(summary.updated_at),
@@ -238,7 +238,11 @@ fn told_detail(
                     ("state", event.state.as_ref().map(|state| &state.name)),
                 ];
                 for (field, value) in named {
-                    telling::with(&mut told, field, value.map(|value| telling::name(value)));
+                    telling::with(
+                        &mut told,
+                        field,
+                        value.map(|value| telling::their_name(ISSUE, value)),
+                    );
                 }
                 let titled = [
                     ("previous_title", &event.previous_title),
@@ -294,11 +298,45 @@ impl BrokerTools {
     /// The trackers as the calling Agent reads them, held to its own
     /// Workspace's scopes in what they say may be changed, and to none for a
     /// Sidekick, which is offered nothing that changes any.
-    fn own_trackers(&self, services: &ForgeServices, stand: Option<&ForgeStand>) -> IssueTrackers {
-        match stand {
-            Some(stand) => services.issues.for_agent_of(stand.workspace.id.clone()),
-            None => services.issues.clone(),
+    async fn own_trackers(
+        &self,
+        services: &ForgeServices,
+        stand: Option<&ForgeStand>,
+    ) -> IssueTrackers {
+        let Some(stand) = stand else {
+            return services.issues.clone();
+        };
+        let writable = services.pull_requests.writable(stand).await;
+        let mut repositories = writable
+            .own
+            .iter()
+            .map(|own| (own.host.as_str().to_owned(), own.repository.clone()))
+            .collect::<Vec<_>>();
+        // A scope goes by the name its repository has now, which may have been
+        // given it since its remote was.
+        let renamed = services
+            .issues
+            .scopes_of(&stand.workspace.id, AGENT)
+            .await
+            .into_iter()
+            .any(|entry| {
+                !repositories
+                    .iter()
+                    .any(|(_, own)| entry.scope.scope.eq_ignore_ascii_case(own))
+            });
+        if renamed {
+            for own in &writable.own {
+                let forge = services.pull_requests.forge();
+                if let Ok(name) = forge.goes_by(&own.host, &own.repository, AGENT).await {
+                    repositories.push((own.host.as_str().to_owned(), name));
+                }
+            }
         }
+        services.issues.for_agent_of(AgentScopes {
+            workspace: stand.workspace.id.clone(),
+            repositories,
+            moved: writable.moved.then_some(crate::server::REMOTES_MOVED),
+        })
     }
 
     /// The issue a call names: by its URL, or else by its key in the scope it
@@ -312,7 +350,7 @@ impl BrokerTools {
         let given = asked.given;
         let origin = asked.origin()?;
         let stand = self.own_stand(asked)?;
-        let trackers = self.own_trackers(services, stand.as_ref());
+        let trackers = self.own_trackers(services, stand.as_ref()).await;
         if let Some(url) = given.reference("url")? {
             let resolved: ResolvedIssueUrl = match &origin {
                 Outlook::Remote(remote) => self
@@ -489,7 +527,7 @@ impl BrokerTools {
         let issue = self.issue_meant(services, asked).await?;
         let origin = asked.origin()?;
         let stand = self.own_stand(asked)?;
-        let trackers = self.own_trackers(services, stand.as_ref());
+        let trackers = self.own_trackers(services, stand.as_ref()).await;
         if let Some(cursor) = cursor {
             let page: IssueCommentPage = match &origin {
                 Outlook::Local => trackers
@@ -584,7 +622,7 @@ impl BrokerTools {
                 .and_then(|limit| u32::try_from(limit).ok()),
         };
         let cursors = given.mapped("cursors", MOST_CURSORS)?;
-        let trackers = self.own_trackers(services, stand.as_ref());
+        let trackers = self.own_trackers(services, stand.as_ref()).await;
         let mut told = json!({ "note": telling::note(ISSUE, "on its tracker") });
         let (listings, unanswered) = match &origins {
             Origins::One(origin) => {
@@ -724,7 +762,7 @@ impl BrokerTools {
         let stand = self
             .own_stand(asked)?
             .ok_or_else(|| ToolRefusal::new("A sidekick changes nothing on a tracker itself."))?;
-        let trackers = services.issues.for_agent_of(stand.workspace.id.clone());
+        let trackers = self.own_trackers(services, Some(&stand)).await;
         Ok((stand, trackers))
     }
 

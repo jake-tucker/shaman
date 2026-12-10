@@ -42,7 +42,7 @@ pub(crate) fn readers() -> Vec<Reader> {
     use shaman_pairing::OfferAnswer;
     use shaman_protocol::{
         AcpPermissions, Activity, ActivityStatus, ApprovalOutcome, ApprovalPosture,
-        ApprovalPostureApplication, ApprovalSubject, AttachmentKind, Author,
+        ApprovalPostureApplication, ApprovalSubject, AttachmentKind, Author, BrokerForgeWrites,
         BrokeredDelegationDelivery, BrokeredDelegationOutcome, BrokeredSubagentEvent,
         BrokeredSubagentStatus, CacheWritePrice, CheckoutBranchOutcome, CheckoutKind,
         CheckoutPreparationPlan, CheckoutReclaimPhase, CheckoutRevision, ClaudePermissionMode,
@@ -78,6 +78,7 @@ pub(crate) fn readers() -> Vec<Reader> {
         ApprovalSubject,
         AttachmentKind,
         Author,
+        BrokerForgeWrites,
         BrokeredDelegationDelivery,
         BrokeredDelegationOutcome,
         BrokeredSubagentEvent,

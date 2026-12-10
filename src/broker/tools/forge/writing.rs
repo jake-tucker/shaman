@@ -15,7 +15,7 @@ use super::{
     Asked, ForgeServices,
     arguments::{Arguments, MOST_NAMES, NAME_CHARS, TITLE_CHARS},
     reading::{AGENT, within},
-    telling,
+    telling::{self, PULL_REQUEST},
 };
 use crate::{
     broker::tools::{BrokerTools, ToolCall, ToolProgress, ToolRefusal},
@@ -27,10 +27,12 @@ use crate::{
         },
     },
     protocol::{GitActionError, GitActionErrorKind, PullRequestRef, PullRequestState},
-    server::{AgentPullRequest, ForAgent, PullRequestRefusal},
+    server::{AgentPullRequest, ForAgent, PullRequestRefusal, REMOTES_MOVED},
     sessions::{AgentClosing, ForgeStand},
 };
 
+/// The longest a file's path may be.
+const PATH_CHARS: usize = 4096;
 /// How long a push may take, its hooks included, in seconds: what its
 /// progress is told out of.
 const PUSH_SECONDS: f64 = 300.0;
@@ -65,40 +67,25 @@ fn line_comments(given: Arguments<'_>) -> Result<Vec<LineComment>, ToolRefusal> 
             if comment.keys().any(|key| !TAKES.contains(&key.as_str())) {
                 return Err(must());
             }
-            let line = |name: &str| comment.get(name).and_then(Value::as_u64);
+            let comment = given.of_one(comment);
+            let line = |name: &str, most: u64| comment.whole(name, 1, most).map_err(|_| must());
             let path = comment
-                .get("path")
-                .and_then(Value::as_str)
+                .line("path", PATH_CHARS)?
                 .filter(|path| is_repository_path(path))
                 .ok_or_else(must)?;
-            let body = comment
-                .get("body")
-                .and_then(Value::as_str)
-                .filter(|body| {
-                    !body.trim().is_empty() && body.chars().count() <= super::arguments::TEXT_CHARS
-                })
-                .ok_or_else(must)?;
-            let on_removed = match comment.get("side").map(Value::as_str) {
-                None | Some(Some("new")) => false,
-                Some(Some("old")) => true,
-                _ => return Err(must()),
-            };
-            let end = line("line").filter(|line| *line > 0).ok_or_else(must)?;
-            let start_line = match comment.get("start_line") {
-                None | Some(Value::Null) => None,
-                Some(_) => Some(
-                    line("start_line")
-                        .filter(|start| (1..=end).contains(start))
-                        .ok_or_else(must)?,
-                )
-                .filter(|start| *start < end),
-            };
+            let body = comment.words("body")?.ok_or_else(must)?;
+            let on_removed = comment
+                .choice("side", &["new", "old"])
+                .map_err(|_| must())?
+                == Some("old");
+            let end = line("line", u64::from(u32::MAX))?.ok_or_else(must)?;
+            let start_line = line("start_line", end)?.filter(|start| *start < end);
             Ok(LineComment {
-                path: path.to_owned(),
+                path,
                 line: end,
                 start_line,
                 on_removed,
-                body: body.to_owned(),
+                body,
             })
         })
         .collect()
@@ -107,7 +94,7 @@ fn line_comments(given: Arguments<'_>) -> Result<Vec<LineComment>, ToolRefusal> 
 /// Whether `path` is a file's within a repository, as its Forge spells one.
 fn is_repository_path(path: &str) -> bool {
     !path.is_empty()
-        && path.len() <= 4096
+        && path.len() <= PATH_CHARS
         && !path.starts_with('/')
         && !path.contains('\\')
         && !path.chars().any(crate::shown_text::unseen)
@@ -187,24 +174,25 @@ impl BrokerTools {
             .pull_request_to_write(&pull_request, AGENT)
             .await
             .map_err(|error| telling::forge_refusal(&error))?;
-        let own = services
+        services
             .pull_requests
-            .may_change(
-                &stand.workspace,
-                &pull_request,
-                &writing.pull_request,
-                AGENT,
-            )
-            .await;
-        if !own {
-            return Err(ToolRefusal::new(format!(
-                "{} is none of your own workspace's repositories, so its pull requests are \
-                 read-only to you; {} changed nothing. Tell the user what you would have changed, \
-                 or have a subagent of that workspace do it.",
-                writing.pull_request.repository,
-                asked.tool.name()
-            )));
-        }
+            .refuse_foreign(&stand, &pull_request, &writing.pull_request, AGENT)
+            .await
+            .map_err(|foreign| {
+                if foreign.moved {
+                    return ToolRefusal::new(format!(
+                        "{} changed nothing: {REMOTES_MOVED}.",
+                        asked.tool.name()
+                    ));
+                }
+                ToolRefusal::new(format!(
+                    "{} is none of your own workspace's repositories, so its pull requests are \
+                     read-only to you; {} changed nothing. Tell the user what you would have \
+                     changed, or have a subagent of that workspace do it.",
+                    writing.pull_request.repository,
+                    asked.tool.name()
+                ))
+            })?;
         Ok((stand, writing))
     }
 
@@ -274,7 +262,10 @@ impl BrokerTools {
                         Box::pin(async move {
                             this.may_still(tool, caller, false)
                                 .await
-                                .map_err(|refusal| refusal.to_string())
+                                .map_err(|refusal| refusal.to_string())?;
+                            this.sessions
+                                .forge_stand(caller.session_id())
+                                .ok_or_else(|| "your session is held here no more".to_owned())
                         })
                     }),
                 },
@@ -341,15 +332,11 @@ impl BrokerTools {
         if !notes.is_empty() {
             told["note"] = json!(notes.join(" "));
         }
-        if !opened.already_open {
-            told["next"] = json!(if subagent {
-                "Give this URL in your report, so that the session you work for can link or watch \
-                 it."
-            } else {
-                "To hear what its checks and reviewers say, call watch_pull_request and end your \
-                 turn."
-            });
-        }
+        told["next"] = json!(if subagent {
+            "Give this URL in your report, so that the session you work for can link or watch it."
+        } else {
+            "To hear what its checks and reviewers say, call watch_pull_request and end your turn."
+        });
         Ok(told)
     }
 
@@ -711,14 +698,18 @@ impl BrokerTools {
         told["started"] = rerun
             .started
             .iter()
-            .map(|check| telling::name(check))
+            .map(|check| telling::their_name(PULL_REQUEST, check))
             .collect();
+        told["note"] = json!(telling::note(PULL_REQUEST, "on GitHub"));
         if !rerun.refused.is_empty() {
             told["not_started"] = rerun
                 .refused
                 .iter()
                 .map(|(check, why)| {
-                    json!({ "check": telling::name(check), "why": telling::name(why) })
+                    json!({
+                        "check": telling::their_name(PULL_REQUEST, check),
+                        "why": telling::their_name(PULL_REQUEST, why),
+                    })
                 })
                 .collect();
         }
@@ -751,6 +742,48 @@ fn still_at(writing: &Writing, expected: Option<&str>) -> Result<(), ToolRefusal
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::broker::tools::forge::ForgeTool;
+
+    /// A comment on a line is held to all a comment anywhere is.
+    #[test]
+    fn a_comment_on_a_line_is_held_to_what_any_text_is() {
+        let read = |comment: Value| {
+            let given = json!({ "comments": [comment] });
+            let given = given.as_object().unwrap();
+            line_comments(Arguments::for_tests(ForgeTool::ReviewPullRequest, given))
+        };
+        let comment = |changed: Value| {
+            let mut comment = json!({ "path": "src/lib.rs", "line": 3, "body": "One\n\ttwo" });
+            let changed = changed.as_object().unwrap().clone();
+            comment.as_object_mut().unwrap().extend(changed);
+            comment
+        };
+        let whole = json!({ "start_line": 2, "side": "old" });
+        assert_eq!(
+            read(comment(whole)).unwrap(),
+            [LineComment {
+                path: "src/lib.rs".to_owned(),
+                line: 3,
+                start_line: Some(2),
+                on_removed: true,
+                body: "One\n\ttwo".to_owned(),
+            }]
+        );
+        for refused in [
+            json!({ "body": "\u{1b}[31mred" }),
+            json!({ "body": "\u{0}" }),
+            json!({ "body": "  " }),
+            json!({ "body": "x".repeat(super::super::arguments::TEXT_CHARS + 1) }),
+            json!({ "path": "../x" }),
+            json!({ "path": "a\u{202e}b" }),
+            json!({ "line": 0 }),
+            json!({ "start_line": 4 }),
+            json!({ "side": "left" }),
+            json!({ "extra": 1 }),
+        ] {
+            assert!(read(comment(refused.clone())).is_err(), "{refused}");
+        }
+    }
 
     #[test]
     fn a_comments_path_stays_within_the_repository() {

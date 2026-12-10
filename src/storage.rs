@@ -32,6 +32,7 @@ mod attachment_table;
 mod clone_staging_table;
 mod errand_table;
 pub(crate) use errand_table::ErrandReading;
+mod forge_pin_table;
 mod issue_tables;
 pub(crate) use issue_tables::SavedViews;
 mod memory_table;
@@ -60,7 +61,7 @@ use rows::{
 };
 
 const DATABASE_FILE: &str = "shaman.db";
-const CURRENT_SCHEMA_VERSION: &str = "20261210020000";
+const CURRENT_SCHEMA_VERSION: &str = "20261211000000";
 const MIGRATIONS: EmbeddedMigrations = embed_migrations!("migrations");
 
 diesel::table! {
@@ -422,6 +423,8 @@ pub(crate) struct RestoredSessions {
     pub(crate) readable: Vec<PersistedSession>,
     pub(crate) unreadable: Vec<UnreadableStoredSession>,
     pub(crate) deferred: Option<DeferredSessions>,
+    /// What each Session's Agents may change on a Forge, as it was pinned.
+    pub(crate) forge_pins: HashMap<SessionId, Vec<crate::sessions::PinnedRemote>>,
 }
 
 /// Catalog facts that remain trustworthy when a Session's full stored shape
@@ -475,6 +478,7 @@ pub(crate) enum StorageError {
     WriteErrand(String),
     WriteRemoteSubagent(String),
     WriteSavedView(String),
+    WriteForgePin(String),
     BlockingTask {
         operation: &'static str,
         message: String,
@@ -538,6 +542,9 @@ impl fmt::Display for StorageError {
             Self::WriteMemory(message) => write!(formatter, "save a Memory: {message}"),
             Self::WriteErrand(message) => write!(formatter, "record an Errand: {message}"),
             Self::WriteSavedView(message) => write!(formatter, "save a Saved View: {message}"),
+            Self::WriteForgePin(message) => {
+                write!(formatter, "pin what a Session may change: {message}")
+            }
             Self::WriteRemoteSubagent(message) => {
                 write!(formatter, "record a remote brokered subagent: {message}")
             }
@@ -1185,7 +1192,10 @@ fn load_sessions(repository: StorageRepository) -> Result<RestoredSessions, Stor
             .or_default()
             .push(turn);
     }
-    let mut restored = RestoredSessions::default();
+    let mut restored = RestoredSessions {
+        forge_pins: forge_pin_table::read_pins(&mut connection)?,
+        ..RestoredSessions::default()
+    };
     let mut deferred = DeferredSessions {
         repository,
         summaries: HashMap::new(),

@@ -1441,6 +1441,11 @@ fn link_refusal(error: PullRequestLinkError) -> Response {
             SessionErrorCode::SidekickWorkspaceSession,
             "a sidekick's own session links no pull request",
         ),
+        PullRequestLinkError::TooMany => session_error_response(
+            StatusCode::CONFLICT,
+            SessionErrorCode::InvalidCommand,
+            "The session links as many pull requests as it may; unlink one first",
+        ),
         PullRequestLinkError::InvalidPullRequest => session_error_response(
             StatusCode::BAD_REQUEST,
             SessionErrorCode::InvalidCommand,

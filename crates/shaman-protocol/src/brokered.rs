@@ -48,11 +48,57 @@ pub const BROKERED_SUBAGENT_EVENT: &str = "brokered_subagent_event";
 pub struct InheritedApprovalPosture {
     pub value: ApprovalPosture,
     pub pinned: bool,
-    /// Whether the spawner, or any Session above it, may change nothing,
-    /// which the posture read from `value` on another Provider cannot say
-    /// (ADR-0112, added at protocol 153).
-    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+}
+
+/// How far the Agents above a remote brokered Subagent may change things on a
+/// Forge through the Broker (ADR-0112), as their own Server reads it of the
+/// whole tree: what the Subagent's Server holds it to beside its own Setting
+/// and posture, the stricter of the two each time.
+///
+/// Said whole or not at all. A side older than it says nothing of it, which
+/// reads as the least there is, part by part: nothing may be changed, and no
+/// repository is one the tree may change.
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
+pub struct SpawnerForgeReach {
+    /// Whether any of them may change nothing, by its posture.
+    #[serde(default = "withheld")]
     pub read_only: bool,
+    /// What `broker.forgeWrites` holds them to, the strictest of every Server
+    /// above.
+    #[serde(default = "least_writes")]
+    pub writes: crate::BrokerForgeWrites,
+    /// The repositories the tree may change, as its top-level Session was
+    /// pinned to them.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub repositories: Vec<PinnedForgeRepository>,
+}
+
+const fn withheld() -> bool {
+    true
+}
+
+const fn least_writes() -> crate::BrokerForgeWrites {
+    crate::BrokerForgeWrites::ReadOnly
+}
+
+impl Default for SpawnerForgeReach {
+    fn default() -> Self {
+        Self {
+            read_only: withheld(),
+            writes: least_writes(),
+            repositories: Vec::new(),
+        }
+    }
+}
+
+/// A repository on a Forge Host that a Session's Agents may change.
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
+pub struct PinnedForgeRepository {
+    pub host: String,
+    /// `owner/name`, lower-cased.
+    pub repository: String,
 }
 
 /// What `POST /v1/brokered-subagents` asks: a brokered Subagent to spawn on
@@ -94,6 +140,10 @@ pub struct SpawnBrokeredSubagentRequest {
     /// The Approval Posture the Subagent inherits, where its spawner has one.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub spawner_posture: Option<InheritedApprovalPosture>,
+    /// How far the Sessions above it may change things on a Forge (added at
+    /// protocol 153).
+    #[serde(default)]
+    pub spawner_forge: SpawnerForgeReach,
 }
 
 /// What `POST /v1/brokered-subagents` answers: the Subagent spawned, its
@@ -262,6 +312,10 @@ pub struct SendBrokeredDelegationRequest {
     /// one.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub spawner_posture: Option<InheritedApprovalPosture>,
+    /// How far the Sessions above it may change things on a Forge now (added
+    /// at protocol 153).
+    #[serde(default)]
+    pub spawner_forge: SpawnerForgeReach,
 }
 
 /// How a Delegation reached a remote brokered Subagent.
@@ -301,6 +355,10 @@ pub struct SendBrokeredDelegationResponse {
 pub struct UpdateRemoteParentPostureRequest {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub spawner_posture: Option<InheritedApprovalPosture>,
+    /// How far the Sessions above it may change things on a Forge now (added
+    /// at protocol 153).
+    #[serde(default)]
+    pub spawner_forge: SpawnerForgeReach,
 }
 
 /// What `GET /v1/sessions/{session_id}/brokered-events` asks: the events

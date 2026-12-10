@@ -2963,6 +2963,7 @@ impl Default for BrokerSettings {
 /// alone, and never what an Agent does with a shell of its own.
 #[derive(Clone, Copy, Debug, Default, Deserialize, Eq, PartialEq, Serialize)]
 #[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
+#[cfg_attr(feature = "schema", schemars(extend("x-unknown-kinds" = "tolerated")))]
 #[serde(rename_all = "camelCase")]
 pub enum BrokerForgeWrites {
     /// Everything the Broker offers to change.
@@ -2970,8 +2971,23 @@ pub enum BrokerForgeWrites {
     Full,
     /// Everything but merging a pull request and approving one.
     NoMergeOrApprove,
-    /// Nothing: an Agent reads, links and watches alone.
+    /// Nothing: an Agent reads, links and watches alone. What a build does not
+    /// know is read as this, since whoever said it meant to hold Agents to
+    /// something.
+    #[serde(other)]
     ReadOnly,
+}
+
+impl BrokerForgeWrites {
+    /// The stricter of this and `other`.
+    #[must_use]
+    pub fn stricter(self, other: Self) -> Self {
+        match (self, other) {
+            (Self::ReadOnly, _) | (_, Self::ReadOnly) => Self::ReadOnly,
+            (Self::NoMergeOrApprove, _) | (_, Self::NoMergeOrApprove) => Self::NoMergeOrApprove,
+            (Self::Full, Self::Full) => Self::Full,
+        }
+    }
 }
 
 /// One way of reaching a Serving Server, as an Invite offers it and a Remote
@@ -6207,12 +6223,13 @@ pub struct RemoteParent {
     /// How many brokered Subagents the Peer allows to work at once in one
     /// tree.
     pub origin_max_concurrent: u32,
-    /// Whether the spawner, or any Session above it on the Peer, may change
-    /// nothing, as the Peer last said: the Subagent may then change nothing
-    /// on a Forge either, whatever posture it reads from its spawner's
-    /// (ADR-0112, added at protocol 153).
-    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
-    pub read_only: bool,
+    /// How far the spawner, and every Session above it on the Peer, may change
+    /// things on a Forge, as the Peer last said: the Subagent, and everything
+    /// beneath it here, may never change more (ADR-0112, added at protocol
+    /// 153). A Peer that says nothing of it lets it change nothing. Boxed, since
+    /// a Session carries this within it wherever it is passed.
+    #[serde(default)]
+    pub forge: Box<SpawnerForgeReach>,
 }
 
 impl Author {

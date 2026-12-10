@@ -3,11 +3,14 @@
 //! again.
 //!
 //! A GitHub Actions job's log is served from storage, at a URL the host
-//! signs: it is followed once, with no credential, to nowhere but HTTPS, and
-//! the URL is never told. A log gone, or of a check another service runs, is
+//! signs: it is followed once, with no credential, to nowhere but HTTPS and no
+//! private network ([`Forge::client_for_log`]), and the URL is never told. A log gone, or of a check another service runs, is
 //! told instead by what the check reported of itself.
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    net::IpAddr,
+};
 
 use futures_util::StreamExt as _;
 use reqwest::{Method, Url};
@@ -158,6 +161,51 @@ fn keeps_logs(host: &ForgeHost, url: &Url) -> bool {
         .any(|suffix| named.ends_with(suffix))
 }
 
+/// Whether `url` is on `host` itself.
+fn is_itself(host: &ForgeHost, url: &Url) -> bool {
+    Url::parse(&format!("https://{}", host.as_str())).is_ok_and(|own| {
+        own.host_str() == url.host_str()
+            && own.port_or_known_default() == url.port_or_known_default()
+    })
+}
+
+/// Whether `address` is one anybody on the internet reaches: none of this
+/// machine's, nor of any network it stands in, however it is written.
+fn is_public(address: IpAddr) -> bool {
+    match address.to_canonical() {
+        IpAddr::V4(address) => {
+            let [first, second, third, _] = address.octets();
+            !(address.is_private()
+                || address.is_loopback()
+                || address.is_link_local()
+                || address.is_multicast()
+                || address.is_documentation()
+                || first == 0
+                || first >= 240
+                // Carriers', benchmarks', and protocols' own.
+                || (first == 100 && (64..128).contains(&second))
+                || (first == 198 && (18..20).contains(&second))
+                || (first == 192 && second == 0 && third == 0))
+        }
+        IpAddr::V6(address) => {
+            let segments = address.segments();
+            let within = |high: u16, low: u16| {
+                let [a, b] = high.to_be_bytes();
+                let [c, d] = low.to_be_bytes();
+                is_public(IpAddr::V4([a, b, c, d].into()))
+            };
+            match segments {
+                // An IPv4 address a gateway reaches, or a tunnel.
+                [0x64, 0xff9b, 0, 0, 0, 0, high, low] | [0x2002, high, low, ..] => {
+                    within(high, low)
+                }
+                // Of what is left, the one range handed out to be reached.
+                _ => segments[0] & 0xe000 == 0x2000 && segments[0..2] != [0x2001, 0xdb8],
+            }
+        }
+    }
+}
+
 impl Forge {
     /// The end of the log of the check of `pull_request` named `check`, or of
     /// each that failed.
@@ -304,6 +352,46 @@ impl Forge {
         }
     }
 
+    /// What a log of `host`'s at `url` is fetched with; none where `url` is
+    /// nowhere this Server goes for one.
+    ///
+    /// GitHub keeps its own where [`keeps_logs`] says. Any other host says for
+    /// itself where its logs are, and whoever runs it, or answers for it, could
+    /// have this Server ask anything it reaches and be told the answer. So past
+    /// the host itself it goes to the public internet alone, judged by the
+    /// addresses the name has and not by the name, and dials those very
+    /// addresses, so none is swapped between. An answer that sends it on again
+    /// is not followed, and no credential goes with any of it.
+    async fn client_for_log(
+        &self,
+        host: &ForgeHost,
+        url: &Url,
+    ) -> Result<Option<reqwest::Client>, ForgeError> {
+        let named = url.host_str().unwrap_or_default();
+        if host.is_github_cloud() || is_itself(host, url) || self.stands_in_for(url) {
+            return Ok(Some(self.client().await?.clone()));
+        }
+        let port = url.port_or_known_default().unwrap_or(443);
+        let bare = named.trim_start_matches('[').trim_end_matches(']');
+        let addresses = tokio::time::timeout(
+            self.inner.access.timings.request_timeout,
+            tokio::net::lookup_host((bare, port)),
+        )
+        .await
+        .ok()
+        .and_then(Result::ok)
+        .map(|addresses| addresses.collect::<Vec<_>>())
+        .unwrap_or_default();
+        if addresses.is_empty() || !addresses.iter().all(|address| is_public(address.ip())) {
+            return Ok(None);
+        }
+        let name = bare.to_owned();
+        Ok(Some(
+            self.client_with(move |builder| builder.resolve_to_addrs(&name, &addresses))
+                .await?,
+        ))
+    }
+
     async fn stored_log(&self, host: &ForgeHost, signed: &SignedUrl) -> Result<Log, ForgeError> {
         let elsewhere = || {
             ForgeError::new(
@@ -315,8 +403,11 @@ impl Forge {
         if !keeps_logs(host, &url) {
             return Err(elsewhere());
         }
+        let client = self
+            .client_for_log(host, &url)
+            .await?
+            .ok_or_else(elsewhere)?;
         let url = self.physical(url.as_str())?;
-        let client = self.client().await?;
         let fetch = async {
             let mut length = None;
             loop {
@@ -581,6 +672,69 @@ mod tests {
                 followed,
                 "{url}"
             );
+        }
+    }
+
+    /// Only what anybody on the internet reaches is public, however an address
+    /// is written.
+    #[test]
+    fn an_address_of_this_network_is_public_in_no_spelling() {
+        for private in [
+            "127.0.0.1",
+            "10.0.0.1",
+            "172.16.0.1",
+            "192.168.1.1",
+            "169.254.169.254",
+            "100.64.0.1",
+            "0.0.0.0",
+            "255.255.255.255",
+            "224.0.0.1",
+            "::1",
+            "::",
+            "fe80::1",
+            "fd00::1",
+            "ff02::1",
+            "::ffff:127.0.0.1",
+            "::ffff:169.254.169.254",
+            "64:ff9b::a00:1",
+            "2002:a00:1::",
+            "2001:db8::1",
+        ] {
+            assert!(!is_public(private.parse().unwrap()), "{private}");
+        }
+        for public in ["140.82.112.3", "2606:50c0:8000::153", "64:ff9b::8c52:7003"] {
+            assert!(is_public(public.parse().unwrap()), "{public}");
+        }
+    }
+
+    /// A host that sends whoever asks for a log somewhere only this Server
+    /// reaches is not followed there; on itself, and on the internet, it is.
+    #[tokio::test]
+    async fn a_hosts_log_is_followed_to_no_private_network() {
+        let directory = tempfile::tempdir().unwrap();
+        let forge = Forge::new(
+            crate::forge::ForgeAccess::default(),
+            crate::clock::ServerClock::default(),
+            directory.path(),
+            Default::default,
+        );
+        let own = ForgeHost::parse("ghe.example.test").unwrap();
+        for (url, followed) in [
+            ("https://127.0.0.1/log", false),
+            ("https://localhost/log", false),
+            ("https://[::1]:8443/log", false),
+            ("https://169.254.169.254/latest/meta-data", false),
+            ("https://192.168.0.10/log", false),
+            ("https://[::ffff:10.0.0.1]/log", false),
+            ("https://ghe.example.test:8443/log", false),
+            ("https://ghe.example.test/log", true),
+            ("https://140.82.112.3/log", true),
+        ] {
+            let client = forge
+                .client_for_log(&own, &Url::parse(url).unwrap())
+                .await
+                .unwrap();
+            assert_eq!(client.is_some(), followed, "{url}");
         }
     }
 }

@@ -10,7 +10,7 @@ use crate::protocol::{
     SessionChange, SessionId, SessionPullRequestLink,
 };
 
-use super::{HoldsNoLinks, SessionStore};
+use super::{HoldsNoLinks, SessionStore, links::MOST_LINKS};
 
 /// Why a Session could not link, or unlink, a pull request.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -20,6 +20,8 @@ pub(crate) enum PullRequestLinkError {
     /// The pull request is named by no host and `owner/name` a link may
     /// hold.
     InvalidPullRequest,
+    /// It links [`MOST_LINKS`] already.
+    TooMany,
     Storage,
 }
 
@@ -34,6 +36,7 @@ pub(super) fn with_link(
         .pull_request
         .normalized()
         .ok_or(PullRequestLinkError::InvalidPullRequest)?;
+    let full = links.len() >= MOST_LINKS;
     match links
         .iter_mut()
         .find(|held| held.pull_request.same_as(&link.pull_request))
@@ -52,6 +55,7 @@ pub(super) fn with_link(
             link.watch = held.watch;
             *held = link;
         }
+        None if full => return Err(PullRequestLinkError::TooMany),
         None => links.push(link),
     }
     Ok(links)
@@ -371,6 +375,34 @@ mod tests {
     use std::{path::Path, time::Duration};
 
     use super::*;
+
+    /// A Session links so many and no more, and goes on taking up what is read
+    /// of those it has.
+    #[test]
+    fn a_session_links_no_more_than_so_many() {
+        let one = |number| SessionPullRequestLink {
+            pull_request: PullRequestRef {
+                forge: ForgeKind::GitHub,
+                host: "github.com".to_owned(),
+                repository: "acme/widget".to_owned(),
+                number,
+            },
+            url: None,
+            source: PullRequestLinkSource::Agent,
+            linked_at: SessionTimestamp(0),
+            snapshot: None,
+            watch: None,
+        };
+        let most = u64::try_from(MOST_LINKS).unwrap();
+        let full = (1..=most).fold(Vec::new(), |links, number| {
+            with_link(links, one(number)).unwrap()
+        });
+        assert_eq!(
+            with_link(full.clone(), one(most + 1)),
+            Err(PullRequestLinkError::TooMany)
+        );
+        assert_eq!(with_link(full, one(1)).unwrap().len(), MOST_LINKS);
+    }
     use crate::{
         protocol::{
             CreateSessionRequest, ExecutionDirectory, ForgeKind, InitialPrompt, IssueLinkRequest,

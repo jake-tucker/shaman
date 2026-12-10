@@ -617,8 +617,10 @@ pub(super) fn description(tool: ForgeTool, profile: BrokerProfile) -> String {
             format!(
                 "Open a pull request from the branch your session has checked out, into your own \
                  workspace's repository, pushing the branch first where its commits are not \
-                 there yet — its hooks run, for five minutes at most, and nothing is ever forced. \
-                 Commit your work first. A branch that has an open pull request already is \
+                 there yet, and nothing is ever forced. Where the push would run a hook, it does so \
+                 for five minutes at most if your session runs without a sandbox or asking; \
+                 otherwise push the branch yourself first. Commit your work on a branch of its \
+                 own first: the repository's default branch, or a protected one, is refused. A branch that has an open pull request already is \
                  answered with it, \"created\" false. {after}"
             )
         }

@@ -161,8 +161,12 @@ pub(crate) struct ForgeReach {
     /// Sidekick reaches through it.
     pub(crate) remotes: bool,
     /// Whether the caller's Workspace has a repository of its own on a Forge
-    /// Host turned on: the only ones it may change.
+    /// Host turned on.
     pub(crate) own_repository: bool,
+    /// Whether any of those is one its Session was pinned to as it began: the
+    /// only ones it may change. Whether the remote naming it still leads there
+    /// is asked again by whatever changes it.
+    pub(crate) pinned: bool,
     /// Whether the caller is a Subagent, which holds no links and no Watches.
     pub(crate) subagent: bool,
     /// What `broker.forgeWrites` holds Agents to.
@@ -178,6 +182,7 @@ impl ForgeReach {
         hosts: false,
         remotes: false,
         own_repository: false,
+        pinned: false,
         subagent: true,
         writes: BrokerForgeWrites::ReadOnly,
         read_only: true,
@@ -187,6 +192,7 @@ impl ForgeReach {
     pub(crate) const fn may_write(self) -> bool {
         self.hosts
             && self.own_repository
+            && self.pinned
             && !self.read_only
             && !matches!(self.writes, BrokerForgeWrites::ReadOnly)
     }
@@ -231,20 +237,47 @@ impl ForgeStanding {
             return ForgeReach::NONE;
         };
         // A Sidekick works on no repository of its own.
-        let own_repository = role != BrokerRole::Sidekick
-            && !self
-                .pull_requests
-                .own_repositories(&stand.workspace)
-                .await
-                .is_empty();
+        let own = match role {
+            BrokerRole::Sidekick => Vec::new(),
+            BrokerRole::Agent | BrokerRole::PeersSubagent => {
+                self.pull_requests.own_repositories(&stand.workspace).await
+            }
+        };
+        let own_repository = !own.is_empty();
+        let pinned = own.iter().any(|own| {
+            stand.pinned.iter().any(|pinned| {
+                pinned.repository.host == own.host.as_str()
+                    && pinned.repository.repository == own.repository
+            })
+        });
         ForgeReach {
             hosts: own_repository || self.pull_requests.forge().any_host_enabled(),
             remotes: role == BrokerRole::Sidekick && (self.paired)(),
             own_repository,
+            pinned,
             subagent: stand.subagent || role == BrokerRole::PeersSubagent,
-            writes: settings.settings.broker.forge_writes,
+            writes: settings.settings.broker.forge_writes.stricter(stand.writes),
             read_only: stand.read_only,
         }
+    }
+
+    /// Pins `session` to the repositories its Workspace's remotes lead to, for
+    /// it and every Subagent beneath it, where nothing has yet: before its
+    /// Provider starts, since its Agent may write those remotes itself. One
+    /// whose remotes cannot be read is pinned to nothing rather than to whatever
+    /// they say later.
+    async fn pin(&self, session: &Session) {
+        if !self.sessions.wants_a_forge_pin(session.id) {
+            return;
+        }
+        let pinned = match self.pull_requests.pin_of(&session.workspace).await {
+            Ok(remotes) => remotes,
+            Err(why) => {
+                tracing::warn!(session = %session.id, "a Session was pinned to nothing: {why}");
+                Vec::new()
+            }
+        };
+        self.sessions.pin_forge_remotes(session.id, pinned);
     }
 
     /// Has what only `gh` can say of the hosts `session`'s Workspace names
@@ -637,6 +670,11 @@ impl BrokerAccess {
         head: TreeHead,
         terms: GrantTerms,
     ) -> Option<BrokerGrant> {
+        // Whether or not the Broker is on: it may be turned on later, when
+        // the Session's Agent has had its remotes to itself.
+        if let Some(forge) = &self.forge {
+            forge.pin(session).await;
+        }
         if !self.is_enabled() {
             return None;
         }
@@ -1107,7 +1145,7 @@ mod tests {
             ancestor_depth: 1,
             origin_max_depth: 4,
             origin_max_concurrent: 10,
-            read_only: false,
+            forge: Default::default(),
         };
         peers.snapshot.session.remote_parent = Some(remote_parent.clone());
         peers.summary.session.remote_parent = Some(remote_parent);

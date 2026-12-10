@@ -18,7 +18,7 @@ use serde_json::{Value, json};
 use std::{path::Path, sync::Arc};
 use tokio::sync::watch;
 
-use super::output::{Secrets, plain};
+use crate::redaction::{Secrets, plain};
 use crate::{
     errands::{ErrandAt, ErrandFailure, ErrandPurpose, ErrandRunner},
     model_catalog::ModelCatalogService,

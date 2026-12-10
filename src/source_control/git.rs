@@ -15,7 +15,9 @@ mod branches;
 mod changes;
 mod cloning;
 mod executable;
+mod guarded;
 mod hooked;
+mod leads;
 mod named;
 mod on_disk;
 mod planning;
@@ -23,6 +25,7 @@ mod preparation;
 mod pull_requests;
 mod recovery;
 mod removal;
+pub(super) use guarded::unhooked;
 pub(super) use on_disk::listed_source_control;
 use planning::managed_root;
 
@@ -100,6 +103,9 @@ pub struct GitSourceControl {
     /// What every Git command is run with in its environment beside the
     /// Server's own, as though the Server had been started with it.
     environment: Vec<(std::ffi::OsString, std::ffi::OsString)>,
+    /// What a push made for an Agent held to a sandbox may go over, as
+    /// `GIT_ALLOW_PROTOCOL` spells it.
+    guarded_transports: String,
 }
 struct ValidatedRoot {
     common: PathBuf,
@@ -328,6 +334,7 @@ impl GitSourceControl {
             on_disk: on_disk::OnDisk::default(),
             cloning: cloning::Cloning::default(),
             environment: Vec::new(),
+            guarded_transports: guarded::GUARDED_TRANSPORTS.to_owned(),
         }
     }
     pub fn with_preparation_observer(
@@ -335,6 +342,12 @@ impl GitSourceControl {
         observer: std::sync::Arc<dyn super::PreparationObserver>,
     ) -> Self {
         self.observer = Some(observer);
+        self
+    }
+    /// Lets a push made for an Agent held to a sandbox reach a Repository on
+    /// this machine too, for a fixture whose remotes are all here.
+    pub fn with_guarded_pushes_on_this_machine(mut self) -> Self {
+        self.guarded_transports.push_str(":file");
         self
     }
     /// An isolated Git user configuration, useful for embedded hosts and fixtures.
@@ -495,11 +508,17 @@ impl GitSourceControl {
             .get_or_init(|| executable::on_path(self.timeout))
             .await;
         let mut command = Command::new(&executable.program);
-        command.arg("-C").arg(directory).args(args).stdin(stdin);
+        // A Repository's configuration may name a program for Git to ask what
+        // changed, which nearly every reading runs: an Agent held to a sandbox
+        // writes that configuration, and this Git is held to none.
+        command.arg("-C").arg(directory);
+        command.args(["-c", "core.fsmonitor=false"]);
+        command.args(args).stdin(stdin);
         for (name, value) in &executable.environment {
             command.env(name, value);
         }
         command.envs(self.environment.iter().map(|(name, value)| (name, value)));
+        command.envs(guarded::unhooked_environment());
         // Ambient Git overrides must not redirect discovery into another checkout.
         for name in [
             "GIT_DIR",
@@ -946,6 +965,22 @@ impl SourceControl for GitSourceControl {
 
     async fn remotes(&self, directory: &Path) -> Result<Vec<super::GitRemote>, String> {
         self.list_remotes(directory).await
+    }
+
+    async fn programs_run_by(
+        &self,
+        root: &Path,
+        act: super::HookedAct,
+    ) -> Result<Vec<String>, String> {
+        self.programs_of(root, act).await
+    }
+
+    async fn remote_leads(
+        &self,
+        directory: &Path,
+        names: &[&str],
+    ) -> Result<Vec<super::RemoteLeads>, String> {
+        self.leads_of(directory, names).await
     }
 
     async fn working_tree_status(

@@ -30,6 +30,7 @@ pub mod pricing;
 mod process_tree;
 pub mod program;
 pub mod provider;
+mod redaction;
 mod relay_said;
 mod relays;
 mod route_table;

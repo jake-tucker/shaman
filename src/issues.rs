@@ -285,9 +285,33 @@ pub struct IssueTrackers {
     /// Whether the scopes of what this machine's own Client has only opened
     /// are offered too (see [`Self::for_own_client`]).
     own_client: bool,
-    /// The one Workspace whose scopes may be written to, where its Agent is
-    /// who asks (see [`Self::for_agent_of`]).
-    only: Option<WorkspaceId>,
+    /// What alone may be written to, where an Agent is who asks (see
+    /// [`Self::for_agent_of`]).
+    only: Option<Arc<AgentScopes>>,
+}
+
+/// The scopes an Agent may write to (ADR-0112).
+#[derive(Clone, Debug)]
+pub struct AgentScopes {
+    /// The Workspace it works in, whose scopes alone they are.
+    pub workspace: WorkspaceId,
+    /// Of those, the ones in these repositories, each by its host and its
+    /// `owner/name`, lower-cased: what its Session was pinned to, and not
+    /// whatever the Workspace's remotes are since made to name.
+    pub repositories: Vec<(String, String)>,
+    /// What a write refused for those is told instead, where the Workspace's
+    /// remotes were changed.
+    pub moved: Option<&'static str>,
+}
+
+impl AgentScopes {
+    fn hold(&self, entry: &IssueScopeEntry) -> bool {
+        entry.workspace_id == self.workspace
+            && self.repositories.iter().any(|(host, repository)| {
+                entry.scope.host.eq_ignore_ascii_case(host)
+                    && entry.scope.scope.eq_ignore_ascii_case(repository)
+            })
+    }
 }
 
 struct Inner {
@@ -355,13 +379,13 @@ impl IssueTrackers {
         }
     }
 
-    /// These trackers as an Agent of the Workspace `workspace` reads them:
-    /// every issue outside its own scopes is read-only, though another of
-    /// this Server's Workspaces may hold it (ADR-0112).
+    /// These trackers as an Agent that may write to `scopes` reads them: every
+    /// issue outside those is read-only, though another of this Server's
+    /// Workspaces may hold it (ADR-0112).
     #[must_use]
-    pub fn for_agent_of(&self, workspace: WorkspaceId) -> Self {
+    pub fn for_agent_of(&self, scopes: AgentScopes) -> Self {
         Self {
-            only: Some(workspace),
+            only: Some(Arc::new(scopes)),
             own_client: false,
             ..self.clone()
         }
@@ -473,8 +497,8 @@ impl IssueTrackers {
             .await
             .into_iter()
             .filter(|entry| same_scope(&entry.scope.normalized(), &wanted))
+            .filter(|entry| self.only.as_ref().is_none_or(|only| only.hold(entry)))
             .map(|entry| entry.workspace_id)
-            .filter(|owner| self.only.as_ref().is_none_or(|only| owner == only))
             .collect::<Vec<_>>();
         owners.dedup();
         owners
@@ -497,6 +521,9 @@ impl IssueTrackers {
         } else {
             Err(match &self.only {
                 None => IssueError::read_only(&scope.scope),
+                Some(only) if only.moved.is_some() => {
+                    IssueError::new(IssueErrorKind::ReadOnly, only.moved.unwrap_or_default())
+                }
                 Some(_) => IssueError::new(
                     IssueErrorKind::ReadOnly,
                     format!(
@@ -571,8 +598,7 @@ impl IssueTrackers {
                 entry.writable = scopes.iter().any(|listed| same_scope(listed, &scope))
                     && self.only.as_ref().is_none_or(|only| {
                         derived.iter().any(|entry| {
-                            entry.workspace_id == *only
-                                && same_scope(&entry.scope.normalized(), &scope)
+                            only.hold(entry) && same_scope(&entry.scope.normalized(), &scope)
                         })
                     });
             }
