@@ -1258,7 +1258,7 @@ fn an_issue_of_no_workspace_asks_for_one_and_stays_attached() {
 
 /// `over` laid on `under` as a display blends them.
 fn laid(over: Color, under: [f64; 3]) -> [f64; 3] {
-    let hex = Color { a: 1.0, ..over }.hex();
+    let hex = over.hex();
     let channel = |at: usize| f64::from(u8::from_str_radix(&hex[at..at + 2], 16).unwrap()) / 255.0;
     let alpha = f64::from(over.a);
     let ink = [channel(1), channel(3), channel(5)];
