@@ -6,7 +6,7 @@
 
 use std::{
     io, mem,
-    os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle},
+    os::windows::io::{AsHandle, AsRawHandle, FromRawHandle, OwnedHandle},
     process::Stdio,
     ptr,
     sync::{
@@ -22,11 +22,10 @@ use tokio::{
 };
 use windows_sys::Win32::System::{
     JobObjects::{
-        AssignProcessToJobObject, CreateJobObjectW, JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE,
-        JOBOBJECT_EXTENDED_LIMIT_INFORMATION, JobObjectExtendedLimitInformation,
-        SetInformationJobObject,
+        CreateJobObjectW, JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE, JOBOBJECT_EXTENDED_LIMIT_INFORMATION,
+        JobObjectExtendedLimitInformation, SetInformationJobObject,
     },
-    Threading::{CREATE_NO_WINDOW, CREATE_SUSPENDED},
+    Threading::CREATE_NO_WINDOW,
 };
 
 use crate::{
@@ -45,11 +44,6 @@ use crate::{
     },
     wsl_helpers::WSL_KEEP_COMMAND,
 };
-
-#[link(name = "ntdll")]
-unsafe extern "system" {
-    fn NtResumeProcess(process_handle: windows_sys::Win32::Foundation::HANDLE) -> i32;
-}
 
 /// Win32 Job Object configured with `JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE`.
 ///
@@ -91,27 +85,10 @@ impl KillOnCloseJob {
         Ok(Self { handle })
     }
 
-    /// Spawns `command` suspended with `CREATE_SUSPENDED | CREATE_NO_WINDOW`,
-    /// assigns it to this Job Object, and resumes it atomically.
+    /// Launches `command` in this Job Object, as
+    /// [`windows_launch::in_job`](crate::process_tree::windows_launch::in_job) does.
     pub(crate) fn spawn_in_job(&self, command: &mut Command) -> io::Result<Child> {
-        command.creation_flags(CREATE_SUSPENDED | CREATE_NO_WINDOW);
-        let mut child = command.spawn()?;
-        let process_handle = child
-            .raw_handle()
-            .ok_or_else(|| io::Error::other("launched child had no Windows process handle"))?;
-        if unsafe { AssignProcessToJobObject(self.handle.as_raw_handle(), process_handle) } == 0 {
-            let error = io::Error::last_os_error();
-            let _ = child.start_kill();
-            return Err(error);
-        }
-        let status = unsafe { NtResumeProcess(process_handle) };
-        if status < 0 {
-            let _ = child.start_kill();
-            return Err(io::Error::other(format!(
-                "could not resume WSL anchor process: NTSTATUS {status:#x}"
-            )));
-        }
-        Ok(child)
+        crate::process_tree::windows_launch::in_job(command, self.handle.as_handle())
     }
 }
 

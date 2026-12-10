@@ -657,6 +657,127 @@ impl Containment {
     }
 }
 
+/// Launching a process into a Job Object on Windows.
+#[cfg(windows)]
+pub(crate) mod windows_launch {
+    use std::{
+        io,
+        os::windows::io::{AsRawHandle, BorrowedHandle},
+        ptr,
+    };
+
+    use tokio::process::{Child, Command};
+    use windows_sys::Win32::{
+        Foundation::{CloseHandle, ERROR_NOT_SUPPORTED, HANDLE},
+        System::{
+            Diagnostics::Debug::DebugActiveProcessStop,
+            JobObjects::AssignProcessToJobObject,
+            Threading::{CREATE_NO_WINDOW, CREATE_SUSPENDED, DEBUG_ONLY_THIS_PROCESS},
+        },
+    };
+
+    #[link(name = "ntdll")]
+    unsafe extern "system" {
+        fn NtResumeProcess(process_handle: HANDLE) -> i32;
+        fn DbgUiGetThreadDebugObject() -> HANDLE;
+        fn DbgUiSetThreadDebugObject(object: HANDLE);
+    }
+
+    /// How far a launch has come, for a test to end this process there.
+    #[derive(Clone, Copy, Debug, Eq, PartialEq)]
+    pub(super) enum Launched {
+        Suspended,
+        InJob,
+        Resumed,
+    }
+
+    /// Lets go of what debugs the processes this thread launched so, where anything does, and ends
+    /// each that is debugged still.
+    struct Debugging;
+
+    impl Drop for Debugging {
+        fn drop(&mut self) {
+            // SAFETY: the object is this thread's own, made by the launch, and nothing else closes it.
+            unsafe {
+                let object = DbgUiGetThreadDebugObject();
+                if !object.is_null() {
+                    DbgUiSetThreadDebugObject(ptr::null_mut());
+                    CloseHandle(object);
+                }
+            }
+        }
+    }
+
+    /// Launches `command` in `job`: in it before the process can start anything outside it, and
+    /// never left behind out of it.
+    ///
+    /// A process is in the job it is to be in only once it is there to be put in it, so it starts
+    /// suspended. Were Shaman to end before it was resumed, it would stay so for good, holding
+    /// whatever it inherited. So it starts debugged by this thread as well, which Windows ends it
+    /// for should this process end, until it is resumed in its job. It runs nothing before it is
+    /// let go of, and then as though it had never been debugged.
+    ///
+    /// `CREATE_NO_WINDOW` keeps a console-subsystem process from allocating a console of its own:
+    /// Shaman's server runs detached and so has no console to lend it, which would otherwise make
+    /// Windows pop a terminal window for every process launched.
+    pub(crate) fn in_job(command: &mut Command, job: BorrowedHandle<'_>) -> io::Result<Child> {
+        in_job_watched(command, job, |_, _| ())
+    }
+
+    /// Launches as [`in_job`] does, telling `launched` of each step and the process it is of.
+    pub(super) fn in_job_watched(
+        command: &mut Command,
+        job: BorrowedHandle<'_>,
+        mut launched: impl FnMut(Launched, u32),
+    ) -> io::Result<Child> {
+        let debugging = Debugging;
+        command.creation_flags(CREATE_SUSPENDED | CREATE_NO_WINDOW | DEBUG_ONLY_THIS_PROCESS);
+        let (child, debugged) = match command.spawn() {
+            Ok(child) => (child, true),
+            // One of another architecture may be launched, and not debugged.
+            Err(error) if error.raw_os_error() == Some(ERROR_NOT_SUPPORTED as i32) => {
+                command.creation_flags(CREATE_SUSPENDED | CREATE_NO_WINDOW);
+                (command.spawn()?, false)
+            }
+            Err(error) => return Err(error),
+        };
+        let (Some(process), Some(id)) = (child.raw_handle(), child.id()) else {
+            return Err(io::Error::other("launched process had no process handle"));
+        };
+        launched(Launched::Suspended, id);
+        let mut contained = || {
+            // SAFETY: both handles are held open past this.
+            if unsafe { AssignProcessToJobObject(job.as_raw_handle(), process) } == 0 {
+                return Err(io::Error::last_os_error());
+            }
+            launched(Launched::InJob, id);
+            // SAFETY: as above.
+            let resumed = unsafe { NtResumeProcess(process) };
+            if resumed < 0 {
+                return Err(io::Error::other(format!(
+                    "could not resume launched process: NTSTATUS {resumed:#x}"
+                )));
+            }
+            launched(Launched::Resumed, id);
+            // SAFETY: it takes a number. The thread asking is the one that launched it.
+            if debugged && unsafe { DebugActiveProcessStop(id) } == 0 {
+                return Err(io::Error::last_os_error());
+            }
+            Ok(())
+        };
+        match contained() {
+            Ok(()) => Ok(child),
+            Err(error) => {
+                let mut child = child;
+                let _ = child.start_kill();
+                // One debugged still is gone only once its debugger lets it go.
+                drop(debugging);
+                Err(error)
+            }
+        }
+    }
+}
+
 #[cfg(windows)]
 async fn spawn_contained(
     command: &mut Command,
@@ -664,22 +785,13 @@ async fn spawn_contained(
 ) -> io::Result<(Child, Containment)> {
     use std::{
         mem,
-        os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle},
+        os::windows::io::{AsHandle, AsRawHandle, FromRawHandle, OwnedHandle},
         ptr,
     };
-    use windows_sys::Win32::System::{
-        JobObjects::{
-            AssignProcessToJobObject, CreateJobObjectW, JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE,
-            JOBOBJECT_EXTENDED_LIMIT_INFORMATION, JobObjectExtendedLimitInformation,
-            SetInformationJobObject, TerminateJobObject,
-        },
-        Threading::{CREATE_NO_WINDOW, CREATE_SUSPENDED},
+    use windows_sys::Win32::System::JobObjects::{
+        CreateJobObjectW, JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE, JOBOBJECT_EXTENDED_LIMIT_INFORMATION,
+        JobObjectExtendedLimitInformation, SetInformationJobObject,
     };
-
-    #[link(name = "ntdll")]
-    unsafe extern "system" {
-        fn NtResumeProcess(process_handle: windows_sys::Win32::Foundation::HANDLE) -> i32;
-    }
 
     let job = unsafe { CreateJobObjectW(ptr::null(), ptr::null()) };
     if job.is_null() {
@@ -702,30 +814,7 @@ async fn spawn_contained(
         }
     }
 
-    // The root starts suspended so it is in the job before it can start anything outside it.
-    // `CREATE_NO_WINDOW` keeps a console-subsystem process from allocating a console of its own:
-    // Shaman's server runs detached and so has no console to lend it, which would otherwise make
-    // Windows pop a terminal window for every process launched.
-    command.creation_flags(CREATE_SUSPENDED | CREATE_NO_WINDOW);
-    let mut child = command.spawn()?;
-    let process_handle = child
-        .raw_handle()
-        .ok_or_else(|| io::Error::other("launched process had no process handle"))?;
-    if unsafe { AssignProcessToJobObject(job.as_raw_handle(), process_handle) } == 0 {
-        let error = io::Error::last_os_error();
-        let _ = child.start_kill();
-        return Err(error);
-    }
-    let resumed = unsafe { NtResumeProcess(process_handle) };
-    if resumed < 0 {
-        unsafe {
-            TerminateJobObject(job.as_raw_handle(), 1);
-        }
-        return Err(io::Error::other(format!(
-            "could not resume launched process: NTSTATUS {resumed:#x}"
-        )));
-    }
-
+    let child = windows_launch::in_job(command, job.as_handle())?;
     Ok((child, Containment { job }))
 }
 
@@ -1718,6 +1807,157 @@ mod windows_tests {
         drop(tree);
 
         assert_ended(&processes);
+    }
+}
+
+/// Launching a process into its job, whatever becomes of the process launching it meanwhile.
+#[cfg(all(test, windows))]
+mod launch_tests {
+    use std::{
+        io::{BufRead as _, BufReader},
+        os::windows::io::{AsHandle, FromRawHandle, OwnedHandle},
+        process::Stdio,
+        ptr,
+        time::{Duration, Instant},
+    };
+
+    use windows_sys::Win32::{
+        Foundation::WAIT_OBJECT_0,
+        System::{
+            JobObjects::CreateJobObjectW,
+            Threading::{
+                GetCurrentProcess, GetProcessHandleCount, OpenProcess, PROCESS_SYNCHRONIZE,
+                PROCESS_TERMINATE, TerminateProcess, WaitForSingleObject,
+            },
+        },
+    };
+
+    use super::windows_launch::{Launched, in_job, in_job_watched};
+
+    const STOPS_AT: &str = "SHAMAN_LAUNCH_TEST_STOPS_AT";
+    const STEPS: [Launched; 3] = [Launched::Suspended, Launched::InJob, Launched::Resumed];
+
+    fn job() -> OwnedHandle {
+        let job = unsafe { CreateJobObjectW(ptr::null(), ptr::null()) };
+        assert!(!job.is_null());
+        unsafe { OwnedHandle::from_raw_handle(job) }
+    }
+
+    /// A command that runs far longer than any test.
+    fn lasting() -> tokio::process::Command {
+        let mut command = tokio::process::Command::new("ping");
+        command
+            .args(["-n", "600", "127.0.0.1"])
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null());
+        command
+    }
+
+    /// No test of its own: run by the one below as a Shaman that gets no further than one step of
+    /// a launch, which says the process launched and waits to be ended.
+    #[tokio::test]
+    #[ignore = "run by the test that ends a Shaman launching a process"]
+    async fn launches_no_further_than_it_is_told() {
+        let Ok(stops_at) = std::env::var(STOPS_AT) else {
+            return;
+        };
+        let _ = in_job_watched(&mut lasting(), job().as_handle(), |step, id| {
+            if format!("{step:?}") == stops_at {
+                println!("\nlaunched {id}");
+                std::thread::sleep(Duration::from_secs(600));
+            }
+        });
+    }
+
+    /// A Shaman ended at any step of a launch leaves no process behind, suspended for good.
+    #[test]
+    fn a_process_being_launched_goes_with_the_shaman_launching_it() {
+        for step in STEPS {
+            let mut launching = std::process::Command::new(std::env::current_exe().unwrap())
+                .args([
+                    "--exact",
+                    "process_tree::launch_tests::launches_no_further_than_it_is_told",
+                    "--ignored",
+                    "--nocapture",
+                ])
+                .env(STOPS_AT, format!("{step:?}"))
+                .stdin(Stdio::null())
+                .stdout(Stdio::piped())
+                .stderr(Stdio::null())
+                .spawn()
+                .unwrap();
+            let id = BufReader::new(launching.stdout.take().unwrap())
+                .lines()
+                .map_while(Result::ok)
+                .find_map(|line| line.strip_prefix("launched ")?.parse::<u32>().ok())
+                .expect("it says what it launched");
+            let launched = unsafe { OpenProcess(PROCESS_SYNCHRONIZE | PROCESS_TERMINATE, 0, id) };
+            assert!(!launched.is_null(), "it is there at {step:?}");
+            let launched = unsafe { OwnedHandle::from_raw_handle(launched) };
+
+            launching.kill().unwrap();
+            launching.wait().unwrap();
+
+            use std::os::windows::io::AsRawHandle as _;
+            let gone =
+                unsafe { WaitForSingleObject(launched.as_raw_handle(), 10_000) } == WAIT_OBJECT_0;
+            if !gone {
+                unsafe { TerminateProcess(launched.as_raw_handle(), 1) };
+            }
+            assert!(gone, "it was left behind at {step:?}");
+        }
+    }
+
+    /// What is launched runs as though it were never debugged, on any thread, and leaves nothing
+    /// of that behind.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn a_process_launched_into_its_job_runs_to_its_own_end() {
+        let handles = || {
+            let mut held = 0;
+            assert_ne!(
+                unsafe { GetProcessHandleCount(GetCurrentProcess(), &raw mut held) },
+                0
+            );
+            held
+        };
+        let exits = || async {
+            let mut command = tokio::process::Command::new("cmd");
+            command.args(["/c", "exit 3"]).stdin(Stdio::null());
+            let status = in_job(&mut command, job().as_handle())
+                .unwrap()
+                .wait()
+                .await
+                .unwrap();
+            assert_eq!(status.code(), Some(3));
+        };
+        for _ in 0..8 {
+            exits().await;
+        }
+        let before = handles();
+        let began = Instant::now();
+        for _ in 0..8 {
+            futures_util::future::join_all((0..8).map(|_| tokio::spawn(exits())))
+                .await
+                .into_iter()
+                .for_each(|ran| ran.unwrap());
+        }
+        // Give or take what the runtime itself comes to hold: one left by each would be 64.
+        assert!(
+            handles() < before + 32,
+            "{before} handles, then {} after {:?}",
+            handles(),
+            began.elapsed()
+        );
+        let missing = in_job(
+            &mut tokio::process::Command::new("shaman-no-such-program"),
+            job().as_handle(),
+        );
+        assert_eq!(
+            missing.unwrap_err().kind(),
+            std::io::ErrorKind::NotFound,
+            "and one that is not there is said to be missing"
+        );
     }
 }
 
