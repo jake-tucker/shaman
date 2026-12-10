@@ -162,7 +162,7 @@ fn head(window: &Window, kit: &Kit, layer: &mut Vec<El>) -> El {
                 .gap(4.0)
                 .center_y()
                 // A view's name may be as long as its reader likes, and gives way to the rest.
-                .child(views(window, kit, layer))
+                .child(views(window, kit, layer).shrink().min_w(0.0))
                 .child(row().child(origins(window, kit, layer)))
                 .child(row().child(filters_trigger(window, kit))),
         )

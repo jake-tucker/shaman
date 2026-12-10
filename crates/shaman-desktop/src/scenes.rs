@@ -19,7 +19,6 @@ use shaman_protocol::{
 
 use crate::fixtures;
 use crate::lasting::DoesNotLast;
-use crate::layout::Size;
 use crate::platform::Platform;
 use crate::start::{Cause, StartFailure};
 use crate::whole_window::{ServerStanding, StartFailed, Starting, WholeWindow};
@@ -1793,12 +1792,9 @@ pub(crate) const SCENES: &[Scene] = &[
     ("issues-browser", |w| {
         pose_issues(w, |_| {});
     }),
-    // The same in a window with room for the reader alone: "Sessions" in the band and "Start a session" in its head.
+    // The same with both panes given way, as a window with room for the reader alone has them: "Sessions" in the band
+    // and "Start a session" in the reader's head. `--size 720x760` is such a window.
     ("issues-browser-narrow", |w| {
-        w.size = Size {
-            width: 720.0,
-            height: 760.0,
-        };
         pose_issues(w, |_| {});
         w.panes.sidebar.set_open(false);
         w.panes.aside.set_open(false);

@@ -819,7 +819,7 @@ fn composer(window: &Window, kit: &Kit) -> El {
         return foot;
     }
     let saving = written.is_some_and(|sheet| sheet.is_saving());
-    let mut foot = col().key("issue-foot").w_full().min_w(0.0).gap(8.0).child(
+    let mut foot = card(kit).key("issue-foot").gap(8.0).child(
         TextArea::new(&window.issues.fields.comment)
             .label("Comment")
             .placeholder("Add a comment (Markdown)…")
