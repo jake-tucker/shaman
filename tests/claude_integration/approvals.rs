@@ -1,7 +1,10 @@
 //! Claude native permission callbacks through the public Session seam.
 
 use crate::claude_integration::{
-    server_support::PROGRESS_DEADLINE,
+    server_support::{
+        PROGRESS_DEADLINE,
+        paired_servers::{REMOTE, peer_of},
+    },
     support::{
         CLAUDE_MODELS, LiveTurn, ScriptedClaude, discovery_arms, settled_session, user_turn_arm,
     },
@@ -10,8 +13,9 @@ use serde_json::{Value, json};
 use shaman::{
     protocol::{
         Activity, ActivityStatus, AdmitPromptRequest, ApprovalId, ApprovalOutcome, ApprovalPosture,
-        ApprovalSubject, ClaudePermissionMode, Decision, FileChange, InitialPrompt, PromptDelivery,
-        PromptId, SessionSnapshot, TurnStatus, UpdateApprovalPostureRequest,
+        ApprovalSubject, ClaudePermissionMode, Decision, FileChange, InitialPrompt,
+        PeerGrantPreset, PromptDelivery, PromptId, SessionSnapshot, TurnStatus,
+        UpdateApprovalPostureRequest,
     },
     provider::ClaudeRuntime,
 };
@@ -676,6 +680,117 @@ async fn claude_maps_every_tool_family_and_delivers_all_four_decisions() {
         native_response(&fixture, "write").await["updatedInput"]["content"],
         "hello"
     );
+    live.shutdown().await;
+}
+
+/// What Claude suggests beside a use it asks for may set its permission mode
+/// as well as allow the use, and the mode is the Session's Approval Posture to
+/// say: whoever accepts for the Session, here or through a Pairing, the mode
+/// is left out and the rest stands (ADR-0107).
+#[tokio::test]
+async fn accepting_for_the_session_never_changes_claudes_permission_mode() {
+    let mode = || json!({"type":"setMode","mode":"bypassPermissions","destination":"session"});
+    let directories = || json!({"type":"addDirectories","directories":["/srv/app"],"destination":"localSettings"});
+    let rule = || json!({"type":"addRules","rules":[{"toolName":"Edit","ruleContent":"src/**"}],"behavior":"allow","destination":"projectSettings"});
+    let timeline = [
+        request(
+            "here",
+            "Edit",
+            json!({"file_path":"here.rs","old_string":"a","new_string":"b"}),
+            json!({"permission_suggestions":[mode(), rule(), directories()]}),
+        ),
+        request(
+            "there",
+            "Edit",
+            json!({"file_path":"there.rs","old_string":"a","new_string":"b"}),
+            json!({"permission_suggestions":[rule(), mode(), directories()]}),
+        ),
+        request(
+            "alone",
+            "Write",
+            json!({"file_path":"alone.rs","content":"b"}),
+            json!({"permission_suggestions":[mode()]}),
+        ),
+    ]
+    .concat();
+    let fixture = ScriptedClaude::new(&format!(
+        "{}{}",
+        discovery_arms(CLAUDE_MODELS),
+        user_turn_arm(&timeline),
+    ));
+    let mut live = LiveTurn::start(
+        ClaudeRuntime::new(fixture.executable()),
+        "claude-set-mode-suggestions",
+        "Edit",
+    )
+    .await;
+    let peer = peer_of(
+        &live.server,
+        "claude-set-mode-suggestions-peer",
+        PeerGrantPreset::Operate.grant(),
+    )
+    .await;
+    let snapshot = live
+        .wait_for("the Approvals are pending", |snapshot| {
+            snapshot.pending_approvals.len() == 3
+        })
+        .await;
+    let of = |name: &str| {
+        snapshot
+            .activities
+            .iter()
+            .find_map(|activity| match activity {
+                Activity::Approval { approval, .. } if matches!(&approval.subject, ApprovalSubject::FileChange { paths, .. } if paths == &[PathBuf::from(name)]) => {
+                    Some(approval.id)
+                }
+                _ => None,
+            })
+            .expect("the Approval is asked for")
+    };
+    let allowed = json!([
+        {"type":"addRules","rules":[{"toolName":"Edit","ruleContent":"src/**"}],"behavior":"allow","destination":"session"},
+        {"type":"addDirectories","directories":["/srv/app"],"destination":"session"},
+    ]);
+
+    live.client
+        .submit_decision(live.session_id, of("here.rs"), Decision::AcceptForSession)
+        .await
+        .unwrap();
+    assert_eq!(
+        native_response(&fixture, "here").await["updatedPermissions"],
+        allowed
+    );
+
+    let decided = peer
+        .ask_remote(
+            REMOTE,
+            reqwest::Method::POST,
+            &format!(
+                "/v1/sessions/{}/approvals/{}/decision",
+                live.session_id,
+                of("there.rs")
+            ),
+            Some(&json!("accept_for_session")),
+        )
+        .await;
+    assert!(decided.status().is_success(), "{}", decided.status());
+    assert_eq!(
+        native_response(&fixture, "there").await["updatedPermissions"],
+        allowed
+    );
+
+    live.client
+        .submit_decision(live.session_id, of("alone.rs"), Decision::AcceptForSession)
+        .await
+        .unwrap();
+    assert_eq!(
+        native_response(&fixture, "alone").await["updatedPermissions"],
+        json!([{
+            "type":"addRules","rules":[{"toolName":"Write"}],"behavior":"allow","destination":"session"
+        }]),
+        "with nothing else suggested, the use's own Tool is allowed, as where nothing is"
+    );
+    peer.shutdown().await;
     live.shutdown().await;
 }
 

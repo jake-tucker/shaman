@@ -981,7 +981,7 @@ pub struct LiveTurn {
     _state_dir: tempfile::TempDir,
     _workspace: tempfile::TempDir,
     _config_dir: Option<tempfile::TempDir>,
-    server: RunningServer,
+    pub server: RunningServer,
     pub client: ManagedClient,
     pub feed: SessionSubscription,
     pub session_id: SessionId,

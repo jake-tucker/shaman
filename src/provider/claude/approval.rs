@@ -181,6 +181,12 @@ impl ClaudeApprovals {
             Decision::Accept => json!({"behavior":"allow", "updatedInput":native.input}),
             Decision::AcceptForSession => {
                 let mut updates = native.permission_suggestions;
+                // Its permission mode is the Session's Approval Posture, set by
+                // nothing else: a mode accepted with a use would leave Claude
+                // allowing more than the posture says, past any ceiling a Peer
+                // is held to (ADR-0107). What is left allows uses and
+                // directories alone.
+                updates.retain(|update| update["type"] != "setMode");
                 for update in &mut updates {
                     if let Some(object) = update.as_object_mut() {
                         object.insert("destination".into(), Value::String("session".into()));
