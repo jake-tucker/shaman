@@ -6047,6 +6047,7 @@ name = "shaman-desktop"
 version = "0.5.7"
 dependencies = [
  "anyhow",
+ "axum",
  "dunce",
  "flate2",
  "futures-util",
@@ -6054,6 +6055,7 @@ dependencies = [
  "libc",
  "png",
  "pulldown-cmark",
+ "ring",
  "rune",
  "rune-kit",
  "rune-notify",
