@@ -86,10 +86,16 @@ async fn apply_as_the_desktop_app(rig: &Rig) {
     assert!(response.status().is_success(), "{response:?}");
 }
 
+/// How many times `shown` asks its terminal where the cursor is.
+fn asks_for_cursor(shown: &[u8]) -> usize {
+    const ASKS: &[u8] = b"\x1b[6n";
+    shown.windows(ASKS.len()).filter(|at| *at == ASKS).count()
+}
+
 /// `shaman update` on a pseudo-terminal: a ConPTY pseudo-console on Windows and an `openpty` pair elsewhere.
 struct Terminal {
     _master: Box<dyn portable_pty::MasterPty + Send>,
-    input: Box<dyn std::io::Write + Send>,
+    input: Arc<Mutex<Box<dyn std::io::Write + Send>>>,
     child: Box<dyn portable_pty::Child + Send + Sync>,
     screen: Arc<Mutex<Vec<u8>>>,
 }
@@ -119,7 +125,8 @@ impl Terminal {
         let child = pair.slave.spawn_command(builder).unwrap();
         drop(pair.slave);
         let mut reader = pair.master.try_clone_reader().unwrap();
-        let input = pair.master.take_writer().unwrap();
+        let input = Arc::new(Mutex::new(pair.master.take_writer().unwrap()));
+        let answers = input.clone();
         let screen = Arc::new(Mutex::new(Vec::new()));
         let shown = screen.clone();
         std::thread::spawn(move || {
@@ -128,7 +135,15 @@ impl Terminal {
                 if read == 0 {
                     break;
                 }
-                shown.lock().unwrap().extend_from_slice(&chunk[..read]);
+                let mut shown = shown.lock().unwrap();
+                // Asked where its cursor is, as a ConPTY asks before it shows anything, a terminal answers.
+                let asked_before = asks_for_cursor(&shown);
+                shown.extend_from_slice(&chunk[..read]);
+                for _ in asked_before..asks_for_cursor(&shown) {
+                    let mut answers = answers.lock().unwrap();
+                    let _ = answers.write_all(b"\x1b[1;1R");
+                    let _ = answers.flush();
+                }
             }
         });
         Self {
@@ -156,8 +171,9 @@ impl Terminal {
     }
 
     fn send(&mut self, bytes: &[u8]) {
-        self.input.write_all(bytes).unwrap();
-        self.input.flush().unwrap();
+        let mut input = self.input.lock().unwrap();
+        input.write_all(bytes).unwrap();
+        input.flush().unwrap();
     }
 
     /// Waits for the command to exit, answering its status.
