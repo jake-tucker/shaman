@@ -967,6 +967,7 @@ pub(crate) fn detail(
                     WatchOutcomeStatus::Completed => "Completed",
                     WatchOutcomeStatus::Failed => "Failed",
                     WatchOutcomeStatus::Stopped => "Stopped",
+                    WatchOutcomeStatus::Updated => "Reported news",
                     WatchOutcomeStatus::Unknown => "Ended",
                 },
             ));
@@ -1417,6 +1418,7 @@ fn watch_outcome_text(
         WatchOutcomeStatus::Completed => "completed",
         WatchOutcomeStatus::Failed => "failed",
         WatchOutcomeStatus::Stopped => "stopped",
+        WatchOutcomeStatus::Updated => "reported news",
         WatchOutcomeStatus::Unknown => "ended",
     };
     match (
@@ -1434,6 +1436,7 @@ fn watch_tone(status: WatchOutcomeStatus) -> Tone {
         WatchOutcomeStatus::Completed => Tone::Succeeded,
         WatchOutcomeStatus::Failed => Tone::Failed,
         WatchOutcomeStatus::Stopped => Tone::Stopped,
+        WatchOutcomeStatus::Updated => Tone::Quiet,
         WatchOutcomeStatus::Unknown => Tone::Unknown,
     }
 }

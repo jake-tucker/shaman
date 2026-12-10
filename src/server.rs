@@ -83,6 +83,7 @@ mod issues;
 mod older_peers;
 pub(crate) mod operations;
 mod providers;
+mod pull_request_watches;
 mod pull_requests;
 mod reads_apart;
 mod reclaim;
@@ -492,6 +493,10 @@ pub struct ServerTimings {
     /// read of its Forge again, and how long a Worktree counts as one someone
     /// is looking at.
     pub branch_statuses: crate::forge::BranchStatusTimings,
+    /// How often the pull requests Sessions watch are looked at, and how soon
+    /// an Agent that could not be woken to hear of one is tried again
+    /// (ADR-0111).
+    pub pull_request_watches: crate::forge::PullRequestWatchTimings,
     /// How long a Session begun on a pull request waits for what it is told
     /// of it to be read afresh, before it begins on what its link says.
     pub pull_request_read_budget: Duration,
@@ -588,6 +593,7 @@ impl Default for ServerTimings {
             acp_registry: crate::provider::AcpRegistryAccess::default(),
             forge: crate::forge::ForgeAccess::default(),
             branch_statuses: crate::forge::BranchStatusTimings::default(),
+            pull_request_watches: crate::forge::PullRequestWatchTimings::default(),
             pull_request_read_budget: Duration::from_secs(5),
             updates: crate::updater::UpdaterAccess::default(),
             build_identity: None,
@@ -2769,6 +2775,16 @@ async fn started(
         crate::forge::BranchStatuses::new(timings.clock.clone(), timings.branch_statuses),
     );
     pull_requests.follow_checkout_moves();
+    pull_request_watches::PullRequestWatcher {
+        forge: forge.clone(),
+        sessions: sessions.clone(),
+        providers: providers.clone(),
+        source_control: source_control.clone(),
+        settings: settings.subscribe(),
+        clock: timings.clock.clone(),
+        timings: timings.pull_request_watches,
+    }
+    .spawn(shutdown.provider_shutdown.subscribe());
     let state = AppState(Arc::new(ServerParts {
         channel: Arc::<str>::from(config.channel()),
         preparations,

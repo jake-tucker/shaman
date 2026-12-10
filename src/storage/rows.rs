@@ -465,10 +465,10 @@ pub(super) struct StoredRows {
     /// Message keeps its Pictures once it has stopped being written, and a
     /// Tool Call as it completes, each of which moves its row.
     pub(super) attachment_ids: Vec<String>,
-    /// Every pull request the Session links, replacing those storage holds
-    /// of it, where the save writes it whole or they changed since.
-    pub(super) linked_pull_requests:
-        Option<Vec<super::pull_request_link_table::PullRequestLinkRow>>,
+    /// Every pull request the Session links and their Watches, replacing
+    /// those storage holds of it, where the save writes it whole or they
+    /// changed since.
+    pub(super) linked_pull_requests: Option<super::pull_request_link_table::PullRequestLinkRows>,
     /// The diffs of each File Change whose diffs were replaced, or of every
     /// one the Session holds where it is written whole, each written in place
     /// of what storage holds of it.
@@ -536,6 +536,7 @@ impl StoredRows {
             heard_peers,
             issue_context,
             pull_request_context,
+            pull_request_watches,
             file_diffs,
         } = *session;
         let whole = unsaved.is_whole();
@@ -735,9 +736,10 @@ impl StoredRows {
         let linked_issues = (whole || unsaved.links)
             .then(|| super::issue_tables::IssueLinkRow::of_session(&id, &snapshot.linked_issues));
         let linked_pull_requests = (whole || unsaved.links).then(|| {
-            super::pull_request_link_table::PullRequestLinkRow::of_session(
+            super::pull_request_link_table::PullRequestLinkRows::of_session(
                 &id,
                 &snapshot.linked_pull_requests,
+                pull_request_watches,
             )
         });
         Ok(Self {

@@ -134,6 +134,15 @@ impl ApiRequest {
         self
     }
 
+    /// The URL it asks, on the host itself.
+    fn logical(&self) -> String {
+        let endpoints = self.host.endpoints();
+        match self.api {
+            Api::Rest => format!("{}{}", endpoints.rest, self.path),
+            Api::Graphql => endpoints.graphql,
+        }
+    }
+
     /// The rate-limit resource the request spends.
     fn resource(&self) -> &'static str {
         match self.api {
@@ -296,6 +305,16 @@ impl Etags {
         }
     }
 
+    /// Forgets the answer kept of `request`, asked of with `credential`, so
+    /// the next is read whole.
+    fn forget(&self, credential: &ForgeCredential, request: &ApiRequest) {
+        let key = (
+            credential.scope().clone(),
+            format!("{} {}", request.method, request.logical()),
+        );
+        lock(&self.kept).remove(&key);
+    }
+
     pub(crate) fn forget_scope(&self, scope: &TokenScope) {
         let mut kept = lock(&self.kept);
         let forgotten = kept
@@ -453,11 +472,7 @@ impl super::Forge {
                 )
             })?;
 
-        let endpoints = request.host.endpoints();
-        let logical = match request.api {
-            Api::Rest => format!("{}{}", endpoints.rest, request.path),
-            Api::Graphql => endpoints.graphql,
-        };
+        let logical = request.logical();
         let etag_key = (scope.clone(), format!("{} {logical}", request.method));
         let revalidating = request
             .conditional
@@ -593,6 +608,23 @@ impl super::Forge {
                 })
             }
         }
+    }
+
+    /// Sends `request`, revalidating what was last answered to it, but reads
+    /// it whole again where that was first read `ceiling` ago or longer: for
+    /// what may move with its host still saying that nothing did.
+    pub(crate) async fn revalidated(
+        &self,
+        request: ApiRequest,
+        ceiling: Duration,
+    ) -> Result<ApiAnswer, ForgeError> {
+        let request = request.conditional();
+        let answer = self.call(request.clone()).await?;
+        if !answer.not_modified || after(answer.read_at, ceiling) > self.inner.clock.now() {
+            return Ok(answer);
+        }
+        self.inner.etags.forget(&answer.credential, &request);
+        self.call(request).await
     }
 
     /// The GraphQL `query` on `host`, answering its `data`, or why not:

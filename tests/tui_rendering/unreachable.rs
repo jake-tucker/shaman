@@ -1642,6 +1642,7 @@ fn a_monitoring_session_with_watches_weaves_them_into_its_stilled_indicator() {
         .map(|index| shaman::protocol::WatchSummary {
             description: format!("watch {index}"),
             started_at: shaman::protocol::SessionTimestamp(5_000),
+            kind: shaman::protocol::WatchKind::Provider,
         })
         .collect();
     application

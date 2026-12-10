@@ -747,6 +747,8 @@ impl SessionStore {
                     .map(|(beginning, _)| beginning.selection.peer.to_owned())
                     .collect(),
                 pull_request_context: None,
+                pull_request_watches: Vec::new(),
+                pull_request_closings: Vec::new(),
                 // Storage has never held it, so its first save writes it
                 // whole.
                 unsaved: crate::storage::Unsaved::created(),

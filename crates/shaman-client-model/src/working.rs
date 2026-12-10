@@ -425,6 +425,7 @@ mod tests {
             .map(|index| WatchSummary {
                 description: format!("watch {index}"),
                 started_at: SessionTimestamp(5_000),
+                kind: shaman_protocol::WatchKind::Provider,
             })
             .collect();
         let stilled = WorkingIndicator::of(&snapshot, false)
@@ -442,6 +443,7 @@ mod tests {
         let watches = [WatchSummary {
             description: "python3 - <<'EOF'\n  print(1)\nEOF".to_owned(),
             started_at: SessionTimestamp(5_000),
+            kind: shaman_protocol::WatchKind::Provider,
         }];
         assert_eq!(
             watching_subject(&watches).as_deref(),

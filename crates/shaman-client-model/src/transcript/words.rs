@@ -158,6 +158,7 @@ pub fn watch_outcome_line(
         WatchOutcomeStatus::Completed => "completed",
         WatchOutcomeStatus::Failed => "failed",
         WatchOutcomeStatus::Stopped => "stopped",
+        WatchOutcomeStatus::Updated => "reported news",
         WatchOutcomeStatus::Unknown => "ended",
     };
     let one_line = |text: &str| text.split_whitespace().collect::<Vec<_>>().join(" ");

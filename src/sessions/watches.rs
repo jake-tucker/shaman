@@ -1,5 +1,7 @@
-//! The Watches each Session's Agent left running, from which Monitoring is
-//! derived (ADR 0030).
+//! The Watches each Session's Agent left running in its Provider, from which
+//! Monitoring is derived (ADR 0030), beside those the Server itself runs of
+//! pull requests ([`super::pull_request_watches`]), which nothing here starts,
+//! stops or loses.
 //!
 //! A Watch starting or settling moves no Turn and writes no row: it is kept in
 //! memory beside the Session it belongs to, and the Session's liveness is
@@ -10,7 +12,7 @@
 
 use anyhow::anyhow;
 
-use crate::protocol::{SessionId, SessionTimestamp, WatchSummary};
+use crate::protocol::{SessionId, SessionTimestamp, WatchKind, WatchSummary};
 use crate::provider::ProviderWatchId;
 
 use super::{
@@ -363,7 +365,9 @@ impl SessionStoreState {
     }
 
     /// The Watches the Session's own Agent left running that are live,
-    /// earliest first: none of those of the Sessions below it.
+    /// earliest first: none of those of the Sessions below it, nor any the
+    /// Server runs, which no work of the Agent's left running and nobody
+    /// awaiting that work awaits (ADR-0111).
     pub(super) fn own_watches(&self, session_id: SessionId) -> Vec<WatchSummary> {
         let mut watches = self
             .sessions
@@ -373,6 +377,7 @@ impl SessionStoreState {
             .map(|watch| WatchSummary {
                 description: watch.description.clone(),
                 started_at: watch.started_at,
+                kind: WatchKind::Provider,
             })
             .collect::<Vec<_>>();
         watches.sort_by(|left, right| {
@@ -406,17 +411,23 @@ impl SessionStoreState {
     }
 
     /// What a reader viewing the Session is told it waits on: every Watch
-    /// live anywhere in its subtree, earliest first, the way Monitoring rolls
+    /// holding anywhere in its subtree, those the Server runs among them, earliest first, the way Monitoring rolls
     /// up through the tree.
     pub(super) fn subtree_watches(&self, session_id: SessionId) -> Vec<WatchSummary> {
         let mut watches = self
             .subtree(session_id)
             .into_iter()
             .filter_map(|current| self.sessions.get(&current))
-            .flat_map(|record| record.watches.values())
-            .map(|watch| WatchSummary {
-                description: watch.description.clone(),
-                started_at: watch.started_at,
+            .flat_map(|record| {
+                record
+                    .watches
+                    .values()
+                    .map(|watch| WatchSummary {
+                        description: watch.description.clone(),
+                        started_at: watch.started_at,
+                        kind: WatchKind::Provider,
+                    })
+                    .chain(record.holding_pull_request_watches())
             })
             .collect::<Vec<_>>();
         watches.sort_by(|left, right| {

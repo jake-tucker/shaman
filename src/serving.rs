@@ -4979,6 +4979,14 @@ mod tests {
             (Method::POST, PULL_REQUEST_STATUSES_PATH),
             (Method::POST, "/v1/sessions/{session_id}/pull-requests"),
             (Method::DELETE, "/v1/sessions/{session_id}/pull-requests"),
+            (
+                Method::PUT,
+                crate::protocol::SESSION_PULL_REQUEST_WATCH_PATH,
+            ),
+            (
+                Method::DELETE,
+                crate::protocol::SESSION_PULL_REQUEST_WATCH_PATH,
+            ),
         ];
         for (method, path) in routes {
             let route = served

@@ -1067,6 +1067,7 @@ pub(crate) fn persisted(workspace: &Path, parent: Option<SessionId>) -> Persiste
         moved_from: None,
         heard_peers: Default::default(),
         pull_request_context: None,
+        pull_request_watches: Vec::new(),
     }
 }
 

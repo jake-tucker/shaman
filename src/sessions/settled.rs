@@ -80,6 +80,11 @@ impl SessionStoreState {
             session_id,
             settled_at,
         });
+        // Set aside as done, it has nothing more to hear of its pull
+        // requests.
+        if settled {
+            self.end_pull_request_watches(storage, session_id);
+        }
         // Settled, it may be one a scheduled Compaction no longer reaches;
         // brought back, one it reaches again.
         self.reconcile_pending_compaction(storage, session_id);

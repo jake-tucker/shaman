@@ -36,6 +36,7 @@ fn monitoring_snapshot(
         .map(|description| WatchSummary {
             description: (*description).to_owned(),
             started_at: since,
+            kind: shaman::protocol::WatchKind::Provider,
         })
         .collect();
     snapshot

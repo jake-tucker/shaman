@@ -3805,7 +3805,7 @@ fn push_watch_outcome_activity(
     use crate::protocol::{ActivityStatus, WatchOutcomeStatus};
 
     let settled = match status {
-        WatchOutcomeStatus::Completed => ActivityStatus::Completed,
+        WatchOutcomeStatus::Completed | WatchOutcomeStatus::Updated => ActivityStatus::Completed,
         WatchOutcomeStatus::Failed => ActivityStatus::Failed,
         WatchOutcomeStatus::Stopped => ActivityStatus::Interrupted,
         WatchOutcomeStatus::Unknown => ActivityStatus::Unknown,

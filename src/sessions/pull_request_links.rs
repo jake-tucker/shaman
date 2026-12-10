@@ -26,7 +26,7 @@ pub(crate) enum PullRequestLinkError {
 /// `links` with `link` among them, in place of one naming the same pull
 /// request, its pull request normalized and its snapshot kept where it
 /// brings none.
-fn with_link(
+pub(super) fn with_link(
     mut links: Vec<SessionPullRequestLink>,
     mut link: SessionPullRequestLink,
 ) -> Result<Vec<SessionPullRequestLink>, PullRequestLinkError> {
@@ -49,6 +49,7 @@ fn with_link(
             // again.
             link.linked_at = held.linked_at;
             link.source = held.source;
+            link.watch = held.watch;
             *held = link;
         }
         None => links.push(link),
@@ -69,6 +70,8 @@ pub(crate) fn beginning_links(
     for link in asked {
         let mut link = link.clone();
         link.linked_at = now;
+        // Nothing watches it yet, whatever the asker says.
+        link.watch = None;
         link.source = match link.source {
             PullRequestLinkSource::Checkout => PullRequestLinkSource::Checkout,
             _ => PullRequestLinkSource::Manual,
@@ -105,6 +108,17 @@ impl SessionStore {
             return Ok(links);
         }
         state.change_pull_request_links(&self.storage, session_id, links)
+    }
+
+    /// Every pull request `session_id` links, where it may link any.
+    pub(crate) fn pull_request_links(
+        &self,
+        session_id: SessionId,
+    ) -> Result<Vec<SessionPullRequestLink>, PullRequestLinkError> {
+        self.state
+            .lock()
+            .expect("Session store lock is not poisoned")
+            .linked_pull_requests(session_id)
     }
 
     /// Unlinks `pull_request` from `session_id`, answering every link the
@@ -171,6 +185,14 @@ impl SessionStore {
             if let Err(error) = state.change_pull_request_links(&self.storage, session_id, links) {
                 tracing::warn!(%session_id, ?error, "a pull request's snapshot was not recorded");
             }
+        }
+        // One seen to have ended is told of now, rather than when it is next
+        // looked at.
+        if snapshot.state != crate::protocol::PullRequestState::Open && state.watches(pull_request)
+        {
+            state.tell_pull_request_watcher(super::PullRequestWatchNotice::Read(
+                pull_request.clone(),
+            ));
         }
     }
 
@@ -259,8 +281,18 @@ impl SessionStore {
 }
 
 impl super::SessionStoreState {
+    /// Whether any Session watches `pull_request`.
+    fn watches(&self, pull_request: &PullRequestRef) -> bool {
+        self.sessions.values().any(|record| {
+            record
+                .pull_request_watches
+                .iter()
+                .any(|held| held.active.is_some() && held.pull_request.same_as(pull_request))
+        })
+    }
+
     /// The pull requests `session_id` links, where it may link any.
-    fn linked_pull_requests(
+    pub(super) fn linked_pull_requests(
         &self,
         session_id: SessionId,
     ) -> Result<Vec<SessionPullRequestLink>, PullRequestLinkError> {
@@ -273,33 +305,57 @@ impl super::SessionStoreState {
             .unwrap_or_default())
     }
 
-    /// Has `session_id` link `links`, in place of what it linked: committed
-    /// as the Session's own change, saved with it, and announced to every
-    /// reader listing it.
-    fn change_pull_request_links(
+    /// Has `session_id` link `links`, in place of what it linked, each
+    /// saying what its Watch now does: committed as the Session's own change,
+    /// saved with it and with their Watches, and announced to every reader
+    /// listing it. Where the links say what they did already, whatever their
+    /// Watches remember is saved alone. It is no use of the Session, whose
+    /// history may be let go of however often its pull requests are read.
+    pub(super) fn change_pull_request_links(
         &mut self,
         storage: &crate::storage::StorageSink,
         session_id: SessionId,
-        links: Vec<SessionPullRequestLink>,
+        mut links: Vec<SessionPullRequestLink>,
     ) -> Result<Vec<SessionPullRequestLink>, PullRequestLinkError> {
-        self.commit_links(
-            storage,
-            session_id,
-            SessionChange::LinkedPullRequestsChanged {
-                linked_pull_requests: links.clone(),
-            },
-            SessionCatalogChange::LinkedPullRequestsChanged {
+        let now = self.next_timestamp();
+        let record = self
+            .sessions
+            .get_mut(&session_id)
+            .ok_or(PullRequestLinkError::HoldsNone(
+                HoldsNoLinks::SessionNotFound,
+            ))?;
+        record.dress_links(&mut links, now);
+        let watches = record.pull_request_watches.clone();
+        let used_at = record.used_at;
+        if links == record.snapshot.linked_pull_requests {
+            record.unsaved.note_links();
+        } else {
+            self.commit_links(
+                storage,
                 session_id,
-                linked_pull_requests: links.clone(),
-            },
-        )
-        .map_err(|error| {
-            tracing::warn!(%session_id, "pull request links could not be recorded: {error:#}");
-            PullRequestLinkError::Storage
-        })?;
+                SessionChange::LinkedPullRequestsChanged {
+                    linked_pull_requests: links.clone(),
+                },
+                SessionCatalogChange::LinkedPullRequestsChanged {
+                    session_id,
+                    linked_pull_requests: links.clone(),
+                },
+            )
+            .map_err(|error| {
+                tracing::warn!(%session_id, "pull request links could not be recorded: {error:#}");
+                PullRequestLinkError::Storage
+            })?;
+        }
         // One whose history waits in storage owes no save to land them with.
         if self.is_deferred(session_id) {
-            storage.save_pull_request_links(session_id, links.clone());
+            storage.save_pull_request_links(session_id, links.clone(), watches);
+        }
+        // What holds it Monitoring may have moved with nothing of its links to
+        // show for it: the merge told of, say, of a Watch ended before.
+        self.reconcile_liveness(storage, session_id);
+        self.announce_subagent_tree(session_id);
+        if let Some(record) = self.sessions.get_mut(&session_id) {
+            record.used_at = used_at;
         }
         Ok(links)
     }
@@ -340,6 +396,7 @@ mod tests {
             source,
             linked_at: SessionTimestamp(5),
             snapshot: None,
+            watch: None,
         }
     }
 

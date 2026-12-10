@@ -10,7 +10,8 @@
 //! Agent is given at the head of its first Turn after its Session Moved (see
 //! [`MoveNote`]); and beside them what a Session started from issues, or
 //! begun on a pull request, tells its Agent of them, at the head of its first
-//! Turn alone (see [`IssueContext`] and [`PullRequestContext`]).
+//! Turn alone (see [`IssueContext`] and [`PullRequestContext`]), and what became
+//! of a pull request it watches (see [`PullRequestWatchReport`]).
 //!
 //! The Session store builds a Report where what it tells of happens; it is
 //! rendered here, once, into the words every harness sends, so an Agent reads
@@ -22,11 +23,14 @@ use std::fmt;
 use crate::protocol::{ExecutionDirectory, QuestionnaireId, SessionId};
 
 mod issues;
+mod pull_request_watch;
 mod pull_requests;
 mod quoted;
 mod sidekick;
+mod snippet;
 
 pub use issues::{IssueAccount, IssueContext, IssueReading};
+pub use pull_request_watch::{PullRequestWatchReport, PullRequestWatchUpdate};
 pub use pull_requests::{PullRequestContext, PullRequestDescription};
 pub use sidekick::{
     FinalMessage, SettledMessage, SidekickIntervention, SidekickOriginLoss, SidekickOriginLost,
@@ -58,6 +62,15 @@ pub enum Report {
     /// Of the pull request a Session was begun to work on, to its Agent, at
     /// the head of its first Turn.
     PullRequest(PullRequestContext),
+    /// Of what became of the pull requests the Session watches, to its
+    /// Agent, which it wakes or steers (ADR-0111).
+    PullRequestWatch(PullRequestWatchReport),
+}
+
+impl From<PullRequestWatchReport> for Report {
+    fn from(report: PullRequestWatchReport) -> Self {
+        Self::PullRequestWatch(report)
+    }
 }
 
 impl From<PullRequestContext> for Report {
@@ -112,6 +125,7 @@ impl fmt::Display for Report {
             Self::Move(note) => note.fmt(formatter),
             Self::IssueContext(context) => context.fmt(formatter),
             Self::PullRequest(context) => context.fmt(formatter),
+            Self::PullRequestWatch(report) => report.fmt(formatter),
         }
     }
 }

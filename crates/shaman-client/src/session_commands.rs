@@ -490,6 +490,39 @@ impl SessionCommands {
         decode_api_response(response, "issue unlink").await
     }
 
+    /// Has a top-level Session watch a pull request, or changes until when it
+    /// does, answering its links after.
+    pub async fn watch_pull_request(
+        &self,
+        session_id: SessionId,
+        request: &crate::protocol::WatchPullRequestRequest,
+    ) -> Result<crate::protocol::WatchPullRequestAnswer> {
+        let path = session_path(session_id, "/pull-requests/watch");
+        let response = self
+            .send(
+                json(Method::PUT, &path, request)?,
+                "pull request watch command",
+            )
+            .await?;
+        decode_api_response(response, "pull request watch").await
+    }
+
+    /// Has a Session watch a pull request no more, answering its links after.
+    pub async fn unwatch_pull_request(
+        &self,
+        session_id: SessionId,
+        request: &crate::protocol::UnwatchPullRequestRequest,
+    ) -> Result<crate::protocol::SessionPullRequestLinks> {
+        let path = session_path(session_id, "/pull-requests/watch");
+        let response = self
+            .send(
+                json(Method::DELETE, &path, request)?,
+                "pull request unwatch command",
+            )
+            .await?;
+        decode_api_response(response, "pull request unwatch").await
+    }
+
     /// The Saved Views the Server keeps.
     pub async fn saved_views(&self) -> Result<crate::protocol::IssueSavedViews> {
         self.get_json(crate::protocol::ISSUE_SAVED_VIEWS_PATH, "saved views")
