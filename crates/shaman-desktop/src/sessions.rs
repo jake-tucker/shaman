@@ -312,7 +312,7 @@ pub(crate) fn view(window: &Window, kit: &Kit, layer: &mut Vec<El>) -> El {
                 }),
         );
     }
-    let drawing = rows::Drawing::of(window, settlement);
+    let drawing = rows::Drawing::of(window, settlement, kit);
     for entry in &body {
         list = list.child(match entry {
             Entry::Active(row) => rows::active(&drawing, row, kit),

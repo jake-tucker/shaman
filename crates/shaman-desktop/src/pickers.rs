@@ -44,6 +44,8 @@ mod tests;
 mod workspace;
 mod worktree;
 
+pub(crate) use worktree::CHECK_OUT_PULL_REQUEST;
+
 /// How wide each E6 picker dialog stands over the window, in points.
 pub(crate) const DIALOG_WIDTH: f32 = 580.0;
 
@@ -606,6 +608,7 @@ impl Window {
         self.model
             .worktree_picker_mut()
             .open(DestinationPurpose::Landing);
+        self.model.worktree_picker_mut().offer_pull_requests();
         let landing = self.model.landing();
         let request = ResolveWorkspaceRequest {
             checkout_id: None,

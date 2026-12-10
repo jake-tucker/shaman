@@ -147,6 +147,9 @@ pub(crate) struct Window {
     /// What the window holds of the Issues browser beside the shared model's state: its fields' text, its menus, and
     /// the images in view.
     pub(crate) issues: Box<crate::issues::IssuesView>,
+    /// What the window holds of the work on pull requests beside the shared model's state: its fields' text, the band's
+    /// menu, and the plan of a git action on the screen.
+    pub(crate) pr: Box<crate::pr::PrView>,
     /// What the window holds of the desktop onboarding flow: whether it is open, which step is on show, and its drafts.
     pub(crate) onboarding: crate::onboarding::OnboardingView,
     /// Whether the window's title has been set to name its Channel. A workaround: Rune's `AppSpec::title` is a
@@ -292,6 +295,7 @@ impl Window {
             settings: Box::default(),
             metrics: crate::metrics::MetricsView::default(),
             issues: Box::default(),
+            pr: Box::default(),
             onboarding: crate::onboarding::OnboardingView::default(),
             titled: false,
             resolution: Resolution::default(),
@@ -352,6 +356,7 @@ impl Window {
             || self.viewer_open()
             || self.forge_media.lightbox_open()
             || self.issue_dialog_open()
+            || self.work_open()
             || self.model.command_palette().is_open()
     }
 
@@ -543,6 +548,7 @@ fn poll(window: &mut Window, clock: f64, tx: &mut Tx) -> bool {
     let update = window.poll_update(clock, tx);
     let integrations = window.poll_integrations(tx);
     let issues = window.poll_issues(tx);
+    let work = window.poll_work(tx);
     let focus = sync_focus(window, tx);
     window.speak_announcements(tx);
     crate::menu_bar::sync(window);
@@ -559,6 +565,7 @@ fn poll(window: &mut Window, clock: f64, tx: &mut Tx) -> bool {
         || update
         || integrations
         || issues
+        || work
         || focus
 }
 
@@ -580,6 +587,7 @@ fn sync_focus(window: &mut Window, tx: &mut Tx) -> bool {
         || window.forge_media.lightbox_open()
         || window.update.is_open()
         || window.applying_overlay_open()
+        || window.work_open()
     {
         window.synced_surface = None;
         return false;
@@ -770,6 +778,9 @@ pub(crate) fn view(window: &Window, cx: &mut Cx<Window>) -> El {
             diff_sheet::view(window, &styles, &mut layer);
             crate::issues::create::view(window, &styles, &mut layer);
             crate::dialogs::view(window, kit, &mut layer);
+            crate::pr::links::view(window, kit, &mut layer);
+            crate::pr::actions::view(window, kit, &mut layer);
+            crate::pr::checkout::view(window, kit, &mut layer);
             crate::settings::view(window, kit, &mut layer);
             crate::pickers::view(window, kit, &mut layer);
             crate::pictures::viewer::view(window, kit, cx.is_reduced_motion(), &mut layer);
@@ -880,7 +891,7 @@ fn panes(
             |window: &mut Window| &mut window.panes.aside,
             aside_body,
         )
-        .toolbar(band::view(window, kit, controls))
+        .toolbar(band::view(window, kit, controls, layer))
         .titlebar_inset(controls.leading)
         .sidebar_toggle(
             SidebarToggle::new().shortcut(crate::chords::sidebar_toggle_shortcut_spec()),

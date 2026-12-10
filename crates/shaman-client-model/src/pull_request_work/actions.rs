@@ -256,6 +256,9 @@ pub struct ActionsReading<'a> {
     pub draft: bool,
     /// The branch to merge into, as written, or what a blank one comes to.
     pub base: String,
+    /// The branch to merge into as its reader wrote it, blank where they have
+    /// named none.
+    pub written_base: &'a str,
     pub editing_base: Option<&'a str>,
     /// What is changed, where the action commits and it has been read.
     pub files: Option<FilesReading>,
@@ -677,6 +680,7 @@ impl PullRequestWork {
             makes_branch: draft.makes_branch(),
             draft: draft.draft,
             base: plain::one_line(&base),
+            written_base: &draft.base,
             editing_base: (sheet.editing == Some(WorkField::BaseBranch))
                 .then_some(draft.base.as_str()),
             files: tree

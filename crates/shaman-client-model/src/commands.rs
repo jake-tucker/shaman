@@ -156,6 +156,8 @@ pub enum SemanticCommandId {
     /// Opens the list of what the open Session links, with how each pull
     /// request is watched, or closes it.
     LinksToggle,
+    /// Opens the field taking what to link to the open Session next.
+    LinkAdd,
     /// Watches the open Session's pull request until its checks finish, or
     /// until it is merged where `/watch merged` says so.
     PullRequestWatch,
@@ -881,6 +883,7 @@ impl SemanticCommandId {
             Self::LandingIssueDetach => "landing.issue.detach",
             Self::LandingPullRequestDetach => "landing.pull_request.detach",
             Self::LinksToggle => "links.toggle",
+            Self::LinkAdd => "links.add",
             Self::PullRequestWatch => "pull_request.watch",
             Self::PullRequestUnwatch => "pull_request.unwatch",
             Self::GitActionsToggle => "git.actions.toggle",

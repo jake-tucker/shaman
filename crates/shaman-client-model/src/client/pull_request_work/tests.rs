@@ -3,8 +3,8 @@
 
 use shaman_protocol::{
     CheckoutKind, CheckoutStateChanged, ClientKind, ExecutionDirectory, PromptDelivery,
-    PullRequestState, SessionId, SessionListItem, SessionSnapshot, SessionStatus,
-    SessionWorkingChanged, WorkingTreeStatus,
+    PullRequestChecksState, PullRequestState, SessionId, SessionListItem, SessionSnapshot,
+    SessionStatus, SessionWorkingChanged, WorkingTreeStatus,
 };
 
 use super::*;
@@ -412,13 +412,36 @@ fn a_row_says_its_pull_request_or_else_what_nobody_else_has() {
         None,
         "the same worktree on another machine is another"
     );
+    let mut running = link(142);
+    running.snapshot.as_mut().unwrap().checks_state = PullRequestChecksState::Pending;
+    running.watch = Some(watch(PullRequestWatchUntil::Checks, true));
     assert_eq!(
-        model.row_badge(&Outlook::Local, &summary(&linking(vec![link(142)]))),
+        model.row_badge(&Outlook::Local, &summary(&linking(vec![running.clone()]))),
         Some(RowBadge::PullRequest {
             number: 142,
-            look: PullRequestLook::Open
+            look: PullRequestLook::Open,
+            checks: Some(("checks running", StatusRole::Warning)),
+            watch: Some((PullRequestWatchUntil::Checks, true)),
         })
     );
+    running.snapshot.as_mut().unwrap().state = PullRequestState::Merged;
+    running.watch = None;
+    assert_eq!(
+        model.row_badge(&Outlook::Local, &summary(&linking(vec![running.clone()]))),
+        Some(RowBadge::PullRequest {
+            number: 142,
+            look: PullRequestLook::Merged,
+            checks: None,
+            watch: None,
+        }),
+        "the checks of one merged matter no more"
+    );
+    let listed = RowPullRequest::listed(&summary(&linking(vec![running]))).expect("it links one");
+    assert_eq!(
+        (listed.number, listed.title.as_str(), listed.watch.as_str()),
+        (142, "Steady the menu", "Not watched")
+    );
+    assert_eq!(RowPullRequest::listed(&unlinked), None);
     assert_eq!(model.open_row_pull_request(), None);
     let mut held = link(142);
     held.watch = Some(watch(PullRequestWatchUntil::Checks, true));

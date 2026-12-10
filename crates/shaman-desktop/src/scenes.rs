@@ -1945,6 +1945,86 @@ pub(crate) const SCENES: &[Scene] = &[
             .landing_mut()
             .set_new_worktree(Some(fixtures::worktree_intent()));
     }),
+    // The open Session's pull request, checks and Watch at the band's end, beside what its branch wants done, and the
+    // Sidebar's rows of three lines saying theirs.
+    ("session-pr-band", |w| {
+        pose_pull_requests(w, SidebarRowDensity::Detailed);
+    }),
+    // The same rows at the other two densities, and the card a one-line row shows.
+    ("sidebar-pr-balanced", |w| {
+        pose_pull_requests(w, SidebarRowDensity::Balanced);
+    }),
+    ("sidebar-pr-card", |w| {
+        pose_pull_requests(w, SidebarRowDensity::Compact);
+        w.sidebar.resting_on = w.model.open().reference().cloned();
+    }),
+    // What the Session links, dropped beneath the band: one pull request holding it monitoring with its checks shown
+    // by name, one watched quietly, one merged, and an issue.
+    ("session-links-watches-popover", |w| {
+        let mut world = pose_pull_requests(w, SidebarRowDensity::Detailed);
+        w.model.open_links_sheet();
+        world.settle(w);
+        let links = w.model.shown_links().expect("its links stand open");
+        w.model.work_mut().act_on_link(
+            &links,
+            shaman_client_model::pull_request_work::LinkAct::Checks,
+        );
+        world.settle(w);
+    }),
+    // Linking something more.
+    ("session-link-form", |w| {
+        let mut world = pose_pull_requests(w, SidebarRowDensity::Detailed);
+        w.open_link_form();
+        world.settle(w);
+    }),
+    // The git actions set out: a commit of chosen files, pushed and opened as a pull request, its words written.
+    ("git-stacked-actions-modal", |w| {
+        let mut world = pose_git_actions(w);
+        w.model.work_mut().toggle_files();
+        w.model.work_mut().toggle_file(Some("tests/menu.rs"));
+        world.settle(w);
+    }),
+    // The same refused: another Session is working in the Worktree.
+    ("git-stacked-actions-refused", |w| {
+        let mut world = pose_pull_requests_beside(w, SidebarRowDensity::Detailed, true);
+        w.open_git_actions(Some(shaman_protocol::GitStackedAction::CommitPush));
+        world.settle(w);
+    }),
+    // One that stopped at its push, what its hooks wrote above, to be tried again from there.
+    ("git-stacked-actions-failed", |w| {
+        let mut world = pose_git_actions(w);
+        run_to_a_failed_push(w, &mut world);
+    }),
+    // A fork's pull request found, and where it goes.
+    ("pr-checkout-modal", |w| {
+        let mut world = pose_pull_requests(w, SidebarRowDensity::Detailed);
+        w.open_pull_request_checkout(Some("#159".to_owned()));
+        world.settle(w);
+        w.settle_work();
+    }),
+    // The Landing it hands over to, the pull request attached.
+    ("landing-pull-request", |w| {
+        attached(w, Platform::current());
+        listed(w);
+        fixtures::landing_in_repository(w);
+        let now = w.session_clock.now();
+        let mut link = fixtures::pr::link(
+            159,
+            "Fix the outbound proxy bypass for self-hosted hosts",
+            now,
+        );
+        link.source = shaman_protocol::PullRequestLinkSource::Checkout;
+        w.model.begin_from_pull_request(
+            &shaman_client_model::pull_request_work::StartFromPullRequest {
+                origin: Outlook::Local,
+                directory: shaman_protocol::ExecutionDirectory {
+                    path: fixtures::workspace(),
+                },
+                link,
+                note: Some("Read-only: pushes don't reach this pull request"),
+            },
+        );
+    }),
     // Windows Sidebar "Look into" menu with zero paired WSL remotes: active "Set up WSL…" directly above dimmed PAIR_HINT.
     ("wsl-look-into-setup", |w| {
         pose_wsl_look_into(w, false);
@@ -2742,6 +2822,212 @@ pub(crate) fn pose_issues(
     );
     fixtures::issues::open(w, &mut world);
     world
+}
+
+/// The Sessions [`sidebar`] lists with a pull request each, standing every way one may, and the first open on its branch
+/// with four files changed. Answers what its Servers would say.
+pub(crate) fn pose_pull_requests(
+    window: &mut Window,
+    density: SidebarRowDensity,
+) -> fixtures::pr::World {
+    pose_pull_requests_beside(window, density, false)
+}
+
+/// [`pose_pull_requests`], with another Session working in the open one's Worktree where `busy`.
+pub(crate) fn pose_pull_requests_beside(
+    window: &mut Window,
+    density: SidebarRowDensity,
+    busy: bool,
+) -> fixtures::pr::World {
+    use fixtures::pr::{NUMBER, TITLE, link, read, watched};
+    use shaman_protocol::{PullRequestChecksState, PullRequestState, PullRequestWatchUntil};
+    window.platform = Platform::current();
+    window.server = ServerStanding::Attached;
+    let _ = window.model.apply(fixtures::settings_event(|settings| {
+        settings.sidebar.row_density = density;
+    }));
+    // A test holds each clock still at a moment of its own.
+    let now = window.session_clock.now();
+    let moved = window.sidebar.clock.now();
+    let main = watched(
+        link(NUMBER, TITLE, now),
+        PullRequestWatchUntil::Checks,
+        true,
+        now,
+    );
+    let follows = watched(
+        read(link(150, "Measure the band in every theme", now), |read| {
+            read.is_draft = true;
+            read.checks_state = PullRequestChecksState::Success;
+            read.review_decision = shaman_protocol::PullRequestReviewDecision::Approved;
+        }),
+        PullRequestWatchUntil::Merged,
+        false,
+        now,
+    );
+    let merged = read(link(97, "Draw the band once", now), |read| {
+        read.state = PullRequestState::Merged;
+        read.checks_state = PullRequestChecksState::Success;
+    });
+    let closed = read(link(88, "Try the menu in the aside", now), |read| {
+        read.state = PullRequestState::Closed;
+    });
+    let failing = read(link(161, "Chase the flaky pairing test", now), |read| {
+        read.checks_state = PullRequestChecksState::Failure;
+    });
+    let rows = [
+        (TITLES[0], Some(main.clone()), false),
+        (
+            "Measure the band in every theme",
+            Some(follows.clone()),
+            false,
+        ),
+        ("Chase the flaky pairing test", Some(failing), false),
+        ("Try the menu in the aside", Some(closed), false),
+        ("Port the keymap to chords", None, false),
+        ("Draw the band once", Some(merged.clone()), true),
+    ];
+    let mut sessions = Vec::new();
+    let mut items = Vec::new();
+    for (place, (title, linked, settled)) in rows.into_iter().enumerate() {
+        let mut session = fixtures::session();
+        let beside = busy && place == 4;
+        if place == 0 || beside {
+            session = fixtures::pr::on_the_branch(session);
+        }
+        let mut item = fixtures::on_branch(
+            fixtures::listed_at(&session, title, moved),
+            if place == 0 {
+                fixtures::pr::BRANCH
+            } else {
+                "topic"
+            },
+        );
+        let summary = fixtures::summary_of(&mut item);
+        summary.created_at = fixtures::before(moved, (place as u64 + 1) * 10 * fixtures::MINUTE);
+        summary.linked_pull_requests = linked.into_iter().collect();
+        if place == 0 {
+            item = fixtures::standing(item, SessionStanding::Monitoring, moved);
+        }
+        if beside {
+            item = fixtures::standing(item, SessionStanding::Working, moved);
+        }
+        items.push(if settled {
+            fixtures::set_aside(item, 1, moved)
+        } else {
+            item
+        });
+        sessions.push(session);
+    }
+    fixtures::listing(window, items);
+    let mut snapshot = fixtures::snapshot(&sessions[0], TITLES[0]);
+    snapshot.icon = Some(ICON.to_owned());
+    fixtures::settled_conversation(&mut snapshot, 2);
+    let mut world = fixtures::pr::World::new(now);
+    world.links = vec![main, follows, merged];
+    world.branch = Some(fixtures::pr::snapshot(TITLE, now));
+    fixtures::pr::open(
+        window,
+        snapshot,
+        world.links.clone(),
+        vec![fixtures::pr::issue_link(now)],
+    );
+    world.settle(window);
+    world
+}
+
+/// The same with no pull request of its branch yet, the git actions open on all three steps.
+fn pose_git_actions(window: &mut Window) -> fixtures::pr::World {
+    let mut world = pose_pull_requests(window, SidebarRowDensity::Detailed);
+    world.branch = None;
+    window.open_git_actions(Some(shaman_protocol::GitStackedAction::CommitPushPr));
+    world.settle(window);
+    world
+}
+
+/// The git action set out begun, and stopped by its push's hook.
+pub(crate) fn run_to_a_failed_push(window: &mut Window, world: &mut fixtures::pr::World) {
+    use shaman_client_model::pull_request_work::{CONFIRMS_AFTER_MS, WorkAnswer, WorkRequest};
+    use shaman_protocol::{
+        GitActionError, GitActionErrorKind, GitActionEventKind as Heard, GitActionOutcome,
+        GitActionPhase, GitCommitOutcome, GitHookStream,
+    };
+    // No frame draws here, so what one would have shown its reader is told of outright.
+    let now = window.session_clock.now();
+    let work = window.model.work_mut();
+    let plan = work.action_plan().expect("it may be begun");
+    work.note_plan_shown(
+        plan,
+        shaman_protocol::SessionTimestamp(now.0.saturating_sub(CONFIRMS_AFTER_MS)),
+    );
+    work.begin_action();
+    let followed = world
+        .settle(window)
+        .into_iter()
+        .find(|ask| matches!(ask.request, WorkRequest::FollowAction { .. }))
+        .expect("what began is followed");
+    let hook = |hook: &str| hook.to_owned();
+    let wrote = |text: &str| Heard::HookOutput {
+        stream: GitHookStream::Stdout,
+        text: text.to_owned(),
+    };
+    for (seq, heard) in [
+        Heard::PhaseStarted {
+            phase: GitActionPhase::Commit,
+        },
+        Heard::HookStarted {
+            hook: hook("pre-commit"),
+        },
+        wrote("cargo fmt --check"),
+        Heard::HookFinished {
+            hook: hook("pre-commit"),
+            exit_code: 0,
+        },
+        Heard::PhaseStarted {
+            phase: GitActionPhase::Push,
+        },
+        Heard::HookStarted {
+            hook: hook("pre-push"),
+        },
+        wrote("running 418 tests"),
+        wrote("test menu::tests::the_menu_stands_clear_of_the_band ... FAILED"),
+        wrote("test result: FAILED. 417 passed; 1 failed; 0 ignored"),
+        Heard::HookFinished {
+            hook: hook("pre-push"),
+            exit_code: 101,
+        },
+        Heard::ActionFailed {
+            outcome: Box::new(GitActionOutcome {
+                branch: None,
+                commit: Some(GitCommitOutcome {
+                    sha: "9a4f1c2d".to_owned(),
+                    subject: "fix(menu): keep the scope menu clear of the band".to_owned(),
+                    copy: None,
+                    index_problem: None,
+                }),
+                push: None,
+                pr: None,
+                failed_phase: Some(GitActionPhase::Push),
+                error: Some(GitActionError::new(
+                    GitActionErrorKind::HookFailed,
+                    "the pre-push hook failed with code 101",
+                )),
+            }),
+        },
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        window.model.take_work_answer(WorkAnswer {
+            id: followed.id,
+            result: Ok(fixtures::pr::event(seq as u64 + 1, heard)),
+        });
+    }
+    // The commit it made is no longer changed.
+    world.tree.unstaged.clear();
+    world.tree.untracked.clear();
+    world.tree.ahead_count = 1;
+    world.settle(window);
 }
 
 /// The Sessions a Sidebar scene lists among the active: each Title, and the Standing it stands in.

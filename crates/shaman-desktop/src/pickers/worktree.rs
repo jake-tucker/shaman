@@ -26,6 +26,9 @@ pub(crate) const MOVE_TITLE: &str = "Move session";
 pub(crate) const ANOTHER_WORKSPACE: &str = "Another workspace…";
 pub(crate) const BROWSE: &str = "Browse…";
 
+/// What the row checking a pull request out reads, beneath the new Worktree.
+pub(crate) const CHECK_OUT_PULL_REQUEST: &str = "Checkout pull request…";
+
 /// Confirmation button labels for removing a linked Worktree.
 pub(crate) const REMOVE: &str = "Remove";
 pub(crate) const FORCE_REMOVE: &str = "Force remove";
@@ -290,8 +293,47 @@ pub(super) fn view(window: &Window, kit: &Kit, layer: &mut Vec<El>) {
         for (index, item) in rows.into_iter().enumerate() {
             let selected = index == picker.selected;
             match item {
-                // Offered only where its Client asks for it, as the TUI does.
-                WorktreeRowReading::PullRequest => {}
+                WorktreeRowReading::PullRequest => {
+                    let mut line = row()
+                        .key("worktree-picker-pull-request")
+                        .role("option")
+                        .label(CHECK_OUT_PULL_REQUEST)
+                        .disabled(unreachable)
+                        .w_full()
+                        .px(12.0)
+                        .py(8.0)
+                        .gap(8.0)
+                        .center_y()
+                        .radius(6.0)
+                        .preserve_focus_on_press(true)
+                        .child(
+                            rune::icon(&crate::pr::parts::PR_ICON, 14.0)
+                                .color(c.icon_muted)
+                                .a11y_hidden(),
+                        )
+                        .child(
+                            text(CHECK_OUT_PULL_REQUEST)
+                                .key("worktree-picker-pull-request-label")
+                                .font(kit.ty.ui_medium)
+                                .color(if unreachable {
+                                    c.text_muted
+                                } else {
+                                    c.text_base
+                                }),
+                        );
+                    if !unreachable {
+                        line = line.hover_fill(c.hover).cursor(Cursor::Pointer).on_press(
+                            move |window: &mut Window| {
+                                window.model.worktree_picker_mut().select_index(index);
+                                window.activate_worktree_picker_selection();
+                            },
+                        );
+                    }
+                    if selected {
+                        line = line.fill(c.layer_02);
+                    }
+                    list = list.child(line);
+                }
                 WorktreeRowReading::New { available, label } => {
                     let mut line = row()
                         .key("worktree-picker-new")
@@ -601,7 +643,8 @@ impl Window {
             Some(WorktreePickerRow::Browse) => {
                 self.open_directory_browser(DirectoryBrowserProvenance::FromMovePicker(purpose));
             }
-            Some(WorktreePickerRow::PullRequest) | None => {}
+            Some(WorktreePickerRow::PullRequest) => self.open_pull_request_checkout(None),
+            None => {}
         }
     }
 

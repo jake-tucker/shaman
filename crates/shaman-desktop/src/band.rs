@@ -1,5 +1,6 @@
-//! The band: the strip above the main view and the Aside, which holds the open Session's header, with the Command
-//! Palette button and the Aside's toggle at its end. The header is the open Session's Icon and Title, then its Workspace, preceded by its Remote where
+//! The band: the strip above the main view and the Aside, which holds the open Session's header, with what the Session
+//! links and its branch's git actions ([`crate::pr::band`]), the Command Palette button and the Aside's toggle at its
+//! end. The header is the open Session's Icon and Title, then its Workspace, preceded by its Remote where
 //! its Origin is one, and its Checkout State; on the Landing it says "New session", then "on studio" where the Outlook
 //! is turned toward the Remote "studio"; for the Provisional Session, the Title its Prompt gives and the place it
 //! claims, "new worktree" while the Worktree it begins in is made. What it says, and by what rules,
@@ -58,7 +59,7 @@ pub(crate) fn trail_crumb_key(index: usize) -> String {
 /// The band above the main view and the Aside: the open Session's header, then the Command Palette button and the
 /// Aside's toggle, clear of the window's own controls at its trailing end. Rune's split view lays it out across the
 /// top of the two.
-pub(crate) fn view(window: &Window, kit: &Kit, controls: Controls) -> Toolbar {
+pub(crate) fn view(window: &Window, kit: &Kit, controls: Controls, layer: &mut Vec<El>) -> Toolbar {
     let open = window.panes.aside.is_open();
     let label = if open { HIDE_ASIDE } else { SHOW_ASIDE };
     let mut toggle = IconButton::new(&shell::INSPECTOR)
@@ -85,6 +86,10 @@ pub(crate) fn view(window: &Window, kit: &Kit, controls: Controls) -> Toolbar {
         && let Some(pill) = crate::aside::context::band_fallback_pill(window, kit)
     {
         toolbar = toolbar.trailing(pill);
+    }
+    // What the open Session links, and what its branch wants done: here whether the Aside shows or not.
+    for piece in crate::pr::band::cluster(window, kit, layer) {
+        toolbar = toolbar.trailing(piece);
     }
     // The software update's quiet pill stands directly beside the Command Palette's button.
     if let Some(pill) = crate::update::band::pill(window, kit) {

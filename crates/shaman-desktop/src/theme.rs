@@ -14,6 +14,7 @@
 use rune::{Color, oklch};
 use rune_kit::syntax::SyntaxTheme;
 use rune_kit::{Kit, MarkdownStyle, StateColors};
+use shaman_client_model::pull_request_work::PullRequestLook;
 use shaman_client_model::status::StatusRole;
 use shaman_client_model::transcript::RunColour;
 use shaman_protocol::{AppearanceMode, SettingsDiagnosticSeverity};
@@ -382,6 +383,105 @@ impl ChartPalette {
     }
 }
 
+/// The ink a pull request's number and mark are drawn in, by how it stands: green open, grey a draft, violet merged
+/// and red closed. Each reads as text against every fill a row of the Sidebar, the band and a card may stand on, and
+/// against the tint of its own a badge is filled with there ([`PullRequestInks::TINT`]): where the kit's own colour
+/// would not, it stands as far from the background as it must.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(crate) struct PullRequestInks {
+    open: Color,
+    draft: Color,
+    merged: Color,
+    closed: Color,
+}
+
+impl PullRequestInks {
+    /// How much of its own ink a badge is filled with.
+    pub(crate) const TINT: f32 = 0.11;
+
+    /// Where the merged ink is derived from: the violet of [`ChartPalette`]'s, in OKLCH.
+    const VIOLET: (f32, f32) = (0.14, 292.0);
+
+    pub(crate) fn of(kit: &Kit) -> PullRequestInks {
+        let c = &kit.c;
+        let lightness = if kit.dark { 0.75 } else { 0.52 };
+        let (chroma, hue) = Self::VIOLET;
+        PullRequestInks {
+            open: legible(kit, c.success.icon),
+            draft: legible(kit, c.text_muted),
+            merged: legible(kit, oklch(lightness, chroma, hue)),
+            closed: legible(kit, c.danger.icon),
+        }
+    }
+
+    pub(crate) fn look(&self, look: PullRequestLook) -> Color {
+        match look {
+            PullRequestLook::Open => self.open,
+            PullRequestLook::Merged => self.merged,
+            PullRequestLook::Closed => self.closed,
+            PullRequestLook::Draft | PullRequestLook::Unknown => self.draft,
+        }
+    }
+}
+
+/// `ink`, moved away from the background until it reads as text on each fill the kit lays, plain and tinted by the ink
+/// itself.
+fn legible(kit: &Kit, ink: Color) -> Color {
+    let fills = badge_fills(kit);
+    let reads = |ink: Color| {
+        fills.into_iter().all(|fill| {
+            contrast(ink, fill) >= ANSI_CONTRAST
+                && contrast(ink, tinted(fill, ink, PullRequestInks::TINT)) >= ANSI_CONTRAST
+        })
+    };
+    if reads(ink) {
+        return ink;
+    }
+    let [lightness, a, b, _] = ink.to_oklab();
+    let (chroma, hue) = (a.hypot(b), b.atan2(a).to_degrees());
+    let far = if kit.dark { 1.0 } else { 0.0 };
+    let at = |part: f32| oklch(lightness + (far - lightness) * part, chroma, hue);
+    let (mut short, mut reaching) = (0.0, 1.0);
+    for _ in 0..16 {
+        let middle = (short + reaching) / 2.0;
+        if reads(at(middle)) {
+            reaching = middle;
+        } else {
+            short = middle;
+        }
+    }
+    at(reaching)
+}
+
+/// Every fill a badge may stand on, as a window shows it: the two the window lays whole, and on each the kit's veils that
+/// mark a row, one chosen among them.
+fn badge_fills(kit: &Kit) -> [Color; 6] {
+    let c = &kit.c;
+    let laid = |under: Color, veil: Color| tinted(under, veil, veil.a);
+    [
+        c.bg_base,
+        c.layer_01,
+        laid(c.bg_base, c.layer_02),
+        laid(c.bg_base, c.layer_03),
+        laid(c.layer_01, c.layer_02),
+        laid(c.layer_01, c.layer_03),
+    ]
+}
+
+/// `fill` with `part` of `ink` laid over it, as a window blends them: by what each channel is encoded as.
+fn tinted(fill: Color, ink: Color, part: f32) -> Color {
+    let blend = |under: f32, over: f32| {
+        let encoded = |channel: f32| channel.clamp(0.0, 1.0).powf(1.0 / 2.2);
+        (encoded(under) * (1.0 - part) + encoded(over) * part).powf(2.2)
+    };
+    Color {
+        r: blend(fill.r, ink.r),
+        g: blend(fill.g, ink.g),
+        b: blend(fill.b, ink.b),
+        a: 1.0,
+    }
+}
+
 /// The contrast between two colours as WCAG 2.2 defines it, of their relative luminance.
 fn contrast(a: Color, b: Color) -> f32 {
     let (a, b) = (a.luminance(), b.luminance());
@@ -544,6 +644,33 @@ pub(crate) mod tests {
     /// WCAG 2.2's success criterion 1.4.3, Contrast (Minimum), level AA: 4.5 to 1 for text of an ordinary size, which
     /// is what a Command's output is.
     const WCAG_AA_TEXT: f64 = 4.5;
+
+    #[test]
+    fn a_pull_requests_ink_reads_on_every_fill_a_badge_may_stand_on_and_on_its_own_tint() {
+        for form in [Form::Light, Form::Dark] {
+            let kit = styles(Theme::NEUTRAL, form).kit;
+            let inks = PullRequestInks::of(&kit);
+            for look in [
+                PullRequestLook::Open,
+                PullRequestLook::Draft,
+                PullRequestLook::Merged,
+                PullRequestLook::Closed,
+                PullRequestLook::Unknown,
+            ] {
+                let ink = inks.look(look);
+                for fill in badge_fills(&kit) {
+                    for under in [fill, tinted(fill, ink, PullRequestInks::TINT)] {
+                        let contrast = contrast(ink, under);
+                        assert!(contrast >= WCAG_AA_TEXT, "{look:?} in {form:?}: {contrast}");
+                    }
+                }
+            }
+            assert_ne!(
+                inks.look(PullRequestLook::Merged),
+                inks.look(PullRequestLook::Open)
+            );
+        }
+    }
 
     #[test]
     fn the_16_ansi_colours_read_against_each_surface_a_commands_output_may_stand_on() {

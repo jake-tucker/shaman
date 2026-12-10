@@ -10942,6 +10942,7 @@ impl Application {
                 self.apply_to_model(ClientEvent::Reader(ReaderAct::OpenQueuedPrompts))
             }
             command @ (SemanticCommandId::CommandPaletteOpen
+            | SemanticCommandId::LinkAdd
             | SemanticCommandId::SidebarScopeChoose
             | SemanticCommandId::ServerRestart
             | SemanticCommandId::TranscriptFocus

@@ -235,7 +235,7 @@ pub(super) fn row_badge(
     theme: &Theme,
 ) -> Span<'static> {
     match badge {
-        RowBadge::PullRequest { number, look } => Span::styled(
+        RowBadge::PullRequest { number, look, .. } => Span::styled(
             if marked {
                 format!("{} #{number}", look_mark(look))
             } else {

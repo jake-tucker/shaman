@@ -194,6 +194,7 @@ impl Window {
         self.onboarding.close();
         let _ = self.dialogs.close_all();
         self.close_palette_quietly();
+        self.close_work_quietly();
         let _ = self.close_all_pickers();
         if self.model.diff_sheet().is_some() {
             self.close_diff_sheet();
@@ -230,6 +231,8 @@ impl Window {
         asks.extend(self.update_asks());
         asks.extend(self.wsl_asks());
         asks.extend(self.forge_asks());
+        // Before the issues', which carry the statuses of the pull requests it shows.
+        asks.extend(self.work_asks());
         asks.extend(self.issues_asks());
         let reply = Reply::asking(self.whereabouts(), asks).wanting(self.wants());
         if let Some(replier) = self.replier.as_mut() {
@@ -270,6 +273,8 @@ impl Window {
         asks.extend(self.update_asks());
         asks.extend(self.wsl_asks());
         asks.extend(self.forge_asks());
+        // Before the issues', which carry the statuses of the pull requests it shows.
+        asks.extend(self.work_asks());
         asks.extend(self.issues_asks());
         self.speak_announcements(tx);
         let reply = Reply::answering(ticket, self.whereabouts(), asks).wanting(self.wants());
@@ -570,6 +575,11 @@ impl Window {
             }
             RuntimeEvent::PullRequestStatuses(answer) => {
                 self.model.pull_requests_mut().take_answer(*answer);
+                return Vec::new();
+            }
+            // The shared model holds what the work on pull requests comes to; the band and its sheets draw it.
+            RuntimeEvent::Work(answer) => {
+                self.take_work(*answer, tx);
                 return Vec::new();
             }
             RuntimeEvent::InsightsRead { request_id, result } => {
@@ -1583,6 +1593,11 @@ impl Window {
             }
             SemanticCommandId::SessionRename => self.open_rename_dialog_for_open_session(text_arg),
             SemanticCommandId::SessionMove => self.invoke_session_move(text_arg),
+            SemanticCommandId::PullRequestWatch => self.watch_pull_request(text_arg.as_deref()),
+            SemanticCommandId::PullRequestCheckout => {
+                self.open_pull_request_checkout(text_arg);
+                true
+            }
             _ => self.run_command(target, tx),
         };
         if ran {
@@ -1664,6 +1679,7 @@ impl Window {
         if let Some(ask) = self.dialogs.close_all() {
             self.reply(vec![ask]);
         }
+        self.close_work_quietly();
         self.settings.close();
         self.onboarding.close();
         self.close_wsl_quietly();

@@ -59,6 +59,7 @@ mod pickers;
 mod pictures;
 mod place;
 mod platform;
+mod pr;
 mod questionnaire;
 mod reconnect;
 #[cfg(test)]
