@@ -799,8 +799,9 @@ fn apply_list(
 }
 
 /// Takes the Forge Hosts a Config Document names, each by its host's name,
-/// ignoring alone each entry whose name is no bare host name or whose value is
-/// no host's configuration: a token among them, say, which is never kept there.
+/// ignoring alone each entry whose name is no bare host name, names a host an
+/// earlier entry named however its port is spelled, or whose value is no
+/// host's configuration: a token among them, say, which is never kept there.
 fn apply_forge_hosts(
     value: &Value,
     hosts: &mut std::collections::BTreeMap<String, crate::protocol::ForgeHostConfig>,
@@ -817,6 +818,15 @@ fn apply_forge_hosts(
             ));
             continue;
         };
+        // `ghe.corp:443` and `ghe.corp` are one host: the first to name it
+        // stands, and a later one is said to be ignored rather than replacing
+        // it unseen.
+        if taken.contains_key(&host) {
+            ignored.push(format!(
+                "ignored {name:?} because an earlier entry already names the host {host}"
+            ));
+            continue;
+        }
         match serde_json::from_value::<crate::protocol::ForgeHostConfig>(entry.clone()) {
             Ok(config) => match config.normalized() {
                 Ok(config) => {
@@ -2153,6 +2163,34 @@ mod tests {
                 );
             }
         }
+    }
+
+    #[test]
+    fn forge_hosts_naming_one_host_twice_keep_the_first_and_say_so() {
+        let mut hosts = std::collections::BTreeMap::new();
+        let applied = apply_forge_hosts(
+            &serde_json::json!({
+                "ghe.corp:443": { "enabled": false },
+                "ghe.corp": { "preferredUser": "me" },
+                "GHE.corp:08443": {},
+                "https://evil.example": {},
+            }),
+            &mut hosts,
+        );
+        assert_eq!(
+            hosts.keys().map(String::as_str).collect::<Vec<_>>(),
+            ["ghe.corp", "ghe.corp:8443"]
+        );
+        assert!(!hosts["ghe.corp"].enabled);
+        let Applied::Partly(ignored) = applied else {
+            panic!("{applied:?}");
+        };
+        assert_eq!(ignored.len(), 2, "{ignored:?}");
+        assert!(
+            ignored[0].contains("\"ghe.corp\"")
+                && ignored[0].contains("already names the host ghe.corp"),
+            "{ignored:?}"
+        );
     }
 
     #[test]

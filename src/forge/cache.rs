@@ -80,8 +80,18 @@ struct FreshValue<V> {
     value: V,
     read_at: SessionTimestamp,
     fresh_for: Duration,
-    /// The epoch it was read in.
+    /// The era the read that answered it began in.
+    era: Era,
+}
+
+/// When a read began, as invalidation counts time: the cache's epoch, which
+/// invalidating every key moves on, and its key's generation, which
+/// invalidating that key moves on. Nothing read in an earlier era is fresh,
+/// nor answers while its key is read again.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct Era {
     epoch: u64,
+    generation: u64,
 }
 
 /// The last value a read of its key answered.
@@ -89,19 +99,17 @@ struct FreshValue<V> {
 struct GoodValue<V> {
     value: V,
     read_at: SessionTimestamp,
-    /// The epoch the read that answered it began in.
-    epoch: u64,
-    /// Whether its key was invalidated since, so it stands in only for a
-    /// read that fails, never while one runs.
-    invalidated: bool,
+    /// The era the read that answered it began in: one invalidated since
+    /// stands in only for a read that fails, never while one runs.
+    era: Era,
 }
 
 /// A read of a key under way.
 struct Flying<V> {
     /// Which read it is, so only it lands as itself.
     number: u64,
-    /// The epoch it began in.
-    epoch: u64,
+    /// The era it began in: a reader in a later one never joins it.
+    era: Era,
     flight: Flight<V>,
 }
 
@@ -109,6 +117,8 @@ struct Entry<V> {
     fresh: Option<FreshValue<V>>,
     last_good: Option<GoodValue<V>>,
     flying: Option<Flying<V>>,
+    /// Moves on each time the key is invalidated.
+    generation: u64,
 }
 
 impl<V> Default for Entry<V> {
@@ -117,6 +127,7 @@ impl<V> Default for Entry<V> {
             fresh: None,
             last_good: None,
             flying: None,
+            generation: 0,
         }
     }
 }
@@ -225,13 +236,17 @@ where
         F: Future<Output = Result<V, ForgeError>> + Send + 'static,
     {
         let now = self.clock.now();
-        let (number, epoch, flight, answerable) = {
+        let (number, era, flight, answerable) = {
             let mut state = lock(&self.state);
-            let current = state.epoch;
+            let epoch = state.epoch;
             let next = state.flights + 1;
             let entry = state.entries.entry(key.clone()).or_default();
+            let current = Era {
+                epoch,
+                generation: entry.generation,
+            };
             if let Some(fresh) = &entry.fresh
-                && fresh.epoch == current
+                && fresh.era == current
                 && after(fresh.read_at, fresh.fresh_for) > now
             {
                 return Ok(Cached::Fresh(fresh.value.clone()));
@@ -242,15 +257,20 @@ where
                 .last_good
                 .as_ref()
                 .filter(|good| after(good.read_at, self.last_good) > now)
-                .filter(|good| good.epoch == current && !good.invalidated)
+                .filter(|good| good.era == current)
                 .map(|good| good.value.clone());
-            let (number, epoch, flight, started) = match &entry.flying {
-                Some(flying) => (flying.number, flying.epoch, flying.flight.clone(), false),
-                None => {
+            // A read begun before an invalidation is joined by no one after
+            // it: a read of its own begins in its place, and the older one
+            // lands as nothing.
+            let (number, era, flight, started) = match &entry.flying {
+                Some(flying) if flying.era == current => {
+                    (flying.number, flying.era, flying.flight.clone(), false)
+                }
+                _ => {
                     let flight: Flight<V> = load().boxed().shared();
                     entry.flying = Some(Flying {
                         number: next,
-                        epoch: current,
+                        era: current,
                         flight: flight.clone(),
                     });
                     (next, current, flight, true)
@@ -265,10 +285,10 @@ where
                 let fresh_for = fresh_for.clone();
                 tokio::spawn(async move {
                     let answer = landing.await;
-                    cache.land(landed_key, number, epoch, answer, fresh_for);
+                    cache.land(landed_key, number, era, answer, fresh_for);
                 });
             }
-            (number, epoch, flight, answerable)
+            (number, era, flight, answerable)
         };
         if while_reading == WhileReading::AnswerLastGood
             && let Some(value) = answerable
@@ -278,7 +298,7 @@ where
         let answer = flight.await;
         // Landed here as well as by the task, so whoever asks next finds it
         // landed.
-        self.land(key.clone(), number, epoch, answer.clone(), fresh_for);
+        self.land(key.clone(), number, era, answer.clone(), fresh_for);
         match answer {
             Ok(value) => Ok(Cached::Fresh(value)),
             Err(error) if falls_back(&error) => {
@@ -304,15 +324,19 @@ where
         &self,
         key: K,
         number: u64,
-        epoch: u64,
+        era: Era,
         answer: Result<V, ForgeError>,
         fresh_for: impl Fn(&V) -> Duration,
     ) {
         let now = self.clock.now();
         let mut state = lock(&self.state);
-        let current = state.epoch;
+        let epoch = state.epoch;
         let Some(entry) = state.entries.get_mut(&key) else {
             return;
+        };
+        let current = Era {
+            epoch,
+            generation: entry.generation,
         };
         if entry
             .flying
@@ -326,27 +350,27 @@ where
         if let Err(error) = &answer
             && !falls_back(error)
         {
-            // The host said outright that it no longer holds: nothing read
-            // before stands in for it.
+            // The host said outright that it no longer holds, or that it is
+            // no longer to be asked — refused, forbidden, gone, turned off
+            // or not configured: nothing read before stands in for it.
             entry.fresh = None;
             entry.last_good = None;
         }
         if let Ok(value) = answer {
             // A read begun before an invalidation is kept as the last good
             // answer, but is never fresh.
-            if epoch == current {
+            if era == current {
                 entry.fresh = Some(FreshValue {
                     fresh_for: fresh_for(&value),
                     value: value.clone(),
                     read_at: now,
-                    epoch,
+                    era,
                 });
             }
             entry.last_good = Some(GoodValue {
                 value,
                 read_at: now,
-                epoch,
-                invalidated: false,
+                era,
             });
         }
         if state.entries.len() > self.capacity {
@@ -362,21 +386,20 @@ where
         }
     }
 
-    /// Makes every value read until now stale, so the next read of each
-    /// reads afresh; the last good values still stand in for a read that
-    /// fails.
+    /// Makes every value read until now stale, reads under way included,
+    /// so the next read of each reads afresh; the last good values still
+    /// stand in for a read that fails.
     pub fn invalidate_all(&self) {
         lock(&self.state).epoch += 1;
     }
 
-    /// Makes `key`'s value stale, so its next read reads afresh; its last
-    /// good value still stands in for a read that fails.
+    /// Makes `key`'s value stale, a read of it under way included, so its
+    /// next read reads afresh; its last good value still stands in for a
+    /// read that fails.
     pub fn invalidate(&self, key: &K) {
         if let Some(entry) = lock(&self.state).entries.get_mut(key) {
             entry.fresh = None;
-            if let Some(good) = &mut entry.last_good {
-                good.invalidated = true;
-            }
+            entry.generation += 1;
         }
     }
 
@@ -388,7 +411,9 @@ where
 }
 
 /// Whether a read failing so is answered by the last good value: the host
-/// is rate limited, or did not answer.
+/// is rate limited, or did not answer. Any other failure — the credential
+/// refused, permission wanting, nothing there, the host turned off or not
+/// configured — forgets the last good value instead.
 fn falls_back(error: &ForgeError) -> bool {
     matches!(
         error.kind,
@@ -631,6 +656,57 @@ mod tests {
             .await
             .unwrap_err();
         assert!(matches!(limited.kind, ForgeErrorKind::RateLimited { .. }));
+    }
+
+    #[tokio::test]
+    async fn a_read_under_way_across_an_invalidation_is_neither_joined_nor_kept_fresh() {
+        for every_key in [false, true] {
+            let (clock, _hand) = ServerClock::manual();
+            let cache = ReadCache::<&str, u32>::new(clock, 8, ttl::LAST_GOOD);
+            let (release, released) = tokio::sync::oneshot::channel::<()>();
+            // A read begun before the invalidation, still under way.
+            let before = tokio::spawn({
+                let cache = cache.clone();
+                async move {
+                    cache
+                        .get(
+                            "k",
+                            |_| ttl::SETTLED,
+                            || async move {
+                                let _ = released.await;
+                                Ok(1)
+                            },
+                        )
+                        .await
+                }
+            });
+            settle().await;
+            if every_key {
+                cache.invalidate_all();
+            } else {
+                cache.invalidate(&"k");
+            }
+            // A reader after it reads afresh rather than joining it.
+            assert_eq!(
+                cache
+                    .get("k", |_| ttl::SETTLED, || async { Ok(2) })
+                    .await
+                    .unwrap(),
+                Cached::Fresh(2)
+            );
+            release.send(()).unwrap();
+            assert_eq!(before.await.unwrap().unwrap(), Cached::Fresh(1));
+            settle().await;
+            // What the older read answered was kept fresh by no one.
+            assert_eq!(
+                cache
+                    .get("k", |_| ttl::SETTLED, || async { Ok(3) })
+                    .await
+                    .unwrap(),
+                Cached::Fresh(2),
+                "every key: {every_key}"
+            );
+        }
     }
 
     /// Lets a finished read land.

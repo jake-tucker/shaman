@@ -268,18 +268,25 @@ async fn a_missing_gh_is_said_plainly_and_believed_for_a_while() {
 }
 
 /// A `gh` that hangs listing its hosts is given up on, and not run again
-/// for each host nothing else recognises until ten seconds have passed.
+/// for each host nothing else recognises until ten seconds after it was
+/// given up on: however long it hung, the ten seconds start then.
 #[tokio::test]
 async fn a_hanging_host_listing_is_not_run_again_for_every_lookup() {
     let fake = FakeGithub::start(Flavor::Enterprise).await;
-    let gh = FakeGh::new()
-        .with_account("ghe.example.test", "me", "gho_corp")
-        .with_delay(Duration::from_secs(30));
+    let gh = FakeGh::new().with_account("ghe.example.test", "me", "gho_corp");
+    // Run once first, so the first run of the program a test copied is not
+    // what the timeout below waits on.
+    std::process::Command::new(gh.program())
+        .arg("--version")
+        .output()
+        .unwrap();
+    let hung = gh.hold();
     let (clock, hand) = shaman::server::ServerClock::manual();
     let access = access_to(&fake, &[])
         .with_gh_program(gh.program())
         .with_timings(shaman::forge::ForgeTimings {
-            gh_timeout: Duration::from_secs(1),
+            gh_timeout: Duration::from_millis(300),
+            gh_missing_ttl: Duration::from_secs(10),
             ..super::fixture::quick()
         });
     let fixture = Fixture::on_clock(access, clock);
@@ -289,19 +296,29 @@ async fn a_hanging_host_listing_is_not_run_again_for_every_lookup() {
             .filter(|call| call.args.join(" ") == "auth status --json hosts")
             .count()
     };
-    for _ in 0..3 {
-        let refused = fixture
-            .forge
-            .credential(&host("ghe.example.test"), None)
-            .await
-            .unwrap_err();
-        assert_eq!(refused.kind, ForgeErrorKind::NotConfigured);
+    let enterprise = host("ghe.example.test");
+    let lookup = || fixture.forge.credential(&enterprise, None);
+
+    // While `gh` hangs, more time passes than it is believed for.
+    let hanging = async {
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while listings() == 0 {
+            assert!(Instant::now() < deadline, "gh never ran");
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        hand.advance(Duration::from_secs(11));
+    };
+    let (refused, ()) = tokio::join!(lookup(), hanging);
+    assert_eq!(refused.unwrap_err().kind, ForgeErrorKind::NotConfigured);
+    for _ in 0..2 {
+        assert_eq!(
+            lookup().await.unwrap_err().kind,
+            ForgeErrorKind::NotConfigured
+        );
     }
-    assert_eq!(listings(), 1);
+    assert_eq!(listings(), 1, "a failed listing was not remembered");
     hand.advance(Duration::from_secs(11));
-    let _ = fixture
-        .forge
-        .credential(&host("ghe.example.test"), None)
-        .await;
+    let _ = lookup().await;
     assert_eq!(listings(), 2);
+    drop(hung);
 }
