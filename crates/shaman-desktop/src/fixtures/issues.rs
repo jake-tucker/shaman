@@ -6,6 +6,9 @@ use std::collections::BTreeMap;
 use std::path::PathBuf;
 
 use shaman_client_model::issues::{IssueFailure, IssuesAnswer, IssuesRequest, IssuesResponse};
+use shaman_client_model::pull_request_statuses::{
+    PullRequestStatusesAnswer, PullRequestStatusesAsk,
+};
 use shaman_protocol::{
     IssueAssigneeCandidate, IssueCandidates, IssueCapabilities, IssueComment, IssueCommentPage,
     IssueDetail, IssueErrorKind, IssueEvent, IssueEventKind, IssueExternalTemplate, IssueLabel,
@@ -14,8 +17,9 @@ use shaman_protocol::{
     IssueReactionKind, IssueReactions, IssueSavedView, IssueSavedViews, IssueScopeEntry,
     IssueScopeRef, IssueScopes, IssueState, IssueStateCategory, IssueStateOption, IssueSummary,
     IssueTemplate, IssueTemplates, IssueTrackerKind, IssueUser, IssueViewerPermissions, Outlook,
-    PullRequestState, SessionId, SessionIssueLink, SessionIssueLinks, SessionSummary,
-    SessionTimestamp, Workspace,
+    PullRequestChecksState, PullRequestMergeability, PullRequestReviewDecision,
+    PullRequestSnapshot, PullRequestState, PullRequestStatus, PullRequestStatuses, SessionId,
+    SessionIssueLink, SessionIssueLinks, SessionSummary, SessionTimestamp, Workspace,
 };
 
 use crate::window::Window;
@@ -48,6 +52,8 @@ pub(crate) struct World {
     /// The Sessions linking the first issue here.
     pub(crate) linked: Vec<IssueLinkedSession>,
     pub(crate) sessions: Vec<SessionSummary>,
+    /// How pull requests' checks stand, by their numbers.
+    pub(crate) checks: BTreeMap<u64, PullRequestChecksState>,
 }
 
 pub(crate) fn user(login: &str) -> IssueUser {
@@ -340,6 +346,10 @@ impl World {
             }],
             linked: Vec::new(),
             sessions: Vec::new(),
+            checks: BTreeMap::from([
+                (131, PullRequestChecksState::Failure),
+                (97, PullRequestChecksState::Success),
+            ]),
         }
     }
 
@@ -642,10 +652,52 @@ impl World {
         }
     }
 
+    /// What `origin`'s Server answers of the pull requests `ask` names: the first issue's two, one's checks running and
+    /// the other's done.
+    pub(crate) fn statuses(&self, ask: &PullRequestStatusesAsk) -> PullRequestStatusesAnswer {
+        let statuses = ask
+            .pull_requests
+            .iter()
+            .map(|pull_request| PullRequestStatus {
+                pull_request: pull_request.clone(),
+                url: None,
+                problem: None,
+                snapshot: Some(PullRequestSnapshot {
+                    state: PullRequestState::Open,
+                    is_draft: false,
+                    title: String::new(),
+                    head_branch: "topic".to_owned(),
+                    base_branch: "main".to_owned(),
+                    author: None,
+                    checks_state: self
+                        .checks
+                        .get(&pull_request.number)
+                        .copied()
+                        .unwrap_or(PullRequestChecksState::None),
+                    review_decision: PullRequestReviewDecision::None,
+                    mergeability: PullRequestMergeability::Unknown,
+                    additions: 0,
+                    deletions: 0,
+                    changed_files: 0,
+                    updated_at: SessionTimestamp(self.now),
+                    synced_at: SessionTimestamp(self.now),
+                }),
+            })
+            .collect();
+        PullRequestStatusesAnswer {
+            id: ask.id,
+            result: Ok(PullRequestStatuses { statuses }),
+        }
+    }
+
     /// Answers everything `window`'s browser asks, and what it then asks, until it asks nothing.
     pub(crate) fn settle(&mut self, window: &mut Window) {
         loop {
             let asks = window.model.issues_mut().take_asks();
+            for ask in window.model.take_pull_request_asks() {
+                let answer = self.statuses(&ask);
+                window.model.pull_requests_mut().take_answer(answer);
+            }
             if asks.is_empty() {
                 return;
             }

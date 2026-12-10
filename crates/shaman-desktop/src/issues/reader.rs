@@ -1,11 +1,14 @@
 //! The reader, in the main view's place: what kept anything from being read, over the issue selected — how it stands,
 //! what it says, what happened to it and what was said of it, and what is being written back.
 
-use rune::{El, Key, KeyEvent, ScrollSpec, TextStyle, Tx, col, icon, row, text};
+use std::borrow::Cow;
+use std::rc::Rc;
+
+use rune::{El, GrowthSpec, Key, KeyEvent, ScrollSpec, TextStyle, Tx, col, el, icon, row, text};
 use rune_kit::{Button, ButtonVariant, ControlSize, Kit, Spinner, TextArea, TextInput};
 use shaman_client_model::issues::{
     InspectorItem, IssueAt, IssueChange, IssueReading, IssueStanding, IssuesFocus, READING_ISSUE,
-    START_A_SESSION, TextField, ThreadItem, event_words, plain, reaction_glyph,
+    START_A_SESSION, TextField, ThreadItem, ThreadPlace, event_words, plain, reaction_glyph,
 };
 use shaman_client_model::status::StatusRole;
 use shaman_protocol::{
@@ -13,6 +16,7 @@ use shaman_protocol::{
     IssueReactionGroup, IssueReactionKind,
 };
 
+use super::body::{Drawing, Said};
 use super::{IssuesAct, body, does, parts, popovers};
 use crate::chords::tooltip_with_chord;
 use crate::theme::{self, Styles};
@@ -51,6 +55,10 @@ const SIDES: f32 = 24.0;
 /// What a card's border and padding take of that width.
 const CARD: f32 = 2.0 * 14.0 + 2.0;
 
+/// How tall a row of the thread is taken to be until it is measured, and the room beneath each, in points.
+const ROW_ESTIMATE: f32 = 90.0;
+const THREAD_GAP: f32 = 12.0;
+
 /// Element key of what scrolls issue `at`.
 pub(crate) fn scroll_key(at: &IssueAt) -> String {
     format!("issue-scroll-{}", super::inbox::row_key(at))
@@ -79,6 +87,11 @@ pub(crate) fn comment_body_key(id: &str) -> String {
     format!("issue-comment-{id}-body")
 }
 
+/// Element key of the thing that happened at row `place` of the thread.
+pub(crate) fn event_key(place: usize) -> String {
+    format!("issue-event-{place}")
+}
+
 /// What a reaction is called.
 pub(crate) const fn reaction_name(kind: IssueReactionKind) -> &'static str {
     match kind {
@@ -102,7 +115,7 @@ fn column(window: &Window) -> f32 {
 }
 
 /// The reader, what stands over it pushed into `layer`.
-pub(crate) fn view(window: &Window, styles: &Styles, layer: &mut Vec<El>) -> El {
+pub(crate) fn view(window: &Window, styles: &Styles, version: u64, layer: &mut Vec<El>) -> El {
     let kit = &styles.kit;
     let browser = window.browsed();
     let mut reader = col()
@@ -154,6 +167,12 @@ pub(crate) fn view(window: &Window, styles: &Styles, layer: &mut Vec<El>) -> El 
     if let Some(problem) = &reading.problem {
         reader = reader.child(parts::guidance(problem, "issue-problem", kit));
     }
+    let drawing = Rc::new(Drawing {
+        kit: kit.clone(),
+        markdown: styles.markdown.clone(),
+        version,
+        width: column(window) - CARD,
+    });
     reader.child(head(window, &reading, kit)).child(
         col()
             // Another issue is read from its top.
@@ -171,7 +190,7 @@ pub(crate) fn view(window: &Window, styles: &Styles, layer: &mut Vec<El>) -> El 
                     .px(SIDES)
                     .py(18.0)
                     .gap(16.0)
-                    .child(issue(window, &reading, styles, layer)),
+                    .child(issue(window, &reading, &drawing, layer)),
             ),
     )
 }
@@ -268,8 +287,13 @@ fn head(window: &Window, reading: &IssueReading<'_>, kit: &Kit) -> El {
         .child(acts)
 }
 
-fn issue(window: &Window, reading: &IssueReading<'_>, styles: &Styles, layer: &mut Vec<El>) -> El {
-    let kit = &styles.kit;
+fn issue(
+    window: &Window,
+    reading: &IssueReading<'_>,
+    drawing: &Rc<Drawing>,
+    layer: &mut Vec<El>,
+) -> El {
+    let kit = &drawing.kit;
     let browser = window.browsed();
     let mut page = col().w_full().min_w(0.0).gap(16.0);
     let edit = browser.edit_written();
@@ -341,6 +365,7 @@ fn issue(window: &Window, reading: &IssueReading<'_>, styles: &Styles, layer: &m
             ),
         };
     };
+    let may_react = browser.withheld(&IssueChange::Reaction(None)).is_none();
     if edit.is_none() {
         let mut said = card(kit).key("issue-said");
         said = if detail.body.trim().is_empty() {
@@ -349,16 +374,23 @@ fn issue(window: &Window, reading: &IssueReading<'_>, styles: &Styles, layer: &m
             said.child(body::view(
                 window,
                 &reading.at,
+                &Said::Issue,
                 &detail.body,
                 BODY_KEY,
-                column(window) - CARD,
-                styles,
+                drawing,
             ))
         };
-        page = page.child(said.children(reactions(window, None, &detail.reactions, kit, layer)));
+        page = page.child(said.children(reactions(None, &detail.reactions, may_react, kit)));
     }
-    page.child(activity(window, reading, detail, styles, layer))
-        .child(composer(window, kit))
+    popovers::reactions(window, kit, layer);
+    page.child(activity(
+        window,
+        reading,
+        detail,
+        drawing.clone(),
+        may_react,
+    ))
+    .child(composer(window, kit))
 }
 
 /// "1 comment", "12 comments".
@@ -384,16 +416,11 @@ fn card(kit: &Kit) -> El {
 /// The reactions `given` to the issue or to its comment `comment`, each pressed to give it or take it back, then what
 /// gives another; nothing where there are none and none may be given.
 fn reactions(
-    window: &Window,
     comment: Option<&str>,
     given: &[IssueReactionGroup],
+    may: bool,
     kit: &Kit,
-    layer: &mut Vec<El>,
 ) -> Option<El> {
-    let may = window
-        .browsed()
-        .withheld(&IssueChange::Reaction(comment.map(str::to_owned)))
-        .is_none();
     let shown = given
         .iter()
         .filter(|group| group.count > 0 && reaction_glyph(group.kind).is_some())
@@ -445,12 +472,11 @@ fn reactions(
                     group.kind,
                 )))
         } else {
-            pill.role("img").label(label)
+            pill.role("image").label(label)
         });
     }
     if may {
-        line = line.child(popovers::reactions(
-            window,
+        line = line.child(popovers::reactions_trigger(
             comment,
             parts::icon_act(
                 &parts::REACT_ICON,
@@ -460,21 +486,21 @@ fn reactions(
                 kit,
             ),
             kit,
-            layer,
         ));
     }
     Some(line)
 }
 
-/// What was said of the issue and what happened to it, in order, the older read as they are asked for.
+/// What was said of the issue and what happened to it, in order, the older read as they are asked for: only the rows
+/// in and near view are built, however long the thread.
 fn activity(
     window: &Window,
     reading: &IssueReading<'_>,
     detail: &IssueDetail,
-    styles: &Styles,
-    layer: &mut Vec<El>,
+    drawing: Rc<Drawing>,
+    may_react: bool,
 ) -> El {
-    let kit = &styles.kit;
+    let kit = &drawing.kit;
     let browser = window.browsed();
     let mut thread = col().key("issue-activity").w_full().min_w(0.0).gap(12.0);
     let mut head = row()
@@ -512,7 +538,7 @@ fn activity(
         let words = if reading.reading_older {
             "Reading older comments…".to_owned()
         } else if left > 0 {
-            format!("Load {left} older comments").replace("1 older comments", "1 older comment")
+            format!("Load {}", counted(left, "older comment"))
         } else {
             "Load older comments".to_owned()
         };
@@ -529,27 +555,63 @@ fn activity(
     if let Some(problem) = &reading.older_problem {
         thread = thread.child(parts::failure(problem, "issue-older-failed", kit));
     }
-    let items = browser.thread();
-    if items.is_empty() {
-        thread = thread.child(parts::quiet("No comments yet", kit).key("issue-no-comments"));
+    let places = browser.thread_places(detail);
+    if places.is_empty() {
+        return thread.child(parts::quiet("No comments yet", kit).key("issue-no-comments"));
     }
-    for (place, item) in items.into_iter().enumerate() {
-        thread = thread.child(match item {
-            ThreadItem::Comment(said) => comment(window, reading, said, styles, layer),
-            ThreadItem::Event(event) => happened(window, event, place, kit),
-        });
-    }
-    thread
+    let keys = places
+        .iter()
+        .filter_map(|place| place.of(detail))
+        .enumerate()
+        .map(|(at, item)| match item {
+            ThreadItem::Comment(comment) => comment_key(&comment.id),
+            ThreadItem::Event(_) => event_key(at),
+        })
+        .collect::<Rc<[String]>>();
+    let places: Rc<[ThreadPlace]> = places.into();
+    let at = reading.at.clone();
+    let count = keys.len();
+    let keyed = keys.clone();
+    thread.child(
+        col()
+            .key("issue-thread")
+            .w_full()
+            .min_w(0.0)
+            .growth(GrowthSpec::default())
+            .virtual_rows(
+                count,
+                ROW_ESTIMATE,
+                move |_: &Window, row| Cow::Owned(keyed[row].clone()),
+                move |window: &Window, row| {
+                    let browser = window.browsed();
+                    let item = browser
+                        .detail_of(&at)
+                        .and_then(|detail| places[row].of(detail));
+                    // The rows stand apart by what each holds beneath it.
+                    let held = col().w_full().min_w(0.0).pb(THREAD_GAP);
+                    match item {
+                        Some(ThreadItem::Comment(said)) => {
+                            held.child(comment(window, &at, said, &drawing, may_react))
+                        }
+                        Some(ThreadItem::Event(event)) => {
+                            held.child(happened(window, event, row, &drawing.kit))
+                        }
+                        None => el(),
+                    }
+                },
+            )
+            .on_visible_rows(|window: &mut Window, rows| window.issue_rows_seen(rows)),
+    )
 }
 
 fn comment(
     window: &Window,
-    reading: &IssueReading<'_>,
+    at: &IssueAt,
     said: &IssueComment,
-    styles: &Styles,
-    layer: &mut Vec<El>,
+    drawing: &Drawing,
+    may_react: bool,
 ) -> El {
-    let kit = &styles.kit;
+    let kit = &drawing.kit;
     let now = window.browsed().now();
     let mut by = row()
         .w_full()
@@ -585,19 +647,13 @@ fn comment(
         .child(by)
         .child(body::view(
             window,
-            &reading.at,
+            at,
+            &Said::Comment(said.id.clone()),
             &said.body,
             &comment_body_key(&said.id),
-            column(window) - CARD,
-            styles,
+            drawing,
         ))
-        .children(reactions(
-            window,
-            Some(&said.id),
-            &said.reactions,
-            kit,
-            layer,
-        ))
+        .children(reactions(Some(&said.id), &said.reactions, may_react, kit))
 }
 
 /// One thing that happened to the issue, in a line.
@@ -634,7 +690,7 @@ fn happened(window: &Window, event: &IssueEvent, place: usize, kit: &Kit) -> El 
         None => row().min_w(0.0).shrink().child(words),
     };
     row()
-        .key(format!("issue-event-{place}"))
+        .key(event_key(place))
         .w_full()
         .min_w(0.0)
         .gap(8.0)

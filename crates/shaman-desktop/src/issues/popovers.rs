@@ -28,6 +28,8 @@ pub(crate) const VIEW_SAVE_KEY: &str = "issues-view-save";
 pub(crate) const VIEW_REMOVE_KEY: &str = "issues-view-remove-confirm";
 
 const WIDTH: f32 = 280.0;
+/// How tall each view's row stands.
+const VIEW_ROW: f32 = 30.0;
 /// How tall a picker's rows grow before they scroll.
 const ROWS_HEIGHT: f32 = 280.0;
 
@@ -115,20 +117,14 @@ pub(crate) fn first_focus(browser: &IssuesBrowser) -> Option<String> {
     focused_row(browser)
 }
 
-/// A picker by `trigger`, holding `body` where `open`. `by` names the trigger apart from every other drawn, since it is
-/// how the picker finds what it stands beside.
-fn popover(
-    by: &str,
-    trigger: El,
-    open: bool,
-    label: &str,
-    body: Vec<El>,
-    kit: &Kit,
-    layer: &mut Vec<El>,
-) -> El {
-    let popover = Popover::new(format!("issues-popover-{by}"))
-        .trigger(trigger)
-        .open(open)
+fn popover_key(by: &str) -> String {
+    format!("issues-popover-{by}")
+}
+
+/// A picker holding `body`, called `label`. `by` names its trigger apart from every other drawn, since it is how the
+/// picker finds what it stands beside.
+fn surface(by: &str, label: &str, body: Vec<El>) -> Popover {
+    Popover::new(popover_key(by))
         .label(label.to_owned())
         .placement(Placement::BottomStart)
         .width(WIDTH)
@@ -142,16 +138,36 @@ fn popover(
                 .min_h(0.0)
                 .shrink()
                 .children(body),
-        );
-    if open {
-        popover.build(kit, layer)
-    } else {
-        popover.build_trigger(kit)
+        )
+}
+
+/// A picker by `trigger`, its `body` in `layer` where there is one: where it stands open.
+fn popover(
+    by: &str,
+    trigger: El,
+    label: &str,
+    body: Option<Vec<El>>,
+    kit: &Kit,
+    layer: &mut Vec<El>,
+) -> El {
+    match body {
+        Some(body) => surface(by, label, body)
+            .trigger(trigger)
+            .open(true)
+            .build(kit, layer),
+        None => Popover::new(popover_key(by))
+            .trigger(trigger)
+            .build_trigger(kit),
     }
 }
 
 /// The rows of a picker, moved through by the list's keys.
 fn rows(label: &str, role: &'static str, rows: Vec<El>) -> El {
+    rows_beside(label, role, rows, None)
+}
+
+/// [`rows`], with what acts on each standing `beside` it and no part of the list.
+fn rows_beside(label: &str, role: &'static str, rows: Vec<El>, beside: Option<El>) -> El {
     let mut list = col()
         .role(role)
         .label(label.to_owned())
@@ -179,7 +195,14 @@ fn rows(label: &str, role: &'static str, rows: Vec<El>) -> El {
         .min_h(0.0)
         .shrink()
         .scroll(ScrollSpec::default())
-        .child(list)
+        .child(
+            row()
+                .w_full()
+                .min_w(0.0)
+                .gap(2.0)
+                .child(list.grow(1.0).shrink().min_w(0.0))
+                .children(beside),
+        )
 }
 
 /// One row: `lead`, its words and what more is said of them, marked where `focused`.
@@ -244,7 +267,7 @@ impl Row {
             .focusable(true)
             .on_press(does(IssuesAct::SheetRow(self.place)));
         let row = match self.role {
-            "checkbox" | "radio" => row.checked(self.chosen),
+            "checkbox" | "radio" | "button" => row.checked(self.chosen),
             _ => row.focus_selected(self.focused),
         };
         match self.about {
@@ -333,10 +356,12 @@ pub(crate) fn views_open(window: &Window) -> bool {
 pub(crate) fn views(window: &Window, trigger: El, kit: &Kit, layer: &mut Vec<El>) -> El {
     let browser = window.browsed();
     let Some(IssuesSheet::Views(sheet)) = browser.sheet() else {
-        return popover("views", trigger, false, "Views", Vec::new(), kit, layer);
+        return popover("views", trigger, "Views", None, kit, layer);
     };
     let changing = browser.is_changing_views();
     let mut list = Vec::new();
+    // As tall a row for each view, so what renames and removes one stands beside it.
+    let mut acts = col().gap(1.0);
     let mut removing = None;
     for (place, offered) in browser.view_rows().into_iter().enumerate() {
         let saved = matches!(offered.view.id, ViewId::Saved(_));
@@ -344,21 +369,26 @@ pub(crate) fn views(window: &Window, trigger: El, kit: &Kit, layer: &mut Vec<El>
         if offered.confirming.is_some() {
             removing = Some((place, name.clone()));
         }
-        let item = Row {
-            place,
-            role: "option",
-            chosen: offered.view.active,
-            focused: offered.focused,
-            lead: None,
-            words: name.clone(),
-            about: None,
-        }
-        .draw(kit)
-        .on_press(does(IssuesAct::View(offered.view.id)))
-        .grow(1.0);
-        let mut line = row().w_full().min_w(0.0).gap(2.0).center_y().child(item);
-        if saved {
-            line = line
+        list.push(
+            Row {
+                place,
+                role: "option",
+                chosen: offered.view.active,
+                focused: offered.focused,
+                lead: None,
+                words: name.clone(),
+                about: None,
+            }
+            .draw(kit)
+            .h(VIEW_ROW)
+            .on_press(does(IssuesAct::View(offered.view.id))),
+        );
+        let beside = row()
+            .key(format!("issues-view-acts-{place}"))
+            .h(VIEW_ROW)
+            .center_y();
+        acts = acts.child(if saved {
+            beside
                 .child(
                     parts::icon_act(
                         &parts::EDIT_ICON,
@@ -378,11 +408,12 @@ pub(crate) fn views(window: &Window, trigger: El, kit: &Kit, layer: &mut Vec<El>
                         kit,
                     )
                     .label(format!("Remove {name}")),
-                );
-        }
-        list.push(line);
+                )
+        } else {
+            beside
+        });
     }
-    let mut body = vec![rows("Views", "listbox", list)];
+    let mut body = vec![rows_beside("Views", "listbox", list, Some(acts))];
     if let Some(problem) = browser.views_problem() {
         body.push(
             parts::failure(problem, "issues-views-problem", kit)
@@ -480,13 +511,13 @@ pub(crate) fn views(window: &Window, trigger: El, kit: &Kit, layer: &mut Vec<El>
         )
     };
     body.push(foot.children(failed(sheet.failure.as_deref(), kit)));
-    popover("views", trigger, true, "Views", body, kit, layer)
+    popover("views", trigger, "Views", Some(body), kit, layer)
 }
 
 /// The states the issue may be moved to, by `trigger`.
 pub(crate) fn state(window: &Window, trigger: El, kit: &Kit, layer: &mut Vec<El>) -> El {
     let Some(IssuesSheet::State(sheet)) = window.browsed().sheet() else {
-        return popover("state", trigger, false, "State", Vec::new(), kit, layer);
+        return popover("state", trigger, "State", None, kit, layer);
     };
     let list = sheet
         .states
@@ -510,67 +541,27 @@ pub(crate) fn state(window: &Window, trigger: El, kit: &Kit, layer: &mut Vec<El>
         body.push(busy("Changing the state…", kit));
     }
     body.extend(failed(sheet.failure.as_deref(), kit));
-    popover("state", trigger, true, "State", body, kit, layer)
+    popover("state", trigger, "State", Some(body), kit, layer)
 }
 
-/// The labels or the assignees of the issue shown, by `trigger`.
+/// The labels or the assignees of the issue shown, or with `draft` of the one being filed, by `trigger`.
 pub(crate) fn choices(
     window: &Window,
     kind: PickerKind,
+    draft: bool,
     trigger: El,
     kit: &Kit,
     layer: &mut Vec<El>,
 ) -> El {
-    match window.browsed().sheet() {
-        Some(IssuesSheet::Choices(sheet)) if sheet.kind == kind => popover(
-            kind.title(),
-            trigger,
-            true,
-            kind.title(),
-            choices_body(window, sheet, kit),
-            kit,
-            layer,
-        ),
-        _ => popover(
-            kind.title(),
-            trigger,
-            false,
-            kind.title(),
-            Vec::new(),
-            kit,
-            layer,
-        ),
-    }
-}
-
-/// Those of the issue being filed, by `trigger` on its form.
-pub(crate) fn draft_choices(
-    window: &Window,
-    kind: PickerKind,
-    trigger: El,
-    kit: &Kit,
-    layer: &mut Vec<El>,
-) -> El {
-    match window.browsed().choices() {
-        Some(sheet) if sheet.kind == kind => popover(
-            &format!("draft-{}", kind.title()),
-            trigger,
-            true,
-            kind.title(),
-            choices_body(window, sheet, kit),
-            kit,
-            layer,
-        ),
-        _ => popover(
-            &format!("draft-{}", kind.title()),
-            trigger,
-            false,
-            kind.title(),
-            Vec::new(),
-            kit,
-            layer,
-        ),
-    }
+    let browser = window.browsed();
+    let filing = matches!(browser.sheet(), Some(IssuesSheet::Create(_)));
+    let body = browser
+        .choices()
+        .filter(|sheet| sheet.kind == kind && filing == draft)
+        .map(|sheet| choices_body(window, sheet, kit));
+    // The form stands over the inspector, whose own triggers are drawn beneath it.
+    let by = format!("{}{}", if draft { "draft-" } else { "" }, kind.title());
+    popover(&by, trigger, kind.title(), body, kit, layer)
 }
 
 fn choices_body(window: &Window, sheet: &ChoicesSheet, kit: &Kit) -> Vec<El> {
@@ -644,28 +635,25 @@ fn choices_body(window: &Window, sheet: &ChoicesSheet, kit: &Kit) -> Vec<El> {
     body
 }
 
-/// The reactions that may be given to the issue, or to its comment `comment`, by `trigger`.
-pub(crate) fn reactions(
-    window: &Window,
-    comment: Option<&str>,
-    trigger: El,
-    kit: &Kit,
-    layer: &mut Vec<El>,
-) -> El {
+/// `trigger`, which opens the reactions that may be given to the issue or to its comment `comment`, for
+/// [`reactions`] to stand by.
+pub(crate) fn reactions_trigger(comment: Option<&str>, trigger: El, kit: &Kit) -> El {
+    Popover::new(popover_key(&reacting(comment)))
+        .trigger(trigger)
+        .build_trigger(kit)
+}
+
+/// What names the reactions' trigger of the issue, or of its comment `comment`.
+fn reacting(comment: Option<&str>) -> String {
+    format!("react-{}", comment.unwrap_or("issue"))
+}
+
+/// The reactions that may be given, where they stand open: pushed into `layer` apart from their trigger, which a row
+/// of the thread builds only while it is in view.
+pub(crate) fn reactions(window: &Window, kit: &Kit, layer: &mut Vec<El>) {
     let browser = window.browsed();
-    let sheet = match browser.sheet() {
-        Some(IssuesSheet::Reactions(sheet)) if sheet.comment.as_deref() == comment => sheet,
-        _ => {
-            return popover(
-                &format!("react-{}", comment.unwrap_or("issue")),
-                trigger,
-                false,
-                "Reactions",
-                Vec::new(),
-                kit,
-                layer,
-            );
-        }
+    let Some(IssuesSheet::Reactions(sheet)) = browser.sheet() else {
+        return;
     };
     let list = browser
         .reaction_rows()
@@ -675,7 +663,8 @@ pub(crate) fn reactions(
             Some(
                 Row {
                     place,
-                    role: "checkbox",
+                    // Pressed or not, as the reactions already given are beside it.
+                    role: "button",
                     chosen: given,
                     focused,
                     lead: Some(
@@ -696,30 +685,16 @@ pub(crate) fn reactions(
         body.push(busy("Changing the reaction…", kit));
     }
     body.extend(failed(sheet.failure.as_deref(), kit));
-    popover(
-        &format!("react-{}", comment.unwrap_or("issue")),
-        trigger,
-        true,
-        "Reactions",
-        body,
-        kit,
-        layer,
-    )
+    surface(&reacting(sheet.comment.as_deref()), "Reactions", body)
+        .open(true)
+        .build_overlay(kit, layer);
 }
 
 /// The top-level Sessions the issue may be linked to, by `trigger`: pressing one links it or takes its link away.
 pub(crate) fn link(window: &Window, trigger: El, kit: &Kit, layer: &mut Vec<El>) -> El {
     let browser = window.browsed();
     let Some(IssuesSheet::Link(sheet)) = browser.sheet() else {
-        return popover(
-            "link",
-            trigger,
-            false,
-            "Link to session",
-            Vec::new(),
-            kit,
-            layer,
-        );
+        return popover("link", trigger, "Link to session", None, kit, layer);
     };
     let offered = browser.link_rows();
     let none = offered.is_empty() && !browser.is_reading_sessions();
@@ -776,7 +751,7 @@ pub(crate) fn link(window: &Window, trigger: El, kit: &Kit, layer: &mut Vec<El>)
         );
     }
     body.extend(failed(sheet.failure.as_deref(), kit));
-    popover("link", trigger, true, "Link to session", body, kit, layer)
+    popover("link", trigger, "Link to session", Some(body), kit, layer)
 }
 
 /// What opens the labels or assignees on the form of an issue being filed.

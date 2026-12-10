@@ -8,7 +8,6 @@ use shaman_client_model::issues::{
     TextField, plain,
 };
 use shaman_client_model::status::StatusRole;
-use shaman_protocol::IssueLabel;
 
 use super::{IssuesAct, does, parts, popovers};
 use crate::chords::list_step;
@@ -365,7 +364,7 @@ fn form(window: &Window, sheet: &CreateSheet, kit: &Kit, over: &mut Vec<El>) -> 
             .gap(6.0)
             .wrap()
             .center_y()
-            .child(popovers::draft_choices(window, kind, trigger, kit, over));
+            .child(popovers::choices(window, kind, true, trigger, kit, over));
         if held.is_empty() {
             line = line.child(parts::quiet("None", kit));
         }
@@ -374,17 +373,7 @@ fn form(window: &Window, sheet: &CreateSheet, kit: &Kit, over: &mut Vec<El>) -> 
     let labels = sheet
         .labels
         .iter()
-        .map(|name| {
-            parts::label_pill(
-                &IssueLabel {
-                    name: name.clone(),
-                    color: None,
-                    description: None,
-                },
-                kit,
-            )
-            .max_w(220.0)
-        })
+        .map(|name| parts::label_pill(&sheet.label(name), kit).max_w(220.0))
         .collect();
     let assignees = sheet
         .assignees

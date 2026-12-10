@@ -51,6 +51,17 @@ fn node(number: u64) -> Value {
         "repository": { "nameWithOwner": REPOSITORY },
         "labels": { "pageInfo": { "hasNextPage": false }, "nodes": [{ "name": "bug" }] },
         "assignees": { "pageInfo": { "hasNextPage": false }, "nodes": [] },
+        "closedByPullRequestsReferences": {
+            "pageInfo": { "hasNextPage": false },
+            "nodes": [{
+                "__typename": "PullRequest",
+                "number": 40,
+                "title": "Steady the menu",
+                "url": format!("https://github.com/{REPOSITORY}/pull/40"),
+                "state": "OPEN",
+                "repository": { "nameWithOwner": REPOSITORY },
+            }],
+        },
         "comments": {
             "totalCount": 0,
             "pageInfo": { "hasPreviousPage": false },
@@ -86,7 +97,26 @@ fn hold_issues(github: &FakeGithub) {
                 } } }))
             })
         })
-        .on_graphql_field("repository", |_, _| json!({ "hasIssuesEnabled": true }))
+        .on_graphql_field("repository", |_, _| {
+            json!({ "hasIssuesEnabled": true, "pullRequest": {
+                "number": 40,
+                "url": format!("https://github.com/{REPOSITORY}/pull/40"),
+                "title": "Steady the menu",
+                "body": "",
+                "state": "OPEN",
+                "isDraft": false,
+                "headRefName": "steady",
+                "baseRefName": "main",
+                "headRefOid": "0123456789abcdef0123456789abcdef01234567",
+                "updatedAt": "2026-01-01T00:00:00Z",
+                "mergeable": "MERGEABLE",
+                "reviewDecision": null,
+                "author": { "login": "octocat" },
+                "commits": { "nodes": [{ "commit": {
+                    "statusCheckRollup": { "state": "FAILURE" },
+                } }] },
+            } })
+        })
         .on_path(
             Method::GET,
             "/user-attachments/assets/shot.png",
@@ -224,6 +254,16 @@ fn an_issue_is_listed_read_with_its_image_commented_on_and_a_session_begun_from_
     let fetched = github.requests_to_path("/user-attachments/assets/shot.png");
     assert!(!fetched.is_empty(), "GitHub was asked for it");
 
+    // How the checks of the pull request closing it stand, read of the Server once for the issue's reading.
+    let named = inspector::item_key(&InspectorItem::PullRequest(format!(
+        "https://github.com/{REPOSITORY}/pull/40"
+    )));
+    served.until("its pull request's checks are said", |rt| {
+        within(rt, &named)
+            .iter()
+            .any(|drawn| drawn.text.as_deref() == Some("Closes this issue · open · checks failing"))
+            .then_some(())
+    });
     push(&mut served, reader::COMMENT_KEY);
     write(&mut served, "On it");
     push(&mut served, reader::SEND_KEY);
@@ -238,6 +278,12 @@ fn an_issue_is_listed_read_with_its_image_commented_on_and_a_session_begun_from_
         1
     );
     assert_eq!(served.rt.state.issues.fields.comment.text, "");
+    let checked = github
+        .graphql_requests()
+        .iter()
+        .filter(|request| request.query.contains("statusCheckRollup"))
+        .count();
+    assert_eq!(checked, 1, "both issues name one, read of GitHub once");
 
     // The Landing is ready to begin from it, in a Worktree of its own.
     push(&mut served, &inspector::item_key(&InspectorItem::Start));

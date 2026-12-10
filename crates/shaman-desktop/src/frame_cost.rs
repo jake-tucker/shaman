@@ -300,6 +300,56 @@ fn snapshot_last_settled(snapshot: &SessionSnapshot) -> String {
     UnitKey::Message(message.id).to_string()
 }
 
+/// How many comments the long issue's thread holds.
+const COMMENTS: usize = 200;
+
+#[test]
+#[ignore = "a timing harness that gates nothing; run it by hand from a release build"]
+fn issue_thread_frame_cost() {
+    let mut rt = opened().rt;
+    rt.update(|window, _| {
+        crate::scenes::pose_issues(window, |world| {
+            let now = world.now;
+            let issue = world
+                .issue(&Default::default(), "128")
+                .expect("the first issue");
+            issue.comments = (0..COMMENTS)
+                .map(|at| {
+                    fixtures::issues::comment(
+                        &format!("long-{at}"),
+                        "lin",
+                        &[paragraph(at), agent_text(40)].join("\n\n"),
+                        now - 1_000_000 + at as u64,
+                    )
+                })
+                .collect();
+        });
+    });
+    let first = frame(&mut rt, 0.0);
+    for _ in 0..4 {
+        rt.frame(0.5);
+    }
+    println!("## An issue's thread of {COMMENTS} comments, headless\n");
+    println!("- its first frame: {first:.1} ms");
+    let view = crate::testing::element(&rt, crate::issues::reader::READER_KEY).rect;
+    let at = (view[0] + view[2] / 2.0, view[1] + view[3] / 2.0);
+    let end = crate::issues::reader::comment_key(&format!("long-{}", COMMENTS - 1));
+    println!(
+        "- wheeled from the head to the foot: {}",
+        spread(wheel_to(&mut rt, at, &end, -240.0))
+    );
+    press(&mut rt, crate::issues::inbox::SEARCH_KEY);
+    let mut keys = Vec::new();
+    for _ in 0..60 {
+        rt.key(KeyEvent {
+            key: Key::Text("s".to_owned()),
+            mods: Mods::default(),
+        });
+        keys.push(frame(&mut rt, 0.0));
+    }
+    println!("- a keystroke's commit in the search: {}", spread(keys));
+}
+
 #[test]
 #[ignore = "a timing harness that gates nothing; run it by hand from a release build"]
 fn icon_picker_frame_cost() {

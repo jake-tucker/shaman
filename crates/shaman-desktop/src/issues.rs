@@ -15,8 +15,7 @@
 //! Anyone may write an issue, so a body is drawn by [`body`] alone, which says what it keeps to.
 
 use std::cell::RefCell;
-use std::collections::{BTreeMap, HashMap};
-use std::rc::Rc;
+use std::collections::BTreeMap;
 use std::time::Duration;
 
 use rune::{El, Icon, Key as RuneKey, KeyEvent, TextEdit, Tx};
@@ -28,7 +27,7 @@ use shaman_client_model::forge_media::ForgeMedia;
 use shaman_client_model::issues::{
     ActiveSession, CreateField, CreateStep, CreateTarget, FilterChoice, InspectorItem, IssueAt,
     IssuesAnswer, IssuesBrowser, IssuesFocus, IssuesOutcome, IssuesSheet, OriginScope,
-    StartFromIssue, TextField, ViewId,
+    StartFromIssue, TextField, ThreadItem, ViewId,
 };
 use shaman_client_runtime::RuntimeRequest;
 use shaman_protocol::{IssueReactionKind, SessionReference};
@@ -47,6 +46,12 @@ pub(crate) mod popovers;
 pub(crate) mod reader;
 #[cfg(test)]
 mod tests;
+
+use body::Said;
+
+/// How many rows of a thread past those in view may still hold an image near it: an image is near within some hundreds
+/// of points ([`body`]), and no row is shorter than a line.
+const ROWS_NEAR: usize = 24;
 
 /// Element key of the toggle in the Sidebar's foot.
 pub(crate) const ISSUES_BUTTON_KEY: &str = "sidebar-issues";
@@ -129,8 +134,6 @@ pub(crate) enum IssuesAct {
 /// What the window holds of the browser beside the shared model's state.
 #[derive(Default)]
 pub(crate) struct IssuesView {
-    /// Whether the Aside was open as the browser opened, so leaving it puts it back.
-    aside_before_open: Option<bool>,
     /// Whether the filters stand open.
     pub(crate) filters_open: bool,
     /// Whether the menu of the Servers read does.
@@ -138,12 +141,15 @@ pub(crate) struct IssuesView {
     pub(crate) fields: Fields,
     /// The issue the fields of the reader were last of.
     fields_of: Option<IssueAt>,
-    /// The images in or near view, by the key each is drawn under.
-    in_view: BTreeMap<String, (IssueAt, ForgeMedia)>,
+    /// Where the images in or near view stand, by the key each is drawn under: the issue, what of it says it, and its
+    /// place there. Which image that is follows from what is said there now.
+    in_view: BTreeMap<String, (IssueAt, Said, usize)>,
+    /// Which of the thread's rows are in view, as the list that draws it last said.
+    rows_in_view: std::ops::Range<usize>,
     /// Which of them its Server was last asked for.
     shown: Vec<ForgeMedia>,
     /// The bodies last drawn, made ready to draw.
-    bodies: RefCell<HashMap<String, Rc<body::Readable>>>,
+    bodies: RefCell<body::Bodies>,
 }
 
 /// Each field's text as the reader edits it, with its caret: handed to the model on each edit, and taken from it
@@ -180,11 +186,8 @@ pub(crate) fn does(act: IssuesAct) -> impl Fn(&mut Window, &mut Tx) + Clone + 's
 /// The toggle in the Sidebar's foot, beside the one for Metrics.
 pub(crate) fn sidebar_button(window: &Window, kit: &Kit) -> El {
     let active = window.issues_open();
-    let label = if active {
-        "Close issues"
-    } else {
-        "Show issues"
-    };
+    // One name, pressed or not: which it is says whether it opens or closes.
+    let label = shaman_client_model::issues::ISSUES;
     let mut button = IconButton::new(&ISSUES_ICON)
         .variant(if active {
             IconButtonVariant::Ghost
@@ -221,11 +224,11 @@ impl Window {
         self.issues_open() && matches!(self.model.issues().sheet(), Some(IssuesSheet::Create(_)))
     }
 
-    /// Whether a menu or a picker of the browser's stands open over the panes.
+    /// Whether a menu or a picker of the browser's stands open over the panes, taking what is pressed outside it. The
+    /// filters are no such thing: they stand in the inbox, beside everything else.
     pub(crate) fn issues_menu_open(&self) -> bool {
         self.issues_open()
-            && (self.issues.filters_open
-                || self.issues.origins_open
+            && (self.issues.origins_open
                 || self.model.issues().sheet().is_some_and(popovers::is_one))
     }
 
@@ -236,6 +239,12 @@ impl Window {
             .take_asks()
             .into_iter()
             .map(|ask| Ask::Runtime(RuntimeRequest::Issues(ask)))
+            .chain(
+                self.model
+                    .take_pull_request_asks()
+                    .into_iter()
+                    .map(|ask| Ask::Runtime(RuntimeRequest::PullRequestStatuses(ask))),
+            )
             .collect()
     }
 
@@ -275,8 +284,7 @@ impl Window {
         self.composer.focused = false;
         self.queue.focused = false;
         self.set_model_focus(shaman_client_model::keys::FocusedSurface::Main);
-        self.issues.aside_before_open = Some(self.panes.aside_wanted());
-        self.panes.want_aside(true);
+        self.panes.lend_aside();
         let now = self.session_clock.now();
         self.model.issues_mut().tick(now);
         self.model.arrive_at_issues();
@@ -300,11 +308,9 @@ impl Window {
         self.issues.fields.search.focused = false;
         self.issues.in_view.clear();
         self.issues.bodies.borrow_mut().clear();
-        self.show_issue_media();
+        self.show_issue_media(Vec::new());
         self.forge_media.close_lightbox_quietly();
-        if let Some(wanted) = self.issues.aside_before_open.take() {
-            self.panes.want_aside(wanted);
-        }
+        self.panes.return_aside();
     }
 
     pub(crate) fn close_issues(&mut self, tx: &mut Tx) {
@@ -489,6 +495,7 @@ impl Window {
                     browser.sheet(),
                     Some(IssuesSheet::Create(sheet)) if sheet.step == CreateStep::Form && sheet.picking.is_none()
                 ) {
+                    browser.read_draft_labels();
                     tx.focus_when_shown(create::TITLE_KEY, false);
                 }
                 return outcome;
@@ -770,43 +777,88 @@ impl Window {
         self.reply(Vec::new());
     }
 
-    /// Notes that the image drawn under `key` came in or near view, or left it.
+    /// Notes that the image drawn under `key`, which stands at `place`, came in or near view, or left it.
     pub(crate) fn issue_image_seen(
         &mut self,
         key: String,
-        at: IssueAt,
-        media: ForgeMedia,
+        place: (IssueAt, Said, usize),
         in_view: bool,
     ) {
         if in_view {
-            self.issues.in_view.insert(key, (at, media));
+            self.issues.in_view.insert(key, place);
         } else {
             self.issues.in_view.remove(&key);
         }
         self.note_issue_media();
     }
 
-    /// Lets go of the images of an issue no longer the one shown, and has the rest in view fetched.
-    fn note_issue_media(&mut self) {
-        let shown = self.model.issues().selected();
-        self.issues
-            .in_view
-            .retain(|_, (at, _)| Some(&*at) == shown.as_ref());
-        self.show_issue_media();
+    /// Notes which rows of the thread are in view: an image in a row the list let go of went with it, which says
+    /// nothing as it goes. Answers whether an image is drawn another way for it.
+    pub(crate) fn issue_rows_seen(&mut self, rows: std::ops::Range<usize>) -> bool {
+        if self.issues.rows_in_view == rows {
+            return false;
+        }
+        self.issues.rows_in_view = rows;
+        self.note_issue_media()
     }
 
-    /// Tells the image cache what is in view, where that changed.
-    fn show_issue_media(&mut self) {
-        let mut shown: Vec<ForgeMedia> = Vec::new();
-        for (_, media) in self.issues.in_view.values() {
-            if !shown.contains(media) {
-                shown.push(media.clone());
+    /// Asks for what the images in view now are: those of another issue, and those a body no longer shows, let go of,
+    /// and one put in another's place asked for in its stead. Answers whether that changed what is shown.
+    fn note_issue_media(&mut self) -> bool {
+        let browser = self.model.issues();
+        let shown = browser.selected();
+        let detail = shown.as_ref().and_then(|at| browser.detail_of(at));
+        // An edit stands in the place of the body, whose images come back with it.
+        let body_drawn = browser.edit_written().is_none();
+        let near = detail.map(|detail| {
+            let places = browser.thread_places(detail);
+            let rows = &self.issues.rows_in_view;
+            let from = rows.start.saturating_sub(ROWS_NEAR).min(places.len());
+            let to = rows.end.saturating_add(ROWS_NEAR).min(places.len());
+            places[from..to]
+                .iter()
+                .filter_map(|place| match place.of(detail) {
+                    Some(ThreadItem::Comment(comment)) => Some(comment),
+                    _ => None,
+                })
+                .collect::<Vec<_>>()
+        });
+        let mut media: Vec<ForgeMedia> = Vec::new();
+        let bodies = &self.issues.bodies;
+        self.issues.in_view.retain(|_, (at, said, place)| {
+            if Some(&*at) != shown.as_ref() {
+                return false;
             }
+            let source = match said {
+                Said::Issue => detail.map(|detail| detail.body.as_str()),
+                Said::Comment(id) => near.as_ref().and_then(|near| {
+                    near.iter()
+                        .find(|comment| comment.id == *id)
+                        .map(|comment| comment.body.as_str())
+                }),
+            };
+            let Some(source) = source else {
+                return false;
+            };
+            if (body_drawn || *said != Said::Issue)
+                && let Some(one) = body::media_of(at, &bodies.borrow_mut().of(source), *place)
+                && !media.contains(&one)
+            {
+                media.push(one);
+            }
+            true
+        });
+        self.show_issue_media(media)
+    }
+
+    /// Tells the image cache that `shown` is what is in view, answering whether that is news.
+    fn show_issue_media(&mut self, shown: Vec<ForgeMedia>) -> bool {
+        if shown == self.issues.shown {
+            return false;
         }
-        if shown != self.issues.shown {
-            self.issues.shown.clone_from(&shown);
-            self.show_forge_media(shown);
-        }
+        self.issues.shown.clone_from(&shown);
+        self.show_forge_media(shown);
+        true
     }
 
     /// What moves of its own accord at the start of a frame: a countdown reading differently, a rate limit run out, a
@@ -848,6 +900,9 @@ impl Window {
     fn rescue_issues_focus(&mut self, tx: &mut Tx) -> bool {
         let sidebar = self.panes.sidebar.is_open() || self.panes.sidebar.is_peeking();
         let aside = self.panes.aside.is_open();
+        // What stood open in the Sidebar shuts with it, wherever the keys are.
+        self.issues.filters_open &= sidebar;
+        self.issues.origins_open &= sidebar;
         let browser = self.model.issues_mut();
         // A picker goes with the pane it stands beside.
         if browser
@@ -870,8 +925,6 @@ impl Window {
         }
         browser.set_focus(IssuesFocus::Reader);
         self.issues.fields.search.focused = false;
-        self.issues.filters_open &= sidebar;
-        self.issues.origins_open &= sidebar;
         if !self.window_covered() {
             tx.focus_when_shown(reader::READER_KEY, false);
         }
