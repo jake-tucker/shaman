@@ -74,6 +74,7 @@ mod origins;
 mod provider_detection;
 mod provider_inventory;
 mod provider_removals;
+mod pull_request_reads;
 mod registry_installs;
 mod remote_following;
 mod remote_subagents;
@@ -465,6 +466,9 @@ pub(crate) struct SessionOperations {
     /// (ADR-0110), and how long its beginning waits on them; none for a
     /// Server built without them.
     issues: Option<issue_links::IssueReads>,
+    /// The Forge a Session begun on a pull request reads it of, and how long
+    /// its beginning waits on it; none for a Server built without one.
+    pull_requests: Option<pull_request_reads::PullRequestReads>,
 }
 
 impl SessionOperations {
@@ -525,7 +529,19 @@ impl SessionOperations {
             remote_following,
             remote_subagents,
             issues: None,
+            pull_requests: None,
         }
+    }
+
+    /// Reads the pull request a Session is begun on of `forge`, its
+    /// beginning waiting on it no longer than `budget`.
+    pub(super) fn with_pull_requests(
+        mut self,
+        forge: crate::forge::Forge,
+        budget: Duration,
+    ) -> Self {
+        self.pull_requests = Some(pull_request_reads::PullRequestReads { forge, budget });
+        self
     }
 
     /// Reads the issues a Session is begun from or linked to through
@@ -579,7 +595,6 @@ impl SessionOperations {
     pub(crate) async fn begin_session(
         &self,
         mut request: CreateSessionRequest,
-        pull_request: Option<crate::provider::PullRequestContext>,
     ) -> Result<StoreOutcome<SessionSnapshot>, PromptRefusal> {
         if request
             .approval_posture
@@ -589,14 +604,23 @@ impl SessionOperations {
             return Err(PromptRefusal::UnknownApprovalPosture);
         }
         self.check_prompt_attachments(&request.prompt).await?;
-        // A Session begun from issues links them as it is made: what each
-        // says is read before any lock is taken, since its tracker may be
-        // slow to say, so the links stand complete and its first Turn carries
-        // them.
-        let issue_context = self
-            .read_linked_issues(&mut request.linked_issues)
-            .await
-            .map_err(PromptRefusal::IssueLink)?;
+        // A Session begun from issues or on a pull request links them as it
+        // is made: what each says is read before any lock is taken, since who
+        // is asked may be slow to say, so the links stand complete and its
+        // first Turn carries them. All are read at once, so it waits on the
+        // slowest alone, and not at all past an issue it is refused for.
+        let (issue_context, pull_request) = tokio::try_join!(
+            async {
+                self.read_linked_issues(&mut request.linked_issues)
+                    .await
+                    .map_err(PromptRefusal::IssueLink)
+            },
+            async {
+                Ok(self
+                    .read_checked_out_pull_request(&mut request.linked_pull_requests)
+                    .await)
+            },
+        )?;
 
         let _preparation_serial = if request.preparation_id.is_some() {
             Some(self.preparations.serial.lock().await)

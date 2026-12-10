@@ -16,7 +16,6 @@ use std::{
     collections::{HashMap, HashSet},
     path::{Path, PathBuf},
     sync::{Arc, Mutex},
-    time::Duration,
 };
 
 use axum::{
@@ -48,7 +47,6 @@ use crate::{
         SessionPullRequestLink, SessionPullRequestLinks, UnlinkPullRequestRequest,
         WorkingTreeStatus, WorkingTreeStatusRequest,
     },
-    provider::{PullRequestContext, PullRequestDescription},
     sessions::{CheckoutMove, HoldsNoLinks, PullRequestLinkError, SessionStore},
     source_control::{
         BranchStanding, LocalWorkingTreeStatus, PullRequestCheckoutPlace, PullRequestCheckoutPlan,
@@ -247,8 +245,6 @@ pub(super) struct PullRequests {
     /// The commit each branch stood at as its pull request was last read, so
     /// it is read again only where the branch moved since.
     read_at: Arc<Mutex<HashMap<BranchKey, String>>>,
-    /// How long a Session's beginning waits on what its first Turn is told.
-    context_timeout: Duration,
 }
 
 impl PullRequests {
@@ -257,7 +253,6 @@ impl PullRequests {
         source_control: SourceControlService,
         sessions: SessionStore,
         branches: BranchStatuses,
-        context_timeout: Duration,
     ) -> Self {
         Self {
             forge,
@@ -266,7 +261,6 @@ impl PullRequests {
             branches,
             refreshing: Arc::default(),
             read_at: Arc::default(),
-            context_timeout,
         }
     }
 
@@ -320,7 +314,12 @@ impl PullRequests {
                         .branches
                         .cached(&key)
                         .is_some_and(|status| status.pull_request.is_none());
-                if (moved || may_have_one) && this.branches.recently_observed(&checkout.id) {
+                // A Forge that fails is asked no more often for a branch that
+                // moves: it is read once its backoff passes, by whoever looks.
+                if (moved || may_have_one)
+                    && !this.branches.is_backing_off(&key)
+                    && this.branches.recently_observed(&checkout.id)
+                {
                     this.refresh_behind(checkout.root, key);
                 }
             }
@@ -880,53 +879,6 @@ impl PullRequests {
                 );
             }
         });
-    }
-
-    /// What the first Turn of a Session begun with `links` tells its Agent
-    /// of the pull request it was checked out to work on, where it was: its
-    /// snapshot read afresh where it can be, onto its link too, and its
-    /// description beside it. A Forge that does not answer in time keeps no
-    /// Session from beginning: its Agent is told what the link says, and that
-    /// the description could not be read.
-    pub(super) async fn first_turn_context(
-        &self,
-        links: &mut [SessionPullRequestLink],
-    ) -> Option<PullRequestContext> {
-        let link = links
-            .iter_mut()
-            .find(|link| link.source == PullRequestLinkSource::Checkout)?;
-        link.pull_request = link.pull_request.normalized()?;
-        link.url = Some(link.pull_request.page());
-        let read = tokio::time::timeout(
-            self.context_timeout,
-            self.forge.pull_request(
-                &link.pull_request,
-                Priority::Interactive,
-                BatchPolicy::INTERACTIVE,
-            ),
-        )
-        .await
-        .unwrap_or_else(|_| {
-            Err(ForgeError::new(
-                ForgeErrorKind::UpstreamUnavailable,
-                "the host did not answer in time",
-            ))
-        });
-        let description = match read {
-            Ok(read) => {
-                let detail = read.into_value();
-                link.snapshot = Some(detail.snapshot);
-                link.url = Some(detail.url);
-                Some(PullRequestDescription::of(&detail.body, detail.body_bytes))
-            }
-            Err(error) => {
-                tracing::warn!(
-                    "the pull request a Session was begun on could not be read: {error}"
-                );
-                None
-            }
-        };
-        PullRequestContext::of_link(link, description)
     }
 }
 

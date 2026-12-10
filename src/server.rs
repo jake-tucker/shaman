@@ -489,7 +489,7 @@ pub struct ServerTimings {
     pub branch_statuses: crate::forge::BranchStatusTimings,
     /// How long a Session begun on a pull request waits for what it is told
     /// of it to be read afresh, before it begins on what its link says.
-    pub pull_request_context_timeout: Duration,
+    pub pull_request_read_budget: Duration,
     /// Where updates come from, if anywhere, what is installed, and how often
     /// the updater checks; injectable so a test stands a release server in
     /// for GitHub's, poses its install, and checks at millisecond scale.
@@ -582,7 +582,7 @@ impl Default for ServerTimings {
             acp_registry: crate::provider::AcpRegistryAccess::default(),
             forge: crate::forge::ForgeAccess::default(),
             branch_statuses: crate::forge::BranchStatusTimings::default(),
-            pull_request_context_timeout: Duration::from_secs(5),
+            pull_request_read_budget: Duration::from_secs(5),
             updates: crate::updater::UpdaterAccess::default(),
             build_identity: None,
             wsl_transport: None,
@@ -2656,7 +2656,9 @@ async fn start(
         }
         None => operations,
     };
-    let operations = operations.with_issues(issues.clone(), timings.issue_read_budget);
+    let operations = operations
+        .with_issues(issues.clone(), timings.issue_read_budget)
+        .with_pull_requests(forge.clone(), timings.pull_request_read_budget);
     // A pending Move settles as its Session's Turn does, asked for by that
     // Session's Provider actor, and as this Server starts.
     let (move_settlements, asked_move_settlements) = tokio::sync::mpsc::unbounded_channel();
@@ -2730,7 +2732,6 @@ async fn start(
         source_control.clone(),
         sessions.clone(),
         crate::forge::BranchStatuses::new(timings.clock.clone(), timings.branch_statuses),
-        timings.pull_request_context_timeout,
     );
     pull_requests.follow_checkout_moves();
     let state = AppState {
@@ -4560,20 +4561,14 @@ async fn create_session(State(state): State<AppState>, request: Request) -> Resp
     if let Some(refused) = users_act_refused(&state, request.headers()) {
         return refused;
     }
-    let mut request =
+    let request =
         match decode_posture_command::<CreateSessionRequest>(&state, request, "Session creation")
             .await
         {
             Ok(request) => request,
             Err(response) => return response,
         };
-    // A Session begun on a pull request checked out tells its Agent of it at
-    // the head of its first Turn, unseen in its Transcript.
-    let first_turn = state
-        .pull_requests
-        .first_turn_context(&mut request.linked_pull_requests)
-        .await;
-    match state.operations.begin_session(request, first_turn).await {
+    match state.operations.begin_session(request).await {
         Ok(StoreOutcome::Created(snapshot)) => {
             (StatusCode::CREATED, Json(snapshot)).into_response()
         }

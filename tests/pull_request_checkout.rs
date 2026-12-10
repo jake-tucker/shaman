@@ -873,3 +873,70 @@ async fn a_revision_or_remote_is_never_read_as_an_option_of_git() {
         Err(PullRequestCheckoutRefusal::Failed(why)) if why.contains("is no remote")
     ));
 }
+
+/// Two checkouts of one pull request overlap: the one that fetched first is
+/// checked out last, and leaves the branch where the other moved it.
+#[tokio::test]
+async fn a_checkout_that_fetched_earlier_never_moves_the_branch_back() {
+    let fixture = fixture();
+    fixture.fix_published();
+    let plan = fixture.fix_in_worktree();
+    let made = fixture.check_out(&plan).await.unwrap();
+    let repository = fixture.repository().await;
+    let fetch = || fixture.adapter.fetch_pull_request(&fixture.main, &plan);
+
+    fixture.commit(&fixture.seed, "fix.txt", "second\n");
+    fixture.publish(7, "fix", &fixture.upstream);
+    let earlier = fetch().await.unwrap();
+    fixture.commit(&fixture.seed, "fix.txt", "third\n");
+    let latest = fixture.publish(7, "fix", &fixture.upstream);
+    let later = fetch().await.unwrap();
+    for fetched in [&later, &earlier] {
+        let checked = fixture
+            .adapter
+            .checkout_pull_request(&repository, &fixture.main, &plan, fetched, &|_| false)
+            .await
+            .unwrap();
+        assert!(checked.is_on_pr_head);
+        assert_eq!(fixture.git(&made.root, &["rev-parse", "HEAD"]), latest);
+    }
+}
+
+/// What the user had Git ignore is theirs all the same: a pull request that
+/// brings a file of its name neither moves over it nor switches to itself.
+#[tokio::test]
+async fn an_ignored_file_in_the_way_is_never_written_over() {
+    let fixture = fixture();
+    fixture.fix_published();
+    let exclude = fixture.main.join(".git").join("info").join("exclude");
+    std::fs::create_dir_all(exclude.parent().unwrap()).unwrap();
+    std::fs::write(&exclude, "*.log\n").unwrap();
+    let made = fixture.check_out(&fixture.fix_in_worktree()).await.unwrap();
+    let before = fixture.git(&made.root, &["rev-parse", "HEAD"]);
+    fixture.commit(&fixture.seed, "run.log", "theirs\n");
+    fixture.publish(7, "fix", &fixture.upstream);
+    let mine = made.root.join("run.log");
+    std::fs::write(&mine, "mine\n").unwrap();
+    let kept = fixture.check_out(&fixture.fix_in_worktree()).await.unwrap();
+    assert!(!kept.is_on_pr_head);
+    assert_eq!(std::fs::read_to_string(&mine).unwrap(), "mine\n");
+    assert_eq!(fixture.git(&made.root, &["rev-parse", "HEAD"]), before);
+
+    std::fs::remove_file(&mine).unwrap();
+    fixture.git(
+        &fixture.main,
+        &["worktree", "remove", made.root.to_str().unwrap()],
+    );
+    fixture.git(&fixture.main, &["branch", "--quiet", "-D", "fix"]);
+    let mine = fixture.main.join("run.log");
+    std::fs::write(&mine, "mine\n").unwrap();
+    let refused = fixture.check_out(&fixture.fix_locally()).await;
+    assert!(
+        matches!(
+            refused,
+            Err(PullRequestCheckoutRefusal::UntrackedCollision(_))
+        ),
+        "{refused:?}"
+    );
+    assert_eq!(std::fs::read_to_string(&mine).unwrap(), "mine\n");
+}

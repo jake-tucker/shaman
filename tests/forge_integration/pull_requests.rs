@@ -37,6 +37,9 @@ use crate::support::{
 };
 
 const UPSTREAM_URL: &str = "https://github.com/acme/widget.git";
+/// How long a Session's beginning waits here on what it is begun from.
+const ISSUE_BUDGET: Duration = Duration::from_millis(1500);
+const PULL_REQUEST_BUDGET: Duration = Duration::from_millis(1000);
 const ORIGIN_URL: &str = "https://github.com/me/widget.git";
 
 fn spelled(path: &Path) -> String {
@@ -289,6 +292,40 @@ fn asked(field: &GraphqlField, variables: &Value) -> (String, Option<u64>, Optio
     )
 }
 
+/// Access to a GitHub that takes every request at `silent` and answers none.
+fn access_unanswered(silent: &tokio::net::TcpListener) -> ForgeAccess {
+    ForgeAccess::default()
+        .for_loopback_fixtures()
+        .with_origin(
+            "api.github.com",
+            &format!("http://{}", silent.local_addr().unwrap()),
+        )
+        .with_environment([("GH_TOKEN", "ghp_pullrequests0123456789")])
+        .with_gh_program(super::fixture::missing_gh())
+        .with_timings(shaman::forge::ForgeTimings {
+            request_timeout: PROGRESS_DEADLINE,
+            ..super::fixture::quick()
+        })
+}
+
+/// Pull request 7 as a Client links it to a Session begun on it.
+fn unread_link() -> Value {
+    json!({
+        "pull_request": {
+            "forge": "github", "host": "github.com",
+            "repository": "acme/widget", "number": 7
+        },
+        "source": "checkout",
+        "linked_at": 1,
+        "snapshot": {
+            "state": "open", "title": "As linked", "head_branch": "fix",
+            "base_branch": "main", "checks_state": "pending",
+            "review_decision": "none", "mergeability": "mergeable",
+            "updated_at": 1, "synced_at": 1
+        }
+    })
+}
+
 /// A Server reaching the fake GitHub, running Git with the repositories'
 /// configuration, on `clock`.
 struct Served {
@@ -319,7 +356,8 @@ impl Served {
             .with_config_dir(config_root.path());
         let timings = ServerTimings {
             shutdown_grace: Duration::from_millis(5),
-            pull_request_context_timeout: Duration::from_secs(1),
+            issue_read_budget: ISSUE_BUDGET,
+            pull_request_read_budget: PULL_REQUEST_BUDGET,
             clock,
             ..ServerTimings::default()
         }
@@ -807,17 +845,8 @@ async fn a_session_begins_on_what_its_link_says_where_the_host_is_silent() {
     let silent = tokio::net::TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, 0))
         .await
         .unwrap();
-    let origin = format!("http://{}", silent.local_addr().unwrap());
     let repositories = Repositories::new();
-    let access = ForgeAccess::default()
-        .for_loopback_fixtures()
-        .with_origin("api.github.com", &origin)
-        .with_environment([("GH_TOKEN", "ghp_pullrequests0123456789")])
-        .with_gh_program(super::fixture::missing_gh())
-        .with_timings(shaman::forge::ForgeTimings {
-            request_timeout: PROGRESS_DEADLINE,
-            ..super::fixture::quick()
-        });
+    let access = access_unanswered(&silent);
     let (served, mut provider) =
         Served::reaching(access, &repositories, ServerClock::default()).await;
     let begun: SessionSnapshot = timeout(
@@ -828,20 +857,7 @@ async fn a_session_begins_on_what_its_link_says_where_the_host_is_silent() {
                 "agent_selection": null,
                 "execution_directory": {"path": repositories.main},
                 "prompt": {"id": PromptId::new(), "text": "Go", "skill_invocations": []},
-                "linked_pull_requests": [{
-                    "pull_request": {
-                        "forge": "github", "host": "github.com",
-                        "repository": "acme/widget", "number": 7
-                    },
-                    "source": "checkout",
-                    "linked_at": 1,
-                    "snapshot": {
-                        "state": "open", "title": "As linked", "head_branch": "fix",
-                        "base_branch": "main", "checks_state": "pending",
-                        "review_decision": "none", "mergeability": "mergeable",
-                        "updated_at": 1, "synced_at": 1
-                    }
-                }]
+                "linked_pull_requests": [unread_link()]
             }),
         ),
     )
@@ -855,6 +871,63 @@ async fn a_session_begins_on_what_its_link_says_where_the_host_is_silent() {
         told.ends_with("could not be read when the Session began.)"),
         "{told}"
     );
+    served.server.shutdown().await.unwrap();
+}
+
+/// What a Session is begun from is read all at once: where none of it is
+/// answered for, it waits the longest it would on any, not on each in turn.
+#[tokio::test]
+async fn a_session_begun_from_an_issue_and_a_pull_request_waits_on_both_at_once() {
+    // Accepts every connection, and answers none.
+    let silent = tokio::net::TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, 0))
+        .await
+        .unwrap();
+    let repositories = Repositories::new();
+    let access = access_unanswered(&silent);
+    let (served, mut provider) =
+        Served::reaching(access, &repositories, ServerClock::default()).await;
+    let begin = |text: &str, issues: Value| {
+        let mut begun = serde_json::to_value(beginning(&repositories.main, text)).unwrap();
+        begun["linked_issues"] = issues;
+        begun["linked_pull_requests"] = json!([unread_link()]);
+        begun
+    };
+    let began = std::time::Instant::now();
+    let session: SessionSnapshot = served
+        .answer(
+            "/v1/sessions",
+            begin(
+                "Go",
+                json!([{"issue": {
+                    "tracker": "github", "host": "github.com", "site": "",
+                    "scope": "acme/widget", "key": "3"
+                }}]),
+            ),
+        )
+        .await;
+    let waited = began.elapsed();
+    assert!(waited >= ISSUE_BUDGET, "{waited:?}");
+    assert!(waited < ISSUE_BUDGET + PULL_REQUEST_BUDGET, "{waited:?}");
+    assert_eq!(session.linked_issues.len(), 1);
+    assert_eq!(session.linked_pull_requests.len(), 1);
+    let (_session, turn) = at_work(&mut provider).await;
+    assert_eq!(turn.reports().len(), 2, "told of each");
+
+    // One refused for its issues waits on no pull request.
+    let many = (1..=100)
+        .map(|key| {
+            json!({"issue": {
+                "tracker": "github", "host": "github.com", "site": "",
+                "scope": "acme/widget", "key": key.to_string()
+            }})
+        })
+        .collect::<Vec<_>>();
+    let began = std::time::Instant::now();
+    let refused = served
+        .ask(Method::POST, "/v1/sessions", begin("Again", json!(many)))
+        .await;
+    assert!(refused.status().is_client_error(), "{}", refused.status());
+    assert!(began.elapsed() < PULL_REQUEST_BUDGET);
     served.server.shutdown().await.unwrap();
 }
 
