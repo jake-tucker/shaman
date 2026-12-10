@@ -11,9 +11,9 @@ use shaman_protocol::{
     PullRequestCheckState, PullRequestCheckout, PullRequestChecksState, PullRequestLinkSource,
     PullRequestMergeability, PullRequestRef, PullRequestReviewDecision, PullRequestSnapshot,
     PullRequestState, PullRequestStatus, PullRequestStatuses, PullRequestWatchSummary,
-    PullRequestWatchUntil, ResolvedPullRequest, Session, SessionIssueLink, SessionPullRequestLink,
-    SessionPullRequestLinks, SessionSnapshot, SessionTimestamp, WorkingTreeChange, WorkingTreeFile,
-    WorkingTreeStatus,
+    PullRequestWatchUntil, PushTarget, ResolvedPullRequest, Session, SessionIssueLink,
+    SessionPullRequestLink, SessionPullRequestLinks, SessionSnapshot, SessionTimestamp,
+    WorkingTreeChange, WorkingTreeFile, WorkingTreeStatus,
 };
 
 use super::MINUTE;
@@ -130,6 +130,12 @@ pub(crate) struct World {
 impl World {
     pub(crate) fn new(now: SessionTimestamp) -> World {
         let association = super::worktree(super::workspace(), CheckoutKind::Linked);
+        let target = PushTarget {
+            remote: "origin".to_owned(),
+            branch: None,
+            host: Some("github.com".to_owned()),
+            repository: Some("acme/widgets".to_owned()),
+        };
         World {
             now,
             tree: WorkingTreeStatus {
@@ -148,6 +154,8 @@ impl World {
                 default_base_branch: Some("origin/main".to_owned()),
                 shipped_by_merged_pr: false,
                 pull_request: None,
+                push_target: Some(target.clone()),
+                new_branch_push_target: Some(target),
             },
             branch: None,
             fallback: None,

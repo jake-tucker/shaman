@@ -1,8 +1,7 @@
 //! The stacked git actions, a dialog over the window: what one is to do, and one as it runs and as it ended.
 //!
-//! Its foot never scrolls. It says what the action would do, whole: how many files, onto which branch, to which remote,
-//! the message's first line and the pull request's title, its base and whether it is a draft; and beneath that what
-//! carries it out. The model begins no action its reader was not shown, so the part of the foot that says it reports as
+//! Its foot never scrolls. It says every step of what the action would do ([`ActionPlan::steps`]), the files listed above
+//! it, and beneath that what carries it out. The model begins no action its reader was not shown, so the part of the foot that says it reports as
 //! Rune draws all of it ([`Window::plan_seen`]), under a key of its own for each plan. A window too small to show it
 //! all says so in its place, and offers nothing to press. What an act came to is said in room the foot always keeps,
 //! so saying it never pushes the plan out of sight.
@@ -44,6 +43,7 @@ pub(crate) const DRAFT_KEY: &str = "git-draft";
 pub(crate) const BASE_KEY: &str = "git-base";
 pub(crate) const ALL_FILES_KEY: &str = "git-files-all";
 pub(crate) const CHOSEN_FILES_KEY: &str = "git-files-chosen";
+pub(crate) const FILES_KEY: &str = "git-files";
 pub(crate) const MESSAGE_KEY: &str = "git-message";
 pub(crate) const TITLE_KEY: &str = "git-title";
 pub(crate) const BODY_KEY: &str = "git-description";
@@ -105,11 +105,11 @@ pub(crate) fn view(window: &Window, kit: &Kit, layer: &mut Vec<El>) {
     let (body, foot) = match work.run(at) {
         Some(run) => (
             ran(window, run, &reading, kit),
-            run_foot(window, run, &reading, at, kit),
+            run_foot(window, run, at, kit),
         ),
         None => (
             set_out(window, &reading, kit),
-            begin_foot(window, &reading, at, kit),
+            begin_foot(window, &reading, kit),
         ),
     };
     Sheet {
@@ -190,24 +190,7 @@ fn set_out(window: &Window, reading: &ActionsReading<'_>, kit: &Kit) -> El {
                         .build(kit)
                         .key(DRAFT_KEY),
                 )
-                .child(
-                    row()
-                        .gap(8.0)
-                        .center_y()
-                        .child(text("Base").font(kit.ty.small).color(kit.c.text_muted))
-                        .child(
-                            TextInput::new(&window.pr.fields.base)
-                                .label("Base branch")
-                                .placeholder(reading.base.clone())
-                                .width(Some(170.0))
-                                .on_edit(|window: &mut Window| &mut window.pr.fields.base)
-                                .on_change(|window: &mut Window, _| {
-                                    window.work_field_edited(WorkField::BaseBranch);
-                                })
-                                .build(kit)
-                                .key(BASE_KEY),
-                        ),
-                );
+                .child(base(window, reading, kit));
         }
         body = body.child(options);
     }
@@ -229,6 +212,26 @@ fn set_out(window: &Window, reading: &ActionsReading<'_>, kit: &Kit) -> El {
     body
 }
 
+/// The branch to merge into, which left blank is the one its branch was made from.
+fn base(window: &Window, reading: &ActionsReading<'_>, kit: &Kit) -> El {
+    row()
+        .gap(8.0)
+        .center_y()
+        .child(text("Base").font(kit.ty.small).color(kit.c.text_muted))
+        .child(
+            TextInput::new(&window.pr.fields.base)
+                .label("Base branch")
+                .placeholder(reading.base.clone())
+                .width(Some(170.0))
+                .on_edit(|window: &mut Window| &mut window.pr.fields.base)
+                .on_change(|window: &mut Window, _| {
+                    window.work_field_edited(WorkField::BaseBranch);
+                })
+                .build(kit)
+                .key(BASE_KEY),
+        )
+}
+
 const fn change_word(change: WorkingTreeChange) -> (&'static str, &'static str) {
     match change {
         WorkingTreeChange::Added => ("A", "added"),
@@ -242,9 +245,71 @@ const fn change_word(change: WorkingTreeChange) -> (&'static str, &'static str) 
     }
 }
 
+/// What was done to a file, and which it is.
+fn file_line(change: WorkingTreeChange, path: &str, kit: &Kit) -> [El; 2] {
+    let (letter, word) = change_word(change);
+    [
+        text(letter)
+            .font(kit.ty.mono)
+            .color(kit.c.text_muted)
+            .role("img")
+            .label(word)
+            .help(word),
+        text(path.to_owned())
+            .font(kit.ty.small)
+            .color(kit.c.text_base)
+            .truncate()
+            .grow(1.0)
+            .shrink()
+            .min_w(0.0)
+            .help(path.to_owned()),
+    ]
+}
+
+/// What files are listed in, scrolled past a few.
+fn file_list(kit: &Kit) -> El {
+    let c = &kit.c;
+    col()
+        .key(FILES_KEY)
+        .role("group")
+        .label("Files to commit")
+        .w_full()
+        .min_w(0.0)
+        .max_h(FILES_HEIGHT)
+        .px(8.0)
+        .py(6.0)
+        .gap(2.0)
+        .radius(kit.radius.md)
+        .fill(c.bg_base)
+        .border(1.0, c.border_muted)
+        .scroll(ScrollSpec::default())
+}
+
+/// How many of `total` files are only counted.
+fn unlisted(total: usize, kit: &Kit) -> Option<El> {
+    (total > FILES_LISTED).then(|| said::quiet(format!("and {} more", total - FILES_LISTED), kit))
+}
+
+/// `files`, every one of them committed.
+fn listed(files: &[(WorkingTreeChange, String)], kit: &Kit) -> El {
+    let mut list = file_list(kit);
+    for (change, path) in files.iter().take(FILES_LISTED) {
+        list = list.child(
+            row()
+                .key(file_key(path))
+                .w_full()
+                .min_w(0.0)
+                .gap(8.0)
+                .py(1.0)
+                .center_y()
+                .children(file_line(*change, path, kit)),
+        );
+    }
+    list.children(unlisted(files.len(), kit))
+}
+
 /// What is to be committed: everything changed, or only the files chosen, each listed either way.
 fn files_to_commit(files: &FilesReading, kit: &Kit) -> El {
-    let c = &kit.c;
     let chosen = files.chosen.as_ref();
     let turn = |words: String, on: bool, key: &'static str| {
         let chip = choice(words, "radio", on, key, WorkAct::Files, kit);
@@ -274,40 +339,9 @@ fn files_to_commit(files: &FilesReading, kit: &Kit) -> El {
             chosen.is_some(),
             CHOSEN_FILES_KEY,
         ));
-    let line = |change: WorkingTreeChange, path: &str| {
-        let (letter, word) = change_word(change);
-        [
-            text(letter)
-                .font(kit.ty.mono)
-                .color(c.text_muted)
-                .role("img")
-                .label(word)
-                .help(word),
-            text(path.to_owned())
-                .font(kit.ty.small)
-                .color(c.text_base)
-                .truncate()
-                .grow(1.0)
-                .shrink()
-                .min_w(0.0),
-        ]
-    };
-    let mut list = col()
-        .key("git-files")
-        .role("group")
-        .label("Files to commit")
-        .w_full()
-        .min_w(0.0)
-        .max_h(FILES_HEIGHT)
-        .px(8.0)
-        .py(6.0)
-        .gap(2.0)
-        .radius(kit.radius.md)
-        .fill(c.bg_base)
-        .border(1.0, c.border_muted)
-        .scroll(ScrollSpec::default());
-    match chosen {
+    let list = match chosen {
         Some((_, rows)) => {
+            let mut list = file_list(kit);
             for file in rows.iter().take(FILES_LISTED) {
                 list = list.child(
                     row()
@@ -323,31 +357,13 @@ fn files_to_commit(files: &FilesReading, kit: &Kit) -> El {
                                 .build(kit)
                                 .key(file_key(&file.path)),
                         )
-                        .children(line(file.change, &file.shown)),
+                        .children(file_line(file.change, &file.shown, kit)),
                 );
             }
+            list.children(unlisted(rows.len(), kit))
         }
-        None => {
-            for (change, path) in files.changed.iter().take(FILES_LISTED) {
-                list = list.child(
-                    row()
-                        .key(file_key(path))
-                        .w_full()
-                        .min_w(0.0)
-                        .gap(8.0)
-                        .py(1.0)
-                        .center_y()
-                        .children(line(*change, path)),
-                );
-            }
-        }
-    }
-    if files.total > FILES_LISTED {
-        list = list.child(said::quiet(
-            format!("and {} more", files.total - FILES_LISTED),
-            kit,
-        ));
-    }
+        None => listed(&files.changed, kit),
+    };
     let mut built = col().w_full().min_w(0.0).gap(6.0).child(head);
     if files.total > 0 {
         built = built.child(list);
@@ -497,112 +513,59 @@ fn pull_request(
 
 // ---- The foot: what it does, and what carries it out ----
 
-/// One fact of a plan.
-fn fact(named: &'static str, words: String, kit: &Kit) -> El {
-    row()
-        .w_full()
-        .min_w(0.0)
-        .gap(10.0)
-        .child(
-            text(named)
-                .font(kit.ty.small)
-                .color(kit.c.text_muted)
-                .w(86.0),
-        )
-        .child(
-            text(words)
-                .font(kit.ty.small)
-                .color(kit.c.text_base)
-                .wrap_anywhere()
-                .grow(1.0)
-                .shrink()
-                .min_w(0.0),
-        )
+/// How much of one step is said in the foot, in characters: past that it says where the rest is, so that no words
+/// however long leave it without room.
+const STEP_CHARS: usize = 320;
+
+/// `step` as the foot says it, whole but where it is longer than anybody reads there.
+fn step_words(step: &str) -> String {
+    let mut letters = step.chars();
+    let said = letters.by_ref().take(STEP_CHARS).collect::<String>();
+    if letters.next().is_none() {
+        return said;
+    }
+    format!("{}… (the rest of it is above)", said.trim_end())
 }
 
-/// What `plan` does, whole, telling the window as all of it stands on the screen.
-fn planned(
-    window: &Window,
-    plan: &Rc<ActionPlan>,
-    reading: &ActionsReading<'_>,
-    at: &WorktreeAt,
-    kit: &Kit,
-) -> El {
-    let action = plan.action();
-    let tree = window.model.work().tree(at);
-    let branch = reading
-        .branch
-        .clone()
-        .unwrap_or_else(|| "no branch".to_owned());
-    let mut facts = col()
+/// Everything `plan` does, a line for each step, telling the window as all of it stands on the screen.
+fn planned(plan: &Rc<ActionPlan>, kit: &Kit) -> El {
+    let mut steps = col()
+        .role("list")
+        .label("What this does")
         .w_full()
         .min_w(0.0)
-        .gap(3.0)
-        .child(
-            text(plan.words())
-                .key("git-plan-words")
-                .font(kit.ty.small_medium)
-                .color(kit.c.text_base)
-                .wrap_anywhere()
-                .min_w(0.0),
-        )
-        .child(fact(
-            "Branch",
-            if action.commits() && reading.makes_branch {
-                format!("a new branch from {branch}")
-            } else {
-                branch
-            },
-            kit,
-        ));
-    if action.pushes() || action.creates_pull_request() {
-        let upstream = tree.and_then(|tree| tree.upstream_ref.as_deref());
-        let remote = upstream
-            .or_else(|| tree.and_then(|tree| tree.default_base_branch.as_deref()))
-            .and_then(|named| named.split_once('/'))
-            .map(|(remote, _)| shaman_client_model::issues::plain::one_line(remote));
-        let to = match (upstream, remote) {
-            (Some(upstream), _) if !reading.makes_branch => {
-                shaman_client_model::issues::plain::one_line(upstream)
-            }
-            (_, Some(remote)) => format!("{remote}, as a branch of its own name"),
-            _ => "the repository's remote".to_owned(),
-        };
-        facts = facts.child(fact("Pushes to", to, kit));
-    }
-    if action.commits() {
-        facts = facts.child(fact(
-            "Message",
-            plan.message()
-                .unwrap_or_else(|| "Written as it runs".to_owned()),
-            kit,
-        ));
-    }
-    if let Some((title, _, _)) = reading
-        .pull_request
-        .as_ref()
-        .filter(|_| action.creates_pull_request())
-    {
-        let title = shaman_client_model::issues::plain::one_line(title.text);
-        let title = if title.is_empty() {
-            "Titled as it runs".to_owned()
-        } else {
-            title
-        };
-        facts = facts.child(fact(
-            "Pull request",
-            format!(
-                "{title} · into {}{}",
-                reading.base,
-                if reading.draft { " · draft" } else { "" }
-            ),
-            kit,
-        ));
+        .gap(4.0);
+    for (place, step) in plan.steps().iter().enumerate() {
+        let words = step_words(step);
+        steps = steps.child(
+            row()
+                .key(format!("git-step-{place}"))
+                .role("listitem")
+                .label(words.clone())
+                .w_full()
+                .min_w(0.0)
+                .gap(8.0)
+                .child(
+                    text(format!("{}.", place + 1))
+                        .font(kit.ty.small)
+                        .color(kit.c.text_muted)
+                        .a11y_hidden(),
+                )
+                .child(
+                    text(words)
+                        .font(kit.ty.small_medium)
+                        .color(kit.c.text_base)
+                        .wrap_anywhere()
+                        .grow(1.0)
+                        .shrink()
+                        .min_w(0.0),
+                ),
+        );
     }
     let seen = Rc::clone(plan);
     // Keyed by the plan, so each is reported as it comes to stand there whole.
     el().key(PLAN_KEY).w_full().min_w(0.0).child(
-        facts
+        steps
             .key(format!("git-plan-{:x}", identity(plan)))
             .on_intersection(
                 IntersectionSpec::new().thresholds(&[0.0, 0.999]),
@@ -627,8 +590,6 @@ pub(crate) fn has_room(window: &Window, plan: &ActionPlan) -> Option<bool> {
 fn foot(
     window: &Window,
     plan: Option<&Rc<ActionPlan>>,
-    reading: &ActionsReading<'_>,
-    at: &WorktreeAt,
     above: Vec<El>,
     acts: impl FnOnce(bool) -> El,
     kit: &Kit,
@@ -650,14 +611,21 @@ fn foot(
     let notice = window.model.work().notice();
     let mut built = built
         .children(above)
-        .children(plan.map(|plan| planned(window, plan, reading, at, kit)))
+        .children(plan.map(|plan| planned(plan, kit)))
         .child(
-            row()
+            // As tall whatever it says, and scrolled where that is more.
+            col()
+                .key("git-notice-room")
                 .w_full()
                 .min_w(0.0)
-                .min_h(NOTICE_ROOM)
-                .center_y()
-                .children(notice.map(|notice| parts::notice(notice, NOTICE_KEY, kit))),
+                .h(NOTICE_ROOM)
+                .scroll(ScrollSpec::default())
+                .children(notice.map(|notice| {
+                    row()
+                        .w_full()
+                        .min_w(0.0)
+                        .child(parts::notice(notice, NOTICE_KEY, kit))
+                })),
         )
         .child(acts(plan.is_some()));
     if let Some(named) = named {
@@ -671,7 +639,7 @@ fn foot(
     built
 }
 
-fn begin_foot(window: &Window, reading: &ActionsReading<'_>, at: &WorktreeAt, kit: &Kit) -> El {
+fn begin_foot(window: &Window, reading: &ActionsReading<'_>, kit: &Kit) -> El {
     let plan = window.model.work().action_plan().map(Rc::new);
     let phases = steps(
         reading
@@ -683,8 +651,6 @@ fn begin_foot(window: &Window, reading: &ActionsReading<'_>, at: &WorktreeAt, ki
     foot(
         window,
         plan.as_ref(),
-        reading,
-        at,
         Vec::new(),
         |may| {
             row()
@@ -878,6 +844,22 @@ fn ran(window: &Window, run: &ActionRun, reading: &ActionsReading<'_>, kit: &Kit
                 .iter()
                 .any(|step| step.phase == phase && step.standing != PhaseStanding::Done)
         };
+        let files = window
+            .model
+            .work()
+            .action_plan()
+            .map(|plan| plan.files())
+            .unwrap_or_default();
+        if !files.is_empty() {
+            body = body.child(
+                col()
+                    .w_full()
+                    .min_w(0.0)
+                    .gap(6.0)
+                    .child(heading("Files to commit", kit))
+                    .child(listed(&files, kit)),
+            );
+        }
         if let Some((_, standing)) = &reading.message
             && left(GitActionPhase::Commit)
         {
@@ -886,19 +868,15 @@ fn ran(window: &Window, run: &ActionRun, reading: &ActionsReading<'_>, kit: &Kit
         if let Some((_, _, standing)) = &reading.pull_request
             && left(GitActionPhase::Pr)
         {
-            body = body.child(pull_request(window, standing, None, false, kit));
+            body = body
+                .child(base(window, reading, kit))
+                .child(pull_request(window, standing, None, false, kit));
         }
     }
     body
 }
 
-fn run_foot(
-    window: &Window,
-    run: &ActionRun,
-    reading: &ActionsReading<'_>,
-    at: &WorktreeAt,
-    kit: &Kit,
-) -> El {
+fn run_foot(window: &Window, run: &ActionRun, at: &WorktreeAt, kit: &Kit) -> El {
     let work = window.model.work();
     let line = || row().w_full().gap(8.0).flex_wrap().center_y();
     let quiet = |words: &'static str| {
@@ -914,8 +892,6 @@ fn run_foot(
             foot(
                 window,
                 None,
-                reading,
-                at,
                 Vec::new(),
                 |_| {
                     line()
@@ -939,8 +915,6 @@ fn run_foot(
         RunStanding::Finished => foot(
             window,
             None,
-            reading,
-            at,
             Vec::new(),
             |_| {
                 let mut line = line().child(el().grow(1.0));
@@ -970,8 +944,6 @@ fn run_foot(
             foot(
                 window,
                 plan.as_ref(),
-                reading,
-                at,
                 refusal
                     .map(|refusal| said::said(StatusRole::Warning, &refusal, kit).key(REFUSAL_KEY))
                     .into_iter()
