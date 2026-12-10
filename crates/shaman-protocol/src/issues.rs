@@ -61,6 +61,11 @@ pub const SESSION_ISSUES_PATH: &str = "/v1/sessions/{session_id}/issues";
 /// says so.
 pub const ISSUE_PREAMBLE_BODY_BYTES: usize = 8 * 1024;
 
+/// The most issues one Session is started from, one named twice counted once:
+/// each is read as it begins, and its first Turn tells of them all. More are
+/// refused.
+pub const MAX_ISSUES_STARTED_FROM: usize = 20;
+
 /// Which Issue Tracker an issue lives in: modelled apart from any Forge, so
 /// a Repository on one host may track its issues in another system.
 #[derive(Clone, Copy, Debug, Deserialize, Eq, Hash, Ord, PartialEq, PartialOrd, Serialize)]

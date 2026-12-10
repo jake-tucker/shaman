@@ -62,6 +62,9 @@ pub struct GuidanceContext<'a> {
     /// Whether the surface still holds what it last read, which it keeps
     /// showing beneath a strip rather than giving way to the error.
     pub cached: bool,
+    /// What the Server said went wrong, where it said: read only where it
+    /// tells the reader what to put right, which an error's kind cannot.
+    pub said: Option<&'a str>,
 }
 
 impl<'a> GuidanceContext<'a> {
@@ -72,6 +75,7 @@ impl<'a> GuidanceContext<'a> {
             host,
             now,
             cached: false,
+            said: None,
         }
     }
 
@@ -82,12 +86,21 @@ impl<'a> GuidanceContext<'a> {
             host,
             now,
             cached: false,
+            said: None,
         }
     }
 
     /// The same, with what was last read still shown.
     pub fn with_cached(self, cached: bool) -> Self {
         Self { cached, ..self }
+    }
+
+    /// The same, the Server having said `message` of the error.
+    pub fn with_said(self, message: &'a str) -> Self {
+        Self {
+            said: Some(message.trim()).filter(|said| !said.is_empty()),
+            ..self
+        }
     }
 
     /// How the Forge is named: plain "GitHub" for `github.com` or no host
@@ -386,8 +399,15 @@ impl ErrorGuidance for MutationGuard {
                 GuidancePresentation::Inline,
             ),
             Self::InvalidInput => (
-                format!(
-                    "{forge} can't take this as it is — check what's filled in and try again"
+                // Only the Server knows what about it: a title left out, a
+                // status the issue does not offer.
+                context.said.map_or_else(
+                    || {
+                        format!(
+                            "{forge} can't take this as it is — check what's filled in and try again"
+                        )
+                    },
+                    sentence,
                 ),
                 StatusRole::Warning,
                 GuidancePresentation::Inline,
@@ -434,6 +454,14 @@ impl ErrorGuidance for IssueErrorKind {
         };
         forge.guidance(context)
     }
+}
+
+/// What a Server said of an error, begun as a sentence is.
+fn sentence(said: &str) -> String {
+    let mut characters = said.chars();
+    characters.next().map_or_else(String::new, |first| {
+        first.to_uppercase().chain(characters).collect()
+    })
 }
 
 /// The command that signs `gh` in to `host`, as another way to fix a host

@@ -646,8 +646,6 @@ pub(crate) struct GraphqlError {
     /// `extensions.code`, such as `undefinedField`, where the query itself
     /// was refused.
     pub(crate) code: Option<String>,
-    /// The fields it was met beneath, the last the one it is about.
-    pub(crate) path: Vec<String>,
 }
 
 impl GraphqlAnswer {
@@ -658,12 +656,6 @@ impl GraphqlAnswer {
             errors: errors
                 .map(|error| GraphqlError {
                     code: error["extensions"]["code"].as_str().map(str::to_owned),
-                    path: error["path"]
-                        .as_array()
-                        .into_iter()
-                        .flatten()
-                        .filter_map(|step| step.as_str().map(str::to_owned))
-                        .collect(),
                 })
                 .collect(),
         }

@@ -365,6 +365,25 @@ fn an_issues_error_is_worded_as_its_forges_or_as_the_guard_it_is() {
     }
 }
 
+/// What was filled in wrongly is the Server's to say, since the kind of error
+/// does not; every other error is worded here whatever the Server said.
+#[test]
+fn what_to_put_right_is_told_in_the_servers_words_where_it_said() {
+    let context = local(Some("github.com"));
+    let told =
+        |error: &IssueErrorKind, said: &str| error.guidance(&context.with_said(said)).message;
+    assert_eq!(
+        told(&IssueErrorKind::InvalidInput, "an issue needs a title"),
+        "An issue needs a title"
+    );
+    let generic = IssueErrorKind::InvalidInput.guidance(&context).message;
+    assert_eq!(told(&IssueErrorKind::InvalidInput, "  "), generic);
+    assert_eq!(
+        told(&IssueErrorKind::ReadOnly, "acme/widgets#7 has moved"),
+        IssueErrorKind::ReadOnly.guidance(&context).message
+    );
+}
+
 /// No guidance shows a status code, says "version", or capitalises a domain
 /// term mid-sentence.
 #[test]

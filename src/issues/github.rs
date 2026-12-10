@@ -148,11 +148,7 @@ impl GitHubIssues {
         let said = || {
             serde_json::from_slice::<Value>(&answer.body)
                 .ok()
-                .and_then(|body| {
-                    body.get("message")
-                        .and_then(Value::as_str)
-                        .map(str::to_owned)
-                })
+                .and_then(|body| refusal_words(&body))
                 .unwrap_or_else(|| format!("{host} answered {}", answer.status))
         };
         let kind = match answer.status {
@@ -210,6 +206,23 @@ impl GitHubIssues {
             Priority::Background => BatchPolicy::BACKGROUND,
             Priority::Interactive | Priority::Broker => BatchPolicy::INTERACTIVE,
         }
+    }
+}
+
+/// What REST says of a refusal: what each thing it would not take was refused
+/// for, where it says, since it calls them all `Validation Failed`.
+fn refusal_words(body: &Value) -> Option<String> {
+    let each = body["errors"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(|error| error["message"].as_str())
+        .collect::<Vec<_>>()
+        .join("; ");
+    if each.is_empty() {
+        body["message"].as_str().map(str::to_owned)
+    } else {
+        Some(each)
     }
 }
 

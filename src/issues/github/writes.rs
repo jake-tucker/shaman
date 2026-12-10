@@ -6,14 +6,19 @@
 //! refused. An issue is written only where the repository holding it now is
 //! the one found writable: GitHub answers for one transferred since from
 //! wherever it lives, and a node id reaches it there, so that too is asked
-//! before every write. It drops labels and assignees a viewer without triage may not
-//! set without saying so, so what it answers is compared with what was
-//! asked, and the difference refused as [`IssueErrorKind::SilentWriteRejected`].
-//! It leaves a closed issue's reason as it was when closed again another
-//! way, so that too is compared, and refused as
-//! [`IssueErrorKind::ReopenRequired`]. Every step of one write is made with
-//! the one credential its first step resolved, and every write forgets what
-//! was read of its issue.
+//! before every write.
+//!
+//! GitHub drops labels and assignees a viewer without triage may not set
+//! without saying so, so what it answers is compared with what was asked, and
+//! the difference refused as [`IssueErrorKind::SilentWriteRejected`]. It leaves
+//! a closed issue's reason as it was when closed again another way, so that
+//! too is compared, and refused as [`IssueErrorKind::ReopenRequired`].
+//!
+//! What is asked before a write and the write itself are made with the one
+//! credential the first of them resolved, so the account found to be allowed
+//! is the account that writes. Every write forgets what was read of its issue,
+//! which is then read afresh with whichever credential speaks for the user by
+//! then.
 
 use std::collections::BTreeSet;
 

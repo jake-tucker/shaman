@@ -299,9 +299,8 @@ enum Planned {
     Offered,
     /// Refused by a schema without them.
     Undefined,
-    /// Refused at the field itself, by an account not enrolled, whatever the
-    /// words.
-    RefusedAtTheField,
+    /// Met at the one issue's status, the rest of the answer standing.
+    FailedAtOneIssue,
     /// Failed with an error that says nothing of them.
     Failed,
 }
@@ -311,7 +310,7 @@ async fn a_listing_asks_planning_statuses_apart_and_stands_whatever_becomes_of_t
     for planned in [
         Planned::Offered,
         Planned::Undefined,
-        Planned::RefusedAtTheField,
+        Planned::FailedAtOneIssue,
         Planned::Failed,
     ] {
         let (clock, hand) = ServerClock::manual();
@@ -323,25 +322,34 @@ async fn a_listing_asks_planning_statuses_apart_and_stands_whatever_becomes_of_t
             .fake
             .on_graphql_request(move |request| {
                 if is(request, "IssueListPlanning") {
-                    assert_eq!(request.variables["ids"], json!(["I_1"]));
+                    assert_eq!(request.variables["ids"], json!(["I_1", "I_2"]));
                     let refusal = |error: Value| {
                         FakeResponse::json(json!({ "data": null, "errors": [error] }))
                     };
                     return Some(match planned {
-                        Planned::RefusedAtTheField => refusal(json!({
-                            "type": "FORBIDDEN", "path": ["nodes", 0, "status"],
-                            "message": "This feature is not for you.",
+                        Planned::FailedAtOneIssue => FakeResponse::json(json!({
+                            "data": { "nodes": [{ "id": "I_1", "status": null }, {
+                                "id": "I_2",
+                                "status": planning_status("In progress", "started", "OPEN", None),
+                            }] },
+                            "errors": [{
+                                "type": "FORBIDDEN", "path": ["nodes", 0, "status"],
+                                "message": "Not this one.",
+                            }],
                         })),
                         Planned::Failed => refusal(json!({ "message": "Something went wrong." })),
-                        _ => FakeResponse::graphql_data(json!({ "nodes": [{
-                            "id": "I_1",
-                            "status": planning_status("In progress", "started", "OPEN", None),
-                        }] })),
+                        _ => FakeResponse::graphql_data(json!({ "nodes": [
+                            { "id": "I_1",
+                              "status": planning_status("In progress", "started", "OPEN", None) },
+                            { "id": "I_2",
+                              "status": planning_status("In progress", "started", "OPEN", None) },
+                        ] })),
                     });
                 }
                 is(request, "IssueSearch").then(|| {
-                    let node = issue_node("acme/widgets", 1, "OPEN", None);
-                    FakeResponse::graphql_data(json!({ "search": { "nodes": [node] } }))
+                    let nodes =
+                        [1, 2].map(|number| issue_node("acme/widgets", number, "OPEN", None));
+                    FakeResponse::graphql_data(json!({ "search": { "nodes": nodes } }))
                 })
             })
             .on_graphql_field("repository", |_, _| json!({ "hasIssuesEnabled": true }));
@@ -376,12 +384,18 @@ async fn a_listing_asks_planning_statuses_apart_and_stands_whatever_becomes_of_t
             listing.errors
         );
         assert!(listing.entries[0].writable);
+        // Most recently changed first, so #2 stands ahead of #1.
+        let stands = listing
+            .entries
+            .iter()
+            .map(|entry| entry.state.name.as_str())
+            .collect::<Vec<_>>();
         assert_eq!(
-            listing.entries[0].state.name,
-            if planned == Planned::Offered {
-                "In progress"
-            } else {
-                "Open"
+            stands,
+            match planned {
+                Planned::Offered => ["In progress", "In progress"],
+                Planned::FailedAtOneIssue => ["In progress", "Open"],
+                Planned::Undefined | Planned::Failed => ["Open", "Open"],
             },
             "{planned:?}"
         );
@@ -391,8 +405,8 @@ async fn a_listing_asks_planning_statuses_apart_and_stands_whatever_becomes_of_t
                 .all(|search| !search.query.contains("status")),
             "the listing itself names none"
         );
-        // Only a refusal of them is remembered, for ten minutes.
-        let refused = matches!(planned, Planned::Undefined | Planned::RefusedAtTheField);
+        // Only a schema refusing them is remembered, for ten minutes.
+        let refused = planned == Planned::Undefined;
         assert_eq!(asked(), 1);
         list("two").await;
         assert_eq!(asked(), if refused { 1 } else { 2 }, "{planned:?}");
