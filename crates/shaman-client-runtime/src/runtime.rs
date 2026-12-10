@@ -1528,6 +1528,7 @@ impl<C: Client> Runtime<C> {
                 self.tasks.fetch_forge_media(request, task);
             }
             RuntimeRequest::Issues(ask) => crate::spawn::spawn_issues_ask(
+                self.managed.administration(),
                 self.commands_for(ask.origin.clone()),
                 ask,
                 self.arrivals.clone(),
