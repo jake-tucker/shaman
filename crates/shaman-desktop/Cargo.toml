@@ -76,6 +76,9 @@ shaman-client = { path = "../shaman-client", features = ["test-support"] }
 futures-util = "0.3.31"
 # The release the Server-backed update tests publish and sign, and its archive.
 shaman-release-manifest = { path = "../shaman-release-manifest", default-features = false }
+# The GitHub the Server-backed issues test stands in (`tests/support/fake_github.rs`).
+axum = "0.8.4"
+ring = "0.17.14"
 flate2 = "1.1.9"
 tar = { version = "0.4.46", default-features = false }
 

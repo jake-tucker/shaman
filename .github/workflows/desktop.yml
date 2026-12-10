@@ -54,6 +54,8 @@ on:
       - crates/shaman-tls/**
       # The root package, which the Server-backed tests run a Server of: what it is built from.
       - src/**
+      # The GitHub its issues test stands in.
+      - tests/support/fake_github.rs
       - migrations/**
       - build.rs
       - build/**

@@ -42,6 +42,7 @@ use crate::testing::{Opening, find, land, press, text_of};
 use crate::whole_window::STOPPED;
 use crate::window::Window;
 
+mod issues;
 mod updates;
 
 /// The marker `src/main.rs` gives Shaman's executable, so the Server this test runs in process identifies its
@@ -460,6 +461,8 @@ struct Scripted {
     decisions: Arc<Mutex<Vec<(ApprovalId, Decision)>>>,
     started_postures: Arc<Mutex<Vec<Option<ApprovalPosture>>>>,
     refuse_steers: Arc<AtomicBool>,
+    /// Whether it answers what Skills it offers, none of them, rather than refusing to say.
+    offers_skills: bool,
 }
 
 impl Default for Scripted {
@@ -473,6 +476,7 @@ impl Default for Scripted {
             decisions: Arc::new(Mutex::new(Vec::new())),
             started_postures: Arc::new(Mutex::new(Vec::new())),
             refuse_steers: Arc::new(AtomicBool::new(false)),
+            offers_skills: false,
         }
     }
 }
@@ -517,8 +521,28 @@ impl ProviderRuntime for Scripted {
         })
     }
 
-    fn skill_catalog(&self, _workspace: &Path) -> ProviderFuture<'_, SkillCatalog> {
-        Box::pin(async { Err(ProviderError::new("No Skills are offered.")) })
+    fn skill_catalog(&self, workspace: &Path) -> ProviderFuture<'_, SkillCatalog> {
+        let offers = self.offers_skills;
+        let provider = self.provider_id();
+        let execution_directory = ExecutionDirectory {
+            path: workspace.to_owned(),
+        };
+        Box::pin(async move {
+            if offers {
+                Ok(SkillCatalog {
+                    provider,
+                    execution_directory,
+                    skills: Vec::new(),
+                    capabilities: shaman::protocol::SkillCatalogCapabilities {
+                        max_distinct_invocations: None,
+                        supported_deliveries: Vec::new(),
+                    },
+                    status: shaman::protocol::SkillCatalogStatus::Fresh { warning: None },
+                })
+            } else {
+                Err(ProviderError::new("No Skills are offered."))
+            }
+        })
     }
 
     fn start_session(
