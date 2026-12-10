@@ -981,7 +981,7 @@ impl BranchActions for GitSourceControl {
             let ssh = self.unasking_ssh(root).await;
             let environment = cloning::unasking_environment(ssh.as_deref());
             let asked = self
-                .run(root, &args, self.timeout, None, &environment)
+                .run(root, &args, self.remote_timeout, None, &environment)
                 .await;
             // Git answers 2 where the remote has no such ref, and anything
             // else where it could not be asked.
@@ -1150,6 +1150,52 @@ mod tests {
                 .commit_as_it_stands(&self.main, staged, "ours", &watch)
                 .await
         }
+    }
+
+    /// Asking a remote waits on reaching it, for longer than anything read
+    /// here is given, and not for ever.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_remote_slow_to_be_reached_is_waited_on_for_longer_than_a_read() {
+        use std::os::unix::fs::PermissionsExt as _;
+
+        let repository = Repository::new().await;
+        let root = repository.hooks.parent().unwrap().to_owned();
+        // What stands in for SSH runs what it is asked to here, once it has
+        // been half a second about it.
+        let ssh = root.join("slow-ssh");
+        std::fs::write(
+            &ssh,
+            "#!/bin/sh\nfor asked; do :; done\nsleep 0.5\nexec sh -c \"$asked\"\n",
+        )
+        .unwrap();
+        std::fs::set_permissions(&ssh, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let url = format!("git@example.invalid:{}", repository.main.display());
+        for args in [
+            ["config", "core.sshCommand", &ssh.display().to_string()],
+            ["config", "ssh.variant", "ssh"],
+            ["config", "remote.origin.url", &url],
+        ] {
+            repository
+                .git
+                .mutate(&repository.main, &args)
+                .await
+                .unwrap();
+        }
+        let asked = async |git: &GitSourceControl, branch| {
+            git.remote_branch(&repository.main, "origin", branch)
+                .await
+                .unwrap()
+        };
+        assert_eq!(asked(&repository.git, "main").await, RemoteBranch::There);
+        assert_eq!(
+            asked(&repository.git, "releese").await,
+            RemoteBranch::Missing
+        );
+        let hasty = GitSourceControl::default()
+            .with_configuration_file(root.join("configuration"))
+            .with_remote_timeout(Duration::from_millis(50));
+        assert_eq!(asked(&hasty, "main").await, RemoteBranch::Unheard);
     }
 
     /// A commit Git made on a branch that had just moved holds none of what

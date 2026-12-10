@@ -78,6 +78,10 @@ pub struct GitSourceControl {
     executable: tokio::sync::OnceCell<executable::Executable>,
     timeout: Duration,
     mutation_timeout: Duration,
+    /// How long a remote has to say what it holds: longer than what is read
+    /// here, since reaching one may wait on a handshake, or on a security key
+    /// being touched.
+    remote_timeout: Duration,
     /// The most of a listing of changed files that is read.
     listing_bytes: usize,
     /// The Shaman run where one is needed apart from this process; this very
@@ -315,6 +319,7 @@ impl GitSourceControl {
             ))),
             timeout: Duration::from_secs(5),
             mutation_timeout: Duration::from_secs(120),
+            remote_timeout: Duration::from_secs(30),
             listing_bytes: actions::LISTING_BYTES,
             shaman: None,
             configuration_file: None,
@@ -367,6 +372,10 @@ impl GitSourceControl {
     }
     pub fn with_mutation_timeout(mut self, timeout: Duration) -> Self {
         self.mutation_timeout = timeout;
+        self
+    }
+    pub fn with_remote_timeout(mut self, timeout: Duration) -> Self {
+        self.remote_timeout = timeout;
         self
     }
     /// Runs the Shaman at `path` where one is needed apart from this process,
