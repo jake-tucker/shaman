@@ -2585,12 +2585,24 @@ async fn started(
             timings.clock.clone(),
             // Every Workspace the Registry lists, one Cloned or discovered
             // but never worked in among them, each Repository as source
-            // control last read it or as its entry presents it.
+            // control last read it or as its entry presents it; and each
+            // a Client has come to work in, as a TUI opened in one has,
+            // before its first Session enters it in the Registry.
             move || {
                 let read = source_control.repositories();
-                sessions
-                    .listed_workspaces()
-                    .into_iter()
+                let listed = sessions.listed_workspaces();
+                let come_to = read
+                    .iter()
+                    .map(|repository| (repository.id.workspace_id(), repository))
+                    .filter(|(id, _)| !listed.iter().any(|workspace| workspace.id == *id))
+                    .map(
+                        |(workspace_id, repository)| crate::issues::WorkspaceRepository {
+                            metadata_directory: repository.metadata_directory.clone(),
+                            workspace_id,
+                        },
+                    );
+                listed
+                    .iter()
                     .filter_map(|workspace| {
                         let repository = read
                             .iter()
@@ -2598,9 +2610,10 @@ async fn started(
                             .or(workspace.repository.as_deref())?;
                         Some(crate::issues::WorkspaceRepository {
                             metadata_directory: repository.metadata_directory.clone(),
-                            workspace_id: workspace.id,
+                            workspace_id: workspace.id.clone(),
                         })
                     })
+                    .chain(come_to)
                     .collect()
             },
         )
