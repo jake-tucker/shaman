@@ -261,12 +261,7 @@ fn what_is_changed_is_opened_as_a_pull_request_and_watched_and_another_checked_o
     served.until("what it would do is said whole", |rt| {
         within(rt, actions::PLAN_KEY)
             .iter()
-            .any(|drawn| {
-                drawn.text.as_deref()
-                    == Some(
-                        "This commits 1 file to feature/fix, pushes it and opens a pull request",
-                    )
-            })
+            .any(|drawn| drawn.text.as_deref() == Some("Pushes it to origin (me/widget)"))
             .then_some(())
     });
     // Its words come from Git, no Agent having answered.

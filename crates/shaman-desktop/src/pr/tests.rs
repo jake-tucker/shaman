@@ -740,11 +740,9 @@ fn the_foot_says_all_of_what_is_begun_and_it_is_begun_as_it_says() {
     let mut desk = Desk::acting();
     let plan = desk.said(actions::PLAN_KEY);
     for words in [
-        "This commits 4 files to steady-menu, pushes it and opens a pull request",
-        "origin/steady-menu",
-        "fix(menu): keep the scope menu clear of the band",
-        "Keep the scope menu clear of the band",
-        "main",
+        "Commits 4 files to steady-menu: “fix(menu): keep the scope menu clear of the band”",
+        "Pushes it to origin (acme/widgets)",
+        "Opens a pull request into main: “Keep the scope menu clear of the band”",
     ] {
         assert!(plan.contains(words), "{words}: {plan}");
     }
@@ -757,8 +755,7 @@ fn the_foot_says_all_of_what_is_begun_and_it_is_begun_as_it_says() {
     desk.write("release");
     let plan = desk.said(actions::PLAN_KEY);
     assert!(
-        plan.contains("opens a draft pull request into release")
-            && plan.contains("into release · draft"),
+        plan.contains("Opens a draft pull request into release: “Keep"),
         "{plan}"
     );
     desk.wait(CONFIRMS_AFTER_MS);
@@ -785,9 +782,11 @@ fn a_press_too_soon_begins_nothing_says_so_and_leaves_the_plan_whole() {
     // The reader has it before them, and presses at once.
     desk.press(actions::SUBMIT_KEY);
     assert_eq!(desk.begun().len(), 0);
-    assert_eq!(
-        desk.said(actions::NOTICE_KEY),
-        "Press once more to commit, push & PR"
+    assert!(
+        desk.said(actions::NOTICE_KEY)
+            .starts_with("That was too quick to have been read"),
+        "{}",
+        desk.said(actions::NOTICE_KEY)
     );
     assert_eq!(
         (
@@ -815,7 +814,7 @@ fn what_moved_since_it_was_shown_is_shown_again_before_it_is_begun() {
         window.model.work_mut().read_tree(&place.at, place.root);
     });
     desk.settle();
-    assert!(desk.said(actions::PLAN_KEY).contains("commits 5 files"));
+    assert!(desk.said(actions::PLAN_KEY).contains("Commits 5 files"));
     desk.wait(CONFIRMS_AFTER_MS);
     desk.press(actions::SUBMIT_KEY);
     assert_eq!(desk.begun().len(), 0);
@@ -893,7 +892,10 @@ fn only_the_files_chosen_are_committed_and_a_branch_made_for_them() {
     assert_eq!(desk.text(actions::CHOSEN_FILES_KEY), "Selected (2/4)");
     desk.press(actions::BRANCH_KEY);
     let plan = desk.said(actions::PLAN_KEY);
-    assert!(plan.contains("commits 2 files to a new branch"), "{plan}");
+    assert!(
+        plan.contains("Commits 2 files to a new branch, named as it runs"),
+        "{plan}"
+    );
     assert!(desk.said(actions::PHASES_KEY).starts_with("Branch"));
     desk.wait(CONFIRMS_AFTER_MS);
     desk.press(actions::SUBMIT_KEY);
@@ -1053,7 +1055,18 @@ fn one_that_stopped_is_tried_again_from_there_with_what_it_did_left_alone() {
     );
     assert_eq!(desk.text(actions::RETRY_KEY), "Retry from Push");
     let plan = desk.said(actions::PLAN_KEY);
-    assert!(plan.starts_with("This opens a pull request"), "{plan}");
+    assert!(
+        plan.contains("Pushes steady-menu to origin (acme/widgets), where it isn't there already")
+            && plan.contains("Opens a pull request into main"),
+        "{plan}"
+    );
+    // Its base may be put right before that too, which is shown again.
+    desk.press(actions::BASE_KEY);
+    desk.write("release");
+    assert!(
+        desk.said(actions::PLAN_KEY)
+            .contains("Opens a pull request into release")
+    );
     desk.press(actions::RETRY_KEY);
     assert_eq!(desk.begun().len(), 1, "too soon after it was shown");
     desk.wait(CONFIRMS_AFTER_MS);
@@ -1062,6 +1075,53 @@ fn one_that_stopped_is_tried_again_from_there_with_what_it_did_left_alone() {
     assert_eq!(begun.len(), 2);
     assert_eq!(begun[1].action, GitStackedAction::CreatePr);
     assert_eq!(begun[1].commit_message, None, "nothing is committed twice");
+    assert_eq!(begun[1].base_branch.as_deref(), Some("release"));
+}
+
+#[test]
+fn one_that_stopped_before_its_commit_lists_the_files_it_would_still_commit() {
+    let mut desk = Desk::acting();
+    desk.press(actions::CHOSEN_FILES_KEY);
+    desk.press(&actions::file_key("tests/menu.rs"));
+    desk.wait(CONFIRMS_AFTER_MS);
+    desk.press(actions::SUBMIT_KEY);
+    desk.hear(
+        1,
+        vec![
+            Heard::PhaseStarted {
+                phase: GitActionPhase::Commit,
+            },
+            Heard::ActionFailed {
+                outcome: Box::new(came_to(None, Some(GitActionPhase::Commit))),
+            },
+        ],
+    );
+    assert_eq!(desk.text(actions::RETRY_KEY), "Retry from Commit");
+    assert!(desk.shows(actions::MESSAGE_KEY));
+    let files = desk.said(actions::FILES_KEY);
+    assert!(
+        files.contains("src/band.rs") && !files.contains("tests/menu.rs"),
+        "{files}"
+    );
+    assert!(desk.said(actions::PLAN_KEY).contains("Commits 3 files"));
+}
+
+#[test]
+fn words_longer_than_anybody_reads_leave_the_foot_its_room_and_say_where_the_rest_is() {
+    let mut desk = Desk::acting();
+    let title = "wobble ".repeat(400);
+    desk.rt.update(move |window, _| {
+        crate::pickers::sync_edit(&mut window.pr.fields.title, &title);
+        window
+            .work_field_edited(shaman_client_model::pull_request_work::WorkField::PullRequestTitle);
+    });
+    desk.settle();
+    let plan = desk.said(actions::PLAN_KEY);
+    assert!(plan.contains("… (the rest of it is above)"), "{plan}");
+    assert!(!desk.shows(actions::TOO_SMALL_KEY));
+    desk.wait(CONFIRMS_AFTER_MS);
+    desk.press(actions::SUBMIT_KEY);
+    assert_eq!(desk.begun().len(), 1);
 }
 
 #[test]
