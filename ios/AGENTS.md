@@ -180,8 +180,10 @@ begun with, "Opus 5.5" over "Claude · xhigh · Fast" and "GPT-5.2 Codex" over "
 tile whole. "Other model" opens the sheet, and nothing else does: every Provider's Models, searched by the name of a
 Model or of its Provider, Copilot's "Gemini 3 Pro" dimmed as "Unavailable", and at its foot the Model Options of the
 Model chosen, Effort a menu, Fast a switch and Codex's Verbosity a second menu. What is chosen there stands second
-among the tiles at once, however the sheet goes; a Session begun keeps the combination it was begun with first among
-the recent ones, for the fake's life, and each new-session screen starts on the workstation's own again. The home lab
+among the tiles at once, however the sheet goes, and the workstation's own, come back to by its tile, its row or an
+option set back, is nothing chosen; a Session keeps the combination it was begun with first among the recent ones, of
+which the fake keeps eight as the core does, for the fake's life, once the fake's Server has made it, so not one
+refused or never answered; and each new-session screen starts on the workstation's own again. The home lab
 says that none would serve, "Agent unavailable", and the laptop says nothing, as a Server too old to say does, so
 neither stands a selector. "Begin somewhere else" pushes the Workspace Picker over
 `FakeWorkspace.canned`: the workstation's `shaman` and `dotfiles` are Repositories offering the main Worktree or a new
@@ -510,7 +512,9 @@ If the phone is locked, stop and ask for it to be unlocked.
   Landing (`landing(for:)`), so a screen followed again, as after the Workspace Picker or a turn, keeps its choice,
   and another starts on the Server's own. It is never kept by the scene. The combinations Sessions were begun with are
   the device's, kept for each Remote in the core's own file, and stand as tiles in every window. The sheet is
-  presented by "Other model" alone, and the new-session screen never takes the keyboard by itself.
+  presented by "Other model" alone, and the new-session screen never takes the keyboard by itself. A combination is
+  kept once its Server is seen holding the Session, never for a beginning refused or unanswered, and the Server's own
+  combination, however it is come back to, is nothing chosen, so a Session begun with it names no Agent.
 - A listener the core tells of changes becomes an `AsyncStream` through `listened`, whose ending cancels the core's
   subscription.
 - What is the app's and no window's, the front, background time and the network path, is followed once by `AppFollower`,

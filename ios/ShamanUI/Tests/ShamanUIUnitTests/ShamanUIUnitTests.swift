@@ -2894,7 +2894,9 @@ private final class HeldTime: BackgroundTasks {
     defer { following.cancel() }
     try await until(model) { $0.landing != nil }
     let copilot = try #require(model.landing?.models?.sheet.providers.last)
-    #expect(copilot.models.last?.unavailable == "Unavailable")
+    #expect(copilot.models.last?.line == "Unavailable", "why, in the line's place")
+    #expect(copilot.models.last?.available == false)
+    #expect(model.landing?.models?.sheet.title == "Model")
     model.chooseModel("copilot/gemini")
     #expect(model.refusedModel == "Unavailable")
     #expect(tiles(model).first?.hasPrefix("> ") == true, "what was chosen stays chosen")
@@ -2927,7 +2929,8 @@ private final class HeldTime: BackgroundTasks {
     #expect(tiles(another).first == "> Fable 5.2, Claude · high · default")
     #expect(!tiles(another).contains { $0.contains("Haiku") })
 
-    // Begun with, it is kept, the latest first, and the screen after starts on the Server's own again.
+    // Begun with, it is kept, the latest first, once the Server has made the Session, and the screen after starts on
+    // the Server's own again.
     another.chooseModel("claude/haiku-5-5")
     another.text = "Tidy the build"
     another.send()
@@ -2936,10 +2939,66 @@ private final class HeldTime: BackgroundTasks {
     let followingNext = Task { await next.follow() }
     defer { followingNext.cancel() }
     try await until(next) { $0.landing != nil }
-    #expect(
-      tiles(next) == [
-        "> Fable 5.2, Claude · high · default", "Haiku 5.5, Claude", "Opus 5.5, Claude · xhigh · Fast",
-      ])
+    // The fake's Server takes a few seconds to make it.
+    let kept = ["> Fable 5.2, Claude · high · default", "Haiku 5.5, Claude", "Opus 5.5, Claude · xhigh · Fast"]
+    for _ in 0..<1_000 where tiles(next) != kept {
+      try await Task.sleep(for: .milliseconds(10))
+    }
+    #expect(tiles(next) == kept)
+  }
+
+  @Test func aBeginningRefusedKeepsNothingUntilItBegins() async throws {
+    let core = FakeWindow(.composing)
+    let model = NewSessionModel(core: core)
+    let following = Task { await model.follow() }
+    defer { following.cancel() }
+    try await until(model) { $0.landing != nil }
+    model.chooseModel("claude/haiku-5-5")
+    // The fake's Server refuses a Prompt holding "refuse" the first time it is asked.
+    model.text = "refuse this one"
+    model.send()
+    #expect(model.begun != nil)
+    let opened = try #require(core.opened.withLock { $0.last })
+    // Its bar goes once it stands refused.
+    for await frame in opened.frame() where frame.bar == nil {
+      break
+    }
+    let next = NewSessionModel(core: core)
+    let followingNext = Task { await next.follow() }
+    defer { followingNext.cancel() }
+    try await until(next) { $0.landing != nil }
+    #expect(!tiles(next).contains { $0.contains("Haiku") }, "nothing began, so nothing is kept")
+
+    // Answered once the fake's Server has made it.
+    try await opened.tryAgain()
+    try await until(next) { tiles($0).contains("Haiku 5.5, Claude") }
+  }
+
+  @Test func theServersOwnCombinationComeBackToByAnyRoadIsNothingChosen() throws {
+    var choosing = FakeModels.Choosing(catalog: FakeModels.native, recents: [])
+    choosing.chosen = try choosing.model("claude/haiku-5-5")
+    #expect(choosing.chosen != nil)
+    choosing.chosen = try choosing.model("claude/fable-5-2")
+    #expect(choosing.chosen == nil, "its row in the sheet")
+    choosing.chosen = try choosing.setting("fast", to: "on")
+    #expect(choosing.chosen?.model == "claude/fable-5-2")
+    #expect(try choosing.setting("fast", to: "off") == nil, "an option set away and back")
+    #expect(try choosing.tile(choosing.own.id) == nil, "its tile")
+  }
+
+  @Test func theFakeKeepsWhatTheCoreWouldOfTheCombinationsBegunWith() {
+    // One whose Model cannot be chosen any more stands as no tile.
+    let gone = FakeModels.Combination(model: "copilot/gemini", values: [:])
+    let choosing = FakeModels.Choosing(catalog: FakeModels.native, recents: [gone] + FakeModels.recents)
+    #expect(!choosing.combinations.contains(gone))
+    #expect(choosing.combinations.count == 3)
+
+    // No more are kept than the core keeps.
+    let fake = FakeCore(.composing)
+    for effort in 0..<12 {
+      fake.beganWith(FakeModels.Combination(model: "codex/gpt", values: ["effort": "\(effort)"]))
+    }
+    #expect(fake.models(on: "workstation")?.recents.count == 8)
   }
 
   @Test func whereTheServerNamesNoAgentOrCannotSayNoSelectorStands() async throws {

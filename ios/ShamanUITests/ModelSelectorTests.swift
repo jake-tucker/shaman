@@ -24,10 +24,8 @@ final class ModelSelectorTests: XCTestCase {
     -> [XCUIElement]
   {
     let tiles = app.buttons.matching(identifier: "landing.models.tile")
-    XCTAssertTrue(tiles.firstMatch.waitForExistence(timeout: 10), file: file, line: line)
-    for _ in 0..<20 where tiles.count != count {
-      RunLoop.current.run(until: Date().addingTimeInterval(0.5))
-    }
+    // The last of them stands, looked for and not timed; one more would be one too many.
+    XCTAssertTrue(tiles.element(boundBy: count - 1).waitForExistence(timeout: 20), file: file, line: line)
     XCTAssertEqual(tiles.count, count, file: file, line: line)
     return tiles.allElementsBoundByIndex
   }
@@ -71,14 +69,16 @@ final class ModelSelectorTests: XCTestCase {
     XCTAssertTrue(search.waitForExistence(timeout: 10), file: file, line: line)
     search.tap()
     search.typeText(String(repeating: XCUIKeyboardKey.delete.rawValue, count: before.count) + name)
+    // Looked for, and not on a clock. The sheet's bar holds the search alone once it has made room for it, and the
+    // list holds what was searched for alone once the row that stood first, or was found last, has gone.
+    XCTAssertTrue(app.buttons["models.done"].waitForNonExistence(timeout: 20), "searching", file: file, line: line)
+    XCTAssertTrue(
+      self.row(before.isEmpty ? "Fable 5.2" : before, in: app).waitForNonExistence(timeout: 20),
+      "the list is searched", file: file, line: line)
+    XCTAssertTrue(
+      app.buttons.matching(identifier: "models.row").waitForOne(NSPredicate(format: "label BEGINSWITH %@", name)),
+      "\(name) is found", file: file, line: line)
     let row = row(name, in: app)
-    XCTAssertTrue(row.waitForExistence(timeout: 10), "\(name) is found", file: file, line: line)
-    // Once it stands still, as the list moves while the sheet makes room for the search.
-    var stood = CGRect.null
-    for _ in 0..<20 where stood != row.frame {
-      stood = row.frame
-      RunLoop.current.run(until: Date().addingTimeInterval(0.5))
-    }
     return row
   }
 

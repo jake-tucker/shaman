@@ -376,11 +376,13 @@
         : FakeModels.Choosing(catalog: FakeModels.native, recents: recentModels.withLock { $0 })
     }
 
-    /// Keeps `combination`, which a Session was just begun with, first among the ones kept.
+    /// Keeps `combination`, which a Session was just begun with, first among the ones kept, and no more of them than
+    /// the core keeps.
     func beganWith(_ combination: FakeModels.Combination) {
       recentModels.withLock { recents in
         recents.removeAll { $0 == combination }
         recents.insert(combination, at: 0)
+        recents = Array(recents.prefix(FakeModels.kept))
       }
       tellWindows { $0.tellLanding() }
     }

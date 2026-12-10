@@ -63,8 +63,8 @@ final class NewSessionTests: XCTestCase {
     XCTAssertEqual(own.label, "Fable 5.2, Claude · high · default")
     XCTAssertTrue(own.isSelected)
     XCTAssertFalse(element("landing.agent", in: app).exists, "which the selector says")
-    // The push has ended, and with it whatever would raise the keyboard.
-    XCTAssertFalse(app.keyboards.firstMatch.waitForExistence(timeout: 2), "it opens with its keyboard down")
+    // The tiles stand, so the screen has appeared and followed its Landing: whatever would raise the keyboard has run.
+    XCTAssertFalse(app.keyboards.firstMatch.exists, "it opens with its keyboard down")
     XCTAssertNotEqual(
       element("landing.composer", in: app).value(forKey: "hasKeyboardFocus") as? Bool, true,
       "its field takes the keyboard only once touched")

@@ -451,10 +451,7 @@ final class NewSessionModel {
       try act(core)
       refusedModel = nil
     } catch {
-      switch error {
-      case .Invalid(let message), .Unreachable(let message), .Refused(let message), .Gone(let message):
-        refusedModel = message
-      }
+      refusedModel = error.message
     }
   }
 }

@@ -279,18 +279,21 @@
       let place = ((fake.heldNames().count > 1 ? [remote] : []) + [workspace.name]).joined(separator: " · ")
       // A Session begun anew says nothing more of one left before.
       landingNote.withLock { $0 = nil }
-      // Begun with, what is chosen is kept among the tiles, and the next screen starts on the Server's own.
-      if let models = currentModels() {
-        chosenModel.withLock { $0 = nil }
-        fake.beganWith(models.standing)
-      }
+      // The next screen starts on the Server's own; what this Session runs on is kept among the tiles once the fake's
+      // Server has made it, and not for one refused or never answered.
+      let used = currentModels()?.standing
+      chosenModel.withLock { $0 = nil }
       tellLanding()
       let opened = FakeOpenedSession(
         beginning: session, text: text, place: place, newWorktree: newWorktree, acts: fake.acts
       ) { [weak self] told in
         guard let self else { return }
         switch told {
-        case .began(let text): fake.list(session, begunWith: text, on: remote, in: workspace.name)
+        case .began(let text):
+          fake.list(session, begunWith: text, on: remote, in: workspace.name)
+          if let used {
+            fake.beganWith(used)
+          }
         case .leftUnsure:
           landingNote.withLock {
             $0 =

@@ -121,7 +121,7 @@ struct ModelSheetView: View {
         text: $search, placement: .navigationBarDrawer(displayMode: .always),
         prompt: Text(verbatim: sheet?.search ?? "")
       )
-      .navigationTitle("Model")
+      .navigationTitle(Text(verbatim: sheet?.title ?? ""))
       .navigationBarTitleDisplayMode(.inline)
       .toolbar {
         ToolbarItem(placement: .confirmationAction) {
@@ -156,8 +156,8 @@ private struct ModelRowButton: View {
       HStack {
         VStack(alignment: .leading, spacing: 2) {
           Text(verbatim: row.name)
-            .foregroundStyle(row.unavailable == nil ? .primary : .secondary)
-          if let line = row.unavailable ?? row.about {
+            .foregroundStyle(row.available ? .primary : .secondary)
+          if let line = row.line {
             Text(verbatim: line)
               .font(.caption)
               .foregroundStyle(.secondary)
@@ -178,7 +178,7 @@ private struct ModelRowButton: View {
       .contentShape(Rectangle())
     }
     .buttonStyle(.plain)
-    .disabled(row.unavailable != nil)
+    .disabled(!row.available)
     .accessibilityElement(children: .combine)
     .accessibilityAddTraits(row.chosen ? .isSelected : [])
     .accessibilityIdentifier("models.row")

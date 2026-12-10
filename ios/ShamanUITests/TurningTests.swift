@@ -206,10 +206,13 @@ final class TurningTests: TurningTestCase {
     for turned in [false, true] {
       let app = launched("composing", ["--compose"], turned: turned)
       XCTAssertTrue(composer.waitForExistence(timeout: 10))
-      XCTAssertFalse(app.keyboards.firstMatch.waitForExistence(timeout: 2))
+      // Its tiles stand, so it has appeared and followed its Landing: whatever would raise the keyboard has run.
+      XCTAssertTrue(app.buttons.matching(identifier: "landing.models.tile").firstMatch.waitForExistence(timeout: 10))
+      XCTAssertFalse(app.keyboards.firstMatch.exists)
       XCTAssertFalse(holdsTheKeyboard(composer), "it opens with its keyboard down")
+      // A turn returns once the app stands still.
       turn(turned ? .portrait : .landscapeLeft, app)
-      XCTAssertFalse(app.keyboards.firstMatch.waitForExistence(timeout: 2))
+      XCTAssertFalse(app.keyboards.firstMatch.exists)
       XCTAssertFalse(holdsTheKeyboard(composer), "and no turn raises it")
       app.terminate()
     }

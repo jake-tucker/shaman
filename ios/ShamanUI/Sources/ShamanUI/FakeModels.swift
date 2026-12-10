@@ -124,6 +124,9 @@
         ])
     ]
 
+    /// How many combinations are kept, as the core keeps them: more than stand as tiles.
+    static let kept = 8
+
     /// The combinations the phone last began Sessions with on the workstation, the latest first.
     static let recents: [Combination] = [
       Combination(model: "claude/opus-5-5", values: ["effort": "xhigh", "fast": "on"]),
@@ -157,7 +160,8 @@
       /// where it would not stand otherwise.
       var combinations: [Combination] {
         var tiles = [own]
-        for recent in recents where !tiles.contains(recent) && find(recent.model) != nil {
+        // One whose Model the catalog no longer offers to be chosen stands as no tile.
+        for recent in recents where !tiles.contains(recent) && find(recent.model)?.1.unavailable == false {
           tiles.append(recent)
         }
         tiles = Array(tiles.prefix(3))
@@ -189,9 +193,9 @@
           let named = query.isEmpty || provider.name.lowercased().contains(query)
           let rows = provider.models.filter { named || $0.name.lowercased().contains(query) }.map { model in
             ModelRow(
-              id: model.id, name: model.name, about: model.about,
+              id: model.id, name: model.name, line: model.unavailable ? "Unavailable" : model.about,
               facts: String(repeating: "$", count: model.price) + " · " + model.context,
-              chosen: model.id == standing.model, unavailable: model.unavailable ? "Unavailable" : nil)
+              chosen: model.id == standing.model, available: !model.unavailable)
           }
           return rows.isEmpty
             ? nil : ModelSection(id: provider.id, glyph: provider.glyph, name: provider.name, models: rows)
@@ -210,7 +214,7 @@
         return ModelSelector(
           tiles: tiles, other: "Other model",
           sheet: ModelSheet(
-            search: "Models", providers: sections, nothing: sections.isEmpty ? "No models match" : nil,
+            title: "Model", search: "Models", providers: sections, nothing: sections.isEmpty ? "No models match" : nil,
             options: options))
       }
 
@@ -219,21 +223,27 @@
         guard let chosen = combinations.first(where: { $0.id == id }) else {
           throw .Gone(message: "That is no longer offered")
         }
-        return chosen == own ? nil : chosen
+        return choice(chosen)
+      }
+
+      /// What choosing `combination` holds as chosen, by whichever way it was chosen: none where it is the Server's
+      /// own, which a Session that names no Agent gets.
+      private func choice(_ combination: Combination) -> Combination? {
+        combination == own ? nil : combination
       }
 
       /// What choosing the Model `id` chooses: it with each option at its own value, or what is chosen, where it is
-      /// that Model already.
-      func model(_ id: String) throws(ActError) -> Combination {
+      /// that Model already; none where that is the Server's own.
+      func model(_ id: String) throws(ActError) -> Combination? {
         guard let (_, model) = find(id) else { throw .Gone(message: "That is no longer offered") }
         if model.unavailable {
           throw .Invalid(message: "Unavailable")
         }
-        return standing.model == id ? standing : model.own
+        return choice(standing.model == id ? standing : model.own)
       }
 
-      /// What is chosen with its Model's option `option` set to `value`.
-      func setting(_ option: String, to value: String) throws(ActError) -> Combination {
+      /// What is chosen with its Model's option `option` set to `value`; none where that is the Server's own.
+      func setting(_ option: String, to value: String) throws(ActError) -> Combination? {
         var standing = standing
         guard let offered = find(standing.model)?.1.options.first(where: { $0.id == option }) else {
           throw .Gone(message: "That is no longer offered")
@@ -244,7 +254,7 @@
         default: throw .Gone(message: "That is no longer offered")
         }
         standing.values[option] = value
-        return standing
+        return choice(standing)
       }
     }
   }
