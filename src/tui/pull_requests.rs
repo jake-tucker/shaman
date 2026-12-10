@@ -117,6 +117,9 @@ pub(super) struct WorkSurface {
     pub(super) targets: PointerTargets<WorkTarget>,
     /// Where the sheet's rows stand drawn from.
     pub(super) first: Cell<usize>,
+    /// Whether those rows follow the file a list of them stands on, as they do
+    /// until they are scrolled.
+    pub(super) follows_file: Cell<bool>,
     /// The first line of a git action's output drawn, counted from the first
     /// it ever wrote, or none where the last is followed.
     pub(super) output_from: Cell<Option<usize>>,
@@ -144,6 +147,7 @@ impl Default for WorkSurface {
         Self {
             targets: PointerTargets::default(),
             first: Cell::new(0),
+            follows_file: Cell::new(true),
             output_from: Cell::new(None),
             output_wrapped: Cell::new(false),
             plans: RefCell::default(),
@@ -173,6 +177,7 @@ impl WorkSurface {
     /// A sheet was opened afresh.
     fn open(&self) {
         self.first.set(0);
+        self.follows_file.set(true);
         self.output_from.set(None);
         self.plans.borrow_mut().clear();
     }
@@ -204,6 +209,13 @@ impl WorkSurface {
                 work.set_text(text);
                 work.text_field().map_or(0, |(_, text)| text.len())
             });
+    }
+
+    /// Scrolls the rows of a sheet by `by`, which its next frame keeps within
+    /// them.
+    fn scroll(&self, by: isize) {
+        self.follows_file.set(false);
+        self.first.set(self.first.get().saturating_add_signed(by));
     }
 
     /// Scrolls a git action's output by `by` lines: at its end, it follows
@@ -373,6 +385,7 @@ fn command_for_actions_key(
             KeyCode::Char('n') => Command::SetOutAgain,
             KeyCode::Char('e') => Command::Field(WorkField::CommitMessage),
             KeyCode::Char('p') => Command::Field(WorkField::PullRequestTitle),
+            KeyCode::Char('B') => Command::Option(WorkOption::Base),
             _ => return None,
         }),
         Some(RunStanding::Finished) => {
@@ -508,6 +521,12 @@ impl Application {
         };
         let on_links = matches!(work.sheet(), Some(WorkSheet::Links(_)));
         let on_actions = matches!(work.sheet(), Some(WorkSheet::Actions(_)));
+        // Whether the keys walk a list of files to choose among.
+        let chooses = on_actions
+            && work
+                .actions_reading()
+                .and_then(|reading| reading.files)
+                .is_some_and(|files| files.chosen.is_some());
         let mut outcome = WorkOutcome::Nothing;
         match command {
             Command::Edit(edit) => surface.edit(work, edit),
@@ -536,19 +555,27 @@ impl Application {
             }
             Command::Move(by) => match &links {
                 Some(links) => work.move_link_focus(links, by),
-                None if on_actions => work.move_file_focus(by),
+                None if chooses => {
+                    surface.follows_file.set(true);
+                    work.move_file_focus(by);
+                }
+                None if on_actions => surface.scroll(by),
                 None => {}
             },
             Command::Page(by) => match &links {
                 Some(links) => work.move_link_focus(links, by * 3),
-                None if on_actions => work.move_file_focus(by * A_PAGE as isize),
+                None if on_actions => surface.scroll(by * A_PAGE as isize),
                 None => {}
             },
             Command::Edge(end) => {
                 let by = if end { isize::MAX } else { isize::MIN };
                 match &links {
                     Some(links) => work.move_link_focus(links, by),
-                    None if on_actions => work.move_file_focus(by),
+                    None if chooses => {
+                        surface.follows_file.set(true);
+                        work.move_file_focus(by);
+                    }
+                    None if on_actions => surface.scroll(by),
                     None => {}
                 }
             }
@@ -610,7 +637,7 @@ impl Application {
                 } else if let Some(links) = &links {
                     work.move_link_focus(links, by);
                 } else if on_actions {
-                    work.move_file_focus(by);
+                    surface.scroll(by * WHEEL_ROWS);
                 }
             }
         }

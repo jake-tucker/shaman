@@ -57,6 +57,10 @@ pub struct ActionRun {
     /// How its Worktree stood as it was begun, by which a commit nobody heard
     /// of is known not to have been made.
     pub(super) began: Stands,
+    /// Whether it may have made a branch or a commit nobody heard of. Only its
+    /// Server saying what became of it, or that it has begun another try, says
+    /// otherwise: a try refused leaves it as unsure as it was.
+    pub(super) unsure: bool,
     /// The action its reader chose, whatever remains of it.
     action: GitStackedAction,
     pub(super) phases: Vec<PhaseStep>,
@@ -87,6 +91,7 @@ impl ActionRun {
                 .collect(),
             request,
             began,
+            unsure: false,
             output: HookOutput::default(),
             standing: RunStanding::Starting,
             outcome: no_outcome(),
@@ -182,9 +187,7 @@ impl ActionRun {
 
     /// Whether it may have made a branch or a commit nobody heard of.
     pub(super) fn commit_is_unsure(&self) -> bool {
-        matches!(self.standing, RunStanding::Lost(_))
-            && self.request.action.commits()
-            && !self.has_committed()
+        self.unsure && !self.has_committed()
     }
 
     /// What it did, a line for each phase that did something, and what its
@@ -353,6 +356,7 @@ impl ActionRun {
                 }
             }
             GitActionEventKind::ActionFinished { outcome } => {
+                self.unsure = false;
                 self.finish_phase();
                 // One that proved unneeded never began.
                 self.phases
@@ -361,6 +365,7 @@ impl ActionRun {
                 self.standing = RunStanding::Finished;
             }
             GitActionEventKind::ActionFailed { outcome } => {
+                self.unsure = false;
                 let error = outcome.error.clone().unwrap_or_else(|| {
                     GitActionError::new(GitActionErrorKind::Unknown, "the action stopped part way")
                 });

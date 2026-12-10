@@ -14,10 +14,10 @@ use shaman_protocol::{
     PullRequestCheckoutMode, PullRequestChecksState, PullRequestLinkSource,
     PullRequestMergeability, PullRequestRef, PullRequestReviewDecision, PullRequestSnapshot,
     PullRequestState, PullRequestStatus, PullRequestStatuses, PullRequestWatchSummary,
-    PullRequestWatchUntil, RepositoryId, ResolvedPullRequest, ResolvedWorkspace, SessionId,
-    SessionIssueLink, SessionPullRequestLink, SessionPullRequestLinks, SourceControlAvailability,
-    StackedGitActionRequest, WatchPullRequestAnswer, WorkingTreeChange, WorkingTreeFile,
-    WorkingTreeStatus, WorkspaceId,
+    PullRequestWatchUntil, PushTarget, RepositoryId, ResolvedPullRequest, ResolvedWorkspace,
+    SessionId, SessionIssueLink, SessionPullRequestLink, SessionPullRequestLinks,
+    SourceControlAvailability, StackedGitActionRequest, WatchPullRequestAnswer, WorkingTreeChange,
+    WorkingTreeFile, WorkingTreeStatus, WorkspaceId,
 };
 
 use super::*;
@@ -199,6 +199,18 @@ pub(crate) fn tree(changed: &[&str]) -> WorkingTreeStatus {
         default_base_branch: Some("origin/main".to_owned()),
         shipped_by_merged_pr: false,
         pull_request: None,
+        push_target: Some(to_origin(Some("steady-menu"))),
+        new_branch_push_target: Some(to_origin(None)),
+    }
+}
+
+/// A push of `branch` to this repository's own `origin`.
+fn to_origin(branch: Option<&str>) -> PushTarget {
+    PushTarget {
+        remote: "origin".to_owned(),
+        branch: branch.map(str::to_owned),
+        repository: Some("acme/widgets".to_owned()),
+        host: Some("github.com".to_owned()),
     }
 }
 
@@ -681,6 +693,34 @@ fn checks_are_listed_by_name_where_asked_for_and_read_again_as_they_move() {
     asked(&mut work, is_checks);
     work.act_on_link(&links, LinkAct::Checks);
     assert_eq!(expanded(&work, &links), None);
+}
+
+#[test]
+fn checks_waiting_on_somebodys_approval_are_read_again_seldom() {
+    let mut work = work();
+    let links = links(vec![link(142)]);
+    work.open_links(&links);
+    work.take_asks();
+    work.act_on_link(&links, LinkAct::Checks);
+    let check = |state| PullRequestCheck {
+        name: "deploy".to_owned(),
+        state,
+        url: None,
+        required: false,
+    };
+    use PullRequestCheckState::{ActionRequired, Pending, Success};
+    for (states, after) in [
+        (vec![ActionRequired, Success], 60_000),
+        (vec![ActionRequired, Pending], 15_000),
+    ] {
+        let ask = asked(&mut work, is_checks);
+        let listed = states.into_iter().map(check).collect();
+        answer(&mut work, &ask, checks(Some(listed)));
+        let due = SessionTimestamp(work.now().0 + after);
+        assert_eq!(work.changes_at(Some(&links)), Some(due));
+        work.tick(due);
+        work.follow_checks(&links);
+    }
 }
 
 #[test]
@@ -1222,6 +1262,9 @@ fn what_is_sent_is_what_is_set_out() {
             pr_title: Some("Steady the menu".to_owned()),
             // Left blank, it is written as the action runs.
             pr_body: None,
+            // Its Server is to refuse it of any other.
+            expected_branch: Some("steady-menu".to_owned()),
+            expected_head: Some("a".repeat(40)),
         }
     );
     work.begin_action();
@@ -1806,7 +1849,10 @@ fn no_action_is_begun_until_what_it_does_was_shown_and_stood() {
             assert!(!has_begun(&mut work), "{action:?}");
             assert_eq!(
                 said(&work),
-                format!("Press once more to {}", action_verb(action))
+                format!(
+                    "That was too quick to have been read — wait a moment, then press again to {}",
+                    action_verb(action)
+                )
             );
         }
         work.tick(SessionTimestamp(work.now().0 + CONFIRMS_AFTER_MS));
@@ -1934,36 +1980,152 @@ fn a_worktree_that_could_not_be_read_is_read_again_and_nothing_begun() {
 }
 
 #[test]
-fn a_plan_says_what_it_does_in_a_sentence() {
-    let words = |action, set_out: fn(&mut PullRequestWork)| {
+fn a_plan_says_each_thing_it_does_and_where() {
+    let steps = |action, set_out: fn(&mut PullRequestWork)| {
         let (mut work, place) = open(Some(action), &[]);
         work.read_tree(&place.at, place.root.clone());
         reads(&mut work, ahead(&["bar.rs", "menu.rs"]));
         set_out(&mut work);
-        work.action_plan().expect("it may be begun").words()
+        work.action_plan().expect("it may be begun").steps()
     };
     use GitStackedAction::{Commit, CommitPush, CommitPushPr, CreatePr, Push};
-    assert_eq!(words(Commit, |_| {}), "This commits 2 files to steady-menu");
-    assert_eq!(words(Push, |_| {}), "This pushes steady-menu");
     assert_eq!(
-        words(CommitPush, PullRequestWork::toggle_feature_branch),
-        "This commits 2 files to a new branch and pushes it"
+        steps(Commit, |_| {}),
+        ["Commits 2 files to steady-menu, with a message written as it runs"]
     );
     assert_eq!(
-        words(CommitPushPr, |work| {
+        steps(Push, |_| {}),
+        ["Pushes steady-menu to origin (acme/widgets)"]
+    );
+    assert_eq!(
+        steps(CommitPush, |work| {
+            work.toggle_feature_branch();
+            work.edit_field(WorkField::CommitMessage);
+            work.set_text("fix: steady\u{202e} it\n\nIt wobbled.".to_owned());
+        }),
+        [
+            "Commits 2 files to a new branch, named as it runs: “fix: steady it”",
+            "Pushes it to origin (acme/widgets)",
+        ]
+    );
+    assert_eq!(
+        steps(CommitPushPr, |work| {
             work.toggle_draft();
             work.toggle_files();
             work.toggle_file(Some("bar.rs"));
+            work.edit_field(WorkField::PullRequestTitle);
+            work.set_text("Steady the menu".to_owned());
         }),
-        "This commits 1 file to steady-menu, pushes it and opens a draft pull request"
+        [
+            "Commits 1 file to steady-menu, with a message written as it runs",
+            "Pushes it to origin (acme/widgets)",
+            "Opens a draft pull request into the default base: “Steady the menu”",
+        ]
     );
     assert_eq!(
-        words(CreatePr, |work| {
+        steps(CreatePr, |work| {
             work.edit_field(WorkField::BaseBranch);
             work.set_text("next".to_owned());
         }),
-        "This opens a pull request of steady-menu into next, pushing it where needed"
+        [
+            "Pushes steady-menu to origin (acme/widgets), where it isn't there already",
+            "Opens a pull request into next, titled as it runs",
+        ]
     );
+    // A fork's branch goes by its own name there; and a Server from before
+    // this was said says nothing of it.
+    let (mut work, place) = open(Some(Push), &[]);
+    let mut fork = ahead(&[]);
+    fork.push_target = Some(PushTarget {
+        remote: "maya".to_owned(),
+        branch: Some("menu".to_owned()),
+        repository: Some("maya/widgets".to_owned()),
+        host: Some("ghe.example".to_owned()),
+    });
+    work.read_tree(&place.at, place.root.clone());
+    reads(&mut work, fork);
+    assert_eq!(
+        work.action_plan().expect("it may be begun").steps(),
+        ["Pushes steady-menu to menu on maya (ghe.example/maya/widgets)"]
+    );
+    look(&mut work);
+    let mut unsaid = ahead(&[]);
+    unsaid.push_target = None;
+    work.read_tree(&place.at, place.root.clone());
+    reads(&mut work, unsaid);
+    assert_eq!(
+        work.action_plan().expect("it may be begun").steps(),
+        ["Pushes steady-menu, and its server doesn't say where"]
+    );
+    // Going elsewhere than it was shown to, it is asked about again.
+    look(&mut work);
+    work.activate_actions();
+    assert!(said(&work).starts_with("What's here has changed"));
+}
+
+#[test]
+fn whatever_of_a_plan_changes_is_read_before_it_is_confirmed() {
+    type Change = fn(&mut PullRequestWork);
+    let changes: [(&str, Change); 6] = [
+        ("its words", |work| {
+            let ask = asked(work, is_message);
+            answer(work, &ask, message("fix: theirs", true));
+        }),
+        ("its action", |work| {
+            work.choose_action(GitStackedAction::CommitPushPr);
+        }),
+        ("its branch", PullRequestWork::toggle_feature_branch),
+        ("its files", |work| {
+            work.toggle_files();
+        }),
+        ("its draft", |work| {
+            work.choose_action(GitStackedAction::CommitPushPr);
+            work.toggle_draft();
+        }),
+        ("its base", |work| {
+            work.choose_action(GitStackedAction::CommitPushPr);
+            work.edit_field(WorkField::BaseBranch);
+            work.set_text("next".to_owned());
+            work.finish_editing();
+        }),
+    ];
+    for (what, change) in changes {
+        let (mut work, _) = open(Some(GitStackedAction::CommitPush), &["menu.rs"]);
+        look(&mut work);
+        change(&mut work);
+        // It is drawn, and a press comes right after.
+        let plan = work.action_plan().expect("it may be begun");
+        work.note_plan_shown(plan, work.now());
+        work.activate_actions();
+        assert!(!has_begun(&mut work), "{what}");
+        assert!(said(&work).starts_with("That was too quick"), "{what}");
+        // Drawn again unchanged, it is read no less for that.
+        look(&mut work);
+        work.activate_actions();
+        asked(&mut work, is_begin);
+    }
+}
+
+#[test]
+fn a_clock_put_back_keeps_no_plan_waiting() {
+    let (mut work, _) = open(Some(GitStackedAction::Push), &[]);
+    work.read_tree(&place().at, place().root);
+    reads(&mut work, ahead(&[]));
+    look(&mut work);
+    work.activate_actions();
+    asked(&mut work, is_begin);
+
+    let (mut work, _) = open(Some(GitStackedAction::Push), &[]);
+    look(&mut work);
+    let plan = work.action_plan().expect("it may be begun");
+    work.note_plan_shown(plan, work.now());
+    let back = NOW.0 - 3_600_000;
+    work.tick(SessionTimestamp(back));
+    work.activate_actions();
+    assert!(!has_begun(&mut work));
+    work.tick(SessionTimestamp(back + CONFIRMS_AFTER_MS));
+    work.activate_actions();
+    asked(&mut work, is_begin);
 }
 
 // ---- Trying again ----
@@ -2068,8 +2230,11 @@ fn one_lost_past_its_commit_is_never_committed_again() {
         Some(NextTry::From(GitActionPhase::Push))
     );
     assert_eq!(
-        work.action_plan().expect("it may go on").words(),
-        "This opens a pull request of steady-menu, pushing it where needed"
+        work.action_plan().expect("it may go on").steps(),
+        [
+            "Pushes steady-menu to origin (acme/widgets), where it isn't there already",
+            "Opens a pull request into the default base, titled as it runs",
+        ]
     );
     look(&mut work);
     work.retry_action();
@@ -2129,6 +2294,61 @@ fn one_lost_as_it_committed_goes_on_only_where_no_commit_was_made() {
     assert_eq!(
         work.actions_reading().expect("open").action,
         GitStackedAction::Push
+    );
+}
+
+#[test]
+fn one_that_may_have_committed_stays_unsure_through_a_try_that_is_refused() {
+    let (mut work, place) = open(Some(GitStackedAction::CommitPush), &["menu.rs"]);
+    work.take_asks();
+    let (_, follow) = begin(&mut work);
+    hears(&mut work, &follow, &[GitActionPhase::Commit]);
+    fail(&mut work, &follow, replaced());
+    reads(&mut work, tree(&["menu.rs"]));
+    look(&mut work);
+    work.retry_action();
+    // It runs on there after all, so another is refused, and then it commits.
+    let again = asked(&mut work, is_begin);
+    fail(
+        &mut work,
+        &again,
+        refused(
+            GitActionErrorKind::ActionAlreadyRunning,
+            "another git action is running in this worktree",
+        ),
+    );
+    let mut moved = ahead(&["bar.rs"]);
+    moved.head_sha = Some("b".repeat(40));
+    reads(&mut work, moved);
+    assert_eq!(work.next_try(&place.at), None);
+    assert_eq!(work.action_plan(), None);
+    look(&mut work);
+    work.retry_action();
+    assert!(!has_begun(&mut work));
+}
+
+#[test]
+fn a_base_put_right_is_what_trying_again_merges_into() {
+    let (mut work, _) = open(Some(GitStackedAction::CreatePr), &[]);
+    work.read_tree(&place().at, place().root);
+    reads(&mut work, ahead(&[]));
+    let (_, follow) = begin(&mut work);
+    stops_at(&mut work, &follow, GitActionPhase::Pr, outcome());
+    reads(&mut work, ahead(&[]));
+    work.edit_field(WorkField::BaseBranch);
+    work.set_text("next".to_owned());
+    work.finish_editing();
+    assert_eq!(
+        work.action_plan().expect("it may go on").steps()[1],
+        "Opens a pull request into next, titled as it runs"
+    );
+    look(&mut work);
+    work.retry_action();
+    assert_eq!(
+        begun_with(&asked(&mut work, is_begin))
+            .base_branch
+            .as_deref(),
+        Some("next")
     );
 }
 

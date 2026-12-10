@@ -23,11 +23,12 @@ use shaman::{
         PullRequestCheckState, PullRequestCheckout, PullRequestChecksState, PullRequestLinkSource,
         PullRequestMergeability, PullRequestRef, PullRequestReviewDecision, PullRequestSnapshot,
         PullRequestState, PullRequestStatus, PullRequestStatuses, PullRequestWatchSummary,
-        PullRequestWatchUntil, Repository, RepositoryId, RepositoryLocation, ResolvedPullRequest,
-        ResolvedWorkspace, SessionIssueLink, SessionListItem, SessionPullRequestLink,
-        SessionSnapshot, SessionTimestamp, SettingsSnapshot, SidebarRowDensity, SidebarVisibility,
-        SourceControlAvailability, SourceControlCapabilities, WatchKind, WatchPullRequestAnswer,
-        WatchSummary, WorkingTreeChange, WorkingTreeFile, WorkingTreeStatus, Workspace,
+        PullRequestWatchUntil, PushTarget, Repository, RepositoryId, RepositoryLocation,
+        ResolvedPullRequest, ResolvedWorkspace, SessionIssueLink, SessionListItem,
+        SessionPullRequestLink, SessionSnapshot, SessionTimestamp, SettingsSnapshot,
+        SidebarRowDensity, SidebarVisibility, SourceControlAvailability, SourceControlCapabilities,
+        WatchKind, WatchPullRequestAnswer, WatchSummary, WorkingTreeChange, WorkingTreeFile,
+        WorkingTreeStatus, Workspace,
     },
     tui::{
         Application, ApplicationEvent, ApplicationTransition, SemanticCommandId, WorkAnswer,
@@ -144,6 +145,13 @@ fn tree(repository: RepositoryId, changed: &[&str]) -> WorkingTreeStatus {
         default_base_branch: Some("origin/main".to_owned()),
         shipped_by_merged_pr: false,
         pull_request: None,
+        push_target: Some(PushTarget {
+            remote: "origin".to_owned(),
+            branch: Some(BRANCH.to_owned()),
+            repository: Some("acme/widgets".to_owned()),
+            host: Some("github.com".to_owned()),
+        }),
+        new_branch_push_target: None,
     }
 }
 
@@ -930,7 +938,11 @@ fn an_action_is_set_out_file_by_file_with_words_its_reader_may_change() {
             "This says only what Git does of the change: the provider took too long",
             "Follows .github/PULL_REQUEST_TEMPLATE.md",
             "## Summary",
-            "M bar.rs, M menu.rs",
+            "Commits 2 files to steady-menu: “Change bar.rs and menu.rs”",
+            "Pushes it to origin (acme/widgets)",
+            "Opens a pull request into main: “Steady the menu”",
+            "Everything to commit (2)",
+            "  M bar.rs",
             "[r] Regenerate",
             "Enter commit, push & PR",
         ],
@@ -1132,9 +1144,10 @@ fn an_action_is_watched_stopped_part_way_and_tried_again_from_there() {
     assert_shows(&desk.frame(WIDE), &["Still reading what's changed here"]);
     // What was asked as the actions were opened again may not have seen it.
     desk.changes(&[]);
-    assert_hides(&desk.frame(WIDE), &["This pushes steady-menu"]);
+    let pushes = "Pushes steady-menu to origin (acme/widgets)";
+    assert_hides(&desk.frame(WIDE), &[pushes]);
     desk.changes(&[]);
-    assert_shows(&desk.frame(WIDE), &["This pushes steady-menu"]);
+    assert_shows(&desk.frame(WIDE), &[pushes]);
     desk.look();
     desk.press(KeyCode::Char('r'));
     let again = desk.expect("the rest of it", is_begin);
@@ -1156,7 +1169,7 @@ fn a_key_pressed_twice_to_open_the_actions_begins_none() {
         desk.frame(WIDE);
         desk.press(KeyCode::Enter);
         assert!(desk.take(is_begin).is_none(), "{command}");
-        assert_shows(&desk.frame(WIDE), &["Press once more to "]);
+        assert_shows(&desk.frame(WIDE), &["That was too quick to have been read"]);
         desk.look();
         desk.press(KeyCode::Enter);
         desk.expect(command, is_begin);
@@ -1171,9 +1184,16 @@ fn an_action_drawn_in_part_or_changed_since_it_was_drawn_is_not_begun_by_a_press
     desk.leader('c');
     desk.changes(&["menu.rs"]);
     // A frame too short to say what it does has not said it.
-    desk.frame((60, 12));
-    desk.elapsed.fetch_add(CONFIRMS_AFTER_MS, Ordering::SeqCst);
-    desk.press(KeyCode::Enter);
+    let small = (60, 12);
+    for _ in 0..3 {
+        assert_shows(
+            &desk.frame(small),
+            &["Make the terminal taller to confirm", "Esc close"],
+        );
+        desk.elapsed.fetch_add(CONFIRMS_AFTER_MS, Ordering::SeqCst);
+        desk.press(KeyCode::Enter);
+        assert!(desk.take(is_begin).is_none());
+    }
     assert_shows(&desk.frame(WIDE), &["Look over what this does first"]);
     desk.look();
     // An Agent changes another file before a press on the very words.
@@ -1199,6 +1219,144 @@ fn an_action_drawn_in_part_or_changed_since_it_was_drawn_is_not_begun_by_a_press
     desk.look();
     desk.click(size, "Enter commit, push & PR");
     desk.expect("the action", is_begin);
+}
+
+/// The smallest terminal most have: what a press is answered with there never
+/// takes the room that what it confirms is shown in.
+const USUAL: (u16, u16) = (80, 24);
+
+#[test]
+fn every_action_may_be_confirmed_and_tried_again_in_a_terminal_of_the_usual_size() {
+    for (digit, command) in ('1'..='5').zip([
+        "Commit",
+        "Push",
+        "Create PR",
+        "Commit & push",
+        "Commit, push & PR",
+    ]) {
+        let mut desk = Desk::open();
+        desk.changes(&["menu.rs"]);
+        desk.leader('c');
+        desk.changes(&["bar.rs", "menu.rs"]);
+        desk.press(KeyCode::Char(digit));
+        for stopped in [false, true] {
+            let key = if stopped {
+                KeyCode::Char('r')
+            } else {
+                KeyCode::Enter
+            };
+            // Pressed too soon, it says so, and the next confirms all the
+            // same.
+            let frame = desk.frame(USUAL);
+            assert_hides(&frame, &["Make the terminal taller"]);
+            desk.press(key);
+            assert!(desk.take(is_begin).is_none(), "{command}");
+            let frame = desk.frame(USUAL);
+            assert_shows(&frame, &["That was too quick to have been read"]);
+            assert_hides(&frame, &["Make the terminal taller"]);
+            desk.elapsed.fetch_add(CONFIRMS_AFTER_MS, Ordering::SeqCst);
+            desk.press(key);
+            let begun = desk.expect(command, is_begin);
+            desk.answer(&begun, WorkResponse::ActionBegun(GitActionId::default()));
+            let follow = desk.expect("its events", |request| {
+                matches!(request, WorkRequest::FollowAction { .. })
+            });
+            let committed = (digit != '2' && digit != '3').then(|| GitCommitOutcome {
+                sha: "c0ffee1234".to_owned(),
+                subject: "fix: steady the menu ".repeat(6),
+                copy: Some(CopyProvenance {
+                    generated_by_errand: false,
+                    fallback_reason: Some("the provider took too long ".repeat(6)),
+                }),
+                index_problem: Some("run `git reset` before you commit again ".repeat(6)),
+            });
+            let phase = match digit {
+                '1' => GitActionPhase::Commit,
+                '2' | '4' => GitActionPhase::Push,
+                _ => GitActionPhase::Pr,
+            };
+            desk.answer(
+                &follow,
+                event(
+                    1,
+                    GitActionEventKind::ActionFailed {
+                        outcome: Box::new(GitActionOutcome {
+                            commit: committed.filter(|_| digit != '1'),
+                            failed_phase: Some(phase),
+                            error: Some(GitActionError::new(
+                                GitActionErrorKind::HookFailed,
+                                "it was refused, and at some length ".repeat(20),
+                            )),
+                            ..outcome()
+                        }),
+                    },
+                ),
+            );
+            desk.changes(&["bar.rs", "menu.rs"]);
+        }
+    }
+}
+
+#[test]
+fn however_tall_a_terminal_is_a_press_confirms_or_is_told_why_it_cannot() {
+    for width in [60, 80, 140] {
+        let mut confirmed = 0;
+        for height in 8..=44 {
+            let size = (width, height);
+            let mut desk = Desk::open();
+            desk.changes(&["menu.rs"]);
+            desk.leader('c');
+            desk.changes(&["bar.rs", "menu.rs"]);
+            for _ in 0..2 {
+                desk.frame(size);
+                desk.press(KeyCode::Enter);
+            }
+            assert!(desk.take(is_begin).is_none());
+            let room = !desk.frame(size).contains("Make the terminal taller");
+            desk.elapsed.fetch_add(CONFIRMS_AFTER_MS, Ordering::SeqCst);
+            desk.press(KeyCode::Enter);
+            assert_eq!(desk.take(is_begin).is_some(), room, "at {size:?}");
+            confirmed += u32::from(room);
+        }
+        assert!(confirmed > 10, "at {width}");
+    }
+}
+
+#[test]
+fn a_step_cut_short_says_so_and_is_read_whole_by_scrolling_with_every_file() {
+    let mut desk = Desk::open();
+    desk.changes(&["menu.rs"]);
+    desk.leader('c');
+    let files = (1..=40)
+        .map(|file| format!("file-{file:02}.rs"))
+        .collect::<Vec<_>>();
+    desk.changes(&files.iter().map(String::as_str).collect::<Vec<_>>());
+    desk.press(KeyCode::Char('1'));
+    desk.press(KeyCode::Char('e'));
+    let subject = (1..=14)
+        .map(|word| format!("subject-{word:02}"))
+        .collect::<Vec<_>>()
+        .join(" ");
+    desk.write(&subject);
+    desk.chord(KeyCode::Char('s'), KeyModifiers::CONTROL);
+    let frame = desk.frame(USUAL);
+    assert_shows(&frame, &["Commits 40 files to steady-menu: “subject-01"]);
+    assert!(
+        frame
+            .lines()
+            .any(|row| row.contains("Commits 40 files") && row.contains('…')),
+        "{frame}"
+    );
+    let mut read = String::new();
+    for _ in 0..70 {
+        read.push_str(&desk.frame(USUAL));
+        desk.press(KeyCode::Char('j'));
+    }
+    for word in subject.split(' ').chain(files.iter().map(String::as_str)) {
+        assert!(read.contains(word), "{word} is never drawn");
+    }
+    desk.press(KeyCode::Home);
+    assert_hides(&desk.frame(USUAL), &["file-40.rs"]);
 }
 
 #[test]

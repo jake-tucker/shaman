@@ -180,6 +180,9 @@ impl PullRequestWork {
         match answered!(result, ActionBegun) {
             Ok(action_id) => {
                 let stopping = matches!(run.standing, RunStanding::Running { stopping: true });
+                // Its Server runs nothing else here, and begins at what the
+                // reader was shown: whatever was tried before came to that.
+                run.unsure = false;
                 run.id = Some(action_id);
                 run.standing = RunStanding::Running { stopping };
                 run.ask = next;
@@ -303,6 +306,7 @@ impl PullRequestWork {
                     step.standing = PhaseStanding::Failed;
                 }
             }
+            run.unsure |= run.request.action.commits() && !run.has_committed();
             run.output.push(OutputKind::Failed, why);
             run.standing = RunStanding::Lost(why.to_owned());
             self.end_run(at);

@@ -4,19 +4,42 @@
 //! An action leaves this machine, and nothing undoes it, so a key pressed
 //! confirms only what it was pressed over. A Client tells the model each plan
 //! it has drawn whole; the plan confirmed is the last of those, where nothing
-//! has moved since and where the key is not one still carried over from what
-//! opened it. Where any of that fails, nothing is begun and the reader is
-//! asked again.
+//! of it has changed for long enough to be read, and nothing it acts on has
+//! moved. Where any of that fails, nothing is begun and the reader is asked
+//! again. What is sent names the branch and the commit it was shown at, so its
+//! Server refuses it of any other.
+//!
+//! # What a Client does
+//!
+//! - It draws [`PullRequestWork::action_plan`] before an action is begun and
+//!   before one is tried again: every one of [`ActionPlan::steps`], each of
+//!   which it may cut short only saying so, with the whole of it somewhere its
+//!   reader can turn to, and the files it commits counted, with a list of them
+//!   to look through.
+//! - Once all of that stands on the screen, with nothing over it and the keys
+//!   its own, it says so by [`PullRequestWork::note_plan_shown`]. Where there
+//!   is no room for it, it says nothing to the model and tells its reader how
+//!   to make some: otherwise no press ever confirms and nobody knows why. What
+//!   the model says of a press must not itself take that room.
+//! - It notes the plan again on every frame that draws it, or at the least on
+//!   the first after the plan changed and after every press: a press that
+//!   confirmed nothing may have let go of what was shown, and then only a plan
+//!   noted since is confirmed.
+//! - Whether trying again is offered comes of [`PullRequestWork::next_try`]
+//!   alone, never of how the action stopped: none means it may not be, and
+//!   [`PullRequestWork::retry_refusal`] says why. [`NextTry::AskAgain`] needs
+//!   no plan.
 
 use shaman_protocol::{
-    GitActionPhase, GitStackedAction, SessionTimestamp, StackedGitActionRequest, WorkingTreeStatus,
+    GitActionPhase, GitStackedAction, PushTarget, SessionTimestamp, StackedGitActionRequest,
+    WorkingTreeStatus,
 };
 
 use super::{super::ChangedFile, *};
 
-/// How long after what an action does is first shown, or after a press that
+/// How long after a plan is first shown as it stands, or after a press that
 /// confirmed nothing, the next may confirm it, in milliseconds: a key pressed
-/// twice or held down never does.
+/// twice or held down never does, nor one pressed as something changed.
 pub const CONFIRMS_AFTER_MS: u64 = 400;
 
 const NOT_SHOWN: &str = "Look over what this does first, then press again";
@@ -59,68 +82,111 @@ pub struct ActionPlan {
     /// Where it goes on from, for one tried again.
     retries: Option<GitActionPhase>,
     pub(super) stands: Stands,
+    /// Where what it pushes goes, where its Server says.
+    target: Option<PushTarget>,
+    /// The branch a pull request naming none is known to merge into.
+    base: Option<String>,
 }
 
 impl ActionPlan {
+    /// `request`, of a Worktree standing as `tree` does, refused by its Server
+    /// of one that stands anywhere else.
+    fn of(
+        mut request: StackedGitActionRequest,
+        retries: Option<GitActionPhase>,
+        tree: &WorkingTreeStatus,
+        base: Option<String>,
+    ) -> Self {
+        let stands = Stands::of(tree);
+        request.expected_branch = stands.branch.clone();
+        request.expected_head = stands.head.clone();
+        Self {
+            target: if request.feature_branch {
+                tree.new_branch_push_target.clone()
+            } else {
+                tree.push_target.clone()
+            },
+            request,
+            retries,
+            stands,
+            base,
+        }
+    }
+
     pub fn action(&self) -> GitStackedAction {
         self.request.action
     }
 
-    /// What it does, in one sentence.
-    pub fn words(&self) -> String {
-        let action = self.request.action;
-        let branch = plain::one_line(self.stands.branch.as_deref().unwrap_or("this branch"));
-        let mut does = Vec::new();
-        if action.commits() {
-            let files = self
-                .request
-                .file_paths
-                .as_ref()
-                .map_or(self.stands.files.len(), Vec::len);
-            let files = if files == 1 {
-                "1 file".to_owned()
-            } else {
-                format!("{files} files")
-            };
-            does.push(if self.request.feature_branch {
-                format!("commits {files} to a new branch")
-            } else {
-                format!("commits {files} to {branch}")
-            });
+    /// The files it commits, each safe to draw: none where it commits none.
+    pub fn files(&self) -> Vec<(WorkingTreeChange, String)> {
+        if !self.request.action.commits() {
+            return Vec::new();
         }
-        if action.pushes() {
-            does.push(if action.commits() {
-                "pushes it".to_owned()
-            } else {
-                format!("pushes {branch}")
-            });
-        }
-        if action.creates_pull_request() {
-            let draft = if self.request.draft { "draft " } else { "" };
-            let into = self
-                .request
-                .base_branch
-                .as_deref()
-                .map(|base| format!(" into {}", plain::one_line(base)))
-                .unwrap_or_default();
-            does.push(if action.commits() {
-                format!("opens a {draft}pull request{into}")
-            } else {
-                format!("opens a {draft}pull request of {branch}{into}, pushing it where needed")
-            });
-        }
-        let last = does.pop().unwrap_or_default();
-        if does.is_empty() {
-            format!("This {last}")
-        } else {
-            format!("This {} and {last}", does.join(", "))
-        }
+        let only = self.request.file_paths.as_ref();
+        self.stands
+            .files
+            .iter()
+            .filter(|file| only.is_none_or(|only| only.contains(&file.path)))
+            .map(|file| (file.change, plain::one_line(&file.path)))
+            .collect()
     }
 
-    /// The first line of the message it commits with, where it has one.
-    pub fn message(&self) -> Option<String> {
-        let first = self.request.commit_message.as_deref()?.lines().next()?;
-        Some(plain::one_line(first)).filter(|line| !line.is_empty())
+    /// What it does, a sentence for each thing that leaves the Worktree as it
+    /// is now: what is committed, and to which branch; where that is pushed;
+    /// and the pull request opened. Each is plain and on one line, however
+    /// long.
+    pub fn steps(&self) -> Vec<String> {
+        let request = &self.request;
+        let action = request.action;
+        let branch = plain::one_line(self.stands.branch.as_deref().unwrap_or("this branch"));
+        let first_line = |text: &Option<String>| {
+            let line = plain::one_line(text.as_deref()?.lines().next()?);
+            Some(line).filter(|line| !line.is_empty())
+        };
+        let mut steps = Vec::new();
+        if action.commits() {
+            let files = match self.files().len() {
+                1 => "1 file".to_owned(),
+                files => format!("{files} files"),
+            };
+            let to = if request.feature_branch {
+                "a new branch, named as it runs".to_owned()
+            } else {
+                branch.clone()
+            };
+            steps.push(match first_line(&request.commit_message) {
+                Some(subject) => format!("Commits {files} to {to}: “{subject}”"),
+                None => format!("Commits {files} to {to}, with a message written as it runs"),
+            });
+        }
+        if action.pushes() || action.creates_pull_request() {
+            let what = if action.commits() { "it" } else { &branch };
+            let to = match &self.target {
+                Some(target) => format!(" to {}", target_words(target, &branch)),
+                None => ", and its server doesn't say where".to_owned(),
+            };
+            let where_needed = if action.pushes() {
+                ""
+            } else {
+                ", where it isn't there already"
+            };
+            steps.push(format!("Pushes {what}{to}{where_needed}"));
+        }
+        if action.creates_pull_request() {
+            let draft = if request.draft { "draft " } else { "" };
+            let into = request
+                .base_branch
+                .as_deref()
+                .or(self.base.as_deref())
+                .map_or_else(|| "the default base".to_owned(), plain::one_line);
+            steps.push(match first_line(&request.pr_title) {
+                Some(title) => format!("Opens a {draft}pull request into {into}: “{title}”"),
+                None => {
+                    format!("Opens a {draft}pull request into {into}, titled as it runs")
+                }
+            });
+        }
+        steps
     }
 
     /// Whether what it acts on is not what `held` acted on, whatever its
@@ -132,15 +198,42 @@ impl ActionPlan {
             || self.request.action.commits()
                 && held.request.action.commits()
                 && self.stands.files != held.stands.files
+            || self.request.action == held.request.action
+                && self.request.feature_branch == held.request.feature_branch
+                && self.target != held.target
     }
+}
+
+/// Where `target` is, for a push of `branch`: the branch there named only
+/// where it goes by another name.
+fn target_words(target: &PushTarget, branch: &str) -> String {
+    let remote = plain::one_line(&target.remote);
+    let there = target
+        .branch
+        .as_deref()
+        .map(plain::one_line)
+        .filter(|there| there != branch)
+        .map(|there| format!("{there} on "))
+        .unwrap_or_default();
+    let repository = target
+        .repository
+        .as_deref()
+        .map(|repository| {
+            let repository = plain::one_line(repository);
+            match target.host.as_deref().map(plain::one_line) {
+                Some(host) if host != "github.com" => format!(" ({host}/{repository})"),
+                _ => format!(" ({repository})"),
+            }
+        })
+        .unwrap_or_default();
+    format!("{there}{remote}{repository}")
 }
 
 /// The plan its reader was last shown.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub(super) struct Shown {
-    plan: ActionPlan,
-    /// When a plan was first shown since the actions were opened, or since
-    /// their reader was last asked again.
+    plan: Box<ActionPlan>,
+    /// When it was first shown just as it is.
     since: SessionTimestamp,
     /// Whether what it acts on moved between two it was shown.
     moved: bool,
@@ -158,7 +251,8 @@ pub enum NextTry {
 impl PullRequestWork {
     /// What Enter, or trying again, would do as everything stands: none while
     /// how the Worktree stands is being read, and where it cannot be begun. A
-    /// Client that draws it whole says so by [`Self::note_plan_shown`].
+    /// Client draws it, and once every step of it stands on the screen says so
+    /// by [`Self::note_plan_shown`]; see the module's own words.
     pub fn action_plan(&self) -> Option<ActionPlan> {
         let Some(WorkSheet::Actions(sheet)) = &self.sheet else {
             return None;
@@ -167,7 +261,8 @@ impl PullRequestWork {
         if !sheet.settled || self.tree_failure(at).is_some() {
             return None;
         }
-        let stands = Stands::of(self.tree(at)?);
+        let tree = self.tree(at)?;
+        let base = self.drafts.get(at)?.known_base.clone();
         match self.runs.get(at) {
             Some(run) => {
                 let NextTry::From(phase) = self.next_try(at)? else {
@@ -176,38 +271,38 @@ impl PullRequestWork {
                 if self.retry_refusal(at).is_some() {
                     return None;
                 }
-                Some(ActionPlan {
-                    request: self.retry_request(run)?,
-                    retries: Some(phase),
-                    stands,
-                })
+                let request = self.retry_request(run)?;
+                Some(ActionPlan::of(request, Some(phase), tree, base))
             }
             None => {
                 if self.refusal(at).is_some() {
                     return None;
                 }
-                Some(ActionPlan {
-                    request: self.request_of(&sheet.place)?,
-                    retries: None,
-                    stands,
-                })
+                let request = self.request_of(&sheet.place)?;
+                Some(ActionPlan::of(request, None, tree, base))
             }
         }
     }
 
-    /// A Client drew `plan` whole, at `at`.
+    /// A Client drew `plan`, every step of it on the screen with nothing over
+    /// it, at `at` by the clock it tells [`Self::tick`]. Only a plan noted
+    /// since the last press that confirmed nothing is confirmed by the next,
+    /// so one is noted again after each; noting one twice is no harm.
     pub fn note_plan_shown(&mut self, plan: ActionPlan, at: SessionTimestamp) {
         let Some(sheet) = self.actions_sheet() else {
             return;
         };
         match &mut sheet.shown {
             Some(shown) => {
-                shown.moved |= plan.has_moved_from(&shown.plan);
-                shown.plan = plan;
+                if *shown.plan != plan {
+                    shown.moved |= plan.has_moved_from(&shown.plan);
+                    shown.since = at;
+                    *shown.plan = plan;
+                }
             }
             shown @ None => {
                 *shown = Some(Shown {
-                    plan,
+                    plan: Box::new(plan),
                     since: at,
                     moved: false,
                 });
@@ -226,24 +321,32 @@ impl PullRequestWork {
             return None;
         };
         let sheet = self.actions_sheet()?;
-        let Some(shown) = &sheet.shown else {
+        let Some(shown) = &mut sheet.shown else {
             self.say(NOT_SHOWN, StatusRole::Info);
             return None;
         };
-        if shown.moved || shown.plan != plan && plan.has_moved_from(&shown.plan) {
+        if shown.moved || *shown.plan != plan && plan.has_moved_from(&shown.plan) {
             sheet.shown = None;
             self.say(MOVED, StatusRole::Warning);
             return None;
         }
-        if shown.plan != plan {
+        if *shown.plan != plan {
             sheet.shown = None;
             self.say(NOT_SHOWN, StatusRole::Info);
             return None;
         }
-        let quiet_from = shown.since.0.max(pressed.map_or(0, |pressed| pressed.0));
-        if now.0 < quiet_from.saturating_add(CONFIRMS_AFTER_MS) {
+        // A clock put back leaves what was shown no later than now, so it is
+        // waited on no longer than anything else.
+        let since = shown.since.0.max(pressed.map_or(0, |pressed| pressed.0));
+        if since > now.0 {
+            shown.since = now;
+        }
+        if now.0 < since.min(now.0).saturating_add(CONFIRMS_AFTER_MS) {
             self.say(
-                format!("Press once more to {}", action_verb(plan.action())),
+                format!(
+                    "That was too quick to have been read — wait a moment, then press again to {}",
+                    action_verb(plan.action())
+                ),
                 StatusRole::Info,
             );
             return None;
@@ -272,8 +375,8 @@ impl PullRequestWork {
         }
     }
 
-    /// What trying again the action that stopped in the Worktree `at` does:
-    /// nothing where whether it made a commit is not known and the branch has
+    /// What trying again the action that stopped in the Worktree `at` does,
+    /// which is whether a Client offers it, and as what: nothing where whether it made a commit is not known and the branch has
     /// moved, since trying again might commit twice.
     pub fn next_try(&self, at: &WorktreeAt) -> Option<NextTry> {
         let run = self.runs.get(at)?;
@@ -316,13 +419,14 @@ impl PullRequestWork {
     }
 
     /// What trying `run` again asks for: what it did already left out, and
-    /// its words as its reader has put them right since.
+    /// its words and its base as its reader has put them right since.
     pub(super) fn retry_request(&self, run: &ActionRun) -> Option<StackedGitActionRequest> {
         let written = self.request_of(run.place())?;
         let mut request = run.remains(StackedGitActionRequest {
             commit_message: written.commit_message,
             pr_title: written.pr_title,
             pr_body: written.pr_body,
+            base_branch: written.base_branch,
             ..run.request.clone()
         });
         if let (Some(paths), Some(tree)) = (&mut request.file_paths, self.tree(&run.place().at)) {
