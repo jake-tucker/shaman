@@ -1,0 +1,331 @@
+use shaman_protocol::{
+    Peer, PeerCapability, PeerGrant, PeerGrantPreset, PostureCeiling, SessionTimestamp,
+    StatedGrant, UpdatePeerRequest,
+};
+
+use super::{GrantChoice, GrantDraft, PeerEdit, PeerReading, RemovalWords};
+
+const MINUTE: u64 = 60_000;
+const HOUR: u64 = 60 * MINUTE;
+const DAY: u64 = 24 * HOUR;
+const NOW: SessionTimestamp = SessionTimestamp(1_700_000_000_000);
+
+fn before(millis: u64) -> Option<SessionTimestamp> {
+    Some(SessionTimestamp(NOW.0 - millis))
+}
+
+fn laptop(grant: PeerGrant) -> Peer {
+    let fingerprint = "ab12cd34ef567890".repeat(4);
+    Peer {
+        id: fingerprint.clone(),
+        fingerprint,
+        name: "laptop".to_owned(),
+        behind: false,
+        connected: false,
+        paired_at: before(3 * DAY),
+        last_seen_at: before(2 * HOUR),
+        grant: grant.into(),
+    }
+}
+
+fn operating() -> Peer {
+    laptop(PeerGrantPreset::Operate.grant())
+}
+
+fn editing(peer: &Peer) -> PeerEdit {
+    PeerEdit::of(peer).expect("the server says what it may do")
+}
+
+/// The one request that adds `added`, removes `removed` and sets `ceiling`.
+fn asking(
+    added: &[PeerCapability],
+    removed: &[PeerCapability],
+    ceiling: Option<PostureCeiling>,
+) -> Option<UpdatePeerRequest> {
+    Some(UpdatePeerRequest {
+        grant: StatedGrant {
+            capabilities: None,
+            posture_ceiling: ceiling,
+        },
+        add_capabilities: added.to_vec(),
+        remove_capabilities: removed.to_vec(),
+    })
+}
+
+#[test]
+fn a_peer_is_read_by_how_it_stands_and_what_it_may_do() {
+    let peer = operating();
+    let reading = PeerReading::of(&peer, NOW);
+    assert_eq!(reading.name, "laptop");
+    assert_eq!(reading.fingerprint, "ab12cd34");
+    assert!(!reading.connected);
+    assert_eq!(reading.seen, "Last seen 2 hours ago");
+    assert_eq!(reading.paired.as_deref(), Some("Paired 3 days ago"));
+    assert_eq!(reading.access.as_deref(), Some("Operate · routine"));
+    assert_eq!(reading.behind, None);
+
+    let peer = Peer {
+        connected: true,
+        behind: true,
+        ..laptop(PeerGrant::new([], PostureCeiling::Ask))
+    };
+    let reading = PeerReading::of(&peer, NOW);
+    assert!(reading.connected);
+    assert_eq!(reading.seen, "Connected");
+    assert_eq!(reading.access.as_deref(), Some("Paused"));
+    assert_eq!(reading.behind, Some("Too old · update Shaman there"));
+}
+
+#[test]
+fn a_peer_never_heard_from_is_told_from_one_paired_before_that_was_kept() {
+    let peer = Peer {
+        last_seen_at: None,
+        ..operating()
+    };
+    assert_eq!(PeerReading::of(&peer, NOW).seen, "Never connected");
+
+    let peer = Peer {
+        paired_at: None,
+        last_seen_at: None,
+        ..operating()
+    };
+    let reading = PeerReading::of(&peer, NOW);
+    assert_eq!(reading.seen, "Last seen not recorded");
+    assert_eq!(reading.paired, None);
+}
+
+#[test]
+fn a_draft_starts_as_what_the_peer_holds_and_asks_for_nothing() {
+    let draft = GrantDraft::new(PeerGrantPreset::Operate.grant());
+    assert_eq!(draft.grant(), PeerGrantPreset::Operate.grant());
+    assert_eq!(
+        draft.choice(),
+        Some(GrantChoice::Preset(PeerGrantPreset::Operate))
+    );
+    assert_eq!(draft.request(), None);
+    assert_eq!(draft.warning(), None);
+}
+
+#[test]
+fn what_is_toggled_is_asked_for_alone_and_toggled_back_is_not() {
+    let mut draft = GrantDraft::new(PeerGrantPreset::Operate.grant());
+    draft.toggle(PeerCapability::AgentsRemote);
+    draft.toggle(PeerCapability::UsageRead);
+    draft.reach(PostureCeiling::Contained);
+    assert_eq!(draft.choice(), None);
+    assert_eq!(draft.grant().summary(), "Custom · contained");
+    assert_eq!(
+        draft.request(),
+        asking(
+            &[PeerCapability::AgentsRemote],
+            &[PeerCapability::UsageRead],
+            Some(PostureCeiling::Contained)
+        )
+    );
+
+    draft.toggle(PeerCapability::AgentsRemote);
+    draft.toggle(PeerCapability::UsageRead);
+    draft.reach(PostureCeiling::Routine);
+    assert_eq!(draft.request(), None);
+}
+
+/// What a Preset chosen asks for makes the Peer hold exactly that, whatever it
+/// comes to hold before the Server makes the edit.
+#[test]
+fn a_preset_chosen_is_asked_for_whole() {
+    let mut draft = GrantDraft::new(PeerGrantPreset::Operate.grant());
+    draft.choose(GrantChoice::Preset(PeerGrantPreset::Observe));
+    assert_eq!(draft.grant(), PeerGrantPreset::Observe.grant());
+    assert_eq!(
+        draft.request(),
+        asking(
+            &[PeerCapability::SessionsRead],
+            &[
+                PeerCapability::SessionsOperate,
+                PeerCapability::FilesystemRead,
+                PeerCapability::UsageRead,
+                PeerCapability::AgentsRemote
+            ],
+            Some(PostureCeiling::Ask)
+        )
+    );
+
+    draft.choose(GrantChoice::Preset(PeerGrantPreset::Operate));
+    assert_eq!(draft.request(), None, "it holds that already");
+}
+
+#[test]
+fn pausing_allows_nothing_and_leaves_the_ceiling_to_be_found_again() {
+    let mut draft = GrantDraft::new(PeerGrantPreset::Operate.grant());
+    draft.choose(GrantChoice::Paused);
+    assert_eq!(draft.choice(), Some(GrantChoice::Paused));
+    assert_eq!(draft.grant(), PeerGrant::new([], PostureCeiling::Routine));
+    assert_eq!(
+        draft.request(),
+        asking(
+            &[],
+            &[
+                PeerCapability::SessionsRead,
+                PeerCapability::SessionsOperate,
+                PeerCapability::FilesystemRead,
+                PeerCapability::UsageRead,
+                PeerCapability::AgentsRemote
+            ],
+            None
+        )
+    );
+}
+
+#[test]
+fn an_edit_made_elsewhere_shows_through_what_the_reader_has_not_said() {
+    let mut peer = operating();
+    let mut edit = editing(&peer);
+    edit.draft_mut().unwrap().toggle(PeerCapability::UsageRead);
+
+    peer.grant = PeerGrant::new([PeerCapability::SessionsRead], PostureCeiling::Ask).into();
+    assert!(edit.follow(std::slice::from_ref(&peer)));
+    assert_eq!(
+        edit.draft().grant(),
+        PeerGrantPreset::Observe.grant(),
+        "both took usage metrics away, and the rest is the other hand's"
+    );
+    assert_eq!(edit.draft().request(), None);
+
+    peer.grant = PeerGrantPreset::Full.grant().into();
+    assert!(edit.follow(std::slice::from_ref(&peer)));
+    assert_eq!(
+        edit.draft().request(),
+        asking(&[], &[PeerCapability::UsageRead], None)
+    );
+}
+
+#[test]
+fn an_edit_is_over_once_its_peer_is_gone() {
+    let peer = operating();
+    let other = Peer {
+        id: "other".to_owned(),
+        ..operating()
+    };
+    let mut edit = editing(&peer);
+    assert!(edit.follow(&[other.clone(), peer]));
+    assert!(!edit.follow(&[other]));
+}
+
+#[test]
+fn an_edit_is_saved_once_and_stands_as_it_was_where_it_is_refused() {
+    let peer = operating();
+    let mut edit = editing(&peer);
+    assert_eq!(edit.save(), None, "nothing changed");
+    assert!(!edit.is_saving());
+
+    edit.draft_mut()
+        .unwrap()
+        .choose(GrantChoice::Preset(PeerGrantPreset::Full));
+    assert!(edit.save().is_some());
+    assert!(edit.is_saving());
+    assert_eq!(edit.save(), None, "it is being saved");
+    assert!(edit.draft_mut().is_none(), "and takes no change meanwhile");
+
+    edit.refused("The peers could not be stored");
+    assert!(!edit.is_saving());
+    assert_eq!(edit.refusal(), Some("The peers could not be stored"));
+    assert_eq!(edit.draft().grant(), PeerGrantPreset::Full.grant());
+
+    assert!(edit.save().is_some());
+    assert_eq!(edit.refusal(), None);
+}
+
+#[test]
+fn a_peer_whose_server_says_nothing_of_its_access_is_not_edited() {
+    let peer = Peer {
+        grant: StatedGrant::default(),
+        ..operating()
+    };
+    assert!(PeerEdit::of(&peer).is_none());
+    assert_eq!(PeerReading::of(&peer, NOW).access, None);
+}
+
+#[test]
+fn saving_warns_of_what_its_agents_lose_here() {
+    let full = || GrantDraft::new(PeerGrantPreset::Full.grant());
+
+    let mut draft = full();
+    draft.toggle(PeerCapability::AgentsRemote);
+    draft.reach(PostureCeiling::Ask);
+    assert_eq!(
+        draft.warning(),
+        Some("Saving stops whatever its agents have running here.")
+    );
+
+    let mut draft = full();
+    draft.reach(PostureCeiling::Contained);
+    assert_eq!(
+        draft.warning(),
+        Some(
+            "Saving holds whatever its agents have running here to this limit, and interrupts \
+             what cannot change while it works."
+        )
+    );
+
+    let mut draft = full();
+    draft.toggle(PeerCapability::UsageRead);
+    assert_eq!(draft.warning(), None);
+
+    let mut draft = GrantDraft::new(PeerGrantPreset::Operate.grant());
+    draft.reach(PostureCeiling::Ask);
+    assert_eq!(draft.warning(), None, "it had no agents here to hold");
+
+    let mut draft = GrantDraft::new(PeerGrant::new(PeerCapability::ALL, PostureCeiling::Ask));
+    draft.reach(PostureCeiling::Unrestricted);
+    assert_eq!(draft.warning(), None, "raising it stops nothing");
+}
+
+#[test]
+fn removing_peers_names_them_and_says_what_it_ends() {
+    let one = RemovalWords::of(&operating());
+    assert_eq!(one.question, "Remove “laptop”?");
+    assert_eq!(
+        one.effects,
+        "Its connection is cut, whatever its agents have running here is stopped, and it needs a \
+         new invite to pair again."
+    );
+    assert_eq!(one.confirm, "Remove");
+
+    assert_eq!(RemovalWords::every(0), None);
+    let single = RemovalWords::every(1).unwrap();
+    assert_eq!(single.question, "Remove the 1 peer of this server?");
+    let all = RemovalWords::every(3).unwrap();
+    assert_eq!(all.question, "Remove all 3 peers of this server?");
+    assert_eq!(
+        all.effects,
+        "Every peer's connection is cut, whatever their agents have running here is stopped, and \
+         any invite not yet redeemed stops working."
+    );
+    assert_eq!(all.confirm, "Remove all");
+}
+
+#[test]
+fn no_words_for_access_name_a_version_or_a_floor() {
+    let words = PeerCapability::ALL
+        .map(super::capability_words)
+        .into_iter()
+        .chain(PostureCeiling::ALL.map(super::ceiling_words))
+        .chain(GrantChoice::ALL.map(GrantChoice::words));
+    let mut labels = std::collections::HashSet::new();
+    for words in words {
+        assert!(
+            labels.insert(words.label),
+            "{} says two things",
+            words.label
+        );
+        for said in [words.label, words.about] {
+            assert!(said.starts_with(char::is_uppercase), "{said}");
+            assert!(!said.ends_with('.'), "{said}");
+            let lower = said.to_lowercase();
+            assert!(
+                !lower.contains("version") && !lower.contains("floor"),
+                "{said}"
+            );
+        }
+    }
+}

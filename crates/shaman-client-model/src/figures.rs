@@ -2,7 +2,7 @@
 //! reading carries it already written, as a Collapsed Paste's label or a
 //! Context Breakdown's counts do.
 
-use shaman_protocol::Cost;
+use shaman_protocol::{Cost, SessionTimestamp};
 
 /// `value` written compactly for figures shown beside others (`999`, `1.25K`,
 /// `12.3K`, `200K`, `1.5M`, `2B`, `3T`).
@@ -75,6 +75,20 @@ pub fn compact_dollars(nano_usd: u64) -> String {
         .parse()
         .map_or_else(|_| dollars.to_owned(), grouped_count);
     format!("${dollars}.{cents}")
+}
+
+/// How long before `now` something was `at`, in its largest whole unit up to a
+/// day: `just now`, `1 minute ago`, `3 hours ago`.
+pub fn ago(at: SessionTimestamp, now: SessionTimestamp) -> String {
+    let minutes = now.0.saturating_sub(at.0) / 60_000;
+    let (count, unit) = match minutes {
+        0 => return "just now".to_owned(),
+        1..=59 => (minutes, "minute"),
+        60..=1439 => (minutes / 60, "hour"),
+        _ => (minutes / 1440, "day"),
+    };
+    let plural = if count == 1 { "" } else { "s" };
+    format!("{count} {unit}{plural} ago")
 }
 
 #[cfg(test)]

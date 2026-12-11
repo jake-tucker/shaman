@@ -23,12 +23,14 @@ use shaman_protocol::{
     ApprovalPosture, EffectiveSettings, ManualAcpProvider, NATIVE_PROVIDER_IDS,
     ProviderCatalogStatus, ProviderId, ProviderInventory, ProviderInventoryEntry, ProviderKind,
     ProviderSource, RegistryCatalog, RegistryCatalogEntry, RegistryInstall, RegistryUpdate,
-    SettingMutation,
+    SessionTimestamp, SettingMutation,
     settings::{
         AcpProviderSetting, SCHEMA, SettingDescriptor, SettingGroup, keys, provider_enablement,
         provider_settings,
     },
 };
+
+use crate::figures::ago;
 
 /// The group of a Providers list an entry stands in.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -1327,15 +1329,10 @@ pub fn next_channel(
 
 /// How long ago the ACP Registry was read, as an offline banner says it.
 pub fn read_ago(fetched_at_millis: u64, now_millis: u64) -> String {
-    let minutes = now_millis.saturating_sub(fetched_at_millis) / 60_000;
-    let (count, unit) = match minutes {
-        0 => return "just now".to_owned(),
-        1..=59 => (minutes, "minute"),
-        60..=1439 => (minutes / 60, "hour"),
-        _ => (minutes / 1440, "day"),
-    };
-    let plural = if count == 1 { "" } else { "s" };
-    format!("{count} {unit}{plural} ago")
+    ago(
+        SessionTimestamp(fetched_at_millis),
+        SessionTimestamp(now_millis),
+    )
 }
 
 /// One part of a definition by hand, as a form lays it out.

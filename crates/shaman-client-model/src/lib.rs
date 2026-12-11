@@ -38,11 +38,12 @@
 //! Beside them, new here rather than
 //! moved: which side to update where a Server is of another release, with the
 //! words each Client says it in ([`another_release`]), what a Remote lets this side do
-//! there, with the words it is said in ([`remote_access`]), why a promotion to steer was
-//! refused ([`promotion`]), and the Remotes the Client's own Server is paired
-//! with, with what each listing it pushes changed ([`remotes`]), and which
-//! Server a Session another Server names lives on, as this Client reaches it
-//! ([`pairings`]).
+//! there, with the words it is said in ([`remote_access`]), the Peers of this
+//! machine's Server as a Client lists, edits and removes them
+//! ([`paired_peers`]), why a promotion to steer was refused ([`promotion`]),
+//! and the Remotes the Client's own Server is paired with, with what each
+//! listing it pushes changed ([`remotes`]), and which Server a Session
+//! another Server names lives on, as this Client reaches it ([`pairings`]).
 //!
 //! What a Server says, and what a reader does to a Session or to where the
 //! main view stands, comes in through one entrance,
@@ -84,6 +85,7 @@ pub mod model_picker;
 pub mod moves;
 pub mod notice;
 pub mod notifications;
+pub mod paired_peers;
 pub mod pairings;
 pub mod palette;
 pub mod pictures;
