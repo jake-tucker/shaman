@@ -592,7 +592,7 @@ The explicit set of Capabilities and the Posture Ceiling a Serving Server holds 
 _Avoid_: Role, policy, ACL, access profile, scope
 
 **Preset**:
-A named shorthand for choosing a Grant — **Observe** (reading Sessions with an ask Posture Ceiling), **Operate** (operating Sessions, browsing directories, and reading Usage Metrics with a routine Posture Ceiling — the default for new Invites and offers to pair back), or **Full** (all Capabilities with an unrestricted Posture Ceiling) — expanded into an explicit Grant when applied rather than stored as a wildcard.
+A named shorthand for choosing a Grant — **Observe** (reading Sessions with an ask Posture Ceiling), **Operate** (operating Sessions, browsing directories, and reading Usage Metrics with a routine Posture Ceiling — the default for new Invites and offers to pair back, save that a WSL2 distro set up from Windows grants that Windows machine Full), or **Full** (all Capabilities with an unrestricted Posture Ceiling) — expanded into an explicit Grant when applied rather than stored as a wildcard.
 _Avoid_: Role, tier, profile, access level (for the stored Grant)
 
 **Posture Ceiling**:

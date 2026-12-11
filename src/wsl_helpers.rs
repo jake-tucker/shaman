@@ -40,8 +40,8 @@ use crate::{
     },
     protocol::{
         EnableWslServingRequest, InviteOfferAnswer, InviteRelays, InviteText, OfferInviteRequest,
-        PROTOCOL_FLOOR, PROTOCOL_VERSION, RedeemInviteRequest, Remote, RemoteStatus, Way,
-        update::UpdateEligibility,
+        PROTOCOL_FLOOR, PROTOCOL_VERSION, PeerGrantPreset, RedeemInviteRequest, Remote,
+        RemoteStatus, Way, update::UpdateEligibility,
     },
 };
 
@@ -296,7 +296,10 @@ async fn run_wsl_enable_serving_io(
             addresses: false,
             relays: InviteRelays::None,
             wsl: Some(true),
-            grant: Default::default(),
+            // The Windows machine runs this distro and could do anything in it
+            // without Shaman, so it and its Agents are held to nothing here
+            // (ADR-0106).
+            grant: PeerGrantPreset::Full.grant().into(),
         })
         .await?;
     let offered = match answer {

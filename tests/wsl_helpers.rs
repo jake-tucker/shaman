@@ -19,8 +19,8 @@ use shaman::{
     },
     protocol::{
         InviteOfferAnswer, InviteRelays, InviteText, ListenerState, OfferInviteRequest,
-        PROTOCOL_FLOOR, PROTOCOL_VERSION, RedeemInviteRequest, Remote, RemoteStatus,
-        RuntimeDescriptor, SettingMutation, Way,
+        PROTOCOL_FLOOR, PROTOCOL_VERSION, PeerGrantPreset, RedeemInviteRequest, Remote,
+        RemoteStatus, RuntimeDescriptor, SettingMutation, Way,
     },
     server::{
         ServerConfig, ServerTimings, WINDOWS_HOST_PORT_END, WINDOWS_HOST_PORT_START,
@@ -619,6 +619,11 @@ async fn wsl_enable_serving_and_wsl_redeem_are_stdin_only_host_only_and_pair_bid
     assert_eq!(wsl_remote.name, "Ubuntu-24.04");
     assert_eq!(wsl_remote.status, RemoteStatus::Available);
     assert_eq!(
+        wsl_remote.grant(),
+        Some(PeerGrantPreset::Full.grant()),
+        "the distro holds the Windows machine that runs it to nothing"
+    );
+    assert_eq!(
         wsl_remote.ways,
         vec![Way::Wsl {
             port: enabled_2.port
@@ -706,6 +711,11 @@ async fn wsl_enable_serving_and_wsl_redeem_are_stdin_only_host_only_and_pair_bid
         serde_json::from_slice(&redeem_out.stdout).expect("parse redeemed Remote JSON");
     assert_eq!(redeemed.name, "windows");
     assert_eq!(redeemed.status, RemoteStatus::Available);
+    assert_eq!(
+        redeemed.grant(),
+        Some(PeerGrantPreset::Operate.grant()),
+        "Windows holds the distro to what any new Peer is held to"
+    );
     assert_eq!(redeemed.ways, vec![Way::Wsl { port: win_port }]);
 
     // 5b. Idempotent re-run against the SAME Windows Server with `name: None`
