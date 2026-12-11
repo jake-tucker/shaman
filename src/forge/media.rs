@@ -275,13 +275,12 @@ impl Forge {
         {
             return Some(Reach::Bare);
         }
-        let settings = self.settings();
-        settings
-            .hosts
-            .keys()
-            .filter_map(|configured| ForgeHost::parse(configured))
-            .filter(|configured| configured.as_str() != super::host::GITHUB_DOT_COM)
-            .find(|configured| enterprise_media_of(configured, authority))
+        self.inner
+            .credentials
+            .recognised_hosts(&self.settings())
+            .into_iter()
+            .filter(|recognised| !recognised.is_github_cloud())
+            .find(|recognised| enterprise_media_of(recognised, authority))
             .map(Reach::Credentialed)
     }
 

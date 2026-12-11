@@ -180,6 +180,22 @@ impl Credentials {
             || self.gh_host().as_ref() == Some(host)
     }
 
+    /// Every host [`Self::recognised`] is true of, but those of GitHub's own it
+    /// takes for granted.
+    pub(crate) fn recognised_hosts(&self, settings: &ForgeSettings) -> Vec<ForgeHost> {
+        let mut hosts = settings
+            .hosts
+            .keys()
+            .filter_map(|configured| ForgeHost::parse(configured))
+            .collect::<Vec<_>>();
+        for host in self.saved.hosts().into_iter().chain(self.gh_host()) {
+            if !hosts.contains(&host) {
+                hosts.push(host);
+            }
+        }
+        hosts
+    }
+
     /// Whether `gh` says it is logged in to `host`, as it last listed its
     /// accounts — asked now where that has lapsed, and remembered as `gh`'s
     /// answers are — so a host only `gh` knows activates with no
