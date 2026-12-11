@@ -1295,7 +1295,15 @@ impl Acting {
             // A Prompt written on a refused beginning replaces its own.
             return self.begin_again(Some(text)).await;
         }
-        let mut opening = self.opening()?;
+        let mut opening = match self.opening() {
+            Ok(opening) => opening,
+            // Its Remote is held no more: nothing was sent, and the composer
+            // gave the text up to this send.
+            Err(gone) => {
+                self.drafts.give_back(&self.reference, &text);
+                return Err(gone);
+            }
+        };
         // Kept in the composer's draft until its Server answers, so it is
         // there the next run should the app end first.
         let sent = self.drafts.sending(&self.reference, &text, None);
@@ -2847,6 +2855,31 @@ mod tests {
             .and_then(|composer| composer.note)
         });
         assert_eq!(note.as_deref(), Some(frame::MAY_HAVE_BEEN_SENT));
+    }
+
+    #[test]
+    fn a_send_once_its_remote_is_held_no_more_goes_back_to_the_composer() {
+        let runtime = tokio::runtime::Runtime::new().unwrap();
+        let (opened, drafts, reference, _session, _directory) = opened_over(
+            &runtime,
+            answering(Arc::new(|_, _| Box::pin(std::future::pending()))),
+        );
+        opened.acting.listings.release("desk");
+        // The composer is emptied as it sends, and written in again.
+        drafts.set(&reference, "and the docs".to_owned(), 0);
+
+        let failed = runtime.block_on(opened.send("One more thing".to_owned()));
+        assert_eq!(
+            failed,
+            Err(ActError::Gone {
+                message: GONE_REMOTE.to_owned()
+            })
+        );
+        assert_eq!(
+            drafts.get(&reference).text,
+            "One more thing\nand the docs",
+            "what was never sent is not lost"
+        );
     }
 
     #[test]

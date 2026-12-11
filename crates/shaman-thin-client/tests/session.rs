@@ -952,6 +952,19 @@ async fn stop_on_a_session_working_only_for_a_prompt_not_yet_delivered_gives_its
     desk.shutdown().await;
 }
 
+/// What a composer's field holding `text` over the version `over` comes to
+/// hold as it is told `draft`, as the app has it: each Prompt given back since
+/// ahead of its own text, which it never gives up for the text kept.
+fn field_taking(draft: &shaman_thin_client::Draft, text: &str, over: u64) -> String {
+    draft
+        .given
+        .iter()
+        .filter(|given| given.version > over)
+        .fold(text.to_owned(), |written, given| {
+            format!("{}\n{written}", given.text)
+        })
+}
+
 #[tokio::test(flavor = "multi_thread")]
 async fn a_send_that_fails_goes_from_the_conversation_and_its_text_goes_back_to_the_composer() {
     let desk = ServingServer::start("thin-send-gone").await;
@@ -964,15 +977,18 @@ async fn a_send_that_fails_goes_from_the_conversation_and_its_text_goes_back_to_
     let row = row(&phone, "Map the workspace").await;
     let reading = phone.open(&row.session);
     reading.conversation_until(failed_turn).await;
+
+    let written = "written meanwhile";
     phone
         .window
-        .set_draft(row.session.clone(), "written meanwhile".to_owned(), 0);
+        .set_draft(row.session.clone(), written.to_owned(), 0);
 
     desk.delete(session).await;
     let failed = reading.session.send("One more thing".to_owned()).await;
     assert!(matches!(failed, Err(ActError::Gone { .. })), "{failed:?}");
+    // Whether or not the listing without the Session has dropped its draft.
     assert_eq!(
-        phone.window.draft(row.session.clone()).text,
+        field_taking(&phone.window.draft(row.session.clone()), written, 0),
         "One more thing\nwritten meanwhile"
     );
     // Its bubble goes.
