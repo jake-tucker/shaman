@@ -1100,6 +1100,38 @@ impl SourceControl for GitSourceControl {
             })
     }
 
+    async fn awaiting_session(
+        &self,
+        repository: &Repository,
+        checkout: &CheckoutAssociation,
+    ) -> Result<Option<SessionTimestamp>, String> {
+        let Some(metadata) = self.recovery_registration(repository, checkout)? else {
+            return Ok(None);
+        };
+        match std::fs::read_to_string(metadata.join(AWAITING_SESSION_MARKER)) {
+            // Whatever is no time says nothing of how long it is to be kept.
+            Ok(since) => Ok(since.trim().parse().ok().map(SessionTimestamp)),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(None),
+            Err(error) => Err(format!(
+                "Cannot read whether the Worktree awaits a Session: {error}"
+            )),
+        }
+    }
+
+    async fn session_arrived(
+        &self,
+        repository: &Repository,
+        checkout: &CheckoutAssociation,
+    ) -> Result<(), String> {
+        let Some(metadata) = self.recovery_registration(repository, checkout)? else {
+            return Ok(());
+        };
+        match std::fs::remove_file(metadata.join(AWAITING_SESSION_MARKER)) {
+            Err(error) if error.kind() != std::io::ErrorKind::NotFound => Err(error.to_string()),
+            _ => Ok(()),
+        }
+    }
+
     /// The Repository's metadata names its Worktrees, read from disk where it
     /// can be and by one `worktree list` where it cannot; nothing here reads
     /// or validates them, because the caller observes each in turn and that
@@ -1674,6 +1706,24 @@ const MANAGED_MARKER: &str = "shaman-managed";
 fn mark_managed(metadata: &Path) -> Result<(), String> {
     std::fs::write(metadata.join(MANAGED_MARKER), "")
         .map_err(|e| format!("Cannot mark the Worktree as Shaman's own: {e}"))
+}
+
+/// The file beside [`MANAGED_MARKER`] saying since when, in milliseconds of the
+/// Unix epoch, its Worktree has stood checked out for a Session yet to begin
+/// there. The first Turn there takes it away.
+const AWAITING_SESSION_MARKER: &str = "shaman-awaiting-session";
+
+/// Marks the Worktree registered at `metadata` as awaiting a Session from now,
+/// where it is one Shaman made: no other is ever Reclaimed.
+fn mark_awaiting_session(metadata: &Path) -> Result<(), String> {
+    if !metadata.join(MANAGED_MARKER).is_file() {
+        return Ok(());
+    }
+    std::fs::write(
+        metadata.join(AWAITING_SESSION_MARKER),
+        SessionTimestamp::now().0.to_string(),
+    )
+    .map_err(|e| format!("Cannot mark the Worktree as awaiting a Session: {e}"))
 }
 
 /// An unfinished recovery must not replace the durable revision it is restoring.
