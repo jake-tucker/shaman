@@ -14,7 +14,7 @@ use serde_json::Value;
 
 use super::super::command_presentation::{PresentedCommand, present_command};
 use super::apply_patch::patch_changes;
-use crate::broker::{BROKER_SERVER_NAME, tool_is_recorded_by_its_row};
+use crate::broker::{BROKER_SERVER_NAME, HYPHEN_SPELLING, tool_is_recorded_by_its_row};
 use crate::protocol::FileChange;
 use crate::provider::{ProviderActivityId, ToolCallInput};
 
@@ -189,6 +189,12 @@ fn mcp_server(started: &ToolExecutionStartData) -> Option<&str> {
         .mcp_server_name
         .as_deref()
         .filter(|name| !name.is_empty())
+}
+
+/// Whether `started` calls one of the Broker's Tools.
+pub(super) fn is_broker_call(started: &ToolExecutionStartData) -> bool {
+    mcp_server(started) == Some(BROKER_SERVER_NAME)
+        || started.tool_name.starts_with(HYPHEN_SPELLING)
 }
 
 /// The Tool's own name: for a Tool an MCP server hosts, the name it goes by there, because the

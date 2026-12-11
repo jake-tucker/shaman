@@ -357,6 +357,43 @@ fn client_info() -> Value {
 
 /// The JSON-RPC response `id` names, whether the endpoint answered with JSON
 /// or — as it may for a call that reports progress first — an event stream.
+/// What the Broker at `endpoint` lets the Agents of one Provider connection do,
+/// the Session's own having made the tool use `own` and a native Subagent of it,
+/// at work, the tool use `native`, as `key` names one in a call's metadata: to
+/// the Session's own all that is its own, to the native Subagent what any
+/// Subagent may, and to one nobody can be named for nothing.
+pub async fn tells_a_native_subagent_by_its_tool_use(
+    endpoint: &str,
+    authorization: &str,
+    key: &str,
+    (own, native): (&str, &str),
+) {
+    let calling = async |meta: Value| {
+        let mut client =
+            McpClient::presenting(endpoint, Some(authorization.to_owned())).with_call_meta(meta);
+        client.initialize().await;
+        client
+    };
+    let mut parent = calling(json!({ key: own })).await;
+    let mut subagent = calling(json!({ key: native })).await;
+    for tool in ["list_session_pull_requests", "list_session_issues"] {
+        let held = parent.call_tool(tool, json!({})).await;
+        assert_ne!(held["isError"], true, "{tool}: {held}");
+        let refused = subagent.call_tool_error(tool, json!({})).await;
+        assert!(
+            refused.to_string().contains("offers no Tool named"),
+            "{tool}: {refused}"
+        );
+    }
+    // What any Agent may do, it may.
+    let providers = subagent.call_tool("list_providers", json!({})).await;
+    assert_ne!(providers["isError"], true, "{providers}");
+    // One that names no tool use may be either's.
+    let mut nobody = calling(json!({ "progressToken": 3 })).await;
+    let refused = nobody.refusal("list_providers", json!({})).await;
+    assert!(refused.contains("could not tell whether you"), "{refused}");
+}
+
 async fn json_rpc_response(response: reqwest::Response, id: u64) -> Value {
     let is_stream = response
         .headers()

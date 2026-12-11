@@ -154,3 +154,35 @@ calls carried the parent's token. Every call's `_meta` also had `callId`,
   above. Fallback: none within the Broker; closing it waits on attributing a
   Claude or Copilot Subagent's call by identity, the candidate the Claude
   bullet names.
+
+## Captured again for attributing Claude's and Copilot's calls (2026-12-11)
+
+Claude Code 2.1.331 and GitHub Copilot CLI 1.0.115 were each run against a
+loopback stand-in for their Model's API, which scripted the same steps: the
+main agent calls the MCP endpoint's `echo_context`, then starts one native
+Subagent, which calls it too. No account was signed in to and no Model asked,
+so this shows what the harnesses send and nothing of what a Model would do.
+Claude was pointed at the stand-in with `ANTHROPIC_BASE_URL`, and Copilot with
+`COPILOT_PROVIDER_BASE_URL` in its offline mode, over `--server --stdio`.
+
+| Harness | Caller | Named in its stream as | Read at | MCP call at | `_meta` |
+| --- | --- | --- | --- | --- | --- |
+| Claude | main agent | `tool_use` `…01`, `parent_tool_use_id: null` | 2.060 s | 2.068 s | `claudecode/toolUseId: …01` |
+| Claude | Subagent | `tool_use` `…04`, `parent_tool_use_id: …02`, the `Agent` call | 2.146 s | 2.149 s | `claudecode/toolUseId: …04` |
+| Copilot | main agent | `tool.execution_start` `…01`, no `agentId` | 2.588 s | 2.590 s | `com.github.copilot/toolCallId: …01` |
+| Copilot | Subagent | `tool.execution_start` `…03`, `agentId: f6edd994-…` | 2.720 s | 2.723 s | `com.github.copilot/toolCallId: …03` |
+
+Copilot's key is new since 1.0.88. Its SDK documents it, beside the
+`preMcpToolCall` hook, as a stable contract: the `toolCallId` of the call's
+`tool.execution_start`, added whatever a hook does, and not sent by a runtime
+from before it. Claude's is undocumented still, and unchanged since 2.1.283. In
+both, the stream named the call before the endpoint had it, by 2 to 8 ms.
+
+**Decision, which replaces those above for Claude and Copilot.** A call is
+matched to the Agent that made it by that id (ADR-0035), so a native Claude or
+Copilot Subagent is held to what any Subagent is, a Sidekick's included (#544).
+`tools/list` still names no one and lists what the token's Session is offered; a
+call of a Tool that is not the Subagent's is refused, as a native Codex
+Subagent's is. Fallback, for a harness that names no tool use or a call its
+stream does not name in time: the token's Session while no native Subagent is at
+work, and otherwise a refusal.

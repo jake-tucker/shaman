@@ -35,7 +35,7 @@ pub(super) use settings::SIDEKICK_SETTINGS_RULE;
 pub(crate) use subagent_spawns::{refused_directory_words, refused_worktree_words};
 use subagent_spawns::{spawn_subagent_description, spawn_subagent_schema};
 
-use std::borrow::Cow;
+use std::{borrow::Cow, time::Duration};
 
 use futures_util::future::BoxFuture;
 use serde::Serialize;
@@ -43,7 +43,9 @@ use serde_json::{Map, Value, json};
 use tokio::sync::watch;
 
 use super::{
-    BrokerCaller, BrokerProfile, BrokerRole, ForgeStanding,
+    BrokerCaller, BrokerCalls, BrokerProfile, BrokerRole, ForgeStanding,
+    access::{CallNames, Unplaced},
+    calls::PLACED_WITHIN,
     wait::{self, WaitOutcome, WaitTimings},
 };
 use crate::{
@@ -59,7 +61,7 @@ use crate::{
     },
     provider::{
         BrokeredSendRefusal, BrokeredSpawnRefusal, BrokeredStop, DeliveryMode, DeliveryOutcome,
-        ProviderOrchestrator, ProviderSubagentId, first_line,
+        ProviderOrchestrator, first_line,
     },
     server::operations::{OriginRefusal, RemoteSendRefusal, RemoteStopOutcome, SessionOperations},
     server::{GitActions, PullRequests},
@@ -976,6 +978,7 @@ pub(crate) struct BrokerTools {
     /// The moment a listing of Sessions reads auto-settle against.
     clock: ServerClock,
     wait: WaitTimings,
+    placed_within: Duration,
     /// What a caller's reach of a Forge is read from at every request, and
     /// what the Tools reaching one answer from; neither for a Server built
     /// without one, whose callers then reach none.
@@ -999,6 +1002,7 @@ impl BrokerTools {
             settings,
             clock: ServerClock::default(),
             wait: WaitTimings::default(),
+            placed_within: PLACED_WITHIN,
             standing: None,
             forge: None,
         }
@@ -1030,16 +1034,24 @@ impl BrokerTools {
         self
     }
 
-    /// Who a call presenting `caller`'s token is made for, once `agent` — the
-    /// Provider's own identity for the Agent making the call, where the call
-    /// names one — is read against the Sessions the Tools act on; see
-    /// [`BrokerCaller::attributed`].
-    pub(super) fn attribute(
+    /// Who a call presenting `caller`'s token is made for, as the call `names`
+    /// whoever made it and its Provider's `calls` say, read against the Sessions
+    /// the Tools act on; see [`BrokerCaller::made_by`].
+    pub(super) async fn attribute(
         &self,
         caller: BrokerCaller,
-        agent: Option<&ProviderSubagentId>,
-    ) -> BrokerCaller {
-        caller.attributed(agent, &self.sessions)
+        names: &CallNames,
+        calls: &BrokerCalls,
+    ) -> Result<BrokerCaller, Unplaced> {
+        caller
+            .made_by(names, calls, &self.sessions, self.placed_within)
+            .await
+    }
+
+    /// Waits no longer than `within` for a Provider to say who made a call.
+    pub(crate) fn placing_calls_within(mut self, within: Duration) -> Self {
+        self.placed_within = within;
+        self
     }
 
     /// What `caller` is offered now: what it is to the Broker, read against
@@ -1119,7 +1131,7 @@ impl BrokerTools {
                 let send = SendArguments::read(&call.arguments)?;
                 if let Some(target) = self
                     .operations
-                    .remote_subagent(call.caller.session_id(), send.id)
+                    .remote_subagent(call.caller.delegates_as(), send.id)
                     .await
                 {
                     return self.send_to_remote_subagent(&call, send, target).await;
@@ -1127,7 +1139,7 @@ impl BrokerTools {
                 let delivered = self
                     .providers
                     .send_to_brokered_subagent(
-                        call.caller.session_id(),
+                        call.caller.delegates_as(),
                         send.id,
                         &send.message,
                         send.summary.as_deref(),
@@ -1148,7 +1160,7 @@ impl BrokerTools {
                     named_subagent(BrokerTool::StopSubagent, &call.arguments, &STOP_TAKES)?;
                 if let Some(target) = self
                     .operations
-                    .remote_subagent(call.caller.session_id(), subagent)
+                    .remote_subagent(call.caller.delegates_as(), subagent)
                     .await
                 {
                     let target = target.map_err(|error| {
@@ -1169,7 +1181,7 @@ impl BrokerTools {
                 }
                 let stop = self
                     .providers
-                    .stop_brokered_subagent(call.caller.session_id(), subagent)
+                    .stop_brokered_subagent(call.caller.delegates_as(), subagent)
                     .await
                     .map_err(ToolRefusal)?;
                 // What it delegated to Remotes stops with it, there (ADR-0095).
@@ -1267,7 +1279,7 @@ impl BrokerTools {
         let subagent = named_subagent(BrokerTool::ReadSubagent, &call.arguments, &["id"])?;
         if let Some(reading) = self
             .operations
-            .read_remote_subagent(call.caller.session_id(), subagent)
+            .read_remote_subagent(call.caller.delegates_as(), subagent)
             .await
         {
             let reading = reading
@@ -1277,7 +1289,7 @@ impl BrokerTools {
         }
         let reading = self
             .sessions
-            .read_brokered_subagent(call.caller.session_id(), subagent)
+            .read_brokered_subagent(call.caller.delegates_as(), subagent)
             .map_err(|error| unreachable_refusal(BrokerTool::ReadSubagent, error, subagent))?;
         Ok(serde_json::to_value(SubagentReadout::from(reading))
             .expect("a Subagent's reading always serializes"))
@@ -1292,7 +1304,7 @@ impl BrokerTools {
     async fn wait_subagents(&self, call: ToolCall) -> Result<Value, ToolRefusal> {
         let tool = BrokerTool::WaitSubagents;
         let arguments = WaitArguments::read(&call.arguments)?;
-        let caller = call.caller.session_id();
+        let caller = call.caller.delegates_as();
         // Subagents on Remotes recorded before this Server started are
         // waited on once they are taken up again.
         self.operations.remote_subagents_taken_up().await;
@@ -1383,7 +1395,7 @@ impl BrokerTools {
         let delivered = self
             .operations
             .send_to_remote_subagent(
-                call.caller.session_id(),
+                call.caller.delegates_as(),
                 &target,
                 &send.message,
                 description,

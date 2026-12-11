@@ -16,11 +16,11 @@
 use crate::claude_integration::support::{
     CLAUDE_MODELS, Launch, LiveTurn, McpConfigFile, ScriptedClaude, conversation_arms,
     conversation_fixture, discovery_arms, errand_preamble, failed_errand_envelope, hosting,
-    opened_session, settled_session,
+    opened_session, session_where, settled_session,
 };
 use crate::support::{
     begin_sidekick,
-    broker::{McpClient, untimed_sidekick_report},
+    broker::{McpClient, tells_a_native_subagent_by_its_tool_use, untimed_sidekick_report},
 };
 use serde_json::{Value, json};
 use shaman::{
@@ -891,4 +891,94 @@ async fn a_calls_answers_stand_nowhere_in_the_tool_call_it_is_recorded_as() {
         .shutdown()
         .await
         .expect("shut the server down");
+}
+
+/// A Turn whose loop calls the Broker and delegates to a subagent, which calls
+/// it as well and works on, as the CLI writes both: the loop's tool use in its
+/// stream, the subagent's in a message of its own conversation's.
+const CALLS_OF_TWO_AGENTS: &str = r#"      emit '{"type":"stream_event","event":{"type":"message_start","message":{"role":"assistant"}},"parent_tool_use_id":null,"session_id":"prov-session"}'
+      emit '{"type":"stream_event","event":{"type":"content_block_start","index":0,"content_block":{"type":"tool_use","id":"toolu_own","name":"mcp__shaman__list_providers","input":{}}},"parent_tool_use_id":null,"session_id":"prov-session"}'
+      emit '{"type":"stream_event","event":{"type":"content_block_stop","index":0},"parent_tool_use_id":null,"session_id":"prov-session"}'
+      emit '{"type":"stream_event","event":{"type":"content_block_start","index":1,"content_block":{"type":"tool_use","id":"task_1","name":"Agent","input":{"description":"Scout","prompt":"Scout.","subagent_type":"Explore"}}},"parent_tool_use_id":null,"session_id":"prov-session"}'
+      emit '{"type":"stream_event","event":{"type":"content_block_stop","index":1},"parent_tool_use_id":null,"session_id":"prov-session"}'
+      emit '{"type":"system","subtype":"task_started","task_id":"agent-task-1","tool_use_id":"task_1","description":"Scout","task_type":"local_agent","subagent_type":"Explore","session_id":"prov-session"}'
+      emit '{"type":"assistant","message":{"id":"msg-child-1","role":"assistant","content":[{"type":"tool_use","id":"toolu_native","name":"mcp__shaman__list_providers","input":{}}]},"parent_tool_use_id":"task_1","session_id":"prov-session"}'
+"#;
+
+/// Claude names no agent in a call, but the tool use it is, which its stream
+/// places: so a native Subagent has no more of the Broker than a Subagent may
+/// (docs/validation/0408-subagent-mcp-attribution.md).
+#[tokio::test]
+async fn a_native_subagents_calls_are_told_from_its_parents_by_their_tool_use() {
+    let claude = conversation_fixture(CALLS_OF_TWO_AGENTS);
+    let mut live = LiveTurn::start(
+        ClaudeRuntime::new(claude.executable()),
+        "claude-broker-native",
+        "Delegate the survey",
+    )
+    .await;
+    let launch = claude.wait_for_launch_carrying("--session-id").await;
+    let server = broker_server(&claude.mcp_config_of(&launch)).clone();
+    session_where(
+        &live.client,
+        &mut live.feed,
+        live.session_id,
+        "the native Subagent's row opens",
+        |snapshot| {
+            snapshot
+                .activities
+                .iter()
+                .any(|activity| matches!(activity, Activity::Subagent { .. }))
+        },
+    )
+    .await;
+    tells_a_native_subagent_by_its_tool_use(
+        server["url"].as_str().expect("the Broker's URL"),
+        server["headers"]["Authorization"]
+            .as_str()
+            .expect("a token"),
+        "claudecode/toolUseId",
+        ("toolu_own", "toolu_native"),
+    )
+    .await;
+    live.shutdown().await;
+}
+
+/// Nor is a Sidekick's native Subagent a Sidekick.
+#[tokio::test]
+async fn a_sidekicks_native_subagent_is_offered_nothing_that_is_a_sidekicks_alone() {
+    let claude = conversation_fixture(CALLS_OF_TWO_AGENTS);
+    let live = LiveTurn::start_as_sidekick(
+        ClaudeRuntime::new(claude.executable()),
+        "claude-broker-native-sidekick",
+        "What is going on?",
+    )
+    .await;
+    let launch = claude.wait_for_launch_carrying("--session-id").await;
+    let server = broker_server(&claude.mcp_config_of(&launch)).clone();
+    let calling = async |tool_use: &str| {
+        let mut client = McpClient::presenting(
+            server["url"].as_str().expect("the Broker's URL"),
+            server["headers"]["Authorization"]
+                .as_str()
+                .map(str::to_owned),
+        )
+        .with_call_meta(json!({ "claudecode/toolUseId": tool_use }));
+        client.initialize().await;
+        client
+    };
+    let sessions = calling("toolu_own")
+        .await
+        .call_tool("list_sessions", json!({}))
+        .await;
+    assert_ne!(sessions["isError"], true, "{sessions}");
+    let refused = calling("toolu_native")
+        .await
+        .call_tool_error("list_sessions", json!({}))
+        .await;
+    assert!(
+        refused.to_string().contains("offers no Tool named"),
+        "{refused}"
+    );
+    live.shutdown().await;
 }

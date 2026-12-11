@@ -17,6 +17,7 @@ use std::{
     collections::HashMap,
     fmt,
     sync::{Arc, Mutex},
+    time::Duration,
 };
 
 use axum::http::{HeaderMap, header::AUTHORIZATION};
@@ -24,6 +25,7 @@ use subtle::ConstantTimeEq;
 use tokio::sync::watch;
 use uuid::Uuid;
 
+use super::{BrokerCalls, CallMaker};
 use crate::{
     memories::{MemoryIndex, MemoryStore},
     protocol::{BrokerForgeWrites, Session, SessionId, SettingsSnapshot},
@@ -407,6 +409,8 @@ pub struct BrokerHandoff {
     /// which decides whether its Agent is steered toward `spawn_subagent` for
     /// all Subagent work.
     native_subagents: NativeSubagents,
+    /// Where the Provider started says who makes each Broker call.
+    calls: BrokerCalls,
 }
 
 /// Whether a Provider Moves a Session of its own to another directory, as
@@ -452,6 +456,12 @@ impl BrokerHandoff {
 
     pub fn token(&self) -> &BrokerToken {
         &self.token
+    }
+
+    /// Where the Provider started says which of the Agents on its connection
+    /// makes each call it makes of the Broker, where the call cannot.
+    pub(crate) fn calls(&self) -> &BrokerCalls {
+        &self.calls
     }
 
     /// The HTTP header presenting the token, as the name and value a harness
@@ -513,6 +523,7 @@ impl BrokerHandoff {
             roots: Vec::new(),
             own_session: OwnSession::Moves,
             native_subagents: NativeSubagents::Reported,
+            calls: BrokerCalls::default(),
         }
     }
 
@@ -535,11 +546,37 @@ impl BrokerHandoff {
 pub(crate) struct BrokerCaller {
     session_id: SessionId,
     role: BrokerRole,
+    /// The Session whose brokered Subagents it works with.
+    delegates_as: SessionId,
 }
+
+/// How a call names the Agent that made it.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub(crate) enum CallNames {
+    /// By its Provider's own identity for that Agent.
+    Agent(ProviderSubagentId),
+    /// By the tool use the call is, which its Provider's own stream places.
+    ToolUse(String),
+    /// Not at all.
+    Nobody,
+}
+
+/// Why a call is answered for nobody: which Agent made it cannot be told, and
+/// it may be a native Subagent, which is offered less than its parent.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) struct Unplaced;
 
 impl BrokerCaller {
     pub(crate) fn session_id(self) -> SessionId {
         self.session_id
+    }
+
+    /// The Session whose brokered Subagents the calling Agent spawns, reads,
+    /// waits on and stops: its own, or where its Provider has no way to hand a
+    /// native Subagent a Report, the one whose connection it rides, which every
+    /// Report of one it spawned reaches.
+    pub(crate) fn delegates_as(self) -> SessionId {
+        self.delegates_as
     }
 
     /// What the calling Agent is to the Broker.
@@ -560,11 +597,7 @@ impl BrokerCaller {
     /// Session, so a call narrowed to one is no Sidekick's whatever its
     /// token's Session is; one beneath a Subagent a Peer spawned here stands
     /// in that Peer's tree as surely as its parent does.
-    pub(crate) fn attributed(
-        self,
-        agent: Option<&ProviderSubagentId>,
-        sessions: &SessionStore,
-    ) -> Self {
+    fn attributed(self, agent: Option<&ProviderSubagentId>, sessions: &SessionStore) -> Self {
         let Some(agent) = agent else {
             return self;
         };
@@ -582,12 +615,71 @@ impl BrokerCaller {
                         BrokerRole::Agent | BrokerRole::Sidekick => BrokerRole::Agent,
                         BrokerRole::PeersSubagent => BrokerRole::PeersSubagent,
                     },
+                    delegates_as: session_id,
                 }
             }
             None => self,
         }
     }
+
+    /// Who a call presenting this caller's token is made for, as the call
+    /// `names` whoever made it and `calls` says whose tool use it is: waited on
+    /// no longer than `within`, since word of the one and the call itself come
+    /// by different ways.
+    ///
+    /// Where the Provider undertook to say and has not, nothing tells the call
+    /// of a native Subagent from its parent's; it is its parent's only while no
+    /// native Subagent is at work. One said to be a native Subagent's is never
+    /// its parent's, known here or not.
+    pub(crate) async fn made_by(
+        self,
+        names: &CallNames,
+        calls: &BrokerCalls,
+        sessions: &SessionStore,
+        within: Duration,
+    ) -> Result<Self, Unplaced> {
+        let tool_use = match names {
+            CallNames::Agent(agent) => return Ok(self.attributed(Some(agent), sessions)),
+            CallNames::ToolUse(_) | CallNames::Nobody if !calls.is_undertaken() => {
+                return Ok(self);
+            }
+            CallNames::ToolUse(id) => Some(id),
+            CallNames::Nobody => None,
+        };
+        let deadline = tokio::time::Instant::now() + within;
+        let maker = match tool_use {
+            Some(id) => calls.maker_within(id, within).await,
+            None => None,
+        };
+        let agent = match maker {
+            Some(CallMaker::Own) => return Ok(self),
+            Some(CallMaker::Subagent(agent)) => agent,
+            None if sessions.has_native_subagent_at_work(self.session_id) => {
+                return Err(Unplaced);
+            }
+            None => return Ok(self),
+        };
+        // Its Provider may have said so before its Session was begun.
+        loop {
+            let found = self.attributed(Some(&agent), sessions);
+            if found.session_id != self.session_id {
+                return Ok(Self {
+                    // No Provider whose calls are matched so offers a way to
+                    // hand one of its Subagents a Report.
+                    delegates_as: self.delegates_as,
+                    ..found
+                });
+            }
+            if tokio::time::Instant::now() >= deadline {
+                return Err(Unplaced);
+            }
+            tokio::time::sleep(LOOKED_FOR_EVERY.min(within)).await;
+        }
+    }
 }
+
+/// How often a native Subagent just begun is looked for.
+const LOOKED_FOR_EVERY: Duration = Duration::from_millis(10);
 
 /// Grants Provider Sessions access to the Broker, and answers which Session a
 /// presented token names. Cloned into whatever starts Provider connections and
@@ -623,6 +715,18 @@ struct LiveToken {
     /// The note the token's Agent is told, as the Broker's MCP `initialize`
     /// answers it, where it answers that rather than its brief instructions.
     note: Option<Arc<str>>,
+    calls: BrokerCalls,
+}
+
+/// What a live token names.
+pub(crate) struct Presented {
+    /// The Session it was minted for.
+    pub(crate) caller: BrokerCaller,
+    /// The note its Agent is told where the Broker's MCP `initialize` answers
+    /// it.
+    pub(crate) note: Option<Arc<str>>,
+    /// What its Provider says of who makes its calls.
+    pub(crate) calls: BrokerCalls,
 }
 
 impl BrokerAccess {
@@ -712,6 +816,7 @@ impl BrokerAccess {
             roots,
             own_session: terms.own_session,
             native_subagents: terms.native_subagents,
+            calls: BrokerCalls::default(),
         };
         let id = {
             let mut live = self.live.lock().expect("Broker token lock is not poisoned");
@@ -721,11 +826,16 @@ impl BrokerAccess {
                 id,
                 LiveToken {
                     token: handoff.token.clone(),
-                    caller: BrokerCaller { session_id, role },
+                    caller: BrokerCaller {
+                        session_id,
+                        role,
+                        delegates_as: session_id,
+                    },
                     note: match terms.instructions {
                         McpInstructions::Brief => None,
                         McpInstructions::Note => Some(handoff.served_note()),
                     },
+                    calls: handoff.calls.clone(),
                 },
             );
             id
@@ -750,15 +860,11 @@ impl BrokerAccess {
         })
     }
 
-    /// The Session whose live token `headers` present as a bearer credential,
-    /// or nothing for a token never minted, one already retired, or none at
-    /// all, beside the note that token's Agent is told where the Broker's MCP
-    /// `initialize` answers it. Every live token is compared in constant time,
-    /// so how long the answer takes says nothing about how close a guess came.
-    pub(crate) fn presented(
-        &self,
-        headers: &HeaderMap,
-    ) -> Option<(BrokerCaller, Option<Arc<str>>)> {
+    /// What the live token `headers` present as a bearer credential names, or
+    /// nothing for a token never minted, one already retired, or none at all.
+    /// Every live token is compared in constant time, so how long the answer
+    /// takes says nothing about how close a guess came.
+    pub(crate) fn presented(&self, headers: &HeaderMap) -> Option<Presented> {
         let presented = headers.get(AUTHORIZATION)?.to_str().ok()?;
         let (scheme, token) = presented.split_once(' ')?;
         if !scheme.eq_ignore_ascii_case("bearer") {
@@ -771,7 +877,11 @@ impl BrokerAccess {
             .tokens
             .values()
             .find(|live| bool::from(live.token.0.as_bytes().ct_eq(token)))
-            .map(|live| (live.caller, live.note.clone()))
+            .map(|live| Presented {
+                caller: live.caller,
+                note: live.note.clone(),
+                calls: live.calls.clone(),
+            })
     }
 }
 
@@ -832,7 +942,7 @@ mod tests {
     impl BrokerAccess {
         /// The caller `headers` present, as the Broker's gate reads it.
         fn presented_caller(&self, headers: &HeaderMap) -> Option<BrokerCaller> {
-            self.presented(headers).map(|(caller, _)| caller)
+            self.presented(headers).map(|presented| presented.caller)
         }
     }
 
@@ -928,7 +1038,8 @@ mod tests {
             ))),
             Some(BrokerCaller {
                 session_id,
-                role: BrokerRole::Agent
+                role: BrokerRole::Agent,
+                delegates_as: session_id,
             }),
             "the authentication scheme is matched regardless of case"
         );
@@ -961,7 +1072,8 @@ mod tests {
             access.presented_caller(&presenting(&second.handoff().token().bearer())),
             Some(BrokerCaller {
                 session_id,
-                role: BrokerRole::Agent
+                role: BrokerRole::Agent,
+                delegates_as: session_id,
             }),
             "retiring one connection's token leaves the next one's live"
         );
@@ -993,7 +1105,7 @@ mod tests {
             access
                 .presented(&presenting(&grant.handoff().token().bearer()))
                 .expect("a live token")
-                .1
+                .note
         };
         assert_eq!(note(&native), None);
         let told = note(&acp).expect("the ACP Provider's Agent is told the note");

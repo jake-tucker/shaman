@@ -19,11 +19,11 @@ use std::{path::Path, sync::Arc};
 use crate::copilot_integration::{
     server_support::{
         PROGRESS_DEADLINE, begin_sidekick,
-        broker::{McpClient, untimed_sidekick_report},
+        broker::{McpClient, tells_a_native_subagent_by_its_tool_use, untimed_sidekick_report},
     },
     support::{
         LiveTurn, ScriptedCopilot, connect_in, conversation_arms, conversation_fixture,
-        opened_session, resumable_conversation_fixture, send_arm, settled_session,
+        opened_session, resumable_conversation_fixture, send_arm, session_where, settled_session,
         settled_session_on,
     },
 };
@@ -888,4 +888,51 @@ async fn a_calls_answers_stand_nowhere_in_the_tool_call_it_is_recorded_as() {
     );
 
     opened.server.shutdown().await.expect("shut down server");
+}
+
+/// A Turn whose main agent calls the Broker and starts a sub-agent, which calls
+/// it as well and works on.
+const CALLS_OF_TWO_AGENTS: &str = r#"      event e1 tool.execution_start '{"toolCallId":"call-own","toolName":"shaman-list_providers","mcpServerName":"shaman","mcpToolName":"list_providers","arguments":{}}'
+      event e2 tool.execution_start '{"toolCallId":"t-spawn","toolName":"task","arguments":{"agent_type":"explore","name":"scout","description":"Scout","prompt":"Scout."}}'
+      agent_event e3 agent-1 subagent.started '{"toolCallId":"t-spawn","agentName":"explore","agentDisplayName":"Explore","agentDescription":"Scout"}'
+      agent_event e4 agent-1 tool.execution_start '{"toolCallId":"call-native","toolName":"shaman-list_providers","mcpServerName":"shaman","mcpToolName":"list_providers","arguments":{}}'
+"#;
+
+/// Copilot names no agent in a call, but the tool call it is, whose start its
+/// events attribute: so a native Subagent has no more of the Broker than a
+/// Subagent may (docs/validation/0408-subagent-mcp-attribution.md).
+#[tokio::test]
+async fn a_native_subagents_calls_are_told_from_its_parents_by_their_tool_call() {
+    let copilot = conversation_fixture(CALLS_OF_TWO_AGENTS);
+    let mut live = LiveTurn::start(
+        CopilotRuntime::new(copilot.executable()),
+        "copilot-broker-native",
+        "Delegate the survey",
+    )
+    .await;
+    let params = copilot.wait_for_request("session.create").await["params"].clone();
+    session_where(
+        &live.client,
+        &mut live.feed,
+        live.session_id,
+        "the native Subagent's row opens",
+        |snapshot| {
+            snapshot
+                .activities
+                .iter()
+                .any(|activity| matches!(activity, Activity::Subagent { .. }))
+        },
+    )
+    .await;
+    let server = &params["mcp"]["servers"]["shaman"];
+    tells_a_native_subagent_by_its_tool_use(
+        server["url"].as_str().expect("the Broker's URL"),
+        server["headers"]["Authorization"]
+            .as_str()
+            .expect("a token"),
+        "com.github.copilot/toolCallId",
+        ("call-own", "call-native"),
+    )
+    .await;
+    live.shutdown().await;
 }
