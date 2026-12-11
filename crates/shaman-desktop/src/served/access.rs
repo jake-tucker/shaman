@@ -1,0 +1,200 @@
+//! What a Peer may do, between two real Servers: "Paired peers" in the settings view of the Server that says it, and
+//! the window of the machine it is said to.
+
+use shaman_protocol::{
+    Peer, PeerCapability, PeerGrant, PeerGrantPreset, PostureCeiling, StatedGrant,
+    UpdatePeerRequest, settings::SettingGroup,
+};
+
+use super::*;
+use crate::settings::peers::{self, removal};
+
+/// The one Peer paired with `server`, as it holds it.
+fn peer_of(tokio: &tokio::runtime::Runtime, server: &TestServer) -> Peer {
+    tokio
+        .block_on(server.user.list_peers())
+        .expect("list the Peers")
+        .pop()
+        .expect("one Peer is paired")
+}
+
+/// What the machine `server` knows as "studio" lets it do, as `server` learns by asking it.
+fn grant_read_by(tokio: &tokio::runtime::Runtime, server: &TestServer) -> Option<PeerGrant> {
+    tokio
+        .block_on(server.user.probe_remote("studio"))
+        .expect("ask the Remote");
+    tokio
+        .block_on(server.user.list_remotes())
+        .expect("list the Remotes")
+        .into_iter()
+        .find(|remote| remote.name == "studio")
+        .and_then(|remote| {
+            Some(PeerGrant::new(
+                remote.capabilities?,
+                remote.posture_ceiling?,
+            ))
+        })
+}
+
+fn says(grant: PeerGrant) -> UpdatePeerRequest {
+    UpdatePeerRequest {
+        grant: StatedGrant::from(grant),
+        add_capabilities: Vec::new(),
+        remove_capabilities: Vec::new(),
+    }
+}
+
+#[test]
+fn a_peer_is_listed_edited_and_removed_live_from_the_settings_view() {
+    let tokio = runtime();
+    let studio = tokio.block_on(TestServer::start("desktop-peers-studio"));
+    let laptop = tokio.block_on(TestServer::start("desktop-peers-laptop"));
+    let address = tokio.block_on(studio.enable_serving());
+
+    let (mut served, _holder) = on_its_landing(&studio);
+    press(&mut served.rt, crate::settings::GEAR_BUTTON_KEY);
+    served.rt.update(|window, _| {
+        window.settings.group = SettingGroup::Orchestration;
+    });
+    served.until("nobody is paired yet", |rt| find(rt, peers::EMPTY_KEY));
+
+    // Paired while the view stands open, it is listed as it is told.
+    tokio.block_on(laptop.pair_with("studio", &studio, address));
+    let peer = peer_of(&tokio, &studio);
+    let part = |part: &str| peers::part_key(&peer.id, part);
+    served.until("the Peer is listed", |rt| {
+        find(rt, &part("access")).filter(|_| text_of(rt, &part("access")) == "Full")
+    });
+    assert_eq!(text_of(&served.rt, peers::COUNT_KEY), "1");
+    assert_eq!(text_of(&served.rt, &part("name")), peer.name);
+    let remove = part("remove");
+    served.rt.update(move |_, tx| {
+        tx.scroll_into_view_in(crate::settings::SETTINGS_LIST_KEY, remove);
+    });
+    for _ in 0..40 {
+        served.pump();
+    }
+
+    // Saved here, the edit is what the Server holds and what it tells that machine.
+    press(&mut served.rt, &part("edit"));
+    served.until("the editor opens", |rt| find(rt, peers::SAVE_KEY));
+    press(
+        &mut served.rt,
+        &peers::capability_key(PeerCapability::UsageRead),
+    );
+    press(&mut served.rt, peers::SAVE_KEY);
+    served.until("the edit is saved and told back", |rt| {
+        (find(rt, peers::SAVE_KEY).is_none() && text_of(rt, &part("access")) != "Full")
+            .then_some(())
+    });
+    let held = peer_of(&tokio, &studio)
+        .grant
+        .grant()
+        .expect("a whole Grant");
+    assert!(!held.allows(PeerCapability::UsageRead));
+    assert!(held.operates());
+    served.until("the Peer's own machine is told", |_| {
+        (grant_read_by(&tokio, &laptop).as_ref() == Some(&held)).then_some(())
+    });
+
+    // Edited by another hand, it is drawn anew.
+    let paused = PeerGrant::new([], PostureCeiling::Ask);
+    tokio
+        .block_on(studio.user.update_peer(&peer.id, &says(paused)))
+        .expect("pause the Peer from elsewhere");
+    served.until("the Peer stands paused", |rt| {
+        (text_of(rt, &part("access")) == "Paused").then_some(())
+    });
+
+    press(&mut served.rt, &part("remove"));
+    served.until("the removal is asked about", |rt| {
+        find(rt, removal::CONFIRM_KEY)
+    });
+    press(&mut served.rt, removal::CONFIRM_KEY);
+    served.until("the Peer is gone from the view", |rt| {
+        (find(rt, peers::EMPTY_KEY).is_some() && find(rt, removal::DIALOG_KEY).is_none())
+            .then_some(())
+    });
+    assert!(
+        tokio
+            .block_on(studio.user.list_peers())
+            .expect("list the Peers")
+            .is_empty()
+    );
+
+    served.close();
+    drop(laptop);
+    drop(studio);
+}
+
+#[test]
+fn a_window_follows_what_a_remote_lets_it_do_as_its_owner_changes_it() {
+    let tokio = runtime();
+    let local = tokio.block_on(TestServer::start("desktop-access-local"));
+    let studio = tokio.block_on(TestServer::start("desktop-access-studio"));
+    let address = tokio.block_on(studio.enable_serving());
+    tokio.block_on(local.pair_with("studio", &studio, address));
+    let holder = tempfile::tempdir().expect("workspace holder");
+    let session = tokio.block_on(studio.begin(&workspace(&holder), "Begun on studio"));
+    let peer = peer_of(&tokio, &studio);
+    let grants = |grant: PeerGrant| {
+        tokio
+            .block_on(studio.user.update_peer(&peer.id, &says(grant)))
+            .expect("change what the Peer may do");
+    };
+
+    let (mut served, _holder) = on_its_landing(&local);
+    let remote = shaman::protocol::Outlook::Remote("studio".to_owned());
+    let reference = SessionReference::new(remote.clone(), session);
+    served.until("studio is listed", |rt| {
+        rt.state.model.remotes().named("studio").map(|_| ())
+    });
+    served
+        .rt
+        .update(move |window, _| window.turn_outlook(remote));
+    let row = crate::sessions::key_of(&reference);
+    served.until("its Session is listed", |rt| find(rt, &row));
+    press(&mut served.rt, &row);
+    served.until("its Session opens", |rt| {
+        rt.state.model.open().snapshot().and(find(rt, "composer"))
+    });
+    served.rt.update(|window, _| {
+        window.composer.text = "Not sent yet".to_owned();
+        window.composed();
+    });
+
+    grants(PeerGrantPreset::Observe.grant());
+    served.until("the composer gives way to why", |rt| {
+        find(rt, crate::restricted::BAR_KEY).filter(|_| find(rt, "composer").is_none())
+    });
+    assert!(text_of(&served.rt, crate::restricted::BAR_TEXT_KEY).starts_with("Read-only access"));
+    assert!(served.rt.state.model.open().snapshot().is_some());
+
+    let withheld = crate::sessions::withheld_key("studio");
+    grants(PeerGrant::new([], PostureCeiling::Ask));
+    served.until("its Sessions are withheld", |rt| find(rt, &withheld));
+    assert!(find(&served.rt, &row).is_none());
+    assert!(
+        served.rt.state.model.open().snapshot().is_some(),
+        "what was read stays"
+    );
+
+    grants(PeerGrantPreset::Full.grant());
+    served.until("its Sessions are listed again", |rt| {
+        find(rt, &row).and(find(rt, "composer"))
+    });
+    assert!(find(&served.rt, &withheld).is_none());
+    assert!(find(&served.rt, crate::restricted::BAR_KEY).is_none());
+    assert_eq!(served.rt.state.composer.text, "Not sent yet");
+    // The Session is followed as it was: what happens there next is drawn here.
+    tokio
+        .block_on(studio.user.set_session_title(session, "Renamed on studio"))
+        .expect("rename the Session on studio");
+    served.until("the open Session is kept up to date again", |rt| {
+        (text_of(rt, "band-title") == "Renamed on studio").then_some(())
+    });
+
+    served.close();
+    drop(studio);
+    drop(local);
+}
