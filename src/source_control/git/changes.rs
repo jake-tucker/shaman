@@ -3,8 +3,7 @@
 //! Repository's recent commits read, and its pull request template. Each is
 //! read up to a bound, and Git stopped there, however much there is.
 use super::{
-    actions::{LISTING_BYTES, failed, names_of, path_list, refused},
-    index,
+    actions::{LISTING_BYTES, failed, names_of, refused},
     pull_requests::change_of,
     *,
 };
@@ -463,27 +462,8 @@ impl GitSourceControl {
             .await
             .map_err(|error| error.to_string())?;
         apart.unread = unread;
-        let args = [
-            &index::WHOLE[..],
-            &[
-                "update-index",
-                "--add",
-                "--remove",
-                "--replace",
-                "-z",
-                "--stdin",
-            ],
-        ]
-        .concat();
-        let list = path_list(read.iter().map(Vec::as_slice));
-        self.captured(
-            root,
-            &args,
-            Some(&list),
-            &apart.environment(),
-            LISTING_BYTES,
-        )
-        .await?;
+        let read = read.iter().map(Vec::as_slice);
+        self.read_in(root, &apart.environment(), read).await?;
         Ok(apart)
     }
 

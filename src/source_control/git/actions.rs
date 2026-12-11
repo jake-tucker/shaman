@@ -257,6 +257,32 @@ impl GitSourceControl {
             .map(drop)
     }
 
+    /// Has the index `environment` names, a copy, hold each of `names` as it
+    /// stands in the Worktree at `root`, or nothing of one that does not.
+    pub(super) async fn read_in(
+        &self,
+        root: &Path,
+        environment: &[(&str, &OsStr)],
+        names: impl IntoIterator<Item = &[u8]>,
+    ) -> Result<(), String> {
+        let args = [
+            &index::WHOLE[..],
+            &[
+                "update-index",
+                "--add",
+                "--remove",
+                "--replace",
+                "-z",
+                "--stdin",
+            ],
+        ]
+        .concat();
+        let list = path_list(names);
+        self.captured(root, &args, Some(&list), environment, LISTING_BYTES)
+            .await
+            .map(drop)
+    }
+
     /// Stages everything changed, or `paths` alone, in `index`.
     async fn stage(
         &self,
@@ -314,7 +340,8 @@ impl GitSourceControl {
     /// not among `files`, what is staged, though they changed. One that is as
     /// it was committed by now — put back since, or never but touched — is
     /// rightly left out. Each is read whole to tell, by an index that says
-    /// nothing of when any was last read.
+    /// nothing of when any was last read, and that calls each what Git does,
+    /// whatever it was shown as: `dir/../a.txt` is `a.txt`.
     async fn left_out(
         &self,
         root: &Path,
@@ -357,26 +384,36 @@ impl GitSourceControl {
         let index = directory.path().join("index");
         self.empty_index(root, &index, born).await?;
         let environment = [("GIT_INDEX_FILE", index.as_os_str())];
-        let args = [
-            &index::WHOLE[..],
-            &[
-                "update-index",
-                "--add",
-                "--remove",
-                "--replace",
-                "-z",
-                "--stdin",
-            ],
-        ]
-        .concat();
-        let list = path_list(missing.iter().map(String::as_bytes));
-        self.captured(root, &args, Some(&list), &environment, LISTING_BYTES)
-            .await?;
-        let (changed, _) = self.staged_files(root, &environment, born).await?;
+        self.read_in(root, &environment, missing.iter().map(String::as_bytes))
+            .await
+            .map_err(|why| {
+                format!(
+                    "whether the commit would hold every file shown to be in it could not be \
+                     told, so nothing is committed: {why}"
+                )
+            })?;
+        let (mut changed, _) = self.staged_files(root, &environment, born).await?;
+        changed.retain(|file| !staged.contains(file.as_slice()));
+        // Where the disk takes one case for the other, so does Git as it
+        // stages, but not as it is told of a file by name.
+        if !changed.is_empty() && self.ignores_case(root).await? {
+            let staged = files
+                .iter()
+                .map(|file| file.to_ascii_lowercase())
+                .collect::<HashSet<_>>();
+            changed.retain(|file| !staged.contains(&file.to_ascii_lowercase()));
+        }
         Ok(changed
             .iter()
             .map(|file| String::from_utf8_lossy(file).into_owned())
             .collect())
+    }
+
+    /// Whether Git takes two names that differ in case alone for one file, as
+    /// it found the disk to when it made the Repository.
+    async fn ignores_case(&self, root: &Path) -> Result<bool, String> {
+        let args = ["config", "--type=bool", "--get", "core.ignoreCase"];
+        Ok(self.text(root, &args).await?.as_deref() == Some("true"))
     }
 
     /// Runs the commit itself, and judges what came of it. Where `HEAD` stands
@@ -392,7 +429,7 @@ impl GitSourceControl {
         // Its hooks are the user's to have run, who asked for it.
         let watched = trusting(self.run_watched(
             root,
-            &["commit", "--quiet", "--file=-"],
+            &[&index::WHOLE[..], &["commit", "--quiet", "--file=-"]].concat(),
             Some(message.as_bytes()),
             &environment,
             watch,
@@ -1528,6 +1565,7 @@ mod tests {
                     .unwrap();
                 assert_eq!(shared(), before, "nothing is written beside it, {case}");
                 let made = repository.commit(&staged).await.unwrap();
+                assert_eq!(shared(), before, "nor as it is committed, {case}");
 
                 assert_eq!(repository.tree(&made.sha).await, expected, "{case}");
             }
@@ -1615,6 +1653,78 @@ mod tests {
                 held(&[("a.txt", "ours"), ("both.txt", "both")])
             );
         }
+    }
+
+    /// A file is the one it is whatever it was shown as, and is found staged
+    /// under the name Git has for it; or told to be missing by that name.
+    #[tokio::test]
+    async fn a_file_shown_by_another_name_is_known_for_the_one_it_is() {
+        let repository = Repository::new().await;
+        std::fs::create_dir(repository.main.join("dir")).unwrap();
+        repository.write("dir/x.txt", "x\n");
+        let before = repository.commit_all("before").await;
+        repository.write("a.txt", "ours\n");
+        repository.write("dir/x.txt", "ours\n");
+        let whole = |file: &str| repository.main.join(file).to_str().unwrap().to_owned();
+        let mut spelled = vec![
+            ["dir/../a.txt".to_owned(), "dir//x.txt".to_owned()],
+            ["./a.txt".to_owned(), "./dir/./x.txt".to_owned()],
+            [whole("a.txt"), whole("dir/x.txt")],
+        ];
+        if cfg!(windows) {
+            spelled.push([".\\a.txt".to_owned(), "dir\\x.txt".to_owned()]);
+        }
+        let both = Some(vec![b"a.txt".to_vec(), b"dir/x.txt".to_vec()]);
+        let ignores_case = async |whether| {
+            let args = ["config", "--local", "core.ignoreCase", whether];
+            repository
+                .git
+                .mutate(&repository.main, &args)
+                .await
+                .unwrap();
+        };
+        // These are its names whatever is made of their case.
+        ignores_case("false").await;
+        for shown in &spelled {
+            let shown = shown.each_ref().map(String::as_str);
+            for files in [None, Some(&shown[..])] {
+                let staged = repository.stage_shown(files, &shown).await.unwrap();
+                assert_eq!(staged.files, both, "{shown:?}, named {}", files.is_some());
+            }
+        }
+        // One file where the disk has it so, and none at all where it does not.
+        ignores_case("true").await;
+        let cased = ["A.TXT", "DIR/x.txt"];
+        let staged = repository.stage_shown(None, &cased).await.unwrap();
+        assert_eq!(staged.files, both);
+
+        // Nothing outside the Worktree is ever in a commit of it.
+        let refused = repository
+            .stage_shown(None, &["a.txt", "../x"])
+            .await
+            .unwrap_err();
+        assert!(
+            refused.message.contains("every file shown") && refused.message.contains("'../x'"),
+            "{}",
+            refused.message
+        );
+
+        let blind = ["update-index", "--assume-unchanged", "dir/x.txt"];
+        repository
+            .git
+            .mutate(&repository.main, &blind)
+            .await
+            .unwrap();
+        for shown in &spelled {
+            let shown = shown.each_ref().map(String::as_str);
+            let refused = repository.stage_shown(None, &shown).await.unwrap_err();
+            assert!(
+                refused.message.contains("leave dir/x.txt out"),
+                "{shown:?}: {}",
+                refused.message
+            );
+        }
+        assert_eq!(repository.head().await, before);
     }
 
     /// Asking a remote waits on reaching it, for longer than anything read
