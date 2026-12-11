@@ -601,6 +601,11 @@ impl Widget {
         self.git(&self.main, &["commit", "--quiet", "-m", file]);
     }
 
+    /// Where GitHub's repository is, which its URL is rewritten to.
+    pub(super) fn origin(&self) -> &Path {
+        &self.origin
+    }
+
     /// The branches GitHub's repository holds.
     pub(super) fn pushed(&self) -> Vec<String> {
         self.git(
