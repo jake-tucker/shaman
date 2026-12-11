@@ -375,12 +375,30 @@ impl RemoteAccess {
     /// the choice, which stands disabled.
     pub fn why_posture_not_allowed(&self, posture: &ApprovalPosture) -> Option<String> {
         let ceiling = self.ceiling()?;
-        (!ceiling.allows(posture)).then(|| match ceiling {
+        (!ceiling.allows(posture)).then(|| self.capped_at(ceiling))
+    }
+
+    /// Why what its Setting gives a Provider may not be followed there, where
+    /// it may not: `setting` is past this side's Posture Ceiling, or is not
+    /// known here, and so may be.
+    pub fn why_setting_not_allowed(&self, setting: Option<&ApprovalPosture>) -> Option<String> {
+        if let Some(setting) = setting {
+            return self.why_posture_not_allowed(setting);
+        }
+        Some(match self.ceiling()? {
+            PostureCeiling::Unknown => self.capped_at(PostureCeiling::Unknown),
+            _ => format!("Not known to be within {}'s limit", self.named),
+        })
+    }
+
+    /// What is said of a choice `ceiling` keeps from being made.
+    fn capped_at(&self, ceiling: PostureCeiling) -> String {
+        match ceiling {
             PostureCeiling::Unknown => {
                 "Update Shaman here to read this remote's posture limit".to_owned()
             }
             known => format!("Capped at {} by {}", known.wire_name(), self.named),
-        })
+        }
     }
 
     /// Why an ACP Provider's mode may not be chosen there, where it may not.

@@ -2192,12 +2192,9 @@ impl TuiState {
 
     /// What bounds the Approval Posture the open Session may be put under.
     pub(super) fn posture_bounds(&self) -> PostureBounds {
-        let setting = self
-            .agent_selection()
-            .and_then(|selection| self.model.landing_setting_posture(&selection.provider));
         PostureBounds {
             access: self.model.access_in_view().clone(),
-            setting,
+            why_not_following: self.model.why_open_session_may_not_follow_its_setting(),
         }
     }
 

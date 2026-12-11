@@ -401,6 +401,77 @@ fn cycling_the_posture_stays_within_the_ceiling() {
     );
 }
 
+/// What a Remote's Setting gives may be past the ceiling for all this side knows
+/// until that Remote tells it one this build reads, so the picker offers no
+/// following of it, and takes none, until then.
+#[test]
+fn a_setting_a_remote_has_not_told_is_followed_only_where_nothing_limits_this_side() {
+    let follow = |grant: PeerGrant, pinned: bool, told: Option<ApprovalPosture>| {
+        let mut session = under(claude(ClaudePermissionMode::AcceptEdits));
+        session.session.approval_posture.as_mut().unwrap().pinned = pinned;
+        let mut model = open_there(&session, grant);
+        let mut provider = listed("claude", "Claude", None, None);
+        provider.approval_posture = told;
+        hear_catalog(&mut model, &studio(), vec![provider]);
+        let settings = shaman_protocol::EffectiveSettings::default();
+        let _ = model.model_picker_mut().open(
+            session.session.agent_selection.as_ref(),
+            None,
+            session.session.approval_posture.clone(),
+            true,
+        );
+        let section = model
+            .model_picker()
+            .posture_section(&settings)
+            .expect("claude takes a posture");
+        let drawn = section.groups[0]
+            .follow_setting
+            .clone()
+            .expect("a row that follows the setting")
+            .why_not_allowed;
+        assert_eq!(
+            drawn,
+            model.why_open_session_may_not_follow_its_setting(),
+            "the pickers agree"
+        );
+        assert_eq!(
+            model.model_picker_mut().choose_posture_follow_setting(),
+            drawn.is_none(),
+            "what is drawn is what is taken"
+        );
+        drawn
+    };
+    let routine = || operating_to(PostureCeiling::Routine);
+    let unknown = "Not known to be within studio's limit";
+    assert_eq!(follow(routine(), true, None).as_deref(), Some(unknown));
+    let unread = claude(ClaudePermissionMode::Unknown);
+    assert_eq!(
+        follow(routine(), true, Some(unread)).as_deref(),
+        Some(unknown)
+    );
+    assert_eq!(
+        follow(
+            routine(),
+            true,
+            Some(claude(ClaudePermissionMode::BypassPermissions))
+        )
+        .as_deref(),
+        Some("Capped at routine by studio")
+    );
+    assert_eq!(
+        follow(operating_to(PostureCeiling::Unknown), true, None).as_deref(),
+        Some("Update Shaman here to read this remote's posture limit")
+    );
+    let within = claude(ClaudePermissionMode::Default);
+    assert_eq!(follow(routine(), true, Some(within)), None);
+    assert_eq!(
+        follow(routine(), false, None),
+        None,
+        "a session following it shows what it gives"
+    );
+    assert_eq!(follow(PeerGrantPreset::Full.grant(), true, None), None);
+}
+
 /// A posture a newer Remote holds and this build does not know is one no cycle leads back to.
 #[test]
 fn a_posture_this_build_does_not_know_is_cycled_from_for_every_provider() {

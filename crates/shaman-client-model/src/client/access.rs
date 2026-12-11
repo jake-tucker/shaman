@@ -162,6 +162,19 @@ impl ClientModel {
         access.above_ceiling(self.held_posture()?)
     }
 
+    /// Why the open Session may not follow what its Server's Setting gives its
+    /// Provider, where it may not: that is above this side's Posture Ceiling,
+    /// or, not being known here, may be.
+    pub fn why_open_session_may_not_follow_its_setting(&self) -> Option<String> {
+        let session = &self.open.snapshot()?.session;
+        let setting = session.agent_selection.as_ref().and_then(|selection| {
+            self.model_picker
+                .told_setting_posture(&selection.provider, session.approval_posture.as_ref())
+        });
+        self.access_in_view()
+            .why_setting_not_allowed(setting.as_ref())
+    }
+
     /// What to ask to bring the open Session down to this side's Posture
     /// Ceiling, where it is above it, and nothing is being asked of its
     /// posture already.

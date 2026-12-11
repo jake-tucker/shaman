@@ -12,11 +12,11 @@ use shaman_client_model::{model_picker::posture_held_to, remote_access::RemoteAc
 use super::{list_window::ListWindow, pointer_targets::PointerTargets};
 
 /// What bounds the choices: what the Session's Server lets this side do there,
-/// and the posture its Setting gives the Session's Provider, where it is known.
+/// and why the Session may not follow that Server's Setting, where it may not.
 #[derive(Clone, Debug)]
 pub(super) struct PostureBounds {
     pub(super) access: RemoteAccess,
-    pub(super) setting: Option<ApprovalPosture>,
+    pub(super) why_not_following: Option<String>,
 }
 
 /// A choice as a frame draws it.
@@ -58,12 +58,8 @@ impl ApprovalPostureChoice {
                 value, dimension, ..
             } => Some(posture_held_to(&bounds.access, value, *dimension)?),
             Self::Reset => {
-                let why = bounds
-                    .setting
-                    .as_ref()
-                    .and_then(|setting| bounds.access.why_posture_not_allowed(setting));
-                if let Some(why) = why {
-                    return Err(why);
+                if let Some(why) = &bounds.why_not_following {
+                    return Err(why.clone());
                 }
                 None
             }

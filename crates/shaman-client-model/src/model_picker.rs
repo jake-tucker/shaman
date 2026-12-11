@@ -1182,7 +1182,7 @@ impl ModelPicker {
             .posture_shape(&provider)
             .map(|shape| posture_groups(&shape, setting_posture.as_ref(), follow, marks))
             .unwrap_or_default();
-        self.hold_to_ceiling(&mut groups, setting_posture.as_ref());
+        self.hold_to_ceiling(&mut groups, &provider);
         if groups.is_empty() && !session_unknown {
             return None;
         }
@@ -1192,15 +1192,11 @@ impl ModelPicker {
         })
     }
 
-    /// Says on each row of `groups` why it may not be chosen, where it may not.
-    /// A row of one of Codex's two dimensions that the other alone keeps past
+    /// Says on each row of `groups`, of `provider`'s posture, why it may not be
+    /// chosen, where it may not. A row of one of Codex's two dimensions that the other alone keeps past
     /// the Posture Ceiling brings that other down with it, so neither holds the
     /// other there.
-    fn hold_to_ceiling(
-        &self,
-        groups: &mut [PostureDimensionGroup],
-        setting_posture: Option<&ApprovalPosture>,
-    ) {
+    fn hold_to_ceiling(&self, groups: &mut [PostureDimensionGroup], provider: &ProviderId) {
         let access = self.access.on(self.active_outlook());
         for (dimension, group) in groups.iter_mut().enumerate() {
             for row in &mut group.rows {
@@ -1210,8 +1206,7 @@ impl ModelPicker {
                 }
             }
             if let Some(follow) = &mut group.follow_setting {
-                follow.why_not_allowed =
-                    setting_posture.and_then(|posture| self.why_posture_not_allowed(posture));
+                follow.why_not_allowed = self.why_setting_not_allowed(provider);
             }
         }
     }
@@ -1251,7 +1246,39 @@ impl ModelPicker {
     /// Why what `provider`'s Setting gives may not be followed on the Remote
     /// the picker looks at.
     fn why_setting_not_allowed(&self, provider: &ProviderId) -> Option<String> {
-        self.why_posture_not_allowed(&self.catalog_setting_posture(provider)?)
+        self.access
+            .on(self.active_outlook())
+            .why_setting_not_allowed(
+                self.told_setting_posture(provider, self.opened_posture.as_ref())
+                    .as_ref(),
+            )
+    }
+
+    /// What the Setting of the Server looked at gives `provider`, as that Server
+    /// tells it, where it tells one this build knows; `held` is what the open
+    /// Session runs under.
+    pub(crate) fn told_setting_posture(
+        &self,
+        provider: &ProviderId,
+        held: Option<&SessionApprovalPosture>,
+    ) -> Option<ApprovalPosture> {
+        let told = |posture: &&ApprovalPosture| posture.is_known() && posture.governs(provider);
+        // The catalog carries the target Server's Setting posture for each
+        // Provider (including Remotes whose Settings differ from this machine's,
+        // even when the open Session has a pinned override).
+        self.listed_provider(provider)
+            .and_then(|catalog| catalog.approval_posture.as_ref())
+            .filter(told)
+            .or_else(|| {
+                // Fallback for older Remotes that do not send `approval_posture`
+                // on the catalog: when an open Session follows the Setting (not
+                // pinned) and its posture is known, that Session's own value is
+                // authoritative.
+                held.filter(|held| !held.pinned)
+                    .map(|held| &held.value)
+                    .filter(told)
+            })
+            .cloned()
     }
 
     /// Steps posture dimension `group_index` by `delta` (`-1` or `+1`) using
@@ -1951,25 +1978,8 @@ impl ModelPicker {
         provider: &ProviderId,
         settings: &EffectiveSettings,
     ) -> Option<ApprovalPosture> {
-        // The catalog carries the target Server's Setting posture for each
-        // Provider (including Remotes whose Settings differ from this machine's,
-        // even when the open Session has a pinned override).
-        if let Some(catalog_posture) = self
-            .listed_provider(provider)
-            .and_then(|catalog| catalog.approval_posture.as_ref())
-            .filter(|posture| posture.is_known() && posture.governs(provider))
-        {
-            return Some(catalog_posture.clone());
-        }
-        // Fallback for older Remotes that do not send `approval_posture` on the
-        // catalog: when an open Session follows the Setting (not pinned) and its
-        // posture is known, that Session's own value is authoritative.
-        if let Some(opened) = &self.opened_posture
-            && !opened.pinned
-            && opened.value.is_known()
-            && opened.value.governs(provider)
-        {
-            return Some(opened.value.clone());
+        if let Some(told) = self.told_setting_posture(provider, self.opened_posture.as_ref()) {
+            return Some(told);
         }
         if self.outlook == Outlook::Local {
             ApprovalPosture::for_provider(

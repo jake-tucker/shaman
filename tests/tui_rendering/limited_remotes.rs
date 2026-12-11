@@ -723,6 +723,54 @@ fn postures_past_the_limit_are_shown_and_not_chosen_and_neither_is_a_setting_pas
     ));
 }
 
+/// What a Server's Setting gives may be past the limit for all this side knows
+/// where that Server has not told it, so it is not followed there; where nothing
+/// limits this side it is followed as ever, and so is one a Session shows by
+/// following it already.
+#[test]
+fn a_setting_not_known_here_is_not_followed_under_a_limit() {
+    let follow = |grant, pinned| {
+        let mut application = looking_at(Some(grant));
+        let mut snapshot = open_session(&mut application, ROUTINE);
+        snapshot.revision.0 += 1;
+        if let Some(posture) = &mut snapshot.session.approval_posture {
+            posture.pinned = pinned;
+        }
+        application
+            .handle_event(ApplicationEvent::Session(SessionEvent::snapshot(snapshot)))
+            .expect("the session stands");
+        invoke(&mut application, SemanticCommandId::ApprovalPostureOpen);
+        application
+    };
+
+    let mut application = follow(limited_to(PostureCeiling::Routine), true);
+    let picker = said(&application, (140, 40));
+    assert!(
+        picker.contains("Follow server settings (reset) · Not known to be within studio's limit"),
+        "{picker}"
+    );
+    key(&mut application, KeyCode::Up);
+    key(&mut application, KeyCode::Up);
+    assert_eq!(
+        key(&mut application, KeyCode::Enter),
+        ApplicationTransition::Continue
+    );
+
+    for (grant, pinned) in [
+        (PeerGrantPreset::Full.grant(), true),
+        (limited_to(PostureCeiling::Routine), false),
+    ] {
+        let mut application = follow(grant, pinned);
+        key(&mut application, KeyCode::Up);
+        key(&mut application, KeyCode::Up);
+        assert!(matches!(
+            key(&mut application, KeyCode::Enter),
+            ApplicationTransition::UpdateApprovalPosture { request, .. }
+                if request.posture.is_none()
+        ));
+    }
+}
+
 #[test]
 fn codex_without_a_sandbox_is_past_every_limit_and_its_other_rows_bring_it_down() {
     let mut application = looking_at(Some(limited_to(PostureCeiling::Contained)));
