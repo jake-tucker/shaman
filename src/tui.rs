@@ -23,6 +23,7 @@ mod drawn_pane;
 mod event_loop;
 mod found_machines;
 mod fuzzy;
+mod grant_editor;
 mod hyperlink;
 mod icon_picker;
 mod identity_modal;

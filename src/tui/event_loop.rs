@@ -725,15 +725,19 @@ impl RunLoop {
             } => {
                 asks.push(runtime(RuntimeRequest::TurnOutlook { catalog_origins }));
                 self.pending_listing_after_turn(asks);
-                asks.push(runtime(RuntimeRequest::ResolveWorkspace {
-                    outlook,
-                    surface: WorkspaceResolutionSurface::Outlook,
-                    request_id: self
-                        .application
-                        .pending_workspace_resolution(WorkspaceResolutionSurface::Outlook)
-                        .expect("turning outlook begins workspace resolution"),
-                    request: self.application.current_workspace_request(),
-                }));
+                // None is begun on a Server that does not let its directories
+                // be read.
+                if let Some(request_id) = self
+                    .application
+                    .pending_workspace_resolution(WorkspaceResolutionSurface::Outlook)
+                {
+                    asks.push(runtime(RuntimeRequest::ResolveWorkspace {
+                        outlook,
+                        surface: WorkspaceResolutionSurface::Outlook,
+                        request_id,
+                        request: self.application.current_workspace_request(),
+                    }));
+                }
                 // The Usage Metrics view, open over the turn, reads anew
                 // from the Server the Outlook now names.
                 let read = self.application.take_metrics_read_after_turn();
@@ -1754,15 +1758,9 @@ impl RunLoop {
                 error,
                 identity_problem,
             },
-            PairingResult::InviteIssued {
-                request,
-                invite,
-                peers,
-            } => ApplicationEvent::InviteIssued {
-                request,
-                invite,
-                peers,
-            },
+            PairingResult::InviteIssued { request, invite } => {
+                ApplicationEvent::InviteIssued { request, invite }
+            }
             PairingResult::InviteIssuanceFailed {
                 request,
                 error,
@@ -1772,7 +1770,10 @@ impl RunLoop {
                 error,
                 identity_problem,
             },
-            PairingResult::PeerRemoved(peer_id) => ApplicationEvent::PeerRemoved(peer_id),
+            PairingResult::PeerUpdateAnswered { request, result } => {
+                ApplicationEvent::PeerUpdateAnswered { request, result }
+            }
+            PairingResult::PeersRemoved => ApplicationEvent::PeersRemoved,
             PairingResult::RemotesListed(remotes) => ApplicationEvent::RemotesListed(remotes),
             PairingResult::RemoteListingFailed(error) => {
                 ApplicationEvent::RemoteListingFailed(error)
@@ -1803,7 +1804,6 @@ impl RunLoop {
                 code_gone,
                 identity_problem,
             },
-            PairingResult::PeersListed(peers) => ApplicationEvent::PeersListed(peers),
             PairingResult::ShortCodeIssued { request, code } => {
                 ApplicationEvent::ShortCodeIssued { request, code }
             }

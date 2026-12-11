@@ -6066,6 +6066,80 @@ fn everywhere_asks_each_non_terminal_origin_and_merges_both_shelves_by_reported_
     assert!(rendered_row(&rows, "Studio history") < rendered_row(&rows, "Local history"));
 }
 
+/// A Remote that does not let this side read its Sessions has one subdued row
+/// in their place, which leads to its Landing and offers nothing to try again.
+#[test]
+fn a_remote_whose_sessions_may_not_be_read_stands_as_one_row_leading_to_its_landing() {
+    use shaman::protocol::{PeerCapability, PeerGrant, PostureCeiling};
+
+    for (allowed, marker, why) in [
+        (
+            Vec::new(),
+            "studio [access paused]",
+            "Access to studio is paused. Its owner can resume it there.",
+        ),
+        (
+            vec![PeerCapability::UsageRead],
+            "studio [sessions not allowed]",
+            "Reading sessions is not allowed on studio. Its owner can allow it there.",
+        ),
+    ] {
+        let workspace = workspace_dir();
+        let (mut application, _) = everywhere_with_studio(
+            workspace.path(),
+            vec![listed("Local work", workspace.path(), 2, now())],
+            vec![listed("Studio work", workspace.path(), 1, now())],
+        );
+        let rows = rendered_application_rows_at(&application, WIDE, 20);
+        assert!(drawn_in_sidebar(&rows, "Studio work"));
+
+        let grants = |allowed: Vec<PeerCapability>| {
+            vec![crate::tui_rendering::support::remote_granting(
+                "studio",
+                Some(PeerGrant::new(allowed, PostureCeiling::Routine)),
+            )]
+        };
+        crate::tui_rendering::support::deliver_remotes(&mut application, grants(allowed));
+        let buffer = rendered_application_buffer(&application, WIDE, 20);
+        let rows = crate::tui_rendering::support::buffer_rows(&buffer);
+        assert!(!drawn_in_sidebar(&rows, "Studio work"), "{rows:?}");
+        assert!(drawn_in_sidebar(&rows, "Local work"), "{rows:?}");
+        assert!(drawn_in_sidebar(&rows, marker), "{rows:?}");
+        assert!(!rows.join("\n").contains("Try again"), "{rows:?}");
+        let cell = text_position(&buffer, marker);
+        assert_eq!(
+            buffer.cell(cell).expect("the row is drawn").fg,
+            PANDA.muted,
+            "the row is subdued"
+        );
+
+        let transition = press_line(&mut application, MouseButton::Left, marker);
+        assert!(
+            matches!(
+                &transition,
+                ApplicationTransition::TurnOutlook { outlook, .. }
+                    if *outlook == Outlook::Remote("studio".to_owned())
+            ),
+            "{transition:?}"
+        );
+        let said = rendered_application_rows_at(&application, 160, 30)
+            .iter()
+            .filter_map(|row| row.split_once('│'))
+            .map(|(_, main)| main.trim())
+            .collect::<Vec<_>>()
+            .join(" ");
+        assert!(said.contains(why), "{said}");
+
+        // Allowed again, they are listed anew by themselves.
+        crate::tui_rendering::support::deliver_remotes(
+            &mut application,
+            grants(PeerCapability::ALL.to_vec()),
+        );
+        let rows = rendered_application_rows_at(&application, WIDE, 20);
+        assert!(!drawn_in_sidebar(&rows, marker), "{rows:?}");
+    }
+}
+
 #[test]
 fn everywhere_prefixes_foreign_workspaces_independently_of_title_truncation() {
     let workspace = workspace_dir();

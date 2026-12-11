@@ -10,15 +10,15 @@ use shaman::{
     managed_client::ManagedEvent,
     protocol::{
         IdentityBacking, IdentityBlastRadius, IdentityKeyProblem, IdentityProblemDisposition,
-        IdentityStanding, InvitePreview, IssuedInvite, Peer, Relay, RelayListing, RelayState,
-        SoftwareFallbackTier, Way,
+        IdentityStanding, InvitePreview, IssuedInvite, Peer, PeerGrantPreset, Relay, RelayListing,
+        RelayState, SoftwareFallbackTier, Way,
     },
     tui::{Application, ApplicationEvent, ApplicationTransition, IdentityAct, IdentityRequest},
 };
 
 use crate::tui_rendering::support::{
-    deliver_listener, left_click_at, open_at, rendered_application_buffer,
-    rendered_application_rows_at, text_position, type_terminal_text,
+    begin_invite, deliver_listener, deliver_peers, left_click_at, open_at,
+    rendered_application_buffer, rendered_application_rows_at, text_position, type_terminal_text,
 };
 
 fn press(application: &mut Application, code: KeyCode) -> ApplicationTransition {
@@ -262,11 +262,7 @@ fn a_debug_server_raises_no_identity_notice() {
 /// `problem` says: answers the Application and how a frame shows it.
 fn serve_refused(problem: IdentityKeyProblem) -> Application {
     let mut application = Application::default();
-    type_terminal_text(&mut application, "/serve");
-    let ApplicationTransition::BeginServing { request } = press(&mut application, KeyCode::Enter)
-    else {
-        panic!("/serve prepares serving");
-    };
+    let request = begin_invite(&mut application);
     application
         .handle_event(ApplicationEvent::ServingPreparationFailed {
             request,
@@ -548,11 +544,7 @@ fn serving_with(standing: IdentityStanding) -> Application {
     let mut application = Application::default();
     hear(&mut application, standing);
     // The Notice the standing raised is put down by the first key.
-    type_terminal_text(&mut application, "/serve");
-    let ApplicationTransition::BeginServing { request } = press(&mut application, KeyCode::Enter)
-    else {
-        panic!("/serve prepares serving");
-    };
+    let request = begin_invite(&mut application);
     application
         .handle_event(ApplicationEvent::ServingPrepared {
             request,
@@ -649,7 +641,7 @@ fn serve_opens_on_recovery_where_the_hardware_refused_the_key_while_running() {
     assert_eq!(
         press(&mut application, KeyCode::Enter),
         ApplicationTransition::Continue,
-        "recovery is offered first, and nothing asked of the server races it"
+        "recovery is offered first, over a view that asks the server nothing"
     );
     let modal = modal_prose(&application);
     assert!(
@@ -663,12 +655,14 @@ fn serve_opens_on_recovery_where_the_hardware_refused_the_key_while_running() {
     press(&mut application, KeyCode::Right);
     let (request, act) = acting(press(&mut application, KeyCode::Enter));
     assert_eq!(act, IdentityAct::Reset);
+    assert_eq!(
+        acted(&mut application, request, Ok(())),
+        ApplicationTransition::Continue,
+        "nothing is turned on that was not asked for"
+    );
     assert!(
-        matches!(
-            acted(&mut application, request, Ok(())),
-            ApplicationTransition::BeginServing { .. }
-        ),
-        "/serve opens once the identity is started again"
+        shown(&application).contains("No peers paired yet"),
+        "and the reader is left in /serve"
     );
 
     // A debug build is warned of nothing, so /serve opens as ever.
@@ -678,11 +672,7 @@ fn serve_opens_on_recovery_where_the_hardware_refused_the_key_while_running() {
     quiet.runtime_permanent_failure =
         Some(problem(IdentityProblemDisposition::ConfirmedPermanentLoss));
     hear(&mut application, quiet);
-    type_terminal_text(&mut application, "/serve");
-    assert!(matches!(
-        press(&mut application, KeyCode::Enter),
-        ApplicationTransition::BeginServing { .. }
-    ));
+    begin_invite(&mut application);
     assert_eq!(modal_prose(&application), "");
 }
 
@@ -690,11 +680,7 @@ fn serve_opens_on_recovery_where_the_hardware_refused_the_key_while_running() {
 fn an_invite_refused_for_want_of_the_key_is_issued_again_once_put_right() {
     let mut application = Application::default();
     deliver_listener(&mut application, open_at(7777));
-    type_terminal_text(&mut application, "/serve");
-    let ApplicationTransition::BeginServing { request } = press(&mut application, KeyCode::Enter)
-    else {
-        panic!("/serve prepares serving");
-    };
+    let request = begin_invite(&mut application);
     application
         .handle_event(ApplicationEvent::ServingPrepared {
             request,
@@ -800,8 +786,7 @@ fn serve_offers_its_identity_keys_only_while_it_draws_them() {
         &mut application,
         standing(software(SoftwareFallbackTier::System, true)),
     );
-    type_terminal_text(&mut application, "/serve");
-    press(&mut application, KeyCode::Enter);
+    begin_invite(&mut application);
     // Preparing serving draws no identity line, so its keys do nothing.
     assert!(shown(&application).contains("Preparing serving"));
     assert_eq!(
@@ -855,11 +840,7 @@ fn moving_to_hardware_from_an_invite_lists_the_peers_anew() {
         standing(software(SoftwareFallbackTier::System, true)),
     );
     deliver_listener(&mut application, open_at(7777));
-    type_terminal_text(&mut application, "/serve");
-    let ApplicationTransition::BeginServing { request } = press(&mut application, KeyCode::Enter)
-    else {
-        panic!("/serve prepares serving");
-    };
+    let request = begin_invite(&mut application);
     application
         .handle_event(ApplicationEvent::ServingPrepared {
             request,
@@ -881,31 +862,33 @@ fn moving_to_hardware_from_an_invite_lists_the_peers_anew() {
                 ways: vec![Way::Direct("10.0.0.8:7777".parse().unwrap())],
                 short_code: None,
             },
-            peers: vec![Peer {
-                id: "peer-laptop".to_owned(),
-                fingerprint: "laptop-fingerprint".to_owned(),
-                name: "laptop".to_owned(),
-                behind: false,
-                connected: false,
-                paired_at: None,
-                last_seen_at: None,
-                grant: Default::default(),
-            }],
         })
         .unwrap();
-    assert!(shown(&application).contains("laptop-fingerprint"));
+    deliver_peers(
+        &mut application,
+        vec![Peer {
+            id: "peer-laptop".to_owned(),
+            fingerprint: "laptop-fingerprint".to_owned(),
+            name: "laptop".to_owned(),
+            behind: false,
+            connected: false,
+            paired_at: None,
+            last_seen_at: None,
+            grant: PeerGrantPreset::Operate.grant().into(),
+        }],
+    );
+    assert!(shown(&application).contains("laptop-f"));
     press(&mut application, KeyCode::Char('h'));
     press(&mut application, KeyCode::Tab);
     let (request, act) = acting(press(&mut application, KeyCode::Enter));
     assert_eq!(act, IdentityAct::MoveToHardware);
     assert_eq!(
         acted(&mut application, request, Ok(())),
-        ApplicationTransition::ListPeers
+        ApplicationTransition::Continue,
+        "the server tells its clients of the peers it ended by itself"
     );
-    application
-        .handle_event(ApplicationEvent::PeersListed(Vec::new()))
-        .unwrap();
+    deliver_peers(&mut application, Vec::new());
     let shown = shown(&application);
-    assert!(!shown.contains("laptop-fingerprint"), "{shown}");
-    assert!(shown.contains("No peers enrolled"), "{shown}");
+    assert!(!shown.contains("laptop-f"), "{shown}");
+    assert!(shown.contains("No peers paired yet"), "{shown}");
 }

@@ -415,8 +415,24 @@ impl TuiClient {
             ApplicationTransition::IssueInvite { request, issuance } => {
                 spawn_invite_issuance(managed.administration(), request, issuance, pairing());
             }
+            ApplicationTransition::UpdatePeer {
+                request,
+                peer_id,
+                update,
+            } => {
+                spawn_peer_update(
+                    managed.administration(),
+                    request,
+                    peer_id,
+                    update,
+                    pairing(),
+                );
+            }
             ApplicationTransition::RemovePeer(peer_id) => {
-                spawn_peer_removal(managed.administration(), peer_id, pairing());
+                spawn_peer_removal(managed.administration(), Some(peer_id), pairing());
+            }
+            ApplicationTransition::RemoveEveryPeer => {
+                spawn_peer_removal(managed.administration(), None, pairing());
             }
             ApplicationTransition::RemoveRemote(name) => {
                 spawn_remote_removal(managed.administration(), name, pairing());
@@ -481,17 +497,6 @@ impl TuiClient {
                     }
                     .map_err(|error| identity_refusal_said(&error));
                     let _ = answers.send(ApplicationEvent::IdentityActed { request, result });
-                });
-            }
-            ApplicationTransition::ListPeers => {
-                let commands = managed.administration();
-                let results = pairing();
-                tokio::spawn(async move {
-                    let result = match commands.list_peers().await {
-                        Ok(peers) => PairingResult::PeersListed(peers),
-                        Err(error) => PairingResult::OperationFailed(error.to_string()),
-                    };
-                    let _ = results.send(result);
                 });
             }
             ApplicationTransition::RemoveRelay { request, address } => {
@@ -618,14 +623,17 @@ pub(super) enum PairingResult {
     InviteIssued {
         request: crate::tui::ServeRequest,
         invite: crate::protocol::IssuedInvite,
-        peers: Vec<crate::protocol::Peer>,
     },
     InviteIssuanceFailed {
         request: crate::tui::ServeRequest,
         error: String,
         identity_problem: Option<Box<crate::protocol::IdentityKeyProblem>>,
     },
-    PeerRemoved(String),
+    PeerUpdateAnswered {
+        request: crate::tui::ServeRequest,
+        result: Result<(), String>,
+    },
+    PeersRemoved,
     RemotesListed(Vec<crate::protocol::Remote>),
     RemoteListingFailed(String),
     MachineRelaysKnown {
@@ -654,8 +662,6 @@ pub(super) enum PairingResult {
         code_gone: bool,
         identity_problem: Option<Box<crate::protocol::IdentityKeyProblem>>,
     },
-    /// The Peers enrolled, as the Server listed them anew.
-    PeersListed(Vec<crate::protocol::Peer>),
     ShortCodeIssued {
         request: crate::tui::ServeRequest,
         code: crate::protocol::IssuedShortCode,
@@ -958,21 +964,14 @@ fn spawn_invite_issuance(
     results: Answers<PairingResult>,
 ) {
     tokio::spawn(async move {
-        let result = async {
-            let invite = commands.issue_invite(issuance).await?;
-            let peers = commands.list_peers().await?;
-            Ok::<_, anyhow::Error>(PairingResult::InviteIssued {
+        let result = match commands.issue_invite(issuance).await {
+            Ok(invite) => PairingResult::InviteIssued { request, invite },
+            Err(error) => PairingResult::InviteIssuanceFailed {
                 request,
-                invite,
-                peers,
-            })
-        }
-        .await
-        .unwrap_or_else(|error| PairingResult::InviteIssuanceFailed {
-            request,
-            identity_problem: identity_problem(&error),
-            error: error.to_string(),
-        });
+                identity_problem: identity_problem(&error),
+                error: error.to_string(),
+            },
+        };
         let _ = results.send(result);
     });
 }
@@ -989,14 +988,40 @@ fn spawn_remote_removal(commands: Administration, name: String, results: Answers
     });
 }
 
-fn spawn_peer_removal(commands: Administration, peer_id: String, results: Answers<PairingResult>) {
+/// Asks for one change of what the Peer `peer_id` may do here.
+fn spawn_peer_update(
+    commands: Administration,
+    request: crate::tui::ServeRequest,
+    peer_id: String,
+    update: crate::protocol::UpdatePeerRequest,
+    results: Answers<PairingResult>,
+) {
     tokio::spawn(async move {
         let result = commands
-            .remove_peer(&peer_id)
+            .update_peer(&peer_id, &update)
             .await
-            .map(|()| PairingResult::PeerRemoved(peer_id))
-            .unwrap_or_else(|error| PairingResult::OperationFailed(error.to_string()));
-        let _ = results.send(result);
+            .map(drop)
+            .map_err(|error| error.to_string());
+        let _ = results.send(PairingResult::PeerUpdateAnswered { request, result });
+    });
+}
+
+/// Ends the Pairing with the Peer `peer_id`, or with every one where it names
+/// none.
+fn spawn_peer_removal(
+    commands: Administration,
+    peer_id: Option<String>,
+    results: Answers<PairingResult>,
+) {
+    tokio::spawn(async move {
+        let removed = match peer_id {
+            Some(peer_id) => commands.remove_peer(&peer_id).await,
+            None => commands.remove_every_peer().await.map(drop),
+        };
+        let _ = results.send(match removed {
+            Ok(()) => PairingResult::PeersRemoved,
+            Err(error) => PairingResult::OperationFailed(error.to_string()),
+        });
     });
 }
 

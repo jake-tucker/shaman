@@ -651,20 +651,26 @@ another Account, press Enter on the Relay's row in `/relay` whose Login stands, 
 To make a Server reachable through the Relay, choose the Relay in its `/relay` list and press `s`, or press Space on
 its row in `/serve`. Serving through a Relay is chosen for each Relay, and is off until chosen. The Server waits at the
 Relay only while it is logged in there and Serving is on, so the Relay's row says what it waits on: **Serving
-through**, or **Serves through once logged in**, or **Serves through once Serving is on** — `/serve` turns Serving on, as
-does `shaman serve invite`. Press `s` again to stop.
+through**, or **Serves through once logged in**, or **Serves through once Serving is on** — issuing an Invite from
+`/serve` turns Serving on, as does `shaman serve invite`. Press `s` again to stop.
 
 A Server waits at the Relay only while it runs, and nothing starts one after a reboot unless
 [a Login start](#starting-a-server-at-login) does.
 
 ### Issuing an Invite
 
-On the Server to be reached, `/serve` turns Serving on and lists the ways an Invite may offer: this machine's own
-addresses, while its Serving listener listens where another machine could reach it, and `Relay <address>` for each
-Relay the Server holds. A listener bound to loopback offers none, and `/serve` says so. Each one an Invite
-can offer is ticked, and offered, unless you leave it out with Space. Enter issues the Invite, offering exactly the ways
-ticked: leave the addresses out for an Invite reached only through the Relay, or leave both kinds in, and the other
-machine reaches the Server directly where it can and through the Relay where it cannot.
+On the Server to be reached, `/serve`, or `/peers`, opens on whether it Serves, the peers paired with it and the
+Invite that stands, and changes none of them: see [the peers paired with a Server](#the-peers-paired-with-a-server).
+`i` there begins an Invite. Where Serving is off this turns it on, which lets in the peers already paired, and the
+view and the list say so. It then lists the ways the Invite may offer: this machine's own addresses, while its Serving
+listener listens where another machine could reach it, and `Relay <address>` for each Relay the Server holds. A
+listener bound to loopback offers none, and `/serve` says so. Each one an Invite can offer is ticked, and offered,
+unless you leave it out with Space. Enter issues the Invite, offering exactly the ways ticked: leave the addresses out
+for an Invite reached only through the Relay, or leave both kinds in, and the other machine reaches the Server
+directly where it can and through the Relay where it cannot. Esc goes back, leaving Serving on.
+
+Beneath the ways is what whoever redeems it may do here, **Operate · routine** unless you change it: `g` opens the
+editor a peer's access is changed in, and Enter there keeps what you chose for this Invite.
 
 An Invite offering a Relay also has a **short code**, shown above the long string in two groups, such as `K7QF-2MXP`,
 which is typed in `/pair` on the other machine with no string to carry. `c` copies the code and `Ctrl+C` the long string.
@@ -679,8 +685,8 @@ string stays good, because a wrong guess says nothing about it, and `n` gets a n
 time on it. Anyone logged in under your Account, or the Relay itself, can spoil a code this way, which costs a new one
 and gains them nothing else.
 
-Reopening `/serve` while an Invite stands says so, since Enter replaces it and its code, and the code cannot be shown
-again: it is held to be typed, not looked up.
+Reopening `/serve` shows the Invite you issued there, and its code, while it stands. One issued from elsewhere is said
+to stand and not shown, since issuing another replaces it and its code: those are held to be typed, not looked up.
 
 For a phone, `q` draws the Invite as a QR code in place of the overlay, for the Shaman app to scan, and `q` or Esc goes
 back. The code holds the Invite itself and nothing else, and is drawn only when asked: in half-blocks at the lowest
@@ -691,8 +697,8 @@ other way, the code is taken down and the view says why.
 
 The Invite on screen can end from elsewhere: `shaman serve invite` or another Shaman attached to this Server replaces
 it, someone redeems it, it runs out, every peer is removed at once, or Serving stops. `/serve` then says it no longer
-works, and why, in its place. Neither it nor its code is shown any more, `Ctrl+C` copies nothing, and closing this and
-running `/serve` issues another.
+works, and why, in its place. Neither it nor its code is shown any more, `Ctrl+C` copies nothing, and `i` issues
+another.
 
 A Relay an Invite cannot offer is marked `[-]` and says why, and Space on its row puts that right where you stand:
 
@@ -708,6 +714,20 @@ Once the Relay can be offered it is ticked like any other, and the next Invite o
 this holds even for a Relay you had left out, since pressing the key on its row says you want it. `a` adds a Relay
 here, with the same address entry as `/relay`, so a first-time setup can begin in `/serve`, which says so where the
 Server holds no Relay. `/relay` does all of this too, and is where a Relay is removed or stops being Served through.
+
+### The peers paired with a Server
+
+`/serve` lists each peer by the name it gave itself, with whether it is connected or when it was last seen, what it
+may do here, enough of its key's fingerprint to tell it by, and when it paired. The list follows them as they come, go
+and change. One whose Shaman is too old to be let in says to update it there.
+
+- **Enter**, or `e`, opens what the peer may do: a whole choice at once (**Observe**, **Operate**, **Full**, or
+  **Paused**, which lets it do nothing and keeps it paired), each thing it may do on its own, and how far an Agent may
+  run on its own for it, each as [below](#what-a-peer-may-do). ←→ and Space change the row you are on. Enter saves it
+  all as one change, which takes effect at once, and Esc leaves the peer as it was. Where saving stops or holds back
+  what the peer's Agents have running here, it says so first.
+- `x` ends that peer's Pairing, and `X` every peer's. Each says what it does and waits for the same key again; any other
+  key puts it down.
 
 ### Finding your machines
 
@@ -982,16 +1002,17 @@ code.
 - **`relay remove`** forgets the Login at the Relay as well, and does not ask. A Relay a Config Document pins refuses, naming
   the document. Removing an address the Server does not hold is a failure, since a mistyped one would leave the machine logged
   in where the script took it to have left.
-- **`serve invite`** turns Serving on as `/serve` does and says so, which writes `serving.enabled` to the Config Document as
-  `/serve` does. It offers every way `/serve` would tick: this machine's own addresses and each Relay it can offer, saying of each
-  left out why. `--no-addresses` offers Relays alone, `--no-relays` addresses alone, and `--relay <address>`, repeated,
-  exactly the Relays named, however each is written. Naming one the Server cannot offer fails, saying why and turning
-  nothing on; so does asking for nothing that could be offered, such as a listener bound to loopback with no Relay to offer.
-  A listener found unable to listen, its port taken say, is said, and the Invite offers the Relays all the same where there
-  are any; where there are none it fails, with Serving left on, as it says. `--qr` draws the Invite once more as a QR code
-  for a phone to scan, as `/serve` does, last of all on standard error, so standard output stays the Invite alone, then
-  leaves. The code holds the Invite, so it is drawn only where standard error is a terminal; a terminal too small for it
-  says what size it needs instead. Either way the Invite is issued and printed, and the command exits 0.
+- **`serve invite`** turns Serving on as an Invite from `/serve` does and says so, which writes `serving.enabled` to
+  the Config Document as that does. It offers every way `/serve` would tick: this machine's own addresses and each
+  Relay it can offer, saying of each left out why. `--no-addresses` offers Relays alone, `--no-relays` addresses
+  alone, and `--relay <address>`, repeated, exactly the Relays named, however each is written. Naming one the Server
+  cannot offer fails, saying why and turning nothing on; so does asking for nothing that could be offered, such as a
+  listener bound to loopback with no Relay to offer. A listener found unable to listen, its port taken say, is said,
+  and the Invite offers the Relays all the same where there are any; where there are none it fails, with Serving left
+  on, as it says. `--qr` draws the Invite once more as a QR code for a phone to scan, as `/serve` does, last of all on
+  standard error, so standard output stays the Invite alone, then leaves. The code holds the Invite, so it is drawn
+  only where standard error is a terminal; a terminal too small for it says what size it needs instead. Either way the
+  Invite is issued and printed, and the command exits 0.
   What whoever redeems it may do here is said by `--preset` or `--capability`, and how far an Agent may run on its own
   there by `--posture-ceiling`, as [below](#what-a-peer-may-do); it is `operate` and `routine` where neither says.
 - **`serve peers`** lists this Server's **peers**, the Servers and phones that may reach it, and whether Serving is on:

@@ -20,7 +20,7 @@ use super::{
         insights::{InsightsPanel, InsightsTarget},
     },
     relay_overlay::RelayInputMode,
-    serve_overlay::{ServeIdentityKeys, WayAction},
+    serve_overlay::{ServeIdentityKeys, ServeInputMode, WayAction},
     settings_panel::PanelKeys,
     state::{CommandId, ScrollDirection},
 };
@@ -663,22 +663,23 @@ fn command_for_insights_wheel(
     })
 }
 
-/// The Serve overlay owns the keys while it is visible. Its picker of the
-/// ways an Invite offers follows the other picker surfaces, with Space changing membership rather
-/// than typing and Enter issuing the Invite for the complete chosen set. On a
-/// Relay an Invite cannot offer, Space takes `action`, which puts it right, or
-/// does nothing where nothing on its row can, and
-/// `a` adds a Relay: what either opens stands over the picker with keys of its
-/// own, as [`command_for_relay_overlay_event`] takes them. With a Peer's removal
-/// armed `n` and `q` only put that down, as any other key does, rather than
-/// replace the code or draw it as well. `q` draws the Invite shown as a QR code in place of the overlay,
-/// and while it is drawn `q` or Esc goes back to the overlay and nothing else
-/// acts.
+/// The Serve overlay owns the keys while it is visible, as `mode` says what of
+/// it takes them.
+///
+/// The view of the Peers acts on the one the keys are on, and begins an Invite
+/// only on a key of its own. With a removal armed only the key that armed it
+/// does anything: every other puts it down. The picker of the ways an Invite
+/// offers follows the other picker surfaces, with Space changing membership
+/// rather than typing and Enter issuing the Invite for the complete chosen set.
+/// On a Relay an Invite cannot offer, Space takes the row's action, which puts
+/// it right, or does nothing where nothing on its row can, and `a` adds a
+/// Relay: what either opens stands over the picker with keys of its own, as
+/// [`command_for_relay_overlay_event`] takes them. A Grant's editor changes the
+/// row the keys are on, and saves or lets go of the whole. An Invite's QR code
+/// takes only `q` or Esc, either of which goes back to the overlay.
 pub(super) fn command_for_serve_overlay_event(
     event: InputEvent,
-    action: Option<WayAction>,
-    removal_armed: bool,
-    qr_code_shown: bool,
+    mode: ServeInputMode,
     identity: ServeIdentityKeys,
 ) -> Option<CommandId> {
     let InputEvent::Key(key) = event else {
@@ -687,44 +688,89 @@ pub(super) fn command_for_serve_overlay_event(
     if key.kind != KeyEventKind::Press {
         return None;
     }
-    if qr_code_shown {
-        return matches!(
-            (key.code, key.modifiers),
-            (KeyCode::Esc | KeyCode::Char('q'), KeyModifiers::NONE)
-        )
-        .then_some(CommandId::InvokeSemantic(
-            SemanticCommandId::ServeHideQrCode,
-        ));
-    }
-    let command = match (key.code, key.modifiers) {
+    // A terminal may or may not say Shift beside the capital it made.
+    let modifiers = match key.code {
+        KeyCode::Char(character) if character.is_uppercase() => {
+            key.modifiers.difference(KeyModifiers::SHIFT)
+        }
+        _ => key.modifiers,
+    };
+    let pressed = (key.code, modifiers);
+    let moved = match pressed {
         (KeyCode::Up, KeyModifiers::NONE) | (KeyCode::Char('p'), KeyModifiers::CONTROL) => {
-            SemanticCommandId::ServePrevious
+            Some(SemanticCommandId::ServePrevious)
         }
         (KeyCode::Down, KeyModifiers::NONE) | (KeyCode::Char('n'), KeyModifiers::CONTROL) => {
-            SemanticCommandId::ServeNext
+            Some(SemanticCommandId::ServeNext)
         }
-        (KeyCode::Char(' '), KeyModifiers::NONE) => action?.command(),
-        (KeyCode::Char('a'), KeyModifiers::NONE) => SemanticCommandId::ServeRelayAdd,
-        (KeyCode::Enter, KeyModifiers::NONE) => SemanticCommandId::ServeConfirm,
-        (KeyCode::Char('c'), KeyModifiers::CONTROL) => SemanticCommandId::ServeCopyInvite,
-        (KeyCode::Char('c'), KeyModifiers::NONE) => SemanticCommandId::ServeCopyShortCode,
-        (KeyCode::Char('n'), KeyModifiers::NONE) if !removal_armed => {
-            SemanticCommandId::ServeNewShortCode
-        }
-        (KeyCode::Char('x'), KeyModifiers::NONE) => SemanticCommandId::ServeRemovePeer,
-        (KeyCode::Char('h'), KeyModifiers::NONE) if identity.move_to_hardware && !removal_armed => {
-            SemanticCommandId::ServeMoveToHardware
-        }
-        (KeyCode::Char('d'), KeyModifiers::NONE) if identity.dismiss_notice && !removal_armed => {
-            SemanticCommandId::ServeDismissIdentityNotice
-        }
-        (KeyCode::Char('q'), KeyModifiers::NONE) if !removal_armed => {
-            SemanticCommandId::ServeShowQrCode
-        }
-        (KeyCode::Esc, KeyModifiers::NONE) => SemanticCommandId::ServeClose,
-        _ => return None,
+        _ => None,
     };
-    Some(CommandId::InvokeSemantic(command))
+    let of_the_key = || match pressed {
+        (KeyCode::Char('h'), KeyModifiers::NONE) if identity.move_to_hardware => {
+            Some(SemanticCommandId::ServeMoveToHardware)
+        }
+        (KeyCode::Char('d'), KeyModifiers::NONE) if identity.dismiss_notice => {
+            Some(SemanticCommandId::ServeDismissIdentityNotice)
+        }
+        _ => None,
+    };
+    let command = match mode {
+        ServeInputMode::QrCode => match pressed {
+            (KeyCode::Esc | KeyCode::Char('q'), KeyModifiers::NONE) => {
+                Some(SemanticCommandId::ServeHideQrCode)
+            }
+            _ => None,
+        },
+        ServeInputMode::RemovalArmed { every } => match pressed {
+            (KeyCode::Char('x'), KeyModifiers::NONE) if !every => {
+                Some(SemanticCommandId::ServeRemovePeer)
+            }
+            (KeyCode::Char('X'), KeyModifiers::NONE) if every => {
+                Some(SemanticCommandId::ServeRemoveEveryPeer)
+            }
+            _ => None,
+        },
+        ServeInputMode::Waiting => match pressed {
+            (KeyCode::Esc, KeyModifiers::NONE) => Some(SemanticCommandId::ServeClose),
+            _ => None,
+        },
+        ServeInputMode::Grant => moved.or(match pressed {
+            (KeyCode::Left, KeyModifiers::NONE) => {
+                Some(SemanticCommandId::ServeGrantPreviousChoice)
+            }
+            (KeyCode::Right | KeyCode::Char(' '), KeyModifiers::NONE) => {
+                Some(SemanticCommandId::ServeGrantNextChoice)
+            }
+            (KeyCode::Enter, KeyModifiers::NONE) => Some(SemanticCommandId::ServeGrantSave),
+            (KeyCode::Esc, KeyModifiers::NONE) => Some(SemanticCommandId::ServeGrantCancel),
+            _ => None,
+        }),
+        ServeInputMode::Ways(action) => moved.or_else(of_the_key).or(match pressed {
+            (KeyCode::Char(' '), KeyModifiers::NONE) => action.map(WayAction::command),
+            (KeyCode::Char('a'), KeyModifiers::NONE) => Some(SemanticCommandId::ServeRelayAdd),
+            (KeyCode::Char('g'), KeyModifiers::NONE) => Some(SemanticCommandId::ServeInviteGrant),
+            (KeyCode::Enter, KeyModifiers::NONE) => Some(SemanticCommandId::ServeConfirm),
+            (KeyCode::Esc, KeyModifiers::NONE) => Some(SemanticCommandId::ServeClose),
+            _ => None,
+        }),
+        ServeInputMode::Peers => moved.or_else(of_the_key).or(match pressed {
+            (KeyCode::Enter | KeyCode::Char('e'), KeyModifiers::NONE) => {
+                Some(SemanticCommandId::ServeEditPeer)
+            }
+            (KeyCode::Char('i'), KeyModifiers::NONE) => Some(SemanticCommandId::ServeIssueInvite),
+            (KeyCode::Char('c'), KeyModifiers::CONTROL) => Some(SemanticCommandId::ServeCopyInvite),
+            (KeyCode::Char('c'), KeyModifiers::NONE) => Some(SemanticCommandId::ServeCopyShortCode),
+            (KeyCode::Char('n'), KeyModifiers::NONE) => Some(SemanticCommandId::ServeNewShortCode),
+            (KeyCode::Char('q'), KeyModifiers::NONE) => Some(SemanticCommandId::ServeShowQrCode),
+            (KeyCode::Char('x'), KeyModifiers::NONE) => Some(SemanticCommandId::ServeRemovePeer),
+            (KeyCode::Char('X'), KeyModifiers::NONE) => {
+                Some(SemanticCommandId::ServeRemoveEveryPeer)
+            }
+            (KeyCode::Esc, KeyModifiers::NONE) => Some(SemanticCommandId::ServeClose),
+            _ => None,
+        }),
+    };
+    command.map(CommandId::InvokeSemantic)
 }
 
 /// The Relay overlay owns the keys while it is visible: the list walks its

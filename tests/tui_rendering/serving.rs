@@ -4,9 +4,9 @@ use std::net::{Ipv4Addr, SocketAddr};
 
 use crate::support::qr_code::{LONG_INVITE, read_back};
 use crate::tui_rendering::support::{
-    buffer_rows, deliver_listener, deliver_settings, open_at, ready_health,
-    rendered_application_buffer, rendered_application_rows, rendered_application_rows_at,
-    type_terminal_text,
+    begin_invite, buffer_rows, deliver_listener, deliver_peers, deliver_settings, offering,
+    open_at, ready_health, rendered_application_buffer, rendered_application_rows,
+    rendered_application_rows_at, type_terminal_text,
 };
 use crossterm::event::{Event as InputEvent, KeyCode, KeyEvent, KeyModifiers};
 use ratatui::{buffer::Buffer, style::Color};
@@ -14,7 +14,7 @@ use shaman::{
     managed_client::ManagedEvent,
     protocol::{
         AppearanceMode, AppearanceSettings, EffectiveSettings, InviteStanding, InviteState,
-        IssueInviteRequest, IssuedInvite, IssuedShortCode, LandingPage, ListenerState, Peer,
+        IssuedInvite, IssuedShortCode, LandingPage, ListenerState, Peer, PeerGrantPreset,
         SettingsSnapshot, ShortCode, ShortCodeStanding, ShortCodeState, Way,
     },
     tui::{Application, ApplicationEvent, ApplicationTransition, SemanticCommandId},
@@ -43,11 +43,7 @@ fn serving_shows_a_fresh_copyable_invite_and_removes_enrolled_peers() {
     deliver_settings(&mut application, settings);
     deliver_listener(&mut application, open_at(7777));
 
-    type_terminal_text(&mut application, "/serve");
-    let ApplicationTransition::BeginServing { request } = press(&mut application, KeyCode::Enter)
-    else {
-        panic!("/serve has the server prepare serving");
-    };
+    let request = begin_invite(&mut application);
     application
         .handle_event(ApplicationEvent::ServingPrepared {
             request,
@@ -77,33 +73,24 @@ fn serving_shows_a_fresh_copyable_invite_and_removes_enrolled_peers() {
                 )))],
                 short_code: None,
             },
-            peers: vec![Peer {
-                id: "peer-laptop".to_owned(),
-                fingerprint: "laptop-fingerprint".to_owned(),
-                name: "laptop".to_owned(),
-                behind: false,
-                connected: false,
-                paired_at: None,
-                last_seen_at: None,
-                grant: Default::default(),
-            }],
         })
-        .expect("show fresh invite and peers");
+        .expect("show the fresh invite");
+    deliver_peers(&mut application, vec![peer("laptop")]);
 
     let management = rendered_application_rows(&application).join("\n");
     assert!(management.contains("Fresh invite"));
     assert!(management.contains(&invite));
-    assert!(management.contains("Enrolled peers"));
+    assert!(management.contains("Paired peers (1)"), "{management}");
     let laptop = management
         .lines()
-        .position(|row| row.contains("laptop") && !row.contains("fingerprint"))
-        .expect("a peer is listed by the name it gave itself");
+        .position(|row| row.contains("laptop · Last seen not recorded"))
+        .unwrap_or_else(|| panic!("a peer is listed by the name it gave itself: {management}"));
     assert!(
         management
             .lines()
             .nth(laptop + 1)
-            .is_some_and(|row| row.contains("laptop-fingerprint")),
-        "and its fingerprint beneath: {management}"
+            .is_some_and(|row| row.contains("Operate · routine · laptop-f")),
+        "and what it may do, and enough of its fingerprint, beneath: {management}"
     );
     assert!(management.contains("Ctrl+C copy"));
 
@@ -140,12 +127,13 @@ fn serving_shows_a_fresh_copyable_invite_and_removes_enrolled_peers() {
         ApplicationTransition::RemovePeer("peer-laptop".to_owned())
     );
     application
-        .handle_event(ApplicationEvent::PeerRemoved("peer-laptop".to_owned()))
-        .expect("remove peer from the overlay");
+        .handle_event(ApplicationEvent::PeersRemoved)
+        .expect("hear the peer is removed");
+    deliver_peers(&mut application, Vec::new());
     assert!(
         !rendered_application_rows(&application)
             .join("\n")
-            .contains("laptop-fingerprint")
+            .contains("laptop-f")
     );
 }
 
@@ -167,11 +155,7 @@ fn serve_asks_for_serving_again_where_its_listener_has_failed() {
         },
     );
 
-    type_terminal_text(&mut application, "/serve");
-    let ApplicationTransition::BeginServing { request } = press(&mut application, KeyCode::Enter)
-    else {
-        panic!("/serve has the server try serving again where its listener has failed");
-    };
+    let request = begin_invite(&mut application);
     let still = "this server's identity key is kept in the platform credential store, which did \
                  not answer";
     application
@@ -200,9 +184,15 @@ fn serve_enables_serving_and_invites_only_the_selected_candidate_ways() {
     assert!(completion.contains("/serve"));
     assert!(completion.contains("Serve this machine"));
     assert_eq!(SemanticCommandId::ServeOpen.as_str(), "serve.open");
-    let ApplicationTransition::BeginServing { request } = press(&mut application, KeyCode::Enter)
+    assert_eq!(
+        press(&mut application, KeyCode::Enter),
+        ApplicationTransition::Continue,
+        "/serve opens turning nothing on"
+    );
+    let ApplicationTransition::BeginServing { request } =
+        press(&mut application, KeyCode::Char('i'))
     else {
-        panic!("/serve has the server turn serving on");
+        panic!("beginning an invite has the server turn serving on");
     };
 
     settings.serving.enabled = true;
@@ -239,7 +229,7 @@ fn serve_enables_serving_and_invites_only_the_selected_candidate_ways() {
     };
     assert_eq!(
         issuance,
-        IssueInviteRequest::offering(vec![Way::Direct(SocketAddr::from((
+        offering(vec![Way::Direct(SocketAddr::from((
             Ipv4Addr::new(192, 168, 1, 24),
             7443
         )))])
@@ -254,12 +244,7 @@ fn serve_lists_scroll_to_keep_the_focused_candidate_and_peer_fully_visible() {
     settings.serving.port = 7777;
     deliver_settings(&mut application, settings);
     deliver_listener(&mut application, open_at(7777));
-    type_terminal_text(&mut application, "/serve");
-    let ApplicationTransition::BeginServing { request, .. } =
-        press(&mut application, KeyCode::Enter)
-    else {
-        panic!("/serve prepares serving");
-    };
+    let request = begin_invite(&mut application);
 
     let candidates = (1..=20)
         .map(|last| Way::Direct(SocketAddr::from((Ipv4Addr::new(10, 0, 0, last), 7777))))
@@ -294,7 +279,7 @@ fn serve_lists_scroll_to_keep_the_focused_candidate_and_peer_fully_visible() {
             connected: false,
             paired_at: None,
             last_seen_at: None,
-            grant: Default::default(),
+            grant: PeerGrantPreset::Operate.grant().into(),
         })
         .collect::<Vec<_>>();
     let long_invite = format!("shaman-v1-{}", "a".repeat(150));
@@ -310,9 +295,9 @@ fn serve_lists_scroll_to_keep_the_focused_candidate_and_peer_fully_visible() {
                 )))],
                 short_code: None,
             },
-            peers,
         })
-        .expect("show more peers than one frame holds");
+        .expect("show the invite");
+    deliver_peers(&mut application, peers);
     for _ in 1..10 {
         press(&mut application, KeyCode::Down);
     }
@@ -324,25 +309,20 @@ fn serve_lists_scroll_to_keep_the_focused_candidate_and_peer_fully_visible() {
         + 1;
     let invite_end = rows
         .iter()
-        .position(|row| row.contains("Enrolled peers"))
+        .position(|row| row.contains("Paired peers (10)"))
         .expect("Peer heading follows the complete invite");
     let selectable_invite = rows[invite_start..invite_end]
         .iter()
         .map(|row| row.trim().trim_matches('│').trim())
         .collect::<String>();
     assert_eq!(selectable_invite, long_invite);
+    let focused = rows
+        .iter()
+        .position(|row| row.contains("› machine-9"))
+        .unwrap_or_else(|| panic!("the focused peer is in view: {rows:#?}"));
     assert!(
-        rows.iter()
-            .any(|row| row.contains("09") && row.contains(&"f".repeat(50))),
-        "the focused peer's first wrapped row should be visible: {rows:#?}"
-    );
-    assert!(
-        rows.iter().any(|row| row.contains(&"f".repeat(10))),
-        "the focused peer's wrapped suffix should remain visible: {rows:#?}"
-    );
-    assert!(
-        rows.iter().any(|row| row.contains("machine-9")),
-        "and its name above them: {rows:#?}"
+        rows[focused + 1].contains("09ffffff"),
+        "and whole: {rows:#?}"
     );
 }
 
@@ -365,12 +345,7 @@ fn showing_a_code_with(invite: &str, code: &str, serial: u64, peers: Vec<Peer>) 
     settings.serving.port = 7777;
     deliver_settings(&mut application, settings);
     deliver_listener(&mut application, open_at(7777));
-    type_terminal_text(&mut application, "/serve");
-    let ApplicationTransition::BeginServing { request, .. } =
-        press(&mut application, KeyCode::Enter)
-    else {
-        panic!("/serve prepares serving");
-    };
+    let request = begin_invite(&mut application);
     application
         .handle_event(ApplicationEvent::ServingPrepared {
             request,
@@ -398,9 +373,9 @@ fn showing_a_code_with(invite: &str, code: &str, serial: u64, peers: Vec<Peer>) 
                     serial,
                 }),
             },
-            peers,
         })
         .expect("show the invite");
+    deliver_peers(&mut application, peers);
     told_code(&mut application, serial, ShortCodeState::Live);
     application
 }
@@ -586,12 +561,7 @@ fn n_with_a_removal_armed_cancels_the_removal_and_keeps_the_code() {
 fn reopening_serve_with_an_invite_standing_says_enter_replaces_it() {
     let mut application = showing_a_code("K7QF-2MXP", 1);
     press(&mut application, KeyCode::Esc);
-    type_terminal_text(&mut application, "/serve");
-    let ApplicationTransition::BeginServing { request, .. } =
-        press(&mut application, KeyCode::Enter)
-    else {
-        panic!("/serve prepares serving");
-    };
+    let request = begin_invite(&mut application);
     application
         .handle_event(ApplicationEvent::ServingPrepared {
             request,
@@ -655,12 +625,7 @@ fn a_wrong_code_tried_reaches_a_reader_who_closed_serve_and_stands_there_when_th
     );
     assert!(text.contains("/serve for a new one"), "{text}");
 
-    type_terminal_text(&mut application, "/serve");
-    let ApplicationTransition::BeginServing { request, .. } =
-        press(&mut application, KeyCode::Enter)
-    else {
-        panic!("/serve prepares serving");
-    };
+    let request = begin_invite(&mut application);
     application
         .handle_event(ApplicationEvent::ServingPrepared {
             request,
@@ -699,7 +664,6 @@ fn a_wrong_code_tried_reaches_a_reader_who_closed_serve_and_stands_there_when_th
                     serial: 2,
                 }),
             },
-            peers: Vec::new(),
         })
         .expect("show the invite");
     told_code(&mut application, 2, ShortCodeState::Live);
@@ -717,11 +681,7 @@ fn showing_a_direct_invite(serial: u64) -> Application {
     settings.serving.port = 7777;
     deliver_settings(&mut application, settings);
     deliver_listener(&mut application, open_at(7777));
-    type_terminal_text(&mut application, "/serve");
-    let ApplicationTransition::BeginServing { request } = press(&mut application, KeyCode::Enter)
-    else {
-        panic!("/serve has the server prepare serving");
-    };
+    let request = begin_invite(&mut application);
     let way = Way::Direct(SocketAddr::from((Ipv4Addr::new(10, 0, 0, 8), 7777)));
     application
         .handle_event(ApplicationEvent::ServingPrepared {
@@ -744,7 +704,6 @@ fn showing_a_direct_invite(serial: u64) -> Application {
                 ways: vec![way],
                 short_code: None,
             },
-            peers: Vec::new(),
         })
         .expect("show the invite");
     application
@@ -788,7 +747,10 @@ fn an_invite_that_ended_is_said_to_and_can_be_neither_read_nor_copied() {
         assert!(!shown.contains("shaman-v1-direct-string"), "{shown}");
         assert!(shown.contains("This invite no longer works"), "{shown}");
         assert!(shown.contains(why), "{shown}");
-        assert!(shown.contains("/serve"), "how to get another: {shown}");
+        assert!(
+            shown.contains("i issue invite"),
+            "how to get another: {shown}"
+        );
         assert!(!shown.contains("Ctrl+C copy invite"), "{shown}");
         assert_eq!(
             press_with(&mut application, KeyCode::Char('c'), KeyModifiers::CONTROL),
@@ -823,11 +785,7 @@ fn an_invite_said_to_have_ended_before_it_was_shown_is_shown_ended() {
     settings.serving.port = 7777;
     deliver_settings(&mut application, settings);
     deliver_listener(&mut application, open_at(7777));
-    type_terminal_text(&mut application, "/serve");
-    let ApplicationTransition::BeginServing { request } = press(&mut application, KeyCode::Enter)
-    else {
-        panic!("/serve has the server prepare serving");
-    };
+    let request = begin_invite(&mut application);
     let way = Way::Direct(SocketAddr::from((Ipv4Addr::new(10, 0, 0, 8), 7777)));
     application
         .handle_event(ApplicationEvent::ServingPrepared {
@@ -850,7 +808,6 @@ fn an_invite_said_to_have_ended_before_it_was_shown_is_shown_ended() {
                 ways: vec![way],
                 short_code: None,
             },
-            peers: Vec::new(),
         })
         .expect("show the invite");
     let shown = rendered_application_rows(&application).join(" ");
@@ -866,12 +823,7 @@ fn reopening_serve_says_an_invite_with_no_code_stands() {
         let mut application = showing_a_direct_invite(7);
         told_invite(&mut application, 7, state);
         press(&mut application, KeyCode::Esc);
-        type_terminal_text(&mut application, "/serve");
-        let ApplicationTransition::BeginServing { request } =
-            press(&mut application, KeyCode::Enter)
-        else {
-            panic!("/serve has the server prepare serving");
-        };
+        let request = begin_invite(&mut application);
         application
             .handle_event(ApplicationEvent::ServingPrepared {
                 request,
@@ -965,7 +917,7 @@ fn a_peer_refused_as_too_old_is_listed_as_the_side_to_update() {
     let rows = rendered_application_rows_at(&application, 100, 40);
     let laptop = rows
         .iter()
-        .position(|row| row.contains("laptop-fingerprint"))
+        .position(|row| row.contains("laptop-f"))
         .expect("the laptop is listed");
     assert!(
         rows[laptop + 1].contains("Too old · update Shaman there"),
@@ -974,7 +926,7 @@ fn a_peer_refused_as_too_old_is_listed_as_the_side_to_update() {
     );
     let phone = rows
         .iter()
-        .position(|row| row.contains("phone-fingerprint"))
+        .position(|row| row.contains("phone-fi"))
         .expect("the phone is listed");
     assert!(
         !rows[phone + 1].contains("update Shaman"),
@@ -1005,11 +957,7 @@ fn showing_a_long_invite(theme: Option<(&str, AppearanceMode)>) -> Application {
     }
     deliver_settings(&mut application, settings);
     deliver_listener(&mut application, open_at(7777));
-    type_terminal_text(&mut application, "/serve");
-    let ApplicationTransition::BeginServing { request } = press(&mut application, KeyCode::Enter)
-    else {
-        panic!("/serve has the server prepare serving");
-    };
+    let request = begin_invite(&mut application);
     let way = Way::Direct(SocketAddr::from((Ipv4Addr::new(192, 168, 1, 20), 7777)));
     application
         .handle_event(ApplicationEvent::ServingPrepared {
@@ -1032,9 +980,9 @@ fn showing_a_long_invite(theme: Option<(&str, AppearanceMode)>) -> Application {
                 ways: vec![way],
                 short_code: None,
             },
-            peers: vec![peer("laptop")],
         })
         .expect("show the invite");
+    deliver_peers(&mut application, vec![peer("laptop")]);
     application
 }
 
@@ -1047,7 +995,7 @@ fn peer(name: &str) -> Peer {
         connected: false,
         paired_at: None,
         last_seen_at: None,
-        grant: Default::default(),
+        grant: PeerGrantPreset::Operate.grant().into(),
     }
 }
 
@@ -1153,7 +1101,7 @@ fn esc_takes_the_code_down_back_to_the_overlay() {
     assert!(
         !buffer_rows(&rendered_application_buffer(&application, 120, 60))
             .join("\n")
-            .contains("Enrolled peers"),
+            .contains("Paired peers"),
         "closed"
     );
 }
@@ -1202,16 +1150,17 @@ fn a_redeemed_invite_closes_the_code_on_the_overlay_saying_which_peer_paired() {
             },
         )))
         .expect("take how the invite stands");
+    deliver_peers(&mut application, vec![peer("laptop"), peer("phone")]);
     let frame = rendered_application_buffer(&application, 120, 60);
     assert!(drawn_code(&frame).is_empty(), "the code is down");
     let rows = buffer_rows(&frame);
     let text = rows.join("\n");
     assert!(text.contains("Paired with phone"), "{text}");
     assert!(
-        text.contains("phone-fingerprint"),
-        "listed among the peers: {text}"
+        text.contains("› phone · Last seen"),
+        "listed among the peers, the keys on it: {text}"
     );
-    assert!(text.contains("laptop-fingerprint"), "{text}");
+    assert!(text.contains("laptop-f"), "{text}");
     assert!(!text.contains("q QR code"), "nothing left to draw: {text}");
     assert_eq!(
         press(&mut application, KeyCode::Char('q')),
@@ -1243,13 +1192,13 @@ fn an_invite_expired_or_superseded_takes_the_code_down_saying_so() {
         assert!(text.contains(why), "{text}");
         assert!(text.contains("QR code is taken down"), "{text}");
         assert!(
-            !text.contains("Enrolled peers"),
+            !text.contains("Paired peers"),
             "still in place of the overlay"
         );
         press(&mut application, KeyCode::Esc);
         let text = buffer_rows(&rendered_application_buffer(&application, 120, 60)).join(" ");
         assert!(text.contains("This invite no longer works"), "{text}");
-        assert!(text.contains("Enrolled peers"), "{text}");
+        assert!(text.contains("Paired peers"), "{text}");
     }
 }
 
@@ -1262,7 +1211,8 @@ fn every_key_is_shown_beside_a_live_code_and_peers_at_any_size() {
         "q QR code",
         "c copy code",
         "n new code",
-        "↑↓ choose peer",
+        "Enter edit access",
+        "i issue invite",
         "x remove",
         "Esc close",
     ];
@@ -1308,6 +1258,7 @@ fn a_peer_removed_after_it_paired_is_no_longer_said_to_have() {
             },
         )))
         .expect("take how the invite stands");
+    deliver_peers(&mut application, vec![peer("laptop"), peer("phone")]);
     let text = rendered_application_rows_at(&application, 120, 60).join("\n");
     assert!(text.contains("Paired with phone"), "{text}");
     assert_eq!(
@@ -1319,11 +1270,12 @@ fn a_peer_removed_after_it_paired_is_no_longer_said_to_have() {
         ApplicationTransition::RemovePeer("peer-phone".to_owned())
     );
     application
-        .handle_event(ApplicationEvent::PeerRemoved("peer-phone".to_owned()))
-        .expect("remove the peer");
+        .handle_event(ApplicationEvent::PeersRemoved)
+        .expect("hear the peer is removed");
+    deliver_peers(&mut application, vec![peer("laptop")]);
     let text = rendered_application_rows_at(&application, 120, 60).join("\n");
     assert!(!text.contains("Paired with phone"), "{text}");
-    assert!(!text.contains("phone-fingerprint"), "{text}");
+    assert!(!text.contains("phone-fi"), "{text}");
     assert!(text.contains("This invite no longer works"), "{text}");
 }
 

@@ -107,7 +107,7 @@ fn pickers_and_connection_overlays_copy_their_painted_rows() {
         (SemanticCommandId::ModelList, "Loading models"),
         (SemanticCommandId::SessionList, "Loading sessions"),
         (SemanticCommandId::WorkspaceList, "Loading workspaces"),
-        (SemanticCommandId::ServeOpen, "Preparing serving"),
+        (SemanticCommandId::ServeOpen, "No peers paired yet"),
         (SemanticCommandId::ConnectOpen, "Loading remotes"),
         (SemanticCommandId::RelayOpen, "Loading relays"),
     ] {

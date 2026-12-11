@@ -1,7 +1,20 @@
-//! View state for the Serving user's picker of the ways an Invite offers, and
-//! Invite manager.
+//! View state for the Serving user's `/serve`: the view of how this machine
+//! serves, the picker of the ways an Invite offers, and the editor of what a
+//! Peer may do.
 //!
-//! The ways are the machine's own addresses, found as `/serve` opens and
+//! It opens on the view ([`PeersView`]), which changes nothing: how Serving
+//! stands, the Peers paired with this machine as the shared model hears them
+//! listed, and the Invite this Client last issued, for as long as it stands.
+//! What one Peer may do is edited there in place and saved as one change; one
+//! Peer, or every one, is removed by a key pressed twice, and the Peers moving
+//! meanwhile puts an armed removal down rather than let it take one the reader
+//! was not asked about.
+//!
+//! Issuing an Invite begins from the view: the Server is asked to make Serving
+//! ready, turning it on where it is off, and the picker then stands until the
+//! Invite is issued or the reader goes back.
+//!
+//! The ways are the machine's own addresses, found as the picker opens and
 //! listed while the Server says its Serving listener listens, at the port it
 //! listens on, and the Client's own Server's Relays as the Server last
 //! pictured them, each followed while the picker stands. A Relay is offered
@@ -59,13 +72,17 @@ use crate::{
     invite_qr::InviteQrCode,
     protocol::{
         InviteStanding, InviteState, IssueInviteRequest, IssuedInvite, IssuedShortCode,
-        ListenerState, Peer, ShortCodeStanding, ShortCodeState, Way,
+        ListenerState, Peer, PeerGrant, PeerGrantPreset, ShortCodeStanding, ShortCodeState,
+        UpdatePeerRequest, Way,
     },
     relay_said::{REACHABLE, RelayWithheld},
 };
 
+use shaman_client_model::paired_peers::{GrantDraft, PeerEdit, PeerEditAnswered, RemovalWords};
+
 use super::{
     commands::SemanticCommandId,
+    grant_editor::GrantFocus,
     list_window::{ListWindow, WindowEntry},
     relay_overlay::{ListNote, RelayOutcome, RelayOverlay},
 };
@@ -146,8 +163,11 @@ pub struct ServeRequest(u64);
 #[derive(Clone, Debug, Default)]
 pub(super) struct ServeOverlay {
     state: ServeOverlayState,
-    /// The window over whichever list the overlay stands on: the ways an
-    /// Invite may offer, or the Peers it has enrolled.
+    /// The Invite this Client last issued, kept while it stands whether or not
+    /// the overlay is open.
+    invite: Option<ShownInvite>,
+    /// The window over whichever list the overlay stands on: the Peers, the
+    /// rows of a Grant, or the ways an Invite may offer.
     window: ListWindow,
     last_request: u64,
     /// The way whose row the last frame drew whole with what its key does, the
@@ -159,33 +179,133 @@ pub(super) struct ServeOverlay {
 enum ServeOverlayState {
     #[default]
     Closed,
+    Viewing(PeersView),
     Preparing {
         request: ServeRequest,
+        /// Whether Serving was off as this was asked, which turns it on.
+        turns_serving_on: bool,
     },
     Issuing {
         request: ServeRequest,
         choice: Choice,
     },
     Choosing(Choice),
-    Managing {
-        invite: IssuedInvite,
-        peers: Vec<Peer>,
-        selected: usize,
-        /// Whether the selected Peer's removal has been asked for once and
-        /// awaits the second press that performs it.
-        armed: bool,
-        removing: Option<String>,
-        error: Option<String>,
-        /// The asking for a new short code awaited, where one is.
-        renewing: Option<ServeRequest>,
-        /// What ended the Invite shown, where something has.
-        ended: Option<InviteEnded>,
-        /// The Peer that redeemed the Invite shown, where one has.
-        paired: Option<Peer>,
-        /// The Invite drawn as a QR code in place of the overlay, where the
-        /// reader asked for it, or why it could not be drawn.
-        qr_code: Option<Result<InviteQrCode, String>>,
-    },
+}
+
+/// The view of the Peers paired with this machine, which are the shared
+/// model's to list: where the keys are among them, and what is being done.
+#[derive(Clone, Debug, Default)]
+struct PeersView {
+    /// The Peer the keys are on, by its id, once they have moved or one paired.
+    focus: Option<String>,
+    /// Where among the Peers the keys last stood, for them to stand by its
+    /// neighbour where the Peer they were on goes.
+    at: Cell<usize>,
+    /// The removal asked for once, which awaits the second press that
+    /// performs it.
+    armed: Option<Removal>,
+    /// Whether a removal asked of the Server is still to be answered.
+    removing: bool,
+    error: Option<String>,
+    editing: Option<(PeerEdit, GrantFocus)>,
+}
+
+/// Which Peers a removal ends the Pairings of.
+#[derive(Clone, Debug, Eq, PartialEq)]
+enum Removal {
+    /// The Peer by this id.
+    One(String),
+    /// Every one of these, by their ids, which is every Peer there is.
+    Every(Vec<String>),
+}
+
+impl PeersView {
+    /// Where among `peers` the keys stand, where there are any.
+    fn focused(&self, peers: &[Peer]) -> Option<usize> {
+        let last = peers.len().checked_sub(1)?;
+        let index = self
+            .focus
+            .as_ref()
+            .and_then(|focus| peers.iter().position(|peer| &peer.id == focus))
+            .unwrap_or_else(|| self.at.get().min(last));
+        self.at.set(index);
+        Some(index)
+    }
+
+    /// Moves the keys `step` Peers on, round past either end.
+    fn step(&mut self, peers: &[Peer], step: isize) {
+        let Some(index) = self.focused(peers) else {
+            return;
+        };
+        let index = (index.cast_signed() + step)
+            .rem_euclid(peers.len().cast_signed())
+            .cast_unsigned();
+        self.focus = Some(peers[index].id.clone());
+        self.at.set(index);
+    }
+}
+
+/// The Invite this Client last issued, as the view shows it.
+#[derive(Clone, Debug)]
+struct ShownInvite {
+    invite: IssuedInvite,
+    /// What whoever redeems it may do here.
+    grant: PeerGrant,
+    /// The asking for a new short code awaited, where one is.
+    renewing: Option<ServeRequest>,
+    /// What ended it, where something has.
+    ended: Option<InviteEnded>,
+    /// The Peer that redeemed it, where one has.
+    paired: Option<PairedPeer>,
+    /// The Invite drawn as a QR code in place of the overlay, where the reader
+    /// asked for it, or why it could not be drawn.
+    qr_code: Option<Result<InviteQrCode, String>>,
+}
+
+/// The Peer that redeemed the Invite shown.
+#[derive(Clone, Debug)]
+struct PairedPeer {
+    peer: Peer,
+    /// Whether the Peers have been heard listed with it among them, so that
+    /// one listed without it says it is gone.
+    listed: bool,
+}
+
+/// The editor of a Grant, as a frame draws it.
+#[derive(Clone, Copy, Debug)]
+pub(super) struct GrantEditorView<'a> {
+    /// The Peer whose Grant it is; none for an Invite's.
+    pub(super) peer_id: Option<&'a str>,
+    pub(super) draft: &'a GrantDraft,
+    pub(super) focus: GrantFocus,
+    /// Why it was not saved, where it was refused.
+    pub(super) refusal: Option<&'a str>,
+    pub(super) saving: bool,
+}
+
+/// The one change of what a Peer may do that saving its editor asks for.
+#[derive(Clone, Debug)]
+pub(super) struct SavedGrant {
+    pub(super) request: ServeRequest,
+    pub(super) peer_id: String,
+    pub(super) update: UpdatePeerRequest,
+}
+
+/// What takes the keys while `/serve` is open.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(super) enum ServeInputMode {
+    /// The view of the Peers.
+    Peers,
+    /// The view, with one Peer's removal armed, or every Peer's.
+    RemovalArmed { every: bool },
+    /// The Invite drawn as a QR code.
+    QrCode,
+    /// The editor of a Grant.
+    Grant,
+    /// The picker, with what can be done on the row the keys are on.
+    Ways(Option<WayAction>),
+    /// The Server is being waited on.
+    Waiting,
 }
 
 /// What stands in place of the overlay while the reader has the Invite shown
@@ -231,23 +351,18 @@ impl InviteEnded {
     pub(super) fn said(self) -> &'static str {
         match self {
             Self::Replaced => {
-                "A newer invite has replaced this one. Close this with Esc; running /serve issues \
-                 another, which replaces that one in turn"
+                "A newer invite has replaced this one. Press i to issue another, which replaces \
+                 that one in turn"
             }
-            Self::Expired => {
-                "It expired unredeemed. Close this with Esc and run /serve to issue another"
-            }
-            Self::Spent => {
-                "It has been redeemed, so it is finished. Close this with Esc and run /serve to \
-                 issue another"
-            }
+            Self::Expired => "It expired unredeemed. Press i to issue another",
+            Self::Spent => "It has been redeemed, so it is finished. Press i to issue another",
             Self::Discarded => {
                 "Serving stopped, its listener moved, or every peer was removed, which ends every \
-                 invite. Close this with Esc and run /serve to issue another"
+                 invite. Press i to issue another"
             }
             Self::ServerGone => {
-                "The server has restarted, so this invite and its code are gone; close this and \
-                 run /serve to issue another"
+                "The server has restarted, so this invite and its code are gone. Press i to issue \
+                 another"
             }
         }
     }
@@ -282,7 +397,7 @@ pub(super) fn attempt_said(state: ShortCodeState) -> Option<&'static str> {
 /// What the reader has chosen of the ways an Invite may offer. Every way is
 /// offered unless the reader has left it out, so a Relay that comes to be
 /// offered while the picker stands is offered with the rest.
-#[derive(Clone, Debug, Default)]
+#[derive(Clone, Debug)]
 struct Choice {
     /// The machine's own addresses, as found when the picker opened, listed
     /// while the Serving listener listens.
@@ -302,6 +417,30 @@ struct Choice {
     error: Option<String>,
     /// What the Relay list last handed back of the Relay it was asked about.
     relay_note: Option<RelayNote>,
+    /// Whether beginning the Invite turned Serving on, which it stays.
+    turned_serving_on: bool,
+    /// What whoever redeems the Invite may do here.
+    grant: GrantDraft,
+    /// That as it is being changed, where its editor stands over the picker.
+    granting: Option<(GrantDraft, GrantFocus)>,
+}
+
+impl Default for Choice {
+    fn default() -> Self {
+        Self {
+            addresses: Vec::new(),
+            wsl: None,
+            wsl_choice: None,
+            left_out: HashSet::new(),
+            focus: None,
+            at: Cell::default(),
+            error: None,
+            relay_note: None,
+            turned_serving_on: false,
+            grant: GrantDraft::new(PeerGrantPreset::Operate.grant()),
+            granting: None,
+        }
+    }
 }
 
 /// What is said of the Relay at `address`, beneath its row, or beneath the ways
@@ -515,6 +654,10 @@ pub(super) struct ServePickerNeeds {
     /// What must be said on that row before its action can be taken.
     pub(super) statement: usize,
     pub(super) too_small: usize,
+    /// That beginning the Invite turned Serving on.
+    pub(super) turned_on: usize,
+    /// What whoever redeems the Invite may do here.
+    pub(super) grant: usize,
     pub(super) no_relay: usize,
     pub(super) no_way: usize,
     /// What went wrong, and what has no row to be said on.
@@ -539,6 +682,8 @@ pub(super) struct ServePickerLayout {
     pub(super) keys: bool,
     pub(super) said: bool,
     pub(super) no_way: bool,
+    pub(super) turned_on: bool,
+    pub(super) grant: bool,
     pub(super) heading: bool,
     pub(super) no_relay: bool,
     pub(super) listener: bool,
@@ -597,8 +742,10 @@ impl ServePickerLayout {
             fits
         };
         let keys = whole(needs.keys);
+        let turned_on = whole(needs.turned_on);
         let said = whole(needs.said);
         let no_way = whole(needs.no_way);
+        let grant = whole(needs.grant);
         let heading = whole(1);
         let no_relay = whole(needs.no_relay);
         let listener = whole(needs.listener);
@@ -608,6 +755,8 @@ impl ServePickerLayout {
             keys,
             said,
             no_way,
+            turned_on,
+            grant,
             heading,
             no_relay,
             listener,
@@ -617,12 +766,40 @@ impl ServePickerLayout {
 }
 
 impl ServeOverlay {
-    /// Opens the picker, answering the preparation it asks for.
-    pub(super) fn open(&mut self) -> ServeRequest {
+    /// Opens the view of the Peers, which asks nothing of the Server.
+    pub(super) fn open(&mut self) {
+        self.forget_frame();
+        self.window.open();
+        self.state = ServeOverlayState::Viewing(PeersView::default());
+    }
+
+    /// Begins an Invite, answering the preparation it asks for, which
+    /// `turns_serving_on` where it is off.
+    pub(super) fn begin_invite(&mut self, turns_serving_on: bool) -> ServeRequest {
         self.forget_frame();
         let request = self.issue();
-        self.state = ServeOverlayState::Preparing { request };
+        self.state = ServeOverlayState::Preparing {
+            request,
+            turns_serving_on,
+        };
         request
+    }
+
+    /// Whether beginning the Invite whose ways are being chosen turned Serving
+    /// on, so that going back leaves on what was off.
+    pub(super) fn turned_serving_on(&self) -> bool {
+        matches!(&self.state, ServeOverlayState::Choosing(choice) if choice.turned_serving_on)
+    }
+
+    /// The same of the one being prepared.
+    fn turns_serving_on(&self) -> bool {
+        matches!(
+            self.state,
+            ServeOverlayState::Preparing {
+                turns_serving_on: true,
+                ..
+            }
+        )
     }
 
     fn issue(&mut self) -> ServeRequest {
@@ -632,11 +809,56 @@ impl ServeOverlay {
 
     /// Whether the preparation `request` asked for is the one awaited.
     pub(super) fn awaits_preparation(&self, request: ServeRequest) -> bool {
-        matches!(self.state, ServeOverlayState::Preparing { request: awaited } if awaited == request)
+        matches!(self.state, ServeOverlayState::Preparing { request: awaited, .. } if awaited == request)
     }
 
-    pub(super) fn close(&mut self) {
+    /// Steps back from issuing an Invite to the view, and closes that. An
+    /// Invite that no longer works has been seen to have ended by then, so it
+    /// goes with it.
+    pub(super) fn back(&mut self) {
+        match self.state {
+            ServeOverlayState::Closed | ServeOverlayState::Viewing(_) => self.close(),
+            ServeOverlayState::Preparing { .. }
+            | ServeOverlayState::Issuing { .. }
+            | ServeOverlayState::Choosing(_) => self.open(),
+        }
+    }
+
+    fn close(&mut self) {
         self.state = ServeOverlayState::Closed;
+        self.hide_qr_code();
+        if self.invite_ended().is_some() {
+            self.invite = None;
+        }
+    }
+
+    /// What takes the keys, as `ways` stand now.
+    pub(super) fn input_mode(&self, ways: ServeWays<'_>) -> ServeInputMode {
+        match &self.state {
+            ServeOverlayState::Closed
+            | ServeOverlayState::Preparing { .. }
+            | ServeOverlayState::Issuing { .. } => ServeInputMode::Waiting,
+            _ if self.grant_editor().is_some() => ServeInputMode::Grant,
+            ServeOverlayState::Choosing(_) => ServeInputMode::Ways(self.focused_action(ways)),
+            ServeOverlayState::Viewing(_) if self.qr_code().is_some() => ServeInputMode::QrCode,
+            ServeOverlayState::Viewing(view) if view.armed.is_some() => {
+                ServeInputMode::RemovalArmed {
+                    every: self.removes_every(),
+                }
+            }
+            ServeOverlayState::Viewing(_) => ServeInputMode::Peers,
+        }
+    }
+
+    /// Whether the line saying how this Server's identity key is kept is drawn
+    /// with the overlay as it stands.
+    pub(super) fn says_the_identity_key(&self) -> bool {
+        self.grant_editor().is_none()
+            && self.qr_code().is_none()
+            && matches!(
+                self.state,
+                ServeOverlayState::Viewing(_) | ServeOverlayState::Choosing(_)
+            )
     }
 
     pub(super) fn is_open(&self) -> bool {
@@ -670,6 +892,7 @@ impl ServeOverlay {
         self.state = ServeOverlayState::Choosing(Choice {
             addresses,
             wsl,
+            turned_serving_on: self.turns_serving_on(),
             ..Choice::default()
         });
         self.window.open();
@@ -681,6 +904,7 @@ impl ServeOverlay {
         }
         self.state = ServeOverlayState::Choosing(Choice {
             error: Some(error),
+            turned_serving_on: self.turns_serving_on(),
             ..Choice::default()
         });
         self.window.open();
@@ -867,72 +1091,207 @@ impl ServeOverlay {
         }
     }
 
-    /// The Peer the keys are on.
-    pub(super) fn selected(&self) -> usize {
-        match &self.state {
-            ServeOverlayState::Managing { selected, .. } => *selected,
-            _ => 0,
-        }
+    /// Where among `peers` the keys stand.
+    pub(super) fn selected(&self, peers: &[Peer]) -> Option<usize> {
+        self.view()?.focused(peers)
     }
 
     pub(super) fn error(&self) -> Option<&str> {
         match &self.state {
             ServeOverlayState::Choosing(choice) => choice.error.as_deref(),
-            ServeOverlayState::Managing { error, .. } => error.as_deref(),
+            ServeOverlayState::Viewing(view) => view.error.as_deref(),
             ServeOverlayState::Closed
             | ServeOverlayState::Preparing { .. }
             | ServeOverlayState::Issuing { .. } => None,
         }
     }
 
-    pub(super) fn select_previous(&mut self, ways: ServeWays<'_>) {
-        match &mut self.state {
-            ServeOverlayState::Choosing(choice) => {
-                let candidates = choice.candidates(ways);
-                if !candidates.is_empty() {
-                    let index = choice
-                        .focused(&candidates)
-                        .checked_sub(1)
-                        .unwrap_or(candidates.len() - 1);
-                    choice.focus_on(&candidates, index);
-                    self.window.reveal();
-                }
-            }
-            ServeOverlayState::Managing {
-                peers, selected, ..
-            } => {
-                if !peers.is_empty() {
-                    *selected = selected.checked_sub(1).unwrap_or_else(|| peers.len() - 1);
-                    self.window.reveal();
-                }
-            }
-            ServeOverlayState::Closed
-            | ServeOverlayState::Preparing { .. }
-            | ServeOverlayState::Issuing { .. } => {}
+    const fn view(&self) -> Option<&PeersView> {
+        match &self.state {
+            ServeOverlayState::Viewing(view) => Some(view),
+            _ => None,
         }
     }
 
-    pub(super) fn select_next(&mut self, ways: ServeWays<'_>) {
+    const fn view_mut(&mut self) -> Option<&mut PeersView> {
         match &mut self.state {
+            ServeOverlayState::Viewing(view) => Some(view),
+            _ => None,
+        }
+    }
+
+    /// Moves the keys `step` rows on, round past either end: in a Grant's
+    /// editor where one stands, and otherwise among the ways or `peers`.
+    pub(super) fn step(&mut self, ways: ServeWays<'_>, peers: &[Peer], step: isize) {
+        match &mut self.state {
+            ServeOverlayState::Viewing(PeersView {
+                editing: Some((_, focus)),
+                ..
+            })
+            | ServeOverlayState::Choosing(Choice {
+                granting: Some((_, focus)),
+                ..
+            }) => focus.step(step),
             ServeOverlayState::Choosing(choice) => {
                 let candidates = choice.candidates(ways);
                 if !candidates.is_empty() {
-                    let index = (choice.focused(&candidates) + 1) % candidates.len();
+                    let index = (choice.focused(&candidates).cast_signed() + step)
+                        .rem_euclid(candidates.len().cast_signed())
+                        .cast_unsigned();
                     choice.focus_on(&candidates, index);
-                    self.window.reveal();
                 }
             }
-            ServeOverlayState::Managing {
-                peers, selected, ..
-            } => {
-                if !peers.is_empty() {
-                    *selected = (*selected + 1) % peers.len();
-                    self.window.reveal();
-                }
-            }
+            ServeOverlayState::Viewing(view) => view.step(peers, step),
             ServeOverlayState::Closed
             | ServeOverlayState::Preparing { .. }
-            | ServeOverlayState::Issuing { .. } => {}
+            | ServeOverlayState::Issuing { .. } => return,
+        }
+        self.window.reveal();
+    }
+
+    /// Opens the editor of what the Peer the keys are on may do here.
+    pub(super) fn edit_peer(&mut self, peers: &[Peer]) {
+        let Some(view) = self.view_mut().filter(|view| !view.removing) else {
+            return;
+        };
+        let Some(peer) = view.focused(peers).map(|index| &peers[index]) else {
+            return;
+        };
+        view.focus = Some(peer.id.clone());
+        view.error = None;
+        view.armed = None;
+        view.editing = PeerEdit::of(peer).map(|edit| (edit, GrantFocus::default()));
+        if view.editing.is_some() {
+            self.window.open();
+        }
+    }
+
+    /// Opens the editor of what whoever redeems the Invite being begun may do.
+    pub(super) fn edit_invite_grant(&mut self) {
+        if let ServeOverlayState::Choosing(choice) = &mut self.state {
+            choice.granting = Some((choice.grant.clone(), GrantFocus::default()));
+            self.window.open();
+        }
+    }
+
+    /// The editor of a Grant, where one stands.
+    pub(super) fn grant_editor(&self) -> Option<GrantEditorView<'_>> {
+        match &self.state {
+            ServeOverlayState::Viewing(PeersView {
+                editing: Some((edit, focus)),
+                ..
+            }) => Some(GrantEditorView {
+                peer_id: Some(edit.peer_id()),
+                draft: edit.draft(),
+                focus: *focus,
+                refusal: edit.refusal(),
+                saving: edit.is_saving(),
+            }),
+            ServeOverlayState::Choosing(Choice {
+                granting: Some((draft, focus)),
+                ..
+            }) => Some(GrantEditorView {
+                peer_id: None,
+                draft,
+                focus: *focus,
+                refusal: None,
+                saving: false,
+            }),
+            _ => None,
+        }
+    }
+
+    /// What whoever redeems the Invite being begun may do, as its picker says.
+    pub(super) fn invite_grant(&self) -> Option<PeerGrant> {
+        match &self.state {
+            ServeOverlayState::Choosing(choice) => Some(choice.grant.grant()),
+            _ => None,
+        }
+    }
+
+    /// Takes the choice `step` from the one the editor's row stands at.
+    pub(super) fn change_grant(&mut self, step: isize) {
+        match &mut self.state {
+            ServeOverlayState::Viewing(PeersView {
+                editing: Some((edit, focus)),
+                ..
+            }) => {
+                if let Some(draft) = edit.draft_mut() {
+                    focus.change(draft, step);
+                }
+            }
+            ServeOverlayState::Choosing(Choice {
+                granting: Some((draft, focus)),
+                ..
+            }) => focus.change(draft, step),
+            _ => {}
+        }
+    }
+
+    /// Saves what the editor holds: an Invite's is kept for it to be issued
+    /// with, and a Peer's answers the one change to ask of the Server. An
+    /// editor that changed nothing closes.
+    pub(super) fn save_grant(&mut self) -> Option<SavedGrant> {
+        let request = self.issue();
+        match &mut self.state {
+            ServeOverlayState::Choosing(choice) => {
+                if let Some((draft, _)) = choice.granting.take() {
+                    choice.grant = draft;
+                    self.window.open();
+                }
+                None
+            }
+            ServeOverlayState::Viewing(PeersView {
+                editing: Some((edit, _)),
+                ..
+            }) => {
+                if let Some(update) = edit.save(request.0) {
+                    return Some(SavedGrant {
+                        request,
+                        peer_id: edit.peer_id().to_owned(),
+                        update,
+                    });
+                }
+                if !edit.is_saving() {
+                    self.cancel_grant();
+                }
+                None
+            }
+            _ => None,
+        }
+    }
+
+    /// Closes the editor, changing nothing. What a Peer's was already asked to
+    /// save is the Server's to answer, and is heard in the listing.
+    pub(super) fn cancel_grant(&mut self) {
+        match &mut self.state {
+            ServeOverlayState::Choosing(choice) => choice.granting = None,
+            ServeOverlayState::Viewing(view) => view.editing = None,
+            _ => return,
+        }
+        self.window.open();
+    }
+
+    /// Takes what came of the change `request` asked for: saved, its editor
+    /// closes, and refused, the editor says why, or the view does where the
+    /// reader has left that editor.
+    pub(super) fn grant_answered(&mut self, request: ServeRequest, result: Result<(), String>) {
+        let Some(view) = self.view_mut() else {
+            return;
+        };
+        let refusal = result.as_ref().err().cloned();
+        let answered = match &mut view.editing {
+            Some((edit, _)) => edit.answered(request.0, result),
+            None => PeerEditAnswered::NotAwaited,
+        };
+        match answered {
+            PeerEditAnswered::Saved => self.cancel_grant(),
+            PeerEditAnswered::Refused => {}
+            PeerEditAnswered::NotAwaited => {
+                if refusal.is_some() {
+                    view.error = refusal;
+                }
+            }
         }
     }
 
@@ -986,104 +1345,93 @@ impl ServeOverlay {
         }
         let choice = std::mem::take(choice);
         let request = self.issue();
+        let issuance = IssueInviteRequest::offering(chosen).granting(choice.grant.grant());
         self.state = ServeOverlayState::Issuing { request, choice };
-        Some((request, IssueInviteRequest::offering(chosen)))
+        Some((request, issuance))
     }
 
-    /// Shows the Invite the Server issued for the request awaited.
-    pub(super) fn show_invite(
-        &mut self,
-        request: ServeRequest,
-        invite: IssuedInvite,
-        peers: Vec<Peer>,
-    ) {
-        if !self.awaits_issuance(request) {
+    /// Shows the Invite the Server issued for the request awaited, beside the
+    /// Peers.
+    pub(super) fn show_invite(&mut self, request: ServeRequest, invite: IssuedInvite) {
+        let ServeOverlayState::Issuing {
+            request: awaited,
+            choice,
+        } = &self.state
+        else {
+            return;
+        };
+        if *awaited != request {
             return;
         }
-        self.state = ServeOverlayState::Managing {
+        self.invite = Some(ShownInvite {
             invite,
-            peers,
-            selected: 0,
-            armed: false,
-            removing: None,
-            error: None,
+            grant: choice.grant.grant(),
             renewing: None,
             ended: None,
             paired: None,
             qr_code: None,
-        };
-        self.window.open();
+        });
+        self.open();
     }
 
     /// Draws the Invite shown as a QR code in place of the overlay, where it
     /// still works.
     pub(super) fn show_qr_code(&mut self) {
-        if let ServeOverlayState::Managing {
-            invite,
-            ended: None,
-            qr_code,
-            ..
-        } = &mut self.state
+        if self.view().is_some()
+            && let Some(shown) = &mut self.invite
+            && shown.ended.is_none()
         {
-            *qr_code = Some(InviteQrCode::of(&invite.invite.0));
+            shown.qr_code = Some(InviteQrCode::of(&shown.invite.invite.0));
         }
     }
 
     /// Takes the QR code down, back to the overlay.
     pub(super) fn hide_qr_code(&mut self) {
-        if let ServeOverlayState::Managing { qr_code, .. } = &mut self.state {
-            *qr_code = None;
+        if let Some(shown) = &mut self.invite {
+            shown.qr_code = None;
         }
     }
 
     /// What stands in place of the overlay, where the reader has the Invite
     /// shown as a QR code.
     pub(super) fn qr_code(&self) -> Option<QrCodeView<'_>> {
-        let ServeOverlayState::Managing {
-            qr_code: Some(qr_code),
-            ended,
-            ..
-        } = &self.state
-        else {
-            return None;
-        };
-        Some(match (ended, qr_code) {
-            (Some(ended), _) => QrCodeView::Ended(*ended),
+        let shown = self.shown()?;
+        Some(match (shown.ended, shown.qr_code.as_ref()?) {
+            (Some(ended), _) => QrCodeView::Ended(ended),
             (None, Ok(code)) => QrCodeView::Code(code),
             (None, Err(why)) => QrCodeView::Undrawable(why),
         })
     }
 
+    /// The Invite the view shows, where it shows one.
+    fn shown(&self) -> Option<&ShownInvite> {
+        self.view().and(self.invite.as_ref())
+    }
+
     /// The Peer that redeemed the Invite shown, where one has.
     pub(super) fn paired(&self) -> Option<&Peer> {
-        match &self.state {
-            ServeOverlayState::Managing { paired, .. } => paired.as_ref(),
-            _ => None,
-        }
+        self.shown()?.paired.as_ref().map(|paired| &paired.peer)
+    }
+
+    /// What whoever redeems the Invite shown may do here.
+    pub(super) fn shown_grant(&self) -> Option<&PeerGrant> {
+        self.shown().map(|shown| &shown.grant)
     }
 
     /// Takes how the Server's latest Invite stands, which may end the one shown.
     /// One it says of later than that replaced it; of an earlier one, it says
     /// nothing of this, having only yet to hear of it.
-    /// Redeemed, it closes a QR code shown on the overlay, which lists the Peer
-    /// that paired with the keys on it.
+    /// Redeemed, it closes a QR code shown on the overlay, with the keys on the
+    /// Peer that paired.
     pub(super) fn hear_invite_standing(&mut self, standing: &InviteStanding) {
-        let ServeOverlayState::Managing {
-            invite,
-            ended,
-            peers,
-            selected,
-            paired,
-            qr_code,
-            ..
-        } = &mut self.state
-        else {
+        let open = self.is_open();
+        let Some(shown) = &mut self.invite else {
             return;
         };
-        if ended.is_some() || standing.serial < invite.serial {
+        if shown.ended.is_some() || standing.serial < shown.invite.serial {
             return;
         }
-        *ended = if standing.serial > invite.serial {
+        shown.ended = if standing.serial > shown.invite.serial {
             Some(InviteEnded::Replaced)
         } else {
             match standing.state {
@@ -1093,32 +1441,49 @@ impl ServeOverlay {
                 InviteState::Discarded => Some(InviteEnded::Discarded),
             }
         };
-        if *ended != Some(InviteEnded::Spent) {
+        let Some(ended) = shown.ended else {
+            return;
+        };
+        if !open {
+            // One that ended unseen has nothing left to say.
+            self.invite = None;
             return;
         }
-        *qr_code = None;
-        if let Some(peer) = &standing.redeemed_by {
-            *selected = match peers.iter().position(|listed| listed.id == peer.id) {
-                Some(index) => {
-                    peers[index] = peer.clone();
-                    index
-                }
-                None => {
-                    peers.push(peer.clone());
-                    peers.len() - 1
-                }
-            };
-            *paired = Some(peer.clone());
+        if ended != InviteEnded::Spent {
+            return;
+        }
+        shown.qr_code = None;
+        let Some(peer) = &standing.redeemed_by else {
+            return;
+        };
+        shown.paired = Some(PairedPeer {
+            peer: peer.clone(),
+            listed: false,
+        });
+        if let Some(view) = self.view_mut()
+            && view.editing.is_none()
+            && view.armed.is_none()
+        {
+            view.focus = Some(peer.id.clone());
             self.window.reveal();
         }
     }
 
+    /// Whether an Invite stands that the view does not show: one this Client
+    /// did not issue, or let go of.
+    pub(super) fn another_stands(&self, standing: &InviteStanding) -> bool {
+        self.view().is_some()
+            && standing.serial > 0
+            && standing.state == InviteState::Standing
+            && self
+                .invite
+                .as_ref()
+                .is_none_or(|shown| shown.invite.serial < standing.serial)
+    }
+
     /// What ended the Invite shown, where something has.
     pub(super) fn invite_ended(&self) -> Option<InviteEnded> {
-        match &self.state {
-            ServeOverlayState::Managing { ended, .. } => *ended,
-            _ => None,
-        }
+        self.invite.as_ref()?.ended
     }
 
     /// What is said of the short code of the Invite shown, where it has one.
@@ -1175,8 +1540,8 @@ impl ServeOverlay {
     }
 
     /// What the picker says of the last Invite, while it stands. Enter would
-    /// replace it, and the reader may have closed `/serve` or be in another
-    /// Client, so what became of a code it had is said as well until that goes.
+    /// replace it, and the reader may be in another Client than issued it, so
+    /// what became of a code it had is said as well until that goes.
     pub(super) fn last_code_said(
         &self,
         standing: &ShortCodeStanding,
@@ -1206,44 +1571,42 @@ impl ServeOverlay {
         if !self.shown_code(standing)?.renewable {
             return None;
         }
-        let request = self.issue();
-        let ServeOverlayState::Managing {
-            renewing, error, ..
-        } = &mut self.state
-        else {
-            return None;
-        };
-        if renewing.is_some() {
+        if self.invite.as_ref()?.renewing.is_some() {
             return None;
         }
-        *renewing = Some(request);
-        *error = None;
+        let request = self.issue();
+        self.invite.as_mut()?.renewing = Some(request);
+        if let Some(view) = self.view_mut() {
+            view.error = None;
+        }
         Some(request)
+    }
+
+    /// The Invite whose new short code `request` asked for, where that is the
+    /// asking awaited, which it is no longer.
+    fn renewed(&mut self, request: ServeRequest) -> Option<&mut ShownInvite> {
+        let shown = self.invite.as_mut()?;
+        (shown.renewing == Some(request)).then(|| {
+            shown.renewing = None;
+            shown
+        })
     }
 
     /// Shows the new short code `request` asked for, where it is the one
     /// awaited.
     pub(super) fn show_new_code(&mut self, request: ServeRequest, code: IssuedShortCode) {
-        if let ServeOverlayState::Managing {
-            invite, renewing, ..
-        } = &mut self.state
-            && *renewing == Some(request)
-        {
-            invite.short_code = Some(code);
-            *renewing = None;
+        if let Some(shown) = self.renewed(request) {
+            shown.invite.short_code = Some(code);
         }
     }
 
     /// Says why no new short code came of `request`, where it is the one
     /// awaited.
     pub(super) fn new_code_refused(&mut self, request: ServeRequest, why: String) {
-        if let ServeOverlayState::Managing {
-            renewing, error, ..
-        } = &mut self.state
-            && *renewing == Some(request)
+        if self.renewed(request).is_some()
+            && let Some(view) = self.view_mut()
         {
-            *renewing = None;
-            *error = Some(why);
+            view.error = Some(why);
         }
     }
 
@@ -1251,16 +1614,13 @@ impl ServeOverlay {
     /// the Invite it came with, are held in memory alone and went with it, so
     /// what is shown here can no longer be tried.
     pub(super) fn server_replaced(&mut self) {
-        if let ServeOverlayState::Managing {
-            invite,
-            renewing,
-            ended,
-            ..
-        } = &mut self.state
-        {
-            invite.short_code = None;
-            *renewing = None;
-            *ended = Some(InviteEnded::ServerGone);
+        if !self.is_open() {
+            self.invite = None;
+        }
+        if let Some(shown) = &mut self.invite {
+            shown.invite.short_code = None;
+            shown.renewing = None;
+            shown.ended = Some(InviteEnded::ServerGone);
         }
     }
 
@@ -1292,17 +1652,7 @@ impl ServeOverlay {
     }
 
     pub(super) fn invite(&self) -> Option<&IssuedInvite> {
-        match &self.state {
-            ServeOverlayState::Managing { invite, .. } => Some(invite),
-            _ => None,
-        }
-    }
-
-    pub(super) fn peers(&self) -> &[Peer] {
-        match &self.state {
-            ServeOverlayState::Managing { peers, .. } => peers,
-            _ => &[],
-        }
+        self.shown().map(|shown| &shown.invite)
     }
 
     /// The Invite shown, for copying. One that has ended is neither shown nor
@@ -1316,105 +1666,116 @@ impl ServeOverlay {
     }
 
     /// Ending a Pairing is asked for twice, as it is for a Remote: the first
-    /// press arms the selected Peer's removal and only the second performs it.
-    pub(super) fn remove_selected(&mut self) -> Option<String> {
-        let ServeOverlayState::Managing {
-            peers,
-            selected,
-            armed,
-            removing,
-            error,
-            ..
-        } = &mut self.state
+    /// press arms the removal of the Peer among `peers` the keys are on, and
+    /// only the second performs it.
+    pub(super) fn remove_selected(&mut self, peers: &[Peer]) -> Option<String> {
+        let view = self.view_mut()?;
+        let peer_id = peers[view.focused(peers)?].id.clone();
+        // The keys stay on it however the Peers move before the second press.
+        view.focus = Some(peer_id.clone());
+        self.press_removal(Removal::One(peer_id.clone()))
+            .then_some(peer_id)
+    }
+
+    /// The same for every one of `peers`, answering whether to.
+    pub(super) fn remove_every(&mut self, peers: &[Peer]) -> bool {
+        let every = peers.iter().map(|peer| peer.id.clone()).collect::<Vec<_>>();
+        !every.is_empty() && self.press_removal(Removal::Every(every))
+    }
+
+    /// Arms `removal`, or answers to perform it where it is armed already.
+    fn press_removal(&mut self, removal: Removal) -> bool {
+        let Some(view) = self
+            .view_mut()
+            .filter(|view| !view.removing && view.editing.is_none())
         else {
-            return None;
+            return false;
         };
-        if removing.is_some() {
-            return None;
+        view.error = None;
+        if view.armed.as_ref() != Some(&removal) {
+            view.armed = Some(removal);
+            return false;
         }
-        let peer_id = peers.get(*selected)?.id.clone();
-        *error = None;
-        if !*armed {
-            *armed = true;
-            return None;
-        }
-        *armed = false;
-        *removing = Some(peer_id.clone());
-        Some(peer_id)
+        view.armed = None;
+        view.removing = true;
+        true
     }
 
     /// Puts down an armed removal, which every key but the one that arms it
     /// does, answering whether there was one to put down.
     pub(super) fn disarm_removal(&mut self) -> bool {
-        match &mut self.state {
-            ServeOverlayState::Managing { armed, .. } => std::mem::take(armed),
-            _ => false,
+        self.view_mut()
+            .is_some_and(|view| view.armed.take().is_some())
+    }
+
+    /// What asks for the armed removal's second press, where one is armed.
+    pub(super) fn removal_asked(&self, peers: &[Peer]) -> Option<RemovalWords> {
+        match self.view()?.armed.as_ref()? {
+            Removal::One(id) => peers
+                .iter()
+                .find(|peer| &peer.id == id)
+                .map(RemovalWords::of),
+            Removal::Every(every) => RemovalWords::every(every.len()),
         }
     }
 
-    pub(super) fn removal_armed(&self) -> bool {
-        matches!(self.state, ServeOverlayState::Managing { armed: true, .. })
+    /// Whether the removal armed is every Peer's.
+    pub(super) fn removes_every(&self) -> bool {
+        self.view()
+            .is_some_and(|view| matches!(view.armed, Some(Removal::Every(_))))
     }
 
-    /// Lists `peers` as the Peers enrolled, as the Server listed them anew —
-    /// after a new identity ended every Pairing, say.
-    pub(super) fn peers_listed(&mut self, listed: Vec<Peer>) {
-        let ServeOverlayState::Managing {
-            peers,
-            selected,
-            armed,
-            removing,
-            paired,
-            ..
-        } = &mut self.state
-        else {
+    /// Whether a removal asked of the Server is still to be answered.
+    pub(super) fn is_removing(&self) -> bool {
+        self.view().is_some_and(|view| view.removing)
+    }
+
+    /// Takes `peers` as the Server now lists them: an edit of one follows it,
+    /// and a removal armed for others than these is put down.
+    pub(super) fn hear_peers(&mut self, peers: &[Peer]) {
+        let lists = |id: &str| peers.iter().any(|peer| peer.id == id);
+        if let Some(shown) = &mut self.invite
+            && let Some(paired) = &mut shown.paired
+        {
+            let listed = lists(&paired.peer.id);
+            if std::mem::replace(&mut paired.listed, listed) && !listed {
+                shown.paired = None;
+            }
+        }
+        let Some(view) = self.view_mut() else {
             return;
         };
-        if paired
-            .as_ref()
-            .is_some_and(|peer| !listed.iter().any(|listed| listed.id == peer.id))
-        {
-            *paired = None;
-        }
-        *peers = listed;
-        *selected = (*selected).min(peers.len().saturating_sub(1));
-        *armed = false;
-        *removing = None;
-    }
-
-    /// A Peer that paired by the Invite shown and has since been removed is no
-    /// longer said to have paired.
-    pub(super) fn peer_removed(&mut self, peer_id: &str) {
-        let ServeOverlayState::Managing {
-            peers,
-            selected,
-            removing,
-            paired,
-            ..
-        } = &mut self.state
-        else {
-            return;
+        let stands = match &view.armed {
+            Some(Removal::One(id)) => lists(id),
+            Some(Removal::Every(every)) => {
+                every.len() == peers.len() && every.iter().all(|id| lists(id))
+            }
+            None => true,
         };
-        if paired.as_ref().is_some_and(|peer| peer.id == peer_id) {
-            *paired = None;
+        if !stands {
+            view.armed = None;
         }
-        peers.retain(|peer| peer.id != peer_id);
-        *selected = (*selected).min(peers.len().saturating_sub(1));
-        *removing = None;
+        if let Some((edit, _)) = &mut view.editing
+            && !edit.follow(peers)
+        {
+            view.error = Some("That peer is no longer paired with this machine".to_owned());
+            self.cancel_grant();
+        }
     }
 
-    /// Says why a Peer's removal failed, beside the Peers.
-    pub(super) fn fail_operation(&mut self, error: String) {
-        if let ServeOverlayState::Managing {
-            armed,
-            removing,
-            error: message,
-            ..
-        } = &mut self.state
-        {
-            *armed = false;
-            *removing = None;
-            *message = Some(error);
+    /// Takes that the removal asked for is done: the Peers are heard listed
+    /// without those it ended.
+    pub(super) fn removal_done(&mut self) {
+        if let Some(view) = self.view_mut() {
+            view.removing = false;
+        }
+    }
+
+    /// Says why a removal failed, beside the Peers.
+    pub(super) fn removal_failed(&mut self, error: String) {
+        if let Some(view) = self.view_mut() {
+            view.removing = false;
+            view.error = Some(error);
         }
     }
 }
@@ -1468,7 +1829,7 @@ mod tests {
 
         // When LAN is open alongside WSL, WSL is opt-in (unchecked by default) and toggleable.
         let mut overlay = ServeOverlay::default();
-        let req = overlay.open();
+        let req = overlay.begin_invite(false);
         overlay.load_candidates(req, vec![Way::Direct(lan_addr), wsl_way.clone()]);
         let open_listener = ListenerState::Open { address: lan_addr };
         let ways_with_lan = ServeWays::of(&open_listener, &relays);
@@ -1483,7 +1844,7 @@ mod tests {
         );
 
         // Selecting the WSL row and toggling opts it in.
-        overlay.select_next(ways_with_lan);
+        overlay.step(ways_with_lan, &[], 1);
         overlay.toggle_selected(ways_with_lan);
         let toggled = overlay.candidates(ways_with_lan);
         assert!(toggled[1].chosen, "Space toggles Way::Wsl on");
@@ -1494,7 +1855,7 @@ mod tests {
 
         // When WSL is the only enabled way (LAN listener off, no relays), it is pre-selected.
         let mut wsl_only = ServeOverlay::default();
-        let req = wsl_only.open();
+        let req = wsl_only.begin_invite(false);
         wsl_only.load_candidates(req, vec![wsl_way.clone()]);
         let off_listener = ListenerState::Off;
         let ways_wsl_only = ServeWays::of(&off_listener, &relays);

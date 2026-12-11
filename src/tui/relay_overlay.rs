@@ -1128,7 +1128,9 @@ impl RelayOverlay {
     ) -> RelayRequest {
         if self.awaits_serve_through(request) {
             let note = ListNote::said(crate::relay_said::serve_through_said(
-                relay, serving, "/serve",
+                relay,
+                serving,
+                "an invite from /serve",
             ));
             return self.returned_on_listing(&relay.address, Some(note));
         }

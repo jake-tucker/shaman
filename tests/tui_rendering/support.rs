@@ -357,6 +357,105 @@ pub fn deliver_listener(application: &mut Application, state: shaman::protocol::
         .expect("receive how the serving listener stands");
 }
 
+/// Opens `/serve` and begins an Invite there, answering the preparation the
+/// Server is asked for: the view it opens on asks for nothing.
+pub fn begin_invite(application: &mut Application) -> shaman::tui::ServeRequest {
+    type_terminal_text(application, "/serve");
+    let mut press = |code| {
+        application
+            .handle_terminal_event(InputEvent::Key(KeyEvent::new(code, KeyModifiers::NONE)))
+            .expect("handle a key in /serve")
+    };
+    assert_eq!(
+        press(KeyCode::Enter),
+        ApplicationTransition::Continue,
+        "/serve opens on what stands, asking nothing of the server"
+    );
+    let ApplicationTransition::BeginServing { request } = press(KeyCode::Char('i')) else {
+        panic!("i has the server prepare serving for an invite");
+    };
+    request
+}
+
+/// The Invite asked for where `ways` are chosen, and nothing is changed of what
+/// whoever redeems it may do.
+pub fn offering(ways: Vec<shaman::protocol::Way>) -> shaman::protocol::IssueInviteRequest {
+    shaman::protocol::IssueInviteRequest::offering(ways)
+        .granting(shaman::protocol::PeerGrantPreset::Operate.grant())
+}
+
+/// Sizes a surface is read at: roomy, ordinary, and narrow.
+pub const SIZES: [(u16, u16); 3] = [(140, 40), (90, 24), (48, 24)];
+
+/// What the rightmost pane of the frame at `size` says, the innermost box of it
+/// or what stands beside no box, as one run of prose however narrow it wrapped.
+pub fn said(application: &Application, size: (u16, u16)) -> String {
+    rendered_application_rows_at(application, size.0, size.1)
+        .iter()
+        .filter_map(|row| row.rsplit('│').find(|part| !part.trim().is_empty()))
+        .map(str::trim)
+        .collect::<Vec<_>>()
+        .join(" ")
+}
+
+/// Checks that the frame says `wanted` at each of [`SIZES`].
+#[track_caller]
+pub fn assert_says(application: &Application, wanted: &str) {
+    for size in SIZES {
+        let said = said(application, size);
+        assert!(said.contains(wanted), "{wanted:?} at {size:?}: {said}");
+    }
+}
+
+/// Checks that it says `unwanted` at none of them.
+#[track_caller]
+pub fn assert_says_nothing_of(application: &Application, unwanted: &str) {
+    for size in SIZES {
+        let said = said(application, size);
+        assert!(!said.contains(unwanted), "{unwanted:?} at {size:?}: {said}");
+    }
+}
+
+/// The Server tells the Client the Peers it has enrolled, as it does after
+/// every connect and as that changes.
+pub fn deliver_peers(application: &mut Application, peers: Vec<shaman::protocol::Peer>) {
+    application
+        .handle_event(ApplicationEvent::Managed(ManagedEvent::Peers(peers)))
+        .expect("receive the peers enrolled");
+}
+
+/// The Server tells the Client how each Remote it is paired with stands, and
+/// what each lets this side do there.
+pub fn deliver_remotes(
+    application: &mut Application,
+    remotes: Vec<shaman::protocol::Remote>,
+) -> ApplicationTransition {
+    application
+        .handle_event(ApplicationEvent::Managed(ManagedEvent::Remotes(remotes)))
+        .expect("receive the remotes paired")
+}
+
+/// A Remote called `name` that answers and lets this side do what `grant`
+/// says; one older than Grants says nothing of it.
+pub fn remote_granting(
+    name: &str,
+    grant: Option<shaman::protocol::PeerGrant>,
+) -> shaman::protocol::Remote {
+    let shaman::protocol::StatedGrant {
+        capabilities,
+        posture_ceiling,
+    } = grant.map(Into::into).unwrap_or_default();
+    shaman::protocol::Remote {
+        name: name.to_owned(),
+        fingerprint: format!("{name}-fingerprint"),
+        ways: Vec::new(),
+        status: shaman::protocol::RemoteStatus::Available,
+        icon: None,
+        capabilities,
+        posture_ceiling,
+    }
+}
+
 /// A Serving listener listening at `port` of every address.
 pub fn open_at(port: u16) -> shaman::protocol::ListenerState {
     shaman::protocol::ListenerState::Open {

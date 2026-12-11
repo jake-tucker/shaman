@@ -7,15 +7,69 @@ use crate::protocol::{
 
 use ratatui::layout::Position;
 
+use shaman_client_model::{model_picker::posture_held_to, remote_access::RemoteAccess};
+
 use super::{list_window::ListWindow, pointer_targets::PointerTargets};
 
+/// What bounds the choices: what the Session's Server lets this side do there,
+/// and the posture its Setting gives the Session's Provider, where it is known.
 #[derive(Clone, Debug)]
-pub(super) enum ApprovalPostureChoice {
+pub(super) struct PostureBounds {
+    pub(super) access: RemoteAccess,
+    pub(super) setting: Option<ApprovalPosture>,
+}
+
+/// A choice as a frame draws it.
+#[derive(Clone, Debug)]
+pub(super) struct PostureRow {
+    /// Its place among the choices.
+    pub(super) index: usize,
+    pub(super) label: &'static str,
+    /// Whether focus stands on it.
+    pub(super) focused: bool,
+    /// Why it may not be chosen, where it may not.
+    pub(super) why_not_allowed: Option<String>,
+}
+
+#[derive(Clone, Debug)]
+enum ApprovalPostureChoice {
     Value {
         label: &'static str,
         value: ApprovalPosture,
+        /// Which of the posture's dimensions it is a value of: Codex's approval
+        /// policy and then its sandbox, and every other Provider's only one.
+        dimension: usize,
     },
     Reset,
+}
+
+impl ApprovalPostureChoice {
+    const fn label(&self) -> &'static str {
+        match self {
+            Self::Value { label, .. } => label,
+            Self::Reset => "Follow server settings (reset)",
+        }
+    }
+
+    /// What choosing it asks for within `bounds`, or why it may not be.
+    fn request(&self, bounds: &PostureBounds) -> Result<UpdateApprovalPostureRequest, String> {
+        let posture = match self {
+            Self::Value {
+                value, dimension, ..
+            } => Some(posture_held_to(&bounds.access, value, *dimension)?),
+            Self::Reset => {
+                let why = bounds
+                    .setting
+                    .as_ref()
+                    .and_then(|setting| bounds.access.why_posture_not_allowed(setting));
+                if let Some(why) = why {
+                    return Err(why);
+                }
+                None
+            }
+        };
+        Ok(UpdateApprovalPostureRequest { posture })
+    }
 }
 
 #[derive(Clone, Debug, Default)]
@@ -78,21 +132,26 @@ impl ApprovalPosturePicker {
             _ => false,
         }
     }
-    /// Every choice by its place, and whether focus stands on it.
-    pub(super) fn rows(&self) -> impl Iterator<Item = (usize, ApprovalPostureChoice, bool)> + '_ {
+    /// Every choice as `bounds` leaves it.
+    pub(super) fn rows(&self, bounds: &PostureBounds) -> Vec<PostureRow> {
         self.rows
             .iter()
-            .cloned()
             .enumerate()
-            .map(|(index, row)| (index, row, index == self.selected))
+            .map(|(index, row)| PostureRow {
+                index,
+                label: row.label(),
+                focused: index == self.selected,
+                why_not_allowed: row.request(bounds).err(),
+            })
+            .collect()
     }
-    pub(super) fn choose(&mut self) -> Option<UpdateApprovalPostureRequest> {
-        let request = match self.rows.get(self.selected)? {
-            ApprovalPostureChoice::Value { value, .. } => UpdateApprovalPostureRequest {
-                posture: Some(value.clone()),
-            },
-            ApprovalPostureChoice::Reset => UpdateApprovalPostureRequest { posture: None },
-        };
+    /// Takes the choice focus stands on, closing the picker; one `bounds` does
+    /// not allow is not taken, and leaves it open saying why.
+    pub(super) fn choose(
+        &mut self,
+        bounds: &PostureBounds,
+    ) -> Option<UpdateApprovalPostureRequest> {
+        let request = self.rows.get(self.selected)?.request(bounds).ok()?;
         self.close();
         Some(request)
     }
@@ -125,21 +184,21 @@ fn rows(current: &ApprovalPosture) -> Vec<ApprovalPostureChoice> {
                     sandbox_mode,
                 },
             ),
-            choice(
+            sandbox(
                 "Sandbox: read-only",
                 ApprovalPosture::Codex {
                     approval_policy,
                     sandbox_mode: CodexSandboxMode::ReadOnly,
                 },
             ),
-            choice(
+            sandbox(
                 "Sandbox: workspace-write",
                 ApprovalPosture::Codex {
                     approval_policy,
                     sandbox_mode: CodexSandboxMode::WorkspaceWrite,
                 },
             ),
-            choice(
+            sandbox(
                 "Sandbox: danger-full-access",
                 ApprovalPosture::Codex {
                     approval_policy,
@@ -215,5 +274,18 @@ const fn acp_label(permissions: AcpPermissions) -> &'static str {
 }
 
 const fn choice(label: &'static str, value: ApprovalPosture) -> ApprovalPostureChoice {
-    ApprovalPostureChoice::Value { label, value }
+    ApprovalPostureChoice::Value {
+        label,
+        value,
+        dimension: 0,
+    }
+}
+
+/// A choice of Codex's sandbox, its posture's second dimension.
+const fn sandbox(label: &'static str, value: ApprovalPosture) -> ApprovalPostureChoice {
+    ApprovalPostureChoice::Value {
+        label,
+        value,
+        dimension: 1,
+    }
 }

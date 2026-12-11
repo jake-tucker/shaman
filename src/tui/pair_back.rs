@@ -492,8 +492,8 @@ pub(super) fn made_detail(offer: &MadeOffer, now: SessionTimestamp) -> Vec<Strin
         format!("Offered {made} to let {remote} reach this machine; it stands until answered");
     let held_up = offer.held_up.as_ref().map(|why| match why {
         OfferHeldUp::ServingOff => format!(
-            "{remote} accepted. This machine is not serving, so nothing is issued; /serve turns \
-             it on, and it then pairs by itself"
+            "{remote} accepted. This machine is not serving, so nothing is issued; issuing an \
+             invite from /serve turns it on, and it then pairs by itself"
         ),
         OfferHeldUp::NoWay => format!(
             "{remote} accepted. This machine has no way to offer, so nothing is issued; once \

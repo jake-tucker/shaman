@@ -808,6 +808,53 @@ fn x_stops_the_chosen_subagent_at_once_where_the_provider_allows() {
     );
 }
 
+/// Where a Remote lets its Sessions only be read the picker still opens, in
+/// place of the line that stands for the composer, and offers no stop.
+#[test]
+fn x_stops_nothing_on_a_remote_whose_sessions_are_only_read() {
+    use crate::tui_rendering::support::{
+        application_looking_at_studio, deliver_remotes, remote_granting,
+    };
+    use shaman::protocol::PeerGrantPreset;
+
+    let workspace = workspace_dir();
+    let (mut snapshot, spawned) =
+        parent_with_working_subagents(workspace.path(), &[("Explore", "Map the provider seams")]);
+    select_provider(&mut snapshot, "claude");
+    let mut application = application_looking_at_studio();
+    let grants = |application: &mut Application, preset: PeerGrantPreset| {
+        deliver_remotes(
+            application,
+            vec![remote_granting("studio", Some(preset.grant()))],
+        );
+    };
+    grants(&mut application, PeerGrantPreset::Observe);
+    application
+        .handle_event(ApplicationEvent::SessionAttached(snapshot))
+        .expect("attach a session with a working subagent");
+    press_key(&mut application, KeyCode::Down);
+    let text = rendered_application_rows_at(&application, 80, 22).join("\n");
+    assert!(
+        text.contains("Enter open · Esc close") && !text.contains("x stop"),
+        "{text}"
+    );
+    assert_eq!(
+        press_key(&mut application, KeyCode::Char('x')),
+        ApplicationTransition::Continue
+    );
+
+    grants(&mut application, PeerGrantPreset::Operate);
+    assert_eq!(
+        press_key(&mut application, KeyCode::Char('x')),
+        ApplicationTransition::InterruptSession {
+            session: shaman::protocol::SessionReference::new(
+                shaman::protocol::Outlook::Remote("studio".to_owned()),
+                spawned[0].child_id,
+            )
+        }
+    );
+}
+
 #[test]
 fn x_stays_inert_and_unadvertised_where_the_provider_offers_no_stop() {
     let workspace = workspace_dir();

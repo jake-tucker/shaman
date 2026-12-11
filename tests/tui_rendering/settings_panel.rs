@@ -1225,14 +1225,12 @@ fn a_list_editor_closes_with_its_panel_and_takes_no_input_while_another_overlay_
     // Any overlay standing over the editor holds the keys, not only a picker
     // the panel itself opens: the Serving overlay comes up over it too.
     open_workspace_roots_editor(&mut application);
-    assert!(
-        matches!(
-            invoke(
-                &mut application,
-                CommandId::InvokeSemantic(SemanticCommandId::ServeOpen)
-            ),
-            ApplicationTransition::BeginServing { .. }
+    assert_eq!(
+        invoke(
+            &mut application,
+            CommandId::InvokeSemantic(SemanticCommandId::ServeOpen)
         ),
+        ApplicationTransition::Continue,
         "the serving overlay opens over the editor"
     );
     for command in [

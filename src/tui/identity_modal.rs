@@ -59,6 +59,9 @@ pub(super) const CANCEL: &str = "Cancel";
 /// put right.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub(super) enum IdentityUse {
+    /// `/serve` opening where the key was refused while Serving ran, to
+    /// recover from that first.
+    OpenServe,
     /// `/serve` preparing Serving.
     Serve,
     /// `/serve` issuing an Invite of the ways chosen.
@@ -93,11 +96,6 @@ impl IdentityAct {
             Self::Reset => "Start again with a new identity",
             Self::MoveToHardware => "Move to hardware",
         }
-    }
-
-    /// Whether it ends every Pairing and Relay Login.
-    pub(super) fn ends_pairings(self) -> bool {
-        matches!(self, Self::Reset | Self::MoveToHardware)
     }
 }
 

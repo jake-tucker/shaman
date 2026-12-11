@@ -19,6 +19,7 @@ use shaman_client_model::checkouts_and_paths::{
 };
 use shaman_client_model::header::SessionHeader;
 use shaman_client_model::provider_management::{ManualField, UNVERIFIED_CHECKSUM};
+use shaman_client_model::remote_access::{Barred, RemoteAccess};
 use shaman_client_model::sidebar::words::{self as sidebar_words, standing_presentation};
 use shaman_client_model::status::StatusRole;
 use shaman_client_model::subagent_picker::{SubagentPickerRowKind, queued_words};
@@ -31,8 +32,8 @@ use crate::{
     invite_qr,
     protocol::{
         Author, CostTotal, LandingPage, LapsePenalty, ListenerState, MAX_TITLE_CHARS,
-        MAX_WORKSPACE_DESCRIPTION_CHARS, ModelAvailability, ModelId, RelayState, ServerIdentity,
-        SessionContentWidth, SessionSnapshot, SessionStatus, SessionTimestamp, Way,
+        MAX_WORKSPACE_DESCRIPTION_CHARS, ModelAvailability, ModelId, PeerGrant, RelayState,
+        ServerIdentity, SessionContentWidth, SessionSnapshot, SessionStatus, SessionTimestamp, Way,
     },
     shown_text::short_fingerprint,
     theme::Theme,
@@ -40,7 +41,7 @@ use crate::{
 
 use super::{
     agent_selection_list::RowLayout,
-    approval_posture_picker::ApprovalPostureChoice,
+    approval_posture_picker::PostureRow,
     aside::AsidePresentation,
     attachment_preview::{AttachmentPreviews, AttachmentRows, ReservedStrip},
     commands::{SemanticCommandId, SemanticInvocation},
@@ -165,6 +166,7 @@ impl ResponsiveDetail {
     }
 }
 
+mod serve;
 mod update;
 mod wsl;
 
@@ -322,12 +324,16 @@ pub(super) fn render_with_slots(
     }
     // A Remote that has stopped answering says so on one line directly above
     // the composer, so whatever else stands there stands above it.
-    let notice_floor = composer.area.y.saturating_sub(render_unreachable_banner(
-        frame,
-        state,
-        composer.area,
-        theme,
-    ));
+    let notice_floor = composer
+        .area
+        .y
+        .saturating_sub(composer.banner)
+        .saturating_sub(render_unreachable_banner(
+            frame,
+            state,
+            composer.area,
+            theme,
+        ));
     let pending_approvals: Vec<_> = state.pending_approvals().collect();
     let pending: Vec<_> = state.pending_questionnaires().collect();
     if let Some(approval) = state.open_approval() {
@@ -368,6 +374,18 @@ pub(super) fn render_with_slots(
                 }
             };
             intervention_notices.push(format!("{pending} · ↓ browse subagents"));
+        }
+        // Those only shown say so, and name no key: there is none to answer
+        // them by.
+        if let Some(shown) = state.read_only_interventions() {
+            for (kind, count) in [
+                ("Approval", shown.approvals),
+                ("Questionnaire", shown.questionnaires),
+            ] {
+                if count > 0 {
+                    intervention_notices.push(format!("{kind} pending ({count}) · read-only"));
+                }
+            }
         }
         if !pending_approvals.is_empty() {
             intervention_notices.push(format!(
@@ -1114,9 +1132,14 @@ fn render_connect_overlay(frame: &mut Frame<'_>, state: &TuiState, main: Rect, t
             .offers()
             .made_to(&remote.name)
             .map_or("", |_| " · offered to pair back");
+        // What it lets this side do there, as it last said.
+        let known = state.model.remotes().named(&remote.name);
+        let access = RemoteAccess::of(known.unwrap_or(remote))
+            .summary()
+            .map_or_else(String::new, |summary| format!(" · {summary}"));
         Line::styled(
             format!(
-                "{prefix}{}  {}{offered}",
+                "{prefix}{}  {}{access}{offered}",
                 remote.name,
                 overlay.status_label(&remote.name)
             ),
@@ -2033,164 +2056,47 @@ fn context_row_line(row: &ContextRow, width: usize, theme: &Theme) -> Line<'stat
 }
 
 fn render_serve_overlay(frame: &mut Frame<'_>, state: &TuiState, main: Rect, theme: &Theme) {
-    if let Some(view) = state.serve_overlay.qr_code() {
+    let overlay = &state.serve_overlay;
+    if let Some(view) = overlay.qr_code() {
         render_invite_qr_code(frame, state, view, theme);
         return;
     }
-    let area = centered_rect(
-        main,
-        main.width.saturating_sub(4).min(96),
-        main.height.saturating_sub(2).min(18),
-    );
+    let area = |height: u16| {
+        centered_rect(
+            main,
+            main.width.saturating_sub(4).min(96),
+            main.height.saturating_sub(2).min(height),
+        )
+    };
+    let mut draw = |area: Rect, title: &str, lines: Vec<Line<'static>>| {
+        let surface = SelectionSurface::Serve;
+        render_overlay_box(frame, state, surface, area, lines, title, theme);
+    };
+    const VIEW: &str = " Serving and peers ";
+    const INVITE: &str = " Serve ";
+    if overlay.is_preparing() {
+        let lines = vec![Line::styled("Preparing serving…", theme.text.subdued)];
+        return draw(area(18), INVITE, lines);
+    }
+    if let Some(editor) = overlay.grant_editor() {
+        let area = area(19);
+        let title = if editor.peer_id.is_some() {
+            VIEW
+        } else {
+            INVITE
+        };
+        let lines = serve::grant_editor_lines(state, editor, area, theme);
+        return draw(area, title, lines);
+    }
+    let Some(grant) = overlay.invite_grant() else {
+        let area = area(26);
+        return draw(area, VIEW, serve::peers_lines(state, area, theme));
+    };
+    let area = area(18);
+
     // A software-backed identity key is said first, whatever else `/serve`
     // shows, and quiet where the key is hardware-backed.
     let identity = serve_identity_lines(state, area.width.saturating_sub(2), theme);
-    if state.serve_overlay.is_preparing() {
-        render_overlay_box(
-            frame,
-            state,
-            SelectionSurface::Serve,
-            area,
-            vec![Line::styled("Preparing serving…", theme.text.subdued)],
-            " Serve ",
-            theme,
-        );
-        return;
-    }
-
-    if let Some(invite) = state.serve_overlay.invite() {
-        let content_width = area.width.saturating_sub(2);
-        let content_height = usize::from(area.height.saturating_sub(2));
-        let invite_ended = state.serve_overlay.invite_ended();
-        // An Invite that has ended is not on the screen to be read or selected.
-        let invite_lines = match invite_ended {
-            Some(ended) => wrapped_lines(ended.said(), content_width, theme.text.primary),
-            None => TextLayout::new(&invite.invite, content_width)
-                .rows()
-                .map(|row| Line::styled(row.text.to_owned(), theme.text.primary))
-                .collect::<Vec<_>>(),
-        };
-        let paired = state.serve_overlay.paired();
-        let mut lines = identity.clone();
-        lines.push(match (invite_ended, paired) {
-            (Some(_), Some(peer)) => Line::styled(
-                format!("Paired with {}", peer.name),
-                theme.feedback.success.add_modifier(Modifier::BOLD),
-            ),
-            (Some(_), None) => Line::styled(
-                "This invite no longer works",
-                theme.feedback.error.add_modifier(Modifier::BOLD),
-            ),
-            (None, _) => Line::styled(
-                "Fresh invite",
-                theme.text.primary.add_modifier(Modifier::BOLD),
-            ),
-        });
-        // The code comes first, however long the long string wraps on a narrow
-        // terminal, since it is what a reader reads off the screen.
-        let shown_code = state.serve_overlay.shown_code(&state.short_code);
-        if let Some(shown_code) = &shown_code {
-            if let Some(code) = &shown_code.code {
-                lines.extend(wrapped_lines(
-                    &format!("Short code {code}"),
-                    content_width,
-                    theme.text.primary.add_modifier(Modifier::BOLD),
-                ));
-            }
-            lines.extend(wrapped_lines(
-                &shown_code.said,
-                content_width,
-                if shown_code.attempt_failed {
-                    theme.feedback.error
-                } else {
-                    theme.text.subdued
-                },
-            ));
-        }
-        lines.extend(invite_lines);
-        // The keys wrap across as many Rows as the box is narrow, and the Peers
-        // take what is left above them.
-        let keys = if state.serve_overlay.removal_armed() {
-            vec!["x confirm removal", "any other key cancels"]
-        } else {
-            let live = invite_ended.is_none();
-            let copy_code = shown_code
-                .as_ref()
-                .is_some_and(|shown_code| shown_code.code.is_some());
-            let new_code = shown_code
-                .as_ref()
-                .is_some_and(|shown_code| shown_code.renewable);
-            [
-                (live, "Ctrl+C copy invite"),
-                (live, "q QR code"),
-                (copy_code, "c copy code"),
-                (new_code, "n new code"),
-                (true, "↑↓ choose peer"),
-                (true, "x remove"),
-                (true, "Esc close"),
-            ]
-            .into_iter()
-            .filter_map(|(offered, key)| offered.then_some(key))
-            .collect()
-        };
-        let key_lines = key_lines(&keys, content_width, theme.text.subdued);
-        lines.push(Line::styled("Enrolled peers", theme.text.primary));
-        if state.serve_overlay.peers().is_empty() {
-            lines.push(Line::styled("No peers enrolled", theme.text.subdued));
-        } else {
-            let error_rows = usize::from(state.serve_overlay.error().is_some());
-            let peer_capacity =
-                content_height.saturating_sub(lines.len() + error_rows + key_lines.len());
-            let peer_groups = state
-                .serve_overlay
-                .peers()
-                .iter()
-                .enumerate()
-                .map(|(index, peer)| {
-                    serve_peer_lines(
-                        peer,
-                        index == state.serve_overlay.selected(),
-                        content_width,
-                        theme,
-                    )
-                })
-                .collect::<Vec<_>>();
-            // A fingerprint wraps across as many Rows as the box is narrow,
-            // so each Peer is one entry however many Rows it takes.
-            let entries = peer_groups
-                .iter()
-                .map(|group| WindowEntry::focusable(group.len()))
-                .collect::<Vec<_>>();
-            let shown = state.serve_overlay.window().settle(
-                &entries,
-                peer_capacity,
-                Some(state.serve_overlay.selected()),
-            );
-            lines.extend(
-                peer_groups
-                    .into_iter()
-                    .skip(shown.start)
-                    .take(shown.len())
-                    .flatten()
-                    .take(peer_capacity),
-            );
-        }
-        if let Some(error) = state.serve_overlay.error() {
-            lines.push(Line::styled(error.to_owned(), theme.feedback.error));
-        }
-        lines.extend(key_lines);
-        render_overlay_box(
-            frame,
-            state,
-            SelectionSurface::Serve,
-            area,
-            lines,
-            " Serve ",
-            theme,
-        );
-        return;
-    }
-
     // The picker shares out what Rows the identity line leaves it.
     let rows = u16::try_from(identity.len()).unwrap_or(u16::MAX);
     let picker_area = Rect {
@@ -2198,16 +2104,8 @@ fn render_serve_overlay(frame: &mut Frame<'_>, state: &TuiState, main: Rect, the
         ..area
     };
     let mut lines = identity;
-    lines.extend(serve_picker_lines(state, picker_area, theme));
-    render_overlay_box(
-        frame,
-        state,
-        SelectionSurface::Serve,
-        area,
-        lines,
-        " Serve ",
-        theme,
-    );
+    lines.extend(serve_picker_lines(state, &grant, picker_area, theme));
+    draw(area, INVITE, lines);
 }
 
 /// What `/serve`'s key moving a software-backed identity key to hardware
@@ -2409,7 +2307,12 @@ fn render_invite_qr_code(
 /// The picker of the ways an Invite may offer, as [`ServePickerLayout`] shares out
 /// the box at `area`. Each way is wrapped whole and is one entry however many
 /// Rows it takes.
-fn serve_picker_lines(state: &TuiState, area: Rect, theme: &Theme) -> Vec<Line<'static>> {
+fn serve_picker_lines(
+    state: &TuiState,
+    grant: &PeerGrant,
+    area: Rect,
+    theme: &Theme,
+) -> Vec<Line<'static>> {
     let overlay = &state.serve_overlay;
     let content_width = area.width.saturating_sub(2);
     let height = usize::from(area.height.saturating_sub(2));
@@ -2447,6 +2350,12 @@ fn serve_picker_lines(state: &TuiState, area: Rect, theme: &Theme) -> Vec<Line<'
         .map_or_else(Vec::new, |no_way| {
             wrapped_lines(no_way, content_width, theme.feedback.error)
         });
+    let turned_on = serve::turned_on_lines(state, content_width, theme);
+    let access = wrapped_lines(
+        &format!("Whoever redeems it gets: {}", grant.summary()),
+        content_width,
+        theme.text.primary,
+    );
     let no_relay = overlay.no_relay(ways).map_or_else(Vec::new, |no_relay| {
         wrapped_lines(no_relay, content_width, theme.text.subdued)
     });
@@ -2475,13 +2384,15 @@ fn serve_picker_lines(state: &TuiState, area: Rect, theme: &Theme) -> Vec<Line<'
     // The keys are taught for the way the reader is on, and not offered where
     // what would make them safe to press cannot be shown.
     let keys = match candidates.get(selected) {
-        None => "a add relay · Esc close".to_owned(),
-        Some(_) if !statement_fits => "↑↓ move · a add relay · Esc close".to_owned(),
+        None => "a add relay · g change access · Esc back".to_owned(),
+        Some(_) if !statement_fits => "↑↓ move · a add relay · Esc back".to_owned(),
         Some(candidate) => {
             let action = candidate
                 .action
                 .map_or_else(String::new, |action| format!("Space {} · ", action.label()));
-            format!("↑↓ move · {action}a add relay · Enter issue invite · Esc close")
+            format!(
+                "↑↓ move · {action}a add relay · g change access · Enter issue invite · Esc back"
+            )
         }
     };
     let keys = wrapped_lines(&keys, content_width, theme.text.subdued);
@@ -2493,6 +2404,8 @@ fn serve_picker_lines(state: &TuiState, area: Rect, theme: &Theme) -> Vec<Line<'
         focused_way,
         statement,
         too_small: too_small.len(),
+        turned_on: turned_on.len(),
+        grant: access.len(),
         no_relay: no_relay.len(),
         no_way: no_way.len(),
         said: said.len() + usize::from(no_address),
@@ -2527,6 +2440,9 @@ fn serve_picker_lines(state: &TuiState, area: Rect, theme: &Theme) -> Vec<Line<'
     }
 
     let mut lines = Vec::new();
+    if layout.turned_on {
+        lines.extend(turned_on);
+    }
     if layout.heading {
         lines.push(Line::styled(
             "Choose invite addresses",
@@ -2546,6 +2462,9 @@ fn serve_picker_lines(state: &TuiState, area: Rect, theme: &Theme) -> Vec<Line<'
     );
     if layout.no_relay {
         lines.extend(no_relay);
+    }
+    if layout.grant {
+        lines.extend(access);
     }
     if layout.no_way {
         lines.extend(no_way);
@@ -2639,54 +2558,6 @@ fn serve_candidate_lines(
             .flat_map(|note| beneath(&note.text, note_style(note, theme)))
             .collect(),
     }
-}
-
-/// A Peer's entry: the name it gave itself, by which what a Sidekick on it
-/// sends here is attributed, then its fingerprint wrapped across as many
-/// Rows as it takes. A Peer that gave no name is known by its fingerprint
-/// alone.
-fn serve_peer_lines(
-    peer: &crate::protocol::Peer,
-    selected: bool,
-    width: u16,
-    theme: &Theme,
-) -> Vec<Line<'static>> {
-    let prefix = if selected { "› " } else { "  " };
-    let style = if selected {
-        theme.selection.focused
-    } else {
-        theme.text.primary
-    };
-    let name = (peer.name != peer.fingerprint).then(|| {
-        Line::styled(
-            format!(
-                "{prefix}{}",
-                truncate_to_width(&peer.name, usize::from(width.saturating_sub(2)))
-            ),
-            style.add_modifier(Modifier::BOLD),
-        )
-    });
-    // A Peer refused as too old keeps its Pairing, which its update heals.
-    let behind = peer.behind.then(|| {
-        Line::styled(
-            format!(
-                "  {}",
-                truncate_to_width(
-                    "Too old · update Shaman there",
-                    usize::from(width.saturating_sub(2))
-                )
-            ),
-            theme.feedback.warning,
-        )
-    });
-    name.into_iter()
-        .chain(
-            TextLayout::new(&peer.fingerprint, width.saturating_sub(2))
-                .rows()
-                .map(|row| Line::styled(format!("{prefix}{}", row.text), style)),
-        )
-        .chain(behind)
-        .collect()
 }
 
 fn render_numeric_editor(frame: &mut Frame<'_>, state: &TuiState, main: Rect, theme: &Theme) {
@@ -4707,35 +4578,63 @@ fn render_approval_posture_picker(
     main: Rect,
     theme: &Theme,
 ) {
-    let rows = state.approval_posture_picker.rows().collect::<Vec<_>>();
-    let height = u16::try_from(rows.len())
+    let rows = state.approval_posture_picker.rows(&state.posture_bounds());
+    let room = main.height.saturating_sub(4);
+    let width = main.width.saturating_sub(8).min(76);
+    let content_width = usize::from(width.saturating_sub(2));
+    // Why a choice may not be taken is said on its row, or, where one is too
+    // narrow for it, whole beneath them all: of the choice focus is on, or else
+    // of the first there is, which is as a rule why none of them may.
+    let named = |row: &PostureRow| {
+        let marker = if row.focused { "› " } else { "  " };
+        format!("{marker}{}", row.label)
+    };
+    let fits = |row: &PostureRow| {
+        row.why_not_allowed
+            .as_ref()
+            .is_none_or(|why| named(row).width() + " · ".width() + why.width() <= content_width)
+    };
+    let on_the_rows = rows.iter().all(fits);
+    let text = |row: &PostureRow| match &row.why_not_allowed {
+        Some(why) if on_the_rows => format!("{} · {why}", named(row)),
+        Some(_) => format!("{} · not allowed", named(row)),
+        None => named(row),
+    };
+    let said = rows
+        .iter()
+        .filter(|row| !on_the_rows && row.why_not_allowed.is_some())
+        .max_by_key(|row| (row.focused, std::cmp::Reverse(row.index)))
+        .and_then(|row| row.why_not_allowed.as_ref())
+        .map_or_else(Vec::new, |why| {
+            wrapped_lines(why, width.saturating_sub(2), theme.feedback.warning)
+        });
+    let said = if said.len() < usize::from(room) {
+        said
+    } else {
+        Vec::new()
+    };
+    let height = u16::try_from(rows.len() + said.len())
         .unwrap_or(u16::MAX)
-        .saturating_add(2)
-        .min(main.height.saturating_sub(2));
-    let area = centered_rect(main, main.width.saturating_sub(8).min(58), height);
-    let width = usize::from(area.width.saturating_sub(2));
-    let capacity = usize::from(area.height.saturating_sub(2));
-    let selected = rows.iter().position(|(_, _, selected)| *selected);
+        .min(room)
+        .saturating_add(2);
+    let area = centered_rect(main, width, height);
+    let capacity = usize::from(area.height.saturating_sub(2)).saturating_sub(said.len());
+    let selected = rows.iter().position(|row| row.focused);
     let inner = area.inner(ratatui::layout::Margin::new(1, 1));
-    let lines = state
+    let mut lines = state
         .approval_posture_picker
         .window()
         .show(rows, capacity, selected)
         .enumerate()
-        .map(|(offset, (index, row, selected))| {
+        .map(|(offset, row)| {
             state.approval_posture_picker.targets().record_row(
                 inner,
                 inner.y + offset as u16,
-                index,
+                row.index,
             );
-            let label = match row {
-                ApprovalPostureChoice::Value { label, .. } => label,
-                ApprovalPostureChoice::Reset => "Follow server settings (reset)",
-            };
-            let marker = if selected { "› " } else { "  " };
             Line::styled(
-                truncate_to_width(&format!("{marker}{label}"), width),
-                if selected {
+                truncate_to_width(&text(&row), content_width),
+                if row.focused {
                     theme.text.primary
                 } else {
                     theme.text.subdued
@@ -4743,6 +4642,7 @@ fn render_approval_posture_picker(
             )
         })
         .collect::<Vec<_>>();
+    lines.extend(said);
     clear_over(frame, state, area);
     frame.render_widget(
         Paragraph::new(lines).block(titled_overlay_block(" Approval posture ", theme)),
@@ -5422,7 +5322,7 @@ fn render_model_options(frame: &mut Frame<'_>, state: &TuiState, main: Rect, the
     let content_width = usize::from(list_area.width);
     let content_height = usize::from(list_area.height);
     let mut lines = Vec::with_capacity(content_height);
-    let option_rows = state.model_options.rows();
+    let option_rows = state.model_options.rows(state.model.model_picker());
     let choice_rows = state.model_options.choice_rows();
     let mut pane = DrawnPane::default();
     if let Some(split) = &split {
@@ -5456,6 +5356,9 @@ fn render_model_options(frame: &mut Frame<'_>, state: &TuiState, main: Rect, the
                 pane.wrap(&row.value, "", width, theme.text.subdued);
                 if !row.available {
                     pane.line("Unavailable", width, theme.text.subdued);
+                }
+                if let Some(why) = &row.why_not_allowed {
+                    pane.wrap(why, "", width, theme.feedback.warning);
                 }
             }
             if let Some(description) = &descriptor.description {
@@ -5574,7 +5477,11 @@ fn render_model_options(frame: &mut Frame<'_>, state: &TuiState, main: Rect, the
                 ModelOptionsTarget::Option(index),
             );
             let marker = if row.selected { "› " } else { "  " };
-            let unavailable = if row.available { "" } else { " [unavailable]" };
+            let unavailable = match &row.why_not_allowed {
+                Some(why) => format!(" · {why}"),
+                None if row.available => String::new(),
+                None => " [unavailable]".to_owned(),
+            };
             let description = row
                 .description
                 .as_ref()
@@ -5970,6 +5877,9 @@ struct RenderedComposer {
     /// drawn — a Subagent's Session offers nowhere to type, so no caret may
     /// invite it.
     cursor: Option<Position>,
+    /// The Rows directly above it that say what its Remote keeps this side
+    /// from, which whatever else is said there stands above.
+    banner: u16,
 }
 
 /// Where a surface docks over the composer: bordered while the rows above the
@@ -6804,6 +6714,22 @@ fn sidebar_entry_lines(
         SidebarEntry::Unreachable(remote) => {
             sidebar_unreachable_lines(remote, width, driving, theme)
         }
+        SidebarEntry::Withheld(remote) => {
+            // Read off the same access that withholds them.
+            let mark = state
+                .model
+                .access_on(remote.outlook)
+                .barred()
+                .map_or("", Barred::marker);
+            let room = width.saturating_sub(mark.width() + 1);
+            let name = truncate_to_width(remote.name, room);
+            vec![sidebar_plain_line(
+                &format!("{name} {mark}"),
+                width,
+                sidebar_focus_style(remote.focused, driving, theme),
+                theme.text.subdued,
+            )]
+        }
         SidebarEntry::ShowMore(more) => vec![sidebar_show_more_line(more, width, driving, theme)],
         SidebarEntry::Scope(scope) => vec![sidebar_scope_line(&scope, width, driving, theme)],
         SidebarEntry::Row(row) => match row.shelf {
@@ -7484,9 +7410,25 @@ fn execution_readings(state: &TuiState, show_icons: bool, width: usize) -> Vec<E
         .sum::<usize>();
     let mut readings = Vec::new();
     let mut budget = width.saturating_sub(trailing_width);
+    // On a Remote that does not let this side ask what stands at a directory,
+    // the Landing stands nowhere until one of its Workspaces is chosen.
+    let nowhere = state.model.landing_stands_nowhere();
+    if nowhere {
+        workspace = None;
+        trailing = vec![ExecutionReading::pressable(
+            shaman_client_model::landing::CHOOSE_WORKSPACE,
+            SemanticCommandId::WorkspaceList,
+        )];
+    }
     if let Some(remote) = remote {
-        budget = budget.saturating_sub(remote.text.width() + " · ".width());
+        let tag = state
+            .model
+            .access_in_view()
+            .tag()
+            .map_or_else(String::new, |tag| format!(" [{tag}]"));
+        budget = budget.saturating_sub(remote.text.width() + tag.width() + " · ".width());
         readings.push(remote);
+        readings.push(ExecutionReading::inert(tag));
         readings.push(ExecutionReading::inert(" · "));
     }
     if let Some((workspace, label, press)) = workspace {
@@ -7566,7 +7508,20 @@ fn render_landing(
             format!("Error: {error}"),
             theme.form_field.invalid,
         )],
-        None => agent_selection_readings(state, footer_detail, theme.text.subdued),
+        None => {
+            let mut readings = agent_selection_readings(state, footer_detail, theme.text.subdued);
+            // The posture a Session begun here would run under is said where a
+            // limit lowers what the Server's Setting gives.
+            if let Some(posture) = state
+                .model
+                .landing_posture()
+                .filter(|posture| posture.capped)
+            {
+                let said = format!(" · {}", posture.words);
+                readings.push(SlotText::new(said, theme.text.subdued));
+            }
+            readings
+        }
     };
     let footer = slots.landing_footer(&LandingFooterSlotContext {
         width: footer_width,
@@ -7580,25 +7535,38 @@ fn render_landing(
     let [main, footer_area] =
         Layout::vertical([Constraint::Min(1), Constraint::Length(footer.height())]).areas(area);
     let content = horizontally_inset(main, horizontal_padding(area.width));
-    let key = DraftKey::Landing;
+    let key = state.composer_key();
     let composer_text = state.composers().text(key.clone());
     let composer_cursor = state.composers().cursor(key.clone());
     let bindings = state.composers().bindings(key.clone());
     let attachments = state
         .composers()
         .attachment_rows(key.clone(), &state.attachment_previews);
-    let composer_height = composer_block_height(
-        area.height,
-        72_u16.min(content.width),
-        composer_text,
-        composer_cursor,
-        attachments.row_count(),
-    );
+    let read_only = read_only_lines(state, 72_u16.min(content.width), theme);
+    let composer_height = match &read_only {
+        Some(lines) => u16::try_from(lines.len()).unwrap_or(u16::MAX),
+        None => composer_block_height(
+            area.height,
+            72_u16.min(content.width),
+            composer_text,
+            composer_cursor,
+            attachments.row_count(),
+        ),
+    };
+    // A refusal may name a Remote and say what to do, so it takes the Rows it
+    // wraps to, short of those the composer and the execution line need.
     let error = state
         .model
         .composer_notice()
-        .filter(|_| footer_error.is_none());
-    let error_height = u16::from(error.is_some());
+        .filter(|_| footer_error.is_none())
+        .map_or_else(Vec::new, |error| {
+            let room = usize::from(content.height.saturating_sub(4)).clamp(1, 3);
+            let mut lines =
+                wrapped_lines(&error, 72_u16.min(content.width), theme.form_field.invalid);
+            lines.truncate(room);
+            lines
+        });
+    let error_height = u16::try_from(error.len()).unwrap_or(u16::MAX);
     let workspace_height = 1;
     let composer_height = composer_height.min(
         content
@@ -7631,18 +7599,17 @@ fn render_landing(
         );
         row = row.saturating_add(brand_height);
     }
-    if let Some(error) = error {
+    if !error.is_empty() {
         frame.render_widget(
-            Paragraph::new(error)
-                .alignment(Alignment::Center)
-                .style(theme.form_field.invalid),
-            Rect::new(panel.x, row, panel.width, 1),
+            Paragraph::new(error).alignment(Alignment::Center),
+            Rect::new(panel.x, row, panel.width, error_height),
         );
-        row = row.saturating_add(1);
+        row = row.saturating_add(error_height);
     }
     let composer_area = Rect::new(panel.x, row, panel.width, composer_height);
-    let cursor = Some(render_composer(
+    let cursor = draw_composer_place(
         frame,
+        state,
         composer_area,
         ComposerContent {
             memory: state.composers(),
@@ -7653,9 +7620,9 @@ fn render_landing(
             attachments: &attachments,
             previews: &state.attachment_previews,
         },
-        state.composer_border_style(theme),
+        read_only,
         theme,
-    ));
+    );
 
     let (execution_line, presses) = fit_execution_readings(
         execution_readings(state, show_icons, usize::from(panel.width)),
@@ -7685,6 +7652,113 @@ fn render_landing(
     RenderedComposer {
         area: composer_area,
         cursor,
+        banner: 0,
+    }
+}
+
+/// The Rows that stand in the composer's place, `width` wide, where its Server
+/// takes no Prompt from this side: why, and how a command is begun there all the
+/// same.
+fn read_only_lines(state: &TuiState, width: u16, theme: &Theme) -> Option<Vec<Line<'static>>> {
+    let mut lines = wrapped_lines(&state.read_only_line()?, width, theme.text.primary);
+    lines.extend(wrapped_lines("/ runs a command", width, theme.text.subdued));
+    Some(lines)
+}
+
+/// Draws the composer, or the Rows `read_only` that stand in its place,
+/// answering where the caret goes.
+fn draw_composer_place(
+    frame: &mut Frame<'_>,
+    state: &TuiState,
+    area: Rect,
+    content: ComposerContent<'_>,
+    read_only: Option<Vec<Line<'static>>>,
+    theme: &Theme,
+) -> Option<Position> {
+    if let Some(lines) = read_only {
+        frame.render_widget(Paragraph::new(lines), area);
+        return None;
+    }
+    let style = state.composer_border_style(theme);
+    Some(render_composer(frame, area, content, style, theme))
+}
+
+/// What stands directly above the composer of a Session its Remote holds this
+/// side from: why it takes no Prompt and the one step that has it take them, its
+/// last Row; or, over a Subagent's line, why its Transcript is kept up to date
+/// no more.
+struct AccessBanner {
+    lines: Vec<Line<'static>>,
+    /// The columns of the last Row that take that step as they are pressed.
+    step: Option<std::ops::Range<usize>>,
+}
+
+/// The banner of the open Session, `width` wide and no more than `rows` tall.
+/// One whose Remote does not answer says that instead.
+fn access_banner(state: &TuiState, width: u16, rows: usize, theme: &Theme) -> AccessBanner {
+    let none = AccessBanner {
+        lines: Vec::new(),
+        step: None,
+    };
+    if state.model.unreachable_remote().is_some() || rows == 0 {
+        return none;
+    }
+    let warned = |words: &str, rows: usize| {
+        let mut lines = wrapped_lines(words, width, theme.feedback.warning);
+        if lines.len() > rows {
+            lines = vec![Line::styled(
+                truncate_to_width(words, usize::from(width)),
+                theme.feedback.warning,
+            )];
+        }
+        lines
+    };
+    // A Subagent's Session has no composer for that to be said in place of.
+    if state.model.is_subagent_session()
+        && let Some(stale) = state.model.transcript_is_stale()
+    {
+        return AccessBanner {
+            lines: warned(&stale, rows),
+            step: None,
+        };
+    }
+    let Some(above) = state.model.open_above_ceiling() else {
+        return none;
+    };
+    let Some(lower) = above.lower else {
+        return AccessBanner {
+            lines: warned(&above.words, rows),
+            step: None,
+        };
+    };
+    let label = truncate_to_width(&lower.label, usize::from(width));
+    let step = 0..label.width();
+    let typed = !state.composers().is_empty(state.model.draft_in_view());
+    // As much of the keys as there is room for, the one that takes the step
+    // first; Enter takes it only with nothing typed.
+    let enter = if typed { "" } else { " · Enter" };
+    let others = binding_label(&CommandId::InvokeSemantic(
+        SemanticCommandId::ApprovalPostureOpen,
+    ));
+    let keys = [format!("{enter} · {others} for others"), enter.to_owned()]
+        .into_iter()
+        .find(|keys| label.width() + keys.width() <= usize::from(width))
+        .unwrap_or_default();
+    let mut lines = if rows > 1 {
+        warned(&above.words, rows - 1)
+    } else {
+        Vec::new()
+    };
+    lines.push(Line::from(vec![
+        Span::styled(
+            label,
+            theme.accent.primary.add_modifier(Modifier::UNDERLINED),
+        ),
+        Span::styled(keys, theme.text.subdued),
+    ]));
+    AccessBanner {
+        lines,
+        step: Some(step),
     }
 }
 
@@ -7728,27 +7802,24 @@ fn render_opening_session(
 ) -> RenderedComposer {
     let content_column = session_content_area(area, state);
     let content_width = content_column.width;
-    let key = DraftKey::Session(
-        state
-            .model
-            .open()
-            .route()
-            .cloned()
-            .expect("the opening shell is drawn for the session the route names"),
-    );
+    let key = state.composer_key();
+    let read_only = read_only_lines(state, content_width, theme);
     let composer_text = state.composers().text(key.clone());
     let composer_cursor = state.composers().cursor(key.clone());
     let bindings = state.composers().bindings(key.clone());
     let attachments = state
         .composers()
         .attachment_rows(key.clone(), &state.attachment_previews);
-    let desired_composer_height = composer_block_height(
-        area.height,
-        content_width,
-        composer_text,
-        composer_cursor,
-        attachments.row_count(),
-    );
+    let desired_composer_height = match &read_only {
+        Some(lines) => u16::try_from(lines.len()).unwrap_or(u16::MAX),
+        None => composer_block_height(
+            area.height,
+            content_width,
+            composer_text,
+            composer_cursor,
+            attachments.row_count(),
+        ),
+    };
     // What the Session view keeps below its Transcript and above its composer:
     // the footer's row and the Transcript's bottom margin, plus the one row of
     // Transcript the layout never squeezes away. The shell holds them all
@@ -7794,8 +7865,9 @@ fn render_opening_session(
         );
         state.session_animation_on_screen.set(true);
     }
-    let cursor = Some(render_composer(
+    let cursor = draw_composer_place(
         frame,
+        state,
         composer_area,
         ComposerContent {
             memory: state.composers(),
@@ -7806,12 +7878,13 @@ fn render_opening_session(
             attachments: &attachments,
             previews: &state.attachment_previews,
         },
-        state.composer_border_style(theme),
+        read_only,
         theme,
-    ));
+    );
     RenderedComposer {
         area: composer_area,
         cursor,
+        banner: 0,
     }
 }
 
@@ -7907,10 +7980,16 @@ fn render_provisional_session(
         .provisional_transcript_view(&snapshot, theme, content_width)
         .expect("a provisional session projects the prompt it stands for");
     let tail = match claim.state() {
-        ClaimState::Refused { error } => SessionTail::Refused(format!(
-            "{} · Enter to retry, or type a new prompt",
-            shaman_client_model::submission::creation_refused(error)
-        )),
+        // One its Remote does not let this side begin is not worth asking for
+        // again as it was, and its Prompt is the draft's already.
+        ClaimState::Refused { error } => {
+            let refused = shaman_client_model::submission::creation_refused(error);
+            SessionTail::Refused(if claim.can_manual_retry() {
+                format!("{refused} · Enter to retry, or type a new prompt")
+            } else {
+                refused
+            })
+        }
         ClaimState::WaitingForRemote { remote, .. } => SessionTail::Refused(
             shaman_client_model::submission::creation_stopped_answering(remote),
         ),
@@ -8033,14 +8112,18 @@ fn render_session_surface(
     // stands down for a one-line way back, and Escape means leaving rather
     // than interrupting.
     let subagent_view = snapshot.session.is_subagent();
-    let composer_text = state.composers().text(key.clone());
-    let composer_cursor = state.composers().cursor(key.clone());
-    let bindings = state.composers().bindings(key.clone());
+    let read_only = read_only_lines(state, content_width, theme).filter(|_| !subagent_view);
+    let drawn_key = state.composer_key();
+    let composer_text = state.composers().text(drawn_key.clone());
+    let composer_cursor = state.composers().cursor(drawn_key.clone());
+    let bindings = state.composers().bindings(drawn_key.clone());
     let attachments = state
         .composers()
-        .attachment_rows(key.clone(), &state.attachment_previews);
+        .attachment_rows(drawn_key.clone(), &state.attachment_previews);
     let desired_composer_height = if subagent_view {
         1
+    } else if let Some(lines) = &read_only {
+        u16::try_from(lines.len()).unwrap_or(u16::MAX)
     } else {
         composer_block_height(
             area.height,
@@ -8056,6 +8139,10 @@ fn render_session_surface(
         width: content_width,
         line: composer_top_parts(ComposerTop::of(snapshot, state.session_now()).line, theme),
     });
+    let banner = access_banner(state, content_width, usize::from(area.height / 5), theme);
+    let banner_height = u16::try_from(banner.lines.len()).unwrap_or(u16::MAX);
+    // What stands above the composer, the banner the nearest to it.
+    let above_height = composer_top.height().saturating_add(banner_height);
     let working_indicator = match &tail {
         SessionTail::Quiet | SessionTail::Refused(_) => RenderedSlot::empty(),
         SessionTail::Working {
@@ -8146,7 +8233,7 @@ fn render_session_surface(
     };
     let core_height = u16::from(show_header)
         .saturating_add(desired_composer_height)
-        .saturating_add(composer_top.height())
+        .saturating_add(above_height)
         .saturating_add(footer_height)
         .saturating_add(TRANSCRIPT_BOTTOM_MARGIN)
         .saturating_add(1);
@@ -8158,7 +8245,7 @@ fn render_session_surface(
     };
     let reserved_height = u16::from(show_header)
         .saturating_add(pending_height)
-        .saturating_add(composer_top.height())
+        .saturating_add(above_height)
         .saturating_add(footer_height)
         .saturating_add(TRANSCRIPT_BOTTOM_MARGIN)
         .saturating_add(1);
@@ -8170,7 +8257,7 @@ fn render_session_surface(
         u16::from(show_header),
         pending_height,
         0,
-        composer_top.height(),
+        above_height,
         composer_height,
         footer_height,
     );
@@ -8180,7 +8267,7 @@ fn render_session_surface(
         u16::from(show_header),
         pending_height,
         1,
-        composer_top.height(),
+        above_height,
         composer_height,
         footer_height,
     );
@@ -8239,7 +8326,7 @@ fn render_session_surface(
         u16::from(show_header),
         pending_height,
         latest_height,
-        composer_top.height(),
+        above_height,
         composer_height,
         footer_height,
     );
@@ -8414,7 +8501,24 @@ fn render_session_surface(
             latest_area,
         );
     }
+    let [composer_top_area, banner_area] =
+        Layout::vertical([Constraint::Min(0), Constraint::Length(banner_height)])
+            .areas(composer_top_area);
     render_slot(frame, composer_top_area, composer_top, theme);
+    if let Some(step) = banner.step
+        && banner_area.height > 0
+    {
+        record_readings(
+            state,
+            banner_area.bottom() - 1,
+            banner_area.x,
+            vec![(
+                step,
+                SemanticCommandId::ApprovalPostureLowerToCeiling.into(),
+            )],
+        );
+    }
+    frame.render_widget(Paragraph::new(banner.lines), banner_area);
     state.composer_top_drawn.set(Some(session_id));
     let cursor = if subagent_view {
         frame.render_widget(
@@ -8426,21 +8530,22 @@ fn render_session_surface(
         );
         None
     } else {
-        Some(render_composer(
+        draw_composer_place(
             frame,
+            state,
             composer_area,
             ComposerContent {
                 memory: state.composers(),
-                key,
+                key: drawn_key,
                 text: composer_text,
                 cursor: composer_cursor,
                 bindings: &bindings,
                 attachments: &attachments,
                 previews: &state.attachment_previews,
             },
-            state.composer_border_style(theme),
+            read_only,
             theme,
-        ))
+        )
     };
     if execution_height > 0 && footer_area.height >= execution_height {
         frame.render_widget(
@@ -8468,6 +8573,7 @@ fn render_session_surface(
     RenderedComposer {
         area: composer_area,
         cursor,
+        banner: banner_height,
     }
 }
 
@@ -8804,6 +8910,11 @@ fn subagent_footer(state: &TuiState, snapshot: &SessionSnapshot) -> String {
         footer.push_str(" from ");
         footer.push_str(peer);
     }
+    // What it inherited, and whether a limit lowered it: read, never chosen.
+    if let Some(posture) = state.model.subagent_bar().and_then(|bar| bar.posture) {
+        footer.push_str(" · ");
+        footer.push_str(&posture);
+    }
     if let Some(queued) = queued_words(snapshot.queued_delegations) {
         footer.push_str(" · ");
         footer.push_str(&queued);
@@ -8859,6 +8970,8 @@ fn header_orientation_readings(
             .is_some_and(|unreachable| unreachable.name == remote)
         {
             readings.push(ExecutionReading::inert(" [unreachable]"));
+        } else if let Some(tag) = state.model.access_in_view().tag() {
+            readings.push(ExecutionReading::inert(format!(" [{tag}]")));
         }
     }
     if detail.shows_secondary() {

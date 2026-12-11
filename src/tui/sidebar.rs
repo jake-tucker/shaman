@@ -146,6 +146,7 @@ enum SidebarFocus {
     NewSession,
     Session(SessionReference),
     Unreachable(Outlook),
+    Withheld(Outlook),
     ShowMore,
 }
 
@@ -196,6 +197,15 @@ pub(super) struct SidebarUnreachable<'a> {
     pub(super) name: &'a str,
     pub(super) focused: bool,
     pub(super) login_needed: bool,
+}
+
+/// One Remote that does not let this side read its Sessions, drawn as a slim
+/// row in their place: it answers, so there is nothing to try again.
+#[derive(Clone, Copy, Debug)]
+pub(super) struct SidebarWithheld<'a> {
+    pub(super) outlook: &'a Outlook,
+    pub(super) name: &'a str,
+    pub(super) focused: bool,
 }
 
 impl SidebarUnreachable<'_> {
@@ -269,6 +279,7 @@ pub(super) enum SidebarEntry<'a> {
     /// A blank line surrounding or separating active Session rows.
     Spacer,
     Unreachable(SidebarUnreachable<'a>),
+    Withheld(SidebarWithheld<'a>),
     /// One Workspace the open selector offers, which stands in place of the
     /// shelves while the reader is choosing between them.
     Scope(SidebarScopeEntry),
@@ -333,7 +344,11 @@ impl SidebarEntry<'_> {
         match self {
             Self::Row(row) => row.shelf.lines(),
             Self::Unreachable(remote) => remote.lines(),
-            Self::Spacer | Self::Divider | Self::ShowMore(_) | Self::Scope(_) => 1,
+            Self::Spacer
+            | Self::Divider
+            | Self::ShowMore(_)
+            | Self::Scope(_)
+            | Self::Withheld(_) => 1,
         }
     }
 
@@ -344,6 +359,7 @@ impl SidebarEntry<'_> {
             Self::Row(row) => row.open,
             Self::Spacer
             | Self::Unreachable(_)
+            | Self::Withheld(_)
             | Self::Scope(_)
             | Self::Divider
             | Self::ShowMore(_) => false,
@@ -356,7 +372,7 @@ impl SidebarEntry<'_> {
     const fn is_focusable(&self) -> bool {
         match self {
             Self::Row(row) => !row.unreadable,
-            Self::ShowMore(_) | Self::Scope(_) | Self::Unreachable(_) => true,
+            Self::ShowMore(_) | Self::Scope(_) | Self::Unreachable(_) | Self::Withheld(_) => true,
             Self::Spacer | Self::Divider => false,
         }
     }
@@ -369,6 +385,7 @@ impl SidebarEntry<'_> {
             Self::ShowMore(more) => more.focused,
             Self::Scope(scope) => scope.focused,
             Self::Unreachable(remote) => remote.focused,
+            Self::Withheld(remote) => remote.focused,
             Self::Spacer | Self::Divider => false,
         }
     }
@@ -380,6 +397,7 @@ impl SidebarEntry<'_> {
             Self::Row(row) => row.standing,
             Self::Spacer
             | Self::Unreachable(_)
+            | Self::Withheld(_)
             | Self::Scope(_)
             | Self::Divider
             | Self::ShowMore(_) => None,
@@ -394,6 +412,7 @@ impl SidebarEntry<'_> {
             Self::ShowMore(_) => Some(SidebarTarget::ShowMore),
             Self::Scope(scope) => Some(SidebarTarget::Scope(scope.scope.clone())),
             Self::Unreachable(remote) => Some(SidebarTarget::Unreachable(remote.outlook.clone())),
+            Self::Withheld(remote) => Some(SidebarTarget::Withheld(remote.outlook.clone())),
             Self::Spacer | Self::Divider => None,
         }
     }
@@ -436,6 +455,7 @@ pub(super) struct SidebarSpan {
 pub(super) enum SidebarTarget {
     Session(SessionReference),
     Unreachable(Outlook),
+    Withheld(Outlook),
     ShowMore,
     Selector,
     Scope(SidebarListingScope),
@@ -529,6 +549,9 @@ pub(super) enum SidebarActivation {
     /// The reader asked to try an Unreachable Origin again from its row,
     /// which the Application answers as the banner's offer is answered.
     RetryOrigin(Outlook),
+    /// The reader went to a Remote from the row standing in place of Sessions
+    /// it does not let this side read.
+    TurnOutlook(Outlook),
     Attach {
         session: SessionReference,
         /// Where the row says the Session works, which the Landing of an
@@ -1223,6 +1246,7 @@ impl Sidebar {
         self.focus = Some(match target {
             SidebarTarget::Session(reference) => SidebarFocus::Session(reference),
             SidebarTarget::Unreachable(outlook) => SidebarFocus::Unreachable(outlook),
+            SidebarTarget::Withheld(outlook) => SidebarFocus::Withheld(outlook),
             SidebarTarget::ShowMore => SidebarFocus::ShowMore,
             SidebarTarget::Selector => SidebarFocus::Selector,
             SidebarTarget::Scope(scope) => SidebarFocus::Scope(scope),
@@ -1388,6 +1412,7 @@ impl Sidebar {
                 BodyEntry::Session(_, Standing::Settled)
                 | BodyEntry::Spacer
                 | BodyEntry::Unreachable(_)
+                | BodyEntry::Withheld(_)
                 | BodyEntry::Scope(_)
                 | BodyEntry::Divider
                 | BodyEntry::ShowMore(_) => false,
@@ -1616,6 +1641,7 @@ impl Sidebar {
             SidebarFocus::Unreachable(outlook) => {
                 return SidebarActivation::RetryOrigin(outlook);
             }
+            SidebarFocus::Withheld(outlook) => return SidebarActivation::TurnOutlook(outlook),
             SidebarFocus::ShowMore => {
                 self.show_more(listed);
                 return SidebarActivation::Answered;
@@ -1937,6 +1963,13 @@ impl Sidebar {
                     focused: self.focus == Some(SidebarFocus::Unreachable(outlook.clone())),
                     login_needed: self.logins_needed.contains(outlook),
                 }),
+                BodyEntry::Withheld(outlook) => SidebarEntry::Withheld(SidebarWithheld {
+                    outlook,
+                    name: outlook
+                        .remote_name()
+                        .expect("only a remote withholds its sessions"),
+                    focused: self.focus == Some(SidebarFocus::Withheld(outlook.clone())),
+                }),
                 BodyEntry::Scope(scope) => SidebarEntry::Scope(SidebarScopeEntry {
                     label: scope.label(name),
                     chosen: scope == *listed.scope(),
@@ -2023,18 +2056,20 @@ impl Sidebar {
         let mut body = active_session_entries(listed.active(settlement));
         // A Remote that has stopped answering stands at the foot of the active
         // list whichever scope is chosen: Everywhere has one such row per
-        // Remote it ranges over, and a narrower scope has the Outlook's own.
-        if *listed.scope() == SidebarListingScope::Everywhere {
-            body.extend(listed.everywhere_origins().iter().filter_map(|outlook| {
-                listed
-                    .is_recovering(outlook)
-                    .then_some(BodyEntry::Unreachable(outlook))
-            }));
-        } else {
-            let outlook = listed.listing().outlook();
+        // Remote it ranges over, and a narrower scope has the Outlook's own. So
+        // does one that answers and does not let its Sessions be read.
+        let in_place_of_sessions = |outlook| {
             if listed.is_recovering(outlook) {
-                body.push(BodyEntry::Unreachable(outlook));
+                Some(BodyEntry::Unreachable(outlook))
+            } else {
+                (!listed.access_on(outlook).reads()).then_some(BodyEntry::Withheld(outlook))
             }
+        };
+        if *listed.scope() == SidebarListingScope::Everywhere {
+            let origins = listed.everywhere_origins().iter();
+            body.extend(origins.filter_map(in_place_of_sessions));
+        } else {
+            body.extend(in_place_of_sessions(listed.listing().outlook()));
         }
         let shelf = self.shelf(listed, settlement);
         if shelf.on_show.is_empty() {
@@ -2175,6 +2210,7 @@ impl Sidebar {
                 BodyEntry::ShowMore(_) => Some(SidebarFocus::ShowMore),
                 BodyEntry::Scope(scope) => Some(SidebarFocus::Scope(scope)),
                 BodyEntry::Unreachable(outlook) => Some(SidebarFocus::Unreachable(outlook.clone())),
+                BodyEntry::Withheld(outlook) => Some(SidebarFocus::Withheld(outlook.clone())),
                 BodyEntry::Spacer | BodyEntry::Divider => None,
             });
         if self.selector_open {
@@ -2308,6 +2344,8 @@ enum BodyEntry<'a> {
     Session(&'a ListedSession, Standing),
     Spacer,
     Unreachable(&'a Outlook),
+    /// A Remote that does not let this side read its Sessions.
+    Withheld(&'a Outlook),
     /// One Workspace the open selector offers.
     Scope(SidebarListingScope),
     Divider,
@@ -3986,6 +4024,7 @@ mod tests {
                 SidebarEntry::Unreachable(remote) => {
                     format!("{} [unreachable]", remote.name)
                 }
+                SidebarEntry::Withheld(remote) => format!("{} [withheld]", remote.name),
                 SidebarEntry::Divider => DIVIDER.to_owned(),
                 SidebarEntry::ShowMore(more) => format!("Show {} more", more.count),
                 SidebarEntry::Scope(scope) => scope.label,

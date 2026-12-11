@@ -21,7 +21,7 @@ use crossterm::event::{
 use ratatui::{Frame, layout::Position, style::Style};
 
 use shaman_client_model::{
-    client::{AvailabilityContext, ClientModel, CommandAvailability},
+    client::{AvailabilityContext, ClientModel, CommandAvailability, operates_sessions},
     connection::Lifecycle,
     draft::LeftBehind,
     entrance::{
@@ -30,6 +30,8 @@ use shaman_client_model::{
     },
     events::{ManagedEvent, RecoveryStatus, SessionEvent, SubagentTreeEvent},
     keys::{InterruptTarget, QueuedPromptStep},
+    model_picker::PostureCycle,
+    remote_access::AccessMoved,
     remotes::removed_from_this_machine,
     session::{AttachFailure, Hydrated, SessionEventTaken, SessionProjection},
     sidebar::SidebarListing,
@@ -56,7 +58,7 @@ use crate::{
 use super::{
     EverywhereListRequest, SessionListRequest, SessionListSurface,
     agent_selection_list::AgentSelectionAction,
-    approval_posture_picker::ApprovalPosturePicker,
+    approval_posture_picker::{ApprovalPosturePicker, PostureBounds},
     aside::{Aside, AsidePresentation, AsidePress},
     attachment_check::{AttachmentCheckId, AttachmentChecks},
     attachment_preview::{
@@ -124,7 +126,9 @@ use super::{
     selection::{
         SelectionCell, SelectionFrame, SelectionGranularity, SelectionSurface, TextSelection,
     },
-    serve_overlay::{ServeIdentityKeys, ServeOverlay, ServeRequest, ServeWays, WayAction},
+    serve_overlay::{
+        ServeIdentityKeys, ServeInputMode, ServeOverlay, ServeRequest, ServeWays, WayAction,
+    },
     session_picker::{SessionPicker, SessionPickerListing},
     settings_panel::{AvailabilityRead, ProvidersAction, RowOpened, SettingsPanel},
     sidebar::{Sidebar, SidebarActivation, SidebarPress},
@@ -134,9 +138,9 @@ use super::{
     text_binding::{BoundAttachment, attachment_name},
     theme_picker::ThemePicker,
     transcript::{
-        ActivityVisibility, Grouping, MessageStart, PendingPrompt, TranscriptCache,
-        TranscriptDisclosure, TranscriptFolds, TranscriptGroups, TranscriptModelNames,
-        TranscriptTurnFolds, TranscriptView, UnitKey, UnitStart,
+        ActivityVisibility, Grouping, InterventionRows, MessageStart, PendingPrompt,
+        TranscriptCache, TranscriptDisclosure, TranscriptFolds, TranscriptGroups,
+        TranscriptModelNames, TranscriptTurnFolds, TranscriptView, UnitKey, UnitStart,
     },
     workspace_picker::{WorkspacePickerChoice, WorkspacePickerView},
     worktree_picker::{
@@ -262,10 +266,10 @@ enum SurfaceAboveInterventions {
     Sidebar,
     Aside,
     /// Not a surface at all, but the same answer: the Session's own Origin has
-    /// stopped answering, so its Interventions wait out of sight — a Decision
-    /// taken now would go nowhere — and present themselves as soon as it
-    /// answers again.
-    UnreachableOrigin,
+    /// stopped answering, or does not let this side operate its Sessions, so a
+    /// Decision taken now would go nowhere, and its Interventions present
+    /// themselves as soon as one would not.
+    UnanswerableOrigin,
 }
 
 /// A list standing over the screen that follows the pointer: moving it onto
@@ -669,6 +673,13 @@ pub struct TuiState {
     pub(super) manual_form: ManualForm,
     pub(super) connect_overlay: ConnectOverlay,
     pub(super) serve_overlay: ServeOverlay,
+    /// What the event being taken moved of what the Remotes allow, for the
+    /// Application to follow once the event is taken.
+    access_moved: AccessMoved,
+    /// Whether where to work on the Outlook's Server is still to be resolved,
+    /// that not having been asked, or having been refused, for want of its
+    /// directories being allowed to be read.
+    outlook_unresolved: bool,
     /// How the Server's Serving listener stands, as it last pushed it, which
     /// is what `/serve` offers this machine's addresses by.
     pub(super) serving_listener: ListenerState,
@@ -735,6 +746,13 @@ impl Default for TuiState {
 }
 
 pub(super) use shaman_client_model::moves::MOVE_PENDING_SAID;
+
+/// How many of the open Session's Interventions are only shown, by kind.
+#[derive(Clone, Copy, Debug)]
+pub(super) struct ReadOnlyInterventions {
+    pub(super) approvals: usize,
+    pub(super) questionnaires: usize,
+}
 
 impl TuiState {
     pub(super) fn new(workspace: impl AsRef<Path>) -> Self {
@@ -820,6 +838,8 @@ impl TuiState {
             manual_form: ManualForm::default(),
             connect_overlay: ConnectOverlay::default(),
             serve_overlay: ServeOverlay::default(),
+            access_moved: AccessMoved::default(),
+            outlook_unresolved: false,
             serving_listener: ListenerState::default(),
             short_code: crate::protocol::ShortCodeStanding::default(),
             invite_standing: crate::protocol::InviteStanding::default(),
@@ -963,9 +983,21 @@ impl TuiState {
         true
     }
 
+    ///
+    /// One that does not let its directories be read is not asked where to
+    /// work, which it would only refuse: the Landing stands where the Client
+    /// last worked there, or nowhere until a Workspace is chosen.
     pub(super) fn turn_outlook(&mut self, outlook: Outlook) {
+        let asks = self.model.why_browsing_not_allowed(&outlook).is_none();
         self.turn_outlook_with(outlook, OutlookTurn::Deliberate);
-        self.begin_workspace_resolution(WorkspaceResolutionSurface::Outlook);
+        if asks {
+            self.begin_workspace_resolution(WorkspaceResolutionSurface::Outlook);
+            return;
+        }
+        self.outlook_unresolved = true;
+        self.cancel_workspace_resolution(WorkspaceResolutionSurface::Outlook);
+        self.sidebar
+            .refresh_after_outlook_workspace(self.model.sidebar_mut());
     }
 
     /// Turns toward the Origin of a Session already present in a merged
@@ -1012,9 +1044,14 @@ impl TuiState {
             Option<PathBuf>,
             AdoptOutlook,
         ) = match turn {
+            // Its Server says where this is, or, not letting this side ask,
+            // nowhere.
             OutlookTurn::Deliberate => (
                 Workspace::directory(PathBuf::from(".")),
-                Some(PathBuf::from(".")),
+                self.model
+                    .why_browsing_not_allowed(&outlook)
+                    .is_none()
+                    .then(|| PathBuf::from(".")),
                 Sidebar::adopt_outlook,
             ),
             OutlookTurn::SessionRow {
@@ -1142,6 +1179,9 @@ impl TuiState {
     }
 
     fn begin_workspace_resolution(&mut self, surface: WorkspaceResolutionSurface) -> u64 {
+        if surface == WorkspaceResolutionSurface::Outlook {
+            self.outlook_unresolved = false;
+        }
         self.workspace_resolution_sequence = self.workspace_resolution_sequence.wrapping_add(1);
         // Following a Move is the Client's own doing, so it displaces nothing
         // the reader asked for, and anything they ask for displaces it. Reading
@@ -1429,6 +1469,9 @@ impl TuiState {
             .model
             .apply(event)
             .expect("only a Session's stream event can be refused, and none is handed here");
+        self.access_moved
+            .remotes
+            .extend(applied.access_moved.remotes.iter().cloned());
         if let Some(back) = &applied.stepped_back {
             self.asked_again.push(if back.subagent {
                 ApplicationTransition::AttachSession(back.to.clone())
@@ -1563,10 +1606,7 @@ impl TuiState {
     /// are uploaded to: its Session's Origin, or the Outlook's for the
     /// Landing.
     fn draft_origin(&self, draft: &DraftKey) -> Outlook {
-        match draft {
-            DraftKey::Session(session) => session.origin.clone(),
-            DraftKey::Landing => self.model.outlook().clone(),
-        }
+        draft.origin(self.model.outlook()).clone()
     }
 
     /// Says which of the Landing's Attachments turning the Outlook left
@@ -1733,6 +1773,9 @@ impl TuiState {
             moment,
         });
 
+        if matches!(event, ManagedEvent::Peers(_)) {
+            self.serve_overlay.hear_peers(self.model.peers());
+        }
         self.adopt_workspace_paths(&Outlook::Local, &event);
         self.reconcile_questionnaire_catalog(&Outlook::Local, &event);
         // The managed catalog stream belongs to the local Server. A Remote
@@ -2103,6 +2146,61 @@ impl TuiState {
         act(&mut self.serve_overlay, ways)
     }
 
+    /// Begins an Invite in `/serve`'s overlay, answering the preparation it
+    /// asks for, which turns Serving on where it is off.
+    fn begin_invite(&mut self) -> ServeRequest {
+        let turns_serving_on = !self.settings().serving.enabled;
+        self.serve_overlay.begin_invite(turns_serving_on)
+    }
+
+    /// Moves the keys `step` rows on in `/serve`'s overlay.
+    fn step_serve(&mut self, step: isize) {
+        let ways = ServeWays::of(&self.serving_listener, &self.relay_overlay);
+        self.serve_overlay.step(ways, self.model.peers(), step);
+    }
+
+    /// Whether the composer in view takes no Prompt, its Server not letting this
+    /// side read or operate its Sessions: a line saying so stands in its place,
+    /// and what is typed there is a command and nothing else. A Subagent's
+    /// Session has no composer for it to stand in for.
+    pub(super) fn takes_commands_only(&self) -> bool {
+        !self.model.is_subagent_session() && self.model.why_no_composer().is_some()
+    }
+
+    /// What stands in the composer's place, where a line does: none while a
+    /// command is being typed there.
+    pub(super) fn read_only_line(&self) -> Option<String> {
+        self.model.why_no_composer().filter(|_| {
+            !self.model.is_subagent_session() && self.composers().is_empty(self.composer_key())
+        })
+    }
+
+    /// The Interventions of the open Session that are shown and not to be
+    /// answered from here.
+    pub(super) fn read_only_interventions(&self) -> Option<ReadOnlyInterventions> {
+        let snapshot = self
+            .model
+            .open()
+            .projection()
+            .filter(|_| self.model.interventions_are_read_only() && !self.interventions_are_held())?
+            .snapshot();
+        Some(ReadOnlyInterventions {
+            approvals: super::approval::pending(snapshot).count(),
+            questionnaires: super::questionnaire::pending(snapshot).count(),
+        })
+    }
+
+    /// What bounds the Approval Posture the open Session may be put under.
+    pub(super) fn posture_bounds(&self) -> PostureBounds {
+        let setting = self
+            .agent_selection()
+            .and_then(|selection| self.model.landing_setting_posture(&selection.provider));
+        PostureBounds {
+            access: self.model.access_in_view().clone(),
+            setting,
+        }
+    }
+
     /// Opens the identity modal over `problem`, where the refusal of
     /// `interrupted` carried one: why the Server's identity key could not be
     /// got, and what can be done about it.
@@ -2142,12 +2240,10 @@ impl TuiState {
 
     /// The keys `/serve` offers of the Client's own Server's software-backed
     /// identity key: only while `/serve` draws the line saying the key is
-    /// software-backed — not while it prepares Serving, nor with an Invite's
-    /// QR code in its place.
+    /// software-backed — not while it prepares Serving or edits a Grant, nor
+    /// with an Invite's QR code in its place.
     pub(super) fn serve_identity_keys(&self) -> ServeIdentityKeys {
-        let drawn = self.serve_overlay.is_open()
-            && !self.serve_overlay.is_preparing()
-            && self.serve_overlay.qr_code().is_none();
+        let drawn = self.serve_overlay.says_the_identity_key();
         let Some(standing) = self.model.identity_standing().filter(|_| drawn) else {
             return ServeIdentityKeys::default();
         };
@@ -2452,7 +2548,8 @@ impl TuiState {
             // The model reaches Sessions another Server names on this one
             // by it, and the Aside follows the model's Pairings.
             ManagedEvent::OwnFingerprint(_) => {}
-            // The Peers are the model's to hold.
+            // The Peers are the model's to hold, and `/serve` followed them
+            // already, whichever Outlook is turned to.
             ManagedEvent::Peers(_) => {}
             // The model took how the updater stands; what `/update` wants of
             // it, and an apply it began, are asked for here.
@@ -2924,8 +3021,16 @@ impl TuiState {
     /// Session the main view has open — loaded or not. A draft is the
     /// reader's, not the snapshot's, so it is taken and kept under the target
     /// from the first moment.
-    fn composer_key(&self) -> DraftKey {
-        self.model.draft_in_view()
+    ///
+    /// Where the composer takes no Prompt, the keys write a line of commands
+    /// apart from it, so the draft stays as the reader left it.
+    pub(super) fn composer_key(&self) -> DraftKey {
+        let draft = self.model.draft_in_view();
+        if self.takes_commands_only() {
+            draft.commands()
+        } else {
+            draft
+        }
     }
 
     pub(super) fn reference_in_current_origin(
@@ -3053,6 +3158,7 @@ impl TuiState {
                     pairings: &pairings,
                     paths: self.model.checkouts_and_paths(),
                 }),
+                InterventionRows::of(self.model.interventions_are_read_only()),
             )
         }))
     }
@@ -3766,6 +3872,7 @@ impl TuiState {
                 pairings: &self.model.pairings(),
                 paths: self.model.checkouts_and_paths(),
             }),
+            InterventionRows::Answered,
         ))
     }
 
@@ -4088,11 +4195,10 @@ pub enum ApplicationEvent {
         /// Why the Server's identity key could not be got, where that is why.
         identity_problem: Option<Box<crate::protocol::IdentityKeyProblem>>,
     },
-    /// The Invite `request` asked for, issued, and the Peers enrolled so far.
+    /// The Invite `request` asked for, issued.
     InviteIssued {
         request: ServeRequest,
         invite: crate::protocol::IssuedInvite,
-        peers: Vec<crate::protocol::Peer>,
     },
     /// The Server issued no Invite for `request`, in words the reader can be
     /// shown.
@@ -4102,9 +4208,16 @@ pub enum ApplicationEvent {
         /// Why the Server's identity key could not be got, where that is why.
         identity_problem: Option<Box<crate::protocol::IdentityKeyProblem>>,
     },
-    /// Removing a Peer failed, in words the reader can be shown.
+    /// What came of the change `request` asked of what a Peer may do: saved, or
+    /// nothing of it, in words the reader can be shown.
+    PeerUpdateAnswered {
+        request: ServeRequest,
+        result: std::result::Result<(), String>,
+    },
+    /// The Server removed the Peer, or every Peer, it was asked to.
+    PeersRemoved,
+    /// Removing one Peer or every one failed, in words the reader can be shown.
     ServingOperationFailed(String),
-    PeerRemoved(String),
     RemotesListed(Vec<crate::protocol::Remote>),
     RemoteListingFailed(String),
     /// The Client's own Server has kept the Icon a reader chose for the
@@ -4148,8 +4261,6 @@ pub enum ApplicationEvent {
         /// Why the Server's identity key could not be got, where that is why.
         identity_problem: Option<Box<crate::protocol::IdentityKeyProblem>>,
     },
-    /// The Peers enrolled, as the Server listed them anew.
-    PeersListed(Vec<crate::protocol::Peer>),
     /// The new short code for the Invite shown.
     ShortCodeIssued {
         request: ServeRequest,
@@ -4779,7 +4890,7 @@ pub enum ApplicationTransition {
         provider: crate::protocol::ProviderId,
         ask: ProviderAsk,
     },
-    /// Prepare the `/serve` surface: the Server turns Serving on where it was
+    /// Prepare an Invite for `/serve`: the Server turns Serving on where it was
     /// off, or asks for it again where it could not start, and says which of
     /// this machine's addresses an Invite may offer.
     BeginServing {
@@ -4827,6 +4938,15 @@ pub enum ApplicationTransition {
     },
     OpenHyperlink(String),
     RemovePeer(String),
+    /// End the Pairing with every Peer at once, and answer the same way.
+    RemoveEveryPeer,
+    /// Change what the Peer `peer_id` may do here, whole or not at all, and
+    /// answer with [`ApplicationEvent::PeerUpdateAnswered`] under `request`.
+    UpdatePeer {
+        request: ServeRequest,
+        peer_id: String,
+        update: crate::protocol::UpdatePeerRequest,
+    },
     /// End the Pairing with the named Remote, which the reader confirmed by
     /// pressing the removal key a second time.
     RemoveRemote(String),
@@ -4866,9 +4986,6 @@ pub enum ApplicationTransition {
         request: IdentityRequest,
         act: IdentityAct,
     },
-    /// List the Peers enrolled anew, and answer with
-    /// [`ApplicationEvent::PeersListed`].
-    ListPeers,
     /// Has the Client's own Server keep the Notice of its software-backed
     /// identity key of `fingerprint`, which hardware could keep instead,
     /// dismissed for good: across its restarts and for every Client. Nothing
@@ -5261,6 +5378,7 @@ impl Application {
             self.resolve_theme();
         }
         self.state.remember_agent_selection_presentation();
+        self.follow_access();
         self.present_intervention();
         self.hold_attachment_previews();
         self.state.mark_logins_needed();
@@ -5331,6 +5449,61 @@ impl Application {
         self.state.attachment_previews.awaited()
     }
 
+    /// Follows what the event just taken moved of what the Remotes allow, in
+    /// what the TUI holds of its own: the keys go to the composer or to the
+    /// line of commands in its place, what stands open and is allowed no longer
+    /// says so, and what was not asked for while it was not allowed is asked
+    /// for now.
+    fn follow_access(&mut self) {
+        let moved = std::mem::take(&mut self.state.access_moved);
+        if moved.remotes.contains(self.state.model.open_origin()) {
+            if !self.state.takes_commands_only() {
+                let commands = self.state.model.draft_in_view().commands();
+                self.state.composers_mut().clear(commands);
+            }
+            self.state.close_composer_mode();
+            self.state.sync_composer_completion();
+        }
+        let outlook = self.state.model.outlook().clone();
+        if !moved.remotes.contains(&outlook) {
+            return;
+        }
+        // Refused there where they may not be read.
+        if self.state.metrics_view.is_open() {
+            let read = self.read_metrics_tab();
+            self.state.asked_again.push(read);
+        }
+        if let Some(why) = self.state.model.why_browsing_not_allowed(&outlook) {
+            if self.state.browser_choice_lands() && self.state.model.directory_browser().is_open() {
+                self.state.model.directory_browser_mut().refuse(why);
+            }
+        } else if self.state.outlook_unresolved {
+            let surface = WorkspaceResolutionSurface::Outlook;
+            let request_id = self.state.begin_workspace_resolution(surface);
+            let request = self.current_workspace_request();
+            self.state
+                .asked_again
+                .push(ApplicationTransition::ResolveWorkspace {
+                    outlook,
+                    surface,
+                    request_id,
+                    request,
+                });
+        }
+    }
+
+    /// Says in the open Usage Metrics view that `origin` does not let this
+    /// side read its figures, where it does not, answering whether it did.
+    fn refuse_metrics(&mut self, origin: &Outlook) -> bool {
+        let Some(why) = self.state.model.why_metrics_not_allowed(origin) else {
+            return false;
+        };
+        self.state
+            .metrics_view
+            .refuse_showing(origin.clone(), MetricsReadRefusal::Refused(why));
+        true
+    }
+
     /// Presents the open Session's oldest Intervention when nothing stands in
     /// its way. This is read from state rather than driven by an arrival, so
     /// opening a Session that already owes the reader something, coming back
@@ -5345,8 +5518,9 @@ impl Application {
         // An Origin that has stopped answering takes its panels off the frame
         // rather than leaving one standing that no key reaches and no Decision
         // leaves. Hidden, not dismissed: it presents itself again, unanswered,
-        // as soon as the Remote answers.
-        if self.state.interventions_are_held() {
+        // as soon as the Remote answers. Neither does one that does not let
+        // this side answer for its Sessions.
+        if self.state.model.interventions_are_out_of_reach() {
             self.state.approvals.hide();
             self.state.questionnaires.hide();
             return;
@@ -5881,12 +6055,8 @@ impl Application {
                 }
                 Ok(ApplicationTransition::Continue)
             }
-            ApplicationEvent::InviteIssued {
-                request,
-                invite,
-                peers,
-            } => {
-                self.state.serve_overlay.show_invite(request, invite, peers);
+            ApplicationEvent::InviteIssued { request, invite } => {
+                self.state.serve_overlay.show_invite(request, invite);
                 // The Server may have told of what came of it before this.
                 let standing = self.state.invite_standing.clone();
                 self.state.serve_overlay.hear_invite_standing(&standing);
@@ -5905,12 +6075,16 @@ impl Application {
                 }
                 Ok(ApplicationTransition::Continue)
             }
-            ApplicationEvent::ServingOperationFailed(error) => {
-                self.state.serve_overlay.fail_operation(error);
+            ApplicationEvent::PeerUpdateAnswered { request, result } => {
+                self.state.serve_overlay.grant_answered(request, result);
                 Ok(ApplicationTransition::Continue)
             }
-            ApplicationEvent::PeerRemoved(peer_id) => {
-                self.state.serve_overlay.peer_removed(&peer_id);
+            ApplicationEvent::PeersRemoved => {
+                self.state.serve_overlay.removal_done();
+                Ok(ApplicationTransition::Continue)
+            }
+            ApplicationEvent::ServingOperationFailed(error) => {
+                self.state.serve_overlay.removal_failed(error);
                 Ok(ApplicationTransition::Continue)
             }
             ApplicationEvent::RemotesListed(remotes) => {
@@ -6004,10 +6178,6 @@ impl Application {
                     self.state
                         .open_identity_problem(identity_problem, IdentityUse::FetchShortInvite);
                 }
-                Ok(ApplicationTransition::Continue)
-            }
-            ApplicationEvent::PeersListed(peers) => {
-                self.state.serve_overlay.peers_listed(peers);
                 Ok(ApplicationTransition::Continue)
             }
             ApplicationEvent::ShortCodeIssued { request, code } => {
@@ -6183,20 +6353,14 @@ impl Application {
                 }
                 Ok(ApplicationTransition::Continue)
             }
-            // Done, the use the act put right is tried again; and an act
-            // that ended every Pairing has `/serve` list its Peers anew, where
-            // it shows the Peers it listed before.
+            // Done, the use the act put right is tried again. The Peers of an
+            // act that ended every Pairing are heard listed anew by themselves.
             ApplicationEvent::IdentityActed { request, result } => {
                 Ok(match self.state.identity_modal.acted(request, result) {
                     Some(IdentityActed {
                         retry: Some(interrupted),
                         ..
                     }) => self.use_identity_again(interrupted),
-                    Some(IdentityActed { act, retry: None })
-                        if act.ends_pairings() && self.state.serve_overlay.invite().is_some() =>
-                    {
-                        ApplicationTransition::ListPeers
-                    }
                     Some(_) | None => ApplicationTransition::Continue,
                 })
             }
@@ -6375,7 +6539,18 @@ impl Application {
                     }
                     Err(error) => {
                         match surface {
+                            // Asked before its Server said it lets no
+                            // directory be read, it is asked again once one
+                            // may be, and the Landing stands nowhere till then
+                            // or till a Workspace is chosen.
                             WorkspaceResolutionSurface::Outlook => {
+                                self.state.outlook_unresolved = true;
+                                if self.state.model.landing_stands_nowhere() {
+                                    self.state.model.landing_mut().turn_to(
+                                        &outlook,
+                                        (Workspace::directory(PathBuf::from(".")), None),
+                                    );
+                                }
                                 self.state.model.say(error);
                             }
                             // The Session Moved whatever the answer, so the
@@ -6419,6 +6594,16 @@ impl Application {
                                     .chosen_workspace
                                     .take()
                                     .expect("a workspace picker resolution names its choice");
+                                if self
+                                    .state
+                                    .model
+                                    .why_browsing_not_allowed(&outlook)
+                                    .is_some()
+                                {
+                                    let listed = self.state.model.workspace_as_listed(chosen);
+                                    self.state.adopt_context(listed);
+                                    return Ok(ApplicationTransition::Continue);
+                                }
                                 let name = self
                                     .state
                                     .workspace_name(self.state.model.outlook(), &chosen.path);
@@ -7083,8 +7268,10 @@ impl Application {
                 .map_or(ApplicationTransition::Continue, |(request, fetch)| {
                     ApplicationTransition::FetchShortInvite { request, fetch }
                 }),
+            // The view stands beneath already, and reads nothing of the key.
+            IdentityUse::OpenServe => ApplicationTransition::Continue,
             IdentityUse::Serve => ApplicationTransition::BeginServing {
-                request: self.state.serve_overlay.open(),
+                request: self.state.begin_invite(),
             },
             IdentityUse::IssueInvite => self
                 .state
@@ -7204,6 +7391,61 @@ impl Application {
         let Some(refusal) = self.state.model.connection().unreachable_refusal(origin) else {
             return false;
         };
+        self.say_refusal(origin, refusal);
+        true
+    }
+
+    /// Refuses `command`, where the reader can see it, where the Server its
+    /// work is bound for does not let this side do it, and answers whether it
+    /// did. What changes a Session or a Workspace it names is refused as every
+    /// such act is ([`Self::refuse_act_on`]). The Usage Metrics view opens
+    /// whatever is allowed, and says so itself.
+    fn refuse_if_not_allowed(
+        &mut self,
+        command: SemanticCommandId,
+        subject: &SemanticSubject,
+    ) -> bool {
+        if matches!(
+            command,
+            SemanticCommandId::MetricsShow | SemanticCommandId::MetricsRefresh
+        ) {
+            return false;
+        }
+        match subject {
+            SemanticSubject::Session(SessionReference { origin, .. })
+            | SemanticSubject::Origin(origin)
+            | SemanticSubject::Workspace { origin, .. } => {
+                operates_sessions(command) && self.refuse_act_on(origin)
+            }
+            _ => {
+                let Some(why) = self.state.model.why_command_not_allowed(command) else {
+                    return false;
+                };
+                self.state.close_composer_mode();
+                let origin = self.state.model.open_origin().clone();
+                self.say_refusal(&origin, why);
+                true
+            }
+        }
+    }
+
+    /// Refuses an act on a Session or a Workspace of `origin` as the model
+    /// does, saying why in whatever stands over the composer line too, and
+    /// answers whether it did.
+    fn refuse_act_on(&mut self, origin: &Outlook) -> bool {
+        if !self.state.model.refuse_act_on(origin) {
+            return false;
+        }
+        self.state.close_composer_mode();
+        if let Some(why) = self.state.model.composer_line().map(str::to_owned) {
+            self.say_refusal(origin, why);
+        }
+        true
+    }
+
+    /// Says `refusal`, of what was asked of `origin`, where the reader is
+    /// looking.
+    fn say_refusal(&mut self, origin: &Outlook, refusal: String) {
         // The Directory Browser and the Workspace Picker each stand over the
         // Landing and keep the keys, so what either asked for is refused
         // inside it, where the reader is looking; the Landing goes on saying
@@ -7232,10 +7474,9 @@ impl Application {
             self.state
                 .metrics_view
                 .refuse_showing(origin.clone(), MetricsReadRefusal::Failed(refusal));
-            return true;
+            return;
         }
         self.state.model.say(refusal);
-        true
     }
 
     /// Asks the shared model whether `command` can act right now in the TUI.
@@ -7711,6 +7952,22 @@ impl Application {
         }
     }
 
+    /// Turns the Outlook toward `outlook`, whose Landing says why none of its
+    /// Sessions are listed; where it is turned there already, its Landing.
+    fn face_outlook(&mut self, outlook: Outlook) -> ApplicationTransition {
+        self.state
+            .sidebar
+            .hand_back_keys(self.state.model.sidebar());
+        if *self.state.model.outlook() == outlook {
+            return self.open_landing();
+        }
+        self.state.turn_outlook(outlook.clone());
+        ApplicationTransition::TurnOutlook {
+            outlook,
+            catalog_origins: self.state.catalog_origins(),
+        }
+    }
+
     /// Opens the Landing for the Sidebar's new-Session affordance by invoking
     /// `/new` itself, so it is refused exactly where `/new` is. Only a Landing
     /// that opened takes the keys from the Sidebar, the reader being done
@@ -7833,6 +8090,14 @@ impl Application {
         surface: WorkspaceResolutionSurface,
         request: ResolveWorkspaceRequest,
     ) -> ApplicationTransition {
+        if let Some(why) = self
+            .state
+            .model
+            .why_browsing_not_allowed(self.state.model.outlook())
+        {
+            self.state.model.worktree_picker_mut().fail(why);
+            return ApplicationTransition::Continue;
+        }
         let request_id = self.state.begin_workspace_resolution(surface);
         ApplicationTransition::ResolveWorkspace {
             outlook: self.state.model.outlook().clone(),
@@ -7945,6 +8210,14 @@ impl Application {
         match destination {
             Destination::Worktree(choice) => self.move_to_worktree(session, choice),
             Destination::Workspace(workspace) => {
+                if self
+                    .state
+                    .model
+                    .why_browsing_not_allowed(&session.origin)
+                    .is_some()
+                {
+                    return self.issue_move_to(session, workspace.path);
+                }
                 let request = self.workspace_landing_request(&session.origin, &workspace);
                 let surface = WorkspaceResolutionSurface::MoveWorkspace;
                 ApplicationTransition::ResolveWorkspace {
@@ -8188,6 +8461,19 @@ impl Application {
         let ApplicationTransition::DetachSession = self.open_landing() else {
             unreachable!("opening the landing lets go of the session being left");
         };
+        // A Server that does not let its directories be read resolves none,
+        // and begins a Session in a Workspace it listed all the same.
+        if self
+            .state
+            .model
+            .why_browsing_not_allowed(self.state.model.outlook())
+            .is_some()
+        {
+            self.state.outlook_unresolved = false;
+            let listed = self.state.model.workspace_as_listed(workspace);
+            self.state.adopt_context(listed);
+            return ApplicationTransition::DetachSession;
+        }
         let request_id = self
             .state
             .begin_workspace_resolution(WorkspaceResolutionSurface::WorkspacePicker);
@@ -8638,6 +8924,7 @@ impl Application {
                         SidebarActivation::NewSession => {
                             return self.new_session_from_sidebar();
                         }
+                        SidebarActivation::TurnOutlook(outlook) => self.face_outlook(outlook),
                     },
                 );
             }
@@ -8995,6 +9282,13 @@ impl Application {
                     .model_picker
                     .selection_in_force(self.state.agent_selection());
                 self.state.model_picker.close();
+                // Left open as its Server came to allow no change, it changes
+                // nothing.
+                if matches!(purpose, ModelPickerPurpose::AgentSelection)
+                    && self.refuse_act_on(&self.state.model.open_origin().clone())
+                {
+                    return Ok(ApplicationTransition::Continue);
+                }
                 let model = Box::new(super::model_options::on_offer(*model, purpose));
                 if model.options.is_empty() {
                     return self.apply_chosen_selection(model.default_agent_selection(), purpose);
@@ -9128,6 +9422,22 @@ impl Application {
             self.state.model.say(format!("Unknown command /{name}"));
             return ApplicationTransition::Continue;
         }
+        // Where only commands are taken, what is no command goes nowhere, and
+        // the line it was typed over says why again.
+        let untouched = self.state.composers().text(key).trim().is_empty();
+        if self.state.takes_commands_only() {
+            if !untouched && let Some(why) = self.state.model.why_no_composer() {
+                self.state.model.say(why);
+            }
+            return ApplicationTransition::Continue;
+        }
+        // With nothing typed, Enter takes the one step that lets a Session
+        // above this side's Posture Ceiling be sent to.
+        if untouched && self.state.model.open_above_ceiling().is_some() {
+            return self
+                .invoke_semantic(SemanticCommandId::ApprovalPostureLowerToCeiling)
+                .unwrap_or(ApplicationTransition::Continue);
+        }
         // The draft's Skills are resolved against what this Client knows of
         // its Catalog before the model reads whether they bar it.
         self.state.sync_composer_completion();
@@ -9257,6 +9567,13 @@ impl Application {
             self.state.close_move_pickers();
             return self.state.refuse("Open a session to move it");
         };
+        if let Some(why) = self.state.model.why_browsing_not_allowed(&origin) {
+            self.state
+                .model
+                .worktree_picker_mut()
+                .take_move_reading(Err(why));
+            return ApplicationTransition::Continue;
+        }
         let request = ResolveWorkspaceRequest {
             checkout_id: None,
             remembered_execution_directory: Some(snapshot.session.execution_directory.clone()),
@@ -9372,7 +9689,7 @@ impl Application {
     /// Usage Metrics view's range, cut by the reader's calendar now.
     fn read_insights(&mut self) -> ApplicationTransition {
         let origin = self.state.model.outlook().clone();
-        if self.refuse_if_unreachable(&origin) {
+        if self.refuse_if_unreachable(&origin) || self.refuse_metrics(&origin) {
             return ApplicationTransition::Continue;
         }
         let now = self.state.session_now();
@@ -9526,7 +9843,7 @@ impl Application {
         // A range chosen while the Origin has stopped answering is still
         // chosen, and its read refused in the view.
         let origin = self.state.model.outlook().clone();
-        if self.refuse_if_unreachable(&origin) {
+        if self.refuse_if_unreachable(&origin) || self.refuse_metrics(&origin) {
             return ApplicationTransition::Continue;
         }
         let now = self.state.session_now();
@@ -9547,6 +9864,7 @@ impl Application {
         if self.state.overlay_owns_input()
             || self.state.reconnect_overlay_visible()
             || self.state.model.is_subagent_session()
+            || self.state.takes_commands_only()
             || !matches!(self.state.model.composer_mode(), ComposerMode::Draft)
         {
             return ApplicationTransition::Continue;
@@ -9611,10 +9929,7 @@ impl Application {
             return ApplicationTransition::Continue;
         }
         self.state.clipboard_pastes.begin_upload(paste);
-        let origin = match &draft {
-            DraftKey::Session(session) => session.origin.clone(),
-            DraftKey::Landing => self.state.model.outlook().clone(),
-        };
+        let origin = draft.origin(self.state.model.outlook()).clone();
         ApplicationTransition::UploadAttachment { paste, origin, png }
     }
 
@@ -10458,6 +10773,13 @@ impl Application {
         }
     }
 
+    /// What takes the keys of `/serve`'s overlay, where it has them.
+    fn serve_input_mode(&self) -> Option<ServeInputMode> {
+        self.state
+            .serve_overlay_has_the_keys()
+            .then(|| self.state.serve_overlay.input_mode(self.state.serve_ways()))
+    }
+
     fn invoke_semantic(
         &mut self,
         invocation: impl Into<SemanticInvocation>,
@@ -10472,6 +10794,9 @@ impl Application {
         if let Some(origin) = self.semantic_origin(command, &invocation.subject)
             && self.refuse_if_unreachable(&origin)
         {
+            return Ok(ApplicationTransition::Continue);
+        }
+        if self.refuse_if_not_allowed(command, &invocation.subject) {
             return Ok(ApplicationTransition::Continue);
         }
         if self.state.model.selection_update_pending()
@@ -10891,11 +11216,10 @@ impl Application {
             }
             SemanticCommandId::ServeOpen => {
                 self.state.close_composer_mode();
+                self.state.serve_overlay.open();
                 // A key the hardware refused for good while a release build
                 // ran is what its Notice sends the reader here to recover
-                // from: recovery is offered first, and `/serve` itself opens
-                // once the identity is started again, so nothing it asks of
-                // the Server races the reset.
+                // from, so recovery is offered first, over the view.
                 let refused = self
                     .state
                     .model
@@ -10904,11 +11228,50 @@ impl Application {
                     .and_then(|standing| standing.runtime_permanent_failure.clone());
                 if let Some(refused) = refused {
                     self.state
-                        .open_identity_problem(Some(Box::new(refused)), IdentityUse::Serve);
+                        .open_identity_problem(Some(Box::new(refused)), IdentityUse::OpenServe);
+                }
+                Ok(ApplicationTransition::Continue)
+            }
+            // Only where the view is what the reader is looking at: an Invite
+            // already being begun goes on.
+            SemanticCommandId::ServeIssueInvite => {
+                if self.serve_input_mode() != Some(ServeInputMode::Peers) {
                     return Ok(ApplicationTransition::Continue);
                 }
-                let request = self.state.serve_overlay.open();
+                let request = self.state.begin_invite();
                 Ok(ApplicationTransition::BeginServing { request })
+            }
+            SemanticCommandId::ServeInviteGrant => {
+                if matches!(self.serve_input_mode(), Some(ServeInputMode::Ways(_))) {
+                    self.state.serve_overlay.edit_invite_grant();
+                }
+                Ok(ApplicationTransition::Continue)
+            }
+            SemanticCommandId::ServeEditPeer => {
+                self.state.serve_overlay.edit_peer(self.state.model.peers());
+                Ok(ApplicationTransition::Continue)
+            }
+            SemanticCommandId::ServeGrantPreviousChoice => {
+                self.state.serve_overlay.change_grant(-1);
+                Ok(ApplicationTransition::Continue)
+            }
+            SemanticCommandId::ServeGrantNextChoice => {
+                self.state.serve_overlay.change_grant(1);
+                Ok(ApplicationTransition::Continue)
+            }
+            SemanticCommandId::ServeGrantSave => {
+                let Some(saved) = self.state.serve_overlay.save_grant() else {
+                    return Ok(ApplicationTransition::Continue);
+                };
+                Ok(ApplicationTransition::UpdatePeer {
+                    request: saved.request,
+                    peer_id: saved.peer_id,
+                    update: saved.update,
+                })
+            }
+            SemanticCommandId::ServeGrantCancel => {
+                self.state.serve_overlay.cancel_grant();
+                Ok(ApplicationTransition::Continue)
             }
             SemanticCommandId::ServeMoveToHardware => {
                 if let Some(blast_radius) = self.state.move_to_hardware_offered() {
@@ -10937,11 +11300,11 @@ impl Application {
                 Ok(ApplicationTransition::Continue)
             }
             SemanticCommandId::ServePrevious => {
-                self.state.with_serve_ways(ServeOverlay::select_previous);
+                self.state.step_serve(-1);
                 Ok(ApplicationTransition::Continue)
             }
             SemanticCommandId::ServeNext => {
-                self.state.with_serve_ways(ServeOverlay::select_next);
+                self.state.step_serve(1);
                 Ok(ApplicationTransition::Continue)
             }
             SemanticCommandId::ServeToggleAddress => {
@@ -10978,10 +11341,25 @@ impl Application {
                     ApplicationTransition::IssueShortCode,
                 )),
             SemanticCommandId::ServeRemovePeer => {
-                Ok(self.state.serve_overlay.remove_selected().map_or(
+                let removed = self
+                    .state
+                    .serve_overlay
+                    .remove_selected(self.state.model.peers());
+                Ok(removed.map_or(
                     ApplicationTransition::Continue,
                     ApplicationTransition::RemovePeer,
                 ))
+            }
+            SemanticCommandId::ServeRemoveEveryPeer => {
+                let remove = self
+                    .state
+                    .serve_overlay
+                    .remove_every(self.state.model.peers());
+                Ok(if remove {
+                    ApplicationTransition::RemoveEveryPeer
+                } else {
+                    ApplicationTransition::Continue
+                })
             }
             SemanticCommandId::ServeRelayLogin => {
                 let address = self.state.with_serve_ways(ServeOverlay::relay_to_log_in);
@@ -11008,7 +11386,7 @@ impl Application {
                 Ok(ApplicationTransition::Continue)
             }
             SemanticCommandId::ServeClose => {
-                self.state.serve_overlay.close();
+                self.state.serve_overlay.back();
                 Ok(ApplicationTransition::Continue)
             }
             SemanticCommandId::OnboardingOpen => {
@@ -11242,19 +11620,26 @@ impl Application {
                 if self.refuse_if_unavailable(SemanticCommandId::ApprovalPostureCycle) {
                     return Ok(ApplicationTransition::Continue);
                 }
-                let request = self.state.model.open().projection().and_then(|session| {
-                    (!session.snapshot().session.is_subagent()).then_some(())?;
-                    session
-                        .snapshot()
-                        .session
-                        .approval_posture
-                        .as_ref()
-                        .map(|posture| crate::protocol::UpdateApprovalPostureRequest {
-                            posture: Some(posture.value.cycle_primary()),
-                        })
-                });
-                Ok(self.approval_posture_transition(request))
+                // The model passes over what the Session's Remote does not
+                // allow, and says why where nothing else is left.
+                Ok(match self.state.model.plan_approval_posture_cycle() {
+                    PostureCycle::Session { session, request } => {
+                        ApplicationTransition::UpdateApprovalPosture { session, request }
+                    }
+                    PostureCycle::Unavailable(why) => {
+                        self.state.model.say(why);
+                        ApplicationTransition::Continue
+                    }
+                    PostureCycle::Landing(_) => ApplicationTransition::Continue,
+                })
             }
+            SemanticCommandId::ApprovalPostureLowerToCeiling => Ok(self
+                .state
+                .model
+                .lower_posture_request()
+                .map_or(ApplicationTransition::Continue, |(session, request)| {
+                    ApplicationTransition::UpdateApprovalPosture { session, request }
+                })),
             SemanticCommandId::ApprovalPosturePrevious => {
                 self.state.approval_posture_picker.previous();
                 Ok(ApplicationTransition::Continue)
@@ -11264,7 +11649,8 @@ impl Application {
                 Ok(ApplicationTransition::Continue)
             }
             SemanticCommandId::ApprovalPostureSelect => {
-                let request = self.state.approval_posture_picker.choose();
+                let bounds = self.state.posture_bounds();
+                let request = self.state.approval_posture_picker.choose(&bounds);
                 Ok(self.approval_posture_transition(request))
             }
             SemanticCommandId::ApprovalPostureClose => {
@@ -12798,6 +13184,15 @@ impl Application {
             return ApplicationTransition::Continue;
         };
         self.state.icon_picker.close();
+        // Left open as its Server came to allow no change, it changes nothing.
+        let changed_on = match &target {
+            IconPickerTarget::Session(session) => Some(session.origin.clone()),
+            IconPickerTarget::Workspace { origin, .. } => Some(origin.clone()),
+            IconPickerTarget::Remote(_) => None,
+        };
+        if changed_on.is_some_and(|origin| self.refuse_act_on(&origin)) {
+            return ApplicationTransition::Continue;
+        }
         match target {
             IconPickerTarget::Session(session) => {
                 ApplicationTransition::SetSessionIcon { session, icon }
@@ -12828,7 +13223,9 @@ impl Application {
                 if self.state.model_options.is_confirm_selected() {
                     return self.apply_model_options();
                 }
-                self.state.model_options.choose();
+                self.state
+                    .model_options
+                    .choose(self.state.model.model_picker());
             }
             SemanticCommandId::ModelOptionsCancel => self.state.model_options.close(),
             SemanticCommandId::ModelOptionsApply => return self.apply_model_options(),
@@ -12949,10 +13346,23 @@ impl Application {
         }
     }
 
+    /// Asks for `selection`, naming no mode where none may be chosen: one the
+    /// Server's user chose would have the whole of it refused.
     fn apply_agent_selection(
         &mut self,
-        selection: AgentSelection,
+        mut selection: AgentSelection,
     ) -> Result<ApplicationTransition> {
+        if let Some(model) = self
+            .state
+            .model_picker
+            .cached_model(&selection.provider, &selection.model)
+        {
+            selection = self
+                .state
+                .model
+                .model_picker()
+                .without_refused_modes(selection, &model);
+        }
         self.apply_to_model(ClientEvent::Reader(ReaderAct::ChooseAgentSelection(
             selection,
         )))
@@ -13109,7 +13519,9 @@ impl Application {
         {
             changed |= self.state.connect_overlay.disarm_removal();
         }
-        if !aims(SemanticCommandId::ServeRemovePeer) {
+        if !aims(SemanticCommandId::ServeRemovePeer)
+            && !aims(SemanticCommandId::ServeRemoveEveryPeer)
+        {
             changed |= self.state.serve_overlay.disarm_removal();
         }
         if !aims(SemanticCommandId::RelayRemove) {
@@ -13287,6 +13699,14 @@ impl Application {
         let Some(request) = self.state.move_follow.take() else {
             return ApplicationTransition::Continue;
         };
+        if self
+            .state
+            .model
+            .why_browsing_not_allowed(self.state.model.outlook())
+            .is_some()
+        {
+            return ApplicationTransition::Continue;
+        }
         let request_id = self
             .state
             .begin_workspace_resolution(WorkspaceResolutionSurface::Move);
@@ -13498,11 +13918,7 @@ impl Application {
                 SelectionSurface::Serve => {
                     return command_for_serve_overlay_event(
                         event,
-                        self.state
-                            .serve_overlay
-                            .focused_action(self.state.serve_ways()),
-                        self.state.serve_overlay.removal_armed(),
-                        self.state.serve_overlay.qr_code().is_some(),
+                        self.state.serve_overlay.input_mode(self.state.serve_ways()),
                         self.state.serve_identity_keys(),
                     );
                 }
@@ -13605,7 +14021,7 @@ impl Application {
             }
             // Nothing stands over the panels here; they simply have nothing to
             // present, so the keys go on to the composer as they always would.
-            Some(SurfaceAboveInterventions::UnreachableOrigin) | None => {}
+            Some(SurfaceAboveInterventions::UnanswerableOrigin) | None => {}
         }
         if self
             .state
@@ -13688,6 +14104,14 @@ impl Application {
                 _ if monitoring => command_for_monitoring_subagent_view_event(event),
                 _ => command_for_subagent_view_event(event),
             };
+        }
+        // A line standing in the composer's place takes the `/` a command
+        // begins with, and no other text: what reads the Transcript, opens the
+        // panes and follows the Leader goes on as it does over a composer.
+        if self.state.read_only_line().is_some()
+            && matches!(self.state.model.composer_mode(), ComposerMode::Draft)
+        {
+            return command_for_terminal_event(event).filter(reaches_past_the_composer);
         }
         match self.state.model.composer_mode() {
             ComposerMode::Draft => {
@@ -14179,9 +14603,21 @@ fn pending_interventions(snapshot: &SessionSnapshot) -> impl Iterator<Item = Int
         })
 }
 
-/// Whether a terminal event is the reader acting rather than the terminal
-/// reporting: a key press, a click, or a paste is theirs; a resize, a focus
-/// change, and the mouse merely passing over the window are not.
+/// Whether `command` does anything where the composer takes only a command, and
+/// none is begun: all but what writes, sends or walks its draft.
+fn reaches_past_the_composer(command: &CommandId) -> bool {
+    match command {
+        CommandId::InsertText(text) => text == "/",
+        CommandId::PasteText(_)
+        | CommandId::InsertNewline
+        | CommandId::SubmitSteer
+        | CommandId::SubmitQueue
+        | CommandId::HistoryPrevious
+        | CommandId::InvokeSemantic(SemanticCommandId::ComposerClipboardPaste) => false,
+        _ => true,
+    }
+}
+
 /// Whether a command is one of the two that leave. They are answered even
 /// under the whole-frame modal this machine's own Server's loss raises, so a
 /// reader is never held inside a Client that cannot reach anything.
@@ -14192,6 +14628,9 @@ fn leaves_the_application(command: &CommandId) -> bool {
     )
 }
 
+/// Whether a terminal event is the reader acting rather than the terminal
+/// reporting: a key press, a click, or a paste is theirs; a resize, a focus
+/// change, and the mouse merely passing over the window are not.
 fn is_reader_interaction(event: &InputEvent) -> bool {
     match event {
         InputEvent::Key(key) => key.kind == KeyEventKind::Press,
@@ -14209,7 +14648,7 @@ impl TuiState {
             Some(SurfaceAboveInterventions::Selection(surface)) => PointerList::over(surface),
             Some(SurfaceAboveInterventions::ApprovalPosture) => Some(PointerList::ApprovalPosture),
             Some(SurfaceAboveInterventions::Sidebar | SurfaceAboveInterventions::Aside) => None,
-            Some(SurfaceAboveInterventions::UnreachableOrigin) | None => {
+            Some(SurfaceAboveInterventions::UnanswerableOrigin) | None => {
                 let session = self.model.open().reference();
                 if self.approvals.is_open(session) {
                     None
@@ -14258,8 +14697,9 @@ impl TuiState {
         if self.aside_owns_input() {
             return Some(SurfaceAboveInterventions::Aside);
         }
-        self.interventions_are_held()
-            .then_some(SurfaceAboveInterventions::UnreachableOrigin)
+        self.model
+            .interventions_are_out_of_reach()
+            .then_some(SurfaceAboveInterventions::UnanswerableOrigin)
     }
 
     /// Whether a panel that presented itself is still inside the moment it
@@ -14386,7 +14826,7 @@ impl TuiState {
         self.model
             .open()
             .projection()
-            .filter(|_| !self.interventions_are_held())
+            .filter(|_| !self.model.interventions_are_out_of_reach())
             .into_iter()
             .flat_map(|session| super::approval::pending(session.snapshot()))
     }
@@ -14412,7 +14852,7 @@ impl TuiState {
         self.model
             .open()
             .projection()
-            .filter(|_| !self.interventions_are_held())
+            .filter(|_| !self.model.interventions_are_out_of_reach())
             .into_iter()
             .flat_map(|session| {
                 super::questionnaire::pending(session.snapshot()).filter(|q| {

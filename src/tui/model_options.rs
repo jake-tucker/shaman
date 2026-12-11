@@ -6,7 +6,7 @@ use crate::protocol::{
 };
 
 use ratatui::layout::Position;
-use shaman_client_model::model_picker::in_picker_order;
+use shaman_client_model::model_picker::{ModelPicker, in_picker_order};
 
 use super::{
     list_window::ListWindow, model_picker::ModelPickerPurpose, pointer_targets::PointerTargets,
@@ -70,6 +70,8 @@ pub(super) struct ModelOptionRow {
     pub(super) value: String,
     pub(super) selected: bool,
     pub(super) available: bool,
+    /// Why it may not be chosen on the Server it is for, where it may not.
+    pub(super) why_not_allowed: Option<String>,
 }
 
 #[derive(Clone, Debug)]
@@ -246,7 +248,15 @@ impl ModelOptions {
         }
     }
 
-    pub(super) fn choose(&mut self) {
+    /// Opens the choices of the option focus is on, or takes the one focus is
+    /// on among them, where `allowing` lets that option be chosen at all.
+    pub(super) fn choose(&mut self, allowing: &ModelPicker) {
+        if self
+            .selected_descriptor()
+            .is_some_and(|option| allowing.why_option_not_allowed(option).is_some())
+        {
+            return;
+        }
         if self.choices.is_some() {
             self.choose_value();
         } else {
@@ -271,7 +281,9 @@ impl ModelOptions {
             && model.materialize_agent_selection(Some(&effective)).is_ok()
     }
 
-    pub(super) fn rows(&self) -> Vec<ModelOptionRow> {
+    /// The options, each saying why `allowing` does not let it be chosen, where
+    /// it does not.
+    pub(super) fn rows(&self, allowing: &ModelPicker) -> Vec<ModelOptionRow> {
         let (Some(model), Some(staged)) = (&self.model, &self.staged) else {
             return Vec::new();
         };
@@ -292,6 +304,7 @@ impl ModelOptions {
                     available: value
                         .as_ref()
                         .is_none_or(|value| option_value_is_available(descriptor, value)),
+                    why_not_allowed: allowing.why_option_not_allowed(descriptor),
                 }
             })
             .collect()
@@ -753,7 +766,7 @@ mod tests {
         let mut options = ModelOptions::default();
         options.open(model, None);
         let labels = options
-            .rows()
+            .rows(&ModelPicker::default())
             .into_iter()
             .map(|row| row.label)
             .collect::<Vec<_>>();

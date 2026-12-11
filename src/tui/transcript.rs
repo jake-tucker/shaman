@@ -209,6 +209,25 @@ pub(super) struct TranscriptCache {
     selection_epoch: Cell<u64>,
 }
 
+/// How the row of an Intervention still waiting on its reader is drawn.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(super) enum InterventionRows {
+    /// Naming the key that answers it.
+    Answered,
+    /// Only shown, the Session's Remote not letting this side answer it.
+    ReadOnly,
+}
+
+impl InterventionRows {
+    pub(super) const fn of(read_only: bool) -> Self {
+        if read_only {
+            Self::ReadOnly
+        } else {
+            Self::Answered
+        }
+    }
+}
+
 /// Catalog names for the Origin owning the Session, and the cache version
 /// that makes a change to those names visible to the memoized Transcript.
 #[derive(Clone, Copy)]
@@ -369,6 +388,7 @@ impl TranscriptCache {
             hyperlinks,
             None,
             None,
+            InterventionRows::Answered,
         )
     }
 
@@ -392,6 +412,7 @@ impl TranscriptCache {
         // Client's drawing names them, and only a test drawing none passes
         // none.
         places: Option<SpawnPlaces<'_>>,
+        interventions: InterventionRows,
     ) -> Ref<'_, TranscriptView> {
         let key = ViewKey {
             catalog_revision: model_names.map_or(0, |names| names.revision),
@@ -400,6 +421,7 @@ impl TranscriptCache {
             generation,
             session_id: snapshot.session.id,
             revision: snapshot.revision,
+            interventions,
             theme: *theme,
             width,
             hyperlinks,
@@ -446,6 +468,7 @@ impl TranscriptCache {
                     && old.session_id == key.session_id
                     && old.width == key.width
                     && old.hyperlinks == key.hyperlinks
+                    && old.interventions == key.interventions
                     && old.theme == key.theme
                     && old.catalog_revision == key.catalog_revision
                     && old.places_fingerprint == key.places_fingerprint
@@ -479,6 +502,8 @@ struct ViewKey {
     generation: u64,
     session_id: SessionId,
     revision: SessionRevision,
+    /// What a Remote allows moves this under a Transcript already on screen.
+    interventions: InterventionRows,
     theme: Theme,
     width: u16,
     hyperlinks: bool,
@@ -1222,6 +1247,7 @@ struct UnitRenderContext<'a> {
     theme: &'a Theme,
     width: u16,
     hyperlinks: bool,
+    interventions: InterventionRows,
     workspace: &'a Path,
     model_names: Option<TranscriptModelNames<'a>>,
     /// How a delegation's row names where its Subagent was spawned.
@@ -1354,6 +1380,7 @@ impl UnitRendering for TranscriptUnit<'_> {
             theme,
             width,
             hyperlinks,
+            interventions,
             workspace,
             model_names,
             places,
@@ -1391,6 +1418,7 @@ impl UnitRendering for TranscriptUnit<'_> {
                 workspace,
                 model_names,
                 places,
+                interventions,
             ),
             Self::Group {
                 kind,
@@ -1417,6 +1445,7 @@ impl UnitRendering for TranscriptUnit<'_> {
                     workspace,
                     model_names,
                     places,
+                    interventions,
                 );
                 indent_members(&mut projection.lines[start..]);
                 anchor
@@ -1663,6 +1692,7 @@ fn rebuild(
                 && view.key.theme == key.theme
                 && view.key.width == key.width
                 && view.key.hyperlinks == key.hyperlinks
+                && view.key.interventions == key.interventions
                 && view.key.catalog_revision == key.catalog_revision
                 && view.key.places_fingerprint == key.places_fingerprint
         })
@@ -1680,6 +1710,7 @@ fn rebuild(
         theme,
         width,
         hyperlinks: key.hyperlinks,
+        interventions: key.interventions,
         workspace: &snapshot.session.execution_directory.path,
         model_names,
         places,
@@ -2397,7 +2428,16 @@ fn render_activity(
     workspace: &Path,
 ) -> Option<UnitAnchor> {
     render_activity_with_model_names(
-        projection, activity, step, theme, width, hyperlinks, workspace, None, None,
+        projection,
+        activity,
+        step,
+        theme,
+        width,
+        hyperlinks,
+        workspace,
+        None,
+        None,
+        InterventionRows::Answered,
     )
 }
 
@@ -2414,6 +2454,7 @@ fn render_activity_with_model_names(
     workspace: &Path,
     model_names: Option<TranscriptModelNames<'_>>,
     places: Option<SpawnPlaces<'_>>,
+    interventions: InterventionRows,
 ) -> Option<UnitAnchor> {
     match activity {
         Activity::Approval {
@@ -2446,7 +2487,7 @@ fn render_activity_with_model_names(
                     theme.accent.primary,
                 ),
             ];
-            if outcome.is_answerable() {
+            if outcome.is_answerable() && interventions == InterventionRows::Answered {
                 header.push(StyledSpan::chrome(" · Ctrl+Y decide", theme.accent.primary));
             }
             if folded && hidden > 0 {
@@ -2482,14 +2523,14 @@ fn render_activity_with_model_names(
             ..
         } => {
             let folded = step != FoldStep::Expanded;
-            projection.lines.push(StyledLine::from(vec![
+            let mut header = vec![
                 StyledSpan::chrome(
                     format!("  {} ", if folded { "▸" } else { "▾" }),
                     theme.accent.primary,
                 ),
                 StyledSpan::text(
                     format!(
-                        "Questionnaire · {} · {} question(s){}",
+                        "Questionnaire · {} · {} question(s)",
                         match outcome {
                             crate::protocol::QuestionnaireOutcome::SubmissionRejected =>
                                 "Answer not delivered; review and retry",
@@ -2507,15 +2548,14 @@ fn render_activity_with_model_names(
                                 "In a state this Shaman does not know",
                         },
                         questionnaire.questions.len(),
-                        if outcome.is_answerable() {
-                            " · Ctrl+Q answer"
-                        } else {
-                            ""
-                        }
                     ),
                     theme.accent.primary,
                 ),
-            ]));
+            ];
+            if outcome.is_answerable() && interventions == InterventionRows::Answered {
+                header.push(StyledSpan::chrome(" · Ctrl+Q answer", theme.accent.primary));
+            }
+            projection.lines.push(StyledLine::from(header));
             // Whoever answered on the user's behalf is named beneath the
             // Questionnaire's own row, folded or not, so its Answer is never
             // taken for the user's.

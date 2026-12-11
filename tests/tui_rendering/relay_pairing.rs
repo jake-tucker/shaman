@@ -15,7 +15,7 @@
 use std::net::{Ipv4Addr, SocketAddr};
 
 use crate::tui_rendering::support::{
-    deliver_listener, deliver_settings, open_at, rendered_application_rows,
+    begin_invite, deliver_listener, deliver_settings, offering, open_at, rendered_application_rows,
     rendered_application_rows_at, type_terminal_text,
 };
 use crossterm::event::{Event as InputEvent, KeyCode, KeyEvent, KeyModifiers};
@@ -207,7 +207,7 @@ fn a_serve_through_choice_while_serving_is_off_says_serving_must_be_on_too() {
     chosen(&mut application, request, serving_through(logged_in(HOME)));
     assert!(
         prose(&application).contains(&format!(
-            "This server serves through {HOME} once serving is on; /serve turns serving on"
+            "This server serves through {HOME} once serving is on; an invite from /serve turns serving on"
         )),
         "{}",
         prose(&application)
@@ -349,10 +349,7 @@ fn serve_offers_each_relay_served_through_and_logged_in_at_and_the_invite_carrie
     // The address left out, the Invite offers the Relay alone.
     press(&mut application, KeyCode::Char(' '));
     let (request, issuance) = issuance(press(&mut application, KeyCode::Enter));
-    assert_eq!(
-        issuance,
-        IssueInviteRequest::offering(vec![Way::Relay(COMPANY.to_owned())])
-    );
+    assert_eq!(issuance, offering(vec![Way::Relay(COMPANY.to_owned())]));
     application
         .handle_event(ApplicationEvent::InviteIssued {
             request,
@@ -362,7 +359,6 @@ fn serve_offers_each_relay_served_through_and_logged_in_at_and_the_invite_carrie
                 ways: vec![Way::Relay(COMPANY.to_owned())],
                 short_code: None,
             },
-            peers: Vec::new(),
         })
         .expect("show the fresh invite");
     let issued = rendered_application_rows(&application).join("\n");
@@ -469,7 +465,7 @@ fn serve_says_an_invite_has_no_way_to_offer_with_the_listener_off_and_no_relay_s
             "at {width} columns: {shown}"
         );
         assert!(
-            shown.contains("Enter issue invite · Esc close"),
+            shown.contains("Enter issue invite · Esc back"),
             "the keys stay in the box: {shown}"
         );
         assert_eq!(
@@ -557,7 +553,7 @@ fn serve_offers_no_address_where_the_listener_could_not_open_and_says_why() {
         );
         assert!(shown.contains(&format!("[x] Relay {COMPANY}")), "{shown}");
         assert!(
-            shown.contains("Enter issue invite · Esc close"),
+            shown.contains("Enter issue invite · Esc back"),
             "the keys stay in the box: {shown}"
         );
         let (_, issuance) = issuance(press(&mut application, KeyCode::Enter));
@@ -676,7 +672,7 @@ fn an_invite_the_server_refuses_says_why_and_keeps_the_ways_chosen() {
             "the ways stay as the reader chose them: {shown}"
         );
         assert!(
-            shown.contains("Enter issue invite · Esc close"),
+            shown.contains("Enter issue invite · Esc back"),
             "the keys stay in the box: {shown}"
         );
     }
@@ -706,7 +702,6 @@ fn a_late_invite_lands_nowhere() {
                 ways: vec![direct()],
                 short_code: None,
             },
-            peers: Vec::new(),
         })
         .expect("take the late invite");
     let shown = prose(&application);
@@ -2016,6 +2011,7 @@ fn relay_opened_after_a_relay_was_put_right_from_serve_is_the_list_as_ever() {
         vec![serving_through(logged_in(COMPANY))],
     );
     press(&mut application, KeyCode::Esc);
+    press(&mut application, KeyCode::Esc);
     assert!(!prose(&application).contains("Choose invite addresses"));
 
     let request = open_relays(&mut application);
@@ -2099,8 +2095,10 @@ fn leaving_serve_during_a_login_leaves_it_under_way_and_reopening_serve_finds_it
 fn a_login_left_in_serve_is_found_by_relay() {
     let mut application = serve_on(vec![serving_through(relay(COMPANY))]);
     log_in_from_serve(&mut application, COMPANY, pending());
-    press(&mut application, KeyCode::Esc);
-    press(&mut application, KeyCode::Esc);
+    // Out of the login, the picker, and the view beneath it.
+    for _ in 0..3 {
+        press(&mut application, KeyCode::Esc);
+    }
 
     let request = open_relays(&mut application);
     let landed = application
@@ -3185,12 +3183,14 @@ fn reopening_serve_forgets_what_the_frame_before_it_closed_showed() {
         24
     ));
     press_with_no_frame(&mut application, KeyCode::Esc);
+    press_with_no_frame(&mut application, KeyCode::Esc);
 
     type_terminal_text(&mut application, "/serve");
-    let ApplicationTransition::BeginServing { request, .. } =
-        press_with_no_frame(&mut application, KeyCode::Enter)
+    press_with_no_frame(&mut application, KeyCode::Enter);
+    let ApplicationTransition::BeginServing { request } =
+        press_with_no_frame(&mut application, KeyCode::Char('i'))
     else {
-        panic!("/serve prepares serving");
+        panic!("beginning an invite prepares serving");
     };
     prepared(&mut application, request, Vec::new());
     assert_eq!(
@@ -3421,7 +3421,6 @@ fn a_adds_a_relay_only_from_the_picker() {
                 ways: vec![direct()],
                 short_code: None,
             },
-            peers: Vec::new(),
         })
         .expect("show the invite");
     press(&mut application, KeyCode::Char('a'));
@@ -3590,12 +3589,7 @@ fn open_serve(application: &mut Application, addresses: Vec<Way>) {
 
 /// Types `/serve`, answering the preparation it asks for.
 fn begin_serving(application: &mut Application) -> ServeRequest {
-    type_terminal_text(application, "/serve");
-    let ApplicationTransition::BeginServing { request, .. } = press(application, KeyCode::Enter)
-    else {
-        panic!("/serve prepares serving");
-    };
-    request
+    begin_invite(application)
 }
 
 /// Has the preparation `request` asked for find the machine's addresses to

@@ -1,0 +1,597 @@
+//! The view `/serve` opens on: how this machine serves, the Peers paired with
+//! it and the Invite that stands, with what each Peer may do edited there and
+//! Peers removed. Opening it turns nothing on and issues nothing.
+
+use std::net::{Ipv4Addr, SocketAddr};
+
+use crate::tui_rendering::support::{
+    assert_says, begin_invite, deliver_listener, deliver_peers, deliver_settings, offering,
+    open_at, rendered_application_rows_at, said, type_terminal_text,
+};
+use crossterm::event::{Event as InputEvent, KeyCode, KeyEvent, KeyModifiers};
+use shaman::{
+    managed_client::ManagedEvent,
+    protocol::{
+        EffectiveSettings, InviteStanding, InviteState, IssuedInvite, ListenerState, Peer,
+        PeerCapability, PeerGrant, PeerGrantPreset, PostureCeiling, SessionTimestamp, StatedGrant,
+        UpdatePeerRequest, Way,
+    },
+    tui::{Application, ApplicationEvent, ApplicationTransition, SemanticCommandId, ServeRequest},
+};
+
+fn press(application: &mut Application, code: KeyCode) -> ApplicationTransition {
+    // A terminal says Shift beside a capital where it can tell.
+    let modifiers = match code {
+        KeyCode::Char(character) if character.is_uppercase() => KeyModifiers::SHIFT,
+        _ => KeyModifiers::NONE,
+    };
+    application
+        .handle_terminal_event(InputEvent::Key(KeyEvent::new(code, modifiers)))
+        .expect("take a key")
+}
+
+fn press_each(application: &mut Application, codes: impl IntoIterator<Item = KeyCode>) {
+    for code in codes {
+        assert_eq!(press(application, code), ApplicationTransition::Continue);
+    }
+}
+
+fn peer(name: &str, grant: PeerGrant) -> Peer {
+    Peer {
+        id: format!("peer-{name}"),
+        fingerprint: format!("{name}0123456789abcdef"),
+        name: name.to_owned(),
+        behind: false,
+        connected: false,
+        paired_at: None,
+        last_seen_at: None,
+        grant: grant.into(),
+    }
+}
+
+fn ago(minutes: u64) -> Option<SessionTimestamp> {
+    Some(SessionTimestamp(
+        SessionTimestamp::now().0 - minutes * 60_000,
+    ))
+}
+
+/// A desk that works here, connected, and a phone that only reads, which went a
+/// while ago and is too old to be let in.
+fn two_peers() -> Vec<Peer> {
+    vec![
+        Peer {
+            connected: true,
+            paired_at: ago(3 * 24 * 60),
+            ..peer("desk", PeerGrantPreset::Full.grant())
+        },
+        Peer {
+            behind: true,
+            paired_at: ago(90),
+            last_seen_at: ago(2 * 60),
+            ..peer("phone", PeerGrantPreset::Observe.grant())
+        },
+    ]
+}
+
+/// An Application whose Server serves, or does not, with `peers` paired.
+fn application(serving: bool, peers: Vec<Peer>) -> Application {
+    let mut application = Application::default();
+    let mut settings = EffectiveSettings::default();
+    settings.serving.enabled = serving;
+    settings.serving.port = 7777;
+    deliver_settings(&mut application, settings);
+    let listener = if serving {
+        open_at(7777)
+    } else {
+        ListenerState::Off
+    };
+    deliver_listener(&mut application, listener);
+    deliver_peers(&mut application, peers);
+    application
+}
+
+fn opened(serving: bool, peers: Vec<Peer>) -> Application {
+    let mut application = application(serving, peers);
+    type_terminal_text(&mut application, "/serve");
+    assert_eq!(
+        press(&mut application, KeyCode::Enter),
+        ApplicationTransition::Continue,
+        "nothing is asked of the server"
+    );
+    application
+}
+
+#[test]
+fn serve_and_peers_open_on_the_peers_turning_nothing_on_and_issuing_nothing() {
+    for command in ["/serve", "/peers"] {
+        let mut application = application(false, two_peers());
+        type_terminal_text(&mut application, command);
+        assert_eq!(
+            press(&mut application, KeyCode::Enter),
+            ApplicationTransition::Continue,
+            "{command} asks nothing of the server"
+        );
+        assert_says(
+            &application,
+            "Serving is off, so no peer can connect. Beginning an invite turns it on, and it \
+             stays on",
+        );
+        assert_says(&application, "i turn serving on and issue invite");
+        let titled = rendered_application_rows_at(&application, 120, 40).join("\n");
+        assert!(titled.contains("┌ Serving and peers "), "{titled}");
+        assert_says(&application, "Paired peers (2)");
+        assert_says(&application, "desk · Connected");
+        assert_says(&application, "Full · desk0123 · Paired 3 days ago");
+        assert_says(&application, "phone · Last seen 2 hours ago");
+        assert_says(&application, "Observe · ask · phone012 · Paired 1 hour ago");
+        assert_says(&application, "Too old · update Shaman there");
+        let text = said(&application, (120, 40));
+        assert!(!text.contains("Fresh invite"), "{text}");
+        let lower = text.to_lowercase();
+        assert!(
+            !lower.contains("version") && !lower.contains("floor"),
+            "{text}"
+        );
+    }
+}
+
+#[test]
+fn the_view_says_how_serving_stands_and_follows_it() {
+    let mut application = opened(true, Vec::new());
+    assert_says(&application, "Serving is on · listening at [::]:7777");
+    assert_says(&application, "No peers paired yet");
+
+    deliver_listener(
+        &mut application,
+        ListenerState::Failed {
+            reason: "address already in use".to_owned(),
+        },
+    );
+    assert_says(
+        &application,
+        "Serving is on, and its listener is not listening: address already in use",
+    );
+    deliver_listener(&mut application, ListenerState::Off);
+    assert_says(&application, "Serving is on · its listener is off");
+}
+
+#[test]
+fn the_peers_are_followed_as_they_come_go_and_change_with_the_keys_on_the_same_one() {
+    let mut application = opened(true, two_peers());
+    press_each(&mut application, [KeyCode::Down]);
+    assert_says(&application, "› phone");
+
+    let mut peers = two_peers();
+    peers.insert(0, peer("attic", PeerGrant::new([], PostureCeiling::Ask)));
+    peers[1].connected = false;
+    peers[2].connected = true;
+    deliver_peers(&mut application, peers);
+    assert_says(&application, "Paired peers (3)");
+    assert_says(&application, "attic · Last seen not recorded Paused");
+    assert_says(&application, "› phone · Connected");
+
+    deliver_peers(&mut application, vec![two_peers().remove(0)]);
+    assert_says(&application, "› desk");
+}
+
+#[test]
+fn an_invite_is_begun_by_a_key_of_its_own_and_gives_what_is_chosen() {
+    let mut application = application(false, Vec::new());
+    let request = begin_invite(&mut application);
+    let way = Way::Direct(SocketAddr::from((Ipv4Addr::new(10, 0, 0, 8), 7777)));
+    deliver_listener(&mut application, open_at(7777));
+    application
+        .handle_event(ApplicationEvent::ServingPrepared {
+            request,
+            settings: None,
+            candidates: vec![way.clone()],
+        })
+        .expect("load the ways");
+    assert_says(&application, "Whoever redeems it gets: Operate · routine");
+
+    // Let go of, what was changed there changes nothing.
+    press_each(
+        &mut application,
+        [KeyCode::Char('g'), KeyCode::Right, KeyCode::Esc],
+    );
+    assert_says(&application, "Whoever redeems it gets: Operate · routine");
+
+    press_each(&mut application, [KeyCode::Char('g')]);
+    assert_says(&application, "What whoever redeems the invite may do here");
+    assert_says(&application, "› Preset  ‹ Operate ›");
+    press_each(&mut application, [KeyCode::Left]);
+    assert_says(&application, "[x] Read sessions [ ] Operate sessions");
+    // Reading what agents used, and work up to the contained limit, besides.
+    press_each(&mut application, [KeyCode::Down; 4]);
+    press_each(&mut application, [KeyCode::Char(' ')]);
+    press_each(&mut application, [KeyCode::Down; 2]);
+    press_each(&mut application, [KeyCode::Right; 2]);
+    press_each(&mut application, [KeyCode::Enter]);
+    assert_says(&application, "Whoever redeems it gets: Custom · contained");
+
+    let ApplicationTransition::IssueInvite { request, issuance } =
+        press(&mut application, KeyCode::Enter)
+    else {
+        panic!("Enter issues the invite");
+    };
+    let grant = PeerGrant::new(
+        [PeerCapability::SessionsRead, PeerCapability::UsageRead],
+        PostureCeiling::Contained,
+    );
+    assert_eq!(issuance, offering(vec![way.clone()]).granting(grant));
+    application
+        .handle_event(ApplicationEvent::InviteIssued {
+            request,
+            invite: IssuedInvite {
+                invite: "shaman-v1-example".into(),
+                serial: 1,
+                ways: vec![way],
+                short_code: None,
+            },
+        })
+        .expect("show the invite");
+    assert_says(&application, "Fresh invite · Custom · contained");
+    assert_says(&application, "shaman-v1-example");
+
+    // It is there as long as it stands, whatever is closed meanwhile.
+    press_each(&mut application, [KeyCode::Esc]);
+    type_terminal_text(&mut application, "/peers");
+    press_each(&mut application, [KeyCode::Enter]);
+    assert_says(&application, "shaman-v1-example");
+    press_each(&mut application, [KeyCode::Esc]);
+    stands(&mut application, 1, InviteState::Expired);
+    type_terminal_text(&mut application, "/peers");
+    press_each(&mut application, [KeyCode::Enter]);
+    let text = said(&application, (120, 40));
+    assert!(
+        !text.contains("shaman-v1-example") && !text.contains("no longer works"),
+        "one that ended unseen says nothing: {text}"
+    );
+}
+
+fn stands(application: &mut Application, serial: u64, state: InviteState) {
+    application
+        .handle_event(ApplicationEvent::Managed(ManagedEvent::InviteStanding(
+            InviteStanding {
+                serial,
+                state,
+                redeemed_by: None,
+            },
+        )))
+        .expect("hear how the invite stands");
+}
+
+#[test]
+fn an_invite_issued_elsewhere_is_said_to_stand() {
+    let mut application = opened(true, Vec::new());
+    let elsewhere = "An invite not shown here still stands; issuing another replaces it";
+    stands(&mut application, 4, InviteState::Standing);
+    assert_says(&application, elsewhere);
+    stands(&mut application, 4, InviteState::Spent);
+    let text = said(&application, (120, 40));
+    assert!(!text.contains(elsewhere), "{text}");
+}
+
+/// Going back from the picker leaves the view, which is closed from there.
+#[test]
+fn esc_goes_back_from_an_invite_to_the_peers() {
+    let mut application = application(true, two_peers());
+    begin_invite(&mut application);
+    press_each(&mut application, [KeyCode::Esc]);
+    assert_says(&application, "Paired peers (2)");
+    press_each(&mut application, [KeyCode::Esc]);
+    let closed = rendered_application_rows_at(&application, 120, 40).join("\n");
+    assert!(!closed.contains("Paired peers"), "{closed}");
+}
+
+/// The one change `transition` asks for, under its request, of the Peer it
+/// names.
+fn saving(transition: ApplicationTransition) -> (ServeRequest, String, UpdatePeerRequest) {
+    let ApplicationTransition::UpdatePeer {
+        request,
+        peer_id,
+        update,
+    } = transition
+    else {
+        panic!("saving asks for one change: {transition:?}");
+    };
+    (request, peer_id, update)
+}
+
+fn answer(application: &mut Application, request: ServeRequest, result: Result<(), String>) {
+    application
+        .handle_event(ApplicationEvent::PeerUpdateAnswered { request, result })
+        .expect("hear what came of the change");
+}
+
+#[test]
+fn what_a_peer_may_do_is_edited_in_place_and_saved_as_one_change() {
+    for begin in [KeyCode::Enter, KeyCode::Char('e')] {
+        let mut application = opened(true, two_peers());
+        press_each(&mut application, [begin]);
+        assert_says(&application, "What desk may do here");
+        assert_says(&application, "‹ Full ›");
+        assert_says(&application, "[x] Let its agents act here");
+        assert_says(&application, "‹ Unrestricted ›");
+
+        // Down to letting its Agents act, and then to the limit.
+        press_each(&mut application, [KeyCode::Down; 5]);
+        press_each(&mut application, [KeyCode::Char(' ')]);
+        assert_says(&application, "[ ] Let its agents act here");
+        assert_says(
+            &application,
+            "Saving stops whatever its agents have running here.",
+        );
+        press_each(&mut application, [KeyCode::Down, KeyCode::Left]);
+        assert_says(&application, "‹ Contained ›");
+
+        let (request, peer_id, update) = saving(press(&mut application, KeyCode::Enter));
+        assert_eq!(peer_id, "peer-desk");
+        assert_eq!(
+            update,
+            UpdatePeerRequest {
+                grant: StatedGrant {
+                    capabilities: None,
+                    posture_ceiling: Some(PostureCeiling::Contained),
+                },
+                add_capabilities: Vec::new(),
+                remove_capabilities: vec![PeerCapability::AgentsRemote],
+            }
+        );
+        assert_says(&application, "Saving…");
+        press_each(&mut application, [KeyCode::Enter, KeyCode::Left]);
+        assert_says(&application, "‹ Contained ›");
+
+        answer(&mut application, request, Ok(()));
+        let mut peers = two_peers();
+        peers[0].grant = PeerGrant::new(
+            PeerGrantPreset::Operate.capabilities().iter().copied(),
+            PostureCeiling::Contained,
+        )
+        .into();
+        deliver_peers(&mut application, peers);
+        assert_says(&application, "Operate · contained · desk0123");
+    }
+}
+
+#[test]
+fn an_edit_is_let_go_of_by_esc_and_asks_for_nothing_where_nothing_changed() {
+    let mut application = opened(true, two_peers());
+    press_each(
+        &mut application,
+        [KeyCode::Enter, KeyCode::Right, KeyCode::Esc],
+    );
+    assert_says(&application, "Full · desk0123");
+    assert_says(&application, "Paired peers (2)");
+
+    press_each(&mut application, [KeyCode::Enter, KeyCode::Enter]);
+    assert_says(&application, "Paired peers (2)");
+}
+
+#[test]
+fn lowering_a_limit_says_what_it_does_to_what_is_running() {
+    let mut application = opened(true, two_peers());
+    press_each(&mut application, [KeyCode::Enter, KeyCode::Up]);
+    assert_says(&application, "Nothing asks, and nothing is refused");
+    press_each(&mut application, [KeyCode::Left]);
+    assert_says(
+        &application,
+        "Saving holds whatever its agents have running here to this limit, and interrupts what \
+         cannot change while it works.",
+    );
+}
+
+#[test]
+fn a_change_refused_says_why_and_is_still_there_to_save() {
+    let mut application = opened(true, two_peers());
+    press_each(&mut application, [KeyCode::Enter, KeyCode::Right]);
+    assert_says(&application, "‹ Paused ›");
+    let (first, _, asked) = saving(press(&mut application, KeyCode::Enter));
+    let why = "the peers could not be written";
+    answer(&mut application, first, Err(why.to_owned()));
+    assert_says(&application, why);
+    assert_says(&application, "‹ Paused ›");
+    let (again, _, asked_again) = saving(press(&mut application, KeyCode::Enter));
+    assert_eq!(asked_again, asked);
+
+    // An answer to the first, come late, is not one to the second.
+    answer(&mut application, first, Ok(()));
+    assert_says(&application, "Saving…");
+    answer(&mut application, again, Ok(()));
+    assert_says(&application, "Paired peers (2)");
+}
+
+/// Left before its answer, an edit refused says so beside the peers.
+#[test]
+fn a_change_refused_once_its_editor_is_left_says_why_beside_the_peers() {
+    let mut application = opened(true, two_peers());
+    press_each(&mut application, [KeyCode::Enter, KeyCode::Right]);
+    let (request, ..) = saving(press(&mut application, KeyCode::Enter));
+    press_each(&mut application, [KeyCode::Esc]);
+    answer(
+        &mut application,
+        request,
+        Err("the peers could not be written".to_owned()),
+    );
+    assert_says(&application, "the peers could not be written");
+    assert_says(&application, "Paired peers (2)");
+}
+
+/// With Peers paired and Serving deliberately off, beginning an Invite lets them
+/// in, and going back leaves it so: both are said before and after.
+#[test]
+fn beginning_an_invite_says_it_turns_serving_on_and_whom_that_lets_in() {
+    let mut application = application(false, two_peers());
+    let request = begin_invite(&mut application);
+    let mut settings = EffectiveSettings::default();
+    settings.serving.enabled = true;
+    deliver_settings(&mut application, settings);
+    deliver_listener(&mut application, open_at(7777));
+    application
+        .handle_event(ApplicationEvent::ServingPrepared {
+            request,
+            settings: None,
+            candidates: Vec::new(),
+        })
+        .expect("load the ways");
+    assert_says(
+        &application,
+        "Serving was off and is now on, so the 2 peers paired with it can connect. Going back \
+         leaves it on; /settings turns it off",
+    );
+    press_each(&mut application, [KeyCode::Esc]);
+    assert_says(&application, "Serving is on · listening at");
+    assert_says(&application, "i issue invite");
+
+    // Where it was on already, nothing of that is said.
+    let mut application = self::application(true, two_peers());
+    let request = begin_invite(&mut application);
+    application
+        .handle_event(ApplicationEvent::ServingPrepared {
+            request,
+            settings: None,
+            candidates: Vec::new(),
+        })
+        .expect("load the ways");
+    let picker = said(&application, (140, 40));
+    assert!(!picker.contains("now on"), "{picker}");
+}
+
+#[test]
+fn an_edit_is_over_where_its_peer_is_removed_from_elsewhere() {
+    let mut application = opened(true, two_peers());
+    press_each(&mut application, [KeyCode::Enter, KeyCode::Right]);
+    deliver_peers(&mut application, vec![two_peers().remove(1)]);
+    assert_says(
+        &application,
+        "That peer is no longer paired with this machine",
+    );
+    assert_says(&application, "Paired peers (1)");
+}
+
+#[test]
+fn one_peer_is_removed_by_a_key_pressed_twice() {
+    let mut application = opened(true, two_peers());
+    press_each(&mut application, [KeyCode::Down, KeyCode::Char('x')]);
+    assert_says(&application, "Remove “phone”?");
+    assert_says(&application, "it needs a new invite to pair again.");
+    assert_says(&application, "x confirm removal");
+    // Every other key puts it down, and does nothing else.
+    press_each(&mut application, [KeyCode::Char('i')]);
+    let text = said(&application, (120, 40));
+    assert!(!text.contains("Remove “phone”?"), "{text}");
+    press_each(&mut application, [KeyCode::Char('x')]);
+    press_each(&mut application, [KeyCode::Char('X')]);
+    let text = said(&application, (120, 40));
+    assert!(!text.contains("Remove"), "{text}");
+
+    press_each(&mut application, [KeyCode::Char('x')]);
+    assert_eq!(
+        press(&mut application, KeyCode::Char('x')),
+        ApplicationTransition::RemovePeer("peer-phone".to_owned())
+    );
+    assert_says(&application, "Removing…");
+    application
+        .handle_event(ApplicationEvent::ServingOperationFailed(
+            "the server did not answer".to_owned(),
+        ))
+        .expect("hear it failed");
+    assert_says(&application, "the server did not answer");
+}
+
+/// The key is pressed on a Peer, and stays on it however the list moves before
+/// the second press.
+#[test]
+fn a_removal_armed_is_of_the_peer_it_was_armed_on_wherever_that_moves() {
+    let mut application = opened(true, two_peers());
+    press_each(&mut application, [KeyCode::Char('x')]);
+    assert_says(&application, "Remove “desk”?");
+    let mut peers = two_peers();
+    peers.insert(0, peer("attic", PeerGrantPreset::Operate.grant()));
+    deliver_peers(&mut application, peers);
+    assert_says(&application, "Remove “desk”?");
+    assert_says(&application, "› desk");
+    assert_eq!(
+        press(&mut application, KeyCode::Char('x')),
+        ApplicationTransition::RemovePeer("peer-desk".to_owned())
+    );
+}
+
+#[test]
+fn every_peer_is_removed_at_once_by_a_key_pressed_twice_naming_how_many() {
+    let mut application = opened(true, two_peers());
+    press_each(&mut application, [KeyCode::Char('X')]);
+    assert_says(&application, "Remove all 2 peers of this server?");
+    assert_says(
+        &application,
+        "any invite not yet redeemed stops working. X confirm removing all 2",
+    );
+
+    // Another pairing meanwhile puts it down: it was asked of two.
+    let mut three = two_peers();
+    three.push(peer("attic", PeerGrantPreset::Operate.grant()));
+    deliver_peers(&mut application, three);
+    let text = said(&application, (120, 40));
+    assert!(!text.contains("Remove all"), "{text}");
+
+    press_each(&mut application, [KeyCode::Char('X')]);
+    assert_says(&application, "Remove all 3 peers of this server?");
+    assert_eq!(
+        press(&mut application, KeyCode::Char('X')),
+        ApplicationTransition::RemoveEveryPeer
+    );
+    application
+        .handle_event(ApplicationEvent::PeersRemoved)
+        .expect("hear they are removed");
+    deliver_peers(&mut application, Vec::new());
+    assert_says(&application, "No peers paired yet");
+}
+
+/// What asks for the second press, and the keys, are whole at any size, as is
+/// the Peer it is of.
+#[test]
+fn a_removal_is_asked_for_whole_however_short_the_terminal() {
+    let mut application = opened(
+        true,
+        (0..12)
+            .map(|index| {
+                peer(
+                    &format!("machine-{index:02}"),
+                    PeerGrantPreset::Full.grant(),
+                )
+            })
+            .collect(),
+    );
+    press_each(&mut application, [KeyCode::Down; 7]);
+    press_each(&mut application, [KeyCode::Char('x')]);
+    for size in [(120, 40), (80, 24), (80, 14), (60, 14)] {
+        let text = said(&application, size);
+        for wanted in [
+            "Remove “machine-07”?",
+            "it needs a new invite to pair again.",
+            "› machine-07",
+            "x confirm removal",
+            "any other key cancels",
+        ] {
+            assert!(text.contains(wanted), "{wanted:?} at {size:?}: {text}");
+        }
+    }
+}
+
+#[test]
+fn the_acts_of_the_view_have_names_of_their_own() {
+    for (command, id) in [
+        (SemanticCommandId::ServeIssueInvite, "serve.invite.begin"),
+        (SemanticCommandId::ServeInviteGrant, "serve.invite.grant"),
+        (SemanticCommandId::ServeEditPeer, "serve.peer.edit"),
+        (SemanticCommandId::ServeGrantSave, "serve.grant.save"),
+        (SemanticCommandId::ServeGrantCancel, "serve.grant.cancel"),
+        (SemanticCommandId::ServeRemovePeer, "serve.peer.remove"),
+        (
+            SemanticCommandId::ServeRemoveEveryPeer,
+            "serve.peers.remove",
+        ),
+    ] {
+        assert_eq!(command.as_str(), id);
+    }
+}
