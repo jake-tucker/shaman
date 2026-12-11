@@ -746,6 +746,34 @@ pub(crate) fn granting(name: &str, grant: shaman_protocol::PeerGrant) -> shaman_
     }
 }
 
+/// A Peer of this machine's Server named `name`, whose key's fingerprint begins with `begins`, which holds `grant` and
+/// was never heard of but for that.
+pub(crate) fn peer(
+    name: &str,
+    begins: &str,
+    grant: shaman_protocol::PeerGrant,
+) -> shaman_protocol::Peer {
+    let fingerprint = format!("{begins:0<64}");
+    shaman_protocol::Peer {
+        id: fingerprint.clone(),
+        fingerprint,
+        name: name.to_owned(),
+        behind: false,
+        connected: false,
+        paired_at: None,
+        last_seen_at: None,
+        grant: grant.into(),
+    }
+}
+
+/// Feeds `peers` as this machine's Server's pushed list of its Peers (`ManagedEvent::Peers`).
+pub(crate) fn peers(window: &mut Window, peers: Vec<shaman_protocol::Peer>) {
+    let _ = window.model.apply(ClientEvent::Lifecycle {
+        event: Box::new(ManagedEvent::Peers(peers)),
+        moment: std::time::Instant::now(),
+    });
+}
+
 /// Feeds `remotes` as the Server's pushed list of paired Remotes (`ManagedEvent::Remotes`).
 pub(crate) fn remotes(window: &mut Window, remotes: Vec<shaman_protocol::Remote>) {
     let _ = window.model.apply(ClientEvent::Lifecycle {

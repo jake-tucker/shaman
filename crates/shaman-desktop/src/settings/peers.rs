@@ -1,0 +1,712 @@
+//! "Paired peers", beneath the Serving rows of the settings view's Orchestration group: the machines and phones that
+//! may reach this machine's Server, as it tells them live, what each may do here and how to change or end that.
+//!
+//! What a row says, the Grant being edited and what asks before a removal are the model's
+//! (`shaman_client_model::paired_peers`), the TUI's too; how they are laid out, and which request is awaited, is here
+//! ([`PeersView`]). An edit is kept apart until "Save", which asks for the whole of it at once, since narrowing a Peer
+//! part by part would cut what it follows and stop what its Agents have running more than once. Each request is the
+//! window's own ([`crate::run::own`]); what it changed arrives with the Peers the Server tells next, so an answer here
+//! only says whether it was done. No Invite is issued here: that is a terminal's.
+
+use rune::{Cursor, El, TextStyle, Tx, col, el, row, text};
+use rune_kit::{Button, ButtonVariant, Checkbox, ControlSize, Kit, SegmentedControl};
+use shaman_client_model::paired_peers::{
+    ChoiceWords, GrantChoice, GrantDraft, PeerEdit, PeerReading, RemovalWords, capability_words,
+    ceiling_words,
+};
+use shaman_client_model::status::StatusRole;
+use shaman_protocol::{Peer, PeerCapability, PostureCeiling};
+
+use super::MAIN_TAB_INDEX;
+use crate::run::Ask;
+use crate::run::own::{OwnRequest, PeersAnswer, PeersRequest};
+use crate::theme;
+use crate::window::Window;
+
+pub(crate) mod removal;
+#[cfg(test)]
+mod tests;
+
+/// What heads the section.
+pub(crate) const HEADING: &str = "Paired peers";
+
+/// What the section says where no Peer is paired, and how one comes to be.
+pub(crate) const NONE_PAIRED: &str = "No machine or phone is paired with this one. Run `shaman serve invite` in a \
+                                      terminal to invite one.";
+
+/// What opens a Peer's editor, and what it ends by.
+pub(crate) const EDIT_ACCESS: &str = "Edit access";
+pub(crate) const SAVE: &str = "Save";
+pub(crate) const CANCEL: &str = "Cancel";
+
+/// What opens each confirmation.
+pub(crate) const REMOVE_PEER: &str = "Remove peer…";
+pub(crate) const REMOVE_ALL_PEERS: &str = "Remove all peers…";
+
+/// What a Peer's fingerprint says once its whole was copied.
+const COPIED: &str = "Copied";
+
+/// What the keys of everything in the section begin with, by which the sheet leaves Return to the controls there.
+pub(crate) const KEY_PREFIX: &str = "settings-peer";
+
+pub(crate) const SECTION_KEY: &str = "settings-peers";
+pub(crate) const HEADING_KEY: &str = "settings-peers-heading";
+pub(crate) const COUNT_KEY: &str = "settings-peers-count";
+pub(crate) const EMPTY_KEY: &str = "settings-peers-empty";
+pub(crate) const REMOVE_ALL_KEY: &str = "settings-peers-remove-all";
+pub(crate) const PRESETS_KEY: &str = "settings-peer-presets";
+pub(crate) const CEILINGS_KEY: &str = "settings-peer-ceilings";
+pub(crate) const WARNING_KEY: &str = "settings-peer-warning";
+pub(crate) const REFUSAL_KEY: &str = "settings-peer-refusal";
+pub(crate) const SAVE_KEY: &str = "settings-peer-save";
+pub(crate) const CANCEL_KEY: &str = "settings-peer-cancel";
+
+/// The key of the Peer `id`'s row, and of `part` of it.
+pub(crate) fn peer_key(id: &str) -> String {
+    format!("{KEY_PREFIX}-{id}")
+}
+
+pub(crate) fn part_key(id: &str, part: &str) -> String {
+    format!("{KEY_PREFIX}-{id}-{part}")
+}
+
+/// The key of the checkbox that allows `capability` in the editor open.
+pub(crate) fn capability_key(capability: PeerCapability) -> String {
+    format!("{KEY_PREFIX}-allow-{}", capability.wire_name())
+}
+
+/// What the window holds of the section beside the Peers the model has.
+#[derive(Clone, Debug, Default)]
+pub(crate) struct PeersView {
+    /// The Peer whose access is being edited, under its own row.
+    edit: Option<PeerEdit>,
+    /// The request that saves it, while it is awaited.
+    saving: Option<u64>,
+    /// The removal asked about, while its confirmation stands.
+    pub(super) removal: Option<removal::RemovalDialog>,
+    /// The Peer whose fingerprint was copied last.
+    copied: Option<String>,
+    next_request_id: u64,
+}
+
+impl PeersView {
+    /// Lets go of everything the reader has open here.
+    pub(super) fn clear(&mut self) {
+        *self = Self {
+            next_request_id: self.next_request_id,
+            ..Self::default()
+        };
+    }
+
+    pub(super) fn take_request_id(&mut self) -> u64 {
+        self.next_request_id += 1;
+        self.next_request_id
+    }
+
+    /// Opens `peer`'s editor with `change` made, for a scene.
+    #[cfg(any(debug_assertions, test))]
+    pub(crate) fn pose_edit(&mut self, peer: &Peer, change: impl FnOnce(&mut GrantDraft)) {
+        self.edit = PeerEdit::of(peer);
+        if let Some(draft) = self.edit.as_mut().and_then(PeerEdit::draft_mut) {
+            change(draft);
+        }
+    }
+
+    /// Stands the confirmation for removing the Peer `id`, or every one, for a scene.
+    #[cfg(any(debug_assertions, test))]
+    pub(crate) fn pose_removal(&mut self, id: Option<String>) {
+        self.removal = Some(removal::RemovalDialog::of(
+            id.map_or(removal::Target::Every, removal::Target::One),
+        ));
+    }
+
+    /// The edit open, where one is.
+    pub(crate) fn edit(&self) -> Option<&PeerEdit> {
+        self.edit.as_ref()
+    }
+
+    fn edits(&self, peer: &Peer) -> Option<&PeerEdit> {
+        self.edit.as_ref().filter(|edit| edit.peer_id() == peer.id)
+    }
+}
+
+/// `request`, as the window asks it.
+pub(super) fn peers_ask(request: PeersRequest) -> Ask {
+    Ask::Own(OwnRequest::Peers(request))
+}
+
+impl Window {
+    /// Opens the editor of what the Peer `id` may do, letting go of any other's.
+    pub(crate) fn edit_peer(&mut self, id: &str, tx: &mut Tx) {
+        let view = &mut self.settings.peers;
+        if view.saving.is_some() {
+            return;
+        }
+        let peer = self.model.peers().iter().find(|peer| peer.id == id);
+        view.edit = peer.and_then(PeerEdit::of);
+        if view.edit.is_some() {
+            tx.scroll_into_view_in(super::SETTINGS_LIST_KEY, SAVE_KEY);
+        }
+    }
+
+    /// Changes the Grant being edited by `change`, where one is and is not being saved.
+    fn change_peer_grant(&mut self, change: impl FnOnce(&mut GrantDraft)) {
+        if let Some(draft) = self
+            .settings
+            .peers
+            .edit
+            .as_mut()
+            .and_then(PeerEdit::draft_mut)
+        {
+            change(draft);
+        }
+    }
+
+    /// Lets go of the edit open, unless it is being saved, and answers whether one was open.
+    pub(crate) fn cancel_peer_edit(&mut self, tx: &mut Tx) -> bool {
+        let view = &mut self.settings.peers;
+        let Some(edit) = &view.edit else {
+            return false;
+        };
+        if view.saving.is_none() {
+            tx.focus_when_shown(part_key(edit.peer_id(), "edit"), false);
+            view.edit = None;
+        }
+        true
+    }
+
+    /// Asks the Server for the whole of the edit open, in one request.
+    pub(crate) fn save_peer_edit(&mut self) {
+        let request_id = self.settings.peers.take_request_id();
+        let view = &mut self.settings.peers;
+        let Some((peer_id, request)) = view.edit.as_mut().and_then(|edit| {
+            let request = edit.save()?;
+            Some((edit.peer_id().to_owned(), request))
+        }) else {
+            return;
+        };
+        view.saving = Some(request_id);
+        self.reply(vec![peers_ask(PeersRequest::Update {
+            request_id,
+            peer_id,
+            request,
+        })]);
+    }
+
+    /// Copies the whole of the Peer `id`'s fingerprint.
+    fn copy_peer_fingerprint(&mut self, id: &str, tx: &mut Tx) {
+        let Some(peer) = self.model.peers().iter().find(|peer| peer.id == id) else {
+            return;
+        };
+        self.services.clipboard.copy(tx, peer.fingerprint.clone());
+        self.settings.peers.copied = Some(id.to_owned());
+    }
+
+    /// Takes that the Server has told its Peers anew: an edit goes on over what its Peer holds now, and what was open
+    /// over a Peer no longer paired goes.
+    pub(crate) fn peers_told(&mut self, tx: &mut Tx) {
+        let peers = self.model.peers();
+        let view = &mut self.settings.peers;
+        if view.edit.as_mut().is_some_and(|edit| !edit.follow(peers)) {
+            view.edit = None;
+            view.saving = None;
+        }
+        if view
+            .removal
+            .as_ref()
+            .is_some_and(|dialog| dialog.words(peers).is_none())
+        {
+            view.removal = None;
+            if self.settings.is_open() {
+                tx.focus_when_shown(REMOVE_ALL_KEY, false);
+            }
+        }
+    }
+
+    /// What one of the section's requests came to. What it changed is told with the Peers.
+    pub(crate) fn take_peers_answer(&mut self, answer: PeersAnswer, tx: &mut Tx) {
+        match answer {
+            PeersAnswer::Updated { request_id, result } => {
+                let view = &mut self.settings.peers;
+                if view.saving != Some(request_id) {
+                    return;
+                }
+                view.saving = None;
+                let Some(edit) = view.edit.as_mut() else {
+                    return;
+                };
+                match result {
+                    Ok(()) => {
+                        tx.focus_when_shown(part_key(edit.peer_id(), "edit"), false);
+                        view.edit = None;
+                    }
+                    Err(failure) => {
+                        edit.refused(failure.message);
+                        // Saying why takes a line, which would push the way to ask again out of view.
+                        tx.scroll_into_view_in(super::SETTINGS_LIST_KEY, SAVE_KEY);
+                    }
+                }
+            }
+            PeersAnswer::Removed { request_id, result } => {
+                self.land_peer_removal(request_id, result, tx);
+            }
+        }
+    }
+}
+
+/// `button`, kept among the sheet's Tab stops whether or not macOS's Keyboard Navigation is on, and pressed by Return.
+fn reached(button: El) -> El {
+    button
+        .tab_index(MAIN_TAB_INDEX)
+        .press_on_return()
+        .on_key(|_: &mut Window, _, _| false)
+}
+
+/// The section, its Peers in the order the Server lists them.
+pub(super) fn section(window: &Window, stacked: bool, kit: &Kit) -> El {
+    let c = &kit.c;
+    let peers = window.model.peers();
+    let remove_all = reached(
+        Button::new(REMOVE_ALL_PEERS)
+            .variant(ButtonVariant::Danger)
+            .control_size(ControlSize::Small)
+            .disabled(peers.is_empty())
+            .on_press(Window::open_removal_of_every_peer)
+            .build(kit)
+            .key(REMOVE_ALL_KEY),
+    );
+    let mut list = col()
+        .key(SECTION_KEY)
+        .role("group")
+        .label(HEADING)
+        .w_full()
+        .min_w(0.0)
+        .px(12.0)
+        .pt(4.0)
+        .pb(16.0)
+        .gap(8.0)
+        .child(
+            row()
+                .w_full()
+                .px(8.0)
+                .gap(6.0)
+                .center_y()
+                .child(
+                    text(HEADING)
+                        .key(HEADING_KEY)
+                        .role("heading")
+                        .level(3)
+                        .font(kit.ty.ui_medium)
+                        .color(c.text_base),
+                )
+                .child(
+                    text(peers.len().to_string())
+                        .key(COUNT_KEY)
+                        .font(kit.ty.small)
+                        .color(c.text_muted)
+                        .label(match peers.len() {
+                            1 => "1 peer".to_owned(),
+                            count => format!("{count} peers"),
+                        }),
+                )
+                .child(el().grow(1.0))
+                .child(remove_all),
+        );
+    if peers.is_empty() {
+        return list.child(
+            text(NONE_PAIRED)
+                .key(EMPTY_KEY)
+                .font(kit.ty.small)
+                .color(c.text_muted)
+                .px(8.0)
+                .wrap(),
+        );
+    }
+    for peer in peers {
+        list = list.child(card(window, peer, stacked, kit));
+    }
+    list
+}
+
+/// One Peer: its name and how it stands, what it may do here and since when, and, while its access is edited, the
+/// editor beneath.
+fn card(window: &Window, peer: &Peer, stacked: bool, kit: &Kit) -> El {
+    let c = &kit.c;
+    let view = &window.settings.peers;
+    let said = PeerReading::of(peer, window.session_clock.now());
+    let key = |part: &str| part_key(&peer.id, part);
+    let editing = view.edits(peer);
+
+    let standing = if said.connected {
+        row()
+            .gap(5.0)
+            .center_y()
+            .child(
+                el().size(6.0, 6.0)
+                    .radius(3.0)
+                    .fill(theme::role(kit, StatusRole::Success))
+                    .a11y_hidden(),
+            )
+            .child(
+                text(said.seen)
+                    .key(key("seen"))
+                    .font(kit.ty.small)
+                    .color(theme::role(kit, StatusRole::Success)),
+            )
+    } else {
+        row().child(
+            text(said.seen)
+                .key(key("seen"))
+                .font(kit.ty.small)
+                .color(c.text_muted),
+        )
+    };
+    let title = row()
+        .grow(1.0)
+        .min_w(0.0)
+        .gap(8.0)
+        .center_y()
+        .child(
+            text(said.name.to_owned())
+                .key(key("name"))
+                .font(kit.ty.ui_medium)
+                .color(c.text_base)
+                .truncate()
+                .min_w(0.0),
+        )
+        .child(standing);
+
+    let (edited, removed) = (peer.id.clone(), peer.id.clone());
+    let actions = row()
+        .gap(6.0)
+        .center_y()
+        .child(
+            reached(
+                Button::new(EDIT_ACCESS)
+                    .variant(ButtonVariant::Outline)
+                    .control_size(ControlSize::Small)
+                    .disabled(said.access.is_none() || view.saving.is_some())
+                    .on_press(move |window: &mut Window, tx: &mut Tx| {
+                        if !window
+                            .settings
+                            .peers
+                            .edit()
+                            .is_some_and(|edit| edit.peer_id() == edited)
+                        {
+                            window.edit_peer(&edited, tx);
+                        } else {
+                            window.cancel_peer_edit(tx);
+                        }
+                    })
+                    .build(kit)
+                    .key(key("edit")),
+            )
+            .label(format!("{EDIT_ACCESS} of {}", peer.name))
+            .expanded(editing.is_some()),
+        )
+        .child(
+            reached(
+                Button::new(REMOVE_PEER)
+                    .variant(ButtonVariant::Ghost)
+                    .control_size(ControlSize::Small)
+                    .on_press(move |window: &mut Window, tx: &mut Tx| {
+                        window.open_removal_of_peer(&removed, tx);
+                    })
+                    .build(kit)
+                    .key(key("remove")),
+            )
+            .label(format!("Remove {}…", peer.name)),
+        );
+    let head = if stacked {
+        col().w_full().gap(8.0).child(title).child(actions)
+    } else {
+        row()
+            .w_full()
+            .min_w(0.0)
+            .gap(12.0)
+            .center_y()
+            .child(title)
+            .child(actions)
+    };
+
+    let mut facts = row()
+        .w_full()
+        .min_w(0.0)
+        .gap(8.0)
+        .center_y()
+        .wrap()
+        .children(
+            said.access
+                .map(|access| crate::restricted::pill(access, kit).key(key("access"))),
+        )
+        .children(said.paired.map(|paired| {
+            text(paired)
+                .key(key("paired"))
+                .font(kit.ty.small)
+                .color(c.text_muted)
+        }));
+    facts = facts.child(fingerprint(window, peer, said.fingerprint, kit));
+
+    let mut card = col()
+        .key(peer_key(&peer.id))
+        .role("group")
+        .label(peer.name.clone())
+        .w_full()
+        .min_w(0.0)
+        .padding(12.0)
+        .gap(8.0)
+        .radius(kit.radius.lg)
+        .fill(c.bg_base)
+        .border(1.0, c.border_base)
+        .child(head)
+        .child(facts);
+    if let Some(behind) = said.behind {
+        card = card.child(
+            text(behind)
+                .key(key("behind"))
+                .font(kit.ty.small_medium)
+                .color(theme::role(kit, StatusRole::Warning))
+                .wrap(),
+        );
+    }
+    card.children(editing.map(|edit| editor(edit, stacked, kit)))
+}
+
+/// Enough of the fingerprint to tell the Peer by, which a press copies the whole of.
+fn fingerprint(window: &Window, peer: &Peer, short: &str, kit: &Kit) -> El {
+    let c = &kit.c;
+    let copied = window.settings.peers.copied.as_deref() == Some(peer.id.as_str());
+    let id = peer.id.clone();
+    reached(
+        kit.interactive(
+            row()
+                .gap(5.0)
+                .px(5.0)
+                .py(2.0)
+                .center_y()
+                .radius(kit.radius.sm)
+                .child(
+                    text(short.to_owned())
+                        .key(part_key(&peer.id, "fingerprint-text"))
+                        .font(TextStyle {
+                            size: 11.0,
+                            line_height: 15.0,
+                            ..kit.ty.mono
+                        })
+                        .color(c.text_muted),
+                )
+                .child(if copied {
+                    text(COPIED)
+                        .key(part_key(&peer.id, "copied"))
+                        .font(kit.ty.small)
+                        .color(c.text_faint)
+                } else {
+                    rune::icon(&super::COPY_ICON, 11.0).color(c.icon_faint)
+                }),
+        )
+        .key(part_key(&peer.id, "fingerprint"))
+        .role("button")
+        .cursor(Cursor::Pointer)
+        .label(format!("Copy fingerprint of {}", peer.name))
+        .help(format!("Copy {}", peer.fingerprint))
+        .preserve_focus_on_press(true)
+        .on_press(move |window: &mut Window, tx: &mut Tx| {
+            window.copy_peer_fingerprint(&id, tx);
+        }),
+    )
+}
+
+/// The editor of what a Peer may do: a choice of the whole, each Capability on its own, how far its work may run by
+/// itself, what saving does at once, and "Save" beside "Cancel".
+fn editor(edit: &PeerEdit, stacked: bool, kit: &Kit) -> El {
+    let c = &kit.c;
+    let draft = edit.draft();
+    let saving = edit.is_saving();
+
+    let chosen = draft.choice();
+    let presets = choices(
+        PRESETS_KEY,
+        "Preset",
+        &GrantChoice::ALL.map(GrantChoice::words),
+        GrantChoice::ALL
+            .iter()
+            .position(|choice| Some(*choice) == chosen),
+        "Custom: what is ticked below, and nothing else",
+        |window, index| window.change_peer_grant(|draft| draft.choose(GrantChoice::ALL[index])),
+        kit,
+    );
+    let mut allowed = col()
+        .key("settings-peer-capabilities")
+        .role("group")
+        .label("Allowed")
+        .w_full()
+        .gap(6.0);
+    for capability in PeerCapability::ALL {
+        let words = capability_words(capability);
+        allowed = allowed.child(
+            Checkbox::new(draft.allows(capability))
+                .label(words.label)
+                .hide_label()
+                .disabled(saving)
+                .on_toggle(move |window: &mut Window| {
+                    window.change_peer_grant(|draft| draft.toggle(capability));
+                })
+                .build(kit)
+                .key(capability_key(capability))
+                .description(words.about)
+                .child(
+                    col()
+                        .shrink()
+                        .min_w(0.0)
+                        .a11y_hidden()
+                        .child(text(words.label).font(kit.ty.ui).color(c.text_base))
+                        .child(
+                            text(words.about)
+                                .font(kit.ty.small)
+                                .color(c.text_faint)
+                                .wrap(),
+                        ),
+                )
+                .gap(8.0)
+                .tab_index(MAIN_TAB_INDEX)
+                .on_key(|_: &mut Window, _, _| false),
+        );
+    }
+    let ceilings = choices(
+        CEILINGS_KEY,
+        "Approval posture limit",
+        &PostureCeiling::ALL.map(ceiling_words),
+        PostureCeiling::ALL
+            .iter()
+            .position(|ceiling| *ceiling == draft.posture_ceiling()),
+        ceiling_words(PostureCeiling::Unknown).about,
+        |window, index| window.change_peer_grant(|draft| draft.reach(PostureCeiling::ALL[index])),
+        kit,
+    );
+
+    let labelled = |label: &'static str, body: El| {
+        let label = text(label)
+            .font(kit.ty.small_medium)
+            .color(c.text_muted)
+            .a11y_hidden();
+        if stacked {
+            col().w_full().gap(6.0).child(label).child(body)
+        } else {
+            row()
+                .w_full()
+                .gap(12.0)
+                .child(row().w(132.0).pt(5.0).child(label))
+                .child(col().grow(1.0).min_w(0.0).child(body))
+        }
+    };
+    let mut panel = col()
+        .key("settings-peer-editor")
+        .role("group")
+        .label(EDIT_ACCESS)
+        .w_full()
+        .min_w(0.0)
+        .pt(12.0)
+        .gap(14.0)
+        .border_sides([1.0, 0.0, 0.0, 0.0], c.border_muted)
+        .child(labelled("Preset", presets))
+        .child(labelled("Allowed", allowed))
+        .child(labelled("Approval limit", ceilings));
+    if let Some(warning) = draft.warning() {
+        panel = panel.child(
+            text(warning)
+                .key(WARNING_KEY)
+                .role("status")
+                .live_region(rune::LiveRegion::Polite)
+                .font(kit.ty.small)
+                .color(theme::role(kit, StatusRole::Warning))
+                .wrap(),
+        );
+    }
+    if let Some(refusal) = edit.refusal() {
+        panel = panel.child(
+            text(refusal.to_owned())
+                .key(REFUSAL_KEY)
+                .role("status")
+                .live_region(rune::LiveRegion::Polite)
+                .font(kit.ty.small)
+                .color(c.danger.fg)
+                .wrap(),
+        );
+    }
+    let save = if saving {
+        crate::controls::busy_button("Saving…", ControlSize::Small, kit).key(SAVE_KEY)
+    } else {
+        reached(
+            Button::new(SAVE)
+                .variant(ButtonVariant::Contrast)
+                .control_size(ControlSize::Small)
+                .disabled(draft.request().is_none())
+                .on_press(Window::save_peer_edit)
+                .build(kit)
+                .key(SAVE_KEY),
+        )
+    };
+    panel.child(
+        row()
+            .w_full()
+            .gap(8.0)
+            .center_y()
+            .child(el().grow(1.0))
+            .child(reached(
+                Button::new(CANCEL)
+                    .variant(ButtonVariant::Outline)
+                    .control_size(ControlSize::Small)
+                    .disabled(saving)
+                    .on_press(|window: &mut Window, tx: &mut Tx| {
+                        window.cancel_peer_edit(tx);
+                    })
+                    .build(kit)
+                    .key(CANCEL_KEY),
+            ))
+            .child(save),
+    )
+}
+
+/// One choice among `words`, the one at `selected` made, and under it what that one means, or `unselected` where it is
+/// none of them.
+fn choices(
+    key: &'static str,
+    label: &'static str,
+    words: &[ChoiceWords],
+    selected: Option<usize>,
+    unselected: &'static str,
+    pick: impl Fn(&mut Window, usize) + Clone + 'static,
+    kit: &Kit,
+) -> El {
+    let labels = words.iter().map(|words| words.label).collect::<Vec<_>>();
+    let mut control = SegmentedControl::new(&labels, selected)
+        .label(label)
+        .fit()
+        .on_pick(move |window: &mut Window, index, _| pick(window, index));
+    for (index, words) in words.iter().enumerate() {
+        control = control.description(index, words.about);
+    }
+    col()
+        .w_full()
+        .min_w(0.0)
+        .gap(5.0)
+        .child(row().child(control.build(kit).key(key)))
+        .child(
+            text(selected.map_or(unselected, |index| words[index].about))
+                .key(format!("{key}-about"))
+                .font(kit.ty.small)
+                .color(kit.c.text_faint)
+                .wrap(),
+        )
+}
+
+/// What asks before a removal, over the Peers as they stand: none once there is nothing left for it to remove.
+pub(super) fn removal_words(target: &removal::Target, peers: &[Peer]) -> Option<RemovalWords> {
+    match target {
+        removal::Target::One(id) => peers
+            .iter()
+            .find(|peer| peer.id == *id)
+            .map(RemovalWords::of),
+        removal::Target::Every => RemovalWords::every(peers.len()),
+    }
+}

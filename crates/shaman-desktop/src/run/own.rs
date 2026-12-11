@@ -1,7 +1,8 @@
 //! The window's own requests: those of surfaces whose requests have not moved to the runtime, carried out on the run's
 //! thread with the managed client and answered as [`shaman_client_runtime::Event::Own`]. The settings view's Providers
 //! tab and the onboarding flow use this channel for loopback-only Server administration routes: `/v1/providers`
-//! (inventory, ACP Registry, installs, manual definitions) and `PUT /v1/onboarded`.
+//! (inventory, ACP Registry, installs, manual definitions) and `PUT /v1/onboarded`; its "Paired peers" use it for
+//! `/v1/pairing/peers`.
 //!
 //! A refusal keeps its kind, so a surface tells a conflict (`409`, such as a Session on the Provider Working) from
 //! anything else. Whatever the Server answered, refusal or error, is shown as the plain sentence it said; only a
@@ -12,6 +13,7 @@ use shaman_managed_client::{ManagedClient, ProviderRefusal, ProviderRefusalKind}
 use shaman_protocol::{
     AcpChannel, ManualAcpProvider, ManualAcpProviderSaved, ProviderId, ProviderInventory,
     RegistryCatalog, RegistryInstall, RegistryInstallRequest, RegistryUpdate, SessionError,
+    UpdatePeerRequest,
 };
 use tokio::sync::mpsc::UnboundedSender;
 
@@ -22,6 +24,7 @@ pub const NOT_ANSWERING: &str = "Shaman's server isn't answering.";
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub enum OwnRequest {
     Providers(ProvidersRequest),
+    Peers(PeersRequest),
     /// `PUT /v1/onboarded`: marks this machine's own Server onboarded after finishing or skipping Onboarding.
     MarkOnboarded {
         request_id: u64,
@@ -32,7 +35,36 @@ pub enum OwnRequest {
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub enum OwnAnswer {
     Providers(ProvidersAnswer),
+    Peers(PeersAnswer),
     MarkedOnboarded {
+        request_id: u64,
+        result: Result<(), ProviderFailure>,
+    },
+}
+
+/// What the settings view asks of this machine's Server about its Peers, each under the request number its answer names.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub enum PeersRequest {
+    /// `PATCH /v1/pairing/peers/{id}`: what the Peer may do here, changed whole or not at all.
+    Update {
+        request_id: u64,
+        peer_id: String,
+        request: UpdatePeerRequest,
+    },
+    /// `DELETE /v1/pairing/peers/{id}`.
+    Remove { request_id: u64, peer_id: String },
+    /// `DELETE /v1/pairing/peers`, which discards whatever Invite stands too.
+    RemoveEvery { request_id: u64 },
+}
+
+/// Whether what was asked about the Peers was done. What it changed arrives with the Peers the Server tells next.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub enum PeersAnswer {
+    Updated {
+        request_id: u64,
+        result: Result<(), ProviderFailure>,
+    },
+    Removed {
         request_id: u64,
         result: Result<(), ProviderFailure>,
     },
@@ -179,6 +211,38 @@ pub(crate) fn carry_out(
             OwnRequest::MarkOnboarded { request_id } => {
                 let result = administration.mark_onboarded().await.map_err(failure);
                 let _ = answers.send(OwnAnswer::MarkedOnboarded { request_id, result });
+            }
+            OwnRequest::Peers(request) => {
+                let answer = match request {
+                    PeersRequest::Update {
+                        request_id,
+                        peer_id,
+                        request,
+                    } => PeersAnswer::Updated {
+                        request_id,
+                        result: administration
+                            .update_peer(&peer_id, &request)
+                            .await
+                            .map(drop)
+                            .map_err(failure),
+                    },
+                    PeersRequest::Remove {
+                        request_id,
+                        peer_id,
+                    } => PeersAnswer::Removed {
+                        request_id,
+                        result: administration.remove_peer(&peer_id).await.map_err(failure),
+                    },
+                    PeersRequest::RemoveEvery { request_id } => PeersAnswer::Removed {
+                        request_id,
+                        result: administration
+                            .remove_every_peer()
+                            .await
+                            .map(drop)
+                            .map_err(failure),
+                    },
+                };
+                let _ = answers.send(OwnAnswer::Peers(answer));
             }
             OwnRequest::Providers(request) => {
                 let answer = match request {

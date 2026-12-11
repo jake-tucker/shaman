@@ -10,7 +10,8 @@
 //! Every non-Providers group picks rows purely by [`lists_setting`] over a `&'static [SettingDescriptor]` table
 //! (defaulting to [`SCHEMA`]), chooses each row's control purely by [`control_kind`], drives pinned indicators,
 //! `Reset`, and rail pinned counts from `ClientModel`'s retained pinned Config Document map, and applies or resets
-//! changes through the same Server administration call the TUI's settings panel makes.
+//! changes through the same Server administration call the TUI's settings panel makes. `Orchestration`'s rows, the
+//! Serving ones last, are followed by "Paired peers" ([`peers`]).
 
 use std::{
     borrow::Cow,
@@ -58,6 +59,7 @@ use crate::run::Ask;
 use crate::whole_window::ServerStanding;
 use crate::window::Window;
 
+pub(crate) mod peers;
 pub(crate) mod providers;
 #[cfg(test)]
 mod tests;
@@ -649,6 +651,8 @@ pub(crate) struct SettingsView {
     pub(crate) group: SettingGroup,
     /// What the Providers group holds.
     pub(crate) providers: providers::ProvidersView,
+    /// What "Paired peers" holds beneath the Orchestration group's rows.
+    pub(crate) peers: peers::PeersView,
     /// Per-group selected row index while the sheet stays open (reset to `0` on close/reopen).
     selected_by_group: [usize; PANEL_GROUPS.len()],
     /// Setting keys whose inline `i` metadata disclosure is currently expanded (cleared when Settings closes).
@@ -691,6 +695,7 @@ impl Default for SettingsView {
             schema: SCHEMA,
             group: SettingGroup::General,
             providers: providers::ProvidersView::default(),
+            peers: peers::PeersView::default(),
             selected_by_group: [0; PANEL_GROUPS.len()],
             expanded_info: HashSet::new(),
             list_inputs: HashMap::new(),
@@ -901,6 +906,7 @@ impl SettingsView {
         self.reset_navigation();
         self.errors.clear();
         self.providers.shut();
+        self.peers.clear();
     }
 
     /// Clears transient in-flight edits and errors (used on Server reattach so fresh Settings refill the sheet).
@@ -911,6 +917,7 @@ impl SettingsView {
         self.numeric_drafts.clear();
         self.agent_picker_target = None;
         self.providers.clear_transient();
+        self.peers.clear();
     }
 
     /// Closes the settings sheet and clears all transient state (used when the run ends, so it never shows without a
@@ -921,6 +928,7 @@ impl SettingsView {
         self.pending.clear();
         self.errors.clear();
         self.providers.clear_transient();
+        self.peers.clear();
     }
 
     /// Drops any optimistic pending edit whose target value and pin status now match the authoritative `settings`
@@ -1406,6 +1414,7 @@ impl Window {
         self.settings.reset_navigation();
         self.settings.errors.clear();
         self.settings.providers.shut();
+        self.settings.peers.clear();
         self.focus_main_foot(tx);
     }
 
@@ -1421,6 +1430,7 @@ impl Window {
         self.in_providers_subview()
             || (self.settings.group == SettingGroup::Providers
                 && self.settings.providers.removal.is_some())
+            || self.settings.peers.removal.is_some()
     }
 
     /// Switches the displayed group from a rail/pill focus change without moving focus out of the rail.
@@ -2325,7 +2335,9 @@ fn sheet_key_preview(window: &mut Window, ev: &KeyEvent, tx: &mut Tx) -> bool {
                 .map(str::to_owned)
             {
                 window.revert_numeric_draft(&setting_key, tx);
-            } else if !window.run_settings_command(SemanticCommandId::SettingsProviderLeave, tx) {
+            } else if !window.cancel_peer_edit(tx)
+                && !window.run_settings_command(SemanticCommandId::SettingsProviderLeave, tx)
+            {
                 window.close_settings(tx);
             }
         }
@@ -2364,6 +2376,7 @@ fn sheet_key_preview(window: &mut Window, ev: &KeyEvent, tx: &mut Tx) -> bool {
                 && focused != Some(SETTINGS_CLOSE_KEY))
             || focused.is_some_and(|key| {
                 key.starts_with(ROW_COPY_KEY_PREFIX)
+                    || key.starts_with(peers::KEY_PREFIX)
                     || key.starts_with(ROW_NUMERIC_INPUT_PREFIX)
                     || key.starts_with(ROW_LIST_INPUT_KEY_PREFIX)
                     || key.starts_with(ROW_LIST_REMOVE_KEY_PREFIX)
@@ -2689,6 +2702,7 @@ pub(crate) fn view(window: &Window, kit: &Kit, layer: &mut Vec<El>) {
             .child(panel),
     );
     providers::removal::view(window, kit, layer);
+    peers::removal::view(window, kit, layer);
 }
 
 /// The sheet's header: `"Settings"` on the left and the `Close` button on the right.
@@ -3061,6 +3075,9 @@ fn group_content(
         paths,
         kit,
     ));
+    if group == SettingGroup::Orchestration {
+        scroll = scroll.child(peers::section(window, stacked, kit));
+    }
 
     let mut pane = col()
         .grow(1.0)

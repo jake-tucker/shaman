@@ -755,6 +755,7 @@ impl Window {
         let had_settings = self.model.settings_received();
         let before_origins = self.catalog_origins();
         let wsl_status_pushed = matches!(event, ManagedEvent::WslStatus(_));
+        let peers_told = matches!(event, ManagedEvent::Peers(_));
         if matches!(event, ManagedEvent::Connected(_)) {
             self.restart.clear_overlay();
             self.settings.clear_transient();
@@ -822,6 +823,9 @@ impl Window {
         }
         if wsl_status_pushed {
             self.sync_wsl_after_update(tx);
+        }
+        if peers_told {
+            self.peers_told(tx);
         }
         asks
     }

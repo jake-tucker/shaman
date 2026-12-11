@@ -760,6 +760,10 @@ impl Window {
     pub(crate) fn take_own(&mut self, tx: &mut Tx, answer: OwnAnswer) -> Vec<Ask> {
         let answer = match answer {
             OwnAnswer::Providers(answer) => answer,
+            OwnAnswer::Peers(answer) => {
+                self.take_peers_answer(answer, tx);
+                return Vec::new();
+            }
             OwnAnswer::MarkedOnboarded { request_id, result } => {
                 self.onboarding_mark_answered(request_id, result);
                 return Vec::new();

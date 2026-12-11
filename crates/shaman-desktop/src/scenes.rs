@@ -1494,6 +1494,21 @@ pub(crate) const SCENES: &[Scene] = &[
     ("settings-orchestration", |w| {
         pose_settings_orchestration(w);
     }),
+    // "Paired peers" at the foot of Orchestration: one connected, one paused, one too old to be let in.
+    ("settings-peers", |w| {
+        access::pose_peers(w);
+    }),
+    // A Peer's access being edited, its agents' taken away: the editor, and what saving it stops.
+    ("settings-peer-edit", |w| {
+        access::pose_peer_edited(w);
+    }),
+    // The confirmations before one Peer is removed, and before all of them are.
+    ("settings-peer-removal", |w| {
+        access::pose_peer_removal(w, false);
+    }),
+    ("settings-peers-removal", |w| {
+        access::pose_peer_removal(w, true);
+    }),
     // A Remote's Session that may only be read, an Approval waiting in it: the line in the composer's place, no panel.
     ("access-read-only", |w| {
         access::pose_read_only(w);

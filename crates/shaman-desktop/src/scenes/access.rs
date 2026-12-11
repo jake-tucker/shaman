@@ -1,16 +1,81 @@
-//! The scenes of what a Remote that does not let this side do everything leaves of the window.
+//! The scenes of who may do what: the Peers paired with this machine's Server and what each may do here, and what a
+//! Remote that does not let this side do everything leaves of the window.
 
 use shaman_client_model::entrance::ClientEvent;
 use shaman_protocol::{
     ApprovalPosture, ApprovalPostureApplication, ApprovalSubject, ClaudePermissionMode, Outlook,
     PeerCapability, PeerGrant, PeerGrantPreset, PostureCeiling, SessionApprovalPosture,
-    SessionErrorCode, SessionSnapshot,
+    SessionErrorCode, SessionSnapshot, SessionTimestamp,
 };
 
-use super::{TITLES, attached, pose_workspace_picker};
+use super::{TITLES, attached, pose_workspace_picker, working};
 use crate::fixtures;
 use crate::platform::Platform;
 use crate::window::Window;
+
+const HOUR: u64 = 3_600_000;
+
+/// The Peers of this machine's Server in a scene: one connected, one last seen a while ago and paused, and one too old
+/// to be let in, paired before that was kept.
+pub(super) fn paired_peers(now: SessionTimestamp) -> Vec<shaman_protocol::Peer> {
+    let before = |ago: u64| Some(fixtures::before(now, ago));
+    vec![
+        shaman_protocol::Peer {
+            connected: true,
+            paired_at: before(26 * 24 * HOUR),
+            last_seen_at: before(0),
+            ..fixtures::peer("travel-laptop", "ab12cd34", PeerGrantPreset::Full.grant())
+        },
+        shaman_protocol::Peer {
+            paired_at: before(5 * 24 * HOUR),
+            last_seen_at: before(3 * HOUR),
+            ..fixtures::peer(
+                "iPhone",
+                "77aa01ef",
+                PeerGrant::new([], PostureCeiling::Routine),
+            )
+        },
+        shaman_protocol::Peer {
+            behind: true,
+            ..fixtures::peer(
+                "build-box",
+                "0f9e8d7c",
+                PeerGrant::new(
+                    [PeerCapability::SessionsRead, PeerCapability::UsageRead],
+                    PostureCeiling::Ask,
+                ),
+            )
+        },
+    ]
+}
+
+/// The settings view open on Orchestration, scrolled to "Paired peers" at its foot.
+pub(super) fn pose_peers(window: &mut Window) {
+    working(window, Platform::current());
+    let now = window.session_clock.now();
+    fixtures::peers(window, paired_peers(now));
+    window.settings.pose_open();
+    window.settings.group = shaman_protocol::settings::SettingGroup::Orchestration;
+    window.settings.preview_scroll_bottom = true;
+}
+
+/// "Paired peers" with the connected Peer's editor open and its agents' access taken away, which says what that stops.
+pub(super) fn pose_peer_edited(window: &mut Window) {
+    pose_peers(window);
+    let peer = window.model.peers()[0].clone();
+    fixtures::peers(window, vec![peer.clone()]);
+    window.settings.peers.pose_edit(&peer, |draft| {
+        draft.toggle(PeerCapability::AgentsRemote);
+        draft.reach(PostureCeiling::Routine);
+    });
+}
+
+/// The confirmation over the settings view before one Peer is removed, or all of them.
+pub(super) fn pose_peer_removal(window: &mut Window, every: bool) {
+    pose_peers(window);
+    let one = window.model.peers()[0].id.clone();
+    window.settings.peers.pose_removal((!every).then_some(one));
+}
 
 /// The Remote every scene below is turned toward or lists.
 fn studio() -> Outlook {
