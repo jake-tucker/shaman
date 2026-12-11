@@ -796,11 +796,10 @@ async fn an_unrestricted_agents_push_runs_its_hooks_once_and_goes_where_it_was_c
     let opened = agent.answer("create_pull_request", fix_it()).await;
     assert_eq!(opened["created"], true, "{opened}");
     assert_eq!(shaman.widget.pushed(), ["fix", "main"]);
-    let runs = hooks.runs("pre-push");
-    assert_eq!(runs.len(), 1, "{runs:?}");
-    assert!(
-        runs[0].starts_with("origin ") && !runs[0].contains("shaman-"),
-        "{runs:?}"
+    // The URL its remote has, and not the name of the push's own it goes by.
+    assert_eq!(
+        hooks.runs("pre-push"),
+        [format!("origin {}", spelled(shaman.widget.origin()))]
     );
     shaman.stop().await;
 }
