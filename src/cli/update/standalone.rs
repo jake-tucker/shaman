@@ -67,7 +67,7 @@ impl Standalone {
 
     /// The release staged before, by a Server or by this command, where it is `release` and still verifies.
     fn staged_before(&self, release: &DiscoveredRelease) -> Option<StagedRelease> {
-        let staged = self.looking.store()?.load().staged?;
+        let staged = self.looking.store()?.load().ok()?.staged?;
         (staged.version == release.version && self.looking.restore(&staged).is_some())
             .then_some(staged)
     }
@@ -107,9 +107,12 @@ impl Standalone {
         let Some(store) = self.writing.as_ref().and_then(Updater::store) else {
             return;
         };
-        let mut stored = store.load();
-        change(&mut stored);
-        if let Err(error) = store.save(&stored) {
+        // One that cannot be read is written over by nothing.
+        let recorded = store.load().and_then(|mut stored| {
+            change(&mut stored);
+            store.save(&stored)
+        });
+        if let Err(error) = recorded {
             tracing::warn!("the updater's state could not be stored: {error}");
         }
     }

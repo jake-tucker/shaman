@@ -1281,6 +1281,62 @@ async fn a_snooze_is_kept_until_a_newer_release_lets_it_go() {
     restarted.stop().await;
 }
 
+/// What was stored before and cannot be read as a Server starts is written over by nothing it stores, and is taken up
+/// with that once it can be.
+#[tokio::test]
+async fn a_state_that_cannot_be_read_is_written_over_by_nothing_until_it_is() {
+    let releases = ReleaseServer::start().await;
+    let key = signing_key();
+    releases.publish(&ReleaseShape::new("0.2.0").signed_by(&[&key]));
+    let dirs = Dirs::new();
+    let start = || {
+        spawn_in(
+            &dirs,
+            "updates-unread",
+            access(&releases, &[&key], dirs.install.path()),
+        )
+    };
+    let running = start().await;
+    running.set_mode(UpdateMode::CheckOnly).await;
+    running.check().await;
+    running
+        .post::<UpdateSnapshot>("/v1/update/snooze", json!({ "version": "0.2.0" }))
+        .await;
+    running
+        .until_stored("the snooze", |stored| stored["snoozed_version"] == "0.2.0")
+        .await;
+    let updates = running.data.join("updates");
+    running.stop().await;
+    let (state, aside) = (updates.join("state.json"), updates.join("aside.json"));
+    let staged = updates.join("staged/0.2.0/unpacked");
+    std::fs::create_dir_all(&staged).unwrap();
+    // Read as a file, a folder fails on every platform.
+    std::fs::rename(&state, &aside).unwrap();
+    std::fs::create_dir(&state).unwrap();
+
+    let restarted = start().await;
+    restarted.set_mode(UpdateMode::CheckOnly).await;
+    assert_eq!(restarted.check().await.snoozed_version, None);
+    assert!(state.is_dir(), "nothing is written over it");
+    assert!(staged.is_dir(), "nor is what it may tell of swept");
+
+    std::fs::remove_dir(&state).unwrap();
+    std::fs::rename(&aside, &state).unwrap();
+    restarted.check().await;
+    let stored = restarted
+        .until_stored("what was checked since", |stored| {
+            stored["last_checked_at"].is_number()
+        })
+        .await;
+    assert_eq!(stored["snoozed_version"], "0.2.0", "{stored:#}");
+    restarted
+        .until("the snooze is taken up", |snapshot| {
+            snapshot.snoozed_version.as_deref() == Some("0.2.0")
+        })
+        .await;
+    restarted.stop().await;
+}
+
 /// A launcher standing in for the apply helper: it records each launch, and the helper it stands in for runs until
 /// the test lets it exit.
 #[derive(Clone, Default)]

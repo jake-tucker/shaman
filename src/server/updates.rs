@@ -168,6 +168,9 @@ struct RunsUnderWay {
 /// its Clients are told.
 struct UpdaterStanding {
     stored: StoredState,
+    /// Whether what was stored before this Server could not be read, so `stored` is begun without it, and is not to be
+    /// written over it until it has been.
+    unread: bool,
     /// The newer release the last check found, its manifest verified.
     discovered: Option<DiscoveredRelease>,
     /// How many checks in a row failed in a way trying again could mend.
@@ -315,19 +318,19 @@ impl UpdateService {
                 ..crate::updater::this_install_unchecked()
             },
         };
-        let (stored, discovered, state, committed_self_update_on_start) = match &updater {
+        let Opening {
+            stored,
+            unread,
+            discovered,
+            state,
+            committed_self_update: committed_self_update_on_start,
+        } = match &updater {
             Some(updater) => opening_state(updater),
-            None => (
-                StoredState::default(),
-                None,
-                UpdateState::Idle {
-                    last_checked_at: None,
-                },
-                false,
-            ),
+            None => Opening::default(),
         };
         let standing = UpdaterStanding {
             stored,
+            unread,
             discovered,
             check_failures: 0,
             stage_failures: 0,
@@ -414,12 +417,31 @@ impl UpdateService {
     }
 
     /// Writes `state.json` as the updater stands now, off the runtime's threads. Writes are taken in turn, each of
-    /// what stands as it is taken, so a later change is never overwritten by an earlier one.
+    /// what stands as it is taken, so a later change is never overwritten by an earlier one. What was stored before and
+    /// could not be read as the Server started is read first, and taken up; while it still cannot be, nothing is written
+    /// over it.
     async fn persist(&self) {
         let Some(store) = self.updater().and_then(Updater::store).cloned() else {
             return;
         };
         let _saving = self.inner.saving.lock().await;
+        if self.standing().unread {
+            let before = store.clone();
+            match tokio::task::spawn_blocking(move || before.load()).await {
+                Ok(Ok(before)) => self.change(|standing| {
+                    standing.stored = std::mem::take(&mut standing.stored).over(before);
+                    standing.unread = false;
+                }),
+                Ok(Err(error)) => {
+                    tracing::warn!("the updater's state is not written over one unread: {error}");
+                    return;
+                }
+                Err(error) => {
+                    tracing::warn!("the updater's state could not be read: {error}");
+                    return;
+                }
+            }
+        }
         let stored = self.standing().stored.clone();
         match tokio::task::spawn_blocking(move || store.save(&stored)).await {
             Ok(Ok(())) => {}
@@ -1207,19 +1229,37 @@ fn apply_guidance(
     crate::updater::apply_guidance(manual?, release.map(|release| release.release_url.clone()))
 }
 
+/// What the updater opens with, as [`opening_state`] reads it.
+struct Opening {
+    stored: StoredState,
+    /// Whether what was stored could not be read ([`UpdaterStanding::unread`]).
+    unread: bool,
+    discovered: Option<DiscoveredRelease>,
+    state: UpdateState,
+    /// Whether the running build is one an update staged.
+    committed_self_update: bool,
+}
+
+impl Default for Opening {
+    fn default() -> Self {
+        Self {
+            stored: StoredState::default(),
+            unread: false,
+            discovered: None,
+            state: UpdateState::Idle {
+                last_checked_at: None,
+            },
+            committed_self_update: false,
+        }
+    }
+}
+
 /// What the updater opens with: what it stored, swept of what a newer running build made moot and of every staged
 /// release but the one it records, and that one restored where it still verifies. Read once as the Server starts,
 /// before it serves anything.
-fn opening_state(updater: &Updater) -> (StoredState, Option<DiscoveredRelease>, UpdateState, bool) {
+fn opening_state(updater: &Updater) -> Opening {
     let Some(store) = updater.store() else {
-        return (
-            StoredState::default(),
-            None,
-            UpdateState::Idle {
-                last_checked_at: None,
-            },
-            false,
-        );
+        return Opening::default();
     };
     // A helper that failed having replaced nothing leaves why, which is told once — where it tells of an apply over this
     // very version, and to a newer one, and is otherwise stale.
@@ -1235,7 +1275,13 @@ fn opening_state(updater: &Updater) -> (StoredState, Option<DiscoveredRelease>, 
         }
         current
     });
-    let mut stored = store.load();
+    let (mut stored, unread) = match store.load() {
+        Ok(stored) => (stored, false),
+        Err(error) => {
+            tracing::warn!("the updater's state could not be read: {error}");
+            (StoredState::default(), true)
+        }
+    };
     let committed_self_update = stored
         .staged
         .as_ref()
@@ -1277,12 +1323,21 @@ fn opening_state(updater: &Updater) -> (StoredState, Option<DiscoveredRelease>, 
         }
         None => state,
     };
-    let keep: Vec<Version> = stored.staged.iter().map(|staged| staged.version).collect();
-    store.sweep(&keep);
-    if changed && let Err(error) = store.save(&stored) {
-        tracing::warn!("the updater's state could not be stored: {error}");
+    // Unread, it may record a release staged here, so none is swept.
+    if !unread {
+        let keep: Vec<Version> = stored.staged.iter().map(|staged| staged.version).collect();
+        store.sweep(&keep);
+        if changed && let Err(error) = store.save(&stored) {
+            tracing::warn!("the updater's state could not be stored: {error}");
+        }
     }
-    (stored, discovered, state, committed_self_update)
+    Opening {
+        stored,
+        unread,
+        discovered,
+        state,
+        committed_self_update,
+    }
 }
 
 /// How the updater of a build that follows no release stands, for a test standing an event stream up alone.
@@ -1297,6 +1352,7 @@ pub(super) fn dev_build_snapshot() -> UpdateSnapshot {
         Version::new(0, 0, 0),
         &UpdaterStanding {
             stored: StoredState::default(),
+            unread: false,
             discovered: None,
             check_failures: 0,
             stage_failures: 0,

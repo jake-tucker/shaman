@@ -273,18 +273,19 @@ fn database_to_restore<'a>(
 }
 
 /// Records in `state.json`, for the old Server to tell its Clients once, that the update `entry` journals failed and
-/// was rolled back as `notice` tells. Written while the election is held, so no Server writes it meanwhile.
+/// was rolled back as `notice` tells. Written while the election is held, so no Server writes it meanwhile. Tried once,
+/// for whoever asks to try again ([`retrying`]).
 pub(crate) fn record_rollback(
     store: &UpdateStore,
     entry: &ApplyJournal,
     notice: &RollbackNotice,
 ) -> std::io::Result<()> {
-    let mut stored = store.load();
+    let mut stored = store.load()?;
     stored.failed_version = entry.target_version.parse().ok();
     stored.failed_reason = Some(notice.reason.clone());
     stored.staged = None;
     stored.pending_rollback_notice = Some(notice.clone());
-    store.save(&stored)
+    store.save_at_once(&stored)
 }
 
 /// Where a version set aside meanwhile is put, beside what it was set aside from: a name the startup sweep of set-aside
@@ -435,7 +436,7 @@ fn let_go(disk: &dyn ApplyFs, path: &Path) {
 mod tests {
     use super::{
         super::disk::{
-            OsFs,
+            OsFs, RETRY_FOR,
             faults::{Fault, FaultyFs, Op},
         },
         *,
@@ -555,8 +556,14 @@ mod tests {
 
         let disk = FaultyFs::new().failing(Fault::on(Op::WriteFile, held).always());
         journal.enter(&disk, ApplyPhase::Replacing).unwrap_err();
-        let waited: Duration = disk.pauses.lock().unwrap().iter().sum();
-        assert!(waited < Duration::from_secs(6), "{waited:?}");
+        assert_eq!(*disk.elapsed.lock().unwrap(), RETRY_FOR);
+
+        // However long each write takes to fail, no more than one is under way once the time is up.
+        let slow = Duration::from_millis(500);
+        let disk = FaultyFs::new().failing(Fault::on(Op::WriteFile, held).always().taking(slow));
+        journal.enter(&disk, ApplyPhase::Replacing).unwrap_err();
+        let elapsed = *disk.elapsed.lock().unwrap();
+        assert!(elapsed <= RETRY_FOR + slow, "{elapsed:?}");
 
         // A disk that is full is not one that holds it.
         let full = || std::io::Error::from(std::io::ErrorKind::StorageFull);
@@ -740,7 +747,7 @@ mod tests {
             .is_err();
             let store = UpdateStore::at(&left.data);
             if !left.updates.join(APPLY_JOURNAL_FILE).exists() {
-                let stored = store.load();
+                let stored = store.load().unwrap();
                 assert_eq!(
                     stored.pending_rollback_notice.as_ref(),
                     Some(&notice),
@@ -754,7 +761,10 @@ mod tests {
                 Recovery::Resolved { .. } | Recovery::Nothing
             ));
             assert_eq!(read(&left.installed), "old", "killed at {change}");
-            assert_eq!(store.load().pending_rollback_notice, Some(notice.clone()));
+            assert_eq!(
+                store.load().unwrap().pending_rollback_notice,
+                Some(notice.clone())
+            );
             assert!(!left.updates.join(APPLY_JOURNAL_FILE).exists());
             if !killed {
                 assert!(change > 0, "never killed");
@@ -834,7 +844,7 @@ mod tests {
             sweep_unfinished(&OsFs, &left.updates, &left.data),
             Recovery::Resolved { restored: false }
         );
-        let stored = UpdateStore::at(&left.data).load();
+        let stored = UpdateStore::at(&left.data).load().unwrap();
         assert_eq!(stored.pending_rollback_notice, Some(notice));
         assert!(!left.updates.join(APPLY_JOURNAL_FILE).exists());
         assert!(!left.updates.join("backup").exists());
