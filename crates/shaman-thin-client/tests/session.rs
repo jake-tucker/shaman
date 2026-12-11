@@ -111,6 +111,25 @@ fn failed_turn(items: &[ConversationItem]) -> bool {
         .any(|item| matches!(item.kind, ItemKind::Error { .. }))
 }
 
+/// Waits until the Server `desk` holds the Session `session`'s first Turn
+/// failed, as it is where no Provider runs it. A Session is made, listed and
+/// read before its Turn has begun, its Prompt alone in its conversation.
+async fn first_turn_failed(desk: &ServingServer, session: SessionId) {
+    tokio::time::timeout(support::PROGRESS_DEADLINE, async {
+        while desk
+            .read(session)
+            .await
+            .turns
+            .first()
+            .is_none_or(|turn| turn.status != TurnStatus::Failed)
+        {
+            tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+        }
+    })
+    .await
+    .expect("the first Turn fails");
+}
+
 fn session_id(reference: &str) -> SessionId {
     let (_, id) = reference.split_once('/').expect("a reference");
     serde_json::from_value(serde_json::Value::String(id.to_owned())).expect("a Session id")
@@ -122,8 +141,10 @@ async fn a_session_opens_framed_by_the_listing_and_its_conversation_lands_in_one
     let phone = Phone::new();
     pair(&phone, &desk, "desk").await;
     let holder = tempfile::tempdir().expect("make the Workspaces' directory");
-    desk.begin(&workspace(&holder, "shaman"), "Map the workspace")
+    let session = desk
+        .begin(&workspace(&holder, "shaman"), "Map the workspace")
         .await;
+    first_turn_failed(&desk, session).await;
     let row = row(&phone, "Map the workspace").await;
 
     let reading = phone.open(&row.session);
