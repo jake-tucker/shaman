@@ -63,6 +63,7 @@ pub(crate) fn remote(name: &str, sessions: Vec<SessionSummary>) -> Answered {
         name: name.to_owned(),
         fingerprint: format!("{name}-key"),
         grant: None,
+        refused: None,
         paths: WorkspacePaths::default(),
         paths_heard: false,
         checkouts: Vec::new(),
@@ -749,6 +750,123 @@ fn a_remote_that_lets_none_of_its_sessions_be_read_gives_one_subdued_row_and_not
     assert_eq!(listing.unreachable.len(), 1);
     assert!(listing.withheld.is_empty());
     assert_eq!(titles(&listing.active), ["Theirs"]);
+}
+
+#[test]
+fn a_catalog_refused_for_what_the_grant_does_not_explain_stands_in_the_servers_words_until_read() {
+    use shaman_protocol::{
+        SESSION_CATALOG_SNAPSHOT_EVENT, SessionCatalogRevision, SessionCatalogSnapshot,
+    };
+
+    let runtime = tokio::runtime::Runtime::new().unwrap();
+    let (listings, _directory) = listings(&runtime);
+    let now = SessionTimestamp::now().0;
+    listings.hold(granting(
+        remote("desk", vec![session("Mine", "shaman", now, now)]),
+        shaman_protocol::PeerGrantPreset::Full.grant(),
+    ));
+    let view = listings.view();
+    let mut shown = view.listing();
+    assert_eq!(shown.borrow().active.len(), 1);
+
+    // It wants something this build does not know, so only it says why.
+    let refusal = SessionError::new(
+        SessionErrorCode::PeerCapabilityRequired,
+        "Sessions are kept in the archive there",
+    );
+    let snapshot = SessionCatalogSnapshot {
+        workspace_paths: Default::default(),
+        revision: SessionCatalogRevision(1),
+        session_ids: Vec::new(),
+        checkout_states: Vec::new(),
+    };
+    let transport = Arc::new(shaman_client::testing::ScriptedTransport::new(vec![
+        Ok(shaman_client::testing::refusal(
+            http::StatusCode::FORBIDDEN,
+            &refusal,
+        )),
+        Ok(shaman_client::testing::open_stream_of(&[(
+            SESSION_CATALOG_SNAPSHOT_EVENT,
+            Some(1),
+            serde_json::to_string(&snapshot).unwrap(),
+        )])),
+    ]));
+    let reader = runtime.spawn(follow_catalog(
+        Arc::downgrade(&listings.shared),
+        SessionCommands::new(transport.clone(), listings.shared.timings),
+        Reach::new(
+            runtime.handle().clone(),
+            Duration::from_secs(3),
+            Network::default(),
+        ),
+        TryNow::never(),
+        Remote {
+            name: "desk".to_owned(),
+            fingerprint: "desk-key".to_owned(),
+            generation: 0,
+        },
+        Wanted {
+            listing: Arc::new(Notify::new()),
+            agent: Arc::new(Notify::new()),
+            resolution: Arc::new(Notify::new()),
+        },
+    ));
+    let mut until = |withheld: &[&str]| {
+        runtime.block_on(async {
+            tokio::time::timeout(
+                Duration::from_secs(5),
+                shown.wait_for(|listing| {
+                    listing
+                        .withheld
+                        .iter()
+                        .map(|row| row.words.as_str())
+                        .eq(withheld.iter().copied())
+                }),
+            )
+            .await
+            .expect("shown in time")
+            .expect("the window stands")
+            .clone()
+        })
+    };
+    let refused = until(&["Server: Sessions are kept in the archive there"]);
+    assert!(refused.active.is_empty(), "no row looks live");
+    assert_eq!((refused.waiting, refused.empty), (None, None));
+    assert!(refused.unreachable.is_empty(), "it answers");
+    assert_eq!(transport.asked(), 1, "and it is asked no more");
+
+    transport.say_allowed();
+    assert_eq!(until(&[]).active.len(), 1, "back once it is read");
+    reader.abort();
+}
+
+#[test]
+fn a_refusal_the_grant_comes_to_lift_is_said_no_more() {
+    let mut desk = granting(
+        remote("desk", vec![recent("Mine", 20)]),
+        PeerGrant::new([], PostureCeiling::Ask),
+    );
+    desk.refused = SessionError::capability_required(PeerCapability::SessionsRead).peer_refusal();
+    let words = |desk: &Answered| {
+        read(std::slice::from_ref(desk))
+            .withheld
+            .first()
+            .map(|row| row.words.clone())
+    };
+    assert_eq!(words(&desk).as_deref(), Some("Server [access paused]"));
+    desk.hear_grant(Some(shaman_protocol::PeerGrantPreset::Observe.grant()));
+    assert_eq!(words(&desk), None);
+
+    // Refused by a Server whose narrower Grant is yet to be heard, what it
+    // said before lifts nothing.
+    desk.refused = SessionError::capability_required(PeerCapability::SessionsRead).peer_refusal();
+    desk.hear_grant(desk.grant.clone());
+    assert_eq!(
+        words(&desk).as_deref(),
+        Some(
+            "Server: Reading sessions is not allowed on the server. Its owner can allow it there."
+        )
+    );
 }
 
 #[test]

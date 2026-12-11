@@ -126,7 +126,7 @@ pub(crate) fn present(
             // A search goes on saying which Remotes have yet to list theirs,
             // so it says it found nothing only once every one has.
             let access = remote.access(origin_named);
-            let unreadable = access.why_unreadable();
+            let unreadable = remote.why_unreadable(origin_named);
             let loading = remote.workspaces.is_none() && unreadable.is_none();
             if searching && rows.is_empty() && !loading {
                 return None;

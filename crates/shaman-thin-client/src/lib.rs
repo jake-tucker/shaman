@@ -642,9 +642,9 @@ impl ThinClient {
             }
         });
         // Whatever shows what a Remote lets this phone do, or its ways, shows
-        // them again as what it tells of either changes them: one turned on reads as
-        // this phone stands there, and is asked whether it answers; one
-        // turned off goes, and is dialled no more.
+        // them again as what it tells of either changes them: a Relay turned
+        // on reads as this phone stands there, and is asked whether it
+        // answers; one turned off goes, and is dialled no more.
         let mut told = inner.redeemer.told_changes();
         let mut seen = told_ways(&inner.remotes.held());
         let shown = Arc::downgrade(&inner);

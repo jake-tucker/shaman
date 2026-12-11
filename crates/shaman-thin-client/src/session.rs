@@ -2051,22 +2051,38 @@ impl Reader {
         let waited = loop {
             tokio::select! {
                 () = &mut allowed => break Ok(()),
-                Ok(()) = listing.changed() => match self.relist() {
+                relisted = self.moved(listing, local, attaching) => match relisted {
                     Relisted::Gone => break Err(GONE_REMOTE.to_owned()),
                     // Asked under its new name from now on.
                     Relisted::Renamed => break Ok(()),
                     Relisted::Changed | Relisted::Same => {}
                 },
-                Ok(()) = local.changed() => self.show(),
-                Ok(()) = attaching.changed() => self.fill_attached(),
-                Ok(()) = self.pairings.changed() => self.take_pairings(),
-                Ok(()) = self.unreachable.changed() => self.show_frame(),
-                Ok(()) = self.tree_seen.changed() => self.show_frame(),
-                Ok(()) = self.behind.changed() => self.show(),
             }
         };
         self.parked = None;
         waited
+    }
+
+    /// Waits for the next thing to move beside the Session's own stream, and
+    /// shows it: what the listing knows of the Session, answered as reading it
+    /// again found, or what the screen holds of its own, what is pushed from
+    /// it, the phone's Pairings, the tree, or how its Remote stands.
+    async fn moved(
+        &mut self,
+        listing: &mut watch::Receiver<u64>,
+        local: &mut watch::Receiver<Local>,
+        attaching: &mut watch::Receiver<u64>,
+    ) -> Relisted {
+        tokio::select! {
+            Ok(()) = listing.changed() => return self.relist(),
+            Ok(()) = local.changed() => self.show(),
+            Ok(()) = attaching.changed() => self.fill_attached(),
+            Ok(()) = self.pairings.changed() => self.take_pairings(),
+            Ok(()) = self.unreachable.changed() => self.show_frame(),
+            Ok(()) = self.tree_seen.changed() => self.show_frame(),
+            Ok(()) = self.behind.changed() => self.show(),
+        }
+        Relisted::Same
     }
 
     /// Reads `subscription` until it ends, the frame following the listing
@@ -2097,19 +2113,13 @@ impl Reader {
                     }
                     self.show();
                 }
-                Ok(()) = listing.changed() => match self.relist() {
+                relisted = self.moved(listing, local, attaching) => match relisted {
                     Relisted::Gone => return Ended::Gone(GONE_REMOTE.to_owned()),
                     // What it is read over asks under the old name: it is
                     // read again under the new.
                     Relisted::Renamed => return Ended::Dropped,
                     Relisted::Changed | Relisted::Same => {}
                 },
-                Ok(()) = local.changed() => self.show(),
-                Ok(()) = attaching.changed() => self.fill_attached(),
-                Ok(()) = self.pairings.changed() => self.take_pairings(),
-                Ok(()) = self.unreachable.changed() => self.show_frame(),
-                Ok(()) = self.tree_seen.changed() => self.show_frame(),
-                Ok(()) = self.behind.changed() => self.show(),
             }
         }
     }

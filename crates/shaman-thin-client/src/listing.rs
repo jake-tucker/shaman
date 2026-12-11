@@ -51,10 +51,10 @@ use shaman_client_model::remote_access::RemoteAccess;
 use shaman_pairing::{Redeemer, StoredRemote};
 use shaman_protocol::{
     CheckoutKind, CheckoutRevision, CheckoutSummary, NewSessionAgent, PeerCapability, PeerGrant,
-    ResolveWorkspaceRequest, ResolvedWorkspace, SessionError, SessionErrorCode, SessionId,
-    SessionListItem, SessionStanding, SessionSummary, SessionTimestamp, SourceControlAvailability,
-    StandingReading, Workspace, WorkspaceId, WorkspaceListing, WorkspaceListingRevision,
-    WorkspacePaths,
+    PeerRefusal, ResolveWorkspaceRequest, ResolvedWorkspace, SessionError, SessionErrorCode,
+    SessionId, SessionListItem, SessionStanding, SessionSummary, SessionTimestamp,
+    SourceControlAvailability, StandingReading, Workspace, WorkspaceId, WorkspaceListing,
+    WorkspaceListingRevision, WorkspacePaths,
 };
 use tokio::{runtime::Handle, sync::Notify, sync::watch, task::JoinHandle};
 
@@ -131,7 +131,8 @@ pub struct Listing {
 pub struct WithheldRow {
     /// The Remote, by which one such row is told from another.
     pub remote: String,
-    /// "desk [access paused]", naming the Remote only beside others.
+    /// "desk [access paused]", or the Remote's own words for why, naming the
+    /// Remote only beside others.
     pub words: String,
 }
 
@@ -510,6 +511,10 @@ pub(crate) struct Answered {
     /// What it last said this phone may do there, or none where it is too
     /// old to say and limits nothing.
     pub grant: Option<PeerGrant>,
+    /// What it refused its Session catalog for, from when it did until the
+    /// catalog is read again: kept, as its Grant need not say why, where what
+    /// it wants is something only a newer Server knows.
+    pub refused: Option<PeerRefusal>,
     /// How it spells and names its paths.
     pub paths: WorkspacePaths,
     /// Whether it has said how it spells its paths yet, before which
@@ -592,9 +597,49 @@ impl Answered {
             .is_none_or(|grant| grant.allows(capability))
     }
 
-    /// Whether its Sessions may be read, as far as it last said.
+    /// Whether its Sessions may be read, as far as it last said, and as it
+    /// last answered being asked for them.
     fn reads(&self) -> bool {
-        self.grant.as_ref().is_none_or(PeerGrant::reads)
+        self.refused.is_none() && self.grant.as_ref().is_none_or(PeerGrant::reads)
+    }
+
+    /// Why its Sessions cannot be read, where they cannot: as its Grant says,
+    /// or else in the words it refused them in.
+    pub(crate) fn why_unreadable(&self, origin_named: bool) -> Option<String> {
+        let access = self.access(origin_named);
+        access.why_unreadable().or_else(|| {
+            let refused = self.refused.as_ref()?;
+            Some(access.refusal(refused, None))
+        })
+    }
+
+    /// What the one subdued row its Sessions give way to says, where they
+    /// cannot be read: "desk [access paused]", or why in the words it refused
+    /// them in, where its Grant does not say.
+    fn withheld(&self, origin_named: bool) -> Option<WithheldRow> {
+        let named = if origin_named { &self.name } else { "Server" };
+        let words = match self.access(origin_named).barred() {
+            Some(barred) => format!("{named} {}", barred.marker()),
+            None => format!("{named}: {}", self.why_unreadable(origin_named)?),
+        };
+        Some(WithheldRow {
+            remote: self.fingerprint.clone(),
+            words,
+        })
+    }
+
+    /// Takes `grant` as what it lets this phone do now. One that comes to
+    /// allow what its catalog was refused for explains the refusal no more,
+    /// and the catalog is read again by it.
+    fn hear_grant(&mut self, grant: Option<PeerGrant>) {
+        if self.grant == grant {
+            return;
+        }
+        self.grant = grant;
+        let required = self.refused.as_ref().and_then(|refused| refused.required);
+        if required.is_some_and(|required| self.allows(required)) {
+            self.refused = None;
+        }
     }
 
     /// Whether this phone may work with its Sessions, as far as it last said.
@@ -708,16 +753,7 @@ pub(crate) fn present(
         .collect::<Vec<_>>();
     let withheld = in_scope()
         .filter(|remote| !remote.stale())
-        .filter_map(|remote| {
-            let named = if origin_named { &remote.name } else { "Server" };
-            remote
-                .access(origin_named)
-                .barred()
-                .map(|barred| WithheldRow {
-                    remote: remote.fingerprint.clone(),
-                    words: format!("{named} {}", barred.marker()),
-                })
-        })
+        .filter_map(|remote| remote.withheld(origin_named))
         .collect::<Vec<_>>();
     let active = active
         .into_iter()
@@ -1428,7 +1464,7 @@ impl Listings {
                     if let Some(mut kept) =
                         kept.remove(&(stored.remote.name.clone(), stored.generation))
                     {
-                        kept.answered.grant = stored.remote.grant();
+                        kept.answered.hear_grant(stored.remote.grant());
                         return kept;
                     }
                     let mut read = shared.read(stored);
@@ -1502,7 +1538,7 @@ impl Listings {
                 let browsed = answered.allows(PeerCapability::FilesystemRead);
                 answered.local_only = local_only;
                 answered.relay_hint = relay_hint;
-                answered.grant = stored.remote.grant();
+                answered.hear_grant(stored.remote.grant());
                 may_resolve = Some(!browsed && answered.allows(PeerCapability::FilesystemRead));
             });
             // What was refused while it was not allowed is asked for now: its
@@ -2363,6 +2399,7 @@ impl Shared {
                 name,
                 fingerprint: stored.remote.fingerprint.clone(),
                 grant: stored.remote.grant(),
+                refused: None,
                 paths: WorkspacePaths::default(),
                 paths_heard: false,
                 checkouts: Vec::new(),
@@ -2598,6 +2635,7 @@ async fn follow_catalog(
                     if let Some(shared) = shared.upgrade() {
                         shared.change(&name, generation, |answered| {
                             answered.checkouts = checkouts;
+                            answered.refused = None;
                         });
                     }
                     backoff.reset();
@@ -2661,9 +2699,17 @@ async fn follow_catalog(
                     None
                 }
                 // The Remote answers, and does not let this phone read its
-                // Sessions, which what it last said of it shows: the stream
-                // stays, asking nothing until it does.
-                SessionCatalogEvent::RemoteForbidden(_) => None,
+                // Sessions: the stream stays, asking nothing until it does,
+                // and what stands in their place says why.
+                SessionCatalogEvent::RemoteForbidden(refusal) => {
+                    let Some(shared) = shared.upgrade() else {
+                        return;
+                    };
+                    shared.change(&name, generation, |answered| {
+                        answered.refused = Some(refusal);
+                    });
+                    None
+                }
                 // The phone holds the Remote no longer, so the stream ends
                 // and is not opened again: its Pairing has ended here.
                 SessionCatalogEvent::RemoteRemoved => None,

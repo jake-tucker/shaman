@@ -384,8 +384,9 @@ pub(crate) enum Standing {
     /// This one presents itself.
     Presented(Box<Intervention>),
     /// Those waiting are out of sight: dismissed, or on an Origin no answer
-    /// would reach or that would take none from this phone, where `review` says whether the bar may bring them back, and
-    /// `words` what the bar says of the oldest.
+    /// would reach or that would take none from this phone, where `review`
+    /// says whether the bar may bring them back, and `words` what the bar says
+    /// of the oldest.
     Waiting { review: bool, words: &'static str },
 }
 

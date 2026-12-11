@@ -2,6 +2,7 @@
   import Foundation
   import ShamanCore
   import Synchronization
+  import notify
 
   /// A stand-in for the device's half of the core, holding canned values of the types it hands Swift, for previews, UI
   /// tests and looking at a screen without a Server, and handing out a `FakeWindow` for each window. Debug builds alone
@@ -100,10 +101,14 @@
       /// of its Sessions. A Prompt holding "forbidden" is refused as one to work still running past the limit is, and a
       /// Session begun with one as its server never lets it begin.
       case limited
-      /// The `paired` phone whose workstation pauses it a moment after the app opens, and lets it go on again a while
-      /// after that.
+      /// The `paired` phone whose workstation pauses it as `pause` is posted, and lets it go on again as `resume` is.
       case pausedThere
     }
+
+    /// What has the workstation of `pausedThere` pause the phone, and let it go on again, each time it is posted as a
+    /// Darwin notification on the simulator: by a UI test, at the moment it chooses, or by `notifyutil -p`.
+    static let pause = "com.jaketucker.shaman.fake.pause"
+    static let resume = "com.jaketucker.shaman.fake.resume"
 
     /// The relay the fake's workstation is reached through in the relay scenarios, and its Invite offers.
     public static let relay = "https://relay.example.com"
@@ -265,19 +270,11 @@
         }
       }
       if scenario == .pausedThere {
-        // `--paused-after <seconds>` and `--resumed-after <seconds>` make each moment as long as a UI test needs.
-        func after(_ flag: String, or otherwise: Double) -> Duration {
-          guard let at = arguments.firstIndex(of: flag), arguments.indices.contains(at + 1),
-            let seconds = Double(arguments[at + 1])
-          else { return .seconds(otherwise) }
-          return .seconds(seconds)
-        }
-        let (pausing, resuming) = (after("--paused-after", or: 3), after("--resumed-after", or: 10))
-        Task { [weak self] in
-          try? await Task.sleep(for: pausing)
-          self?.limit("workstation", to: .paused)
-          try? await Task.sleep(for: resuming)
-          self?.limit("workstation", to: .full)
+        for (said, access) in [(Self.pause, FakeAccess.paused), (Self.resume, .full)] {
+          var token: Int32 = 0
+          notify_register_dispatch(said, &token, .main) { [weak self] _ in
+            self?.limit("workstation", to: access)
+          }
         }
       }
       if scenario == .composing || scenario == .acpProvider || scenario == .pausedThere || scenario == .limited {

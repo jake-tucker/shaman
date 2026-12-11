@@ -726,13 +726,37 @@ pub(crate) fn provisional_items(provisional: &Provisional) -> Vec<ConversationIt
             sending: provisional.starting(),
         },
     }];
+    /// The row a beginning not made stands as.
+    struct Row {
+        words: String,
+        may_have_begun: bool,
+        /// Whether asking again may make it.
+        again: bool,
+    }
     let row = match &provisional.progress {
         Progress::Starting => None,
-        Progress::Refused(why) => Some((beginning::refused_words(why), false, true)),
-        Progress::Forbidden(why) => Some((beginning::refused_words(why), false, false)),
-        Progress::MayHaveBegun => Some((beginning::MAYBE_BEGUN.to_owned(), true, true)),
+        Progress::Refused(why) => Some(Row {
+            words: beginning::refused_words(why),
+            may_have_begun: false,
+            again: true,
+        }),
+        Progress::Forbidden(why) => Some(Row {
+            words: beginning::refused_words(why),
+            may_have_begun: false,
+            again: false,
+        }),
+        Progress::MayHaveBegun => Some(Row {
+            words: beginning::MAYBE_BEGUN.to_owned(),
+            may_have_begun: true,
+            again: true,
+        }),
     };
-    if let Some((words, may_have_begun, again)) = row {
+    if let Some(Row {
+        words,
+        may_have_begun,
+        again,
+    }) = row
+    {
         items.push(ConversationItem {
             id: REFUSED.to_owned(),
             kind: ItemKind::Refused {

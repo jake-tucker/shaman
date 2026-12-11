@@ -206,6 +206,52 @@ fn a_session_past_the_ceiling_takes_no_prompt_until_lowered_and_does_the_rest() 
 }
 
 #[test]
+fn a_limit_this_build_does_not_know_holds_a_session_to_asking() {
+    let grant = || {
+        PeerGrant::new(
+            PeerGrantPreset::Operate.capabilities().iter().copied(),
+            PostureCeiling::Unknown,
+        )
+    };
+    let edits = under(snapshot(), ClaudePermissionMode::AcceptEdits);
+    let frame = framed(grant(), Some(&edits), None);
+    assert_eq!(frame.tags, ["unknown limit"]);
+    let composer = frame.composer.expect("its draft stands");
+    assert!(!composer.can_send);
+    let asking = claude(ClaudePermissionMode::Default);
+    let banner = composer.above_ceiling.expect("it says why");
+    assert!(
+        banner.words.contains("may exceed your limit on desk"),
+        "{}",
+        banner.words
+    );
+    assert_eq!(
+        banner.lower,
+        Some(format!(
+            "Lower this session to {}",
+            posture_plain_words(&asking)
+        ))
+    );
+    // What the act the banner offers sets it to.
+    let listed = Listed {
+        access: RemoteAccess::new("desk", Some(grant())),
+        ..listed(Some("desk"))
+    };
+    let lower = above_ceiling(&listed, Some(&edits)).and_then(|above| above.lower);
+    assert_eq!(lower.map(|lower| lower.posture), Some(asking));
+
+    let asks = under(snapshot(), ClaudePermissionMode::Default);
+    assert!(can_send(&framed(grant(), Some(&asks), None)));
+}
+
+fn can_send(frame: &SessionFrame) -> bool {
+    frame
+        .composer
+        .as_ref()
+        .is_some_and(|composer| composer.can_send)
+}
+
+#[test]
 fn only_a_subagent_held_to_less_than_its_spawner_says_its_posture() {
     let mut subagent = under(working(), ClaudePermissionMode::AcceptEdits);
     subagent.session.parent = Some(SessionId::new());

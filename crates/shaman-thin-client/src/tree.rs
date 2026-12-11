@@ -1153,10 +1153,10 @@ pub(crate) fn located(
 
 /// Whether the Subagent `entry` of the tree headed on `heading` can be
 /// stopped alone from this phone: never while the Server it lives on does not
-/// answer this phone, or does not let it work with Sessions; otherwise one Shaman spawned through
-/// the Broker always can — a remote brokered Subagent among them — and a
-/// native one where the Provider its Agent runs on can stop one of its
-/// Subagents alone, as the catalog of the Server it lives on says.
+/// answer this phone, or does not let it work with Sessions; otherwise one
+/// Shaman spawned through the Broker always can — a remote brokered Subagent
+/// among them — and a native one where the Provider its Agent runs on can stop
+/// one of its Subagents alone, as the catalog of the Server it lives on says.
 ///
 /// Neither fact need be on the wire: which Subagents are brokered is also
 /// read from the rows of the tree's Sessions open on this phone, and the

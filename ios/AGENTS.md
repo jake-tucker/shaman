@@ -138,29 +138,29 @@ dimmed, not answering; and Mapper's Server is too old to give the key of. `cappe
 home lab holds Parser to less than its spawner would have it take, which its header says in a tag, "Accept edits
 (capped)". In `limited` each of the `several` phone's servers limits it: the workstation, where the Outlook stands, lets
 it only read, so a Session there has a line in its composer's place and `/3`'s Approval presents no sheet; the laptop
-holds it to routine work, which `laptop-key/4`, waiting on two Approvals, and `/5`, at rest, run past, so a banner over
+holds it to routine work, which `laptop-key/4`, waiting on two Approvals, and `/5`, at rest, run above, so a banner over
 the composer lowers each in one tap; and the home lab has paused it, so "homelab [access paused]" stands in place of its
 Sessions and `homelab-key/2` opens saying why it cannot be read. In `pausedThere` the `paired` phone's workstation
-pauses it a few seconds after launch, or after `--paused-after <seconds>`, and lets it go on a while after that, or
-after `--resumed-after <seconds>`, so a Session open stays readable and then heals by itself. In `sidekick` the
-`several` phone also lists a Sidekick's Session, `workstation-key/20`, whose tree, headed "Subagents" as every tree is,
-stands the Subagents it spawned alone, `/20.2` working and `/20.1` settled, which its card's rows open too; the Session
-it acted on, `laptop-key/22`, is listed as a row of its own. In `longSession` the `paired` phone also lists two long
-Sessions, `FakeLong`'s, of some 600 items of very uneven height, short bubbles among long Markdown answers with code
-blocks and tables, Turn cards and Compactions, each item's words numbered so that one can be told from another:
-`workstation-key/30` has settled, its last item the line "That's everything", and in `/31` the last answer streams on
-for minutes. `LongSessionTests` reads them from screenshots, dragging by where the conversation stands on the screen.
-There too `/32`'s answer is written again every few seconds, long under the Model's name and then short without it, and
-`/33` is `/30` ending in eight one-line answers, which Textual draws empty first, so it shrinks under its foot as it
-opens. A card pushes its Turn's work from `FakeWork`, and a row its Activity's whole: in `/7` the work holds a settled
-Approval, File Changes and the placeholder for a kind a newer Server sent, and in `/1` the running command's output
-grows a line at a time while its screen is up. Every act a fake Session is asked is answered as the core would answer
-it, after a moment: a Prompt holding "fail" is refused, one holding "gone" finds the Session gone, which pops its
-screen, and one holding "unanswered" is never answered, so its text stays in the composer with the line saying it may
-have been sent, and one holding "forbidden" is refused as work still running past what its server lets this phone do is;
-answers to a Questionnaire holding "fail" are refused. A Prompt sent to a Session at rest, as `/7` is, begins a Turn a
-moment later, which does nothing until it is stopped, so a test sees a new Turn begin; `/11` has none until its Prompt
-is stopped and sent again.
+pauses it as `com.jaketucker.shaman.fake.pause` is posted on the simulator, by a UI test at the moment it chooses or by
+`xcrun simctl spawn "$UDID" notifyutil -p` and that name, and lets it go on again as `com.jaketucker.shaman.fake.resume`
+is, so a Session open stays readable and then heals by itself. In `sidekick` the `several` phone also lists a Sidekick's
+Session, `workstation-key/20`, whose tree, headed "Subagents" as every tree is, stands the Subagents it spawned alone,
+`/20.2` working and `/20.1` settled, which its card's rows open too; the Session it acted on, `laptop-key/22`, is listed
+as a row of its own. In `longSession` the `paired` phone also lists two long Sessions, `FakeLong`'s, of some 600 items
+of very uneven height, short bubbles among long Markdown answers with code blocks and tables, Turn cards and
+Compactions, each item's words numbered so that one can be told from another: `workstation-key/30` has settled, its last
+item the line "That's everything", and in `/31` the last answer streams on for minutes. `LongSessionTests` reads them
+from screenshots, dragging by where the conversation stands on the screen. There too `/32`'s answer is written again
+every few seconds, long under the Model's name and then short without it, and `/33` is `/30` ending in eight one-line
+answers, which Textual draws empty first, so it shrinks under its foot as it opens. A card pushes its Turn's work from
+`FakeWork`, and a row its Activity's whole: in `/7` the work holds a settled Approval, File Changes and the placeholder
+for a kind a newer Server sent, and in `/1` the running command's output grows a line at a time while its screen is up.
+Every act a fake Session is asked is answered as the core would answer it, after a moment: a Prompt holding "fail" is
+refused, one holding "gone" finds the Session gone, which pops its screen, and one holding "unanswered" is never
+answered, so its text stays in the composer with the line saying it may have been sent, and one holding "forbidden" is
+refused as work still running past what its server lets this phone do is; answers to a Questionnaire holding "fail" are
+refused. A Prompt sent to a Session at rest, as `/7` is, begins a Turn a moment later, which does nothing until it is
+stopped, so a test sees a new Turn begin; `/11` has none until its Prompt is stopped and sent again.
 
 ```sh
 xcrun simctl launch --terminate-running-process "$UDID" com.jaketucker.shaman --fake paired --open workstation-key/1

@@ -1,4 +1,5 @@
 import XCTest
+import notify
 
 /// What each server lets this phone do, over the fake: a server that lets it only read, one that holds it to routine
 /// work, one that pauses it, before the app opens and while a Session is open, and a Subagent held to less than its
@@ -50,7 +51,7 @@ final class AccessTests: XCTestCase {
       app.descendants(matching: .any).matching(identifier: "session.composer")
         .waitForOne(NSPredicate(format: "value == %@", "Try the other rounding")))
     XCTAssertFalse(app.buttons["session.send"].isEnabled)
-    attach("A session past the limit, with the tap that lowers it")
+    attach("A session above the limit, with the tap that lowers it")
 
     let lower = app.buttons["session.lowerPosture"]
     XCTAssertEqual(lower.label, "Lower this session to Accept edits")
@@ -104,24 +105,35 @@ final class AccessTests: XCTestCase {
     XCTAssertEqual(element("landing.tag", in: app).label, "routine limit")
   }
 
+  /// Has the fake's workstation pause the phone, or let it go on again, as the test says it, whatever the test has taken
+  /// to get there.
+  private func post(_ name: String) {
+    XCTAssertEqual(notify_post("com.jaketucker.shaman.fake.\(name)"), UInt32(NOTIFY_STATUS_OK))
+  }
+
   @MainActor
   func testAServerPausingThePhoneKeepsTheOpenSessionReadableAndGivesItsComposerBackByItself() {
-    let app = launched(
-      "pausedThere", "--open", "workstation-key/7", "--paused-after", "12", "--resumed-after", "12")
-    let composer = element("session.composer", in: app)
-    XCTAssertTrue(composer.waitForExistence(timeout: 10))
+    let app = launched("pausedThere", "--open", "workstation-key/7")
+    let composers = app.descendants(matching: .any).matching(identifier: "session.composer")
+    let written = NSPredicate(format: "value == %@", "And the docs")
+    let composer = composers.firstMatch
+    XCTAssertTrue(composer.waitForExistence(timeout: 20))
+    XCTAssertTrue(element("session.turn", in: app).waitForExistence(timeout: 20), "its conversation is read")
     composer.tap()
     composer.typeText("And the docs")
+    XCTAssertTrue(composers.waitForOne(written))
+
+    post("pause")
     let line = element("session.withheld", in: app)
-    XCTAssertTrue(line.waitForExistence(timeout: 30))
+    XCTAssertTrue(line.waitForExistence(timeout: 20))
     XCTAssertTrue(line.label.contains("Access to the server is paused"), line.label)
     XCTAssertFalse(composer.exists)
     XCTAssertTrue(element("session.turn", in: app).exists, "what was read stands")
     attach("A session kept readable while its server pauses the phone")
 
-    XCTAssertTrue(composer.waitForExistence(timeout: 30), "and back by itself")
-    XCTAssertEqual(composer.value as? String, "And the docs")
-    XCTAssertFalse(line.exists)
+    post("resume")
+    XCTAssertTrue(composers.waitForOne(written), "back by itself, holding what was written")
+    XCTAssertTrue(line.waitForNonExistence(timeout: 20))
   }
 
   @MainActor
