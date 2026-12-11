@@ -447,28 +447,46 @@ pub(crate) fn relaunch_desktop(
     }
 }
 
-/// What tells the file at `path` from every other while anything holds it: its volume, and its number there. A link is
-/// told as itself, not as what it leads to. Every path the one file is linked at answers alike.
+/// What tells the file at `path` from every other while anything holds it: its volume, and its number there, which ReFS
+/// and Dev Drives give 128 bits of. A link is told as itself, not as what it leads to. Every path the one file is linked
+/// at answers alike.
 #[cfg(windows)]
-pub(crate) fn file_id(path: &Path) -> io::Result<(u32, u64)> {
+pub(crate) fn file_id(path: &Path) -> io::Result<(u64, u128)> {
     use std::os::windows::{fs::OpenOptionsExt, io::AsRawHandle};
     use windows_sys::Win32::Storage::FileSystem::{
         BY_HANDLE_FILE_INFORMATION, FILE_FLAG_BACKUP_SEMANTICS, FILE_FLAG_OPEN_REPARSE_POINT,
-        GetFileInformationByHandle,
+        FILE_ID_INFO, FileIdInfo, GetFileInformationByHandle, GetFileInformationByHandleEx,
     };
 
     let file = std::fs::OpenOptions::new()
         .access_mode(0)
         .custom_flags(FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT)
         .open(path)?;
+    let mut told = FILE_ID_INFO::default();
+    // SAFETY: the file is open for as long as this asks of it, and `told` is what it fills in, all of it.
+    let whole = unsafe {
+        GetFileInformationByHandleEx(
+            file.as_raw_handle(),
+            FileIdInfo,
+            (&raw mut told).cast(),
+            std::mem::size_of::<FILE_ID_INFO>() as u32,
+        )
+    };
+    if whole != 0 {
+        return Ok((
+            told.VolumeSerialNumber,
+            u128::from_le_bytes(told.FileId.Identifier),
+        ));
+    }
+    // A FAT volume, or a share of an older server, gives 64 bits and no more.
     let mut told = BY_HANDLE_FILE_INFORMATION::default();
-    // SAFETY: the file is open for as long as this asks of it, and `told` is what it fills in.
+    // SAFETY: as above.
     if unsafe { GetFileInformationByHandle(file.as_raw_handle(), &raw mut told) } == 0 {
         return Err(io::Error::last_os_error());
     }
     Ok((
-        told.dwVolumeSerialNumber,
-        u64::from(told.nFileIndexHigh) << 32 | u64::from(told.nFileIndexLow),
+        told.dwVolumeSerialNumber.into(),
+        u128::from(told.nFileIndexHigh) << 32 | u128::from(told.nFileIndexLow),
     ))
 }
 
