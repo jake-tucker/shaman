@@ -19,7 +19,7 @@ use std::{
 };
 
 use shaman_protocol::{
-    AttachmentBinding, AttachmentDescriptor, AttachmentId, InitialPrompt, PromptId,
+    AttachmentBinding, AttachmentDescriptor, AttachmentId, InitialPrompt, Outlook, PromptId,
     SessionReference, SkillCatalog, SkillDescriptor, SkillId, SkillInvocation,
     session_projection::describe_attachments, skill_marker_matches,
 };
@@ -34,6 +34,36 @@ mod tests;
 pub enum DraftKey {
     Landing,
     Session(SessionReference),
+    /// The line of commands typed where the composer of this Session, or the
+    /// Landing's where it is none, takes no Prompt: apart from the draft kept
+    /// there, which it leaves as it was.
+    Commands(Option<SessionReference>),
+}
+
+impl DraftKey {
+    /// The line of commands typed in the place of the composer it names.
+    #[must_use]
+    pub fn commands(self) -> Self {
+        match self {
+            Self::Landing => Self::Commands(None),
+            Self::Session(session) => Self::Commands(Some(session)),
+            commands @ Self::Commands(_) => commands,
+        }
+    }
+
+    /// The Session whose composer it is, where it is one's.
+    pub const fn session(&self) -> Option<&SessionReference> {
+        match self {
+            Self::Session(session) | Self::Commands(Some(session)) => Some(session),
+            Self::Landing | Self::Commands(None) => None,
+        }
+    }
+
+    /// The Server what is written there is for, the Landing's being
+    /// `outlook`'s.
+    pub fn origin<'a>(&'a self, outlook: &'a Outlook) -> &'a Outlook {
+        self.session().map_or(outlook, |session| &session.origin)
+    }
 }
 
 /// Which content a draft holds: renewed whenever the draft is replaced or
@@ -952,10 +982,10 @@ impl Drafts {
 
     /// Drops every Session draft belonging to `origin`, leaving the Landing
     /// draft and other Origins intact.
-    pub(crate) fn forget_origin(&mut self, origin: &shaman_protocol::Outlook) {
-        self.drafts.retain(|key, _| match key {
-            DraftKey::Session(reference) => reference.origin != *origin,
-            DraftKey::Landing => true,
+    pub(crate) fn forget_origin(&mut self, origin: &Outlook) {
+        self.drafts.retain(|key, _| {
+            key.session()
+                .is_none_or(|session| session.origin != *origin)
         });
     }
 }

@@ -666,6 +666,9 @@ pub struct Applied {
     /// the event was one: each Remote gained, renamed or removed, for the
     /// Client to carry out ([`crate::remotes`]).
     pub remotes: Option<crate::remotes::RemotesChanged>,
+    /// Which Remotes let this side do other than they did, and what of it
+    /// moved, for a Client to follow in what it holds of its own.
+    pub access_moved: crate::remote_access::AccessMoved,
     /// The Remote the Outlook was turned toward when its Pairing ended or it
     /// could not be spoken with: the model has already closed any open
     /// Session, moved its draft to the Landing, turned the Outlook to

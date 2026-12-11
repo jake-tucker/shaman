@@ -22,7 +22,7 @@ use shaman_protocol::{
 use crate::{
     matching::fuzzy_matches,
     providers::{floor_capabilities, name_without_catalog},
-    remote_access::KnownAccess,
+    remote_access::{KnownAccess, RemoteAccess},
     remotes::RemoteRenames,
     working::model_named,
 };
@@ -608,7 +608,7 @@ impl ModelPicker {
 
     /// Why `option` may not be chosen on the Server the picker looks at: a
     /// mode, whose every value may relax what a Provider asks for.
-    fn why_option_not_allowed(&self, option: &ModelOptionDescriptor) -> Option<String> {
+    pub fn why_option_not_allowed(&self, option: &ModelOptionDescriptor) -> Option<String> {
         if option.role != ModelOptionRole::Mode {
             return None;
         }
@@ -1201,18 +1201,12 @@ impl ModelPicker {
         groups: &mut [PostureDimensionGroup],
         setting_posture: Option<&ApprovalPosture>,
     ) {
+        let access = self.access.on(self.active_outlook());
         for (dimension, group) in groups.iter_mut().enumerate() {
             for row in &mut group.rows {
-                row.why_not_allowed = self.why_posture_not_allowed(&row.value);
-                if row.why_not_allowed.is_none() {
-                    continue;
-                }
-                let brought_down = codex_beside(&row.value, dimension)
-                    .into_iter()
-                    .find(|value| self.why_posture_not_allowed(value).is_none());
-                if let Some(value) = brought_down {
-                    row.value = value;
-                    row.why_not_allowed = None;
+                match posture_held_to(access, &row.value, dimension) {
+                    Ok(value) => row.value = value,
+                    Err(why) => row.why_not_allowed = Some(why),
                 }
             }
             if let Some(follow) = &mut group.follow_setting {
@@ -1360,7 +1354,10 @@ impl ModelPicker {
         } else {
             None
         };
-        let selection = selection.map(|selection| self.without_refused_modes(selection));
+        let selection = selection.map(|selection| match self.focused_model() {
+            Some(model) => self.without_refused_modes(selection, model),
+            None => selection,
+        });
         let posture = self.pending_posture_request();
         let landing_posture = self.pending_landing_posture();
         self.close();
@@ -1371,16 +1368,18 @@ impl ModelPicker {
         })
     }
 
-    /// `selection` naming no mode where none may be chosen: one its Server's
-    /// user chose would have the whole of it refused.
-    fn without_refused_modes(&self, mut selection: AgentSelection) -> AgentSelection {
-        if let Some(model) = self.focused_model() {
-            selection.options.retain(|chosen| {
-                !model.options.iter().any(|option| {
-                    option.id == chosen.id && self.why_option_not_allowed(option).is_some()
-                })
-            });
-        }
+    /// `selection` of `model`, naming no mode where none may be chosen: one its
+    /// Server's user chose would have the whole of it refused.
+    pub fn without_refused_modes(
+        &self,
+        mut selection: AgentSelection,
+        model: &ModelDescriptor,
+    ) -> AgentSelection {
+        selection.options.retain(|chosen| {
+            !model.options.iter().any(|option| {
+                option.id == chosen.id && self.why_option_not_allowed(option).is_some()
+            })
+        });
         selection
     }
 
@@ -2132,6 +2131,24 @@ impl PostureMarks<'_> {
             why_not_allowed: None,
         }
     }
+}
+
+/// What choosing `posture` in `dimension` of it sets where `access` holds this
+/// side to a Posture Ceiling: `posture` itself where that is allowed, and, for
+/// Codex, whose posture has two dimensions, the other brought down with it where
+/// that alone keeps it past the ceiling. Otherwise why it may not be chosen.
+pub fn posture_held_to(
+    access: &RemoteAccess,
+    posture: &ApprovalPosture,
+    dimension: usize,
+) -> Result<ApprovalPosture, String> {
+    let Some(why) = access.why_posture_not_allowed(posture) else {
+        return Ok(posture.clone());
+    };
+    codex_beside(posture, dimension)
+        .into_iter()
+        .find(|value| access.why_posture_not_allowed(value).is_none())
+        .ok_or(why)
 }
 
 /// What a row of `dimension` of Codex's posture may be with the other

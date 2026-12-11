@@ -16,7 +16,7 @@ use crate::{
     events::ManagedEvent,
     fixtures::{
         act, apply, catalog, hear_catalog, landing, listed, moment, own_lifecycle, paired,
-        snapshot, studio, submit, turn, write,
+        queued_prompt, snapshot, studio, submit, turn, write,
     },
     keys::ComposerAct,
     listing::SessionListSurface,
@@ -154,6 +154,10 @@ fn a_command_its_remote_does_not_allow_says_why_and_the_rest_stand() {
         Id::SessionCompact,
         Id::ModelList,
         Id::ApprovalPostureCycle,
+        Id::ApprovalPostureLowerToCeiling,
+        Id::WorktreeRemove,
+        Id::WorkspaceIconChoose,
+        Id::WorkspaceDescriptionSave,
     ] {
         assert_eq!(
             unavailable(&model, id).as_deref(),
@@ -171,6 +175,17 @@ fn a_command_its_remote_does_not_allow_says_why_and_the_rest_stand() {
     );
     for id in [Id::SessionList, Id::WorkspaceList, Id::SessionContext] {
         assert_eq!(unavailable(&model, id), None, "{id:?}");
+    }
+
+    for (id, operates) in [
+        (Id::SessionDelete, true),
+        (Id::SubagentStop, true),
+        (Id::WorkspaceIconChoose, true),
+        (Id::RemoteIconChoose, false),
+        (Id::SubagentOpen, false),
+        (Id::WorkspaceBrowse, false),
+    ] {
+        assert_eq!(super::operates_sessions(id), operates, "{id:?}");
     }
 
     let model = open_there(&snapshot(), PeerGrantPreset::Full.grant());
@@ -263,6 +278,39 @@ fn work_above_the_ceiling_can_still_be_stopped() {
     assert!(model.interrupt_target().is_some());
     let button = model.composer_button();
     assert!(matches!(button.act, ComposerAct::Stop { .. }) && button.enabled);
+}
+
+/// Whether it is picked by the pointer or selected by the keys.
+#[test]
+fn a_queued_prompt_is_not_promoted_above_the_ceiling() {
+    let mut session = under(claude(ClaudePermissionMode::BypassPermissions));
+    session.turns.push(turn(None, TurnStatus::Active));
+    let queued = queued_prompt("wait your turn", 9);
+    let id = queued.id;
+    session.prompts.push(queued);
+    for act_by in [
+        ReaderAct::PromoteQueuedPrompt(id),
+        ReaderAct::PromoteSelectedPrompt,
+    ] {
+        let mut model = open_there(&session, PeerGrantPreset::Operate.grant());
+        act(&mut model, ReaderAct::OpenQueuedPrompts);
+        assert_eq!(
+            act(&mut model, act_by.clone()).transition,
+            ClientTransition::Continue
+        );
+        assert!(
+            model
+                .composer_line()
+                .is_some_and(|said| said.contains("exceeds your routine limit on studio"))
+        );
+
+        let mut model = open_there(&session, PeerGrantPreset::Full.grant());
+        act(&mut model, ReaderAct::OpenQueuedPrompts);
+        assert!(matches!(
+            act(&mut model, act_by).transition,
+            ClientTransition::PromotePrompt { .. }
+        ));
+    }
 }
 
 #[test]

@@ -199,20 +199,24 @@ impl ClientModel {
     /// Leaves the queued Prompts as [`Self::take_selected_prompt`] does, for
     /// a promotion to steer, answering nothing where the one selected is a
     /// steer its Provider refused: it steers already, and is asked again only
-    /// by being taken back and sent anew (ADR 0087).
+    /// by being taken back and sent anew (ADR 0087). Nor is one promoted in a
+    /// Session above this side's Posture Ceiling, where nothing is sent.
     pub(crate) fn take_selected_to_promote(&mut self) -> Option<(SessionReference, PromptId)> {
         let (session, selected) = self.take_selected_prompt()?;
         let can_promote = self
             .queued_prompts(session.session_id)
             .iter()
             .any(|prompt| prompt.id == selected && prompt.steerable());
-        if can_promote {
-            self.clear_composer_line();
-            Some((session, selected))
-        } else {
+        if !can_promote {
             self.say_no_steer();
-            None
+            return None;
         }
+        if let Some(above) = self.open_above_ceiling() {
+            self.say(above.words);
+            return None;
+        }
+        self.clear_composer_line();
+        Some((session, selected))
     }
 
     /// Whether Subagents keep the open Session going: the working Subagents

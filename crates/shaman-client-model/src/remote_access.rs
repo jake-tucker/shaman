@@ -54,7 +54,9 @@ pub struct KnownAccess(Arc<HashMap<Outlook, RemoteAccess>>);
 /// What moved between one [`KnownAccess`] and the next, for the parts that
 /// hold something of a Remote only while it allows it.
 #[derive(Clone, Debug, Default, Eq, PartialEq)]
-pub(crate) struct AccessMoved {
+pub struct AccessMoved {
+    /// The Remotes that allow other than they did, in any way.
+    pub remotes: Vec<Outlook>,
     /// The Remotes whose Sessions may be read no longer.
     pub unreadable: Vec<Outlook>,
     /// The Remotes whose Sessions may be read again.
@@ -159,6 +161,9 @@ impl KnownAccess {
         let mut moved = AccessMoved::default();
         for (origin, now) in self.0.iter() {
             let was = before.on(origin);
+            if was.grant != now.grant {
+                moved.remotes.push(origin.clone());
+            }
             match (was.reads(), now.reads()) {
                 (true, false) => moved.unreadable.push(origin.clone()),
                 (false, true) => moved.readable.push(origin.clone()),

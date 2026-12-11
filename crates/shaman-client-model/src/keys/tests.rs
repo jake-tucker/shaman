@@ -5,37 +5,20 @@
 use std::time::Duration;
 
 use shaman_protocol::{
-    Prompt, PromptDelivery, PromptId, PromptOrder, PromptStatus, SessionRevision, SessionTimestamp,
-    TurnStatus,
+    PromptDelivery, PromptStatus, SessionRevision, SessionTimestamp, TurnStatus,
 };
 
 use super::*;
 use crate::{
     entrance::{ClientEvent, ClientTransition, ReaderAct},
-    fixtures::{act, apply, land, model, open_on, snapshot, submit, turn, write},
+    fixtures::{act, apply, land, model, open_on, queued_prompt, snapshot, submit, turn, write},
 };
-
-fn queued(text: &str, order: u64) -> Prompt {
-    Prompt {
-        id: PromptId::new(),
-        text: text.to_owned(),
-        skill_invocations: Vec::new(),
-        attachments: Vec::new(),
-        delivery: PromptDelivery::Queue,
-        admission_order: PromptOrder(order),
-        status: PromptStatus::Pending,
-        withdrawal: None,
-        author: None,
-        taken: None,
-        refused_in: None,
-    }
-}
 
 #[test]
 fn the_queued_prompts_take_the_keys_and_hand_the_one_selected_to_the_act_asked() {
     let mut session = snapshot();
-    let first = queued("first", 1);
-    let second = queued("second", 2);
+    let first = queued_prompt("first", 1);
+    let second = queued_prompt("second", 2);
     session.prompts = vec![second.clone(), first.clone()];
     let mut model = open_on(&session);
 
@@ -97,8 +80,8 @@ fn the_leader_holds_the_keys_until_they_are_given_back() {
 #[test]
 fn a_selection_whose_prompt_leaves_the_queue_moves_to_the_first_still_queued() {
     let mut session = snapshot();
-    let first = queued("first", 1);
-    let second = queued("second", 2);
+    let first = queued_prompt("first", 1);
+    let second = queued_prompt("second", 2);
     session.prompts = vec![first.clone(), second.clone()];
     let mut model = open_on(&session);
     act(&mut model, ReaderAct::OpenQueuedPrompts);
@@ -267,7 +250,7 @@ fn editing_a_queued_prompt_waits_for_cancel_then_restores_bindings_and_pushes_pr
     let mut session = snapshot();
     let attachment_id = AttachmentId::new("att-1");
     let skill_id = SkillId::new("review");
-    let mut prompt = queued("[Image 1] $review check this", 1);
+    let mut prompt = queued_prompt("[Image 1] $review check this", 1);
     prompt.attachments = vec![AttachmentBinding {
         label: "[Image 1]".to_owned(),
         attachment_id: attachment_id.clone(),
@@ -349,7 +332,7 @@ fn editing_a_queued_prompt_waits_for_cancel_then_restores_bindings_and_pushes_pr
 #[test]
 fn editing_a_queued_prompt_that_gets_delivered_first_leaves_draft_and_history_untouched() {
     let mut session = snapshot();
-    let prompt = queued("About to start", 1);
+    let prompt = queued_prompt("About to start", 1);
     session.prompts = vec![prompt.clone()];
     let mut model = open_on(&session);
     let key = crate::draft::DraftKey::Session(model.in_outlook(session.session.id));
@@ -385,7 +368,7 @@ fn cancel_selected_prompt_clears_composer_line_and_skips_unadmitted_prompts() {
     use shaman_protocol::PromptDelivery;
 
     let mut session = snapshot();
-    let admitted = queued("Admitted", 1);
+    let admitted = queued_prompt("Admitted", 1);
     session.prompts = vec![admitted.clone()];
     let mut model = open_on(&session);
     model.say("Previous refusal");
@@ -418,8 +401,8 @@ fn direct_promote_and_cancel_act_on_the_named_prompt_including_on_a_pre_b3_idle_
     use shaman_protocol::Outlook;
 
     let mut session = snapshot();
-    let first = queued("first", 1);
-    let second = queued("second", 2);
+    let first = queued_prompt("first", 1);
+    let second = queued_prompt("second", 2);
     session.prompts = vec![first.clone(), second.clone()];
     let mut model = open_on(&session);
 
@@ -445,7 +428,7 @@ fn direct_promote_and_cancel_act_on_the_named_prompt_including_on_a_pre_b3_idle_
     let remote = Outlook::Remote("legacy".to_owned());
     act(&mut model, ReaderAct::TurnOutlook(remote.clone()));
     let mut remote_session = snapshot();
-    let stranded = queued("left on idle remote", 1);
+    let stranded = queued_prompt("left on idle remote", 1);
     remote_session.prompts = vec![stranded.clone()];
     let remote_ref = SessionReference::new(remote, remote_session.session.id);
     act(
@@ -475,7 +458,7 @@ fn approval_submission_reconciled_consumes_edited_prompt() {
     use shaman_protocol::{ApprovalId, SessionChange};
 
     let mut session = snapshot();
-    let prompt = queued("Edited during approval reconcile", 1);
+    let prompt = queued_prompt("Edited during approval reconcile", 1);
     session.prompts = vec![prompt.clone()];
     let mut model = open_on(&session);
     let session_ref = model.in_outlook(session.session.id);
@@ -556,7 +539,7 @@ fn key_surface_reconciles_overlays_panes_and_main_foot_by_rank() {
         asked_at: Some(SessionTimestamp(1_500)),
     }];
     session.pending_approvals = vec![approval_id];
-    let first = queued("wait", 1);
+    let first = queued_prompt("wait", 1);
     session.prompts = vec![first];
 
     let mut m = open_on(&session);
@@ -656,7 +639,7 @@ fn key_surface_reconciles_overlays_panes_and_main_foot_by_rank() {
     // Opening queued Prompts while a docked SubagentPicker is open closes the picker so queue keys answer.
     let mut queued_snap = snapshot();
     queued_snap.session.status = shaman_protocol::SessionStatus::Active;
-    let first_prompt = queued("first", 1);
+    let first_prompt = queued_prompt("first", 1);
     let first = first_prompt.id;
     queued_snap.prompts.push(first_prompt);
     let mut queued_model = open_on(&queued_snap);

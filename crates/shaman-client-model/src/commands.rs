@@ -39,6 +39,10 @@ pub enum SemanticCommandId {
     ApprovalPostureNext,
     ApprovalPostureSelect,
     ApprovalPostureClose,
+    /// Brings the open Session down to what this side's Posture Ceiling on its
+    /// Remote allows, where it runs above it: the one step that lets it be
+    /// sent to again.
+    ApprovalPostureLowerToCeiling,
 
     QuestionnaireScrollUp,
     QuestionnaireScrollDown,
@@ -383,7 +387,24 @@ pub enum SemanticCommandId {
     ConnectPageUp,
     ConnectPageDown,
     ConnectClose,
+    /// Opens the view of how this machine serves: the Peers paired with it and
+    /// the Invite that stands, changing neither.
     ServeOpen,
+    /// Begins a fresh Invite: the ways it offers, and what it lets whoever
+    /// redeems it do.
+    ServeIssueInvite,
+    /// Opens the editor of what the Invite being begun lets its Peer do.
+    ServeInviteGrant,
+    /// Opens the editor of what the selected Peer may do here.
+    ServeEditPeer,
+    /// Takes the choice before, or after, on the row of that editor the keys
+    /// are on: a Preset, a Capability, or a Posture Ceiling.
+    ServeGrantPreviousChoice,
+    ServeGrantNextChoice,
+    /// Saves what the editor holds, as one change.
+    ServeGrantSave,
+    /// Leaves the editor, changing nothing.
+    ServeGrantCancel,
     ServePrevious,
     ServeNext,
     ServeToggleAddress,
@@ -392,6 +413,9 @@ pub enum SemanticCommandId {
     ServeCopyShortCode,
     ServeNewShortCode,
     ServeRemovePeer,
+    /// Arms the removal of every Peer, and removes them when it is already
+    /// armed.
+    ServeRemoveEveryPeer,
     /// Draws the Invite shown as a QR code in place of `/serve`'s overlay, and
     /// takes it down again.
     ServeShowQrCode,
@@ -769,6 +793,7 @@ impl SemanticCommandId {
             Self::ApprovalPostureNext => "approval-posture.next",
             Self::ApprovalPostureSelect => "approval-posture.select",
             Self::ApprovalPostureClose => "approval-posture.close",
+            Self::ApprovalPostureLowerToCeiling => "approval-posture.lower-to-ceiling",
             Self::QuestionnaireScrollUp => "questionnaire.scroll.up",
             Self::QuestionnaireScrollDown => "questionnaire.scroll.down",
             Self::QuestionnaireRequestPrevious => "questionnaire.request.previous",
@@ -953,6 +978,13 @@ impl SemanticCommandId {
             Self::ConnectPageDown => "connect.scroll.page-down",
             Self::ConnectClose => "connect.close",
             Self::ServeOpen => "serve.open",
+            Self::ServeIssueInvite => "serve.invite.begin",
+            Self::ServeInviteGrant => "serve.invite.grant",
+            Self::ServeEditPeer => "serve.peer.edit",
+            Self::ServeGrantPreviousChoice => "serve.grant.previous-choice",
+            Self::ServeGrantNextChoice => "serve.grant.next-choice",
+            Self::ServeGrantSave => "serve.grant.save",
+            Self::ServeGrantCancel => "serve.grant.cancel",
             Self::ServePrevious => "serve.previous",
             Self::ServeNext => "serve.next",
             Self::ServeToggleAddress => "serve.address.toggle",
@@ -961,6 +993,7 @@ impl SemanticCommandId {
             Self::ServeCopyShortCode => "serve.short-code.copy",
             Self::ServeNewShortCode => "serve.short-code.new",
             Self::ServeRemovePeer => "serve.peer.remove",
+            Self::ServeRemoveEveryPeer => "serve.peers.remove",
             Self::ServeShowQrCode => "serve.qr-code.show",
             Self::ServeHideQrCode => "serve.qr-code.hide",
             Self::ServeRelayLogin => "serve.relay.login",

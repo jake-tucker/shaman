@@ -1005,10 +1005,7 @@ impl Window {
         let Some(generation) = self.model.drafts().generation(&key) else {
             return;
         };
-        let origin = match &key {
-            DraftKey::Session(session) => session.origin.clone(),
-            DraftKey::Landing => self.model.outlook().clone(),
-        };
+        let origin = key.origin(self.model.outlook()).clone();
         let ids: Vec<AttachmentId> = recalled
             .iter()
             .map(|bound| bound.attachment_id().clone())

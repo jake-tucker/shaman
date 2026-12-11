@@ -73,9 +73,12 @@ impl RemoteRenames {
     /// Moves a Session draft key's Origin in place if it is renamed in this
     /// batch, answering whether it moved.
     pub fn apply_draft_key(&self, key: &mut crate::draft::DraftKey) -> bool {
+        use crate::draft::DraftKey;
         match key {
-            crate::draft::DraftKey::Session(reference) => self.apply_reference(reference),
-            crate::draft::DraftKey::Landing => false,
+            DraftKey::Session(reference) | DraftKey::Commands(Some(reference)) => {
+                self.apply_reference(reference)
+            }
+            DraftKey::Landing | DraftKey::Commands(None) => false,
         }
     }
 

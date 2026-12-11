@@ -19,7 +19,7 @@ use crate::{
         EverywhereListRequest, ListedSession, ListingChange, SessionListRequest, SessionListScope,
         SessionListSurface, SessionListing, everywhere_origins, rooted_at,
     },
-    remote_access::{AccessMoved, KnownAccess},
+    remote_access::{AccessMoved, KnownAccess, RemoteAccess},
 };
 
 pub mod shelves;
@@ -347,6 +347,11 @@ impl SidebarListing {
     /// Takes what each Remote lets this side do there.
     pub(crate) fn know_access(&mut self, access: KnownAccess) {
         self.access = access;
+    }
+
+    /// What `origin` lets this side do there, as the model settled it.
+    pub fn access_on(&self, origin: &Outlook) -> &RemoteAccess {
+        self.access.on(origin)
     }
 
     /// Takes what moved of it: the rows of each Remote that may be read no

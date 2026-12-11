@@ -197,3 +197,24 @@ fn explicit_attachment_and_paste_bindings_sync_and_retain_cleanly() {
     assert_eq!(draft.expanded_text(), "[Image 1] [Paste 1: 3 lines]");
     assert_eq!(draft.bindings().attachments().count(), 1);
 }
+
+/// What is typed as a command where a composer takes no Prompt leaves the draft
+/// kept there alone, and goes wherever that does.
+#[test]
+fn a_line_of_commands_is_kept_apart_from_the_draft_it_stands_over() {
+    use shaman_protocol::{Outlook, SessionId, SessionReference};
+
+    let studio = Outlook::Remote("studio".to_owned());
+    let session = DraftKey::Session(SessionReference::new(studio.clone(), SessionId::new()));
+    for draft in [DraftKey::Landing, session.clone()] {
+        let commands = draft.clone().commands();
+        assert_ne!(commands, draft);
+        assert_eq!(commands.clone().commands(), commands);
+        assert_eq!(commands.session(), draft.session());
+        assert_eq!(
+            commands.origin(&Outlook::Local),
+            draft.origin(&Outlook::Local)
+        );
+    }
+    assert_eq!(session.commands().origin(&Outlook::Local), &studio);
+}

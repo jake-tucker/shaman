@@ -657,6 +657,7 @@ const fn acts_on_open_session(id: SemanticCommandId) -> bool {
         SemanticCommandId::ApprovalPostureCycle
             | SemanticCommandId::ApprovalPostureOpen
             | SemanticCommandId::ApprovalPostureSelect
+            | SemanticCommandId::ApprovalPostureLowerToCeiling
             | SemanticCommandId::ApprovalOpen
             | SemanticCommandId::ApprovalChoose
             | SemanticCommandId::ApprovalAccept

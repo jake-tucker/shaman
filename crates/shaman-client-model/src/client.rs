@@ -75,6 +75,7 @@ mod tests;
 mod transcribing;
 mod working;
 
+pub use access::operates_sessions;
 pub use attaching::{images_held, images_refused};
 pub use availability::{AvailabilityContext, CANNOT_MOVE, CommandAvailability, PaneVisibility};
 pub use working::SubagentInterventionCounts;

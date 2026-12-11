@@ -541,3 +541,20 @@ pub(crate) fn remote_entry(
     entry.brokered = true;
     entry
 }
+
+/// A Prompt the Server admitted behind the Turn at work, in place `order`.
+pub(crate) fn queued_prompt(text: &str, order: u64) -> shaman_protocol::Prompt {
+    shaman_protocol::Prompt {
+        id: shaman_protocol::PromptId::new(),
+        text: text.to_owned(),
+        skill_invocations: Vec::new(),
+        attachments: Vec::new(),
+        delivery: shaman_protocol::PromptDelivery::Queue,
+        admission_order: shaman_protocol::PromptOrder(order),
+        status: shaman_protocol::PromptStatus::Pending,
+        withdrawal: None,
+        author: None,
+        taken: None,
+        refused_in: None,
+    }
+}

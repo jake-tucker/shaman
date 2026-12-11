@@ -132,7 +132,7 @@ impl ClientModel {
 
     /// Whether no Intervention of the open Session can be answered: held out
     /// of sight, or only shown.
-    pub(crate) fn interventions_are_out_of_reach(&self) -> bool {
+    pub fn interventions_are_out_of_reach(&self) -> bool {
         self.interventions_are_held() || self.interventions_are_read_only()
     }
 
@@ -190,7 +190,7 @@ impl ClientModel {
 
     /// Why `id` is not allowed on the Server its work travels to, where it is
     /// not.
-    pub(crate) fn why_command_not_allowed(&self, id: SemanticCommandId) -> Option<String> {
+    pub fn why_command_not_allowed(&self, id: SemanticCommandId) -> Option<String> {
         let access = self.access_on(self.origin_bound_for(id));
         match needed_by(id)? {
             PeerCapability::SessionsOperate => access.why_not_operated(),
@@ -268,7 +268,16 @@ impl ClientModel {
         {
             applied.reattach = Some(route);
         }
+        applied.access_moved = moved;
     }
+}
+
+/// Whether acting on `id` changes a Session or what is kept of where one works,
+/// so that a Server takes it only of a side it lets operate its Sessions: what
+/// names its own subject, a row say, is refused by
+/// [`ClientModel::refuse_act_on`] of that subject's Server.
+pub const fn operates_sessions(id: SemanticCommandId) -> bool {
+    matches!(needed_by(id), Some(PeerCapability::SessionsOperate))
 }
 
 /// What acting on `id` takes of the Server its work travels to, beyond
@@ -292,6 +301,11 @@ const fn needed_by(id: SemanticCommandId) -> Option<PeerCapability> {
         | Id::RenameSave
         | Id::SubagentStop
         | Id::WorktreeList
+        | Id::WorktreeRemove
+        | Id::WorktreeForceRemove
+        | Id::WorkspaceIconChoose
+        | Id::WorkspaceDescriptionEdit
+        | Id::WorkspaceDescriptionSave
         | Id::QueuedPromptsOpen
         | Id::ModelList
         | Id::ModelOptions
@@ -300,6 +314,7 @@ const fn needed_by(id: SemanticCommandId) -> Option<PeerCapability> {
         | Id::ApprovalPostureCycle
         | Id::ApprovalPostureOpen
         | Id::ApprovalPostureSelect
+        | Id::ApprovalPostureLowerToCeiling
         | Id::ApprovalOpen
         | Id::ApprovalChoose
         | Id::ApprovalAccept
@@ -308,12 +323,7 @@ const fn needed_by(id: SemanticCommandId) -> Option<PeerCapability> {
         | Id::ApprovalDeclineAndInterrupt
         | Id::QuestionnaireOpen
         | Id::QuestionnaireSubmit
-        | Id::QuestionnaireDecline
-        | Id::WorktreeRemove
-        | Id::WorktreeForceRemove
-        | Id::WorkspaceIconChoose
-        | Id::WorkspaceDescriptionEdit
-        | Id::WorkspaceDescriptionSave => Some(PeerCapability::SessionsOperate),
+        | Id::QuestionnaireDecline => Some(PeerCapability::SessionsOperate),
         // What reads, moves about or is this machine's own. A picker choosing
         // for a Session or a Workspace is let go of, and not refused here, as
         // its Remote stops allowing the change.
@@ -439,6 +449,13 @@ const fn needed_by(id: SemanticCommandId) -> Option<PeerCapability> {
         | Id::ConnectPageDown
         | Id::ConnectClose
         | Id::ServeOpen
+        | Id::ServeIssueInvite
+        | Id::ServeInviteGrant
+        | Id::ServeEditPeer
+        | Id::ServeGrantPreviousChoice
+        | Id::ServeGrantNextChoice
+        | Id::ServeGrantSave
+        | Id::ServeGrantCancel
         | Id::ServePrevious
         | Id::ServeNext
         | Id::ServeToggleAddress
@@ -447,6 +464,7 @@ const fn needed_by(id: SemanticCommandId) -> Option<PeerCapability> {
         | Id::ServeCopyShortCode
         | Id::ServeNewShortCode
         | Id::ServeRemovePeer
+        | Id::ServeRemoveEveryPeer
         | Id::ServeShowQrCode
         | Id::ServeHideQrCode
         | Id::ServeRelayLogin

@@ -122,10 +122,7 @@ impl ClientModel {
         if self.submissions.pending_prompt_id().is_some() {
             return nothing;
         }
-        let target_origin = match self.draft_in_view() {
-            DraftKey::Session(session) => session.origin,
-            DraftKey::Landing => self.outlook.clone(),
-        };
+        let target_origin = self.draft_in_view().origin(&self.outlook).clone();
         if self.connection.is_unreachable(&target_origin) {
             // An act refused inside the 1-second grace reveals the standing
             // unreachable line at once; the draft stays intact and nothing is

@@ -63,13 +63,13 @@ fn the_slash_list_ranks_as_it_always_has() {
             "pair",
             "compact",
             "workspace",
+            "serve",
             "browse",
             "connect",
             "questions",
             "onboarding",
             "update",
-            "posture",
-            "new"
+            "posture"
         ]
     );
     assert_eq!(offered("x"), ["exit", "context", "worktree", "compact"]);
