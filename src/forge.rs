@@ -66,6 +66,7 @@ use crate::{
         ForgeHostStatus, ForgeKind, ForgeSavedToken, ForgeSettings, ForgeStatus, GhDiagnostics,
         SessionTimestamp,
     },
+    redaction::Secret,
 };
 
 /// Why a Forge Host could not do what was asked of it: its kind, and a
@@ -294,6 +295,7 @@ impl Forge {
                 timings.secret_store_timeout,
             )),
             gh,
+            _of_environment: credentials::tokens_of(&access.environment),
         };
         Self {
             inner: Arc::new(Inner {
@@ -664,7 +666,7 @@ impl Forge {
     ) -> Result<String, ForgeError> {
         let credential = ForgeCredential::new(
             host.clone(),
-            token,
+            Secret::new(token),
             crate::protocol::ForgeAuthSource::Settings,
         );
         match self.ask_viewer(&credential, Priority::Interactive).await? {
@@ -683,11 +685,14 @@ impl Forge {
         host: &ForgeHost,
         token: Zeroizing<String>,
     ) -> Result<ForgeHostDiagnostics, ForgeError> {
-        let login = self.check_token(host, token.clone()).await?;
+        // Held as it is checked and as it is saved, so it is known for what it
+        // is in all that is said of either.
+        let held = Secret::new(token.clone());
+        let login = self.check_token(host, token).await?;
         self.inner
             .credentials
             .saved
-            .save(host, token, Some(login))
+            .save(host, held, Some(login))
             .await
             .map_err(|error| {
                 ForgeError::new(

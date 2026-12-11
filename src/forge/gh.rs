@@ -15,7 +15,7 @@ use super::{
     ForgeEnvironment, ForgeHost,
     held::{Expiring, after, lock},
 };
-use crate::clock::ServerClock;
+use crate::{clock::ServerClock, redaction::Secret};
 
 /// The most `gh` processes a Server runs at once.
 pub const GH_PROCESS_CONCURRENCY: usize = 4;
@@ -85,7 +85,7 @@ impl GhStanding {
     }
 }
 
-type TokenAnswer = Result<Zeroizing<String>, GhFailure>;
+type TokenAnswer = Result<Secret, GhFailure>;
 
 /// How many hosts and accounts' tokens are remembered.
 const TOKENS_KEPT: usize = 32;
@@ -197,7 +197,7 @@ impl GhCli {
                 if token.is_empty() {
                     Err(GhFailure::NotSignedIn)
                 } else {
-                    Ok(Zeroizing::new(token))
+                    Ok(Secret::new(token))
                 }
             }
             Ok(_) => Err(GhFailure::NotSignedIn),

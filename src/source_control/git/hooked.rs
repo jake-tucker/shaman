@@ -26,7 +26,7 @@ const GIT_HEEDS_WITHIN: Duration = Duration::from_millis(500);
 const ENDS_WITHIN: Duration = Duration::from_secs(5);
 /// The longest one line of output is kept.
 const LINE_BYTES: usize = 8 * 1024;
-/// How much of what Git itself said is kept, its end.
+/// How much of what Git itself said is kept, of its last lines.
 const SAID_BYTES: usize = 8 * 1024;
 
 /// How a command watched came out.
@@ -239,10 +239,13 @@ impl Watching<'_> {
         if stream == GitHookStream::Stderr && !line.trim().is_empty() {
             self.said.push_str(&line);
             self.said.push('\n');
-            let over = self.said.len().saturating_sub(SAID_BYTES);
-            if over > 0 {
-                let from = self.said.ceil_char_boundary(over);
-                self.said.drain(..from);
+            // Let go of a line at a time, since half a credential reads as
+            // none.
+            while self.said.len() > SAID_BYTES
+                && let Some(end) = self.said.find('\n')
+                && end + 1 < self.said.len()
+            {
+                self.said.drain(..=end);
             }
         }
     }
@@ -275,6 +278,8 @@ impl GitSourceControl {
         watch: &HookWatch<'_>,
     ) -> Result<Watched, String> {
         let unwritten = |error: std::io::Error| format!("Git could not run: {error}");
+        // Known for what they are in all that is said until it is over.
+        let _held = self.signed_in_with(directory, args).await;
         let traces = tempfile::Builder::new()
             .prefix("shaman-git-")
             .tempdir()
@@ -371,8 +376,9 @@ impl GitSourceControl {
         Ok(Watched {
             success: status.is_ok_and(|status| status.success()),
             stopped: status.err(),
-            stdout: String::from_utf8_lossy(&watching.stdout).into_owned(),
-            said: watching.said.trim().to_owned(),
+            // Both are told in part where it failed, once nothing is held.
+            stdout: crate::redaction::shown(&String::from_utf8_lossy(&watching.stdout)),
+            said: crate::redaction::shown(watching.said.trim()),
             failed_hook: watching.failed_hook,
             locks_left: if status.is_err() {
                 locks.retain(|lock| lock.exists());

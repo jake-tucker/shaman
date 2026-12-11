@@ -7,12 +7,13 @@
 
 use std::{fmt, sync::Arc};
 
-use zeroize::Zeroizing;
-
 use super::{
     ForgeEnvironment, ForgeError, ForgeHost, gh::GhCli, gh::GhFailure, tokens::SavedTokens,
 };
-use crate::protocol::{ForgeAuthSource, ForgeErrorKind, ForgeHostConfig, ForgeSettings};
+use crate::{
+    protocol::{ForgeAuthSource, ForgeErrorKind, ForgeHostConfig, ForgeSettings},
+    redaction::Secret,
+};
 
 /// How a token is named in every cache and rate limit: its host and the
 /// SHA-256 of the token, so none ever holds the token itself. Spelled
@@ -60,7 +61,7 @@ pub struct ForgeCredential(Arc<Inner>);
 
 struct Inner {
     host: ForgeHost,
-    token: Zeroizing<String>,
+    token: Secret,
     source: ForgeAuthSource,
     /// The environment variable the token was read from, where it was.
     variable: Option<&'static str>,
@@ -69,7 +70,7 @@ struct Inner {
 }
 
 impl ForgeCredential {
-    pub(crate) fn new(host: ForgeHost, token: Zeroizing<String>, source: ForgeAuthSource) -> Self {
+    pub(crate) fn new(host: ForgeHost, token: Secret, source: ForgeAuthSource) -> Self {
         let scope = TokenScope::of(&host, &token);
         Self(Arc::new(Inner {
             fingerprint: scope.to_string(),
@@ -82,7 +83,7 @@ impl ForgeCredential {
     }
 
     /// A credential read from the environment variable `variable`.
-    fn from_environment(host: ForgeHost, token: Zeroizing<String>, variable: &'static str) -> Self {
+    fn from_environment(host: ForgeHost, token: Secret, variable: &'static str) -> Self {
         let scope = TokenScope::of(&host, &token);
         Self(Arc::new(Inner {
             fingerprint: scope.to_string(),
@@ -138,6 +139,26 @@ pub(crate) struct Credentials {
     pub(crate) environment: ForgeEnvironment,
     pub(crate) saved: Arc<SavedTokens>,
     pub(crate) gh: Arc<GhCli>,
+    /// The tokens the environment holds for any host, so each is known for one
+    /// wherever it is repeated, whether or not it was ever asked with.
+    pub(crate) _of_environment: Vec<Secret>,
+}
+
+/// The variables a token is read from, for GitHub's own hosts and for an
+/// Enterprise Server: the first of each that is set is its host's.
+const CLOUD_VARIABLES: [&str; 2] = ["GH_TOKEN", "GITHUB_TOKEN"];
+const ENTERPRISE_VARIABLES: [&str; 2] = ["GH_ENTERPRISE_TOKEN", "GITHUB_ENTERPRISE_TOKEN"];
+
+/// Every token `environment` holds.
+pub(crate) fn tokens_of(environment: &ForgeEnvironment) -> Vec<Secret> {
+    CLOUD_VARIABLES
+        .iter()
+        .chain(&ENTERPRISE_VARIABLES)
+        .filter_map(|name| environment.var(name))
+        .map(|token| token.trim().to_owned())
+        .filter(|token| !token.is_empty())
+        .map(Secret::new)
+        .collect()
 }
 
 impl Credentials {
@@ -260,17 +281,17 @@ impl Credentials {
     /// `GITHUB_TOKEN`, for GitHub's own hosts; `GH_ENTERPRISE_TOKEN`, then
     /// `GITHUB_ENTERPRISE_TOKEN`, only for the host `GH_HOST` names, so no
     /// remote's host can draw an enterprise token to itself.
-    fn environment_token(&self, host: &ForgeHost) -> Option<(&'static str, Zeroizing<String>)> {
+    fn environment_token(&self, host: &ForgeHost) -> Option<(&'static str, Secret)> {
         let names: &[&'static str] = if host.is_github_cloud() {
-            &["GH_TOKEN", "GITHUB_TOKEN"]
+            &CLOUD_VARIABLES
         } else if self.gh_host().as_ref() == Some(host) {
-            &["GH_ENTERPRISE_TOKEN", "GITHUB_ENTERPRISE_TOKEN"]
+            &ENTERPRISE_VARIABLES
         } else {
             &[]
         };
         names.iter().find_map(|name| {
             let token = self.environment.var(name)?.trim().to_owned();
-            (!token.is_empty()).then(|| (*name, Zeroizing::new(token)))
+            (!token.is_empty()).then(|| (*name, Secret::new(token)))
         })
     }
 }
@@ -288,7 +309,7 @@ mod tests {
         assert!(!fingerprint.contains("ghp_secret"));
         let credential = ForgeCredential::new(
             host,
-            Zeroizing::new("ghp_secret".to_owned()),
+            Secret::new("ghp_secret".to_owned()),
             ForgeAuthSource::Environment,
         );
         assert!(!format!("{credential:?}").contains("ghp_secret"));
