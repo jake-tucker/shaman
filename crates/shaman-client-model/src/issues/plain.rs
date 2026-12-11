@@ -2,107 +2,10 @@
 //! issue, so nothing of one reaches a Client with a character in it that
 //! acts on a terminal, or one that turns the text around it about.
 
-use std::borrow::Cow;
-
 use shaman_protocol::{IssueComment, IssueDetail, IssueEvent, IssueListError, IssueSummary};
+pub use shaman_text::legible::drawn;
+use shaman_text::legible::{hides, reorders};
 use unicode_segmentation::UnicodeSegmentation as _;
-
-/// Whether `character` reorders the text around it: the embeddings,
-/// overrides and isolates a title could pass itself off as another with.
-const fn reorders(character: char) -> bool {
-    matches!(character, '\u{202A}'..='\u{202E}' | '\u{2066}'..='\u{2069}')
-}
-
-/// Whether `character` is drawn as nothing at all, so a reader cannot know it
-/// is there: the blanks of no width, the fillers, the marks only a layout
-/// engine reads, and the tags whole messages are hidden in.
-///
-/// The directional marks are among them — U+200E, U+200F and U+061C, which
-/// right-to-left text may carry rightly — since a terminal's grid lays
-/// nothing out by them and a reader cannot see them.
-const fn hides(character: char) -> bool {
-    matches!(character,
-        '\u{00AD}' | '\u{034F}' | '\u{061C}' | '\u{115F}' | '\u{1160}' | '\u{17B4}' | '\u{17B5}'
-        | '\u{180E}' | '\u{200B}' | '\u{200E}' | '\u{200F}' | '\u{2060}'..='\u{2065}'
-        | '\u{206A}'..='\u{206F}' | '\u{3164}' | '\u{FEFF}' | '\u{FFA0}'
-        | '\u{FFF9}'..='\u{FFFB}' | '\u{1BCA0}'..='\u{1BCA3}' | '\u{1D173}'..='\u{1D17A}'
-        | '\u{E0000}'..='\u{E00FF}' | '\u{E01F0}'..='\u{E0FFF}')
-}
-
-/// Whether `character` only shapes the one before it, as an emoji's parts are
-/// joined and a variant of an ideograph or a Mongolian letter is chosen: kept
-/// after something drawn, and never in a run long enough to carry anything of
-/// its own.
-const fn joins(character: char) -> bool {
-    matches!(character,
-        '\u{200C}' | '\u{200D}' | '\u{180B}'..='\u{180D}' | '\u{180F}' | '\u{FE00}'..='\u{FE0F}'
-        | '\u{E0100}'..='\u{E01EF}')
-}
-
-/// How many characters that only join may follow one that is drawn.
-const JOINED: u8 = 2;
-
-/// The black flag the tags of a subdivision's follow: 🏴󠁧󠁢󠁳󠁣󠁴󠁿.
-const FLAG: char = '\u{1F3F4}';
-/// The tag a subdivision's flag ends with.
-const FLAG_END: char = '\u{E007F}';
-
-/// The subdivisions with a flag of their own: England, Scotland and Wales,
-/// the only ones Unicode recommends and fonts draw.
-const SUBDIVISIONS: [&str; 3] = ["gbeng", "gbsct", "gbwls"];
-
-/// How many bytes of `text`, which follows a [`FLAG`], are the tags naming a
-/// subdivision that has a flag, their end among them. Any others are drawn
-/// as nothing, so they are hidden words as tags after anything else are.
-fn subdivision(text: &str) -> usize {
-    SUBDIVISIONS
-        .into_iter()
-        .find_map(|name| {
-            let mut rest = text;
-            for letter in name.chars() {
-                rest = rest.strip_prefix(char::from_u32(0xE0000 + u32::from(letter))?)?;
-            }
-            Some(text.len() - rest.strip_prefix(FLAG_END)?.len())
-        })
-        .unwrap_or(0)
-}
-
-/// `text` as a Client may draw it on one line: each blank as many spaces as
-/// it is wide, and no character that acts on a terminal, reorders what is
-/// around it or draws nothing. What is left is what its reader sees, and
-/// cleaning it again changes nothing.
-pub fn drawn(text: &str) -> Cow<'_, str> {
-    if text.bytes().all(|byte| matches!(byte, b' '..=b'~')) {
-        return Cow::Borrowed(text);
-    }
-    let mut drawn = String::with_capacity(text.len());
-    let mut joined = JOINED;
-    let mut rest = text.chars();
-    while let Some(character) = rest.next() {
-        if joins(character) {
-            if joined < JOINED {
-                joined += 1;
-                drawn.push(character);
-            }
-        } else if character.is_whitespace() {
-            joined = JOINED;
-            drawn.push(' ');
-            // The ideographic space is as wide as an ideograph.
-            if character == '\u{3000}' {
-                drawn.push(' ');
-            }
-        } else if !character.is_control() && !reorders(character) && !hides(character) {
-            joined = 0;
-            drawn.push(character);
-            if character == FLAG {
-                let (tags, after) = rest.as_str().split_at(subdivision(rest.as_str()));
-                drawn.push_str(tags);
-                rest = after.chars();
-            }
-        }
-    }
-    Cow::Owned(drawn)
-}
 
 /// [`drawn`] line by line, the breaks between them kept.
 pub fn drawn_lines(text: &str) -> String {
@@ -155,10 +58,7 @@ pub fn web_url(url: &str) -> Option<&str> {
     let web = scheme.eq_ignore_ascii_case("https") || scheme.eq_ignore_ascii_case("http");
     let clean = !rest.is_empty()
         && !url.chars().any(|character| {
-            character.is_whitespace()
-                || character.is_control()
-                || reorders(character)
-                || hides(character)
+            character.is_whitespace() || character.is_control() || hides(character)
         });
     (web && clean).then_some(url)
 }
@@ -239,54 +139,7 @@ mod tests {
     }
 
     #[test]
-    fn what_shapes_a_character_is_kept_and_what_only_hides_is_not() {
-        let tags = |letters: &str| -> String {
-            letters
-                .bytes()
-                .map(|byte| char::from_u32(0xE0000 + u32::from(byte)).unwrap())
-                .collect()
-        };
-        let scotland = format!("\u{1F3F4}{}\u{E007F}", tags("gbsct"));
-        for kept in [
-            scotland.as_str(),
-            // An ideograph's variant, and a Mongolian letter's.
-            "葛\u{E0100}城",
-            "ᠠ\u{180B}ᠡ",
-        ] {
-            assert_eq!(drawn(kept), kept);
-        }
-        for (hidden, left) in [
-            // Letters, digits or both that name no flag anything draws.
-            (format!("\u{1F3F4}{}\u{E007F}x", tags("usca")), "\u{1F3F4}x"),
-            (
-                format!("\u{1F3F4}{}\u{E007F}x", tags("123456")),
-                "\u{1F3F4}x",
-            ),
-            // Not ended, ended too late, and after no flag.
-            (format!("\u{1F3F4}{}x", tags("gbsct")), "\u{1F3F4}x"),
-            (
-                format!("\u{1F3F4}{}\u{E007F}x", tags("ignoreall")),
-                "\u{1F3F4}x",
-            ),
-            (format!("a{}\u{E007F}", tags("gbsct")), "a"),
-            ("a\u{FFF9}b\u{FFFA}c\u{FFFB}".to_owned(), "abc"),
-            ("a\u{1BCA0}\u{1BCA3}\u{1D173}\u{1D17A}b".to_owned(), "ab"),
-            ("a\u{180E}\u{200E}\u{200F}\u{061C}b".to_owned(), "ab"),
-        ] {
-            assert_eq!(drawn(&hidden), left);
-        }
-    }
-
-    #[test]
-    fn cleaning_twice_is_cleaning_once_and_a_blank_keeps_its_width() {
-        assert_eq!(drawn("日\u{3000}本\u{115F}語"), "日  本語");
-        for text in [
-            "日\u{3000}本\u{115F}語",
-            "a\u{200d}\u{200d}\u{200d}\u{200d}b",
-            "\u{1b}[31m\u{202e}x\t",
-        ] {
-            assert_eq!(drawn(&drawn(text)), drawn(text));
-        }
+    fn each_line_is_drawn_apart_and_the_breaks_between_them_kept() {
         assert_eq!(drawn_lines("a\tb\n\u{1b}c\n"), "a b\nc\n");
     }
 
