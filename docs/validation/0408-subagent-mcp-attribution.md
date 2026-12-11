@@ -183,6 +183,31 @@ matched to the Agent that made it by that id (ADR-0035), so a native Claude or
 Copilot Subagent is held to what any Subagent is, a Sidekick's included (#544).
 `tools/list` still names no one and lists what the token's Session is offered; a
 call of a Tool that is not the Subagent's is refused, as a native Codex
-Subagent's is. Fallback, for a harness that names no tool use or a call its
-stream does not name in time: the token's Session while no native Subagent is at
-work, and otherwise a refusal.
+Subagent's is. Fallback, for a harness that names no tool use, a tool use whose call came
+before, or one its stream does not name within two seconds: while a native Subagent is at work, what a native Subagent may
+have, and otherwise the token's Session at once. A `threadId` in either's call is
+passed over: neither sends one.
+
+### Checking it again
+
+A Server logs a warning, once for each harness, that it "names no tool use in
+what it asks of the Broker" where a call came under neither key. Do this when
+that is seen, and when either harness is taken up in a new major version:
+
+1. Have the harness make the calls above against an endpoint that records them.
+   `SHAMAN_BROKER_CAPTURE=1 cargo run --example broker_harness_capture -- claude
+   attribution` (and `copilot attribution`) does so signed in, asking a Model.
+   To do it with neither, point the harness at a loopback server that answers its
+   Model's API with the two tool uses: `ANTHROPIC_BASE_URL` with any
+   `ANTHROPIC_API_KEY` and `ENABLE_TOOL_SEARCH=false` for Claude;
+   `COPILOT_OFFLINE=true`, `COPILOT_PROVIDER_BASE_URL` and `COPILOT_MODEL` for
+   Copilot. Give it an empty `HOME`.
+2. Read each `tools/call`'s `params._meta` for a value that equals the id the
+   stream gave the same tool use: `tool_use.id` for Claude, `toolCallId` of
+   `tool.execution_start` for Copilot. It must differ between the main agent's
+   call and the Subagent's.
+3. Read whether the stream still says whose each is: `parent_tool_use_id` beside
+   Claude's, `agentId` in the envelope of Copilot's.
+4. Where the key is only named otherwise, add it to `TOOL_USE_KEYS` in
+   `src/broker/mcp.rs`. Where nothing equals the id, nothing need be done: the
+   fallback above is what then holds.

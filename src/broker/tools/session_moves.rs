@@ -155,6 +155,19 @@ impl BrokerTools {
         let remote = origins::row_origin(origin.clone());
         let caller = call.caller.session_id();
         let session_id = moving.session_id.unwrap_or(caller);
+        // No native Subagent Moves the Session it works for, nor its own, which
+        // has no process to Move.
+        if session_id == caller
+            && let Some(unplaced) = call.caller.unplaced()
+        {
+            return Err(ToolRefusal::new(
+                unplaced.refusal(BrokerTool::MoveSession.name()),
+            ));
+        }
+        // Whose brokered Subagents it works with are whose it may Move, and
+        // never that Session itself.
+        let keeper = call.caller.delegates_as();
+        let agent = if session_id == keeper { caller } else { keeper };
         let new_worktree = moving.new_worktree;
         let destination = moving.destination();
         let author = (role == BrokerRole::Sidekick).then(|| self.sidekick_author(&call));
@@ -166,7 +179,7 @@ impl BrokerTools {
                     .await
                     .map_err(|refusal| origins::act_refusal_on(refusal, session_id)),
                 None => operations
-                    .move_session_for_agent(caller, session_id, destination)
+                    .move_session_for_agent(agent, session_id, destination)
                     .await
                     .map_err(|refusal| ToolRefusal::new(refusal.to_string())),
             }

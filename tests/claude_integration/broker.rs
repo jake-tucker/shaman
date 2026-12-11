@@ -20,7 +20,10 @@ use crate::claude_integration::support::{
 };
 use crate::support::{
     begin_sidekick,
-    broker::{McpClient, tells_a_native_subagent_by_its_tool_use, untimed_sidekick_report},
+    broker::{
+        McpClient, takes_a_call_for_the_sessions_own_while_it_works_alone,
+        tells_a_native_subagent_by_its_tool_use, untimed_sidekick_report,
+    },
 };
 use serde_json::{Value, json};
 use shaman::{
@@ -897,12 +900,18 @@ async fn a_calls_answers_stand_nowhere_in_the_tool_call_it_is_recorded_as() {
 /// it as well and works on, as the CLI writes both: the loop's tool use in its
 /// stream, the subagent's in a message of its own conversation's.
 const CALLS_OF_TWO_AGENTS: &str = r#"      emit '{"type":"stream_event","event":{"type":"message_start","message":{"role":"assistant"}},"parent_tool_use_id":null,"session_id":"prov-session"}'
-      emit '{"type":"stream_event","event":{"type":"content_block_start","index":0,"content_block":{"type":"tool_use","id":"toolu_own","name":"mcp__shaman__list_providers","input":{}}},"parent_tool_use_id":null,"session_id":"prov-session"}'
+      emit '{"type":"stream_event","event":{"type":"content_block_start","index":0,"content_block":{"type":"tool_use","id":"toolu_own-1","name":"mcp__shaman__list_providers","input":{}}},"parent_tool_use_id":null,"session_id":"prov-session"}'
+      emit '{"type":"stream_event","event":{"type":"content_block_stop","index":0},"parent_tool_use_id":null,"session_id":"prov-session"}'
+      emit '{"type":"stream_event","event":{"type":"content_block_start","index":0,"content_block":{"type":"tool_use","id":"toolu_own-2","name":"mcp__shaman__list_providers","input":{}}},"parent_tool_use_id":null,"session_id":"prov-session"}'
+      emit '{"type":"stream_event","event":{"type":"content_block_stop","index":0},"parent_tool_use_id":null,"session_id":"prov-session"}'
+      emit '{"type":"stream_event","event":{"type":"content_block_start","index":0,"content_block":{"type":"tool_use","id":"toolu_own-3","name":"mcp__shaman__list_providers","input":{}}},"parent_tool_use_id":null,"session_id":"prov-session"}'
       emit '{"type":"stream_event","event":{"type":"content_block_stop","index":0},"parent_tool_use_id":null,"session_id":"prov-session"}'
       emit '{"type":"stream_event","event":{"type":"content_block_start","index":1,"content_block":{"type":"tool_use","id":"task_1","name":"Agent","input":{"description":"Scout","prompt":"Scout.","subagent_type":"Explore"}}},"parent_tool_use_id":null,"session_id":"prov-session"}'
       emit '{"type":"stream_event","event":{"type":"content_block_stop","index":1},"parent_tool_use_id":null,"session_id":"prov-session"}'
       emit '{"type":"system","subtype":"task_started","task_id":"agent-task-1","tool_use_id":"task_1","description":"Scout","task_type":"local_agent","subagent_type":"Explore","session_id":"prov-session"}'
-      emit '{"type":"assistant","message":{"id":"msg-child-1","role":"assistant","content":[{"type":"tool_use","id":"toolu_native","name":"mcp__shaman__list_providers","input":{}}]},"parent_tool_use_id":"task_1","session_id":"prov-session"}'
+      emit '{"type":"assistant","message":{"id":"msg-child-1","role":"assistant","content":[{"type":"tool_use","id":"toolu_native-1","name":"mcp__shaman__list_providers","input":{}}]},"parent_tool_use_id":"task_1","session_id":"prov-session"}'
+      emit '{"type":"assistant","message":{"id":"msg-child-2","role":"assistant","content":[{"type":"tool_use","id":"toolu_native-2","name":"mcp__shaman__list_providers","input":{}}]},"parent_tool_use_id":"task_1","session_id":"prov-session"}'
+      emit '{"type":"assistant","message":{"id":"msg-child-3","role":"assistant","content":[{"type":"tool_use","id":"toolu_native-3","name":"mcp__shaman__list_providers","input":{}}]},"parent_tool_use_id":"task_1","session_id":"prov-session"}'
 "#;
 
 /// Claude names no agent in a call, but the tool use it is, which its stream
@@ -939,6 +948,7 @@ async fn a_native_subagents_calls_are_told_from_its_parents_by_their_tool_use() 
             .expect("a token"),
         "claudecode/toolUseId",
         ("toolu_own", "toolu_native"),
+        "update Shaman",
     )
     .await;
     live.shutdown().await;
@@ -967,12 +977,12 @@ async fn a_sidekicks_native_subagent_is_offered_nothing_that_is_a_sidekicks_alon
         client.initialize().await;
         client
     };
-    let sessions = calling("toolu_own")
+    let sessions = calling("toolu_own-1")
         .await
         .call_tool("list_sessions", json!({}))
         .await;
     assert_ne!(sessions["isError"], true, "{sessions}");
-    let refused = calling("toolu_native")
+    let refused = calling("toolu_native-1")
         .await
         .call_tool_error("list_sessions", json!({}))
         .await;
@@ -980,5 +990,29 @@ async fn a_sidekicks_native_subagent_is_offered_nothing_that_is_a_sidekicks_alon
         refused.to_string().contains("offers no Tool named"),
         "{refused}"
     );
+    live.shutdown().await;
+}
+
+/// With no native Subagent at work a call is the Session's own, whatever it
+/// names, as it would be were Claude to stop naming its tool use.
+#[tokio::test]
+async fn a_call_no_one_is_named_for_is_the_agents_own_while_it_works_alone() {
+    let claude = conversation_fixture("      :\n");
+    let live = LiveTurn::start(
+        ClaudeRuntime::new(claude.executable()),
+        "claude-broker-alone",
+        "Look at it yourself",
+    )
+    .await;
+    let launch = claude.wait_for_launch_carrying("--session-id").await;
+    let server = broker_server(&claude.mcp_config_of(&launch)).clone();
+    takes_a_call_for_the_sessions_own_while_it_works_alone(
+        server["url"].as_str().expect("the Broker's URL"),
+        server["headers"]["Authorization"]
+            .as_str()
+            .expect("a token"),
+        "claudecode/toolUseId",
+    )
+    .await;
     live.shutdown().await;
 }
