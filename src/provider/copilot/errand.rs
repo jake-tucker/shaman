@@ -22,6 +22,8 @@
 //! every `assistant.usage` it makes while the Errand runs, summed and priced as a Copilot Turn's
 //! are.
 
+use std::sync::Arc;
+
 use copilot_sdk::{
     CreateSessionOptions, MessageOptions, SessionEvent, SessionId as CopilotSessionId,
     session::Session as NativeSession,
@@ -61,13 +63,8 @@ pub(super) async fn run_copilot_errand(
     errand: ProviderErrand,
 ) -> Result<ErrandAnswer, ErrandFailed> {
     let config = errand_session_config(&errand)?;
-    let native = until_crash(
-        &handle,
-        ERRAND_CONTEXT,
-        handle.connection().client().create_session(config),
-    )
-    .await?;
-    let mut session = DiscardedSession::holding(native);
+    let handle = Arc::new(handle);
+    let mut session = DiscardedSession::open(&handle, config).await?;
     let mut metering = ErrandMetering::new(session.native().subscribe(), pricing);
     let answered = metering
         .gathering(until_crash(
@@ -231,10 +228,29 @@ struct DiscardedSession {
 }
 
 impl DiscardedSession {
-    fn holding(native: NativeSession) -> Self {
-        Self {
-            native: Some(native),
-        }
+    /// Opens the Session `config` describes.
+    ///
+    /// It opens on a task of its own, since Copilot has it the moment it is asked for and not once
+    /// it has answered: an Errand whose deadline passes in between drops this where it waits, and
+    /// the Session that opens for nobody is then dropped by that task, which discards it.
+    async fn open(
+        handle: &Arc<SharedHarnessHandle<CopilotConnection>>,
+        config: CreateSessionOptions,
+    ) -> Result<Self, ProviderError> {
+        let handle = Arc::clone(handle);
+        let opening = tokio::spawn(async move {
+            let client = handle.connection().client();
+            until_crash(&handle, ERRAND_CONTEXT, client.create_session(config))
+                .await
+                .map(|native| Self {
+                    native: Some(native),
+                })
+        });
+        opening.await.unwrap_or_else(|error| {
+            Err(copilot_error(format!(
+                "{ERRAND_CONTEXT}: opening its Session ended early: {error}"
+            )))
+        })
     }
 
     fn native(&self) -> &NativeSession {
