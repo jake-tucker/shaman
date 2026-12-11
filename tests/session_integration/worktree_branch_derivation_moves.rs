@@ -531,16 +531,19 @@ async fn a_move_waits_on_its_name_only_as_long_as_the_naming_timeout() {
     let mut fixture = Fixture::start_with(
         "move-new-worktree-timeout",
         None,
-        timings().with_worktree_naming_timeout(Duration::from_millis(20)),
+        timings()
+            .with_worktree_naming_timeout(Duration::from_millis(20))
+            .with_errand_timeout(NEVER),
     )
     .await;
     let main = fixture.main.clone();
     let (session_id, _session) = fixture.idle_session(&main, "Tune the parser").await;
     fixture.runtime.hold_worktree_name_errands();
+    fixture.know_the_models().await;
 
     let mut wedged = None;
     let moved = timeout(
-        SOONER_THAN_THE_DEFAULT_WAIT,
+        PROGRESS_DEADLINE,
         fixture.move_named(session_id, &main, |errand| wedged = Some(errand)),
     )
     .await
