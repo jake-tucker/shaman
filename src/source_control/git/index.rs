@@ -50,7 +50,12 @@ fn earliest() -> SystemTime {
 /// Copies the index at `own` to `copy`, one state of it whole and dated as it
 /// is, answering whether there is one. Blocks.
 pub(super) fn copy(own: &Path, copy: &Path) -> io::Result<bool> {
-    copy_leaving(own, copy, |times| std::thread::sleep(LEFT_FOR * times))
+    copy_leaving(
+        own,
+        copy,
+        |times| std::thread::sleep(LEFT_FOR * times),
+        |_| {},
+    )
 }
 
 /// Whether `error` is Windows refusing a file something else has for a moment:
@@ -65,9 +70,24 @@ fn is_held(error: &io::Error) -> bool {
             .is_some_and(|code| HELD.contains(&code))
 }
 
+/// How far the taking of a copy has come, each a moment at which Git may
+/// replace the index.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum Taken {
+    Opened,
+    Dated,
+    Read,
+    Checked,
+}
+
 /// [`copy`], an index that is held left by `leave`, told how many times it has
-/// been by then.
-fn copy_leaving(own: &Path, copy: &Path, mut leave: impl FnMut(u32)) -> io::Result<bool> {
+/// been by then, and `reached` told of each moment as the copy comes to it.
+fn copy_leaving(
+    own: &Path,
+    copy: &Path,
+    mut leave: impl FnMut(u32),
+    mut reached: impl FnMut(Taken),
+) -> io::Result<bool> {
     for times in 1..=COPIED_AT_MOST {
         // Git writes an index beside the one it replaces and renames it over,
         // so one held open is one state of it whatever Git does meanwhile, and
@@ -81,14 +101,18 @@ fn copy_leaving(own: &Path, copy: &Path, mut leave: impl FnMut(u32)) -> io::Resu
             }
             Err(error) => return Err(error),
         };
+        reached(Taken::Opened);
         let before = from.metadata()?;
         let written = before.modified()?;
+        reached(Taken::Dated);
         let length = io::copy(&mut from, &mut File::create(copy)?)?;
+        reached(Taken::Read);
         // Anything that writes it where it stands instead is copied again.
         let after = from.metadata()?;
         if length != before.len() || after.len() != length || after.modified()? != written {
             continue;
         }
+        reached(Taken::Checked);
         date(written, |date| {
             File::options().write(true).open(copy)?.set_modified(date)?;
             // Asked anew of the disk, which may keep less of it than it took.
@@ -123,8 +147,6 @@ fn date(written: SystemTime, set: impl Fn(SystemTime) -> io::Result<SystemTime>)
 
 #[cfg(test)]
 mod tests {
-    use std::sync::atomic::{AtomicBool, Ordering};
-
     use super::*;
 
     fn at(seconds: u64, nanos: u32) -> SystemTime {
@@ -206,64 +228,71 @@ mod tests {
         let hold = || File::options().read(true).share_mode(0).open(&own).unwrap();
 
         let mut held = Some(hold());
-        let copied = copy_leaving(&own, &to, |times| {
+        let letting_go = |times: u32| {
             if times == 2 {
                 held.take();
             }
-        });
+        };
+        let copied = copy_leaving(&own, &to, letting_go, |_| {});
         assert!(copied.unwrap());
         assert_eq!(std::fs::read(&to).unwrap(), b"index");
         assert_eq!(modified(&to), at(1_600_000_000, 0));
 
         let _held = hold();
         let mut left = 0;
-        copy_leaving(&own, &to, |times| left = times).unwrap_err();
+        copy_leaving(&own, &to, |times| left = times, |_| {}).unwrap_err();
         assert_eq!(left, COPIED_AT_MOST - 1);
     }
 
-    /// Set once dropped, so that whatever waits for it ends with its test.
-    struct Stops<'a>(&'a AtomicBool);
-
-    impl Drop for Stops<'_> {
-        fn drop(&mut self) {
-            self.0.store(true, Ordering::SeqCst);
-        }
-    }
-
-    /// Git replacing the index all the while, a copy is of one state of it,
-    /// dated as that one was.
-    #[test]
-    fn a_copy_taken_as_the_index_is_replaced_is_of_one_state_of_it() {
-        let directory = tempfile::tempdir().unwrap();
-        let [own, to, next] = ["own", "copy", "next"].map(|name| directory.path().join(name));
+    /// Whatever moment of its copying `change` is made to the index at, the
+    /// copy is of one state of it, dated as that one was: the first it was in
+    /// or the second, which `change` is handed to put in its place.
+    fn copied_as_it_changes(change: impl Fn(&Path, &str, SystemTime)) -> Vec<u64> {
         let state = |at: u64| format!("{at} ").repeat(2_000 + usize::try_from(at).unwrap() * 7);
-        written(&own, &state(0), at(1_600_000_000, 0));
-        let stop = AtomicBool::new(false);
-        std::thread::scope(|scope| {
-            let _stops = Stops(&stop);
-            scope.spawn(|| {
-                for turn in 1.. {
-                    if stop.load(Ordering::SeqCst) {
-                        return;
+        [Taken::Opened, Taken::Dated, Taken::Read, Taken::Checked]
+            .map(|moment| {
+                let directory = tempfile::tempdir().unwrap();
+                let [own, to] = ["own", "copy"].map(|name| directory.path().join(name));
+                written(&own, &state(1), at(1_600_000_001, 0));
+                let mut changed = false;
+                let changing = |reached| {
+                    if reached == moment && !std::mem::replace(&mut changed, true) {
+                        change(&own, &state(2), at(1_600_000_002, 0));
                     }
-                    let turn = turn % 50;
-                    written(&next, &state(turn), at(1_600_000_000 + turn, 0));
-                    // Windows may refuse it while the copy holds the one before.
-                    let _ = std::fs::rename(&next, &own);
-                }
-            });
-            for _ in 0..200 {
-                match copy(&own, &to) {
-                    Ok(there) => assert!(there),
-                    // Replaced without a pause, it may be held at every try.
-                    Err(error) if is_held(&error) => continue,
-                    Err(error) => panic!("{error}"),
-                }
+                };
+                assert!(copy_leaving(&own, &to, |_| {}, changing).unwrap());
+                assert!(changed, "{moment:?}");
                 let read = std::fs::read_to_string(&to).unwrap();
                 let of = read.split(' ').next().unwrap().parse::<u64>().unwrap();
-                assert_eq!(read, state(of), "it is whole");
-                assert_eq!(modified(&to), at(1_600_000_000 + of, 0), "and its own");
-            }
+                assert_eq!(read, state(of), "{moment:?}: it is whole");
+                let dated = at(1_600_000_000 + of, 0);
+                assert_eq!(modified(&to), dated, "{moment:?}: and its own");
+                of
+            })
+            .into()
+    }
+
+    /// Git replaces the index by renaming another over it, at any moment.
+    #[test]
+    fn a_copy_taken_as_the_index_is_replaced_is_of_one_state_of_it() {
+        let of = copied_as_it_changes(|own, state, at| {
+            let next = own.with_file_name("next");
+            written(&next, state, at);
+            // Windows may refuse it while the copy holds the one before.
+            let replaced = std::fs::rename(&next, own);
+            assert!(cfg!(windows) || replaced.is_ok(), "{replaced:?}");
         });
+        assert_eq!(of, [1; 4], "the one it opened, whatever took its place");
+    }
+
+    /// Something other than Git may write it where it stands.
+    #[test]
+    fn a_copy_taken_as_the_index_is_written_in_place_is_of_one_state_of_it() {
+        let of = copied_as_it_changes(written);
+        assert_eq!(
+            of,
+            [2, 2, 2, 1],
+            "taken again where it was written meanwhile"
+        );
     }
 }
