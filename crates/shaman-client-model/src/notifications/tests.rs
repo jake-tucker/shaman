@@ -559,6 +559,50 @@ fn failed_and_finished_are_held_for_injectable_duration_and_respect_working_and_
             .is_none()
     );
 
+    // The listing asked for as those were heard says the Subagent is still at work.
+    let listed = [
+        (failed_id, "Failing", TurnStatus::Failed, false, true),
+        (
+            finished_id,
+            "Finishing",
+            TurnStatus::Completed,
+            false,
+            false,
+        ),
+        (
+            with_subagent_id,
+            "Subagent running",
+            TurnStatus::Completed,
+            true,
+            false,
+        ),
+        (
+            monitoring_id,
+            "Watching",
+            TurnStatus::Completed,
+            false,
+            true,
+        ),
+    ]
+    .map(|(id, title, status, working, monitoring)| {
+        let mut listed = summary(id, title, "app");
+        listed.session.working_since = working.then_some(SessionTimestamp(10));
+        listed.session.monitoring_since = monitoring.then_some(SessionTimestamp(20));
+        listed.standing_inputs.latest_turn = Some(LatestTurnStatus {
+            status,
+            settled_at: Some(SessionTimestamp(20)),
+        });
+        listed
+    });
+    assert!(
+        deliver_all_listings(
+            &mut model,
+            &[(Outlook::Local, listed.to_vec())],
+            now + HOLD + Duration::from_millis(50),
+        )
+        .is_empty()
+    );
+
     // Later, the Subagent finishes by itself (`WorkingChanged { None }`): raises NOTHING!
     assert!(
         lifecycle(
@@ -2732,4 +2776,128 @@ fn a_remote_going_quiet_hands_the_call_to_what_else_the_tree_still_owes() {
             },
         })]
     );
+}
+
+/// A model holding one Working Session whose Turn was heard to complete, and
+/// whose hold elapsed before anything said whether it is still Working.
+fn finished_before_heard_to_go_idle(now: Instant) -> (ClientModel, SessionSummary) {
+    let mut listed = summary(SessionId::new(), "Finishing", "app");
+    listed.session.working_since = Some(SessionTimestamp(10));
+    let mut model = connected_model(vec![listed.clone()], now);
+    listed.standing_inputs.latest_turn = Some(LatestTurnStatus {
+        status: TurnStatus::Completed,
+        settled_at: Some(SessionTimestamp(20)),
+    });
+    lifecycle(
+        &mut model,
+        ManagedEvent::SessionStandingInputsChanged(SessionStandingInputsChanged {
+            session_id: listed.session.id,
+            inputs: listed.standing_inputs.clone(),
+        }),
+        now,
+    );
+    assert!(
+        flush(&mut model, now + HOLD).is_empty(),
+        "a Subagent may be at work"
+    );
+    assert!(
+        model.next_notification_deadline().is_none(),
+        "it waits on what is heard, not on a moment"
+    );
+    (model, listed)
+}
+
+fn goes_idle(id: SessionId) -> ManagedEvent {
+    ManagedEvent::SessionWorkingChanged(SessionWorkingChanged {
+        session_id: id,
+        working_since: None,
+    })
+}
+
+#[test]
+fn finished_is_raised_though_its_session_is_heard_to_go_idle_after_the_hold() {
+    let now = start();
+    let late = now + HOLD * 3;
+
+    // Heard from the event itself.
+    let (mut model, listed) = finished_before_heard_to_go_idle(now);
+    let id = listed.session.id;
+    let raised = vec![NotificationChange::raise(NotificationCall {
+        session: local_ref(id),
+        title: "Finishing".to_owned(),
+        workspace: workspace("app"),
+        kind: NotificationKind::Finished,
+    })];
+    assert!(lifecycle(&mut model, goes_idle(id), late).is_empty());
+    assert_eq!(model.next_notification_deadline(), Some(late + HOLD));
+    assert_eq!(flush(&mut model, late + HOLD), raised);
+    assert!(model.next_notification_deadline().is_none());
+
+    // Heard from the listing first.
+    let (mut model, mut listed) = finished_before_heard_to_go_idle(now);
+    let id = listed.session.id;
+    listed.session.working_since = None;
+    assert!(deliver_all_listings(&mut model, &[(Outlook::Local, vec![listed])], late).is_empty());
+    assert_eq!(model.next_notification_deadline(), Some(late + HOLD));
+    assert!(lifecycle(&mut model, goes_idle(id), late).is_empty());
+    let calls = flush(&mut model, late + HOLD);
+    assert!(
+        matches!(
+            &calls[..],
+            [NotificationChange::Raise(call)] if call.session == local_ref(id)
+        ),
+        "raised once: {calls:?}"
+    );
+}
+
+#[test]
+fn finished_waiting_past_its_hold_is_dropped_by_what_says_the_session_goes_on() {
+    let now = start();
+    let late = now + HOLD * 3;
+
+    // A listing says a Subagent is at work.
+    let (mut model, listed) = finished_before_heard_to_go_idle(now);
+    let id = listed.session.id;
+    assert!(deliver_all_listings(&mut model, &[(Outlook::Local, vec![listed])], late).is_empty());
+    assert!(lifecycle(&mut model, goes_idle(id), late).is_empty());
+    assert!(model.next_notification_deadline().is_none());
+
+    // The Session goes idle into Monitoring.
+    let (mut model, listed) = finished_before_heard_to_go_idle(now);
+    let id = listed.session.id;
+    assert!(lifecycle(&mut model, goes_idle(id), late).is_empty());
+    assert!(
+        lifecycle(
+            &mut model,
+            ManagedEvent::SessionMonitoringChanged(SessionMonitoringChanged {
+                session_id: id,
+                monitoring_since: Some(SessionTimestamp(20)),
+            }),
+            late,
+        )
+        .is_empty()
+    );
+    assert!(model.next_notification_deadline().is_none());
+    assert!(flush(&mut model, late + HOLD).is_empty());
+
+    // A newer Turn settles, interrupted.
+    let (mut model, mut listed) = finished_before_heard_to_go_idle(now);
+    let id = listed.session.id;
+    listed.standing_inputs.latest_turn = Some(LatestTurnStatus {
+        status: TurnStatus::Interrupted,
+        settled_at: Some(SessionTimestamp(30)),
+    });
+    assert!(
+        lifecycle(
+            &mut model,
+            ManagedEvent::SessionStandingInputsChanged(SessionStandingInputsChanged {
+                session_id: id,
+                inputs: listed.standing_inputs,
+            }),
+            late,
+        )
+        .is_empty()
+    );
+    assert!(lifecycle(&mut model, goes_idle(id), late).is_empty());
+    assert!(model.next_notification_deadline().is_none());
 }
