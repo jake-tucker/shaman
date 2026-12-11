@@ -205,6 +205,9 @@ pub struct ActionsSheet {
     settled: bool,
     /// Whether the action is still to be chosen by how the Worktree stands.
     undecided: bool,
+    /// Whether words wanted were not asked for, as a Session was working
+    /// there: they are once none is.
+    held_back: bool,
     /// The plan its reader was last shown.
     shown: Option<plan::Shown>,
     /// When a key was last pressed to carry one out.
@@ -381,6 +384,7 @@ impl PullRequestWork {
             after,
             settled: false,
             undecided: preset.is_none() && !held_run,
+            held_back: false,
             shown: None,
             pressed: None,
         }));
@@ -410,9 +414,31 @@ impl PullRequestWork {
     }
 
     /// The Sessions working in the Worktree the actions are open over are
-    /// `busy`, by title: none is committed from under, or switched.
+    /// `busy`, by title: none is committed from under, or switched. Once none
+    /// is, the words held back for them are written of how it then stands,
+    /// which is read again: what was being read may have been read before they
+    /// were done.
     pub fn set_busy(&mut self, busy: Vec<String>) {
+        let were_busy = !self.busy.is_empty();
         self.busy = busy;
+        if !were_busy || !self.busy.is_empty() {
+            return;
+        }
+        let Some(place) = self.open_place() else {
+            return;
+        };
+        let commits = self
+            .drafts
+            .get(&place.at)
+            .is_some_and(|draft| draft.action.commits());
+        if !commits || self.runs.contains_key(&place.at) {
+            return;
+        }
+        let after = self.asked;
+        if let Some(sheet) = self.actions_sheet().filter(|sheet| sheet.held_back) {
+            sheet.settle_after(after);
+            self.read_tree(&place.at, place.root);
+        }
     }
 
     /// What the ask `id` has just read of the Worktree `at` settles what its
@@ -422,6 +448,7 @@ impl PullRequestWork {
             return;
         }
         let smart = self.smart_action(at);
+        let busy = !self.busy.is_empty();
         let Some(sheet) = self
             .actions_sheet()
             .filter(|sheet| sheet.place.at == *at && id > sheet.after)
@@ -429,14 +456,15 @@ impl PullRequestWork {
             return;
         };
         let first = !std::mem::replace(&mut sheet.settled, true);
-        let undecided = std::mem::take(&mut sheet.undecided);
-        if undecided
-            && let Some(action) = smart
+        let chosen = smart.filter(|_| sheet.undecided);
+        // A Session at work may yet leave something to be done.
+        sheet.undecided &= busy && chosen.is_none();
+        if let Some(action) = chosen
             && let Some(draft) = self.drafts.get_mut(at)
         {
             draft.action = action;
         }
-        if first {
+        if first || chosen.is_some() {
             self.write_wanted_copy(true);
         }
     }
@@ -483,7 +511,9 @@ impl PullRequestWork {
 
     /// Has the words the action needs and its reader has not written be
     /// written: those blank, and, as the actions open, those of changes that
-    /// have moved since.
+    /// have moved since. Nothing is written of what a Session is still
+    /// changing: a commit's words, and those of a pull request it is for, are
+    /// held back until none is.
     fn write_wanted_copy(&mut self, opening: bool) {
         let Some(place) = self.open_place() else {
             return;
@@ -492,9 +522,20 @@ impl PullRequestWork {
         if self.runs.contains_key(&at) {
             return;
         }
+        let Some(commits) = self.drafts.get(&at).map(|draft| draft.action.commits()) else {
+            return;
+        };
+        let busy = !self.busy.is_empty();
+        let mut opening = opening;
+        if commits && let Some(sheet) = self.actions_sheet() {
+            if busy {
+                sheet.held_back = true;
+                return;
+            }
+            opening |= std::mem::take(&mut sheet.held_back);
+        }
         let message = self.message_basis(&at);
         let pull_request = self.pull_request_basis(&at);
-        let busy = !self.busy.is_empty();
         let Some(draft) = self.drafts.get(&at) else {
             return;
         };
@@ -506,11 +547,8 @@ impl PullRequestWork {
                 && copy.of != *basis
                 && (blank || opening)
         };
-        let message = draft.action.commits()
-            && !busy
-            && wants(&draft.message_copy, draft.message.is_empty(), &message);
+        let message = commits && wants(&draft.message_copy, draft.message.is_empty(), &message);
         let pull_request = draft.action.creates_pull_request()
-            && !(busy && draft.action.commits())
             && !own_words
             && wants(
                 &draft.pull_request_copy,

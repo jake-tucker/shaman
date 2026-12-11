@@ -2562,6 +2562,153 @@ fn nothing_is_written_of_changes_a_session_is_making() {
     assert!(said(&work).starts_with("“Redraw the bar” is working in this worktree"));
 }
 
+/// How many times each of a commit message and a pull request's words are
+/// among what is asked now.
+fn words_asked(work: &mut PullRequestWork) -> (usize, usize) {
+    let asks = work.take_asks();
+    let count =
+        |wanted: fn(&WorkRequest) -> bool| asks.iter().filter(|ask| wanted(&ask.request)).count();
+    (count(is_message), count(is_draft))
+}
+
+/// The actions open over a Worktree a Session works in, read while it does.
+fn open_over_a_working_session(preset: Option<GitStackedAction>) -> (PullRequestWork, Workplace) {
+    let mut work = work();
+    let place = place();
+    stand(&mut work, &place, tree(&[]));
+    work.take_asks();
+    work.open_actions(place.clone(), preset, &["Redraw the bar".to_owned()]);
+    reads(&mut work, tree(&["menu.rs"]));
+    assert_eq!(
+        words_asked(&mut work),
+        (0, 0),
+        "nothing is written of changes being made"
+    );
+    (work, place)
+}
+
+#[test]
+fn words_held_back_for_a_working_session_are_written_once_as_it_stops() {
+    let (mut work, place) = open_over_a_working_session(Some(GitStackedAction::CommitPushPr));
+    // Read again as it works, and told again that it does.
+    work.set_busy(vec!["Redraw the bar".to_owned()]);
+    work.read_tree(&place.at, place.root.clone());
+    reads(&mut work, tree(&["menu.rs", "bar.rs"]));
+    assert_eq!(words_asked(&mut work), (0, 0));
+
+    // One read was under way as it stopped, which says nothing of how it
+    // left things.
+    work.read_tree(&place.at, place.root.clone());
+    let before = asked(&mut work, is_tree);
+    work.set_busy(Vec::new());
+    answer(
+        &mut work,
+        &before,
+        WorkResponse::WorkingTree(Box::new(tree(&[]))),
+    );
+    let asks = work.take_asks();
+    assert!(!asks.iter().any(|ask| is_message(&ask.request)));
+    let after = asks
+        .iter()
+        .find(|ask| is_tree(&ask.request))
+        .expect("it is read as the Session left it");
+    answer(
+        &mut work,
+        after,
+        WorkResponse::WorkingTree(Box::new(tree(&["menu.rs", "bar.rs"]))),
+    );
+    assert_eq!(words_asked(&mut work), (1, 1), "each is asked for once");
+
+    // Nor again, however often it is read or told of after.
+    work.set_busy(Vec::new());
+    work.read_tree(&place.at, place.root.clone());
+    reads(&mut work, tree(&["menu.rs", "bar.rs"]));
+    assert_eq!(words_asked(&mut work), (0, 0));
+}
+
+#[test]
+fn words_held_back_are_written_however_the_stop_is_heard() {
+    // The Worktree is read as the Session stops, and answered before the work
+    // is told that it has.
+    let (mut work, place) = open_over_a_working_session(Some(GitStackedAction::Commit));
+    work.read_tree(&place.at, place.root.clone());
+    reads(&mut work, tree(&["menu.rs"]));
+    assert_eq!(words_asked(&mut work), (0, 0));
+    work.set_busy(Vec::new());
+    reads(&mut work, tree(&["menu.rs"]));
+    assert_eq!(words_asked(&mut work), (1, 0));
+
+    // It begins again before that is read: they wait for it once more.
+    let (mut work, _) = open_over_a_working_session(Some(GitStackedAction::Commit));
+    work.set_busy(Vec::new());
+    work.set_busy(vec!["Redraw the bar".to_owned()]);
+    reads(&mut work, tree(&["menu.rs"]));
+    assert_eq!(words_asked(&mut work), (0, 0));
+    work.set_busy(Vec::new());
+    reads(&mut work, tree(&["menu.rs"]));
+    assert_eq!(words_asked(&mut work), (1, 0));
+}
+
+#[test]
+fn words_held_back_are_not_written_over_the_readers_or_once_the_actions_close() {
+    let (mut work, _) = open_over_a_working_session(Some(GitStackedAction::CommitPushPr));
+    for (field, text) in [
+        (WorkField::CommitMessage, "fix: mine"),
+        (WorkField::PullRequestTitle, "Mine"),
+    ] {
+        work.edit_field(field);
+        work.set_text(text.to_owned());
+        work.finish_editing();
+    }
+    work.set_busy(Vec::new());
+    reads(&mut work, tree(&["menu.rs"]));
+    assert_eq!(words_asked(&mut work), (0, 0));
+    let reading = work.actions_reading().expect("open");
+    assert_eq!(reading.message.expect("it commits").0.text, "fix: mine");
+
+    let (mut work, place) = open_over_a_working_session(Some(GitStackedAction::CommitPushPr));
+    work.close();
+    work.set_busy(Vec::new());
+    work.read_tree(&place.at, place.root.clone());
+    reads(&mut work, tree(&["menu.rs"]));
+    assert_eq!(words_asked(&mut work), (0, 0), "nobody is there to read it");
+}
+
+#[test]
+fn an_action_turned_to_while_a_session_works_has_its_words_written_as_it_stops() {
+    let (mut work, _) = open_over_a_working_session(Some(GitStackedAction::Push));
+    work.choose_action(GitStackedAction::Commit);
+    assert_eq!(words_asked(&mut work), (0, 0));
+    work.set_busy(Vec::new());
+    reads(&mut work, tree(&["menu.rs"]));
+    assert_eq!(words_asked(&mut work), (1, 0));
+
+    // Turned from before it stops, they are written as it is turned back to.
+    let (mut work, _) = open_over_a_working_session(Some(GitStackedAction::Commit));
+    work.choose_action(GitStackedAction::Push);
+    work.set_busy(Vec::new());
+    assert!(work.take_asks().is_empty(), "a push needs no words");
+    work.choose_action(GitStackedAction::Commit);
+    assert_eq!(words_asked(&mut work), (1, 0));
+}
+
+#[test]
+fn what_is_wanted_of_a_branch_a_session_has_yet_to_change_is_settled_as_it_does() {
+    let mut work = work();
+    let place = place();
+    stand(&mut work, &place, tree(&[]));
+    work.take_asks();
+    work.open_actions(place, None, &["Redraw the bar".to_owned()]);
+    reads(&mut work, tree(&[]));
+    work.set_busy(Vec::new());
+    reads(&mut work, tree(&["menu.rs"]));
+    assert_eq!(
+        work.actions_reading().expect("open").action,
+        GitStackedAction::CommitPushPr
+    );
+    assert_eq!(words_asked(&mut work), (1, 1));
+}
+
 #[test]
 fn words_say_what_they_follow() {
     let follows = |work: &PullRequestWork| {
