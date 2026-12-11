@@ -1602,7 +1602,11 @@ mod tests {
         )
         .await
         .expect("it is settled as it ends, and not by any timeout");
-        assert!(joined.is_err(), "a connection that ended does not stand");
+        assert_eq!(
+            joined.err().map(|error| error.kind()),
+            Some(std::io::ErrorKind::ConnectionAborted),
+            "it is given up for having ended, and for nothing else"
+        );
     }
 
     /// A transport that, once shut, takes nothing in and gives nothing out,

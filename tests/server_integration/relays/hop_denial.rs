@@ -2,15 +2,14 @@
 //! (ADR-0105): with `laptop` paired to `workstation` and `workstation` to
 //! `attic`, nothing the laptop asks the workstation is carried on to the attic.
 
-use http_body_util::Full;
-use hyper::{Request, StatusCode};
-use shaman::protocol::PROTOCOL_VERSION;
+use hyper::{Method, StatusCode};
 
 use super::{
     TestServer,
     pair_back::hostile,
     pairing::{REMOTE, RemoteApi},
 };
+use crate::support::serving_connection::proxied;
 
 /// What the workstation calls the attic.
 const ATTIC: &str = "attic";
@@ -84,16 +83,7 @@ async fn a_peer_reaches_none_of_a_serving_servers_own_remotes_however_it_spells_
         format!("/v1//remotes/{ATTIC}/v1/sessions"),
         format!("/v1/remotes/{ATTIC}/../{ATTIC}/v1/sessions"),
     ] {
-        let (status, body) = peer
-            .ask(
-                Request::builder()
-                    .uri(format!("/v1/pairing/proxy{path}"))
-                    .header("x-shaman-protocol-version", PROTOCOL_VERSION)
-                    .body(Full::new(axum::body::Bytes::new()))
-                    .unwrap(),
-            )
-            .await
-            .unwrap();
+        let (status, body) = peer.ask(proxied(Method::GET, &path)).await.unwrap();
         assert_eq!(status, StatusCode::FORBIDDEN, "{path}");
         assert!(body.is_empty(), "{path} is told nothing: {body:?}");
     }

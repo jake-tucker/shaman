@@ -9,9 +9,9 @@ use http_body_util::{BodyExt as _, Full};
 use hyper::{Method, Request, StatusCode};
 use serde_json::{Value, json};
 use shaman::protocol::{
-    AUTHOR_HEADER, Author, IssueInviteRequest, Outlook, PROTOCOL_VERSION, Peer, PeerCapability,
-    PeerGrant, PeerGrantPreset, PeerRefusal, PostureCeiling, RemoteStatus, SessionError,
-    SessionErrorCode, SessionId, StatedGrant, UpdatePeerRequest,
+    AUTHOR_HEADER, Author, IssueInviteRequest, Outlook, Peer, PeerCapability, PeerGrant,
+    PeerGrantPreset, PeerRefusal, PostureCeiling, RemoteStatus, SessionError, SessionErrorCode,
+    SessionId, StatedGrant, UpdatePeerRequest,
 };
 use shaman_pairing::PairingProtocol;
 use tokio::time::timeout;
@@ -24,7 +24,10 @@ use super::{
     pairing::{REMOTE, RemoteApi, next_catalog_event},
     relay_timings,
 };
-use crate::support::PROGRESS_DEADLINE;
+use crate::support::{
+    PROGRESS_DEADLINE,
+    serving_connection::{proxied, stated},
+};
 
 const READ: &str = "sessions:read";
 const OPERATE: &str = "sessions:operate";
@@ -125,12 +128,7 @@ fn asking(route: &str) -> Request<Full<axum::body::Bytes>> {
         })
         .collect::<Vec<_>>()
         .join("/");
-    Request::builder()
-        .method(Method::from_bytes(method.as_bytes()).unwrap())
-        .uri(format!("/v1/pairing/proxy{path}"))
-        .header("x-shaman-protocol-version", PROTOCOL_VERSION)
-        .body(Full::default())
-        .unwrap()
+    proxied(Method::from_bytes(method.as_bytes()).unwrap(), &path)
 }
 
 /// `route`, asked in the name of a Sidekick on the Peer.
@@ -316,11 +314,7 @@ fn shaman_pairing_wire_routes() -> BTreeSet<String> {
 }
 
 fn offered_relays() -> Request<Full<axum::body::Bytes>> {
-    Request::builder()
-        .uri("/v1/pairing/offered-relays")
-        .header("x-shaman-protocol-version", PROTOCOL_VERSION)
-        .body(Full::default())
-        .unwrap()
+    stated(Method::GET, "/v1/pairing/offered-relays")
 }
 
 #[tokio::test]

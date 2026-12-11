@@ -12,9 +12,7 @@
 use std::{net::SocketAddr, sync::Arc, time::Duration};
 
 use futures_util::FutureExt as _;
-use http_body_util::{BodyExt as _, Full};
-use hyper::{Request, body::Bytes};
-use rcgen::PublicKeyData as _;
+use http_body_util::BodyExt as _;
 use rustls::{
     HandshakeKind,
     client::{ClientSessionMemoryCache, ClientSessionStore, Resumption},
@@ -26,9 +24,9 @@ use shaman::{
         SubagentTreeEvent, SubagentTreeSubscription,
     },
     protocol::{
-        ApprovalPosture, ClaudePermissionMode, Outlook, PROTOCOL_VERSION, Peer, PeerCapability,
-        PeerGrant, PeerGrantPreset, PeersRemoved, PostureCeiling, RemoteHealth, RemoteRemoval,
-        RemoteStatus, ServingStanding, SessionError, SessionErrorCode, SettingMutation, TurnStatus,
+        ApprovalPosture, ClaudePermissionMode, Outlook, Peer, PeerCapability, PeerGrant,
+        PeerGrantPreset, PeersRemoved, PostureCeiling, RemoteHealth, RemoteRemoval, RemoteStatus,
+        ServingStanding, SessionError, SessionErrorCode, SettingMutation, TurnStatus,
         UpdatePeerRequest,
     },
 };
@@ -39,7 +37,7 @@ use super::{
     posture::{claude_posture, pin, remote_posture_becomes},
     *,
 };
-use crate::support::serving_connection::{Multiplexed, client_certificate, pinned_tls_config};
+use crate::support::serving_connection::{Multiplexed, paired_tls_config, proxied, stated};
 
 use ClaudePermissionMode::{AcceptEdits, BypassPermissions, Default as AsksFirst, DontAsk};
 use PeerCapability::{AgentsRemote, FilesystemRead, SessionsOperate, SessionsRead};
@@ -89,13 +87,7 @@ struct KeyHolder {
 impl KeyHolder {
     fn of(holding: &HostedServer, workstation: &HostedServer) -> Self {
         let tickets = Arc::new(ClientSessionMemoryCache::new(32));
-        let mut tls = pinned_tls_config(
-            &holding.identity(),
-            client_certificate("paired-test-client"),
-            workstation.identity().subject_public_key_info(),
-            &[&rustls::version::TLS13],
-            &[b"h2"],
-        );
+        let mut tls = paired_tls_config(&holding.identity(), &workstation.identity());
         tls.resumption = Resumption::store(tickets.clone());
         Self {
             workstation: workstation
@@ -143,25 +135,14 @@ impl KeyHolder {
     }
 }
 
-/// `path` of the Session API, asked over the Pairing.
-fn asking(path: &str) -> Request<Full<Bytes>> {
-    stated(&format!("/v1/pairing/proxy{path}"))
-}
-
-fn stated(path: &str) -> Request<Full<Bytes>> {
-    Request::get(path)
-        .header("x-shaman-protocol-version", PROTOCOL_VERSION)
-        .body(Full::default())
-        .unwrap()
-}
-
 /// The laptop's Grant as the workstation tells it over a Pairing's connection,
 /// for as long as that stands.
 struct Telling(hyper::body::Incoming);
 
 impl Telling {
     async fn over(connection: &mut Multiplexed) -> Self {
-        Self(connection.open(stated("/v1/pairing/offered-relays")).await)
+        let offered = stated(Method::GET, "/v1/pairing/offered-relays");
+        Self(connection.open(offered).await)
     }
 
     async fn says(&mut self, grant: &PeerGrant) {
@@ -266,7 +247,11 @@ impl Chain {
             format!("/v1/%72emotes/{ATTIC}/v1/sessions"),
             format!("/v1/sessions/%2e%2e/remotes/{ATTIC}/v1/sessions"),
         ] {
-            let (status, said) = self.connection.ask(asking(&path)).await.unwrap();
+            let (status, said) = self
+                .connection
+                .ask(proxied(Method::GET, &path))
+                .await
+                .unwrap();
             assert_eq!(status, StatusCode::FORBIDDEN, "{path}");
             assert!(said.is_empty(), "{path} is no Capability's to allow");
         }
@@ -539,7 +524,10 @@ impl Chain {
     /// and nothing of the laptop's takes the workstation for out of reach, or
     /// asks it again for what it was refused.
     async fn a_grant_narrowed_holds_at_once_on_all_of_it(&mut self, work: &mut AtWork) {
-        let opened = self.connection.open(asking("/v1/session-events")).await;
+        let opened = self
+            .connection
+            .open(proxied(Method::GET, "/v1/session-events"))
+            .await;
 
         self.grant(&PeerGrant::new(
             [SessionsRead, SessionsOperate, AgentsRemote],
@@ -690,7 +678,10 @@ impl Chain {
     /// then, paired again, is removed by the workstation, which says so.
     async fn a_pairing_ended_from_either_side_lets_its_key_in_no_more(mut self, mut work: AtWork) {
         let serving = &self.paired.serving;
-        let opened = self.connection.open(asking("/v1/session-events")).await;
+        let opened = self
+            .connection
+            .open(proxied(Method::GET, "/v1/session-events"))
+            .await;
         assert_eq!(
             self.laptops_key.asks_its_health().await.unwrap(),
             StatusCode::OK
@@ -735,6 +726,7 @@ impl Chain {
         self.paired.peer.redeem(invite, REMOTE).await;
         let mut connection = self.laptops_key.dials().await.expect("it is let in again");
         assert_eq!(connection.health().await.unwrap(), StatusCode::OK);
+        // Left standing, for the removal of every Peer to discard.
         serving.invite_granting(routine_work()).await;
         let removed: PeersRemoved = serving
             .ask(Method::DELETE, "/v1/pairing/peers", None)

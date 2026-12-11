@@ -106,8 +106,8 @@ impl ObservedTcpProxy {
                 let mut cut = cut_rx.clone();
                 cut.borrow_and_update();
                 let mut delaying = delaying_rx.clone();
-                let target = *target_rx.borrow();
                 let mut targets = target_rx.clone();
+                let target = *targets.borrow_and_update();
                 tokio::spawn(async move {
                     // A connection opened while the route delays is carried
                     // once the delay ends, unless the route goes offline
@@ -120,14 +120,15 @@ impl ObservedTcpProxy {
                         active.send_modify(|count| *count = count.saturating_sub(1));
                         return;
                     }
-                    // A route turned elsewhere while it dials gives that dial
-                    // up, as its target has likely stopped: Windows takes
-                    // seconds to say nothing listens at a port, and whoever
-                    // dialled the route would wait on it all the while.
-                    targets.mark_unchanged();
+                    // A connection whose target the route has turned from
+                    // before reaching it is given up, as that target has
+                    // likely stopped: Windows takes seconds to say nothing
+                    // listens at a port, and whoever dialled the route would
+                    // wait on it all the while.
                     let dialled = tokio::select! {
-                        dialled = tokio::net::TcpStream::connect(target) => dialled.ok(),
+                        biased;
                         _ = targets.changed() => None,
+                        dialled = tokio::net::TcpStream::connect(target) => dialled.ok(),
                     };
                     if let Some(mut outbound) = dialled {
                         let mut stall = false;
@@ -199,7 +200,8 @@ impl ObservedTcpProxy {
 
     /// Carries every connection opened from now on to `target` instead, as a
     /// machine that came back at another address behind the same name would
-    /// be reached.
+    /// be reached. One opened before goes on to the target it was opened for,
+    /// or, where it has yet to reach it — delayed, or still dialling — ends.
     pub fn retarget(&self, target: std::net::SocketAddr) {
         self.target.send_replace(target);
     }

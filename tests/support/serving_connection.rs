@@ -5,7 +5,7 @@
 use std::sync::Arc;
 
 use http_body_util::{BodyExt as _, Full};
-use hyper::{StatusCode, client::conn::http2};
+use hyper::{Method, Request, StatusCode, body::Bytes, client::conn::http2};
 use hyper_util::rt::{TokioExecutor, TokioIo};
 use rcgen::{KeyPair, PublicKeyData as _};
 use shaman::protocol::PROTOCOL_VERSION;
@@ -116,6 +116,19 @@ pub fn pinned_tls_config(
     tls
 }
 
+/// The TLS of the Server whose identity key is `key`, pinning `server`'s, as a
+/// Relay way's connection runs it: in TLS 1.3 alone, as Shaman does, and
+/// asking to speak HTTP/2 over it.
+pub fn paired_tls_config(key: &KeyPair, server: &KeyPair) -> rustls::ClientConfig {
+    pinned_tls_config(
+        key,
+        client_certificate("paired-test-client"),
+        server.subject_public_key_info(),
+        &[&rustls::version::TLS13],
+        &[b"h2"],
+    )
+}
+
 /// Runs the TLS of [`pinned_tls_config`] over `stream`.
 pub async fn pinned_tls<S: AsyncRead + AsyncWrite + Unpin>(
     stream: S,
@@ -126,6 +139,13 @@ pub async fn pinned_tls<S: AsyncRead + AsyncWrite + Unpin>(
     protocols: &[&[u8]],
 ) -> std::io::Result<tokio_rustls::client::TlsStream<S>> {
     let tls = pinned_tls_config(key, certificate, server, versions, protocols);
+    connected(stream, tls).await
+}
+
+async fn connected<S: AsyncRead + AsyncWrite + Unpin>(
+    stream: S,
+    tls: rustls::ClientConfig,
+) -> std::io::Result<tokio_rustls::client::TlsStream<S>> {
     tokio_rustls::TlsConnector::from(Arc::new(tls))
         .connect(
             rustls::pki_types::ServerName::try_from("localhost").unwrap(),
@@ -134,29 +154,36 @@ pub async fn pinned_tls<S: AsyncRead + AsyncWrite + Unpin>(
         .await
 }
 
-/// Runs the Pairing's pinned-key TLS over `stream` as the Server whose
-/// identity key is `key`, pinning `server`'s, in TLS 1.3 as Shaman does and
-/// asking to speak HTTP/2 over it, as a Relay way's connection does.
+/// Runs the TLS of [`paired_tls_config`] over `stream`.
 pub async fn paired_tls<S: AsyncRead + AsyncWrite + Unpin>(
     stream: S,
     key: &KeyPair,
     server: &KeyPair,
 ) -> std::io::Result<tokio_rustls::client::TlsStream<S>> {
-    pinned_tls(
-        stream,
-        key,
-        client_certificate("paired-test-client"),
-        server.subject_public_key_info(),
-        &[&rustls::version::TLS13],
-        &[b"h2"],
-    )
-    .await
+    connected(stream, paired_tls_config(key, server)).await
+}
+
+/// A request of `method` for `path`, with no body, stating the protocol this
+/// build speaks, as everything a Peer asks does.
+pub fn stated(method: Method, path: &str) -> Request<Full<Bytes>> {
+    Request::builder()
+        .method(method)
+        .uri(path)
+        .header("x-shaman-protocol-version", PROTOCOL_VERSION)
+        .body(Full::default())
+        .unwrap()
+}
+
+/// `method` `path` of the Serving Server's Session API, as a Peer asks it over
+/// its Pairing.
+pub fn proxied(method: Method, path: &str) -> Request<Full<Bytes>> {
+    stated(method, &format!("/v1/pairing/proxy{path}"))
 }
 
 /// A paired Server's HTTP/2 connection to a Serving Server, over the pinned
 /// TLS a join carries, as a Relay way's connection is.
 pub struct Multiplexed {
-    sender: http2::SendRequest<Full<axum::body::Bytes>>,
+    sender: http2::SendRequest<Full<Bytes>>,
     running: tokio::task::JoinHandle<()>,
 }
 
@@ -178,10 +205,7 @@ impl Multiplexed {
 
     /// Asks `request` of the Serving Server, answering what it goes on saying
     /// for as long as it does.
-    pub async fn open(
-        &mut self,
-        request: hyper::Request<Full<axum::body::Bytes>>,
-    ) -> hyper::body::Incoming {
+    pub async fn open(&mut self, request: Request<Full<Bytes>>) -> hyper::body::Incoming {
         let asking = async {
             self.sender.ready().await.unwrap();
             self.sender.send_request(request).await.unwrap()
@@ -195,10 +219,7 @@ impl Multiplexed {
 
     /// Asks `request` of the Serving Server: the status it answers, and the
     /// first line of what it goes on saying.
-    pub async fn ask_first_line(
-        &mut self,
-        request: hyper::Request<Full<axum::body::Bytes>>,
-    ) -> (StatusCode, Vec<u8>) {
+    pub async fn ask_first_line(&mut self, request: Request<Full<Bytes>>) -> (StatusCode, Vec<u8>) {
         let asking = async {
             self.sender.ready().await.unwrap();
             let answer = self.sender.send_request(request).await.unwrap();
@@ -225,8 +246,8 @@ impl Multiplexed {
     /// it says.
     pub async fn ask(
         &mut self,
-        request: hyper::Request<Full<axum::body::Bytes>>,
-    ) -> std::io::Result<(StatusCode, axum::body::Bytes)> {
+        request: Request<Full<Bytes>>,
+    ) -> std::io::Result<(StatusCode, Bytes)> {
         let asking = async {
             self.sender.ready().await.map_err(std::io::Error::other)?;
             let answer = self
@@ -251,11 +272,7 @@ impl Multiplexed {
     /// Asks the Serving Server for its health, as a paired Server does: the
     /// status it answers.
     pub async fn health(&mut self) -> std::io::Result<StatusCode> {
-        let health = hyper::Request::get("https://localhost/health")
-            .header("x-shaman-protocol-version", PROTOCOL_VERSION)
-            .body(Full::default())
-            .unwrap();
-        Ok(self.ask(health).await?.0)
+        Ok(self.ask(stated(Method::GET, "/health")).await?.0)
     }
 
     /// Takes the enrollment `phase` of the Invite whose token is `token` to
@@ -267,7 +284,7 @@ impl Multiplexed {
             "phase": phase,
         }))
         .unwrap();
-        let enrollment = hyper::Request::post("https://localhost/v1/pairing/enroll")
+        let enrollment = Request::post("https://localhost/v1/pairing/enroll")
             .header(hyper::header::CONTENT_TYPE, "application/json")
             .body(Full::new(enrollment.into()))
             .unwrap();

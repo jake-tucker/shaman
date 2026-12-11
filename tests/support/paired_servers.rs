@@ -149,6 +149,11 @@ impl HostedServer {
         &self.config
     }
 
+    /// The directory it keeps its state in, by which its Clients find it.
+    fn state(&self) -> &std::path::Path {
+        self.directories[0].path()
+    }
+
     /// A directory its tests may work in, which outlives a restart.
     pub fn workspace(&self) -> &std::path::Path {
         self.directories[2].path()
@@ -172,7 +177,7 @@ impl HostedServer {
     /// A Client attached to it, which tries a Remote it reads through it again
     /// at the pace of a test.
     pub async fn client(&self) -> ManagedClient {
-        let config = ManagedClientConfig::new(self.directories[0].path(), self.config.channel())
+        let config = ManagedClientConfig::new(self.state(), self.config.channel())
             .expect("configure the Client")
             .with_recovery_backoff(Duration::from_millis(5), Duration::from_millis(25));
         ManagedClient::connect(config)
