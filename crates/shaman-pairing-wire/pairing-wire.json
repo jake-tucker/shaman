@@ -1,5 +1,5 @@
 {
-  "protocol_version": 154,
+  "protocol_version": 155,
   "protocol_floor": 136,
   "headers": {
     "accept-encoding": {
@@ -7478,6 +7478,12 @@
           "type": "array",
           "items": {
             "$ref": "#/$defs/IssueListError"
+          }
+        },
+        "settled_cursors": {
+          "type": "array",
+          "items": {
+            "type": "string"
           }
         }
       },

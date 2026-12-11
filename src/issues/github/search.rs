@@ -13,7 +13,7 @@
 //! `repo:other/x` or `is:closed` typed as text finds those words rather than
 //! widening the search.
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeMap;
 
 use futures_util::future::join_all;
 use serde_json::json;
@@ -180,26 +180,22 @@ fn parts(query: &ListQuery<'_>) -> Vec<Part> {
     parts
 }
 
-/// The hosts whose repositories are no longer searched in the groups they were
-/// when `query`'s cursors were given, a repository having come or gone between
-/// the two pages. A cursor goes on within the search it was given of alone, so
-/// what is left of such a host's is read from its start, whoever asked being
-/// told again of some they know rather than never of others.
-fn regrouped(query: &ListQuery<'_>, parts: &[Part]) -> BTreeSet<String> {
-    if query.grouping != ListGrouping::Batched {
-        return BTreeSet::new();
-    }
-    parts
-        .iter()
-        .map(|part| part.host.as_str().to_owned())
-        .filter(|host| {
-            let theirs = format!("github:{host}:");
-            query
-                .cursors
-                .keys()
-                .filter(|key| key.starts_with(&theirs))
-                .any(|key| !parts.iter().any(|part| part.key == *key))
-        })
+/// The host a part's `key` names, which may name a port as well.
+fn host_of_part(key: &str) -> Option<&str> {
+    Some(key.strip_prefix("github:")?.rsplit_once(':')?.0)
+}
+
+/// Those of `query`'s cursors that are of none of `parts`: a repository came or
+/// went since they were given. A cursor goes on within the search it was given
+/// of alone, so what is left of the host of one is read from its start, whoever
+/// asked being told again of some they know rather than never of others.
+fn led_nowhere<'a>(query: &'a ListQuery<'_>, parts: &[Part]) -> Vec<&'a str> {
+    query
+        .cursors
+        .keys()
+        .filter(|key| host_of_part(key).is_some())
+        .filter(|key| !parts.iter().any(|part| part.key == **key))
+        .map(String::as_str)
         .collect()
 }
 
@@ -227,10 +223,18 @@ impl GitHubIssues {
     /// failing alone.
     pub(super) async fn search(&self, query: ListQuery<'_>, priority: Priority) -> IssueListing {
         let mut parts = parts(&query);
+        let led_nowhere = led_nowhere(&query, &parts);
+        // One listed by itself that has gone leaves the rest as they were.
+        let regrouped = query.grouping == ListGrouping::Batched;
+        let begins_again = |host: &str| {
+            regrouped
+                && led_nowhere
+                    .iter()
+                    .any(|key| host_of_part(key) == Some(host))
+        };
         if !query.cursors.is_empty() {
-            let regrouped = regrouped(&query, &parts);
             parts.retain(|part| {
-                query.cursors.contains_key(&part.key) || regrouped.contains(part.host.as_str())
+                query.cursors.contains_key(&part.key) || begins_again(part.host.as_str())
             });
         }
         let pages = join_all(parts.iter().map(|part| {
@@ -238,7 +242,27 @@ impl GitHubIssues {
             self.search_part(part, query.filter, after, query.page_size, priority)
         }))
         .await;
-        let mut listing = IssueListing::default();
+        // Until every part of a host that begins again was read, asking with the
+        // same cursor is what has it begin again.
+        let unread = parts
+            .iter()
+            .zip(&pages)
+            .filter(|(_, page)| page.is_err())
+            .map(|(part, _)| part.host.as_str().to_owned())
+            .collect::<Vec<_>>();
+        let mut listing = IssueListing {
+            settled_cursors: led_nowhere
+                .iter()
+                .filter(|key| {
+                    !regrouped
+                        || !unread
+                            .iter()
+                            .any(|host| host_of_part(key) == Some(host.as_str()))
+                })
+                .map(|key| (*key).to_owned())
+                .collect(),
+            ..IssueListing::default()
+        };
         for (part, page) in parts.iter().zip(pages) {
             let host = part.host.as_str();
             let (page, problem) = match page {

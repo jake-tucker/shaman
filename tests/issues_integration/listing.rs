@@ -203,6 +203,8 @@ async fn a_page_past_a_change_of_repositories_begins_again() {
     let second = listed(&after, &first.next_cursors).await;
     assert!(second.errors.is_empty(), "{:?}", second.errors);
     assert!(!second.entries.is_empty(), "it does not end unsaid");
+    let stale = first.next_cursors.keys().cloned().collect::<Vec<_>>();
+    assert_eq!(second.settled_cursors, stale, "and is not asked for again");
     let asked = searches(&fixture);
     let last = asked.last().unwrap();
     assert_eq!(searched(last).len(), 3);
@@ -211,6 +213,36 @@ async fn a_page_past_a_change_of_repositories_begins_again() {
     listed(&after, &second.next_cursors).await;
     let asked = searches(&fixture);
     assert_eq!(asked.last().unwrap().variables["after"], "page-2");
+}
+
+/// One that begins again and cannot be read yet is begun again by the same
+/// cursor, which is settled only once it was.
+#[tokio::test]
+async fn a_page_that_could_not_begin_again_is_asked_for_by_the_same_cursor() {
+    let fixture = Fixture::new().await;
+    answer_searches(&fixture, |_| None);
+    let filter = IssueFilter::default();
+    let stale = BTreeMap::from([("github:github.com:gone".to_owned(), "page-2".to_owned())]);
+    for (scopes, settled) in [
+        (vec![scope("acme/one"), scope("broken/repo")], 0),
+        (vec![scope("acme/one"), scope("acme/two")], 1),
+    ] {
+        let listing = fixture
+            .issues
+            .list(
+                ListQuery {
+                    scopes: &scopes,
+                    filter: &filter,
+                    cursors: &stale,
+                    page_size: 30,
+                    grouping: ListGrouping::Batched,
+                },
+                Priority::Interactive,
+            )
+            .await;
+        assert_eq!(listing.errors.is_empty(), settled == 1);
+        assert_eq!(listing.settled_cursors.len(), settled);
+    }
 }
 
 #[tokio::test]
