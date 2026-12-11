@@ -188,18 +188,21 @@ impl StorageRepository {
         let path = self.database_path.clone();
         on_blocking_task("reading Errand records", move || {
             let mut connection = connect(&path)?;
-            let earliest_began = earliest_readable_began(&mut connection)?;
-            let Some(began) = began else {
-                return Ok(ErrandReading {
-                    records: Vec::new(),
-                    earliest_began,
-                });
-            };
-            let records = errands_began_within(&mut connection, began)?;
-            Ok(ErrandReading {
-                records,
-                earliest_began,
-            })
+            // Both are read at one moment: an Errand landing between the two
+            // would be counted as begun before anything was.
+            connection
+                .transaction(|connection| {
+                    let earliest_began = earliest_readable_began(connection)?;
+                    let records = match began {
+                        Some(began) => readable_began_within(connection, began)?,
+                        None => Vec::new(),
+                    };
+                    Ok(ErrandReading {
+                        records,
+                        earliest_began,
+                    })
+                })
+                .map_err(|error: diesel::result::Error| StorageError::Read(error.to_string()))
         })
         .await
     }
@@ -214,13 +217,19 @@ pub(super) fn errands_began_within(
     connection: &mut SqliteConnection,
     began: Range<SessionTimestamp>,
 ) -> Result<Vec<ErrandRecord>, StorageError> {
+    readable_began_within(connection, began).map_err(|error| StorageError::Read(error.to_string()))
+}
+
+fn readable_began_within(
+    connection: &mut SqliteConnection,
+    began: Range<SessionTimestamp>,
+) -> QueryResult<Vec<ErrandRecord>> {
     let rows = errands::table
         .filter(errands::began_at.ge(stamp_column(began.start)))
         .filter(errands::began_at.lt(stamp_column(began.end)))
         .order((errands::began_at, errands::id))
         .select(ErrandRow::as_select())
-        .load::<ErrandRow>(connection)
-        .map_err(|error| StorageError::Read(error.to_string()))?;
+        .load::<ErrandRow>(connection)?;
     Ok(rows.into_iter().filter_map(ErrandRow::readable).collect())
 }
 
@@ -230,15 +239,13 @@ pub(super) fn errands_began_within(
 /// time starts.
 fn earliest_readable_began(
     connection: &mut SqliteConnection,
-) -> Result<Option<SessionTimestamp>, StorageError> {
+) -> QueryResult<Option<SessionTimestamp>> {
     let rows = errands::table
         .order((errands::began_at, errands::id))
         .select(ErrandRow::as_select())
-        .load_iter::<ErrandRow, diesel::connection::DefaultLoadingMode>(connection)
-        .map_err(|error| StorageError::Read(error.to_string()))?;
+        .load_iter::<ErrandRow, diesel::connection::DefaultLoadingMode>(connection)?;
     for row in rows {
-        let row = row.map_err(|error| StorageError::Read(error.to_string()))?;
-        if let Some(record) = row.readable() {
+        if let Some(record) = row?.readable() {
             return Ok(Some(record.began));
         }
     }
@@ -358,6 +365,40 @@ mod tests {
                 .earliest_began,
             Some(at(999))
         );
+    }
+
+    /// What one read counts and when the earliest of it began are read at one
+    /// moment, however many Errands land meanwhile: here each begins before
+    /// every one recorded, so the first counted is always the earliest.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn an_errand_landing_during_a_read_is_in_all_of_it_or_none() {
+        let data = tempfile::tempdir().unwrap();
+        let repository = StorageRepository::open(data.path()).await.unwrap();
+        let landing = {
+            let repository = repository.clone();
+            tokio::task::spawn_blocking(move || {
+                for began in (1..=400).rev() {
+                    let errand = record(began, ErrandPurpose::SessionTitle);
+                    repository.record_errand(&errand).unwrap();
+                }
+            })
+        };
+        loop {
+            let landed = landing.is_finished();
+            let reading = repository
+                .errand_reading(Some(at(0)..at(1_000)))
+                .await
+                .unwrap();
+            assert_eq!(
+                reading.records.first().map(|errand| errand.began),
+                reading.earliest_began
+            );
+            if landed {
+                assert_eq!(reading.records.len(), 400);
+                break;
+            }
+        }
+        landing.await.unwrap();
     }
 
     /// A row this Shaman cannot read is left out of the records and of when
