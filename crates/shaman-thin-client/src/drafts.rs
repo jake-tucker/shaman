@@ -96,7 +96,7 @@ pub(crate) struct Held {
     version: u64,
     /// The text given back at each of the latest versions, which a field may
     /// not have heard of yet.
-    given: Vec<(u64, String)>,
+    given: Vec<Given>,
     /// The window that last wrote it, where one has this run.
     by: Option<u64>,
     /// The latest version each writer has written over, by its window, so
@@ -114,6 +114,21 @@ pub(crate) struct Held {
     /// Whether what it holds may have been sent already: given back from a
     /// send whose answer never came, or on its way as the app was ended.
     maybe_sent: bool,
+}
+
+/// Text given back to a composer, at the version it made.
+#[derive(Clone, Debug)]
+struct Given {
+    version: u64,
+    text: String,
+    /// The Remote it had been sent to, where the composer's key names none.
+    remote: Option<String>,
+}
+
+/// Whether the composer `key` names is written for whichever Remote the Outlook
+/// stands at, as the Landing's is, and no Session's.
+fn names_no_remote(key: &str) -> bool {
+    crate::listing::referenced(key).is_none()
 }
 
 /// A Prompt on its way from a composer.
@@ -137,9 +152,9 @@ impl Held {
             given: self
                 .given
                 .iter()
-                .map(|(version, text)| GivenBack {
-                    version: *version,
-                    text: text.clone(),
+                .map(|given| GivenBack {
+                    version: given.version,
+                    text: given.text.clone(),
                 })
                 .collect(),
             written_here: self.by.is_none() || self.by == window,
@@ -343,8 +358,8 @@ impl Drafts {
             let unseen = held
                 .given
                 .iter()
-                .filter(|(version, _)| *version > seen)
-                .map(|(_, given)| given.clone())
+                .filter(|given| given.version > seen)
+                .map(|given| given.text.clone())
                 .collect::<Vec<_>>();
             let told = if unseen.is_empty() {
                 // What was given back stays told of: another window's field
@@ -373,7 +388,7 @@ impl Drafts {
     /// Gives `text`, which a send took from the composer `key` names, back
     /// to it, ahead of anything written there since, and tells Swift.
     pub fn give_back(&self, key: &str, text: &str) {
-        self.of(key).send_modify(|held| give(held, text));
+        self.of(key).send_modify(|held| give(held, text, None));
         self.changed();
     }
 
@@ -445,15 +460,25 @@ impl Drafts {
     /// Gives `text` back to the composer `key` names, as
     /// [`Self::give_back`] does, as what the Prompt `sent` on its way from it
     /// became: kept in its draft throughout, and said to have maybe been sent
-    /// where it `maybe_sent`. Written at once.
+    /// where it `maybe_sent`. Written at once. A composer whose key names no
+    /// Remote is given nothing back that was sent to one released since: it is
+    /// turned to another by now, and what was written for the one is no part of
+    /// what is sent to the next.
     pub fn give_back_sent(&self, key: &str, sent: Sent, text: &str, maybe_sent: bool) {
-        self.of(key).send_modify(|held| {
-            if let Some(at) = held.sending.iter().position(|on| on.sent == sent) {
-                let on = held.sending.remove(at);
-                held.remote = held.remote.take().or(on.remote);
+        self.of(key).send_if_modified(|held| {
+            let mut to = None;
+            match held.sending.iter().position(|on| on.sent == sent) {
+                Some(at) => {
+                    let on = held.sending.remove(at);
+                    to.clone_from(&on.remote);
+                    held.remote = held.remote.take().or(on.remote);
+                }
+                None if names_no_remote(key) => return false,
+                None => {}
             }
-            give(held, text);
+            give(held, text, to);
             held.maybe_sent |= maybe_sent;
+            true
         });
         self.write_now();
     }
@@ -482,7 +507,9 @@ impl Drafts {
     /// Drops every draft written for a Remote other than those whose keys
     /// `held` holds, as a Remote removed drops its drafts, the Landing's
     /// among them where it was written for it; and keeps nothing for another
-    /// from now on.
+    /// from now on. Of a draft whose key names no Remote, what was on its way to
+    /// one released, or was given back from there, goes whatever Remote the rest
+    /// was written for.
     pub fn keep_remotes(&self, held: &[String]) {
         *self
             .shared
@@ -490,6 +517,18 @@ impl Drafts {
             .lock()
             .unwrap_or_else(|poison| poison.into_inner()) = Some(held.iter().cloned().collect());
         self.drop_where(|_, remote, _| remote.is_some_and(|remote| !held.contains(&remote)));
+        let released =
+            |remote: &Option<String>| remote.as_ref().is_some_and(|remote| !held.contains(remote));
+        for (key, draft) in self.lock().iter() {
+            if names_no_remote(key) {
+                draft.send_if_modified(|draft| {
+                    draft.sending.retain(|on| !released(&on.remote));
+                    draft.given.retain(|given| !released(&given.remote));
+                    false
+                });
+            }
+        }
+        self.changed();
     }
 
     /// Drops the draft of every Session of the Remote `fingerprint` that its
@@ -624,9 +663,13 @@ async fn write_behind(shared: Arc<Shared>, after: Duration) {
 
 /// Puts `text` back in `held`, ahead of what is written, as a new version
 /// Swift is to hear of.
-fn give(held: &mut Held, text: &str) {
+fn give(held: &mut Held, text: &str, remote: Option<String>) {
     held.version += 1;
-    held.given.push((held.version, text.to_owned()));
+    held.given.push(Given {
+        version: held.version,
+        text: text.to_owned(),
+        remote,
+    });
     if held.given.len() > GIVEN_TOLD {
         held.given.remove(0);
     }
@@ -1347,6 +1390,66 @@ mod tests {
             on_disk(directory.path()),
             BTreeMap::from([(desk, "on the desk".to_owned())])
         );
+    }
+
+    /// The Landing is written for wherever the Outlook stands, so a Prompt sent
+    /// from there to a Remote released since never comes to stand ahead of what
+    /// is written for another, whichever of the two its answer or the release
+    /// comes first.
+    #[test]
+    fn a_prompt_sent_to_a_remote_released_is_never_put_ahead_of_one_written_for_another() {
+        for answered_first in [false, true] {
+            let drafts = Drafts::default();
+            let landing = beginning_key();
+            let sent = drafts.sending(landing, "Wipe the lab", Some("lab".to_owned()));
+            drafts.set_for(
+                landing,
+                "Tidy".to_owned(),
+                0,
+                Some("desk".to_owned()),
+                Some(1),
+            );
+            if answered_first {
+                // Both are still held, so the field is told of it, and has yet to
+                // hear as the lab goes.
+                drafts.give_back_sent(landing, sent, "Wipe the lab", false);
+                drafts.set_for(landing, String::new(), 1, Some("desk".to_owned()), Some(1));
+            }
+            drafts.keep_remotes(&["desk".to_owned()]);
+            if !answered_first {
+                drafts.give_back_sent(landing, sent, "Wipe the lab", true);
+                assert!(!drafts.maybe_sent(landing));
+            }
+            // Another window, which never heard of it, writes over the version it
+            // last knew.
+            drafts.set_for(
+                landing,
+                "Tidy the desk".to_owned(),
+                0,
+                Some("desk".to_owned()),
+                Some(2),
+            );
+            let told = drafts.get_for(landing, Some(2));
+            assert_eq!(told.text, "Tidy the desk", "{answered_first}");
+            assert!(told.given.is_empty(), "{told:?}");
+        }
+    }
+
+    #[test]
+    fn a_prompt_sent_to_a_remote_still_held_is_given_back_wherever_the_outlook_stands() {
+        let drafts = Drafts::default();
+        let landing = beginning_key();
+        let sent = drafts.sending(landing, "Tidy the lab", Some("lab".to_owned()));
+        drafts.set_for(
+            landing,
+            "and more".to_owned(),
+            0,
+            Some("desk".to_owned()),
+            None,
+        );
+        drafts.keep_remotes(&["desk".to_owned(), "lab".to_owned()]);
+        drafts.give_back_sent(landing, sent, "Tidy the lab", false);
+        assert_eq!(drafts.get(landing).text, "Tidy the lab\nand more");
     }
 
     fn beginning_key() -> &'static str {
