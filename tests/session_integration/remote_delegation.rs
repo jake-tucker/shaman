@@ -43,6 +43,7 @@ mod spawning;
 mod standing;
 mod tree;
 mod users;
+mod whole_chain;
 
 /// The timings every Server below runs by: its streams' keep-alive, its
 /// retries and its silences at a scale no test waits out.
