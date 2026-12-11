@@ -8,6 +8,7 @@ mod batching;
 mod broker;
 mod broker_attacks;
 mod broker_remotes;
+mod composite;
 mod conditional;
 mod credentials;
 pub(crate) mod fixture;

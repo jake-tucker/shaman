@@ -69,9 +69,30 @@ impl Started {
     }
 }
 
-/// What a Server writes to its Log, as a test reads it.
+/// What the Servers of a test write to the Log, as it reads it.
 #[derive(Clone, Default)]
-struct Captured(Arc<Mutex<Vec<u8>>>);
+pub(super) struct Captured(Arc<Mutex<Vec<u8>>>);
+
+impl Captured {
+    /// Captures everything logged on this thread, as every task of a
+    /// `#[tokio::test]` is, until the guard is dropped.
+    pub(super) fn begin() -> (Self, tracing::subscriber::DefaultGuard) {
+        let captured = Self::default();
+        let writer = captured.clone();
+        let logging = tracing::subscriber::set_default(
+            tracing_subscriber::fmt()
+                .with_writer(move || writer.clone())
+                .with_max_level(tracing::Level::TRACE)
+                .with_ansi(false)
+                .finish(),
+        );
+        (captured, logging)
+    }
+
+    pub(super) fn text(&self) -> String {
+        String::from_utf8_lossy(&self.0.lock().unwrap()).into_owned()
+    }
+}
 
 impl std::io::Write for Captured {
     fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
@@ -85,7 +106,7 @@ impl std::io::Write for Captured {
 }
 
 /// Every file under `root` holding `secret`, by its path.
-fn files_holding(root: &Path, secret: &str) -> Vec<String> {
+pub(super) fn files_holding(root: &Path, secret: &str) -> Vec<String> {
     let mut holding = Vec::new();
     let mut pending = vec![root.to_path_buf()];
     while let Some(directory) = pending.pop() {
@@ -136,15 +157,7 @@ async fn the_status_any_reader_has_names_whom_each_host_authenticates_and_nothin
 
 #[tokio::test]
 async fn a_token_is_checked_saved_and_kept_out_of_documents_answers_errors_and_logs() {
-    let captured = Captured::default();
-    let writer = captured.clone();
-    let _logging = tracing::subscriber::set_default(
-        tracing_subscriber::fmt()
-            .with_writer(move || writer.clone())
-            .with_max_level(tracing::Level::TRACE)
-            .with_ansi(false)
-            .finish(),
-    );
+    let (captured, _logging) = Captured::begin();
     const SAVED: &str = "ghp_saved_secret_0123456789abcdef";
     const REFUSED: &str = "ghp_refused_secret_0123456789abcdef";
     let fake = FakeGithub::start(Flavor::DotCom).await;
@@ -300,7 +313,7 @@ async fn a_token_is_checked_saved_and_kept_out_of_documents_answers_errors_and_l
     assert_eq!(invalid.status(), StatusCode::BAD_REQUEST);
 
     started.shutdown().await;
-    let logged = String::from_utf8_lossy(&captured.0.lock().unwrap()).into_owned();
+    let logged = captured.text();
     assert!(!logged.is_empty(), "nothing was logged");
     assert!(!logged.contains(SAVED), "the Log holds the saved token");
     assert!(!logged.contains(REFUSED), "the Log holds the refused token");

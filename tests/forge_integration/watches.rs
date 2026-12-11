@@ -570,7 +570,7 @@ impl Watching {
 }
 
 /// The moment `at`, in seconds since the Unix epoch, as GitHub writes one.
-fn moment(at: u64) -> String {
+pub(super) fn moment(at: u64) -> String {
     time::OffsetDateTime::from_unix_timestamp(i64::try_from(at).unwrap())
         .unwrap()
         .format(&time::format_description::well_known::Rfc3339)

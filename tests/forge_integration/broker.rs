@@ -53,8 +53,8 @@ const LINKS: [&str; 7] = [
     "unlink_issue",
     "list_session_issues",
 ];
-const WATCHES: [&str; 2] = ["watch_pull_request", "unwatch_pull_request"];
-const WRITES: [&str; 9] = [
+pub(super) const WATCHES: [&str; 2] = ["watch_pull_request", "unwatch_pull_request"];
+pub(super) const WRITES: [&str; 9] = [
     "create_pull_request",
     "update_pull_request",
     "respond_to_pull_request",
@@ -65,11 +65,11 @@ const WRITES: [&str; 9] = [
     "comment_on_issue",
     "set_issue_state",
 ];
-const MERGE: [&str; 1] = ["merge_pull_request"];
+pub(super) const MERGE: [&str; 1] = ["merge_pull_request"];
 
 /// Arguments that would have `tool` do what it does, of the pull request and
 /// the issue at `repository`.
-fn well_formed(tool: &str, repository: &str) -> Value {
+pub(super) fn well_formed(tool: &str, repository: &str) -> Value {
     let pull = format!("https://github.com/{repository}/pull/7");
     let issue = format!("https://github.com/{repository}/issues/12");
     match tool {
@@ -95,7 +95,7 @@ fn well_formed(tool: &str, repository: &str) -> Value {
 /// What stands on the fake GitHub, moved by a test.
 #[derive(Clone)]
 pub(super) struct World {
-    state: &'static str,
+    pub(super) state: &'static str,
     head: &'static str,
     /// Each check of the head: its name, its conclusion where it has one, and
     /// the Actions job and run it is.
@@ -103,8 +103,13 @@ pub(super) struct World {
     /// Each review thread: its id, whether it is resolved, and what was said.
     threads: Vec<(String, bool, String)>,
     comments: Vec<(String, String)>,
+    /// Review threads begun since, an unresolved one each: by whom, what they
+    /// say, and when, in RFC 3339.
+    pub(super) remarks: Vec<(&'static str, &'static str, String)>,
+    /// What issue 12 says.
+    pub(super) issue_body: String,
     /// Whether the branch checked out has an open pull request.
-    branch_has_one: bool,
+    pub(super) branch_has_one: bool,
     /// What `acme/widget` goes by now, where it was renamed.
     renamed: Option<&'static str>,
     /// The labels issue 12 carries.
@@ -127,6 +132,8 @@ impl Default for World {
             ],
             threads: vec![("T_1".into(), false, "Wrong here.".into())],
             comments: vec![("C_1".into(), "Looks good.".into())],
+            remarks: Vec::new(),
+            issue_body: "Spin it.".into(),
             branch_has_one: false,
             renamed: None,
             labels: vec!["bug"],
@@ -166,15 +173,44 @@ impl World {
                 })
             })
             .collect::<Vec<_>>();
+        let mut counts = std::collections::BTreeMap::<&str, u64>::new();
+        for (_, conclusion, ..) in &self.checks {
+            *counts
+                .entry(conclusion.unwrap_or("IN_PROGRESS"))
+                .or_default() += 1;
+        }
+        let mut contexts = page(checks);
+        contexts["checkRunCountsByState"] = counts
+            .iter()
+            .map(|(state, count)| json!({ "state": state, "count": count }))
+            .collect();
         let commits = json!({ "nodes": [{ "commit": { "statusCheckRollup": {
-            "state": "FAILURE", "contexts": page(checks) } } }] });
+            "state": "FAILURE", "contexts": contexts } } }] });
         let threads = self
             .threads
             .iter()
             .map(|(id, resolved, body)| {
+                (
+                    id.clone(),
+                    resolved,
+                    Self::comment(&format!("{id}_c"), body),
+                )
+            })
+            .chain(
+                self.remarks
+                    .iter()
+                    .enumerate()
+                    .map(|(at, (login, body, when))| {
+                        let mut remark = Self::comment(&format!("R_{at}_c"), body);
+                        remark["author"]["login"] = json!(login);
+                        remark["createdAt"] = json!(when);
+                        remark["updatedAt"] = json!(when);
+                        (format!("R_{at}"), &false, remark)
+                    }),
+            )
+            .map(|(id, resolved, comment)| {
                 json!({ "id": id, "isResolved": resolved, "isOutdated": false,
-                        "path": "src/lib.rs", "line": 3,
-                        "comments": page(vec![Self::comment(&format!("{id}_c"), body)]) })
+                        "path": "src/lib.rs", "line": 3, "comments": page(vec![comment]) })
             })
             .collect::<Vec<_>>();
         let comments = self
@@ -222,7 +258,7 @@ impl World {
     fn issue(&self, repository: &str) -> Value {
         json!({
             "__typename": "Issue", "id": "I_12", "number": 12, "title": "It wobbles",
-            "body": "Spin it.", "state": "OPEN", "stateReason": null,
+            "body": self.issue_body, "state": "OPEN", "stateReason": null,
             "url": format!("https://github.com/{repository}/issues/12"),
             "createdAt": "2026-01-01T00:00:00Z", "updatedAt": "2026-01-02T00:00:00Z",
             "locked": false, "viewerCanUpdate": true, "viewerCanReact": true,
@@ -295,7 +331,7 @@ impl World {
 /// A fake GitHub holding pull request 7 and issue 12 of every repository.
 pub(super) struct Hub {
     pub(super) fake: FakeGithub,
-    storage: FakeGithub,
+    pub(super) storage: FakeGithub,
     world: Arc<Mutex<World>>,
 }
 
@@ -319,6 +355,7 @@ impl Hub {
         });
         let answering = Arc::clone(&world);
         fake.on_graphql_request(move |request| answering.lock().unwrap().document(request));
+        fake.reject_planning_statuses();
         let ok = |body: Value| FakeResponse::json(body);
         let written = ok(json!({
             "number": 12, "state": "open", "labels": [{ "name": "bug" }, { "name": "triage" }],
@@ -412,7 +449,7 @@ impl Hub {
 /// beside it, on the branch `fix`, one commit past `main` and never pushed.
 pub(super) struct Widget {
     _temporary: tempfile::TempDir,
-    config: PathBuf,
+    pub(super) config: PathBuf,
     origin: PathBuf,
     pub(super) main: PathBuf,
 }
