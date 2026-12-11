@@ -185,14 +185,7 @@ impl fmt::Display for IssueAccount {
         if let Some(url) = clean_url(&self.url) {
             writeln!(formatter, "URL: {url}")?;
         }
-        write!(
-            formatter,
-            "{}",
-            Quoted {
-                kind: ISSUE_TEXT,
-                text: &said
-            }
-        )?;
+        write!(formatter, "{}", Quoted::new(ISSUE_TEXT, &said))?;
         match &self.read {
             None => {
                 formatter.write_str("\n(Its details could not be read when the Session began.)")
@@ -237,11 +230,11 @@ mod tests {
             .to_string()
         };
         let account = told(true);
-        let quoted = Quoted {
-            kind: "issue-text",
-            text: "Title: Widgets wobble\nState: Open\nLabels: bug, p1\nAssignees: octocat\n\
+        let quoted = Quoted::new(
+            "issue-text",
+            "Title: Widgets wobble\nState: Open\nLabels: bug, p1\nAssignees: octocat\n\
                    Body:\nThey wobble when spun.",
-        };
+        );
         let expected =
             format!("Issue #12\nURL: https://github.com/acme/widgets/issues/12\n{quoted}");
         assert!(account.contains(&expected), "{account}");

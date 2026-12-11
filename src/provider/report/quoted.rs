@@ -10,12 +10,12 @@
 //! only a tag's name is not misled either: whatever among the words reads as
 //! such a tag has its opening bracket written out.
 //!
-//! Whatever is quoted is held to [`clean_block`] here, the one place every
-//! quotation goes through: nothing in it is there unseen, and no credential is.
+//! Nothing is quoted but what is [`Cleaned`]: nothing in it is there unseen,
+//! and no credential is.
 
 use std::fmt;
 
-use crate::forge::hygiene::clean_block;
+use crate::forge::hygiene::Cleaned;
 
 /// How much of the digest a tag carries, in hexadecimal digits.
 const CODE_DIGITS: usize = 16;
@@ -23,8 +23,19 @@ const CODE_DIGITS: usize = 16;
 /// `text`, which somebody else wrote, as an Agent is handed it: between tags
 /// named `kind`, such as `issue-text`.
 pub(crate) struct Quoted<'a> {
-    pub(crate) kind: &'a str,
-    pub(crate) text: &'a str,
+    kind: &'a str,
+    text: Cleaned,
+}
+
+impl<'a> Quoted<'a> {
+    /// `text`, as anybody wrote it.
+    pub(crate) fn new(kind: &'a str, text: &str) -> Self {
+        Self::cleaned(kind, Cleaned::block(text))
+    }
+
+    pub(crate) fn cleaned(kind: &'a str, text: Cleaned) -> Self {
+        Self { kind, text }
+    }
 }
 
 /// What is said of everything quoted as `kind` before any of it is read:
@@ -62,7 +73,7 @@ pub(crate) fn within(text: &str, bytes: usize) -> &str {
 impl fmt::Display for Quoted<'_> {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
         let Self { kind, text } = self;
-        let text = defused(&clean_block(text), kind);
+        let text = defused(text.as_str(), kind);
         let digest = blake3::hash(text.as_bytes()).to_hex();
         let code = &digest[..CODE_DIGITS];
         write!(formatter, "<{kind}-{code}>\n{text}\n</{kind}-{code}>")
@@ -93,11 +104,7 @@ mod tests {
     use super::*;
 
     fn quoted(text: &str) -> String {
-        Quoted {
-            kind: "issue-text",
-            text,
-        }
-        .to_string()
+        Quoted::new("issue-text", text).to_string()
     }
 
     /// The tags around a quotation, and what lies between them.

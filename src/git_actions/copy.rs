@@ -435,11 +435,7 @@ fn fallen_back(why: String) -> CopyProvenance {
 }
 
 fn quoted(text: &str) -> String {
-    Quoted {
-        kind: QUOTED_AS,
-        text,
-    }
-    .to_string()
+    Quoted::new(QUOTED_AS, text).to_string()
 }
 
 /// What every Errand writing copy is told of its task before anything of the

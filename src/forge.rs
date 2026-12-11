@@ -97,7 +97,7 @@ impl std::error::Error for ForgeError {}
 /// Where a Server reads the variables a credential may come from.
 #[derive(Clone, Debug, Default)]
 pub enum ForgeEnvironment {
-    /// The Server's own environment, read as each credential is resolved.
+    /// The Server's own environment, its tokens read as it starts.
     #[default]
     Process,
     /// These variables alone, as a test fixes them.
@@ -295,7 +295,7 @@ impl Forge {
                 timings.secret_store_timeout,
             )),
             gh,
-            _of_environment: credentials::tokens_of(&access.environment),
+            environment_tokens: credentials::tokens_of(&access.environment),
         };
         Self {
             inner: Arc::new(Inner {

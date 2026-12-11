@@ -263,10 +263,7 @@ impl Change {
     /// Says it as an item of a list, `on` the commit it is of, of a pull
     /// request to merge into `base`.
     fn say(&self, on: &str, base: &str, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
-        let base = Quoted {
-            kind: PULL_REQUEST_TEXT,
-            text: base,
-        };
+        let base = Quoted::new(PULL_REQUEST_TEXT, base);
         match self {
             Self::ChecksFailed(_) => write!(formatter, "- Checks failed{on}:"),
             Self::ChecksPassed { count, required } => {
@@ -306,14 +303,9 @@ impl Change {
                 formatter.write_str("- It was removed from the merge queue without merging")?;
                 match reason {
                     None => formatter.write_str("."),
-                    Some(reason) => write!(
-                        formatter,
-                        ":\n{}",
-                        Quoted {
-                            kind: PULL_REQUEST_TEXT,
-                            text: reason
-                        }
-                    ),
+                    Some(reason) => {
+                        write!(formatter, ":\n{}", Quoted::new(PULL_REQUEST_TEXT, reason))
+                    }
                 }
             }
         }?;
@@ -323,10 +315,7 @@ impl Change {
         write!(
             formatter,
             "\n{}",
-            Quoted {
-                kind: PULL_REQUEST_TEXT,
-                text: &listed.lines.join("\n")
-            }
+            Quoted::new(PULL_REQUEST_TEXT, &listed.lines.join("\n"))
         )?;
         match listed.count - listed.lines.len().min(listed.count) {
             0 => Ok(()),
@@ -576,10 +565,7 @@ impl fmt::Display for PullRequestWatchUpdate {
                     formatter,
                     "Pull request {named} was merged{commit}, so Shaman stopped watching it. It \
                      was merged into:\n{}",
-                    Quoted {
-                        kind: PULL_REQUEST_TEXT,
-                        text: base
-                    }
+                    Quoted::new(PULL_REQUEST_TEXT, base)
                 )
             }
             News::Closed => write!(
@@ -731,18 +717,15 @@ mod tests {
             "Pull request #7: checks failed, merge conflict, new comments"
         );
         let told = told(vec![update]);
-        let checks = Quoted {
-            kind: PULL_REQUEST_TEXT,
-            text: "- lint https://ci.example/lint\n- test (cancelled) https://ci.example/test",
-        };
-        let remarks = Quoted {
-            kind: PULL_REQUEST_TEXT,
-            text: "- octo on src/lib.rs: \"Rename this .\" https://github.com/acme/widget/pull/7#r",
-        };
-        let base = Quoted {
-            kind: PULL_REQUEST_TEXT,
-            text: "main",
-        };
+        let checks = Quoted::new(
+            PULL_REQUEST_TEXT,
+            "- lint https://ci.example/lint\n- test (cancelled) https://ci.example/test",
+        );
+        let remarks = Quoted::new(
+            PULL_REQUEST_TEXT,
+            "- octo on src/lib.rs: \"Rename this .\" https://github.com/acme/widget/pull/7#r",
+        );
+        let base = Quoted::new(PULL_REQUEST_TEXT, "main");
         assert!(
             told.contains(&format!(
                 "\n\nUpdate on pull request #7 (https://github.com/acme/widget/pull/7), which \
@@ -900,10 +883,7 @@ mod tests {
         );
         assert!(merged.tells_of_a_merge());
         assert_eq!(merged.outcome(), WatchOutcomeStatus::Completed);
-        let base = Quoted {
-            kind: PULL_REQUEST_TEXT,
-            text: "main",
-        };
+        let base = Quoted::new(PULL_REQUEST_TEXT, "main");
         assert!(told(vec![merged]).ends_with(&format!(
             "\n\nPull request #7 (https://github.com/acme/widget/pull/7) was merged as 3b2f958, so \
              Shaman stopped watching it. It was merged into:\n{base}"

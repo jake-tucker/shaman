@@ -14,7 +14,7 @@ use crate::{
     broker::tools::{ToolRefusal, origins, session_listing::spelled},
     forge::{
         ForgeError,
-        hygiene::{clean_block, clean_line, clean_url},
+        hygiene::{Cleaned, clean_line, clean_url},
         pull_request_reading::REMARK_BYTES,
         pull_request_writes::WriteRefusal,
     },
@@ -64,36 +64,19 @@ pub(super) fn note(kind: &str, written: &str) -> String {
 /// `text` as somebody wrote it, quoted, within `most` bytes; whether it was
 /// cut.
 pub(super) fn quoted(kind: &str, text: &str, most: usize) -> (String, bool) {
-    let text = clean_block(text);
-    let end = text.floor_char_boundary(most);
-    let cut = end < text.len();
-    (
-        Quoted {
-            kind,
-            text: &text[..end],
-        }
-        .to_string(),
-        cut,
-    )
+    let (text, cut) = Cleaned::block(text).within(most);
+    (Quoted::cleaned(kind, text).to_string(), cut)
 }
 
 /// A title, quoted on one line.
 pub(super) fn title(kind: &str, text: &str) -> String {
-    Quoted {
-        kind,
-        text: &clean_line(text, TITLE_CHARS),
-    }
-    .to_string()
+    Quoted::cleaned(kind, Cleaned::line(text, TITLE_CHARS)).to_string()
 }
 
 /// A name somebody else chose, whatever it says, quoted on one line: a
 /// check's, a label's, a person's, a file's.
 pub(super) fn their_name(kind: &str, text: &str) -> String {
-    Quoted {
-        kind,
-        text: &clean_line(text, NAME_CHARS),
-    }
-    .to_string()
+    Quoted::cleaned(kind, Cleaned::line(text, NAME_CHARS)).to_string()
 }
 
 /// A name that holds no words of anybody's, on one line: a host's, a

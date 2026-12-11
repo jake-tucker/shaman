@@ -7,9 +7,9 @@
 //! Anyone may write on a pull request, and a check prints what it likes, so
 //! all of it is held to this as it is read, before any of it is cut, since
 //! half a credential reads as none; and again as it is told to an Agent, since
-//! a Remote may send anything. Whatever is quoted to one
-//! ([`Quoted`](crate::provider::Quoted)) is held to it there, however it came
-//! to be.
+//! a Remote may send anything. Only what was is ever quoted to one
+//! ([`Quoted`](crate::provider::Quoted)), which takes no other text than
+//! [`Cleaned`].
 
 use shaman_text::legible::{legible, legible_line};
 
@@ -17,6 +17,35 @@ use shaman_text::legible::{legible, legible_line};
 const REFUSAL_CHARS: usize = 500;
 /// What stands where a credential was.
 const WITHHELD: &str = "[credential withheld]";
+
+/// Text held to [`clean_block`], which says so by its type, so that what
+/// quotes it need not go over all of it again.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct Cleaned(String);
+
+impl Cleaned {
+    pub(crate) fn block(text: &str) -> Self {
+        Self(clean_block(text))
+    }
+
+    /// One line, as [`clean_line`] has it.
+    pub(crate) fn line(text: &str, most: usize) -> Self {
+        Self(clean_line(text, most))
+    }
+
+    /// As much of its beginning as is within `most` bytes, and whether that is
+    /// not all of it.
+    pub(crate) fn within(mut self, most: usize) -> (Self, bool) {
+        let end = self.0.floor_char_boundary(most);
+        let cut = end < self.0.len();
+        self.0.truncate(end);
+        (self, cut)
+    }
+
+    pub(crate) fn as_str(&self) -> &str {
+        &self.0
+    }
+}
 
 /// `text` over as many lines as it was written: what terminals act on and
 /// what nobody sees taken out, and no credential in it.

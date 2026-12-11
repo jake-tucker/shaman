@@ -14,7 +14,9 @@
 //! Somebody else's that looks like nothing and is called nothing is shown.
 
 use shaman_text::legible::hides;
+use zeroize::Zeroizing;
 
+mod environment;
 mod held;
 
 pub(crate) use held::Secret;
@@ -35,47 +37,83 @@ const SECRET_NAMES: [&str; 8] = [
     "ACCESS_KEY",
     "PRIVATE_KEY",
 ];
-/// How the tokens of well-known services begin, and the fewest characters that
-/// follow in one.
-const TOKENS: [(&str, usize); 35] = [
-    ("ghp_", 16),
-    ("gho_", 16),
-    ("ghu_", 16),
-    ("ghs_", 16),
-    ("ghr_", 16),
-    ("github_pat_", 16),
-    ("glpat-", 16),
-    ("gldt-", 16),
-    ("glrt-", 16),
-    ("glcbt-", 16),
-    ("glptt-", 16),
-    ("glft-", 16),
-    ("glsoat-", 16),
-    ("glagent-", 16),
-    ("gloas-", 16),
-    ("npm_", 20),
-    ("pypi-", 20),
-    ("xoxa-", 10),
-    ("xoxb-", 10),
-    ("xoxp-", 10),
-    ("xoxr-", 10),
-    ("xoxs-", 10),
-    ("xoxe-", 10),
-    ("xoxe.", 10),
-    ("xapp-", 10),
-    ("AKIA", 16),
-    ("ASIA", 16),
-    ("AIza", 30),
-    ("ya29.", 20),
-    ("hf_", 20),
-    ("sk_live_", 16),
-    ("rk_live_", 16),
-    ("sk_test_", 16),
-    ("whsec_", 16),
-    ("sk-", 20),
+/// A well-known service's tokens, by how they begin and what follows.
+struct Kind {
+    begins: &'static str,
+    /// The fewest characters in a row that follow, where nothing a name is
+    /// made of stands before it.
+    fewest: usize,
+    /// How many there are of a real one, asked for past an underscore: a
+    /// name's next word begins there too.
+    real: usize,
+    /// Whether a hyphen or an underscore may be among them.
+    marked: bool,
+}
+
+impl Kind {
+    const fn of(begins: &'static str, fewest: usize, real: usize) -> Self {
+        Self {
+            begins,
+            fewest,
+            real,
+            marked: false,
+        }
+    }
+
+    const fn marked(self) -> Self {
+        Self {
+            marked: true,
+            ..self
+        }
+    }
+}
+
+const KINDS: [Kind; 33] = [
+    Kind::of("ghp_", 16, 36),
+    Kind::of("gho_", 16, 36),
+    Kind::of("ghu_", 16, 36),
+    Kind::of("ghs_", 16, 36),
+    Kind::of("ghr_", 16, 36),
+    Kind::of("github_pat_", 16, 22),
+    Kind::of("glpat-", 16, 20).marked(),
+    Kind::of("gldt-", 16, 20).marked(),
+    Kind::of("glrt-", 16, 20).marked(),
+    Kind::of("glcbt-", 16, 20).marked(),
+    Kind::of("glptt-", 16, 20).marked(),
+    Kind::of("glft-", 16, 20).marked(),
+    Kind::of("glsoat-", 16, 20).marked(),
+    Kind::of("glagent-", 16, 20).marked(),
+    Kind::of("gloas-", 16, 20).marked(),
+    Kind::of("npm_", 20, 36),
+    Kind::of("pypi-", 20, 50).marked(),
+    Kind::of("xoxa-", 10, 20).marked(),
+    Kind::of("xoxb-", 10, 20).marked(),
+    Kind::of("xoxp-", 10, 20).marked(),
+    Kind::of("xoxr-", 10, 20).marked(),
+    Kind::of("xoxs-", 10, 20).marked(),
+    Kind::of("xoxe-", 10, 20).marked(),
+    Kind::of("xoxe.", 10, 20).marked(),
+    Kind::of("xapp-", 10, 20).marked(),
+    Kind::of("AIza", 30, 35).marked(),
+    Kind::of("ya29.", 20, 30).marked(),
+    Kind::of("hf_", 20, 34),
+    Kind::of("sk_live_", 16, 24),
+    Kind::of("rk_live_", 16, 24),
+    Kind::of("sk_test_", 16, 24),
+    Kind::of("whsec_", 16, 32),
+    Kind::of("sk-", 20, 32).marked(),
 ];
+/// The letters any of these, or of [`ACCESS_KEYS`], or a signed token begins
+/// with.
+const BEGINNINGS: [char; 11] = ['A', 'e', 'g', 'h', 'n', 'p', 'r', 's', 'w', 'x', 'y'];
+/// How Amazon's access keys begin, and how many capitals and digits follow.
+const ACCESS_KEYS: [&str; 2] = ["AKIA", "ASIA"];
+const ACCESS_KEY: usize = 16;
 /// How long a token is that may have no digit in it.
 const LONG_TOKEN: usize = 30;
+/// The longest a word of a name runs to, and the most digits that end one.
+const WORD: usize = 15;
+const NUMBERED: usize = 3;
 /// What the parameters of a query are named that make a URL good by itself for
 /// what it names, lower-cased, beside whatever is named as a secret is.
 const SIGNING_PARAMETERS: [&str; 12] = [
@@ -104,10 +142,19 @@ const SCHEMES: [&str; 7] = [
 ];
 
 /// The secrets this Server's own environment holds, which its hooks are
-/// started with and may well print: looked for in all it repeats for as long
-/// as this is kept.
+/// started with and may well print.
+///
+/// A hook's output, Git's, and what copy is written from are cleaned of every
+/// value a variable named as a secret has, whatever it looks like: they come of
+/// that very environment. All else this Server repeats is somebody's prose, or
+/// another machine's, where `DB_PASSWORD=password` says nothing of the word: it
+/// is cleaned of those that could be nothing but a secret
+/// ([`environment::secrets`]), for as long as this is kept.
 #[derive(Clone, Default)]
-pub(crate) struct Secrets(Vec<Secret>);
+pub(crate) struct Secrets {
+    named: Vec<Zeroizing<String>>,
+    _held: Vec<Secret>,
+}
 
 impl Secrets {
     /// The values of the variables of this process named as secrets are.
@@ -118,22 +165,31 @@ impl Secrets {
     }
 
     pub(crate) fn among(variables: impl IntoIterator<Item = (String, String)>) -> Self {
-        Self(
-            variables
+        let variables = variables.into_iter().collect::<Vec<_>>();
+        let mut named = variables
+            .iter()
+            .filter(|(name, value)| {
+                let name = name.to_ascii_uppercase();
+                value.trim().len() >= SHORTEST_SECRET
+                    && SECRET_NAMES.iter().any(|secret| name.contains(secret))
+            })
+            .map(|(_, value)| Zeroizing::new(value.trim().to_owned()))
+            .collect::<Vec<_>>();
+        // The longest first, so one holding another goes whole.
+        named.sort_by_key(|value| std::cmp::Reverse(value.len()));
+        named.dedup();
+        Self {
+            named,
+            _held: environment::secrets(&variables)
                 .into_iter()
-                .filter(|(name, value)| {
-                    let name = name.to_ascii_uppercase();
-                    value.trim().len() >= SHORTEST_SECRET
-                        && SECRET_NAMES.iter().any(|secret| name.contains(secret))
-                })
-                .map(|(_, value)| Secret::new(value.trim().to_owned()))
+                .map(Secret::new)
                 .collect(),
-        )
+        }
     }
 
     /// `text` as anyone may be shown it.
     pub(crate) fn clean(&self, text: &str) -> String {
-        shown(text)
+        shown_lines(&self.without_named(&plain(text)))
     }
 
     /// One `line` of text as anyone may be shown it. `within_key` is kept from
@@ -141,7 +197,18 @@ impl Secrets {
     /// ended: no line of one shows what it is. One that never says it ends has
     /// ended by the first line that reads as none of it.
     pub(crate) fn clean_line(&self, line: &str, within_key: &mut bool) -> String {
-        line_masked(&held::masked(&plain(line), REDACTED), within_key, REDACTED)
+        let line = self.without_named(&plain(line));
+        line_masked(&held::masked(&line, REDACTED), within_key, REDACTED)
+    }
+
+    fn without_named(&self, text: &str) -> String {
+        let mut text = text.to_owned();
+        for value in &self.named {
+            if text.contains(value.as_str()) {
+                text = text.replace(value.as_str(), REDACTED);
+            }
+        }
+        text
     }
 }
 
@@ -149,7 +216,12 @@ impl Secrets {
 /// program's own words, with nothing in them a terminal would act on and no
 /// credential.
 pub(crate) fn shown(text: &str) -> String {
-    lines_masked(&held::masked(&plain(text), REDACTED), |line, within_key| {
+    shown_lines(&plain(text))
+}
+
+/// [`shown`], of what is [`plain`] already.
+fn shown_lines(text: &str) -> String {
+    lines_masked(&held::masked(text, REDACTED), |line, within_key| {
         line_masked(line, within_key, REDACTED)
     })
 }
@@ -215,7 +287,7 @@ fn line_masked(line: &str, within_key: &mut bool, mark: &str) -> String {
 
 impl std::fmt::Debug for Secrets {
     fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        write!(formatter, "Secrets({})", self.0.len())
+        write!(formatter, "Secrets({})", self.named.len())
     }
 }
 
@@ -354,6 +426,13 @@ fn redacted(text: &str, mark: &str) -> String {
                 rest = &rest[3..];
                 continue;
             }
+            // `token::reads_base64`: a path's next name, and no value.
+            if rest.starts_with("::") {
+                owed = Owed::No;
+                redacted.push_str("::");
+                rest = &rest[2..];
+                continue;
+            }
             // `token: value`, `token "value"`: what stands between names
             // nothing new. Anything else ends what was being said.
             let between = character.is_whitespace() || matches!(character, ':' | '"' | '\'');
@@ -370,12 +449,14 @@ fn redacted(text: &str, mark: &str) -> String {
             Some((name, value)) if !value.is_empty() => (Some(name), value),
             _ => (None, said),
         };
-        let lowered = said.trim_end_matches('=').to_ascii_lowercase();
+        let word = said.trim_end_matches('=');
+        let is = |name: &str| word.eq_ignore_ascii_case(name);
+        let is_scheme = SCHEMES.iter().any(|scheme| is(scheme));
         let named = owed != Owed::No || name.is_some_and(names_secret);
         let from = said.len() - value.len();
         // `Authorization: Basic …`: what follows the scheme is the credential,
         // however it looks; with no scheme, it is one if it looks like one.
-        let heads = owed == Owed::Header && !SCHEMES.contains(&lowered.as_str());
+        let heads = owed == Owed::Header && !is_scheme;
         if heads && said.len() >= SHORTEST_SECRET {
             redacted.push_str(mark);
             owed = Owed::No;
@@ -392,16 +473,16 @@ fn redacted(text: &str, mark: &str) -> String {
             redacted.push_str(said);
         } else {
             redacted.push_str(said);
-            let scheme = matches!(lowered.as_str(), "bearer" | "basic" | "authorization");
-            let headed = lowered.ends_with("authorization")
+            let scheme = is("bearer") || is("basic") || is("authorization");
+            let headed = ends_in(word, "AUTHORIZATION")
                 && rest
                     .trim_start_matches(['"', '\''])
                     .trim_start()
                     .starts_with(':')
-                || owed == Owed::Header && SCHEMES.contains(&lowered.as_str());
+                || owed == Owed::Header && is_scheme;
             owed = if headed {
                 Owed::Header
-            } else if scheme || names_secret(&lowered) || (owed != Owed::No && lowered == "token") {
+            } else if scheme || names_secret(word) || (owed != Owed::No && is("token")) {
                 Owed::Perhaps
             } else {
                 Owed::No
@@ -469,11 +550,24 @@ fn signs(query: &str) -> bool {
 
 /// Whether `name` is what a secret is called.
 fn names_secret(name: &str) -> bool {
-    let name = name
-        .trim_start_matches('-')
-        .to_ascii_uppercase()
-        .replace('-', "_");
-    SECRET_NAMES.iter().any(|secret| name.ends_with(secret))
+    SECRET_NAMES.iter().any(|secret| ends_in(name, secret))
+}
+
+/// Whether `name` ends in `end`, which is in capitals, in any case and with
+/// hyphens for underscores.
+fn ends_in(name: &str, end: &str) -> bool {
+    name.len() >= end.len()
+        && name
+            .bytes()
+            .rev()
+            .zip(end.bytes().rev())
+            .all(|(said, end)| said.to_ascii_uppercase() == end || said == b'-' && end == b'_')
+}
+
+/// Whether the header `name` is one that says who asks.
+pub(crate) fn signs_in(name: &str) -> bool {
+    let name = name.trim();
+    ends_in(name, "AUTHORIZATION") || names_secret(name)
 }
 
 /// Whether `value`, said of something named as a secret, could be one rather
@@ -482,41 +576,90 @@ fn looks_secret(value: &str) -> bool {
     value.len() >= SHORTEST_SECRET
         && value.bytes().any(|byte| byte.is_ascii_digit())
         && value.bytes().any(|byte| byte.is_ascii_alphabetic())
+        && !(value.contains(['-', '_', '.', '/']) && is_wordy(value))
+}
+
+/// Whether `text` is words, as a name is made of them: `utf8_round_trip`,
+/// `node-18`, `v1.2.3`. Nothing drawn at random reads so for long.
+fn is_wordy(text: &str) -> bool {
+    text.split(['-', '_', '.', '/']).all(|part| {
+        let letters = part.trim_end_matches(|character: char| character.is_ascii_digit());
+        let digits = part.len() - letters.len();
+        let rest = letters.get(1..).unwrap_or_default();
+        let one_case = rest.bytes().all(|byte| byte.is_ascii_lowercase())
+            || letters.bytes().all(|byte| byte.is_ascii_uppercase());
+        let lettered = letters.bytes().all(|byte| byte.is_ascii_alphabetic());
+        lettered
+            && one_case
+            && letters.len() <= WORD
+            && digits <= NUMBERED + usize::from(letters.is_empty())
+    })
 }
 
 /// Where in `word` a token of a service known by how its tokens begin stands,
 /// or a signed one that says what it is: at its start, or past whatever no
-/// token holds — a diff's mark, a path's slash, a name's equals sign.
+/// token holds — a diff's mark, a path's slash, a name's equals sign. Past an
+/// underscore, where a name goes on as well, it must be all a real one is.
 fn token_in(word: &str) -> Option<usize> {
-    let starts = std::iter::once(0).chain(
+    // Most words there are can be told at once to hold none.
+    if word.len() <= SHORTEST_SECRET
+        || word.len() < LONG_TOKEN && !word.bytes().any(|byte| byte.is_ascii_digit())
+    {
+        return None;
+    }
+    let starts = std::iter::once((0, false)).chain(
         word.char_indices()
             .filter(|(_, character)| matches!(character, '+' | '/' | '=' | '.' | '-' | '_'))
-            .map(|(at, character)| at + character.len_utf8()),
+            .map(|(at, character)| (at + character.len_utf8(), character == '_')),
     );
-    starts.into_iter().find(|at| is_token(&word[*at..]))
+    starts
+        .into_iter()
+        .filter(|(at, _)| word.len() - at > SHORTEST_SECRET)
+        .find(|(at, within_name)| is_token(&word[*at..], *within_name))
+        .map(|(at, _)| at)
 }
 
 /// Whether `text` reads as no name somebody chose: with a digit in it, or
-/// long, and in capitals and small letters both.
+/// long, and in capitals and small letters both; and not as words.
 fn reads_as_random(text: &str) -> bool {
     let any = |of: fn(&u8) -> bool| text.as_bytes().iter().any(of);
-    any(u8::is_ascii_digit)
-        || text.len() >= LONG_TOKEN
-            && any(u8::is_ascii_uppercase)
-            && any(u8::is_ascii_lowercase)
-            && !text.contains(['-', '_'])
+    let mixed = any(u8::is_ascii_uppercase) && any(u8::is_ascii_lowercase);
+    (any(u8::is_ascii_digit) || text.len() >= LONG_TOKEN && mixed && !text.contains(['-', '_']))
+        && !is_wordy(text)
 }
 
-/// Whether `word` begins with such a token.
-fn is_token(word: &str) -> bool {
-    let known = TOKENS.iter().any(|(begins, fewest)| {
-        word.strip_prefix(begins)
-            .is_some_and(|rest| rest.len() >= *fewest && reads_as_random(rest))
+/// Whether `word` begins with such a token: all of a real one, where it
+/// stands `within_name`.
+fn is_token(word: &str, within_name: bool) -> bool {
+    let run = |text: &str, of: &dyn Fn(char) -> bool| {
+        text.find(|character| !of(character)).unwrap_or(text.len())
+    };
+    if !word.starts_with(BEGINNINGS) {
+        return false;
+    }
+    let known = KINDS.iter().any(|kind| {
+        let Some(rest) = word.strip_prefix(kind.begins) else {
+            return false;
+        };
+        let marked = kind.marked && !within_name;
+        let length = run(rest, &|character| {
+            character.is_ascii_alphanumeric() || marked && matches!(character, '-' | '_')
+        });
+        let fewest = if within_name { kind.real } else { kind.fewest };
+        length >= fewest && reads_as_random(&rest[..length])
+    });
+    let access_key = ACCESS_KEYS.iter().any(|begins| {
+        word.strip_prefix(begins).is_some_and(|rest| {
+            let length = run(rest, &|character| character.is_ascii_alphanumeric());
+            length == ACCESS_KEY
+                && rest[..length].bytes().any(|byte| byte.is_ascii_digit())
+                && !rest[..length].bytes().any(|byte| byte.is_ascii_lowercase())
+        })
     });
     let signed = word.starts_with("eyJ")
         && word.len() >= 40
         && word.split('.').filter(|part| part.len() >= 4).count() == 3;
-    known || signed
+    known || access_key || signed
 }
 
 #[cfg(test)]
@@ -589,6 +732,7 @@ mod tests {
             ),
             ("glpat-0123456789abcdefghij", "***"),
             ("xapp-1-A0123-4567", "***"),
+            ("MY_AKIA0123456789ABCDEF", "MY_***"),
             ("sk-ant-api03-0123456789abcdefghij", "***"),
             ("AKIA0123456789ABCDEF", "***"),
             (
@@ -620,7 +764,7 @@ mod tests {
             ("--token abcdef0123456789", "--token ***"),
             ("leaks hunter2hunter2!", "leaks ***!"),
             ("+ghp_0123456789abcdefghij", "+***"),
-            ("id_ghp_0123456789abcdefghij", "id_***"),
+            ("id_ghp_0123456789abcdefghijABCDEFGHIJ012345", "id_***"),
             (
                 "x-access-token%3Aghp_0123456789abcdefghij%40h",
                 "x-access-token%3A***%40h",
@@ -651,6 +795,63 @@ mod tests {
             ),
         ] {
             assert_eq!(secrets.clean(written), shown, "{written:?}");
+        }
+    }
+
+    /// What a Repository, its checks and its tools say all day, a line each.
+    const READABLE: &str = include_str!("redaction/readable.txt");
+
+    #[test]
+    fn what_holds_no_credential_is_left_as_it_was_written() {
+        let mut lines = 0;
+        for line in READABLE.lines() {
+            assert_eq!(shown(line), line);
+            assert_eq!(masked(line, "***"), line);
+            lines += 1;
+        }
+        assert!(lines >= 200, "{lines}");
+        assert_eq!(masked(READABLE, "***"), READABLE);
+    }
+
+    #[test]
+    fn a_commit_is_read_by_its_name_but_where_that_is_a_secret_held() {
+        let [commit, token] = [
+            "7aa89d8230f1c9b2e4d5a6978c0b1f2e3d4c5b6a",
+            "d41c0f7a92be3856d41c0f7a92be38560a1b2c3d",
+        ];
+        let _held = Secret::new(token.to_owned());
+        assert_eq!(
+            shown(&format!("{commit} follows {token}")),
+            format!("{commit} follows ***")
+        );
+    }
+
+    #[test]
+    fn every_kind_of_token_is_put_out_of_sight_wherever_it_stands() {
+        for begins in KINDS.iter().map(|kind| kind.begins).chain(ACCESS_KEYS) {
+            assert!(begins.starts_with(BEGINNINGS), "{begins}");
+        }
+        let random = "a9Kf3LmQ7tXz2WbR8vNc4HjY6pDs1GeU5oTi0aBx7Cq9Zr";
+        for kind in &KINDS {
+            let token = format!("{}{}", kind.begins, &random[..kind.real.min(random.len())]);
+            for (before, after) in [
+                ("", ""),
+                ("at ", "."),
+                ("key=", " "),
+                ("a/", "/b"),
+                ("\"", "\""),
+            ] {
+                let written = format!("{before}{token}{after}");
+                let left = shown(&written);
+                assert!(
+                    !left.contains(&token[kind.begins.len()..]),
+                    "{written}: {left}"
+                );
+            }
+            if kind.real <= random.len() {
+                let left = shown(&format!("my_{token}"));
+                assert_eq!(left, "my_***", "{token}");
+            }
         }
     }
 

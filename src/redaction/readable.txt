@@ -1,0 +1,213 @@
+test_hf_tokenizer_roundtrip_utf8_with_special_tokens
+install_npm_packages_for_node18_runtime
+test_sk_learn_pipeline_fit_transform_v2
+hf_hub_download_v0_timeout_seconds_default
+hf_transformers_v4_and_datasets_v2_cache
+npm_config_registry_mirror_for_node_20_lts
+npm_package_dependencies_react_18_2_0
+npm_lifecycle_event_prebuild_step_2_of_3
+pypi-publish-action-v1-release-branch-2024
+sk-learn-utils-0-24-compat-layer-for-pandas
+sk-estimator-checks-v1-3-are-all-passing
+test_ghp_prefix_is_masked_in_logs_v2
+test_gho_and_ghu_tokens_are_redacted_2
+test_github_pat_prefix_is_recognised_by_scanner_v2
+whsec_prefix_is_documented_in_section_4_2
+test_sk_live_keys_are_rejected_in_test_mode_2
+rk_live_keys_need_restricted_scope_v2
+xoxb-bot-tokens-are-deprecated-in-2024
+xapp-level-tokens-need-socket-mode-v2
+glpat-prefixed-tokens-since-gitlab-14-5
+gldt-deploy-tokens-docs-section-3-2
+AKIA is how an AWS key id begins
+ASIANMARKETS2024Q3REPORT.xlsx
+AIzaSy is how a Google key begins
+utf8_decode_error_handling_works_for_4_byte_sequences
+test_parse_iso8601_date_with_timezone_offset
+test_sha256_digest_matches_reference_vector_3
+test_base64_round_trip_preserves_padding
+base64_url_safe_no_pad_engine_v2
+fn token_in(word: &str) -> Option<usize> {
+let tokens = lexer.next_token()?;
+let token_count = tokens.len() as u32;
+const MAX_TOKENS: usize = 4096;
+max_tokens=4096 temperature=0.7
+max_output_tokens: 32000
+input_tokens=1204 output_tokens=87 cache_read=0
+tokens: 1,204 in, 87 out
+token expired at 12:30
+unexpected token '}' at line 14, column 3
+SyntaxError: Unexpected token < in JSON at position 0
+error: expected one of `,` or `}`, found token `;`
+cancellation_token.is_cancelled()
+CancellationToken::new().child_token()
+next_page_token is empty, so this is the last page
+the password field is required
+Password must be at least 12 characters long
+password: required
+Enter passphrase for key '/Users/me/.ssh/id_ed25519':
+secrets.GITHUB_TOKEN is not set for forks
+env: GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+GH_TOKEN=${{ github.token }}
+export API_KEY="$(op read op://vault/item/field)"
+API_KEY=<your key here>
+api_key: str | None = None
+def access_key(self) -> str:
+SECRET_KEY = os.environ["SECRET_KEY"]
+secret scanning found nothing in 412 files
+the client secret rotates every 90 days
+authorization is required here
+Bearer tokens are sent in the Authorization header
+basic auth is disabled for this realm
+Basic research in section 3
+7aa89d8230f1c9b2e4d5a6978c0b1f2e3d4c5b6a
+3b2f958603a51d8c42c4ede02eee7b8cb310b2d9
+commit 0198b27e7c1a7d3b9f005a1c2e3d4f5b6a7c8d9e
+Merge commit 'e777ef01d' into feature/gh-1103
+HEAD is now at 23b4eda69 docs(validation): walk pull requests
+index 8f3c2a1..9b7d4e6 100644
+From https://github.com/acme/widget
+ * branch            refs/pull/7/head -> FETCH_HEAD
+ * [new branch]      fix/redaction-precision -> origin/fix/redaction-precision
+   d6b15f039..9226d6fc7  main       -> origin/main
+To github.com:acme/widget.git
+branch 'fix' set up to track 'origin/fix'.
+sha256:9f86d081884c7d659a2feaa0c55ad015a3bf4f1b2b0b822cd15d6c15b0f00a08
+sha512-z4PhNX7vuL3xVChQ1m2AB9Yg5AULVxXcg/SpIdNs6c5H0NE8XYXysP+DGNKHfuwvY7kxvUdBeoGlODJ6+SfaPg==
+integrity sha512-oRlNZsFpEZ2Pzd7rvGE+8Dq1Z8Fz2r8N2Vn5nOqg1cZbUq2Vq2d3nAq0W7hYQ4Ew==
+md5: d41d8cd98f00b204e9800998ecf8427e
+ETag: "33a64df551425fcc55e4d42a148795d9f25f89d4"
+request id: 8C2F:3A1B:1D4E5F:2A3B4C:65F1A2B3
+trace_id=4bf92f3577b34da6a3ce929d0e0e4736 span_id=00f067aa0ba902b7
+0198b27e-7c1a-7d3b-9f00-5a1c2e3d4f5b
+urn:uuid:f81d4fae-7dec-11d0-a765-00a0c91e6bf6
+   Compiling shaman v0.5.7 (/Users/jake/Projects/shaman)
+   Compiling serde_derive v1.0.228
+   Compiling aho-corasick v1.1.5
+   Compiling curve25519-dalek v4.1.3
+    Checking x25519-dalek v2.0.1
+    Finished `dev` profile [unoptimized + debuginfo] target(s) in 4m 37s
+     Running unittests src/lib.rs (target/debug/deps/shaman-90e5fe3c8c6e6578)
+     Running tests/integration.rs (target/debug/deps/integration-079266668a2de20c)
+test redaction::tests::a_private_key_is_put_out_of_sight ... ok
+test token::reads_base64_values ... ok
+test secret::finds_sha256_digests ... ok
+test password::hashes_argon2id_v19 ... ok
+test api_key::parses_rfc3339_expiry ... ok
+test auth::token::refresh_after_401_response ... FAILED
+test result: ok. 370 passed; 0 failed; 0 ignored; 0 measured; 5314 filtered out; finished in 41.42s
+        PASS [   0.184s] (1/5) shaman::integration forge_integration::server::the_status_any_reader_has
+        FAIL [   3.573s] (2/2) shaman::integration forge_integration::composite::work_on_a_remote
+     Summary [  27.472s] 231 tests run: 231 passed, 5254 skipped
+thread 'main' (904850487) panicked at src/main.rs:42:17:
+note: run with `RUST_BACKTRACE=1` environment variable to display a backtrace
+error[E0425]: cannot find function `advance` in module `tokio::time`
+   --> src/tui/event_loop.rs:4772:22
+warning: unused variable: `token2`
+help: if this is intentional, prefix it with an underscore: `_token2`
+error: could not compile `shaman` (lib test) due to 2 previous errors
+  = note: expected enum `Option<Box<ForgeErrorKind>>`
+/Users/jake/.cargo/registry/src/index.crates.io-1949cf8c6b5b557f/tokio-1.54.1/src/time/mod.rs:96:21
+~/.cargo/git/checkouts/rune-3f2a9b1c4d5e6f70/a1b2c3d/crates/rune/src/lib.rs
+/private/var/folders/h8/0f01fyr1509bx1f4qm08px7r0000gn/T/.tmp7qQ6sr/origin.git
+C:\Users\runneradmin\AppData\Local\Temp\.tmpA1b2C3\origin.git
+npm warn deprecated inflight@1.0.6: This module is not supported
+npm error code ERESOLVE
+npm error 404 Not Found - GET https://registry.npmjs.org/@acme%2fwidgets - Not found
+npm notice Access token expired or revoked. Please try logging in again.
+added 1204 packages, and audited 1205 packages in 12s
+> widgets@2.4.1 build
+> tsc -p tsconfig.build.json && vite build --mode production
+vite v5.4.2 building for production...
+dist/assets/index-B7xQ2k9L.js   142.31 kB │ gzip: 45.12 kB
+dist/assets/vendor-react-18-DkP3mZ1q.js  310.04 kB
+node_modules/@types/node/index.d.ts(12,3): error TS2300
+node_modules/npm_modules_path_helper_v2/index.js
+src/hooks/use-token-refresh.ts:18:7 - error TS2345
+✓ src/auth/token.test.ts (14 tests) 231ms
+✗ refreshes the access token after 3 failures
+Test Suites: 2 failed, 41 passed, 43 total
+PASS src/tokenizer/bpe2k.spec.ts (5.231 s)
+eslint-plugin-react-hooks@5.1.0-rc-fb9a90fa48-20240614
+pnpm-lock.yaml changed: lockfileVersion '9.0'
+yarn install v1.22.22
+[2/4] Fetching packages...
+============================= test session starts ==============================
+platform linux -- Python 3.12.4, pytest-8.3.2, pluggy-1.5.0
+tests/test_tokens.py::test_access_token_expires_after_3600s PASSED        [ 12%]
+tests/test_auth.py::TestPassword::test_bcrypt_rounds_12 PASSED             [ 25%]
+tests/test_secret.py::test_hmac_sha256_vector_7[utf8-nfc] FAILED           [ 37%]
+tests/test_api_key.py::test_header_x_api_key_v2 SKIPPED (needs py313)      [ 50%]
+E       AssertionError: assert 'utf8mb4' == 'utf8'
+E       ModuleNotFoundError: No module named 'sklearn.utils._typedefs'
+FAILED tests/test_hf.py::test_hf_tokenizer_fast_v2 - ValueError
+1 failed, 41 passed, 3 skipped in 12.41s
+Collecting scikit-learn==1.5.1
+  Downloading numpy-2.0.1-cp312-cp312-manylinux_2_17_x86_64.whl (19.2 MB)
+Successfully installed pypi-attestations-0-0-11 sk-video-1-1-10
+Requirement already satisfied: hf-transfer>=0.1.6 in ./.venv/lib/python3.12/site-packages
+WARNING: pip 24.0 is being used, however version 24.2 is available
+ruff check --select E501,F401 --output-format=github
+mypy: Success: no issues found in 214 source files
+go: downloading golang.org/x/crypto v0.26.0
+ok  	github.com/acme/widget/token	0.412s
+--- FAIL: TestTokenRefresh/after_401_retry_2 (0.03s)
+=== RUN   TestSecretManager_GetV2
+go.sum: h1:RrRspgV4mU+YwB4FYnuBoKsUapNIL5cohGAmSH3azsw=
+##[group]Run actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+##[debug]Evaluating condition for step: 'Restore token cache'
+Cache restored from key: Linux-cargo-8d1f2c3b4a59687f
+Run taiki-e/install-action@v2.44.10
+runner: ubuntu-24.04-arm (20240820.1.0)
+Download action repository 'actions/setup-node@v4' (SHA:1e60f620b9541d16bece96c5465dc8ee9832be0b)
+https://github.com/acme/widget/actions/runs/47659610931/job/101
+https://github.com/acme/widget/commit/23b4eda691027cc4b1ec2c9838f02cb7eda40cfd
+https://github.com/acme/widget/pull/7#discussion_r1702938475
+https://docs.example.test/guide?page=2&sort=updated_at
+https://example.test/a@b/c
+https://registry.npmjs.org/react/-/react-18.3.1.tgz
+https://crates.io/api/v1/crates/base64/0.22.1/download
+git+https://github.com/acme/widget.git#v2.1.0
+ghcr.io/acme/widget:sha-23b4eda
+docker.io/library/postgres:16.4-alpine3.20
+Step 4/12 : RUN apt-get install -y libssl3 ca-certificates
+ ---> 5f70bf18a086
+Successfully built 2c3d4e5f6a7b
+kubectl get secret widget-tls-2024 -n staging
+secret/widget-db-v2 created
+pod/widget-7d9f8b6c5-x2x9k   1/1   Running
+deployment.apps/token-service-v2 configured
+arn:aws:iam::123456789012:role/deploy-widget
+s3://acme-artifacts/widget/2024/08/20/build-1204.tar.gz
+terraform: aws_secretsmanager_secret.db_password_v2: Creation complete
+module.vpc.aws_subnet.private[2]: Refreshing state... [id=subnet-0a1b2c3d4e5f67890]
+PASSWORD_STORE_DIR=/Users/x/.password-store
+TOKEN_ENDPOINT=https://login.example.test/oauth2/token
+SSH_AUTH_SOCK=/private/tmp/com.apple.launchd.a1B2c3D4e5/Listeners
+the x-token-type header names the format
+--token-file ./tokens/ci.txt
+--password-stdin
+git config credential.helper osxkeychain
+feat(auth): rotate refresh tokens every 24h (#1204)
+fix(redaction): keep 40-hex SHAs readable
+refactor: rename token2string to string_of_token
+chore(deps): bump base64 from 0.21.7 to 0.22.1
+BREAKING CHANGE: `secretKey` is now `secret_key`
+Co-authored-by: Octo Cat <1234567+octocat@users.noreply.github.com>
+Signed-off-by: me <me@example.test>
+test-matrix: node-18, node-20, node-22 on ubuntu-24.04 / windows-2025
+x86_64-unknown-linux-gnu aarch64-apple-darwin
+CVE-2024-3094 in xz-utils 5.6.0
+RFC 6749 section 4.1.3: access token request
+Lorem ipsum dolor sit amet, v2 consectetur 2024-08-20T12:30:45.123Z
+2024-08-20T12:30:45.1234567Z token cache hit ratio 0.93
+Elapsed: 00:04:31.207, peak memory 812.4 MiB
+日本語のトークン化テスト 12 件が成功しました
+کتاب‌ها را بخوان 👩‍💻
+$ curl -H "Accept: application/vnd.github+json" https://api.github.com/meta
+E0720 12:30:45.123456   1 reflector.go:150] secrets is forbidden
+class TokenStream2 { private final int position; }
+impl From<Token2> for TokenStream2 {}
+SELECT token_hash, created_at FROM sessions WHERE id = $1
+sk-SK
+hf-mirror.example.test

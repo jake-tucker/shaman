@@ -129,15 +129,15 @@ impl From<CiRefusal> for PullRequestRefusal {
             CiRefusal::NoSuchCheck { asked, names } => Self::Invalid(format!(
                 "no one check is named \"{asked}\"; the checks of the pull request's head commit \
                  are, as whoever set them up named them:\n{}",
-                Quoted {
-                    kind: "check-log",
-                    text: &names
+                Quoted::new(
+                    "check-log",
+                    &names
                         .iter()
                         .take(NAMED_CHECKS)
                         .map(String::as_str)
                         .collect::<Vec<_>>()
-                        .join(", "),
-                }
+                        .join(", ")
+                )
             )),
             CiRefusal::Nothing(why) => Self::Invalid(why),
             CiRefusal::Forge(error) => Self::Forge(error),

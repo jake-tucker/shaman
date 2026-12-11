@@ -145,14 +145,7 @@ impl fmt::Display for PullRequestContext {
             });
             said.push_str(&description.text);
         }
-        write!(
-            formatter,
-            "{}",
-            Quoted {
-                kind: PULL_REQUEST_TEXT,
-                text: &said
-            }
-        )?;
+        write!(formatter, "{}", Quoted::new(PULL_REQUEST_TEXT, &said))?;
         match &self.description {
             None => {
                 formatter.write_str("\n(Its description could not be read when the Session began.)")
@@ -228,11 +221,11 @@ mod tests {
     #[test]
     fn a_pull_request_is_told_whole_with_where_it_stands() {
         let told = told("Fix it", whole("It wobbled.\n\nNow it does not."));
-        let quoted = Quoted {
-            kind: "pull-request-text",
-            text: "Title: Fix it\nBranches: main ← fix\nDescription:\nIt wobbled.\n\n\
+        let quoted = Quoted::new(
+            "pull-request-text",
+            "Title: Fix it\nBranches: main ← fix\nDescription:\nIt wobbled.\n\n\
                    Now it does not.",
-        };
+        );
         assert!(
             told.ends_with(&format!(
                 "Pull request #7 of acme/widget\nURL: https://github.com/acme/widget/pull/7\n\
