@@ -697,11 +697,11 @@ async fn wait_for_protocol_compatible_connection(
 
 /// Where a wait for a Server begun at `began` reached its deadline at `now`:
 /// a deadline a startup's length on where an update's helper is `running` —
-/// it stopped the Server, and holds the election for as long as it copies,
-/// swaps and waits on the new Server's health, or puts the old one back
-/// (ADR-0100) — and none where none runs, or the helper's own budgets have
-/// passed, so the client's recovery brings a Server back to sweep what a
-/// helper that died left.
+/// it stopped the Server, and holds the election for as long as it copies and
+/// swaps, then lets it go for the Server it launched and is at work until that
+/// one is ready, or the old one is back (ADR-0100) — and none where none runs,
+/// or the helper's own budgets have passed, so the client's recovery brings a
+/// Server back to sweep what a helper that died left.
 fn apply_extension(
     config: &ManagedClientConfig,
     began: tokio::time::Instant,

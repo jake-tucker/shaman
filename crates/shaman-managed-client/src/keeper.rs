@@ -21,8 +21,9 @@
 //!   the Keeper launches another, once it has seen the election free on
 //!   consecutive looks: a Client replacing a Server has its successor on the way
 //!   within moments of the election going free, and needs no help. Nor does an
-//!   update, whose helper is at work until the Server it launched is ready, and
-//!   says so for as long as it is.
+//!   update, whose helper lets the election go for the Server it launched to
+//!   take, and is at work until that one is ready: a Keeper waits on it for as
+//!   long as a Client would, and no longer.
 //!
 //! Anything that does not answer is no finding, as in an election: a state
 //! directory on a home that is not back yet costs a look, and nothing more.
@@ -191,13 +192,24 @@ impl Keeping {
 /// old one is back, and holds the apply lock throughout.
 #[derive(Debug, Default)]
 struct Updating {
+    /// When a helper was first found at work with the Channel's Server gone,
+    /// and none has stood since.
     since: Option<Instant>,
 }
 
 impl Updating {
-    /// Whether a helper is at work, and has been for no longer than one may
-    /// be: one hung holds a Keeper from a crash no longer than it does a Client.
-    async fn under_way(&mut self, config: &ManagedClientConfig) -> bool {
+    /// Hears that a Server stands: whatever update went before is over with,
+    /// and the next is given as long as it was. Nothing less says so. A look
+    /// that finds the election free for the first time is no crash either, and
+    /// one hung would be given longer at every other look, for good.
+    fn stands(&mut self) {
+        self.since = None;
+    }
+
+    /// Whether a helper is at work at `now`, and has been for no longer than
+    /// one may be: one hung holds a Keeper from a crash no longer than it does
+    /// a Client.
+    async fn under_way(&mut self, config: &ManagedClientConfig, now: Instant) -> bool {
         let updates = config.data_dir().join("updates");
         let running =
             tokio::task::spawn_blocking(move || crate::update_leftovers::helper_running(&updates))
@@ -207,7 +219,65 @@ impl Updating {
             self.since = None;
             return false;
         }
-        self.since.get_or_insert_with(Instant::now).elapsed() < config.apply_wait
+        now.duration_since(*self.since.get_or_insert(now)) < config.apply_wait
+    }
+}
+
+/// A Channel as its Keeper watches it, from look to look.
+struct Watching<'a> {
+    config: &'a ManagedClientConfig,
+    timings: KeeperTimings,
+    keeping: Keeping,
+    updating: Updating,
+    backoff: RecoveryBackoff,
+    next_launch: Instant,
+    held_since: Option<Instant>,
+}
+
+impl<'a> Watching<'a> {
+    fn new(
+        config: &'a ManagedClientConfig,
+        timings: KeeperTimings,
+        followed: Option<LastStop>,
+    ) -> Self {
+        Self {
+            config,
+            timings,
+            keeping: Keeping::new(followed),
+            updating: Updating::default(),
+            backoff: RecoveryBackoff::new(timings.look_interval, timings.max_launch_backoff),
+            next_launch: Instant::now(),
+            held_since: None,
+        }
+    }
+
+    /// What `look`, taken at `now`, comes to: a crash only where a Server is to
+    /// be launched for it now, neither too soon after the last nor as an update
+    /// has one on its way.
+    async fn look(&mut self, look: Look, now: Instant) -> Finding {
+        if look.held == Some(true) {
+            self.updating.stands();
+            let since = *self.held_since.get_or_insert(now);
+            if now.duration_since(since) >= self.timings.max_launch_backoff {
+                self.backoff.reset();
+            }
+        } else {
+            self.held_since = None;
+        }
+        match self.keeping.look(look) {
+            Finding::Crashed(_)
+                if now < self.next_launch || self.updating.under_way(self.config, now).await =>
+            {
+                Finding::Nothing
+            }
+            finding => finding,
+        }
+    }
+
+    /// Launches a Server following `followed`, for the crash found at `now`.
+    fn launch(&mut self, followed: LastStop, now: Instant) -> Result<()> {
+        self.next_launch = now + self.backoff.next();
+        launcher::spawn_detached(self.config, Some(followed), &[]).map(drop)
     }
 }
 
@@ -234,38 +304,22 @@ pub async fn keep_server(
         Err(error) => tracing::warn!("the channel's server did not start: {error:#}"),
     }
 
-    let mut keeping = Keeping::new(baseline.followed());
-    let mut backoff = RecoveryBackoff::new(timings.look_interval, timings.max_launch_backoff);
-    let mut next_launch = Instant::now();
-    let mut held_since: Option<Instant> = None;
-    let mut updating = Updating::default();
+    let mut watching = Watching::new(config, timings, baseline.followed());
     loop {
         tokio::time::sleep(timings.look_interval).await;
         let look = Look::take(config);
         let now = Instant::now();
-        if look.held == Some(true) {
-            let since = *held_since.get_or_insert(now);
-            if now.duration_since(since) >= timings.max_launch_backoff {
-                backoff.reset();
-            }
-        } else {
-            held_since = None;
-        }
-        let Finding::Crashed(followed) = keeping.look(look) else {
+        let Finding::Crashed(followed) = watching.look(look, now).await else {
             continue;
         };
-        if now < next_launch || updating.under_way(config).await {
-            continue;
-        }
         if no_longer_wanted() {
             tracing::info!("the channel's login start was removed, so its keeper is done");
             return Ok(());
         }
         tracing::warn!("the channel's server is gone with no manual stop recorded: launching one");
-        if let Err(error) = launcher::spawn_detached(config, Some(followed), &[]) {
+        if let Err(error) = watching.launch(followed, now) {
             tracing::warn!("could not launch the channel's server: {error:#}");
         }
-        next_launch = now + backoff.next();
     }
 }
 
@@ -309,24 +363,12 @@ pub async fn keep_wsl_server(
         }
     }
 
-    let mut keeping = Keeping::new(baseline.followed());
-    let mut backoff = RecoveryBackoff::new(timings.look_interval, timings.max_launch_backoff);
-    let mut next_launch = Instant::now();
-    let mut held_since: Option<Instant> = None;
-    let mut updating = Updating::default();
+    let mut watching = Watching::new(config, timings, baseline.followed());
     loop {
         tokio::time::sleep(timings.look_interval).await;
         let look = Look::take(config);
         let now = Instant::now();
-        if look.held == Some(true) {
-            let since = *held_since.get_or_insert(now);
-            if now.duration_since(since) >= timings.max_launch_backoff {
-                backoff.reset();
-            }
-        } else {
-            held_since = None;
-        }
-        match keeping.look(look) {
+        match watching.look(look, now).await {
             Finding::Nothing => continue,
             Finding::ManuallyStopped(instance_id) => {
                 tracing::info!(
@@ -336,16 +378,12 @@ pub async fn keep_wsl_server(
                 return Ok(WslKeepOutcome::ManuallyStopped);
             }
             Finding::Crashed(followed) => {
-                if now < next_launch || updating.under_way(config).await {
-                    continue;
-                }
                 tracing::warn!(
                     "the WSL2 channel's server is gone with no manual stop recorded: launching one"
                 );
-                if let Err(error) = launcher::spawn_detached(config, Some(followed), &[]) {
+                if let Err(error) = watching.launch(followed, now) {
                     tracing::warn!("could not launch the WSL2 channel's server: {error:#}");
                 }
-                next_launch = now + backoff.next();
             }
         }
     }
@@ -415,19 +453,15 @@ mod tests {
     }
 
     /// However long the Server an update launched is in taking the election, its
-    /// helper is at work until it has, and the Keeper leaves it to that; but not
-    /// for longer than a helper may be, nor once it has ended.
+    /// helper is at work until it has, and the Keeper leaves it to that: every
+    /// update it lives through, however long after the one before; but none for
+    /// longer than a helper may be, nor once it has ended.
     #[tokio::test]
     async fn a_channel_an_update_is_at_work_on_has_not_crashed() {
         use fs2::FileExt as _;
 
         let directory = tempfile::tempdir().unwrap();
-        let config = ManagedClientConfig::new(directory.path(), "keeper-update")
-            .unwrap()
-            .with_apply_wait(Duration::from_millis(200));
-        let mut updating = Updating::default();
-        assert!(!updating.under_way(&config).await, "none was ever made");
-
+        let config = ManagedClientConfig::new(directory.path(), "keeper-update").unwrap();
         let updates = config.data_dir().join("updates");
         std::fs::create_dir_all(&updates).unwrap();
         let helper = || {
@@ -440,17 +474,46 @@ mod tests {
             lock.try_lock_exclusive().unwrap();
             lock
         };
-        let held = helper();
-        assert!(updating.under_way(&config).await);
-        drop(held);
-        assert!(!updating.under_way(&config).await);
+        let mut watching = Watching::new(&config, KeeperTimings::default(), Some(none()));
+        let mut now = watching.next_launch;
 
+        for update in ["the first", "the next", "and the one after"] {
+            let at_work = helper();
+            for _ in 0..2 * FREE_LOOKS_BEFORE_LAUNCH {
+                now += LOOK_INTERVAL;
+                let found = watching.look(free(none()), now).await;
+                assert_eq!(found, Finding::Nothing, "{update}");
+            }
+            // Its Server is found standing, and the helper long gone.
+            now += LOOK_INTERVAL;
+            let found = watching.look(held(none(), LATER), now).await;
+            assert_eq!(found, Finding::Nothing);
+            drop(at_work);
+            now += config.apply_wait * 2;
+        }
+
+        // One hung is found out as its time passes, though every other look
+        // finds no crash, the election free for the first time since.
         let hung = helper();
-        assert!(updating.under_way(&config).await, "counted afresh");
-        tokio::time::sleep(Duration::from_millis(250)).await;
-        assert!(!updating.under_way(&config).await, "it is hung");
+        let began = now;
+        let found_out = loop {
+            now += LOOK_INTERVAL;
+            if watching.look(free(none()), now).await != Finding::Nothing {
+                break now - began;
+            }
+            assert!(
+                now - began < config.apply_wait * 2,
+                "it is waited on for good"
+            );
+        };
+        assert!(found_out >= config.apply_wait);
         drop(hung);
-        assert!(!updating.under_way(&config).await);
+
+        // And with none at work, a crash is one at the second look.
+        for found in [Finding::Nothing, Finding::Crashed(none())] {
+            now += LOOK_INTERVAL;
+            assert_eq!(watching.look(free(none()), now).await, found);
+        }
     }
 
     #[test]
