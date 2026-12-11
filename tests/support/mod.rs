@@ -7,8 +7,8 @@ pub mod drawn;
 pub mod enabled_server;
 pub mod failing_provider;
 pub mod fake_github;
-#[cfg(unix)]
 pub mod log;
+#[cfg(unix)]
 pub mod managed_worktree;
 pub mod observed_tcp_proxy;
 pub mod paired_servers;
