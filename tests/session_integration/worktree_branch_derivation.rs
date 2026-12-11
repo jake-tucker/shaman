@@ -23,9 +23,8 @@ use tokio::time::{Duration, timeout};
 const PROVIDER: &str = "controlled";
 const MODEL: &str = "controlled-default";
 const ERRAND_MODEL: &str = "controlled-errand";
-/// Well inside the naming timeout a Server waits by default, so a wait that
-/// ends within it was ended by the timeout a test injected.
-const SOONER_THAN_THE_DEFAULT_WAIT: Duration = Duration::from_secs(4);
+/// Longer than any test waits, so a wait that ends was not ended by this.
+const NEVER: Duration = Duration::from_secs(60 * 60);
 
 fn committed(root: &Path) {
     std::fs::create_dir_all(root).unwrap();
@@ -250,6 +249,16 @@ impl Fixture {
             })
             .await
             .expect("create the Session")
+    }
+
+    /// Has the Server ask its Provider for its Models now, so an Errand held to
+    /// a timeout spends none of it learning which to run at and always reaches
+    /// the Provider.
+    async fn know_the_models(&self) {
+        self.client
+            .refresh_models()
+            .await
+            .expect("ask for the Models");
     }
 
     async fn next_errand(&mut self) -> ErrandReply {
@@ -599,24 +608,26 @@ async fn an_errand_without_a_usable_name_leaves_the_worktree_the_name_its_prompt
     fixture.server.shutdown().await.expect("shut down server");
 }
 
-/// The naming timeout alone ends the wait: the Errand's own timeout is left
-/// at its default, far beyond what this test would sit through.
+/// The naming timeout alone ends the wait, since the Errand's own never would.
 #[tokio::test]
 async fn an_errand_that_never_answers_is_waited_on_only_as_long_as_the_naming_timeout() {
     let mut fixture = Fixture::start_with(
         "derived-worktree-name-timeout",
         None,
-        timings().with_worktree_naming_timeout(Duration::from_millis(20)),
+        timings()
+            .with_worktree_naming_timeout(Duration::from_millis(20))
+            .with_errand_timeout(NEVER),
     )
     .await;
     fixture.runtime.hold_worktree_name_errands();
     let main = fixture.main.clone();
+    fixture.know_the_models().await;
 
     // Held rather than answered: a wedged Provider takes the request and says
     // nothing.
     let mut wedged = None;
     let preparation = timeout(
-        SOONER_THAN_THE_DEFAULT_WAIT,
+        PROGRESS_DEADLINE,
         fixture.prepare_named(&main, "Fix the parser", |errand| wedged = Some(errand)),
     )
     .await
