@@ -1,16 +1,17 @@
-//! What a Forge's users wrote, as it may leave this Server for an Agent
-//! (ADR-0112): nothing in it a person reading it would not see, nothing that
-//! reads as a credential or signs a URL ([`crate::redaction`]), and no more of
-//! it than is asked for.
+//! What a Forge's users wrote, and what a host says of itself, as it may
+//! leave this Server for an Agent or a Client (ADR-0112): nothing in it a
+//! person reading it would not see ([`shaman_text::legible`], which a Client
+//! holds what it draws to), nothing that reads as a credential or signs a URL
+//! ([`crate::redaction`]), and no more of it than is asked for.
 //!
 //! Anyone may write on a pull request, and a check prints what it likes, so
-//! all of it is held to this as it is read; and again as it is told to an
-//! Agent, since a Remote may send anything.
+//! all of it is held to this as it is read, before any of it is cut, since
+//! half a credential reads as none; and again as it is told to an Agent, since
+//! a Remote may send anything. Whatever is quoted to one
+//! ([`Quoted`](crate::provider::Quoted)) is held to it there, however it came
+//! to be.
 
-use shaman_text::{
-    ansi::{AnsiScanner, FragmentRole},
-    shown_text::{shown, unseen},
-};
+use shaman_text::legible::{legible, legible_line};
 
 /// The most of a host's own words for a refusal that is told on.
 const REFUSAL_CHARS: usize = 500;
@@ -20,26 +21,13 @@ const WITHHELD: &str = "[credential withheld]";
 /// `text` over as many lines as it was written: what terminals act on and
 /// what nobody sees taken out, and no credential in it.
 pub(crate) fn clean_block(text: &str) -> String {
-    let mut clean = String::with_capacity(text.len());
-    let mut lines = text.replace("\r\n", "\n");
-    lines.push('\n');
-    for fragment in AnsiScanner::default().feed(&lines) {
-        match fragment.into_role() {
-            FragmentRole::Text(text) => {
-                clean.extend(text.chars().filter(|character| !unseen(*character)));
-            }
-            FragmentRole::Tab => clean.push('\t'),
-            FragmentRole::LineBreak | FragmentRole::CarriageReturn => clean.push('\n'),
-            FragmentRole::Sgr(_) | FragmentRole::Hyperlink(_) | FragmentRole::Invisible => {}
-        }
-    }
-    masked(clean.trim_end())
+    masked(&legible(text))
 }
 
 /// `text` on one line within `most` characters, with nothing in it unseen
 /// and no credential.
 pub(crate) fn clean_line(text: &str, most: usize) -> String {
-    let line = masked(&shown(text, usize::MAX));
+    let line = masked(&legible_line(text));
     if line.chars().count() <= most {
         return line;
     }
@@ -134,6 +122,10 @@ mod tests {
         assert_eq!(clean_line("a\n b\u{2066}c  d", 100), "a bc d");
         assert_eq!(clean_line("abcdef", 4), "abc…");
         assert!(!clean_line(&format!("a {TOKEN}"), 20).contains("ghp_"));
+        // A credential is seen for one with whatever was hidden in it gone.
+        let (start, rest) = TOKEN.split_at(9);
+        assert_eq!(clean_block(&format!("{start}\u{200b}{rest}")), WITHHELD);
+        assert_eq!(clean_line("👩‍💻 می‌خواهم", 100), "👩‍💻 می‌خواهم");
     }
 
     #[test]

@@ -97,7 +97,7 @@ fn is_repository_path(path: &str) -> bool {
         && path.len() <= PATH_CHARS
         && !path.starts_with('/')
         && !path.contains('\\')
-        && !path.chars().any(crate::shown_text::unseen)
+        && shaman_text::legible::is_legible_line(path)
         && path.split('/').all(|part| !matches!(part, "" | "." | ".."))
 }
 

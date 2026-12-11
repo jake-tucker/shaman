@@ -12,6 +12,8 @@
 //! What is looked for is how well-known credentials are spelled, and what is
 //! said to be one. One that looks like nothing and is called nothing is shown.
 
+use shaman_text::legible::hides;
+
 /// What stands where a credential was.
 const REDACTED: &str = "***";
 /// The shortest value of a secret variable that is looked for: a shorter one
@@ -242,8 +244,8 @@ fn within_key_reads(line: &str) -> KeyLine {
     }
 }
 
-/// `text` without the escape sequences, control characters and marks of
-/// direction in it, its tabs and line breaks kept.
+/// `text` without the escape sequences, control characters and whatever else
+/// is there unseen in it, its tabs and line breaks kept.
 pub(crate) fn plain(text: &str) -> String {
     let mut plain = String::with_capacity(text.len());
     let mut characters = text.chars().peekable();
@@ -266,7 +268,8 @@ pub(crate) fn plain(text: &str) -> String {
             '\u{9b}' => skip_control_sequence(&mut characters),
             '\u{90}' | '\u{98}' | '\u{9d}' | '\u{9e}' | '\u{9f}' => skip_string(&mut characters),
             '\t' | '\n' => plain.push(character),
-            character if character.is_control() || turns_text(character) => {}
+            '\u{2028}' | '\u{2029}' => {}
+            character if character.is_control() || hides(character) => {}
             character => plain.push(character),
         }
     }
@@ -298,16 +301,6 @@ fn skip_string(characters: &mut Characters<'_>) {
             _ => {}
         }
     }
-}
-
-/// Whether `character` shows nothing of itself but turns or hides the text
-/// about it.
-fn turns_text(character: char) -> bool {
-    matches!(
-        character,
-        '\u{61c}' | '\u{200b}' | '\u{200e}' | '\u{200f}' | '\u{2028}' | '\u{2029}'
-            | '\u{202a}'..='\u{202e}' | '\u{2060}' | '\u{2066}'..='\u{2069}' | '\u{feff}'
-    )
 }
 
 /// How far what stands before a word says that the word is a secret.

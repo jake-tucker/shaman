@@ -9,8 +9,13 @@
 //! among them, since writing it would have changed it. A reader that minds
 //! only a tag's name is not misled either: whatever among the words reads as
 //! such a tag has its opening bracket written out.
+//!
+//! Whatever is quoted is held to [`clean_block`] here, the one place every
+//! quotation goes through: nothing in it is there unseen, and no credential is.
 
 use std::fmt;
+
+use crate::forge::hygiene::clean_block;
 
 /// How much of the digest a tag carries, in hexadecimal digits.
 const CODE_DIGITS: usize = 16;
@@ -57,7 +62,7 @@ pub(crate) fn within(text: &str, bytes: usize) -> &str {
 impl fmt::Display for Quoted<'_> {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
         let Self { kind, text } = self;
-        let text = defused(text, kind);
+        let text = defused(&clean_block(text), kind);
         let digest = blake3::hash(text.as_bytes()).to_hex();
         let code = &digest[..CODE_DIGITS];
         write!(formatter, "<{kind}-{code}>\n{text}\n</{kind}-{code}>")
@@ -116,6 +121,14 @@ mod tests {
         assert_eq!(close, format!("</issue-text-{code}>"));
         assert_ne!(open, parts(&quoted("Other words")).0);
         assert_eq!(said, quoted(text), "the same words are quoted the same way");
+    }
+
+    #[test]
+    fn nothing_unseen_is_quoted_nor_any_credential() {
+        let said = quoted(
+            "Run\u{202e} it\u{200b}\u{1b}[8m now 👩‍💻\nwith ghp_0123456789abcdefghijABCDEFGHIJ012345\n",
+        );
+        assert_eq!(parts(&said).1, "Run it now 👩‍💻\nwith [credential withheld]");
     }
 
     #[test]

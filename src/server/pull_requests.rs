@@ -32,7 +32,9 @@ use super::{
 use crate::{
     forge::{
         BatchPolicy, BranchKey, BranchStatuses, Forge, ForgeError, ForgeHost, OpenedPullRequest,
-        Priority, PullRequestDetail, PullRequestToOpen, parse_pull_request_reference,
+        Priority, PullRequestDetail, PullRequestToOpen,
+        hygiene::{clean_block, clean_line},
+        parse_pull_request_reference,
     },
     protocol::{
         BranchPullRequest, BranchPullRequestStatus, BranchPullRequestStatusRequest,
@@ -137,38 +139,32 @@ pub(super) enum Failure {
 }
 
 impl Failure {
-    /// Why, in words alone.
+    /// Why, in words alone, which anybody may be told: Git's own among them
+    /// repeat what a host sent it, and the URL it was reached at.
     pub(super) fn words(self) -> String {
         match self {
             Self::Invalid(why) | Self::Workspace(why) | Self::Refused(why) | Self::Working(why) => {
-                why
+                clean_block(&why)
             }
             Self::Forge(error) => error.message,
         }
     }
 
     fn response(self, state: &AppState) -> Response {
-        match self {
-            Self::Invalid(why) => session_error_response(
-                StatusCode::BAD_REQUEST,
-                SessionErrorCode::InvalidCommand,
-                why,
-            ),
-            Self::Workspace(why) => session_error_response(
+        let (status, code) = match &self {
+            Self::Invalid(_) => (StatusCode::BAD_REQUEST, SessionErrorCode::InvalidCommand),
+            Self::Workspace(_) => (
                 StatusCode::UNPROCESSABLE_ENTITY,
                 SessionErrorCode::InvalidWorkspace,
-                why,
             ),
-            Self::Refused(why) => session_error_response(
+            Self::Refused(_) => (
                 StatusCode::CONFLICT,
                 SessionErrorCode::PullRequestCheckoutRefused,
-                why,
             ),
-            Self::Working(why) => {
-                session_error_response(StatusCode::CONFLICT, SessionErrorCode::WorkingSession, why)
-            }
-            Self::Forge(error) => forge_error_response(state, &error),
-        }
+            Self::Working(_) => (StatusCode::CONFLICT, SessionErrorCode::WorkingSession),
+            Self::Forge(error) => return forge_error_response(state, error),
+        };
+        session_error_response(status, code, self.words())
     }
 }
 
@@ -864,9 +860,11 @@ impl PullRequests {
                 snapshot: Some(detail.snapshot.clone()),
                 watch: None,
             },
+            // Sent as the user's own words, and somebody else's all the same.
             suggested_prompt: format!(
                 "Work on PR #{}: {}",
-                detail.pull_request.number, detail.snapshot.title
+                detail.pull_request.number,
+                clean_line(&detail.snapshot.title, crate::issues::LINE_CHARS)
             ),
         })
     }
@@ -1596,6 +1594,20 @@ mod tests {
         PullRequestChecksState, PullRequestMergeability, PullRequestReviewDecision,
         PullRequestSnapshot, SessionTimestamp,
     };
+
+    #[test]
+    fn git_s_own_words_for_a_refusal_are_told_without_what_they_give_away() {
+        let failed = PullRequestCheckoutRefusal::Failed(
+            "remote: \u{1b}[31mno\u{1b}[0m\u{202e}\nfatal: unable to access \
+             'https://me:hunter2secret@github.com/acme/widget.git/'\n"
+                .to_owned(),
+        );
+        assert_eq!(
+            Failure::from(failed).words(),
+            "remote: no\nfatal: unable to access \
+             'https://[credential withheld]@github.com/acme/widget.git/'"
+        );
+    }
 
     fn merged(head_sha: &str, base: &str, state: PullRequestState) -> BranchPullRequestStatus {
         BranchPullRequestStatus {

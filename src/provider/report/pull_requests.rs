@@ -16,7 +16,8 @@ use serde::{Deserialize, Serialize};
 
 use super::quoted::{Quoted, within, written_by_others};
 use crate::{
-    issues::{LINE_CHARS, one_line},
+    forge::hygiene::{clean_line, clean_url},
+    issues::LINE_CHARS,
     protocol::{
         PULL_REQUEST_CONTEXT_BODY_BYTES, PullRequestChecksState, PullRequestMergeability,
         PullRequestReviewDecision, PullRequestState, SessionPullRequestLink,
@@ -76,9 +77,9 @@ impl PullRequestContext {
             checks_state: snapshot.checks_state,
             review_decision: snapshot.review_decision,
             mergeability: snapshot.mergeability,
-            title: one_line(&snapshot.title, LINE_CHARS),
-            base_branch: one_line(&snapshot.base_branch, LINE_CHARS),
-            head_branch: one_line(&snapshot.head_branch, LINE_CHARS),
+            title: clean_line(&snapshot.title, LINE_CHARS),
+            base_branch: clean_line(&snapshot.base_branch, LINE_CHARS),
+            head_branch: clean_line(&snapshot.head_branch, LINE_CHARS),
             description,
             broker,
         })
@@ -120,7 +121,7 @@ impl fmt::Display for PullRequestContext {
             self.number,
             self.repository
         )?;
-        if let Some(url) = &self.url {
+        if let Some(url) = self.url.as_deref().and_then(clean_url) {
             writeln!(formatter, "URL: {url}")?;
         }
         let draft = if self.is_draft { ", draft" } else { "" };
