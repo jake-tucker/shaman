@@ -31,7 +31,9 @@
 //! answered with, asked after the draft was last written, once a listing has
 //! held a Session being begun; a Remote that does not answer drops nothing.
 //! Nothing is kept for a Remote no longer held, and nothing dropped is told to
-//! Swift, so the core never puts text into a field being edited.
+//! Swift, so the core never puts text into a field being edited. What was given
+//! back outlives the drop for as long as the app runs, so a field up as its
+//! Session or its Remote goes still hears of the Prompt that failed for it.
 
 use std::{
     collections::{BTreeMap, HashMap, HashSet},
@@ -161,11 +163,12 @@ impl Held {
         }
     }
 
-    /// Empties it without a word to Swift, as a draft dropped is.
+    /// Empties it without a word to Swift, as a draft dropped is. What was
+    /// given back stays told of, here alone and never in the file: a field
+    /// that gave its text up to a send may not have heard yet that the send
+    /// failed, and holds it nowhere else.
     fn dropped(&mut self) {
         self.text.clear();
-        self.given.clear();
-        self.heard.clear();
         self.sending.clear();
         self.remote = None;
         self.maybe_sent = false;
@@ -1097,6 +1100,38 @@ mod tests {
         }
         drafts.write_now();
         assert!(!on_disk(directory.path()).contains_key(&key("desk", gone)));
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_prompt_given_back_is_still_told_of_once_its_draft_is_dropped() {
+        let directory = tempfile::tempdir().unwrap();
+        let drafts = Drafts::open(directory.path(), NEVER, &tokio::runtime::Handle::current());
+        let gone = key("desk", SessionId::new());
+        let sent = drafts.sending(&gone, "One more thing", None);
+        drafts.set(&gone, "written meanwhile".to_owned(), 0);
+        let mut told = drafts.changes(&gone);
+        told.borrow_and_update();
+
+        // The send fails as its Session goes, and the listing without it
+        // lands before the field has heard.
+        drafts.give_back_sent(&gone, sent, "One more thing", false);
+        drafts.listed("desk", |_| false, Instant::now());
+        told.changed().await.unwrap();
+        let heard = told.borrow_and_update().draft_for(None);
+        assert_eq!(heard.text, "", "the draft is dropped");
+        assert_eq!(
+            heard.given,
+            [GivenBack {
+                version: 1,
+                text: "One more thing".to_owned()
+            }],
+            "and the field is told of the Prompt it gave up to the send"
+        );
+        drafts.write_now();
+        assert!(
+            !on_disk(directory.path()).contains_key(&gone),
+            "nothing of it is kept"
+        );
     }
 
     #[tokio::test(flavor = "multi_thread")]
