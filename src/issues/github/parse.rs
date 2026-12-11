@@ -288,6 +288,7 @@ pub(super) fn rest_detail(value: &Value, issue: IssueRef) -> IssueDetail {
         reactions: Vec::new(),
         comments: Vec::new(),
         comments_cursor: None,
+        closed_at: optional_text(&value["closed_at"]).map(|_| timestamp(&value["closed_at"])),
         timeline: Vec::new(),
     }
 }

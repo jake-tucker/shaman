@@ -537,6 +537,9 @@ pub struct IssueDetail {
     pub comments_cursor: Option<String>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub timeline: Vec<IssueEvent>,
+    /// When it was last closed, where it is closed and its tracker says.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub closed_at: Option<SessionTimestamp>,
 }
 
 /// Why an Issue Tracker could not do what was asked of it.
