@@ -73,6 +73,7 @@ fn request(root: &Path, text: &str) -> PrepareCheckoutRequest {
             path: root.to_owned(),
         },
         prompt: PreparationPrompt {
+            linked_pull_requests: Vec::new(),
             linked_issues: Vec::new(),
             text: text.to_owned(),
             skill_invocations: vec![],
@@ -385,6 +386,7 @@ async fn local_names_leave_out_filler_and_bound_skills_but_keep_unbound_tokens_a
     // Retrying under the same identity keeps its plan, however the Prompt
     // was edited in between.
     invoking.prompt = PreparationPrompt {
+        linked_pull_requests: Vec::new(),
         linked_issues: Vec::new(),
         text: "An edited Prompt naming other work".to_owned(),
         skill_invocations: vec![],

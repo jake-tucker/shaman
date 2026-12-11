@@ -323,6 +323,7 @@ pub(crate) fn intent() -> shaman_protocol::PrepareCheckoutRequest {
             path: root().to_path_buf(),
         },
         prompt: shaman_protocol::PreparationPrompt {
+            linked_pull_requests: Vec::new(),
             linked_issues: Vec::new(),
             text: String::new(),
             skill_invocations: Vec::new(),

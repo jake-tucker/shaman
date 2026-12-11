@@ -72,6 +72,7 @@ async fn remote_preparation_retries_reuse_owning_servers_checkout_and_admission(
         id: Default::default(),
         source: ExecutionDirectory { path: root.clone() },
         prompt: PreparationPrompt {
+            linked_pull_requests: Vec::new(),
             linked_issues: Vec::new(),
             text: "Remote preparation".into(),
             skill_invocations: vec![],

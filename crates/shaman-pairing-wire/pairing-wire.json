@@ -1,5 +1,5 @@
 {
-  "protocol_version": 153,
+  "protocol_version": 154,
   "protocol_floor": 136,
   "headers": {
     "accept-encoding": {
@@ -6736,6 +6736,16 @@
           "items": {
             "$ref": "#/$defs/IssueEvent"
           }
+        },
+        "closed_at": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/SessionTimestamp"
+            },
+            {
+              "type": "null"
+            }
+          ]
         }
       },
       "required": [
@@ -9622,6 +9632,12 @@
           "type": "array",
           "items": {
             "$ref": "#/$defs/IssueLinkRequest"
+          }
+        },
+        "linked_pull_requests": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/SessionPullRequestLink"
           }
         }
       },

@@ -39,6 +39,7 @@ pub async fn prepare(client: &ManagedClient, source: &Path, provider: &str) -> P
                 path: source.to_owned(),
             },
             prompt: PreparationPrompt {
+                linked_pull_requests: Vec::new(),
                 linked_issues: Vec::new(),
                 text: "Native prepared startup".to_owned(),
                 skill_invocations: vec![],
