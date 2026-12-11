@@ -8,6 +8,7 @@
 //! it was saved.
 
 use std::{
+    collections::BTreeSet,
     path::{Path, PathBuf},
     sync::Mutex,
     time::Duration,
@@ -21,15 +22,17 @@ use serde_json::{Value, json};
 use shaman::{
     managed_client::{ManagedClient, ManagedClientConfig},
     protocol::{
-        Activity, AgentId, AgentIdentity, AgentSelection, FORGE_STATUS_PATH, ForgeStatus,
-        GIT_ACTION_EVENT, GIT_STACKED_ACTIONS_PATH, GitActionEvent, GitActionEventKind,
-        ISSUE_DETAIL_PATH, ISSUE_LIST_PATH, ISSUE_SAVED_VIEWS_PATH, ISSUE_SCOPES_PATH,
-        IssueErrorKind, IssueLinkSource, IssueSavedView, ModelId, MoveOutcome, Outlook,
-        PROTOCOL_VERSION, PromptId, ProviderId, PullRequestLinkSource, PullRequestState,
-        PullRequestWatchUntil, SETTINGS_SNAPSHOT_EVENT, SessionError, SessionErrorCode, SessionId,
-        SessionListItem, SessionListing, SessionSnapshot, SessionSummary, StackedGitActionStarted,
-        WatchKind, WatchOutcomeStatus, WatchPullRequestAnswer, WorkspaceListing,
-        git_stacked_action_events_path,
+        Activity, AgentId, AgentIdentity, AgentSelection, FORGE_STATUS_PATH, ForgeErrorKind,
+        ForgeStatus, GIT_ACTION_EVENT, GIT_CHECKOUT_PR_PATH, GIT_RESOLVE_PR_PATH,
+        GIT_STACKED_ACTIONS_PATH, GitActionEvent, GitActionEventKind, GitHookStream,
+        ISSUE_COMMENTS_PATH, ISSUE_DETAIL_PATH, ISSUE_LIST_PATH, ISSUE_SAVED_VIEWS_PATH,
+        ISSUE_SCOPES_PATH, IssueDetail, IssueErrorKind, IssueLinkSource, IssueSavedView, ModelId,
+        MoveOutcome, Outlook, PROTOCOL_VERSION, PromptId, ProviderId, PullRequestCheckout,
+        PullRequestLinkSource, PullRequestState, PullRequestWatchUntil, ResolvedPullRequest,
+        SETTINGS_SNAPSHOT_EVENT, SessionError, SessionErrorCode, SessionId, SessionListItem,
+        SessionListing, SessionSnapshot, SessionSummary, StackedGitActionStarted, WatchKind,
+        WatchOutcomeStatus, WatchPullRequestAnswer, WorkspaceListing,
+        git_stacked_action_events_path, token_hint,
     },
     provider::{ProviderEvent, ProviderResumeState, Report},
     server::{ManualClock, ServerClock, ServerTimings},
@@ -43,11 +46,11 @@ use super::{
     broker::{HEAD, Hub, MERGE, WATCHES, WRITES, Widget, spelled, unquoted, well_formed},
     fixture::access_to,
     server::{Captured, files_holding},
-    watches::{moment, pull_request},
+    watches::{SWEEP, moment, pull_request},
 };
 use crate::{
-    git_actions_integration::fixture::{Following, Ran, output},
-    issues_integration::fixture::{is, issue, issue_node, repository},
+    git_actions_integration::fixture::{Following, Ran},
+    issues_integration::fixture::{detail_answer, is, issue, issue_node, repository},
     support::{
         PROGRESS_DEADLINE, begin_sidekick,
         broker::McpClient,
@@ -60,17 +63,34 @@ use crate::{
 };
 
 /// The desk's own, from its environment.
-const DESK_TOKEN: &str = "ghp_desk0123456789abcdefghijklmnop";
+const DESK_TOKEN: &str = "ghp_Dk7qV2mZx9RtLw4HsPfN8cYbJ3gUeA1o6TiK";
 /// The studio's, saved by its user in its settings.
-const STUDIO_TOKEN: &str = "ghp_studio0123456789abcdefghijklmn";
-/// How long apart the studio looks at the pull requests it watches.
-const SWEEP: Duration = Duration::from_secs(2 * 60);
+const STUDIO_TOKEN: &str = "ghp_Sx5nB8vQk2WpTz7MdRj4LhYc9GfUa3EeO1iS";
+/// `secret` as it might be told or written down by somebody who did not mean
+/// to: whole, its ends alone, spelled for a URL, or within something in
+/// base64, wherever in that it falls.
+fn forms(secret: &str) -> Vec<String> {
+    use base64::{Engine as _, engine::general_purpose::STANDARD_NO_PAD};
+
+    let mut forms = vec![
+        secret.to_owned(),
+        secret[..12].to_owned(),
+        secret[secret.len() - 12..].to_owned(),
+        secret.replace('_', "%5F"),
+        secret.replace('_', "%5f"),
+    ];
+    // Whole groups of three alone are spelled alike whatever is around them.
+    forms.extend((0..3).map(|at| {
+        let whole = (secret.len() - at) / 3 * 3;
+        STANDARD_NO_PAD.encode(&secret[at..at + whole])
+    }));
+    forms
+}
 
 /// Everything anybody was told, and everything logged, from a test's start.
 struct Heard {
     told: Mutex<String>,
     logged: Captured,
-    _logging: tracing::subscriber::DefaultGuard,
 }
 
 impl Heard {
@@ -99,11 +119,9 @@ impl Paired {
     /// Pairs the two, the studio holding a token its user saved and `widget`'s
     /// clone of `acme/widget`.
     async fn start() -> Self {
-        let (logged, logging) = Captured::begin();
         let heard = Heard {
             told: Mutex::default(),
-            logged,
-            _logging: logging,
+            logged: Captured::begin(),
         };
         let widget = Widget::new();
         let hooks = HookScenario::new();
@@ -119,7 +137,7 @@ impl Paired {
         let at_studio = access_to(&hub.fake, &[])
             .with_origin("github.com", hub.fake.origin())
             .with_origin("objects.githubusercontent.com", hub.storage.origin());
-        let mut studio = HostedServer::start_with_git(
+        let mut studio = HostedServer::start_with_git_configuration(
             "composite-studio",
             ServerTimings {
                 clock: clock.clone(),
@@ -216,20 +234,33 @@ impl Paired {
         }
     }
 
-    /// Begins a Session on the studio in `directory` from the desk, from the
-    /// issues `linked` names.
-    async fn begins(&self, directory: &Path, linked: Value) -> SessionSnapshot {
-        self.at_studio(
-            Method::POST,
-            "/v1/sessions",
-            Some(json!({
-                "agent_selection": identity().selection,
-                "execution_directory": { "path": directory },
-                "prompt": { "id": PromptId::new(), "text": "Stop it", "skill_invocations": [] },
-                "linked_issues": linked,
-            })),
-        )
-        .await
+    /// Begins a Session on the studio in `directory` from the desk, with the
+    /// `links` it is begun from beside the rest of what is asked.
+    async fn begins(&self, directory: &Path, links: Value) -> SessionSnapshot {
+        let mut asked = json!({
+            "agent_selection": identity().selection,
+            "execution_directory": { "path": directory },
+            "prompt": { "id": PromptId::new(), "text": "Stop it", "skill_invocations": [] },
+        });
+        for (name, linked) in links.as_object().expect("what it links, by name") {
+            asked[name] = linked.clone();
+        }
+        self.at_studio(Method::POST, "/v1/sessions", Some(asked))
+            .await
+    }
+
+    /// The studio's Session `id` as the desk lists it now, where it is listed.
+    async fn finds(&self, id: SessionId) -> Option<SessionSummary> {
+        let listing: SessionListing = self.at_studio(Method::GET, "/v1/sessions", None).await;
+        listing.0.into_iter().find_map(|item| match item {
+            SessionListItem::Readable(listed) if listed.session.id == id => Some(*listed),
+            _ => None,
+        })
+    }
+
+    /// The studio's Session `id` as the desk lists it now.
+    async fn listed(&self, id: SessionId) -> SessionSummary {
+        self.finds(id).await.expect("the Session is listed")
     }
 
     /// The studio's Session `id` as the desk lists it, once it `stands` so.
@@ -241,13 +272,7 @@ impl Paired {
     ) -> SessionSummary {
         timeout(PROGRESS_DEADLINE, async {
             loop {
-                let listing: SessionListing =
-                    self.at_studio(Method::GET, "/v1/sessions", None).await;
-                let listed = listing.0.into_iter().find_map(|item| match item {
-                    SessionListItem::Readable(listed) if listed.session.id == id => Some(*listed),
-                    _ => None,
-                });
-                if let Some(listed) = listed.filter(&stands) {
+                if let Some(listed) = self.finds(id).await.filter(&stands) {
                     return listed;
                 }
                 tokio::time::sleep(Duration::from_millis(10)).await;
@@ -262,27 +287,32 @@ impl Paired {
             .await
     }
 
-    /// The studio's Provider started for a Session, where it was started, and
-    /// the Turn it is started for.
-    async fn woken(&mut self) -> (PathBuf, ControlledProviderSession, TurnStart) {
+    /// The studio's Provider started for a Session.
+    async fn woken(&mut self) -> Woken {
         let start = timeout(PROGRESS_DEADLINE, self.studio.provider.next_start())
             .await
             .expect("the studio's Provider is started");
         let directory = start.execution_directory().to_owned();
+        let broker = McpClient::handed(start.broker().expect("handed the Broker"));
         let (connected, turn) = at_work(start).await;
         for report in turn.reports() {
             self.heard.hear(&report.to_string());
         }
-        (directory, connected, turn)
+        Woken {
+            directory,
+            broker,
+            connected,
+            turn,
+        }
     }
 
-    /// Ends `turn`, and waits until the idle process is let go of.
-    async fn finishes(
-        &self,
-        id: SessionId,
-        mut connected: ControlledProviderSession,
-        turn: TurnStart,
-    ) {
+    /// Ends the Turn, and waits until the idle process is let go of.
+    async fn finishes(&self, id: SessionId, woken: Woken) {
+        let Woken {
+            mut connected,
+            turn,
+            ..
+        } = woken;
         turn.succeed();
         connected.emit(ProviderEvent::TurnCompleted);
         self.listed_where(id, "the turn settles", |listed| {
@@ -428,28 +458,30 @@ impl Paired {
 
         let told = self.heard.told.lock().unwrap().clone();
         let logged = self.heard.logged.text();
-        assert!(told.contains("octo") && !logged.is_empty());
-        let mut kept = Vec::new();
+        // What is told of the token saved, which is little enough to say.
+        assert!(told.contains(&token_hint(STUDIO_TOKEN)));
+        let mut kept = BTreeSet::new();
         for secret in [DESK_TOKEN, STUDIO_TOKEN] {
-            for (what, said) in [("told somebody", &told), ("logged", &logged)] {
-                if let Some(at) = said.find(secret) {
-                    let around = said[..at].chars().rev().take(300).collect::<Vec<_>>();
-                    panic!(
-                        "a token was {what}, after: {}",
-                        around.iter().rev().collect::<String>()
-                    );
+            for form in forms(secret) {
+                for (what, said) in [("told somebody", &told), ("logged", &logged)] {
+                    if let Some(at) = said.find(&form) {
+                        let before = said[..at].char_indices().rev().nth(300);
+                        let from = before.map_or(0, |(from, _)| from);
+                        panic!("{form} was {what}, after: {}", &said[from..at]);
+                    }
+                }
+                for root in [
+                    self.desk.state_base(),
+                    self.desk.config_root(),
+                    self.studio.state_base(),
+                    self.studio.config_root(),
+                    self.widget.main.parent().unwrap(),
+                ] {
+                    kept.extend(files_holding(root, &form));
                 }
             }
-            for root in [
-                self.desk.state_base(),
-                self.desk.config_root(),
-                self.studio.state_base(),
-                self.studio.config_root(),
-                self.widget.main.parent().unwrap(),
-            ] {
-                kept.extend(files_holding(root, secret));
-            }
         }
+        let kept = kept.into_iter().collect::<Vec<_>>();
         let [kept] = &kept[..] else {
             panic!("a token is kept but where it was saved: {kept:?}");
         };
@@ -457,10 +489,26 @@ impl Paired {
         assert!(kept.contains("ai.shaman.github-token"), "{kept}");
     }
 
+    /// Git as whoever sits at the studio runs it.
+    fn git(&self, directory: &Path, arguments: &[&str]) -> String {
+        self.widget.git(directory, arguments)
+    }
+
     async fn stop(self) {
         self.desk.shutdown().await;
         self.studio.shutdown().await;
     }
+}
+
+/// The studio's Provider as it was started for a Session.
+struct Woken {
+    /// Where it was started.
+    directory: PathBuf,
+    /// The Broker its Agent was handed.
+    broker: McpClient,
+    connected: ControlledProviderSession,
+    /// The Turn it was started for.
+    turn: TurnStart,
 }
 
 fn studio() -> Outlook {
@@ -531,8 +579,36 @@ async fn desk_github() -> FakeGithub {
         })
     });
     lists(&github, &[("acme/widget", 12), ("acme/notes", 3)]);
+    github.on_graphql_request(|request| {
+        is(request, "IssueDetail").then(|| {
+            let number = request.variables["number"].as_u64().unwrap();
+            detail_answer(issue_node("acme/widget", number, "OPEN", None), "WRITE")
+        })
+    });
     github.reject_planning_statuses();
     github
+}
+
+/// Whether `event` is a line a hook wrote.
+fn hook_wrote(event: &GitActionEventKind) -> bool {
+    matches!(event, GitActionEventKind::HookOutput { .. })
+}
+
+/// Each line `events` hold of what hooks wrote: by which hook, on which
+/// stream, and what.
+fn hooks_heard(events: &[GitActionEvent]) -> Vec<(&str, GitHookStream, &str)> {
+    let mut running = "none";
+    let mut heard = Vec::new();
+    for event in events {
+        match &event.event {
+            GitActionEventKind::HookStarted { hook } => running = hook,
+            GitActionEventKind::HookOutput { stream, text } => {
+                heard.push((running, *stream, text.as_str()));
+            }
+            _ => {}
+        }
+    }
+    heard
 }
 
 /// Where each row of the inbox is read, by repository and number.
@@ -573,13 +649,10 @@ async fn two_servers_issues_are_one_list_and_each_ones_github_is_its_own() {
     let origin = "https://github.com/acme/gears.git";
     repository(&gears, "unused", &[("origin", origin)]);
     let main = paired.widget.main.clone();
-    let mut connections = Vec::new();
-    let mut gears_is = None;
-    for directory in [&main, &gears] {
-        let begun = paired.begins(directory, json!([])).await;
-        gears_is = Some(begun.session.workspace.id);
-        connections.push(paired.woken().await);
-    }
+    paired.begins(&main, json!({})).await;
+    let _at_widget = paired.woken().await;
+    let at_gears = paired.begins(&gears, json!({})).await;
+    let _at_gears = paired.woken().await;
 
     // Everywhere, an issue both can read is listed once, as the desk reads
     // it.
@@ -605,7 +678,7 @@ async fn two_servers_issues_are_one_list_and_each_ones_github_is_its_own() {
             ISSUE_SAVED_VIEWS_PATH,
             Some(json!({
                 "name": "No gears",
-                "hide_workspaces": [{ "origin": REMOTE, "workspace_id": gears_is }],
+                "hide_workspaces": [{ "origin": REMOTE, "workspace_id": at_gears.session.workspace.id }],
             })),
         )
         .await;
@@ -622,8 +695,9 @@ async fn two_servers_issues_are_one_list_and_each_ones_github_is_its_own() {
         [at(None, "acme/notes#3"), at(None, "acme/widget#12")]
     );
 
-    // The desk is told whom the studio's GitHub takes it for and nothing of
-    // how, and may change none of it.
+    // The desk's Client is told whom the studio's GitHub takes it for and
+    // nothing of how, and may change none of it. Its Sidekick is told neither:
+    // no Tool of the Broker's reads how a Forge Host stands, on purpose.
     let standing: ForgeStatus = paired.at_studio(Method::GET, FORGE_STATUS_PATH, None).await;
     assert_eq!(standing.hosts[0].viewer_login.as_deref(), Some("me"));
     let before = paired.hub.fake.requests().len();
@@ -679,28 +753,63 @@ async fn two_servers_issues_are_one_list_and_each_ones_github_is_its_own() {
     let stored = paired.hub.storage.requests_to_path("/o/wobble");
     assert_eq!(stored.len(), 1);
 
-    // What GitHub refuses the studio with says nothing of its token, though
-    // GitHub's own words should.
-    paired.hub.fake.on_graphql_request(|request| {
-        is(request, "IssueDetail").then(|| {
-            FakeResponse::status(403).with_json(json!({
-                "message": format!("Resource not accessible by {STUDIO_TOKEN}"),
+    // Why GitHub refuses the studio is told in GitHub's own words, but for the
+    // token in them: of a read, of a write, and of a pull request.
+    let said = format!("Not with {STUDIO_TOKEN}, says your organisation");
+    let refusing = said.clone();
+    paired.hub.fake.on_graphql_request(move |request| {
+        let refused = is(request, "IssueDetail") || request.query.contains("pullRequest(number:");
+        refused.then(|| {
+            FakeResponse::json(json!({
+                "data": null, "errors": [{ "type": "FORBIDDEN", "message": refusing }],
             }))
         })
     });
-    let gears_issue = json!({ "issue": issue("acme/gears", 4) });
-    let (status, refused) = paired
-        .asks(
-            &studio(),
-            Method::POST,
+    paired.hub.fake.only_on(
+        Method::POST,
+        "/repos/acme/widget/issues/12/comments",
+        FakeResponse::status(422).with_json(json!({
+            "message": "Validation Failed", "errors": [{ "message": said }],
+        })),
+    );
+    let twelve = issue("acme/widget", 12);
+    for (path, asked, code) in [
+        (
             ISSUE_DETAIL_PATH,
-            Some(gears_issue),
-        )
-        .await;
-    assert!(!status.is_success());
-    let refused: SessionError = decoded(&refused);
-    assert_eq!(refused.code, SessionErrorCode::IssueRefused);
-    assert_eq!(refused.issue.as_deref(), Some(&IssueErrorKind::Forbidden));
+            json!({ "issue": twelve }),
+            SessionErrorCode::IssueRefused,
+        ),
+        (
+            ISSUE_COMMENTS_PATH,
+            json!({ "issue": twelve, "body": "Hello" }),
+            SessionErrorCode::IssueRefused,
+        ),
+        (
+            GIT_RESOLVE_PR_PATH,
+            json!({ "directory": main, "reference": "7" }),
+            SessionErrorCode::ForgeUnavailable,
+        ),
+    ] {
+        let (_, refused) = paired
+            .asks(&studio(), Method::POST, path, Some(asked))
+            .await;
+        let refused: SessionError = decoded(&refused);
+        assert_eq!(refused.code, code, "{path}: {refused:?}");
+        match path {
+            ISSUE_DETAIL_PATH => {
+                assert_eq!(refused.issue.as_deref(), Some(&IssueErrorKind::Forbidden));
+            }
+            ISSUE_COMMENTS_PATH => assert_eq!(
+                refused.issue.as_deref(),
+                Some(&IssueErrorKind::InvalidInput)
+            ),
+            _ => assert_eq!(refused.forge.as_deref(), Some(&ForgeErrorKind::Forbidden)),
+        }
+        assert_eq!(
+            refused.message, "Not with [credential withheld], says your organisation",
+            "{path}"
+        );
+    }
 
     // The studio's rate limit spent, the desk goes on reading with its own.
     paired
@@ -709,20 +818,40 @@ async fn two_servers_issues_are_one_list_and_each_ones_github_is_its_own() {
         .on_graphql_request(|_| Some(FakeResponse::too_many_requests(3600)));
     let spent = paired.hub.fake.requests().len();
     let desk_asked = paired.desk_github.requests().len();
-    let listing = json!({ "page_size": 7 });
+    let unread = json!({ "issue": issue("acme/widget", 40) });
+    let (status, refused) = paired
+        .asks(
+            &studio(),
+            Method::POST,
+            ISSUE_DETAIL_PATH,
+            Some(unread.clone()),
+        )
+        .await;
+    assert_eq!(status, StatusCode::TOO_MANY_REQUESTS, "{refused}");
+    let refused: SessionError = decoded(&refused);
+    assert!(
+        matches!(
+            refused.issue.as_deref(),
+            Some(IssueErrorKind::RateLimited { .. })
+        ),
+        "{refused:?}"
+    );
+    let (status, read) = paired
+        .asks(
+            &Outlook::Local,
+            Method::POST,
+            ISSUE_DETAIL_PATH,
+            Some(unread),
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK, "{read}");
+    let read: IssueDetail = decoded(&read);
+    assert_eq!(read.summary.title, "Issue 40");
     for (origin, limited) in [(studio(), true), (Outlook::Local, false)] {
-        let (_, said) = paired
-            .asks(
-                &origin,
-                Method::POST,
-                ISSUE_LIST_PATH,
-                Some(listing.clone()),
-            )
-            .await;
-        assert_eq!(said.contains("rate_limited"), limited, "{said}");
-        let (_, standing) = paired
+        let (status, standing) = paired
             .asks(&origin, Method::GET, FORGE_STATUS_PATH, None)
             .await;
+        assert_eq!(status, StatusCode::OK, "{standing}");
         let standing: ForgeStatus = decoded(&standing);
         assert_eq!(standing.hosts[0].rate_limited_until.is_some(), limited);
     }
@@ -730,7 +859,6 @@ async fn two_servers_issues_are_one_list_and_each_ones_github_is_its_own() {
     assert!(paired.desk_github.requests().len() > desk_asked);
 
     paired.keeps_its_secrets().await;
-    drop(connections);
     paired.stop().await;
 }
 
@@ -747,14 +875,17 @@ async fn work_on_a_remote_is_led_from_an_issue_to_its_merge() {
     // The Agent is told what the issue says, 8 KiB of it, ahead of the user's
     // words, which stand in the Transcript as they were typed.
     let begun = paired
-        .begins(&main, json!([{ "issue": issue("acme/widget", 12) }]))
+        .begins(
+            &main,
+            json!({ "linked_issues": [{ "issue": issue("acme/widget", 12) }] }),
+        )
         .await;
     let id = begun.session.id;
     assert_eq!(begun.linked_issues[0].title, "It wobbles");
-    let (_, connected, turn) = paired.woken().await;
-    assert_eq!(turn.prompt(), "Stop it");
-    let [Report::IssueContext(context)] = turn.reports() else {
-        panic!("the first turn is told of its issue: {:?}", turn.reports());
+    let mut woken = paired.woken().await;
+    assert_eq!(woken.turn.prompt(), "Stop it");
+    let [Report::IssueContext(context)] = woken.turn.reports() else {
+        panic!("it is told of its issue: {:?}", woken.turn.reports());
     };
     let carried = context.to_string().matches("wobble ").count() * "wobble ".len();
     assert!((8180..=8192).contains(&carried), "{carried}");
@@ -762,22 +893,28 @@ async fn work_on_a_remote_is_led_from_an_issue_to_its_merge() {
     assert_eq!(transcript.prompts.len(), 1);
     assert_eq!(transcript.prompts[0].text, "Stop it");
     assert!(!json!(transcript).to_string().contains("wobble wobble"));
+    let agents_tools = woken.broker.listed_forge_tools().await;
     std::fs::write(main.join("steady.txt"), "steady\n").unwrap();
-    paired.finishes(id, connected, turn).await;
+    paired.finishes(id, woken).await;
 
     // What it changed is committed, pushed and opened in one action, its hooks
     // heard at the desk as they run, and a token one prints withheld.
     paired.hub.stands(|world| {
         world.checks = vec![("test", None, 101, 1)];
     });
+    // On stderr, since some Gits send all a hook writes there.
     paired
         .hooks
-        .steps("pre-commit", &["out looking it over", "wait looked"]);
+        .steps("pre-commit", &["err looking it over", "wait looked"]);
     paired.hooks.steps(
         "pre-push",
-        &[&format!("err pushing as {STUDIO_TOKEN}"), "out all well"],
+        &[
+            &format!("err pushing as {STUDIO_TOKEN}"),
+            "wait pushed",
+            "out all well",
+        ],
     );
-    let before = paired.widget.git(&main, &["rev-parse", "HEAD"]);
+    let before = paired.git(&main, &["rev-parse", "HEAD"]);
     let action: StackedGitActionStarted = paired
         .at_studio(
             Method::POST,
@@ -790,17 +927,26 @@ async fn work_on_a_remote_is_led_from_an_issue_to_its_merge() {
         )
         .await;
     let mut following = paired.follows(&action).await;
-    let running = following
-        .until(|event| matches!(event, GitActionEventKind::HookOutput { .. }))
-        .await;
-    assert_eq!(output(&running), ["looking it over"]);
-    assert_eq!(paired.widget.git(&main, &["rev-parse", "HEAD"]), before);
+    let committing = following.until(hook_wrote).await;
+    paired.heard.hear(&json!(committing).to_string());
+    assert_eq!(
+        hooks_heard(&committing),
+        [("pre-commit", GitHookStream::Stderr, "looking it over")]
+    );
+    assert_eq!(paired.git(&main, &["rev-parse", "HEAD"]), before);
     paired.hooks.touch("looked");
+    let pushing = following.until(hook_wrote).await;
+    paired.heard.hear(&json!(pushing).to_string());
+    assert_eq!(
+        hooks_heard(&pushing),
+        [("pre-push", GitHookStream::Stderr, "pushing as ***")]
+    );
+    assert_ne!(paired.git(&main, &["rev-parse", "HEAD"]), before);
+    assert_eq!(paired.widget.pushed(), ["main"], "the hook has yet to end");
+    paired.hooks.touch("pushed");
     let ran: Ran = following.through().await;
     paired.heard.hear(&json!(ran.events).to_string());
-    let hooks_said = ran.output();
-    assert_eq!(hooks_said.len(), 2, "{hooks_said:?}");
-    assert!(hooks_said.iter().any(|line| line == "pushing as ***"));
+    assert_eq!(ran.output(), ["all well"]);
     let opened = ran.finished().pr.expect("it opened a pull request");
     assert!(opened.linked && !opened.already_open);
     assert_eq!(opened.pull_request.number, 7);
@@ -846,16 +992,16 @@ async fn work_on_a_remote_is_led_from_an_issue_to_its_merge() {
         .hub
         .stands(|world| world.checks = vec![("test", Some("FAILURE"), 101, 1)]);
     paired.hand.advance(SWEEP);
-    let (_, connected, turn) = paired.woken().await;
-    assert!(!turn.has_prompt());
-    let [Report::PullRequestWatch(failed)] = turn.reports() else {
-        panic!("it is told of its pull request: {:?}", turn.reports());
+    let woken = paired.woken().await;
+    assert!(!woken.turn.has_prompt());
+    let [Report::PullRequestWatch(failed)] = woken.turn.reports() else {
+        panic!("it is told what came of it: {:?}", woken.turn.reports());
     };
     assert!(
         failed.to_string().contains("- Checks failed on "),
         "{failed}"
     );
-    paired.finishes(id, connected, turn).await;
+    paired.finishes(id, woken).await;
     let quiet = paired
         .listed_where(id, "it waits on nothing", |listed| {
             listed.session.monitoring_since.is_none()
@@ -870,15 +1016,15 @@ async fn work_on_a_remote_is_led_from_an_issue_to_its_merge() {
             .push(("octo", "Steady it <b>here</b> too.", said_at));
     });
     paired.hand.advance(SWEEP);
-    let (_, connected, turn) = paired.woken().await;
-    let [Report::PullRequestWatch(remarked)] = turn.reports() else {
-        panic!("it is told of the remark: {:?}", turn.reports());
+    let woken = paired.woken().await;
+    let [Report::PullRequestWatch(remarked)] = woken.turn.reports() else {
+        panic!("it is told of the remark: {:?}", woken.turn.reports());
     };
     assert!(
         remarked.to_string().contains("Steady it here too."),
         "{remarked}"
     );
-    paired.finishes(id, connected, turn).await;
+    paired.finishes(id, woken).await;
     let outcomes = paired.outcomes(id).await;
     assert_eq!(
         outcomes
@@ -942,12 +1088,22 @@ async fn work_on_a_remote_is_led_from_an_issue_to_its_merge() {
         listed["sessions"][0]["linked_pull_requests"][0]["key"],
         "acme/widget#7"
     );
+    // Each is a Tool the studio's own Agent was offered, and none a Sidekick
+    // knows of.
+    let sidekicks_tools = sidekick.listed_forge_tools().await;
     for tool in WRITES.iter().chain(&MERGE).chain(&WATCHES) {
+        let offered = |tools: &[String]| tools.iter().any(|offered| offered == tool);
+        assert!(offered(&agents_tools), "{tool}: {agents_tools:?}");
+        assert!(!offered(&sidekicks_tools), "{tool}");
         let mut arguments = well_formed(tool, "acme/widget");
         arguments["origin"] = json!(REMOTE);
         let refused = sidekick.call_tool_raw(tool, arguments).await;
         paired.heard.hear(&refused.to_string());
-        assert!(refused.get("error").is_some(), "{tool}: {refused}");
+        assert_eq!(
+            refused["error"]["message"],
+            format!("The Broker offers no Tool named `{tool}`"),
+            "{refused}"
+        );
     }
     assert_eq!(
         paired.hub.changes(),
@@ -959,7 +1115,7 @@ async fn work_on_a_remote_is_led_from_an_issue_to_its_merge() {
     // keeps its issue, its pull request and the Watch of it.
     let aside = main.with_file_name("aside");
     let spelled_aside = spelled(&aside);
-    paired.widget.git(
+    paired.git(
         &main,
         &["worktree", "add", "--quiet", "-b", "aside", &spelled_aside],
     );
@@ -996,25 +1152,26 @@ async fn work_on_a_remote_is_led_from_an_issue_to_its_merge() {
             Some((PullRequestWatchUntil::Checks, held.started_at)),
         )],
     );
-    let listed = paired.listed_where(id, "it is listed", |_| true).await;
-    assert_eq!(links(&listed), expected);
+    assert_eq!(links(&paired.listed(id).await), expected);
     paired.studio = paired.studio.restart().await;
     paired.studio.runtime().declare_process_per_session();
-    let listed = paired.listed_where(id, "it is listed", |_| true).await;
-    assert_eq!(links(&listed), expected);
+    assert_eq!(links(&paired.listed(id).await), expected);
 
     // Merged, its Agent is started where it works now to be told so, and the
     // Watch is over.
     paired.hub.stands(|world| world.state = "MERGED");
     paired.hand.advance(SWEEP);
-    let (directory, connected, turn) = paired.woken().await;
-    assert_eq!(directory, aside);
-    let told = turn.reports().iter().map(ToString::to_string);
+    let woken = paired.woken().await;
+    assert_eq!(woken.directory, aside);
+    let told = woken.turn.reports().iter().map(ToString::to_string);
     let told = told.collect::<Vec<_>>().join("\n");
     assert!(told.contains("so Shaman stopped watching it"), "{told}");
-    paired.finishes(id, connected, turn).await;
-    let done = paired.listed_where(id, "it is listed", |_| true).await;
-    assert_eq!(done.linked_pull_requests[0].watch, None);
+    paired.finishes(id, woken).await;
+    let done = paired
+        .listed_where(id, "it is watched no longer", |listed| {
+            listed.linked_pull_requests[0].watch.is_none()
+        })
+        .await;
     assert_eq!(
         done.linked_pull_requests[0]
             .snapshot
@@ -1029,5 +1186,124 @@ async fn work_on_a_remote_is_led_from_an_issue_to_its_merge() {
 
     paired.keeps_its_secrets().await;
     drop(client);
+    paired.stop().await;
+}
+
+/// A fork's pull request, found and checked out on the studio from the desk,
+/// and worked on in a Session there: its Agent is told what it is about, what
+/// is pushed reaches the fork, and the Session stays linked to it.
+#[tokio::test]
+async fn a_forks_pull_request_is_checked_out_on_a_remote_and_worked_on_there() {
+    let mut paired = Paired::start().await;
+    let main = paired.widget.main.clone();
+    // The fork is GitHub's alone: no remote of the clone names it.
+    let fork = paired.widget.origin.with_file_name("fork.git");
+    paired.git(&main, &["init", "--quiet", "--bare", &spelled(&fork)]);
+    paired.widget.configure(
+        &format!("url.{}.insteadOf", spelled(&fork)),
+        "https://github.com/forker/widget.git",
+    );
+    let head = paired.git(&main, &["rev-parse", "fix"]);
+    for (repository, reference) in [
+        (&fork, "refs/heads/patch-1"),
+        (&paired.widget.origin, "refs/pull/7/head"),
+    ] {
+        let pushed = format!("fix:{reference}");
+        paired.git(&main, &["push", "--quiet", &spelled(repository), &pushed]);
+    }
+    paired.git(&main, &["switch", "--quiet", "main"]);
+    paired.git(&main, &["branch", "--quiet", "-D", "fix"]);
+    paired.hub.stands(|world| {
+        world.head.clone_from(&head);
+        world.fork = Some(("forker/widget", "patch-1"));
+    });
+
+    let found: ResolvedPullRequest = paired
+        .at_studio(
+            Method::POST,
+            GIT_RESOLVE_PR_PATH,
+            Some(json!({ "directory": main, "reference": "#7" })),
+        )
+        .await;
+    assert_eq!(found.pull_request.repository, "acme/widget");
+    assert_eq!(found.head_repository.as_deref(), Some("forker/widget"));
+    assert!(found.is_cross_repository && found.maintainer_can_modify);
+    let checked: PullRequestCheckout = paired
+        .at_studio(
+            Method::POST,
+            GIT_CHECKOUT_PR_PATH,
+            Some(json!({ "directory": main, "reference": "#7", "mode": "worktree" })),
+        )
+        .await;
+    let worktree = checked.execution_directory.path.clone();
+    assert_eq!(checked.branch, "patch-1");
+    assert!(checked.is_on_pr_head && checked.pushable && !checked.reused_worktree);
+    assert_ne!(worktree, main);
+    assert_eq!(paired.git(&worktree, &["rev-parse", "HEAD"]), head);
+
+    // Begun there linked to it, its first Turn is told what it is about ahead
+    // of the user's words, which stand alone in the Transcript.
+    let links = json!({ "linked_pull_requests": [checked.link] });
+    let begun = paired.begins(&worktree, links).await;
+    let id = begun.session.id;
+    let woken = paired.woken().await;
+    assert_eq!(woken.directory, worktree);
+    assert_eq!(woken.turn.prompt(), "Stop it");
+    let [Report::PullRequest(context)] = woken.turn.reports() else {
+        panic!("it is told of its pull request: {:?}", woken.turn.reports());
+    };
+    assert_eq!(
+        (context.number, context.repository.as_str()),
+        (7, "acme/widget")
+    );
+    let context = context.to_string();
+    assert!(context.contains("<pull-request-text-"), "{context}");
+    assert!(context.contains("Title: Fix it"), "{context}");
+    assert!(context.contains("Branches: main ← patch-1"), "{context}");
+    let transcript = paired.snapshot(id).await;
+    assert_eq!(transcript.prompts[0].text, "Stop it");
+    assert!(
+        !json!(transcript.activities)
+            .to_string()
+            .contains("Title: Fix it")
+    );
+    std::fs::write(worktree.join("steady.txt"), "steady\n").unwrap();
+    paired.finishes(id, woken).await;
+
+    // What is committed there is pushed to the fork's own branch.
+    let action: StackedGitActionStarted = paired
+        .at_studio(
+            Method::POST,
+            GIT_STACKED_ACTIONS_PATH,
+            Some(json!({
+                "directory": worktree, "action": "commit_push", "session_id": id,
+                "commit_message": "Steady the widget",
+            })),
+        )
+        .await;
+    let ran = paired.follows(&action).await.through().await;
+    paired.heard.hear(&json!(ran.events).to_string());
+    ran.finished();
+    let steadied = paired.git(&worktree, &["rev-parse", "HEAD"]);
+    assert_ne!(steadied, head);
+    assert_eq!(
+        paired.git(&fork, &["rev-parse", "refs/heads/patch-1"]),
+        steadied
+    );
+    assert_eq!(paired.widget.pushed(), ["main"]);
+
+    paired.studio = paired.studio.restart().await;
+    paired.studio.runtime().declare_process_per_session();
+    let listed = paired.listed(id).await;
+    let [link] = &listed.linked_pull_requests[..] else {
+        panic!("it links its pull request: {listed:?}");
+    };
+    assert_eq!(
+        (link.pull_request.number, link.source),
+        (7, PullRequestLinkSource::Checkout)
+    );
+    assert_eq!(listed.session.execution_directory.path, worktree);
+
+    paired.keeps_its_secrets().await;
     paired.stop().await;
 }

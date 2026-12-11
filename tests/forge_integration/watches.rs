@@ -48,7 +48,8 @@ use crate::support::{
 
 /// The Provider every Session here runs on: one a Setting turns off.
 const PROVIDER: &str = "claude";
-const SWEEP: Duration = Duration::from_secs(2 * 60);
+/// How long apart a Server looks at the pull requests it watches.
+pub(super) const SWEEP: Duration = Duration::from_secs(2 * 60);
 const HEAD: &str = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
 
 /// What a pull request stands at on the fake GitHub, moved by a test.

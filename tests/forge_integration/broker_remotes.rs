@@ -23,7 +23,7 @@ use super::{
 };
 use crate::support::{
     PROGRESS_DEADLINE, begin_sidekick,
-    broker::{FORGE_TOOLS, McpClient},
+    broker::McpClient,
     fake_github::{FakeGithub, FakeResponse, Flavor},
     paired_servers::{HostedServer, REMOTE},
     provider::{ControlledProviderSession, StartRequest},
@@ -323,14 +323,7 @@ async fn a_sidekick_reads_and_links_at_a_remote_with_that_servers_own_sign_in() 
 /// How many of the Forge's Tools `client` is offered: five that read and
 /// list, nine more that write, and the merge.
 async fn offered(client: &mut McpClient) -> usize {
-    let listed = client.request("tools/list", json!({})).await;
-    listed["tools"]
-        .as_array()
-        .unwrap()
-        .iter()
-        .map(|tool| tool["name"].as_str().unwrap().to_owned())
-        .filter(|name| FORGE_TOOLS.contains(&name.as_str()))
-        .count()
+    client.listed_forge_tools().await.len()
 }
 
 /// Waits until `client` is offered `count` of them.

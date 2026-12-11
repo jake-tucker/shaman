@@ -5,7 +5,7 @@
 
 use std::{
     path::Path,
-    sync::{Arc, Mutex},
+    sync::{Arc, Mutex, OnceLock},
     time::Duration,
 };
 
@@ -74,23 +74,36 @@ impl Started {
 pub(super) struct Captured(Arc<Mutex<Vec<u8>>>);
 
 impl Captured {
-    /// Captures everything logged on this thread, as every task of a
-    /// `#[tokio::test]` is, until the guard is dropped.
-    pub(super) fn begin() -> (Self, tracing::subscriber::DefaultGuard) {
-        let captured = Self::default();
-        let writer = captured.clone();
-        let logging = tracing::subscriber::set_default(
-            tracing_subscriber::fmt()
-                .with_writer(move || writer.clone())
-                .with_max_level(tracing::Level::TRACE)
-                .with_ansi(false)
-                .finish(),
-        );
-        (captured, logging)
+    /// Everything logged in this process from here on, whichever thread logs
+    /// it: a saved token is kept and read back on threads of their own. A
+    /// process has one Log, so tests run in one share it.
+    pub(super) fn begin() -> Self {
+        static LOG: OnceLock<Captured> = OnceLock::new();
+        LOG.get_or_init(|| {
+            let captured = Self::default();
+            let writer = captured.clone();
+            tracing::subscriber::set_global_default(
+                tracing_subscriber::fmt()
+                    .with_writer(move || writer.clone())
+                    .with_max_level(tracing::Level::TRACE)
+                    .with_ansi(false)
+                    .finish(),
+            )
+            .expect("nothing else captures this process's Log");
+            captured
+        })
+        .clone()
     }
 
+    /// What was logged, having heard a thread apart from the test's own: the
+    /// one a token was saved on says where it is kept.
     pub(super) fn text(&self) -> String {
-        String::from_utf8_lossy(&self.0.lock().unwrap()).into_owned()
+        let logged = String::from_utf8_lossy(&self.0.lock().unwrap()).into_owned();
+        assert!(
+            logged.contains("in a private file, as"),
+            "the threads that keep a token are not heard"
+        );
+        logged
     }
 }
 
@@ -157,7 +170,7 @@ async fn the_status_any_reader_has_names_whom_each_host_authenticates_and_nothin
 
 #[tokio::test]
 async fn a_token_is_checked_saved_and_kept_out_of_documents_answers_errors_and_logs() {
-    let (captured, _logging) = Captured::begin();
+    let captured = Captured::begin();
     const SAVED: &str = "ghp_saved_secret_0123456789abcdef";
     const REFUSED: &str = "ghp_refused_secret_0123456789abcdef";
     let fake = FakeGithub::start(Flavor::DotCom).await;
@@ -314,7 +327,6 @@ async fn a_token_is_checked_saved_and_kept_out_of_documents_answers_errors_and_l
 
     started.shutdown().await;
     let logged = captured.text();
-    assert!(!logged.is_empty(), "nothing was logged");
     assert!(!logged.contains(SAVED), "the Log holds the saved token");
     assert!(!logged.contains(REFUSED), "the Log holds the refused token");
 }

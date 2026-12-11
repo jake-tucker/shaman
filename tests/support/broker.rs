@@ -220,6 +220,20 @@ impl McpClient {
     /// The names `tools/list` answers with, in the order listed, but for
     /// those of [`FORGE_TOOLS`].
     pub async fn listed_tools(&mut self) -> Vec<String> {
+        let mut listed = self.every_listed_tool().await;
+        listed.retain(|name| !FORGE_TOOLS.contains(&name.as_str()));
+        listed
+    }
+
+    /// Those of [`FORGE_TOOLS`] `tools/list` answers with, by name.
+    pub async fn listed_forge_tools(&mut self) -> Vec<String> {
+        let mut listed = self.every_listed_tool().await;
+        listed.retain(|name| FORGE_TOOLS.contains(&name.as_str()));
+        listed.sort();
+        listed
+    }
+
+    async fn every_listed_tool(&mut self) -> Vec<String> {
         self.request("tools/list", json!({})).await["tools"]
             .as_array()
             .expect("tools/list lists Tools")
@@ -230,7 +244,6 @@ impl McpClient {
                     .expect("every Tool is named")
                     .to_owned()
             })
-            .filter(|name| !FORGE_TOOLS.contains(&name.as_str()))
             .collect()
     }
 
