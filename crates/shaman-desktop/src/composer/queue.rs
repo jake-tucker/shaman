@@ -257,7 +257,7 @@ fn handle_focus_change(window: &mut Window, focused: bool, _tx: &mut Tx) {
 
 /// Keys while the queued Prompts list holds focus: list keys move, `Return` steers now (or says why not, where the
 /// Provider takes no steer), `E` edits, `⌘D` / `Ctrl+D` cancels, and `Esc` returns to the draft (or standing Approval
-/// panel).
+/// panel). Where nothing done to the Session reaches its Server, the model says why and the list keeps the keys.
 fn handle_key(window: &mut Window, ev: &KeyEvent, tx: &mut Tx) -> bool {
     if window.overlay_open() || window.model.key_surface() != KeySurface::QueuedPrompts {
         return false;
@@ -278,7 +278,7 @@ fn handle_key(window: &mut Window, ev: &KeyEvent, tx: &mut Tx) -> bool {
     }
     if ev.key == Key::Enter && bare(ev.mods) {
         if !tx.key_repeat() {
-            if window.refuse_open_session_if_unreachable() {
+            if window.model.refuse_act_on_open_session() {
                 return true;
             }
             // Return is inert on a refused steer. On a card offered no steer because its Provider takes none, the
@@ -302,7 +302,7 @@ fn handle_key(window: &mut Window, ev: &KeyEvent, tx: &mut Tx) -> bool {
     let plain_letter = !(ev.mods.alt || ev.mods.ctrl || ev.mods.cmd || ev.mods.logo);
     if plain_letter && matches!(&ev.key, Key::Text(s) if s.eq_ignore_ascii_case("e")) {
         if !tx.key_repeat() {
-            if window.refuse_open_session_if_unreachable() {
+            if window.model.refuse_act_on_open_session() {
                 return true;
             }
             let applied = window.apply(ClientEvent::Reader(ReaderAct::EditSelectedPrompt));
@@ -313,7 +313,7 @@ fn handle_key(window: &mut Window, ev: &KeyEvent, tx: &mut Tx) -> bool {
     }
     if chords::matches(window.platform, ev, ModelChord::primary('d')) {
         if !tx.key_repeat() {
-            if window.refuse_open_session_if_unreachable() {
+            if window.model.refuse_act_on_open_session() {
                 return true;
             }
             let applied = window.apply(ClientEvent::Reader(ReaderAct::CancelSelectedPrompt));

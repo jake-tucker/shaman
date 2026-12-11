@@ -122,6 +122,15 @@ impl ClientModel {
         true
     }
 
+    /// Refuses an act on the open Session as [`Self::refuse_act_on`] does one
+    /// on any; answers whether it did.
+    pub fn refuse_act_on_open_session(&mut self) -> bool {
+        let Some(origin) = self.open.route().map(|session| session.origin.clone()) else {
+            return false;
+        };
+        self.refuse_act_on(&origin)
+    }
+
     /// Whether what the open Session waits on its reader for is shown and not
     /// to be answered from here.
     pub fn interventions_are_read_only(&self) -> bool {

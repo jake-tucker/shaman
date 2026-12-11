@@ -313,6 +313,69 @@ fn a_queued_prompt_is_not_promoted_above_the_ceiling() {
     }
 }
 
+/// Above the ceiling a queued Prompt is still taken back, which sends nothing.
+#[test]
+fn a_queued_prompt_is_cancelled_and_edited_above_the_ceiling() {
+    let mut session = under(claude(ClaudePermissionMode::BypassPermissions));
+    session.turns.push(turn(None, TurnStatus::Active));
+    let queued = queued_prompt("wait your turn", 9);
+    let id = queued.id;
+    session.prompts.push(queued);
+    for act_by in [
+        ReaderAct::CancelQueuedPrompt(id),
+        ReaderAct::CancelSelectedPrompt,
+        ReaderAct::EditQueuedPrompt(id),
+        ReaderAct::EditSelectedPrompt,
+    ] {
+        let mut model = open_there(&session, PeerGrantPreset::Operate.grant());
+        act(&mut model, ReaderAct::OpenQueuedPrompts);
+        assert!(
+            matches!(
+                act(&mut model, act_by.clone()).transition,
+                ClientTransition::CancelPrompt { prompt_id, .. } if prompt_id == id
+            ),
+            "{act_by:?}"
+        );
+    }
+}
+
+/// Whether it is picked by the pointer or selected by the keys, and whether the
+/// queue was opened before the Remote narrowed what it allows or not.
+#[test]
+fn nothing_is_asked_of_a_queued_prompt_where_sessions_may_only_be_read() {
+    let mut session = snapshot();
+    session.turns.push(turn(None, TurnStatus::Active));
+    let queued = queued_prompt("wait your turn", 9);
+    let id = queued.id;
+    session.prompts.push(queued);
+    for act_by in [
+        ReaderAct::PromoteQueuedPrompt(id),
+        ReaderAct::PromoteSelectedPrompt,
+        ReaderAct::CancelQueuedPrompt(id),
+        ReaderAct::CancelSelectedPrompt,
+        ReaderAct::EditQueuedPrompt(id),
+        ReaderAct::EditSelectedPrompt,
+    ] {
+        let mut model = open_there(&session, PeerGrantPreset::Operate.grant());
+        act(&mut model, ReaderAct::OpenQueuedPrompts);
+        grants(&mut model, PeerGrantPreset::Observe.grant());
+        assert_eq!(
+            act(&mut model, act_by.clone()).transition,
+            ClientTransition::Continue,
+            "{act_by:?}"
+        );
+        assert_eq!(model.composer_line(), Some(READ_ONLY), "{act_by:?}");
+
+        // Allowed again, it is asked as ever, nothing having been given up.
+        grants(&mut model, PeerGrantPreset::Operate.grant());
+        assert_ne!(
+            act(&mut model, act_by.clone()).transition,
+            ClientTransition::Continue,
+            "{act_by:?}"
+        );
+    }
+}
+
 #[test]
 fn cycling_the_posture_stays_within_the_ceiling() {
     let mut at = claude(ClaudePermissionMode::AcceptEdits);

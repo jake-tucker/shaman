@@ -1495,14 +1495,15 @@ impl ClientModel {
         }
     }
 
-    /// Refuses a queued-Prompt act when the open Session's Origin is an
-    /// Unreachable Remote, or runs `take` and builds its `ClientTransition`.
+    /// Refuses a queued-Prompt act where nothing done to the open Session
+    /// reaches it, its Remote not answering or not letting this side operate
+    /// Sessions, or runs `take` and builds its `ClientTransition`.
     fn apply_queued_prompt_act(
         &mut self,
         take: impl FnOnce(&mut Self) -> Option<(SessionReference, PromptId)>,
         build: impl FnOnce(SessionReference, PromptId) -> ClientTransition,
     ) -> Applied {
-        if self.refuse_open_session_if_unreachable().is_some() {
+        if self.refuse_act_on_open_session() {
             return Applied::default();
         }
         Applied::asking(

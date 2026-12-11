@@ -9237,11 +9237,13 @@ fn render_pending_prompts(
         state.model.composer_mode(),
         ComposerMode::QueuedPrompts { .. }
     );
-    let title = if !detail.shows_secondary() {
+    let steers = state.model.open_session_steers() && state.model.open_above_ceiling().is_none();
+    let title = if !detail.shows_secondary() || !state.model.access_in_view().operates() {
+        // What its Server lets this side only read, it offers nothing of.
         " Pending ".to_owned()
-    } else if managing && !state.model.open_session_steers() {
-        // A Provider taking no steer is offered none: its Prompts wait for
-        // the Turn at work to end.
+    } else if managing && !steers {
+        // A Provider taking no steer is offered none, its Prompts waiting for
+        // the Turn at work to end, nor is a Session past this side's limit.
         format!(
             " Pending · {} cancel ",
             binding_label(&CommandId::CancelSelectedPrompt)

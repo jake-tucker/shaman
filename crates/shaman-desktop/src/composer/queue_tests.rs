@@ -3,14 +3,18 @@
 
 use rune::{Key, KeyEvent, Mods, Runtime};
 use shaman_client_model::{
-    commands::SemanticCommandId, entrance::ClientTransition, events::SessionEvent,
+    commands::SemanticCommandId,
+    entrance::ClientTransition,
+    events::{ManagedEvent, SessionEvent},
     keys::ComposerMode,
 };
 use shaman_client_runtime::{Ask, RuntimeEvent, RuntimeRequest};
 use shaman_protocol::{
-    AdmitPromptRequest, ApprovalOutcome, ApprovalSubject, Decision, Outlook, Prompt,
-    PromptDelivery, PromptId, PromptOrder, PromptStatus, PromptWithdrawal, SessionChange,
-    SessionReference, SessionRevision, SessionSnapshot, SessionUpdate, TurnId, TurnStatus,
+    AdmitPromptRequest, ApprovalOutcome, ApprovalPosture, ApprovalPostureApplication,
+    ApprovalSubject, ClaudePermissionMode, Decision, Outlook, PeerCapability, PeerGrant,
+    PeerGrantPreset, PostureCeiling, Prompt, PromptDelivery, PromptId, PromptOrder, PromptStatus,
+    PromptWithdrawal, SessionApprovalPosture, SessionChange, SessionReference, SessionRevision,
+    SessionSnapshot, SessionUpdate, TurnId, TurnStatus,
 };
 
 use super::queue::{
@@ -19,7 +23,10 @@ use super::queue::{
 };
 use crate::fixtures;
 use crate::platform::Platform;
-use crate::testing::{asked, element, find, hand, opened, pose, press, rect, running, text_of};
+use crate::testing::{
+    a11y_node, a11y_states, asked, element, find, hand, land, opened, pose, press, rect, running,
+    server, text_of,
+};
 use crate::window::Window;
 
 type Replies = shaman_client_runtime::Replies<crate::run::Desktop>;
@@ -992,4 +999,94 @@ fn scenes_pose_queued_prompts_and_refused_steer_cards() {
     assert!(find(&rt, &card_steer_key(refused_id)).is_none());
     assert!(find(&rt, &card_edit_key(refused_id)).is_some());
     assert!(find(&rt, &card_cancel_key(refused_id)).is_some());
+}
+
+/// On a Remote whose Sessions may only be read a queued Prompt is shown with its acts disabled, and the keys it answers
+/// to ask nothing either and say why; past this side's limit it is taken back all the same, and not steered with.
+#[test]
+fn a_queued_prompt_is_let_alone_where_its_session_may_only_be_read() {
+    let platform = Platform::Mac;
+    let mut rt = opened().rt;
+    let mut replies = running(&mut rt);
+    let studio = Outlook::Remote("studio".to_owned());
+    let (mut snapshot, _) = working_session("Read only");
+    let queued = queued_prompt("Wait your turn", 1);
+    snapshot.prompts.push(queued.clone());
+    snapshot.session.approval_posture = Some(SessionApprovalPosture {
+        value: ApprovalPosture::Claude {
+            permission_mode: ClaudePermissionMode::AcceptEdits,
+        },
+        pinned: true,
+        application: ApprovalPostureApplication::Applied,
+        clamped: false,
+    });
+    let remote_ref = SessionReference::new(studio.clone(), snapshot.session.id);
+    let grants = |rt: &mut Runtime<Window>, grant: PeerGrant| {
+        land(
+            rt,
+            server(ManagedEvent::Remotes(vec![fixtures::granting(
+                "studio", grant,
+            )])),
+        );
+        settle(rt);
+    };
+    grants(&mut rt, PeerGrantPreset::Operate.grant());
+    rt.update(move |window, tx| {
+        window.platform = platform;
+        fixtures::turned(window, studio);
+        fixtures::open(window, snapshot);
+        assert!(window.run_command(SemanticCommandId::QueuedPromptsOpen, tx));
+    });
+    settle(&mut rt);
+    assert!(in_queue(&rt));
+    asked(&mut replies);
+
+    let disabled = |rt: &mut Runtime<Window>, key: &str| {
+        let tree = rt.accessibility_json();
+        a11y_states(a11y_node(&tree, key).expect("the act is drawn")).contains(&"disabled")
+    };
+    let acts = [
+        (Key::Enter, BARE),
+        (Key::Text("e".to_owned()), BARE),
+        (Key::Text("d".to_owned()), primary_mods(platform)),
+    ];
+    grants(&mut rt, PeerGrantPreset::Observe.grant());
+    // The line standing in the composer's place takes the keys, and the list is the Tab stop before it still.
+    send_key(&mut rt, Key::Tab, SHIFT);
+    settle(&mut rt);
+    assert!(in_queue(&rt));
+    for key in [
+        card_steer_key(queued.id),
+        card_edit_key(queued.id),
+        card_cancel_key(queued.id),
+    ] {
+        assert!(disabled(&mut rt, &key), "{key}");
+    }
+    for (key, mods) in acts {
+        send_key(&mut rt, key.clone(), mods);
+        assert_eq!(transitions(&mut replies), Vec::new(), "{key:?}");
+        assert_eq!(
+            rt.state.model.composer_line(),
+            Some("Read-only access on studio — ask its owner to allow operating sessions"),
+            "{key:?}"
+        );
+        assert!(in_queue(&rt), "{key:?} leaves the keys where they were");
+    }
+
+    grants(
+        &mut rt,
+        PeerGrant::new(PeerCapability::ALL, PostureCeiling::Ask),
+    );
+    // The keys went back to the composer as it came to stand again.
+    hover_card(&mut rt, queued.id);
+    assert!(disabled(&mut rt, &card_steer_key(queued.id)));
+    assert!(!disabled(&mut rt, &card_cancel_key(queued.id)));
+    press(&mut rt, &card_cancel_key(queued.id));
+    assert_eq!(
+        transitions(&mut replies),
+        vec![ClientTransition::CancelPrompt {
+            session: remote_ref,
+            prompt_id: queued.id,
+        }]
+    );
 }

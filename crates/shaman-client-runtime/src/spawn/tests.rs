@@ -587,3 +587,46 @@ async fn a_refused_promotion_says_why() {
             .contains("queue this Prompt instead")
     );
 }
+
+/// A queued Prompt a Remote refuses to steer with or take back, its Grant not
+/// heard of yet, is answered with why in the words said before asking.
+#[tokio::test]
+async fn a_queued_prompt_a_remote_does_not_let_go_of_says_why() {
+    use shaman_client::testing::{Answering, refusal};
+    let session = SessionReference::new(Outlook::Remote("desk".to_owned()), SessionId::new());
+    let (session_id, prompt_id) = (session.session_id, shaman_protocol::PromptId::new());
+    for operation in [
+        super::SessionOperation::PromotePrompt {
+            session_id,
+            prompt_id,
+        },
+        super::SessionOperation::CancelPrompt {
+            session_id,
+            prompt_id,
+        },
+    ] {
+        let commands = SessionCommands::new(
+            Answering::new(|_| async {
+                Ok(refusal(
+                    http::StatusCode::FORBIDDEN,
+                    &SessionError::capability_required(PeerCapability::SessionsOperate),
+                ))
+            }),
+            shaman_client::SessionCommandTimings {
+                initial_recovery_backoff: std::time::Duration::from_millis(1),
+                max_recovery_backoff: std::time::Duration::from_millis(1),
+                attachment_fetch_timeout: std::time::Duration::from_secs(5),
+            },
+        );
+        let (SubmissionResult::OperationFailed { error, .. }
+        | SubmissionResult::PromptCancelFailed { error, .. }) =
+            operation.run(commands, session.clone(), &arrivals()).await
+        else {
+            panic!("a refusal is a failure");
+        };
+        assert_eq!(
+            error,
+            "Read-only access on desk — ask its owner to allow operating sessions"
+        );
+    }
+}

@@ -276,6 +276,63 @@ fn what_changes_sessions_is_refused_saying_why_where_they_may_only_be_read() {
     }
 }
 
+/// What waits in a queue is shown as its Remote narrows what it allows, with
+/// nothing offered of it and nothing asked.
+#[test]
+fn nothing_is_asked_of_a_queued_prompt_where_sessions_may_only_be_read() {
+    let mut application = looking_at(Some(PeerGrantPreset::Full.grant()));
+    let mut snapshot = open_session(&mut application, ROUTINE);
+    snapshot.revision.0 += 1;
+    snapshot.prompts.push(Prompt {
+        id: PromptId::new(),
+        text: "wait your turn".to_owned(),
+        skill_invocations: Vec::new(),
+        attachments: Vec::new(),
+        delivery: PromptDelivery::Queue,
+        admission_order: PromptOrder(snapshot.prompts.len() as u64 + 1),
+        status: PromptStatus::Pending,
+        withdrawal: None,
+        author: None,
+        taken: None,
+        refused_in: None,
+    });
+    application
+        .handle_event(ApplicationEvent::Session(SessionEvent::snapshot(snapshot)))
+        .expect("the prompt waits");
+    invoke(&mut application, SemanticCommandId::QueuedPromptsOpen);
+    assert_says(&application, " cancel ");
+
+    grants(&mut application, PeerGrantPreset::Observe.grant());
+    assert_says(&application, "wait your turn");
+    for offered in ["Pending ·", " cancel "] {
+        assert_says_nothing_of(&application, offered);
+    }
+    for command in [
+        CommandId::PromoteSelectedPrompt,
+        CommandId::CancelSelectedPrompt,
+    ] {
+        assert_eq!(
+            application
+                .handle_event(ApplicationEvent::Command(command))
+                .expect("ask it of the queued prompt"),
+            ApplicationTransition::Continue
+        );
+        assert_says(&application, READ_ONLY);
+    }
+
+    // Past the limit it is still taken back, and not steered with.
+    grants(&mut application, limited_to(PostureCeiling::Ask));
+    invoke(&mut application, SemanticCommandId::QueuedPromptsOpen);
+    assert_says(&application, " cancel ");
+    assert_says_nothing_of(&application, " steer ");
+    assert!(matches!(
+        application
+            .handle_event(ApplicationEvent::Command(CommandId::CancelSelectedPrompt))
+            .expect("take it back"),
+        ApplicationTransition::CancelPrompt { .. }
+    ));
+}
+
 /// An Approval of the open Session, waiting.
 fn awaiting_an_approval(application: &mut Application) -> SessionSnapshot {
     let mut snapshot = open_session(application, ROUTINE);
