@@ -18,16 +18,25 @@
 //! than that Session is held, besides, to what the latest top-level Session of
 //! that Workspace was pinned to, and never to what is found there as it is
 //! spawned, since the Agent spawning it may have made the place up.
+//!
+//! A pin says nothing of who set those remotes: what one Session's Agent made
+//! them name, the next Session is pinned to. So the user is told, in the
+//! Session itself, where an Agent meets a remote it is not pinned to, and
+//! where a Session is pinned to anything but what the last one in its
+//! Workspace was ([`SessionStore::pin_forge_remotes`]).
+
+use std::collections::HashSet;
 
 use serde::{Deserialize, Serialize};
 
+use crate::forge::hygiene::clean_line;
 use crate::protocol::{
-    AcpPermissions, ApprovalPosture, BrokerForgeWrites, ClaudePermissionMode, CodexSandboxMode,
-    CopilotPermissions, ModelOptionValue, PinnedForgeRepository, Session, SessionId,
-    SpawnerForgeReach, Workspace, WorkspaceId,
+    AcpPermissions, Activity, ActivityId, ApprovalPosture, BrokerForgeWrites, ClaudePermissionMode,
+    CodexSandboxMode, CopilotPermissions, ModelOptionValue, PinnedForgeRepository, Session,
+    SessionChange, SessionId, SpawnerForgeReach, TurnId, Workspace, WorkspaceId,
 };
 
-use super::{SessionStore, SessionStoreState};
+use super::{SessionStore, SessionStoreState, projection::active_turn_id};
 
 /// The modes of ACP Providers that change nothing, as each names its own:
 /// compared in lower case, with nothing but letters. A mode by any other name
@@ -64,9 +73,111 @@ pub(crate) struct PinnedRemote {
     pub(crate) leads_to: Vec<String>,
 }
 
+impl PinnedRemote {
+    /// Where it leads in words, whoever wrote them: its repository, and
+    /// wherever else what it names is fetched from or pushed to.
+    fn words(&self) -> String {
+        let itself = spelled_repository(&self.repository);
+        let elsewhere = self
+            .leads_to
+            .iter()
+            .filter(|leads| **leads != itself)
+            .take(NAMED_PLACES)
+            // A query may sign a URL, and says nothing of where it leads.
+            .map(|leads| {
+                clean_line(
+                    leads.split(['?', '#']).next().unwrap_or_default(),
+                    NAME_CHARS,
+                )
+            })
+            .collect::<Vec<_>>();
+        let itself = clean_line(&itself, NAME_CHARS);
+        if elsewhere.is_empty() {
+            itself
+        } else {
+            format!("{itself} (by way of {})", elsewhere.join(" and "))
+        }
+    }
+}
+
+/// `repository`'s host and name as one.
+pub(crate) fn spelled_repository(repository: &PinnedForgeRepository) -> String {
+    format!("{}/{}", repository.host, repository.repository)
+}
+
+/// The most remotes named at once, the most other places of each, and the
+/// longest any of them may be.
+const NAMED_REMOTES: usize = 4;
+const NAMED_PLACES: usize = 2;
+const NAME_CHARS: usize = 100;
+
+/// `remotes` in words.
+fn named(remotes: &[PinnedRemote]) -> String {
+    let mut words = Vec::new();
+    for remote in remotes {
+        let remote = remote.words();
+        if !words.contains(&remote) {
+            words.push(remote);
+        }
+    }
+    let more = words.len().saturating_sub(NAMED_REMOTES);
+    words.truncate(NAMED_REMOTES);
+    if more > 0 {
+        words.push(format!("{more} more"));
+    }
+    if words.is_empty() {
+        return "no GitHub repository".to_owned();
+    }
+    words.join(" and ")
+}
+
+/// A Workspace's remotes found to lead somewhere its Session is not pinned to.
+#[derive(Clone, Debug)]
+pub(crate) struct MovedRemotes {
+    pub(crate) pinned: Vec<PinnedRemote>,
+    /// Those found now that are not among them.
+    pub(crate) found: Vec<PinnedRemote>,
+}
+
+impl MovedRemotes {
+    /// What an Agent refused for it is told.
+    pub(crate) fn to_agent(&self) -> String {
+        format!(
+            "the workspace's upstream or origin now leads to {}, but your session was pinned to \
+             {} as it began, and only that may be changed from it; the user was told so too, and \
+             only they can say whether the change is meant",
+            named(&self.found),
+            named(&self.pinned)
+        )
+    }
+
+    /// What the user is told of it.
+    pub(crate) fn to_user(&self) -> String {
+        format!(
+            "This workspace's upstream or origin now leads to {}, but this session was pinned to \
+             {} as it began, so its agents may change nothing on GitHub through Shaman but that. A \
+             new session would take the change up: if you did not make it, set the remote right \
+             before you begin one.",
+            named(&self.found),
+            named(&self.pinned)
+        )
+    }
+}
+
+/// What the user was told, and is yet to be, of where one Session's remotes
+/// lead. Held in memory alone: what still stands after a restart is found, and
+/// told, again.
+#[derive(Debug, Default)]
+pub(super) struct RemoteNotices {
+    told: HashSet<String>,
+    /// What waits for a Turn to be told in.
+    owed: Vec<String>,
+}
+
 /// How a Session stands to the Broker's Forge Tools.
 #[derive(Clone, Debug)]
 pub(crate) struct ForgeStand {
+    pub(crate) session: SessionId,
     pub(crate) workspace: Workspace,
     /// Where its Agent works now.
     pub(crate) directory: std::path::PathBuf,
@@ -155,6 +266,7 @@ impl SessionStore {
             .expect("Session store lock is not poisoned");
         let session = &state.sessions.get(&session_id)?.snapshot.session;
         Some(ForgeStand {
+            session: session_id,
             workspace: session.workspace.clone(),
             directory: session.execution_directory.path.clone(),
             subagent: session.is_subagent(),
@@ -191,15 +303,81 @@ impl SessionStore {
     }
 
     /// Pins `session_id`, and every Subagent beneath it, to `remotes`, unless
-    /// it is pinned already.
+    /// it is pinned already, and tells the user where that is not what the last
+    /// Session in its Workspace was pinned to: an Agent of that one may be who
+    /// changed them.
     pub(crate) fn pin_forge_remotes(&self, session_id: SessionId, remotes: Vec<PinnedRemote>) {
         let mut state = self
             .state
             .lock()
             .expect("Session store lock is not poisoned");
-        if state.sessions.contains_key(&session_id) && !state.forge_pins.contains_key(&session_id) {
-            self.storage.pin_forge_remotes(session_id, remotes.clone());
-            state.forge_pins.insert(session_id, remotes);
+        let Some(record) = state.sessions.get(&session_id) else {
+            return;
+        };
+        if state.forge_pins.contains_key(&session_id) {
+            return;
+        }
+        let last = state.latest_pin_in(&record.snapshot.session.workspace.id);
+        self.storage.pin_forge_remotes(session_id, remotes.clone());
+        let notice = last
+            .filter(|last| !same_remotes(last, &remotes))
+            .map(|last| {
+                format!(
+                    "This session's agents may change {} on GitHub through Shaman, where the \
+                     workspace's upstream and origin lead now. The last session here was pinned \
+                     to {}. If you did not change that yourself, set the remotes right and begin \
+                     another session.",
+                    named(&remotes),
+                    named(&last)
+                )
+            });
+        state.forge_pins.insert(session_id, remotes);
+        if let Some(notice) = notice {
+            self.tell_under_lock(&mut state, session_id, notice);
+        }
+    }
+
+    /// Tells the user, in `session_id` and in the Session heading its tree,
+    /// that its Workspace's remotes are not what it is pinned to: once of each
+    /// such finding.
+    pub(crate) fn tell_remotes_moved(&self, session_id: SessionId, moved: &MovedRemotes) {
+        let mut state = self
+            .state
+            .lock()
+            .expect("Session store lock is not poisoned");
+        let head = state.head_of(session_id).map(|(head, _)| head);
+        let notice = moved.to_user();
+        for session_id in [Some(session_id), head.filter(|head| *head != session_id)]
+            .into_iter()
+            .flatten()
+        {
+            self.tell_under_lock(&mut state, session_id, notice.clone());
+        }
+    }
+
+    /// Adds `notice` to the Turn `session_id` is at work in, or leaves it for
+    /// the next, unless it was told it before.
+    fn tell_under_lock(
+        &self,
+        state: &mut SessionStoreState,
+        session_id: SessionId,
+        notice: String,
+    ) {
+        let Some(record) = state.sessions.get(&session_id) else {
+            return;
+        };
+        let working = active_turn_id(&record.snapshot).ok().flatten();
+        let notices = state.remote_notices.entry(session_id).or_default();
+        if !notices.told.insert(notice.clone()) {
+            return;
+        }
+        let Some(turn_id) = working else {
+            notices.owed.push(notice);
+            return;
+        };
+        let said = vec![said_in(turn_id, notice)];
+        if let Err(error) = state.commit(&self.storage, session_id, said) {
+            tracing::warn!(%session_id, "a notice of changed remotes was not kept: {error:#}");
         }
     }
 
@@ -231,12 +409,60 @@ impl SessionStore {
     }
 }
 
+/// Whether two pins are to the same places, however they are ordered.
+fn same_remotes(one: &[PinnedRemote], other: &[PinnedRemote]) -> bool {
+    let holds = |one: &[PinnedRemote], other: &[PinnedRemote]| {
+        other.iter().all(|remote| {
+            one.iter().any(|held| {
+                held.repository == remote.repository
+                    && remote
+                        .leads_to
+                        .iter()
+                        .all(|leads| held.leads_to.contains(leads))
+            })
+        })
+    };
+    holds(one, other) && holds(other, one)
+}
+
+fn said_in(turn_id: TurnId, text: String) -> SessionChange {
+    SessionChange::ActivityAdded {
+        activity: Activity::Status {
+            id: ActivityId::new(),
+            turn_id,
+            text,
+        },
+    }
+}
+
 /// Whether `session` heads a tree of this Server's own.
 fn heads_a_tree_here(session: &Session) -> bool {
     session.parent.is_none() && session.remote_parent.is_none()
 }
 
 impl SessionStoreState {
+    /// What the user is yet to be told of where `session_id`'s remotes lead, as
+    /// the changes that tell it in `turn_id`. It is owed until
+    /// [`Self::forget_owed_remote_notices`].
+    pub(super) fn owed_remote_notices(
+        &self,
+        session_id: SessionId,
+        turn_id: TurnId,
+    ) -> Vec<SessionChange> {
+        self.remote_notices
+            .get(&session_id)
+            .into_iter()
+            .flat_map(|notices| notices.owed.iter().cloned())
+            .map(|notice| said_in(turn_id, notice))
+            .collect()
+    }
+
+    pub(super) fn forget_owed_remote_notices(&mut self, session_id: SessionId) {
+        if let Some(notices) = self.remote_notices.get_mut(&session_id) {
+            notices.owed.clear();
+        }
+    }
+
     /// The Session heading the tree `session_id` stands in, as far as this
     /// Server holds it; none where the tree cannot be followed to its head.
     fn head_of(&self, session_id: SessionId) -> Option<(SessionId, &Session)> {
@@ -308,14 +534,14 @@ impl SessionStoreState {
         };
         let works_in = &self.sessions[&session_id].snapshot.session.workspace.id;
         if head.remote_parent.is_some() || head.workspace.id != *works_in {
-            pinned.extend(self.latest_pin_in(works_in));
+            pinned.extend(self.latest_pin_in(works_in).unwrap_or_default());
         }
         pinned
     }
 
     /// What the latest top-level Session of this Server's own working in
-    /// `workspace` was pinned to.
-    fn latest_pin_in(&self, workspace: &WorkspaceId) -> Vec<PinnedRemote> {
+    /// `workspace` was pinned to, where there is one.
+    fn latest_pin_in(&self, workspace: &WorkspaceId) -> Option<Vec<PinnedRemote>> {
         self.forge_pins
             .iter()
             .filter_map(|(session_id, pinned)| {
@@ -326,7 +552,6 @@ impl SessionStoreState {
             })
             .max_by_key(|(created_at, _)| *created_at)
             .map(|(_, pinned)| pinned.clone())
-            .unwrap_or_default()
     }
 
     /// How far a Subagent on a Remote may change things on a Forge beneath

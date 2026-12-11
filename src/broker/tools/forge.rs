@@ -181,6 +181,11 @@ impl ForgeTool {
         self.described().act
     }
 
+    /// Whether it changes anything on a Forge.
+    pub(in crate::broker) fn changes_a_forge(self) -> bool {
+        self.act() == ForgeAct::Write
+    }
+
     const fn is(self, of: Trait) -> bool {
         let traits = self.described().traits;
         let mut at = 0;

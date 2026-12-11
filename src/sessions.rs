@@ -28,7 +28,7 @@ mod actor_owner;
 mod brokered;
 mod brokered_events;
 pub(crate) use brokered_events::BrokeredEventsFeed;
-pub(crate) use forge_stand::{ForgeStand, PinnedRemote};
+pub(crate) use forge_stand::{ForgeStand, MovedRemotes, PinnedRemote, spelled_repository};
 mod catalog;
 mod checkouts;
 pub(crate) use checkouts::CheckoutActivity;
@@ -373,6 +373,8 @@ struct SessionStoreState {
     /// and of every Subagent beneath it: the remotes its Repository had before
     /// its first Turn (ADR-0112). Stored as each is pinned, and never moved.
     forge_pins: HashMap<SessionId, Vec<PinnedRemote>>,
+    /// What the user is told of where each Session's remotes lead.
+    remote_notices: HashMap<SessionId, forge_stand::RemoteNotices>,
 }
 
 /// A Session's recorded Context Breakdown as held in memory: unloaded until
@@ -747,6 +749,7 @@ impl SessionStore {
             peer_acts: Default::default(),
             remote_subagents: Default::default(),
             forge_pins,
+            remote_notices: Default::default(),
         };
         state.worked_order = state.worked_order();
         // A history still waiting in storage has nothing a save could be

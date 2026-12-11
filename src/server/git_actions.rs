@@ -546,7 +546,12 @@ impl GitActions {
         if asked.action.creates_pull_request()
             && let Some(base) = &base
         {
-            self.refuse_no_base(&place, &standing, base).await?;
+            let trusted = match &asked.agent {
+                None => true,
+                Some(agent) => (agent.may_still)().await.is_ok_and(|now| now.unrestricted),
+            };
+            let refusing = self.refuse_no_base(&place, &standing, base);
+            SourceControlService::trusting(trusted, refusing).await?;
         }
 
         let (canceller, cancellation) = Canceller::new();
@@ -571,6 +576,7 @@ impl GitActions {
             log: log.clone(),
             cancellation,
             within_key: Default::default(),
+            may_push_to: Vec::new(),
             outcome: GitActionOutcome {
                 branch: None,
                 commit: None,
@@ -909,6 +915,8 @@ struct Run {
     /// standard output and on its standard error.
     within_key: [AtomicBool; 2],
     outcome: GitActionOutcome,
+    /// The URLs an Agent's branch was found to be pushed to, and free to be.
+    may_push_to: Vec<String>,
 }
 
 /// The message a commit is made with, and how it was come by where it was
@@ -986,20 +994,22 @@ impl Run {
     /// branch is one that what is pushed to has landed on, whether or not there
     /// is anything to push, or where its pull request would be opened in a
     /// repository that is not its to change.
-    async fn refuse_landing(&self, route: &PushRoute) -> Result<(), GitActionError> {
+    async fn refuse_landing(&mut self, route: &PushRoute) -> Result<(), GitActionError> {
         let Some(stand) = self.agent_stands().await? else {
             return Ok(());
         };
         self.opens_in_its_own(&stand).await?;
         let pull_requests = &self.actions.parts.pull_requests;
         let root = &self.place.checkout.root;
-        self.unless_cancelled(async {
-            pull_requests
-                .agent_lands_on(root, route, self.priority())
-                .await
-                .map_err(|why| refused(GitActionErrorKind::NotPushable, why))
-        })
-        .await
+        self.may_push_to = self
+            .unless_cancelled(async {
+                pull_requests
+                    .agent_lands_on(root, route, self.priority())
+                    .await
+                    .map_err(|why| refused(GitActionErrorKind::NotPushable, why))
+            })
+            .await?;
+        Ok(())
     }
 
     /// Refuses to open the pull request anywhere the Agent whose Session stands
@@ -1054,6 +1064,14 @@ impl Run {
                     .map_err(not_pushable)
             })
             .await?;
+        // Whether the branch may be pushed to was asked where it led then.
+        if leads.pushes != self.may_push_to {
+            return Err(not_pushable(
+                "where the branch is pushed to was changed meanwhile, so it was not; call this \
+                 again"
+                    .to_owned(),
+            ));
+        }
         let url = leads.pushes.into_iter().next().unwrap_or_default();
         if stand.unrestricted {
             self.stands_as(stand).await?;
