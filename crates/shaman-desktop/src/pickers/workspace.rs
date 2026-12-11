@@ -48,11 +48,13 @@ pub(super) fn view(window: &Window, kit: &Kit, layer: &mut Vec<El>) {
     if let Some(editor) = picker.description_editor() {
         let saving = editor.saving;
         let over = editor.kept_chars > MAX_WORKSPACE_DESCRIPTION_CHARS;
+        let read_only = window.model.access_on(editor.origin).why_not_operated();
+        let savable = !(saving || over || unreachable || read_only.is_some());
         let title = format!("Describe {}", editor.name);
-        let status = if let Some(error) = editor.error {
-            (error.to_owned(), kit.c.danger.fg)
-        } else if saving {
+        let status = if saving {
             ("Saving…".to_owned(), kit.c.text_muted)
+        } else if let Some(why) = read_only.or_else(|| editor.error.map(str::to_owned)) {
+            (why, kit.c.danger.fg)
         } else if editor.kept_chars == 0 {
             (
                 "Save it blank to let Shaman describe it".to_owned(),
@@ -138,7 +140,7 @@ pub(super) fn view(window: &Window, kit: &Kit, layer: &mut Vec<El>) {
                 Button::new("Save")
                     .variant(ButtonVariant::Contrast)
                     .control_size(ControlSize::Small)
-                    .disabled(saving || over || unreachable)
+                    .disabled(!savable)
                     .label_with(button_label_with_key("Save", enter_hint))
                     .on_press(Window::save_workspace_description)
                     .build(kit)
@@ -757,16 +759,40 @@ impl Window {
             return;
         }
         self.model.workspace_picker_mut().cancel_description();
-        if !self.model.workspace_picker().description_editor_is_open() {
-            let query = self.model.workspace_picker().query().to_owned();
-            sync_edit(&mut self.pickers.workspace_search, &query);
-            self.pickers.workspace_search.focused = true;
+        self.search_workspaces_again();
+    }
+
+    /// Returns the keys to the Workspace Picker's search field, the Description editor having closed over it.
+    fn search_workspaces_again(&mut self) {
+        let query = self.model.workspace_picker().query().to_owned();
+        sync_edit(&mut self.pickers.workspace_search, &query);
+        self.pickers.workspace_search.focused = true;
+    }
+
+    /// Closes the Description editor over a Workspace of `origin`, which no longer lets this side change one, unless
+    /// something was written in it: that stays, saying why it cannot be saved.
+    pub(crate) fn let_go_of_description_on(&mut self, origin: &shaman_protocol::Outlook) {
+        if self
+            .model
+            .workspace_picker_mut()
+            .let_go_of_description_on(origin)
+        {
+            self.search_workspaces_again();
         }
     }
 
     /// Submits the Description editor draft to its Workspace's Origin.
     pub(crate) fn save_workspace_description(&mut self) {
         if self.refuse_dialog_act_if_unreachable() {
+            return;
+        }
+        // The editor says why already.
+        let takes_none = self
+            .model
+            .workspace_picker()
+            .description_editor()
+            .is_some_and(|editor| !self.model.access_on(editor.origin).operates());
+        if takes_none {
             return;
         }
         let Some(DescriptionEdit {

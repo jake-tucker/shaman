@@ -646,6 +646,62 @@ fn a_dialog_that_would_change_a_session_goes_as_its_remote_stops_allowing_it() {
     assert!(!rt.state.dialogs.is_open(), "nor is another opened");
 }
 
+/// The Description editor goes as the other dialogs do, but for what its reader wrote: that stays to be copied, not to
+/// be saved until it may be.
+#[test]
+fn a_description_being_written_outlasts_its_remote_allowing_it_and_an_untouched_one_does_not() {
+    const FIELD: &str = "workspace-description-input";
+    let (Opened { mut rt, .. }, mut replies) = asking("workspace-picker-remote");
+    let platform = rt.state.platform;
+    let saves = |replies: &mut Replies| {
+        runtime(replies)
+            .iter()
+            .filter(|request| matches!(request, RuntimeRequest::SetWorkspaceDescription { .. }))
+            .count()
+    };
+    grants(&mut rt, PeerGrantPreset::Operate.grant());
+    rt.update(|window, _| window.open_workspace_description_editor());
+    settled(&mut rt);
+    assert!(find(&rt, FIELD).is_some());
+    grants(&mut rt, PeerGrantPreset::Observe.grant());
+    assert!(find(&rt, FIELD).is_none());
+    assert_eq!(
+        focused(&rt).as_deref(),
+        Some("workspace-picker-search"),
+        "on {platform:?}"
+    );
+
+    grants(&mut rt, PeerGrantPreset::Operate.grant());
+    rt.update(|window, _| window.open_workspace_description_editor());
+    settled(&mut rt);
+    for letter in "Mine".chars() {
+        rt.key(KeyEvent {
+            key: Key::Text(letter.to_string()),
+            mods: Mods::default(),
+        });
+    }
+    settled(&mut rt);
+    let written = rt.state.pickers.description_edit.text.clone();
+    assert!(written.ends_with("Mine"), "{written}");
+    grants(&mut rt, PeerGrantPreset::Observe.grant());
+    assert_eq!(rt.state.pickers.description_edit.text, written);
+    assert_eq!(text_of(&rt, "workspace-description-status"), READ_ONLY);
+    assert!(disabled(&mut rt, "workspace-description-save"));
+    let save = KeyEvent {
+        key: Key::Enter,
+        mods: Mods::default(),
+    };
+    rt.key(save.clone());
+    settled(&mut rt);
+    assert_eq!(saves(&mut replies), 0);
+
+    grants(&mut rt, PeerGrantPreset::Operate.grant());
+    assert!(!disabled(&mut rt, "workspace-description-save"));
+    rt.key(save);
+    settled(&mut rt);
+    assert_eq!(saves(&mut replies), 1);
+}
+
 /// Where a Session is to Move is chosen no more once its Remote stops letting this side Move it, whichever picker asks.
 #[test]
 fn the_pickers_of_a_move_go_as_its_remote_stops_allowing_it() {

@@ -234,6 +234,7 @@ impl Window {
             let origin = Outlook::Remote(remote.name);
             if !self.model.access_on(&origin).operates() {
                 asks.extend(self.dialogs.let_go_of_changes_on(&origin));
+                self.let_go_of_description_on(&origin);
                 asks.extend(self.let_go_of_moves_on(&origin));
                 if *self.model.outlook() == origin {
                     self.let_go_of_landing_pickers();

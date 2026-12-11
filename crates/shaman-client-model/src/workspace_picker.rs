@@ -236,6 +236,8 @@ struct DescriptionEditor {
     workspace_id: WorkspaceId,
     path: PathBuf,
     name: String,
+    /// What it was opened with: the Description the Workspace carried.
+    opened_with: String,
     text: String,
     saving: bool,
     error: Option<String>,
@@ -245,11 +247,18 @@ impl DescriptionEditor {
     fn is_for(&self, origin: &Outlook, workspace_id: &WorkspaceId) -> bool {
         &self.origin == origin && &self.workspace_id == workspace_id
     }
+
+    /// Whether the reader has changed what it was opened with.
+    fn is_written_in(&self) -> bool {
+        one_line_description(&self.text) != one_line_description(&self.opened_with)
+    }
 }
 
 /// The Description editor as a Client draws it.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct DescriptionEditorView<'a> {
+    /// The Server whose Workspace it describes.
+    pub origin: &'a Outlook,
     pub name: &'a str,
     pub text: &'a str,
     /// How long the Description is as it will be kept, which is what the
@@ -731,15 +740,17 @@ impl WorkspacePicker {
         else {
             return false;
         };
+        let carried = workspace
+            .description
+            .map(|description| description.text)
+            .unwrap_or_default();
         self.description_editor = Some(DescriptionEditor {
             origin,
             workspace_id,
             name: self.name(&workspace.path),
             path: workspace.path,
-            text: workspace
-                .description
-                .map(|description| description.text)
-                .unwrap_or_default(),
+            opened_with: carried.clone(),
+            text: carried,
             saving: false,
             error: None,
         });
@@ -754,6 +765,7 @@ impl WorkspacePicker {
         self.description_editor
             .as_ref()
             .map(|editor| DescriptionEditorView {
+                origin: &editor.origin,
                 name: &editor.name,
                 text: &editor.text,
                 kept_chars: one_line_description(&editor.text).chars().count(),
@@ -873,6 +885,16 @@ impl WorkspacePicker {
 
     pub fn cancel_description(&mut self) {
         self.description_editor = None;
+    }
+
+    /// Closes the Description editor over a Workspace of `origin`, which takes
+    /// no Description from this side any longer, where nothing was written in
+    /// it. What was written stays for the reader to copy, or to save once it
+    /// may be, and one on its way is settled by its answer.
+    pub fn let_go_of_description_on(&mut self, origin: &Outlook) -> bool {
+        self.description_editor
+            .take_if(|editor| &editor.origin == origin && !editor.saving && !editor.is_written_in())
+            .is_some()
     }
 }
 
