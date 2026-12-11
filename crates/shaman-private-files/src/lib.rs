@@ -3,6 +3,8 @@
 //! machine is not to read — a Server's runtime files, its Logs, the records
 //! of its Pairings — writes them through here.
 
+#[cfg(windows)]
+use std::time::{Duration, Instant};
 use std::{fs, io, path::Path};
 
 use anyhow::{Context, Result};
@@ -72,12 +74,20 @@ fn rename_for_good(
     }
 }
 
+/// How long a file something else has open on Windows is waited for.
+#[cfg(windows)]
+const HELD_FOR_AT_MOST: Duration = Duration::from_millis(500);
+
 /// Renames `replacement` over `path` and has the rename on the disk before
 /// returning.
 ///
 /// Windows gives no way to flush a directory. `MoveFileExW` with
 /// `MOVEFILE_WRITE_THROUGH` instead does not return until the move is on the
 /// disk.
+///
+/// Nor does it replace a file anything has open, whoever only reads it among
+/// them, so one held is tried again for up to [`HELD_FOR_AT_MOST`]: the file
+/// was whole before, and whoever reads it is soon done.
 #[cfg(windows)]
 fn rename_for_good(
     replacement: tempfile::NamedTempFile,
@@ -86,8 +96,9 @@ fn rename_for_good(
 ) -> Result<()> {
     use std::os::windows::ffi::OsStrExt;
 
-    use windows_sys::Win32::Storage::FileSystem::{
-        MOVEFILE_REPLACE_EXISTING, MOVEFILE_WRITE_THROUGH, MoveFileExW,
+    use windows_sys::Win32::{
+        Foundation::{ERROR_ACCESS_DENIED, ERROR_LOCK_VIOLATION, ERROR_SHARING_VIOLATION},
+        Storage::FileSystem::{MOVEFILE_REPLACE_EXISTING, MOVEFILE_WRITE_THROUGH, MoveFileExW},
     };
 
     // Kept, as persisting it would: no longer marked temporary, nor taken
@@ -104,20 +115,32 @@ fn rename_for_good(
             .collect::<Vec<_>>()
     };
     let (from, to) = (wide(&kept), wide(path));
-    // SAFETY: both paths are NUL-terminated and outlive the call.
-    let moved = unsafe {
-        MoveFileExW(
-            from.as_ptr(),
-            to.as_ptr(),
-            MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH,
-        )
-    };
-    if moved == 0 {
+    let until = Instant::now() + HELD_FOR_AT_MOST;
+    let mut pause = Duration::from_millis(1);
+    loop {
+        // SAFETY: both paths are NUL-terminated and outlive the call.
+        let moved = unsafe {
+            MoveFileExW(
+                from.as_ptr(),
+                to.as_ptr(),
+                MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH,
+            )
+        };
+        if moved != 0 {
+            return Ok(());
+        }
         let error = io::Error::last_os_error();
-        let _ = fs::remove_file(&kept);
-        return Err(error).with_context(|| format!("replace {path:?}"));
+        let held = matches!(
+            error.raw_os_error().map(i32::cast_unsigned),
+            Some(ERROR_ACCESS_DENIED | ERROR_SHARING_VIOLATION | ERROR_LOCK_VIOLATION)
+        ) && path.is_file();
+        if !held || Instant::now() >= until {
+            let _ = fs::remove_file(&kept);
+            return Err(error).with_context(|| format!("replace {path:?}"));
+        }
+        std::thread::sleep(pause);
+        pause = (pause * 2).min(Duration::from_millis(50));
     }
-    Ok(())
 }
 
 #[cfg(unix)]
@@ -374,6 +397,53 @@ mod tests {
                 0o600
             );
         }
+    }
+
+    /// However something else has it open: to read it, as whoever reads a
+    /// record does, or letting no one else near it, as a scan does.
+    #[cfg(windows)]
+    #[test]
+    fn a_file_something_has_open_is_replaced_once_it_is_closed() {
+        use std::{
+            os::windows::fs::OpenOptionsExt as _,
+            sync::{
+                Arc,
+                atomic::{AtomicBool, Ordering},
+            },
+        };
+
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("records.json");
+        // What `File::open` shares, and nothing at all.
+        for shares in [7, 0] {
+            replace_private_file(&path, b"first").unwrap();
+            let open = fs::OpenOptions::new()
+                .read(true)
+                .share_mode(shares)
+                .open(&path)
+                .unwrap();
+            let closing = Arc::new(AtomicBool::new(false));
+            let closes = closing.clone();
+            let reading = std::thread::spawn(move || {
+                std::thread::sleep(Duration::from_millis(60));
+                closes.store(true, Ordering::SeqCst);
+                drop(open);
+            });
+            replace_private_file(&path, b"second").unwrap();
+            assert!(closing.load(Ordering::SeqCst), "shared as {shares}");
+            reading.join().unwrap();
+            assert_eq!(fs::read(&path).unwrap(), b"second");
+        }
+        let held = fs::File::open(&path).unwrap();
+        let began = Instant::now();
+        assert!(replace_private_file(&path, b"third").is_err());
+        assert!(
+            began.elapsed() < Duration::from_secs(5),
+            "it is given up on"
+        );
+        drop(held);
+        assert_eq!(fs::read(&path).unwrap(), b"second");
+        assert_eq!(fs::read_dir(directory.path()).unwrap().count(), 1);
     }
 
     #[test]
