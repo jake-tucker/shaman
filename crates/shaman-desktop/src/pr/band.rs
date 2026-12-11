@@ -5,7 +5,6 @@
 
 use rune::{Cursor, El, el, icon, row, text};
 use rune_kit::{Kit, Menu, MenuItem, Placement, Spinner};
-use shaman_client_model::checkouts_and_paths::{CheckoutStateForm, CheckoutStateLabel};
 use shaman_client_model::client::{GitPill, LinksPill};
 use shaman_client_model::commands::SemanticCommandId;
 use shaman_client_model::pull_request_work::{GIT_ACTIONS, LINKS_AND_WATCHES, until_word};
@@ -14,10 +13,9 @@ use shaman_client_model::status::StatusRole;
 use super::invokes;
 use super::parts::{
     BRANCH_ICON, CHEVRON_ICON, COMMIT_ICON, LINK_ICON, PR_ICON, PUSH_ICON, checks_mark,
-    least_branch, look_icon, pull_request_words, watch_mark, width,
+    checks_width, look_icon, pull_request_words, watch_mark, width,
 };
 use crate::issues::ISSUES_ICON;
-use crate::platform::Controls;
 use crate::theme::{self, PullRequestInks};
 use crate::window::Window;
 
@@ -25,22 +23,53 @@ use crate::window::Window;
 pub(crate) const LINKS_KEY: &str = "band-links";
 /// The key of both halves of the git button, of what it does, and of what opens its menu.
 pub(crate) const GIT_KEY: &str = "band-git";
+/// The key of the two together.
+pub(crate) const WORK_KEY: &str = "band-work";
 pub(crate) const GIT_ACT_KEY: &str = "band-git-act";
 pub(crate) const GIT_MENU_KEY: &str = "band-git-menu";
 
-/// What the band's header always keeps of the Title, and what stands beside it: the Icon, and the gaps between.
+/// What the band's header keeps of the Title while anything else can give way, and the least it ever does.
 pub(crate) const TITLE_LEAST: f32 = 88.0;
-const HEADER_BESIDE: f32 = 64.0;
-/// What else the band holds: its own padding, the Command Palette's button and the Aside's toggle, each with its gap.
-const REST: f32 = 84.0;
-/// The most what the Aside's reading of the context takes while the Aside is shut, and the software update's pill.
-const SIDEBAR_TOGGLE: f32 = 36.0;
-const CONTEXT_PILL: f32 = 150.0;
-const UPDATE_PILL: f32 = 130.0;
+const TITLE_FEWEST: f32 = 44.0;
 
-/// What the band has room to say. The Title is cut first, to what it always keeps; then these go, each before the one
-/// beneath it.
-#[derive(Clone, Copy)]
+/// How the pill and the button are laid out: what pads each, what parts what they hold, and each mark's size.
+const PAD: f32 = 8.0;
+const GAP: f32 = 5.0;
+const MARK: f32 = 12.0;
+const CHECKS: f32 = 6.0;
+const WATCH: f32 = 13.0;
+const CHEVRON: f32 = 11.0;
+const CHEVRON_PAD: f32 = 5.0;
+const RULE: f32 = 1.0;
+const KEY_MOST: f32 = 140.0;
+/// What parts the pill from the button, and the two from the header, as Rune's toolbar parts what it holds.
+const APART: f32 = 4.0;
+const CLEAR: f32 = 16.0;
+
+/// Where the header and the work beside it were last laid out in the band, which is what the window's own controls, the
+/// Sidebar and whatever else the band holds have left them.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub(crate) struct Span {
+    /// Where the header begins.
+    pub(crate) from: Option<f32>,
+    /// Where the work ends.
+    pub(crate) to: Option<f32>,
+    /// How wide what stands between the two is, the gap after it included.
+    pub(crate) between: f32,
+}
+
+impl Span {
+    /// The room the two have, as `window` is drawn now.
+    fn room(&self, window: &Window, kit: &Kit) -> Option<f32> {
+        let between =
+            crate::aside::context::band_fallback_pill(window, kit).map_or(0.0, |_| self.between);
+        Some(self.to? - self.from? - between - CLEAR)
+    }
+}
+
+/// What the band has room to say. The Title is cut first, to [`TITLE_LEAST`]; then each of these goes before the one
+/// beneath it, so that the branch is always left enough to be told by.
+#[derive(Clone, Copy, Debug, PartialEq)]
 pub(crate) struct Fit {
     /// The open Session's Workspace, in the header.
     pub(crate) workspace: bool,
@@ -48,74 +77,94 @@ pub(crate) struct Fit {
     until: bool,
     /// What the git button would do.
     words: bool,
+    /// How the pull request's checks stand, and that it is watched.
+    marks: bool,
+    /// The least of the Title that is kept.
+    pub(crate) title: f32,
+    /// How many more the Session links.
+    count: bool,
+    /// The open Session's Icon.
+    pub(crate) icon: bool,
+    /// The mark of how the pull request stands, whose number is in the same ink.
+    look: bool,
 }
 
 impl Fit {
-    const STEPS: [Fit; 4] = [
-        Fit::saying(true, true, true),
-        Fit::saying(false, true, true),
-        Fit::saying(false, false, true),
-        Fit::saying(false, false, false),
-    ];
+    pub(crate) const ALL: Fit = Fit {
+        workspace: true,
+        until: true,
+        words: true,
+        marks: true,
+        title: TITLE_LEAST,
+        count: true,
+        icon: true,
+        look: true,
+    };
 
-    const fn saying(workspace: bool, until: bool, words: bool) -> Fit {
-        Fit {
-            workspace,
-            until,
-            words,
+    /// Everything, then with one thing less each.
+    const STEPS: [Fit; 9] = {
+        let mut steps = [Fit::ALL; 9];
+        let mut step = 1;
+        while step < steps.len() {
+            let mut fit = steps[step - 1];
+            match step {
+                1 => fit.workspace = false,
+                2 => fit.until = false,
+                3 => fit.words = false,
+                4 => fit.marks = false,
+                5 => fit.title = TITLE_FEWEST,
+                6 => fit.count = false,
+                7 => fit.icon = false,
+                _ => fit.look = false,
+            }
+            steps[step] = fit;
+            step += 1;
         }
-    }
+        steps
+    };
 
-    /// The most that has room in the band as it is now.
-    pub(crate) fn of(window: &Window, kit: &Kit, controls: Controls) -> Fit {
-        let [all, .., least] = Fit::STEPS;
-        let Some(header) = window.model.session_header() else {
-            return all;
+    /// The most that has room in the band, by where it was last laid out.
+    pub(crate) fn of(window: &Window, kit: &Kit) -> Fit {
+        let (Some(header), Some(room)) = (
+            window.model.session_header(),
+            window.pr.span.room(window, kit),
+        ) else {
+            return Fit::ALL;
         };
-        let small = kit.ty.small;
-        let mut room = room(window) - controls.trailing - REST;
-        if !window.panes.sidebar.is_open() {
-            // The window's own controls and the Sidebar's toggle stand in it then.
-            room -= controls.leading + SIDEBAR_TOGGLE;
-        }
-        if crate::aside::context::band_fallback_pill(window, kit).is_some() {
-            room -= CONTEXT_PILL;
-        }
-        if crate::update::band::pill(window, kit).is_some() {
-            room -= UPDATE_PILL;
-        }
-        let mut header_least = HEADER_BESIDE + TITLE_LEAST;
-        if let Some(remote) = &header.remote {
-            header_least += 35.0 + width(remote, small);
-        }
-        if let Some(reading) = header.checkout {
-            let branch = CheckoutStateLabel::spell(reading, CheckoutStateForm::Standing).text();
-            header_least += 17.0 + least_branch(&branch, small);
-        }
-        let workspace = 19.0 + width(&header.workspace_name, small);
-        let links = window.model.links_pill();
-        let git = window.model.git_pill();
+        let [.., least] = Fit::STEPS;
         Fit::STEPS
             .into_iter()
             .find(|fit| {
-                let said = header_least
-                    + if fit.workspace { workspace } else { 0.0 }
-                    + links
-                        .as_ref()
-                        .map_or(0.0, |pill| links_width(pill, fit.until, kit))
-                    + git
-                        .as_ref()
-                        .map_or(0.0, |pill| git_width(pill, fit.words, kit));
-                said <= room
+                crate::band::least_width(window, &header, *fit, kit) + work_width(window, *fit, kit)
+                    <= room
             })
             .unwrap_or(least)
     }
 }
 
-/// How wide [`links`] stands, with the gap after it.
-fn links_width(pill: &LinksPill, until: bool, kit: &Kit) -> f32 {
+/// How wide [`cluster`] stands.
+pub(crate) fn work_width(window: &Window, fit: Fit, kit: &Kit) -> f32 {
+    let links = window
+        .model
+        .links_pill()
+        .map(|pill| links_width(&pill, fit, kit));
+    let git = window
+        .model
+        .git_pill()
+        .map(|pill| git_width(&pill, fit.words, kit));
+    let apart = if links.is_some() && git.is_some() {
+        APART
+    } else {
+        0.0
+    };
+    links.unwrap_or_default() + apart + git.unwrap_or_default()
+}
+
+/// How wide [`links`] stands.
+fn links_width(pill: &LinksPill, fit: Fit, kit: &Kit) -> f32 {
     let (small, medium) = (kit.ty.small, kit.ty.small_medium);
-    let (named, more) = match pill {
+    let mut held = vec![CHEVRON];
+    let more = match pill {
         LinksPill::PullRequest {
             number,
             checks,
@@ -123,39 +172,47 @@ fn links_width(pill: &LinksPill, until: bool, kit: &Kit) -> f32 {
             more,
             ..
         } => {
-            let checks = if checks.is_some() { 15.0 } else { 0.0 };
-            let watch = watch.map_or(0.0, |(until_when, _)| {
-                18.0 + if until {
-                    5.0 + width(until_word(until_when), small)
-                } else {
-                    0.0
-                }
-            });
-            (width(&format!("#{number}"), medium) + checks + watch, *more)
+            held.extend(fit.look.then_some(MARK));
+            held.push(width(&format!("#{number}"), medium));
+            if fit.marks {
+                held.extend(checks.map(|checks| checks_width(checks, CHECKS)));
+                held.extend(watch.map(|_| WATCH));
+            }
+            if let Some((until, _)) = watch
+                && fit.until
+            {
+                held.push(width(until_word(*until), small));
+            }
+            *more
         }
-        LinksPill::Issue { key, more } => (width(key, medium).min(140.0), *more),
+        LinksPill::Issue { key, more } => {
+            held.push(MARK);
+            held.push(width(key, medium).min(KEY_MOST));
+            *more
+        }
     };
-    let more = if more > 0 {
-        5.0 + width(&format!("+{more}"), small)
-    } else {
-        0.0
-    };
-    // Its padding, its mark and what says it opens.
-    18.0 + 17.0 + named + more + 16.0 + GAP
+    if more > 0 && fit.count {
+        held.push(width(&format!("+{more}"), small));
+    }
+    2.0 * PAD + held.iter().sum::<f32>() + GAP * (held.len() - 1) as f32
 }
 
-/// How wide [`git`] stands, with the gap after it.
+/// How wide [`git`] stands.
 fn git_width(pill: &GitPill, words: bool, kit: &Kit) -> f32 {
+    let mark = match pill {
+        GitPill::Running(_) => RUNNING,
+        GitPill::Offer(_) => MARK,
+    };
     let words = if words {
-        5.0 + width(&git_words(pill), kit.ty.small_medium)
+        GAP + width(&git_words(pill), kit.ty.small_medium)
     } else {
         0.0
     };
-    2.0 + 28.0 + words + 1.0 + 21.0 + GAP
+    2.0 * PAD + mark + words + RULE + 2.0 * CHEVRON_PAD + CHEVRON
 }
 
-/// The gap between what the band holds at its end.
-const GAP: f32 = 8.0;
+/// The size of what turns while a git action runs.
+const RUNNING: f32 = 11.0;
 
 /// What the git button says with room for words.
 fn git_words(pill: &GitPill) -> String {
@@ -204,34 +261,36 @@ pub(crate) fn entry_key(id: SemanticCommandId) -> String {
     format!("band-git-{}", id.as_str())
 }
 
-/// How wide the band is, beside the Sidebar.
-fn room(window: &Window) -> f32 {
-    let sidebar = &window.panes.sidebar;
-    window.layout_width
-        - if sidebar.is_open() {
-            sidebar.width()
-        } else {
-            0.0
-        }
-}
-
-/// What the band says of the open Session's work, in order, the menu open in `layer`.
-pub(crate) fn cluster(window: &Window, fit: Fit, kit: &Kit, layer: &mut Vec<El>) -> Vec<El> {
+/// What the band says of the open Session's work, in order, the menu open in `layer`: nothing where it says nothing.
+pub(crate) fn cluster(window: &Window, fit: Fit, kit: &Kit, layer: &mut Vec<El>) -> Option<El> {
     if window.metrics.is_open() || window.issues_open() {
-        return Vec::new();
+        return None;
     }
     let links = window
         .model
         .links_pill()
-        .map(|pill| links(window, &pill, fit.until, kit));
+        .map(|pill| links(window, &pill, fit, kit));
     let git = window
         .model
         .git_pill()
         .map(|pill| git(window, &pill, fit.words, kit, layer));
-    links.into_iter().chain(git).collect()
+    if links.is_none() && git.is_none() {
+        return None;
+    }
+    Some(
+        row()
+            .key(WORK_KEY)
+            .gap(APART)
+            .center_y()
+            .children(links)
+            .children(git)
+            .on_layout(|window: &mut Window, [x, _, width, _]| {
+                window.pr.span.to = Some(x + width);
+            }),
+    )
 }
 
-fn links(window: &Window, pill: &LinksPill, says_until: bool, kit: &Kit) -> El {
+fn links(window: &Window, pill: &LinksPill, fit: Fit, kit: &Kit) -> El {
     let c = &kit.c;
     let open = matches!(
         window.model.work().sheet(),
@@ -239,8 +298,8 @@ fn links(window: &Window, pill: &LinksPill, says_until: bool, kit: &Kit) -> El {
     );
     let mut line = row()
         .h(24.0)
-        .px(8.0)
-        .gap(5.0)
+        .px(PAD)
+        .gap(GAP)
         .center_y()
         .radius(kit.radius.sm)
         .fill(if open { c.layer_02 } else { c.layer_01 })
@@ -255,19 +314,25 @@ fn links(window: &Window, pill: &LinksPill, says_until: bool, kit: &Kit) -> El {
         } => {
             let ink = PullRequestInks::of(kit).look(*look);
             line = line
-                .child(icon(look_icon(*look), 12.0).color(ink).a11y_hidden())
+                .children(
+                    fit.look
+                        .then(|| icon(look_icon(*look), MARK).color(ink).a11y_hidden()),
+                )
                 .child(
                     text(format!("#{number}"))
                         .key("band-links-number")
                         .font(kit.ty.small_medium)
                         .color(ink),
                 );
-            if let Some(checks) = checks {
-                line = line.child(checks_mark(*checks, 6.0, kit).key("band-links-checks"));
+            if let Some(checks) = checks.as_ref().filter(|_| fit.marks) {
+                line = line.child(checks_mark(*checks, CHECKS, kit).key("band-links-checks"));
             }
             if let Some((until, holding)) = watch {
-                line = line.child(watch_mark(*until, *holding, 13.0, kit).key("band-links-watch"));
-                if says_until {
+                if fit.marks {
+                    let mark = watch_mark(*until, *holding, WATCH, kit);
+                    line = line.child(mark.key("band-links-watch"));
+                }
+                if fit.until {
                     line = line.child(
                         text(until_word(*until))
                             .key("band-links-until")
@@ -280,28 +345,32 @@ fn links(window: &Window, pill: &LinksPill, says_until: bool, kit: &Kit) -> El {
         }
         LinksPill::Issue { key, more } => {
             line = line
-                .child(icon(&ISSUES_ICON, 12.0).color(c.icon_base).a11y_hidden())
+                .child(icon(&ISSUES_ICON, MARK).color(c.icon_base).a11y_hidden())
                 .child(
                     text(key.clone())
                         .key("band-links-number")
                         .font(kit.ty.small_medium)
                         .color(c.text_base)
                         .truncate()
-                        .max_w(140.0),
+                        .max_w(KEY_MOST),
                 );
             (format!("Issue {key}"), more)
         }
     };
     if *more > 0 {
-        line = line.child(
+        line = line.children(fit.count.then(|| {
             text(format!("+{more}"))
                 .key("band-links-more")
                 .font(kit.ty.small)
-                .color(c.text_base),
-        );
+                .color(c.text_base)
+        }));
         called.push_str(&format!(", and {more} more"));
     }
-    line = line.child(icon(&CHEVRON_ICON, 11.0).color(c.icon_muted).a11y_hidden());
+    line = line.child(
+        icon(&CHEVRON_ICON, CHEVRON)
+            .color(c.icon_muted)
+            .a11y_hidden(),
+    );
     kit.interactive(line)
         .key(LINKS_KEY)
         .role("button")
@@ -318,25 +387,25 @@ fn git(window: &Window, pill: &GitPill, says: bool, kit: &Kit, layer: &mut Vec<E
     let (mark, called) = match pill {
         GitPill::Running(phase) => (
             Spinner::new()
-                .size(11.0)
+                .size(RUNNING)
                 .color(theme::role(kit, StatusRole::Info))
                 .build(kit),
             format!("{GIT_ACTIONS}: {} is running", phase.to_lowercase()),
         ),
         GitPill::Offer(Some(_)) => (
-            icon(&COMMIT_ICON, 12.0).color(c.icon_base),
+            icon(&COMMIT_ICON, MARK).color(c.icon_base),
             pill.label().to_owned(),
         ),
         GitPill::Offer(None) => (
-            icon(&COMMIT_ICON, 12.0).color(c.icon_muted),
+            icon(&COMMIT_ICON, MARK).color(c.icon_muted),
             GIT_ACTIONS.to_owned(),
         ),
     };
     let wanted = !matches!(pill, GitPill::Offer(None));
     let mut act = row()
         .h(22.0)
-        .px(8.0)
-        .gap(5.0)
+        .px(PAD)
+        .gap(GAP)
         .center_y()
         .child(mark.a11y_hidden());
     if says {
@@ -360,11 +429,11 @@ fn git(window: &Window, pill: &GitPill, says: bool, kit: &Kit, layer: &mut Vec<E
     let open = window.pr.menu_open;
     let trigger = kit
         .interactive(
-            row()
-                .h(22.0)
-                .px(5.0)
-                .center_y()
-                .child(icon(&CHEVRON_ICON, 11.0).color(c.icon_muted).a11y_hidden()),
+            row().h(22.0).px(CHEVRON_PAD).center_y().child(
+                icon(&CHEVRON_ICON, CHEVRON)
+                    .color(c.icon_muted)
+                    .a11y_hidden(),
+            ),
         )
         .key(GIT_MENU_KEY)
         .role("button")
@@ -406,6 +475,6 @@ fn git(window: &Window, pill: &GitPill, says: bool, kit: &Kit, layer: &mut Vec<E
         .fill(c.layer_01)
         .border(1.0, c.border_base)
         .child(act)
-        .child(el().w(1.0).h(14.0).fill(c.border_base).a11y_hidden())
+        .child(el().w(RULE).h(14.0).fill(c.border_base).a11y_hidden())
         .child(menu.build(kit, layer))
 }

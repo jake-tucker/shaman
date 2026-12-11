@@ -21,7 +21,16 @@ pub(crate) fn register() {
 /// `glyph`, `size` points tall, in `color`. An Icon says nothing a screen reader is not told beside it.
 pub(crate) fn glyph(glyph: char, size: f32, color: Color) -> El {
     text(glyph.to_string())
-        .font(TextStyle::new(size, 400.0).family(Family::Named(FAMILY)))
+        .font(style(size))
         .color(color)
         .a11y_hidden()
+}
+
+fn style(size: f32) -> TextStyle {
+    TextStyle::new(size, 400.0).family(Family::Named(FAMILY))
+}
+
+/// How wide [`glyph`] stands.
+pub(crate) fn width(glyph: char, size: f32) -> f32 {
+    crate::pr::parts::width(&glyph.to_string(), style(size))
 }
