@@ -279,7 +279,7 @@ impl Forge {
             .credentials
             .recognised_hosts(&self.settings())
             .into_iter()
-            .filter(|recognised| !recognised.is_github_cloud())
+            .filter(|recognised| recognised.as_str() != super::host::GITHUB_DOT_COM)
             .find(|recognised| enterprise_media_of(recognised, authority))
             .map(Reach::Credentialed)
     }
