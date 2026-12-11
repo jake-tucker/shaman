@@ -517,7 +517,10 @@ impl SessionOperations {
     /// What the Remote `name` answers `method` of `path` with `body`,
     /// decoded as `T`, asked again — after the attempt interval, up to the
     /// attempts allowed — while it does not answer, since what is asked
-    /// names itself and is done there once however often it is asked.
+    /// names itself and is done there once however often it is asked. Where
+    /// none is answered, the refusal is of the last ask that may have been
+    /// carried there: one after it that never was says nothing of what that
+    /// one did.
     async fn ask_again_while_unanswered<T: DeserializeOwned>(
         &self,
         reach: &RemoteReach,
@@ -528,22 +531,33 @@ impl SessionOperations {
     ) -> Result<T, RemoteActRefusal> {
         let timings = self.remote_subagents.timings;
         let mut attempt = 0;
+        let mut may_have_acted = None;
         loop {
             attempt += 1;
-            match reach
+            let refusal = match reach
                 .ask_as_peer(name, method.clone(), path, Some(body))
                 .await
                 .and_then(|exchanged| exchanged.read::<T>())
             {
-                Err(RemoteActRefusal::Origin(refusal)) if attempt < timings.attempts.max(1) => {
-                    tracing::debug!(
-                        "{method} {path} on the remote {name} went unanswered, and is asked \
-                         again: {refusal:?}"
-                    );
-                    tokio::time::sleep(timings.attempt_interval).await;
-                }
+                Err(RemoteActRefusal::Origin(refusal)) => refusal,
                 answered => return answered,
+            };
+            if attempt >= timings.attempts.max(1) {
+                let told = if refusal.may_have_acted() {
+                    refusal
+                } else {
+                    may_have_acted.unwrap_or(refusal)
+                };
+                return Err(RemoteActRefusal::Origin(told));
             }
+            tracing::debug!(
+                "{method} {path} on the remote {name} went unanswered, and is asked again: \
+                 {refusal:?}"
+            );
+            if refusal.may_have_acted() {
+                may_have_acted = Some(refusal);
+            }
+            tokio::time::sleep(timings.attempt_interval).await;
         }
     }
 
