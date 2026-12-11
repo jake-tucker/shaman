@@ -803,6 +803,12 @@ pub struct IssueListing {
     pub trackers: Vec<IssueTrackerStanding>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub errors: Vec<IssueListError>,
+    /// The cursors asked with that lead nowhere any more, the scopes listed
+    /// having changed since they were given: they are never to be asked with
+    /// again. What is left of those is listed from its start, so whoever asked
+    /// may be told again of issues they know.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub settled_cursors: Vec<String>,
 }
 
 /// What `POST /v1/issues/resolve-url` is asked.

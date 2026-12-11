@@ -1118,6 +1118,7 @@ impl SessionOperations {
                 format!("preparation {}", request.id.0),
                 request.provider.clone(),
                 &request.prompt,
+                &source.workspace,
                 &request.source.path,
             )
             .await

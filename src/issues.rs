@@ -605,6 +605,7 @@ impl IssueTrackers {
             listing.next_cursors.append(&mut part.next_cursors);
             listing.trackers.append(&mut part.trackers);
             listing.errors.append(&mut part.errors);
+            listing.settled_cursors.append(&mut part.settled_cursors);
         }
         listing
     }

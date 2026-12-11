@@ -42,6 +42,34 @@ fn pull(repository: &str, number: u64) -> Value {
     })
 }
 
+/// Only a timeline holds which pull requests mention an issue, so they are read
+/// of it, whoever does not ask for the rest.
+#[tokio::test]
+async fn pulls_that_mention_an_issue_are_read_without_its_timeline() {
+    let fixture = Fixture::new().await;
+    let mut node = issue_node("acme/widgets", 7, "OPEN", None);
+    node["mentions"] = json!({ "nodes": [
+        { "__typename": "CrossReferencedEvent", "source": pull_source("other/fork", 3) },
+    ] });
+    fixture.fake.on_graphql_request(move |request| {
+        is(request, "IssueDetail").then(|| {
+            assert_eq!(request.variables["timeline"], false);
+            assert!(request.query.contains("mentions: timelineItems("));
+            detail_answer(node.clone(), "WRITE")
+        })
+    });
+    let detail = fixture
+        .issues
+        .detail(&issue("acme/widgets", 7), false, Priority::Interactive)
+        .await
+        .unwrap();
+    assert!(detail.timeline.is_empty());
+    let mentioned = &detail.linked_pull_requests;
+    assert_eq!(mentioned.len(), 1, "{mentioned:?}");
+    assert_eq!(mentioned[0].display_key, "other/fork#3");
+    assert!(!mentioned[0].closes_issue);
+}
+
 #[tokio::test]
 async fn labels_assignees_and_closing_pulls_are_read_to_the_end() {
     let fixture = Fixture::new().await;

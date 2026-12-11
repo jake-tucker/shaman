@@ -450,6 +450,45 @@ fn a_page_goes_on_from_each_parts_cursor_and_lists_nothing_twice() {
     assert!(desk.issues.banners().is_empty());
 }
 
+/// A cursor its Server says leads nowhere is asked with no more, though another
+/// part could not be read and each that has more is asked for again.
+#[test]
+fn a_settled_cursor_is_dropped_though_another_part_failed() {
+    let mut desk = Desk::arrive(&[]);
+    let cursor = |key: &str| (key.to_owned(), "abc".to_owned());
+    let listed = |next: &[&str], settled: &[&str], failed: bool| {
+        IssuesResponse::List(IssueListing {
+            next_cursors: next.iter().map(|key| cursor(key)).collect(),
+            settled_cursors: settled.iter().map(|key| (*key).to_owned()).collect(),
+            errors: failed
+                .then(|| IssueListError {
+                    tracker: IssueTrackerKind::GitHub,
+                    host: "ghe.example.test".to_owned(),
+                    scopes: vec!["acme/gears".to_owned()],
+                    kind: IssueErrorKind::UpstreamUnavailable,
+                    message: "down".to_owned(),
+                })
+                .into_iter()
+                .collect(),
+            ..IssueListing::default()
+        })
+    };
+    let ask = desk.listing_ask(&Outlook::Local);
+    desk.answer(&ask, listed(&["stale", "down"], &[], false));
+    desk.issues.load_more();
+    let more = desk.listing_ask(&Outlook::Local);
+    desk.answer(&more, listed(&["fresh"], &["stale"], true));
+    desk.issues.load_more();
+    let more = desk.listing_ask(&Outlook::Local);
+    let IssuesRequest::List(request) = &more.request else {
+        unreachable!()
+    };
+    assert_eq!(
+        request.cursors,
+        BTreeMap::from([cursor("down"), cursor("fresh")])
+    );
+}
+
 #[test]
 fn a_remote_not_signed_in_says_so_above_what_the_rest_list() {
     let mut desk = Desk::arrive(&["studio"]);
