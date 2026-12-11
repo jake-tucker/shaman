@@ -131,7 +131,7 @@ fn record_branch_base(layout: &ReclaimLayout, name: &str) {
 async fn moving_the_last_session_out_reclaims_its_worktree_without_the_sweep_or_delaying_the_move()
 {
     let layout = ReclaimLayout::new("move-last-session");
-    let mark = log_mark();
+    let mark = CapturedLog::begin();
     let adapter = Arc::new(PauseEagerRemoval {
         git: GitSourceControl::default(),
         reached_removal: tokio::sync::Notify::new(),
@@ -336,7 +336,7 @@ async fn a_worktree_another_session_still_works_in_is_not_reclaimed_until_that_o
     let server = spawn_over(&layout, "move-reclaim-sibling", runtime, adapter.clone()).await;
     let (first, _first_connection) = open(&server, &mut provider, &layout.managed).await;
     let (second, _second_connection) = open(&server, &mut provider, &layout.managed).await;
-    let mark = log_mark();
+    let mark = CapturedLog::begin();
 
     move_session(&server, first.session.id, &layout.main).await;
     the_pass_reaches_its_witness(&adapter, &layout).await;
@@ -687,7 +687,7 @@ async fn off_leaves_a_worktree_a_move_left_empty() {
 #[tokio::test]
 async fn a_failed_reclaim_only_logs_and_leaves_the_move_standing() {
     let layout = ReclaimLayout::new("move-fail");
-    let mark = log_mark();
+    let mark = CapturedLog::begin();
     let adapter = Arc::new(FailFirstReclaim {
         git: GitSourceControl::default(),
         failed: AtomicBool::new(false),
@@ -791,7 +791,7 @@ async fn a_move_leaving_no_worktree_runs_no_orphan_check() {
 async fn a_check_finding_its_repository_busy_says_the_sweep_will_retry() {
     let layout = ReclaimLayout::new("move-busy");
     let other = orphan_beside(&layout, "move-busy-other");
-    let mark = log_mark();
+    let mark = CapturedLog::begin();
     let adapter = Arc::new(PauseEagerRemoval {
         git: GitSourceControl::default(),
         reached_removal: tokio::sync::Notify::new(),

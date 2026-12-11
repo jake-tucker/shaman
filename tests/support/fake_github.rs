@@ -147,6 +147,12 @@ impl FakeResponse {
         self.with_header("content-type", "application/json; charset=utf-8")
     }
 
+    /// The answer, with `status` in place of its own.
+    pub fn with_status(mut self, status: u16) -> Self {
+        self.status = StatusCode::from_u16(status).expect("an HTTP status");
+        self
+    }
+
     /// The answer with the header `name` set to `value` too.
     pub fn with_header(mut self, name: &str, value: impl ToString) -> Self {
         self.headers

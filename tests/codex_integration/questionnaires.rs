@@ -1,6 +1,6 @@
 //! Native app-server question correlation, supported answers, and secret exclusion.
 use crate::codex_integration::support::ScriptedCodex;
-use crate::support::PROGRESS_DEADLINE;
+use crate::support::{PROGRESS_DEADLINE, log::CapturedLog};
 use serde_json::{Value, json};
 use shaman::{
     managed_client::{ManagedClient, ManagedClientConfig, SessionEvent, SessionSubscription},
@@ -305,17 +305,7 @@ async fn codex_decline_is_an_empty_native_answer_and_withdrawal_prevents_late_de
 #[tokio::test]
 async fn codex_secret_reaches_native_callback_but_not_streamed_errors_logs_or_restored_history() {
     const SECRET: &str = "shaman-private-token-9f67af";
-    let diagnostics = tempfile::tempdir().unwrap();
-    let log_path = diagnostics.path().join("shaman.log");
-    let log = Arc::new(std::fs::File::create(&log_path).unwrap());
-    tracing::subscriber::set_global_default(
-        tracing_subscriber::fmt()
-            .with_ansi(false)
-            .with_max_level(tracing::Level::TRACE)
-            .with_writer(log)
-            .finish(),
-    )
-    .unwrap();
+    let log = CapturedLog::begin();
     let (left, right) = SECRET.split_at(10);
     let content_events = [
         json!({"method":"item/started","params":{"threadId":"native-thread","turnId":"native-turn","item":{"type":"agentMessage","id":"echo-message","text":""}}}),
@@ -548,7 +538,7 @@ async fn codex_secret_reaches_native_callback_but_not_streamed_errors_logs_or_re
         }
     }
     check_files(state.path(), SECRET.as_bytes());
-    let logs = std::fs::read_to_string(log_path).unwrap();
+    let logs = log.heard();
     assert!(
         !logs.contains(SECRET) && !logs.contains(left),
         "secret entered Shaman diagnostics"
