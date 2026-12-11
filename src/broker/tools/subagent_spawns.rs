@@ -194,7 +194,7 @@ impl BrokerTools {
     /// Worktree as the spawn found it.
     pub(super) async fn spawn_subagent(&self, call: ToolCall) -> Result<Value, ToolRefusal> {
         let spawn = SpawnArguments::read(call.profile, &call.arguments)?;
-        let caller = call.caller.session_id();
+        let caller = call.caller.delegates_as();
         if let Some(origin) = spawn.origin.clone() {
             return self.spawn_remote_subagent(caller, &origin, spawn).await;
         }

@@ -173,6 +173,7 @@ use super::{
     },
     transport::CopilotConnection,
 };
+use crate::broker::{BrokerCalls, CallMaker};
 use crate::protocol::{
     AgentSelection, ContextFill, Cost, ModelAttribution, ModelId, ModelOptionChoiceId,
     ModelOptionId, ModelOptionSelection, ModelOptionValue, NativeMeter, ProviderId,
@@ -195,6 +196,9 @@ use crate::provider::{
 pub(super) struct CopilotCorrelation {
     /// Where the Session works, which is where a relative path a Tool names a file by is looked up.
     execution_directory: PathBuf,
+    /// Where who makes each Broker call is said, where the Session's Agent was
+    /// handed the Broker.
+    broker_calls: Option<BrokerCalls>,
     /// The Shaman Turn the main conversation's events currently belong to — the Turn a Prompt
     /// began, or the Continuation stretch late output opened.
     turn: Option<ActiveTurn>,
@@ -735,6 +739,48 @@ impl CopilotCorrelation {
         )
     }
 
+    /// Says to `calls` who makes each call of the Broker's Tools this reads of.
+    pub(super) fn telling_broker_calls(mut self, calls: Option<BrokerCalls>) -> Self {
+        if let Some(calls) = &calls {
+            calls.undertake();
+        }
+        self.broker_calls = calls;
+        self
+    }
+
+    /// Says who makes the Broker call `event` starts, where it starts one: the
+    /// main agent, or the sub-agent the envelope names — or, of a CLI that names
+    /// none there, the one the spawning tool call stands for.
+    fn tell_broker_call(&self, event: &SessionEvent) {
+        let Some(calls) = &self.broker_calls else {
+            return;
+        };
+        if event.parsed_type() != SessionEventType::ToolExecutionStart {
+            return;
+        }
+        let Some(started) = reported::<ToolExecutionStartData>(event) else {
+            return;
+        };
+        if !super::tools::is_broker_call(&started) {
+            return;
+        }
+        let subagent = event.agent_id.clone().or_else(|| {
+            let spawn = event.data["parentToolCallId"].as_str()?;
+            Some(
+                self.spawns
+                    .get(spawn)
+                    .map_or(spawn, String::as_str)
+                    .to_owned(),
+            )
+        });
+        calls.made(
+            &started.tool_call_id,
+            subagent.map_or(CallMaker::Own, |subagent| {
+                CallMaker::Subagent(ProviderSubagentId::new(subagent))
+            }),
+        );
+    }
+
     /// The projection for a Session working in `execution_directory`, costing its usage at
     /// `pricing`, under `selection`.
     pub(super) fn working_in(
@@ -744,6 +790,7 @@ impl CopilotCorrelation {
     ) -> Self {
         Self {
             execution_directory,
+            broker_calls: None,
             turn: None,
             previous_model_calls: HashSet::new(),
             stale_stretches: 0,
@@ -1922,6 +1969,7 @@ fn project_session_event(
     correlation: &mut CopilotCorrelation,
     event: SessionEvent,
 ) -> Result<Vec<AttributedProviderEvent>, ProviderError> {
+    correlation.tell_broker_call(&event);
     match event.parsed_type() {
         // The Subagent lifecycle is read before the envelope's attribution: it opens and settles
         // the Subagents themselves, whichever conversation's context Copilot stamped on it.

@@ -128,6 +128,7 @@ pub(super) async fn start_copilot_session(
         execution_directory.clone(),
     ));
     let broker = request.broker.as_ref().map(broker_mcp_servers);
+    let broker_calls = request.broker.as_ref().map(|broker| broker.calls().clone());
     let broker_note = request.broker.as_ref().map(broker_system_message);
     let (context, copilot_session_id, native) = match known_session_id(request.resume_state)? {
         // A restored Shaman Session keeps the identifier its Copilot Session was created under,
@@ -217,11 +218,14 @@ pub(super) async fn start_copilot_session(
         .expect("Copilot Resume State serialization is infallible"),
     );
 
-    let correlation = Arc::new(StdMutex::new(CopilotCorrelation::working_in(
-        execution_directory.clone(),
-        handle.connection().pricing(),
-        selection.clone(),
-    )));
+    let correlation = Arc::new(StdMutex::new(
+        CopilotCorrelation::working_in(
+            execution_directory.clone(),
+            handle.connection().pricing(),
+            selection.clone(),
+        )
+        .telling_broker_calls(broker_calls),
+    ));
     let (events, answers) = provider_events(
         subscription,
         handle.clone(),

@@ -112,6 +112,7 @@ use super::{
         StreamEventMessage, SyntheticUserMessage, SystemMessage, reported_token_count,
     },
 };
+use crate::broker::{BrokerCalls, CallMaker};
 use crate::protocol::{Cost, FileChange, Usage};
 use crate::provider::{
     AttributedProviderEvent, ProviderActivityId, ProviderCommandStatus, ProviderError,
@@ -908,6 +909,9 @@ pub(super) struct ClaudeProjection {
     /// The Model the loop's `init` said it runs on, as the wire wrote it: what the Selection
     /// resolved to. [`MessageModels`] judges it.
     launched_on: Option<String>,
+    /// Where who makes each Broker call is said, where the Session's Agent was
+    /// handed the Broker.
+    broker_calls: Option<BrokerCalls>,
 }
 
 impl ClaudeProjection {
@@ -984,6 +988,51 @@ impl ClaudeProjection {
             source_reader: super::edits::source_reader(),
             reported_edits: Vec::new(),
             launched_on: None,
+            broker_calls: None,
+        }
+    }
+
+    /// Says to `calls` who makes each call of the Broker's Tools this reads of.
+    pub(super) fn telling_broker_calls(mut self, calls: Option<BrokerCalls>) -> Self {
+        if let Some(calls) = &calls {
+            calls.undertake();
+        }
+        self.broker_calls = calls;
+        self
+    }
+
+    /// Says who makes each Broker call `message` holds: the loop itself, or the
+    /// subagent whose conversation it is of. Every tool use is in an assistant
+    /// message, and the loop's own in a chunk before it.
+    fn tell_broker_calls(&self, message: &Value) {
+        let Some(calls) = &self.broker_calls else {
+            return;
+        };
+        let blocks = match message.get("type").and_then(Value::as_str) {
+            Some("assistant") => message["message"]["content"]
+                .as_array()
+                .map(Vec::as_slice)
+                .unwrap_or_default(),
+            Some("stream_event") => std::slice::from_ref(&message["event"]["content_block"]),
+            _ => return,
+        };
+        for block in blocks {
+            let is_the_brokers = block["type"] == "tool_use"
+                && block["name"]
+                    .as_str()
+                    .is_some_and(|name| name.starts_with(crate::broker::MCP_SPELLING));
+            if let Some(id) = block["id"].as_str().filter(|_| is_the_brokers) {
+                let conversation = message["parent_tool_use_id"].as_str().map(str::to_owned);
+                calls.made(
+                    id,
+                    match self.attribution(&conversation) {
+                        ProviderEventAttribution::OwningSession => CallMaker::Own,
+                        ProviderEventAttribution::Subagent(subagent) => {
+                            CallMaker::Subagent(subagent)
+                        }
+                    },
+                );
+            }
         }
     }
 
@@ -1023,6 +1072,7 @@ impl ClaudeProjection {
     /// completes another compaction, means the summary is not coming, and the completion goes
     /// ahead without one rather than behind what followed it.
     fn project(&mut self, message: Value) -> Result<Vec<AttributedProviderEvent>, ProviderError> {
+        self.tell_broker_calls(&message);
         let Some(awaited) = self.awaited_summary.take() else {
             return self.project_message(message);
         };
