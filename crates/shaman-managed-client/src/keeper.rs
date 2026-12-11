@@ -20,7 +20,9 @@
 //! - **Nobody holds it, and no stop has been recorded.** The Server crashed, and
 //!   the Keeper launches another, once it has seen the election free on
 //!   consecutive looks: a Client replacing a Server has its successor on the way
-//!   within moments of the election going free, and needs no help.
+//!   within moments of the election going free, and needs no help. Nor does an
+//!   update, whose helper is at work until the Server it launched is ready, and
+//!   says so for as long as it is.
 //!
 //! Anything that does not answer is no finding, as in an election: a state
 //! directory on a home that is not back yet costs a look, and nothing more.
@@ -182,6 +184,33 @@ impl Keeping {
     }
 }
 
+/// Whether the Channel has no Server because an update is putting another in
+/// its place (ADR-0100). Its helper lets the election go for the Server it
+/// launched to take, and however soon that is, two looks may fall within it on
+/// a machine at work; but the helper runs until that Server is ready, or the
+/// old one is back, and holds the apply lock throughout.
+#[derive(Debug, Default)]
+struct Updating {
+    since: Option<Instant>,
+}
+
+impl Updating {
+    /// Whether a helper is at work, and has been for no longer than one may
+    /// be: one hung holds a Keeper from a crash no longer than it does a Client.
+    async fn under_way(&mut self, config: &ManagedClientConfig) -> bool {
+        let updates = config.data_dir().join("updates");
+        let running =
+            tokio::task::spawn_blocking(move || crate::update_leftovers::helper_running(&updates))
+                .await
+                .unwrap_or(false);
+        if !running {
+            self.since = None;
+            return false;
+        }
+        self.since.get_or_insert_with(Instant::now).elapsed() < config.apply_wait
+    }
+}
+
 /// Keeps `config`'s Channel's Server running until `no_longer_wanted` says so,
 /// which it is asked only as a Server comes to be launched: the Keeper of a
 /// removed Login start has nothing further to do, and runs out at logout at the
@@ -209,6 +238,7 @@ pub async fn keep_server(
     let mut backoff = RecoveryBackoff::new(timings.look_interval, timings.max_launch_backoff);
     let mut next_launch = Instant::now();
     let mut held_since: Option<Instant> = None;
+    let mut updating = Updating::default();
     loop {
         tokio::time::sleep(timings.look_interval).await;
         let look = Look::take(config);
@@ -224,7 +254,7 @@ pub async fn keep_server(
         let Finding::Crashed(followed) = keeping.look(look) else {
             continue;
         };
-        if now < next_launch {
+        if now < next_launch || updating.under_way(config).await {
             continue;
         }
         if no_longer_wanted() {
@@ -283,6 +313,7 @@ pub async fn keep_wsl_server(
     let mut backoff = RecoveryBackoff::new(timings.look_interval, timings.max_launch_backoff);
     let mut next_launch = Instant::now();
     let mut held_since: Option<Instant> = None;
+    let mut updating = Updating::default();
     loop {
         tokio::time::sleep(timings.look_interval).await;
         let look = Look::take(config);
@@ -305,7 +336,7 @@ pub async fn keep_wsl_server(
                 return Ok(WslKeepOutcome::ManuallyStopped);
             }
             Finding::Crashed(followed) => {
-                if now < next_launch {
+                if now < next_launch || updating.under_way(config).await {
                     continue;
                 }
                 tracing::warn!(
@@ -381,6 +412,45 @@ mod tests {
             assert_eq!(keeping.look(free(none())), Finding::Nothing);
             assert_eq!(keeping.look(held(none(), LATER)), Finding::Nothing);
         }
+    }
+
+    /// However long the Server an update launched is in taking the election, its
+    /// helper is at work until it has, and the Keeper leaves it to that; but not
+    /// for longer than a helper may be, nor once it has ended.
+    #[tokio::test]
+    async fn a_channel_an_update_is_at_work_on_has_not_crashed() {
+        use fs2::FileExt as _;
+
+        let directory = tempfile::tempdir().unwrap();
+        let config = ManagedClientConfig::new(directory.path(), "keeper-update")
+            .unwrap()
+            .with_apply_wait(Duration::from_millis(200));
+        let mut updating = Updating::default();
+        assert!(!updating.under_way(&config).await, "none was ever made");
+
+        let updates = config.data_dir().join("updates");
+        std::fs::create_dir_all(&updates).unwrap();
+        let helper = || {
+            let lock = std::fs::File::options()
+                .write(true)
+                .create(true)
+                .truncate(false)
+                .open(updates.join(crate::protocol::update::APPLY_LOCK_FILE))
+                .unwrap();
+            lock.try_lock_exclusive().unwrap();
+            lock
+        };
+        let held = helper();
+        assert!(updating.under_way(&config).await);
+        drop(held);
+        assert!(!updating.under_way(&config).await);
+
+        let hung = helper();
+        assert!(updating.under_way(&config).await, "counted afresh");
+        tokio::time::sleep(Duration::from_millis(250)).await;
+        assert!(!updating.under_way(&config).await, "it is hung");
+        drop(hung);
+        assert!(!updating.under_way(&config).await);
     }
 
     #[test]
