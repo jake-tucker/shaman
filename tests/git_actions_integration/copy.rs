@@ -29,7 +29,7 @@ macro_rules! written {
     ($served:ident . $provider:ident, $path:expr, $request:expr, $reply:expr => $answer:ty) => {{
         let descriptor = $served.descriptor().clone();
         let request = $request;
-        let asking = tokio::spawn(async move {
+        let mut asking = tokio::spawn(async move {
             crate::support::loopback_client()
                 .post(format!("{}{}", descriptor.base_url, $path))
                 .bearer_auth(&descriptor.token)
@@ -37,15 +37,23 @@ macro_rules! written {
                 .send()
                 .await
                 .unwrap()
-                .json::<$answer>()
+                .text()
                 .await
                 .unwrap()
         });
-        let errand = crate::git_actions_integration::copy::errand(&mut $served.$provider).await;
+        // One refused before it asks for an Errand says why, rather than have
+        // the Errand waited for.
+        let errand = tokio::select! {
+            errand = crate::git_actions_integration::copy::errand(&mut $served.$provider) => errand,
+            answered = &mut asking => panic!("no Errand is asked for: {}", answered.unwrap()),
+        };
         let prompt = errand.prompt().to_owned();
         let at = errand.selection().clone();
         errand.succeed($reply);
-        (asking.await.unwrap(), prompt, at)
+        let answered = asking.await.unwrap();
+        let answer = serde_json::from_str::<$answer>(&answered)
+            .unwrap_or_else(|error| panic!("{error}: {answered}"));
+        (answer, prompt, at)
     }};
 }
 
