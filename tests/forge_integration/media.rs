@@ -152,6 +152,26 @@ async fn an_image_of_the_host_gh_host_names_is_fetched_with_its_token() {
     started.shutdown().await;
 }
 
+/// So is one of a tenant of GitHub's own cloud.
+#[tokio::test]
+async fn an_image_of_a_tenant_of_githubs_cloud_is_fetched_with_its_token() {
+    let tenant = FakeGithub::start(Flavor::DotCom).await;
+    tenant.on_path(Method::GET, "/o/r/a.png", FakeResponse::png());
+    let access = access_to(&tenant, &[("GH_HOST", "acme.ghe.com"), ("GH_TOKEN", TOKEN)])
+        .with_origin("media.acme.ghe.com", tenant.origin());
+    let started = Started::new("forge-media-tenant", access).await;
+    let descriptor = started.server.descriptor();
+    let answer = crate::support::loopback_client()
+        .get(format!("{}/v1/forge/media", descriptor.base_url))
+        .bearer_auth(&descriptor.token)
+        .query(&[("url", "https://media.acme.ghe.com/o/r/a.png")])
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(answer.status(), StatusCode::OK);
+    started.shutdown().await;
+}
+
 #[tokio::test]
 async fn a_url_beyond_github_s_media_is_refused_without_asking_anyone() {
     let hosts = Hosts::start("forge-media-allowlist").await;
