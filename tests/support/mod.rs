@@ -252,6 +252,28 @@ pub async fn next_event(client: &mut ManagedClient) -> Option<ManagedEvent> {
     }
 }
 
+/// The next event a connect is told in its order, past what its Session
+/// catalog says: that runs on a stream of its own, and a Session at work as the
+/// client connects changes whenever it does.
+async fn next_told_connecting(client: &mut ManagedClient) -> Option<ManagedEvent> {
+    loop {
+        match next_event(client).await {
+            Some(event) if is_of_the_session_catalog(&event) => {}
+            event => return event,
+        }
+    }
+}
+
+fn is_of_the_session_catalog(event: &ManagedEvent) -> bool {
+    event.moves_the_session_catalog()
+        || matches!(
+            event,
+            ManagedEvent::SessionUsageChanged(_)
+                | ManagedEvent::SessionLinkedPullRequestsChanged(_)
+                | ManagedEvent::BranchPullRequestChanged(_)
+        )
+}
+
 /// The names of the Remotes `client`'s Server next lists, past whatever
 /// else it hears first: as the client connects, and again whenever one is
 /// gained, renamed or removed, by whichever Client.
@@ -331,12 +353,12 @@ pub async fn receive_connect_state(
 /// its identity key stands, the last thing every connect is told, so a reader
 /// of what the client hears next starts past everything connecting said.
 pub async fn receive_onboarded(client: &mut ManagedClient) -> bool {
-    let mut event = timeout(PROGRESS_DEADLINE, next_event(client))
+    let mut event = timeout(PROGRESS_DEADLINE, next_told_connecting(client))
         .await
         .expect("whether the Server has been onboarded arrives")
         .expect("managed client remains open");
     if matches!(event, ManagedEvent::PairBack(_)) {
-        event = timeout(PROGRESS_DEADLINE, next_event(client))
+        event = timeout(PROGRESS_DEADLINE, next_told_connecting(client))
             .await
             .expect("whether the Server has been onboarded arrives")
             .expect("managed client remains open");
@@ -363,8 +385,8 @@ pub fn no_identity_key_yet() -> shaman::protocol::IdentityStanding {
 }
 
 /// Reads how the Server's identity key stands, which follows the listing of
-/// its Remotes on every connect, past the Workspace listings the Session
-/// catalog pushes on its own stream, whenever they arrive.
+/// its Remotes on every connect, past what the Session catalog pushes on its
+/// own stream, whenever that arrives.
 pub async fn receive_identity_standing(
     client: &mut ManagedClient,
 ) -> shaman::protocol::IdentityStanding {
@@ -373,6 +395,7 @@ pub async fn receive_identity_standing(
             match client.next().await.expect("managed client remains open") {
                 ManagedEvent::IdentityStanding(standing) => return standing,
                 ManagedEvent::WorkspaceListing(_) => {}
+                event if is_of_the_session_catalog(&event) => {}
                 event => panic!("expected how the identity key stands, got {event:?}"),
             }
         }
@@ -386,7 +409,7 @@ pub async fn receive_identity_standing(
 pub async fn receive_serving_listener(
     client: &mut ManagedClient,
 ) -> shaman::protocol::ListenerState {
-    let event = timeout(PROGRESS_DEADLINE, next_event(client))
+    let event = timeout(PROGRESS_DEADLINE, next_told_connecting(client))
         .await
         .expect("the Serving listener's state arrives")
         .expect("managed client remains open");
@@ -398,7 +421,7 @@ pub async fn receive_serving_listener(
 
 /// Reads the Server's Relays that follow every connect's Model Catalog.
 pub async fn receive_relays(client: &mut ManagedClient) -> shaman::protocol::RelayListing {
-    let event = timeout(PROGRESS_DEADLINE, next_event(client))
+    let event = timeout(PROGRESS_DEADLINE, next_told_connecting(client))
         .await
         .expect("the Server's Relays arrive")
         .expect("managed client remains open");
@@ -412,7 +435,7 @@ pub async fn receive_relays(client: &mut ManagedClient) -> shaman::protocol::Rel
 /// A managed client connecting asks nothing of any Provider — a TUI does, by
 /// a request of its own — so this is the whole of the connect-time catalog.
 pub async fn receive_model_catalog(client: &mut ManagedClient) -> ModelCatalog {
-    let event = timeout(PROGRESS_DEADLINE, next_event(client))
+    let event = timeout(PROGRESS_DEADLINE, next_told_connecting(client))
         .await
         .expect("Model Catalog arrives")
         .expect("managed client remains open");
