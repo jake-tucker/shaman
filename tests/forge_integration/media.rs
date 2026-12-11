@@ -114,6 +114,44 @@ async fn an_upload_is_fetched_with_the_token_and_its_redirect_without_it() {
     hosts.started.shutdown().await;
 }
 
+/// A host that needs no configuration for its credential needs none for its
+/// images, and none but it is taken for one.
+#[tokio::test]
+async fn an_image_of_the_host_gh_host_names_is_fetched_with_its_token() {
+    let enterprise = FakeGithub::start(Flavor::DotCom).await;
+    enterprise.on_path(Method::GET, "/o/r/a.png", FakeResponse::png());
+    let access = access_to(
+        &enterprise,
+        &[
+            ("GH_HOST", "ghe.corp.example"),
+            ("GH_ENTERPRISE_TOKEN", TOKEN),
+        ],
+    )
+    .with_origin("media.ghe.corp.example", enterprise.origin())
+    .with_origin("other.corp.example", enterprise.origin());
+    let started = Started::new("forge-media-gh-host", access).await;
+    let media = async |url: &str| {
+        let descriptor = started.server.descriptor();
+        crate::support::loopback_client()
+            .get(format!("{}/v1/forge/media", descriptor.base_url))
+            .bearer_auth(&descriptor.token)
+            .query(&[("url", url)])
+            .send()
+            .await
+            .unwrap()
+    };
+    let refused = media("https://other.corp.example/o/r/a.png").await;
+    assert_eq!(refused.status(), StatusCode::BAD_REQUEST);
+    assert!(enterprise.requests().is_empty());
+    let answer = media("https://media.ghe.corp.example/o/r/a.png").await;
+    assert_eq!(answer.status(), StatusCode::OK);
+    assert_eq!(
+        enterprise.authorizations(),
+        [Some(format!("Bearer {TOKEN}"))]
+    );
+    started.shutdown().await;
+}
+
 #[tokio::test]
 async fn a_url_beyond_github_s_media_is_refused_without_asking_anyone() {
     let hosts = Hosts::start("forge-media-allowlist").await;
