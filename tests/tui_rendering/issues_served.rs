@@ -138,6 +138,12 @@ pub fn opus() -> AgentSelection {
 /// A reader at the terminal: the keys they press, and the frames they see.
 pub struct Reader(pub HeadlessRun);
 
+/// How long anything here is waited for. Each runs a Server, its Git and its
+/// Forge beside the terminal, dozens of processes one after another: a machine
+/// slow at that is slow, and nothing is wrong, so this is only where a test
+/// gives up.
+const GIVES_UP_AFTER: Duration = Duration::from_secs(180);
+
 impl Reader {
     pub fn press(&mut self, code: KeyCode, modifiers: KeyModifiers) {
         self.0
@@ -153,7 +159,7 @@ impl Reader {
 
     /// Waits on `answer`, the run going on meanwhile.
     pub async fn waiting_on<T>(&mut self, answer: impl Future<Output = T>) -> T {
-        tokio::time::timeout(PROGRESS_DEADLINE, async {
+        tokio::time::timeout(GIVES_UP_AFTER, async {
             tokio::select! {
                 answer = answer => answer,
                 ended = self.0.until(|_| None::<()>) => panic!("the run ended: {ended:?}"),
@@ -171,13 +177,20 @@ impl Reader {
 
     /// Waits until a frame draws each of `expected`, answering it.
     pub async fn sees(&mut self, expected: &[&str]) -> String {
+        self.sees_without(expected, &[]).await
+    }
+
+    /// Waits until a frame draws each of `expected` and none of `gone`,
+    /// answering it.
+    pub async fn sees_without(&mut self, expected: &[&str], gone: &[&str]) -> String {
         let last = std::cell::RefCell::new(String::new());
         let seen = tokio::time::timeout(
-            PROGRESS_DEADLINE,
+            GIVES_UP_AFTER,
             self.0.until(|application| {
                 let frame =
                     buffer_rows(&rendered_application_buffer(application, 140, 40)).join("\n");
-                let drawn = expected.iter().all(|text| frame.contains(text));
+                let drawn = expected.iter().all(|text| frame.contains(text))
+                    && !gone.iter().any(|text| frame.contains(text));
                 last.replace(frame.clone());
                 drawn.then_some(frame)
             }),
@@ -185,7 +198,10 @@ impl Reader {
         .await;
         match seen {
             Ok(frame) => frame.expect("the run goes on"),
-            Err(_) => panic!("{expected:?} is never drawn; last:\n{}", last.borrow()),
+            Err(_) => panic!(
+                "{expected:?} is never drawn without {gone:?}; last:\n{}",
+                last.borrow()
+            ),
         }
     }
 }

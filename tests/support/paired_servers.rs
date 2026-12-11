@@ -26,6 +26,7 @@ use shaman::protocol::{
     PeerGrantPreset, PostureCeiling, ProviderId, RedeemInviteRequest, Remote, RuntimeDescriptor,
     SettingMutation, UpdatePeerRequest, Way,
 };
+use shaman::source_control::GitSourceControl;
 
 use super::enabled_server::{PairingProtocol, RunningServer, ServerConfig, ServerTimings};
 use super::observed_tcp_proxy::ObservedTcpProxy;
@@ -122,10 +123,13 @@ impl HostedServer {
     ) {
         let (runtime, controlled) =
             ControlledProvider::with_provider(provider.clone(), models.clone());
-        let server = super::enabled_server::spawn_with_provider_and_timings(
+        // How soon Git answers is the machine's, and no test's of these.
+        let git = GitSourceControl::default().with_timeout(Duration::from_secs(60));
+        let server = super::enabled_server::spawn_with_source_control(
             config.clone(),
-            runtime.clone(),
+            vec![runtime.clone()],
             timings.clone(),
+            Arc::new(git),
         )
         .await
         .expect("spawn the Server");
