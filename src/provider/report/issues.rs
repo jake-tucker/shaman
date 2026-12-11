@@ -17,7 +17,8 @@ use serde::{Deserialize, Serialize};
 
 use super::quoted::{Quoted, within, written_by_others};
 use crate::{
-    issues::{LINE_CHARS, one_line},
+    forge::hygiene::{clean_block, clean_line, clean_url},
+    issues::LINE_CHARS,
     protocol::{ISSUE_PREAMBLE_BODY_BYTES, IssueDetail, SessionIssueLink},
 };
 
@@ -62,6 +63,16 @@ impl IssueContext {
         issues: Vec<(SessionIssueLink, Option<IssueDetail>)>,
         broker: bool,
     ) -> Option<Self> {
+        // Cleaned before any of it is cut, so nothing is cut out of sight.
+        let issues = issues
+            .into_iter()
+            .map(|(link, mut detail)| {
+                if let Some(detail) = &mut detail {
+                    detail.body = clean_block(&detail.body);
+                }
+                (link, detail)
+            })
+            .collect::<Vec<_>>();
         let shares = shares(
             &issues
                 .iter()
@@ -149,7 +160,7 @@ impl fmt::Display for IssueContext {
 
 impl fmt::Display for IssueAccount {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
-        let mut said = format!("Title: {}", one_line(&self.title, LINE_CHARS));
+        let mut said = format!("Title: {}", clean_line(&self.title, LINE_CHARS));
         if let Some(read) = &self.read {
             let lines = [
                 ("State", read.state.clone()),
@@ -157,7 +168,7 @@ impl fmt::Display for IssueAccount {
                 ("Assignees", read.assignees.join(", ")),
             ];
             for (name, value) in lines.iter().filter(|(_, value)| !value.is_empty()) {
-                said.push_str(&format!("\n{name}: {}", one_line(value, LINE_CHARS)));
+                said.push_str(&format!("\n{name}: {}", clean_line(value, LINE_CHARS)));
             }
             said.push_str(if read.body_bytes == 0 {
                 "\nBody: (empty)"
@@ -166,11 +177,17 @@ impl fmt::Display for IssueAccount {
             });
             said.push_str(&read.body);
         }
+        writeln!(
+            formatter,
+            "Issue {}",
+            clean_line(&self.display_key, LINE_CHARS)
+        )?;
+        if let Some(url) = clean_url(&self.url) {
+            writeln!(formatter, "URL: {url}")?;
+        }
         write!(
             formatter,
-            "Issue {}\nURL: {}\n{}",
-            self.display_key,
-            self.url,
+            "{}",
             Quoted {
                 kind: ISSUE_TEXT,
                 text: &said

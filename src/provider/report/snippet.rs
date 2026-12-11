@@ -2,7 +2,7 @@
 //! Markdown with HTML in it, so a tag in its prose is how the words look
 //! rather than any of them, while one in code is what the code says.
 
-use crate::shown_text::shown;
+use crate::forge::hygiene::{clean_block, clean_line};
 
 /// The most characters of what somebody wrote a snippet carries.
 pub(super) const SNIPPET_CHARS: usize = 200;
@@ -67,15 +67,17 @@ const TAGS: &[&str] = &[
 /// `body` on one line, its markup taken out of its prose, cut to
 /// [`SNIPPET_CHARS`].
 pub(super) fn snippet(body: &str) -> String {
-    cut(&without_markup(&without_comments(body)), SNIPPET_CHARS)
+    // Cleaned as it was written, since a private key is known by its lines.
+    let body = clean_block(body);
+    cut(&without_markup(&without_comments(&body)), SNIPPET_CHARS)
 }
 
-/// `text` on one line, as [`shown`] holds what another machine sent: no
+/// `text` on one line, as [`clean_line`] holds what anybody wrote: no
 /// character in it a person reading it would not see, whether it moves the
-/// rest about or spells something out to an Agent alone. Cut to `most`
-/// characters, the last three saying that it was.
+/// rest about or spells something out to an Agent alone, and no credential.
+/// Cut to `most` characters, the last three saying that it was.
 pub(super) fn cut(text: &str, most: usize) -> String {
-    let text = shown(text, usize::MAX);
+    let text = clean_line(text, usize::MAX);
     if text.chars().count() <= most {
         return text;
     }
@@ -263,7 +265,7 @@ mod tests {
                 "<a href=\"https://x.example/?a=b\"><picture><source media=\"(dark)\" \
                  srcset=\"d.svg\"><img alt=\"Severity > `Minor`\" src=\"b.svg\"></picture></a>\r\n\
                  \r\n_⚠️ Potential issue_\r\n\r\n**Guard the empty list.**",
-                "_⚠ Potential issue_ **Guard the empty list.**",
+                "_⚠️ Potential issue_ **Guard the empty list.**",
             ),
             (
                 "<!-- state -->\n<details>\n<summary>Why</summary>\n\n<p>Guard this</p>, then \
@@ -308,6 +310,18 @@ mod tests {
         ] {
             assert_eq!(snippet(&body), "Rename this.", "{body:?}");
         }
+    }
+
+    #[test]
+    fn no_credential_is_told_though_the_cut_falls_within_it() {
+        const TOKEN: &str = "ghp_0123456789abcdefghijABCDEFGHIJ012345";
+        assert_eq!(
+            snippet(&format!("Try {TOKEN} now")),
+            "Try [credential withheld] now"
+        );
+        let late = snippet(&format!("{} {TOKEN}", "x".repeat(185)));
+        assert!(!late.contains("ghp_"), "{late}");
+        assert_eq!(snippet("👩‍💻 nice"), "👩‍💻 nice");
     }
 
     #[test]

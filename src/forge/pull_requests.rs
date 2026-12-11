@@ -8,7 +8,9 @@ use serde_json::Value;
 use reqwest::Method;
 
 use super::{
-    ApiRequest, BatchNode, BatchPolicy, Cached, Forge, ForgeError, ForgeHost, Priority, cache::ttl,
+    ApiRequest, BatchNode, BatchPolicy, Cached, Forge, ForgeError, ForgeHost, Priority,
+    cache::ttl,
+    hygiene::{clean_block, refusal},
     is_repository_word,
 };
 use crate::protocol::{
@@ -40,7 +42,8 @@ pub struct PullRequestDetail {
     pub head_owner: Option<String>,
     pub is_cross_repository: bool,
     pub maintainer_can_modify: bool,
-    /// Its description, cut to [`PULL_REQUEST_CONTEXT_BODY_BYTES`].
+    /// Its description as anybody may be told it ([`clean_block`]), cut to
+    /// [`PULL_REQUEST_CONTEXT_BODY_BYTES`].
     pub body: String,
     /// How many bytes the whole description runs to.
     pub body_bytes: usize,
@@ -116,7 +119,8 @@ pub(crate) fn detail_of(
         Some("UNKNOWN") | None => PullRequestMergeability::Computing,
         Some(_) => PullRequestMergeability::Unknown,
     };
-    let mut body = string(node, "body").unwrap_or_default();
+    // Cleaned before it is cut, since half a credential reads as none.
+    let mut body = clean_block(&string(node, "body").unwrap_or_default());
     let body_bytes = body.len();
     body.truncate(body.floor_char_boundary(PULL_REQUEST_CONTEXT_BODY_BYTES));
     let snapshot = PullRequestSnapshot {
@@ -477,7 +481,7 @@ fn refusal_words(said: &Value) -> String {
     if words.is_empty() {
         "it did not say why".to_owned()
     } else {
-        super::hygiene::refusal(&words)
+        refusal(&words)
     }
 }
 
@@ -664,5 +668,13 @@ mod tests {
         let cut = detail_of(&long, &ForgeHost::github(), "a/b", SessionTimestamp(9)).unwrap();
         assert_eq!(cut.body.len(), PULL_REQUEST_CONTEXT_BODY_BYTES);
         assert_eq!(cut.body_bytes, PULL_REQUEST_CONTEXT_BODY_BYTES * 2);
+        // A token the cut falls within is none of it told.
+        long["body"] = format!(
+            "{}ghp_0123456789abcdefghijABCDEFGHIJ012345",
+            "é ".repeat(PULL_REQUEST_CONTEXT_BODY_BYTES / 3 - 2)
+        )
+        .into();
+        let cut = detail_of(&long, &ForgeHost::github(), "a/b", SessionTimestamp(9)).unwrap();
+        assert!(cut.body.len() < cut.body_bytes && !cut.body.contains("ghp_"));
     }
 }

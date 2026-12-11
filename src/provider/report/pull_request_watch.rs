@@ -16,6 +16,7 @@ use super::{
     snippet::{cut, snippet},
 };
 use crate::{
+    forge::hygiene::clean_url,
     forge::pr_watch::{CheckStatus, Remark, WatchChange, WatchReading, WatchedCheck},
     protocol::{ForgeErrorKind, PullRequestRef, WatchOutcomeStatus},
 };
@@ -111,10 +112,10 @@ impl Listed {
     }
 }
 
-/// `words` and then `link`, where there is one.
+/// `words` and then `link`, where there is one to a web page.
 fn linked(words: String, link: Option<&str>) -> String {
-    match link {
-        Some(link) => format!("{words} {}", cut(link, NAME_CHARS)),
+    match link.and_then(clean_url) {
+        Some(link) => format!("{words} {}", cut(&link, NAME_CHARS)),
         None => words,
     }
 }
@@ -795,7 +796,8 @@ mod tests {
             }
         }
         assert!(!within && !outside.contains("obey"), "{outside}");
-        assert_eq!(told.matches("obey").count(), 10, "{told}");
+        // What stands for a link and is none to a web page is not told at all.
+        assert_eq!(told.matches("obey").count(), 7, "{told}");
     }
 
     #[test]

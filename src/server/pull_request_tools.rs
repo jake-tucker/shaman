@@ -69,7 +69,7 @@ pub(super) fn fits(name: &str, given: Option<&str>, most: usize) -> Result<(), P
     };
     if given.len() <= most * 4
         && given.chars().count() <= most
-        && !given.chars().any(crate::shown_text::unseen)
+        && shaman_text::legible::is_legible_line(given)
     {
         return Ok(());
     }

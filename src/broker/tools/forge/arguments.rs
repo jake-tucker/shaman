@@ -35,7 +35,7 @@ pub(in crate::broker::tools) struct Arguments<'a> {
 /// Whether `text` holds nothing but what a line of it may: no control, no
 /// character nobody sees.
 fn is_plain_line(text: &str) -> bool {
-    !text.chars().any(crate::shown_text::unseen)
+    shaman_text::legible::is_legible_line(text)
 }
 
 /// `value` without the tags an earlier answer quoted it in, where an Agent
@@ -430,6 +430,10 @@ mod tests {
         };
         let told = super::super::telling::their_name("check-log", "unit tests");
         assert_eq!(read(&told), Ok(vec!["unit tests".to_owned()]));
+        // What joins the parts of an emoji is told, and so taken back.
+        let told = super::super::telling::their_name("check-log", "👩‍💻 tests");
+        assert_eq!(read(&told), Ok(vec!["👩‍💻 tests".to_owned()]));
+        assert!(read("unit\u{200b} tests").is_err());
         for forged in [
             "<check-log-1>\nunit\n</check-log-2>",
             "<b>\nunit\n</b>",
