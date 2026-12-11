@@ -2574,7 +2574,7 @@ fn remote_answer(response: Answer, client: StrongClient) -> http::Response<Remot
 
 #[cfg(test)]
 mod tests {
-    use std::net::SocketAddr;
+    use std::{net::SocketAddr, sync::atomic::AtomicUsize, time::Duration};
 
     use futures_util::{TryStreamExt as _, stream};
 
@@ -2583,20 +2583,14 @@ mod tests {
         *,
     };
 
-    /// How a stand-in Serving Server answers a commit.
-    #[derive(Clone)]
-    enum Commit {
-        /// Refuses it, as one whose Invite died meanwhile does.
-        Refused,
-        /// Never answers, as one whose redeemer is ended mid-commit sees.
-        Unanswered,
-        /// Makes the Pairing, once what it holds has been done.
-        Made(Arc<dyn Fn() + Send + Sync>),
-    }
-
-    /// A stand-in Serving Server holding `identity`, at a direct way of its
-    /// own, that answers every preparation and each commit as `commit` says.
-    async fn standing_in(identity: &IdentityMaterial, commit: Commit) -> Way {
+    /// A stand-in Serving Server holding `identity`, at a direct way of its own,
+    /// that answers each request as `answer` does.
+    async fn answering_at<A, F, B>(identity: &IdentityMaterial, answer: A) -> Way
+    where
+        A: Fn(http::Request<hyper::body::Incoming>) -> F + Clone + Send + 'static,
+        F: Future<Output = http::Response<B>> + Send + 'static,
+        B: http_body::Body<Data = Bytes, Error: Into<BoxError>> + Send + 'static,
+    {
         let mut tls = rustls::ServerConfig::builder_with_provider(super::super::crypto_provider())
             .with_protocol_versions(&[&rustls::version::TLS13])
             .unwrap()
@@ -2616,58 +2610,15 @@ mod tests {
         tokio::spawn(async move {
             while let Ok((stream, _)) = listener.accept().await {
                 let tls = tls.clone();
-                let commit = commit.clone();
+                let answer = answer.clone();
                 tokio::spawn(async move {
                     let Ok(accepted) = tls.accept(stream).await else {
                         return;
                     };
-                    let answering = hyper::service::service_fn(
-                        move |request: http::Request<hyper::body::Incoming>| {
-                            let commit = commit.clone();
-                            async move {
-                                let body = request.into_body().collect().await.unwrap().to_bytes();
-                                let asked: serde_json::Value =
-                                    serde_json::from_slice(&body).unwrap();
-                                let (status, answer) = if asked["phase"] == "prepare" {
-                                    (
-                                        StatusCode::OK,
-                                        serde_json::json!({
-                                            "hostname": "workstation",
-                                            "protocol_version": crate::protocol::PROTOCOL_VERSION,
-                                        }),
-                                    )
-                                } else {
-                                    match commit {
-                                        Commit::Refused => (
-                                            StatusCode::GONE,
-                                            serde_json::json!({
-                                                "code": "invite_spent",
-                                                "message": "Invite has already been spent",
-                                            }),
-                                        ),
-                                        Commit::Unanswered => std::future::pending().await,
-                                        Commit::Made(first) => {
-                                            first();
-                                            (
-                                                StatusCode::OK,
-                                                serde_json::json!({
-                                                    "hostname": "workstation",
-                                                    "protocol_version": crate::protocol::PROTOCOL_VERSION,
-                                                }),
-                                            )
-                                        }
-                                    }
-                                };
-                                Ok::<_, std::convert::Infallible>(
-                                    http::Response::builder()
-                                        .status(status)
-                                        .header(http::header::CONTENT_TYPE, "application/json")
-                                        .body(Full::new(Bytes::from(answer.to_string())))
-                                        .unwrap(),
-                                )
-                            }
-                        },
-                    );
+                    let answering = hyper::service::service_fn(move |request| {
+                        let answered = answer(request);
+                        async move { Ok::<_, std::convert::Infallible>(answered.await) }
+                    });
                     let _ = hyper::server::conn::http2::Builder::new(
                         hyper_util::rt::TokioExecutor::new(),
                     )
@@ -2677,6 +2628,65 @@ mod tests {
             }
         });
         Way::Direct(address)
+    }
+
+    /// How a stand-in Serving Server answers a commit.
+    #[derive(Clone)]
+    enum Commit {
+        /// Refuses it, as one whose Invite died meanwhile does.
+        Refused,
+        /// Never answers, as one whose redeemer is ended mid-commit sees.
+        Unanswered,
+        /// Makes the Pairing, once what it holds has been done.
+        Made(Arc<dyn Fn() + Send + Sync>),
+    }
+
+    /// A stand-in Serving Server holding `identity`, at a direct way of its
+    /// own, that answers every preparation and each commit as `commit` says.
+    async fn standing_in(identity: &IdentityMaterial, commit: Commit) -> Way {
+        answering_at(identity, move |request| {
+            let commit = commit.clone();
+            async move {
+                let body = request.into_body().collect().await.unwrap().to_bytes();
+                let asked: serde_json::Value = serde_json::from_slice(&body).unwrap();
+                let (status, answer) = if asked["phase"] == "prepare" {
+                    (
+                        StatusCode::OK,
+                        serde_json::json!({
+                            "hostname": "workstation",
+                            "protocol_version": crate::protocol::PROTOCOL_VERSION,
+                        }),
+                    )
+                } else {
+                    match commit {
+                        Commit::Refused => (
+                            StatusCode::GONE,
+                            serde_json::json!({
+                                "code": "invite_spent",
+                                "message": "Invite has already been spent",
+                            }),
+                        ),
+                        Commit::Unanswered => std::future::pending().await,
+                        Commit::Made(first) => {
+                            first();
+                            (
+                                StatusCode::OK,
+                                serde_json::json!({
+                                    "hostname": "workstation",
+                                    "protocol_version": crate::protocol::PROTOCOL_VERSION,
+                                }),
+                            )
+                        }
+                    }
+                };
+                http::Response::builder()
+                    .status(status)
+                    .header(http::header::CONTENT_TYPE, "application/json")
+                    .body(Full::new(Bytes::from(answer.to_string())))
+                    .unwrap()
+            }
+        })
+        .await
     }
 
     /// A Remote of the key `key`, named `name`, as a redeemer keeps one.
@@ -3287,110 +3297,70 @@ mod tests {
         identity: &IdentityMaterial,
         encoding: Encoding,
     ) -> (Way, tokio::sync::mpsc::UnboundedReceiver<http::HeaderMap>) {
-        let mut tls = rustls::ServerConfig::builder_with_provider(super::super::crypto_provider())
-            .with_protocol_versions(&[&rustls::version::TLS13])
-            .unwrap()
-            .with_no_client_auth()
-            .with_cert_resolver(Arc::new(rustls::sign::SingleCertAndKey::from(
-                identity
-                    .signer
-                    .tls_identity(identity.certificate.clone())
-                    .unwrap(),
-            )));
-        tls.alpn_protocols = vec![super::super::MULTIPLEXED.to_vec()];
-        let tls = tokio_rustls::TlsAcceptor::from(Arc::new(tls));
-        let listener = tokio::net::TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, 0))
-            .await
-            .unwrap();
-        let address = listener.local_addr().unwrap();
         let (seen, asked) = tokio::sync::mpsc::unbounded_channel();
-        tokio::spawn(async move {
-            while let Ok((stream, _)) = listener.accept().await {
-                let tls = tls.clone();
-                let seen = seen.clone();
-                tokio::spawn(async move {
-                    let Ok(accepted) = tls.accept(stream).await else {
-                        return;
-                    };
-                    let answering = hyper::service::service_fn(
-                        move |request: http::Request<hyper::body::Incoming>| {
-                            let seen = seen.clone();
-                            async move {
-                                let path = request.uri().path().to_owned();
-                                let mut answer = http::Response::builder().header(
-                                    PAIRING_PROTOCOL_HEADER,
-                                    PairingProtocol::CURRENT.header_value(),
-                                );
-                                let _ = seen.send(request.headers().clone());
-                                if !path.starts_with(PEER_API_PREFIX) {
-                                    let answer = answer
-                                        .status(StatusCode::NOT_FOUND)
-                                        .body(Full::<Bytes>::default());
-                                    return Ok::<_, std::convert::Infallible>(answer.unwrap().map(
-                                        |body| {
-                                            body.map_err(|never| -> BoxError { match never {} })
-                                                .boxed_unsync()
-                                        },
-                                    ));
-                                }
-                                let gzip = matches!(encoding, Encoding::Gzipping)
-                                    && compression::asks_for_gzip(request.headers());
-                                let (status, content_type, body) =
-                                    match path.strip_prefix(PEER_API_PREFIX).unwrap() {
-                                        "/v1/sessions" => {
-                                            (StatusCode::OK, "application/json", listing())
-                                        }
-                                        "/v1/behind" => (
-                                            StatusCode::CONFLICT,
-                                            "application/json",
-                                            serde_json::to_vec(&SessionError::new(
-                                                SessionErrorCode::PairingServerBehind,
-                                                "Update Shaman on this Server",
-                                            ))
-                                            .unwrap(),
-                                        ),
-                                        _ => (StatusCode::OK, "image/png", b"\x89PNG".repeat(64)),
-                                    };
-                                answer = answer
-                                    .status(status)
-                                    .header(http::header::CONTENT_TYPE, content_type)
-                                    .header(http::header::CONTENT_LENGTH, body.len());
-                                let mut headers = answer.headers_ref().unwrap().clone();
-                                let body = Bytes::from(body);
-                                let compressing =
-                                    compression::compressing(&http::Method::GET, status, &headers)
-                                        .filter(|_| gzip);
-                                let body = match compressing {
-                                    Some(compressing) => {
-                                        let gzipped = compression::compressed(
-                                            compressing,
-                                            &mut headers,
-                                            stream::iter([Ok::<_, BoxError>(body)]),
-                                        );
-                                        http_body_util::StreamBody::new(
-                                            gzipped.map_ok(http_body::Frame::data),
-                                        )
-                                        .boxed_unsync()
-                                    }
-                                    None => Full::new(body)
-                                        .map_err(|never| match never {})
-                                        .boxed_unsync(),
-                                };
-                                let mut answer = answer.body(body).unwrap();
-                                *answer.headers_mut() = headers;
-                                Ok(answer)
-                            }
-                        },
-                    );
-                    let _ = hyper::server::conn::http2::Builder::new(
-                        hyper_util::rt::TokioExecutor::new(),
-                    )
-                    .serve_connection(hyper_util::rt::TokioIo::new(accepted), answering)
-                    .await;
-                });
+        let way = answering_at(identity, move |request| {
+            let seen = seen.clone();
+            async move {
+                let path = request.uri().path().to_owned();
+                let mut answer = http::Response::builder().header(
+                    PAIRING_PROTOCOL_HEADER,
+                    PairingProtocol::CURRENT.header_value(),
+                );
+                let _ = seen.send(request.headers().clone());
+                if !path.starts_with(PEER_API_PREFIX) {
+                    let answer = answer
+                        .status(StatusCode::NOT_FOUND)
+                        .body(Full::<Bytes>::default());
+                    return answer.unwrap().map(|body| {
+                        body.map_err(|never| -> BoxError { match never {} })
+                            .boxed_unsync()
+                    });
+                }
+                let gzip = matches!(encoding, Encoding::Gzipping)
+                    && compression::asks_for_gzip(request.headers());
+                let (status, content_type, body) = match path.strip_prefix(PEER_API_PREFIX).unwrap()
+                {
+                    "/v1/sessions" => (StatusCode::OK, "application/json", listing()),
+                    "/v1/behind" => (
+                        StatusCode::CONFLICT,
+                        "application/json",
+                        serde_json::to_vec(&SessionError::new(
+                            SessionErrorCode::PairingServerBehind,
+                            "Update Shaman on this Server",
+                        ))
+                        .unwrap(),
+                    ),
+                    _ => (StatusCode::OK, "image/png", b"\x89PNG".repeat(64)),
+                };
+                answer = answer
+                    .status(status)
+                    .header(http::header::CONTENT_TYPE, content_type)
+                    .header(http::header::CONTENT_LENGTH, body.len());
+                let mut headers = answer.headers_ref().unwrap().clone();
+                let body = Bytes::from(body);
+                let compressing =
+                    compression::compressing(&http::Method::GET, status, &headers).filter(|_| gzip);
+                let body = match compressing {
+                    Some(compressing) => {
+                        let gzipped = compression::compressed(
+                            compressing,
+                            &mut headers,
+                            stream::iter([Ok::<_, BoxError>(body)]),
+                        );
+                        http_body_util::StreamBody::new(gzipped.map_ok(http_body::Frame::data))
+                            .boxed_unsync()
+                    }
+                    None => Full::new(body)
+                        .map_err(|never| match never {})
+                        .boxed_unsync(),
+                };
+                let mut answer = answer.body(body).unwrap();
+                *answer.headers_mut() = headers;
+                answer
             }
-        });
-        (Way::Direct(address), asked)
+        })
+        .await;
+        (way, asked)
     }
 
     /// What a request carrying `headers` asked of `Accept-Encoding`.
@@ -3469,6 +3439,208 @@ mod tests {
             })
             .unwrap_or_else(|failure| panic!("{}", failure.message));
         redeemer
+    }
+
+    /// A stand-in Serving Server's word on what its Peer may do, which a test
+    /// changes, and how often it was asked for it.
+    #[derive(Clone)]
+    struct Granting {
+        /// What it says, or that it ends telling it.
+        says: watch::Sender<Option<serde_json::Value>>,
+        probes: Arc<AtomicUsize>,
+    }
+
+    impl Granting {
+        /// One saying `capabilities`, or nothing of them, and `version` of what
+        /// it speaks; and a redeemer holding it as "workstation".
+        async fn held(
+            data: &tempfile::TempDir,
+            capabilities: Option<&[&str]>,
+            version: u32,
+        ) -> (Self, Redeemer) {
+            let granting = Self {
+                says: watch::Sender::new(Some(Self::grant(capabilities))),
+                probes: Arc::default(),
+            };
+            let serving = IdentityMaterial::fresh();
+            let answering = granting.clone();
+            let way = answering_at(&serving, move |request| {
+                let Granting { says, probes } = answering.clone();
+                async move {
+                    let answer = http::Response::builder().header(
+                        PAIRING_PROTOCOL_HEADER,
+                        PairingProtocol::CURRENT.header_value(),
+                    );
+                    if request.uri().path() == OFFERED_RELAYS_PATH {
+                        let telling = stream::unfold(
+                            (says.subscribe(), true),
+                            |(mut says, first)| async move {
+                                if !first {
+                                    says.changed().await.ok()?;
+                                }
+                                let mut told = says.borrow_and_update().clone()?;
+                                told["relays"] = serde_json::json!([]);
+                                let line = http_body::Frame::data(Bytes::from(format!("{told}\n")));
+                                Some((Ok::<_, BoxError>(line), (says, false)))
+                            },
+                        );
+                        return answer
+                            .body(http_body_util::StreamBody::new(telling).boxed_unsync())
+                            .unwrap();
+                    }
+                    probes.fetch_add(1, Ordering::SeqCst);
+                    let mut health = says.borrow().clone().unwrap_or_default();
+                    health["protocol_version"] = version.into();
+                    let health = Full::new(Bytes::from(health.to_string()))
+                        .map_err(|never| match never {})
+                        .boxed_unsync();
+                    answer.body(health).unwrap()
+                }
+            })
+            .await;
+            (granting, holding(redeemer(data), &serving, way))
+        }
+
+        fn grant(capabilities: Option<&[&str]>) -> serde_json::Value {
+            capabilities.map_or_else(
+                || serde_json::json!({}),
+                |capabilities| {
+                    serde_json::json!({
+                        "capabilities": capabilities,
+                        "posture_ceiling": "ask",
+                    })
+                },
+            )
+        }
+
+        fn says(&self, capabilities: Option<&[&str]>) {
+            self.says.send_replace(Some(Self::grant(capabilities)));
+        }
+
+        fn probed(&self) -> usize {
+            self.probes.load(Ordering::SeqCst)
+        }
+    }
+
+    /// Waits on "workstation" for `wanted` through `redeemer`.
+    fn waiting(redeemer: &Redeemer, wanted: Option<PeerCapability>) -> tokio::task::JoinHandle<()> {
+        let redeemer = redeemer.clone();
+        tokio::spawn(async move { redeemer.allowed_again("workstation", wanted).await })
+    }
+
+    /// That `wait` ends.
+    async fn ends(wait: tokio::task::JoinHandle<()>, why: &str) {
+        tokio::time::timeout(Duration::from_secs(10), wait)
+            .await
+            .unwrap_or_else(|_| panic!("the wait never ends: {why}"))
+            .unwrap();
+    }
+
+    /// That `wait` goes on, having asked `granting` how it stands and no more.
+    async fn goes_on(wait: &mut tokio::task::JoinHandle<()>, granting: &Granting, probed: usize) {
+        assert!(
+            tokio::time::timeout(Duration::from_millis(75), wait)
+                .await
+                .is_err(),
+            "it still refuses"
+        );
+        assert_eq!(granting.probed(), probed);
+    }
+
+    /// Nothing is waited for of a Remote that is not there to wait on, or that
+    /// refuses nothing by now.
+    #[tokio::test]
+    async fn a_remote_that_no_longer_refuses_is_worth_asking_at_once() {
+        const CURRENT: u32 = PairingProtocol::CURRENT.version;
+        let reads = Some(PeerCapability::SessionsRead);
+        let data = || tempfile::tempdir().unwrap();
+
+        let kept = data();
+        let (granting, redeemer) = Granting::held(&kept, Some(&[]), CURRENT).await;
+        tokio::time::timeout(
+            Duration::from_secs(10),
+            redeemer.allowed_again("laptop", reads),
+        )
+        .await
+        .expect("no Remote goes by that name");
+        assert_eq!(granting.probed(), 0);
+
+        for (says, version, why) in [
+            (Some(&["sessions:read"][..]), CURRENT, "it allows it by now"),
+            (None, CURRENT, "it says nothing of what it allows"),
+            (
+                Some(&[]),
+                PairingProtocol::CURRENT.floor - 1,
+                "it is behind, which whoever asks is told of",
+            ),
+        ] {
+            let kept = data();
+            let (granting, redeemer) = Granting::held(&kept, says, version).await;
+            ends(waiting(&redeemer, reads), why).await;
+            assert_eq!(granting.probed(), 1, "{why}");
+        }
+
+        // A port that was free a moment ago, and that nothing listens at.
+        let nobody = tokio::net::TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, 0))
+            .await
+            .and_then(|listener| listener.local_addr())
+            .unwrap();
+        let kept = data();
+        let away = holding(
+            self::redeemer(&kept),
+            &IdentityMaterial::fresh(),
+            Way::Direct(nobody),
+        );
+        ends(waiting(&away, reads), "it is out of reach").await;
+    }
+
+    /// Refused still, it is asked once how it stands and then only listened to,
+    /// until it allows what was wanted or comes to refuse for another reason.
+    #[tokio::test]
+    async fn a_remote_that_refuses_still_is_waited_on_until_something_else_is_so() {
+        type Ending = fn(&Granting, &Redeemer);
+        let endings: [(&str, Ending); 5] = [
+            ("it allows it", |granting, _| {
+                granting.says(Some(&["usage:read", "sessions:read"]));
+            }),
+            ("it says no longer what it allows", |granting, _| {
+                granting.says(None);
+            }),
+            ("it tells nothing more", |granting, _| {
+                granting.says.send_replace(None);
+            }),
+            ("it goes by another name", |_, redeemer| {
+                redeemer
+                    .rename_remote("workstation", "desk")
+                    .unwrap_or_else(|failure| panic!("{}", failure.message));
+            }),
+            ("it was removed", |_, redeemer| {
+                redeemer
+                    .delete_remote("workstation")
+                    .unwrap_or_else(|failure| panic!("{}", failure.message));
+            }),
+        ];
+        for (why, ending) in endings {
+            let data = tempfile::tempdir().unwrap();
+            let (granting, redeemer) =
+                Granting::held(&data, Some(&[]), PairingProtocol::CURRENT.version).await;
+            let mut wait = waiting(&redeemer, Some(PeerCapability::SessionsRead));
+            goes_on(&mut wait, &granting, 1).await;
+            granting.says(Some(&["usage:read"]));
+            goes_on(&mut wait, &granting, 1).await;
+            ending(&granting, &redeemer);
+            ends(wait, why).await;
+            assert_eq!(granting.probed(), 1, "{why}");
+        }
+
+        // Where what was wanted has no name here, any change may be it.
+        let data = tempfile::tempdir().unwrap();
+        let (granting, redeemer) =
+            Granting::held(&data, Some(&[]), PairingProtocol::CURRENT.version).await;
+        let mut wait = waiting(&redeemer, None);
+        goes_on(&mut wait, &granting, 1).await;
+        granting.says(Some(&["usage:read"]));
+        ends(wait, "what it allows moved").await;
     }
 
     /// What the Remote answers `path`, carried with `accept_encoding` as the
