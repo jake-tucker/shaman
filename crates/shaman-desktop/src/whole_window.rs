@@ -1301,9 +1301,8 @@ mod tests {
         opened
     }
 
-    /// The keys of the buttons drawn, in the order they stand.
-    /// The buttons the window itself draws, those Rune draws over its band where it is the OS's window to close,
-    /// on Windows, aside.
+    /// The keys of the buttons the window itself draws, in the order they stand: the caption buttons Rune draws over
+    /// its band on Windows aside.
     fn buttons(rt: &Runtime<Window>) -> Vec<String> {
         let (captions, buttons): (Vec<_>, Vec<_>) = rt
             .elements()
