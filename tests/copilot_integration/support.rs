@@ -15,9 +15,9 @@ use shaman::{
         ProviderModelCatalog, SessionId, SessionSnapshot, TranscriptItem, TurnId, TurnStatus,
     },
     provider::CopilotRuntime,
-    server::{RunningServer, ServerConfig},
+    server::{self, RunningServer, ServerConfig},
 };
-use tokio::time::timeout;
+use tokio::time::{Duration, timeout};
 
 use crate::copilot_integration::{
     scripted_binary_support::{captured_methods, captured_requests, write_executable},
@@ -726,7 +726,18 @@ impl LiveTurn {
     /// Opens a Session on `runtime` under `name`, delivers `prompt`, and comes back once the Turn
     /// it began is running. `name` is the client channel, so each test needs its own.
     pub async fn start(runtime: CopilotRuntime, name: &'static str, prompt: &str) -> Self {
-        Self::start_with_config(runtime, name, prompt, None).await
+        Self::start_with_config(runtime, name, prompt, None, Default::default()).await
+    }
+
+    /// As [`Self::start`], on a server whose Broker waits `within` to be told whose a call is.
+    pub async fn start_placing_calls_within(
+        runtime: CopilotRuntime,
+        name: &'static str,
+        prompt: &str,
+        within: Duration,
+    ) -> Self {
+        let timings = server::ServerTimings::default().with_broker_call_placed_within(within);
+        Self::start_with_config(runtime, name, prompt, None, timings).await
     }
 
     pub async fn start_configured(
@@ -735,7 +746,7 @@ impl LiveTurn {
         prompt: &str,
         document: &str,
     ) -> Self {
-        Self::start_with_config(runtime, name, prompt, Some(document)).await
+        Self::start_with_config(runtime, name, prompt, Some(document), Default::default()).await
     }
 
     async fn start_with_config(
@@ -743,6 +754,7 @@ impl LiveTurn {
         name: &'static str,
         prompt: &str,
         document: Option<&str>,
+        timings: server::ServerTimings,
     ) -> Self {
         let state_dir = tempfile::tempdir().expect("create isolated state directory");
         let workspace = tempfile::tempdir().expect("create valid Workspace");
@@ -755,9 +767,10 @@ impl LiveTurn {
         if let Some(directory) = &config_dir {
             config = config.with_config_dir(directory.path());
         }
-        let server = crate::support::enabled_server::spawn_with_provider(
+        let server = crate::support::enabled_server::spawn_with_provider_and_timings(
             config,
             std::sync::Arc::new(runtime),
+            timings,
         )
         .await
         .expect("spawn server");

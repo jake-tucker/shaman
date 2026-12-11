@@ -190,6 +190,8 @@ pub(super) async fn start_claude_session(
     let resume_state = resume.to_provider();
 
     let (conversation, messages) = tokio::sync::mpsc::unbounded_channel();
+    let broker_calls = request.broker.as_ref().map(|broker| broker.calls().clone());
+    let conversation = ConversationSink::new(conversation, broker_calls.clone());
     let turn = TurnInFlight::new();
     let questionnaires = Arc::new(super::questionnaire::ClaudeQuestionnaires::default());
     let approvals = Arc::new(super::approval::ClaudeApprovals::default());
@@ -202,7 +204,7 @@ pub(super) async fn start_claude_session(
             request.execution_directory.clone(),
             timings.cache_lifetimes,
         )
-        .telling_broker_calls(request.broker.as_ref().map(|broker| broker.calls().clone())),
+        .telling_broker_calls(broker_calls),
         questionnaires.clone(),
         approvals.clone(),
         context.clone(),
@@ -444,8 +446,7 @@ impl ClaudeSession {
             }
         }
         if !acknowledged.is_empty() {
-            let _ = self
-                .conversation
+            self.conversation
                 .send(Ok(ConversationItem::TasksStopped(acknowledged)));
         }
         failure.map_or(Ok(()), Err)
@@ -932,7 +933,7 @@ mod tests {
         };
         use crate::provider::{
             ProviderInput, ProviderSession, ProviderSteerInput, ProviderTurnInput,
-            harness::ProcessRegistry,
+            claude::transport::ConversationSink, harness::ProcessRegistry,
         };
 
         /// A stand-in CLI that consumes its stdin and exits when it closes, which is all a
@@ -964,7 +965,7 @@ mod tests {
                 execution_directory: directory.path().to_owned(),
                 provider_session_id: "11111111-2222-3333-4444-555555555555".to_owned(),
                 broker: None,
-                conversation,
+                conversation: ConversationSink::new(conversation, None),
                 child: Mutex::new(ChildSlot {
                     running: None,
                     next_spawn: ProviderSessionSpawn::Mint,

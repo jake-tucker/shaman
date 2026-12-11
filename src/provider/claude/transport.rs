@@ -30,9 +30,11 @@ use tokio::{
 
 use super::{
     claude_error,
+    projection::broker_calls_in,
     wire::{ControlRequest, ControlRequestEnvelope, ControlResponse},
 };
 use crate::{
+    broker::{BrokerCalls, CallMaker},
     protocol::ProviderUnavailability,
     provider::{
         ProviderError, concise_remote_message,
@@ -46,7 +48,39 @@ use crate::{
 /// Where a launched process's conversation messages go: everything the CLI writes that is not a
 /// control response, the failure that ends the connection when the process is lost, and the end
 /// of the process's output once it has all been delivered.
-pub(super) type ConversationSink = mpsc::UnboundedSender<Result<ConversationItem, ProviderError>>;
+///
+/// What is sent is read at whatever pace the Session's events are, so which Broker calls are the
+/// loop's own is said here instead, as each message is sent: the call itself may already be
+/// waiting on that word.
+#[derive(Clone)]
+pub(super) struct ConversationSink {
+    items: mpsc::UnboundedSender<Result<ConversationItem, ProviderError>>,
+    broker_calls: Option<BrokerCalls>,
+}
+
+impl ConversationSink {
+    pub(super) fn new(
+        items: mpsc::UnboundedSender<Result<ConversationItem, ProviderError>>,
+        broker_calls: Option<BrokerCalls>,
+    ) -> Self {
+        Self {
+            items,
+            broker_calls,
+        }
+    }
+
+    /// Sends `item` on to the conversation, whether or not anything reads it any more.
+    pub(super) fn send(&self, item: Result<ConversationItem, ProviderError>) {
+        if let (Some(calls), Ok(ConversationItem::Message(message))) = (&self.broker_calls, &item)
+            && let (None, made) = broker_calls_in(message)
+        {
+            for id in made {
+                calls.made(&id, CallMaker::Own);
+            }
+        }
+        let _ = self.items.send(item);
+    }
+}
 
 /// One thing a launched process delivers to its Session's conversation.
 #[derive(Debug)]
@@ -437,7 +471,7 @@ struct OutputEnded(Arc<TransportState>);
 impl Drop for OutputEnded {
     fn drop(&mut self) {
         if let Some(conversation) = &self.0.conversation {
-            let _ = conversation.send(Ok(ConversationItem::ProcessEnded));
+            conversation.send(Ok(ConversationItem::ProcessEnded));
         }
         self.0.drained.send_replace(true);
     }
@@ -499,7 +533,7 @@ async fn route_message(message: Value, state: &Arc<TransportState>) -> Result<()
             state.decision_settlements.wait().await;
         }
         if let Some(conversation) = &state.conversation {
-            let _ = conversation.send(Ok(ConversationItem::Message(message)));
+            conversation.send(Ok(ConversationItem::Message(message)));
         }
         return Ok(());
     }
@@ -577,7 +611,7 @@ fn finish_transport(state: &TransportState, error: ProviderError, conversation_l
     // An intended close ends the conversation without a story; a lost process
     // is the conversation's failure, told exactly once.
     if conversation_lost && let Some(conversation) = &state.conversation {
-        let _ = conversation.send(Err(error));
+        conversation.send(Err(error));
     }
 }
 
@@ -593,7 +627,31 @@ mod tests {
         time::Duration,
     };
 
-    use super::{ConversationItem, OutputEnded, TransportState, drain_output};
+    use super::{ConversationItem, ConversationSink, OutputEnded, TransportState, drain_output};
+    use crate::broker::{BrokerCalls, CallMaker};
+
+    /// What a Session does meanwhile holds up no call of its own loop's, while one of a
+    /// subagent's is told of only once the conversation is read, which says whose it is.
+    #[test]
+    fn the_loops_own_broker_calls_are_told_of_before_the_conversation_is_read() {
+        let (items, _unread) = mpsc::unbounded_channel();
+        let calls = BrokerCalls::default();
+        let sink = ConversationSink::new(items, Some(calls.clone()));
+        for (id, parent) in [("own", None), ("native", Some("task_1"))] {
+            sink.send(Ok(ConversationItem::Message(serde_json::json!({
+                "type": "assistant",
+                "message": { "content": [{
+                    "type": "tool_use",
+                    "id": id,
+                    "name": "mcp__shaman__list_providers",
+                    "input": {},
+                }] },
+                "parent_tool_use_id": parent,
+            }))));
+        }
+        assert_eq!(calls.made_by("own"), Some(CallMaker::Own));
+        assert_eq!(calls.made_by("native"), None);
+    }
 
     #[tokio::test]
     async fn a_reader_still_reading_when_the_drain_runs_out_delivers_the_end_of_output_once() {
@@ -602,7 +660,7 @@ mod tests {
             pending: StdMutex::new(HashMap::new()),
             drained: watch::Sender::new(false),
             terminated: AtomicBool::new(true),
-            conversation: Some(sink),
+            conversation: Some(ConversationSink::new(sink, None)),
             decision_settlements: Default::default(),
         });
         // A reader whose pipe never ends — the output of a process tree that would not let go.

@@ -7,14 +7,17 @@
 //! reads its stream it says here who made each of the Broker's calls, and the
 //! Broker matches a call to that by the id alone, never by when it came or what
 //! it says. The stream and the call come by two channels that promise no order
-//! between them, so where a native Subagent is at work a call waits a moment to
-//! be told of.
+//! between them, so a call may come before anything says a native Subagent even
+//! began: one that names a tool use is its parent's only once the stream has
+//! said so. Until then it waits a moment to be told of, and one never told of is
+//! answered as a native Subagent's is, the least either may have. The parent's
+//! own are told of as they are read off the wire ([`BrokerCalls::made`]), so one
+//! waits on nothing else its Session is doing.
 //!
 //! Neither key a call is named under is Shaman's to rely on. A harness may
 //! never have sent it, or stop, and then nothing tells a native Subagent's call
 //! from its parent's: while one is at work every such call is answered as a
-//! native Subagent's is, the least either may have, and otherwise it is the
-//! Session's own.
+//! native Subagent's is, and otherwise it is the Session's own.
 
 use std::{
     collections::VecDeque,
@@ -31,8 +34,8 @@ use crate::provider::{AttributedProviderEvent, ProviderEvent, ProviderSubagentId
 /// made.
 const REMEMBERED: usize = 256;
 
-/// How long a call waits for its Provider to say who made it, where a native
-/// Subagent is at work and it may be that one's.
+/// How long a call that names its tool use waits for its Provider to say who
+/// made it. The stream says so within milliseconds of the call, mostly before.
 pub(crate) const PLACED_WITHIN: Duration = Duration::from_secs(2);
 
 /// The Agent that made a call.
@@ -95,8 +98,8 @@ struct Call {
 pub(super) enum Known {
     /// Who made it.
     MadeBy(CallMaker),
-    /// Its call came before.
-    Came,
+    /// Its call came before, and who made that.
+    Came(CallMaker),
     /// Nothing yet.
     Untold,
 }
@@ -172,7 +175,10 @@ impl BrokerCalls {
             }
             None => {
                 if calls.len() == REMEMBERED {
-                    calls.pop_front();
+                    // One still to come is owed its maker, as where an Approval
+                    // holds it while others go by.
+                    let spent = calls.iter().position(|call| call.came);
+                    calls.remove(spent.unwrap_or(0));
                 }
                 calls.push_back(Call {
                     id: id.to_owned(),
@@ -191,7 +197,7 @@ impl BrokerCalls {
         let mut calls = self.0.calls.lock().expect("what is told is not poisoned");
         match calls.iter_mut().find(|call| call.id == id) {
             None => Known::Untold,
-            Some(call) if call.came => Known::Came,
+            Some(call) if call.came => Known::Came(call.maker.clone()),
             Some(call) => {
                 call.came = true;
                 Known::MadeBy(call.maker.clone())
@@ -210,12 +216,16 @@ impl BrokerCalls {
     /// [`Self::take`], once the call is told of or `within` has passed.
     pub(super) async fn take_within(&self, id: &str, within: Duration) -> Known {
         let mut telling = self.0.telling.subscribe();
+        let mut waiting = false;
         tokio::time::timeout(within, async {
             loop {
                 telling.mark_unchanged();
                 match self.take(id) {
                     Known::Untold => {}
                     known => return known,
+                }
+                if !std::mem::replace(&mut waiting, true) {
+                    tracing::debug!(tool_use = id, "a Broker call waits to be told whose it is");
                 }
                 if telling.changed().await.is_err() {
                     return Known::Untold;
@@ -276,9 +286,10 @@ mod tests {
         calls.made("one", CallMaker::Own);
         assert_eq!(calls.take("one"), Known::MadeBy(CallMaker::Own));
         calls.made("one", CallMaker::Own);
-        assert_eq!(calls.take("one"), Known::Came);
+        let came = Known::Came(CallMaker::Own);
+        assert_eq!(calls.take("one"), came);
         let at_once = calls.take_within("one", Duration::from_secs(30)).await;
-        assert_eq!(at_once, Known::Came);
+        assert_eq!(at_once, came);
     }
 
     #[tokio::test]
@@ -298,6 +309,19 @@ mod tests {
             calls.made(&format!("call-{call}"), CallMaker::Own);
         }
         assert_eq!(calls.take("one"), Known::Untold);
+    }
+
+    /// As where an Approval holds a call while a native Subagent makes its own.
+    #[test]
+    fn a_call_still_to_come_outlasts_any_number_that_came() {
+        let calls = BrokerCalls::default();
+        calls.made("held", CallMaker::Own);
+        for call in 0..2 * REMEMBERED {
+            let id = format!("call-{call}");
+            calls.made(&id, scout());
+            assert_eq!(calls.take(&id), Known::MadeBy(scout()));
+        }
+        assert_eq!(calls.take("held"), Known::MadeBy(CallMaker::Own));
     }
 
     /// A native Subagent its Provider has just said began is at work before its
