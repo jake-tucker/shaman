@@ -971,7 +971,10 @@ async fn a_turn_selected_under_another_model_switches_copilot_onto_it_first() {
         copilot
             .methods()
             .into_iter()
-            .filter(|method| method.starts_with("session."))
+            // Once its Turn settles the Session's context is read, whenever that is.
+            .filter(|method| {
+                method.starts_with("session.") && method != "session.metadata.getContextAttribution"
+            })
             .collect::<Vec<_>>(),
         [
             "session.create",
