@@ -19,6 +19,7 @@ use crate::protocol::{
     ApprovalPosture, Author, EffectiveSettings, PostureCeiling, ProviderId, SessionError,
     SessionId, SettingsSnapshot,
 };
+use crate::provider::Report;
 use crate::sessions::{SessionRecord, SessionStore, SessionStoreState};
 use crate::storage::StorageSink;
 
@@ -195,6 +196,17 @@ impl SidekickLimit {
         format!(
             "While held to `{}`, the limit on {HEARD}, a Sidekick can change no setting, so \
              nothing was changed. The user can change it themselves, or {UNHEARD}.",
+            self.0.wire_name()
+        )
+    }
+
+    /// Why a Report of work it set going on a Remote gives nothing written
+    /// there.
+    fn withholds_a_report(self) -> String {
+        format!(
+            "Nothing written there is told here: while held to `{}`, the limit on {HEARD}, a \
+             Sidekick reads and answers nothing on another server. The user can look there \
+             themselves, or {UNHEARD}.",
             self.0.wire_name()
         )
     }
@@ -553,6 +565,32 @@ impl SessionStoreState {
         self.ceiling_on(Asker::Sidekick(sidekick))
             .filter(|ceiling| !ceiling.is_unrestricted())
             .map(SidekickLimit)
+    }
+
+    /// `reports`, about to be handed to `session_id`'s Agent, as it may be
+    /// given them now: one of work a Sidekick set going on a Remote says,
+    /// while the Sidekick is held to a limit, what became of that work and
+    /// nothing written there, since a Report of it reads that Remote for the
+    /// Sidekick. Asked as they are handed over rather than as they were
+    /// raised: a Peer's own words may be what begins the Turn that carries
+    /// one raised before them.
+    pub(in crate::sessions) fn held_to_limit(
+        &self,
+        session_id: SessionId,
+        reports: Vec<Report>,
+    ) -> Vec<Report> {
+        let Some(limit) = self.sidekick_limit(session_id) else {
+            return reports;
+        };
+        reports
+            .into_iter()
+            .map(|report| match report {
+                Report::Sidekick(report) if report.is_of_a_remote() => {
+                    report.withheld(limit.withholds_a_report()).into()
+                }
+                report => report,
+            })
+            .collect()
     }
 
     /// Refuses `asker`, where one held to a ceiling asks, having `session_id`

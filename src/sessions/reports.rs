@@ -52,13 +52,16 @@ impl SessionStore {
     /// Provider input about to carry them: the head of a Turn beginning, or a
     /// steer of the Turn at work.
     pub(crate) fn take_held_reports(&self, session_id: SessionId) -> Vec<Report> {
-        self.state
+        let mut state = self
+            .state
             .lock()
-            .expect("Session store lock is not poisoned")
+            .expect("Session store lock is not poisoned");
+        let reports = state
             .sessions
             .get_mut(&session_id)
             .map(|record| record.held_reports.drain(..).collect())
-            .unwrap_or_default()
+            .unwrap_or_default();
+        state.held_to_limit(session_id, reports)
     }
 
     /// Takes what the head of `session_id`'s next Turn carries ahead of its
@@ -74,11 +77,7 @@ impl SessionStore {
             .lock()
             .expect("Session store lock is not poisoned");
         state.take_move_continuation(session_id);
-        state
-            .sessions
-            .get_mut(&session_id)
-            .map(SessionRecord::take_turn_head)
-            .unwrap_or_default()
+        state.take_turn_head(session_id)
     }
 
     /// Puts `reports` — taken for input its Provider never took — back where
@@ -171,11 +170,7 @@ impl SessionStore {
             session_id,
             vec![SessionChange::TurnAdded { turn }],
         )?;
-        let mut reports = state
-            .sessions
-            .get_mut(&session_id)
-            .map(SessionRecord::take_turn_head)
-            .unwrap_or_default();
+        let mut reports = state.take_turn_head(session_id);
         if continues && let Some(Report::Move(note)) = reports.first_mut() {
             note.continues = true;
         }
@@ -248,5 +243,17 @@ impl SessionStoreState {
             // orchestrator does: the Report waits for the next Turn.
             self.report_notices = None;
         }
+    }
+
+    /// Takes the head of `session_id`'s next Turn, as
+    /// [`SessionRecord::take_turn_head`] does, holding what its Agent is given
+    /// of a Remote to any limit it is held to now.
+    fn take_turn_head(&mut self, session_id: SessionId) -> Vec<Report> {
+        let reports = self
+            .sessions
+            .get_mut(&session_id)
+            .map(SessionRecord::take_turn_head)
+            .unwrap_or_default();
+        self.held_to_limit(session_id, reports)
     }
 }

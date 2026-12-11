@@ -67,7 +67,8 @@ pub enum SidekickReportOccasion {
         continuation: bool,
         /// What each Watch the Sidekick's work left running there is doing,
         /// in its Provider's own words: any may wake the Agent, and another
-        /// Report follows. Empty where none is live.
+        /// Report follows. Empty where none is live; one withheld is an
+        /// empty text, counted and not told.
         watches: Vec<String>,
         /// Whether Subagents the Sidekick's work set working there work
         /// on: a Continuation they wake the Agent into is the Sidekick's,
@@ -108,6 +109,8 @@ pub enum SettledMessage {
     /// None of it: the Session — a Remote's — holds more than Shaman reads of
     /// a Remote at once, so it could not be read.
     PastBudget,
+    /// None of it: the Report is [`SidekickReport::Withheld`], which says why.
+    Withheld,
 }
 
 /// The start of a Turn's final Message, at most
@@ -149,6 +152,12 @@ pub enum SidekickReport {
     /// That a Remote stopped answering, or its Pairing ended, while the
     /// Sidekick was owed Reports of Sessions there, none of which will come.
     OriginLost(SidekickOriginLost),
+    /// Another Report, of a Remote, to a Sidekick that may read nothing there
+    /// now (ADR-0107): without anything written there, and `why`.
+    Withheld {
+        report: Box<SidekickReport>,
+        why: String,
+    },
 }
 
 /// Why a Remote the Sidekick was owed Reports from will give none.
@@ -247,6 +256,42 @@ impl SidekickReport {
             *work_on = subagents_work_on;
         }
         self
+    }
+
+    /// Whether what this Report tells of is on a Remote.
+    pub(crate) fn is_of_a_remote(&self) -> bool {
+        match self {
+            Self::Session { subject, .. } => subject.session.origin.remote_name().is_some(),
+            Self::OriginLost(_) => true,
+            Self::Withheld { report, .. } => report.is_of_a_remote(),
+        }
+    }
+
+    /// This Report without anything the work it tells of wrote — its final
+    /// Message, what it failed with, what each Watch is doing — saying `why`:
+    /// what became of the work, and the Session to ask the user of, stand. One
+    /// withheld already says why afresh.
+    pub(crate) fn withheld(self, why: String) -> Self {
+        let mut report = match self {
+            Self::Withheld { report, .. } => report,
+            report => Box::new(report),
+        };
+        if let Self::Session {
+            occasion:
+                SidekickReportOccasion::TurnSettled {
+                    error,
+                    final_message,
+                    watches,
+                    ..
+                },
+            ..
+        } = report.as_mut()
+        {
+            *error = None;
+            *final_message = SettledMessage::Withheld;
+            watches.iter_mut().for_each(String::clear);
+        }
+        Self::Withheld { report, why }
     }
 
     /// Whether this Report says another follows: that of a settled Turn
@@ -356,6 +401,9 @@ impl SidekickReport {
     }
 }
 
+/// What every Sidekick Report opens with.
+const OPENING: &str = "Sidekick Report from Shaman: ";
+
 /// The one text a Sidekick Report is delivered as, whichever harness carries
 /// it: what it is, the Session by its Title — and its Remote, where it lives
 /// on one — and by the ids the Sidekick's Tools take, and the Subagent's
@@ -368,10 +416,16 @@ impl SidekickReport {
 /// report nothing more.
 impl fmt::Display for SidekickReport {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
-        formatter.write_str("Sidekick Report from Shaman: ")?;
         match self {
-            Self::Session { subject, occasion } => session_report(formatter, subject, occasion),
-            Self::OriginLost(lost) => origin_lost(formatter, lost),
+            Self::Session { subject, occasion } => {
+                formatter.write_str(OPENING)?;
+                session_report(formatter, subject, occasion)
+            }
+            Self::OriginLost(lost) => {
+                formatter.write_str(OPENING)?;
+                origin_lost(formatter, lost)
+            }
+            Self::Withheld { report, why } => write!(formatter, "{report}\n\n{why}"),
         }
     }
 }
@@ -451,9 +505,10 @@ fn session_report(
                 )?;
             }
             if !watches.is_empty() {
-                formatter.write_str(" It left Watches running, which may wake its Agent:")?;
-                for (index, watch) in watches.iter().enumerate() {
-                    let separator = if index == 0 { " " } else { "; " };
+                formatter.write_str(" It left Watches running, which may wake its Agent")?;
+                let doing = watches.iter().filter(|watch| !watch.is_empty());
+                for (index, watch) in doing.enumerate() {
+                    let separator = if index == 0 { ": " } else { "; " };
                     write!(
                         formatter,
                         "{separator}\"{}\"",
@@ -472,6 +527,7 @@ fn session_report(
                 SettledMessage::None => {
                     formatter.write_str("\n\nIts Agent wrote no final Message in it.")
                 }
+                SettledMessage::Withheld => Ok(()),
                 SettledMessage::PastBudget => formatter.write_str(
                     "\n\nIt holds more than Shaman reads of a Remote at once, so its Agent's final \
                      Message is not given here; read_session reads it from here, as it reads any \
@@ -971,6 +1027,35 @@ mod tests {
             title: "Fix the parser".to_owned(),
             subagent,
         }
+    }
+
+    #[test]
+    fn a_withheld_report_says_what_became_of_the_work_and_nothing_written_there() {
+        let session_id = SessionId::new();
+        let failed = SidekickReport::turn_settled(
+            at_studio(session_id, None),
+            SidekickTurnOutcome::Failed,
+            Some(83_400),
+            Some("the vault would not open"),
+            Some((item("2.3"), "It needs 4417.")),
+        )
+        .left_working(false, vec!["open-vault 4417".to_owned()], false);
+        assert!(failed.is_of_a_remote());
+        let withheld = failed
+            .withheld("Ask later.".to_owned())
+            .withheld("Ask the user.".to_owned());
+        assert!(withheld.is_of_a_remote());
+        assert_eq!(
+            withheld.to_string(),
+            format!(
+                "Sidekick Report from Shaman: the Session \"Fix the parser\" you set to work on \
+                 the Remote \"studio\" has settled its Turn, which failed after 1m 23s. Its \
+                 session_id is {session_id} and its origin \"studio\", which read_session \
+                 takes.\n\nIts work is not yet done. It left Watches running, which may wake its \
+                 Agent. Another Report follows when a Continuation they wake its Agent into \
+                 settles, or when they end waking no one.\n\nAsk the user."
+            )
+        );
     }
 
     #[test]

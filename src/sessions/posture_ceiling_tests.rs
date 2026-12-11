@@ -21,11 +21,12 @@ use crate::{
         AdmitPromptRequest, AgentSelection, AgentSelectionOperationId, ApprovalPosture,
         ApprovalPostureApplication, Author, ClaudePermissionMode, CodexApprovalPolicy,
         CodexSandboxMode, CreateSessionRequest, EffectiveSettings, ExecutionDirectory,
-        InheritedApprovalPosture, InitialPrompt, ModelId, PostureCeiling, PromptDelivery, PromptId,
-        ProviderId, RemoteParent, ResolvedWorkspace, SessionApprovalPosture, SessionId,
-        SessionSnapshot, SettingsSnapshot, UpdateAgentSelectionRequest,
+        InheritedApprovalPosture, InitialPrompt, ModelId, Outlook, PostureCeiling, PromptDelivery,
+        PromptId, ProviderId, RemoteParent, ResolvedWorkspace, SessionApprovalPosture, SessionId,
+        SessionReference, SessionSnapshot, SettingsSnapshot, UpdateAgentSelectionRequest,
         UpdateApprovalPostureRequest, Workspace,
     },
+    provider::{Report, SidekickReport, SidekickReportSubject, SidekickTurnOutcome},
     storage::{RestoredSessions, StorageRepository, StorageWriter},
 };
 
@@ -1200,6 +1201,67 @@ async fn a_refusal_says_what_is_so_and_what_can_be_done_of_it() {
         );
     }
     fixture.close().await;
+}
+
+/// A Report of work set going on a Remote reads that Remote for the Sidekick,
+/// so it is held to what its Peers may have of it as it is handed over,
+/// whenever it was raised.
+#[tokio::test]
+async fn a_remotes_words_waiting_for_a_sidekick_are_withheld_by_the_ceiling_as_they_are_taken() {
+    const WRITTEN: &str = "The vault opens with 4417.";
+    let fixture = Fixture::holding(PostureCeiling::Routine).await;
+    let sidekick = fixture.own(AcceptEdits);
+    // One of a Session here and one of a Remote's, waiting as no Provider
+    // runs to take them, raised before any Peer wrote to it.
+    let waiting = || {
+        for origin in [Outlook::Local, Outlook::Remote("attic".to_owned())] {
+            let report = SidekickReport::turn_settled(
+                SidekickReportSubject {
+                    session: SessionReference::new(origin, SessionId::new()),
+                    title: "Open it".to_owned(),
+                    subagent: None,
+                },
+                SidekickTurnOutcome::Completed,
+                None,
+                None,
+                Some(("1.2".parse().unwrap(), WRITTEN)),
+            );
+            let mut state = fixture.store.state.lock().unwrap();
+            state.hold_report(sidekick, report);
+        }
+    };
+    let told = |reports: Vec<Report>| {
+        reports
+            .iter()
+            .map(|report| report.to_string().contains(WRITTEN))
+            .collect::<Vec<_>>()
+    };
+
+    waiting();
+    assert_eq!(
+        told(fixture.store.take_turn_head(sidekick)),
+        [true, true],
+        "no Peer has written to it"
+    );
+    waiting();
+    fixture.store.note_heard(sidekick, PEER);
+    assert_eq!(
+        told(fixture.store.take_turn_head(sidekick)),
+        [true, false],
+        "what a Peer said may begin the very Turn that carries them"
+    );
+    waiting();
+    assert_eq!(
+        told(fixture.store.take_held_reports(sidekick)),
+        [true, false]
+    );
+    waiting();
+    fixture.ceilings.set(PEER, PostureCeiling::Unrestricted);
+    assert_eq!(
+        told(fixture.store.take_held_reports(sidekick)),
+        [true, true]
+    );
+    fixture.writer.shutdown().await.unwrap();
 }
 
 /// A restart forgets none of it, whether or not the Sidekick's history has

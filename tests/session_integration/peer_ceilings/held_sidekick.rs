@@ -6,10 +6,15 @@
 //! with those, and changes no Setting: until the Peer is held to nothing,
 //! when it is as any other.
 
+use shaman::provider::Report;
+
 use super::*;
 
 /// What the Serving Server knows its own Remote as.
 const ATTIC: &str = "attic";
+
+/// What an Agent on the Remote wrote, which no held Sidekick is given.
+const WRITTEN: &str = "The vault opens with 4417.";
 
 /// A Serving Server with a Peer held to `routine`, and a Remote of its own
 /// the Peer never paired with, where that machine's user has a Session.
@@ -18,7 +23,7 @@ struct OneServerOn {
     attic: HostedServer,
     /// The Session of the Remote's own user.
     theirs: SessionId,
-    _theirs_provider: ControlledProviderSession,
+    theirs_provider: ControlledProviderSession,
 }
 
 impl OneServerOn {
@@ -43,7 +48,7 @@ impl OneServerOn {
             paired,
             attic,
             theirs,
-            _theirs_provider: theirs_provider,
+            theirs_provider,
         }
     }
 
@@ -328,5 +333,71 @@ async fn a_peers_sidekick_changes_no_setting() {
     on.paired.hold(PostureCeiling::Unrestricted).await;
     let changed = answered(&mut peers, "set_setting", change(3)).await;
     assert_eq!(changed["value"], json!(3), "{changed}");
+    on.shutdown().await;
+}
+
+/// A Sidekick set a Remote's Session to work before the Peer wrote to it: it
+/// is told that the work is done, and nothing of what was written there.
+#[tokio::test]
+async fn a_sidekick_a_peer_has_written_to_since_is_told_no_word_of_what_it_set_going_on_a_remote() {
+    let mut on = OneServerOn::start("held-sidekick-reports").await;
+    let (sidekick, mut provider, mut client) = on.users_sidekick().await;
+    let theirs = on.theirs;
+    let mut report = async |on: &mut OneServerOn, meanwhile: Option<PostureCeiling>| {
+        answered(
+            &mut client,
+            "send_prompt",
+            json!({ "session_id": theirs, "origin": ATTIC, "prompt": "Open it." }),
+        )
+        .await;
+        timeout(PROGRESS_DEADLINE, on.theirs_provider.next_turn())
+            .await
+            .expect("the Prompt begins a Turn there")
+            .succeed();
+        if let Some(ceiling) = meanwhile {
+            on.paired.hold(ceiling).await;
+        }
+        for event in [
+            ProviderEvent::AgentMessageStarted,
+            ProviderEvent::AgentMessageDelta {
+                content: WRITTEN.to_owned(),
+            },
+            ProviderEvent::AgentMessageCompleted,
+            ProviderEvent::TurnCompleted,
+        ] {
+            on.theirs_provider.emit_and_wait_until_observed(event).await;
+        }
+        let steer = timeout(PROGRESS_DEADLINE, provider.next_steer())
+            .await
+            .expect("the Sidekick is told");
+        let [Report::Sidekick(report)] = steer.reports() else {
+            panic!("one Sidekick Report: {:?}", steer.reports());
+        };
+        let report = report.to_string();
+        steer.succeed();
+        report
+    };
+    on.paired.hold(PostureCeiling::Unrestricted).await;
+    let told = report(&mut on, None).await;
+    assert!(told.contains(WRITTEN), "{told}");
+
+    let wrote = ask_of(
+        &on.paired,
+        sidekick,
+        "/prompts",
+        &json!({ "prompt": prompt("What did it say?"), "delivery": "queue" }),
+    )
+    .await;
+    assert_eq!(wrote.status(), StatusCode::CREATED);
+    let told = report(&mut on, None).await;
+    assert!(told.contains(WRITTEN), "held to nothing yet: {told}");
+
+    let told = report(&mut on, Some(PostureCeiling::Routine)).await;
+    assert!(
+        told.contains("which completed") && told.contains(&theirs.to_string()),
+        "{told}"
+    );
+    assert!(!told.contains(WRITTEN), "{told}");
+    assert!(told.contains("held to `routine`"), "{told}");
     on.shutdown().await;
 }
