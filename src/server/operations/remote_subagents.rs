@@ -193,14 +193,16 @@ impl DrivenRemoteSubagents {
     /// on, what was told is written.
     pub(crate) async fn finish(self, within: Duration) {
         let until = tokio::time::Instant::now() + within;
-        if tokio::time::timeout(within / 2, self.driving)
-            .await
-            .is_err()
-        {
-            tracing::warn!(
+        match tokio::time::timeout(within / 2, self.driving).await {
+            Ok(Ok(())) => {}
+            Ok(Err(error)) => tracing::error!(
+                "what followed the Subagents on Remotes had ended before the server stopped; what \
+                 they said since may not be recorded: {error}"
+            ),
+            Err(_) => tracing::warn!(
                 "the Subagents on Remotes were still followed as the server stopped; what is \
                  heard of them from here is not recorded"
-            );
+            ),
         }
         let _ = self.finish.send(());
         match tokio::time::timeout_at(until, self.writing).await {
@@ -1341,6 +1343,34 @@ mod tests {
 
     use super::*;
     use crate::server::{ServerConfig, ServerTimings, spawn_with_providers_and_timings};
+
+    /// What drives them has nobody else to tell that it ended.
+    #[tokio::test]
+    async fn what_drives_them_having_panicked_is_logged_as_the_server_stops() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("stop.log");
+        let logging = tracing::subscriber::set_default(
+            tracing_subscriber::fmt()
+                .with_ansi(false)
+                .with_writer(Arc::new(std::fs::File::create(&path).unwrap()))
+                .finish(),
+        );
+        let (finish, finished) = oneshot::channel();
+        let driven = DrivenRemoteSubagents {
+            driving: tokio::spawn(async { panic!("it lost its place") }),
+            finish,
+            writing: tokio::spawn(async move {
+                finished.await.expect("it is told to finish all the same");
+            }),
+        };
+        driven.finish(Duration::from_secs(10)).await;
+        drop(logging);
+        let logged = std::fs::read_to_string(path).unwrap();
+        assert!(
+            logged.contains("ERROR") && logged.contains("it lost its place"),
+            "{logged}"
+        );
+    }
 
     /// What a spawn just recorded, and what is told as the Server stops, is
     /// written by the time it has stopped, however long storage is about it:
