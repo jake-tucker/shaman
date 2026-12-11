@@ -467,7 +467,7 @@ impl Window {
         !self.model.is_subagent_session()
             && !self.model.has_open_intervention()
             && self.model.subagent_bar().is_none()
-            && crate::restricted::withheld(self).is_none()
+            && self.model.why_no_composer().is_none()
     }
 
     /// Whether the draft currently shown in the composer still has any

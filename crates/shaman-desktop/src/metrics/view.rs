@@ -179,25 +179,18 @@ pub(crate) fn view_main(window: &Window, styles: &Styles) -> El {
         );
 
     let mut content = col().w_full().px(20.0).pt(16.0).pb(28.0).gap(16.0);
-    let not_allowed = window
-        .model
-        .access_on(outlook)
-        .why_not_allowed(shaman_protocol::PeerCapability::UsageRead);
-
-    // Status notice strip (stale error on refresh, refreshing spinner, or All time untimed note).
-    if not_allowed.is_none()
-        && let Some(banner) = status_banner(window, kit)
-    {
-        content = content.child(banner);
+    if let Some(why) = window.model.why_metrics_not_allowed(outlook) {
+        content = content.child(not_allowed_card(&why, kit));
+    } else {
+        // Status notice strip (stale error on refresh, refreshing spinner, or All time untimed note).
+        content = content
+            .children(status_banner(window, kit))
+            .child(match state.lens {
+                MetricsLens::Spending => spending_lens(window, outlook, styles),
+                MetricsLens::Cadence => cadence_lens(window, outlook, styles),
+                MetricsLens::Reliability => reliability_lens(window, outlook, styles),
+            });
     }
-
-    let body = match state.lens {
-        _ if not_allowed.is_some() => not_allowed_card(&not_allowed.unwrap_or_default(), kit),
-        MetricsLens::Spending => spending_lens(window, outlook, styles),
-        MetricsLens::Cadence => cadence_lens(window, outlook, styles),
-        MetricsLens::Reliability => reliability_lens(window, outlook, styles),
-    };
-    content = content.child(body);
 
     col()
         .key("metrics-main")
@@ -1244,11 +1237,7 @@ pub(crate) fn view_inspector(window: &Window, styles: &Styles) -> El {
 
     let mut content = col().w_full().padding(14.0).pb(24.0).gap(16.0);
     // The main pane says why there is nothing to inspect.
-    if !window
-        .model
-        .access_on(outlook)
-        .allows(shaman_protocol::PeerCapability::UsageRead)
-    {
+    if window.model.why_metrics_not_allowed(outlook).is_some() {
         return content.key("metrics-inspector");
     }
 

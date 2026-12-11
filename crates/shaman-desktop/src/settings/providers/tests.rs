@@ -545,7 +545,10 @@ fn removal_confirms_in_a_dialog_that_says_what_stays_and_surfaces_a_conflict_inl
 
     press_in_detail(&mut rt, REMOVE_KEY);
     settled(&mut rt);
-    assert_eq!(rect(&rt, removal::DIALOG_KEY).w, removal::DIALOG_WIDTH);
+    assert_eq!(
+        rect(&rt, removal::DIALOG_KEY).w,
+        crate::settings::confirmation::DIALOG_WIDTH
+    );
     assert_eq!(text_of(&rt, removal::TITLE_KEY), "Remove provider");
     assert_eq!(text_of(&rt, removal::PROMPT_KEY), "Remove “Goose”?");
     let notes = text_of(&rt, removal::NOTES_KEY);

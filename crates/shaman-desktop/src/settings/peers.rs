@@ -2,7 +2,7 @@
 //! may reach this machine's Server, as it tells them live, what each may do here and how to change or end that.
 //!
 //! What a row says, the Grant being edited and what asks before a removal are the model's
-//! (`shaman_client_model::paired_peers`), the TUI's too; how they are laid out, and which request is awaited, is here
+//! (`shaman_client_model::paired_peers`), the TUI's too; how they are laid out is here
 //! ([`PeersView`]). An edit is kept apart until "Save", which asks for the whole of it at once, since narrowing a Peer
 //! part by part would cut what it follows and stop what its Agents have running more than once. Each request is the
 //! window's own ([`crate::run::own`]); what it changed arrives with the Peers the Server tells next, so an answer here
@@ -11,8 +11,8 @@
 use rune::{Cursor, El, TextStyle, Tx, col, el, row, text};
 use rune_kit::{Button, ButtonVariant, Checkbox, ControlSize, Kit, SegmentedControl};
 use shaman_client_model::paired_peers::{
-    ChoiceWords, GrantChoice, GrantDraft, PeerEdit, PeerReading, RemovalWords, capability_words,
-    ceiling_words,
+    ALLOWED, CUSTOM_GRANT_ABOUT, ChoiceWords, GrantChoice, GrantDraft, POSTURE_LIMIT, PRESET,
+    PeerEdit, PeerEditAnswered, PeerReading, RemovalWords, capability_words, ceiling_words,
 };
 use shaman_client_model::status::StatusRole;
 use shaman_protocol::{Peer, PeerCapability, PostureCeiling};
@@ -80,8 +80,6 @@ pub(crate) fn capability_key(capability: PeerCapability) -> String {
 pub(crate) struct PeersView {
     /// The Peer whose access is being edited, under its own row.
     edit: Option<PeerEdit>,
-    /// The request that saves it, while it is awaited.
-    saving: Option<u64>,
     /// The removal asked about, while its confirmation stands.
     pub(super) removal: Option<removal::RemovalDialog>,
     /// The Peer whose fingerprint was copied last.
@@ -139,7 +137,7 @@ impl Window {
     /// Opens the editor of what the Peer `id` may do, letting go of any other's.
     pub(crate) fn edit_peer(&mut self, id: &str, tx: &mut Tx) {
         let view = &mut self.settings.peers;
-        if view.saving.is_some() {
+        if view.edit.as_ref().is_some_and(PeerEdit::is_saving) {
             return;
         }
         let peer = self.model.peers().iter().find(|peer| peer.id == id);
@@ -168,7 +166,7 @@ impl Window {
         let Some(edit) = &view.edit else {
             return false;
         };
-        if view.saving.is_none() {
+        if !edit.is_saving() {
             tx.focus_when_shown(part_key(edit.peer_id(), "edit"), false);
             view.edit = None;
         }
@@ -180,12 +178,11 @@ impl Window {
         let request_id = self.settings.peers.take_request_id();
         let view = &mut self.settings.peers;
         let Some((peer_id, request)) = view.edit.as_mut().and_then(|edit| {
-            let request = edit.save()?;
+            let request = edit.save(request_id)?;
             Some((edit.peer_id().to_owned(), request))
         }) else {
             return;
         };
-        view.saving = Some(request_id);
         self.reply(vec![peers_ask(PeersRequest::Update {
             request_id,
             peer_id,
@@ -209,7 +206,6 @@ impl Window {
         let view = &mut self.settings.peers;
         if view.edit.as_mut().is_some_and(|edit| !edit.follow(peers)) {
             view.edit = None;
-            view.saving = None;
         }
         if view
             .removal
@@ -228,20 +224,16 @@ impl Window {
         match answer {
             PeersAnswer::Updated { request_id, result } => {
                 let view = &mut self.settings.peers;
-                if view.saving != Some(request_id) {
-                    return;
-                }
-                view.saving = None;
                 let Some(edit) = view.edit.as_mut() else {
                     return;
                 };
-                match result {
-                    Ok(()) => {
+                match edit.answered(request_id, result.map_err(|failure| failure.message)) {
+                    PeerEditAnswered::NotAwaited => {}
+                    PeerEditAnswered::Saved => {
                         tx.focus_when_shown(part_key(edit.peer_id(), "edit"), false);
                         view.edit = None;
                     }
-                    Err(failure) => {
-                        edit.refused(failure.message);
+                    PeerEditAnswered::Refused => {
                         // Saying why takes a line, which would push the way to ask again out of view.
                         tx.scroll_into_view_in(super::SETTINGS_LIST_KEY, SAVE_KEY);
                     }
@@ -385,7 +377,10 @@ fn card(window: &Window, peer: &Peer, stacked: bool, kit: &Kit) -> El {
                 Button::new(EDIT_ACCESS)
                     .variant(ButtonVariant::Outline)
                     .control_size(ControlSize::Small)
-                    .disabled(said.access.is_none() || view.saving.is_some())
+                    .disabled(
+                        said.access.is_none()
+                            || view.edit.as_ref().is_some_and(PeerEdit::is_saving),
+                    )
                     .on_press(move |window: &mut Window, tx: &mut Tx| {
                         if !window
                             .settings
@@ -526,19 +521,19 @@ fn editor(edit: &PeerEdit, stacked: bool, kit: &Kit) -> El {
     let chosen = draft.choice();
     let presets = choices(
         PRESETS_KEY,
-        "Preset",
+        PRESET,
         &GrantChoice::ALL.map(GrantChoice::words),
         GrantChoice::ALL
             .iter()
             .position(|choice| Some(*choice) == chosen),
-        "Custom: what is ticked below, and nothing else",
+        CUSTOM_GRANT_ABOUT,
         |window, index| window.change_peer_grant(|draft| draft.choose(GrantChoice::ALL[index])),
         kit,
     );
     let mut allowed = col()
         .key("settings-peer-capabilities")
         .role("group")
-        .label("Allowed")
+        .label(ALLOWED)
         .w_full()
         .gap(6.0);
     for capability in PeerCapability::ALL {
@@ -574,13 +569,15 @@ fn editor(edit: &PeerEdit, stacked: bool, kit: &Kit) -> El {
     }
     let ceilings = choices(
         CEILINGS_KEY,
-        "Approval posture limit",
+        POSTURE_LIMIT,
         &PostureCeiling::ALL.map(ceiling_words),
         PostureCeiling::ALL
             .iter()
             .position(|ceiling| *ceiling == draft.posture_ceiling()),
         ceiling_words(PostureCeiling::Unknown).about,
-        |window, index| window.change_peer_grant(|draft| draft.reach(PostureCeiling::ALL[index])),
+        |window, index| {
+            window.change_peer_grant(|draft| draft.set_posture_ceiling(PostureCeiling::ALL[index]))
+        },
         kit,
     );
 
@@ -608,9 +605,9 @@ fn editor(edit: &PeerEdit, stacked: bool, kit: &Kit) -> El {
         .pt(12.0)
         .gap(14.0)
         .border_sides([1.0, 0.0, 0.0, 0.0], c.border_muted)
-        .child(labelled("Preset", presets))
-        .child(labelled("Allowed", allowed))
-        .child(labelled("Approval limit", ceilings));
+        .child(labelled(PRESET, presets))
+        .child(labelled(ALLOWED, allowed))
+        .child(labelled(POSTURE_LIMIT, ceilings));
     if let Some(warning) = draft.warning() {
         panel = panel.child(
             text(warning)

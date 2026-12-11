@@ -381,7 +381,7 @@ fn line(window: &Window, kit: &Kit) -> El {
                 .map(std::borrow::Cow::into_owned)
         })
         // Said already by the line in the composer's place.
-        .filter(|said| crate::restricted::withheld(window).as_ref() != Some(said));
+        .filter(|said| window.model.why_no_composer().as_ref() != Some(said));
     if let Some(said) = said {
         region = region.child(
             text(said)

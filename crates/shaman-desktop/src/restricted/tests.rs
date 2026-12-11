@@ -1,10 +1,12 @@
 use rune::{Key, KeyEvent, Mods, Runtime};
-use shaman_client_model::entrance::ClientTransition;
+use shaman_client_model::destination::DestinationPurpose;
+use shaman_client_model::entrance::{ClientEvent, ClientTransition, ReaderAct};
 use shaman_client_model::events::ManagedEvent;
 use shaman_client_model::workspaces::WorkspaceResolutionSurface;
 use shaman_client_runtime::{RuntimeEvent, RuntimeRequest};
 use shaman_protocol::{
-    ApprovalPosture, ClaudePermissionMode, PeerGrant, PeerGrantPreset, PostureCeiling, Remote,
+    ApprovalPosture, ClaudePermissionMode, PeerCapability, PeerGrant, PeerGrantPreset,
+    PostureCeiling, Remote,
 };
 
 use super::*;
@@ -446,6 +448,18 @@ fn a_landing_that_stands_nowhere_there_says_to_choose_a_workspace() {
         text_of(&rt, "reading-choose-workspace-text"),
         "Choose a workspace to start a session"
     );
+    // Sent all the same, it says the same.
+    rt.update(|window, _| {
+        window.composer.text = "Begin there".to_owned();
+        window.composed();
+        window.submit(shaman_protocol::PromptDelivery::Queue);
+    });
+    settled(&mut rt);
+    assert_eq!(
+        text_of(&rt, "composer-line"),
+        text_of(&rt, "reading-choose-workspace-text")
+    );
+    assert_eq!(rt.state.composer.text, "Begin there");
     press(&mut rt, "reading-choose-workspace");
     settled(&mut rt);
     assert!(rt.state.model.workspace_picker().is_open());
@@ -630,4 +644,53 @@ fn a_dialog_that_would_change_a_session_goes_as_its_remote_stops_allowing_it() {
         window.open_rename_dialog_for_open_session(None);
     });
     assert!(!rt.state.dialogs.is_open(), "nor is another opened");
+}
+
+/// Where a Session is to Move is chosen no more once its Remote stops letting this side Move it, whichever picker asks.
+#[test]
+fn the_pickers_of_a_move_go_as_its_remote_stops_allowing_it() {
+    let (Opened { mut rt, .. }, mut replies) = asking("band-remote");
+    tells(
+        &mut rt,
+        vec![fixtures::granting("studio", PeerGrantPreset::Full.grant())],
+    );
+    let session = rt.state.model.open().reference().cloned().unwrap();
+    let moving = DestinationPurpose::Move {
+        session: session.clone(),
+    };
+    rt.update(move |window, _| {
+        let _ = window.model.workspace_picker_mut().open(moving);
+    });
+    settled(&mut rt);
+    assert!(rt.state.has_picker_open());
+    grants(&mut rt, PeerGrantPreset::Observe.grant());
+    assert!(!rt.state.has_picker_open());
+    assert_eq!(focused(&rt).as_deref(), Some(BAR_KEY));
+
+    let _ = asked(&mut replies);
+    rt.update(move |window, _| {
+        let applied = window.apply(ClientEvent::Reader(ReaderAct::MoveTo {
+            session,
+            destination: shaman_protocol::MoveDestination::Directory {
+                path: "elsewhere".into(),
+            },
+        }));
+        assert!(matches!(applied.transition, ClientTransition::Continue));
+    });
+}
+
+/// Under a limit only a newer Shaman knows, what asks each time is surely within it, and of the rest what is said is what
+/// to update.
+#[test]
+fn a_limit_this_build_does_not_know_says_to_update_here() {
+    let mut rt = posed("access-unknown-limit");
+    assert_eq!(text_of(&rt, TAG_KEY), "unknown limit");
+    let says = "Update Shaman here to read this remote's posture limit";
+    assert!(!disabled(&mut rt, "model-picker-posture-row-0-0"));
+    for row in 1..5 {
+        let row = format!("model-picker-posture-row-0-{row}");
+        assert_eq!(text_of(&rt, &format!("{row}-meaning")), says);
+        assert!(disabled(&mut rt, &row));
+    }
+    assert_eq!(text_of(&rt, "model-picker-posture-follow-why"), says);
 }

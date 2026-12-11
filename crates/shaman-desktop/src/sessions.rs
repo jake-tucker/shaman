@@ -218,7 +218,7 @@ pub(crate) enum Entry<'a> {
 fn standing_for<'a>(window: &Window, origin: &Outlook) -> Option<Entry<'a>> {
     if is_origin_unreachable(window, origin) {
         Some(Entry::Unreachable(origin.clone()))
-    } else if window.model.sidebar().is_withheld(origin) {
+    } else if !window.model.access_on(origin).reads() {
         Some(Entry::Withheld(origin.clone()))
     } else {
         None

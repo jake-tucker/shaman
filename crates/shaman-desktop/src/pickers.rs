@@ -25,9 +25,8 @@ use shaman_client_model::workspaces::WorkspaceResolutionSurface;
 use shaman_client_model::worktree_picker::{WorktreeChoice, WorktreeRemovalAsk};
 use shaman_client_runtime::{RuntimeRequest, owed};
 use shaman_protocol::{
-    ExecutionDirectory, ExecutionDirectoryStatus, MoveDestination, Outlook, PeerCapability,
-    PrepareCheckoutRequest, RepositoryLocation, ResolveWorkspaceRequest, ResolvedWorkspace,
-    SessionReference, Workspace, WorkspaceId,
+    ExecutionDirectory, ExecutionDirectoryStatus, MoveDestination, Outlook, PrepareCheckoutRequest,
+    ResolveWorkspaceRequest, ResolvedWorkspace, SessionReference, Workspace, WorkspaceId,
 };
 
 use crate::chords::{ListStep, bare_chord, format_chord, tooltip_with_chord};
@@ -669,14 +668,11 @@ impl Window {
         self.close_pickers_and_focus_composer();
         let mut asks = self.leave_for_landing();
         let outlook = self.model.outlook().clone();
-        if !self
-            .model
-            .access_on(&outlook)
-            .allows(PeerCapability::FilesystemRead)
-        {
+        if self.model.why_browsing_not_allowed(&outlook).is_some() {
             // Its Server is not to be asked what stands there: the Workspace is stood in as it lists it.
             self.reply(asks);
-            self.adopt_listed_workspace(workspace);
+            let place = self.model.workspace_as_listed(workspace);
+            self.adopt_resolved_landing(place);
             self.show_draft();
             return;
         }
@@ -690,27 +686,6 @@ impl Window {
         self.reply(asks);
         self.show_draft();
         self.composer.focused = true;
-    }
-
-    /// Stands the Landing in `workspace` as its Server lists it, in the directory last worked in there or else the
-    /// Workspace's own, where that Server does not let this side ask what stands at either.
-    fn adopt_listed_workspace(&mut self, workspace: Workspace) {
-        let remembered = self
-            .model
-            .landing()
-            .remembered(self.model.outlook(), &workspace.id)
-            .and_then(|remembered| remembered.directory.clone());
-        let bare = workspace.repository.as_ref().is_some_and(|repository| {
-            matches!(repository.location, RepositoryLocation::Bare { .. })
-        });
-        let directory = remembered.or_else(|| (!bare).then(|| workspace.path.clone()));
-        self.adopt_resolved_landing(ResolvedWorkspace {
-            execution_status: ExecutionDirectoryStatus::Available,
-            execution_directory: directory.map(|path| ExecutionDirectory { path }),
-            checkout: None,
-            checkouts: Vec::new(),
-            workspace,
-        });
     }
 
     /// Lands in a directory chosen in the Directory Browser.
@@ -942,6 +917,27 @@ impl Window {
         if moving(self.model.directory_browser().purpose()) {
             self.close_directory_browser();
         }
+        asks
+    }
+
+    /// Closes the pickers choosing where a Session of `origin` is to Move, which no longer lets this side Move it.
+    pub(crate) fn let_go_of_moves_on(&mut self, origin: &Outlook) -> Vec<Ask> {
+        let moves_there = [
+            self.model.worktree_picker().purpose(),
+            self.model.workspace_picker().purpose(),
+            self.model.directory_browser().purpose(),
+        ]
+        .into_iter()
+        .flatten()
+        .any(|purpose| {
+            matches!(purpose, DestinationPurpose::Move { session } if &session.origin == origin)
+        });
+        if !moves_there {
+            return Vec::new();
+        }
+        let asks = self.close_move_pickers();
+        self.set_model_focus(FocusedSurface::Main);
+        self.composer.focused = true;
         asks
     }
 

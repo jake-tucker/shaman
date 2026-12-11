@@ -33,7 +33,7 @@ use shaman_client_model::checkouts_and_paths::{
 };
 use shaman_client_model::commands::SemanticCommandId;
 use shaman_client_model::entrance::{ClientEvent, ReaderAct, SemanticSessionCommand};
-use shaman_client_model::landing::{LandingReading, LandingWait};
+use shaman_client_model::landing::{CHOOSE_WORKSPACE, LandingReading, LandingWait};
 use shaman_client_model::submission::{
     ClaimState, PreparationAttempt, ProvisionalSession, creation_refused,
     creation_stopped_answering,
@@ -62,9 +62,6 @@ pub(crate) const NEW_WORKTREE_ON_SUBMIT: &str = "New worktree on submit";
 
 /// What a Landing with no working copy to begin in reads, after its Workspace.
 pub(crate) const CHOOSE_WORKING_COPY: &str = "Choose a working copy to start a session";
-
-/// What a Landing standing in no Workspace yet reads, on a Remote that does not say where it would.
-pub(crate) const CHOOSE_WORKSPACE: &str = "Choose a workspace to start a session";
 
 /// What an Execution Directory that cannot be worked in reads, after its Workspace.
 pub(crate) const UNAVAILABLE: &str = "unavailable";
@@ -359,7 +356,7 @@ impl Reading {
 /// Where the Outlook's Remote does not let this side ask what stands at a directory, its Landing stands nowhere until a
 /// Workspace it lists is chosen, and says so.
 pub(crate) fn readings(window: &Window) -> Vec<Reading> {
-    if stands_nowhere(window)
+    if window.model.landing_stands_nowhere()
         && let Some(remote) = window.model.outlook().remote_name()
     {
         return vec![
@@ -378,8 +375,8 @@ pub(crate) fn readings(window: &Window) -> Vec<Reading> {
         .paths_for(window.model.outlook());
     let browses = window
         .model
-        .access_on(window.model.outlook())
-        .allows(shaman_protocol::PeerCapability::FilesystemRead);
+        .why_browsing_not_allowed(window.model.outlook())
+        .is_none();
     window
         .model
         .landing_readings(window.landing_wait())
@@ -393,17 +390,6 @@ pub(crate) fn readings(window: &Window) -> Vec<Reading> {
             reading
         })
         .collect()
-}
-
-/// Whether the Landing stands nowhere on the Outlook's Remote, which does not let this side ask what stands at a
-/// directory there, and no Workspace of its has been chosen yet.
-pub(crate) fn stands_nowhere(window: &Window) -> bool {
-    let outlook = window.model.outlook();
-    !window
-        .model
-        .access_on(outlook)
-        .allows(shaman_protocol::PeerCapability::FilesystemRead)
-        && !window.model.landing().remembers(outlook)
 }
 
 /// The Landing: the composer in the middle of the main view, the readings in one line beneath it.
@@ -426,7 +412,9 @@ pub(crate) fn view(window: &Window, kit: &Kit) -> El {
                 .child(composer::composer(window, kit))
                 // With no Session to begin, where one would begin says nothing.
                 .children(
-                    crate::restricted::withheld(window)
+                    window
+                        .model
+                        .why_no_composer()
                         .is_none()
                         .then(|| readings_line(window, kit)),
                 ),

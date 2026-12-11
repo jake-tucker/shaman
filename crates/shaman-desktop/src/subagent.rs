@@ -178,7 +178,7 @@ pub(crate) fn bar_view(window: &Window, kit: &Kit) -> El {
                     .truncate()
                     .min_w(0.0)
                     // Beside a posture never cut, the Model gives way whole before the name gives any.
-                    .shrink_by(if bar.posture_capped_by.is_some() {
+                    .shrink_by(if bar.why_posture_capped.is_some() {
                         1000.0
                     } else {
                         1.0
@@ -217,7 +217,7 @@ pub(crate) fn bar_view(window: &Window, kit: &Kit) -> El {
                     .key(SUBAGENT_BAR_POSTURE_KEY)
                     .font(kit.ty.small)
                     .color(c.text_faint);
-                match &bar.posture_capped_by {
+                match &bar.why_posture_capped {
                     // That it was capped is never cut: the Model gives way instead, and then the name.
                     Some(capped_by) => said
                         .nowrap()

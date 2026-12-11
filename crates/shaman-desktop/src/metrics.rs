@@ -660,8 +660,7 @@ pub(crate) fn sidebar_button(window: &Window, kit: &Kit) -> El {
     let active = window.metrics.is_open();
     let not_allowed = window
         .model
-        .access_on(window.model.outlook())
-        .why_not_allowed(shaman_protocol::PeerCapability::UsageRead)
+        .why_metrics_not_allowed(window.model.outlook())
         .filter(|_| !active);
     IconButton::new(&METRICS_ICON)
         .variant(if active {
@@ -1002,8 +1001,8 @@ impl Window {
     /// Whether the Outlook's Server lets this side read its metrics.
     fn may_read_metrics(&self) -> bool {
         self.model
-            .access_on(self.model.outlook())
-            .allows(shaman_protocol::PeerCapability::UsageRead)
+            .why_metrics_not_allowed(self.model.outlook())
+            .is_none()
     }
 
     fn ask_usage_only(&mut self) -> Vec<Ask> {

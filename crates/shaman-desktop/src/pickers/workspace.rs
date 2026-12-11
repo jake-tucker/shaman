@@ -13,7 +13,7 @@ use shaman_client_model::workspace_picker::{
 };
 use shaman_client_model::workspaces::WorkspaceResolutionSurface;
 use shaman_client_runtime::RuntimeRequest;
-use shaman_protocol::{MAX_WORKSPACE_DESCRIPTION_CHARS, PeerCapability};
+use shaman_protocol::MAX_WORKSPACE_DESCRIPTION_CHARS;
 
 use super::{
     DIALOG_MAX_HEIGHT, DIALOG_WIDTH, DialogFrame, WorkspaceRowMenu, badge, bare, chord, dialog,
@@ -41,8 +41,9 @@ pub(super) fn view(window: &Window, kit: &Kit, layer: &mut Vec<El>) {
     let picker = window.model.workspace_picker();
     let outlook = window.model.outlook().remote_name();
     let unreachable = window.model.outlook_is_unreachable();
-    let access = window.model.access_on(window.model.outlook());
-    let no_browsing = access.why_not_allowed(PeerCapability::FilesystemRead);
+    let no_browsing = window
+        .model
+        .why_browsing_not_allowed(window.model.outlook());
     let banner = crate::unreachable::dialog_banner(window, "workspace-picker", kit);
     if let Some(editor) = picker.description_editor() {
         let saving = editor.saving;
@@ -516,12 +517,12 @@ fn row_menu(window: &Window, list: El, kit: &Kit, layer: &mut Vec<El>) -> El {
         let icon_workspace_id = menu.workspace_id.clone();
         let describe_workspace_id = menu.workspace_id.clone();
         let origin = window.model.outlook().clone();
-        let unreachable = window.model.acts_on_origin_are_refused(&origin);
+        let refused = window.model.acts_on_origin_are_refused(&origin);
         built = built
             .item(
                 MenuItem::new(CHOOSE_ICON)
                     .key("workspace-row-menu-icon")
-                    .disabled(unreachable)
+                    .disabled(refused)
                     .on_select(move |window: &mut Window| {
                         window.pickers.workspace_menu = None;
                         window
@@ -535,7 +536,7 @@ fn row_menu(window: &Window, list: El, kit: &Kit, layer: &mut Vec<El>) -> El {
             .item(
                 MenuItem::new(EDIT_DESCRIPTION)
                     .key("workspace-row-menu-describe")
-                    .disabled(unreachable)
+                    .disabled(refused)
                     .on_select(move |window: &mut Window| {
                         window.pickers.workspace_menu = None;
                         window
@@ -590,8 +591,10 @@ fn picker_key(window: &mut Window, ev: &KeyEvent, _tx: &mut Tx) -> bool {
         return true;
     }
     if chord(window, ev, "mod+o") {
-        let access = window.model.access_on(window.model.outlook());
-        if let Some(why) = access.why_not_allowed(PeerCapability::FilesystemRead) {
+        if let Some(why) = window
+            .model
+            .why_browsing_not_allowed(window.model.outlook())
+        {
             window.model.workspace_picker_mut().refuse(why);
         } else if !window.refuse_dialog_act_if_unreachable() {
             let purpose = window
@@ -675,16 +678,17 @@ impl Window {
         let Some(choice) = self.model.workspace_picker_mut().offer_selected() else {
             return;
         };
-        let no_browsing = self
-            .model
-            .access_on(self.model.outlook())
-            .why_not_allowed(PeerCapability::FilesystemRead);
+        // A Workspace to begin in is stood in as it is listed; anything else is asked after.
+        let asks_there = match &choice {
+            WorkspacePickerChoice::Browse => true,
+            WorkspacePickerChoice::Workspace(_) => purpose.is_move(),
+            WorkspacePickerChoice::Refused(_) => false,
+        };
+        if asks_there && let Some(why) = self.model.why_browsing_not_allowed(self.model.outlook()) {
+            self.model.workspace_picker_mut().refuse(why);
+            return;
+        }
         match choice {
-            WorkspacePickerChoice::Browse if no_browsing.is_some() => {
-                self.model
-                    .workspace_picker_mut()
-                    .refuse(no_browsing.unwrap_or_default());
-            }
             WorkspacePickerChoice::Browse => {
                 self.open_directory_browser(DirectoryBrowserProvenance::FromWorkspacePicker(
                     purpose,
@@ -697,11 +701,6 @@ impl Window {
                         .landing()
                         .workspace_request(self.model.outlook(), &workspace);
                     self.land_in_chosen_workspace(workspace, request);
-                }
-                DestinationPurpose::Move { .. } if no_browsing.is_some() => {
-                    self.model
-                        .workspace_picker_mut()
-                        .refuse(no_browsing.unwrap_or_default());
                 }
                 DestinationPurpose::Move { session } => {
                     let request = self

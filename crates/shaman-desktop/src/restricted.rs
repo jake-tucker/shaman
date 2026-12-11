@@ -11,7 +11,7 @@ use rune::{El, LiveRegion, Tx, col, el, row, text};
 use rune_kit::{Button, ButtonVariant, ControlSize, Kit};
 use shaman_client_model::keys::FocusedSurface;
 use shaman_client_model::status::StatusRole;
-use shaman_protocol::{Outlook, PeerCapability};
+use shaman_protocol::Outlook;
 
 use crate::theme;
 use crate::window::Window;
@@ -55,19 +55,10 @@ pub(crate) fn pill(said: String, kit: &Kit) -> El {
         )
 }
 
-/// Why nothing may be sent from here, where nothing may: that the open Transcript is kept up to date no more, or that
-/// Sessions may not be worked with.
-pub(crate) fn withheld(window: &Window) -> Option<String> {
-    window
-        .model
-        .transcript_is_stale()
-        .or_else(|| window.model.access_in_view().why_not_operated())
-}
-
 /// What stands in the composer's place where nothing may be sent: one line saying why. The draft waits beneath it,
 /// and is there again once something may. It takes the keys as the composer would, so the Transcript still pages.
 pub(crate) fn bar(window: &Window, kit: &Kit) -> Option<El> {
-    let why = withheld(window)?;
+    let why = window.model.why_no_composer()?;
     let c = &kit.c;
     Some(
         row()
@@ -188,14 +179,17 @@ pub(crate) fn note(key: impl Into<String>, why: String, kit: &Kit) -> El {
 pub(crate) fn poll(window: &mut Window, tx: &mut Tx) -> bool {
     let stands = !window.window_covered()
         && !window.model.is_subagent_session()
-        && withheld(window).is_some();
+        && window.model.why_no_composer().is_some();
     if stands && window.composer.focused {
         window.composer.focused = false;
         window.keys_on_access_bar = true;
         tx.focus_when_shown(BAR_KEY, false);
         return true;
     }
-    if window.keys_on_access_bar && !window.window_covered() && withheld(window).is_none() {
+    if window.keys_on_access_bar
+        && !window.window_covered()
+        && window.model.why_no_composer().is_none()
+    {
         window.keys_on_access_bar = false;
         if window.model.focused_surface() == FocusedSurface::Main
             && !window.model.is_subagent_session()
@@ -225,13 +219,11 @@ impl Window {
 
     /// Refuses browsing the directories of `origin` where that does not let this side, saying why on the composer line.
     pub(crate) fn refuse_browsing_if_not_allowed(&mut self, origin: &Outlook) -> bool {
-        let access = self.model.access_on(origin);
-        let why = access.why_not_allowed(PeerCapability::FilesystemRead);
-        let refused = why.is_some();
-        if let Some(why) = why {
-            self.model.say(why);
-        }
-        refused
+        let Some(why) = self.model.why_browsing_not_allowed(origin) else {
+            return false;
+        };
+        self.model.say(why);
+        true
     }
 
     /// Takes that what the Remotes allow has been told anew: lets go of what is open over one that no longer allows it,
@@ -242,6 +234,7 @@ impl Window {
             let origin = Outlook::Remote(remote.name);
             if !self.model.access_on(&origin).operates() {
                 asks.extend(self.dialogs.let_go_of_changes_on(&origin));
+                asks.extend(self.let_go_of_moves_on(&origin));
                 if *self.model.outlook() == origin {
                     self.let_go_of_landing_pickers();
                 }
@@ -249,10 +242,10 @@ impl Window {
         }
         let outlook = self.model.outlook().clone();
         if self.model.directory_browser().is_open()
-            && !self
+            && self
                 .model
-                .access_on(self.model.directory_browser().server())
-                .allows(PeerCapability::FilesystemRead)
+                .why_browsing_not_allowed(self.model.directory_browser().server())
+                .is_some()
         {
             self.close_pickers_and_focus_composer();
         }
@@ -269,9 +262,7 @@ impl Window {
 
     /// Whether `origin`'s Server may be asked what stands at a directory.
     pub(crate) fn resolves_places_on(&self, origin: &Outlook) -> bool {
-        self.model
-            .access_on(origin)
-            .allows(PeerCapability::FilesystemRead)
+        self.model.why_browsing_not_allowed(origin).is_none()
             && !self.model.connection().is_unreachable(origin)
     }
 }

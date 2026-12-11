@@ -1,31 +1,29 @@
-//! The confirmation an ACP Provider's "Uninstall…" or "Remove…" opens: a `440 pt` modal over the settings sheet,
-//! drawn as the Delete session dialog is (`dialogs/delete.rs`), naming the Provider and saying that past Sessions on
-//! it stay readable and what runs in its place afterwards, where anything does. Keys start on "Cancel". While the
-//! Server works on it the dialog cannot be dismissed; a refusal, a `409 Conflict` such as a Session on the Provider
-//! Working among them, is said inside it in a line of its own, and it stays open to be asked again.
+//! The confirmation an ACP Provider's "Uninstall…" or "Remove…" opens ([`Confirmation`]), naming the Provider and saying
+//! that past Sessions on it stay readable and what runs in its place afterwards, where anything does. What the Server
+//! refuses it with is said inside it, a `409 Conflict` such as a Session on the Provider Working in a line of its own.
 
-use rune::{El, LiveRegion, Tx, col, el, row, text};
-use rune_kit::{Button, ButtonVariant, ControlSize, IconButton, IconButtonVariant, Kit};
+use rune::{El, Tx, col, row, text};
+use rune_kit::{ControlSize, IconButton, IconButtonVariant, Kit};
 use shaman_client_model::chord::Key as ModelKey;
 use shaman_client_model::provider_management::{self, Removal, RemovalKind};
 use shaman_protocol::ProviderId;
 
 use super::{ProvidersRequest, RemovalDialog, providers_ask};
-use crate::chords::{bare_chord, button_label_with_key, format_chord, tooltip_with_chord};
+use crate::chords::{bare_chord, format_chord, tooltip_with_chord};
+use crate::settings::confirmation::Confirmation;
 use crate::window::Window;
-
-/// The dialog's width, as the Delete session dialog's.
-pub(crate) const DIALOG_WIDTH: f32 = 440.0;
 
 /// Element keys of the dialog.
 pub(crate) const DIALOG_KEY: &str = "provider-removal";
-pub(crate) const SCRIM_KEY: &str = "provider-removal-scrim";
 pub(crate) const TITLE_KEY: &str = "provider-removal-title";
+#[cfg(test)]
 pub(crate) const PROMPT_KEY: &str = "provider-removal-prompt";
 pub(crate) const NOTES_KEY: &str = "provider-removal-notes";
+#[cfg(test)]
 pub(crate) const ERROR_KEY: &str = "provider-removal-error";
 pub(crate) const CLOSE_KEY: &str = "provider-removal-close";
 pub(crate) const CANCEL_KEY: &str = "provider-removal-cancel";
+#[cfg(test)]
 pub(crate) const CONFIRM_KEY: &str = "provider-removal-confirm";
 
 impl Window {
@@ -112,7 +110,7 @@ pub(crate) fn view(window: &Window, kit: &Kit, layer: &mut Vec<El>) {
     } else {
         close_button
             .help(tooltip_with_chord("Close", &esc_hint))
-            .shortcut_hint(esc_hint.clone())
+            .shortcut_hint(esc_hint)
             .on_press(Window::cancel_provider_removal)
     };
 
@@ -138,106 +136,23 @@ pub(crate) fn view(window: &Window, kit: &Kit, layer: &mut Vec<El>) {
     for note in dialog.removal.notes() {
         notes = notes.child(text(note).font(kit.ty.small).color(c.text_muted).wrap());
     }
-    let mut body = col()
-        .w_full()
-        .px(16.0)
-        .py(14.0)
-        .gap(10.0)
-        .child(
-            text(format!("{} “{}”?", kind.action(), dialog.name))
-                .key(PROMPT_KEY)
-                .font(kit.ty.body_medium)
-                .color(c.text_base)
-                .wrap(),
-        )
-        .child(notes);
-    if let Some(failure) = &dialog.failure {
-        body = body.child(
-            text(provider_management::act_failed_words(
-                dialog.removal.kind.verb(),
+    Confirmation {
+        key: DIALOG_KEY,
+        label: kind.title().to_owned(),
+        header: Some(header),
+        question: format!("{} “{}”?", kind.action(), dialog.name),
+        effects: notes,
+        failure: dialog.failure.as_ref().map(|failure| {
+            provider_management::act_failed_words(
+                kind.verb(),
                 &failure.message,
                 failure.is_conflict(),
-            ))
-            .key(ERROR_KEY)
-            .role("status")
-            .live_region(LiveRegion::Polite)
-            .font(kit.ty.small)
-            .color(c.danger.fg)
-            .wrap(),
-        );
+            )
+        }),
+        confirm: kind.action(),
+        running: removing.then(|| kind.running()),
+        on_confirm: Window::confirm_provider_removal,
+        on_cancel: Window::cancel_provider_removal,
     }
-
-    let confirm = if removing {
-        crate::controls::busy_button(kind.running(), ControlSize::Regular, kit).key(CONFIRM_KEY)
-    } else {
-        Button::new(kind.action())
-            .variant(ButtonVariant::Danger)
-            .control_size(ControlSize::Regular)
-            .on_press(Window::confirm_provider_removal)
-            .build(kit)
-            .key(CONFIRM_KEY)
-            .press_on_return()
-    };
-    let cancel = Button::new("Cancel")
-        .variant(ButtonVariant::Outline)
-        .control_size(ControlSize::Regular)
-        .disabled(removing)
-        .label_with(button_label_with_key("Cancel", esc_hint))
-        .on_press(Window::cancel_provider_removal)
-        .build(kit)
-        .key(CANCEL_KEY)
-        .autofocus()
-        .press_on_return();
-
-    let footer = row()
-        .w_full()
-        .px(16.0)
-        .py(12.0)
-        .gap(8.0)
-        .center_y()
-        .border_sides([1.0, 0.0, 0.0, 0.0], c.border_base)
-        .child(el().grow(1.0))
-        .child(cancel)
-        .child(confirm);
-
-    let panel = col()
-        .key(DIALOG_KEY)
-        .role("dialog")
-        .label(kind.title())
-        .w_full()
-        .max_w(DIALOG_WIDTH)
-        .min_w(0.0)
-        .radius(kit.radius.xl)
-        .fill(c.layer_01)
-        .border(1.0, c.border_base)
-        .child(header)
-        .child(body)
-        .child(footer);
-    let panel = kit.elevate(panel, &kit.elevation.overlay);
-    let panel = if removing {
-        panel.modal_trap()
-    } else {
-        panel
-            .modal_tx(true, Window::cancel_provider_removal)
-            .modal_click_outside(true)
-    };
-
-    layer.push(
-        el().key(SCRIM_KEY)
-            .absolute(0.0, 0.0)
-            .w_full()
-            .h_full()
-            .fill(c.scrim)
-            .a11y_hidden(),
-    );
-    layer.push(
-        col()
-            .key("provider-removal-layer")
-            .absolute(0.0, 0.0)
-            .w_full()
-            .h_full()
-            .padding(16.0)
-            .center()
-            .child(panel),
-    );
+    .draw(window, kit, layer);
 }

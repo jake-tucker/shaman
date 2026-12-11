@@ -1,25 +1,24 @@
-//! The confirmation "Remove peer…" and "Remove all peers…" open: a `440 pt` modal over the settings sheet, drawn as an
-//! ACP Provider's removal is (`providers/removal.rs`), naming the Peer or how many there are and what it ends at once.
-//! Keys start on "Cancel". While the Server works on it the dialog cannot be dismissed; what it refuses is said inside
-//! it, and it stays open to be asked again. It goes by itself once what it would remove has gone by another hand.
+//! The confirmation "Remove peer…" and "Remove all peers…" open ([`Confirmation`]), naming the Peer or how many there
+//! are and what it ends at once. It goes by itself once what it would remove has gone by another hand.
 
-use rune::{El, LiveRegion, Tx, col, el, row, text};
-use rune_kit::{Button, ButtonVariant, ControlSize, Kit};
-use shaman_client_model::chord::Key as ModelKey;
+use rune::{El, Tx, text};
+use rune_kit::Kit;
 use shaman_client_model::paired_peers::RemovalWords;
 use shaman_protocol::Peer;
 
-use super::{CANCEL, REMOVE_ALL_KEY, part_key, peers_ask, removal_words};
-use crate::chords::{bare_chord, button_label_with_key, format_chord};
+use super::{REMOVE_ALL_KEY, part_key, peers_ask, removal_words};
 use crate::run::own::{PeersRequest, ProviderFailure};
-use crate::settings::providers::removal::DIALOG_WIDTH;
+use crate::settings::confirmation::Confirmation;
 use crate::window::Window;
 
 pub(crate) const DIALOG_KEY: &str = "peer-removal";
+#[cfg(test)]
 pub(crate) const PROMPT_KEY: &str = "peer-removal-prompt";
 pub(crate) const EFFECTS_KEY: &str = "peer-removal-effects";
+#[cfg(test)]
 pub(crate) const ERROR_KEY: &str = "peer-removal-error";
 pub(crate) const CANCEL_KEY: &str = "peer-removal-cancel";
+#[cfg(test)]
 pub(crate) const CONFIRM_KEY: &str = "peer-removal-confirm";
 
 /// What a removal is of.
@@ -146,108 +145,21 @@ pub(crate) fn view(window: &Window, kit: &Kit, layer: &mut Vec<El>) {
     let Some(words) = dialog.words(window.model.peers()) else {
         return;
     };
-    let c = &kit.c;
-    let removing = dialog.removing.is_some();
-    let esc_hint = format_chord(window.platform, bare_chord(ModelKey::Esc));
-
-    let mut body = col()
-        .w_full()
-        .px(16.0)
-        .py(16.0)
-        .gap(10.0)
-        .child(
-            text(words.question.clone())
-                .key(PROMPT_KEY)
-                .font(kit.ty.body_medium)
-                .color(c.text_base)
-                .wrap(),
-        )
-        .child(
-            text(words.effects)
-                .key(EFFECTS_KEY)
-                .font(kit.ty.small)
-                .color(c.text_muted)
-                .wrap(),
-        );
-    if let Some(failure) = &dialog.failure {
-        body = body.child(
-            text(failure.clone())
-                .key(ERROR_KEY)
-                .role("status")
-                .live_region(LiveRegion::Polite)
-                .font(kit.ty.small)
-                .color(c.danger.fg)
-                .wrap(),
-        );
+    Confirmation {
+        key: DIALOG_KEY,
+        label: words.question.clone(),
+        header: None,
+        question: words.question,
+        effects: text(words.effects)
+            .key(EFFECTS_KEY)
+            .font(kit.ty.small)
+            .color(kit.c.text_muted)
+            .wrap(),
+        failure: dialog.failure.clone(),
+        confirm: words.confirm,
+        running: dialog.removing.map(|_| "Removing…"),
+        on_confirm: Window::confirm_peer_removal,
+        on_cancel: Window::cancel_peer_removal,
     }
-    let confirm = if removing {
-        crate::controls::busy_button("Removing…", ControlSize::Regular, kit).key(CONFIRM_KEY)
-    } else {
-        Button::new(words.confirm)
-            .variant(ButtonVariant::Danger)
-            .control_size(ControlSize::Regular)
-            .on_press(Window::confirm_peer_removal)
-            .build(kit)
-            .key(CONFIRM_KEY)
-            .press_on_return()
-    };
-    let cancel = Button::new(CANCEL)
-        .variant(ButtonVariant::Outline)
-        .control_size(ControlSize::Regular)
-        .disabled(removing)
-        .label_with(button_label_with_key(CANCEL, esc_hint))
-        .on_press(Window::cancel_peer_removal)
-        .build(kit)
-        .key(CANCEL_KEY)
-        .autofocus()
-        .press_on_return();
-    let panel = col()
-        .key(DIALOG_KEY)
-        .role("dialog")
-        .label(words.question)
-        .w_full()
-        .max_w(DIALOG_WIDTH)
-        .min_w(0.0)
-        .radius(kit.radius.xl)
-        .fill(c.layer_01)
-        .border(1.0, c.border_base)
-        .child(body)
-        .child(
-            row()
-                .w_full()
-                .px(16.0)
-                .py(12.0)
-                .gap(8.0)
-                .center_y()
-                .border_sides([1.0, 0.0, 0.0, 0.0], c.border_base)
-                .child(el().grow(1.0))
-                .child(cancel)
-                .child(confirm),
-        );
-    let panel = kit.elevate(panel, &kit.elevation.overlay);
-    let panel = if removing {
-        panel.modal_trap()
-    } else {
-        panel
-            .modal_tx(true, Window::cancel_peer_removal)
-            .modal_click_outside(true)
-    };
-    layer.push(
-        el().key("peer-removal-scrim")
-            .absolute(0.0, 0.0)
-            .w_full()
-            .h_full()
-            .fill(c.scrim)
-            .a11y_hidden(),
-    );
-    layer.push(
-        col()
-            .key("peer-removal-layer")
-            .absolute(0.0, 0.0)
-            .w_full()
-            .h_full()
-            .padding(16.0)
-            .center()
-            .child(panel),
-    );
+    .draw(window, kit, layer);
 }

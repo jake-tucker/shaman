@@ -50,8 +50,8 @@ use shaman_client_runtime::{
     Event, Reply, RuntimeEvent, RuntimeRequest, Wants, Whereabouts, owed, taking,
 };
 use shaman_protocol::{
-    Message, MessageRole, MessageStatus, Outlook, PeerCapability, PromptDelivery, SessionChange,
-    SessionReference, Workspace,
+    Message, MessageRole, MessageStatus, Outlook, PromptDelivery, SessionChange, SessionReference,
+    Workspace,
 };
 
 use crate::os::NotificationPress;
@@ -89,6 +89,7 @@ impl Window {
         Whereabouts {
             outlook: self.model.outlook().clone(),
             session: self.model.open().reference().cloned(),
+            held_posture: self.model.held_posture().cloned(),
         }
     }
 
@@ -116,7 +117,7 @@ impl Window {
             skills: self
                 .skill_catalog_request()
                 // No composer stands to complete them in.
-                .filter(|_| crate::restricted::withheld(self).is_none())
+                .filter(|_| self.model.why_no_composer().is_none())
                 .filter(|request| !self.has_skill_catalog_for(request)),
             thumbnails: self.pictures.awaited_requests(),
             notification_hold: self.model.next_notification_deadline(),
@@ -1252,8 +1253,8 @@ impl Window {
         let turned = self.apply(ClientEvent::Reader(ReaderAct::TurnOutlook(outlook.clone())));
         let directory = self
             .model
-            .access_on(&outlook)
-            .allows(PeerCapability::FilesystemRead)
+            .why_browsing_not_allowed(&outlook)
+            .is_none()
             .then(|| PathBuf::from("."));
         self.finish_turning_outlook_surfaces(
             outlook.clone(),

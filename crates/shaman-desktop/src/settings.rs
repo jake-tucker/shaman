@@ -59,6 +59,7 @@ use crate::run::Ask;
 use crate::whole_window::ServerStanding;
 use crate::window::Window;
 
+mod confirmation;
 pub(crate) mod peers;
 pub(crate) mod providers;
 #[cfg(test)]

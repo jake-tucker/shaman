@@ -9,8 +9,8 @@ use std::path::PathBuf;
 use shaman_client_model::entrance::ClientEvent;
 use shaman_managed_client::{AnotherRelease, StartupFailure};
 use shaman_protocol::{
-    AppearanceMode, AsideVisibility, CheckoutKind, Outlook, SessionReference, SessionStanding,
-    SidebarRowDensity, SidebarVisibility, Waiting,
+    AppearanceMode, AsideVisibility, CheckoutKind, Outlook, PostureCeiling, SessionReference,
+    SessionStanding, SidebarRowDensity, SidebarVisibility, Waiting,
 };
 
 use crate::fixtures;
@@ -1537,10 +1537,15 @@ pub(crate) const SCENES: &[Scene] = &[
     }),
     // The Model Picker's postures past the limit, then an ACP Provider's mode, disabled with why.
     ("access-model-picker", |w| {
-        access::pose_capped_picker(w, false);
+        access::pose_capped_picker(w, PostureCeiling::Routine, false);
     }),
     ("access-model-picker-mode", |w| {
-        access::pose_capped_picker(w, true);
+        access::pose_capped_picker(w, PostureCeiling::Routine, true);
+    }),
+    // A limit this build does not know, from a Remote newer than it: the tag, and the postures that may be past it saying what
+    // to update.
+    ("access-unknown-limit", |w| {
+        access::pose_capped_picker(w, PostureCeiling::Unknown, false);
     }),
     // The Workspace Picker and the metrics view of a Remote that allows neither browsing nor usage.
     ("access-no-browsing", |w| {

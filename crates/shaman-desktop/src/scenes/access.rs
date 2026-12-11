@@ -66,7 +66,7 @@ pub(super) fn pose_peer_edited(window: &mut Window) {
     fixtures::peers(window, vec![peer.clone()]);
     window.settings.peers.pose_edit(&peer, |draft| {
         draft.toggle(PeerCapability::AgentsRemote);
-        draft.reach(PostureCeiling::Routine);
+        draft.set_posture_ceiling(PostureCeiling::Routine);
     });
 }
 
@@ -242,10 +242,10 @@ pub(super) fn pose_capped_landing(window: &mut Window) {
     fixtures::landing_in_repository(window);
 }
 
-/// The Model Picker over a Session above this side's limit: the postures past it, and the Setting, disabled with why,
+/// The Model Picker over a Session above this side's limit, `ceiling`: the postures past it, and the Setting, disabled with why,
 /// and, where `with_mode`, an ACP Provider's mode too.
-pub(super) fn pose_capped_picker(window: &mut Window, with_mode: bool) {
-    open_on_studio(window, operating_to(PostureCeiling::Routine), |snapshot| {
+pub(super) fn pose_capped_picker(window: &mut Window, ceiling: PostureCeiling, with_mode: bool) {
+    open_on_studio(window, operating_to(ceiling), |snapshot| {
         snapshot.session.approval_posture = under(claude(ClaudePermissionMode::BypassPermissions));
     });
     let mut catalog = fixtures::sample_model_catalog();
