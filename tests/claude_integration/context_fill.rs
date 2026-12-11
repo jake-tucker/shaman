@@ -312,10 +312,19 @@ async fn invalid_raw_capacity_is_count_only_and_invalid_occupancy_never_uses_usa
 
 #[tokio::test]
 async fn unsupported_errors_and_timeouts_preserve_the_previous_measurement() {
-    for failure in [
-        r#"emit '{"type":"control_response","response":{"subtype":"error","request_id":"'"$request_id"'","error":"Unsupported control request subtype: get_context_usage"}}'"#,
-        r#"emit '{"type":"control_response","response":{"subtype":"error","request_id":"'"$request_id"'","error":"context unavailable"}}'"#,
-        ":",
+    // The measurement to be preserved is asked for under the same timeout, so
+    // it is long enough for a busy machine's CLI to answer within.
+    let timeout = Duration::from_millis(500);
+    for (failure, given_up_after) in [
+        (
+            r#"emit '{"type":"control_response","response":{"subtype":"error","request_id":"'"$request_id"'","error":"Unsupported control request subtype: get_context_usage"}}'"#,
+            Duration::ZERO,
+        ),
+        (
+            r#"emit '{"type":"control_response","response":{"subtype":"error","request_id":"'"$request_id"'","error":"context unavailable"}}'"#,
+            Duration::ZERO,
+        ),
+        (":", timeout),
     ] {
         let query = format!(
             r#"
@@ -329,14 +338,14 @@ async fn unsupported_errors_and_timeouts_preserve_the_previous_measurement() {
             snapshot(12400, "1000000")
         );
         let claude = fixture(&format!("{INIT}\n{RESULT}"), &query);
-        let session = Session::start(&claude, Duration::from_millis(40)).await;
+        let session = Session::start(&claude, timeout).await;
         session
             .wait(|s| s.session.context_fill == fill(12400, Some(1000000)))
             .await;
         session.next_turn().await;
         settled_session(&session.client, session.id, 1).await;
         wait_for_queries(&claude, 2).await;
-        tokio::time::sleep(Duration::from_millis(80)).await;
+        tokio::time::sleep(given_up_after + Duration::from_millis(80)).await;
         assert_eq!(
             session
                 .client
