@@ -964,10 +964,10 @@ impl SessionOperations {
                     tokio::time::sleep(wait).await;
                     wait = wait.saturating_mul(2).min(timings.retry_max);
                 }
-                gone @ (Followed::Deleted | Followed::Gone) => {
+                gone @ (Followed::Deleted | Followed::Gone(_)) => {
                     let ending = match gone {
-                        Followed::Deleted => self.why_deleted(&target).await,
-                        _ => RemoteEnding::PairingEnded,
+                        Followed::Gone(ending) => ending,
+                        _ => self.why_deleted(&target).await,
                     };
                     self.remote_subagents.followers().remove(&subagent);
                     if let Some(gone) = self.sessions.remote_target(subagent) {
@@ -1006,7 +1006,7 @@ impl SessionOperations {
         {
             Ok(events) => events,
             Err(OriginRefusal::Silent(silent)) if silent.is_revoked() => {
-                return Followed::Gone;
+                return Followed::Gone(RemoteEnding::PairingEnded);
             }
             // A Remote that lets no Agent here act there holds no Subagent of
             // this Server's either: it let go of each as it stopped letting
@@ -1216,9 +1216,9 @@ enum Followed {
     Unanswered,
     /// Its Remote deleted it, or holds it no longer, whyever that is.
     Deleted,
-    /// Its Remote takes this Server's key no longer, and will never answer for
-    /// it again.
-    Gone,
+    /// Its Remote will never answer for it again: it takes this Server's key
+    /// no longer, or lets no Agent here act there.
+    Gone(RemoteEnding),
 }
 
 /// Where `subagent`'s `brokered-events` stream is opened, asking what

@@ -259,6 +259,8 @@ pub(crate) struct ServingController {
 struct PeerRecords {
     file: PathBuf,
     records: Arc<RwLock<Vec<StoredPeer>>>,
+    /// Held by the one change under way, from what it reads to what it leaves.
+    changing: Arc<StdMutex<()>>,
     /// The Peers, by id, that last asked as older than this Server still
     /// speaks with and were refused for it: known only while the Server
     /// runs, and told again by the Peer's next request after it starts.
@@ -391,35 +393,37 @@ impl PeerRecords {
             .contains(id)
     }
 
-    /// Changes the records as `change` says: put back as they were where it
+    /// Changes the records as `change` says: left as they were where it
     /// refuses or they cannot be stored, and otherwise stored where it changed
     /// anything, answering whether it did along with what `change` answered.
     /// When each Peer was last seen is stored with them: where that alone
     /// moved, nothing is said to have changed and nobody is told.
+    ///
+    /// Every request a Peer makes reads them, so they are held from no reader
+    /// while they are stored: until they are, they stand as they did.
     fn change<T>(
         &self,
         change: impl FnOnce(&mut Vec<StoredPeer>) -> std::result::Result<T, PairingFailure>,
     ) -> std::result::Result<(T, bool), PairingFailure> {
-        let mut held = self.write();
-        let before = held.clone();
-        let answer = match change(&mut held) {
-            Ok(answer) => answer,
-            Err(refusal) => {
-                *held = before;
-                return Err(refusal);
-            }
-        };
-        let changed = *held != before;
-        self.take_last_seen(&mut held);
-        if *held == before {
+        let _changing = self
+            .changing
+            .lock()
+            .expect("Peer change lock is not poisoned");
+        let before = self.read().clone();
+        let mut changed = before.clone();
+        let answer = change(&mut changed)?;
+        let moved = changed != before;
+        self.take_last_seen(&mut changed);
+        if changed == before {
             return Ok((answer, false));
         }
-        if let Err(error) = write_private_json(&self.file, &*held) {
-            *held = before;
+        if let Err(error) = write_private_json(&self.file, &changed) {
             self.last_seen_not_stored();
             return Err(internal_pairing_failure(error));
         }
-        if !changed {
+        let mut held = self.write();
+        *held = changed;
+        if !moved {
             return Ok((answer, false));
         }
         // Ahead of anyone being told, so whoever acts on the telling finds
@@ -1084,6 +1088,7 @@ impl ServingController {
         let peers = PeerRecords {
             file: data_dir.join(PEERS_FILE),
             records: Arc::new(RwLock::new(peers)),
+            changing: Arc::default(),
             behind: Arc::default(),
             activity: PeerActivity::default(),
             changes: Arc::new(watch::channel(0).0),
@@ -5526,6 +5531,78 @@ mod tests {
             }
             assert_eq!(read, piece);
         }
+    }
+
+    /// Every request a Peer makes reads the records, so none waits on a change
+    /// to them being stored, however long that takes: they stand as they did
+    /// until it is, and as they did after all where it cannot be.
+    #[test]
+    fn the_peers_records_are_read_while_a_change_to_them_is_stored() {
+        let data = tempfile::tempdir().unwrap();
+        let peer = |key: &[u8]| enrolled(&fingerprint(key), key, "");
+        let records = PeerRecords {
+            file: data.path().join(PEERS_FILE),
+            records: Arc::new(RwLock::new(vec![peer(b"first")])),
+            changing: Arc::default(),
+            behind: Arc::default(),
+            activity: PeerActivity::default(),
+            changes: Arc::new(watch::channel(0).0),
+            ceilings: HeldCeilings::default(),
+        };
+        let keys = |records: &PeerRecords| {
+            let reading = records.clone();
+            let (told, hears) = std::sync::mpsc::channel();
+            std::thread::spawn(move || {
+                let read = reading.read().iter().map(|peer| peer.id.clone()).collect();
+                let _ = told.send(read);
+            });
+            hears
+                .recv_timeout(std::time::Duration::from_secs(5))
+                .map(|read: Vec<String>| read.len())
+                .expect("the records are read meanwhile")
+        };
+        let added = records.change(|peers| {
+            peers.push(peer(b"second"));
+            assert_eq!(keys(&records), 1, "the change has yet to be stored");
+            Ok(())
+        });
+        assert!(added.is_ok_and(|((), changed)| changed));
+        assert_eq!(keys(&records), 2);
+
+        // Where Windows holds the file from being replaced, for as long as it is waited for.
+        #[cfg(windows)]
+        {
+            let held = std::fs::File::open(&records.file).unwrap();
+            let changing = std::thread::spawn({
+                let records = records.clone();
+                let third = peer(b"third");
+                move || {
+                    records
+                        .change(|peers| {
+                            peers.push(third);
+                            Ok(())
+                        })
+                        .is_ok()
+                }
+            });
+            let mut reads = 0;
+            while !changing.is_finished() {
+                let began = std::time::Instant::now();
+                assert_eq!(keys(&records), 2);
+                assert!(began.elapsed() < std::time::Duration::from_millis(250));
+                reads += 1;
+            }
+            assert!(!changing.join().unwrap(), "it cannot be stored");
+            assert!(reads > 1, "it was waited for");
+            assert_eq!(keys(&records), 2, "so nothing has changed");
+            drop(held);
+        }
+        let refused = records.change(|peers| {
+            peers.clear();
+            Err::<(), _>(PairingFailure::new(SessionErrorCode::PeerNotFound, "no"))
+        });
+        assert!(refused.is_err());
+        assert_eq!(keys(&records), 2);
     }
 
     /// A Peer noted behind is behind no longer once it is removed, withdraws

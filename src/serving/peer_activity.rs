@@ -208,6 +208,7 @@ impl PeerListing {
         Self(PeerRecords {
             file: std::path::PathBuf::new(),
             records: Arc::default(),
+            changing: Arc::default(),
             behind: Arc::default(),
             activity: PeerActivity::default(),
             changes: Arc::new(watch::Sender::new(0)),

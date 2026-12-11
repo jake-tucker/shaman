@@ -212,6 +212,9 @@ pub struct Redeemer {
     identity: Arc<dyn Identity>,
     timings: RedeemerTimings,
     remotes: Arc<RwLock<Vec<StoredRemote>>>,
+    /// Held by the one change to the records under way, from what it reads to
+    /// what it leaves, and taken before any other lock here.
+    changing: Arc<StdMutex<()>>,
     /// Moves on with every change to the Remotes paired — one paired,
     /// removed, or rolled back — so what follows a Remote under one Pairing
     /// hears at once that it may no longer stand.
@@ -276,6 +279,7 @@ impl Redeemer {
             identity,
             timings,
             remotes: Arc::new(RwLock::new(remotes)),
+            changing: Arc::default(),
             pairing_changes: Arc::new(watch::channel(0).0),
             told_changes: Arc::new(watch::channel(0).0),
             grants_said: Arc::new(watch::channel(0).0),
@@ -1018,33 +1022,34 @@ impl Redeemer {
         Ok(answer)
     }
 
+    /// Waits for the change to the records under way, and holds off the next.
+    fn changing(&self) -> std::sync::MutexGuard<'_, ()> {
+        self.changing
+            .lock()
+            .expect("Remote change lock is not poisoned")
+    }
+
     /// Persists a change to the Remotes' records without firing listing
-    /// notifications or hooks yet, returning `(answer, changed)` with the
-    /// write lock already released.
+    /// notifications or hooks yet, returning `(answer, changed)`. Whatever is
+    /// asked of a Remote reads them, so they are held from no reader while
+    /// they are stored: until they are, they stand as they did.
     fn persist_remotes<T>(
         &self,
         change: impl FnOnce(&mut Vec<StoredRemote>) -> std::result::Result<T, PairingFailure>,
     ) -> std::result::Result<(T, bool), PairingFailure> {
-        let mut held = self
-            .remotes
-            .write()
-            .expect("Remote record lock is not poisoned");
-        let before = held.clone();
-        let answer = match change(&mut held) {
-            Ok(answer) => answer,
-            Err(refusal) => {
-                *held = before;
-                return Err(refusal);
-            }
-        };
-        if *held == before {
+        let _changing = self.changing();
+        let before = self.records();
+        let mut changed = before.clone();
+        let answer = change(&mut changed)?;
+        if changed == before {
             return Ok((answer, false));
         }
-        if let Err(error) = write_private_json(&self.data_dir.join(REMOTES_FILE), &*held) {
-            *held = before;
-            return Err(internal_pairing_failure(error));
-        }
-        drop(held);
+        write_private_json(&self.data_dir.join(REMOTES_FILE), &changed)
+            .map_err(internal_pairing_failure)?;
+        *self
+            .remotes
+            .write()
+            .expect("Remote record lock is not poisoned") = changed;
         Ok((answer, true))
     }
 
@@ -1053,22 +1058,24 @@ impl Redeemer {
     /// to store them is logged, and the next change stores them whole.
     /// Answers whether they changed.
     fn change_remotes_done(&self, change: impl FnOnce(&mut Vec<StoredRemote>)) -> bool {
-        let mut held = self
-            .remotes
-            .write()
-            .expect("Remote record lock is not poisoned");
-        let before = held.clone();
-        change(&mut held);
-        if *held == before {
+        let changing = self.changing();
+        let before = self.records();
+        let mut changed = before.clone();
+        change(&mut changed);
+        if changed == before {
             return false;
         }
-        if let Err(error) = write_private_json(&self.data_dir.join(REMOTES_FILE), &*held) {
+        self.remotes
+            .write()
+            .expect("Remote record lock is not poisoned")
+            .clone_from(&changed);
+        if let Err(error) = write_private_json(&self.data_dir.join(REMOTES_FILE), &changed) {
             tracing::warn!(
                 "the Remotes' records changed but could not be stored; the next change stores \
                  them: {error:#}"
             );
         }
-        drop(held);
+        drop(changing);
         self.note_listing_change();
         self.hooked(|hooks| hooks.changed(self));
         true
@@ -1389,6 +1396,7 @@ impl Redeemer {
         client: &Weak<PairingHttpClient>,
         said: &OfferedRelays,
     ) -> bool {
+        let _changing = self.changing();
         let clients = self
             .remote_clients
             .lock()
@@ -1563,11 +1571,11 @@ impl Redeemer {
         }
         let controller = self.clone();
         let stored = tokio::task::spawn_blocking(move || {
-            let remotes = controller
-                .remotes
-                .read()
-                .expect("Remote record lock is not poisoned");
-            write_private_json(&controller.data_dir.join(REMOTES_FILE), &*remotes)
+            let _changing = controller.changing();
+            write_private_json(
+                &controller.data_dir.join(REMOTES_FILE),
+                &controller.records(),
+            )
         })
         .await
         .unwrap_or_else(|error| Err(anyhow::anyhow!("the store was given up: {error}")));
@@ -3015,6 +3023,53 @@ mod tests {
                 .all(|remote| remote.status == RemoteStatus::Unavailable),
             "{remotes:?}"
         );
+    }
+
+    /// Whatever is asked of a Remote reads the records, so nothing asked waits
+    /// on a change to them being stored; and two changes at once both land.
+    #[test]
+    fn the_remotes_records_are_read_while_a_change_to_them_is_stored() {
+        let data = tempfile::tempdir().expect("create a data directory");
+        let redeemer = redeemer(&data);
+        let names = |redeemer: &Redeemer| {
+            let reading = redeemer.clone();
+            let (told, hears) = std::sync::mpsc::channel();
+            std::thread::spawn(move || {
+                let _ = told.send(reading.list_remotes().len());
+            });
+            hears
+                .recv_timeout(std::time::Duration::from_secs(5))
+                .expect("the records are read meanwhile")
+        };
+        let added = redeemer.change_remotes(|remotes| {
+            remotes.push(stored("desk", b"desk-key"));
+            assert_eq!(names(&redeemer), 0, "the change has yet to be stored");
+            Ok(())
+        });
+        assert!(added.is_ok());
+        assert_eq!(names(&redeemer), 1);
+        let dropped = redeemer.change_remotes_done(|remotes| {
+            remotes.push(stored("lab", b"lab-key"));
+            assert_eq!(names(&redeemer), 1);
+        });
+        assert!(dropped);
+
+        std::thread::scope(|scope| {
+            for at in 0..8 {
+                let redeemer = &redeemer;
+                scope.spawn(move || {
+                    let name = format!("remote-{at}");
+                    let added = redeemer.change_remotes(|remotes| {
+                        remotes.push(stored(&name, name.as_bytes()));
+                        Ok(())
+                    });
+                    assert!(added.is_ok());
+                });
+            }
+        });
+        assert_eq!(names(&redeemer), 10);
+        let kept: Vec<StoredRemote> = read_records(&data.path().join(REMOTES_FILE)).unwrap();
+        assert_eq!(kept.len(), 10, "and all of it is stored");
     }
 
     #[test]
