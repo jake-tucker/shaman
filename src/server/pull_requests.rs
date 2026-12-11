@@ -46,9 +46,9 @@ use crate::{
         PullRequestState, PullRequestStatus, PullRequestStatuses, PullRequestStatusesRequest,
         PullRequestWatchUntil, PushTarget, Repository, RepositoryId, ResolvePullRequestRequest,
         ResolvedPullRequest, SESSION_PULL_REQUEST_WATCH_PATH, SessionErrorCode, SessionId,
-        SessionPullRequestLink, SessionPullRequestLinks, UnlinkPullRequestRequest,
-        UnwatchPullRequestRequest, WatchPullRequestAnswer, WatchPullRequestRequest,
-        WorkingTreeStatus, WorkingTreeStatusRequest,
+        SessionPullRequestLink, SessionPullRequestLinks, SourceControlAvailability,
+        UnlinkPullRequestRequest, UnwatchPullRequestRequest, WatchPullRequestAnswer,
+        WatchPullRequestRequest, WorkingTreeStatus, WorkingTreeStatusRequest,
     },
     sessions::{CheckoutMove, HoldsNoLinks, PullRequestLinkError, SessionStore},
     source_control::{
@@ -555,9 +555,16 @@ impl PullRequests {
         directory: &Path,
     ) -> Result<(Repository, Option<CheckoutAssociation>), Failure> {
         let reading = self.source_control.resolve(directory, None).await;
-        let repository = reading.workspace.repository.ok_or_else(|| {
-            Failure::Workspace(format!("{} is in no Git repository", directory.display()))
-        })?;
+        let Some(repository) = reading.workspace.repository else {
+            let directory = directory.display();
+            return Err(Failure::Workspace(match reading.workspace.source_control {
+                // One Git could not read, or was too slow to, may be.
+                SourceControlAvailability::Unavailable { reason } => {
+                    format!("Git could not read {directory}: {reason}")
+                }
+                _ => format!("{directory} is in no Git repository"),
+            }));
+        };
         Ok((*repository, reading.checkout))
     }
 

@@ -51,7 +51,8 @@ use crate::{
         GitActionEventsQuery, GitActionId, GitActionOutcome, GitActionPhase, GitBranchOutcome,
         GitCommitOutcome, GitHookStream, GitPullRequestOutcome, GitPushOutcome, GitStackedAction,
         PullRequestLinkSource, RepositoryId, SessionError, SessionErrorCode, SessionId,
-        SessionPullRequestLink, SessionTimestamp, StackedGitActionRequest, StackedGitActionStarted,
+        SessionPullRequestLink, SessionTimestamp, SourceControlAvailability,
+        StackedGitActionRequest, StackedGitActionStarted,
     },
     provider::wait_for_shutdown,
     sessions::SessionStore,
@@ -297,6 +298,15 @@ impl GitActions {
                 repository: repository.id,
                 checkout,
             }),
+            _ if let SourceControlAvailability::Unavailable { reason } =
+                reading.workspace.source_control =>
+            {
+                // One Git could not read, or was too slow to, may be in one.
+                Err(refused(
+                    GitActionErrorKind::GitFailed,
+                    format!("Git could not read {}: {reason}", directory.display()),
+                ))
+            }
             _ => Err(refused(
                 GitActionErrorKind::NoWorktree,
                 format!("{} is in no Git worktree", directory.display()),

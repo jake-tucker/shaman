@@ -764,6 +764,42 @@ async fn a_branch_is_committed_pushed_and_opened_as_a_pull_request_its_session_l
     assert_eq!(status.pull_request.unwrap().pull_request.number, 12);
 }
 
+/// A machine too slow for Git to answer on is told so, never that the
+/// Worktree it is working in is no Repository's.
+#[tokio::test]
+async fn a_worktree_git_is_too_slow_to_read_is_not_said_to_be_in_no_repository() {
+    let clone = UserClone::new();
+    let served = Served::with(
+        &clone,
+        Setup {
+            reads_within: Some(Duration::ZERO),
+            ..Setup::default()
+        },
+    )
+    .await;
+    let (_, refused) = served
+        .refusal(
+            GIT_STACKED_ACTIONS_PATH,
+            json!({ "directory": clone.main, "action": "push" }),
+        )
+        .await;
+    assert_eq!(refused.kind, GitActionErrorKind::GitFailed);
+    let status = served
+        .ask(
+            Method::POST,
+            GIT_WORKING_TREE_STATUS_PATH,
+            &json!({ "directory": clone.main }),
+        )
+        .await
+        .text()
+        .await
+        .unwrap();
+    for said in [refused.message, status] {
+        assert!(said.contains("Git could not read "), "{said}");
+        assert!(!said.contains("is in no Git"), "{said}");
+    }
+}
+
 #[tokio::test]
 async fn a_base_the_repository_has_not_is_refused_before_anything_is_committed_or_pushed() {
     let clone = UserClone::new();

@@ -274,6 +274,8 @@ pub struct Setup {
     /// The most of a listing of changed files its Git is read for, where not
     /// as much as ever.
     pub listing_bytes: Option<usize>,
+    /// How long its Git has to read anything, where not as long as ever.
+    pub reads_within: Option<Duration>,
     /// How long a stop may take, and how long past that, where not as long as
     /// ever.
     pub shutdown: Option<(Duration, Duration)>,
@@ -291,6 +293,7 @@ impl Default for Setup {
             hook_grace: Duration::from_millis(200),
             errand_timeout: PROGRESS_DEADLINE,
             listing_bytes: None,
+            reads_within: None,
             shutdown: None,
             codex: None,
         }
@@ -347,6 +350,9 @@ impl Served {
             .with_shaman(env!("CARGO_BIN_EXE_shaman"));
         if let Some(bytes) = setup.listing_bytes {
             source_control = source_control.with_listing_bytes(bytes);
+        }
+        if let Some(reads_within) = setup.reads_within {
+            source_control = source_control.with_timeout(reads_within);
         }
         let server = spawn_with_source_control(
             config,
