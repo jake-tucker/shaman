@@ -16,6 +16,7 @@
 //! as it tells two machines apart (ADR-0095).
 
 use std::net::{IpAddr, Ipv4Addr};
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -63,6 +64,8 @@ pub struct HostedServer {
     config: ServerConfig,
     timings: ServerTimings,
     hosted: (ProviderId, Vec<ModelDescriptor>),
+    /// The configuration its Git is given, where not the machine's own.
+    git: Option<PathBuf>,
     /// Where its Peers dial it, once it Serves.
     route: Option<ObservedTcpProxy>,
     /// The directories it keeps its state and its Config Documents in, and
@@ -89,6 +92,22 @@ impl HostedServer {
         timings: ServerTimings,
         hosted: (ProviderId, Vec<ModelDescriptor>),
     ) -> Self {
+        Self::start_with(channel, timings, hosted, None).await
+    }
+
+    /// A Server as [`Self::start`] starts one, its Git configured by the
+    /// file `git` in place of this machine's own.
+    pub async fn start_with_git(channel: &str, timings: ServerTimings, git: &Path) -> Self {
+        let hosted = (ProviderId::new("claude"), claude_models());
+        Self::start_with(channel, timings, hosted, Some(git.to_owned())).await
+    }
+
+    async fn start_with(
+        channel: &str,
+        timings: ServerTimings,
+        hosted: (ProviderId, Vec<ModelDescriptor>),
+        git: Option<PathBuf>,
+    ) -> Self {
         let state = tempfile::tempdir().expect("create the Server's state directory");
         let config_root = tempfile::tempdir().expect("create the Server's config directory");
         let workspace = tempfile::tempdir().expect("create a directory the Server's tests work in");
@@ -99,7 +118,8 @@ impl HostedServer {
             shutdown_grace: Duration::from_millis(5),
             ..timings
         };
-        let (server, provider, runtime) = Self::spawn(&config, &timings, &hosted).await;
+        let (server, provider, runtime) =
+            Self::spawn(&config, &timings, &hosted, git.as_deref()).await;
         Self {
             server,
             provider,
@@ -107,6 +127,7 @@ impl HostedServer {
             config,
             timings,
             hosted,
+            git,
             route: None,
             directories: [state, config_root, workspace],
         }
@@ -116,6 +137,7 @@ impl HostedServer {
         config: &ServerConfig,
         timings: &ServerTimings,
         (provider, models): &(ProviderId, Vec<ModelDescriptor>),
+        configuration: Option<&Path>,
     ) -> (
         RunningServer,
         ControlledProvider,
@@ -124,7 +146,10 @@ impl HostedServer {
         let (runtime, controlled) =
             ControlledProvider::with_provider(provider.clone(), models.clone());
         // How soon Git answers is the machine's, and no test's of these.
-        let git = GitSourceControl::default().with_timeout(Duration::from_secs(60));
+        let mut git = GitSourceControl::default().with_timeout(Duration::from_secs(60));
+        if let Some(configuration) = configuration {
+            git = git.with_configuration_file(configuration);
+        }
         let server = super::enabled_server::spawn_with_source_control(
             config.clone(),
             vec![runtime.clone()],
@@ -154,12 +179,17 @@ impl HostedServer {
     }
 
     /// The directory its Clients find it beneath.
-    pub fn state_base(&self) -> &std::path::Path {
+    pub fn state_base(&self) -> &Path {
         self.directories[0].path()
     }
 
+    /// The directory its Config Documents are in.
+    pub fn config_root(&self) -> &Path {
+        self.directories[1].path()
+    }
+
     /// A directory its tests may work in, which outlives a restart.
-    pub fn workspace(&self) -> &std::path::Path {
+    pub fn workspace(&self) -> &Path {
         self.directories[2].path()
     }
 
@@ -311,19 +341,21 @@ impl HostedServer {
 
     /// The same Server stopped, its data directory `meanwhile` handed while
     /// it is stopped, and started again as [`Self::restart`] starts it.
-    pub async fn restart_with(self, meanwhile: impl FnOnce(&std::path::Path)) -> Self {
+    pub async fn restart_with(self, meanwhile: impl FnOnce(&Path)) -> Self {
         let Self {
             server,
             config,
             timings,
             hosted,
+            git,
             route,
             directories,
             ..
         } = self;
         server.shutdown().await.expect("stop the Server");
         meanwhile(config.data_dir());
-        let (server, provider, runtime) = Self::spawn(&config, &timings, &hosted).await;
+        let (server, provider, runtime) =
+            Self::spawn(&config, &timings, &hosted, git.as_deref()).await;
         let restarted = Self {
             server,
             provider,
@@ -331,6 +363,7 @@ impl HostedServer {
             config,
             timings,
             hosted,
+            git,
             route,
             directories,
         };
