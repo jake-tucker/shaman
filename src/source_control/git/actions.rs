@@ -3,8 +3,9 @@
 //! a push run the user's hooks, and perhaps a network, so each runs outside
 //! it.
 use super::{
-    guarded::{OnlyTo, settings_environment},
+    guarded::OnlyTo,
     hooked::{Stopped, Watched},
+    programs::{settings_environment, trusting},
     pull_requests::{BASE_BRANCH, default_branch, no_option, short_name},
     *,
 };
@@ -286,16 +287,16 @@ impl GitSourceControl {
         watch: &HookWatch<'_>,
     ) -> Result<MadeCommit, GitActionError> {
         let environment = [("GIT_INDEX_FILE", staged.index.as_os_str())];
-        let watched = self
-            .run_watched(
-                root,
-                &["commit", "--quiet", "--file=-"],
-                Some(message.as_bytes()),
-                &environment,
-                watch,
-            )
-            .await
-            .map_err(failed)?;
+        // Its hooks are the user's to have run, who asked for it.
+        let watched = trusting(self.run_watched(
+            root,
+            &["commit", "--quiet", "--file=-"],
+            Some(message.as_bytes()),
+            &environment,
+            watch,
+        ))
+        .await
+        .map_err(failed)?;
         if let Some(made) = self.made(root, staged, message, watched.success).await {
             return self.made_where_meant(root, staged, made).await;
         }
@@ -692,7 +693,8 @@ impl BranchActions for GitSourceControl {
         paths: Option<&[String]>,
         budget: ChangeBudget,
     ) -> Result<CommitChanges, GitActionError> {
-        self.changes_read_apart(root, paths, budget).await
+        // As the commit itself will read them.
+        trusting(self.changes_read_apart(root, paths, budget)).await
     }
 
     async fn make_branch(
@@ -788,7 +790,8 @@ impl BranchActions for GitSourceControl {
         if paths.is_some() {
             self.empty_index(root, &index, born).await.map_err(failed)?;
         }
-        self.stage(root, &index, paths).await?;
+        // Filters and all: what they make of a file is what is committed.
+        trusting(self.stage(root, &index, paths)).await?;
         let environment = [("GIT_INDEX_FILE", index.as_os_str())];
         let (files, all_listed) = self
             .staged_files(root, &environment, born)
@@ -1007,7 +1010,7 @@ impl BranchActions for GitSourceControl {
             settings = only.settings;
             settings.push((format!("remote.{}.pushurl", route.remote), only.name));
         }
-        let ssh = self.unasking_ssh(root).await;
+        let ssh = trusting(self.unasking_ssh(root)).await;
         let mut environment = cloning::unasking_environment(ssh.as_deref())
             .into_iter()
             .map(|(name, value)| (name.to_owned(), value.to_owned()))
@@ -1019,7 +1022,7 @@ impl BranchActions for GitSourceControl {
             .iter()
             .map(|(name, value)| (name.as_str(), OsStr::new(value)))
             .collect::<Vec<_>>();
-        self.pushed(
+        trusting(self.pushed(
             Pushed {
                 directory: root,
                 settled_in: root,
@@ -1031,7 +1034,7 @@ impl BranchActions for GitSourceControl {
             },
             route,
             watch,
-        )
+        ))
         .await
     }
     async fn remote_branch(
@@ -1045,8 +1048,11 @@ impl BranchActions for GitSourceControl {
             let reference = format!("refs/heads/{branch}");
             let mut args = cloning::NO_COMMAND_TRANSPORT.to_vec();
             args.extend(["ls-remote", "--exit-code", "--", remote, &reference]);
-            let ssh = self.unasking_ssh(root).await;
-            let environment = cloning::unasking_environment(ssh.as_deref());
+            let environment = self.unasking(root).await;
+            let environment = environment
+                .iter()
+                .map(|(name, value)| (*name, value.as_str()))
+                .collect::<Vec<_>>();
             let asked = self
                 .run(root, &args, self.remote_timeout, None, &environment)
                 .await;

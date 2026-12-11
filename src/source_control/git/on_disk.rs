@@ -1868,7 +1868,9 @@ mod tests {
         .unwrap();
         let (confirmed, commands) = counting_git(fixture.adapter.discover(&main)).await;
         assert_eq!(readings(&confirmed), read);
-        assert_eq!(commands, alone + 2 + read.len());
+        // Each with another before it, since what an included file names may be
+        // a program.
+        assert_eq!(commands, 2 * (alone + 2 + read.len()));
         // A Worktree whose own configuration Git refuses is unavailable,
         // though discovery from another Worktree never reads it.
         std::fs::write(&config, &contents).unwrap();

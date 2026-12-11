@@ -280,44 +280,48 @@ impl GitSourceControl {
         })
     }
 
-    /// The submodules initialized beneath `root`, at any depth, as `git
-    /// submodule status --recursive` lists them.
+    /// The submodules initialized beneath `root`, at any depth, by path: each
+    /// the index records as a gitlink where a Repository lies.
     ///
-    /// That command is a shell script that runs a tenth of a second on macOS,
-    /// and longer under Windows' bundled shell, while it can only ever list a
-    /// submodule the index records as a gitlink. So the index is read first,
-    /// and a Worktree recording none, as nearly every one does, has none
-    /// initialized without asking.
+    /// `git submodule status --recursive` would run Git in each on its own,
+    /// with whatever that submodule's configuration names; so each is asked
+    /// here of its own index, as the Worktree itself is.
     async fn initialized_submodules(&self, root: &Path) -> Result<Vec<String>, String> {
-        let index = self
-            .command_with_timeout(root, &["ls-files", "--stage", "-z"], self.mutation_timeout)
-            .await
-            .map_err(|e| e.to_string())?;
-        if !index.status.success() {
-            return Err(String::from_utf8_lossy(&index.stderr).into_owned());
+        let mut initialized = Vec::new();
+        let mut unread = vec![PathBuf::new()];
+        // Wherever a path leads, each is asked once, so none leads back.
+        let mut found = vec![crate::paths::canonical(root).map_err(|error| error.to_string())?];
+        while let Some(within) = unread.pop() {
+            let index = self
+                .command_with_timeout(
+                    &root.join(&within),
+                    &["ls-files", "--stage", "-z"],
+                    self.mutation_timeout,
+                )
+                .await?;
+            if !index.status.success() {
+                return Err(String::from_utf8_lossy(&index.stderr).into_owned());
+            }
+            for entry in index.stdout.split(|b| *b == 0) {
+                let Some(path) = entry
+                    .starts_with(b"160000 ")
+                    .then(|| entry.iter().position(|b| *b == b'\t'))
+                    .flatten()
+                    .map(|tab| within.join(String::from_utf8_lossy(&entry[tab + 1..]).as_ref()))
+                else {
+                    continue;
+                };
+                // One not initialized is an empty directory, or none.
+                let lies = crate::paths::canonical(root.join(&path))
+                    .ok()
+                    .filter(|lies| std::fs::symlink_metadata(lies.join(".git")).is_ok());
+                if let Some(lies) = lies.filter(|lies| !found.contains(lies)) {
+                    found.push(lies);
+                    initialized.push(path.to_string_lossy().into_owned());
+                    unread.push(path);
+                }
+            }
         }
-        if !index
-            .stdout
-            .split(|b| *b == 0)
-            .any(|entry| entry.starts_with(b"160000 "))
-        {
-            return Ok(Vec::new());
-        }
-        let output = self
-            .command_with_timeout(
-                root,
-                &["submodule", "status", "--recursive"],
-                self.mutation_timeout,
-            )
-            .await
-            .map_err(|e| e.to_string())?;
-        if !output.status.success() {
-            return Err(String::from_utf8_lossy(&output.stderr).into_owned());
-        }
-        Ok(String::from_utf8_lossy(&output.stdout)
-            .lines()
-            .filter(|line| !line.starts_with('-'))
-            .map(str::to_owned)
-            .collect())
+        Ok(initialized)
     }
 }

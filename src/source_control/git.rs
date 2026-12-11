@@ -22,12 +22,13 @@ mod named;
 mod on_disk;
 mod planning;
 mod preparation;
+mod programs;
 mod pull_requests;
 mod recovery;
 mod removal;
-pub(super) use guarded::quietly;
 pub(super) use on_disk::listed_source_control;
 use planning::managed_root;
+pub(super) use programs::trusting;
 
 /// How many listed Worktree roots discovery has Git confirm at once.
 const CONCURRENT_ROOT_CONFIRMATIONS: usize = 8;
@@ -508,18 +509,20 @@ impl GitSourceControl {
             .get_or_init(|| executable::on_path(self.timeout))
             .await;
         let mut command = Command::new(&executable.program);
-        // A Repository's configuration may name a program for Git to ask what
-        // changed, which nearly every reading runs: an Agent held to a sandbox
-        // writes that configuration, and this Git is held to none.
+        // What this runs may be named by a Repository an Agent writes, so all
+        // of that is settled in one place: see [`programs`].
+        let additions = Box::pin(self.additions(directory, args)).await?;
+        let (settings, asked) = args.split_at(programs::subcommand(args));
         command.arg("-C").arg(directory);
-        command.args(["-c", "core.fsmonitor=false"]);
-        command.args(args).stdin(stdin);
+        command.args(["-c", "core.fsmonitor=false"]).args(settings);
+        if let Some((subcommand, rest)) = asked.split_first() {
+            command.arg(subcommand).args(additions.flags).args(rest);
+        }
+        command.stdin(stdin);
         for (name, value) in &executable.environment {
             command.env(name, value);
         }
         command.envs(self.environment.iter().map(|(name, value)| (name, value)));
-        let quiet = Box::pin(self.quiet_environment(directory)).await;
-        command.envs(quiet.map_err(Unrun::Failed)?);
         // Ambient Git overrides must not redirect discovery into another checkout.
         for name in [
             "GIT_DIR",
@@ -528,9 +531,12 @@ impl GitSourceControl {
             "GIT_INDEX_FILE",
             "GIT_OBJECT_DIRECTORY",
             "GIT_ALTERNATE_OBJECT_DIRECTORIES",
+            // Nor have a program run for a diff that asks for none.
+            "GIT_EXTERNAL_DIFF",
         ] {
             command.env_remove(name);
         }
+        command.envs(additions.environment);
         if let Some(path) = &self.configuration_file {
             command.env("GIT_CONFIG_GLOBAL", path);
         }
@@ -999,7 +1005,8 @@ impl SourceControl for GitSourceControl {
         fetched: &super::FetchedPullRequest,
         working_in: &super::WorkingIn<'_>,
     ) -> Result<super::PullRequestCheckedOut, super::PullRequestCheckoutRefusal> {
-        self.check_out_pull_request(repository, directory, plan, fetched, working_in)
+        // The user asked for the files as their own Git would check them out.
+        trusting(self.check_out_pull_request(repository, directory, plan, fetched, working_in))
             .await
     }
 
