@@ -391,13 +391,15 @@ async fn deleting_the_parent_while_the_remote_is_unheard_deletes_the_subagent_th
     paired.shutdown().await;
 }
 
+/// The answer is lost by the conversation carrying it ending, once the Remote
+/// has done what was asked, and the ask made again finds nobody there: neither
+/// waits out how long a Remote is given to make a Worktree, which a loaded
+/// machine may need all of.
 #[tokio::test]
 async fn a_spawn_whose_answer_is_lost_is_refused_and_what_it_left_on_the_remote_is_deleted() {
     let mut paired = PairedServers::start(
         "remote-delegation-spawn-lost",
         ServerTimings {
-            remote_worktree_timeout: std::time::Duration::from_millis(1_500),
-            remote_reach_timeout: std::time::Duration::from_millis(500),
             remote_subagent_attempts: 2,
             remote_subagent_attempt_interval: std::time::Duration::from_millis(20),
             ..timings()
@@ -409,12 +411,18 @@ async fn a_spawn_whose_answer_is_lost_is_refused_and_what_it_left_on_the_remote_
     let mut spawn = remote_researcher(&held.repository);
     spawn["worktree"] = json!("map-seams");
 
-    let (refused, ()) = tokio::join!(delegating.client.refusal("spawn_subagent", spawn), async {
-        held.until_holding().await;
-        // What the Remote answers from here on is lost on its way back.
-        paired.serving.route_mut().lose_answers();
-        held.release();
-    },);
+    let (refused, start) =
+        tokio::join!(delegating.client.refusal("spawn_subagent", spawn), async {
+            held.until_holding().await;
+            // What the Remote answers from here on is lost on its way back.
+            paired.serving.route_mut().lose_answers();
+            held.release();
+            let start = timeout(PROGRESS_DEADLINE, paired.serving.provider.next_start())
+                .await
+                .expect("the Remote spawned the Subagent all the same");
+            paired.serving.route_mut().set_online(false).await;
+            start
+        },);
     assert!(
         refused.contains(
             "No subagent was spawned for you: whatever it may have begun there is deleted once \
@@ -431,11 +439,7 @@ async fn a_spawn_whose_answer_is_lost_is_refused_and_what_it_left_on_the_remote_
         "a spawn never confirmed stands no row"
     );
 
-    // The Remote spawned it all the same, and is asked to delete it until it
-    // says it has.
-    let start = timeout(PROGRESS_DEADLINE, paired.serving.provider.next_start())
-        .await
-        .expect("the Remote spawned the Subagent all the same");
+    // The Remote is asked to delete it until it says it has.
     let mut spawned = start.succeed(AgentIdentity {
         agent: AgentId::new("claude-agent"),
         selection: claude("haiku"),
@@ -738,8 +742,7 @@ async fn a_spawn_whose_first_answer_is_lost_is_asked_again_and_spawns_once() {
     let mut paired = PairedServers::start(
         "remote-delegation-spawn-again",
         ServerTimings {
-            remote_worktree_timeout: std::time::Duration::from_millis(1_500),
-            remote_subagent_attempt_interval: std::time::Duration::from_millis(20),
+            remote_subagent_attempt_interval: std::time::Duration::from_millis(100),
             ..timings()
         },
     )
@@ -753,13 +756,15 @@ async fn a_spawn_whose_first_answer_is_lost_is_asked_again_and_spawns_once() {
         delegating.client.call_tool("spawn_subagent", spawn),
         async {
             held.until_holding().await;
-            // The Remote's answer to the first ask is lost; once it has
-            // spawned, its answers come back again.
+            // The Remote's answer to the first ask is lost, and the
+            // conversation it was on ended once the Remote has spawned; its
+            // answers come back again from then on.
             paired.serving.route_mut().lose_answers();
             held.release();
             let start = timeout(PROGRESS_DEADLINE, paired.serving.provider.next_start())
                 .await
                 .expect("the Remote spawns the Subagent");
+            paired.serving.route_mut().cut_opened_after(0);
             paired.serving.route_mut().set_online(true).await;
             start.succeed(AgentIdentity {
                 agent: AgentId::new("claude-agent"),
