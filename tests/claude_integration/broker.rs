@@ -19,9 +19,10 @@ use crate::claude_integration::support::{
     opened_session, session_where, settled_session,
 };
 use crate::support::{
-    begin_sidekick,
+    PROGRESS_DEADLINE, begin_sidekick,
     broker::{
-        McpClient, takes_a_call_for_the_sessions_own_while_it_works_alone,
+        McpClient, takes_a_call_for_whoever_the_stream_says_whichever_comes_first,
+        takes_a_call_naming_nothing_for_the_sessions_own_while_it_works_alone,
         tells_a_native_subagent_by_its_tool_use, untimed_sidekick_report,
     },
 };
@@ -33,6 +34,7 @@ use shaman::{
     },
     provider::{ClaudeRuntime, SubagentReport, SubagentReportOutcome},
 };
+use tokio::time::Duration;
 
 /// One agent Message and the terminal result that Settles the Turn, from a loop the message began
 /// at rest: the CLI reports it `queued` and at once `started`, and `completed` after that loop's
@@ -920,10 +922,12 @@ const CALLS_OF_TWO_AGENTS: &str = r#"      emit '{"type":"stream_event","event":
 #[tokio::test]
 async fn a_native_subagents_calls_are_told_from_its_parents_by_their_tool_use() {
     let claude = conversation_fixture(CALLS_OF_TWO_AGENTS);
-    let mut live = LiveTurn::start(
+    let mut live = LiveTurn::start_placing_calls_within(
         ClaudeRuntime::new(claude.executable()),
         "claude-broker-native",
         "Delegate the survey",
+        false,
+        PROGRESS_DEADLINE,
     )
     .await;
     let launch = claude.wait_for_launch_carrying("--session-id").await;
@@ -954,59 +958,69 @@ async fn a_native_subagents_calls_are_told_from_its_parents_by_their_tool_use() 
     live.shutdown().await;
 }
 
-/// Nor is a Sidekick's native Subagent a Sidekick.
-#[tokio::test]
-async fn a_sidekicks_native_subagent_is_offered_nothing_that_is_a_sidekicks_alone() {
-    let claude = conversation_fixture(CALLS_OF_TWO_AGENTS);
-    let live = LiveTurn::start_as_sidekick(
+/// Checks that a call of `tool` made in a Session of its own, or the Sidekick's
+/// where `sidekick`, is taken for the agent Claude's stream says made it, though
+/// Claude may call the Broker before its stream says even that a subagent began.
+async fn a_call_is_whose_the_stream_says(name: &'static str, sidekick: bool, tool: &str) {
+    let claude = conversation_fixture(&format!(
+        "      wait_for \"$CLAUDE_FIXTURE_RELEASE\"\n{CALLS_OF_TWO_AGENTS}"
+    ));
+    let live = LiveTurn::start_placing_calls_within(
         ClaudeRuntime::new(claude.executable()),
-        "claude-broker-native-sidekick",
-        "What is going on?",
+        name,
+        "Delegate the survey",
+        sidekick,
+        PROGRESS_DEADLINE,
     )
     .await;
     let launch = claude.wait_for_launch_carrying("--session-id").await;
     let server = broker_server(&claude.mcp_config_of(&launch)).clone();
-    let calling = async |tool_use: &str| {
-        let mut client = McpClient::presenting(
-            server["url"].as_str().expect("the Broker's URL"),
-            server["headers"]["Authorization"]
-                .as_str()
-                .map(str::to_owned),
-        )
-        .with_call_meta(json!({ "claudecode/toolUseId": tool_use }));
-        client.initialize().await;
-        client
-    };
-    let sessions = calling("toolu_own-1")
-        .await
-        .call_tool("list_sessions", json!({}))
-        .await;
-    assert_ne!(sessions["isError"], true, "{sessions}");
-    let refused = calling("toolu_native-1")
-        .await
-        .call_tool_error("list_sessions", json!({}))
-        .await;
-    assert!(
-        refused.to_string().contains("offers no Tool named"),
-        "{refused}"
-    );
+    takes_a_call_for_whoever_the_stream_says_whichever_comes_first(
+        server["url"].as_str().expect("the Broker's URL"),
+        server["headers"]["Authorization"]
+            .as_str()
+            .expect("a token"),
+        "claudecode/toolUseId",
+        ("toolu_own", "toolu_native"),
+        tool,
+        || claude.release(),
+    )
+    .await;
     live.shutdown().await;
 }
 
-/// With no native Subagent at work a call is the Session's own, whatever it
-/// names, as it would be were Claude to stop naming its tool use.
+#[tokio::test]
+async fn a_call_is_taken_for_whoever_the_stream_says_whichever_comes_first() {
+    a_call_is_whose_the_stream_says(
+        "claude-broker-native-order",
+        false,
+        "list_session_pull_requests",
+    )
+    .await;
+}
+
+/// Nor is a Sidekick's native Subagent a Sidekick.
+#[tokio::test]
+async fn a_sidekicks_native_subagent_is_offered_nothing_that_is_a_sidekicks_alone() {
+    a_call_is_whose_the_stream_says("claude-broker-native-sidekick", true, "list_sessions").await;
+}
+
+/// With no native Subagent at work a call that names no tool use is the
+/// Session's own, as every one would be were Claude to stop naming it.
 #[tokio::test]
 async fn a_call_no_one_is_named_for_is_the_agents_own_while_it_works_alone() {
     let claude = conversation_fixture("      :\n");
-    let live = LiveTurn::start(
+    let live = LiveTurn::start_placing_calls_within(
         ClaudeRuntime::new(claude.executable()),
         "claude-broker-alone",
         "Look at it yourself",
+        false,
+        Duration::from_millis(20),
     )
     .await;
     let launch = claude.wait_for_launch_carrying("--session-id").await;
     let server = broker_server(&claude.mcp_config_of(&launch)).clone();
-    takes_a_call_for_the_sessions_own_while_it_works_alone(
+    takes_a_call_naming_nothing_for_the_sessions_own_while_it_works_alone(
         server["url"].as_str().expect("the Broker's URL"),
         server["headers"]["Authorization"]
             .as_str()

@@ -183,16 +183,37 @@ matched to the Agent that made it by that id (ADR-0035), so a native Claude or
 Copilot Subagent is held to what any Subagent is, a Sidekick's included (#544).
 `tools/list` still names no one and lists what the token's Session is offered; a
 call of a Tool that is not the Subagent's is refused, as a native Codex
-Subagent's is. Fallback, for a harness that names no tool use, a tool use whose call came
-before, or one its stream does not name within two seconds: while a native Subagent is at work, what a native Subagent may
-have, and otherwise the token's Session at once. A `threadId` in either's call is
-passed over: neither sends one.
+Subagent's is. A call may come before its stream has shown even that a native
+Subagent began, so one that names a tool use is the token's Session's only once
+the stream has shown that tool use as the main agent's. Fallbacks:
+
+- A tool use the stream does not show within two seconds: what a native Subagent
+  may have, whether or not one is known to be at work. Shaman logs a warning
+  naming the tool use.
+- A harness that names no tool use, or names one of the main agent's whose call
+  came before: the same while a native Subagent is at work, and otherwise the
+  token's Session, at once.
+
+A `threadId` in either's call is passed over: neither sends one.
+
+**Restarts and resumes.** What tells of calls is held with the Session's
+connection, so it outlasts a Claude process replaced within it; a Server started
+again mints a new token and reads a new stream. A resumed conversation goes on
+with new tool uses, which the new stream shows: Claude closes one cut off as
+interrupted, and Shaman never asks Copilot to continue pending work
+(`continue_pending_work`). The one way found for an old id to be called is a
+hook of the user's own deferring Claude's call until a resume. Within one
+connection that tool use was told of already, and is taken as usual. After the
+Server restarted nothing has shown it, so it has the first fallback, and the
+Agent is told to call again, which makes a new tool use. Read from Claude Code
+2.1.331's program and the Copilot SDK 2.0.1, not captured.
 
 ### Checking it again
 
 A Server logs a warning, once for each harness, that it "names no tool use in
-what it asks of the Broker" where a call came under neither key. Do this when
-that is seen, and when either harness is taken up in a new major version:
+what it asks of the Broker" where a call came under neither key, and one for
+every call it "did not say in time who made". Do this when either is seen,
+and when either harness is taken up in a new major version:
 
 1. Have the harness make the calls above against an endpoint that records them.
    `SHAMAN_BROKER_CAPTURE=1 cargo run --example broker_harness_capture -- claude
@@ -209,5 +230,9 @@ that is seen, and when either harness is taken up in a new major version:
 3. Read whether the stream still says whose each is: `parent_tool_use_id` beside
    Claude's, `agentId` in the envelope of Copilot's.
 4. Where the key is only named otherwise, add it to `TOOL_USE_KEYS` in
-   `src/broker/mcp.rs`. Where nothing equals the id, nothing need be done: the
-   fallback above is what then holds.
+   `src/broker/mcp.rs`. Where no key is sent at all, nothing need be done: the
+   second fallback above is what then holds. Where a key is sent but the stream
+   names its tool uses or the Broker's Tools otherwise, correct what reads the
+   stream (`broker_calls_in` in `src/provider/claude/projection.rs`,
+   `broker_call_started` in `src/provider/copilot/projection.rs`): until then
+   the main agent's own calls have only what a native Subagent may.

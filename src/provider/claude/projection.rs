@@ -124,7 +124,7 @@ use crate::provider::{
 /// The tool uses in `message` that are calls of the Broker's Tools, and the
 /// conversation they are of. Every tool use is in an assistant message, and the
 /// loop's own in a chunk before it.
-fn broker_calls_in(message: &Value) -> (ConversationKey, Vec<String>) {
+pub(super) fn broker_calls_in(message: &Value) -> (ConversationKey, Vec<String>) {
     let blocks = match message.get("type").and_then(Value::as_str) {
         Some("assistant") => message["message"]["content"]
             .as_array()
@@ -1079,7 +1079,8 @@ impl ClaudeProjection {
             calls.heard(projected);
         }
         // Once the message has been read, which may be what says whose the
-        // conversation is.
+        // conversation is. The loop's own were told of as the message came
+        // ([`super::transport::ConversationSink`]).
         for id in made {
             calls.made(
                 &id,

@@ -218,7 +218,7 @@ impl ClaudeApprovals {
         let settlement = transport.decision_settlement()?;
         Self::send_response(&transport, &native.request_id, response).await?;
         if declined && let Some(tool_use_id) = native.tool_use_id {
-            let _ = conversation.send(Ok(ConversationItem::ToolUseDeclined {
+            conversation.send(Ok(ConversationItem::ToolUseDeclined {
                 tool_use_id,
                 input: native.input,
                 message: DECLINED_MESSAGE.to_owned(),
