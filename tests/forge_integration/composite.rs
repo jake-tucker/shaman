@@ -66,6 +66,11 @@ use crate::{
 const DESK_TOKEN: &str = "ghp_Dk7qV2mZx9RtLw4HsPfN8cYbJ3gUeA1o6TiK";
 /// The studio's, saved by its user in its settings.
 const STUDIO_TOKEN: &str = "ghp_Sx5nB8vQk2WpTz7MdRj4LhYc9GfUa3EeO1iS";
+/// A token somebody else pasted into what they wrote, and a remark with it.
+const PASTED: &str = "ghp_PqR7sT1uV5wX9yZ3aB8cD2eF6gH0iJ4kL7mN";
+const REMARK: &str =
+    "Steady\u{2066} it <b>here</b> too, as ghp_PqR7sT1uV5wX9yZ3aB8cD2eF6gH0iJ4kL7mN says.";
+
 /// `secret` as it might be told or written down by somebody who did not mean
 /// to: whole, its ends alone, spelled for a URL, or within something in
 /// base64, wherever in that it falls.
@@ -867,9 +872,10 @@ async fn two_servers_issues_are_one_list_and_each_ones_github_is_its_own() {
 #[tokio::test]
 async fn work_on_a_remote_is_led_from_an_issue_to_its_merge() {
     let mut paired = Paired::start().await;
-    paired
-        .hub
-        .stands(|world| world.issue_body = "wobble ".repeat(3000));
+    paired.hub.stands(|world| {
+        // Its first 8 KiB end within a token somebody pasted.
+        world.issue_body = format!("\u{202e}{}{PASTED} and on", "wobble ".repeat(1169));
+    });
     let main = paired.widget.main.clone();
 
     // The Agent is told what the issue says, 8 KiB of it, ahead of the user's
@@ -889,6 +895,9 @@ async fn work_on_a_remote_is_led_from_an_issue_to_its_merge() {
     };
     let carried = context.to_string().matches("wobble ").count() * "wobble ".len();
     assert!((8180..=8192).contains(&carried), "{carried}");
+    let context = context.to_string();
+    assert!(context.contains("cut short"), "{context}");
+    assert!(!context.contains("ghp_") && !context.contains('\u{202e}'));
     let transcript = paired.snapshot(id).await;
     assert_eq!(transcript.prompts.len(), 1);
     assert_eq!(transcript.prompts[0].text, "Stop it");
@@ -1011,9 +1020,7 @@ async fn work_on_a_remote_is_led_from_an_issue_to_its_merge() {
     assert!(watched.is_some_and(|watch| !watch.holding), "{watched:?}");
     let said_at = moment(paired.clock.now().0 / 1000 + 1);
     paired.hub.stands(|world| {
-        world
-            .remarks
-            .push(("octo", "Steady it <b>here</b> too.", said_at));
+        world.remarks.push(("octo", REMARK, said_at));
     });
     paired.hand.advance(SWEEP);
     let woken = paired.woken().await;
@@ -1021,7 +1028,9 @@ async fn work_on_a_remote_is_led_from_an_issue_to_its_merge() {
         panic!("it is told of the remark: {:?}", woken.turn.reports());
     };
     assert!(
-        remarked.to_string().contains("Steady it here too."),
+        remarked
+            .to_string()
+            .contains("\"Steady it here too, as [credential withheld] says.\""),
         "{remarked}"
     );
     paired.finishes(id, woken).await;
@@ -1074,7 +1083,7 @@ async fn work_on_a_remote_is_led_from_an_issue_to_its_merge() {
         .unwrap()
         .iter()
         .map(|thread| unquoted(&thread["comments"][0]["body"]))
-        .any(|said| said.contains("too."));
+        .any(|said| said == "Steady it <b>here</b> too, as [credential withheld] says.");
     assert!(remark, "{read}");
     let logs = answer(
         "read_ci_logs",
@@ -1260,6 +1269,7 @@ async fn a_forks_pull_request_is_checked_out_on_a_remote_and_worked_on_there() {
     assert!(context.contains("<pull-request-text-"), "{context}");
     assert!(context.contains("Title: Fix it"), "{context}");
     assert!(context.contains("Branches: main ← patch-1"), "{context}");
+    assert!(context.contains("\nWhy not\n"), "{context}");
     let transcript = paired.snapshot(id).await;
     assert_eq!(transcript.prompts[0].text, "Stop it");
     assert!(
