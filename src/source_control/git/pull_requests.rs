@@ -136,9 +136,13 @@ pub(super) struct ListedRef {
     upstream: Option<String>,
     /// The ref it points to, where it is symbolic.
     points_to: Option<String>,
-    /// When its commit was made, in seconds since the epoch.
-    committed_at: i64,
+    /// When its commit was made, in seconds since the epoch, where that was
+    /// asked: none otherwise.
+    committed_at: Option<i64>,
 }
+
+/// How `for-each-ref` spells a [`ListedRef`], but for when it was committed to.
+const REF: &str = "%(HEAD)%1f%(refname)%1f%(objectname)%1f%(upstream:short)%1f%(symref)";
 
 fn listed_refs(listed: &str) -> Vec<ListedRef> {
     listed
@@ -152,10 +156,7 @@ fn listed_refs(listed: &str) -> Vec<ListedRef> {
                 commit: fields.next()?.to_owned(),
                 upstream: fields.next().and_then(some),
                 points_to: fields.next().and_then(some),
-                committed_at: fields
-                    .next()
-                    .and_then(|at| at.parse().ok())
-                    .unwrap_or_default(),
+                committed_at: fields.next().and_then(|at| at.parse().ok()),
             })
         })
         .collect()
@@ -320,7 +321,7 @@ impl GitSourceControl {
         }
         let mut status = LocalWorkingTreeStatus::default();
         parse_status(&output.stdout, &mut status);
-        let listed = self.listed_refs(directory).await?;
+        let listed = self.dated_refs(directory).await?;
         status.default_base_branch = default_branch(&listed);
         status.base_branches = base_branches(&listed, status.default_base_branch.as_deref());
         if let Some(default) = &status.default_base_branch {
@@ -340,21 +341,22 @@ impl GitSourceControl {
         Ok(status)
     }
 
-    /// Every local and remote-tracking branch.
+    /// Every local and remote-tracking branch, read from the refs alone.
     pub(super) async fn listed_refs(&self, directory: &Path) -> Result<Vec<ListedRef>, String> {
-        Ok(listed_refs(
-            &self
-                .output_of(
-                    directory,
-                    &[
-                        "for-each-ref",
-                        "--format=%(HEAD)%1f%(refname)%1f%(objectname)%1f%(upstream:short)%1f%(symref)%1f%(committerdate:unix)",
-                        "refs/remotes",
-                        "refs/heads",
-                    ],
-                )
-                .await?,
-        ))
+        self.refs_as(directory, REF).await
+    }
+
+    /// [`Self::listed_refs`], and when each was last committed to, which reads
+    /// the commit of every one.
+    async fn dated_refs(&self, directory: &Path) -> Result<Vec<ListedRef>, String> {
+        self.refs_as(directory, &format!("{REF}%1f%(committerdate:unix)"))
+            .await
+    }
+
+    async fn refs_as(&self, directory: &Path, format: &str) -> Result<Vec<ListedRef>, String> {
+        let format = format!("--format={format}");
+        let args = ["for-each-ref", &format, "refs/remotes", "refs/heads"];
+        Ok(listed_refs(&self.output_of(directory, &args).await?))
     }
 
     /// What the Worktree `directory` is in stands on, read from its refs
