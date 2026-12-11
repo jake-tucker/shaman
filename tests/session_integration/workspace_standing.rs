@@ -39,6 +39,33 @@ use crate::session_integration::{
     },
 };
 
+/// Moves the directory at `from` to `to`, as taking a drive away or bringing
+/// it back does here: `what` names which. Windows refuses to while anything
+/// holds a file or directory open beneath it, as the Server or a `git` reading
+/// it does for a moment, so there it is tried again until they have let go,
+/// for as long as any progress may take. Anywhere else a refusal is one.
+async fn moved(from: &Path, to: &Path, what: &str) {
+    const ACCESS_DENIED: i32 = 5;
+    const SHARING_VIOLATION: i32 = 32;
+    let tried_since = std::time::Instant::now();
+    loop {
+        match std::fs::rename(from, to) {
+            Ok(()) => return,
+            Err(error)
+                if cfg!(windows)
+                    && matches!(
+                        error.raw_os_error(),
+                        Some(ACCESS_DENIED | SHARING_VIOLATION)
+                    )
+                    && tried_since.elapsed() < PROGRESS_DEADLINE =>
+            {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+            Err(error) => panic!("{what}: {error}"),
+        }
+    }
+}
+
 /// What a listing says of a Workspace's standing: where it is presented,
 /// and why it cannot be opened, where it cannot.
 fn standing(workspace: &Workspace) -> (PathBuf, Option<WorkspaceUnavailability>) {
@@ -244,7 +271,7 @@ async fn an_entry_whose_holder_is_moved_away_is_kept_unavailable_across_restarts
     assert_eq!(standings(&server, &client).await, [(atlas.clone(), None)]);
 
     let unplugged = home.join("unplugged");
-    std::fs::rename(&drive, &unplugged).expect("take the drive away");
+    moved(&drive, &unplugged, "take the drive away").await;
 
     let away = [(
         atlas.clone(),
@@ -272,7 +299,7 @@ async fn an_entry_whose_holder_is_moved_away_is_kept_unavailable_across_restarts
         "a restart drops nothing whose holder cannot be read"
     );
 
-    std::fs::rename(&unplugged, &drive).expect("bring the drive back");
+    moved(&unplugged, &drive, "bring the drive back").await;
     assert_eq!(
         standings(&restarted, &client).await,
         [(atlas.clone(), None)],
@@ -784,7 +811,12 @@ async fn a_root_respelled_as_where_its_link_led_while_neither_resolves_takes_not
     assert_eq!(standings(&server, &client).await, [(atlas.clone(), None)]);
 
     let unmounted = home.join("unmounted");
-    std::fs::rename(&mount, &unmounted).expect("take the mount away, the link left dangling");
+    moved(
+        &mount,
+        &unmounted,
+        "take the mount away, the link left dangling",
+    )
+    .await;
     client
         .mutate_setting(SettingMutation::WorkspaceRoots {
             value: Some(vec![spelled(&projects).to_owned()]),
@@ -800,7 +832,7 @@ async fn a_root_respelled_as_where_its_link_led_while_neither_resolves_takes_not
         "what was discovered through the link is kept, while neither spelling resolves"
     );
 
-    std::fs::rename(&unmounted, &mount).expect("bring the mount back");
+    moved(&unmounted, &mount, "bring the mount back").await;
     assert_eq!(standings(&server, &client).await, [(atlas.clone(), None)]);
     assert_eq!(
         description_at(&server, &client, &atlas).await,
@@ -911,10 +943,10 @@ async fn a_root_respelled_as_where_its_link_led_while_its_drive_is_gone_takes_no
     server.shutdown().await.expect("shut down server");
 
     let unmounted = home.join("unmounted");
-    std::fs::rename(&drive, &unmounted).expect("take the drive away");
+    moved(&drive, &unmounted, "take the drive away").await;
     for (state, drive_back) in [("the drive gone", false), ("the drive back", true)] {
         if drive_back {
-            std::fs::rename(&unmounted, &drive).expect("bring the drive back");
+            moved(&unmounted, &drive, "bring the drive back").await;
         }
         let (_, restarted) =
             server_with_roots(&home, CHANNEL, &[spelled(&projects)], Duration::ZERO).await;
@@ -960,7 +992,7 @@ async fn a_root_taken_away_while_its_drive_is_gone_takes_what_was_discovered_und
     assert_eq!(standings(&server, &client).await, [(atlas.clone(), None)]);
 
     let unplugged = home.join("unplugged");
-    std::fs::rename(&drive, &unplugged).expect("take the drive away");
+    moved(&drive, &unplugged, "take the drive away").await;
     client
         .mutate_setting(SettingMutation::WorkspaceRoots {
             value: Some(vec![spelled(&local).to_owned()]),
@@ -973,7 +1005,7 @@ async fn a_root_taken_away_while_its_drive_is_gone_takes_what_was_discovered_und
         "what was discovered under it is dropped at once, the drive gone"
     );
 
-    std::fs::rename(&unplugged, &drive).expect("bring the drive back");
+    moved(&unplugged, &drive, "bring the drive back").await;
     assert_eq!(
         standings(&server, &client).await,
         [],
@@ -1043,7 +1075,7 @@ async fn a_root_taken_away_while_its_drive_is_gone_leaves_what_an_alias_still_na
     assert_eq!(standings(&server, &client).await, [(atlas.clone(), None)]);
 
     let unplugged = home.join("unplugged");
-    std::fs::rename(&drive, &unplugged).expect("take the drive away");
+    moved(&drive, &unplugged, "take the drive away").await;
     client
         .mutate_setting(name(&[&alias]))
         .await
@@ -1057,7 +1089,7 @@ async fn a_root_taken_away_while_its_drive_is_gone_leaves_what_an_alias_still_na
         "what was discovered under it is kept while the alias still named may be the Root"
     );
 
-    std::fs::rename(&unplugged, &drive).expect("bring the drive back");
+    moved(&unplugged, &drive, "bring the drive back").await;
     assert_eq!(standings(&server, &client).await, [(atlas.clone(), None)]);
     assert_eq!(
         description_at(&server, &client, &atlas).await,
@@ -1132,7 +1164,7 @@ async fn a_root_respelled_as_an_alias_takes_what_it_held_when_the_alias_is_taken
         server_with_roots(&home, CHANNEL, &[&alias, spelled(&local)], Duration::ZERO).await;
     let client = connected_client(&home.join("state"), CHANNEL).await;
     let unplugged = home.join("unplugged");
-    std::fs::rename(&drive, &unplugged).expect("take the drive away");
+    moved(&drive, &unplugged, "take the drive away").await;
     client
         .mutate_setting(name(&[spelled(&local)]))
         .await
