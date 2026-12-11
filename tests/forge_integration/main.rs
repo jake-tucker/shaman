@@ -2,7 +2,9 @@
 //! (`support::fake_github`) and the fake `gh` (`support::test_stub`): which
 //! credential speaks for the user on a host, how `gh` is run, how a host's
 //! rate limits are kept to, how reads are revalidated, batched and kept, how
-//! its images are proxied, and what of it crosses a Pairing.
+//! its images are proxied, and what of it crosses a Pairing. `composite` leads
+//! one piece of work through all of it, issues and git actions too, across two
+//! paired Servers.
 
 mod batching;
 mod broker;
