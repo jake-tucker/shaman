@@ -30,7 +30,7 @@ use crate::{
     clock::ServerClock,
     forge::{
         ApiRequest, BatchPolicy, Forge, ForgeCredential, ForgeError, ForgeHost, Priority,
-        ReadCache, cache::ttl,
+        ReadCache, cache::ttl, hygiene,
     },
     protocol::{
         CommentOnIssueRequest, CreateIssueRequest, ForgeErrorKind, IssueCandidates,
@@ -209,7 +209,8 @@ impl GitHubIssues {
 }
 
 /// What REST says of a refusal: what each thing it would not take was refused
-/// for, where it says, since it calls them all `Validation Failed`.
+/// for, where it says, since it calls them all `Validation Failed`; in words
+/// anybody may be told.
 fn refusal_words(body: &Value) -> Option<String> {
     let each = body["errors"]
         .as_array()
@@ -218,11 +219,12 @@ fn refusal_words(body: &Value) -> Option<String> {
         .filter_map(|error| error["message"].as_str())
         .collect::<Vec<_>>()
         .join("; ");
-    if each.is_empty() {
-        body["message"].as_str().map(str::to_owned)
+    let words = if each.is_empty() {
+        body["message"].as_str()?
     } else {
-        Some(each)
-    }
+        each.as_str()
+    };
+    Some(hygiene::refusal(words))
 }
 
 /// How one operation asks GitHub, every step of it alike: of which host, with
