@@ -128,6 +128,15 @@ impl UserClone {
             .env("GIT_CONFIG_GLOBAL", &self.config)
             .env("GIT_CONFIG_NOSYSTEM", "1")
             .env("GIT_TERMINAL_PROMPT", "0");
+        // A test that gave up its console has Windows open a window for a Git
+        // it starts, which whatever becomes of that window then ends.
+        #[cfg(windows)]
+        {
+            use std::os::windows::process::CommandExt as _;
+
+            const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+            command.creation_flags(CREATE_NO_WINDOW);
+        }
         command
     }
 
