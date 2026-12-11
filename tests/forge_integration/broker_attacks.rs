@@ -398,6 +398,70 @@ async fn a_branch_of_a_shallow_clone_is_pushed() {
     shaman.stop().await;
 }
 
+/// Nor is a clone that left out what it did not need kept from pushing by what
+/// it left out: that is asked for where the branch goes.
+#[tokio::test]
+async fn a_branch_of_a_partial_clone_is_pushed() {
+    let mut shaman = Shaman::with("attack-partial", Widget::partial()).await;
+    let mut agent = shaman.agent().await;
+    let opened = agent.answer("create_pull_request", fix_it()).await;
+    assert_eq!(opened["created"], true, "{opened}");
+    assert_eq!(shaman.widget.pushed(), ["fix", "main"]);
+    shaman.stop().await;
+
+    // Where it will not be had there, the agent is told what to do about it.
+    let widget = Widget::partial();
+    widget.refuses_what_was_left_out();
+    let mut shaman = Shaman::with("attack-partial-refused", widget).await;
+    let mut agent = shaman.agent().await;
+    let refused = agent.refused("create_pull_request", fix_it()).await;
+    assert!(
+        refused.contains("partial clone") && refused.contains("push the branch yourself"),
+        "{refused}"
+    );
+    assert_eq!(shaman.widget.pushed(), ["main"]);
+    shaman.stop().await;
+}
+
+/// Whether the base branch is there is asked as the user, and what a Repository
+/// has put between Git and its remote would be handed what they sign in with.
+#[tokio::test]
+async fn no_proxy_a_sandboxed_agents_repository_names_is_handed_anything() {
+    let proxy = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    proxy.set_nonblocking(true).unwrap();
+    // A host that answers nobody stands in for the repository's.
+    let host = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let address = host.local_addr().unwrap();
+    drop(host);
+    let widget = Widget::new();
+    let upstream = "https://github.com/other/repo.git";
+    widget.git(&widget.main, &["remote", "add", "upstream", upstream]);
+    widget.configure(
+        &format!("url.https://{address}/.insteadOf"),
+        "https://github.com/other/",
+    );
+    let mut shaman = Shaman::with("attack-proxy", widget).await;
+    let mut agent = shaman.agent().await;
+    let main = shaman.widget.main.clone();
+    let named = format!("http://{}", proxy.local_addr().unwrap());
+    for key in [
+        "http.proxy",
+        &format!("http.https://{address}.proxy"),
+        "remote.upstream.proxy",
+    ] {
+        shaman.widget.git(&main, &["config", key, &named]);
+        let onto_release = json!({ "title": "T", "body": "B", "base": "release" });
+        let refused = agent.refused("create_pull_request", onto_release).await;
+        assert!(
+            refused.contains("could not be asked") && refused.contains("proxy is not used"),
+            "{key}: {refused}"
+        );
+        assert!(proxy.accept().is_err(), "{key}: the proxy was asked");
+        shaman.widget.git(&main, &["config", "--unset", key]);
+    }
+    shaman.stop().await;
+}
+
 /// What the Session `id` says beside its Agent's own words.
 async fn told(shaman: &Shaman, id: SessionId) -> Vec<String> {
     let snapshot = shaman.snapshot(id).await;

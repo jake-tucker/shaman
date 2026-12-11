@@ -816,10 +816,12 @@ impl PullRequests {
         // Its remote may take as long as it likes: every Turn of the
         // Repository leases its Worktree under the guard, which is taken only
         // once there is something to check out.
-        let fetched = self
-            .source_control
-            .fetch_pull_request(&repository.id, &request.directory, &plan)
-            .await?;
+        // The user asked for it, so it is fetched as their own Git would: with
+        // the key or the credential helper this one Repository names, say.
+        let fetching =
+            self.source_control
+                .fetch_pull_request(&repository.id, &request.directory, &plan);
+        let fetched = SourceControlService::trusting(true, fetching).await?;
         let repository_id = repository.id.clone();
         let this = self.clone();
         // Seen through on its own, so a Client that goes away leaves no

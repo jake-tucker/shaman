@@ -63,7 +63,7 @@ pub(super) const NO_COMMAND_TRANSPORT: [&str; 2] = ["-c", "protocol.ext.allow=ne
 /// The transports a Clone's Git may use, whatever the environment it was
 /// started in allows: `GIT_ALLOW_PROTOCOL` stands over every
 /// `protocol.*.allow`, so it is set, not left to what was inherited.
-const ALLOWED_TRANSPORTS: &str = "file:git:http:https:ssh";
+pub(super) const ALLOWED_TRANSPORTS: &str = "file:git:http:https:ssh";
 
 /// The marker within a staging directory, naming the Server run whose
 /// Clone made it and locked while that Clone lives.
@@ -222,7 +222,7 @@ impl GitSourceControl {
             // What Git began goes with its staging, removed on its own, so
             // the refusal comes at the deadline.
             Err(Unrun::TimedOut) => return Err(CloneFailure::TimedOut),
-            Err(Unrun::Failed(reason)) => CloneFailure::Failed(reason),
+            Err(Unrun::Failed(reason) | Unrun::Refused(reason)) => CloneFailure::Failed(reason),
         };
         let staging = staged.path().to_owned();
         match tokio::time::timeout_at(deadline, staged.remove()).await {

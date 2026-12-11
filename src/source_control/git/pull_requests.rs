@@ -750,11 +750,24 @@ impl GitSourceControl {
             return Ok(());
         }
         // Git may name the remote's URL, credential and all.
-        Err(String::from_utf8_lossy(&output.stderr)
+        let said = String::from_utf8_lossy(&output.stderr)
             .split_whitespace()
             .map(|word| crate::source_control::without_credentials(word).into_owned())
             .collect::<Vec<_>>()
-            .join(" "))
+            .join(" ");
+        let left_out = if programs::is_trusting() {
+            Vec::new()
+        } else {
+            self.of_remotes_left_out(directory).await
+        };
+        Err(if left_out.is_empty() {
+            said
+        } else {
+            format!(
+                "{said} (the repository's own {} is not used here)",
+                left_out.join(", ")
+            )
+        })
     }
 
     /// The pull request `branch` was checked out for, where it was.

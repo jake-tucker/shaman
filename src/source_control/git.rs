@@ -39,14 +39,31 @@ enum Unrun {
     TimedOut,
     /// It could not be run, as this says.
     Failed(String),
+    /// It was not, since Git will not read the configuration it would be run
+    /// under, as it says itself.
+    Refused(String),
 }
 
 impl From<Unrun> for String {
     fn from(unrun: Unrun) -> Self {
         match unrun {
             Unrun::TimedOut => "Git operation timed out".to_owned(),
-            Unrun::Failed(reason) => reason,
+            Unrun::Failed(reason) | Unrun::Refused(reason) => reason,
         }
+    }
+}
+
+/// How Git ends where it will not do what it was asked.
+fn refusal() -> std::process::ExitStatus {
+    #[cfg(unix)]
+    {
+        use std::os::unix::process::ExitStatusExt as _;
+        std::process::ExitStatus::from_raw(128 << 8)
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::ExitStatusExt as _;
+        std::process::ExitStatus::from_raw(128)
     }
 }
 
@@ -104,6 +121,8 @@ pub struct GitSourceControl {
     /// What every Git command is run with in its environment beside the
     /// Server's own, as though the Server had been started with it.
     environment: Vec<(std::ffi::OsString, std::ffi::OsString)>,
+    /// What was read of each directory's Repository, to be known again.
+    kept_programs: Mutex<HashMap<PathBuf, programs::Kept>>,
     /// What a push made for an Agent held to a sandbox may go over, as
     /// `GIT_ALLOW_PROTOCOL` spells it.
     guarded_transports: String,
@@ -335,6 +354,7 @@ impl GitSourceControl {
             on_disk: on_disk::OnDisk::default(),
             cloning: cloning::Cloning::default(),
             environment: Vec::new(),
+            kept_programs: Mutex::default(),
             guarded_transports: guarded::GUARDED_TRANSPORTS.to_owned(),
         }
     }
@@ -443,7 +463,17 @@ impl GitSourceControl {
         input: Option<&[u8]>,
         environment: &[(&str, &str)],
     ) -> Result<Output, Unrun> {
-        let mut command = self.git_command(directory, args, input).await?;
+        let mut command = match self.git_command(directory, args, input).await {
+            // As the command itself would have ended, had it been run.
+            Err(Unrun::Refused(why)) => {
+                return Ok(Output {
+                    status: refusal(),
+                    stdout: Vec::new(),
+                    stderr: why.into_bytes(),
+                });
+            }
+            command => command?,
+        };
         command.envs(environment.iter().copied());
         // A Repository URL may carry a credential, which the Log never does.
         let args = Shown(args);

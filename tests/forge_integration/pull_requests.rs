@@ -683,12 +683,22 @@ async fn a_session_begun_on_a_checked_out_pull_request_is_told_of_it_once() {
     });
     let (served, mut provider) = Served::start(&fake, &repositories, ServerClock::default()).await;
     let directory = repositories.main.to_string_lossy().into_owned();
+    // How this one Repository has its remote reached, which the user's own Git
+    // would do as well.
+    let reached = repositories.main.join(".git").join("reached");
+    let through = format!(
+        "touch '{}'; git-upload-pack",
+        reached.to_string_lossy().replace('\\', "/")
+    );
+    let key = "remote.upstream.uploadpack";
+    repositories.git(&repositories.main, &["config", key, &through]);
     let checkout: PullRequestCheckout = served
         .answer(
             "/v1/git/checkout-pr",
             json!({"directory": directory, "reference": "7", "mode": "worktree"}),
         )
         .await;
+    assert!(reached.exists());
     let root = checkout.execution_directory.path.clone();
     assert!(
         root.ends_with(Path::new(".worktrees").join("pr-7-fix")),

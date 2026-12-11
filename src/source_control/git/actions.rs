@@ -643,6 +643,59 @@ impl GitSourceControl {
     }
 }
 
+impl GitSourceControl {
+    /// Whether `remote`, as Git run in `directory` with `environment` takes it,
+    /// has the branch `branch`; nothing where it did not answer.
+    pub(super) async fn asked_for_branch(
+        &self,
+        directory: &Path,
+        remote: &str,
+        branch: &str,
+        environment: &[(impl AsRef<str>, String)],
+    ) -> Option<RemoteBranch> {
+        let reference = format!("refs/heads/{branch}");
+        let mut args = cloning::NO_COMMAND_TRANSPORT.to_vec();
+        args.extend(["ls-remote", "--exit-code", "--", remote, &reference]);
+        let environment = environment
+            .iter()
+            .map(|(name, value)| (name.as_ref(), value.as_str()))
+            .collect::<Vec<_>>();
+        let asked = self
+            .run(directory, &args, self.remote_timeout, None, &environment)
+            .await;
+        // Git answers 2 where the remote has no such ref, and anything else
+        // where it could not be asked.
+        match asked.ok()?.status.code()? {
+            0 => Some(RemoteBranch::There),
+            2 => Some(RemoteBranch::Missing),
+            _ => None,
+        }
+    }
+
+    /// What `remote` `answered` of `branch`, or where it did not, whether it
+    /// had one when last heard of.
+    async fn branch_heard_of(
+        &self,
+        root: &Path,
+        remote: &str,
+        branch: &str,
+        answered: Option<RemoteBranch>,
+    ) -> Result<RemoteBranch, GitActionError> {
+        if let Some(answered) = answered {
+            return Ok(answered);
+        }
+        let known = self
+            .commit_of(root, &format!("refs/remotes/{remote}/{branch}"))
+            .await
+            .map_err(failed)?;
+        Ok(if known.is_some() {
+            RemoteBranch::There
+        } else {
+            RemoteBranch::Unheard
+        })
+    }
+}
+
 #[async_trait]
 impl BranchActions for GitSourceControl {
     async fn action_standing(&self, root: &Path) -> Result<ActionStanding, GitActionError> {
@@ -1044,35 +1097,31 @@ impl BranchActions for GitSourceControl {
         branch: &str,
     ) -> Result<RemoteBranch, GitActionError> {
         self.check_branch_name(root, branch).await?;
-        if no_option(remote) {
-            let reference = format!("refs/heads/{branch}");
-            let mut args = cloning::NO_COMMAND_TRANSPORT.to_vec();
-            args.extend(["ls-remote", "--exit-code", "--", remote, &reference]);
+        let answered = if no_option(remote) {
             let environment = self.unasking(root).await;
-            let environment = environment
-                .iter()
-                .map(|(name, value)| (*name, value.as_str()))
-                .collect::<Vec<_>>();
-            let asked = self
-                .run(root, &args, self.remote_timeout, None, &environment)
-                .await;
-            // Git answers 2 where the remote has no such ref, and anything
-            // else where it could not be asked.
-            match asked.ok().and_then(|output| output.status.code()) {
-                Some(0) => return Ok(RemoteBranch::There),
-                Some(2) => return Ok(RemoteBranch::Missing),
-                _ => {}
-            }
-        }
-        let known = self
-            .commit_of(root, &format!("refs/remotes/{remote}/{branch}"))
-            .await
-            .map_err(failed)?;
-        Ok(if known.is_some() {
-            RemoteBranch::There
+            self.asked_for_branch(root, remote, branch, &environment)
+                .await
         } else {
-            RemoteBranch::Unheard
-        })
+            None
+        };
+        self.branch_heard_of(root, remote, branch, answered).await
+    }
+
+    async fn remote_branch_guarded(
+        &self,
+        root: &Path,
+        remote: &str,
+        branch: &str,
+        url: &str,
+        apart: &Path,
+    ) -> Result<RemoteBranch, GitActionError> {
+        self.check_branch_name(root, branch).await?;
+        let answered = self.branch_at(url, branch, apart).await?;
+        self.branch_heard_of(root, remote, branch, answered).await
+    }
+
+    async fn settings_left_out(&self, root: &Path) -> Vec<String> {
+        self.of_remotes_left_out(root).await
     }
 
     async fn push_guarded(
@@ -1258,10 +1307,17 @@ mod tests {
         .unwrap();
         std::fs::set_permissions(&ssh, std::fs::Permissions::from_mode(0o755)).unwrap();
         let url = format!("git@example.invalid:{}", repository.main.display());
+        // The ssh is the user's own to name: one their Repository names is not
+        // run for whoever is not trusted with it.
         for args in [
-            ["config", "core.sshCommand", &ssh.display().to_string()],
-            ["config", "ssh.variant", "ssh"],
-            ["config", "remote.origin.url", &url],
+            [
+                "config",
+                "--global",
+                "core.sshCommand",
+                &ssh.display().to_string(),
+            ],
+            ["config", "--global", "ssh.variant", "ssh"],
+            ["config", "--local", "remote.origin.url", &url],
         ] {
             repository
                 .git
