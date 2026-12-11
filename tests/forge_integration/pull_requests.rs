@@ -40,6 +40,8 @@ use crate::support::{
 };
 
 const UPSTREAM_URL: &str = "https://github.com/acme/widget.git";
+/// Longer than any test waits for anything.
+const NEVER: Duration = Duration::from_secs(60 * 60);
 /// How long a Session's beginning waits here on what it is begun from.
 const ISSUE_BUDGET: Duration = Duration::from_millis(1500);
 const PULL_REQUEST_BUDGET: Duration = Duration::from_millis(1000);
@@ -1164,60 +1166,88 @@ async fn a_session_begins_on_what_its_link_says_where_the_host_is_silent() {
     served.server.shutdown().await.unwrap();
 }
 
-/// What a Session is begun from is read all at once: where none of it is
-/// answered for, it waits the longest it would on any, not on each in turn.
+/// What a Session is begun from is read all at once: the host, silent, has
+/// been asked for its issue and for its pull request before either is given
+/// up. Nor does one refused for its issues wait on a pull request.
 #[tokio::test]
 async fn a_session_begun_from_an_issue_and_a_pull_request_waits_on_both_at_once() {
-    // Accepts every connection, and answers none.
+    // Takes every connection, and answers none.
     let silent = tokio::net::TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, 0))
         .await
         .unwrap();
     let repositories = Repositories::new();
-    let access = access_unanswered(&silent);
+    let access = access_unanswered(&silent).with_timings(shaman::forge::ForgeTimings {
+        request_timeout: NEVER,
+        ..super::fixture::quick()
+    });
+    // Each is waited on for longer than this waits for anything, so what is
+    // waited on first keeps whatever is asked after it from being asked.
     let (served, mut provider) =
-        Served::reaching(access, &repositories, ServerClock::default()).await;
-    let begin = |text: &str, issues: Value| {
+        Served::timed(access, &repositories, ServerClock::default(), |timings| {
+            ServerTimings {
+                issue_read_budget: NEVER,
+                pull_request_read_budget: NEVER,
+                ..timings
+            }
+        })
+        .await;
+    let begin = |text: &str, issues: Vec<u64>| {
+        let issues = issues
+            .into_iter()
+            .map(|key| {
+                json!({"issue": {
+                    "tracker": "github", "host": "github.com", "site": "",
+                    "scope": "acme/widget", "key": key.to_string()
+                }})
+            })
+            .collect::<Vec<_>>();
         let mut begun = serde_json::to_value(beginning(&repositories.main, text)).unwrap();
-        begun["linked_issues"] = issues;
+        begun["linked_issues"] = json!(issues);
         begun["linked_pull_requests"] = json!([unread_link()]);
         begun
     };
-    let began = std::time::Instant::now();
-    let session: SessionSnapshot = served
-        .answer(
-            "/v1/sessions",
-            begin(
-                "Go",
-                json!([{"issue": {
-                    "tracker": "github", "host": "github.com", "site": "",
-                    "scope": "acme/widget", "key": "3"
-                }}]),
-            ),
-        )
-        .await;
-    let waited = began.elapsed();
-    assert!(waited >= ISSUE_BUDGET, "{waited:?}");
-    assert!(waited < ISSUE_BUDGET + PULL_REQUEST_BUDGET, "{waited:?}");
+    let mut many = begin("Again", (1..=100).collect());
+    // Told from the pull request asked for below, should it be asked for too.
+    many["linked_pull_requests"][0]["pull_request"]["number"] = json!(8);
+    let refused = timeout(
+        PROGRESS_DEADLINE,
+        served.ask(Method::POST, "/v1/sessions", many),
+    )
+    .await
+    .expect("one refused for its issues waits on no pull request");
+    assert!(refused.status().is_client_error(), "{}", refused.status());
+
+    let asked_for_both = async move {
+        let mut asked = Vec::new();
+        let (mut issue, mut pull_request) = (false, false);
+        while !(issue && pull_request) {
+            let (mut connection, _) = silent.accept().await.unwrap();
+            let mut said = Vec::new();
+            while !said.ends_with(b"}")
+                && tokio::io::AsyncReadExt::read_buf(&mut connection, &mut said)
+                    .await
+                    .is_ok_and(|read| read != 0)
+            {}
+            let said = String::from_utf8_lossy(&said);
+            issue |= said.contains("query IssueDetail");
+            pull_request |= said.contains("pullRequest(number") && said.contains("_number\":7");
+            asked.push(connection);
+        }
+        // Hung up on, each is given up at once, and no more is asked.
+    };
+    let asked_for_both = async {
+        timeout(PROGRESS_DEADLINE, asked_for_both)
+            .await
+            .expect("each is asked for with the other unanswered");
+    };
+    let (session, ()) = tokio::join!(
+        served.answer::<SessionSnapshot>("/v1/sessions", begin("Go", vec![3])),
+        asked_for_both
+    );
     assert_eq!(session.linked_issues.len(), 1);
     assert_eq!(session.linked_pull_requests.len(), 1);
     let (_session, turn) = at_work(&mut provider).await;
     assert_eq!(turn.reports().len(), 2, "told of each");
-
-    // One refused for its issues waits on no pull request.
-    let many = (1..=100)
-        .map(|key| {
-            json!({"issue": {
-                "tracker": "github", "host": "github.com", "site": "",
-                "scope": "acme/widget", "key": key.to_string()
-            }})
-        })
-        .collect::<Vec<_>>();
-    let began = std::time::Instant::now();
-    let refused = served
-        .ask(Method::POST, "/v1/sessions", begin("Again", json!(many)))
-        .await;
-    assert!(refused.status().is_client_error(), "{}", refused.status());
-    assert!(began.elapsed() < PULL_REQUEST_BUDGET);
     served.server.shutdown().await.unwrap();
 }
 
