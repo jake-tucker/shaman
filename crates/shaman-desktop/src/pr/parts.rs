@@ -2,7 +2,7 @@
 //! and the small controls the popover and the dialogs are made of.
 
 use rune::{El, Icon, TextStyle, Tx, el, icon, row, text};
-use rune_kit::{Button, ButtonVariant, ControlSize, IconButton, IconButtonVariant, Kit, Spinner};
+use rune_kit::{Button, ButtonVariant, ControlSize, IconButton, IconButtonVariant, Kit, Loader};
 use shaman_client_model::forge_guidance::Guidance;
 use shaman_client_model::pull_request_work::{PullRequestLook, WorkNotice, until_word};
 use shaman_client_model::status::StatusRole;
@@ -91,13 +91,23 @@ pub(crate) const fn look_icon(look: PullRequestLook) -> &'static Icon {
     }
 }
 
-/// How checks stand, `size` points across: a spinner while any runs, and otherwise a dot. It is called by its words.
+/// How wide [`checks_mark`] stands: what turns is drawn a little larger than a dot, to be seen to.
+pub(crate) fn checks_width((_, role): (&'static str, StatusRole), size: f32) -> f32 {
+    if role == StatusRole::Warning {
+        size + 4.0
+    } else {
+        size
+    }
+}
+
+/// How checks stand, `size` points across: an arc turning while any runs, and otherwise a dot. It is called by its words.
 pub(crate) fn checks_mark(checks: (&'static str, StatusRole), size: f32, kit: &Kit) -> El {
     let (words, role) = checks;
-    let color = theme::role(kit, role);
+    let color = theme::mark(kit, role);
+    let across = checks_width(checks, size);
     let mark = match role {
-        StatusRole::Warning => Spinner::new().size(size + 4.0).color(color).build(kit),
-        _ => el().size(size, size).radius(size / 2.0).fill(color),
+        StatusRole::Warning => Loader::new().size(across).color(color).build(kit),
+        _ => el().size(across, across).radius(across / 2.0).fill(color),
     };
     row()
         .center()
