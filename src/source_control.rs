@@ -815,13 +815,25 @@ impl SourceControlService {
         work: impl Future<Output = T>,
     ) -> Result<(T, Vec<String>), String> {
         if unrestricted {
-            return Ok((work.await, Vec::new()));
+            return Ok((git::trusting(work).await, Vec::new()));
         }
         let not_run = self
             .programs_run_by(root, HookedAct::NewWorktree)
             .await
             .map_err(|why| format!("which hooks it has could not be read: {why}"))?;
-        Ok((git::quietly(work).await, not_run))
+        // As nothing is, unless it is trusted to.
+        Ok((work.await, not_run))
+    }
+    /// Has `work` run what its Repository names for Git to run, where
+    /// `trusted`: what the user asks for themselves, or an Agent that runs
+    /// what it likes. Everything else this Server has Git do runs none of it
+    /// (ADR-0112).
+    pub(crate) async fn trusting<T>(trusted: bool, work: impl Future<Output = T>) -> T {
+        if trusted {
+            git::trusting(work).await
+        } else {
+            work.await
+        }
     }
     /// What `act` would run; see [`SourceControl::programs_run_by`].
     pub(crate) async fn programs_run_by(
@@ -937,7 +949,14 @@ impl SourceControlService {
             None => self.mutation_guard(&repository.id).await,
         };
         let recovered = if checkout.kind == CheckoutKind::Linked {
-            self.adapter.recover_checkout(repository, checkout).await?
+            // What its Agent could have written is run as the Worktree is made
+            // again only where that Agent may run anything.
+            let unrestricted = session
+                .approval_posture
+                .as_ref()
+                .is_some_and(|posture| crate::sessions::runs_unrestricted(&posture.value));
+            let recovering = self.adapter.recover_checkout(repository, checkout);
+            Self::trusting(unrestricted, recovering).await?
         } else {
             // Main working copies are validated by exact discovery below;
             // background observation is reserved for catalog interest.

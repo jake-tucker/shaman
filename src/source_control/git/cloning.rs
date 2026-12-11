@@ -193,7 +193,10 @@ impl GitSourceControl {
         // begin, so no URL is read as an option.
         args.extend(["--", url, &into]);
         let left = deadline.saturating_duration_since(tokio::time::Instant::now());
-        let failure = match self.run(parent, &args, left, None, &environment).await {
+        // A Repository being made names nothing yet, and what the user has every
+        // one of theirs run is run for this one too.
+        let cloning = self.run(parent, &args, left, None, &environment);
+        let failure = match trusting(cloning).await {
             Ok(output) if output.status.success() => {
                 // Whole now: named, or removed where it cannot be, by a task
                 // of its own that nothing cuts short, whose landing is the
@@ -230,7 +233,8 @@ impl GitSourceControl {
 
     /// The ssh command a Clone has Git run, where it must name one for Git
     /// to ask nothing; see [`unasking_ssh`]. Reads what the user names: in
-    /// the environment, which a Clone keeps, and in Git's configuration.
+    /// the environment, which a Clone keeps, and in Git's configuration, but
+    /// for what a Repository says there that may not be run for it.
     pub(super) async fn unasking_ssh(&self, directory: &Path) -> Option<String> {
         let named = |name: &str| {
             let inherited = std::env::var(name).ok();
@@ -242,31 +246,11 @@ impl GitSourceControl {
                 .and_then(|(_, value)| value.to_str().map(str::to_owned));
             given.or(inherited).filter(|value| !value.trim().is_empty())
         };
-        let configured = self
-            .text(
-                directory,
-                &[
-                    "config",
-                    "--get-regexp",
-                    r"^(core\.sshcommand|ssh\.variant)$",
-                ],
-            )
-            .await
-            .ok()
-            .flatten()
-            .unwrap_or_default();
-        let configured = |key: &str| {
-            configured
-                .lines()
-                .filter_map(|line| line.split_once(' '))
-                .filter(|(named, _)| *named == key)
-                .map(|(_, value)| value.to_owned())
-                .next_back()
-        };
+        let (command, variant) = self.configured_ssh(directory).await;
         unasking_ssh(&SshNamed {
-            command: named("GIT_SSH_COMMAND").or_else(|| configured("core.sshcommand")),
+            command: named("GIT_SSH_COMMAND").or(command),
             program: named("GIT_SSH"),
-            variant: named("GIT_SSH_VARIANT").or_else(|| configured("ssh.variant")),
+            variant: named("GIT_SSH_VARIANT").or(variant),
         })
     }
 }
@@ -999,7 +983,7 @@ fn word_at(command: &str, from: usize) -> (String, usize) {
 }
 
 /// `text` quoted for the shell Git runs `GIT_SSH_COMMAND` through.
-fn sh_quoted(text: &str) -> String {
+pub(super) fn sh_quoted(text: &str) -> String {
     format!("'{}'", text.replace('\'', r"'\''"))
 }
 

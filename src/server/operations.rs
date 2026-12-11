@@ -678,8 +678,7 @@ impl SessionOperations {
                     "Prepare the intended Worktree before admitting this Prompt",
                 ));
             }
-            self.source_control
-                .prepare_checkout(plan)
+            SourceControlService::trusting(true, self.source_control.prepare_checkout(plan))
                 .await
                 .map_err(invalid_workspace)?;
         }
@@ -1003,7 +1002,8 @@ impl SessionOperations {
         progress.stage("repository mutation guard acquired");
         let mut location = None;
         let operation = async {
-            location = Some(self.create_planned_checkout(&mut preparation).await?);
+            let creating = self.create_planned_checkout(&mut preparation);
+            location = Some(SourceControlService::trusting(true, creating).await?);
             self.preparations.save(&preparation)?;
             progress.stage("checkout created");
             progress.stage("checkout ready; refreshing destination Skills");
@@ -1640,7 +1640,8 @@ impl SessionOperations {
                 .source_control
                 .mutation_guard(&plan.repository.id)
                 .await;
-            self.source_control.prepare_checkout(plan).await?;
+            SourceControlService::trusting(true, self.source_control.prepare_checkout(plan))
+                .await?;
             let provider = self.skill_catalog_provider(snapshot.session.agent_selection.as_ref());
             if let Some(provider) = &provider {
                 let catalog = tokio::time::timeout(

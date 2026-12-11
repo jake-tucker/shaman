@@ -729,26 +729,21 @@ impl GitSourceControl {
 
     /// Fetches `refspec` from `remote`, asking no one anything — as a Clone
     /// does — so a credential it cannot find fails it at once.
-    async fn fetch(&self, directory: &Path, remote: &str, refspec: &str) -> Result<(), String> {
-        let ssh = self.unasking_ssh(directory).await;
+    pub(super) async fn fetch(
+        &self,
+        directory: &Path,
+        remote: &str,
+        refspec: &str,
+    ) -> Result<(), String> {
+        let environment = self.unasking(directory).await;
+        let environment = environment
+            .iter()
+            .map(|(name, value)| (*name, value.as_str()))
+            .collect::<Vec<_>>();
         let mut args = cloning::NO_COMMAND_TRANSPORT.to_vec();
-        args.extend([
-            "fetch",
-            "--no-tags",
-            "--quiet",
-            "--no-recurse-submodules",
-            "--",
-            remote,
-            refspec,
-        ]);
+        args.extend(["fetch", "--no-tags", "--quiet", "--", remote, refspec]);
         let output = self
-            .run(
-                directory,
-                &args,
-                self.mutation_timeout,
-                None,
-                &cloning::unasking_environment(ssh.as_deref()),
-            )
+            .run(directory, &args, self.mutation_timeout, None, &environment)
             .await
             .map_err(String::from)?;
         if output.status.success() {
