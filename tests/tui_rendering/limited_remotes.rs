@@ -456,6 +456,47 @@ fn directories_are_not_browsed_where_that_is_not_allowed_and_workspaces_are_stil
     assert!(!landing.contains("· unavailable"), "{landing}");
 }
 
+/// What was being written of a Workspace stays as its Remote narrows what it
+/// allows, saying why it cannot be saved where its reader is looking.
+#[test]
+fn a_description_being_written_says_why_it_cannot_be_saved() {
+    let mut application = looking_at(Some(PeerGrantPreset::Full.grant()));
+    let ApplicationTransition::ListWorkspaces(request) =
+        invoke(&mut application, SemanticCommandId::WorkspaceList)
+    else {
+        panic!("the workspaces are listed");
+    };
+    application
+        .handle_event(ApplicationEvent::WorkspacesListed {
+            request,
+            listing: workspace_listing(vec![Workspace::directory(named_workspace_path("shaman"))]),
+        })
+        .expect("list the workspaces");
+    type_terminal_text(&mut application, "shaman");
+    invoke(
+        &mut application,
+        SemanticCommandId::WorkspaceDescriptionEdit,
+    );
+    type_terminal_text(&mut application, "Mine");
+
+    grants(&mut application, PeerGrantPreset::Observe.grant());
+    assert_eq!(
+        key(&mut application, KeyCode::Enter),
+        ApplicationTransition::Continue
+    );
+    let editor = said(&application, (140, 40));
+    assert!(
+        editor.contains("Describe shaman › Mine Read-only access on studio"),
+        "{editor}"
+    );
+
+    grants(&mut application, PeerGrantPreset::Full.grant());
+    assert!(matches!(
+        key(&mut application, KeyCode::Enter),
+        ApplicationTransition::SetWorkspaceDescription { description, .. } if description == "Mine"
+    ));
+}
+
 #[test]
 fn turning_to_a_remote_whose_directories_are_not_read_asks_for_none() {
     let mut application = Application::default();
