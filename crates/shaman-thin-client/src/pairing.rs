@@ -288,11 +288,11 @@ pub(crate) async fn confirm(
     if let Some(replaced) = &replaced {
         inner.remotes.rename_turned(replaced, &name);
     }
-    let standing = inner.remotes.turn(&window.outlook, &name, None);
+    let (standing, unkept) = inner.remotes.turn(&window.outlook, &name, None);
     // The Pairing is made, so it is shown as made, kept or not: a record
     // that could not be written now is written whole by the next change.
     let shown = inner
-        .change_record_shown(move |record| {
+        .keep_turn(unkept, move |record| {
             record.name = device_name;
             // Where the Workspace last turned toward on it is remembered
             // under its old name, it is remembered under its new.
