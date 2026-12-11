@@ -796,14 +796,16 @@ pub(crate) fn graphql_data(value: Value) -> Result<Value, ForgeError> {
     Err(graphql_error(&errors))
 }
 
-/// What a GraphQL answer's `errors` say went wrong.
+/// What a GraphQL answer's `errors` say went wrong, in words anybody may be
+/// told.
 pub(crate) fn graphql_error(errors: &[Value]) -> ForgeError {
     let first = errors.first().cloned().unwrap_or(Value::Null);
-    let message = first
-        .get("message")
-        .and_then(Value::as_str)
-        .unwrap_or("the host refused the query")
-        .to_owned();
+    let message = super::hygiene::refusal(
+        first
+            .get("message")
+            .and_then(Value::as_str)
+            .unwrap_or("the host refused the query"),
+    );
     let kind = match (
         first.get("type").and_then(Value::as_str),
         first

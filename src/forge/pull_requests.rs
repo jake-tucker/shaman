@@ -459,7 +459,7 @@ impl Forge {
 }
 
 /// Why a host refused what was asked, as it answers one: its own message, and
-/// that of each error beneath it.
+/// that of each error beneath it, in words anybody may be told.
 fn refusal_words(said: &Value) -> String {
     let words = said
         .pointer("/message")
@@ -477,7 +477,7 @@ fn refusal_words(said: &Value) -> String {
     if words.is_empty() {
         "it did not say why".to_owned()
     } else {
-        words.chars().take(500).collect()
+        super::hygiene::refusal(&words)
     }
 }
 
@@ -553,6 +553,19 @@ pub fn parse_pull_request_reference(text: &str) -> Option<PullRequestReference> 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_host_s_refusal_is_told_in_its_words_without_the_credential_in_them() {
+        let refused = serde_json::json!({
+            "message": "Validation Failed",
+            "errors": [{ "message": "not with ghp_0123456789abcdefghijABCDEFGHIJ012345" }, {}],
+        });
+        assert_eq!(
+            refusal_words(&refused),
+            "Validation Failed: not with [credential withheld]"
+        );
+        assert_eq!(refusal_words(&Value::Null), "it did not say why");
+    }
 
     #[test]
     fn a_pull_request_is_read_from_how_a_person_writes_it() {

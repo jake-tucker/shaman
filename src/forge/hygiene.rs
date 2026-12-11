@@ -12,6 +12,8 @@ use shaman_text::{
     shown_text::{shown, unseen},
 };
 
+/// The most of a host's own words for a refusal that is told on.
+const REFUSAL_CHARS: usize = 500;
 /// What stands where a credential was.
 const WITHHELD: &str = "[credential withheld]";
 
@@ -45,6 +47,13 @@ pub(crate) fn clean_line(text: &str, most: usize) -> String {
         .take(most.saturating_sub(1))
         .chain(['…'])
         .collect()
+}
+
+/// Why a host refused something, in its own words, as anybody may be told it:
+/// a Client, a Peer's above all, or an Agent. What it says is its own to
+/// choose, the credential it was asked with among it.
+pub(crate) fn refusal(words: &str) -> String {
+    clean_line(words, REFUSAL_CHARS)
 }
 
 /// `url` where it is a web page's that says no more than where the page is:
