@@ -562,49 +562,96 @@ fn the_git_button_says_what_the_branch_most_wants_and_gives_up_its_words_before_
     }
 }
 
+/// A window laid out for `platform` at every width from 700 to 1200, whose band says what it has room for: the Title is
+/// cut before the workspace goes, that before the git button's words, and all of them before the branch is cut past
+/// telling, whatever the window's own controls and the Sidebar leave.
+fn the_band_gives_way_in_order(platform: Platform) {
+    let mut desk = Desk::open();
+    desk.rt.update(move |window, _| window.platform = platform);
+    let branch = {
+        let kit = &crate::theme::tests::neutral_kit();
+        super::parts::least_branch("steady-menu (worktree)", kit.ty.small)
+    };
+    let (mut said, mut words) = (false, false);
+    for width in (700..=1200).step_by(20) {
+        desk.resize(width as f32, 640.0);
+        let at = format!("{platform:?} at {width}");
+        let (header, work) = (
+            rect(&desk.rt, "band-header"),
+            rect(&desk.rt, band::WORK_KEY),
+        );
+        let state = rect(&desk.rt, "band-checkout-state");
+        assert!(state.w >= branch - 1.0, "{at}: {state:?} of {branch}");
+        assert!(
+            state.right() <= header.right() + 1.0 && header.right() <= work.x,
+            "{at}: {state:?} {header:?} {work:?}"
+        );
+        let controls = platform.controls_at_rest().trailing;
+        let end = rect(&desk.rt, "aside-toggle").right();
+        assert!(
+            work.right() <= end && end <= width as f32 - controls,
+            "{at}"
+        );
+        // What is reckoned of the work is what is drawn of it.
+        let reckoned = {
+            let window = &desk.rt.state;
+            let kit = &crate::theme::tests::neutral_kit();
+            band::work_width(window, band::Fit::of(window, kit), kit)
+        };
+        assert!((reckoned - work.w).abs() < 2.0, "{at}: {reckoned} {work:?}");
+        let (workspace, git) = (desk.shows("band-workspace"), desk.shows("band-git-words"));
+        assert!(git || !workspace, "{at}: the workspace goes first");
+        if git {
+            let title = rect(&desk.rt, "band-title").w;
+            assert!(title >= band::TITLE_LEAST, "{at}: {title}");
+        }
+        said |= workspace;
+        words |= git;
+        let button = element(&desk.rt, band::GIT_ACT_KEY);
+        assert_eq!(button.label.as_deref(), Some("Commit & push"), "{at}");
+    }
+    assert!(
+        said && words,
+        "{platform:?}: there is room for all of it at last"
+    );
+}
+
 #[test]
-fn a_narrowing_band_cuts_the_title_then_lets_go_of_the_workspace_and_last_of_the_git_buttons_words()
-{
+fn the_band_gives_way_in_order_beside_traffic_lights() {
+    the_band_gives_way_in_order(Platform::Mac);
+}
+
+#[test]
+fn the_band_gives_way_in_order_beside_caption_buttons() {
+    the_band_gives_way_in_order(Platform::Windows);
+}
+
+#[test]
+fn the_band_gives_way_in_order_beneath_the_systems_frame() {
+    the_band_gives_way_in_order(Platform::Linux);
+}
+
+#[test]
+fn a_narrow_band_cuts_the_title_and_lets_go_of_the_workspace_before_the_git_buttons_words() {
     let mut desk = Desk::open();
     let whole = rect(&desk.rt, "band-title").w;
     assert!(desk.shows("band-workspace") && desk.shows("band-links-until"));
-    let inside = |desk: &Desk| {
-        let (header, git, end) = (
-            rect(&desk.rt, "band-header"),
-            rect(&desk.rt, band::GIT_KEY),
-            rect(&desk.rt, "aside-toggle"),
-        );
-        assert!(
-            header.right() <= rect(&desk.rt, band::LINKS_KEY).x && git.right() <= end.x,
-            "nothing stands over anything: {header:?} {git:?} {end:?}"
-        );
-    };
-    // Whatever the width, what is left of the branch is enough to tell it by.
-    for width in [
-        1180.0, 1040.0, 960.0, 900.0, 860.0, 820.0, 760.0, 700.0, 640.0,
-    ] {
-        desk.resize(width, 640.0);
-        inside(&desk);
-        let branch = rect(&desk.rt, "band-checkout-state").w;
-        assert!(branch > 45.0, "{branch} at {width}");
-        let title = rect(&desk.rt, "band-title").w;
-        assert!(title >= band::TITLE_LEAST, "{title} at {width}");
-    }
-    desk.resize(900.0, 640.0);
-    assert!(desk.shows("band-git-words"));
     desk.resize(760.0, 640.0);
     assert_eq!(desk.text("band-git-words"), "Commit & push");
     assert!(!desk.shows("band-workspace"), "rather than a letter of it");
     let title = rect(&desk.rt, "band-title").w;
     assert!(title < whole && title >= band::TITLE_LEAST, "{title}");
-    let branch = rect(&desk.rt, "band-checkout-state").w;
-    assert!(branch > 50.0, "{branch}");
-    inside(&desk);
     desk.resize(520.0, 640.0);
     assert!(!desk.shows("band-git-words") && desk.shows(band::GIT_ACT_KEY));
     let button = element(&desk.rt, band::GIT_ACT_KEY);
     assert_eq!(button.label.as_deref(), Some("Commit & push"));
-    inside(&desk);
+    assert!(
+        rect(&desk.rt, "band-header").right() <= rect(&desk.rt, band::WORK_KEY).x,
+        "nothing stands over anything"
+    );
+    // Wide again, all of it is said again.
+    desk.resize(1180.0, 800.0);
+    assert!(desk.shows("band-workspace") && desk.shows("band-links-until"));
 }
 
 // ---- Links and watches ----

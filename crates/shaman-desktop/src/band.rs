@@ -23,6 +23,8 @@ use shaman_client_model::working::WorkingState;
 
 use crate::icons;
 use crate::platform::Controls;
+use crate::pr::band::Fit;
+use crate::pr::parts::{least_branch, width};
 use crate::theme;
 use crate::unreachable::UNREACHABLE;
 use crate::window::Window;
@@ -40,6 +42,9 @@ pub(crate) const HIDE_ASIDE: &str = "Hide aside";
 /// What stands between the Remote a Session works on and its Workspace, and
 /// between steps in a Subagent's trail.
 const REMOTE_SEPARATOR: &str = "›";
+
+/// What parts what Rune's toolbar holds at the band's end.
+const TRAILING_GAP: f32 = 4.0;
 
 /// What leads the name of the Peer a peer-owned Subagent opened apart from its parent's tree belongs to.
 const FROM: &str = "from";
@@ -80,17 +85,24 @@ pub(crate) fn view(window: &Window, kit: &Kit, controls: Controls, layer: &mut V
     } else {
         toggle = toggle.help(label);
     }
-    let fit = crate::pr::band::Fit::of(window, kit, controls);
-    let mut toolbar = Toolbar::new().leading(header(window, fit.workspace, kit));
+    let fit = Fit::of(window, kit);
+    let mut toolbar = Toolbar::new().leading(
+        header(window, fit, kit)
+            .on_layout(|window: &mut Window, [x, ..]| window.pr.span.from = Some(x)),
+    );
     if !window.metrics.is_open()
         && !window.issues_open()
         && let Some(pill) = crate::aside::context::band_fallback_pill(window, kit)
     {
-        toolbar = toolbar.trailing(pill);
+        toolbar = toolbar.trailing(row().key("band-context").child(pill).on_layout(
+            |window: &mut Window, [_, _, width, _]| {
+                window.pr.span.between = width + TRAILING_GAP;
+            },
+        ));
     }
     // What the open Session links, and what its branch wants done: here whether the Aside shows or not.
-    for piece in crate::pr::band::cluster(window, fit, kit, layer) {
-        toolbar = toolbar.trailing(piece);
+    if let Some(work) = crate::pr::band::cluster(window, fit, kit, layer) {
+        toolbar = toolbar.trailing(work);
     }
     // The software update's quiet pill stands directly beside the Command Palette's button.
     if let Some(pill) = crate::update::band::pill(window, kit) {
@@ -106,16 +118,16 @@ pub(crate) fn view(window: &Window, kit: &Kit, controls: Controls, layer: &mut V
 /// Element key of the way back to the Sessions while the Sidebar that holds it is shut.
 pub(crate) const BAND_SESSIONS_KEY: &str = "band-issues-back";
 
-/// The open Session's header, naming its Workspace where `says_workspace`, or what the band says on the Landing.
-fn header(window: &Window, says_workspace: bool, kit: &Kit) -> El {
+/// The open Session's header, saying what `fit` has room for, or what the band says on the Landing.
+fn header(window: &Window, fit: Fit, kit: &Kit) -> El {
     let line = row()
         .key("band-header")
-        .gap(8.0)
+        .gap(HEADER_GAP)
         .center_y()
         .min_w(0.0)
         .shrink();
     if window.metrics.is_open() {
-        return line.child(title("Metrics".to_owned(), kit)).child(
+        return line.child(title("Metrics".to_owned(), fit, kit)).child(
             text(format!("· {}", crate::metrics::outlook_label(window)))
                 .key("band-outlook")
                 .font(kit.ty.small)
@@ -136,7 +148,11 @@ fn header(window: &Window, says_workspace: bool, kit: &Kit) -> El {
                 kit,
             ))
         };
-        return line.child(title(shaman_client_model::issues::ISSUES.to_owned(), kit));
+        return line.child(title(
+            shaman_client_model::issues::ISSUES.to_owned(),
+            fit,
+            kit,
+        ));
     }
     let open = window.model.open();
     if open.route().is_none() {
@@ -145,7 +161,7 @@ fn header(window: &Window, says_workspace: bool, kit: &Kit) -> El {
         if let Some(claimed) = crate::landing::claimed(window) {
             let mut header = window.model.header_of(window.model.outlook(), &claimed);
             header.checkout = None;
-            let line = session(window, line, &header, says_workspace, kit, false);
+            let line = session(window, line, &header, fit, kit, false);
             let making = window
                 .model
                 .working_indicator()
@@ -170,7 +186,7 @@ fn header(window: &Window, says_workspace: bool, kit: &Kit) -> El {
                     ),
             );
         }
-        let line = line.child(title(NEW_SESSION.to_owned(), kit));
+        let line = line.child(title(NEW_SESSION.to_owned(), fit, kit));
         // Toward a Remote, the Landing says which — and `unreachable` after it when it stopped answering.
         return match window.model.outlook().remote_name() {
             Some(remote) => {
@@ -198,16 +214,16 @@ fn header(window: &Window, says_workspace: bool, kit: &Kit) -> El {
     match window.model.session_header() {
         Some(header) if open.opening_error().is_none() => {
             if window.model.is_subagent_session() {
-                subagent_trail(window, line, &header, says_workspace, kit)
+                subagent_trail(window, line, &header, fit, kit)
             } else {
-                session(window, line, &header, says_workspace, kit, true)
+                session(window, line, &header, fit, kit, true)
             }
         }
         _ => {
             let mut line = if window.model.listed_title_pending() {
                 line.child(initialising_title(kit))
             } else if let Some(listed) = window.model.listed_title() {
-                line.child(title(listed, kit))
+                line.child(title(listed, fit, kit))
             } else {
                 line
             };
@@ -260,7 +276,7 @@ fn subagent_trail(
     window: &Window,
     line: El,
     header: &SessionHeader<'_>,
-    says_workspace: bool,
+    fit: Fit,
     kit: &Kit,
 ) -> El {
     let c = &kit.c;
@@ -331,15 +347,15 @@ fn subagent_trail(
             .map(|bar| bar.name)
             .unwrap_or_else(|| "Subagent".to_owned())
     };
-    trail = trail.child(title(own_title, kit));
+    trail = trail.child(title(own_title, fit, kit));
     line.child(trail)
-        .children(place(window, header, says_workspace, kit))
+        .children(place(window, header, fit, kit))
         .children(checkout(header, kit))
 }
 
 /// What the band names the main view by: a Session's Title, or "New session" on the Landing, cut to the room it has.
-fn title(said: String, kit: &Kit) -> El {
-    let least = title_least(&said, kit);
+fn title(said: String, fit: Fit, kit: &Kit) -> El {
+    let least = title_least(&said, fit, kit);
     text(said)
         .key("band-title")
         .font(kit.ty.body_medium)
@@ -352,9 +368,66 @@ fn title(said: String, kit: &Kit) -> El {
 /// How much sooner the Title gives way than what stands beside it.
 const TITLE_GIVES: f32 = 50.0;
 
-/// The least of the Title `said` that is always kept.
-fn title_least(said: &str, kit: &Kit) -> f32 {
-    crate::pr::parts::width(said, kit.ty.body_medium).min(crate::pr::band::TITLE_LEAST)
+/// The least of the Title `said` that `fit` keeps.
+fn title_least(said: &str, fit: Fit, kit: &Kit) -> f32 {
+    width(said, kit.ty.body_medium).min(fit.title)
+}
+
+/// How the header is laid out: what parts what it says, what pads what may be pressed in it, and each glyph's size.
+const HEADER_GAP: f32 = 8.0;
+const ICON: f32 = 15.0;
+const ICON_PAD: f32 = 3.0;
+const TITLE_PAD: f32 = 4.0;
+const PLACE_INDENT: f32 = 4.0;
+const PLACE_GAP: f32 = 6.0;
+const CHECKOUT_GAP: f32 = 4.0;
+const GLYPH: f32 = 13.0;
+
+/// The least the header of an open Session is told by in, saying what `fit` has room for: its Title and its branch cut
+/// as far as either ever is.
+pub(crate) fn least_width(window: &Window, header: &SessionHeader<'_>, fit: Fit, kit: &Kit) -> f32 {
+    let small = kit.ty.small;
+    let mut held = Vec::new();
+    if let Some(icon) = header.icon.filter(|_| fit.icon) {
+        held.push(icons::width(icon, ICON) + 2.0 * ICON_PAD);
+    }
+    if !header.title.is_empty() {
+        held.push(title_least(&header.title, fit, kit) + 2.0 * TITLE_PAD);
+    }
+    let mut place = Vec::new();
+    if let Some(remote) = &header.remote {
+        place.push(icons::width(
+            crate::sessions::remote_icon(window, remote),
+            GLYPH,
+        ));
+        place.push(width(remote, small));
+        if window.model.unreachable_remote().is_some() {
+            place.push(width(UNREACHABLE, small));
+        }
+        if fit.workspace {
+            place.push(width(REMOTE_SEPARATOR, small));
+        }
+    }
+    if fit.workspace {
+        place.push(icons::width(header.workspace_icon, GLYPH));
+        place.push(width(&header.workspace_name, small));
+    }
+    if !place.is_empty() {
+        held.push(PLACE_INDENT + parted(&place, PLACE_GAP));
+    }
+    if let Some(reading) = header.checkout {
+        let branch = CheckoutStateLabel::spell(reading, CheckoutStateForm::Standing).text();
+        let glyph = reading
+            .glyph()
+            .map_or(0.0, |glyph| icons::width(glyph, GLYPH) + CHECKOUT_GAP);
+        held.push(glyph + least_branch(&branch, small));
+    }
+    parted(&held, HEADER_GAP)
+}
+
+/// How wide `held` stands in a row, each `gap` from the next.
+fn parted(held: &[f32], gap: f32) -> f32 {
+    held.iter().sum::<f32>() + gap * held.len().saturating_sub(1) as f32
 }
 
 /// What the band shows in place of a Session's Title while the Session is still being created or its initial Title is
@@ -390,7 +463,7 @@ fn session(
     window: &Window,
     mut line: El,
     header: &SessionHeader<'_>,
-    says_workspace: bool,
+    fit: Fit,
     kit: &Kit,
     interactive: bool,
 ) -> El {
@@ -403,16 +476,16 @@ fn session(
     if header.title_pending {
         line = line.child(initialising_title(kit));
     } else if !header.title.is_empty() {
-        if let Some(icon) = header.icon {
+        if let Some(icon) = header.icon.filter(|_| fit.icon) {
             if let Some(session_ref) = open_session.clone().filter(|_| changes) {
                 line = line.child(
                     kit.interactive(
                         row()
-                            .px(3.0)
+                            .px(ICON_PAD)
                             .py(2.0)
                             .radius(kit.radius.sm)
                             .center_y()
-                            .child(icons::glyph(icon, 15.0, c.icon_base)),
+                            .child(icons::glyph(icon, ICON, c.icon_base)),
                     )
                     .key("band-icon")
                     .role("button")
@@ -427,7 +500,7 @@ fn session(
                 line = line.child(
                     icons::glyph(
                         icon,
-                        15.0,
+                        ICON,
                         if unreachable {
                             c.icon_muted
                         } else {
@@ -443,11 +516,11 @@ fn session(
             line = line.child(
                 kit.interactive(
                     row()
-                        .px(4.0)
+                        .px(TITLE_PAD)
                         .py(2.0)
                         .radius(kit.radius.sm)
                         .center_y()
-                        .min_w(title_least(&header.title, kit) + 8.0)
+                        .min_w(title_least(&header.title, fit, kit) + 2.0 * TITLE_PAD)
                         .shrink_by(TITLE_GIVES)
                         .child(
                             text(header.title.clone())
@@ -467,37 +540,32 @@ fn session(
                 }),
             );
         } else {
-            line = line.child(title(header.title.clone(), kit));
+            line = line.child(title(header.title.clone(), fit, kit));
         }
     }
-    line.children(place(window, header, says_workspace, kit))
+    line.children(place(window, header, fit, kit))
         .children(checkout(header, kit))
 }
 
 /// Where the open Session works, as its header names it: its Workspace beside its Icon, preceded by its Remote beside
 /// the Icon the user chose for it, and `unreachable` after the Remote while it does not answer.
 /// Short of room for its Workspace, its Remote alone is said.
-fn place(
-    window: &Window,
-    header: &SessionHeader<'_>,
-    says_workspace: bool,
-    kit: &Kit,
-) -> Option<El> {
-    if !says_workspace && header.remote.is_none() {
+fn place(window: &Window, header: &SessionHeader<'_>, fit: Fit, kit: &Kit) -> Option<El> {
+    if !fit.workspace && header.remote.is_none() {
         return None;
     }
     let c = &kit.c;
     let mut place = row()
         .key("band-place")
-        .gap(6.0)
+        .gap(PLACE_GAP)
         .center_y()
-        .ml(4.0)
+        .ml(PLACE_INDENT)
         .min_w(0.0)
         .shrink();
     if let Some(remote) = &header.remote {
         let remote_icon = crate::sessions::remote_icon(window, remote);
         place = place
-            .child(icons::glyph(remote_icon, 13.0, c.icon_muted))
+            .child(icons::glyph(remote_icon, GLYPH, c.icon_muted))
             .child(
                 text(remote.clone())
                     .key("band-remote")
@@ -513,7 +581,7 @@ fn place(
                 kit,
             ));
         }
-        if says_workspace {
+        if fit.workspace {
             place = place.child(
                 text(REMOTE_SEPARATOR)
                     .font(kit.ty.small)
@@ -522,12 +590,12 @@ fn place(
             );
         }
     }
-    if !says_workspace {
+    if !fit.workspace {
         return Some(place);
     }
     Some(
         place
-            .child(icons::glyph(header.workspace_icon, 13.0, c.icon_muted))
+            .child(icons::glyph(header.workspace_icon, GLYPH, c.icon_muted))
             .child(
                 text(header.workspace_name.clone())
                     .key("band-workspace")
@@ -545,12 +613,12 @@ fn checkout(header: &SessionHeader<'_>, kit: &Kit) -> Option<El> {
     let label = CheckoutStateLabel::spell(reading, CheckoutStateForm::Standing);
     let mut line = row()
         .key("band-checkout")
-        .gap(4.0)
+        .gap(CHECKOUT_GAP)
         .center_y()
         .min_w(0.0)
         .shrink();
     if let Some(glyph) = reading.glyph() {
-        line = line.child(icons::glyph(glyph, 13.0, kit.c.icon_muted));
+        line = line.child(icons::glyph(glyph, GLYPH, kit.c.icon_muted));
     }
     Some(
         line.child(

@@ -90,6 +90,8 @@ pub(crate) struct PrView {
     pub(crate) plan: Option<Rc<DrawnPlan>>,
     /// How many plans have been drawn.
     plans: u64,
+    /// Where the band last laid out its header and the work beside it.
+    pub(crate) span: band::Span,
     /// The number of the plan the screen shows whole now.
     seen: Option<u64>,
     /// How tall the dialog of git actions needs its foot to stand, for the plan and the width it was measured at.
