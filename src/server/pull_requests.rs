@@ -13,7 +13,7 @@
 //! never for a branch merely seen.
 
 use std::{
-    collections::{HashMap, HashSet},
+    collections::HashMap,
     path::{Path, PathBuf},
     sync::{Arc, Mutex},
 };
@@ -286,9 +286,9 @@ pub(crate) struct PullRequests {
     pub(super) source_control: SourceControlService,
     pub(super) sessions: SessionStore,
     pub(super) branches: BranchStatuses,
-    /// The branches being read again behind a reader, so none is read twice
-    /// at once.
-    refreshing: Arc<Mutex<HashSet<BranchKey>>>,
+    /// Held by whoever reads each branch for its status, so one who comes as
+    /// it is read waits for what that finds rather than reading it as well.
+    reading: Arc<Mutex<HashMap<BranchKey, Arc<tokio::sync::Mutex<()>>>>>,
     /// The commit each branch stood at as its pull request was last read, so
     /// it is read again only where the branch moved since.
     read_at: Arc<Mutex<HashMap<BranchKey, String>>>,
@@ -325,6 +325,20 @@ pub(super) struct NewPullRequest<'a> {
     pub(super) draft: bool,
 }
 
+/// Why a branch's pull request is to be read again behind whoever asked,
+/// which is asked once more as its turn to be read comes: what was read
+/// meanwhile may have answered it.
+#[derive(Debug)]
+enum ReadAgain {
+    /// What was last read of it is past the time it is believed for.
+    Due,
+    /// Its branch stands at the commit `to`, and may have had a pull request
+    /// opened where it had none, `perhaps_opened` says.
+    Moved { to: String, perhaps_opened: bool },
+    /// It was just pushed, which nothing read before then can say anything of.
+    Pushed,
+}
+
 fn forge_refused(why: String) -> GitActionError {
     GitActionError::new(GitActionErrorKind::ForgeRefused, why)
 }
@@ -341,7 +355,7 @@ impl PullRequests {
             source_control,
             sessions,
             branches,
-            refreshing: Arc::default(),
+            reading: Arc::default(),
             read_at: Arc::default(),
             opened: Arc::default(),
         }
@@ -387,23 +401,15 @@ impl PullRequests {
                     continue;
                 };
                 let key = BranchKey::new(&checkout.repository, branch);
-                let moved = held(&this.read_at).get(&key) != Some(head);
-                // Pushed since, perhaps, and its pull request opened, moving
-                // nothing here: a Turn that did so is told of at its end, not
-                // once a branch with none falls due.
-                let may_have_one = standing.upstream_ref.is_some()
-                    && !standing.is_default_branch
-                    && this
-                        .branches
-                        .cached(&key)
-                        .is_some_and(|status| status.pull_request.is_none());
-                // A Forge that fails is asked no more often for a branch that
-                // moves: it is read once its backoff passes, by whoever looks.
-                if (moved || may_have_one)
-                    && !this.branches.is_backing_off(&key)
-                    && this.branches.recently_observed(&checkout.id)
-                {
-                    this.refresh_behind(checkout.root, key);
+                let wanted = ReadAgain::Moved {
+                    to: head.clone(),
+                    // Pushed since, perhaps, and its pull request opened,
+                    // moving nothing here: a Turn that did so is told of at
+                    // its end, not once a branch with none falls due.
+                    perhaps_opened: standing.upstream_ref.is_some() && !standing.is_default_branch,
+                };
+                if this.is_wanted(&key, &wanted) && this.branches.recently_observed(&checkout.id) {
+                    this.refresh_behind(checkout.root, key, wanted);
                 }
             }
         });
@@ -429,6 +435,7 @@ impl PullRequests {
         self.refresh_behind(
             pushed.root.to_owned(),
             BranchKey::new(pushed.repository, pushed.branch),
+            ReadAgain::Pushed,
         );
     }
 
@@ -882,7 +889,7 @@ impl PullRequests {
         let pull_request = local.branch.as_ref().and_then(|branch| {
             let key = BranchKey::new(&repository.id, branch);
             if self.branches.is_due(&key) {
-                self.refresh_behind(directory.to_owned(), key.clone());
+                self.refresh_behind(directory.to_owned(), key.clone(), ReadAgain::Due);
             }
             self.branches.cached(&key)
         });
@@ -955,29 +962,71 @@ impl PullRequests {
         match cached {
             Some(cached) if !(request.refresh && due) => {
                 if due {
-                    self.refresh_behind(request.directory, key);
+                    self.refresh_behind(request.directory, key, ReadAgain::Due);
                 }
                 Ok(cached)
             }
             _ => {
-                self.read_branch(&request.directory, &key, Priority::Interactive)
-                    .await
+                let _reading = self.reading_of(&key).lock_owned().await;
+                // Whoever was reading it may have just found it.
+                match self.branches.cached(&key) {
+                    Some(found) if !self.branches.is_due(&key) => Ok(found),
+                    _ => {
+                        self.read_branch(&request.directory, &key, Priority::Interactive)
+                            .await
+                    }
+                }
             }
         }
     }
 
-    /// Reads the branch `key` names again behind whoever asked, on the
-    /// background tier, unless it is being read already.
-    fn refresh_behind(&self, directory: PathBuf, key: BranchKey) {
-        if !held(&self.refreshing).insert(key.clone()) {
-            return;
+    /// What whoever reads the branch `key` names for its status holds.
+    fn reading_of(&self, key: &BranchKey) -> Arc<tokio::sync::Mutex<()>> {
+        held(&self.reading).entry(key.clone()).or_default().clone()
+    }
+
+    /// Whether the branch `key` names is still to be read again, as `wanted`
+    /// says why, by what is held of it now.
+    fn is_wanted(&self, key: &BranchKey, wanted: &ReadAgain) -> bool {
+        match wanted {
+            ReadAgain::Due => self.branches.is_due(key),
+            // A Forge that fails is asked no more often for a branch that
+            // moves: it is read once its backoff passes, by whoever looks.
+            ReadAgain::Moved { .. } if self.branches.is_backing_off(key) => false,
+            ReadAgain::Moved { to, perhaps_opened } => {
+                held(&self.read_at).get(key) != Some(to)
+                    || *perhaps_opened
+                        && self
+                            .branches
+                            .cached(key)
+                            .is_some_and(|status| status.pull_request.is_none())
+            }
+            ReadAgain::Pushed => true,
         }
+    }
+
+    /// Reads the branch `key` names again behind whoever asked, on the
+    /// background tier, once nobody else is reading it and where it is still
+    /// `wanted` then.
+    fn refresh_behind(&self, directory: PathBuf, key: BranchKey, wanted: ReadAgain) {
+        let reading = self.reading_of(&key);
+        let turn = match (reading.clone().try_lock_owned(), &wanted) {
+            (Ok(turn), _) => Some(turn),
+            // Whoever is reading it says when it is next due.
+            (Err(_), ReadAgain::Due) => return,
+            (Err(_), _) => None,
+        };
         let this = self.clone();
         tokio::spawn(async move {
-            let _ = this
-                .read_branch(&directory, &key, Priority::Background)
-                .await;
-            held(&this.refreshing).remove(&key);
+            let _turn = match turn {
+                Some(turn) => turn,
+                None => reading.lock_owned().await,
+            };
+            if this.is_wanted(&key, &wanted) {
+                let _ = this
+                    .read_branch(&directory, &key, Priority::Background)
+                    .await;
+            }
         });
     }
 

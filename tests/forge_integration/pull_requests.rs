@@ -8,7 +8,10 @@
 use std::{
     path::{Path, PathBuf},
     process::Command,
-    sync::{Arc, Mutex},
+    sync::{
+        Arc, Mutex,
+        atomic::{AtomicUsize, Ordering},
+    },
     time::Duration,
 };
 
@@ -31,7 +34,7 @@ use super::fixture::access_to;
 use crate::support::{
     PROGRESS_DEADLINE,
     enabled_server::spawn_with_source_control,
-    fake_github::{FakeGithub, Flavor, GraphqlField},
+    fake_github::{FakeGithub, FakeResponse, Flavor, GraphqlField},
     loopback_client, next_catalog_change_matching, open_catalog_stream,
     provider::ControlledProvider,
 };
@@ -578,6 +581,60 @@ async fn a_branch_s_pull_request_is_kept_as_long_as_its_state_says_and_announced
         PullRequestState::Merged
     );
     assert_eq!(reads(), 4);
+    served.server.shutdown().await.unwrap();
+}
+
+/// Whoever asks of a branch while it is being read waits for that and is told
+/// what it found, though the host has been asked already and is slow to say.
+#[tokio::test]
+async fn a_branch_asked_of_while_it_is_read_is_not_read_as_well() {
+    let fake = FakeGithub::start(Flavor::DotCom).await;
+    let repositories = Repositories::new();
+    let main = &repositories.main;
+    repositories.git(main, &["switch", "--quiet", "-c", "fix"]);
+    let reads = Arc::new(AtomicUsize::new(0));
+    let read = Arc::clone(&reads);
+    fake.on_graphql_request(move |request| {
+        read.fetch_add(1, Ordering::SeqCst);
+        let nodes = [pull_request("acme/widget", 7, "OPEN", "abc", "me")];
+        let data = request
+            .fields
+            .iter()
+            .map(|field| {
+                let answer = json!({"pullRequests": {"nodes": nodes}});
+                (field.key().to_owned(), answer)
+            })
+            .collect::<serde_json::Map<_, _>>();
+        Some(FakeResponse::graphql_data(Value::Object(data)).after(Duration::from_secs(1)))
+    });
+    // Its clock stands still, so nothing falls due but as it is moved.
+    let (clock, hand) = ServerClock::manual();
+    let (served, _provider) = Served::start(&fake, &repositories, clock).await;
+    let ask = async || {
+        let status: BranchPullRequestStatus = served
+            .answer(
+                "/v1/git/branch-pr-status",
+                json!({"directory": main, "refresh": true}),
+            )
+            .await;
+        assert_eq!(status.pull_request.unwrap().pull_request.number, 7);
+    };
+    // Never read, and then read and due again.
+    for times in 1..=2 {
+        let meanwhile = async {
+            timeout(PROGRESS_DEADLINE, async {
+                while reads.load(Ordering::SeqCst) < times {
+                    tokio::time::sleep(Duration::from_millis(5)).await;
+                }
+            })
+            .await
+            .expect("the host is asked");
+            ask().await;
+        };
+        tokio::join!(ask(), meanwhile);
+        assert_eq!(reads.load(Ordering::SeqCst), times);
+        hand.advance(Duration::from_secs(60));
+    }
     served.server.shutdown().await.unwrap();
 }
 
