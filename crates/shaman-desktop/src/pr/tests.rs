@@ -667,27 +667,52 @@ fn the_band_gives_way_in_order_at_every_width() {
     }
 }
 
+/// On every platform, whichever the test runs on: each window's own controls leave its band other room, so each is
+/// narrowed to a width well within those that have room for the git button's words and not for the workspace.
 #[test]
 fn a_narrow_band_cuts_the_title_and_lets_go_of_the_workspace_before_the_git_buttons_words() {
-    let mut desk = Desk::open();
-    let whole = rect(&desk.rt, "band-title").w;
-    assert!(desk.shows("band-workspace") && desk.shows("band-links-until"));
-    desk.resize(760.0, 640.0);
-    assert_eq!(desk.text("band-git-words"), "Commit & push");
-    assert!(!desk.shows("band-workspace"), "rather than a letter of it");
-    let title = rect(&desk.rt, "band-title").w;
-    assert!(title < whole && title >= band::TITLE_LEAST, "{title}");
-    desk.resize(520.0, 640.0);
-    assert!(!desk.shows("band-git-words") && desk.shows(band::GIT_ACT_KEY));
-    let button = element(&desk.rt, band::GIT_ACT_KEY);
-    assert_eq!(button.label.as_deref(), Some("Commit & push"));
-    assert!(
-        rect(&desk.rt, "band-header").right() <= rect(&desk.rt, band::WORK_KEY).x,
-        "nothing stands over anything"
-    );
-    // Wide again, all of it is said again.
-    desk.resize(1180.0, 800.0);
-    assert!(desk.shows("band-workspace") && desk.shows("band-links-until"));
+    for (platform, narrow) in [
+        (Platform::Mac, 720.0),
+        // The caption buttons take so much that the Sidebar is open by then.
+        (Platform::Windows, 1040.0),
+        (Platform::Linux, 660.0),
+    ] {
+        let mut desk = Desk::open();
+        desk.rt.update(move |window, _| window.platform = platform);
+        desk.resize(1180.0, 800.0);
+        let whole = rect(&desk.rt, "band-title").w;
+        let all_said = |desk: &Desk| desk.shows("band-workspace") && desk.shows("band-links-until");
+        assert!(all_said(&desk), "{platform:?}");
+        desk.resize(narrow, 640.0);
+        assert_eq!(desk.text("band-git-words"), "Commit & push", "{platform:?}");
+        assert!(
+            !desk.shows("band-workspace"),
+            "{platform:?}: rather than a letter of it"
+        );
+        let title = rect(&desk.rt, "band-title").w;
+        assert!(
+            title < whole && title >= band::TITLE_LEAST,
+            "{platform:?}: {title} of {whole}"
+        );
+        desk.resize(520.0, 640.0);
+        assert!(
+            !desk.shows("band-git-words") && desk.shows(band::GIT_ACT_KEY),
+            "{platform:?}"
+        );
+        let button = element(&desk.rt, band::GIT_ACT_KEY);
+        assert_eq!(
+            button.label.as_deref(),
+            Some("Commit & push"),
+            "{platform:?}"
+        );
+        assert!(
+            rect(&desk.rt, "band-header").right() <= rect(&desk.rt, band::WORK_KEY).x,
+            "{platform:?}: nothing stands over anything"
+        );
+        // Wide again, all of it is said again.
+        desk.resize(1180.0, 800.0);
+        assert!(all_said(&desk), "{platform:?}");
+    }
 }
 
 #[test]
