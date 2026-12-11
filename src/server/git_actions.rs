@@ -188,6 +188,9 @@ struct Asked {
     body: Option<String>,
     expected_branch: Option<String>,
     expected_head: Option<String>,
+    /// The files whoever asked was shown are committed, and those found changed
+    /// as it was begun, none of which is to be left out unsaid.
+    shown: Vec<String>,
     /// The Agent it is run for, where that is not the user.
     agent: Option<ForAgent>,
 }
@@ -291,6 +294,8 @@ impl Asked {
             return Err(invalid("no file was named to commit"));
         }
         let said = |words: Option<String>| words.filter(|words| !words.trim().is_empty());
+        let mut shown = request.expected_files.unwrap_or_default();
+        shown.extend(request.file_paths.iter().flatten().cloned());
         Ok((
             request.directory,
             Self {
@@ -305,6 +310,7 @@ impl Asked {
                 body: said(request.pr_body),
                 expected_branch: request.expected_branch,
                 expected_head: request.expected_head,
+                shown,
                 agent: None,
             },
         ))
@@ -512,6 +518,7 @@ impl GitActions {
                 body: Some(asked.body),
                 expected_branch: None,
                 expected_head: asked.expected_head,
+                shown: Vec::new(),
                 agent: Some(agent),
             };
             self.kept(self.run(place, asked).await?)
@@ -541,8 +548,10 @@ impl GitActions {
             None if !asked.action.creates_pull_request() => None,
             _ => Some(self.base(&place, &standing, asked.base.as_deref()).await?),
         };
-        self.refuse_unready(&place, &asked, &standing, base.as_deref())
+        let changed = self
+            .refuse_unready(&place, &asked, &standing, base.as_deref())
             .await?;
+        asked.shown.extend(changed);
         if asked.action.creates_pull_request()
             && let Some(base) = &base
         {
@@ -684,14 +693,16 @@ impl GitActions {
     }
 
     /// Refuses an action that can be told not to do what it is asked before
-    /// any of it is done.
+    /// any of it is done, answering what is changed where it commits all that
+    /// is: as Git says of the Repository's own index, for what is staged by a
+    /// copy of it to be held to.
     async fn refuse_unready(
         &self,
         place: &Place,
         asked: &Asked,
         standing: &ActionStanding,
         base: Option<&str>,
-    ) -> Result<(), GitActionError> {
+    ) -> Result<Vec<String>, GitActionError> {
         if !asked.feature_branch && standing.branch.is_none() {
             return Err(refused(
                 GitActionErrorKind::DetachedHead,
@@ -712,7 +723,7 @@ impl GitActions {
             ));
         }
         if !asked.action.commits() {
-            return Ok(());
+            return Ok(Vec::new());
         }
         if standing.conflicted {
             return Err(refused(
@@ -726,18 +737,23 @@ impl GitActions {
                 "a merge is under way, which only a commit of every change concludes",
             ));
         }
-        if asked.files.is_none() && !standing.concluding {
-            let status = self
-                .parts
-                .source_control
-                .working_tree_status(&place.checkout.root)
-                .await
-                .map_err(|why| refused(GitActionErrorKind::GitFailed, why))?;
-            if !status.has_tracked_changes() && status.untracked.is_empty() {
-                return Err(nothing_to_commit());
-            }
+        if asked.files.is_some() {
+            return Ok(Vec::new());
         }
-        Ok(())
+        let status = self
+            .parts
+            .source_control
+            .working_tree_status(&place.checkout.root)
+            .await
+            .map_err(|why| refused(GitActionErrorKind::GitFailed, why))?;
+        if !status.has_tracked_changes() && status.untracked.is_empty() && !standing.concluding {
+            return Err(nothing_to_commit());
+        }
+        let tracked = status.staged.into_iter().chain(status.unstaged);
+        Ok(tracked
+            .map(|file| file.path)
+            .chain(status.untracked)
+            .collect())
     }
 
     /// Waits until no action runs: what a stopping Server, which has had each
@@ -1276,7 +1292,12 @@ impl Run {
         let guard = self.guarded().await?;
         let staged = self
             .git()?
-            .stage_for_commit(root, &self.standing, self.asked.files.as_deref())
+            .stage_for_commit(
+                root,
+                &self.standing,
+                self.asked.files.as_deref(),
+                &self.asked.shown,
+            )
             .await?;
         drop(guard);
         self.actions.refuse_working(&self.place)?;

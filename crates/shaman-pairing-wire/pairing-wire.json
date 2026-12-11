@@ -1,5 +1,5 @@
 {
-  "protocol_version": 153,
+  "protocol_version": 154,
   "protocol_floor": 136,
   "headers": {
     "accept-encoding": {
@@ -17195,6 +17195,15 @@
             "string",
             "null"
           ]
+        },
+        "expected_files": {
+          "type": [
+            "array",
+            "null"
+          ],
+          "items": {
+            "type": "string"
+          }
         }
       },
       "required": [

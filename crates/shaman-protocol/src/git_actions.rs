@@ -256,7 +256,18 @@ pub struct StackedGitActionRequest {
     pub expected_branch: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub expected_head: Option<String>,
+    /// The files whoever asks was shown are committed, or as many of them as
+    /// there is room for, each by its path from the Worktree's root: where one
+    /// of them changed and would not be in the commit, none is made. It adds
+    /// nothing to what is committed (added at protocol 154).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub expected_files: Option<Vec<String>>,
 }
+
+/// The most bytes of paths [`StackedGitActionRequest::expected_files`] takes:
+/// a request is refused past 64 KiB, what is written of the commit and its
+/// pull request among it.
+pub const EXPECTED_FILES_BYTES: usize = 16 * 1024;
 
 /// What `POST /v1/git/stacked-actions` answers: the action now under way, to
 /// be followed and cancelled by its id.

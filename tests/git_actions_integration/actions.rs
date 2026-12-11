@@ -91,6 +91,8 @@ async fn a_commit_holds_everything_changed_and_tells_its_hooks_as_they_run() {
         "Improve the widget\n\nIt was plain."
     );
     assert_eq!(clone.status(), "");
+    let stands = std::fs::read_to_string(clone.main.join("README.md")).unwrap();
+    assert_eq!(clone.tree()["README.md"], stands.trim_end());
     assert_eq!(clone.hooks.runs("pre-commit").len(), 1);
 }
 
@@ -122,6 +124,14 @@ async fn a_commit_of_files_named_leaves_whatever_else_is_staged_as_it_was() {
 
     assert_eq!(outcome.commit.unwrap().sha, clone.head());
     assert_eq!(clone.committed(), ["[a].txt", "gone.txt"]);
+    assert_eq!(
+        clone.tree(),
+        UserClone::holding(&[
+            ("README.md", "widget"),
+            ("[a].txt", "asked for"),
+            ("staged.txt", "staged before"),
+        ])
+    );
     assert_eq!(
         clone.status(),
         " M README.md\nM  staged.txt\n?? a.txt",
@@ -590,6 +600,55 @@ async fn a_worktree_that_moved_since_it_was_shown_is_refused_before_anything_is_
         .await
         .finished();
     assert_eq!(outcome.push.unwrap().sha, clone.head());
+}
+
+/// Whoever asks says what they were shown is committed, and is refused a commit
+/// that would hold less of it, with nothing made and nothing staged; what they
+/// were shown and has been put back since is none of it.
+#[tokio::test]
+async fn a_commit_holds_what_its_reader_was_shown_or_is_not_made() {
+    let clone = UserClone::new();
+    let served = Served::start(&clone).await;
+    clone.commit("missed.txt", "missed before");
+    clone.commit("put-back.txt", "as it was");
+    let head = clone.head();
+    // Told not to look, Git says nothing of it wherever it is asked.
+    clone.git(
+        &clone.main,
+        &["update-index", "--assume-unchanged", "missed.txt"],
+    );
+    clone.write("missed.txt", "missed, and changed\n");
+    clone.write("README.md", "improved\n");
+    let asked = |shown: &[&str]| {
+        json!({
+            "directory": clone.main, "action": "commit", "commit_message": "Improve",
+            "expected_files": shown,
+        })
+    };
+
+    let shown = ["README.md", "missed.txt", "put-back.txt"];
+    let ran = served.run(asked(&shown)).await;
+    let refused = ran.error();
+    assert_eq!(refused.kind, GitActionErrorKind::GitFailed, "{refused:?}");
+    assert!(
+        refused.message.contains("leave missed.txt out"),
+        "{}",
+        refused.message
+    );
+    assert_eq!(ran.outcome.failed_phase, Some(GitActionPhase::Commit));
+    assert_eq!(clone.head(), head);
+    assert_eq!(clone.git(&clone.main, &["diff", "--cached"]), "");
+
+    clone.write("missed.txt", "missed before");
+    served.run(asked(&shown)).await.finished();
+    assert_eq!(
+        clone.tree(),
+        UserClone::holding(&[
+            ("README.md", "improved"),
+            ("missed.txt", "missed before"),
+            ("put-back.txt", "as it was"),
+        ])
+    );
 }
 
 #[tokio::test]

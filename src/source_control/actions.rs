@@ -50,7 +50,9 @@ pub trait BranchActions: Send + Sync {
     ) -> Result<String, GitActionError>;
     /// Stages everything changed, or `paths` alone, in an index of the
     /// commit's own: what is staged in the Repository's stays as it is until
-    /// the commit is made, and for good where none is. Asked under the
+    /// the commit is made, and for good where none is. `shown` are the files
+    /// whoever asked was told are in it: refused where any of them changed and
+    /// is not. Asked under the
     /// Repository's mutation guard; refused where the Worktree no longer
     /// stands as `standing` says, or where there is nothing to commit.
     async fn stage_for_commit(
@@ -58,6 +60,7 @@ pub trait BranchActions: Send + Sync {
         root: &Path,
         standing: &ActionStanding,
         paths: Option<&[String]>,
+        shown: &[String],
     ) -> Result<StagedCommit, GitActionError>;
     /// Commits `staged` with `message`, running the Repository's hooks, which
     /// `watch` watches. Asked outside the mutation guard, however long they
