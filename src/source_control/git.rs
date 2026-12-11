@@ -26,6 +26,7 @@ mod programs;
 mod pull_requests;
 mod recovery;
 mod removal;
+mod signed_in;
 pub(super) use on_disk::listed_source_control;
 use planning::managed_root;
 pub(super) use programs::trusting;
@@ -475,6 +476,7 @@ impl GitSourceControl {
             command => command?,
         };
         command.envs(environment.iter().copied());
+        let asked = args;
         // A Repository URL may carry a credential, which the Log never does.
         let args = Shown(args);
         let started = Instant::now();
@@ -507,13 +509,20 @@ impl GitSourceControl {
                 "Git command timed out"
             ),
         }
-        result.map_err(|_| Unrun::TimedOut)?.map_err(|error| {
+        let mut output = result.map_err(|_| Unrun::TimedOut)?.map_err(|error| {
             Unrun::Failed(if error.kind() == std::io::ErrorKind::NotFound {
                 "Git is not installed or cannot be found".to_owned()
             } else {
                 format!("Git could not run: {error}")
             })
-        })
+        })?;
+        // Whatever it says went wrong may be told anybody, whoever asked, so
+        // it is fit to be from here on.
+        if !output.status.success() && !output.stderr.is_empty() {
+            let said = self.told(directory, asked, &output.stderr).await;
+            output.stderr = said.into_bytes();
+        }
+        Ok(output)
     }
     /// Git, to be run in `directory` with `args` and `input` on its standard
     /// input, in the environment every Git command is run in.

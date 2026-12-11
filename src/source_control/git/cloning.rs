@@ -1010,8 +1010,12 @@ pub(super) fn unasking_environment(ssh: Option<&str>) -> Vec<(&'static str, &str
 }
 
 /// What Git said of a command that failed, in its own words.
-fn said(output: &Output) -> String {
-    let words = |bytes: &[u8]| String::from_utf8_lossy(bytes).trim().to_owned();
+pub(super) fn said(output: &Output) -> String {
+    let words = |bytes: &[u8]| {
+        crate::redaction::shown(&String::from_utf8_lossy(bytes))
+            .trim()
+            .to_owned()
+    };
     match (words(&output.stderr), words(&output.stdout)) {
         (stderr, _) if !stderr.is_empty() => stderr,
         (_, stdout) if !stdout.is_empty() => stdout,

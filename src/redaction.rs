@@ -9,16 +9,21 @@
 //! kept. What a Forge holds, a check's log above all, is told an Agent the
 //! same way, cleaned of the rest by its own reader ([`masked`], ADR-0112).
 //!
-//! What is looked for is how well-known credentials are spelled, and what is
-//! said to be one. One that looks like nothing and is called nothing is shown.
+//! What is looked for is every secret this Server holds ([`Secret`]), however
+//! it is spelled; how well-known credentials are; and what is said to be one.
+//! Somebody else's that looks like nothing and is called nothing is shown.
 
 use shaman_text::legible::hides;
+
+mod held;
+
+pub(crate) use held::Secret;
 
 /// What stands where a credential was.
 const REDACTED: &str = "***";
 /// The shortest value of a secret variable that is looked for: a shorter one
 /// would be found all over ordinary words.
-const SHORTEST_SECRET: usize = 8;
+const SHORTEST_SECRET: usize = held::SHORTEST;
 /// What the name of a variable holding a secret has in it.
 const SECRET_NAMES: [&str; 8] = [
     "TOKEN",
@@ -69,6 +74,8 @@ const TOKENS: [(&str, usize); 35] = [
     ("whsec_", 16),
     ("sk-", 20),
 ];
+/// How long a token is that may have no digit in it.
+const LONG_TOKEN: usize = 30;
 /// What the parameters of a query are named that make a URL good by itself for
 /// what it names, lower-cased, beside whatever is named as a secret is.
 const SIGNING_PARAMETERS: [&str; 12] = [
@@ -96,10 +103,11 @@ const SCHEMES: [&str; 7] = [
     "aws4-hmac-sha256",
 ];
 
-/// The secrets looked for by their very value: those this Server's own
-/// environment holds, which its hooks are started with and may well print.
+/// The secrets this Server's own environment holds, which its hooks are
+/// started with and may well print: looked for in all it repeats for as long
+/// as this is kept.
 #[derive(Clone, Default)]
-pub(crate) struct Secrets(Vec<String>);
+pub(crate) struct Secrets(Vec<Secret>);
 
 impl Secrets {
     /// The values of the variables of this process named as secrets are.
@@ -110,24 +118,22 @@ impl Secrets {
     }
 
     pub(crate) fn among(variables: impl IntoIterator<Item = (String, String)>) -> Self {
-        let mut values = variables
-            .into_iter()
-            .filter(|(name, value)| {
-                let name = name.to_ascii_uppercase();
-                value.trim().len() >= SHORTEST_SECRET
-                    && SECRET_NAMES.iter().any(|secret| name.contains(secret))
-            })
-            .map(|(_, value)| value.trim().to_owned())
-            .collect::<Vec<_>>();
-        // The longest first, so one holding another goes whole.
-        values.sort_by_key(|value| std::cmp::Reverse(value.len()));
-        values.dedup();
-        Self(values)
+        Self(
+            variables
+                .into_iter()
+                .filter(|(name, value)| {
+                    let name = name.to_ascii_uppercase();
+                    value.trim().len() >= SHORTEST_SECRET
+                        && SECRET_NAMES.iter().any(|secret| name.contains(secret))
+                })
+                .map(|(_, value)| Secret::new(value.trim().to_owned()))
+                .collect(),
+        )
     }
 
     /// `text` as anyone may be shown it.
     pub(crate) fn clean(&self, text: &str) -> String {
-        lines_masked(text, |line, within_key| self.clean_line(line, within_key))
+        shown(text)
     }
 
     /// One `line` of text as anyone may be shown it. `within_key` is kept from
@@ -135,19 +141,23 @@ impl Secrets {
     /// ended: no line of one shows what it is. One that never says it ends has
     /// ended by the first line that reads as none of it.
     pub(crate) fn clean_line(&self, line: &str, within_key: &mut bool) -> String {
-        let mut text = plain(line);
-        for secret in &self.0 {
-            if text.contains(secret.as_str()) {
-                text = text.replace(secret.as_str(), REDACTED);
-            }
-        }
-        line_masked(&text, within_key, REDACTED)
+        line_masked(&held::masked(&plain(line), REDACTED), within_key, REDACTED)
     }
 }
 
+/// `text`, over as many lines as it runs to, as anyone may be shown it: a
+/// program's own words, with nothing in them a terminal would act on and no
+/// credential.
+pub(crate) fn shown(text: &str) -> String {
+    lines_masked(&held::masked(&plain(text), REDACTED), |line, within_key| {
+        line_masked(line, within_key, REDACTED)
+    })
+}
+
 /// `text`, over as many lines as it runs to, with `mark` where a credential
-/// was.
+/// was: one this Server holds, or what reads as any.
 pub(crate) fn masked(text: &str, mark: &str) -> String {
+    let text = held::masked(text, mark);
     let mut lines = Vec::<String>::new();
     let mut within_key = false;
     for line in text.split('\n') {
@@ -332,6 +342,18 @@ fn redacted(text: &str, mark: &str) -> String {
             .unwrap_or(rest.len());
         if word == 0 {
             let character = rest.chars().next().unwrap_or_default();
+            // `user%3Atoken`: what the two digits after it say stands between
+            // words as it would in itself.
+            if character == '%'
+                && let Some(byte) = held::encoded_byte(&rest[1..])
+            {
+                if !matches!(byte, b':' | b' ' | b'"' | b'\'' | b'=') {
+                    owed = Owed::No;
+                }
+                redacted.push_str(&rest[..3]);
+                rest = &rest[3..];
+                continue;
+            }
             // `token: value`, `token "value"`: what stands between names
             // nothing new. Anything else ends what was being said.
             let between = character.is_whitespace() || matches!(character, ':' | '"' | '\'');
@@ -468,18 +490,28 @@ fn looks_secret(value: &str) -> bool {
 fn token_in(word: &str) -> Option<usize> {
     let starts = std::iter::once(0).chain(
         word.char_indices()
-            .filter(|(_, character)| matches!(character, '+' | '/' | '=' | '.' | '-'))
+            .filter(|(_, character)| matches!(character, '+' | '/' | '=' | '.' | '-' | '_'))
             .map(|(at, character)| at + character.len_utf8()),
     );
     starts.into_iter().find(|at| is_token(&word[*at..]))
 }
 
+/// Whether `text` reads as no name somebody chose: with a digit in it, or
+/// long, and in capitals and small letters both.
+fn reads_as_random(text: &str) -> bool {
+    let any = |of: fn(&u8) -> bool| text.as_bytes().iter().any(of);
+    any(u8::is_ascii_digit)
+        || text.len() >= LONG_TOKEN
+            && any(u8::is_ascii_uppercase)
+            && any(u8::is_ascii_lowercase)
+            && !text.contains(['-', '_'])
+}
+
 /// Whether `word` begins with such a token.
 fn is_token(word: &str) -> bool {
     let known = TOKENS.iter().any(|(begins, fewest)| {
-        word.strip_prefix(begins).is_some_and(|rest| {
-            rest.len() >= *fewest && rest.bytes().any(|byte| byte.is_ascii_digit())
-        })
+        word.strip_prefix(begins)
+            .is_some_and(|rest| rest.len() >= *fewest && reads_as_random(rest))
     });
     let signed = word.starts_with("eyJ")
         && word.len() >= 40
@@ -588,6 +620,17 @@ mod tests {
             ("--token abcdef0123456789", "--token ***"),
             ("leaks hunter2hunter2!", "leaks ***!"),
             ("+ghp_0123456789abcdefghij", "+***"),
+            ("id_ghp_0123456789abcdefghij", "id_***"),
+            (
+                "x-access-token%3Aghp_0123456789abcdefghij%40h",
+                "x-access-token%3A***%40h",
+            ),
+            ("ghp_abcdefghijKLMNOPqrstuvWXYZabcdefghij", "***"),
+            (
+                "hf_transformers_and_datasets_for_everyone",
+                "hf_transformers_and_datasets_for_everyone",
+            ),
+            ("100%25 of it", "100%25 of it"),
             ("+DB_PASSWORD = correct1horse", "+DB_PASSWORD = ***"),
             (
                 "-  \"apiToken\": \"abcdef0123456789\",",

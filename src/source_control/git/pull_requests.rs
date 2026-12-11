@@ -751,10 +751,8 @@ impl GitSourceControl {
         if output.status.success() {
             return Ok(());
         }
-        // Git may name the remote's URL, credential and all.
         let said = String::from_utf8_lossy(&output.stderr)
             .split_whitespace()
-            .map(|word| crate::source_control::without_credentials(word).into_owned())
             .collect::<Vec<_>>()
             .join(" ");
         let left_out = if programs::is_trusting() {

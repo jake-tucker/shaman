@@ -13,11 +13,11 @@ use std::{
 
 use anyhow::{Context, anyhow};
 use serde::{Deserialize, Serialize};
-use zeroize::Zeroizing;
 
 use super::ForgeHost;
 use crate::{
     protocol::{ForgeStorageTier, token_hint},
+    redaction::Secret,
     secret_store::{
         ItemId, SecretNamespace,
         fallback::{FallbackSecretStore, SecretStorageTier},
@@ -72,7 +72,7 @@ struct Records {
 /// A saved token, read back.
 #[derive(Clone)]
 pub(crate) struct SavedToken {
-    pub(crate) token: Zeroizing<String>,
+    pub(crate) token: Secret,
 }
 
 /// The tokens saved for a Server's Forge Hosts.
@@ -86,7 +86,7 @@ pub(crate) struct SavedTokens {
 struct State {
     records: Option<Records>,
     /// The tokens read back so far, so the credential store is asked once.
-    read: BTreeMap<String, Zeroizing<String>>,
+    read: BTreeMap<String, Secret>,
 }
 
 impl SavedTokens {
@@ -171,7 +171,7 @@ impl SavedTokens {
                 }
             });
         }
-        let token = Zeroizing::new(String::from_utf8_lossy(&kept.bytes).into_owned());
+        let token = Secret::new(String::from_utf8_lossy(&kept.bytes).into_owned());
         self.lock()
             .read
             .insert(host.as_str().to_owned(), token.clone());
@@ -184,7 +184,7 @@ impl SavedTokens {
     pub(crate) async fn save(
         &self,
         host: &ForgeHost,
-        token: Zeroizing<String>,
+        token: Secret,
         login: Option<String>,
     ) -> anyhow::Result<StoredTier> {
         let item = ItemId::random();

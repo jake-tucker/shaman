@@ -395,7 +395,7 @@ impl GitSourceControl {
             };
             let status = tree.wait().await.map_err(unrun)?;
             if !cut && !status.success() {
-                return Err(String::from_utf8_lossy(&said).trim().to_owned());
+                return Err(self.told(directory, args, &said).await.trim().to_owned());
             }
             bytes.truncate(most);
             Ok(Captured { bytes, cut })
