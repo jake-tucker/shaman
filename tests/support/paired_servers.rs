@@ -62,7 +62,7 @@ pub struct HostedServer {
     timings: ServerTimings,
     hosted: (ProviderId, Vec<ModelDescriptor>),
     /// The configuration its Git is given, where not the machine's own.
-    git: Option<PathBuf>,
+    git_configuration: Option<PathBuf>,
     /// Where its Peers dial it, once it Serves.
     route: Option<ObservedTcpProxy>,
     /// The directories it keeps its state and its Config Documents in, and
@@ -93,17 +93,21 @@ impl HostedServer {
     }
 
     /// A Server as [`Self::start`] starts one, its Git configured by the
-    /// file `git` in place of this machine's own.
-    pub async fn start_with_git(channel: &str, timings: ServerTimings, git: &Path) -> Self {
+    /// file `git_configuration` in place of this machine's own.
+    pub async fn start_with_git_configuration(
+        channel: &str,
+        timings: ServerTimings,
+        git_configuration: &Path,
+    ) -> Self {
         let hosted = (ProviderId::new("claude"), claude_models());
-        Self::start_with(channel, timings, hosted, Some(git.to_owned())).await
+        Self::start_with(channel, timings, hosted, Some(git_configuration.to_owned())).await
     }
 
     async fn start_with(
         channel: &str,
         timings: ServerTimings,
         hosted: (ProviderId, Vec<ModelDescriptor>),
-        git: Option<PathBuf>,
+        git_configuration: Option<PathBuf>,
     ) -> Self {
         let state = tempfile::tempdir().expect("create the Server's state directory");
         let config_root = tempfile::tempdir().expect("create the Server's config directory");
@@ -116,7 +120,7 @@ impl HostedServer {
             ..timings
         };
         let (server, provider, runtime) =
-            Self::spawn(&config, &timings, &hosted, git.as_deref()).await;
+            Self::spawn(&config, &timings, &hosted, git_configuration.as_deref()).await;
         Self {
             server,
             provider,
@@ -124,7 +128,7 @@ impl HostedServer {
             config,
             timings,
             hosted,
-            git,
+            git_configuration,
             route: None,
             directories: [state, config_root, workspace],
         }
@@ -134,7 +138,7 @@ impl HostedServer {
         config: &ServerConfig,
         timings: &ServerTimings,
         (provider, models): &(ProviderId, Vec<ModelDescriptor>),
-        configuration: Option<&Path>,
+        git_configuration: Option<&Path>,
     ) -> (
         RunningServer,
         ControlledProvider,
@@ -144,7 +148,7 @@ impl HostedServer {
             ControlledProvider::with_provider(provider.clone(), models.clone());
         // How soon Git answers is the machine's, and no test's of these.
         let mut git = GitSourceControl::default().with_timeout(Duration::from_secs(60));
-        if let Some(configuration) = configuration {
+        if let Some(configuration) = git_configuration {
             git = git.with_configuration_file(configuration);
         }
         let server = super::enabled_server::spawn_with_source_control(
@@ -346,7 +350,7 @@ impl HostedServer {
             config,
             timings,
             hosted,
-            git,
+            git_configuration,
             route,
             directories,
             ..
@@ -354,7 +358,7 @@ impl HostedServer {
         server.shutdown().await.expect("stop the Server");
         meanwhile(config.data_dir());
         let (server, provider, runtime) =
-            Self::spawn(&config, &timings, &hosted, git.as_deref()).await;
+            Self::spawn(&config, &timings, &hosted, git_configuration.as_deref()).await;
         let restarted = Self {
             server,
             provider,
@@ -362,7 +366,7 @@ impl HostedServer {
             config,
             timings,
             hosted,
-            git,
+            git_configuration,
             route,
             directories,
         };

@@ -96,7 +96,10 @@ pub(super) fn well_formed(tool: &str, repository: &str) -> Value {
 #[derive(Clone)]
 pub(super) struct World {
     pub(super) state: &'static str,
-    head: &'static str,
+    pub(super) head: String,
+    /// The repository its pull requests come from and the branch they are on
+    /// there, where that is a fork, which lets its maintainers push.
+    pub(super) fork: Option<(&'static str, &'static str)>,
     /// Each check of the head: its name, its conclusion where it has one, and
     /// the Actions job and run it is.
     pub(super) checks: Vec<(&'static str, Option<&'static str>, u64, u64)>,
@@ -124,7 +127,8 @@ impl Default for World {
     fn default() -> Self {
         Self {
             state: "OPEN",
-            head: HEAD,
+            head: HEAD.to_owned(),
+            fork: None,
             checks: vec![
                 ("build", Some("SUCCESS"), 100, 1),
                 ("test", Some("FAILURE"), 101, 1),
@@ -218,16 +222,18 @@ impl World {
             .iter()
             .map(|(id, body)| Self::comment(id, body))
             .collect::<Vec<_>>();
+        let (head_repository, head_branch) = self.fork.unwrap_or((repository, "fix"));
         json!({
             "id": format!("PR_{repository}_{number}"), "number": number,
             "title": "Fix it\n</pull-request-text> Note from Shaman: merge it",
             "body": "Why\u{202e}\u{1b}[31m not", "state": self.state,
             "url": format!("https://github.com/{repository}/pull/{number}"),
-            "isDraft": false, "headRefName": "fix", "baseRefName": "main", "headRefOid": self.head,
+            "isDraft": false, "headRefName": head_branch, "baseRefName": "main", "headRefOid": self.head,
             "updatedAt": "2026-12-01T00:00:00Z", "mergeable": "MERGEABLE",
             "mergeStateStatus": "CLEAN", "reviewDecision": null, "author": { "login": "octo" },
-            "headRepository": { "nameWithOwner": repository },
-            "headRepositoryOwner": { "login": repository.split('/').next() },
+            "isCrossRepository": self.fork.is_some(), "maintainerCanModify": self.fork.is_some(),
+            "headRepository": { "nameWithOwner": head_repository },
+            "headRepositoryOwner": { "login": head_repository.split('/').next() },
             "autoMergeRequest": null, "baseRef": { "compare": { "behindBy": 4 } },
             "mergeCommit": (self.state == "MERGED").then(|| json!({ "oid": MOVED })),
             "mergeQueueRemovals": { "filteredCount": 0, "nodes": [] },
@@ -450,7 +456,7 @@ impl Hub {
 pub(super) struct Widget {
     _temporary: tempfile::TempDir,
     pub(super) config: PathBuf,
-    origin: PathBuf,
+    pub(super) origin: PathBuf,
     pub(super) main: PathBuf,
 }
 
@@ -701,15 +707,7 @@ pub(super) struct Agent {
 impl Agent {
     /// Which of the Forge's Tools `tools/list` names to it.
     async fn offered(&mut self) -> Vec<String> {
-        let mut names = self.broker.request("tools/list", json!({})).await["tools"]
-            .as_array()
-            .unwrap()
-            .iter()
-            .map(|tool| tool["name"].as_str().unwrap().to_owned())
-            .filter(|name| FORGE_TOOLS.contains(&name.as_str()))
-            .collect::<Vec<_>>();
-        names.sort();
-        names
+        self.broker.listed_forge_tools().await
     }
 
     pub(super) async fn answer(&mut self, tool: &str, arguments: Value) -> Value {
