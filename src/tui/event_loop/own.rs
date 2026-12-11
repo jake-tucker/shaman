@@ -11,7 +11,7 @@ use std::{collections::HashMap, future::Future, time::Duration};
 
 use anyhow::Result;
 use futures_util::StreamExt;
-use shaman_client_runtime::{Client, OwnRequestContext, Whereabouts};
+use shaman_client_runtime::{Client, OwnRequestContext, Refusals, Whereabouts};
 use tokio::{sync::mpsc::UnboundedSender, task::JoinHandle};
 
 use crate::{
@@ -240,6 +240,7 @@ impl TuiClient {
                 session,
                 context.whereabouts.session.clone(),
                 operation,
+                context.refusals(),
                 submissions(),
             );
         };
@@ -275,6 +276,7 @@ impl TuiClient {
                     managed.session_commands_for(session.origin.clone()),
                     session,
                     title,
+                    context.refusals(),
                     renames(),
                 );
             }
@@ -291,9 +293,10 @@ impl TuiClient {
                     previous.abort();
                 }
                 let task = spawn_title_proposal(
-                    managed.session_commands_for(session.origin),
-                    session.session_id,
+                    managed.session_commands_for(session.origin.clone()),
+                    session,
                     request,
+                    context.refusals(),
                     renames(),
                 );
                 self.title_proposal = Some((request, task));
@@ -308,6 +311,7 @@ impl TuiClient {
                     origin,
                     workspace_id,
                     icon,
+                    context.refusals(),
                     submissions(),
                 );
             }
@@ -320,7 +324,8 @@ impl TuiClient {
                 if let Some((_, superseded)) = self.listing_models.take() {
                     superseded.abort();
                 }
-                let task = spawn_model_listing(commands, request.clone(), results);
+                let task =
+                    spawn_model_listing(commands, request.clone(), context.refusals(), results);
                 self.listing_models = Some((request, task));
             }
             ApplicationTransition::UpdateApprovalPosture { session, request } => {
@@ -329,6 +334,7 @@ impl TuiClient {
                     session,
                     context.whereabouts.session.clone(),
                     request,
+                    context.refusals(),
                     submissions(),
                 );
             }
@@ -1357,6 +1363,7 @@ fn spawn_providers_recheck(
 fn spawn_model_listing(
     commands: SessionCommands,
     request: ModelListRequest,
+    refusals: Refusals,
     results: Answers<ModelPickerResult>,
 ) -> tokio::task::JoinHandle<()> {
     tokio::spawn(async move {
@@ -1373,16 +1380,13 @@ fn spawn_model_listing(
                 }
                 None
             }
-            Err(error) => Some(error.to_string()),
+            Err(error) => Some(error),
         };
         let result = match commands.refresh_models().await {
             Ok(catalog) => ModelPickerResult::Refreshed { request, catalog },
             Err(error) => ModelPickerResult::Failed {
+                error: refusals.catalog_said(request.outlook(), listing_error.as_ref(), &error),
                 request,
-                error: listing_error.map_or_else(
-                    || error.to_string(),
-                    |listing| format!("{listing}; refresh failed: {error}"),
-                ),
             },
         };
         let _ = results.send(result);
@@ -1394,6 +1398,7 @@ fn spawn_approval_posture_update(
     session: SessionReference,
     asked_from: Option<SessionReference>,
     request: UpdateApprovalPostureRequest,
+    refusals: Refusals,
     results: Answers<OwnSubmissionResult>,
 ) {
     tokio::spawn(async move {
@@ -1403,9 +1408,9 @@ fn spawn_approval_posture_update(
         {
             Ok(_) => OwnSubmissionResult::OperationSucceeded,
             Err(error) => OwnSubmissionResult::OperationFailed {
+                error: refusals.said(&session.origin, &error),
                 session,
                 asked_from,
-                error: error.to_string(),
             },
         };
         let _ = results.send(result);
@@ -1435,25 +1440,29 @@ impl OwnSessionOperation {
         self,
         commands: SessionCommands,
         session: SessionReference,
+        refusals: &Refusals,
     ) -> OwnSubmissionResult {
         match self {
             Self::DeleteSession { session_id } => match commands.delete_session(session_id).await {
                 Ok(()) => OwnSubmissionResult::OperationSucceeded,
                 Err(error) => OwnSubmissionResult::SessionDeletionFailed {
+                    error: refusals.said(&session.origin, &error),
                     session,
-                    error: error.to_string(),
                 },
             },
             // The catalog carries the resulting `TitleChanged` change to
             // every client, this one included, so nothing further is done
             // with the answered summary beyond reporting failure.
-            Self::SetSessionIcon { session_id, icon } => own_operation_result(
-                session,
-                commands
-                    .set_session_icon(session_id, &icon)
-                    .await
-                    .map(|_| ()),
-            ),
+            Self::SetSessionIcon { session_id, icon } => {
+                match commands.set_session_icon(session_id, &icon).await {
+                    Ok(_) => OwnSubmissionResult::OperationSucceeded,
+                    Err(error) => OwnSubmissionResult::OperationFailed {
+                        error: refusals.said(&session.origin, &error),
+                        session,
+                        asked_from: None,
+                    },
+                }
+            }
             Self::SubmitQuestionnaire {
                 session_id,
                 id,
@@ -1494,7 +1503,9 @@ impl OwnSessionOperation {
                         "Submission status is unconfirmed. Reconnect to check before retrying."
                             .into(),
                     ),
-                    _ => delivery.err().map(|error| error.to_string()),
+                    _ => delivery
+                        .err()
+                        .map(|error| refusals.said_of(&session, &error)),
                 };
                 OwnSubmissionResult::QuestionnaireReconciled {
                     session,
@@ -1504,20 +1515,6 @@ impl OwnSessionOperation {
                 }
             }
         }
-    }
-}
-
-fn own_operation_result(
-    session: SessionReference,
-    result: anyhow::Result<()>,
-) -> OwnSubmissionResult {
-    match result {
-        Ok(()) => OwnSubmissionResult::OperationSucceeded,
-        Err(error) => OwnSubmissionResult::OperationFailed {
-            session,
-            asked_from: None,
-            error: error.to_string(),
-        },
     }
 }
 
@@ -1532,13 +1529,14 @@ fn spawn_workspace_icon_set(
     origin: Outlook,
     workspace_id: crate::protocol::WorkspaceId,
     icon: String,
+    refusals: Refusals,
     results: Answers<OwnSubmissionResult>,
 ) {
     tokio::spawn(async move {
         if let Err(error) = commands.set_workspace_icon(&workspace_id, &icon).await {
             let _ = results.send(OwnSubmissionResult::WorkspaceIconSetFailed {
+                error: refusals.said(&origin, &error),
                 origin,
-                error: error.to_string(),
             });
         }
     });
@@ -1572,14 +1570,15 @@ fn spawn_session_title_set(
     commands: SessionCommands,
     session: crate::protocol::SessionReference,
     title: String,
+    refusals: Refusals,
     answers: Answers<ApplicationEvent>,
 ) {
     tokio::spawn(async move {
         let answer = match commands.set_session_title(session.session_id, &title).await {
             Ok(_) => ApplicationEvent::SessionTitleSaved { session },
             Err(error) => ApplicationEvent::SessionTitleSetFailed {
+                error: refusals.said(&session.origin, &error),
                 session,
-                error: error.to_string(),
             },
         };
         let _ = answers.send(answer);
@@ -1609,20 +1608,16 @@ fn spawn_title_proposal_offer(
 /// the request.
 fn spawn_title_proposal(
     commands: SessionCommands,
-    session_id: crate::protocol::SessionId,
+    session: SessionReference,
     request: uuid::Uuid,
+    refusals: Refusals,
     answers: Answers<ApplicationEvent>,
 ) -> tokio::task::JoinHandle<()> {
     tokio::spawn(async move {
         let result = commands
-            .propose_session_title(session_id)
+            .propose_session_title(session.session_id)
             .await
-            .map_err(
-                |error| match error.downcast_ref::<crate::protocol::SessionError>() {
-                    Some(refusal) => refusal.message.clone(),
-                    None => format!("{error:#}"),
-                },
-            );
+            .map_err(|error| refusals.said_at_length(&session.origin, &error));
         let _ = answers.send(ApplicationEvent::TitleProposed { request, result });
     })
 }
@@ -1668,10 +1663,11 @@ fn spawn_own_session_operation(
     session: SessionReference,
     asked_from: Option<SessionReference>,
     operation: OwnSessionOperation,
+    refusals: Refusals,
     results: Answers<OwnSubmissionResult>,
 ) {
     tokio::spawn(async move {
-        let result = match operation.run(commands, session).await {
+        let result = match operation.run(commands, session, &refusals).await {
             OwnSubmissionResult::OperationFailed { session, error, .. } => {
                 OwnSubmissionResult::OperationFailed {
                     session,
@@ -1683,6 +1679,148 @@ fn spawn_own_session_operation(
         };
         let _ = results.send(result);
     });
+}
+
+#[cfg(test)]
+mod remote_refusal_tests {
+    use std::time::Duration;
+
+    use shaman_client::{
+        SessionCommandTimings, SessionCommands,
+        testing::{Answering, refusal},
+    };
+    use tokio::sync::mpsc::{UnboundedReceiver, unbounded_channel};
+
+    use super::*;
+    use crate::protocol::{PeerCapability, SessionError, WorkspaceId};
+
+    const READ_ONLY: &str =
+        "Read-only access on studio — ask its owner to allow operating sessions";
+
+    /// Commands a Server refuses for what this side may not do there.
+    fn refused() -> SessionCommands {
+        SessionCommands::new(
+            Answering::new(|_| async {
+                Ok(refusal(
+                    http::StatusCode::FORBIDDEN,
+                    &SessionError::capability_required(PeerCapability::SessionsOperate),
+                ))
+            }),
+            SessionCommandTimings {
+                initial_recovery_backoff: Duration::from_millis(1),
+                max_recovery_backoff: Duration::from_millis(1),
+                attachment_fetch_timeout: Duration::from_secs(5),
+            },
+        )
+    }
+
+    fn answers<T>(answer: fn(T) -> TuiAnswer) -> (Answers<T>, UnboundedReceiver<TuiAnswer>) {
+        let (sender, answered) = unbounded_channel();
+        (Answers { sender, answer }, answered)
+    }
+
+    /// What the reader is told where one of the TUI's own requests was refused.
+    async fn told(mut answered: UnboundedReceiver<TuiAnswer>) -> String {
+        let answer = tokio::time::timeout(Duration::from_secs(5), answered.recv())
+            .await
+            .expect("the request is answered")
+            .expect("the request is answered before it ends");
+        match answer {
+            TuiAnswer::Submission(
+                OwnSubmissionResult::OperationFailed { error, .. }
+                | OwnSubmissionResult::SessionDeletionFailed { error, .. }
+                | OwnSubmissionResult::WorkspaceIconSetFailed { error, .. },
+            )
+            | TuiAnswer::Renamed(
+                ApplicationEvent::SessionTitleSetFailed { error, .. }
+                | ApplicationEvent::TitleProposed {
+                    result: Err(error), ..
+                },
+            )
+            | TuiAnswer::Models(ModelPickerResult::Failed { error, .. }) => error,
+            _ => panic!("a refusal is a failure"),
+        }
+    }
+
+    /// Each says so in the words it would have been refused in before it was
+    /// asked, as the desktop app does, and not in the Server's.
+    #[tokio::test]
+    async fn what_a_remote_does_not_allow_is_refused_in_the_words_every_client_uses() {
+        let origin = Outlook::Remote("studio".to_owned());
+        let session = SessionReference::new(origin.clone(), SessionId::new());
+        let session_id = session.session_id;
+        let refusals = Refusals::default;
+
+        for operation in [
+            OwnSessionOperation::DeleteSession { session_id },
+            OwnSessionOperation::SetSessionIcon {
+                session_id,
+                icon: "rocket".to_owned(),
+            },
+        ] {
+            let (results, answered) = answers(TuiAnswer::Submission);
+            spawn_own_session_operation(
+                refused(),
+                session.clone(),
+                None,
+                operation,
+                refusals(),
+                results,
+            );
+            assert_eq!(told(answered).await, READ_ONLY);
+        }
+
+        let (results, answered) = answers(TuiAnswer::Submission);
+        spawn_approval_posture_update(
+            refused(),
+            session.clone(),
+            None,
+            UpdateApprovalPostureRequest { posture: None },
+            refusals(),
+            results,
+        );
+        assert_eq!(told(answered).await, READ_ONLY);
+
+        let (results, answered) = answers(TuiAnswer::Submission);
+        spawn_workspace_icon_set(
+            refused(),
+            origin.clone(),
+            WorkspaceId("workspace".to_owned()),
+            "rocket".to_owned(),
+            refusals(),
+            results,
+        );
+        assert_eq!(told(answered).await, READ_ONLY);
+
+        let (results, answered) = answers(TuiAnswer::Models);
+        spawn_model_listing(
+            refused(),
+            ModelListRequest::new(1, origin),
+            refusals(),
+            results,
+        );
+        assert_eq!(told(answered).await, READ_ONLY);
+
+        let (results, answered) = answers(TuiAnswer::Renamed);
+        spawn_session_title_set(
+            refused(),
+            session.clone(),
+            "A better title".to_owned(),
+            refusals(),
+            results,
+        );
+        assert_eq!(told(answered).await, READ_ONLY);
+
+        let (results, answered) = answers(TuiAnswer::Renamed);
+        spawn_title_proposal(
+            refused(),
+            session,
+            uuid::Uuid::new_v4(),
+            refusals(),
+            results,
+        );
+        assert_eq!(told(answered).await, READ_ONLY);
+    }
 }
 
 #[cfg(test)]

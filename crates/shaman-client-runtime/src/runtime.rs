@@ -387,7 +387,9 @@ impl<C: Client> Runtime<C> {
             self.carried = self.carried.wrapping_add(1);
         }
         self.replied = true;
-        self.arrivals.know_whereabouts(&reply.whereabouts);
+        self.arrivals
+            .refusals()
+            .know_whereabouts(&reply.whereabouts);
         self.whereabouts = reply.whereabouts;
         if let Some(answered) = reply.answers {
             match self
@@ -726,7 +728,9 @@ impl<C: Client> Runtime<C> {
         }
         if let ManagedEvent::Remotes(remotes) = &event {
             let changed = self.known_remotes.hear(remotes.clone());
-            self.arrivals.know_access(KnownAccess::of(remotes));
+            self.arrivals
+                .refusals()
+                .know_access(KnownAccess::of(remotes));
             for name in &changed.removed {
                 let removed = Outlook::Remote(name.clone());
                 self.grace.retain(|(outlook, _)| *outlook != removed);
@@ -1193,7 +1197,12 @@ impl<C: Client> Runtime<C> {
             }
             Ask::Own(request) => self.client.carry_out(
                 request,
-                OwnRequestContext::new(&self.managed, &self.whereabouts, &self.answers),
+                OwnRequestContext::new(
+                    &self.managed,
+                    &self.whereabouts,
+                    self.arrivals.refusals(),
+                    &self.answers,
+                ),
             ),
         }
         ControlFlow::Continue(())
@@ -1621,8 +1630,8 @@ impl<C: Client> Runtime<C> {
                 request_id,
             } => {
                 let task = crate::spawn::spawn_title_proposal(
-                    self.commands_for(session.origin),
-                    session.session_id,
+                    self.commands_for(session.origin.clone()),
+                    session,
                     request_id,
                     self.arrivals.clone(),
                 );

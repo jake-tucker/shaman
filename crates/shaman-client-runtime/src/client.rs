@@ -5,7 +5,7 @@ use shaman_client_model::attachments::ClipboardRead;
 use shaman_managed_client::ManagedClient;
 use tokio::sync::mpsc::UnboundedSender;
 
-use crate::Whereabouts;
+use crate::{Refusals, Whereabouts};
 
 /// What a Client supplies the runtime, which holds it on the runtime's own
 /// thread: the clipboard, opening a link, turning an image's bytes into
@@ -68,6 +68,7 @@ pub trait Client: Send + 'static {
 pub struct OwnRequestContext<'a, A> {
     pub managed: &'a ManagedClient,
     pub whereabouts: &'a Whereabouts,
+    refusals: &'a Refusals,
     answers: &'a UnboundedSender<A>,
 }
 
@@ -75,13 +76,20 @@ impl<'a, A> OwnRequestContext<'a, A> {
     pub(crate) fn new(
         managed: &'a ManagedClient,
         whereabouts: &'a Whereabouts,
+        refusals: &'a Refusals,
         answers: &'a UnboundedSender<A>,
     ) -> Self {
         Self {
             managed,
             whereabouts,
+            refusals,
             answers,
         }
+    }
+
+    /// How what a Remote refuses of the request is said, whenever it answers.
+    pub fn refusals(&self) -> Refusals {
+        self.refusals.clone()
     }
 
     /// Where an answer to the request is sent, to be handed out as

@@ -20,12 +20,11 @@ use shaman_protocol::{
 
 use super::{
     Arrival, Arrivals, SubmissionResult, compaction_refusal, context_breakdown_refusal,
-    interrupt_result, peer_refusal, remote_failure_from_session_error,
-    session_listing_failure_reason, spawn_checkout_preparation, spawn_session_subscription,
-    thumbnail_answer, upload_failure_reason, usage_metrics_refusal,
-    workspace_listing_failure_reason,
+    interrupt_result, remote_failure_from_session_error, session_listing_failure_reason,
+    spawn_checkout_preparation, spawn_session_subscription, thumbnail_answer,
+    upload_failure_reason, usage_metrics_refusal, workspace_listing_failure_reason,
 };
-use crate::{Client, OwnRequestContext, Whereabouts, tasks::SessionTasks};
+use crate::{Client, OwnRequestContext, Whereabouts, refusals::peer_refusal, tasks::SessionTasks};
 
 fn arrivals() -> Arrivals {
     Arrivals::new(tokio::sync::mpsc::unbounded_channel().0)
@@ -114,7 +113,9 @@ fn a_refusal_for_what_is_not_allowed_is_said_in_the_shared_words() {
     );
 
     // Paused as it was being asked, it says so.
-    arrivals.know_access(granting(PeerGrant::new([], PostureCeiling::Routine)));
+    arrivals
+        .refusals()
+        .know_access(granting(PeerGrant::new([], PostureCeiling::Routine)));
     assert_eq!(
         arrivals.said(&desk, &operating),
         "Access to desk is paused. Its owner can resume it there."
@@ -151,7 +152,7 @@ fn a_refusal_for_the_posture_ceiling_is_said_by_the_posture_the_session_holds() 
     let claude = |permission_mode| ApprovalPosture::Claude { permission_mode };
     let arrivals = arrivals();
     let open_under = |posture| {
-        arrivals.know_whereabouts(&Whereabouts {
+        arrivals.refusals().know_whereabouts(&Whereabouts {
             outlook: desk.clone(),
             session: Some(session.clone()),
             held_posture: Some(posture),

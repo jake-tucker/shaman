@@ -1,11 +1,7 @@
 //! The work the runtime spawns to carry out what a Client asks, and the
 //! answers each comes back with.
 
-use std::{
-    future::Future,
-    path::PathBuf,
-    sync::{Arc, Mutex, MutexGuard},
-};
+use std::{future::Future, path::PathBuf};
 
 use anyhow::{Result, anyhow};
 use shaman_client_model::{
@@ -18,7 +14,6 @@ use shaman_client_model::{
     listing::SessionListRequest,
     metrics::MetricsReadRefusal,
     model_picker::ModelListRequest,
-    remote_access::KnownAccess,
     session::AttachFailure,
     submission::{CreationAttempt, PreparationAttempt, PreparationFailure},
     workspaces::{WorkspaceListRequest, WorkspaceResolutionSurface},
@@ -30,19 +25,18 @@ use shaman_managed_client::{
 };
 use shaman_protocol::{
     Activity, ActivityId, AdmitPromptRequest, AgentSelection, AgentSelectionOperationId,
-    ApprovalId, ApprovalOutcome, ApprovalPosture, AttachmentId, CheckoutRemovalTarget,
-    CompactSessionRequest, CreateSessionRequest, Decision, InsightsQuery, ListDirectoryRequest,
-    ManualCompactionRefusal, ModelCatalog, MoveOutcome, MoveSessionRequest, Outlook, PeerRefusal,
-    PrepareCheckoutResult, PromptId, QuestionnaireId, QuestionnaireOutcome,
-    QuestionnaireSubmission, RemoveCheckoutRequest, RemoveCheckoutResult, ResolvedWorkspace,
-    SessionError, SessionErrorCode, SessionId, SessionListItem, SessionReference, SessionSnapshot,
-    SettingMutation, SkillCatalog, SkillCatalogRequest, UpdateAgentSelectionRequest,
-    UpdateApprovalPostureRequest, UsageMetricsQuery, ViewSessionOperationId, ViewSessionRequest,
-    WorkspaceId, WorkspaceListing,
+    ApprovalId, ApprovalOutcome, AttachmentId, CheckoutRemovalTarget, CompactSessionRequest,
+    CreateSessionRequest, Decision, InsightsQuery, ListDirectoryRequest, ManualCompactionRefusal,
+    ModelCatalog, MoveOutcome, MoveSessionRequest, Outlook, PrepareCheckoutResult, PromptId,
+    QuestionnaireId, QuestionnaireOutcome, QuestionnaireSubmission, RemoveCheckoutRequest,
+    RemoveCheckoutResult, ResolvedWorkspace, SessionError, SessionErrorCode, SessionId,
+    SessionListItem, SessionReference, SessionSnapshot, SettingMutation, SkillCatalog,
+    SkillCatalogRequest, UpdateAgentSelectionRequest, UpdateApprovalPostureRequest,
+    UsageMetricsQuery, ViewSessionOperationId, ViewSessionRequest, WorkspaceId, WorkspaceListing,
 };
 use tokio::{sync::mpsc::UnboundedSender, task::JoinHandle};
 
-use crate::{Client, RuntimeEvent, Whereabouts, attach::AttachOperationId};
+use crate::{Client, Refusals, RuntimeEvent, attach::AttachOperationId, refusals::peer_refusal};
 
 /// What spawned work answers the runtime with, before the runtime hands
 /// anything out.
@@ -79,23 +73,14 @@ pub(crate) enum Arrival {
 #[derive(Clone)]
 pub(crate) struct Arrivals {
     sender: UnboundedSender<Arrival>,
-    standing: Arc<Mutex<Standing>>,
-}
-
-/// What a refusal is judged by.
-#[derive(Default)]
-struct Standing {
-    /// What each Remote lets this side do there, as last listed.
-    access: KnownAccess,
-    /// The Session open, and the Approval Posture it was last seen under.
-    held: Option<(SessionReference, ApprovalPosture)>,
+    refusals: Refusals,
 }
 
 impl Arrivals {
     pub(crate) fn new(sender: UnboundedSender<Arrival>) -> Self {
         Self {
             sender,
-            standing: Arc::default(),
+            refusals: Refusals::default(),
         }
     }
 
@@ -108,57 +93,19 @@ impl Arrivals {
         self.sender.is_closed()
     }
 
-    fn standing(&self) -> MutexGuard<'_, Standing> {
-        self.standing
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-    }
-
-    /// Takes what each Remote lets this side do there.
-    pub(crate) fn know_access(&self, access: KnownAccess) {
-        self.standing().access = access;
-    }
-
-    /// Takes where the Client is, its open Session's posture with it.
-    pub(crate) fn know_whereabouts(&self, whereabouts: &Whereabouts) {
-        self.standing().held = whereabouts
-            .session
-            .clone()
-            .zip(whereabouts.held_posture.clone());
-    }
-
-    /// What `origin` refused this side for what it may not do there, where
-    /// `error` is such a refusal: what it names that this build does not know
-    /// is said in its own words (ADR-0078). `worked_on` is the Session whose
-    /// work was asked for, where any was: a refusal for its Posture Ceiling is
-    /// said by the posture that Session holds.
-    fn not_allowed(
-        &self,
-        origin: &Outlook,
-        worked_on: Option<&SessionReference>,
-        error: &anyhow::Error,
-    ) -> Option<String> {
-        let refusal = peer_refusal(error)?;
-        origin.remote_name()?;
-        let standing = self.standing();
-        let held = standing
-            .held
-            .as_ref()
-            .filter(|(session, _)| Some(session) == worked_on)
-            .map(|(_, posture)| posture);
-        Some(standing.access.naming(origin).refusal(&refusal, held))
+    /// How a refusal is said, which follows what is known as it comes to be.
+    pub(crate) const fn refusals(&self) -> &Refusals {
+        &self.refusals
     }
 
     /// Why `origin` did not do what was asked of it, as a reader is told.
     fn said(&self, origin: &Outlook, error: &anyhow::Error) -> String {
-        self.not_allowed(origin, None, error)
-            .unwrap_or_else(|| error.to_string())
+        self.refusals.said(origin, error)
     }
 
     /// Why `session`'s Server did not do the work asked of `session`.
     fn said_of(&self, session: &SessionReference, error: &anyhow::Error) -> String {
-        self.not_allowed(&session.origin, Some(session), error)
-            .unwrap_or_else(|| error.to_string())
+        self.refusals.said_of(session, error)
     }
 }
 
@@ -1090,6 +1037,7 @@ impl SessionOperation {
                 Ok(()) => SubmissionResult::OperationSucceeded,
                 Err(error) => SubmissionResult::OperationFailed {
                     error: arrivals
+                        .refusals
                         .not_allowed(&session.origin, Some(&session), &error)
                         .unwrap_or_else(|| compaction_refusal(&error)),
                     session,
@@ -1220,20 +1168,6 @@ impl SessionOperation {
             }
         }
     }
-}
-
-/// What a Remote refused this side for what it may not do there, where `error`
-/// is such a refusal, however it is wrapped.
-fn peer_refusal(error: &anyhow::Error) -> Option<PeerRefusal> {
-    error.chain().find_map(|cause| {
-        cause
-            .downcast_ref::<SessionError>()
-            .and_then(SessionError::peer_refusal)
-            .or_else(|| {
-                let failed = cause.downcast_ref::<SessionStreamError>()?;
-                failed.forbidden().cloned()
-            })
-    })
 }
 
 /// Why the server would not compact a Session, in the client's own words for
@@ -1544,16 +1478,17 @@ pub(crate) fn spawn_model_listing(
                 }
                 None
             }
-            Err(error) => Some(error.to_string()),
+            Err(error) => Some(error),
         };
         let result = match commands.refresh_models().await {
             Ok(catalog) => ListingOrAttach::ModelsRefreshed { request, catalog },
             Err(error) => ListingOrAttach::ModelListingFailed {
-                request,
-                error: listing_error.map_or_else(
-                    || error.to_string(),
-                    |listing| format!("{listing}; refresh failed: {error}"),
+                error: arrivals.refusals.catalog_said(
+                    request.outlook(),
+                    listing_error.as_ref(),
+                    &error,
                 ),
+                request,
             },
         };
         let _ = arrivals.send(Arrival::Picker(result));
@@ -1630,18 +1565,15 @@ pub(crate) fn spawn_title_proposal_offer(
 /// [`JoinHandle`] abandons the request.
 pub(crate) fn spawn_title_proposal(
     commands: SessionCommands,
-    session_id: SessionId,
+    session: SessionReference,
     request_id: u64,
     arrivals: Arrivals,
 ) -> JoinHandle<()> {
     tokio::spawn(async move {
         let result = commands
-            .propose_session_title(session_id)
+            .propose_session_title(session.session_id)
             .await
-            .map_err(|error| match error.downcast_ref::<SessionError>() {
-                Some(refusal) => refusal.message.clone(),
-                None => format!("{error:#}"),
-            });
+            .map_err(|error| arrivals.refusals.said_at_length(&session.origin, &error));
         let _ = arrivals.send(Arrival::Answer(RuntimeEvent::TitleProposed {
             request_id,
             result,
