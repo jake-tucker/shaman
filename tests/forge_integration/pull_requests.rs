@@ -711,7 +711,9 @@ async fn gone(path: &Path) {
 /// in turn: the sweep that finds the second listed them after the one that took
 /// the first was done.
 async fn swept(repositories: &Repositories) {
-    for name in ["first", "second"] {
+    for _ in 0..2 {
+        // Of a name of its own, since its branch may outlast it.
+        let name = &format!("unwanted-{}", uuid::Uuid::new_v4().simple());
         let unwanted = repositories.main.join(".worktrees").join(name);
         repositories.git(
             &repositories.main,
@@ -776,6 +778,70 @@ async fn a_worktree_checked_out_for_a_pull_request_is_kept_for_the_session_to_be
     })
     .await
     .expect("it is deleted once its Turn has settled");
+    gone(&root).await;
+    served.server.shutdown().await.unwrap();
+}
+
+/// A Session stands once its Agent has its first Turn. One refused before that
+/// and deleted leaves the Worktree to whoever asks again, as does one whose
+/// mark was cut short: that is kept as long as any, by when it was written.
+#[tokio::test]
+async fn a_worktree_is_kept_past_a_session_refused_there_and_a_mark_nobody_can_read() {
+    let fake = FakeGithub::start(Flavor::DotCom).await;
+    let repositories = Repositories::new();
+    let head = repositories.head.clone();
+    fake.on_graphql_field(
+        "repository",
+        move |_, _| json!({"pullRequest": pull_request("acme/widget", 7, "OPEN", &head, "acme")}),
+    );
+    let a_day = Duration::from_secs(24 * 60 * 60);
+    let (served, mut provider) = Served::sweeping(&fake, &repositories, a_day).await;
+    let checkout: PullRequestCheckout = served
+        .answer(
+            "/v1/git/checkout-pr",
+            json!({"directory": repositories.main, "reference": "acme/widget#7", "mode": "worktree"}),
+        )
+        .await;
+    let root = checkout.execution_directory.path;
+    let snapshot: SessionSnapshot = served
+        .answer(
+            "/v1/sessions",
+            serde_json::to_value(beginning(&root, &checkout.suggested_prompt)).unwrap(),
+        )
+        .await;
+    timeout(PROGRESS_DEADLINE, provider.next_start())
+        .await
+        .expect("its Provider is asked for")
+        .fail("not signed in");
+    let path = format!("/v1/sessions/{}", snapshot.session.id);
+    timeout(PROGRESS_DEADLINE, async {
+        while !served
+            .ask(Method::DELETE, &path, json!({}))
+            .await
+            .status()
+            .is_success()
+        {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    })
+    .await
+    .expect("it is deleted once its Turn has failed");
+    swept(&repositories).await;
+    assert!(root.join("fix.txt").exists(), "it is there to ask again in");
+
+    let registration = repositories.git(&root, &["rev-parse", "--absolute-git-dir"]);
+    let mark = Path::new(&registration).join("shaman-awaiting-session");
+    for unreadable in ["", "soon", "99999999999999999"] {
+        std::fs::write(&mark, unreadable).unwrap();
+        swept(&repositories).await;
+        assert!(root.join("fix.txt").exists(), "{unreadable:?}");
+    }
+    std::fs::File::options()
+        .write(true)
+        .open(&mark)
+        .unwrap()
+        .set_modified(std::time::SystemTime::now() - 400 * a_day)
+        .unwrap();
     gone(&root).await;
     served.server.shutdown().await.unwrap();
 }
