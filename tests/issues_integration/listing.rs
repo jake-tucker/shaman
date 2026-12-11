@@ -172,6 +172,47 @@ async fn many_workspaces_are_searched_together_and_each_chunk_goes_on_from_its_o
     assert!(second.next_cursors.is_empty());
 }
 
+/// A repository added between two pages is searched in another group than the
+/// page's cursor was given of, which can go on from nowhere: what is listed is
+/// read from its start again rather than ending there unsaid.
+#[tokio::test]
+async fn a_page_past_a_change_of_repositories_begins_again() {
+    let fixture = Fixture::new().await;
+    answer_searches(&fixture, |request| {
+        request.variables["after"].is_null().then_some("page-2")
+    });
+    let filter = IssueFilter::default();
+    let listed = async |scopes: &[IssueScopeRef], cursors: &BTreeMap<String, String>| {
+        fixture
+            .issues
+            .list(
+                ListQuery {
+                    scopes,
+                    filter: &filter,
+                    cursors,
+                    page_size: 30,
+                    grouping: ListGrouping::Batched,
+                },
+                Priority::Interactive,
+            )
+            .await
+    };
+    let before = [scope("acme/one"), scope("acme/two")];
+    let first = listed(&before, &BTreeMap::new()).await;
+    let after = [scope("acme/one"), scope("acme/three"), scope("acme/two")];
+    let second = listed(&after, &first.next_cursors).await;
+    assert!(second.errors.is_empty(), "{:?}", second.errors);
+    assert!(!second.entries.is_empty(), "it does not end unsaid");
+    let asked = searches(&fixture);
+    let last = asked.last().unwrap();
+    assert_eq!(searched(last).len(), 3);
+    assert!(last.variables["after"].is_null(), "{:?}", last.variables);
+    // And goes on from there as ever.
+    listed(&after, &second.next_cursors).await;
+    let asked = searches(&fixture);
+    assert_eq!(asked.last().unwrap().variables["after"], "page-2");
+}
+
 #[tokio::test]
 async fn a_chunk_github_refuses_fails_alone() {
     let fixture = Fixture::new().await;
