@@ -1,55 +1,15 @@
 use super::*;
+use crate::support::log::CapturedLog;
 use diesel::{Connection, RunQueryDsl, sqlite::SqliteConnection};
 
-#[derive(Clone)]
-struct ReclaimLog(std::sync::Arc<std::sync::Mutex<Vec<u8>>>);
-
-impl std::io::Write for ReclaimLog {
-    fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
-        self.0.lock().unwrap().extend_from_slice(bytes);
-        Ok(bytes.len())
-    }
-
-    fn flush(&mut self) -> std::io::Result<()> {
-        Ok(())
-    }
-}
-
-fn reclaim_log() -> &'static std::sync::Arc<std::sync::Mutex<Vec<u8>>> {
-    static LOG: std::sync::OnceLock<std::sync::Arc<std::sync::Mutex<Vec<u8>>>> =
-        std::sync::OnceLock::new();
-    LOG.get_or_init(|| {
-        let log = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
-        let writer = ReclaimLog(log.clone());
-        tracing::subscriber::set_global_default(
-            tracing_subscriber::fmt()
-                .without_time()
-                .with_ansi(false)
-                .with_writer(move || writer.clone())
-                .finish(),
-        )
-        .expect("install Session integration Log subscriber once");
-        log
-    })
-}
-
-/// Where the shared Log stands now, for a test to read only what is logged
-/// after it. A process installs one Log subscriber, so every test running
-/// beside this one writes to the same Log, and none may clear what another is
-/// still reading.
-fn log_mark() -> usize {
-    reclaim_log().lock().unwrap().len()
-}
-
-/// Everything logged since `mark`, by this test and any running beside it.
-fn log_since(mark: usize) -> String {
-    String::from_utf8_lossy(&reclaim_log().lock().unwrap()[mark..]).into_owned()
-}
-
-async fn wait_for_log(since: usize, expectation: &str, matches: impl Fn(&str) -> bool) -> String {
+async fn wait_for_log(
+    since: CapturedLog,
+    expectation: &str,
+    matches: impl Fn(&str) -> bool,
+) -> String {
     timeout(PROGRESS_DEADLINE, async {
         loop {
-            let log = log_since(since);
+            let log = since.so_far();
             if matches(&log) {
                 return log;
             }
@@ -2675,7 +2635,7 @@ impl SourceControl for FailFirstReclaim {
 #[tokio::test]
 async fn a_failed_removal_is_retried_on_a_later_interval() {
     let layout = ReclaimLayout::new("retry");
-    let mark = log_mark();
+    let mark = CapturedLog::begin();
     let (runtime, _) = ControlledProvider::new();
     let adapter = Arc::new(FailFirstReclaim {
         git: GitSourceControl::default(),
@@ -2794,7 +2754,7 @@ async fn failed_post_removal_metadata_retirement_retries_from_the_persisted_inte
     let intent = age_preparation(&config, &preparation);
     let ownership = format!("refs/shaman/preparations/{}", preparation.id.0.simple());
     preparing.shutdown().await.unwrap();
-    let mark = log_mark();
+    let mark = CapturedLog::begin();
 
     let adapter = Arc::new(FailFirstPreparationRetirement {
         git: GitSourceControl::default(),
@@ -2835,7 +2795,7 @@ async fn failed_post_removal_metadata_retirement_retries_from_the_persisted_inte
     assert_eq!(retired.prompts[0].status, PromptStatus::Cancelled);
     server.shutdown().await.unwrap();
     let path = preparation.destination.path.display().to_string();
-    let log = log_since(mark);
+    let log = mark.so_far();
     assert_eq!(
         log.lines()
             .filter(|line| line.contains(&path) && line.contains("Managed Worktree Reclaimed"))
@@ -3193,7 +3153,7 @@ async fn reclaim_preserves_an_interrupted_session_shell_and_cancels_and_logs_its
     document["persisted_at"] = serde_json::json!(0);
     std::fs::write(&intent, serde_json::to_vec(&document).unwrap()).unwrap();
     server.shutdown().await.unwrap();
-    let mark = log_mark();
+    let mark = CapturedLog::begin();
 
     let restarted = crate::support::enabled_server::spawn_with_source_control(
         config,

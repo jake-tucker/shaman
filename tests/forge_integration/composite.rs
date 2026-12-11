@@ -14,6 +14,7 @@ use std::{
     time::Duration,
 };
 
+use base64::{Engine as _, engine::general_purpose::STANDARD};
 use eventsource_stream::Eventsource as _;
 use futures_util::StreamExt as _;
 use reqwest::{Method, StatusCode};
@@ -45,7 +46,7 @@ use tokio::time::timeout;
 use super::{
     broker::{HEAD, Hub, MERGE, WATCHES, WRITES, Widget, spelled, unquoted, well_formed},
     fixture::access_to,
-    server::{Captured, files_holding},
+    server::files_holding,
     watches::{SWEEP, moment, pull_request},
 };
 use crate::{
@@ -55,6 +56,7 @@ use crate::{
         PROGRESS_DEADLINE, begin_sidekick,
         broker::McpClient,
         fake_github::{FakeGithub, FakeResponse, Flavor, PNG},
+        log::CapturedLog,
         named_events,
         paired_servers::{HostedServer, REMOTE},
         provider::{ControlledProviderSession, StartRequest, TurnStart},
@@ -64,8 +66,11 @@ use crate::{
 
 /// The desk's own, from its environment.
 const DESK_TOKEN: &str = "ghp_Dk7qV2mZx9RtLw4HsPfN8cYbJ3gUeA1o6TiK";
-/// The studio's, saved by its user in its settings.
-const STUDIO_TOKEN: &str = "ghp_Sx5nB8vQk2WpTz7MdRj4LhYc9GfUa3EeO1iS";
+/// The studio's, saved by its user in its settings: of the kind GitHub made
+/// before its tokens said what they are, and an Enterprise Server may yet.
+const STUDIO_TOKEN: &str = "7e1c90b5d3f2a846e0917bc4d85fa2361b6e9d07";
+/// What the studio's Git is signed in to one remote with, by its URL alone.
+const REMOTE_TOKEN: &str = "c4a81f6e2b97d035fa1468ce9b20d75e83fa4c16";
 /// A token somebody else pasted into what they wrote, and a remark with it.
 const PASTED: &str = "ghp_PqR7sT1uV5wX9yZ3aB8cD2eF6gH0iJ4kL7mN";
 const REMARK: &str =
@@ -95,7 +100,7 @@ fn forms(secret: &str) -> Vec<String> {
 /// Everything anybody was told, and everything logged, from a test's start.
 struct Heard {
     told: Mutex<String>,
-    logged: Captured,
+    logged: CapturedLog,
 }
 
 impl Heard {
@@ -126,7 +131,7 @@ impl Paired {
     async fn start() -> Self {
         let heard = Heard {
             told: Mutex::default(),
-            logged: Captured::begin(),
+            logged: CapturedLog::begin(),
         };
         let widget = Widget::new();
         let hooks = HookScenario::new();
@@ -462,11 +467,11 @@ impl Paired {
         self.hub.storage.assert_no_authorization();
 
         let told = self.heard.told.lock().unwrap().clone();
-        let logged = self.heard.logged.text();
+        let logged = self.heard.logged.heard();
         // What is told of the token saved, which is little enough to say.
         assert!(told.contains(&token_hint(STUDIO_TOKEN)));
         let mut kept = BTreeSet::new();
-        for secret in [DESK_TOKEN, STUDIO_TOKEN] {
+        for secret in [DESK_TOKEN, STUDIO_TOKEN, REMOTE_TOKEN] {
             for form in forms(secret) {
                 for (what, said) in [("told somebody", &told), ("logged", &logged)] {
                     if let Some(at) = said.find(&form) {
@@ -474,6 +479,10 @@ impl Paired {
                         let from = before.map_or(0, |(from, _)| from);
                         panic!("{form} was {what}, after: {}", &said[from..at]);
                     }
+                }
+                // The last is in the user's own Git configuration.
+                if secret == REMOTE_TOKEN {
+                    continue;
                 }
                 for root in [
                     self.desk.state_base(),
@@ -758,9 +767,54 @@ async fn two_servers_issues_are_one_list_and_each_ones_github_is_its_own() {
     let stored = paired.hub.storage.requests_to_path("/o/wobble");
     assert_eq!(stored.len(), 1);
 
+    // A remote that refuses the studio's Git says back what it was signed in
+    // with, and the desk is told all it said but that.
+    let remote = FakeGithub::start(Flavor::DotCom).await;
+    let signed_in = STANDARD.encode(format!("x-access-token:{REMOTE_TOKEN}"));
+    remote.on_path(
+        Method::GET,
+        "/acme/gears.git/info/refs",
+        FakeResponse::bytes(
+            "text/plain",
+            format!("No entry for {REMOTE_TOKEN}\nnor for Basic {signed_in}\n"),
+        )
+        .with_status(403),
+    );
+    let reached = remote.origin().replace("http://", "");
+    paired.widget.configure(
+        &format!("url.http://x-access-token:{REMOTE_TOKEN}@{reached}/acme/gears.git.insteadOf"),
+        "https://github.com/acme/gears.git",
+    );
+    paired.widget.configure("http.proxy", "");
+    let (status, refused) = paired
+        .asks(
+            &studio(),
+            Method::POST,
+            GIT_CHECKOUT_PR_PATH,
+            Some(json!({ "directory": gears, "reference": "7", "mode": "worktree" })),
+        )
+        .await;
+    assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{refused}");
+    let refused: SessionError = decoded(&refused);
+    assert!(
+        refused
+            .message
+            .contains("remote: No entry for *** remote: nor for Basic ***"),
+        "{refused:?}"
+    );
+    assert!(!remote.requests().is_empty());
+
     // Why GitHub refuses the studio is told in GitHub's own words, but for the
-    // token in them: of a read, of a write, and of a pull request.
-    let said = format!("Not with {STUDIO_TOKEN}, says your organisation");
+    // token in them, however it is spelled: of a read, of a write, and of a
+    // pull request.
+    let encoded = STANDARD.encode(format!("x-access-token:{STUDIO_TOKEN}"));
+    let (start, end) = STUDIO_TOKEN.split_at(19);
+    let said = format!(
+        "Not with {STUDIO_TOKEN} or x-access-token%3A{STUDIO_TOKEN}, Basic {encoded} or {start}\n \
+         {end}, says your organisation"
+    );
+    let told = "Not with [credential withheld] or x-access-token%3A[credential withheld], Basic \
+                [credential withheld] or [credential withheld], says your organisation";
     let refusing = said.clone();
     paired.hub.fake.on_graphql_request(move |request| {
         let refused = is(request, "IssueDetail") || request.query.contains("pullRequest(number:");
@@ -810,10 +864,7 @@ async fn two_servers_issues_are_one_list_and_each_ones_github_is_its_own() {
             ),
             _ => assert_eq!(refused.forge.as_deref(), Some(&ForgeErrorKind::Forbidden)),
         }
-        assert_eq!(
-            refused.message, "Not with [credential withheld], says your organisation",
-            "{path}"
-        );
+        assert_eq!(refused.message, told, "{path}");
     }
 
     // The studio's rate limit spent, the desk goes on reading with its own.
@@ -955,7 +1006,8 @@ async fn work_on_a_remote_is_led_from_an_issue_to_its_merge() {
     paired.hooks.touch("pushed");
     let ran: Ran = following.through().await;
     paired.heard.hear(&json!(ran.events).to_string());
-    assert_eq!(ran.output(), ["all well"]);
+    // What Git says itself once the hook has ended may yet be told for its.
+    assert_eq!(ran.output()[0], "all well");
     let opened = ran.finished().pr.expect("it opened a pull request");
     assert!(opened.linked && !opened.already_open);
     assert_eq!(opened.pull_request.number, 7);
