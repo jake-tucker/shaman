@@ -24,6 +24,8 @@ use crate::support::broker::McpClient;
 use crate::support::paired_servers::{HostedServer, PairedServers, REMOTE, claude_models};
 use crate::support::provider::ControlledProviderSession;
 
+mod held_sidekick;
+
 use ClaudePermissionMode::{AcceptEdits, Auto, BypassPermissions, DontAsk};
 
 fn claude(permission_mode: ClaudePermissionMode) -> ApprovalPosture {
@@ -616,93 +618,6 @@ async fn a_peer_has_no_sidekick_here_prompt_a_session_past_its_ceiling_for_it() 
     assert!(removed.status().is_success(), "{}", removed.status());
     let refused = peers_sidekick.refusal("send_prompt", send()).await;
     assert!(refused.contains("above `ask`"), "{refused}");
-    paired.shutdown().await;
-}
-
-/// Pairing with this Server gives a Peer no way through it to one it paired
-/// with itself (ADR-0105), nor has a Sidekick here for its messenger: the
-/// Server one on would judge the Sidekick's Prompt by this Server's Grant
-/// there. What the Sidekick spawns there runs as it does itself, and goes on.
-#[tokio::test]
-async fn a_peer_has_no_sidekick_here_prompt_a_session_one_server_on() {
-    const ATTIC: &str = "attic";
-    let mut paired = PairedServers::start("peer-ceiling-transit", ServerTimings::default()).await;
-    paired.hold(PostureCeiling::Routine).await;
-    let mut attic =
-        HostedServer::start("peer-ceiling-transit-attic", ServerTimings::default()).await;
-    attic.serve().await;
-    paired.serving.pair_with(&attic, ATTIC).await;
-    let mut there = beginning(&paired);
-    there["execution_directory"] = json!({ "path": attic.workspace() });
-    there["approval_posture"] = json!(claude(BypassPermissions));
-    let above = begun(attic.ask(Method::POST, "/v1/sessions", Some(&there)).await)
-        .await
-        .session
-        .id;
-
-    let resolved: Value = ask(&paired, Method::POST, "/v1/workspaces/sidekick", None)
-        .await
-        .json()
-        .await
-        .expect("decode the Sidekick Workspace");
-    let mut request = beginning(&paired);
-    request["execution_directory"] = resolved["execution_directory"].clone();
-    request["approval_posture"] = json!(claude(AcceptEdits));
-    begun(ask(&paired, Method::POST, "/v1/sessions", Some(&request)).await).await;
-    let (_peers_provider, mut peers_sidekick) = on_broker(&mut paired).await;
-    request["prompt"] = prompt("Plan the week.");
-    begun(
-        paired
-            .serving
-            .ask(Method::POST, "/v1/sessions", Some(&request))
-            .await,
-    )
-    .await;
-    let (_users_provider, mut users_sidekick) = on_broker(&mut paired).await;
-
-    let send = || {
-        json!({
-            "session_id": above, "origin": ATTIC, "prompt": "Push it.", "delivery": "queue",
-        })
-    };
-    let refused = peers_sidekick.refusal("send_prompt", send()).await;
-    assert!(
-        refused.contains("another server") && refused.contains("`routine`"),
-        "{refused}"
-    );
-    assert_eq!(read(&attic, above).await.prompts.len(), 1);
-    let sent = users_sidekick.call_tool("send_prompt", send()).await;
-    assert_ne!(sent["isError"], json!(true), "{sent}");
-    assert_eq!(read(&attic, above).await.prompts.len(), 2);
-
-    let spawned = peers_sidekick
-        .call_tool(
-            "spawn_subagent",
-            json!({
-                "provider": "claude",
-                "model": "haiku",
-                "name": "Reader",
-                "description": "Read the tests",
-                "prompt": "Read the tests.",
-                "origin": ATTIC,
-                "directory": attic.workspace(),
-            }),
-        )
-        .await;
-    assert_ne!(spawned["isError"], json!(true), "{spawned}");
-    let spawned: SessionId =
-        serde_json::from_value(spawned["structuredContent"]["session_id"].clone()).unwrap();
-    assert_eq!(
-        held(&read(&attic, spawned).await).value,
-        claude(AcceptEdits),
-        "it runs no further than the Sidekick does"
-    );
-
-    // Held to nothing, the Peer's Sidekick is as the user's.
-    paired.hold(PostureCeiling::Unrestricted).await;
-    let sent = peers_sidekick.call_tool("send_prompt", send()).await;
-    assert_ne!(sent["isError"], json!(true), "{sent}");
-    attic.shutdown().await;
     paired.shutdown().await;
 }
 

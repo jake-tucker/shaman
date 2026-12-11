@@ -17,6 +17,7 @@
 //! them, and only one reaching other directories is offered one for a
 //! Subagent to work in.
 
+mod held_sidekicks;
 mod memories;
 mod origins;
 mod session_acts;
@@ -64,8 +65,9 @@ use crate::{
 };
 
 /// One Tool the Broker offers. A new Tool is a variant here, its description
-/// beside the others — who is offered it among them — and an arm of
-/// [`BrokerTools::call`].
+/// beside the others — who is offered it among them — what a Sidekick held to
+/// a Peer's Posture Ceiling may still call it for ([`BrokerTool::while_held`]),
+/// and an arm of [`BrokerTools::call`].
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(super) enum BrokerTool {
     ListProviders,
@@ -943,17 +945,29 @@ impl BrokerTools {
         self
     }
 
-    /// Answers one call of `tool` with the JSON its description promises.
+    /// Answers one call of `tool` with the JSON its description promises,
+    /// having held a Sidekick to what it may do while a Peer it has taken
+    /// words of is held to a Posture Ceiling, before anything is asked of
+    /// anyone (see [`held_sidekicks`]).
     pub(super) async fn call(
         &self,
         tool: BrokerTool,
-        call: ToolCall,
+        mut call: ToolCall,
     ) -> Result<Value, ToolRefusal> {
         tracing::debug!(
             tool = tool.name(),
             session_id = %call.caller.session_id(),
             "Broker Tool called"
         );
+        let left_out = self.hold_sidekick(tool, &mut call)?;
+        let mut answer = self.answer(tool, call).await?;
+        if let Some(left_out) = left_out {
+            left_out.say_in(&mut answer);
+        }
+        Ok(answer)
+    }
+
+    async fn answer(&self, tool: BrokerTool, call: ToolCall) -> Result<Value, ToolRefusal> {
         match tool {
             BrokerTool::ListProviders => self.list_providers(&call).await,
             BrokerTool::SpawnSubagent => self.spawn_subagent(call).await,

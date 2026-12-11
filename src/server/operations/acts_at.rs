@@ -9,7 +9,9 @@
 //! on its own Sidekick Workspace, and stands what it takes as a Sidekick's on
 //! this Peer (ADR 0044). Only acts on Sessions and Workspaces cross: nothing
 //! here reaches a Remote's Settings, which a Remote refuses a Peer, nor
-//! anything else of its administration.
+//! anything else of its administration. Whether a Sidekick may act on a Remote
+//! at all, where a Peer it has taken words of is held to a Posture Ceiling, is
+//! the Broker's to judge, before it calls any of this (ADR-0107).
 //!
 //! Nothing is kept to do again, and nothing is recorded of an act: an act at
 //! a Remote that cannot be asked is refused saying so, and the Sidekick asks
@@ -129,9 +131,7 @@ impl SessionOperations {
 
     /// Admits the Prompt `author` sends to `session_id` at `origin`, as
     /// [`Self::admit_prompt`] admits one here, answering how the Session took
-    /// it — or nothing, for a retry that found it admitted already. A Sidekick
-    /// held to the Posture Ceiling of a Peer it has taken words of sends none
-    /// to a Remote, which would not hold it to that (ADR-0107).
+    /// it — or nothing, for a retry that found it admitted already.
     pub(crate) async fn admit_prompt_at(
         &self,
         origin: &Outlook,
@@ -139,11 +139,6 @@ impl SessionOperations {
         request: AdmitPromptRequest,
         author: Author,
     ) -> Result<Option<PromptAdmission>, ActRefusal<PromptRefusal>> {
-        if matches!(origin, Outlook::Remote(_)) {
-            self.sessions
-                .refuse_prompt_to_a_remote(&author)
-                .map_err(|past| ActRefusal::Here(PromptRefusal::PastCeiling(past)))?;
-        }
         let prompt_id = request.prompt.id;
         self.dispatch(
             origin,

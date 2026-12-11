@@ -54,8 +54,6 @@ enum Refused {
     PeersWork(Overreach),
     /// Work a Sidekick asked of a Session here.
     SidekicksWork(Overreach),
-    /// A Prompt a Sidekick would send to a Remote.
-    SidekicksPromptToARemote,
 }
 
 /// How a Session's work would run past a ceiling.
@@ -148,11 +146,6 @@ impl std::fmt::Display for PastCeiling {
                      {UNHEARD}."
                 )
             }
-            Refused::SidekicksPromptToARemote => write!(
-                formatter,
-                "A prompt to another server would not be held to `{limit}`, the limit on \
-                 {HEARD}, so nothing was sent. The user can send it themselves, or {UNHEARD}."
-            ),
         }
     }
 }
@@ -163,6 +156,49 @@ const HEARD: &str = "work for a device that paired with this server and has give
 
 /// The way on that is always open to a Sidekick so refused.
 const UNHEARD: &str = "ask from a Sidekick session no paired device has written to";
+
+/// The limit the Sidekick of a Session here is held to now, being the lowest
+/// ceiling of the Peers it has taken words of and below `unrestricted`. It
+/// holds what the Sidekick does that no Session here has a posture to judge it
+/// by: it does nothing on a Remote but spawn Subagents there and work with
+/// those, and changes no Setting. A Remote judges
+/// what this Server asks by the Grant this Server holds there and knows
+/// nothing of the Peer, which would so reach, one machine on, what it never
+/// paired with (ADR-0105); and a Setting is this Server's administration,
+/// which no Peer is let do.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) struct SidekickLimit(PostureCeiling);
+
+impl SidekickLimit {
+    /// Why it is refused anything on a Remote but what spawning there takes.
+    pub(crate) fn refuses_a_remote(self) -> String {
+        format!(
+            "While held to `{}`, the limit on {HEARD}, a Sidekick does nothing on another server \
+             but spawn subagents there, and read, message, wait on and stop those it spawned, so \
+             that server was asked nothing. The user can do this themselves, or {UNHEARD}.",
+            self.0.wire_name()
+        )
+    }
+
+    /// Why a listing ranging over every Server lists none of a Remote's.
+    pub(crate) fn leaves_remotes_out(self) -> String {
+        format!(
+            "Only what is on this server is listed, and nothing of any remote: while held to \
+             `{}`, the limit on {HEARD}, a Sidekick reads no sessions on another server. The user \
+             can look there themselves, or {UNHEARD}.",
+            self.0.wire_name()
+        )
+    }
+
+    /// Why it may change no Setting.
+    pub(crate) fn refuses_settings(self) -> String {
+        format!(
+            "While held to `{}`, the limit on {HEARD}, a Sidekick can change no setting, so \
+             nothing was changed. The user can change it themselves, or {UNHEARD}.",
+            self.0.wire_name()
+        )
+    }
+}
 
 /// The Peers each Session deleted by this process had taken words of, where
 /// it had of any: what its Sidekick had on its way as it was deleted is held to
@@ -270,27 +306,14 @@ impl SessionStore {
             .refuse_work_past_ceiling(session_id, Asker::of(peer, author), &self.settings)
     }
 
-    /// Refuses the Sidekick here `author` names sending a Prompt to any
-    /// Remote, where a Peer it has taken words of is held to a ceiling. The
-    /// Remote judges what this Server asks by the Grant this Server holds
-    /// there and knows nothing of that Peer, which would so reach, one
-    /// machine on, what it never paired with (ADR-0105).
-    pub(crate) fn refuse_prompt_to_a_remote(&self, author: &Author) -> Result<(), PastCeiling> {
-        let Some(asker) = Asker::of(None, Some(author)) else {
-            return Ok(());
-        };
-        let ceiling = self
-            .state
+    /// The limit the Sidekick of `sidekick` is held to now, where it is held
+    /// to any: asked as it calls, so a ceiling raised or lowered since it took
+    /// a Peer's words counts from its next call.
+    pub(crate) fn sidekick_limit(&self, sidekick: SessionId) -> Option<SidekickLimit> {
+        self.state
             .lock()
             .expect("Session store lock is not poisoned")
-            .ceiling_on(asker);
-        match ceiling {
-            Some(ceiling) if !ceiling.is_unrestricted() => Err(PastCeiling {
-                ceiling,
-                refused: Refused::SidekicksPromptToARemote,
-            }),
-            _ => Ok(()),
-        }
+            .sidekick_limit(sidekick)
     }
 
     /// Notes that `session_id` is about to take words of the Peer `peer`, as
@@ -523,6 +546,13 @@ impl SessionStoreState {
                 .map(|peer| self.ceiling_of(peer))
                 .min_by_key(|ceiling| ceiling.level()),
         }
+    }
+
+    /// [`SessionStore::sidekick_limit`], under the store's lock.
+    fn sidekick_limit(&self, sidekick: SessionId) -> Option<SidekickLimit> {
+        self.ceiling_on(Asker::Sidekick(sidekick))
+            .filter(|ceiling| !ceiling.is_unrestricted())
+            .map(SidekickLimit)
     }
 
     /// Refuses `asker`, where one held to a ceiling asks, having `session_id`

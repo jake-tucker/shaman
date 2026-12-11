@@ -79,7 +79,9 @@ also carries \"unreadable\": true. A Subagent's Session is never listed. A \
 listing \"everywhere\" lists only what each server answered with now: one \
 with a Remote that did not answer also has \"unanswered\", a list naming each \
 such Remote as \"origin\" with a \"reason\" saying why, and none of its \
-Sessions. An \"origin\" naming a Remote this server is not paired with, or \
+Sessions; and one made while you may read nothing on a Remote lists this \
+server's alone and has \"remotes_left_out\", saying why. An \"origin\" naming \
+a Remote this server is not paired with, or \
 one that does not answer, is refused saying so.";
 
 /// The JSON Schema of `list_sessions`' arguments.

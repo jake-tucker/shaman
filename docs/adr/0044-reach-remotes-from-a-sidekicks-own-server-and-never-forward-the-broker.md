@@ -6,6 +6,8 @@ _Amended by ADR-0105 and ADR-0106: `/v1/remotes/*` is enforced as `Administratio
 
 _Amended by ADR-0112: Sidekick's 12 Forge, CI, and Issue Tracker read/list/link Tools also accept `origin` (and `origin: "everywhere"` on `list_issues`), proxied through additive `PeerRouteClass::Api` routes (`POST /v1/pull-requests/{read,list,ci-logs}` plus Issue and Link routes) using each Serving Server's own Forge credentials (ADR-0109), while `/broker` remains loopback-only and ordinary local Agents never receive `origin` on Forge/Issue Tools._
 
+_Amended by ADR-0107: a Sidekick that has taken words of a Peer held below `unrestricted` does nothing on a Remote but spawn Subagents there and work with those._
+
 A Sidekick works on a Remote's Sessions and Workspaces, but its Agent only ever speaks to its own machine's Broker: the Tools themselves understand Origin, and the local Server carries each act to the Remote over the Pairing exactly as it carries a Client's. The Broker stays loopback-only, as ADR 0034 left it, because its tokens name one machine's Provider Sessions and mean nothing on another.
 
 So a Sidekick can do on a Remote precisely what a paired Peer's user already can and no more. The Serving side's existing refusal of administration to a Peer is what keeps a Remote's Settings out of reach, and Memories stay with the Server that holds them. What a Sidekick sends a Remote arrives attributed to a Sidekick on that Peer, and the Remote refuses such an act on its own Sidekick Workspace.
