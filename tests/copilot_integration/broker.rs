@@ -19,7 +19,10 @@ use std::{path::Path, sync::Arc};
 use crate::copilot_integration::{
     server_support::{
         PROGRESS_DEADLINE, begin_sidekick,
-        broker::{McpClient, tells_a_native_subagent_by_its_tool_use, untimed_sidekick_report},
+        broker::{
+            McpClient, takes_a_call_for_the_sessions_own_while_it_works_alone,
+            tells_a_native_subagent_by_its_tool_use, untimed_sidekick_report,
+        },
     },
     support::{
         LiveTurn, ScriptedCopilot, connect_in, conversation_arms, conversation_fixture,
@@ -892,10 +895,14 @@ async fn a_calls_answers_stand_nowhere_in_the_tool_call_it_is_recorded_as() {
 
 /// A Turn whose main agent calls the Broker and starts a sub-agent, which calls
 /// it as well and works on.
-const CALLS_OF_TWO_AGENTS: &str = r#"      event e1 tool.execution_start '{"toolCallId":"call-own","toolName":"shaman-list_providers","mcpServerName":"shaman","mcpToolName":"list_providers","arguments":{}}'
+const CALLS_OF_TWO_AGENTS: &str = r#"      event e11 tool.execution_start '{"toolCallId":"call-own-1","toolName":"shaman-list_providers","mcpServerName":"shaman","mcpToolName":"list_providers","arguments":{}}'
+      event e12 tool.execution_start '{"toolCallId":"call-own-2","toolName":"shaman-list_providers","mcpServerName":"shaman","mcpToolName":"list_providers","arguments":{}}'
+      event e13 tool.execution_start '{"toolCallId":"call-own-3","toolName":"shaman-list_providers","mcpServerName":"shaman","mcpToolName":"list_providers","arguments":{}}'
       event e2 tool.execution_start '{"toolCallId":"t-spawn","toolName":"task","arguments":{"agent_type":"explore","name":"scout","description":"Scout","prompt":"Scout."}}'
       agent_event e3 agent-1 subagent.started '{"toolCallId":"t-spawn","agentName":"explore","agentDisplayName":"Explore","agentDescription":"Scout"}'
-      agent_event e4 agent-1 tool.execution_start '{"toolCallId":"call-native","toolName":"shaman-list_providers","mcpServerName":"shaman","mcpToolName":"list_providers","arguments":{}}'
+      agent_event e41 agent-1 tool.execution_start '{"toolCallId":"call-native-1","toolName":"shaman-list_providers","mcpServerName":"shaman","mcpToolName":"list_providers","arguments":{}}'
+      agent_event e42 agent-1 tool.execution_start '{"toolCallId":"call-native-2","toolName":"shaman-list_providers","mcpServerName":"shaman","mcpToolName":"list_providers","arguments":{}}'
+      agent_event e43 agent-1 tool.execution_start '{"toolCallId":"call-native-3","toolName":"shaman-list_providers","mcpServerName":"shaman","mcpToolName":"list_providers","arguments":{}}'
 "#;
 
 /// Copilot names no agent in a call, but the tool call it is, whose start its
@@ -932,6 +939,31 @@ async fn a_native_subagents_calls_are_told_from_its_parents_by_their_tool_call()
             .expect("a token"),
         "com.github.copilot/toolCallId",
         ("call-own", "call-native"),
+        "update GitHub Copilot CLI",
+    )
+    .await;
+    live.shutdown().await;
+}
+
+/// With no native Subagent at work a call is the Session's own, whatever it
+/// names, as a CLI from before it named its tool call has it.
+#[tokio::test]
+async fn a_call_no_one_is_named_for_is_the_agents_own_while_it_works_alone() {
+    let copilot = conversation_fixture("      :\n");
+    let live = LiveTurn::start(
+        CopilotRuntime::new(copilot.executable()),
+        "copilot-broker-alone",
+        "Look at it yourself",
+    )
+    .await;
+    let params = copilot.wait_for_request("session.create").await["params"].clone();
+    let server = &params["mcp"]["servers"]["shaman"];
+    takes_a_call_for_the_sessions_own_while_it_works_alone(
+        server["url"].as_str().expect("the Broker's URL"),
+        server["headers"]["Authorization"]
+            .as_str()
+            .expect("a token"),
+        "com.github.copilot/toolCallId",
     )
     .await;
     live.shutdown().await;

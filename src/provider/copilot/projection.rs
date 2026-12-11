@@ -173,7 +173,7 @@ use super::{
     },
     transport::CopilotConnection,
 };
-use crate::broker::{BrokerCalls, CallMaker};
+use crate::broker::{BrokerCalls, CallMaker, Harness};
 use crate::protocol::{
     AgentSelection, ContextFill, Cost, ModelAttribution, ModelId, ModelOptionChoiceId,
     ModelOptionId, ModelOptionSelection, ModelOptionValue, NativeMeter, ProviderId,
@@ -190,6 +190,13 @@ use crate::provider::{
     harness::SharedHarnessHandle,
     reasoning::{ReasoningSegment, ReasoningSummarySplitter},
     reported_count,
+};
+
+/// Copilot as the Broker knows it: one from before it named the tool call in what
+/// it asks of an MCP server names none.
+const HARNESS: Harness = Harness {
+    name: "GitHub Copilot CLI",
+    remedy: "update GitHub Copilot CLI, whose newer versions do",
 };
 
 /// Everything the projection must remember between events for one Copilot Session.
@@ -742,7 +749,7 @@ impl CopilotCorrelation {
     /// Says to `calls` who makes each call of the Broker's Tools this reads of.
     pub(super) fn telling_broker_calls(mut self, calls: Option<BrokerCalls>) -> Self {
         if let Some(calls) = &calls {
-            calls.undertake();
+            calls.undertake(&HARNESS);
         }
         self.broker_calls = calls;
         self
@@ -1970,6 +1977,17 @@ fn project_session_event(
     event: SessionEvent,
 ) -> Result<Vec<AttributedProviderEvent>, ProviderError> {
     correlation.tell_broker_call(&event);
+    let projected = project_told_event(correlation, event)?;
+    if let Some(calls) = &correlation.broker_calls {
+        calls.heard(&projected);
+    }
+    Ok(projected)
+}
+
+fn project_told_event(
+    correlation: &mut CopilotCorrelation,
+    event: SessionEvent,
+) -> Result<Vec<AttributedProviderEvent>, ProviderError> {
     match event.parsed_type() {
         // The Subagent lifecycle is read before the envelope's attribution: it opens and settles
         // the Subagents themselves, whichever conversation's context Copilot stamped on it.

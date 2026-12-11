@@ -226,9 +226,9 @@ fn caller_note(context: &RequestContext<RoleServer>) -> Option<Arc<str>> {
 }
 
 /// The keys a call's `_meta` names the tool use it is under, as Claude and
-/// Copilot spell them. Copilot's is a contract of its own documentation's;
-/// Claude's is not, so a Claude that stops sending it has its calls answered
-/// for nobody while a native Subagent is at work.
+/// Copilot spell them. Copilot's is a contract of its own documentation's, which
+/// versions before it do not send; Claude's is written of nowhere, and may go. A
+/// call under neither names no one.
 const TOOL_USE_KEYS: [&str; 2] = ["claudecode/toolUseId", "com.github.copilot/toolCallId"];
 
 /// How a call's `_meta` names the Agent making it. Codex names the thread
@@ -240,19 +240,11 @@ const TOOL_USE_KEYS: [&str; 2] = ["claudecode/toolUseId", "com.github.copilot/to
 /// (`docs/validation/0408-subagent-mcp-attribution.md`).
 fn calling_agent(meta: &RequestMetaObject) -> CallNames {
     let named = |key: &str| meta.get(key).and_then(Value::as_str);
-    if let Some(thread) = named("threadId") {
-        return CallNames::Agent(ProviderSubagentId::new(thread));
+    CallNames {
+        agent: named("threadId").map(ProviderSubagentId::new),
+        tool_use: TOOL_USE_KEYS.into_iter().find_map(named).map(str::to_owned),
     }
-    TOOL_USE_KEYS
-        .into_iter()
-        .find_map(named)
-        .map_or(CallNames::Nobody, |id| CallNames::ToolUse(id.to_owned()))
 }
-
-/// What a call nobody can be named for is refused with.
-const UNPLACED: &str = "Shaman could not tell whether you or one of your own subagents made this \
-    call, and a subagent may not do all that you may, so nothing was done. Call again; if it is \
-    refused still, wait until your own subagents have finished.";
 
 impl ServerHandler for BrokerServer {
     fn get_info(&self) -> InitializeResult {
@@ -337,25 +329,36 @@ impl ServerHandler for BrokerServer {
         let Some(caller) = caller(&context) else {
             return Err(unidentified_caller());
         };
-        let calls = context
+        // Put beside the caller by the same gate, so neither is there without
+        // the other.
+        let Some(calls) = context
             .extensions
             .get::<Parts>()
             .and_then(|parts| parts.extensions.get::<BrokerCalls>())
             .cloned()
-            .unwrap_or_default();
-        let Ok(caller) = self
+        else {
+            return Err(unidentified_caller());
+        };
+        let whole = caller;
+        let caller = self
             .tools
             .attribute(caller, &calling_agent(&context.meta), &calls)
-            .await
-        else {
-            return Ok(CallToolResult::error(vec![ContentBlock::text(UNPLACED)]).into());
-        };
+            .await;
         // What the caller is offered is read as the Settings stand now, so a
         // change reaches the very next call. A Tool the caller is not offered
         // is no Tool of the Broker's as far as that caller can tell, so the
         // refusal says no more than it would of a name the Broker never had.
         let profile = self.tools.profile(caller).await;
         let named = BrokerTool::named(&request.name);
+        // One whose maker cannot be told has what either may; what its parent
+        // alone may have had is kept back saying so.
+        if let Some(unplaced) = caller.unplaced()
+            && let Some(tool) = named.filter(|tool| !tool.is_offered_to(profile))
+            && tool.is_offered_to(self.tools.profile(whole).await)
+        {
+            let refusal = unplaced.refusal(tool.name());
+            return Ok(CallToolResult::error(vec![ContentBlock::text(refusal)]).into());
+        }
         // One reaching a Forge that a Setting, a posture or a Workspace keeps
         // from a caller it might otherwise be offered to says which: a list
         // read a moment ago may well have named it (ADR-0112).
