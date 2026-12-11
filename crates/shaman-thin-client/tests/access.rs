@@ -7,6 +7,12 @@
 
 mod support;
 
+use std::{
+    collections::{HashMap, HashSet},
+    sync::{Arc, Mutex},
+    time::Duration,
+};
+
 use shaman::{
     protocol::{
         AcpPermissions, ApprovalPosture, PeerCapability, PeerGrant, PeerGrantPreset,
@@ -302,6 +308,124 @@ async fn a_server_pausing_the_phone_clears_its_rows_keeps_what_is_open_and_heals
         .expect("sent");
     open.conversation_until(|items| read_into(items, "Steer by the map"))
         .await;
+
+    phone.shutdown();
+    server.shutdown().await;
+}
+
+/// What each Serving Server in this process refused a Peer for what that may
+/// not do there, as it logs each: the Peer's fingerprint, and what it asked.
+#[derive(Clone, Default)]
+struct Refusals(Arc<Mutex<Vec<(String, String)>>>);
+
+impl Refusals {
+    /// Hears what is refused from now on, for as long as this process runs.
+    fn heard() -> Self {
+        let refusals = Self::default();
+        tracing::subscriber::set_global_default(refusals.clone())
+            .expect("nothing else hears this process's Log");
+        refusals
+    }
+
+    /// What `peer` was refused, in the order it asked.
+    fn of(&self, peer: &str) -> Vec<String> {
+        let heard = self.0.lock().unwrap();
+        heard
+            .iter()
+            .filter(|(refused, _)| refused == peer)
+            .map(|(_, asked)| asked.clone())
+            .collect()
+    }
+}
+
+impl tracing::Subscriber for Refusals {
+    fn enabled(&self, metadata: &tracing::Metadata<'_>) -> bool {
+        metadata.is_event() && metadata.fields().field("asked").is_some()
+    }
+
+    fn new_span(&self, _: &tracing::span::Attributes<'_>) -> tracing::span::Id {
+        tracing::span::Id::from_u64(1)
+    }
+
+    fn record(&self, _: &tracing::span::Id, _: &tracing::span::Record<'_>) {}
+
+    fn record_follows_from(&self, _: &tracing::span::Id, _: &tracing::span::Id) {}
+
+    fn event(&self, event: &tracing::Event<'_>) {
+        #[derive(Default)]
+        struct Fields(HashMap<&'static str, String>);
+
+        impl tracing::field::Visit for Fields {
+            fn record_debug(&mut self, field: &tracing::field::Field, value: &dyn std::fmt::Debug) {
+                self.0.insert(field.name(), format!("{value:?}"));
+            }
+        }
+
+        let mut fields = Fields::default();
+        event.record(&mut fields);
+        if let (Some(peer), Some(asked)) = (fields.0.remove("peer"), fields.0.remove("asked")) {
+            self.0.lock().unwrap().push((peer, asked));
+        }
+    }
+
+    fn enter(&self, _: &tracing::span::Id) {}
+
+    fn exit(&self, _: &tracing::span::Id) {}
+}
+
+/// A Server that pauses the phone is asked for each thing the phone was
+/// following once, which tells it why, and then for nothing at all: not on the
+/// readers' backoff, nor as an edit that still withholds it is told.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_server_that_paused_the_phone_is_asked_for_each_thing_once_and_no_more() {
+    /// Many times over the longest a reader here waits before it asks again.
+    const QUIET: Duration = Duration::from_millis(400);
+
+    let refusals = Refusals::heard();
+    let server = ServingServer::start("thin-access-asked-once").await;
+    let phone = Phone::new();
+    pair(&phone, &server, "desk").await;
+    let holder = tempfile::tempdir().expect("make the Workspaces' directory");
+    server
+        .begin(&workspace(&holder, "shaman"), "Map the workspace")
+        .await;
+    let listing = phone
+        .listing_until(|listing| listing.active.len() == 1)
+        .await;
+    let open = phone.open(&listing.active[0].session);
+    open.conversation_until(|items| read_into(items, "Map the workspace"))
+        .await;
+
+    server.hold(&[]).await;
+    phone
+        .listing_until(|listing| !listing.withheld.is_empty())
+        .await;
+    open.frame_until(|frame| frame.withheld.is_some()).await;
+    tokio::time::sleep(QUIET).await;
+    let peer = phone.fingerprint();
+    let asked = refusals.of(&peer);
+    for followed in ["GET /v1/session-events", "/events"] {
+        assert!(
+            asked.iter().any(|asked| asked.ends_with(followed)),
+            "what it follows is asked for, and refused: {asked:?}"
+        );
+    }
+    let once = asked.iter().collect::<HashSet<_>>();
+    assert_eq!(once.len(), asked.len(), "each once: {asked:?}");
+
+    tokio::time::sleep(QUIET).await;
+    server.hold(&[PeerCapability::UsageRead]).await;
+    says(&phone, "Custom · unrestricted").await;
+    tokio::time::sleep(QUIET).await;
+    assert_eq!(refusals.of(&peer), asked, "and nothing more");
+
+    // Given back, it reads on, and was refused nothing on the way.
+    server.hold(&PeerCapability::ALL).await;
+    phone
+        .listing_until(|listing| listing.active.len() == 1)
+        .await;
+    open.frame_until(can_send).await;
+    assert_eq!(refusals.of(&peer), asked);
 
     phone.shutdown();
     server.shutdown().await;

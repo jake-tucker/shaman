@@ -3004,6 +3004,12 @@ async fn forward_peer_api(
     let takes_an_author = takes_an_author(request.method(), &canonical_path);
     let as_sidekick = takes_an_author && request.headers().contains_key(AUTHOR_HEADER);
     if let Some(capability) = lacking(&peer.grant, access, as_sidekick) {
+        tracing::debug!(
+            peer = %peer.fingerprint,
+            asked = %format_args!("{} {canonical_path}", request.method()),
+            capability = capability.wire_name(),
+            "refused a Peer what it may not do here"
+        );
         return capability_refusal(capability);
     }
     // A Sidekick on the Peer performs the act: whatever the Peer said of the
