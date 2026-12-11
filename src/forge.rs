@@ -24,6 +24,7 @@ use tokio::sync::{OnceCell, Semaphore};
 use zeroize::Zeroizing;
 
 pub mod batch;
+mod branch_pattern;
 pub mod branch_status;
 pub mod cache;
 pub(crate) mod ci;

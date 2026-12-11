@@ -4,8 +4,9 @@
 //!
 //! A GitHub Actions job's log is served from storage, at a URL the host
 //! signs: it is followed once, with no credential, to nowhere but HTTPS and no
-//! private network ([`Forge::client_for_log`]), and the URL is never told. A log gone, or of a check another service runs, is
-//! told instead by what the check reported of itself.
+//! private network ([`Forge::client_for_log`]), and the URL is never told. A
+//! log gone, or of a check another service runs, is told instead by what the
+//! check reported of itself.
 
 use std::{
     collections::{BTreeMap, BTreeSet},
@@ -387,7 +388,7 @@ impl Forge {
         }
         let name = bare.to_owned();
         Ok(Some(
-            self.client_with(move |builder| builder.resolve_to_addrs(&name, &addresses))
+            self.client_with(move |builder| reaching_only(builder, &name, &addresses))
                 .await?,
         ))
     }
@@ -621,6 +622,18 @@ async fn last_of(response: reqwest::Response, mut cut: bool) -> Result<Log, Forg
     })
 }
 
+/// `builder`, whose client reaches `name` at `addresses` and no other. A proxy
+/// would be handed the name and look it up for itself, wherever that leads, so
+/// none is used, whatever the system says: where a network lets nothing out but
+/// by one, a log kept elsewhere than its host is not read.
+fn reaching_only(
+    builder: reqwest::ClientBuilder,
+    name: &str,
+    addresses: &[std::net::SocketAddr],
+) -> reqwest::ClientBuilder {
+    builder.no_proxy().resolve_to_addrs(name, addresses)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -736,5 +749,40 @@ mod tests {
                 .unwrap();
             assert_eq!(client.is_some(), followed, "{url}");
         }
+    }
+
+    /// Serves whatever asks at the address it answers with `said`.
+    async fn saying(said: &'static str) -> std::net::SocketAddr {
+        use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            while let Ok((mut stream, _)) = listener.accept().await {
+                let _ = stream.read(&mut [0; 4096]).await;
+                let answer = format!(
+                    "HTTP/1.1 200 OK\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{said}",
+                    said.len()
+                );
+                let _ = stream.write_all(answer.as_bytes()).await;
+            }
+        });
+        address
+    }
+
+    /// A proxy looks a name up for itself, so one the system names is handed
+    /// none that was found to be public here.
+    #[tokio::test]
+    async fn a_log_kept_elsewhere_is_fetched_past_any_proxy() {
+        let kept = saying("the log").await;
+        let proxy = saying("the proxy's").await;
+        let proxied = reqwest::Client::builder()
+            .tls_built_in_root_certs(false)
+            .proxy(reqwest::Proxy::all(format!("http://{proxy}")).unwrap());
+        let client = reaching_only(proxied, "logs.example.test", &[kept])
+            .build()
+            .unwrap();
+        let url = format!("http://logs.example.test:{}/log", kept.port());
+        let said = client.get(url).send().await.unwrap().text().await.unwrap();
+        assert_eq!(said, "the log");
     }
 }
