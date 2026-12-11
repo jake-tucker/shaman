@@ -411,6 +411,7 @@ impl ClientModel {
             // leaving out its Skill markers and Attachment labels itself.
             request.prompt = PreparationPrompt {
                 linked_issues: self.claimed_issues(),
+                linked_pull_requests: self.claimed_pull_requests(),
                 text: prompt.text.clone(),
                 skill_invocations: prompt.skill_invocations.clone(),
                 attachments: prompt.attachments.clone(),

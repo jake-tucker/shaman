@@ -293,6 +293,9 @@ pub struct PreparationPrompt {
     /// and titles the Worktree is named from beside the Prompt (ADR-0110).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub linked_issues: Vec<super::IssueLinkRequest>,
+    /// The pull requests it is started from, named the same way.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub linked_pull_requests: Vec<super::SessionPullRequestLink>,
 }
 
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]

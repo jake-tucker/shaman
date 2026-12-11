@@ -124,6 +124,7 @@ fn preparation_request(source: &Path, text: &str) -> PrepareCheckoutRequest {
             path: source.to_owned(),
         },
         prompt: PreparationPrompt {
+            linked_pull_requests: Vec::new(),
             linked_issues: Vec::new(),
             text: text.to_owned(),
             skill_invocations: vec![],
