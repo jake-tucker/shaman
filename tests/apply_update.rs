@@ -41,7 +41,7 @@ use shaman_release_manifest::{
     ArchiveKind, Artifact, Artifacts, FileRef, Manifest, RelativeFilename, ReleaseNoteEntry,
     ReleaseNotes, Sha256, SignatureEnvelope, SigningKey, Version, to_document,
 };
-use tokio::time::{Instant, sleep};
+use tokio::time::{Instant, sleep, timeout};
 
 use crate::support::{
     PROGRESS_DEADLINE,
@@ -1319,7 +1319,18 @@ async fn a_database_copy_that_fails_stops_the_update_before_anything_is_replaced
         old.identity.build_identity,
         "nothing was replaced"
     );
-    let snapshot = rig.update().await;
+    // The restarted Server checks as it starts, and says so until it knows.
+    let snapshot = timeout(PROGRESS_DEADLINE, async {
+        loop {
+            let snapshot = rig.update().await;
+            if !matches!(snapshot.state, UpdateState::Checking) {
+                break snapshot;
+            }
+            sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .expect("the check the Server starts with ends");
     assert_eq!(snapshot.rollback_notice, None, "nothing was rolled back");
     assert!(
         matches!(
