@@ -64,7 +64,8 @@ const OTHER_EVENTS: [(&str, &str); 11] = [
 ];
 
 /// The issue whole, but its connections' later pages and its planning
-/// statuses.
+/// statuses; and without its timeline, where that is not asked for, the pull
+/// requests that mention it all the same, which only a timeline holds.
 fn detail_query() -> String {
     format!(
         "query IssueDetail($owner: String!, $name: String!, $number: Int!, $timeline: Boolean!) {{ \
@@ -92,7 +93,10 @@ fn detail_query() -> String {
          ... on ReferencedEvent {{ {ACTOR} createdAt commit {{ url messageHeadline }} }} \
          ... on CrossReferencedEvent {{ {ACTOR} createdAt source {{ __typename \
          ... on PullRequest {{ {PULL_REQUEST} }} ... on Issue {{ number title url repository {{ nameWithOwner }} }} }} }} \
-         {others} }} }} }} }} }}",
+         {others} }} }} \
+         mentions: timelineItems(last: 100, itemTypes: [CROSS_REFERENCED_EVENT]) @skip(if: $timeline) {{ \
+         nodes {{ __typename ... on CrossReferencedEvent {{ source {{ __typename \
+         ... on PullRequest {{ {PULL_REQUEST} }} }} }} }} }} }} }} }}",
         OTHER_EVENTS = OTHER_EVENTS.map(|(item, _)| item).join(", "),
         others = OTHER_EVENTS
             .map(|(_, event)| format!("... on {event} {{ {ACTOR} createdAt }}"))
@@ -333,6 +337,7 @@ impl GitHubIssues {
             .collect::<Vec<_>>();
         for source in timeline_nodes
             .iter()
+            .chain(&parse::nodes(&node["mentions"]))
             .filter(|item| item["__typename"] == "CrossReferencedEvent")
             .map(|item| &item["source"])
             .filter(|source| source["__typename"] == "PullRequest")

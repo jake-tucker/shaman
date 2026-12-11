@@ -168,6 +168,24 @@ fn told_summary(summary: &IssueSummary) -> Value {
     told
 }
 
+/// When `detail` was last closed, where it is: as its Server says, or one from
+/// before it said so shows in its timeline.
+fn closed_at(detail: &IssueDetail) -> Option<crate::protocol::SessionTimestamp> {
+    detail.closed_at.or_else(|| {
+        detail
+            .timeline
+            .iter()
+            .rev()
+            .find(|event| event.kind == crate::protocol::IssueEventKind::Closed)
+            .filter(|_| is_closed(detail))
+            .map(|event| event.at)
+    })
+}
+
+fn is_closed(detail: &IssueDetail) -> bool {
+    detail.summary.state.category == crate::protocol::IssueStateCategory::Closed
+}
+
 fn told_detail(
     detail: &IssueDetail,
     timeline: bool,
@@ -197,7 +215,7 @@ fn told_detail(
     telling::with(
         &mut told,
         "closed_at",
-        detail.closed_at.map(telling::moment),
+        closed_at(detail).map(telling::moment),
     );
     told["linked_pull_requests"] = detail
         .linked_pull_requests
@@ -557,10 +575,18 @@ impl BrokerTools {
                 .detail(&issue, timeline, AGENT)
                 .await
                 .map_err(|error| telling::issue_refusal(&error))?,
-            Outlook::Remote(remote) => self
-                .detail_at(remote, &issue, timeline)
-                .await
-                .map_err(telling::remote_refusal)?,
+            Outlook::Remote(remote) => {
+                let mut read = self.detail_at(remote, &issue, timeline).await;
+                // A Remote from before it said when tells it by the timeline.
+                if !timeline
+                    && read
+                        .as_ref()
+                        .is_ok_and(|detail| is_closed(detail) && detail.closed_at.is_none())
+                {
+                    read = self.detail_at(remote, &issue, true).await;
+                }
+                read.map_err(telling::remote_refusal)?
+            }
         };
         let (comments, next) = told_comments(
             &IssueCommentPage {
@@ -687,7 +713,9 @@ impl BrokerTools {
         let mut issues = Vec::new();
         let mut next = BTreeMap::new();
         let mut errors = Vec::new();
+        let mut began_again = false;
         for (origin, listing) in listings {
+            began_again |= !listing.settled_cursors.is_empty();
             let key = origin_key(&origin);
             let named = match &origin {
                 Outlook::Local => None,
@@ -729,6 +757,12 @@ impl BrokerTools {
         told["issues"] = issues.into_iter().map(|(_, told)| told).collect();
         if !next.is_empty() {
             told["next_cursors"] = json!(next);
+        }
+        if began_again {
+            told["began_again"] = json!(
+                "The repositories listed have changed since those cursors were given, so some are \
+                 listed from their start again: pass over any issue you were told of before."
+            );
         }
         if !errors.is_empty() {
             told["errors"] = json!(errors);
@@ -997,5 +1031,31 @@ mod tests {
             changed_names(held, &["x".into()], &["x".into()]),
             ["Bug", "p1"]
         );
+    }
+
+    /// A Remote from before it said when an issue was closed tells it by the
+    /// timeline it sends, and of one open again nothing.
+    #[test]
+    fn when_an_issue_was_closed_is_read_of_an_older_remotes_timeline() {
+        let read = |category: &str, closed_at: Value| -> IssueDetail {
+            let state = json!({ "name": "Any", "category": category });
+            serde_json::from_value(json!({
+                "issue": { "tracker": "github", "host": "github.com", "scope": "acme/widget",
+                           "key": "12" },
+                "display_key": "#12", "title": "It wobbles", "state": state,
+                "url": "https://github.com/acme/widget/issues/12", "labels": [],
+                "assignees": [], "comment_count": 0, "created_at": 1, "updated_at": 9,
+                "writable": true, "body": "", "states": [],
+                "capabilities": crate::protocol::IssueCapabilities::default(),
+                "viewer_permissions": crate::protocol::IssueViewerPermissions::default(),
+                "timeline": [{ "kind": "closed", "at": 5 }, { "kind": "labeled", "at": 7 }],
+                "closed_at": closed_at,
+            }))
+            .expect("a detail")
+        };
+        let at = |category, closed| closed_at(&read(category, closed)).map(|at| at.0);
+        assert_eq!(at("closed", Value::Null), Some(5));
+        assert_eq!(at("closed", json!(8)), Some(8));
+        assert_eq!(at("open", Value::Null), None);
     }
 }

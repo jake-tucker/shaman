@@ -580,6 +580,9 @@ impl IssuesBrowser {
                 } else {
                     asked
                 };
+                listing
+                    .cursors
+                    .retain(|cursor, _| !read.settled_cursors.contains(cursor));
                 listing.cursors.extend(read.next_cursors);
                 for entry in read.entries {
                     let issue = entry.issue.normalized();
