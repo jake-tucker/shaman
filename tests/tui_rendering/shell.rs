@@ -1,13 +1,12 @@
 //! Application shell: connection lifecycle views and responsive layout degradation.
 
-use crate::support::PROGRESS_DEADLINE;
 use crate::tui_rendering::{
     failing_provider_support::spawn_with_failing_provider,
     support::{
         PANDA, connected_application, connected_application_with_terminal_facts, enter_session,
         failed_session_snapshot, fixture_instance_id, model_descriptor, navigable_session_snapshot,
         ready_health, rendered_application_buffer, rendered_application_rows,
-        rendered_application_rows_at, rendered_row, rendered_rows, text_position,
+        rendered_application_rows_at, rendered_row, rendered_rows, settled, text_position,
         type_terminal_text, workspace_dir,
     },
 };
@@ -270,24 +269,7 @@ async fn headless_application_creates_a_session_and_renders_its_first_turn_throu
         .expect("transition application after Session creation");
     // The Session is answered as it is made, before its Turn has run: what
     // the stream begins with is its Turn failed only once it has.
-    tokio::time::timeout(PROGRESS_DEADLINE, async {
-        loop {
-            let held = client
-                .read_session(created.session.id)
-                .await
-                .expect("read the Session");
-            if held
-                .turns
-                .first()
-                .is_some_and(|turn| turn.status == TurnStatus::Failed)
-            {
-                break;
-            }
-            tokio::time::sleep(Duration::from_millis(5)).await;
-        }
-    })
-    .await
-    .expect("the first Turn fails, with no Provider to run it");
+    settled(&client, created.session.id).await;
     let mut subscription = client
         .attach_session(created.session.id)
         .await

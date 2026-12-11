@@ -17,11 +17,10 @@ use shaman::{
 };
 
 use crate::tui_rendering::{
-    deadlines::PROGRESS_DEADLINE,
     failing_provider_support::spawn_with_failing_provider,
     support::{
         PANDA, buffer_rows, enter_active_session, enter_session, rendered_application_buffer,
-        workspace_dir,
+        settled, workspace_dir,
     },
 };
 
@@ -386,24 +385,6 @@ fn drawn_from(snapshot: SessionSnapshot, first: &str) -> Vec<String> {
         first,
     )
     .1
-}
-
-/// The Session as the Server holds it once its failed first Turn has settled.
-async fn settled(client: &ManagedClient, session_id: SessionId) -> SessionSnapshot {
-    tokio::time::timeout(PROGRESS_DEADLINE, async {
-        loop {
-            let snapshot = client
-                .read_session(session_id)
-                .await
-                .expect("read the session");
-            if snapshot.session.working_since.is_none() {
-                return snapshot;
-            }
-            tokio::time::sleep(std::time::Duration::from_millis(5)).await;
-        }
-    })
-    .await
-    .expect("the session settles")
 }
 
 #[tokio::test]
