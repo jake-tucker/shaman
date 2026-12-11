@@ -138,8 +138,11 @@ async fn what_is_changed_is_committed_pushed_and_opened_and_its_pull_request_wat
     reader.write("fix: ");
     reader.press(KeyCode::Char('s'), KeyModifiers::CONTROL);
     *open.lock().unwrap() = None;
-    // The reader reads what it does before they confirm it.
-    reader.sees(&["Enter commit, push & PR", "(yours)"]).await;
+    // The reader reads what it does before they confirm it, which is said for
+    // good once every word of it is written.
+    reader
+        .sees_without(&["Enter commit, push & PR", "(yours)"], &["Writing…"])
+        .await;
     elapsed.fetch_add(CONFIRMS_AFTER_MS, Ordering::SeqCst);
     reader.press(KeyCode::Enter, KeyModifiers::NONE);
     reader
