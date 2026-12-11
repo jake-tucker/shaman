@@ -395,13 +395,13 @@ async fn a_session_past_the_phones_limit_is_lowered_in_one_step_and_takes_prompt
             frame
                 .composer
                 .as_ref()
-                .is_some_and(|composer| composer.past_ceiling.is_some())
+                .is_some_and(|composer| composer.above_ceiling.is_some())
         })
         .await;
     assert_eq!(frame.tags, ["routine limit"]);
     let composer = frame.composer.expect("a composer");
     assert!(!composer.can_send);
-    let banner = composer.past_ceiling.expect("why");
+    let banner = composer.above_ceiling.expect("why");
     let lower = banner.lower.expect("the one step");
     assert!(lower.starts_with("Lower this session to "), "{lower}");
 

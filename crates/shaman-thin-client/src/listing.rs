@@ -577,17 +577,29 @@ impl Answered {
     /// What it lets this phone do, in words that call it by its name where
     /// the phone names Origins, and otherwise as the one server there is.
     pub(crate) fn access(&self, origin_named: bool) -> RemoteAccess {
-        let named = if origin_named {
-            self.name.as_str()
+        let grant = self.grant.clone();
+        if origin_named {
+            RemoteAccess::new(self.name.as_str(), grant)
         } else {
-            "the server"
-        };
-        RemoteAccess::new(named, self.grant.clone())
+            RemoteAccess::unnamed(grant)
+        }
+    }
+
+    /// Whether it allows `capability`, as far as it last said.
+    fn allows(&self, capability: PeerCapability) -> bool {
+        self.grant
+            .as_ref()
+            .is_none_or(|grant| grant.allows(capability))
+    }
+
+    /// Whether its Sessions may be read, as far as it last said.
+    fn reads(&self) -> bool {
+        self.grant.as_ref().is_none_or(PeerGrant::reads)
     }
 
     /// Whether this phone may work with its Sessions, as far as it last said.
     fn operates(&self) -> bool {
-        self.access(false).withheld().is_none()
+        self.grant.as_ref().is_none_or(PeerGrant::operates)
     }
 
     /// Whether it has said which Workspaces it offers: both those its
@@ -646,8 +658,7 @@ pub(crate) fn present(
     let mut next_settling: Option<SessionTimestamp> = None;
     // One that lets its Sessions be read no longer gives none, whatever it
     // gave before.
-    let barred = |remote: &Answered| remote.access(origin_named).barred();
-    let readable = remotes.iter().filter(|remote| barred(remote).is_none());
+    let readable = remotes.iter().filter(|remote| remote.reads());
     let listed = readable.flat_map(|remote| {
         remote
             .sessions
@@ -680,12 +691,12 @@ pub(crate) fn present(
             .then_with(|| a.id().to_string().cmp(&b.id().to_string()))
     });
     let in_scope = || remotes.iter().filter(|remote| scope.reaches(remote));
-    let answered = in_scope().all(|remote| remote.sessions.is_some() && barred(remote).is_none());
+    let answered = in_scope().all(|remote| remote.sessions.is_some() && remote.reads());
     // An Unreachable Remote stands as its own row, rather than as one still
     // being reached, as does one the phone and it no longer work together
     // across.
     let unanswered = in_scope()
-        .filter(|remote| remote.sessions.is_none() && !remote.stale() && barred(remote).is_none())
+        .filter(|remote| remote.sessions.is_none() && !remote.stale() && remote.reads())
         .map(|remote| remote.name.as_str())
         .collect::<Vec<_>>();
     let unreachable = in_scope()
@@ -699,10 +710,13 @@ pub(crate) fn present(
         .filter(|remote| !remote.stale())
         .filter_map(|remote| {
             let named = if origin_named { &remote.name } else { "Server" };
-            barred(remote).map(|barred| WithheldRow {
-                remote: remote.fingerprint.clone(),
-                words: format!("{named} {}", barred.marker()),
-            })
+            remote
+                .access(origin_named)
+                .barred()
+                .map(|barred| WithheldRow {
+                    remote: remote.fingerprint.clone(),
+                    words: format!("{named} {}", barred.marker()),
+                })
         })
         .collect::<Vec<_>>();
     let active = active
@@ -1485,16 +1499,11 @@ impl Listings {
             let (local_only, relay_hint) = self.shared.ways_reading(&name);
             let mut may_resolve = None;
             self.shared.change(&name, generation, |answered| {
-                let browses = |answered: &Answered| {
-                    answered
-                        .access(false)
-                        .allows(PeerCapability::FilesystemRead)
-                };
-                let was = browses(answered);
+                let browsed = answered.allows(PeerCapability::FilesystemRead);
                 answered.local_only = local_only;
                 answered.relay_hint = relay_hint;
                 answered.grant = stored.remote.grant();
-                may_resolve = Some(!was && browses(answered));
+                may_resolve = Some(!browsed && answered.allows(PeerCapability::FilesystemRead));
             });
             // What was refused while it was not allowed is asked for now: its
             // catalog, which says when to ask for the rest, never stopped.
@@ -1661,7 +1670,7 @@ impl Listings {
             .lock()
             .remotes
             .iter()
-            .filter(|followed| followed.answered.access(false).barred().is_none())
+            .filter(|followed| followed.answered.reads())
             .map(|followed| {
                 (
                     followed.answered.name.clone(),
@@ -2385,7 +2394,7 @@ impl Shared {
             .remotes
             .iter()
             .find(|followed| followed.answered.name == name)
-            .is_some_and(|followed| followed.answered.access(false).allows(capability))
+            .is_some_and(|followed| followed.answered.allows(capability))
     }
 
     /// Changes what the Remote `name`, under the Pairing of `generation`,

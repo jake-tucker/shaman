@@ -447,7 +447,7 @@ impl Pairings {
         named
             .lives_on()
             .and_then(|key| self.by_key(key))
-            .is_none_or(|paired| paired.answers && paired.access.withheld().is_none())
+            .is_none_or(|paired| paired.answers && paired.access.operates())
     }
 
     /// How the Session `named` names is reached. A Session of a Remote's is
@@ -1350,12 +1350,11 @@ pub(crate) fn sheet(
         // Not being read, and not to be until its Server allows it: why
         // stands where it would. One read before stands as it was last read.
         Reading::Loading
-            if let Some(withheld) = pairings
+            if let Some(why) = pairings
                 .by_key(heading)
-                .filter(|paired| paired.access.barred().is_some())
-                .and_then(|paired| paired.access.withheld()) =>
+                .and_then(|paired| paired.access.why_unreadable()) =>
         {
-            return empty(None, Some(withheld));
+            return empty(None, Some(why));
         }
         Reading::Loading => return empty(Some("Loading"), None),
         Reading::Failed(why) => {

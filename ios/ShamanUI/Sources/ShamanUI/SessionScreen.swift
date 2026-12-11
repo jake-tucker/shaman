@@ -17,7 +17,7 @@ import SwiftUI
 /// there is marked; where it has none, the tree is a sheet, and the work pushed. Sat like a laptop, the conversation
 /// ends at the fold with the bar at its foot, and the Aside stands below the fold over the composer, whatever is shown
 /// beside. Where the Session's Remote does not let this phone work with it, a line in the composer's place says so, and
-/// nothing is offered; and one running past how far the phone's work may says so over its composer, with the one tap
+/// nothing is offered; and one running above how far the phone's work may says so over its composer, with the one tap
 /// that lowers it.
 struct SessionScreen: View {
   let model: SessionModel
@@ -44,8 +44,8 @@ struct SessionScreen: View {
         }
         .readingSides()
       }
-      if let past = frame.composer?.pastCeiling {
-        CeilingBannerView(banner: past, lowering: model.lowering) {
+      if let above = frame.composer?.aboveCeiling {
+        CeilingBannerView(banner: above, lowering: model.lowering) {
           Task { await model.lowerPosture() }
         }
         .readingSides()
@@ -780,7 +780,7 @@ private struct BarView: View {
   }
 }
 
-/// Why nothing is sent to a Session running past how far this phone's work may, and the one tap that lowers it, which
+/// Why nothing is sent to a Session running above how far this phone's work may, and the one tap that lowers it, which
 /// asks nothing first.
 private struct CeilingBannerView: View {
   let banner: CeilingBanner
@@ -792,7 +792,7 @@ private struct CeilingBannerView: View {
       Label {
         Text(verbatim: banner.words)
           .fixedSize(horizontal: false, vertical: true)
-          .accessibilityIdentifier("session.pastCeilingWords")
+          .accessibilityIdentifier("session.aboveCeilingWords")
       } icon: {
         Image(systemName: "exclamationmark.shield")
           .foregroundStyle(.orange)
@@ -813,7 +813,7 @@ private struct CeilingBannerView: View {
     .frame(maxWidth: .infinity, alignment: .leading)
     .background(Color.orange.opacity(0.1), in: RoundedRectangle(cornerRadius: 12))
     .accessibilityElement(children: .contain)
-    .accessibilityIdentifier("session.pastCeiling")
+    .accessibilityIdentifier("session.aboveCeiling")
   }
 }
 

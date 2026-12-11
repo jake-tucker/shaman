@@ -40,7 +40,7 @@ final class AccessTests: XCTestCase {
   @MainActor
   func testASessionPastTheLimitIsLoweredByOneTapAndThenTakesAPrompt() {
     let app = launched("limited", "--open", "laptop-key/5")
-    let words = app.staticTexts["session.pastCeilingWords"]
+    let words = app.staticTexts["session.aboveCeilingWords"]
     XCTAssertTrue(words.waitForExistence(timeout: 20))
     XCTAssertTrue(words.label.contains("exceeds your routine limit on laptop"), words.label)
     let composer = element("session.composer", in: app)

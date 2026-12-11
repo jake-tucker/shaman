@@ -126,13 +126,13 @@ pub(crate) fn present(
             // A search goes on saying which Remotes have yet to list theirs,
             // so it says it found nothing only once every one has.
             let access = remote.access(origin_named);
-            let barred = access.barred().and(access.withheld());
-            let loading = remote.workspaces.is_none() && barred.is_none();
+            let unreadable = access.why_unreadable();
+            let loading = remote.workspaces.is_none() && unreadable.is_none();
             if searching && rows.is_empty() && !loading {
                 return None;
             }
-            let line = if rows.is_empty() && barred.is_some() {
-                barred.clone()
+            let line = if rows.is_empty() && unreadable.is_some() {
+                unreadable.clone()
             } else if loading && (rows.is_empty() || searching) {
                 Some(LOADING.to_owned())
             } else {
@@ -150,8 +150,8 @@ pub(crate) fn present(
                 }),
                 rows,
                 note: access
-                    .wants(PeerCapability::FilesystemRead)
-                    .filter(|_| barred.is_none()),
+                    .why_not_allowed(PeerCapability::FilesystemRead)
+                    .filter(|_| unreadable.is_none()),
                 line,
             })
         })

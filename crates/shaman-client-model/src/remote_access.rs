@@ -1,17 +1,22 @@
 //! What a Remote lets this side do there, in the words every Client says it
 //! in: the quiet tag a working surface wears, why something is not offered
-//! before it is asked, how a Session running past this side's Posture Ceiling
+//! before it is asked, how a Session running above this side's Posture Ceiling
 //! is brought down to it, and what a Server's refusal says once it was asked
 //! all the same (ADR-0106, ADR-0107).
 //!
 //! The words are kept here once, so the TUI, the desktop app and the phone say
-//! the same things. Each leaves room for the Remote to be called whatever the
-//! Client calls it mid-sentence, its name or "the server", and none leads with
-//! it. How a Grant reads whole is
-//! [`PeerGrant::summary`](shaman_protocol::PeerGrant::summary).
+//! the same things. A [`RemoteAccess`] holds what the Client calls the Remote
+//! mid-sentence, and none of its sentences leads with that. Every method that
+//! answers a sentence for something not allowed is named `why_…`, and answers
+//! none where it is allowed; the rest answer what is so.
+//!
+//! Whether something is allowed at all takes no words: it is asked here where
+//! a [`RemoteAccess`] is at hand, and otherwise of the
+//! [`PeerGrant`](shaman_protocol::PeerGrant) itself, which answers alike and
+//! names no Remote.
 
 use shaman_protocol::{
-    ApprovalPosture, PeerCapability, PeerGrant, PostureCeiling, Remote, SessionError,
+    ApprovalPosture, PeerCapability, PeerGrant, PeerRefusal, PostureCeiling, Remote,
     SessionErrorCode,
 };
 
@@ -19,6 +24,9 @@ use crate::model_picker::posture_plain_words;
 
 #[cfg(test)]
 mod tests;
+
+/// What a Remote is called mid-sentence by a Client that names none.
+const THE_SERVER: &str = "the server";
 
 /// What one Remote lets this side do there, as it last said, under what the
 /// Client calls it. A Remote that says nothing of it, being older than Grants,
@@ -38,10 +46,10 @@ pub enum Barred {
     SessionsNotAllowed,
 }
 
-/// A Session running under an Approval Posture past this side's Posture
+/// A Session running under an Approval Posture above this side's Posture
 /// Ceiling, so that nothing may be sent to it until it is brought down.
 #[derive(Clone, Debug, Eq, PartialEq)]
-pub struct PastCeiling {
+pub struct AboveCeiling {
     /// Why nothing may be sent, over the composer that takes nothing.
     pub words: String,
     /// What brings it down, in one step; none where its posture is one this
@@ -58,6 +66,17 @@ pub struct LowerPosture {
     pub label: String,
 }
 
+/// The Approval Posture a Session begun with none chosen would run under.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct LandingPosture {
+    pub posture: ApprovalPosture,
+    /// Whether the Posture Ceiling lowered it from the Server's Setting.
+    pub capped: bool,
+    /// What the Landing's footer says: "Accept edits", and "Accept edits
+    /// (capped)" where it was lowered.
+    pub words: String,
+}
+
 impl Barred {
     /// What the one subdued row its Sessions give way to wears after the
     /// Remote's name.
@@ -68,8 +87,16 @@ impl Barred {
         }
     }
 
-    /// Said where its Sessions, or the Landing's composer, would be.
-    pub fn words(self, named: &str) -> String {
+    /// The quiet tag a surface of the Remote's wears.
+    pub const fn tag(self) -> &'static str {
+        match self {
+            Self::Paused => "paused",
+            Self::SessionsNotAllowed => "sessions not allowed",
+        }
+    }
+
+    /// Why none of the Sessions of the Remote called `named` can be read.
+    fn why(self, named: &str) -> String {
         match self {
             Self::Paused => {
                 format!("Access to {named} is paused. Its owner can resume it there.")
@@ -79,160 +106,14 @@ impl Barred {
             }
         }
     }
-
-    /// Said over a Transcript already open, which stands as it was last read.
-    pub fn over_a_transcript(self, named: &str) -> String {
-        match self {
-            Self::Paused => format!(
-                "Access to {named} is paused, so this session is no longer kept up to date here"
-            ),
-            Self::SessionsNotAllowed => format!(
-                "Reading sessions is no longer allowed on {named}, so this one is not kept up to \
-                 date here"
-            ),
-        }
-    }
 }
 
-impl RemoteAccess {
-    /// What the Remote the Client calls `named` mid-sentence lets this side do
-    /// there, where `grant` is what it last said.
-    pub fn new(named: impl Into<String>, grant: Option<PeerGrant>) -> Self {
-        Self {
-            named: named.into(),
-            grant,
-        }
-    }
-
-    /// What `remote` lets this side do there, called by its name.
-    pub fn of(remote: &Remote) -> Self {
-        Self::new(remote.name.clone(), remote.grant())
-    }
-
-    /// Whether the Remote, as it last said, allows what takes `capability`.
-    pub fn allows(&self, capability: PeerCapability) -> bool {
-        self.grant
-            .as_ref()
-            .is_none_or(|grant| grant.allows(capability))
-    }
-
-    /// How far this side's work may run on its own there, as far as it is
-    /// held to anything: none where nothing limits it.
-    pub fn ceiling(&self) -> Option<PostureCeiling> {
-        self.grant
-            .as_ref()
-            .map(PeerGrant::posture_ceiling)
-            .filter(|ceiling| !ceiling.is_unrestricted())
-    }
-
-    /// The Grant in a few words, as a list of Remotes says it beside each;
-    /// none where the Remote is too old to say.
-    pub fn summary(&self) -> Option<String> {
-        self.grant.as_ref().map(PeerGrant::summary)
-    }
-
-    /// Why its Sessions cannot be read, where they cannot.
-    pub fn barred(&self) -> Option<Barred> {
-        let grant = self.grant.as_ref()?;
-        if grant.capabilities().is_empty() {
-            Some(Barred::Paused)
-        } else if grant.allows(PeerCapability::SessionsRead) {
-            None
-        } else {
-            Some(Barred::SessionsNotAllowed)
-        }
-    }
-
-    /// What stands where a composer would, where Sessions there may not be
-    /// worked with: why they may not be read, or that they may only be.
-    pub fn withheld(&self) -> Option<String> {
-        self.barred().map_or_else(
-            || self.wants(PeerCapability::SessionsOperate),
-            |barred| Some(barred.words(&self.named)),
-        )
-    }
-
-    /// The quiet tag a surface this side works in wears: what matters most of
-    /// what it may not do there, and none where its Sessions may be worked
-    /// with to no limit.
-    pub fn tag(&self) -> Option<String> {
-        match self.barred() {
-            Some(Barred::Paused) => return Some("paused".to_owned()),
-            Some(Barred::SessionsNotAllowed) => return Some("sessions not allowed".to_owned()),
-            None => {}
-        }
-        if !self.allows(PeerCapability::SessionsOperate) {
-            return Some("read-only".to_owned());
-        }
-        self.ceiling().map(|ceiling| match ceiling {
-            PostureCeiling::Unknown => "unknown limit".to_owned(),
-            known => format!("{} limit", known.wire_name()),
-        })
-    }
-
-    /// Why what takes `capability` is not offered, where it is not allowed:
-    /// what stands in place of a composer, or beside what is disabled.
-    pub fn wants(&self, capability: PeerCapability) -> Option<String> {
-        (!self.allows(capability)).then(|| self.wanting(capability))
-    }
-
-    /// What is said where `capability` is wanting, whatever the Grant last
-    /// heard says of it.
-    fn wanting(&self, capability: PeerCapability) -> String {
-        let named = &self.named;
-        match (self.barred(), capability) {
-            (Some(Barred::Paused), _) => Barred::Paused.words(named),
-            (Some(barred), PeerCapability::SessionsOperate) => barred.words(named),
-            (_, PeerCapability::SessionsRead) => Barred::SessionsNotAllowed.words(named),
-            (_, PeerCapability::SessionsOperate) => {
-                format!("Read-only access on {named} — ask its owner to allow operating sessions")
-            }
-            (_, PeerCapability::FilesystemRead) => {
-                format!("Directory browsing is not allowed on {named}")
-            }
-            (_, PeerCapability::UsageRead) => {
-                format!("Usage metrics are not allowed on {named}")
-            }
-            (_, PeerCapability::AgentsRemote) => {
-                format!("Agents here are not allowed to act on {named}")
-            }
-            (_, PeerCapability::Unknown) => format!("That is not allowed on {named}"),
-        }
-    }
-
-    /// Why `posture` may not be chosen there, where it may not: beside the
-    /// choice, which stands disabled.
-    pub fn caps(&self, posture: &ApprovalPosture) -> Option<String> {
-        let ceiling = self.ceiling()?;
-        (!ceiling.allows(posture)).then(|| self.capped_at(ceiling))
-    }
-
-    fn capped_at(&self, ceiling: PostureCeiling) -> String {
-        match ceiling {
-            PostureCeiling::Unknown => {
-                "Update Shaman here to read this remote's posture limit".to_owned()
-            }
-            known => format!("Capped at {} by {}", known.wire_name(), self.named),
-        }
-    }
-
-    /// Why an ACP Provider's mode may not be chosen there, where it may not.
-    pub fn refuses_modes(&self) -> Option<String> {
-        self.ceiling()
-            .map(|_| format!("Requires unrestricted access on {}", self.named))
-    }
-
-    /// What keeps this side from sending to a Session running under `posture`
-    /// there, where it runs past this side's Posture Ceiling, and what brings
-    /// it down.
-    pub fn past_ceiling(&self, posture: &ApprovalPosture) -> Option<PastCeiling> {
-        self.past(self.ceiling()?, posture)
-    }
-
-    fn past(&self, ceiling: PostureCeiling, posture: &ApprovalPosture) -> Option<PastCeiling> {
+impl AboveCeiling {
+    /// How a Session running under `posture` on the Remote called `named` is
+    /// above `ceiling`, where it is.
+    fn judged(ceiling: PostureCeiling, posture: &ApprovalPosture, named: &str) -> Option<Self> {
         let lowered = ceiling.clamped(posture)?;
         let current = posture_plain_words(posture);
-        let named = &self.named;
         // A posture of no Provider this build knows is answered as it came,
         // there being none to lower it to.
         let lower = ceiling.allows(&lowered).then(|| LowerPosture {
@@ -250,7 +131,7 @@ impl RemoteAccess {
                 known.wire_name()
             ),
         };
-        Some(PastCeiling {
+        Some(Self {
             words: if lower.is_some() {
                 format!("{exceeds} Lower it to send prompts.")
             } else {
@@ -259,44 +140,232 @@ impl RemoteAccess {
             lower,
         })
     }
+}
 
-    /// What this side is told where the Remote refused it with `error`,
-    /// `held` being the Approval Posture last seen of the Session whose work
-    /// it asked for, where it asked for any.
+impl RemoteAccess {
+    /// What the Remote the Client calls `named` mid-sentence lets this side do
+    /// there, where `grant` is what it last said.
+    pub fn new(named: impl Into<String>, grant: Option<PeerGrant>) -> Self {
+        Self {
+            named: named.into(),
+            grant,
+        }
+    }
+
+    /// What a Remote lets this side do there, where the Client holds that one
+    /// alone and so names none: its sentences say "the server".
+    pub fn unnamed(grant: Option<PeerGrant>) -> Self {
+        Self::new(THE_SERVER, grant)
+    }
+
+    /// What `remote` lets this side do there, called by its name.
+    pub fn of(remote: &Remote) -> Self {
+        Self::new(remote.name.clone(), remote.grant())
+    }
+
+    /// Whether the Remote, as it last said, allows what takes `capability`.
+    pub fn allows(&self, capability: PeerCapability) -> bool {
+        self.grant
+            .as_ref()
+            .is_none_or(|grant| grant.allows(capability))
+    }
+
+    /// Whether its Sessions may be read.
+    pub fn reads(&self) -> bool {
+        self.grant.as_ref().is_none_or(PeerGrant::reads)
+    }
+
+    /// Whether its Sessions may be worked with: read, and acted on.
+    pub fn operates(&self) -> bool {
+        self.grant.as_ref().is_none_or(PeerGrant::operates)
+    }
+
+    /// Which way its Sessions are kept from being read, where they are: what
+    /// the row they give way to is marked by.
+    pub fn barred(&self) -> Option<Barred> {
+        let grant = self.grant.as_ref().filter(|grant| !grant.reads())?;
+        Some(if grant.capabilities().is_empty() {
+            Barred::Paused
+        } else {
+            Barred::SessionsNotAllowed
+        })
+    }
+
+    /// How far this side's work may run on its own there, as far as it is
+    /// held to anything: none where nothing limits it.
+    pub fn ceiling(&self) -> Option<PostureCeiling> {
+        self.grant
+            .as_ref()
+            .map(PeerGrant::posture_ceiling)
+            .filter(|ceiling| !ceiling.is_unrestricted())
+    }
+
+    /// The Grant in a few words, as a list of Remotes says it beside each;
+    /// none where the Remote is too old to say.
+    pub fn summary(&self) -> Option<String> {
+        self.grant.as_ref().map(PeerGrant::summary)
+    }
+
+    /// The quiet tag a surface this side works in wears: what matters most of
+    /// what it may not do there, and none where its Sessions may be worked
+    /// with to no limit.
+    pub fn tag(&self) -> Option<String> {
+        if let Some(barred) = self.barred() {
+            return Some(barred.tag().to_owned());
+        }
+        if !self.operates() {
+            return Some("read-only".to_owned());
+        }
+        self.ceiling().map(|ceiling| match ceiling {
+            PostureCeiling::Unknown => "unknown limit".to_owned(),
+            known => format!("{} limit", known.wire_name()),
+        })
+    }
+
+    /// Why its Sessions cannot be read, where they cannot: what stands where
+    /// they would.
+    pub fn why_unreadable(&self) -> Option<String> {
+        self.barred().map(|barred| barred.why(&self.named))
+    }
+
+    /// Why a Transcript already open is kept up to date no more, where its
+    /// Sessions can no longer be read: said over it, as it stands as it was
+    /// last read.
+    pub fn why_stale(&self) -> Option<String> {
+        let named = &self.named;
+        self.barred().map(|barred| match barred {
+            Barred::Paused => format!(
+                "Access to {named} is paused, so this session is no longer kept up to date here"
+            ),
+            Barred::SessionsNotAllowed => format!(
+                "Reading sessions is no longer allowed on {named}, so this one is not kept up to \
+                 date here"
+            ),
+        })
+    }
+
+    /// Why its Sessions may not be worked with, where they may not: that they
+    /// cannot be read, or can only be. It stands in a composer's place.
+    pub fn why_not_operated(&self) -> Option<String> {
+        self.why_unreadable()
+            .or_else(|| self.why_not_allowed(PeerCapability::SessionsOperate))
+    }
+
+    /// Why what takes `capability` is not offered, where it is not allowed:
+    /// said beside what is disabled.
+    pub fn why_not_allowed(&self, capability: PeerCapability) -> Option<String> {
+        (!self.allows(capability)).then(|| self.denial(capability))
+    }
+
+    /// Why `posture` may not be chosen there, where it may not: said beside
+    /// the choice, which stands disabled.
+    pub fn why_posture_not_allowed(&self, posture: &ApprovalPosture) -> Option<String> {
+        let ceiling = self.ceiling()?;
+        (!ceiling.allows(posture)).then(|| match ceiling {
+            PostureCeiling::Unknown => {
+                "Update Shaman here to read this remote's posture limit".to_owned()
+            }
+            known => format!("Capped at {} by {}", known.wire_name(), self.named),
+        })
+    }
+
+    /// Why an ACP Provider's mode may not be chosen there, where it may not.
+    pub fn why_modes_not_allowed(&self) -> Option<String> {
+        self.ceiling()
+            .map(|_| format!("Requires unrestricted access on {}", self.named))
+    }
+
+    /// What keeps this side from sending to a Session running under `posture`
+    /// there, where that is above this side's Posture Ceiling, and what brings
+    /// it down.
+    pub fn above_ceiling(&self, posture: &ApprovalPosture) -> Option<AboveCeiling> {
+        AboveCeiling::judged(self.ceiling()?, posture, &self.named)
+    }
+
+    /// What a Session begun there with no posture chosen would run under,
+    /// `setting` being what the Server's Setting gives its Provider: that, or
+    /// what the Posture Ceiling holds it to, as the Server does. One this build
+    /// cannot read is left as it is, being the Server's to judge.
+    pub fn landing_posture(&self, setting: &ApprovalPosture) -> LandingPosture {
+        let lowered = self
+            .ceiling()
+            .and_then(|ceiling| ceiling.clamped(setting))
+            .filter(|lowered| lowered != setting);
+        match lowered {
+            Some(posture) => LandingPosture {
+                words: capped_posture_words(&posture),
+                posture,
+                capped: true,
+            },
+            None => LandingPosture {
+                words: posture_plain_words(setting),
+                posture: setting.clone(),
+                capped: false,
+            },
+        }
+    }
+
+    /// What this side is told where the Remote refused it so, `held` being the
+    /// Approval Posture last seen of the Session whose work it asked for, where
+    /// it asked for any.
     ///
     /// A refusal for want of a Capability this build knows is said as it
-    /// would have been before asking. One past the Posture Ceiling is said so
-    /// only where `held` shows it is the Session's posture that is past it: a
-    /// Server refuses under the same code a Session still at work under a
-    /// posture since lowered, a mode, or a posture chosen, and only its own
-    /// message tells which. Anything else is said in the Server's own words
-    /// (ADR-0078).
-    pub fn refusal(&self, error: &SessionError, held: Option<&ApprovalPosture>) -> String {
-        let said = match error.code {
-            SessionErrorCode::PeerCapabilityRequired => error
-                .required_capability
-                .filter(|wanted| *wanted != PeerCapability::Unknown)
-                .map(|wanted| self.wanting(wanted)),
-            SessionErrorCode::PeerPostureCeilingExceeded => error
+    /// would have been before asking. One for the Posture Ceiling is said as
+    /// the Session's being above it only where `held` shows it is: a Server
+    /// refuses under the same code a Session still at work under a posture
+    /// since lowered, a mode, or a posture chosen, and only its own message
+    /// tells which. Anything else is said in the Server's own words (ADR-0078).
+    pub fn refusal(&self, refused: &PeerRefusal, held: Option<&ApprovalPosture>) -> String {
+        let said = match refused.code {
+            SessionErrorCode::PeerCapabilityRequired => refused
+                .required
+                .filter(|required| *required != PeerCapability::Unknown)
+                .map(|required| self.denial(required)),
+            SessionErrorCode::PeerPostureCeilingExceeded => refused
                 .posture_ceiling
                 .filter(|ceiling| *ceiling != PostureCeiling::Unknown)
                 .zip(held)
-                .and_then(|(ceiling, held)| self.past(ceiling, held))
-                .map(|past| past.words),
+                .and_then(|(ceiling, held)| AboveCeiling::judged(ceiling, held, &self.named))
+                .map(|above| above.words),
             _ => None,
         };
-        said.unwrap_or_else(|| error.message.clone())
+        said.unwrap_or_else(|| refused.message.clone())
+    }
+
+    /// What is said of `capability` not being allowed, whatever the Grant last
+    /// heard says of it, as a refusal may come before the Grant that made it.
+    fn denial(&self, capability: PeerCapability) -> String {
+        let named = &self.named;
+        match (self.barred(), capability) {
+            (Some(Barred::Paused), _) => Barred::Paused.why(named),
+            (Some(barred), PeerCapability::SessionsOperate) => barred.why(named),
+            (_, PeerCapability::SessionsRead) => Barred::SessionsNotAllowed.why(named),
+            (_, PeerCapability::SessionsOperate) => {
+                format!("Read-only access on {named} — ask its owner to allow operating sessions")
+            }
+            (_, PeerCapability::FilesystemRead) => {
+                format!("Directory browsing is not allowed on {named}")
+            }
+            (_, PeerCapability::UsageRead) => {
+                format!("Usage metrics are not allowed on {named}")
+            }
+            (_, PeerCapability::AgentsRemote) => {
+                format!("Agents here are not allowed to act on {named}")
+            }
+            (_, PeerCapability::Unknown) => format!("That is not allowed on {named}"),
+        }
     }
 }
 
-/// An Approval Posture said `words`, as one a Posture Ceiling lowered it to.
-pub fn capped(words: &str) -> String {
-    format!("{words} (capped)")
+/// `posture` in plain words, as one a Posture Ceiling lowered a Session or a
+/// Subagent to: "Accept edits (capped)".
+pub fn capped_posture_words(posture: &ApprovalPosture) -> String {
+    format!("{} (capped)", posture_plain_words(posture))
 }
 
 /// What explains a Subagent's capped posture, `owner` being whose Posture
 /// Ceiling lowered it: the Remote it works on, or, on that Server itself, the
 /// Peer it works for.
-pub fn capped_by(owner: &str) -> String {
+pub fn subagent_capped_tooltip(owner: &str) -> String {
     format!("Capped by {owner}'s posture limit")
 }

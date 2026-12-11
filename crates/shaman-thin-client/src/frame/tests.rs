@@ -91,7 +91,7 @@ fn a_working_session_has_a_bar_saying_so_since_it_began_with_stop_and_a_composer
             queue: Some("Queue for after this turn".to_owned()),
             unreachable: None,
             note: None,
-            past_ceiling: None,
+            above_ceiling: None,
             can_send: true,
         })
     );
@@ -168,7 +168,7 @@ fn a_turn_working_on_a_provider_that_takes_no_steer_queues_what_is_sent_and_offe
             queue: None,
             unreachable: None,
             note: None,
-            past_ceiling: None,
+            above_ceiling: None,
             can_send: true,
         }),
         "send itself queues, so holding it offers nothing"

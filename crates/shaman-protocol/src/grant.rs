@@ -181,6 +181,17 @@ impl PeerGrant {
         self.capabilities.contains(&capability)
     }
 
+    /// Whether the Peer holding it may read Sessions.
+    pub fn reads(&self) -> bool {
+        self.allows(PeerCapability::SessionsRead)
+    }
+
+    /// Whether the Peer holding it may work with Sessions: read them, and
+    /// act on them.
+    pub fn operates(&self) -> bool {
+        self.reads() && self.allows(PeerCapability::SessionsOperate)
+    }
+
     /// The Preset whose Capabilities these are, whatever the ceiling.
     pub fn preset(&self) -> Option<PeerGrantPreset> {
         PeerGrantPreset::ALL
@@ -370,6 +381,9 @@ pub struct PeerRefusal {
     pub message: String,
     /// The Capability wanting, where the Server named one this build knows.
     pub required: Option<PeerCapability>,
+    /// How far this side's work may run on its own there, where it was
+    /// refused for asking past it.
+    pub posture_ceiling: Option<PostureCeiling>,
 }
 
 impl SessionError {
@@ -385,6 +399,7 @@ impl SessionError {
             code: self.code,
             message: self.message.clone(),
             required: self.required_capability,
+            posture_ceiling: self.posture_ceiling,
         })
     }
 }

@@ -172,7 +172,7 @@ fn a_session_past_the_ceiling_takes_no_prompt_until_lowered_and_does_the_rest() 
     assert_eq!(frame.withheld, None);
     let composer = frame.composer.expect("its draft stands");
     assert!(!composer.can_send);
-    let banner = composer.past_ceiling.expect("it says why");
+    let banner = composer.above_ceiling.expect("it says why");
     assert_eq!(
         banner.words,
         format!(
@@ -202,7 +202,7 @@ fn a_session_past_the_ceiling_takes_no_prompt_until_lowered_and_does_the_rest() 
         .composer
         .expect("a composer");
     assert!(composer.can_send);
-    assert_eq!(composer.past_ceiling, None);
+    assert_eq!(composer.above_ceiling, None);
 }
 
 #[test]

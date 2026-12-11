@@ -63,11 +63,11 @@ import Testing
     #expect(model.frame?.tags == ["routine limit"])
     let composer = try #require(model.frame?.composer)
     #expect(!composer.canSend)
-    let past = try #require(composer.pastCeiling)
+    let above = try #require(composer.aboveCeiling)
     #expect(
-      past.words == "This session's approval posture (Allow everything) exceeds your routine limit on laptop. Lower it "
-        + "to send prompts.")
-    #expect(past.lower == "Lower this session to Accept edits")
+      above.words == "This session's approval posture (Allow everything) exceeds your routine limit on laptop. Lower "
+        + "it to send prompts.")
+    #expect(above.lower == "Lower this session to Accept edits")
 
     model.text = "Try the other rounding"
     let lowering = Task { await model.lowerPosture() }
@@ -75,7 +75,7 @@ import Testing
     await lowering.value
     #expect(!model.lowering)
     try await until { model.frame?.composer?.canSend == true }
-    #expect(model.frame?.composer?.pastCeiling == nil)
+    #expect(model.frame?.composer?.aboveCeiling == nil)
     #expect(model.text == "Try the other rounding")
   }
 
@@ -83,7 +83,7 @@ import Testing
     let (model, following) = try await opened("laptop-key/4", over: FakeWindow(.limited))
     defer { following.cancel() }
     try await until { model.presented != nil }
-    #expect(model.frame?.composer?.pastCeiling != nil)
+    #expect(model.frame?.composer?.aboveCeiling != nil)
     #expect(model.frame?.bar?.stop == "Stop")
   }
 

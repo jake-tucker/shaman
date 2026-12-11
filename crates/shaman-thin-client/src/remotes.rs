@@ -424,7 +424,7 @@ impl Remotes {
         held: &[StoredRemote],
         standing: Option<(String, Option<RememberedWorkspace>)>,
     ) -> Outlook {
-        let begins = |stored: &StoredRemote| RemoteAccess::of(&stored.remote).withheld().is_none();
+        let begins = |stored: &StoredRemote| RemoteAccess::of(&stored.remote).operates();
         standing.map_or(Outlook::Nowhere, |(name, workspace)| {
             let withholding = held
                 .iter()

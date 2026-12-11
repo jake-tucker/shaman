@@ -185,7 +185,7 @@ impl Default for Known {
             description: None,
             unreachable: false,
             behind: None,
-            access: RemoteAccess::new("the server", None),
+            access: RemoteAccess::unnamed(None),
             origin_named: false,
             agent: None,
             offer: None,
@@ -349,7 +349,7 @@ pub(crate) fn landing(
     };
     // Where no Session may begin, what keeps the Remote apart is said in the
     // composer's place too, being the nearer reason.
-    let (withheld, unreachable) = match known.access.withheld() {
+    let (withheld, unreachable) = match known.access.why_not_operated() {
         Some(withheld) => (Some(unreachable.unwrap_or(withheld)), None),
         None => (None, unreachable),
     };

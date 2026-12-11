@@ -11,8 +11,7 @@ use std::{
 };
 
 use shaman_client_model::{
-    model_picker::posture_plain_words,
-    remote_access::{self, PastCeiling},
+    remote_access::{self, AboveCeiling},
     subagent_picker::queued_words,
 };
 use shaman_protocol::{
@@ -162,17 +161,17 @@ pub struct Composer {
     /// Said beneath the composer after a send went unanswered: its text is
     /// back in the field, and it may have been sent.
     pub note: Option<String>,
-    /// Said above the composer while the Session runs past how far its Remote
+    /// Said above the composer while the Session runs above how far its Remote
     /// lets this phone's work run on its own, so that nothing is sent to it.
-    pub past_ceiling: Option<CeilingBanner>,
+    pub above_ceiling: Option<CeilingBanner>,
     /// Whether send is offered: not while a Session being begun waits on its
     /// Server, when the composer takes a draft and delivers nothing, nor
-    /// while anything keeps the Session apart, nor while it runs past how far
+    /// while anything keeps the Session apart, nor while it runs above how far
     /// this phone's work may.
     pub can_send: bool,
 }
 
-/// Why nothing is sent to a Session running past how far its Remote lets this
+/// Why nothing is sent to a Session running above how far its Remote lets this
 /// phone's work run on its own, and the one tap that brings it down.
 #[derive(Clone, Debug, PartialEq, Eq, uniffi::Record)]
 pub struct CeilingBanner {
@@ -183,11 +182,11 @@ pub struct CeilingBanner {
     pub lower: Option<String>,
 }
 
-impl From<PastCeiling> for CeilingBanner {
-    fn from(past: PastCeiling) -> Self {
+impl From<AboveCeiling> for CeilingBanner {
+    fn from(above: AboveCeiling) -> Self {
         Self {
-            words: past.words,
-            lower: past.lower.map(|lower| lower.label),
+            words: above.words,
+            lower: above.lower.map(|lower| lower.label),
         }
     }
 }
@@ -479,9 +478,8 @@ pub(crate) fn frame_of(
             stepped_back,
         };
     }
-    let withheld = listed.access.withheld();
-    let operates = withheld.is_none();
-    let past = past_ceiling(listed, snapshot).filter(|_| operates && !subagent);
+    let operates = listed.access.operates();
+    let above = above_ceiling(listed, snapshot).filter(|_| operates && !subagent);
     let working = snapshot.is_some_and(|snapshot| snapshot.working_since().is_some());
     let steers = steers(listed, snapshot);
     // Where the working Turn's Provider takes no steer, send queues, so
@@ -499,8 +497,8 @@ pub(crate) fn frame_of(
         queue: (working && !queues).then(|| QUEUE_FOR_AFTER.to_owned()),
         unreachable: cut.map(|cut| cut_line(cut, listed)),
         note: local.note.clone(),
-        can_send: cut.is_none() && past.is_none(),
-        past_ceiling: past.clone().map(CeilingBanner::from),
+        can_send: cut.is_none() && above.is_none(),
+        above_ceiling: above.clone().map(CeilingBanner::from),
     });
     let standing = snapshot.map_or(Standing::None, |snapshot| {
         // Nor does one present itself where this phone may not answer it.
@@ -552,9 +550,16 @@ pub(crate) fn frame_of(
         gone,
         bar,
         composer,
-        withheld: withheld
-            .and_then(|words| withheld_line(words, listed, snapshot.is_some(), subagent, cut)),
-        queued: queued(snapshot, local, steers && past.is_none(), operates),
+        // One not read says why where its conversation would be, and a
+        // Subagent's takes no Prompt, so it says only that it is stale.
+        withheld: if subagent {
+            listed.access.why_stale().filter(|_| snapshot.is_some())
+        } else if operates {
+            None
+        } else {
+            withheld_line(listed, snapshot, cut)
+        },
+        queued: queued(snapshot, local, steers && above.is_none(), operates),
         intervention,
         tree: tree.button.clone(),
         waiting: snapshot.map_or_else(Vec::new, |snapshot| {
@@ -567,38 +572,34 @@ pub(crate) fn frame_of(
     }
 }
 
-/// How the Session `snapshot` holds runs past how far its Remote, as `listed`
+/// How the Session `snapshot` holds runs above how far its Remote, as `listed`
 /// says, lets this phone's work run on its own, where it does. One whose
 /// Server has yet to say what it runs under is left to it to judge.
-pub(crate) fn past_ceiling(
+pub(crate) fn above_ceiling(
     listed: &Listed,
     snapshot: Option<&SessionSnapshot>,
-) -> Option<PastCeiling> {
+) -> Option<AboveCeiling> {
     let posture = snapshot?.session.approval_posture.as_ref()?;
-    listed.access.past_ceiling(&posture.value)
+    listed.access.above_ceiling(&posture.value)
 }
 
-/// What stands at the foot of a Session its Remote does not let this phone
-/// work with, as `words` say: that it is kept up to date no more, where it was
-/// `read` and may be no longer; that it may only be read, but for a
-/// `subagent`'s, which takes no Prompt in any case; and, of either, what `cut`
-/// keeps it apart for, as nothing else there would say so. One not read says
-/// why where its conversation would be.
+/// What stands in the composer's place under a Session its Remote, as `listed`
+/// says, does not let this phone work with: what `cut` keeps it apart for, as
+/// nothing else there would say so; or that it is kept up to date no more,
+/// where it was read; or that it may only be read. One that cannot be read
+/// and was not says why where its conversation would be.
 fn withheld_line(
-    words: String,
     listed: &Listed,
-    read: bool,
-    subagent: bool,
+    snapshot: Option<&SessionSnapshot>,
     cut: Option<Cut>,
 ) -> Option<String> {
-    if let Some(cut) = cut.filter(|_| !subagent) {
+    if let Some(cut) = cut {
         return Some(cut_line(cut, listed));
     }
-    let named = listed.origin.as_deref().unwrap_or("the server");
-    match listed.access.barred() {
-        Some(barred) => read.then(|| barred.over_a_transcript(named)),
-        None => (!subagent).then_some(words),
+    if listed.access.reads() {
+        return listed.access.why_not_operated();
     }
+    snapshot.and_then(|_| listed.access.why_stale())
 }
 
 /// The Approval Posture the Subagent `snapshot` holds was held to, where its
@@ -607,7 +608,7 @@ fn capped(snapshot: Option<&SessionSnapshot>) -> Option<String> {
     let posture = snapshot?.session.approval_posture.as_ref()?;
     posture
         .clamped
-        .then(|| remote_access::capped(&posture_plain_words(&posture.value)))
+        .then(|| remote_access::capped_posture_words(&posture.value))
 }
 
 /// What a Subagent's header says beneath its Title: its name and Model;
@@ -670,8 +671,7 @@ fn provisional_frame(
     cut: Option<Cut>,
 ) -> SessionFrame {
     let starting = provisional.starting();
-    let withheld = listed.access.withheld();
-    let operates = withheld.is_none();
+    let withheld = listed.access.why_not_operated();
     SessionFrame {
         title: provisional.title(),
         place: provisional.place.clone(),
@@ -685,7 +685,7 @@ fn provisional_frame(
             stop: None,
             review: None,
         }),
-        composer: operates.then(|| Composer {
+        composer: withheld.is_none().then(|| Composer {
             placeholder: if starting {
                 "Message"
             } else {
@@ -695,7 +695,7 @@ fn provisional_frame(
             queue: None,
             unreachable: cut.map(|cut| cut_line(cut, listed)),
             note: local.note.clone(),
-            past_ceiling: None,
+            above_ceiling: None,
             can_send: !starting && cut.is_none(),
         }),
         withheld: withheld.map(|words| cut.map_or(words, |cut| cut_line(cut, listed))),

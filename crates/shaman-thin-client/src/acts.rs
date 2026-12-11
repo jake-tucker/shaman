@@ -171,10 +171,14 @@ pub(crate) fn worded(
     held: Option<&ApprovalPosture>,
 ) -> anyhow::Error {
     match error.downcast::<SessionError>() {
-        Ok(refusal) => {
-            let message = access.refusal(&refusal, held);
-            SessionError { message, ..refusal }.into()
-        }
+        Ok(error) => match error.peer_refusal() {
+            Some(refused) => SessionError {
+                message: access.refusal(&refused, held),
+                ..error
+            }
+            .into(),
+            None => error.into(),
+        },
         Err(error) => error,
     }
 }

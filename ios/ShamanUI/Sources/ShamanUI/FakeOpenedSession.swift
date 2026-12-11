@@ -226,8 +226,8 @@
         guard shown.gone == nil else { return shown }
         shown.tags += [access.tag].compactMap(\.self)
         guard let withheld = access.withheld(named) else {
-          if unrestricted, shown.composer != nil, let past = access.pastCeiling(named) {
-            shown.composer?.pastCeiling = past
+          if unrestricted, shown.composer != nil, let above = access.aboveCeiling(named) {
+            shown.composer?.aboveCeiling = above
             shown.composer?.canSend = false
             for index in shown.queued.indices {
               shown.queued[index].steerNow = nil
@@ -549,7 +549,7 @@
             review: nil),
         composer: Composer(
           placeholder: answered ? "Write a new prompt instead" : "Message", queue: nil, unreachable: nil, note: nil,
-          pastCeiling: nil, canSend: answered),
+          aboveCeiling: nil, canSend: answered),
         withheld: nil, queued: [], intervention: nil, tree: nil, waiting: [], steppedBack: false)
     }
 
@@ -991,7 +991,7 @@
       Composer(
         placeholder: working ? (steers ? "Steer, or hold send to queue" : "Queue for after this turn") : "Message",
         queue: working && steers ? "Queue for after this turn" : nil, unreachable: unreachable, note: nil,
-        pastCeiling: nil, canSend: true)
+        aboveCeiling: nil, canSend: true)
     }
 
     /// `text` as a Prompt is sent, or why it is not.

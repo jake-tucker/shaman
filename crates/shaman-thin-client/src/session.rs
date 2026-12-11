@@ -49,7 +49,7 @@ use shaman_client::{
 use shaman_client_model::remote_access::RemoteAccess;
 use shaman_protocol::{
     AdmitPromptRequest, ApprovalPosture, InitialPrompt, InterruptOutcome, PeerRefusal,
-    PromptDelivery, PromptId, QuestionnaireSubmission, SessionError, SessionId, SessionSnapshot,
+    PromptDelivery, PromptId, QuestionnaireSubmission, SessionId, SessionSnapshot,
     UpdateApprovalPostureRequest,
 };
 use tokio::{runtime::Handle, sync::watch, task::JoinHandle};
@@ -1469,8 +1469,8 @@ impl Acting {
         let mut opening = self.opening()?;
         let held = self.posture.borrow().clone();
         let Some(lower) = held
-            .and_then(|held| opening.listed.access.past_ceiling(&held))
-            .and_then(|past| past.lower)
+            .and_then(|held| opening.listed.access.above_ceiling(&held))
+            .and_then(|above| above.lower)
         else {
             return Ok(());
         };
@@ -2045,11 +2045,7 @@ impl Reader {
         local: &mut watch::Receiver<Local>,
         attaching: &mut watch::Receiver<u64>,
     ) -> Result<(), String> {
-        let refused = SessionError {
-            required_capability: refusal.required,
-            ..SessionError::new(refusal.code, refusal.message.clone())
-        };
-        self.parked = Some(self.listed.access.refusal(&refused, None));
+        self.parked = Some(self.listed.access.refusal(refusal, None));
         self.show();
         tokio::pin!(allowed);
         let waited = loop {
@@ -2316,10 +2312,9 @@ impl Reader {
     /// Why the Session is not to be read until its Remote lets this phone,
     /// where it does not.
     fn withheld_words(&self) -> Option<String> {
-        let access = &self.listed.access;
-        access
-            .barred()
-            .and(access.withheld())
+        self.listed
+            .access
+            .why_unreadable()
             .or_else(|| self.parked.clone())
     }
 
@@ -2432,7 +2427,7 @@ mod tests {
     use std::sync::Arc;
 
     use shaman_client::{SessionCommandTimings, Transport as _, testing::ScriptedTransport};
-    use shaman_protocol::{PeerCapability, SessionErrorCode, TurnId};
+    use shaman_protocol::{PeerCapability, SessionError, SessionErrorCode, TurnId};
 
     use super::*;
     use crate::{

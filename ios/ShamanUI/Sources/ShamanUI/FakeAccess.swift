@@ -52,7 +52,7 @@
 
     /// Why a Session running unrestricted takes no Prompt here, and what lowers it, where its Remote holds the phone to
     /// routine work.
-    func pastCeiling(_ named: String) -> CeilingBanner? {
+    func aboveCeiling(_ named: String) -> CeilingBanner? {
       guard self == .operate else { return nil }
       return CeilingBanner(
         words: "This session's approval posture (Allow everything) exceeds your routine limit on \(named). Lower it to "

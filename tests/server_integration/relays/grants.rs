@@ -771,6 +771,7 @@ async fn a_client_refused_a_remotes_sessions_waits_in_silence_and_reads_on_once_
             code,
             message,
             required,
+            ..
         })) = forbidden
         else {
             panic!("the Client is told it may not, {round}: {forbidden:?}");

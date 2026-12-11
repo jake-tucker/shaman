@@ -1110,6 +1110,7 @@ mod tests {
                 code: SessionErrorCode::PeerCapabilityRequired,
                 message: PeerCapability::SessionsRead.refusal().to_owned(),
                 required: Some(PeerCapability::SessionsRead),
+                posture_ceiling: None,
             }))
         );
         let silent = tokio::time::timeout(Duration::from_secs(86_400), subscription.next()).await;
