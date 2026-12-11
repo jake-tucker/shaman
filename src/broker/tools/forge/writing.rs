@@ -248,7 +248,7 @@ impl BrokerTools {
         let stand = self
             .own_stand(asked)?
             .ok_or_else(|| ToolRefusal::new("A sidekick opens no pull request itself."))?;
-        let subagent = stand.subagent;
+        let subagent = asked.call.profile.forge().subagent;
         let (tool, caller) = (asked.tool, asked.call.caller);
         let this = self.clone();
         // Given up on with this call, until its host is asked for it.

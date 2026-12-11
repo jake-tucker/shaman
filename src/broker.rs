@@ -19,7 +19,7 @@
 //! that Subagent's, as Claude's and Copilot's do ([`calls`]), is attributed to
 //! that Subagent's Session, which is no Sidekick's, and every other call to the
 //! token's (ADR 0035). One of those two's that cannot be matched while a native
-//! Subagent is at work is refused, since it may be that one's.
+//! Subagent is at work may be that one's, and has no more than it would.
 //!
 //! The endpoint is loopback only: Serving never forwards it to a Peer, and
 //! nothing about it is written into the runtime descriptor, whose token grants
@@ -53,7 +53,7 @@ pub(crate) use access::{
     McpInstructions, NativeSubagents, OwnSession, TreeHead,
 };
 pub use access::{BrokerEndpoint, BrokerHandoff, BrokerToken};
-pub(crate) use calls::{BrokerCalls, CallMaker, PLACED_WITHIN as CALL_PLACED_WITHIN};
+pub(crate) use calls::{BrokerCalls, CallMaker, Harness, PLACED_WITHIN as CALL_PLACED_WITHIN};
 use instructions::{note_for, refresh_for};
 pub(crate) use tools::BrokerTools;
 pub(crate) use wait::WaitTimings;

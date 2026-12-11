@@ -112,13 +112,46 @@ use super::{
         StreamEventMessage, SyntheticUserMessage, SystemMessage, reported_token_count,
     },
 };
-use crate::broker::{BrokerCalls, CallMaker};
+use crate::broker::{BrokerCalls, CallMaker, Harness};
 use crate::protocol::{Cost, FileChange, Usage};
 use crate::provider::{
     AttributedProviderEvent, ProviderActivityId, ProviderCommandStatus, ProviderError,
     ProviderEvent, ProviderEventAttribution, ProviderEventStream, ProviderFileChangeStatus,
     ProviderSubagentId, ProviderSubagentStatus, ProviderToolCallStatus, ProviderWatchId,
     ProviderWatchOutcome, ReportedMetering, ToolCallInput, ToolCallPictures,
+};
+
+/// The tool uses in `message` that are calls of the Broker's Tools, and the
+/// conversation they are of. Every tool use is in an assistant message, and the
+/// loop's own in a chunk before it.
+fn broker_calls_in(message: &Value) -> (ConversationKey, Vec<String>) {
+    let blocks = match message.get("type").and_then(Value::as_str) {
+        Some("assistant") => message["message"]["content"]
+            .as_array()
+            .map(Vec::as_slice)
+            .unwrap_or_default(),
+        Some("stream_event") => std::slice::from_ref(&message["event"]["content_block"]),
+        _ => &[],
+    };
+    let made = blocks
+        .iter()
+        .filter(|block| {
+            block["type"] == "tool_use"
+                && block["name"]
+                    .as_str()
+                    .is_some_and(|name| name.starts_with(crate::broker::MCP_SPELLING))
+        })
+        .filter_map(|block| block["id"].as_str().map(str::to_owned))
+        .collect();
+    let conversation = message["parent_tool_use_id"].as_str().map(str::to_owned);
+    (conversation, made)
+}
+
+/// Claude as the Broker knows it: the key its calls name their tool use under is
+/// written of nowhere, so one that names none is most likely newer than this.
+const HARNESS: Harness = Harness {
+    name: "Claude Code",
+    remedy: "update Shaman, which may not know how this version of Claude Code says so",
 };
 
 /// The tool whose executions are Command Activity. Claude sends the command itself as the tool's
@@ -995,45 +1028,10 @@ impl ClaudeProjection {
     /// Says to `calls` who makes each call of the Broker's Tools this reads of.
     pub(super) fn telling_broker_calls(mut self, calls: Option<BrokerCalls>) -> Self {
         if let Some(calls) = &calls {
-            calls.undertake();
+            calls.undertake(&HARNESS);
         }
         self.broker_calls = calls;
         self
-    }
-
-    /// Says who makes each Broker call `message` holds: the loop itself, or the
-    /// subagent whose conversation it is of. Every tool use is in an assistant
-    /// message, and the loop's own in a chunk before it.
-    fn tell_broker_calls(&self, message: &Value) {
-        let Some(calls) = &self.broker_calls else {
-            return;
-        };
-        let blocks = match message.get("type").and_then(Value::as_str) {
-            Some("assistant") => message["message"]["content"]
-                .as_array()
-                .map(Vec::as_slice)
-                .unwrap_or_default(),
-            Some("stream_event") => std::slice::from_ref(&message["event"]["content_block"]),
-            _ => return,
-        };
-        for block in blocks {
-            let is_the_brokers = block["type"] == "tool_use"
-                && block["name"]
-                    .as_str()
-                    .is_some_and(|name| name.starts_with(crate::broker::MCP_SPELLING));
-            if let Some(id) = block["id"].as_str().filter(|_| is_the_brokers) {
-                let conversation = message["parent_tool_use_id"].as_str().map(str::to_owned);
-                calls.made(
-                    id,
-                    match self.attribution(&conversation) {
-                        ProviderEventAttribution::OwningSession => CallMaker::Own,
-                        ProviderEventAttribution::Subagent(subagent) => {
-                            CallMaker::Subagent(subagent)
-                        }
-                    },
-                );
-            }
-        }
     }
 
     /// Reads the files an Approval's diff is built against with `read`, waiting on it no longer
@@ -1072,7 +1070,32 @@ impl ClaudeProjection {
     /// completes another compaction, means the summary is not coming, and the completion goes
     /// ahead without one rather than behind what followed it.
     fn project(&mut self, message: Value) -> Result<Vec<AttributedProviderEvent>, ProviderError> {
-        self.tell_broker_calls(&message);
+        let Some(calls) = self.broker_calls.clone() else {
+            return self.project_past_summary(message);
+        };
+        let (conversation, made) = broker_calls_in(&message);
+        let projected = self.project_past_summary(message);
+        if let Ok(projected) = &projected {
+            calls.heard(projected);
+        }
+        // Once the message has been read, which may be what says whose the
+        // conversation is.
+        for id in made {
+            calls.made(
+                &id,
+                match self.attribution(&conversation) {
+                    ProviderEventAttribution::OwningSession => CallMaker::Own,
+                    ProviderEventAttribution::Subagent(subagent) => CallMaker::Subagent(subagent),
+                },
+            );
+        }
+        projected
+    }
+
+    fn project_past_summary(
+        &mut self,
+        message: Value,
+    ) -> Result<Vec<AttributedProviderEvent>, ProviderError> {
         let Some(awaited) = self.awaited_summary.take() else {
             return self.project_message(message);
         };
@@ -3982,6 +4005,33 @@ mod tests {
                     if resume_state.payload()["agents"]["a0ld"] == "agent_before"
             )),
             "the claim is recorded so a later restart need not claim it again: {events:?}"
+        );
+    }
+
+    /// Who makes a Broker call is told once the message holding it was read,
+    /// which may be what says whose the conversation is.
+    #[test]
+    fn a_broker_call_in_the_message_that_claims_its_conversation_is_the_agents() {
+        let calls = crate::broker::BrokerCalls::default();
+        let mut projection = projection_resuming(ClaudeResumeState::default())
+            .telling_broker_calls(Some(calls.clone()));
+        let mut messages = send_message_resuming("send_1", "a0ld").to_vec();
+        messages.push(json!({
+            "type": "assistant",
+            "message": {"role": "assistant", "content": [{
+                "type": "tool_use",
+                "id": "toolu_claiming",
+                "name": "mcp__shaman__list_providers",
+                "input": {},
+            }]},
+            "parent_tool_use_id": "agent_before",
+        }));
+        project(&mut projection, &messages);
+        assert_eq!(
+            calls.made_by("toolu_claiming"),
+            Some(crate::broker::CallMaker::Subagent(ProviderSubagentId::new(
+                "a0ld"
+            )))
         );
     }
 

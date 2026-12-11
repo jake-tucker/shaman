@@ -10,6 +10,8 @@ use reqwest::{
 use serde_json::{Value, json};
 use shaman::{protocol::SessionId, provider::BrokerHandoff};
 
+use super::log::CapturedLog;
+
 /// The MCP revision the client speaks, as the harnesses Shaman hosts do today.
 pub const MCP_PROTOCOL_VERSION: &str = "2025-06-18";
 
@@ -358,15 +360,18 @@ fn client_info() -> Value {
 /// The JSON-RPC response `id` names, whether the endpoint answered with JSON
 /// or — as it may for a call that reports progress first — an event stream.
 /// What the Broker at `endpoint` lets the Agents of one Provider connection do,
-/// the Session's own having made the tool use `own` and a native Subagent of it,
-/// at work, the tool use `native`, as `key` names one in a call's metadata: to
+/// the Session's own having made the tool uses `own`-1 and on, and a native
+/// Subagent of it, at work, `native`-1 and on, three of each, as `key` names one
+/// in a call's metadata: to
 /// the Session's own all that is its own, to the native Subagent what any
-/// Subagent may, and to one nobody can be named for nothing.
+/// Subagent may, and no more than that to one that names no tool use, which may
+/// be either's, whose refusal says what `lifts` it.
 pub async fn tells_a_native_subagent_by_its_tool_use(
     endpoint: &str,
     authorization: &str,
     key: &str,
     (own, native): (&str, &str),
+    lifts: &str,
 ) {
     let calling = async |meta: Value| {
         let mut client =
@@ -374,24 +379,94 @@ pub async fn tells_a_native_subagent_by_its_tool_use(
         client.initialize().await;
         client
     };
-    let mut parent = calling(json!({ key: own })).await;
-    let mut subagent = calling(json!({ key: native })).await;
-    for tool in ["list_session_pull_requests", "list_session_issues"] {
-        let held = parent.call_tool(tool, json!({})).await;
+    let log = CapturedLog::begin();
+    // Each tool use is called once.
+    let by =
+        async |agent: &str, call: usize| calling(json!({ key: format!("{agent}-{call}") })).await;
+    let mut nobody = calling(json!({ "progressToken": 3 })).await;
+    for (tool, call) in [
+        ("list_session_pull_requests", 1),
+        ("list_session_issues", 2),
+    ] {
+        let held = by(own, call).await.call_tool(tool, json!({})).await;
         assert_ne!(held["isError"], true, "{tool}: {held}");
-        let refused = subagent.call_tool_error(tool, json!({})).await;
+        let refused = by(native, call)
+            .await
+            .call_tool_error(tool, json!({}))
+            .await;
         assert!(
             refused.to_string().contains("offers no Tool named"),
             "{tool}: {refused}"
         );
     }
-    // What any Agent may do, it may.
-    let providers = subagent.call_tool("list_providers", json!({})).await;
-    assert_ne!(providers["isError"], true, "{providers}");
-    // One that names no tool use may be either's.
-    let mut nobody = calling(json!({ "progressToken": 3 })).await;
-    let refused = nobody.refusal("list_providers", json!({})).await;
+    assert_eq!(times_warned(&log), 0);
+    let began = std::time::Instant::now();
+    for tool in ["list_session_pull_requests", "watch_pull_request"] {
+        let refused = nobody.refusal(tool, json!({})).await;
+        assert!(
+            refused.contains(tool)
+                && refused.contains("could not tell whether you")
+                && refused.contains(lifts),
+            "{tool}: {refused}"
+        );
+    }
+    let refused = nobody
+        .refusal("move_session", json!({ "directory": "." }))
+        .await;
     assert!(refused.contains("could not tell whether you"), "{refused}");
+    // Nor is one that names a tool use called already, as whoever saw it might.
+    let refused = by(own, 1)
+        .await
+        .refusal("list_session_pull_requests", json!({}))
+        .await;
+    assert!(refused.contains("could not tell whether you"), "{refused}");
+    // Nor one that names an Agent itself, which this Provider's calls do not.
+    let mut stranger = calling(json!({ "threadId": "somebody" })).await;
+    let refused = stranger
+        .refusal("list_session_pull_requests", json!({}))
+        .await;
+    assert!(refused.contains("could not tell whether you"), "{refused}");
+    // What any Agent may do, each may.
+    for either in [&mut by(native, 3).await, &mut nobody] {
+        let providers = either.call_tool("list_providers", json!({})).await;
+        assert_ne!(providers["isError"], true, "{providers}");
+    }
+    assert!(
+        began.elapsed() < std::time::Duration::from_secs(2),
+        "one that names no tool use is waited on for nothing"
+    );
+    assert_eq!(times_warned(&log), 1, "{}", log.so_far());
+}
+
+/// What the Broker at `endpoint` lets a Session do whose Agent has no native
+/// Subagent at work: all that is its own, at once, though nothing says whose a
+/// call naming a tool use under `key`, or none, is.
+pub async fn takes_a_call_for_the_sessions_own_while_it_works_alone(
+    endpoint: &str,
+    authorization: &str,
+    key: &str,
+) {
+    let began = std::time::Instant::now();
+    for meta in [json!({}), json!({ key: "never-told-of" })] {
+        let mut client = McpClient::presenting(endpoint, Some(authorization.to_owned()))
+            .with_call_meta(meta.clone());
+        client.initialize().await;
+        let held = client
+            .call_tool("list_session_pull_requests", json!({}))
+            .await;
+        assert_ne!(held["isError"], true, "{meta}: {held}");
+    }
+    assert!(
+        began.elapsed() < std::time::Duration::from_secs(2),
+        "it is waited on for nothing"
+    );
+}
+
+/// How often it was logged that a harness named no tool use.
+fn times_warned(log: &CapturedLog) -> usize {
+    log.heard()
+        .matches("names no tool use in what it asks")
+        .count()
 }
 
 async fn json_rpc_response(response: reqwest::Response, id: u64) -> Value {

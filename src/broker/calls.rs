@@ -7,24 +7,32 @@
 //! reads its stream it says here who made each of the Broker's calls, and the
 //! Broker matches a call to that by the id alone, never by when it came or what
 //! it says. The stream and the call come by two channels that promise no order
-//! between them, so a call waits a moment to be told of.
+//! between them, so where a native Subagent is at work a call waits a moment to
+//! be told of.
+//!
+//! Neither key a call is named under is Shaman's to rely on. A harness may
+//! never have sent it, or stop, and then nothing tells a native Subagent's call
+//! from its parent's: while one is at work every such call is answered as a
+//! native Subagent's is, the least either may have, and otherwise it is the
+//! Session's own.
 
 use std::{
     collections::VecDeque,
     fmt,
-    sync::{Arc, Mutex},
-    time::Duration,
+    sync::{Arc, Mutex, OnceLock},
+    time::{Duration, Instant},
 };
 
 use tokio::sync::watch;
 
-use crate::provider::ProviderSubagentId;
+use crate::provider::{AttributedProviderEvent, ProviderEvent, ProviderSubagentId};
 
 /// How many calls are remembered: many more than are ever told of and not yet
 /// made.
 const REMEMBERED: usize = 256;
 
-/// How long a call waits for its Provider to say who made it.
+/// How long a call waits for its Provider to say who made it, where a native
+/// Subagent is at work and it may be that one's.
 pub(crate) const PLACED_WITHIN: Duration = Duration::from_secs(2);
 
 /// The Agent that made a call.
@@ -36,84 +44,186 @@ pub(crate) enum CallMaker {
     Subagent(ProviderSubagentId),
 }
 
+/// A harness that names the tool use each of its calls is, and not the Agent.
+#[derive(Debug, Eq, PartialEq)]
+pub(crate) struct Harness {
+    /// As its user knows it.
+    pub(crate) name: &'static str,
+    /// What to do about one that names none, put after "have the user ".
+    pub(crate) remedy: &'static str,
+}
+
+impl Harness {
+    /// Says in the Log, once for each harness, that it named no tool use: every
+    /// call of its Agents is then answered as a native Subagent's while one is
+    /// at work.
+    pub(super) fn named_none(&self) {
+        static SAID: Mutex<Vec<&'static str>> = Mutex::new(Vec::new());
+        let mut said = SAID
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if said.contains(&self.name) {
+            return;
+        }
+        said.push(self.name);
+        tracing::warn!(
+            "{} names no tool use in what it asks of the Broker, so none of its Agents' calls can \
+             be told from their native Subagents': while one is at work, each is answered as \
+             though it were one's. docs/validation/0408-subagent-mcp-attribution.md says how to \
+             look at what it sends.",
+            self.name
+        );
+    }
+}
+
 /// What one Provider connection says of who makes its Broker calls. Each clone
 /// is the same.
 #[derive(Clone)]
 pub(crate) struct BrokerCalls(Arc<Told>);
 
+/// A call told of.
+struct Call {
+    id: String,
+    maker: CallMaker,
+    /// Whether the call itself has come. It is made once, so another that names
+    /// the same tool use is none its harness made.
+    came: bool,
+}
+
+/// What is known of a tool use a call names.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub(super) enum Known {
+    /// Who made it.
+    MadeBy(CallMaker),
+    /// Its call came before.
+    Came,
+    /// Nothing yet.
+    Untold,
+}
+
 struct Told {
-    calls: Mutex<VecDeque<(String, CallMaker)>>,
-    /// Moves as anything is told, and holds whether the Provider undertook to
-    /// tell of every call.
-    telling: watch::Sender<bool>,
+    calls: Mutex<VecDeque<Call>>,
+    /// The native Subagents last begun, and when.
+    begun: Mutex<VecDeque<(ProviderSubagentId, Instant)>>,
+    /// Whose the connection is, once it undertook to tell of every call.
+    harness: OnceLock<&'static Harness>,
+    /// Moves as a call is told of.
+    telling: watch::Sender<()>,
 }
 
 impl Default for BrokerCalls {
     fn default() -> Self {
         Self(Arc::new(Told {
             calls: Mutex::default(),
-            telling: watch::Sender::new(false),
+            begun: Mutex::default(),
+            harness: OnceLock::new(),
+            telling: watch::Sender::new(()),
         }))
     }
 }
 
 impl BrokerCalls {
-    /// Undertakes to tell of every call the connection makes, so that one never
-    /// told of is known to be nobody's that can be named.
-    pub(crate) fn undertake(&self) {
-        self.0.telling.send_replace(true);
+    /// Undertakes, for `harness`, to tell of every call the connection makes, so
+    /// that one never told of is known to be nobody's that can be named.
+    pub(crate) fn undertake(&self, harness: &'static Harness) {
+        let _ = self.0.harness.set(harness);
     }
 
-    /// Whether the Provider undertook to.
-    pub(super) fn is_undertaken(&self) -> bool {
-        *self.0.telling.borrow()
+    /// The harness the connection's Provider undertook it for, where it did.
+    pub(super) fn undertaken(&self) -> Option<&'static Harness> {
+        self.0.harness.get().copied()
+    }
+
+    /// Takes note of what `events` say has begun: a native Subagent is at work
+    /// from then, though its Session is yet to be.
+    pub(crate) fn heard(&self, events: &[AttributedProviderEvent]) {
+        for event in events {
+            if let ProviderEvent::SubagentStarted { subagent_id, .. } = &event.event {
+                let mut begun = self.0.begun.lock().expect("what has begun is not poisoned");
+                if begun.len() == REMEMBERED {
+                    begun.pop_front();
+                }
+                begun.push_back((subagent_id.clone(), Instant::now()));
+            }
+        }
+    }
+
+    /// Whether a native Subagent begun no longer than `within` ago is not yet
+    /// `known`.
+    pub(super) fn has_one_yet_to_be_known(
+        &self,
+        within: Duration,
+        known: impl Fn(&ProviderSubagentId) -> bool,
+    ) -> bool {
+        let mut begun = self.0.begun.lock().expect("what has begun is not poisoned");
+        begun.retain(|(subagent, at)| at.elapsed() <= within && !known(subagent));
+        !begun.is_empty()
     }
 
     /// Says that `maker` made the call that is the tool use `id`. What was said
-    /// first of one stands.
+    /// first of one stands, but that a native Subagent's is nobody else's.
     pub(crate) fn made(&self, id: &str, maker: CallMaker) {
-        let mut calls = self
-            .0
-            .calls
-            .lock()
-            .expect("the Broker calls told of are not poisoned");
-        if calls.iter().any(|(told, _)| told == id) {
-            return;
+        let mut calls = self.0.calls.lock().expect("what is told is not poisoned");
+        match calls.iter_mut().find(|call| call.id == id) {
+            Some(call) => {
+                if call.maker == CallMaker::Own {
+                    call.maker = maker;
+                }
+            }
+            None => {
+                if calls.len() == REMEMBERED {
+                    calls.pop_front();
+                }
+                calls.push_back(Call {
+                    id: id.to_owned(),
+                    maker,
+                    came: false,
+                });
+            }
         }
-        if calls.len() == REMEMBERED {
-            calls.pop_front();
-        }
-        calls.push_back((id.to_owned(), maker));
         drop(calls);
-        self.0.telling.send_modify(|_| {});
+        self.0.telling.send_replace(());
     }
 
-    fn maker(&self, id: &str) -> Option<CallMaker> {
-        self.0
-            .calls
-            .lock()
-            .expect("the Broker calls told of are not poisoned")
-            .iter()
-            .find(|(told, _)| told == id)
-            .map(|(_, maker)| maker.clone())
+    /// Takes the call that is the tool use `id` as come, answering who made it
+    /// where that is told: to the first that names it alone.
+    pub(super) fn take(&self, id: &str) -> Known {
+        let mut calls = self.0.calls.lock().expect("what is told is not poisoned");
+        match calls.iter_mut().find(|call| call.id == id) {
+            None => Known::Untold,
+            Some(call) if call.came => Known::Came,
+            Some(call) => {
+                call.came = true;
+                Known::MadeBy(call.maker.clone())
+            }
+        }
     }
 
-    /// Who made the call that is the tool use `id`, once that is told; nothing
-    /// where it is not within `within`.
-    pub(super) async fn maker_within(&self, id: &str, within: Duration) -> Option<CallMaker> {
+    /// Who was said to make the call that is the tool use `id`.
+    #[cfg(test)]
+    pub(crate) fn made_by(&self, id: &str) -> Option<CallMaker> {
+        let calls = self.0.calls.lock().expect("what is told is not poisoned");
+        let call = calls.iter().find(|call| call.id == id);
+        call.map(|call| call.maker.clone())
+    }
+
+    /// [`Self::take`], once the call is told of or `within` has passed.
+    pub(super) async fn take_within(&self, id: &str, within: Duration) -> Known {
         let mut telling = self.0.telling.subscribe();
         tokio::time::timeout(within, async {
             loop {
                 telling.mark_unchanged();
-                if let Some(maker) = self.maker(id) {
-                    return Some(maker);
+                match self.take(id) {
+                    Known::Untold => {}
+                    known => return known,
                 }
-                telling.changed().await.ok()?;
+                if telling.changed().await.is_err() {
+                    return Known::Untold;
+                }
             }
         })
         .await
-        .ok()
-        .flatten()
+        .unwrap_or(Known::Untold)
     }
 }
 
@@ -146,28 +256,67 @@ mod tests {
     #[tokio::test]
     async fn a_call_is_known_by_its_id_whenever_it_is_told_of() {
         let calls = BrokerCalls::default();
+        let scouts = Known::MadeBy(scout());
         calls.made("before", scout());
         let within = Duration::from_secs(30);
-        assert_eq!(calls.maker_within("before", within).await, Some(scout()));
-        let (found, ()) = tokio::join!(calls.maker_within("after", within), async {
+        assert_eq!(calls.take_within("before", within).await, scouts);
+        let (found, ()) = tokio::join!(calls.take_within("after", within), async {
             tokio::task::yield_now().await;
             calls.made("another", CallMaker::Own);
             calls.made("after", scout());
         });
-        assert_eq!(found, Some(scout()));
+        assert_eq!(found, scouts);
+    }
+
+    /// A tool use is called once: whoever names it again is nobody's that its
+    /// harness told of, however often it is told of after.
+    #[tokio::test]
+    async fn a_call_is_taken_once() {
+        let calls = BrokerCalls::default();
+        calls.made("one", CallMaker::Own);
+        assert_eq!(calls.take("one"), Known::MadeBy(CallMaker::Own));
+        calls.made("one", CallMaker::Own);
+        assert_eq!(calls.take("one"), Known::Came);
+        let at_once = calls.take_within("one", Duration::from_secs(30)).await;
+        assert_eq!(at_once, Known::Came);
     }
 
     #[tokio::test]
-    async fn a_call_never_told_of_is_nobodys_and_what_is_told_first_stands() {
+    async fn a_native_subagents_call_is_nobody_elses_and_one_untold_is_nobodys() {
         let calls = BrokerCalls::default();
-        calls.made("one", scout());
-        calls.made("one", CallMaker::Own);
+        for told in [[scout(), CallMaker::Own], [CallMaker::Own, scout()]] {
+            let id = format!("{told:?}");
+            for maker in told {
+                calls.made(&id, maker);
+            }
+            assert_eq!(calls.take(&id), Known::MadeBy(scout()));
+        }
         let within = Duration::from_millis(5);
-        assert_eq!(calls.maker_within("one", within).await, Some(scout()));
-        assert_eq!(calls.maker_within("two", within).await, None);
+        assert_eq!(calls.take_within("untold", within).await, Known::Untold);
+        calls.made("one", scout());
         for call in 0..REMEMBERED {
             calls.made(&format!("call-{call}"), CallMaker::Own);
         }
-        assert_eq!(calls.maker_within("one", within).await, None);
+        assert_eq!(calls.take("one"), Known::Untold);
+    }
+
+    /// A native Subagent its Provider has just said began is at work before its
+    /// Session is, and one never to have a Session not for long.
+    #[test]
+    fn a_native_subagent_just_begun_is_at_work_until_it_is_known() {
+        let calls = BrokerCalls::default();
+        let within = Duration::from_secs(60);
+        assert!(!calls.has_one_yet_to_be_known(within, |_| false));
+        let began = ProviderEvent::SubagentStarted {
+            subagent_id: ProviderSubagentId::new("scout"),
+            name: "Scout".to_owned(),
+            description: String::new(),
+            delegation: None,
+        };
+        calls.heard(&[began.clone().into()]);
+        assert!(calls.has_one_yet_to_be_known(within, |_| false));
+        assert!(!calls.has_one_yet_to_be_known(within, |_| true));
+        calls.heard(&[began.into()]);
+        assert!(!calls.has_one_yet_to_be_known(Duration::ZERO, |_| false));
     }
 }

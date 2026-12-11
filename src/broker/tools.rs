@@ -42,7 +42,7 @@ use tokio::sync::watch;
 
 use super::{
     BrokerCaller, BrokerCalls, BrokerProfile, BrokerRole, ForgeStanding,
-    access::{CallNames, Unplaced},
+    access::CallNames,
     calls::PLACED_WITHIN,
     wait::{self, WaitOutcome, WaitTimings},
 };
@@ -1039,7 +1039,7 @@ impl BrokerTools {
         caller: BrokerCaller,
         names: &CallNames,
         calls: &BrokerCalls,
-    ) -> Result<BrokerCaller, Unplaced> {
+    ) -> BrokerCaller {
         caller
             .made_by(names, calls, &self.sessions, self.placed_within)
             .await
@@ -1055,13 +1055,18 @@ impl BrokerTools {
     /// the Settings, the Forge Hosts and its own Session as they stand at
     /// this moment.
     pub(super) async fn profile(&self, caller: BrokerCaller) -> BrokerProfile {
-        BrokerProfile::reading(
+        let profile = BrokerProfile::reading(
             caller.session_id(),
             caller.role(),
             &self.settings,
             self.standing.as_ref(),
         )
-        .await
+        .await;
+        if caller.unplaced().is_some() {
+            profile.of_a_native_subagent()
+        } else {
+            profile
+        }
     }
 
     /// Why `caller` is offered nothing that changes its Workspace's

@@ -25,7 +25,10 @@ use subtle::ConstantTimeEq;
 use tokio::sync::watch;
 use uuid::Uuid;
 
-use super::{BrokerCalls, CallMaker};
+use super::{
+    BrokerCalls, CallMaker,
+    calls::{Harness, Known},
+};
 use crate::{
     memories::{MemoryIndex, MemoryStore},
     protocol::{BrokerForgeWrites, Session, SessionId, SettingsSnapshot},
@@ -117,6 +120,14 @@ pub(crate) enum TreeHead {
 }
 
 impl BrokerRole {
+    /// What a native Subagent of an Agent that is this is.
+    const fn beneath(self) -> Self {
+        match self {
+            Self::Agent | Self::Sidekick => Self::Agent,
+            Self::PeersSubagent => Self::PeersSubagent,
+        }
+    }
+
     /// What `session`'s Agent is to the Broker on the Server whose Sidekick
     /// Workspace is `sidekick`, in a tree `head` heads.
     pub(crate) fn of(session: &Session, sidekick: &SidekickWorkspace, head: TreeHead) -> Self {
@@ -303,6 +314,12 @@ impl ForgeStanding {
 impl BrokerProfile {
     /// A Sidekick's, which no Setting narrows.
     pub(crate) const SIDEKICK: Self = Self::new(BrokerRole::Sidekick, true);
+
+    /// This profile, as a native Subagent of whoever it is of has it.
+    pub(crate) const fn of_a_native_subagent(mut self) -> Self {
+        self.forge.subagent = true;
+        self
+    }
 
     /// What the Agent of `session_id`, which is `role` to the Broker, is
     /// offered now, as `settings` stand: nothing of a Forge where `forge`
@@ -548,23 +565,49 @@ pub(crate) struct BrokerCaller {
     role: BrokerRole,
     /// The Session whose brokered Subagents it works with.
     delegates_as: SessionId,
+    /// Why it may be a native Subagent of the Session it stands for, where that
+    /// cannot be told.
+    unplaced: Option<Unplaced>,
 }
 
 /// How a call names the Agent that made it.
-#[derive(Clone, Debug, Eq, PartialEq)]
-pub(crate) enum CallNames {
+#[derive(Clone, Debug, Default, Eq, PartialEq)]
+pub(crate) struct CallNames {
     /// By its Provider's own identity for that Agent.
-    Agent(ProviderSubagentId),
+    pub(crate) agent: Option<ProviderSubagentId>,
     /// By the tool use the call is, which its Provider's own stream places.
-    ToolUse(String),
-    /// Not at all.
-    Nobody,
+    pub(crate) tool_use: Option<String>,
 }
 
-/// Why a call is answered for nobody: which Agent made it cannot be told, and
-/// it may be a native Subagent, which is offered less than its parent.
+/// Why a call may be a native Subagent's as well as its parent's: nothing the
+/// harness said of it tells. It is answered with what a native Subagent may
+/// have, which is the least either may.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub(crate) struct Unplaced;
+pub(crate) struct Unplaced {
+    harness: &'static Harness,
+    /// Whether it named the tool use the call is, though not yet whose it was.
+    named: bool,
+}
+
+impl Unplaced {
+    /// What is said to whoever called `tool`, which its own subagents may not.
+    pub(crate) fn refusal(self, tool: &str) -> String {
+        let name = self.harness.name;
+        let (since, until) = if self.named {
+            (format!("{name} has yet to say whose it was"), String::new())
+        } else {
+            (
+                format!("{name} did not say which of your tool calls it was"),
+                format!(", or have the user {}", self.harness.remedy),
+            )
+        };
+        format!(
+            "{tool} was not done: it is not for your own subagents, one of which is at work, and \
+             Shaman could not tell whether you or it made this call, since {since}. Call it again \
+             once none of your own subagents is at work{until}."
+        )
+    }
+}
 
 impl BrokerCaller {
     pub(crate) fn session_id(self) -> SessionId {
@@ -577,6 +620,12 @@ impl BrokerCaller {
     /// Report of one it spawned reaches.
     pub(crate) fn delegates_as(self) -> SessionId {
         self.delegates_as
+    }
+
+    /// Why this may be a native Subagent of the Session it stands for, where
+    /// that cannot be told.
+    pub(crate) fn unplaced(self) -> Option<Unplaced> {
+        self.unplaced
     }
 
     /// What the calling Agent is to the Broker.
@@ -611,11 +660,9 @@ impl BrokerCaller {
                 );
                 Self {
                     session_id,
-                    role: match self.role {
-                        BrokerRole::Agent | BrokerRole::Sidekick => BrokerRole::Agent,
-                        BrokerRole::PeersSubagent => BrokerRole::PeersSubagent,
-                    },
+                    role: self.role.beneath(),
                     delegates_as: session_id,
+                    unplaced: None,
                 }
             }
             None => self,
@@ -623,57 +670,77 @@ impl BrokerCaller {
     }
 
     /// Who a call presenting this caller's token is made for, as the call
-    /// `names` whoever made it and `calls` says whose tool use it is: waited on
-    /// no longer than `within`, since word of the one and the call itself come
-    /// by different ways.
+    /// `names` whoever made it and `calls` says whose tool use it is.
     ///
-    /// Where the Provider undertook to say and has not, nothing tells the call
-    /// of a native Subagent from its parent's; it is its parent's only while no
-    /// native Subagent is at work. One said to be a native Subagent's is never
-    /// its parent's, known here or not.
+    /// While no native Subagent is at work it can be nobody's but the Session's
+    /// own, and is at once. While one is, a call its Provider has yet to tell of
+    /// is waited on no longer than `within`, since word of it and the call come
+    /// by different ways; and one nothing tells whose it is, or that names no
+    /// tool use at all, is answered as a native Subagent's
+    /// ([`BrokerCaller::unplaced`]). One said to be a native Subagent's is never
+    /// its parent's, known here or not, and a tool use whose call came before is
+    /// nobody's. An Agent a call names itself is read only where its Provider
+    /// undertook to say nothing, as Codex does.
     pub(crate) async fn made_by(
         self,
         names: &CallNames,
         calls: &BrokerCalls,
         sessions: &SessionStore,
         within: Duration,
-    ) -> Result<Self, Unplaced> {
-        let tool_use = match names {
-            CallNames::Agent(agent) => return Ok(self.attributed(Some(agent), sessions)),
-            CallNames::ToolUse(_) | CallNames::Nobody if !calls.is_undertaken() => {
-                return Ok(self);
-            }
-            CallNames::ToolUse(id) => Some(id),
-            CallNames::Nobody => None,
+    ) -> Self {
+        let Some(harness) = calls.undertaken() else {
+            return self.attributed(names.agent.as_ref(), sessions);
+        };
+        let has_one_at_work = || {
+            sessions.has_native_subagent_at_work(self.session_id)
+                || calls.has_one_yet_to_be_known(within, |subagent| {
+                    sessions
+                        .native_subagent_riding(self.session_id, subagent)
+                        .is_some()
+                })
+        };
+        let Some(id) = &names.tool_use else {
+            harness.named_none();
+            return if has_one_at_work() {
+                self.unplaced_by(harness, false)
+            } else {
+                self
+            };
         };
         let deadline = tokio::time::Instant::now() + within;
-        let maker = match tool_use {
-            Some(id) => calls.maker_within(id, within).await,
-            None => None,
+        let known = match calls.take(id) {
+            Known::Untold | Known::Came if !has_one_at_work() => return self,
+            Known::Untold => calls.take_within(id, within).await,
+            known => known,
         };
-        let agent = match maker {
-            Some(CallMaker::Own) => return Ok(self),
-            Some(CallMaker::Subagent(agent)) => agent,
-            None if sessions.has_native_subagent_at_work(self.session_id) => {
-                return Err(Unplaced);
-            }
-            None => return Ok(self),
+        let agent = match known {
+            Known::MadeBy(CallMaker::Own) => return self,
+            Known::MadeBy(CallMaker::Subagent(agent)) => agent,
+            Known::Came | Known::Untold => return self.unplaced_by(harness, true),
         };
         // Its Provider may have said so before its Session was begun.
         loop {
             let found = self.attributed(Some(&agent), sessions);
             if found.session_id != self.session_id {
-                return Ok(Self {
+                return Self {
                     // No Provider whose calls are matched so offers a way to
                     // hand one of its Subagents a Report.
                     delegates_as: self.delegates_as,
                     ..found
-                });
+                };
             }
             if tokio::time::Instant::now() >= deadline {
-                return Err(Unplaced);
+                return self.unplaced_by(harness, true);
             }
             tokio::time::sleep(LOOKED_FOR_EVERY.min(within)).await;
+        }
+    }
+
+    fn unplaced_by(self, harness: &'static Harness, named: bool) -> Self {
+        Self {
+            role: self.role.beneath(),
+            unplaced: Some(Unplaced { harness, named }),
+            ..self
         }
     }
 }
@@ -830,6 +897,7 @@ impl BrokerAccess {
                         session_id,
                         role,
                         delegates_as: session_id,
+                        unplaced: None,
                     },
                     note: match terms.instructions {
                         McpInstructions::Brief => None,
@@ -1040,6 +1108,7 @@ mod tests {
                 session_id,
                 role: BrokerRole::Agent,
                 delegates_as: session_id,
+                unplaced: None,
             }),
             "the authentication scheme is matched regardless of case"
         );
@@ -1074,6 +1143,7 @@ mod tests {
                 session_id,
                 role: BrokerRole::Agent,
                 delegates_as: session_id,
+                unplaced: None,
             }),
             "retiring one connection's token leaves the next one's live"
         );
