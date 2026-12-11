@@ -67,8 +67,7 @@ pub enum SidekickReportOccasion {
         continuation: bool,
         /// What each Watch the Sidekick's work left running there is doing,
         /// in its Provider's own words: any may wake the Agent, and another
-        /// Report follows. Empty where none is live; one withheld is an
-        /// empty text, counted and not told.
+        /// Report follows. Empty where none is live.
         watches: Vec<String>,
         /// Whether Subagents the Sidekick's work set working there work
         /// on: a Continuation they wake the Agent into is the Sidekick's,
@@ -109,8 +108,6 @@ pub enum SettledMessage {
     /// None of it: the Session — a Remote's — holds more than Shaman reads of
     /// a Remote at once, so it could not be read.
     PastBudget,
-    /// None of it: the Report is [`SidekickReport::Withheld`], which says why.
-    Withheld,
 }
 
 /// The start of a Turn's final Message, at most
@@ -148,16 +145,14 @@ pub enum SidekickReport {
     Session {
         subject: SidekickReportSubject,
         occasion: SidekickReportOccasion,
+        /// Why nothing written in the Session is told, where it is a Remote's
+        /// and the Sidekick may not read it now (ADR-0107): its Title, what its
+        /// Agent wrote, what it failed with, and what its Watches are doing.
+        withheld: Option<String>,
     },
     /// That a Remote stopped answering, or its Pairing ended, while the
     /// Sidekick was owed Reports of Sessions there, none of which will come.
     OriginLost(SidekickOriginLost),
-    /// Another Report, of a Remote, to a Sidekick that may read nothing there
-    /// now (ADR-0107): without anything written there, and `why`.
-    Withheld {
-        report: Box<SidekickReport>,
-        why: String,
-    },
 }
 
 /// Why a Remote the Sidekick was owed Reports from will give none.
@@ -182,6 +177,9 @@ pub struct SidekickOriginLost {
     pub sessions: Vec<(SessionId, String)>,
     /// How many more there were, left unnamed.
     pub unnamed: usize,
+    /// Why the Sessions' Titles are not told, where the Sidekick may not read
+    /// them now, as a Session's Report withholds its own.
+    pub withheld: Option<String>,
 }
 
 impl SidekickReport {
@@ -227,6 +225,7 @@ impl SidekickReport {
                 watches: Vec::new(),
                 subagents_work_on: false,
             },
+            withheld: None,
         }
     }
 
@@ -258,40 +257,19 @@ impl SidekickReport {
         self
     }
 
-    /// Whether what this Report tells of is on a Remote.
-    pub(crate) fn is_of_a_remote(&self) -> bool {
-        match self {
-            Self::Session { subject, .. } => subject.session.origin.remote_name().is_some(),
-            Self::OriginLost(_) => true,
-            Self::Withheld { report, .. } => report.is_of_a_remote(),
+    /// This Report as its Sidekick may be told it now: where it is of a
+    /// Remote, saying `why` nothing written there is told, or telling all of
+    /// it where there is none. It keeps what it withholds, so it may be told
+    /// whole another time.
+    pub(crate) fn withholding_a_remotes(mut self, why: Option<String>) -> Self {
+        match &mut self {
+            Self::Session {
+                subject, withheld, ..
+            } if subject.session.origin.remote_name().is_some() => *withheld = why,
+            Self::Session { .. } => {}
+            Self::OriginLost(lost) => lost.withheld = why,
         }
-    }
-
-    /// This Report without anything the work it tells of wrote — its final
-    /// Message, what it failed with, what each Watch is doing — saying `why`:
-    /// what became of the work, and the Session to ask the user of, stand. One
-    /// withheld already says why afresh.
-    pub(crate) fn withheld(self, why: String) -> Self {
-        let mut report = match self {
-            Self::Withheld { report, .. } => report,
-            report => Box::new(report),
-        };
-        if let Self::Session {
-            occasion:
-                SidekickReportOccasion::TurnSettled {
-                    error,
-                    final_message,
-                    watches,
-                    ..
-                },
-            ..
-        } = report.as_mut()
-        {
-            *error = None;
-            *final_message = SettledMessage::Withheld;
-            watches.iter_mut().for_each(String::clear);
-        }
-        Self::Withheld { report, why }
+        self
     }
 
     /// Whether this Report says another follows: that of a settled Turn
@@ -313,6 +291,7 @@ impl SidekickReport {
         Self::Session {
             subject,
             occasion: SidekickReportOccasion::WorkEnded { ending },
+            withheld: None,
         }
     }
 
@@ -336,6 +315,7 @@ impl SidekickReport {
                 watches: Vec::new(),
                 subagents_work_on: false,
             },
+            withheld: None,
         }
     }
 
@@ -345,6 +325,7 @@ impl SidekickReport {
         Self::Session {
             subject,
             occasion: SidekickReportOccasion::PastFollowing,
+            withheld: None,
         }
     }
 
@@ -370,6 +351,7 @@ impl SidekickReport {
                 intervention,
                 waiting,
             },
+            withheld: None,
         }
     }
 
@@ -379,6 +361,7 @@ impl SidekickReport {
         Self::Session {
             subject,
             occasion: SidekickReportOccasion::MoreInterventions { untold },
+            withheld: None,
         }
     }
 
@@ -397,12 +380,10 @@ impl SidekickReport {
             loss,
             sessions,
             unnamed,
+            withheld: None,
         })
     }
 }
-
-/// What every Sidekick Report opens with.
-const OPENING: &str = "Sidekick Report from Shaman: ";
 
 /// The one text a Sidekick Report is delivered as, whichever harness carries
 /// it: what it is, the Session by its Title — and its Remote, where it lives
@@ -413,35 +394,53 @@ const OPENING: &str = "Sidekick Report from Shaman: ";
 /// Message as far as the excerpt reaches, saying where the rest is when it
 /// was cut. An owed Intervention says which it is, and which Tools read and
 /// answer it. A lost Remote says why, and names the Sessions there that will
-/// report nothing more.
+/// report nothing more. A Report withheld says what happened and where, by the
+/// ids alone, names no Tool to read it with, and ends by saying why.
 impl fmt::Display for SidekickReport {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
-        match self {
-            Self::Session { subject, occasion } => {
-                formatter.write_str(OPENING)?;
-                session_report(formatter, subject, occasion)
+        formatter.write_str("Sidekick Report from Shaman: ")?;
+        let withheld = match self {
+            Self::Session {
+                subject,
+                occasion,
+                withheld,
+            } => {
+                session_report(formatter, subject, occasion, withheld.is_some())?;
+                withheld
             }
             Self::OriginLost(lost) => {
-                formatter.write_str(OPENING)?;
-                origin_lost(formatter, lost)
+                origin_lost(formatter, lost)?;
+                &lost.withheld
             }
-            Self::Withheld { report, why } => write!(formatter, "{report}\n\n{why}"),
+        };
+        match withheld {
+            Some(why) => write!(formatter, "\n\n{why}"),
+            None => Ok(()),
         }
     }
 }
 
 /// What happened in the Session `subject`, as [`SidekickReport`]'s text
-/// says it after its opening words.
+/// says it after its opening words: nothing written there, and no Tool to read
+/// it with, where that is `withheld`.
 fn session_report(
     formatter: &mut fmt::Formatter<'_>,
     subject: &SidekickReportSubject,
     occasion: &SidekickReportOccasion,
+    withheld: bool,
 ) -> fmt::Result {
     let id = subject.session.session_id;
     let remote = subject.session.origin.remote_name();
+    let named = if withheld {
+        "a Session".to_owned()
+    } else {
+        format!(
+            "the Session \"{}\"",
+            agent_reading::one_line(&subject.title)
+        )
+    };
     let session = format!(
-        "the Session \"{}\" you set to work{}",
-        agent_reading::one_line(&subject.title),
+        "{named} you set to work{}",
         remote.map_or_else(String::new, |name| format!(" on the Remote \"{name}\"")),
     );
     // A Remote's Session is reached by its Remote's name beside its id.
@@ -470,6 +469,19 @@ fn session_report(
             format!("read_session with the Subagent's session_id, origin \"{name}\", and"),
         ),
     };
+    // The ids, and what `reading` them with the Sidekick's Tools gives.
+    let pointing = |reading: &str| {
+        if withheld {
+            format!("{ids}.")
+        } else {
+            format!("{ids}{reading}.")
+        }
+    };
+    let given = if subject.subagent.is_some() {
+        "given the Subagent's, "
+    } else {
+        ""
+    };
     match occasion {
         SidekickReportOccasion::TurnSettled {
             outcome,
@@ -494,7 +506,7 @@ fn session_report(
             if let Some(duration_ms) = duration_ms {
                 write!(formatter, " after {}", duration(*duration_ms))?;
             }
-            write!(formatter, ". {ids}, which read_session takes.")?;
+            write!(formatter, ". {}", pointing(", which read_session takes"))?;
             if *subagents_work_on || !watches.is_empty() {
                 formatter.write_str("\n\nIts work is not yet done.")?;
             }
@@ -506,8 +518,8 @@ fn session_report(
             }
             if !watches.is_empty() {
                 formatter.write_str(" It left Watches running, which may wake its Agent")?;
-                let doing = watches.iter().filter(|watch| !watch.is_empty());
-                for (index, watch) in doing.enumerate() {
+                let told = if withheld { &[] } else { watches.as_slice() };
+                for (index, watch) in told.iter().enumerate() {
                     let separator = if index == 0 { ": " } else { "; " };
                     write!(
                         formatter,
@@ -520,6 +532,9 @@ fn session_report(
                      settles, or when they end waking no one.",
                 )?;
             }
+            if withheld {
+                return Ok(());
+            }
             if let Some(error) = error {
                 write!(formatter, "\n\nIt failed with: {error}")?;
             }
@@ -527,7 +542,6 @@ fn session_report(
                 SettledMessage::None => {
                     formatter.write_str("\n\nIts Agent wrote no final Message in it.")
                 }
-                SettledMessage::Withheld => Ok(()),
                 SettledMessage::PastBudget => formatter.write_str(
                     "\n\nIt holds more than Shaman reads of a Remote at once, so its Agent's final \
                      Message is not given here; read_session reads it from here, as it reads any \
@@ -560,15 +574,10 @@ fn session_report(
                 SidekickIntervention::Questionnaire => "a Questionnaire",
                 SidekickIntervention::Approval => "an Approval",
             };
-            let given = if subject.subagent.is_some() {
-                "given the Subagent's, "
-            } else {
-                ""
-            };
             write!(
                 formatter,
-                "{session} asked {asked}, which no longer waits on anyone. {ids}: {given}\
-                 read_session says how it was settled."
+                "{session} asked {asked}, which no longer waits on anyone. {}",
+                pointing(&format!(": {given}read_session says how it was settled"))
             )
         }
         SidekickReportOccasion::WorkEnded { ending } => {
@@ -603,19 +612,21 @@ fn session_report(
             };
             write!(
                 formatter,
-                "{ended} of that work follows. {ids}: read_session says how it stands."
+                "{ended} of that work follows. {}",
+                pointing(": read_session says how it stands")
             )
         }
         SidekickReportOccasion::PastFollowing => write!(
             formatter,
             "{session} has grown, with all beneath it, past what Shaman reads of a Remote at once, \
-             so its work cannot be followed for Reports while it stays so. {ids}: read_session \
-             reads it from here all the same, however large it grows."
+             so its work cannot be followed for Reports while it stays so. {}",
+            pointing(": read_session reads it from here all the same, however large it grows")
         ),
         SidekickReportOccasion::MoreInterventions { untold } => write!(
             formatter,
             "{session} asked {untold} more Questionnaires or Approvals than are told one by \
-             one. {ids}: read_session gives those still waiting."
+             one. {}",
+            pointing(": read_session gives those still waiting")
         ),
         SidekickReportOccasion::InterventionOwed { intervention, .. } => {
             let (asks, tools) = match intervention {
@@ -628,12 +639,11 @@ fn session_report(
                     "read_session says what it asks",
                 ),
             };
-            let given = if subject.subagent.is_some() {
-                "given the Subagent's, "
-            } else {
-                ""
-            };
-            write!(formatter, "{session} {asks}. {ids}: {given}{tools}.")
+            write!(
+                formatter,
+                "{session} {asks}. {}",
+                pointing(&format!(": {given}{tools}"))
+            )
         }
     }
 }
@@ -642,6 +652,7 @@ fn session_report(
 /// there, as [`SidekickReport`]'s text says it after its opening words.
 fn origin_lost(formatter: &mut fmt::Formatter<'_>, lost: &SidekickOriginLost) -> fmt::Result {
     let remote = &lost.remote;
+    let withheld = lost.withheld.is_some();
     match lost.loss {
         SidekickOriginLoss::StoppedAnswering => {
             write!(formatter, "the Remote \"{remote}\" stopped answering")?;
@@ -659,7 +670,7 @@ fn origin_lost(formatter: &mut fmt::Formatter<'_>, lost: &SidekickOriginLost) ->
             formatter.write_str(", ")?;
         }
         let title = agent_reading::one_line(title);
-        if title.is_empty() {
+        if title.is_empty() || withheld {
             write!(formatter, "the Session {session_id}")?;
         } else {
             write!(formatter, "\"{title}\" (session_id {session_id})")?;
@@ -667,6 +678,9 @@ fn origin_lost(formatter: &mut fmt::Formatter<'_>, lost: &SidekickOriginLost) ->
     }
     if lost.unnamed > 0 {
         write!(formatter, ", and {} more", lost.unnamed)?;
+    }
+    if withheld {
+        return formatter.write_str(".");
     }
     match lost.loss {
         SidekickOriginLoss::StoppedAnswering => write!(
@@ -1029,8 +1043,12 @@ mod tests {
         }
     }
 
+    /// Withheld, a Report says what happened and where, and nothing written
+    /// there — the Title among it — nor a Tool that would be refused; and it is
+    /// told whole again once it may be.
     #[test]
-    fn a_withheld_report_says_what_became_of_the_work_and_nothing_written_there() {
+    fn a_remotes_report_withheld_says_what_happened_there_and_nothing_written() {
+        let why = || Some("Ask the user.".to_owned());
         let session_id = SessionId::new();
         let failed = SidekickReport::turn_settled(
             at_studio(session_id, None),
@@ -1038,24 +1056,84 @@ mod tests {
             Some(83_400),
             Some("the vault would not open"),
             Some((item("2.3"), "It needs 4417.")),
-        )
-        .left_working(false, vec!["open-vault 4417".to_owned()], false);
-        assert!(failed.is_of_a_remote());
-        let withheld = failed
-            .withheld("Ask later.".to_owned())
-            .withheld("Ask the user.".to_owned());
-        assert!(withheld.is_of_a_remote());
+        );
+        let withheld = failed.clone().withholding_a_remotes(why()).left_working(
+            false,
+            vec!["open-vault 4417".to_owned()],
+            false,
+        );
+        assert!(withheld.promises_another());
         assert_eq!(
             withheld.to_string(),
             format!(
-                "Sidekick Report from Shaman: the Session \"Fix the parser\" you set to work on \
-                 the Remote \"studio\" has settled its Turn, which failed after 1m 23s. Its \
-                 session_id is {session_id} and its origin \"studio\", which read_session \
-                 takes.\n\nIts work is not yet done. It left Watches running, which may wake its \
-                 Agent. Another Report follows when a Continuation they wake its Agent into \
-                 settles, or when they end waking no one.\n\nAsk the user."
+                "Sidekick Report from Shaman: a Session you set to work on the Remote \"studio\" \
+                 has settled its Turn, which failed after 1m 23s. Its session_id is {session_id} \
+                 and its origin \"studio\".\n\nIts work is not yet done. It left Watches running, \
+                 which may wake its Agent. Another Report follows when a Continuation they wake \
+                 its Agent into settles, or when they end waking no one.\n\nAsk the user."
             )
         );
+        assert_eq!(
+            failed
+                .clone()
+                .withholding_a_remotes(why())
+                .withholding_a_remotes(None),
+            failed
+        );
+        let subagent = SessionId::new();
+        for (told, says) in [
+            (
+                SidekickReport::intervention_owed(
+                    at_studio(session_id, Some(subagent)),
+                    SidekickIntervention::Questionnaire,
+                ),
+                "asks a Questionnaire, which waits on an Answer.",
+            ),
+            (
+                SidekickReport::intervention_asked(
+                    at_studio(session_id, None),
+                    SidekickIntervention::Approval,
+                    false,
+                ),
+                "asked an Approval, which no longer waits on anyone.",
+            ),
+            (
+                SidekickReport::more_interventions(at_studio(session_id, None), 12),
+                "asked 12 more",
+            ),
+            (
+                SidekickReport::past_following(at_studio(session_id, None)),
+                "cannot be followed",
+            ),
+            (
+                SidekickReport::work_ended(
+                    at_studio(session_id, None),
+                    WorkEnding::WatchesWokeNoOne,
+                ),
+                "ended without waking its Agent",
+            ),
+            (
+                SidekickReport::origin_lost(
+                    "studio",
+                    SidekickOriginLoss::StoppedAnswering,
+                    vec![(session_id, "Fix the parser".to_owned())],
+                ),
+                "stopped answering",
+            ),
+        ] {
+            let told = told.withholding_a_remotes(why()).to_string();
+            assert!(told.contains(says), "{told}");
+            assert!(told.contains(&session_id.to_string()), "{told}");
+            assert!(told.ends_with(".\n\nAsk the user."), "{told}");
+            assert!(
+                !told.contains("Fix the parser")
+                    && !told.contains("read_session")
+                    && !told.contains("answer_questionnaire"),
+                "{told}"
+            );
+        }
+        let here = settled(SidekickTurnOutcome::Completed, None, Some("All 214 pass."));
+        assert_eq!(here.clone().withholding_a_remotes(why()), here);
     }
 
     #[test]

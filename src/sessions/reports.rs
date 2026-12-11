@@ -61,7 +61,7 @@ impl SessionStore {
             .get_mut(&session_id)
             .map(|record| record.held_reports.drain(..).collect())
             .unwrap_or_default();
-        state.held_to_limit(session_id, reports)
+        state.withhold_remote_words(session_id, reports)
     }
 
     /// Takes what the head of `session_id`'s next Turn carries ahead of its
@@ -254,6 +254,6 @@ impl SessionStoreState {
             .get_mut(&session_id)
             .map(SessionRecord::take_turn_head)
             .unwrap_or_default();
-        self.held_to_limit(session_id, reports)
+        self.withhold_remote_words(session_id, reports)
     }
 }

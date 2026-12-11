@@ -397,7 +397,10 @@ async fn a_sidekick_a_peer_has_written_to_since_is_told_no_word_of_what_it_set_g
         told.contains("which completed") && told.contains(&theirs.to_string()),
         "{told}"
     );
-    assert!(!told.contains(WRITTEN), "{told}");
+    assert!(
+        !told.contains(WRITTEN) && !told.contains("Look around.") && !told.contains("read_session"),
+        "{told}"
+    );
     assert!(told.contains("held to `routine`"), "{told}");
     on.shutdown().await;
 }

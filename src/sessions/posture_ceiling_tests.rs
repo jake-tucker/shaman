@@ -1255,12 +1255,20 @@ async fn a_remotes_words_waiting_for_a_sidekick_are_withheld_by_the_ceiling_as_t
         told(fixture.store.take_held_reports(sidekick)),
         [true, false]
     );
+
+    // One its Provider never took is judged afresh as it is taken again.
     waiting();
-    fixture.ceilings.set(PEER, PostureCeiling::Unrestricted);
-    assert_eq!(
-        told(fixture.store.take_held_reports(sidekick)),
-        [true, true]
-    );
+    for (ceiling, whole) in [
+        (PostureCeiling::Routine, false),
+        (PostureCeiling::Unrestricted, true),
+        (PostureCeiling::Contained, false),
+        (PostureCeiling::Unrestricted, true),
+    ] {
+        fixture.ceilings.set(PEER, ceiling);
+        let taken = fixture.store.take_held_reports(sidekick);
+        assert_eq!(told(taken.clone()), [true, whole], "{ceiling:?}");
+        fixture.store.hold_reports_again(sidekick, taken);
+    }
     fixture.writer.shutdown().await.unwrap();
 }
 

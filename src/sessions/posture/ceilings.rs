@@ -162,11 +162,10 @@ const UNHEARD: &str = "ask from a Sidekick session no paired device has written 
 /// ceiling of the Peers it has taken words of and below `unrestricted`. It
 /// holds what the Sidekick does that no Session here has a posture to judge it
 /// by: it does nothing on a Remote but spawn Subagents there and work with
-/// those, and changes no Setting. A Remote judges
-/// what this Server asks by the Grant this Server holds there and knows
-/// nothing of the Peer, which would so reach, one machine on, what it never
-/// paired with (ADR-0105); and a Setting is this Server's administration,
-/// which no Peer is let do.
+/// those, and changes no Setting. A Remote judges what this Server asks by the
+/// Grant this Server holds there and knows nothing of the Peer, which would so
+/// reach, one machine on, what it never paired with (ADR-0105); and a Setting
+/// is this Server's administration, which no Peer is let do.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(crate) struct SidekickLimit(PostureCeiling);
 
@@ -204,9 +203,9 @@ impl SidekickLimit {
     /// there.
     fn withholds_a_report(self) -> String {
         format!(
-            "Nothing written there is told here: while held to `{}`, the limit on {HEARD}, a \
-             Sidekick reads and answers nothing on another server. The user can look there \
-             themselves, or {UNHEARD}.",
+            "What was written there is left out: while held to `{}`, the limit on {HEARD}, a \
+             Sidekick reads no sessions on another server. The \
+             user can look there themselves, or {UNHEARD}.",
             self.0.wire_name()
         )
     }
@@ -571,23 +570,22 @@ impl SessionStoreState {
     /// given them now: one of work a Sidekick set going on a Remote says,
     /// while the Sidekick is held to a limit, what became of that work and
     /// nothing written there, since a Report of it reads that Remote for the
-    /// Sidekick. Asked as they are handed over rather than as they were
-    /// raised: a Peer's own words may be what begins the Turn that carries
-    /// one raised before them.
-    pub(in crate::sessions) fn held_to_limit(
+    /// Sidekick. Judged each time they are taken, and as they are taken rather
+    /// than as they were raised: a Peer's own words may be what begins the
+    /// Turn that carries one raised before them, and one its Provider never
+    /// took is told as the limit stands when it is taken again.
+    pub(in crate::sessions) fn withhold_remote_words(
         &self,
         session_id: SessionId,
         reports: Vec<Report>,
     ) -> Vec<Report> {
-        let Some(limit) = self.sidekick_limit(session_id) else {
-            return reports;
-        };
+        let why = self
+            .sidekick_limit(session_id)
+            .map(SidekickLimit::withholds_a_report);
         reports
             .into_iter()
             .map(|report| match report {
-                Report::Sidekick(report) if report.is_of_a_remote() => {
-                    report.withheld(limit.withholds_a_report()).into()
-                }
+                Report::Sidekick(report) => report.withholding_a_remotes(why.clone()).into(),
                 report => report,
             })
             .collect()
