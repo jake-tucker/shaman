@@ -66,11 +66,10 @@ use crate::protocol::{
     BrokeredSubagentEvent, BrokeredSubagentReading, BrokeredSubagentSnapshotEvent,
     REMOTE_PARENT_POSTURE_PATH, SendBrokeredDelegationRequest, SendBrokeredDelegationResponse,
     SequencedBrokeredEvent, SessionErrorCode, SessionId, SessionTimestamp,
-    SpawnBrokeredSubagentRequest, SpawnBrokeredSubagentResponse, SubagentTreeChange,
-    UpdateRemoteParentPostureRequest,
+    SpawnBrokeredSubagentRequest, SpawnBrokeredSubagentResponse, UpdateRemoteParentPostureRequest,
 };
 use crate::sessions::{
-    BrokeredReadError, BrokeredSpawnCap, BrokeredSpawnError, Persist, RemoteDeletions,
+    BrokeredReadError, BrokeredSpawnCap, BrokeredSpawnError, Heard, Persist, RemoteDeletions,
     RemoteEnding, RemoteSpawned, RemoteSubagentReading, RemoteTarget,
 };
 use crate::storage::{RemoteSubagentRow, StorageRepository};
@@ -932,7 +931,11 @@ impl SessionOperations {
                     tokio::time::sleep(wait).await;
                     wait = wait.saturating_mul(2).min(timings.retry_max);
                 }
-                Followed::Gone(ending) => {
+                gone @ (Followed::Deleted | Followed::Gone) => {
+                    let ending = match gone {
+                        Followed::Deleted => self.why_deleted(&target).await,
+                        _ => RemoteEnding::PairingEnded,
+                    };
                     self.remote_subagents.followers().remove(&subagent);
                     if let Some(gone) = self.sessions.remote_target(subagent) {
                         for session_id in self
@@ -970,10 +973,10 @@ impl SessionOperations {
         {
             Ok(events) => events,
             Err(OriginRefusal::Silent(silent)) if silent.is_revoked() => {
-                return Followed::Gone(RemoteEnding::PairingEnded);
+                return Followed::Gone;
             }
             Err(OriginRefusal::Silent(silent)) if silent.holds_no_such_session() => {
-                return Followed::Gone(RemoteEnding::Gone);
+                return Followed::Deleted;
             }
             Err(_) => return Followed::Unanswered,
         };
@@ -990,7 +993,7 @@ impl SessionOperations {
                     let Some(Ok(event)) = event else {
                         return if heard { Followed::Heard } else { Followed::Unanswered };
                     };
-                    let persist = match event.event.as_str() {
+                    let taken = match event.event.as_str() {
                         BROKERED_SUBAGENT_SNAPSHOT_EVENT => {
                             let Ok(snapshot) =
                                 serde_json::from_str::<BrokeredSubagentSnapshotEvent>(&event.data)
@@ -998,10 +1001,12 @@ impl SessionOperations {
                                 return Followed::Unanswered;
                             };
                             heard = true;
-                            let persist =
+                            let heard =
                                 self.sessions.take_up_remote_snapshot(subagent, asked, snapshot);
-                            self.tell_owed(target).await;
-                            persist
+                            if heard != Heard::Deleted {
+                                self.tell_owed(target).await;
+                            }
+                            heard
                         }
                         BROKERED_SUBAGENT_EVENT => {
                             let Ok(event) =
@@ -1009,16 +1014,11 @@ impl SessionOperations {
                             else {
                                 continue;
                             };
-                            if let BrokeredSubagentEvent::TreeChanged { update } = &event.event
-                                && update.change == SubagentTreeChange::TreeDeleted
-                            {
-                                return Followed::Gone(self.why_deleted(target).await);
-                            }
                             let reading = matches!(
                                 event.event,
                                 BrokeredSubagentEvent::ReadingChanged { .. }
                             );
-                            let persist = self
+                            let heard = self
                                 .sessions
                                 .take_up_remote_event(subagent, event.seq, event.event);
                             // What was queued there is settled by a reading
@@ -1030,18 +1030,19 @@ impl SessionOperations {
                                     operations.read_afresh(&target).await;
                                 });
                             }
-                            persist
+                            heard
                         }
                         _ => continue,
                     };
-                    match persist {
-                        Some(persist) => self.remote_subagents.write(subagent, persist),
-                        // Its Remote deleted it, or its link was let go of.
-                        None if self.sessions.remote_target(subagent).is_none() => {
+                    match taken {
+                        Heard::Changed(persist) => self.remote_subagents.write(subagent, persist),
+                        Heard::Deleted => return Followed::Deleted,
+                        // Its link was let go of.
+                        Heard::Nothing if self.sessions.remote_target(subagent).is_none() => {
                             self.remote_subagents.write(subagent, Persist::Now);
                             return Followed::Ended;
                         }
-                        None => {}
+                        Heard::Nothing => {}
                     }
                 }
                 changed = next_change(&mut parent) => {
@@ -1070,35 +1071,55 @@ impl SessionOperations {
         }
     }
 
-    /// Why `target`'s Remote deleted it, which this Server did not ask. One
-    /// whose Pairing with this Server ended, on either side, deletes all it
-    /// ran for it, and says so on the streams it has yet to close: asked
-    /// again, it knows this Server no longer, where one that only deleted the
-    /// Subagent still does.
+    /// Why `target`'s Remote deleted it, which this Server did not ask: the one
+    /// place that is judged, however the deletion was heard of. One whose
+    /// Pairing with this Server ended, on either side, deletes all it ran for
+    /// it, and says so on the streams it has yet to close: asked again, it
+    /// knows this Server no longer, where one that only deleted the Subagent
+    /// still does. One that does not answer is asked again a few times, the
+    /// connection it was heard on being the first thing to go with a Pairing.
     async fn why_deleted(&self, target: &RemoteTarget) -> RemoteEnding {
+        const ASKED_AT_MOST: u32 = 5;
         let path = format!("{SESSIONS_PATH}/{}", target.session_id);
-        let asked = self
-            .remotes
-            .ask_as_peer(
-                &target.remote_name,
-                Method::GET,
-                &path,
-                None::<&serde_json::Value>,
-            )
-            .await;
-        let revoked = matches!(
-            asked,
-            Err(RemoteActRefusal::Origin(OriginRefusal::Silent(silent))) if silent.is_revoked()
-        );
-        let paired = self
-            .remotes
-            .paired_by_fingerprint()
-            .contains_key(&target.fingerprint);
-        if revoked || !paired {
-            RemoteEnding::PairingEnded
-        } else {
-            RemoteEnding::Gone
+        let mut wait = self.remote_subagents.timings.retry;
+        for asking in 1..=ASKED_AT_MOST {
+            let paired = || {
+                self.remotes
+                    .paired_by_fingerprint()
+                    .contains_key(&target.fingerprint)
+            };
+            if !paired() {
+                return RemoteEnding::PairingEnded;
+            }
+            let asked = self
+                .remotes
+                .ask_as_peer(
+                    &target.remote_name,
+                    Method::GET,
+                    &path,
+                    None::<&serde_json::Value>,
+                )
+                .await;
+            match asked {
+                Err(RemoteActRefusal::Origin(OriginRefusal::Silent(silent)))
+                    if silent.is_revoked() =>
+                {
+                    return RemoteEnding::PairingEnded;
+                }
+                Err(RemoteActRefusal::Origin(OriginRefusal::Silent(silent)))
+                    if !silent.holds_no_such_session() && asking < ASKED_AT_MOST =>
+                {
+                    tokio::time::sleep(wait).await;
+                    wait = wait
+                        .saturating_mul(2)
+                        .min(self.remote_subagents.timings.retry_max);
+                }
+                // Let go of here while it was asked, it is asked of nobody.
+                _ if !paired() => return RemoteEnding::PairingEnded,
+                _ => break,
+            }
         }
+        RemoteEnding::Gone
     }
 
     /// Tells `target`'s Remote, now it answers, what it is owed: a stop, and
@@ -1148,8 +1169,11 @@ enum Followed {
     Ended,
     /// Its Remote stopped answering, or never did.
     Unanswered,
-    /// Its Remote will never answer for it again.
-    Gone(RemoteEnding),
+    /// Its Remote deleted it, or holds it no longer, whyever that is.
+    Deleted,
+    /// Its Remote takes this Server's key no longer, and will never answer for
+    /// it again.
+    Gone,
 }
 
 /// Where `subagent`'s `brokered-events` stream is opened, asking what

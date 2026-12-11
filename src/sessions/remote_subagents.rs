@@ -436,6 +436,18 @@ pub(crate) enum Persist {
     Later,
 }
 
+/// What taking up something its Remote said of a Subagent came to.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) enum Heard {
+    /// It is held as it was said to be, to be recorded so soon.
+    Changed(Persist),
+    /// Its Remote deleted it, which this Server did not ask. It is held still,
+    /// for whoever heard it to ask why and end it.
+    Deleted,
+    /// Nothing: it was heard before, or is held no more.
+    Nothing,
+}
+
 /// Why a remote brokered Subagent ended here.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(crate) enum RemoteEnding {
@@ -1067,13 +1079,15 @@ impl SessionStore {
         subagent: SessionId,
         asked: u64,
         snapshot: BrokeredSubagentSnapshotEvent,
-    ) -> Option<Persist> {
+    ) -> Heard {
         let mut state = self
             .state
             .lock()
             .expect("Session store lock is not poisoned");
         let parent = {
-            let link = state.remote_subagents.links.get_mut(&subagent)?;
+            let Some(link) = state.remote_subagents.links.get_mut(&subagent) else {
+                return Heard::Nothing;
+            };
             link.meta.reading = snapshot.reading.clone();
             link.descendants = snapshot.tree.subagents;
             link.interventions = snapshot.interventions;
@@ -1082,10 +1096,14 @@ impl SessionStore {
         };
         let mut persist = Persist::Later;
         for event in snapshot.buffered_events {
-            if state.take_up_remote_event(&self.storage, subagent, event.seq, event.event, true)
-                == Some(Persist::Now)
+            match state.take_up_remote_event(&self.storage, subagent, event.seq, event.event, true)
             {
-                persist = Persist::Now;
+                Heard::Changed(Persist::Now) => persist = Persist::Now,
+                Heard::Deleted => {
+                    state.remote_moved(&self.storage, parent);
+                    return Heard::Deleted;
+                }
+                Heard::Changed(Persist::Later) | Heard::Nothing => {}
             }
         }
         if let Some(link) = state.remote_subagents.links.get_mut(&subagent) {
@@ -1096,11 +1114,11 @@ impl SessionStore {
             persist = Persist::Now;
         }
         state.remote_moved(&self.storage, parent);
-        state
-            .remote_subagents
-            .links
-            .contains_key(&subagent)
-            .then_some(persist)
+        if state.remote_subagents.links.contains_key(&subagent) {
+            Heard::Changed(persist)
+        } else {
+            Heard::Nothing
+        }
     }
 
     /// Takes up one event of the `brokered-events` stream of `subagent`,
@@ -1111,15 +1129,22 @@ impl SessionStore {
         subagent: SessionId,
         seq: u64,
         event: BrokeredSubagentEvent,
-    ) -> Option<Persist> {
+    ) -> Heard {
         let mut state = self
             .state
             .lock()
             .expect("Session store lock is not poisoned");
-        let parent = state.remote_subagents.links.get(&subagent)?.parent;
-        let persist = state.take_up_remote_event(&self.storage, subagent, seq, event, false);
+        let Some(parent) = state
+            .remote_subagents
+            .links
+            .get(&subagent)
+            .map(|link| link.parent)
+        else {
+            return Heard::Nothing;
+        };
+        let heard = state.take_up_remote_event(&self.storage, subagent, seq, event, false);
         state.remote_moved(&self.storage, parent);
-        persist
+        heard
     }
 
     /// Takes up that the Remote of `subagent` does not answer now: nothing
@@ -1592,8 +1617,8 @@ impl SessionStoreState {
 
     /// Takes up one event of `subagent`'s stream, numbered `seq` — told
     /// again in the snapshot a stream opened with where `replayed` — saying
-    /// how soon what it changed is to be recorded. `None` where it is held
-    /// no more.
+    /// what that came to. A deletion ends nothing here: why its Remote deleted
+    /// it is whoever follows it's to ask, however it was told.
     fn take_up_remote_event(
         &mut self,
         storage: &StorageSink,
@@ -1601,26 +1626,39 @@ impl SessionStoreState {
         seq: u64,
         event: BrokeredSubagentEvent,
         replayed: bool,
-    ) -> Option<Persist> {
-        {
-            let link = self.remote_subagents.links.get_mut(&subagent)?;
-            if seq <= link.last_seq {
-                return None;
-            }
-            link.last_seq = seq;
+    ) -> Heard {
+        let Some(link) = self.remote_subagents.links.get_mut(&subagent) else {
+            return Heard::Nothing;
+        };
+        if seq <= link.last_seq {
+            return Heard::Nothing;
         }
+        if let BrokeredSubagentEvent::TreeChanged { update } = &event
+            && update.change == SubagentTreeChange::TreeDeleted
+        {
+            // Told again by the next stream, should this Server stop first.
+            return Heard::Deleted;
+        }
+        link.last_seq = seq;
+        self.change_remote_link(storage, subagent, event, replayed)
+            .map_or(Heard::Nothing, Heard::Changed)
+    }
+
+    /// Changes what is held of `subagent` as `event` says, saying how soon
+    /// that is to be recorded. `None` where it is held no more.
+    fn change_remote_link(
+        &mut self,
+        storage: &StorageSink,
+        subagent: SessionId,
+        event: BrokeredSubagentEvent,
+        replayed: bool,
+    ) -> Option<Persist> {
         match event {
             BrokeredSubagentEvent::ReadingChanged { reading } => {
                 self.remote_subagents.links.get_mut(&subagent)?.meta.reading = reading;
                 Some(Persist::Later)
             }
             BrokeredSubagentEvent::TreeChanged { update } => {
-                // Its Remote deleted it, which this Server did not ask: it
-                // ends here as gone.
-                if update.change == SubagentTreeChange::TreeDeleted {
-                    self.end_remote_links(storage, &[subagent], RemoteEnding::Gone);
-                    return None;
-                }
                 apply_tree_change(
                     self.remote_subagents.links.get_mut(&subagent)?,
                     update.change,
@@ -2475,6 +2513,70 @@ mod tests {
             !queued_still(&store),
             "as does the opening of a stream asked for after it was queued"
         );
+    }
+
+    /// However a deletion there is heard of — told along a stream, or told
+    /// again in the snapshot one opens with — nothing is ended by it here, nor
+    /// any reason given: whoever hears of it asks why, and says.
+    #[tokio::test]
+    async fn a_deletion_ends_nothing_here_until_whoever_heard_of_it_says_why() {
+        let (_writer, store, parent, _directories) = one_session().await;
+        let deleted = || BrokeredSubagentEvent::TreeChanged {
+            update: crate::protocol::SubagentTreeUpdate {
+                revision: crate::protocol::SubagentTreeRevision(7),
+                change: SubagentTreeChange::TreeDeleted,
+            },
+        };
+        for replayed in [false, true] {
+            let row = recorded(parent, BrokeredSubagentStatus::Working, true, 0);
+            let subagent = row.session_id;
+            let reading = serde_json::from_str::<RemoteMeta>(&row.cached_meta_json)
+                .unwrap()
+                .reading;
+            store.take_up_remote_subagents(vec![row]);
+            let hear = || {
+                if !replayed {
+                    return store.take_up_remote_event(subagent, 8, deleted());
+                }
+                let asked = store.remote_reading_asked(subagent);
+                let opening = BrokeredSubagentSnapshotEvent {
+                    seq: 9,
+                    reading: reading.clone(),
+                    tree: serde_json::from_value(serde_json::json!({
+                        "revision": 7,
+                        "top_level": {
+                            "session_id": subagent,
+                            "title": "Map the seams",
+                            "workspace_path": "studio",
+                        },
+                        "subagents": [],
+                    }))
+                    .unwrap(),
+                    interventions: Vec::new(),
+                    buffered_events: vec![crate::protocol::SequencedBrokeredEvent {
+                        seq: 8,
+                        event: deleted(),
+                    }],
+                };
+                store.take_up_remote_snapshot(subagent, asked, opening)
+            };
+            assert_eq!(hear(), Heard::Deleted, "replayed: {replayed}");
+            assert!(
+                store.remote_target(subagent).is_some(),
+                "it is held until it is known why, replayed: {replayed}"
+            );
+            assert_eq!(hear(), Heard::Deleted, "and is heard of until then");
+            for ending in [RemoteEnding::PairingEnded, RemoteEnding::Gone] {
+                let ended = store.end_remote_subagents(&[subagent], ending);
+                let first = ending == RemoteEnding::PairingEnded;
+                assert_eq!(
+                    ended.len(),
+                    usize::from(first),
+                    "it ends once, for one reason"
+                );
+            }
+            assert_eq!(hear(), Heard::Nothing);
+        }
     }
 
     #[tokio::test]
