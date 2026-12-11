@@ -75,8 +75,10 @@ use crate::support::failing_provider as failing_provider_support;
 use crate::support::provider as provider_support;
 
 use support::{
-    observed_tcp_proxy::ObservedTcpProxy, read_runtime_descriptor, receive_initial_state,
-    request_server_shutdown, write_runtime_descriptor,
+    observed_tcp_proxy::ObservedTcpProxy,
+    read_runtime_descriptor, receive_initial_state, request_server_shutdown,
+    serving_connection::{PinnedTestServerCertificate, public_key_from_certificate},
+    write_runtime_descriptor,
 };
 
 #[derive(QueryableByName)]
@@ -136,53 +138,6 @@ fn sqlite_count(path: &std::path::Path, query: &str) -> i64 {
 #[derive(Debug)]
 struct CaptureServerCertificate {
     certificate: std::sync::Arc<std::sync::Mutex<Option<Vec<u8>>>>,
-}
-
-#[derive(Debug)]
-struct PinnedTestServerCertificate {
-    expected_public_key: Vec<u8>,
-}
-
-impl rustls::client::danger::ServerCertVerifier for PinnedTestServerCertificate {
-    fn verify_server_cert(
-        &self,
-        end_entity: &rustls::pki_types::CertificateDer<'_>,
-        _intermediates: &[rustls::pki_types::CertificateDer<'_>],
-        _server_name: &rustls::pki_types::ServerName<'_>,
-        _ocsp_response: &[u8],
-        _now: rustls::pki_types::UnixTime,
-    ) -> Result<rustls::client::danger::ServerCertVerified, rustls::Error> {
-        if public_key_from_certificate(end_entity.as_ref()) != self.expected_public_key {
-            return Err(rustls::Error::InvalidCertificate(
-                rustls::CertificateError::UnknownIssuer,
-            ));
-        }
-        Ok(rustls::client::danger::ServerCertVerified::assertion())
-    }
-
-    fn verify_tls12_signature(
-        &self,
-        _message: &[u8],
-        _cert: &rustls::pki_types::CertificateDer<'_>,
-        _dss: &rustls::DigitallySignedStruct,
-    ) -> Result<rustls::client::danger::HandshakeSignatureValid, rustls::Error> {
-        Ok(rustls::client::danger::HandshakeSignatureValid::assertion())
-    }
-
-    fn verify_tls13_signature(
-        &self,
-        _message: &[u8],
-        _cert: &rustls::pki_types::CertificateDer<'_>,
-        _dss: &rustls::DigitallySignedStruct,
-    ) -> Result<rustls::client::danger::HandshakeSignatureValid, rustls::Error> {
-        Ok(rustls::client::danger::HandshakeSignatureValid::assertion())
-    }
-
-    fn supported_verify_schemes(&self) -> Vec<rustls::SignatureScheme> {
-        rustls::crypto::ring::default_provider()
-            .signature_verification_algorithms
-            .supported_schemes()
-    }
 }
 
 impl rustls::client::danger::ServerCertVerifier for CaptureServerCertificate {
@@ -318,12 +273,6 @@ async fn tls12_handshake_succeeds(address: std::net::SocketAddr) -> bool {
         )
         .await
         .is_ok()
-}
-
-fn public_key_from_certificate(certificate: &[u8]) -> Vec<u8> {
-    let (_, certificate) = x509_parser::parse_x509_certificate(certificate)
-        .expect("parse Serving identity certificate");
-    certificate.public_key().raw.to_vec()
 }
 
 async fn open_paired_health_connection(

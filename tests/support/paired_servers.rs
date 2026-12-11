@@ -20,6 +20,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use reqwest::Method;
+use shaman::managed_client::{ManagedClient, ManagedClientConfig};
 use shaman::protocol::{
     IssueInviteRequest, IssuedInvite, ModelAvailability, ModelDescriptor, ModelId, Peer, PeerGrant,
     PeerGrantPreset, PostureCeiling, ProviderId, RedeemInviteRequest, Remote, RuntimeDescriptor,
@@ -29,6 +30,7 @@ use shaman::protocol::{
 use super::enabled_server::{PairingProtocol, RunningServer, ServerConfig, ServerTimings};
 use super::observed_tcp_proxy::ObservedTcpProxy;
 use super::provider::{ControlledProvider, ControlledProviderRuntime};
+use super::serving_connection::identity_in;
 
 /// The name each Peer started by [`PairedServers`] knows the Serving Server
 /// by.
@@ -162,6 +164,22 @@ impl HostedServer {
         self.route.as_mut().expect("the Server Serves")
     }
 
+    /// The key it Serves by and is a Peer by, once it has done either.
+    pub fn identity(&self) -> rcgen::KeyPair {
+        identity_in(self.config.data_dir())
+    }
+
+    /// A Client attached to it, which tries a Remote it reads through it again
+    /// at the pace of a test.
+    pub async fn client(&self) -> ManagedClient {
+        let config = ManagedClientConfig::new(self.directories[0].path(), self.config.channel())
+            .expect("configure the Client")
+            .with_recovery_backoff(Duration::from_millis(5), Duration::from_millis(25));
+        ManagedClient::connect(config)
+            .await
+            .expect("attach the Client")
+    }
+
     /// Changes one of its Settings, as its user would.
     pub async fn mutate_setting(&self, mutation: SettingMutation) {
         mutate_setting_of(&self.descriptor(), mutation).await;
@@ -182,12 +200,12 @@ impl HostedServer {
     /// An Invite to it, offering its route and granting all there is to: what
     /// a Peer is refused has tests of its own.
     pub async fn invite(&self) -> String {
-        invite_to(
-            &self.descriptor(),
-            self.route().address,
-            PeerGrantPreset::Full.grant(),
-        )
-        .await
+        self.invite_granting(PeerGrantPreset::Full.grant()).await
+    }
+
+    /// An Invite to it, offering its route and granting `grant`.
+    pub async fn invite_granting(&self, grant: PeerGrant) -> String {
+        invite_to(&self.descriptor(), self.route().address, grant).await
     }
 
     /// Pairs it with `serving`, redeeming an Invite from it and knowing it as
@@ -198,7 +216,7 @@ impl HostedServer {
 
     /// Redeems `invite`, knowing the Server it is to as `name`, and answers
     /// the Remote it then knows.
-    async fn redeem(&self, invite: String, name: &str) -> Remote {
+    pub async fn redeem(&self, invite: String, name: &str) -> Remote {
         let remote: Remote = super::loopback_client()
             .post(format!("{}/v1/pairing/remotes", self.descriptor().base_url))
             .bearer_auth(&self.descriptor().token)

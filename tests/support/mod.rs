@@ -17,6 +17,7 @@ pub mod queued_at_stop;
 pub mod relay_voice;
 #[cfg(unix)]
 pub mod scripted_binary;
+pub mod serving_connection;
 pub mod short_code_forms;
 pub mod usage;
 pub mod waiting_steer;
