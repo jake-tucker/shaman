@@ -284,12 +284,14 @@ impl Watching {
         let config = ServerConfig::new(self.state.path(), "pr-watches".to_owned())
             .unwrap()
             .with_config_dir(self.config.path());
-        let timings = (self.timings)(ServerTimings {
-            shutdown_grace: Duration::from_millis(5),
-            clock: self.clock.clone(),
-            ..ServerTimings::default()
-        })
-        .with_provider_idle_shutdown(Duration::from_millis(50))
+        let timings = (self.timings)(
+            ServerTimings {
+                shutdown_grace: Duration::from_millis(5),
+                clock: self.clock.clone(),
+                ..ServerTimings::default()
+            }
+            .with_provider_idle_shutdown(Duration::from_millis(50)),
+        )
         .with_forge(access_to(
             &self.widget.fake,
             &[("GH_TOKEN", "ghp_watches0123456789")],
@@ -853,7 +855,11 @@ async fn a_watch_holds_its_session_monitoring_through_a_restart() {
 /// What moves while the Agent works steers its Turn.
 #[tokio::test]
 async fn what_comes_of_a_pull_request_steers_a_turn_at_work() {
-    let mut watching = Watching::start(|timings| timings).await;
+    // Its Provider stays between one Turn and what it says next, with no work
+    // of its own to keep it, however long the test is about it.
+    let mut watching =
+        Watching::start(|timings| timings.with_provider_idle_shutdown(Duration::from_secs(600)))
+            .await;
     let directory = watching.directory.path().to_owned();
     let session_id = watching.begin(&directory).await;
     let (mut connected, turn) = watching.woken().await;
