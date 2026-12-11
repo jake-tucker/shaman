@@ -6,6 +6,7 @@
 pub(crate) use shaman_private_files::CurrentWindowsUser;
 pub(crate) use shaman_private_files::{
     protect_current_user_directory, protect_current_user_file, replace_private_file,
+    replace_private_file_at_once,
 };
 
 pub use shaman_managed_client::channel::{IdentityStoreChoice, LastStop, RuntimeConfig};

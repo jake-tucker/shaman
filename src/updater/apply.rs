@@ -34,7 +34,7 @@ mod journal;
 mod os;
 mod swap;
 
-pub(crate) use disk::as_the_os_said;
+pub(crate) use disk::in_its_words;
 
 use std::{
     ffi::OsString,
@@ -1535,6 +1535,7 @@ mod tests {
         let recorded = apply
             .store
             .load()
+            .unwrap()
             .pending_rollback_notice
             .expect("the rollback is recorded");
         assert_eq!(recorded.id, journalled.id, "one Notice for one rollback");

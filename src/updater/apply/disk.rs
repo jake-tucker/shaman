@@ -8,7 +8,7 @@
 use std::{
     io,
     path::{Path, PathBuf},
-    time::Duration,
+    time::{Duration, Instant},
 };
 
 use super::os;
@@ -38,9 +38,12 @@ pub(crate) trait ApplyFs: Send + Sync {
     fn exists(&self, path: &Path) -> bool;
     /// Whether `a` and `b` are links to one file: a `.prev` an apply linked aside, before the new file replaced it.
     fn same_file(&self, a: &Path, b: &Path) -> bool;
+    /// The time by the clock a retry is held to.
+    fn now(&self) -> Instant;
     /// Waits `moment`, as a retry does between its attempts.
     fn pause(&self, moment: Duration);
-    /// Replaces the file at `path` whole with `bytes`, readable by this user alone: the apply's journal.
+    /// Replaces the file at `path` whole with `bytes`, readable by this user alone: the apply's journal. Tried once,
+    /// waiting for nobody to let go of it.
     fn write_private(&self, path: &Path, bytes: &[u8]) -> io::Result<()>;
 }
 
@@ -69,7 +72,8 @@ impl ApplyFs for OsFs {
     }
 
     fn write_private(&self, path: &Path, bytes: &[u8]) -> io::Result<()> {
-        crate::runtime::replace_private_file(path, bytes).map_err(|error| as_the_os_said(&error))
+        crate::runtime::replace_private_file_at_once(path, bytes)
+            .map_err(|error| in_its_words(&error))
     }
 
     fn remove(&self, path: &Path) -> io::Result<()> {
@@ -127,21 +131,50 @@ impl ApplyFs for OsFs {
         }
     }
 
+    fn now(&self) -> Instant {
+        Instant::now()
+    }
+
     fn pause(&self, moment: Duration) {
         std::thread::sleep(moment);
     }
 }
 
-/// `error` as the OS gave it, where it did, so a file held for a moment is known for one, and otherwise in its own
-/// words.
-pub(crate) fn as_the_os_said(error: &anyhow::Error) -> io::Error {
-    error
+/// An error in its own words, its file among them, beside the OS's code for it, which an [`io::Error`] holds either or.
+#[derive(Debug)]
+struct Said {
+    words: String,
+    code: Option<i32>,
+}
+
+impl std::fmt::Display for Said {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.words)
+    }
+}
+
+impl std::error::Error for Said {}
+
+/// `error` with all it says and the OS's code for it, where the OS gave one, so a file held for a moment is known for
+/// one ([`held_for_a_moment`]).
+pub(crate) fn in_its_words(error: &anyhow::Error) -> io::Error {
+    let of_os = error
         .chain()
-        .find_map(|cause| cause.downcast_ref::<io::Error>()?.raw_os_error())
-        .map_or_else(
-            || io::Error::other(format!("{error:#}")),
-            io::Error::from_raw_os_error,
-        )
+        .find_map(|cause| cause.downcast_ref::<io::Error>());
+    io::Error::new(
+        of_os.map_or(io::ErrorKind::Other, io::Error::kind),
+        Said {
+            words: format!("{error:#}"),
+            code: of_os.and_then(io::Error::raw_os_error),
+        },
+    )
+}
+
+/// The OS's code for `error`, where it gave one.
+fn os_code(error: &io::Error) -> Option<i32> {
+    error
+        .raw_os_error()
+        .or_else(|| error.get_ref()?.downcast_ref::<Said>()?.code)
 }
 
 /// Copies `from` to `to` as [`ApplyFs::copy_tree`] does.
@@ -184,26 +217,29 @@ pub(crate) fn held_for_a_moment(error: &io::Error, platform: Platform) -> bool {
     const ERROR_LOCK_VIOLATION: i32 = 33;
     platform == Platform::Windows
         && matches!(
-            error.raw_os_error(),
+            os_code(error),
             Some(ERROR_ACCESS_DENIED | ERROR_SHARING_VIOLATION | ERROR_LOCK_VIOLATION)
         )
 }
 
-/// Does `attempt` until it succeeds, retrying for as long as [`RETRY_FOR`] while it fails as a file held for a moment
-/// does on `platform`, the pause between attempts growing from 50 ms to 300 ms.
+/// Does `attempt` until it succeeds, retrying while it fails as a file held for a moment does on `platform`, the pause
+/// between attempts growing from 50 ms to 300 ms. None is begun once [`RETRY_FOR`] has gone by on the clock, however
+/// much of it the attempts themselves took, so `attempt` is to wait for nothing of its own.
 pub(crate) fn retrying<T>(
     fs: &dyn ApplyFs,
     platform: Platform,
     mut attempt: impl FnMut() -> io::Result<T>,
 ) -> io::Result<T> {
-    let mut waited = Duration::ZERO;
+    let until = fs.now() + RETRY_FOR;
     let mut pause = FIRST_PAUSE;
     loop {
-        match attempt() {
-            Err(error) if held_for_a_moment(&error, platform) && waited < RETRY_FOR => {
-                tracing::debug!("a file is held for now, trying again in {pause:?}: {error}");
-                fs.pause(pause);
-                waited += pause;
+        let attempted = attempt();
+        let left = until.saturating_duration_since(fs.now());
+        match attempted {
+            Err(error) if held_for_a_moment(&error, platform) && !left.is_zero() => {
+                let pause_now = pause.min(left);
+                tracing::debug!("a file is held for now, trying again in {pause_now:?}: {error}");
+                fs.pause(pause_now);
                 pause = (pause * 2).min(LONGEST_PAUSE);
             }
             done => return done,
@@ -256,6 +292,8 @@ pub(crate) mod faults {
         times: usize,
         /// How many operations it would fail it lets pass first.
         skip: usize,
+        /// How long each it fails takes to.
+        takes: Duration,
     }
 
     impl Fault {
@@ -267,6 +305,7 @@ pub(crate) mod faults {
                 error: Box::new(error),
                 times: 1,
                 skip: 0,
+                takes: Duration::ZERO,
             }
         }
 
@@ -282,6 +321,12 @@ pub(crate) mod faults {
             self
         }
 
+        /// Has each operation it fails take `takes` to fail, by the clock its disk tells.
+        pub(crate) fn taking(mut self, takes: Duration) -> Self {
+            self.takes = takes;
+            self
+        }
+
         pub(crate) fn times(mut self, times: usize) -> Self {
             self.times = times;
             self
@@ -293,9 +338,11 @@ pub(crate) mod faults {
     }
 
     /// The real disk, but for the faults it was given and the space it is told it has; every operation recorded,
-    /// and no pause waited out.
-    #[derive(Clone, Default)]
+    /// and no pause waited out: its clock is moved on by each instead, and by whatever a fault takes.
+    #[derive(Clone)]
     pub(crate) struct FaultyFs {
+        began: Instant,
+        pub(crate) elapsed: Arc<Mutex<Duration>>,
         faults: Arc<Mutex<VecDeque<Fault>>>,
         /// The change, counted from 0, at which the process is taken to die: it panics before making it, leaving the
         /// disk as a kill would.
@@ -308,7 +355,16 @@ pub(crate) mod faults {
 
     impl FaultyFs {
         pub(crate) fn new() -> Self {
-            Self::default()
+            Self {
+                began: Instant::now(),
+                elapsed: Arc::default(),
+                faults: Arc::default(),
+                crash_at: Arc::default(),
+                changes: Arc::default(),
+                space: Arc::default(),
+                log: Arc::default(),
+                pauses: Arc::default(),
+            }
         }
 
         pub(crate) fn failing(self, fault: Fault) -> Self {
@@ -397,6 +453,7 @@ pub(crate) mod faults {
                 return Ok(());
             }
             fault.times = fault.times.saturating_sub(1);
+            *self.elapsed.lock().unwrap() += fault.takes;
             let error = (fault.error)();
             if fault.times == 0 {
                 faults.remove(index);
@@ -466,7 +523,12 @@ pub(crate) mod faults {
         }
 
         fn pause(&self, moment: Duration) {
+            *self.elapsed.lock().unwrap() += moment;
             self.pauses.lock().unwrap().push(moment);
+        }
+
+        fn now(&self) -> Instant {
+            self.began + *self.elapsed.lock().unwrap()
         }
 
         fn write_private(&self, path: &Path, bytes: &[u8]) -> io::Result<()> {
@@ -530,9 +592,46 @@ mod tests {
         std::fs::write(&from, b"a").unwrap();
         let error = retrying(&fs, Platform::Windows, || fs.rename(&from, &to)).unwrap_err();
         assert_eq!(error.raw_os_error(), Some(5));
-        let waited: Duration = fs.pauses.lock().unwrap().iter().sum();
-        assert!(waited >= RETRY_FOR, "gave up after {waited:?}");
-        assert!(waited < RETRY_FOR + LONGEST_PAUSE, "kept on for {waited:?}");
+        assert_eq!(*fs.elapsed.lock().unwrap(), RETRY_FOR);
+    }
+
+    /// The time attempts take is time gone by, whatever is waited between them.
+    #[test]
+    fn what_each_attempt_takes_counts_against_the_five_seconds() {
+        for takes in [Duration::from_millis(500), Duration::from_secs(4)] {
+            let fs = FaultyFs::new().failing(
+                Fault::on(Op::Rename, sharing_violation)
+                    .always()
+                    .taking(takes),
+            );
+            let directory = tempfile::tempdir().unwrap();
+            let (from, to) = (directory.path().join("a"), directory.path().join("b"));
+            std::fs::write(&from, b"a").unwrap();
+            retrying(&fs, Platform::Windows, || fs.rename(&from, &to)).unwrap_err();
+            let elapsed = *fs.elapsed.lock().unwrap();
+            assert!(
+                elapsed >= RETRY_FOR && elapsed <= RETRY_FOR + takes,
+                "{elapsed:?} with each taking {takes:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn an_error_names_its_file_and_is_known_by_the_code_the_os_gave_it() {
+        let held = anyhow::Error::from(sharing_violation()).context("replace \"journal.json\"");
+        let held = in_its_words(&held);
+        assert!(
+            held.to_string().starts_with("replace \"journal.json\": "),
+            "{held}"
+        );
+        assert!(held_for_a_moment(&held, Platform::Windows));
+        let refused = anyhow::Error::from(io::Error::new(
+            io::ErrorKind::PermissionDenied,
+            "it is read-only",
+        ));
+        let refused = in_its_words(&refused.context("replace \"journal.json\""));
+        assert_eq!(refused.kind(), io::ErrorKind::PermissionDenied);
+        assert!(!held_for_a_moment(&refused, Platform::Windows));
     }
 
     #[test]

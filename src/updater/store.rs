@@ -17,12 +17,14 @@ use crate::{
         SessionTimestamp,
         update::{InstallKind, ReleaseSummary, RollbackNotice, VerificationSummary},
     },
-    runtime::{protect_current_user_directory, replace_private_file},
+    runtime::{protect_current_user_directory, replace_private_file, replace_private_file_at_once},
 };
 
 /// The directory beneath a Channel's data directory the updater keeps all it keeps in.
 const UPDATES: &str = "updates";
 const STATE_FILE: &str = "state.json";
+/// What a `state.json` that is not understood is set aside as.
+const UNREADABLE_STATE_FILE: &str = "state.unreadable.json";
 const STAGED: &str = "staged";
 /// The handoff a Server writes for an apply helper, which the helper, or the sweep after one, removes.
 pub(crate) const HANDOFF_FILE: &str = "handoff.json";
@@ -64,6 +66,25 @@ pub(crate) struct StoredState {
 }
 
 impl StoredState {
+    /// This state over the one `stored` before it, which it was begun without: what it says nothing of is as it was.
+    pub(crate) fn over(self, stored: Self) -> Self {
+        let (failed_version, failed_reason) = match self.failed_version {
+            Some(_) => (self.failed_version, self.failed_reason),
+            None => (stored.failed_version, stored.failed_reason),
+        };
+        Self {
+            last_checked_at: self.last_checked_at.or(stored.last_checked_at),
+            failed_version,
+            failed_reason,
+            pending_rollback_notice: self
+                .pending_rollback_notice
+                .or(stored.pending_rollback_notice),
+            given_rollback_notice: self.given_rollback_notice.or(stored.given_rollback_notice),
+            snoozed_version: self.snoozed_version.or(stored.snoozed_version),
+            staged: self.staged.or(stored.staged),
+        }
+    }
+
     /// Lets go of what a newer running build or a newer latest release has made moot: a failed or snoozed release
     /// once the running build is at least it or a newer one is latest, and a staged release the running build has
     /// reached. Answers whether anything changed.
@@ -148,32 +169,54 @@ impl UpdateStore {
         &self.directory
     }
 
-    /// `state.json` as it stands, or as nothing was ever stored where it cannot be read.
-    pub(crate) fn load(&self) -> StoredState {
+    /// `state.json` as it stands, and as nothing was ever stored where it is not there. One that is there and cannot be
+    /// read fails: it may hold what the reader chose, which nothing is to be written over until it is read. One read
+    /// and not understood is set aside beside it, for there is nothing to wait for.
+    pub(crate) fn load(&self) -> std::io::Result<StoredState> {
         let path = self.directory.join(STATE_FILE);
-        match std::fs::read(&path) {
-            Ok(bytes) => serde_json::from_slice(&bytes).unwrap_or_else(|error| {
-                tracing::warn!(
-                    "the updater's state at {} is unreadable and set aside: {error}",
-                    path.display()
-                );
-                StoredState::default()
-            }),
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => StoredState::default(),
-            Err(error) => {
-                tracing::warn!(
-                    "the updater's state at {} could not be read: {error}",
-                    path.display()
-                );
-                StoredState::default()
+        let bytes = match read_once_let_go(&path) {
+            Ok(bytes) => bytes,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                return Ok(StoredState::default());
             }
-        }
+            Err(error) => {
+                return Err(super::apply::in_its_words(
+                    &anyhow::Error::from(error).context(format!("read {}", path.display())),
+                ));
+            }
+        };
+        Ok(serde_json::from_slice(&bytes).unwrap_or_else(|error| {
+            let aside = self.directory.join(UNREADABLE_STATE_FILE);
+            tracing::warn!(
+                "the updater's state at {} is not understood, and set aside at {}: {error}",
+                path.display(),
+                aside.display()
+            );
+            if let Err(error) = std::fs::rename(&path, &aside) {
+                tracing::warn!("it could not be set aside: {error}");
+            }
+            StoredState::default()
+        }))
     }
 
+    /// Stores `state`, waiting a moment for whoever reads the one before.
     pub(crate) fn save(&self, state: &StoredState) -> std::io::Result<()> {
+        self.save_by(state, replace_private_file)
+    }
+
+    /// Stores `state` as [`Self::save`] does, waiting for nobody: for whoever tries again by a clock of its own.
+    pub(crate) fn save_at_once(&self, state: &StoredState) -> std::io::Result<()> {
+        self.save_by(state, replace_private_file_at_once)
+    }
+
+    fn save_by(
+        &self,
+        state: &StoredState,
+        replace: fn(&Path, &[u8]) -> anyhow::Result<()>,
+    ) -> std::io::Result<()> {
         let bytes = serde_json::to_vec_pretty(state).expect("the updater's state serializes");
-        replace_private_file(&self.directory.join(STATE_FILE), &bytes)
-            .map_err(|error| super::apply::as_the_os_said(&error))
+        replace(&self.directory.join(STATE_FILE), &bytes)
+            .map_err(|error| super::apply::in_its_words(&error))
     }
 
     /// `staged/<version>/`, emptied of all but the release's notes where `fresh`.
@@ -255,8 +298,26 @@ impl UpdateStore {
     pub(crate) fn write_handoff(&self, handoff: &ApplyHandoff) -> std::io::Result<PathBuf> {
         let path = self.directory.join(HANDOFF_FILE);
         let bytes = serde_json::to_vec_pretty(handoff).expect("a handoff serializes");
-        replace_private_file(&path, &bytes).map_err(std::io::Error::other)?;
+        replace_private_file(&path, &bytes).map_err(|error| super::apply::in_its_words(&error))?;
         Ok(path)
+    }
+}
+
+/// The file at `path`, waiting a moment where Windows has it held by someone who lets nobody read it meanwhile.
+fn read_once_let_go(path: &Path) -> std::io::Result<Vec<u8>> {
+    const ERROR_SHARING_VIOLATION: i32 = 32;
+    let until = std::time::Instant::now() + std::time::Duration::from_millis(500);
+    loop {
+        match std::fs::read(path) {
+            Err(error)
+                if cfg!(windows)
+                    && error.raw_os_error() == Some(ERROR_SHARING_VIOLATION)
+                    && std::time::Instant::now() < until =>
+            {
+                std::thread::sleep(std::time::Duration::from_millis(10));
+            }
+            read => return read,
+        }
     }
 }
 
@@ -307,16 +368,98 @@ mod tests {
     fn the_state_round_trips_and_an_unreadable_one_reads_as_none() {
         let data = tempfile::tempdir().unwrap();
         let store = UpdateStore::open(data.path()).unwrap();
-        assert_eq!(store.load(), StoredState::default());
+        assert_eq!(store.load().unwrap(), StoredState::default());
         let state = StoredState {
             last_checked_at: Some(SessionTimestamp(1_796_396_400_000)),
             snoozed_version: Some(version("0.6.0")),
             ..StoredState::default()
         };
         store.save(&state).unwrap();
-        assert_eq!(store.load(), state);
+        assert_eq!(store.load().unwrap(), state);
         std::fs::write(store.directory().join(STATE_FILE), b"{not json").unwrap();
-        assert_eq!(store.load(), StoredState::default());
+        assert_eq!(store.load().unwrap(), StoredState::default());
+    }
+
+    #[test]
+    fn a_state_that_cannot_be_read_is_told_from_one_never_stored() {
+        let data = tempfile::tempdir().unwrap();
+        let store = UpdateStore::open(data.path()).unwrap();
+        assert_eq!(store.load().unwrap(), StoredState::default());
+        // Read as a file, a folder fails on every platform.
+        let path = store.directory().join(STATE_FILE);
+        std::fs::create_dir(&path).unwrap();
+        let unread = store.load().unwrap_err();
+        assert!(unread.to_string().contains(STATE_FILE), "{unread}");
+        std::fs::remove_dir(&path).unwrap();
+
+        // Not understood, it is kept beside what is stored next.
+        std::fs::write(&path, b"{not json").unwrap();
+        assert_eq!(store.load().unwrap(), StoredState::default());
+        store.save(&StoredState::default()).unwrap();
+        assert_eq!(
+            std::fs::read(store.directory().join(UNREADABLE_STATE_FILE)).unwrap(),
+            b"{not json"
+        );
+    }
+
+    /// However Windows has it held from being read, it is waited for, and not taken for one never stored.
+    #[cfg(windows)]
+    #[test]
+    fn a_state_held_from_being_read_is_read_once_it_is_let_go() {
+        use std::os::windows::fs::OpenOptionsExt as _;
+
+        let data = tempfile::tempdir().unwrap();
+        let store = UpdateStore::open(data.path()).unwrap();
+        let state = StoredState {
+            snoozed_version: Some(version("0.6.0")),
+            ..StoredState::default()
+        };
+        store.save(&state).unwrap();
+        let hold = || {
+            std::fs::OpenOptions::new()
+                .read(true)
+                .share_mode(0)
+                .open(store.directory().join(STATE_FILE))
+                .unwrap()
+        };
+        let held = hold();
+        let holding = std::thread::spawn(move || {
+            std::thread::sleep(std::time::Duration::from_millis(60));
+            drop(held);
+        });
+        assert_eq!(store.load().unwrap(), state);
+        holding.join().unwrap();
+        let held = hold();
+        store.load().unwrap_err();
+        drop(held);
+        assert_eq!(store.load().unwrap(), state);
+    }
+
+    #[test]
+    fn a_state_begun_without_the_one_before_it_takes_up_all_it_says_nothing_of() {
+        let notice = GivenNotice {
+            notice: Uuid::nil(),
+            claimant: Uuid::nil(),
+        };
+        let before = StoredState {
+            last_checked_at: Some(SessionTimestamp(1)),
+            failed_version: Some(version("0.6.0")),
+            failed_reason: Some("it did not start".to_owned()),
+            given_rollback_notice: Some(notice),
+            snoozed_version: Some(version("0.6.0")),
+            ..StoredState::default()
+        };
+        assert_eq!(StoredState::default().over(before.clone()), before);
+        let since = StoredState {
+            last_checked_at: Some(SessionTimestamp(2)),
+            failed_version: Some(version("0.7.0")),
+            ..StoredState::default()
+        };
+        let over = since.over(before);
+        assert_eq!(over.last_checked_at, Some(SessionTimestamp(2)));
+        assert_eq!(over.failed_version, Some(version("0.7.0")));
+        assert_eq!(over.failed_reason, None, "which was of the other's failure");
+        assert_eq!(over.snoozed_version, Some(version("0.6.0")));
     }
 
     #[test]

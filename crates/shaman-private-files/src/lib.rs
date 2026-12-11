@@ -4,8 +4,8 @@
 //! of its Pairings — writes them through here.
 
 #[cfg(windows)]
-use std::time::{Duration, Instant};
-use std::{fs, io, path::Path};
+use std::time::Instant;
+use std::{fs, io, path::Path, time::Duration};
 
 use anyhow::{Context, Result};
 
@@ -17,7 +17,20 @@ use anyhow::{Context, Result};
 /// has returned leaves the replacement. Where it fails having renamed the
 /// replacement over the file, the replacement is in place, but may not
 /// outlast a crash.
+///
+/// On Windows, where a file anything has open is not replaced, one held is
+/// waited for, for half a second at most.
 pub fn replace_private_file(path: &Path, contents: &[u8]) -> Result<()> {
+    replaced_within(HELD_FOR_AT_MOST, path, contents)
+}
+
+/// Replaces the file as [`replace_private_file`] does, waiting for nobody to
+/// let go of it: for whoever waits, and tries again, by a clock of its own.
+pub fn replace_private_file_at_once(path: &Path, contents: &[u8]) -> Result<()> {
+    replaced_within(Duration::ZERO, path, contents)
+}
+
+fn replaced_within(patience: Duration, path: &Path, contents: &[u8]) -> Result<()> {
     use std::io::Write as _;
 
     let directory = path
@@ -37,7 +50,7 @@ pub fn replace_private_file(path: &Path, contents: &[u8]) -> Result<()> {
         .as_file()
         .sync_all()
         .with_context(|| format!("flush a replacement for {path:?}"))?;
-    rename_for_good(replacement, path, directory)?;
+    rename_for_good(replacement, path, directory, patience)?;
     protect_current_user_file(path)
 }
 
@@ -53,6 +66,7 @@ fn rename_for_good(
     replacement: tempfile::NamedTempFile,
     path: &Path,
     directory: &Path,
+    _patience: Duration,
 ) -> Result<()> {
     replacement
         .persist(path)
@@ -75,7 +89,6 @@ fn rename_for_good(
 }
 
 /// How long a file something else has open on Windows is waited for.
-#[cfg(windows)]
 const HELD_FOR_AT_MOST: Duration = Duration::from_millis(500);
 
 /// Renames `replacement` over `path` and has the rename on the disk before
@@ -86,19 +99,19 @@ const HELD_FOR_AT_MOST: Duration = Duration::from_millis(500);
 /// disk.
 ///
 /// Nor does it replace a file anything has open, whoever only reads it among
-/// them, so one held is tried again for up to [`HELD_FOR_AT_MOST`]: the file
-/// was whole before, and whoever reads it is soon done.
+/// them, so one held is tried again for as long as `patience`: the file was
+/// whole before, and whoever reads it is soon done.
 #[cfg(windows)]
 fn rename_for_good(
     replacement: tempfile::NamedTempFile,
     path: &Path,
     _directory: &Path,
+    patience: Duration,
 ) -> Result<()> {
     use std::os::windows::ffi::OsStrExt;
 
-    use windows_sys::Win32::{
-        Foundation::{ERROR_ACCESS_DENIED, ERROR_LOCK_VIOLATION, ERROR_SHARING_VIOLATION},
-        Storage::FileSystem::{MOVEFILE_REPLACE_EXISTING, MOVEFILE_WRITE_THROUGH, MoveFileExW},
+    use windows_sys::Win32::Storage::FileSystem::{
+        MOVEFILE_REPLACE_EXISTING, MOVEFILE_WRITE_THROUGH, MoveFileExW,
     };
 
     // Kept, as persisting it would: no longer marked temporary, nor taken
@@ -115,7 +128,7 @@ fn rename_for_good(
             .collect::<Vec<_>>()
     };
     let (from, to) = (wide(&kept), wide(path));
-    let until = Instant::now() + HELD_FOR_AT_MOST;
+    let until = Instant::now() + patience;
     let mut pause = Duration::from_millis(1);
     loop {
         // SAFETY: both paths are NUL-terminated and outlive the call.
@@ -130,16 +143,60 @@ fn rename_for_good(
             return Ok(());
         }
         let error = io::Error::last_os_error();
-        let held = matches!(
-            error.raw_os_error().map(i32::cast_unsigned),
-            Some(ERROR_ACCESS_DENIED | ERROR_SHARING_VIOLATION | ERROR_LOCK_VIOLATION)
-        ) && path.is_file();
-        if !held || Instant::now() >= until {
+        let held = is_held(path, &error);
+        let now = Instant::now();
+        if !held || now >= until {
             let _ = fs::remove_file(&kept);
+            // Access denied is how Windows says a file is held and how it
+            // says it is not this user's to replace: the second is said so
+            // that nobody takes it for the first, and tries again.
+            let error = if held || error.kind() != io::ErrorKind::PermissionDenied {
+                error
+            } else {
+                io::Error::new(error.kind(), error.to_string())
+            };
             return Err(error).with_context(|| format!("replace {path:?}"));
         }
-        std::thread::sleep(pause);
+        std::thread::sleep(pause.min(until - now));
         pause = (pause * 2).min(Duration::from_millis(50));
+    }
+}
+
+/// Whether `error`, met replacing the file at `path`, says something has it
+/// open, rather than that it is not to be replaced: read-only, or kept from
+/// this user.
+#[cfg(windows)]
+fn is_held(path: &Path, error: &io::Error) -> bool {
+    use std::os::windows::fs::OpenOptionsExt;
+
+    use windows_sys::Win32::{
+        Foundation::{ERROR_ACCESS_DENIED, ERROR_LOCK_VIOLATION, ERROR_SHARING_VIOLATION},
+        Storage::FileSystem::{
+            DELETE, FILE_FLAG_OPEN_REPARSE_POINT, FILE_SHARE_DELETE, FILE_SHARE_READ,
+            FILE_SHARE_WRITE,
+        },
+    };
+
+    let says = |error: &io::Error| error.raw_os_error().map(i32::cast_unsigned);
+    match says(error) {
+        Some(ERROR_SHARING_VIOLATION | ERROR_LOCK_VIOLATION) => true,
+        Some(ERROR_ACCESS_DENIED) => {
+            let replaceable = fs::symlink_metadata(path)
+                .is_ok_and(|file| !file.is_dir() && !file.permissions().readonly());
+            // Asked for as replacing it asks, and shared with everyone, so
+            // that asking is in nobody's way.
+            let opened = fs::OpenOptions::new()
+                .access_mode(DELETE)
+                .share_mode(FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE)
+                .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT)
+                .open(path);
+            replaceable
+                && match opened {
+                    Ok(_) => true,
+                    Err(error) => says(&error) != Some(ERROR_ACCESS_DENIED),
+                }
+        }
+        _ => false,
     }
 }
 
@@ -441,9 +498,42 @@ mod tests {
             began.elapsed() < Duration::from_secs(5),
             "it is given up on"
         );
+        let began = Instant::now();
+        let refused = replace_private_file_at_once(&path, b"third").unwrap_err();
+        assert!(
+            began.elapsed() < HELD_FOR_AT_MOST,
+            "or waited for not at all"
+        );
+        let refused = refused.downcast_ref::<io::Error>().unwrap();
+        assert!(refused.raw_os_error().is_some(), "and said to be held");
         drop(held);
         assert_eq!(fs::read(&path).unwrap(), b"second");
         assert_eq!(fs::read_dir(directory.path()).unwrap().count(), 1);
+    }
+
+    /// A file that is not to be replaced is not waited for, nor taken by
+    /// anyone for one that is held.
+    #[cfg(windows)]
+    #[test]
+    fn a_file_that_is_read_only_is_refused_at_once() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("records.json");
+        replace_private_file(&path, b"first").unwrap();
+        let set = |readonly| {
+            let mut permissions = fs::metadata(&path).unwrap().permissions();
+            permissions.set_readonly(readonly);
+            fs::set_permissions(&path, permissions).unwrap();
+        };
+        set(true);
+        let began = Instant::now();
+        let refused = replace_private_file(&path, b"second").unwrap_err();
+        let took = began.elapsed();
+        set(false);
+        assert!(took < HELD_FOR_AT_MOST, "{took:?}");
+        let refused = refused.downcast_ref::<io::Error>().unwrap();
+        assert_eq!(refused.kind(), io::ErrorKind::PermissionDenied);
+        assert_eq!(refused.raw_os_error(), None);
+        assert_eq!(fs::read(&path).unwrap(), b"first");
     }
 
     #[test]
