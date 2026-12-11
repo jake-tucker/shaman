@@ -280,6 +280,15 @@ impl ForgeStanding {
         self.sessions.pin_forge_remotes(session.id, pinned);
     }
 
+    /// Why the Agent of `session_id` may change none of its Workspace's
+    /// repositories, where that is that its remotes lead elsewhere than they
+    /// did as it was pinned: told to the user as it is found.
+    pub(super) async fn remotes_moved(&self, session_id: SessionId) -> Option<String> {
+        let stand = self.sessions.forge_stand(session_id)?;
+        let moved = self.pull_requests.writable(&stand).await.moved?;
+        Some(moved.to_agent())
+    }
+
     /// Has what only `gh` can say of the hosts `session`'s Workspace names
     /// learnt behind a Provider's start, so that no listing need ask it.
     fn learn(&self, session: &Session) {

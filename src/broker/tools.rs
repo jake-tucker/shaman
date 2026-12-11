@@ -51,11 +51,11 @@ use crate::{
     issues::IssueTrackers,
     model_catalog::ModelCatalogService,
     protocol::{
-        AgentSelection, BrokeredDelegationDelivery, BrokeredDelegationOutcome, ModelAvailability,
-        ModelCatalog, ModelDescriptor, ModelId, ModelOptionChoiceId, ModelOptionDescriptor,
-        ModelOptionId, ModelOptionKind, ModelOptionValue, Outlook, ProviderCatalogStatus,
-        ProviderId, ProviderModelCatalog, ProviderUnavailability, SessionId, SettingsSnapshot,
-        TurnStatus,
+        AgentSelection, BrokerForgeWrites, BrokeredDelegationDelivery, BrokeredDelegationOutcome,
+        ModelAvailability, ModelCatalog, ModelDescriptor, ModelId, ModelOptionChoiceId,
+        ModelOptionDescriptor, ModelOptionId, ModelOptionKind, ModelOptionValue, Outlook,
+        ProviderCatalogStatus, ProviderId, ProviderModelCatalog, ProviderUnavailability, SessionId,
+        SettingsSnapshot, TurnStatus,
     },
     provider::{
         BrokeredSendRefusal, BrokeredSpawnRefusal, BrokeredStop, DeliveryMode, DeliveryOutcome,
@@ -1053,6 +1053,28 @@ impl BrokerTools {
             self.standing.as_ref(),
         )
         .await
+    }
+
+    /// Why `caller` is offered nothing that changes its Workspace's
+    /// repositories, where that is only that its remotes were changed.
+    pub(super) async fn remotes_moved(
+        &self,
+        caller: BrokerCaller,
+        profile: BrokerProfile,
+    ) -> Option<String> {
+        let forge = profile.forge();
+        // Whatever else keeps it from them is what it is to be told.
+        if forge.pinned
+            || forge.read_only
+            || matches!(forge.writes, BrokerForgeWrites::ReadOnly)
+            || profile.role() == BrokerRole::Sidekick
+        {
+            return None;
+        }
+        self.standing
+            .as_ref()?
+            .remotes_moved(caller.session_id())
+            .await
     }
 
     /// Keeps `wait_subagents`' clock by `timings` rather than real seconds.

@@ -301,7 +301,7 @@ pub struct AgentScopes {
     pub repositories: Vec<(String, String)>,
     /// What a write refused for those is told instead, where the Workspace's
     /// remotes were changed.
-    pub moved: Option<&'static str>,
+    pub moved: Option<String>,
 }
 
 impl AgentScopes {
@@ -521,16 +521,15 @@ impl IssueTrackers {
         } else {
             Err(match &self.only {
                 None => IssueError::read_only(&scope.scope),
-                Some(only) if only.moved.is_some() => {
-                    IssueError::new(IssueErrorKind::ReadOnly, only.moved.unwrap_or_default())
-                }
-                Some(_) => IssueError::new(
+                Some(only) => IssueError::new(
                     IssueErrorKind::ReadOnly,
-                    format!(
-                        "{} is no repository of your own workspace, so its issues are read-only \
-                         to you",
-                        scope.scope
-                    ),
+                    only.moved.clone().unwrap_or_else(|| {
+                        format!(
+                            "{} is no repository of your own workspace, so its issues are \
+                             read-only to you",
+                            scope.scope
+                        )
+                    }),
                 ),
             })
         }

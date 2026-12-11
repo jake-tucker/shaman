@@ -467,7 +467,10 @@ async fn a_peers_subagent_changes_no_more_than_its_spawner_may() {
     elsewhere["repositories"][0]["repository"] = json!("acme/other");
     tells(json!({ "spawner_posture": posture, "spawner_forge": elsewhere })).await;
     let refused = subagent.refusal("create_issue", file).await;
-    assert!(refused.contains("when your session began"), "{refused}");
+    assert!(
+        refused.contains("your session was pinned to github.com/acme/"),
+        "{refused}"
+    );
     tells(json!({ "spawner_posture": posture, "spawner_forge": full })).await;
     assert_eq!(offered(&mut subagent).await, 15);
     let local = subagent
@@ -606,7 +609,10 @@ async fn a_restart_takes_up_no_change_of_a_sessions_remotes() {
     let refused = agent
         .refusal("create_issue", json!({ "title": "T", "body": "B" }))
         .await;
-    assert!(refused.contains("when your session began"), "{refused}");
+    assert!(
+        refused.contains("your session was pinned to github.com/acme/"),
+        "{refused}"
+    );
     assert!(hub.changes().is_empty());
     server.shutdown().await;
 }

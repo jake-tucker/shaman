@@ -27,7 +27,7 @@ use crate::{
         },
     },
     protocol::{GitActionError, GitActionErrorKind, PullRequestRef, PullRequestState},
-    server::{AgentPullRequest, ForAgent, PullRequestRefusal, REMOTES_MOVED},
+    server::{AgentPullRequest, ForAgent, PullRequestRefusal},
     sessions::{AgentClosing, ForgeStand},
 };
 
@@ -179,10 +179,11 @@ impl BrokerTools {
             .refuse_foreign(&stand, &pull_request, &writing.pull_request, AGENT)
             .await
             .map_err(|foreign| {
-                if foreign.moved {
+                if let Some(moved) = foreign.moved {
                     return ToolRefusal::new(format!(
-                        "{} changed nothing: {REMOTES_MOVED}.",
-                        asked.tool.name()
+                        "{} changed nothing: {}.",
+                        asked.tool.name(),
+                        moved.to_agent()
                     ));
                 }
                 ToolRefusal::new(format!(

@@ -332,10 +332,18 @@ impl ServerHandler for BrokerServer {
         // One reaching a Forge that a Setting, a posture or a Workspace keeps
         // from a caller it might otherwise be offered to says which: a list
         // read a moment ago may well have named it (ADR-0112).
-        if let Some(withheld) = named
+        if let Some((tool, withheld)) = named
             .and_then(BrokerTool::forge)
-            .and_then(|tool| tool.withheld(profile))
+            .and_then(|tool| Some((tool, tool.withheld(profile)?)))
         {
+            let moved = if tool.changes_a_forge() {
+                self.tools.remotes_moved(caller, profile).await
+            } else {
+                None
+            };
+            let withheld = moved.map_or(withheld, |moved| {
+                format!("{} is not offered: {moved}.", tool.name())
+            });
             return Ok(CallToolResult::error(vec![ContentBlock::text(withheld)]).into());
         }
         let Some(tool) = named.filter(|tool| tool.is_offered_to(profile)) else {

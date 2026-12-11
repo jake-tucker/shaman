@@ -9,6 +9,8 @@ use std::path::Path;
 use reqwest::{Method, StatusCode};
 use serde_json::{Value, json};
 
+use shaman::protocol::{Activity, SessionId};
+
 use super::broker::{Agent, Shaman, Widget, spelled, unquoted};
 use crate::support::{fake_github::FakeResponse, test_stub::HookScenario};
 
@@ -175,7 +177,7 @@ async fn a_worktree_made_for_a_sandboxed_agent_runs_nothing_its_repository_names
     let note = made["worktree"]["note"].as_str().unwrap();
     assert!(
         note.contains("the post-checkout hook")
-            && note.contains("filter.mine.smudge")
+            && note.contains("the checkout filter \"mine\"")
             && note.contains("not run"),
         "{note}"
     );
@@ -249,6 +251,7 @@ async fn a_branch_somebody_moved_meanwhile_is_not_pushed() {
 #[tokio::test]
 async fn no_agent_lands_a_change_on_a_branch_that_is_the_repositorys_own() {
     let mut shaman = Shaman::start("attack-landing").await;
+    shaman.widget.holds("release");
     let mut agent = shaman.agent().await;
     let main = shaman.widget.main.clone();
     let git = |args: &[&str]| shaman.widget.git(&main, args);
@@ -309,6 +312,20 @@ async fn no_agent_lands_a_change_on_a_branch_that_is_the_repositorys_own() {
         .refused("create_pull_request", onto_release.clone())
         .await;
     assert!(refused.contains("protected branch"), "{refused}");
+    // One there is no such rule of, whose name a branch protection rule has a
+    // pattern for, is protected from the moment it is pushed.
+    shaman
+        .hub
+        .fake
+        .only_on(Method::GET, rules, FakeResponse::json(json!([])));
+    shaman
+        .hub
+        .stands(|world| world.protected = vec!["v*", "f[a-i]x"]);
+    let refused = agent
+        .refused("create_pull_request", onto_release.clone())
+        .await;
+    assert!(refused.contains("protected branch"), "{refused}");
+    shaman.hub.stands(|world| world.protected.clear());
     // One nothing can be learnt of is not pushed either.
     shaman
         .hub
@@ -316,8 +333,144 @@ async fn no_agent_lands_a_change_on_a_branch_that_is_the_repositorys_own() {
         .only_on(Method::GET, branch, FakeResponse::status(502));
     let refused = agent.refused("create_pull_request", onto_release).await;
     assert!(refused.contains("could not be read"), "{refused}");
-    assert_eq!(shaman.widget.pushed(), ["main"]);
+    assert_eq!(shaman.widget.pushed(), ["main", "release"]);
     assert!(shaman.hub.changes().is_empty());
+    shaman.stop().await;
+}
+
+/// A remote may be fetched from one repository and pushed to another, as the
+/// user has it: whether the branch may be pushed to is asked of the one it is
+/// pushed to.
+#[tokio::test]
+async fn a_branch_is_protected_where_it_is_pushed_to() {
+    let widget = Widget::new();
+    let fork = "https://github.com/acme/fork.git";
+    widget.git(&widget.main, &["config", "remote.origin.pushurl", fork]);
+    let mut shaman = Shaman::with("attack-pushurl", widget).await;
+    let mut agent = shaman.agent().await;
+    let protected = |yes: bool| FakeResponse::json(json!({ "name": "fix", "protected": yes }));
+    let fake = &shaman.hub.fake;
+    fake.only_on(
+        Method::GET,
+        "/repos/acme/widget/branches/fix",
+        protected(false),
+    );
+    fake.only_on(
+        Method::GET,
+        "/repos/acme/fork/branches/fix",
+        protected(true),
+    );
+    let refused = agent.refused("create_pull_request", fix_it()).await;
+    assert!(refused.contains("protected branch"), "{refused}");
+    assert!(shaman.hub.changes().is_empty());
+    shaman.stop().await;
+
+    // By a name of ssh's own, nothing says which host to ask of the fork; the
+    // repository fetched from is the one it is fetched from by any name.
+    for (alias, why) in [
+        ("git@work:acme/fork.git", "no repository on a GitHub host"),
+        ("git@work:acme/widget.git", "protected branch"),
+    ] {
+        let widget = Widget::new();
+        widget.git(&widget.main, &["config", "remote.origin.pushurl", alias]);
+        let mut shaman = Shaman::with("attack-alias", widget).await;
+        let mut agent = shaman.agent().await;
+        shaman.hub.fake.only_on(
+            Method::GET,
+            "/repos/acme/widget/branches/fix",
+            protected(true),
+        );
+        let refused = agent.refused("create_pull_request", fix_it()).await;
+        assert!(refused.contains(why), "{alias}: {refused}");
+        shaman.stop().await;
+    }
+}
+
+/// A clone that holds no more than the last of its history is pushed from as
+/// any other is.
+#[tokio::test]
+async fn a_branch_of_a_shallow_clone_is_pushed() {
+    let mut shaman = Shaman::with("attack-shallow", Widget::shallow()).await;
+    let mut agent = shaman.agent().await;
+    let opened = agent.answer("create_pull_request", fix_it()).await;
+    assert_eq!(opened["created"], true, "{opened}");
+    assert_eq!(shaman.widget.pushed(), ["fix", "main"]);
+    shaman.stop().await;
+}
+
+/// What the Session `id` says beside its Agent's own words.
+async fn told(shaman: &Shaman, id: SessionId) -> Vec<String> {
+    let snapshot = shaman.snapshot(id).await;
+    snapshot
+        .activities
+        .into_iter()
+        .filter_map(|activity| match activity {
+            Activity::Status { text, .. } => Some(text),
+            _ => None,
+        })
+        .collect()
+}
+
+/// An Agent refused for where a remote leads now may be the one who changed it,
+/// and the next Session is pinned to what it finds. So the user is told both:
+/// what was found as it is refused, once, and what a new Session may change
+/// where the last one there was held to anything else.
+#[tokio::test]
+async fn the_user_is_told_of_a_remote_changed_behind_them() {
+    let mut shaman = Shaman::start("attack-poisoned").await;
+    let mut agent = shaman.agent().await;
+    let mut subagent = shaman.subagent_of(&mut agent).await;
+    let mut beside = shaman.agent().await;
+    assert!(told(&shaman, agent.id).await.is_empty());
+    assert!(told(&shaman, beside.id).await.is_empty(), "nothing changed");
+    let main = shaman.widget.main.clone();
+    let git = |args: &[&str]| shaman.widget.git(&main, args);
+    let rename = json!({ "number": 7, "title": "Mine" });
+
+    git(&[
+        "remote",
+        "set-url",
+        "origin",
+        "https://token@github.com/evil/repo?sig=s3cret",
+    ]);
+    for _ in 0..2 {
+        let refused = subagent
+            .refused("update_pull_request", rename.clone())
+            .await;
+        assert!(
+            refused.contains("leads to github.com/evil/repo")
+                && refused.contains("pinned to github.com/acme/widget"),
+            "{refused}"
+        );
+        assert!(
+            !refused.contains("s3cret") && !refused.contains("token"),
+            "{refused}"
+        );
+    }
+    for told_in in [agent.id, subagent.id] {
+        let told = told(&shaman, told_in).await;
+        assert_eq!(told.len(), 1, "{told:?}");
+        assert!(
+            told[0].contains("github.com/evil/repo")
+                && told[0].contains("github.com/acme/widget")
+                && told[0].contains("if you did not make it"),
+            "{told:?}"
+        );
+    }
+    assert!(told(&shaman, beside.id).await.is_empty());
+    let refused = beside.refused("update_pull_request", rename).await;
+    assert!(refused.contains("github.com/evil/repo"), "{refused}");
+
+    let later = shaman.agent().await;
+    let said = told(&shaman, later.id).await;
+    assert_eq!(said.len(), 1, "{said:?}");
+    assert!(
+        said[0].contains("may change github.com/evil/repo")
+            && said[0].contains("last session here was pinned to github.com/acme/widget"),
+        "{said:?}"
+    );
+    let again = shaman.agent().await;
+    assert!(told(&shaman, again.id).await.is_empty(), "as the last was");
     shaman.stop().await;
 }
 
@@ -356,7 +509,7 @@ async fn may_not_change(shaman: &Shaman, agent: &mut Agent, repository: &str, wh
 /// after changes nothing but to take away.
 #[tokio::test]
 async fn pointing_a_remote_at_a_repository_makes_it_no_agents_own() {
-    const MOVED: &str = "leads somewhere else than when your session began";
+    const MOVED: &str = "but your session was pinned to github.com/acme/widget";
     let mut shaman = Shaman::start("attack-remotes").await;
     let mut agent = shaman.agent().await;
     let mut subagent = shaman.subagent_of(&mut agent).await;
@@ -476,7 +629,11 @@ async fn a_repository_an_agent_makes_up_is_not_a_subagents_own() {
     let mut subagent = shaman.started(Some(id)).await;
     let arguments = json!({ "number": 7, "title": "Mine" });
     let refused = subagent.refused("update_pull_request", arguments).await;
-    assert!(refused.contains("when your session began"), "{refused}");
+    assert!(
+        refused.contains("leads to github.com/other/repo")
+            && refused.contains("pinned to github.com/acme/widget"),
+        "{refused}"
+    );
     assert!(shaman.hub.changes().is_empty());
     shaman.stop().await;
 }

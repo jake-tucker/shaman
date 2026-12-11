@@ -1035,7 +1035,9 @@ impl SessionStore {
                     .carried_steer_withdrawals(prompt_id, delivered.turn_id),
             );
         }
+        changes.extend(state.owed_remote_notices(session_id, delivered.turn_id));
         state.commit(&self.storage, session_id, changes)?;
+        state.forget_owed_remote_notices(session_id);
         let record = state
             .sessions
             .get_mut(&session_id)

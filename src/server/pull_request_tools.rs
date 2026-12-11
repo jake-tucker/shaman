@@ -43,7 +43,7 @@ use crate::{
         WorkspaceId,
     },
     provider::quoted::Quoted,
-    sessions::{ForgeStand, PinnedRemote},
+    sessions::{ForgeStand, MovedRemotes, PinnedRemote, spelled_repository},
     source_control::{PushRoute, RemoteLeads, without_credentials},
 };
 
@@ -169,9 +169,9 @@ pub(crate) struct OwnRepository {
 
 /// Why a repository may not be changed: it is none of the Session's own,
 /// perhaps only since its remotes `moved`.
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Debug)]
 pub(crate) struct ForeignRepository {
-    pub(crate) moved: bool,
+    pub(crate) moved: Option<MovedRemotes>,
 }
 
 /// What a Session's Agents may change on a Forge now.
@@ -180,20 +180,14 @@ pub(crate) struct Writable {
     /// The repositories its Workspace's `upstream` and `origin` lead to, of
     /// those the Session was pinned to.
     pub(crate) own: Vec<OwnRepository>,
-    /// Whether either leads somewhere the Session was not pinned to, as it
-    /// does once anyone — the Agent among them — changes it.
-    pub(crate) moved: bool,
+    /// Where either leads that the Session was not pinned to, as it does once
+    /// anyone — the Agent among them — changes it.
+    pub(crate) moved: Option<MovedRemotes>,
 }
-
-/// What an Agent is told where its Repository's remotes were changed since
-/// its Session began.
-pub(crate) const REMOTES_MOVED: &str = "the workspace's upstream or origin leads somewhere else than when your session began, and \
-     only what it led to then may be changed from it; a new session takes the change up, so tell \
-     the user";
 
 /// Whether `now`, a remote as it stands, leads nowhere `pinned` did not.
 fn is_held(pinned: &[PinnedRemote], now: &PinnedRemote) -> bool {
-    let itself = spelled(&now.repository);
+    let itself = spelled_repository(&now.repository);
     let same = pinned
         .iter()
         .filter(|pinned| pinned.repository == now.repository)
@@ -202,10 +196,6 @@ fn is_held(pinned: &[PinnedRemote], now: &PinnedRemote) -> bool {
         && now.leads_to.iter().all(|leads| {
             *leads == itself || same.iter().any(|pinned| pinned.leads_to.contains(leads))
         })
-}
-
-fn spelled(repository: &PinnedForgeRepository) -> String {
-    format!("{}/{}", repository.host, repository.repository)
 }
 
 impl OwnRepository {
@@ -291,7 +281,7 @@ impl PullRequests {
                 for url in leads.fetches.iter().chain(&leads.pushes) {
                     let place = of(url).map_or_else(
                         || without_credentials(url).into_owned(),
-                        |repository| spelled(&repository),
+                        |repository| spelled_repository(&repository),
                     );
                     if !leads_to.contains(&place) {
                         leads_to.push(place);
@@ -324,7 +314,8 @@ impl PullRequests {
 
     /// What the Agents of the Session `stand` is of may change now: what its
     /// Workspace's remotes lead to, every rewrite followed, as far as the
-    /// Session was pinned to it. Nothing, where that cannot be read.
+    /// Session was pinned to it. Nothing, where that cannot be read. Where they
+    /// lead anywhere else, the user is told as it is found.
     pub(crate) async fn writable(&self, stand: &ForgeStand) -> Writable {
         let Some(repository) = &stand.workspace.repository else {
             return Writable::default();
@@ -340,12 +331,13 @@ impl PullRequests {
             }
         };
         let mut writable = Writable::default();
+        let mut found = Vec::new();
         for (leads, now) in now {
             let Some(host) = ForgeHost::parse(&now.repository.host) else {
                 continue;
             };
             if !is_held(&stand.pinned, &now) {
-                writable.moved = true;
+                found.push(now);
             } else if self.forge.is_enabled_host(&host) {
                 writable.own.push(OwnRepository {
                     remote: OWN_REMOTES
@@ -356,6 +348,14 @@ impl PullRequests {
                     repository: now.repository.repository,
                 });
             }
+        }
+        if !found.is_empty() {
+            let moved = MovedRemotes {
+                pinned: stand.pinned.clone(),
+                found,
+            };
+            self.sessions.tell_remotes_moved(stand.session, &moved);
+            writable.moved = Some(moved);
         }
         writable
     }
@@ -705,14 +705,16 @@ impl PullRequests {
             own.host.as_str() == now.repository.host && own.repository == now.repository.repository
         });
         if !is_own || !is_held(&stand.pinned, &now) {
-            return Err(if writable.moved {
-                REMOTES_MOVED.to_owned()
-            } else {
-                format!(
-                    "the branch is pushed to {named:?}, which is neither the workspace's upstream \
-                     nor its origin, so it is not pushed for you; push it yourself and ask again"
-                )
-            });
+            return Err(writable.moved.map_or_else(
+                || {
+                    format!(
+                        "the branch is pushed to {named:?}, which is neither the workspace's \
+                         upstream nor its origin, so it is not pushed for you; push it yourself \
+                         and ask again"
+                    )
+                },
+                |moved| moved.to_agent(),
+            ));
         }
         if leads.pushes.len() != 1 {
             return Err(format!(
@@ -741,43 +743,80 @@ impl PullRequests {
         if is_own {
             return Ok(());
         }
-        Err(if writable.moved {
-            REMOTES_MOVED
-        } else {
-            "the pull request would be opened in a repository that is neither the workspace's \
-             upstream nor its origin"
-        }
-        .to_owned())
+        Err(writable.moved.map_or_else(
+            || {
+                "the pull request would be opened in a repository that is neither the workspace's \
+                 upstream nor its origin"
+                    .to_owned()
+            },
+            |moved| moved.to_agent(),
+        ))
     }
 
     /// Why no Agent may push to the branch `route` leads to, nor open a pull
     /// request of it: it is its repository's default branch, or one its host
     /// says is protected, so what is pushed there has landed. What cannot be
     /// learnt of it refuses it too.
+    ///
+    /// It is asked of every repository a push there reaches, its `pushurl` and
+    /// every rewrite followed, which need not be the one the remote names; the
+    /// URLs it was asked of are answered, so that nothing is pushed to another.
     pub(super) async fn agent_lands_on(
         &self,
         root: &Path,
         route: &PushRoute,
         priority: Priority,
-    ) -> Result<(), String> {
+    ) -> Result<Vec<String>, String> {
         let remotes = self.forge_remotes(root).await.map_err(Failure::words)?;
-        let (host, repository) = self
-            .repository_meant(&remotes, &route.remote)
-            .ok_or("the branch is pushed to no repository on a GitHub host")?;
-        let guard = self
-            .forge
-            .branch_guard(&host, &repository, &route.branch, priority)
-            .await
-            .map_err(|error| {
-                format!(
-                    "whether {} may be pushed to directly could not be read, so it was not: {}",
-                    route.branch, error.message
-                )
-            })?;
-        let why = match guard {
-            BranchGuard::None => return Ok(()),
-            BranchGuard::Default => "the repository's default branch",
-            BranchGuard::Protected => "a protected branch",
+        let leads = self
+            .source_control
+            .remote_leads(root, &[&route.remote])
+            .await?
+            .pop();
+        let pushes = leads.map(|leads| leads.pushes).unwrap_or_default();
+        let mut reached = Vec::new();
+        for url in &pushes {
+            // One on a host that is none known — an alias of ssh's, say — is
+            // the remote's repository by another way, where it names the same.
+            let known = self
+                .forge
+                .remote_target(url)
+                .filter(|(host, _)| self.forge.is_enabled_host(host));
+            let repository = known.or_else(|| {
+                self.repository_meant(&remotes, &route.remote)
+                    .filter(|(_, named)| {
+                        crate::forge::host::repository_path(url)
+                            .is_none_or(|path| path.eq_ignore_ascii_case(named))
+                    })
+            });
+            reached.push(repository);
+        }
+        if pushes.is_empty() {
+            reached.push(self.repository_meant(&remotes, &route.remote));
+        }
+        let mut guarded = None;
+        for repository in reached {
+            let (host, repository) =
+                repository.ok_or("the branch is pushed to no repository on a GitHub host")?;
+            let guard = self
+                .forge
+                .branch_guard(&host, &repository, &route.branch, priority)
+                .await
+                .map_err(|error| {
+                    format!(
+                        "whether {} may be pushed to directly could not be read, so it was not: {}",
+                        route.branch, error.message
+                    )
+                })?;
+            guarded = match guard {
+                BranchGuard::None => continue,
+                BranchGuard::Default => Some("the repository's default branch"),
+                BranchGuard::Protected => Some("a protected branch"),
+            };
+            break;
+        }
+        let Some(why) = guarded else {
+            return Ok(pushes);
         };
         Err(format!(
             "{} is {why}, which no agent pushes to or opens a pull request from through Shaman; \

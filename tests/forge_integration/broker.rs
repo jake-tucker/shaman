@@ -111,6 +111,8 @@ pub(super) struct World {
     pub(super) labels: Vec<&'static str>,
     /// After how many more reads made to change a pull request it is merged.
     merged_at_read: Option<u32>,
+    /// The patterns of the branch protection rules of every repository.
+    pub(super) protected: Vec<&'static str>,
 }
 
 impl Default for World {
@@ -129,6 +131,7 @@ impl Default for World {
             renamed: None,
             labels: vec!["bug"],
             merged_at_read: None,
+            protected: Vec::new(),
         }
     }
 }
@@ -210,6 +213,9 @@ impl World {
             "mergeCommitAllowed": false, "squashMergeAllowed": true, "rebaseMergeAllowed": true,
             "pullRequest": number.map(|number| self.pull_request(repository, number)),
             "pullRequests": { "nodes": branch },
+            "branchProtectionRules": page(
+                self.protected.iter().map(|pattern| json!({ "pattern": pattern })).collect()
+            ),
         })
     }
 
@@ -463,6 +469,41 @@ impl Widget {
         );
         widget.commit("fix.txt");
         widget
+    }
+
+    /// The same, cloned no deeper than `main`'s tip, which has moved on since.
+    pub(super) fn shallow() -> Self {
+        let widget = Self::new();
+        widget.git(&widget.main, &["switch", "--quiet", "main"]);
+        widget.commit("before.txt");
+        widget.git(&widget.main, &["push", "--quiet"]);
+        let shallow = widget.main.with_file_name("shallow");
+        // A path on Windows begins with its drive, not with a slash.
+        let origin = format!(
+            "file:///{}",
+            spelled(&widget.origin).trim_start_matches('/')
+        );
+        widget.git(
+            widget.origin.parent().unwrap(),
+            &["clone", "--quiet", "--depth=1", &origin, &spelled(&shallow)],
+        );
+        widget.commit("after.txt");
+        widget.git(&widget.main, &["push", "--quiet"]);
+        let widget = Self {
+            main: shallow,
+            ..widget
+        };
+        let url = "https://github.com/acme/widget.git";
+        widget.git(&widget.main, &["remote", "set-url", "origin", url]);
+        widget.git(&widget.main, &["switch", "--quiet", "-c", "fix"]);
+        widget.commit("fix.txt");
+        widget
+    }
+
+    /// Has GitHub's repository hold `branch`, where `main` stands.
+    pub(super) fn holds(&self, branch: &str) {
+        let reference = format!("refs/heads/{branch}");
+        self.git(&self.origin, &["update-ref", &reference, "refs/heads/main"]);
     }
 
     pub(super) fn configure(&self, key: &str, value: &str) {

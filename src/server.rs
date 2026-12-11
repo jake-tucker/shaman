@@ -99,7 +99,7 @@ mod updates;
 mod wsl;
 
 pub(crate) use git_actions::{AgentPullRequest, ForAgent, GitActions};
-pub(crate) use pull_request_tools::{PullRequestRefusal, REMOTES_MOVED, Within};
+pub(crate) use pull_request_tools::{PullRequestRefusal, Within};
 pub(crate) use pull_requests::{PullRequests, WatchRefusal};
 
 use operations::{

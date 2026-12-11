@@ -335,7 +335,7 @@ impl BrokerTools {
         services.issues.for_agent_of(AgentScopes {
             workspace: stand.workspace.id.clone(),
             repositories,
-            moved: writable.moved.then_some(crate::server::REMOTES_MOVED),
+            moved: writable.moved.map(|moved| moved.to_agent()),
         })
     }
 
