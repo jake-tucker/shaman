@@ -14,6 +14,7 @@ use shaman::{
 
 use super::fixture::{Fixture, access_to, host};
 use crate::support::{
+    PROGRESS_DEADLINE,
     fake_github::{FakeGithub, FakeResponse, Flavor},
     test_stub::{FakeGh, SessionBus},
 };
@@ -299,17 +300,30 @@ async fn a_hanging_host_listing_is_not_run_again_for_every_lookup() {
     let enterprise = host("ghe.example.test");
     let lookup = || fixture.forge.credential(&enterprise, None);
 
-    // While `gh` hangs, more time passes than it is believed for.
-    let hanging = async {
-        let deadline = Instant::now() + Duration::from_secs(5);
-        while listings() == 0 {
+    // Looks the host up, more time passing as `gh` hangs than it is believed
+    // for, until a run of it was given up on that had begun: on a busy machine
+    // one may be given up on before it says it was run at all, and is then run
+    // again once it is believed no longer.
+    let hangs_listing = async |times: usize| {
+        let deadline = Instant::now() + PROGRESS_DEADLINE;
+        while listings() < times {
             assert!(Instant::now() < deadline, "gh never ran");
-            tokio::time::sleep(Duration::from_millis(5)).await;
+            hand.advance(Duration::from_secs(11));
+            let hanging = async {
+                while listings() < times {
+                    tokio::time::sleep(Duration::from_millis(5)).await;
+                }
+                hand.advance(Duration::from_secs(11));
+                std::future::pending().await
+            };
+            let refused = tokio::select! {
+                refused = lookup() => refused,
+                () = hanging => unreachable!("it waits for the lookup"),
+            };
+            assert_eq!(refused.unwrap_err().kind, ForgeErrorKind::NotConfigured);
         }
-        hand.advance(Duration::from_secs(11));
     };
-    let (refused, ()) = tokio::join!(lookup(), hanging);
-    assert_eq!(refused.unwrap_err().kind, ForgeErrorKind::NotConfigured);
+    hangs_listing(1).await;
     for _ in 0..2 {
         assert_eq!(
             lookup().await.unwrap_err().kind,
@@ -317,8 +331,7 @@ async fn a_hanging_host_listing_is_not_run_again_for_every_lookup() {
         );
     }
     assert_eq!(listings(), 1, "a failed listing was not remembered");
-    hand.advance(Duration::from_secs(11));
-    let _ = lookup().await;
+    hangs_listing(2).await;
     assert_eq!(listings(), 2);
     drop(hung);
 }
