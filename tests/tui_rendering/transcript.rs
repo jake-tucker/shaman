@@ -7,7 +7,7 @@ use crate::tui_rendering::{
         PANDA, buffer_rows, click_mouse, connected_application,
         connected_application_with_terminal_facts, failed_session_snapshot, model_descriptor,
         navigable_session_snapshot, rendered_application_buffer, rendered_application_rows_at,
-        rendered_row, text_position, workspace_dir,
+        rendered_row, settled, text_position, workspace_dir,
     },
 };
 use crossterm::event::{
@@ -153,6 +153,23 @@ async fn apply_next_session_event(
         .handle_event(ApplicationEvent::Session(event.clone()))
         .expect("apply session event to headless application");
     event
+}
+
+/// Applies what `subscription` says up to the change `sought` looks for, past
+/// whatever else the Server has to say of the Session meanwhile.
+async fn apply_session_events_until(
+    application: &mut Application,
+    subscription: &mut SessionSubscription,
+    sought: impl Fn(&SessionChange) -> bool,
+) {
+    loop {
+        if let SessionEvent::Updated(update) =
+            apply_next_session_event(application, subscription).await
+            && update.changes.iter().any(&sought)
+        {
+            return;
+        }
+    }
 }
 
 #[test]
@@ -712,6 +729,9 @@ async fn streamed_agent_markdown_updates_one_unboxed_row_through_the_real_sessio
     let session_id = created.session.id;
     let prompt_id = PromptId::new();
     let turn_id = TurnId::new();
+    // Its own first Turn fails beside what is streamed here: it has before any
+    // of that is, so it is in what the stream begins with.
+    settled(&client, session_id).await;
     let mut subscription = client
         .subscribe_session(session_id)
         .await
@@ -777,7 +797,7 @@ async fn streamed_agent_markdown_updates_one_unboxed_row_through_the_real_sessio
         )
         .await
         .expect("start an active turn for agent output");
-    apply_next_session_event(&mut application, &mut subscription).await;
+    apply_session_events_until(&mut application, &mut subscription, |change| matches!(change, SessionChange::MessageAdded { message } if message.turn_id == turn_id)).await;
 
     let output = server.agent_output();
     output
@@ -793,7 +813,10 @@ async fn streamed_agent_markdown_updates_one_unboxed_row_through_the_real_sessio
         )
         .await
         .expect("publish status activity");
-    apply_next_session_event(&mut application, &mut subscription).await;
+    apply_session_events_until(&mut application, &mut subscription, |change| {
+        matches!(change, SessionChange::ActivityAdded { .. })
+    })
+    .await;
 
     let message_id = MessageId::new();
     output
@@ -806,7 +829,7 @@ async fn streamed_agent_markdown_updates_one_unboxed_row_through_the_real_sessio
         )
         .await
         .expect("start agent message");
-    apply_next_session_event(&mut application, &mut subscription).await;
+    apply_session_events_until(&mut application, &mut subscription, |change| matches!(change, SessionChange::MessageAdded { message } if message.id == message_id)).await;
     output
         .emit(
             session_id,
@@ -817,7 +840,10 @@ async fn streamed_agent_markdown_updates_one_unboxed_row_through_the_real_sessio
             },
         ).await
         .expect("publish first agent message chunk");
-    apply_next_session_event(&mut application, &mut subscription).await;
+    apply_session_events_until(&mut application, &mut subscription, |change| {
+        matches!(change, SessionChange::MessageContentAppended { .. })
+    })
+    .await;
 
     let partial = rendered_application_buffer(&application, 100, 35);
     assert_eq!(
@@ -840,12 +866,18 @@ async fn streamed_agent_markdown_updates_one_unboxed_row_through_the_real_sessio
         )
         .await
         .expect("publish final agent message chunk");
-    apply_next_session_event(&mut application, &mut subscription).await;
+    apply_session_events_until(&mut application, &mut subscription, |change| {
+        matches!(change, SessionChange::MessageContentAppended { .. })
+    })
+    .await;
     output
         .emit(session_id, AgentOutput::MessageCompleted { message_id })
         .await
         .expect("complete agent message");
-    apply_next_session_event(&mut application, &mut subscription).await;
+    apply_session_events_until(&mut application, &mut subscription, |change| {
+        matches!(change, SessionChange::MessageCompleted { .. })
+    })
+    .await;
 
     let completed = rendered_application_buffer(&application, 100, 35);
     let rows = buffer_rows(&completed);

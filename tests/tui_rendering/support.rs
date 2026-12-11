@@ -11,7 +11,7 @@ use ratatui::{
     style::Color,
 };
 use shaman::{
-    managed_client::{ManagedEvent, SessionEvent},
+    managed_client::{ManagedClient, ManagedEvent, SessionEvent},
     protocol::{
         Activity, ActivityId, AgentSelection, Approval, ApprovalId, ApprovalOutcome,
         ApprovalSubject, Decision, EffectiveSettings, ExecutionDirectory, Health, LifecycleState,
@@ -29,9 +29,28 @@ use shaman::{
 };
 use uuid::Uuid;
 
+use crate::support::deadlines::PROGRESS_DEADLINE;
 pub use crate::support::drawn::{
     rendered_application_rows_at, rendered_rows_at, type_terminal_text,
 };
+
+/// The Session as the Server holds it once its failed first Turn has settled.
+pub async fn settled(client: &ManagedClient, session_id: SessionId) -> SessionSnapshot {
+    tokio::time::timeout(PROGRESS_DEADLINE, async {
+        loop {
+            let snapshot = client
+                .read_session(session_id)
+                .await
+                .expect("read the session");
+            if snapshot.session.working_since.is_none() {
+                return snapshot;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+        }
+    })
+    .await
+    .expect("the session settles")
+}
 
 /// A Workspace directory whose [`path`](Self::path) is the canonical reading
 /// — the one a launching client holds and the server roots Sessions at — so
