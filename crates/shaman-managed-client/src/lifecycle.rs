@@ -181,7 +181,10 @@ pub(super) async fn shutdown_registered_instance(
                 biased;
                 answered = &mut probing => {
                     target_unreachable = !answered;
-                    probing = Box::pin(answers());
+                    // Asked again only while there is anything left to learn.
+                    if answered {
+                        probing = Box::pin(answers());
+                    }
                 }
                 () = &mut look_again => continue,
             }
