@@ -651,3 +651,39 @@ fn this_machines_own_sessions_are_limited_by_nothing() {
     assert_eq!(unavailable(&model, SemanticCommandId::SessionNew), None);
     assert_eq!(model.access_in_view().why_not_operated(), None);
 }
+
+/// What changes a Session from its row, or from a Subagent's, is refused before it is asked, as it is from the
+/// composer.
+#[test]
+fn a_session_that_may_only_be_read_is_neither_settled_stopped_nor_deleted() {
+    let mut model = toward_studio(PeerGrantPreset::Observe.grant());
+    let there = SessionReference::new(studio(), SessionId::new());
+    let here = SessionReference::new(Outlook::Local, SessionId::new());
+    for refused in [
+        ReaderAct::Settle {
+            session: there.clone(),
+            settled: true,
+        },
+        ReaderAct::StopSubagent(there.clone()),
+    ] {
+        let applied = act(&mut model, refused);
+        assert!(matches!(applied.transition, ClientTransition::Continue));
+        assert_eq!(model.composer_line(), Some(READ_ONLY));
+    }
+    assert_eq!(
+        model.delete_session_refusal(&there).as_deref(),
+        Some(READ_ONLY)
+    );
+    assert_eq!(model.delete_session_refusal(&here), None);
+    let applied = act(
+        &mut model,
+        ReaderAct::Settle {
+            session: here,
+            settled: true,
+        },
+    );
+    assert!(matches!(
+        applied.transition,
+        ClientTransition::SettleSession { .. }
+    ));
+}

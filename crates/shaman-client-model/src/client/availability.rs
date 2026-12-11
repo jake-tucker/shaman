@@ -188,6 +188,9 @@ impl ClientModel {
         &self,
         session: &shaman_protocol::SessionReference,
     ) -> Option<String> {
+        if let Some(why) = self.access_on(&session.origin).why_not_operated() {
+            return Some(why);
+        }
         let is_subagent = (self.open.reference() == Some(session)
             && self.open_session_is_subagent())
             || self

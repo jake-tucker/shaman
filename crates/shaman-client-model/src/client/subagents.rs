@@ -1207,6 +1207,35 @@ mod tests {
         assert_eq!(model.subagent_bar().map(|bar| bar.queued), Some(2));
     }
 
+    /// On a Remote it is this side that is held to a limit; on this machine it is the Peer the Subagent works for.
+    #[test]
+    fn a_subagent_held_to_a_limit_says_so_and_whose_limit_it_is() {
+        let (mut on_studio, p, r, _) = local_tree_with_remote_subagents();
+        let mut on_this_machine = ClientModel::new(Workspace::directory(PathBuf::from(".")));
+        let mut snapshot = remote_subagent_snapshot(r, p);
+        snapshot.session.approval_posture = Some(shaman_protocol::SessionApprovalPosture {
+            value: shaman_protocol::ApprovalPosture::Claude {
+                permission_mode: shaman_protocol::ClaudePermissionMode::AcceptEdits,
+            },
+            pinned: false,
+            application: shaman_protocol::ApprovalPostureApplication::Applied,
+            clamped: true,
+        });
+        for (model, origin, capped_by) in [
+            (&mut on_studio, studio(), "Capped by studio's posture limit"),
+            (
+                &mut on_this_machine,
+                Outlook::Local,
+                "Capped by laptop's posture limit",
+            ),
+        ] {
+            open_attached(model, SessionReference::new(origin, r), snapshot.clone());
+            let bar = model.subagent_bar().expect("a Subagent's bar stands");
+            assert_eq!(bar.posture.as_deref(), Some("Accept edits (capped)"));
+            assert_eq!(bar.posture_capped_by.as_deref(), Some(capped_by));
+        }
+    }
+
     #[test]
     fn a_remote_subagent_deleted_on_its_server_ends_while_the_outlook_stays() {
         let (mut model, p, r, _) = local_tree_with_remote_subagents();

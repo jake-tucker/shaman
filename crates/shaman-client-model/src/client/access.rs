@@ -65,6 +65,20 @@ impl ClientModel {
         self.connection.is_unreachable(origin) || !self.access_on(origin).operates()
     }
 
+    /// Refuses an act on a Session of `origin` where that is an Unreachable
+    /// Remote or one that does not let this side operate Sessions, saying why
+    /// on the composer line; answers whether it did.
+    pub fn refuse_act_on(&mut self, origin: &Outlook) -> bool {
+        if self.refuse_origin_if_unreachable(origin).is_some() {
+            return true;
+        }
+        let Some(why) = self.access_on(origin).why_not_operated() else {
+            return false;
+        };
+        self.say(why);
+        true
+    }
+
     /// Whether what the open Session waits on its reader for is shown and not
     /// to be answered from here.
     pub fn interventions_are_read_only(&self) -> bool {

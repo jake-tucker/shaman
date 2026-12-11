@@ -1315,7 +1315,7 @@ impl ClientModel {
                 destination,
             } => Applied::asking(self.move_session(session, destination)),
             ReaderAct::Settle { session, settled } => {
-                if self.refuse_origin_if_unreachable(&session.origin).is_some() {
+                if self.refuse_act_on(&session.origin) {
                     Applied::default()
                 } else {
                     Applied::asking(ClientTransition::SettleSession { session, settled })
@@ -1467,7 +1467,7 @@ impl ClientModel {
                 ))
             }
             ReaderAct::StopSubagent(session) => {
-                if self.refuse_origin_if_unreachable(&session.origin).is_some() {
+                if self.refuse_act_on(&session.origin) {
                     Applied::default()
                 } else {
                     Applied::asking(ClientTransition::InterruptSession { session })
