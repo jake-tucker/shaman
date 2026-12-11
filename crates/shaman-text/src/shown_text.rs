@@ -10,7 +10,10 @@ use icu_properties::{
     props::{DefaultIgnorableCodePoint, GeneralCategory},
 };
 
-use crate::ansi::{AnsiScanner, FragmentRole};
+use crate::{
+    ansi::{AnsiScanner, FragmentRole},
+    legible::joins,
+};
 
 /// The first characters of a key fingerprint: enough to tell two machines
 /// known by one name apart wherever they are named.
@@ -96,7 +99,7 @@ const MARKS_PER_CHARACTER: usize = 4;
 
 /// `text` with each character bearing no more than [`MARKS_PER_CHARACTER`], and
 /// no mark standing on nothing at its head.
-fn marks_held(text: &str) -> String {
+pub(crate) fn marks_held(text: &str) -> String {
     let category = CodePointMapData::<GeneralCategory>::new();
     let mut held = String::with_capacity(text.len());
     let mut marks = None;
@@ -116,7 +119,10 @@ fn marks_held(text: &str) -> String {
             }
         } else {
             held.push(character);
-            marks = Some(0);
+            // What only joins it to the next bears nothing of its own.
+            if !joins(character) {
+                marks = Some(0);
+            }
         }
     }
     held
@@ -127,7 +133,7 @@ fn marks_held(text: &str) -> String {
 /// than its leavings being taken for text: the eight-bit introducers, those of
 /// strings it takes no separate note of, and an escape that only cancels the
 /// one before it.
-fn introducers_spelled_out(text: &str) -> String {
+pub(crate) fn introducers_spelled_out(text: &str) -> String {
     let mut spelled = String::with_capacity(text.len());
     let mut after_escape = false;
     for character in text.chars() {
