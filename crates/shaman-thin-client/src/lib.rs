@@ -127,6 +127,9 @@ pub struct CoreTimings {
     /// answer before it reads Unreachable, where every way has not failed
     /// sooner.
     pub unreachable_after: Duration,
+    /// How long a way that did not answer waits before it is asked again,
+    /// while the sheet listing it is up.
+    pub ways_asked_again: Duration,
     /// How long a draft waits after its last change before it is written to
     /// the core's directory: a moment after typing stops.
     pub draft_written_after: Duration,
@@ -148,6 +151,7 @@ impl Default for CoreTimings {
             settle_after: listing::SETTLE_AFTER,
             check_deadline: Duration::from_secs(2),
             unreachable_after: Duration::from_secs(3),
+            ways_asked_again: Duration::from_secs(5),
             draft_written_after: Duration::from_secs(1),
         }
     }
@@ -272,11 +276,18 @@ impl ThinClient {
     }
 
     /// Tells `listener` what the Servers section of the sheet shows now, and
-    /// again on every change, until the subscription is cancelled.
+    /// again on every change, until the subscription is cancelled. A way that
+    /// reads as not answering is asked again meanwhile, as the sheet is up.
     pub fn watch_servers(&self, listener: Arc<dyn ServersListener>) -> Arc<Subscription> {
-        self.watch(self.inner.remotes.servers(), move |servers| {
-            listener.changed(servers);
-        })
+        let remotes = self.inner.remotes.clone();
+        let pace = self.inner.timings.ways_asked_again;
+        let telling = telling(remotes.servers(), move |servers| listener.changed(servers));
+        Subscription::of(self.runtime().spawn(async move {
+            tokio::select! {
+                () = telling => {}
+                () = remotes.ask_unanswered_again(pace) => {}
+            }
+        }))
     }
 
     /// What was last half given the Questionnaire `questionnaire` of the
@@ -757,19 +768,22 @@ impl ThinClient {
 /// change, until the subscription is cancelled or the model goes.
 pub(crate) fn watching<T: Clone + Send + Sync + 'static>(
     runtime: &tokio::runtime::Handle,
-    mut model: watch::Receiver<T>,
+    model: watch::Receiver<T>,
     tell: impl Fn(T) + Send + 'static,
 ) -> Arc<Subscription> {
-    let task = runtime.spawn(async move {
-        loop {
-            let current = model.borrow_and_update().clone();
-            tell(current);
-            if model.changed().await.is_err() {
-                break;
-            }
+    Subscription::of(runtime.spawn(telling(model, tell)))
+}
+
+/// Tells `tell` what `model` holds now, and again on every change, until the
+/// model goes.
+async fn telling<T: Clone>(mut model: watch::Receiver<T>, tell: impl Fn(T)) {
+    loop {
+        let current = model.borrow_and_update().clone();
+        tell(current);
+        if model.changed().await.is_err() {
+            break;
         }
-    });
-    Subscription::of(task)
+    }
 }
 
 impl Drop for ThinClient {

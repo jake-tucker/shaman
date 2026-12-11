@@ -89,6 +89,7 @@ pub fn timings() -> CoreTimings {
             attachment_fetch_timeout: PROGRESS_DEADLINE,
         },
         act_bound: PROGRESS_DEADLINE,
+        ways_asked_again: Duration::from_millis(100),
         ..shaman_thin_client::CoreTimings::default()
     }
 }

@@ -195,6 +195,41 @@ async fn a_remote_renamed_keeps_its_pairing_and_what_was_remembered_for_it() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
+async fn a_way_that_did_not_answer_is_asked_again_while_the_sheet_listing_it_is_up() {
+    let desk = ServingServer::start("thin-asked-again").await;
+    let gate = Gate::open(desk.serving_address()).await;
+    let phone = Phone::new();
+    pair_by(&phone, &desk, Way::Direct(gate.address()), "desk").await;
+    // The app is opened as nothing reaches it.
+    gate.shut_now();
+    let phone = phone.relaunched();
+    let reads = |servers: &shaman_thin_client::Servers, state| {
+        servers.remotes[0].ways.iter().all(|way| way.state == state)
+    };
+    let sheet = phone.hear_servers();
+    phone
+        .servers_until(|servers| reads(servers, WayState::NotAnswering))
+        .await;
+
+    gate.open_now();
+    tokio::time::timeout(support::PROGRESS_DEADLINE, async {
+        while !sheet
+            .heard()
+            .last()
+            .is_some_and(|servers| reads(servers, WayState::Answering))
+        {
+            tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+        }
+    })
+    .await
+    .expect("it answers now, and the sheet says so");
+
+    drop(sheet);
+    desk.shutdown().await;
+    phone.shutdown();
+}
+
+#[tokio::test(flavor = "multi_thread")]
 async fn a_name_the_shared_rule_refuses_or_another_remote_holds_is_refused_beside_it() {
     let desk = ServingServer::start("thin-rename-refused-desk").await;
     let lab = ServingServer::start("thin-rename-refused-lab").await;
