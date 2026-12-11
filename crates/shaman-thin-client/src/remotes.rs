@@ -4,7 +4,8 @@
 //! The Remotes' records are the redeemer's, in `remotes.json`; the order they
 //! were last turned toward is the thin Client's own, in its file. Each
 //! Remote's ways are asked, each alone, whether they answer when the core
-//! opens and when the Remote is paired.
+//! opens and when the Remote is paired, and one that did not is asked again
+//! for as long as the sheet is up.
 //!
 //! Each window has an Outlook of its own, a [`WindowOutlook`]: it begins as
 //! the phone was last turned, by any window, and goes its own way from there,
@@ -16,6 +17,7 @@ use std::{
         Arc, Mutex, Weak,
         atomic::{AtomicU64, AtomicUsize, Ordering},
     },
+    time::Duration,
 };
 
 use shaman_client_model::remote_access::RemoteAccess;
@@ -714,6 +716,30 @@ impl Remotes {
             }
         }
         self.refresh();
+    }
+
+    /// Asks again, at once and each time `pace` passes, each Remote a way of
+    /// which did not answer when last asked, for as long as this is awaited:
+    /// what kept it from answering then may have passed, and nothing else
+    /// would ever say so.
+    pub async fn ask_unanswered_again(&self, pace: Duration) {
+        loop {
+            let unanswered = self
+                .servers
+                .borrow()
+                .remotes
+                .iter()
+                .filter(|row| {
+                    row.ways
+                        .iter()
+                        .any(|way| way.state == WayState::NotAnswering)
+                })
+                .map(|row| row.name.clone())
+                .collect::<Vec<_>>();
+            futures_util::future::join_all(unanswered.iter().map(|name| self.ask_ways_again(name)))
+                .await;
+            tokio::time::sleep(pace).await;
+        }
     }
 
     /// The generation of the Pairing the Remote `name` is held under.
