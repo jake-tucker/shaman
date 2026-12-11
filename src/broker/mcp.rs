@@ -54,7 +54,8 @@ use serde_json::Value;
 use tokio::sync::watch;
 
 use super::{
-    BROKER_PATH, BrokerAccess, BrokerCaller, BrokerProfile,
+    BROKER_PATH, BrokerAccess, BrokerCaller, BrokerCalls, BrokerProfile,
+    access::CallNames,
     tools::{
         BrokerTool, BrokerTools, ProgressReporter, ToolCall, ToolProgress, any_forge_tool_offered,
     },
@@ -138,7 +139,7 @@ async fn serve(State(route): State<BrokerRoute>, mut request: Request) -> Respon
     if !route.access.is_enabled() {
         return StatusCode::NOT_FOUND.into_response();
     }
-    let Some((caller, note)) = route.access.presented(request.headers()) else {
+    let Some(presented) = route.access.presented(request.headers()) else {
         return (
             StatusCode::UNAUTHORIZED,
             [(WWW_AUTHENTICATE, HeaderValue::from_static("Bearer"))],
@@ -146,8 +147,9 @@ async fn serve(State(route): State<BrokerRoute>, mut request: Request) -> Respon
         )
             .into_response();
     };
-    request.extensions_mut().insert(caller);
-    request.extensions_mut().insert(CallerNote(note));
+    request.extensions_mut().insert(presented.caller);
+    request.extensions_mut().insert(presented.calls);
+    request.extensions_mut().insert(CallerNote(presented.note));
     route.transport.handle(request).await.map(Body::new)
 }
 
@@ -223,19 +225,34 @@ fn caller_note(context: &RequestContext<RoleServer>) -> Option<Arc<str>> {
         .and_then(|note| note.0.clone())
 }
 
-/// The Provider's own identity for the Agent making a call, where the call's
-/// `_meta` names one. Codex names the thread making each call in
-/// `_meta.threadId` — a native Subagent's own thread for that Subagent's call
-/// — and a native Codex Subagent is known by its thread's id. The
-/// `_meta.sessionId` beside it names the thread at the top of the tree
+/// The keys a call's `_meta` names the tool use it is under, as Claude and
+/// Copilot spell them. Copilot's is a contract of its own documentation's;
+/// Claude's is not, so a Claude that stops sending it has its calls answered
+/// for nobody while a native Subagent is at work.
+const TOOL_USE_KEYS: [&str; 2] = ["claudecode/toolUseId", "com.github.copilot/toolCallId"];
+
+/// How a call's `_meta` names the Agent making it. Codex names the thread
+/// making each call in `_meta.threadId` — a native Subagent's own thread for
+/// that Subagent's call — and a native Codex Subagent is known by its thread's
+/// id. The `_meta.sessionId` beside it names the thread at the top of the tree
 /// whichever thread calls, so it is never read. Claude's and Copilot's calls
-/// name no Agent Shaman knows a Session by, so they name none here
+/// name no Agent, but the tool use each is
 /// (`docs/validation/0408-subagent-mcp-attribution.md`).
-fn calling_agent(meta: &RequestMetaObject) -> Option<ProviderSubagentId> {
-    meta.get("threadId")
-        .and_then(Value::as_str)
-        .map(ProviderSubagentId::new)
+fn calling_agent(meta: &RequestMetaObject) -> CallNames {
+    let named = |key: &str| meta.get(key).and_then(Value::as_str);
+    if let Some(thread) = named("threadId") {
+        return CallNames::Agent(ProviderSubagentId::new(thread));
+    }
+    TOOL_USE_KEYS
+        .into_iter()
+        .find_map(named)
+        .map_or(CallNames::Nobody, |id| CallNames::ToolUse(id.to_owned()))
 }
+
+/// What a call nobody can be named for is refused with.
+const UNPLACED: &str = "Shaman could not tell whether you or one of your own subagents made this \
+    call, and a subagent may not do all that you may, so nothing was done. Call again; if it is \
+    refused still, wait until your own subagents have finished.";
 
 impl ServerHandler for BrokerServer {
     fn get_info(&self) -> InitializeResult {
@@ -320,9 +337,19 @@ impl ServerHandler for BrokerServer {
         let Some(caller) = caller(&context) else {
             return Err(unidentified_caller());
         };
-        let caller = self
+        let calls = context
+            .extensions
+            .get::<Parts>()
+            .and_then(|parts| parts.extensions.get::<BrokerCalls>())
+            .cloned()
+            .unwrap_or_default();
+        let Ok(caller) = self
             .tools
-            .attribute(caller, calling_agent(&context.meta).as_ref());
+            .attribute(caller, &calling_agent(&context.meta), &calls)
+            .await
+        else {
+            return Ok(CallToolResult::error(vec![ContentBlock::text(UNPLACED)]).into());
+        };
         // What the caller is offered is read as the Settings stand now, so a
         // change reaches the very next call. A Tool the caller is not offered
         // is no Tool of the Broker's as far as that caller can tell, so the

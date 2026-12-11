@@ -201,7 +201,8 @@ pub(super) async fn start_claude_session(
             resume,
             request.execution_directory.clone(),
             timings.cache_lifetimes,
-        ),
+        )
+        .telling_broker_calls(request.broker.as_ref().map(|broker| broker.calls().clone())),
         questionnaires.clone(),
         approvals.clone(),
         context.clone(),

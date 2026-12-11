@@ -433,6 +433,9 @@ pub struct ServerTimings {
     /// How often a Broker wait still waiting reports progress, keeping the
     /// idle window of the harness that called it open (ADR 0034).
     pub broker_wait_progress_interval: Duration,
+    /// How long a Broker call waits for its Provider to say which of the Agents
+    /// on its connection made it.
+    pub broker_call_placed_within: Duration,
     /// How long a Sidekick's Clone of a Repository URL may run before it is
     /// stopped and refused, leaving nothing behind: well within the fifteen
     /// minutes every Provider allows a Broker call, so a Repository too big
@@ -583,6 +586,7 @@ impl Default for ServerTimings {
             config_document_check_interval: Duration::from_secs(1),
             broker_wait_second: broker::WaitTimings::default().second,
             broker_wait_progress_interval: broker::WaitTimings::default().progress_every,
+            broker_call_placed_within: broker::CALL_PLACED_WITHIN,
             workspace_clone_timeout: Duration::from_secs(10 * 60),
             workspace_clone_settle: Duration::from_secs(3),
             attachment_grace: crate::attachments::ATTACHMENT_GRACE,
@@ -1091,6 +1095,12 @@ impl ServerTimings {
     /// Sets how often a Broker wait still waiting reports progress.
     pub fn with_broker_wait_progress_interval(mut self, interval: Duration) -> Self {
         self.broker_wait_progress_interval = interval;
+        self
+    }
+    /// Bounds how long a Broker call waits to be told who made it, so a test
+    /// sees one nobody can be named for refused without waiting out the default.
+    pub fn with_broker_call_placed_within(mut self, within: Duration) -> Self {
+        self.broker_call_placed_within = within;
         self
     }
     /// Bounds how long a Sidekick's Clone may run; injectable so a test sees
@@ -2786,6 +2796,7 @@ async fn started(
             second: timings.broker_wait_second,
             progress_every: timings.broker_wait_progress_interval,
         })
+        .placing_calls_within(timings.broker_call_placed_within)
         .with_clock(timings.clock.clone())
         .with_forge(
             forge_standing,

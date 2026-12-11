@@ -348,9 +348,9 @@ pub(super) fn list_workspaces_schema(profile: BrokerProfile) -> Value {
 /// `profile` offers lists: for one reaching Remotes, those its `origin`
 /// names; for any other, which is told of no Remote, this server alone — an
 /// `origin` it gives, whatever it names, refused saying so and to call again
-/// without one. A Sidekick's native Codex Subagent is shown the Sidekick's
-/// schema, `origin` and all, since Codex names the calling thread on a call
-/// but not on `tools/list`
+/// without one. A Sidekick's native Subagent is shown the Sidekick's schema,
+/// `origin` and all, since its Provider names who calls on a call but not on
+/// `tools/list`
 /// (`docs/validation/0408-subagent-mcp-attribution.md`), so the refusal says
 /// the `origin` is refused to it, not to every caller.
 fn listed_origins(

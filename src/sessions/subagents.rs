@@ -200,6 +200,21 @@ impl SessionStore {
             .collect()
     }
 
+    /// Whether a native Subagent riding the Provider actor `owner` owns is at
+    /// work, at any depth.
+    pub(crate) fn has_native_subagent_at_work(&self, owner: SessionId) -> bool {
+        let state = self
+            .state
+            .lock()
+            .expect("Session store lock is not poisoned");
+        state
+            .actor_subtree(owner)
+            .into_iter()
+            .skip(1)
+            .filter_map(|riding| state.sessions.get(&riding))
+            .any(|record| record.snapshot.session.status != SessionStatus::Idle)
+    }
+
     /// The Session of the native Subagent that `owner`'s Provider connection
     /// knows by `subagent_id`, `owner` being the Session a Broker token names:
     /// a Subagent riding the Provider actor `owner` owns, at any depth, held

@@ -15,9 +15,11 @@
 //! Tool that is a Sidekick's alone is neither listed to nor callable by
 //! anyone else (ADR 0042). A native Subagent shares its parent's Provider
 //! connection, and so its token; a call that names the native Subagent making
-//! it — as Codex's name the calling thread — is attributed to that Subagent's
-//! Session, which is no Sidekick's, and every other call to the token's (ADR
-//! 0035).
+//! it, as Codex's name the calling thread, or a tool use its Provider says is
+//! that Subagent's, as Claude's and Copilot's do ([`calls`]), is attributed to
+//! that Subagent's Session, which is no Sidekick's, and every other call to the
+//! token's (ADR 0035). One of those two's that cannot be matched while a native
+//! Subagent is at work is refused, since it may be that one's.
 //!
 //! The endpoint is loopback only: Serving never forwards it to a Peer, and
 //! nothing about it is written into the runtime descriptor, whose token grants
@@ -33,6 +35,7 @@
 //! carries written for its Agent so no harness learns what that Agent is.
 
 mod access;
+mod calls;
 mod instructions;
 mod mcp;
 mod tools;
@@ -50,6 +53,7 @@ pub(crate) use access::{
     McpInstructions, NativeSubagents, OwnSession, TreeHead,
 };
 pub use access::{BrokerEndpoint, BrokerHandoff, BrokerToken};
+pub(crate) use calls::{BrokerCalls, CallMaker, PLACED_WITHIN as CALL_PLACED_WITHIN};
 use instructions::{note_for, refresh_for};
 pub(crate) use tools::BrokerTools;
 pub(crate) use wait::WaitTimings;
