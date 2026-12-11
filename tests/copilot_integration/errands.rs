@@ -101,12 +101,17 @@ fn errand_send_arm(errand: &str, turn: &str) -> String {
 /// A fixture carrying a Session from creation through its first Turn while an Errand runs beside
 /// it, answering the Errand with `errand`.
 fn errand_fixture(errand: &str) -> ScriptedCopilot {
+    errand_fixture_creating(&create_session_arm(), errand)
+}
+
+/// [`errand_fixture`], answering each `session.create` as `creating` does.
+fn errand_fixture_creating(creating: &str, errand: &str) -> ScriptedCopilot {
     ScriptedCopilot::new(&format!(
         "{}{}{}{}{}{}{}{}{}{}{}",
         connect_arm(),
         signed_in_arm(),
         models_arm(ERRAND_MODELS),
-        create_session_arm(),
+        creating,
         current_model_arm("claude-fixture", "high", "default"),
         session_models_arm(),
         switch_model_arm(),
@@ -208,26 +213,43 @@ async fn errand_send(copilot: &ScriptedCopilot) -> serde_json::Value {
     .await
 }
 
-/// The Session Copilot was asked to close and then to delete, once it has been asked to do both.
+/// The Copilot Session the Errand opened, once it has asked for one.
+async fn errand_session(copilot: &ScriptedCopilot) -> String {
+    session_of(&errand_creation(copilot).await).to_owned()
+}
+
+fn session_of(request: &serde_json::Value) -> &str {
+    request["params"]["sessionId"]
+        .as_str()
+        .expect("the request names a Copilot Session")
+}
+
+/// Waits until Copilot has been asked to close `session` and then to delete it. Asked by name, since
+/// a Session may have more than one Errand run for it, each discarding the Copilot Session it
+/// opened in its own time.
 ///
 /// Both halves are the discard: closing severs the connection, and deleting is what stops Copilot
 /// offering the Session back in its own picker — which it does even with its session store turned
 /// off, so a Title-per-Session left behind in the CLI the user works in outside Shaman is exactly
 /// what closing alone would leave.
-async fn discarded_session(copilot: &ScriptedCopilot) -> String {
-    let closed = copilot.wait_for_request("session.detach").await["params"]["sessionId"]
-        .as_str()
-        .expect("the closed Session is named")
-        .to_owned();
-    let deleted = copilot.wait_for_request("session.delete").await["params"]["sessionId"]
-        .as_str()
-        .expect("the deleted Session is named")
-        .to_owned();
-    assert_eq!(
-        closed, deleted,
-        "the Copilot Session an Errand closed is the one it deletes"
+async fn until_discarded(copilot: &ScriptedCopilot, session: &str) {
+    let asked = |method: &'static str| {
+        move |request: &serde_json::Value| {
+            request["method"] == method && request["params"]["sessionId"] == session
+        }
+    };
+    request_where(
+        copilot,
+        "Copilot is asked to delete the Errand's Session",
+        asked("session.delete"),
+    )
+    .await;
+    let requests = copilot.requests();
+    let place = |method| requests.iter().position(asked(method));
+    assert!(
+        place("session.detach").is_some_and(|closed| Some(closed) < place("session.delete")),
+        "the Copilot Session an Errand deletes is closed first"
     );
-    deleted
 }
 
 /// The Title a Session carries in a listing, alongside the Icon Catalog name beside it.
@@ -283,15 +305,7 @@ async fn a_session_started_on_copilot_is_titled_by_an_errand_that_leaves_no_sess
     assert_eq!(listed.len(), 1, "the Errand left no Session behind");
     assert!(matches!(&listed[0], SessionListItem::Readable(_)));
 
-    let errand_session = errand_creation(&copilot).await["params"]["sessionId"]
-        .as_str()
-        .expect("the Errand names the Copilot Session it opens")
-        .to_owned();
-    assert_eq!(
-        discarded_session(&copilot).await,
-        errand_session,
-        "the Copilot Session an Errand opened is the one it discards"
-    );
+    until_discarded(&copilot, &errand_session(&copilot).await).await;
     assert!(
         !client
             .read_session(session_id)
@@ -397,7 +411,7 @@ async fn an_errand_answered_outside_its_schema_leaves_the_prompt_derived_title_s
 
     // The discarded Session is what proves the Errand ran and ended; the Title standing afterwards
     // is what proves its answer was thrown away.
-    discarded_session(&copilot).await;
+    until_discarded(&copilot, &errand_session(&copilot).await).await;
     // A Working Session cannot be deleted, and the Turn beside the Errand settles on its own time.
     settled_session(&client, session_id, 0).await;
     client
@@ -437,21 +451,44 @@ async fn an_errand_that_runs_out_of_time_still_discards_the_session_it_opened() 
         .await
         .expect("create Session");
 
-    let errand_session = errand_creation(&copilot).await["params"]["sessionId"]
-        .as_str()
-        .expect("the Errand names the Copilot Session it opens")
-        .to_owned();
-    assert_eq!(
-        discarded_session(&copilot).await,
-        errand_session,
-        "an Errand that ran out of time discards its Copilot Session all the same"
-    );
+    until_discarded(&copilot, &errand_session(&copilot).await).await;
     assert_eq!(
         listed_title(&client, created.session.id).await,
         (FIRST_PROMPT.to_owned(), None),
         "the Prompt-derived Title stands"
     );
 
+    server.shutdown().await.expect("shut the server down");
+}
+
+/// Copilot has the Session from the moment it is asked for, however long it takes to say so: an
+/// Errand whose time runs out meanwhile never hears of it, and it is discarded once it opens.
+#[tokio::test]
+async fn an_errand_abandoned_while_its_session_was_opening_discards_it_once_it_opens() {
+    let slow_for_an_errand = create_session_arm().replacen(
+        "      reply ",
+        &format!(
+            "      case \"$body\" in *'\"model\":\"{ERRAND_MODEL}\"'*) sleep 1 ;; esac\n      reply "
+        ),
+        1,
+    );
+    let copilot = errand_fixture_creating(&slow_for_an_errand, UNANSWERED_ERRAND);
+    let state_dir = tempfile::tempdir().expect("create isolated state directory");
+    let workspace = tempfile::tempdir().expect("create valid Workspace");
+    let (server, client) = hosting_with_errand_timeout(
+        &copilot,
+        "copilot-errand-opening",
+        state_dir.path(),
+        Duration::from_millis(200),
+    )
+    .await;
+
+    client
+        .create_session(create_request(workspace.path(), FIRST_PROMPT))
+        .await
+        .expect("create Session");
+
+    until_discarded(&copilot, &errand_session(&copilot).await).await;
     server.shutdown().await.expect("shut the server down");
 }
 
@@ -504,11 +541,8 @@ async fn an_errand_leaves_a_restart_nothing_of_its_own_to_resume() {
         .await
         .expect("subscribe to the Session");
     settled_session_on(&client, &mut feed, session_id, 0).await;
-    let errand_session = errand_creation(&copilot).await["params"]["sessionId"]
-        .as_str()
-        .expect("the Errand names the Copilot Session it opens")
-        .to_owned();
-    discarded_session(&copilot).await;
+    let errand_session = errand_session(&copilot).await;
+    until_discarded(&copilot, &errand_session).await;
     drop(feed);
     drop(client);
     original.shutdown().await.expect("stop the original server");
@@ -673,15 +707,8 @@ async fn a_copilot_errand_answers_with_its_sessions_summed_usage_and_cost() {
     let cost = answer.consumption.cost.expect("a priced Model has a Cost");
     assert_eq!(Some(cost.cost()), two_calls_cost());
     assert_eq!(cost.basis(), CostBasis::Reported);
-    let created = copilot.wait_for_request("session.create").await["params"]["sessionId"]
-        .as_str()
-        .expect("the Errand names the Copilot Session it opens")
-        .to_owned();
-    assert_eq!(
-        discarded_session(&copilot).await,
-        created,
-        "the Session whose usage was gathered is discarded"
-    );
+    let created = copilot.wait_for_request("session.create").await;
+    until_discarded(&copilot, session_of(&created)).await;
 }
 
 /// A Session that reported no usage has its Errand's consumption unknown rather than zero, and
@@ -769,6 +796,7 @@ async fn a_failed_copilot_errand_keeps_the_usage_its_session_reported() {
             two_calls_cost().map(|cost| (cost, CostBasis::Reported)),
             "{failing}"
         );
-        discarded_session(&copilot).await;
+        let created = copilot.wait_for_request("session.create").await;
+        until_discarded(&copilot, session_of(&created)).await;
     }
 }
