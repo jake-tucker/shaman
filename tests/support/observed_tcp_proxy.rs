@@ -107,6 +107,7 @@ impl ObservedTcpProxy {
                 cut.borrow_and_update();
                 let mut delaying = delaying_rx.clone();
                 let target = *target_rx.borrow();
+                let mut targets = target_rx.clone();
                 tokio::spawn(async move {
                     // A connection opened while the route delays is carried
                     // once the delay ends, unless the route goes offline
@@ -119,7 +120,16 @@ impl ObservedTcpProxy {
                         active.send_modify(|count| *count = count.saturating_sub(1));
                         return;
                     }
-                    if let Ok(mut outbound) = tokio::net::TcpStream::connect(target).await {
+                    // A route turned elsewhere while it dials gives that dial
+                    // up, as its target has likely stopped: Windows takes
+                    // seconds to say nothing listens at a port, and whoever
+                    // dialled the route would wait on it all the while.
+                    targets.mark_unchanged();
+                    let dialled = tokio::select! {
+                        dialled = tokio::net::TcpStream::connect(target) => dialled.ok(),
+                        _ = targets.changed() => None,
+                    };
+                    if let Some(mut outbound) = dialled {
                         let mut stall = false;
                         {
                             let transfer = carry(
