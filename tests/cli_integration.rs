@@ -1251,6 +1251,7 @@ async fn shaman_identity_store_chooses_where_a_launched_server_keeps_its_key() {
 async fn shaman_identity_store_hardware_is_accepted_and_names_that_store_alone() {
     let servers = DetachedServers::new();
     let channel = "identity-store-hardware-test";
+    let key = MadeKey::of(&servers, channel);
     std::fs::write(
         servers.state_dir().join("shaman.jsonc"),
         r#"{ "serving": { "enabled": true, "port": 0, "bindAddress": "127.0.0.1" } }"#,
@@ -1343,20 +1344,81 @@ async fn shaman_identity_store_hardware_is_accepted_and_names_that_store_alone()
         "server stop failed: {}",
         String::from_utf8_lossy(&stopped.stderr)
     );
+    key.let_go().expect("the key is let go of");
     if in_hardware {
-        // What the machine's hardware was made to keep goes with the test.
-        let reset = settled(identity_cli(&servers, channel, &["reset", "--yes"])).await;
-        assert!(
-            reset.status.success(),
-            "identity reset failed: {}",
-            String::from_utf8_lossy(&reset.stderr)
-        );
         assert_eq!(backing, "hardware");
         assert_eq!(kept, ["server-identity.json"], "no software keeps it");
     } else {
         assert_eq!(backing, "none");
         assert!(kept.is_empty(), "no key is made anywhere else: {kept:?}");
     }
+}
+
+/// The identity key a test's Server may make, let go of as the test ends
+/// however it does: one kept in this machine's hardware, or in its credential
+/// store, is in neither of the directories that go with it.
+struct MadeKey<'a> {
+    servers: &'a DetachedServers,
+    channel: &'a str,
+}
+
+impl<'a> MadeKey<'a> {
+    fn of(servers: &'a DetachedServers, channel: &'a str) -> Self {
+        Self { servers, channel }
+    }
+
+    fn marker(&self) -> std::path::PathBuf {
+        self.servers
+            .state_dir()
+            .join(self.channel)
+            .join("server-identity.json")
+    }
+
+    /// Lets go of the key, where one was made, waiting on the command that
+    /// does: nothing can be awaited as a test fails.
+    fn let_go(&self) -> Result<(), String> {
+        if !self.marker().exists() {
+            return Ok(());
+        }
+        let reset = identity_cli(self.servers, self.channel, &["reset", "--yes"])
+            .into_std()
+            .output()
+            .map_err(|error| error.to_string())?;
+        if reset.status.success() && !self.marker().exists() {
+            Ok(())
+        } else {
+            Err(String::from_utf8_lossy(&reset.stderr).into_owned())
+        }
+    }
+}
+
+impl Drop for MadeKey<'_> {
+    fn drop(&mut self) {
+        if let Err(error) = self.let_go() {
+            eprintln!(
+                "the identity key {} names may be left on this machine: {error}",
+                self.marker().display()
+            );
+        }
+    }
+}
+
+/// A test that fails with a key made leaves none behind.
+#[tokio::test]
+async fn a_key_a_test_made_goes_with_it_though_the_test_fails() {
+    let servers = DetachedServers::new();
+    let channel = "identity-made-key";
+    let mut rotate = identity_cli(&servers, channel, &["rotate", "--yes"]);
+    rotate.env("SHAMAN_IDENTITY_STORE", "file");
+    let key = MadeKey::of(&servers, channel);
+    let marker = key.marker();
+    assert!(settled(rotate).await.status.success() && marker.exists());
+    std::panic::catch_unwind(std::panic::AssertUnwindSafe(move || {
+        let _key = key;
+        panic!("the test fails");
+    }))
+    .expect_err("it failed");
+    assert!(!marker.exists());
 }
 
 /// `shaman server identity <arguments>` on `channel`, as [`server_cli`] has

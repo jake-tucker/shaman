@@ -465,13 +465,15 @@ async fn an_errand_that_runs_out_of_time_still_discards_the_session_it_opened() 
 /// Errand whose time runs out meanwhile never hears of it, and it is discarded once it opens.
 #[tokio::test]
 async fn an_errand_abandoned_while_its_session_was_opening_discards_it_once_it_opens() {
-    let slow_for_an_errand = create_session_arm().replacen(
+    let prompt = create_session_arm();
+    let slow_for_an_errand = prompt.replacen(
         "      reply ",
         &format!(
             "      case \"$body\" in *'\"model\":\"{ERRAND_MODEL}\"'*) sleep 1 ;; esac\n      reply "
         ),
         1,
     );
+    assert_ne!(slow_for_an_errand, prompt, "it is slow to answer an errand");
     let copilot = errand_fixture_creating(&slow_for_an_errand, UNANSWERED_ERRAND);
     let state_dir = tempfile::tempdir().expect("create isolated state directory");
     let workspace = tempfile::tempdir().expect("create valid Workspace");
