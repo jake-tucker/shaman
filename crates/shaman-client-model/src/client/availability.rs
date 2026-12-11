@@ -123,7 +123,7 @@ impl ClientModel {
     /// Whether the open Session has any pending, answerable Questionnaire on
     /// an active Turn (and not held by an Unreachable Remote).
     pub fn has_pending_questionnaire(&self) -> bool {
-        if self.interventions_are_held() {
+        if self.interventions_are_out_of_reach() {
             return false;
         }
         let Some(snapshot) = self.open.snapshot() else {
@@ -338,6 +338,10 @@ impl ClientModel {
         {
             return CommandAvailability::Unavailable(refusal);
         }
+        // Nor is one asked of a Remote that does not let this side do it.
+        if let Some(why) = self.why_command_not_allowed(id) {
+            return CommandAvailability::Unavailable(why);
+        }
 
         match id {
             // Always available once reachability (above) passes.
@@ -426,6 +430,10 @@ impl ClientModel {
                 }
                 if let Some(refusal) = self.compaction_refusal(false) {
                     return CommandAvailability::Unavailable(refusal);
+                }
+                // Compacting begins a Turn under the Session's own posture.
+                if let Some(above) = self.open_above_ceiling() {
+                    return CommandAvailability::Unavailable(above.words);
                 }
                 CommandAvailability::Available
             }

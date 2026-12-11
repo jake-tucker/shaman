@@ -132,9 +132,21 @@ impl ClientModel {
             self.connection.present_recovery(&target_origin);
             return nothing;
         }
-        if self
+        // What stands in the composer's place, or over it, says why a Remote
+        // takes nothing from this side, and the draft stays.
+        if !self.access_on(&target_origin).operates() || self.open_above_ceiling().is_some() {
+            return nothing;
+        }
+        // A claim refused for what this side may not do has given its Prompt
+        // back to the draft, which claims it again once it may.
+        let gives_back = self
             .provisional()
-            .is_some_and(ProvisionalSession::can_manual_retry)
+            .is_some_and(ProvisionalSession::is_forbidden)
+            && !self.drafts.is_empty(&DraftKey::Landing);
+        if gives_back
+            || self
+                .provisional()
+                .is_some_and(ProvisionalSession::can_manual_retry)
         {
             return self.retry_provisional_session(landing);
         }
@@ -314,6 +326,9 @@ impl ClientModel {
         let outlook = self.outlook.clone();
         if self.connection.is_unreachable(&outlook) {
             self.connection.present_recovery(&outlook);
+            return nothing;
+        }
+        if !self.access_on(&outlook).operates() {
             return nothing;
         }
         let Some(prompt) = self
@@ -529,7 +544,11 @@ impl ClientModel {
         }
         Applied {
             answered: true,
-            released: self.refuse_creation(prompt_id, failure.error, false),
+            released: if failure.forbidden {
+                self.forbid_creation(prompt_id, failure.error)
+            } else {
+                self.refuse_creation(prompt_id, failure.error, false)
+            },
             ..Applied::default()
         }
     }
@@ -566,11 +585,15 @@ impl ClientModel {
         }
         Applied {
             answered: true,
-            released: self.refuse_creation(
-                prompt_id,
-                error,
-                code == Some(SessionErrorCode::InvalidSkillInvocation),
-            ),
+            released: if code.is_some_and(SessionErrorCode::is_peer_refusal) {
+                self.forbid_creation(prompt_id, error)
+            } else {
+                self.refuse_creation(
+                    prompt_id,
+                    error,
+                    code == Some(SessionErrorCode::InvalidSkillInvocation),
+                )
+            },
             ..Applied::default()
         }
     }
@@ -672,6 +695,22 @@ impl ClientModel {
         }
         self.renew_transcript();
         None
+    }
+
+    /// Takes a Remote's refusal, for what this side may not do there, of a
+    /// Session this Client asked for: the claim keeps the view and says why,
+    /// offering no retry, and its Prompt is the draft's again.
+    fn forbid_creation(
+        &mut self,
+        prompt_id: PromptId,
+        error: String,
+    ) -> Option<ProvisionalSession> {
+        let claimed = self.submissions.refuses_claim(prompt_id);
+        let released = self.refuse_creation(prompt_id, error, true);
+        if claimed {
+            self.submissions.forbid_claim();
+        }
+        released
     }
 
     /// Gives up a Provisional Session, which a newer route does without pulling
@@ -1127,6 +1166,10 @@ impl ClientModel {
             .any(|prompt| prompt.id == prompt_id && prompt.steerable());
         if !can_promote {
             self.say_no_steer();
+            return None;
+        }
+        if let Some(above) = self.open_above_ceiling() {
+            self.say(above.words);
             return None;
         }
         self.keys.close();

@@ -812,6 +812,7 @@ fn fail(model: &mut ClientModel, attempt: PreparationAttempt, prompt_id: PromptI
         PreparationFailure {
             error: "Shaman's server could not be reached".to_owned(),
             server_not_reached: true,
+            forbidden: false,
         },
     )
 }

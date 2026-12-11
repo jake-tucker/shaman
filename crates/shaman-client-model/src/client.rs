@@ -37,6 +37,7 @@ use crate::{
     notifications::{NotificationChange, Notifications},
     palette::CommandPalette,
     questionnaire::QuestionnairePanel,
+    remote_access::RemoteAccess,
     remotes::{
         KnownRemotes, OutlookLeftRemote, OutlookRemoved, OutlookRenamed, RemoteLeftReason,
         RemoteRenames, removed_from_this_machine,
@@ -52,6 +53,7 @@ use crate::{
     worktree_picker::{CheckoutRemovalId, WorktreePicker},
 };
 
+mod access;
 mod approvals;
 mod attaching;
 mod availability;
@@ -158,6 +160,11 @@ pub struct ClientModel {
     own_loss: Option<losing::OwnServerLoss>,
     /// The Remotes the Client's own Server last said it is paired with.
     remotes: KnownRemotes,
+    /// The Remotes that refused their Session catalog for what this side may
+    /// not do there, until it is read again or they are said to allow it.
+    refusing_reads: HashSet<Outlook>,
+    /// The Remotes whose Sessions this side may not read, as was last settled.
+    unreadable: HashSet<Outlook>,
     /// The Peers the Client's own Server last said it has enrolled.
     peers: Vec<shaman_protocol::Peer>,
     /// How long a Session on its way open says nothing before it says it is
@@ -305,6 +312,8 @@ impl ClientModel {
             checkouts_and_paths: CheckoutsAndPaths::default(),
             own_loss: None,
             remotes: KnownRemotes::default(),
+            refusing_reads: HashSet::new(),
+            unreadable: HashSet::new(),
             peers: Vec::new(),
             opening_loading_delay: OPENING_LOADING_DELAY,
             file_diffs: FileDiffStore::default(),
@@ -520,10 +529,10 @@ impl ClientModel {
                     "This session's provider does not report an approval posture".to_owned(),
                 );
             };
-            let next = posture.value.cycle_primary();
-            if next == ApprovalPosture::Unknown || !next.is_known() {
-                return PostureCycle::Unavailable(UNKNOWN_POSTURE_UPDATE_NOTICE.to_owned());
-            }
+            let next = match self.next_posture(&posture.value, &self.access_on(&session.origin)) {
+                Ok(next) => next,
+                Err(why) => return PostureCycle::Unavailable(why),
+            };
             return PostureCycle::Session {
                 session,
                 request: UpdateApprovalPostureRequest {
@@ -551,11 +560,34 @@ impl ClientModel {
                 "This provider does not report an approval posture".to_owned(),
             );
         };
-        let next = current.cycle_primary();
-        if next == ApprovalPosture::Unknown || !next.is_known() {
-            return PostureCycle::Unavailable(UNKNOWN_POSTURE_UPDATE_NOTICE.to_owned());
+        match self.next_posture(&current, &self.access_on(&self.outlook)) {
+            Ok(next) => PostureCycle::Landing(next),
+            Err(why) => PostureCycle::Unavailable(why),
         }
-        PostureCycle::Landing(next)
+    }
+
+    /// The posture after `current` that `access` allows, or why there is none
+    /// other.
+    fn next_posture(
+        &self,
+        current: &ApprovalPosture,
+        access: &RemoteAccess,
+    ) -> Result<ApprovalPosture, String> {
+        let mut next = current.cycle_primary();
+        let mut refused = None;
+        loop {
+            if next == ApprovalPosture::Unknown || !next.is_known() {
+                return Err(UNKNOWN_POSTURE_UPDATE_NOTICE.to_owned());
+            }
+            match access.why_posture_not_allowed(&next) {
+                _ if next == *current => break,
+                None => return Ok(next),
+                Some(why) => refused = Some(why),
+            }
+            next = next.cycle_primary();
+        }
+        // Nothing but a limit leaves a posture no other to move to.
+        refused.map_or(Ok(next), Err)
     }
 
     /// Applies `plan_approval_posture_cycle`: pins the next Landing posture
@@ -677,32 +709,19 @@ impl ClientModel {
                 .collect(),
             None => vec![AGENT_UNAVAILABLE.to_owned()],
         };
-        let unreachable = self.connection.is_unreachable(&self.outlook);
-
         if self.open.route().is_none() {
             // Provisional Session or Landing.
-            let interactive = self.provisional().is_none() && !unreachable;
-            let chosen = if let Some(provisional) = self.provisional() {
-                provisional.approval_posture()
-            } else {
-                self.landing_approval_posture()
-            };
-            let (posture_words, posture_unknown) = if let Some(posture) = chosen {
-                (Some(posture_plain_words(&posture)), !posture.is_known())
-            } else if let Some(provider_id) = provider
+            let interactive =
+                self.provisional().is_none() && !self.acts_on_origin_are_refused(&self.outlook);
+            let posture = self
+                .provisional()
+                .and_then(|claim| claim.approval_posture())
+                .map(|chosen| self.access_on(&self.outlook).landing_posture(&chosen))
+                .or_else(|| self.landing_posture());
+            let posture_unknown = posture
                 .as_ref()
-                .cloned()
-                .or_else(|| self.landing_posture_provider())
-                .filter(|provider| self.model_picker.provider_has_approval_posture(provider))
-            {
-                if let Some(posture) = self.landing_setting_posture(&provider_id) {
-                    (Some(posture_plain_words(&posture)), !posture.is_known())
-                } else {
-                    (None, false)
-                }
-            } else {
-                (None, false)
-            };
+                .is_some_and(|posture| !posture.posture.is_known());
+            let posture_words = posture.map(|posture| posture.words);
             return ComposerAgentReading {
                 provider,
                 provider_glyph,
@@ -762,7 +781,9 @@ impl ClientModel {
             })
         };
 
-        let interactive = !snapshot.session.is_subagent() && !unreachable;
+        let interactive = !snapshot.session.is_subagent()
+            && !self.connection.is_unreachable(&self.outlook)
+            && self.access_in_view().operates();
         ComposerAgentReading {
             provider,
             provider_glyph,
@@ -882,6 +903,7 @@ impl ClientModel {
         remotes: Vec<shaman_protocol::Remote>,
         now: Instant,
     ) -> crate::entrance::Applied {
+        let granted = self.remotes.listed().to_vec();
         let (mut changed, way_back) = self.change_remotes(|known| known.hear(remotes));
         let mut applied = crate::entrance::Applied::default();
         let ended = changed.ended();
@@ -935,6 +957,8 @@ impl ClientModel {
                 });
             }
         }
+        self.hear_grants(&granted);
+        self.settle_access(now, &mut applied);
         applied.notifications.extend(
             self.notifications
                 .reconcile_known_remotes(self.remotes.listed()),
@@ -1200,6 +1224,8 @@ impl ClientModel {
         self.selections.rename_origins(renames);
         self.moves.rename_origins(renames);
         renames.rekey_origin_set(&mut self.remotes_followed);
+        renames.rekey_origin_set(&mut self.refusing_reads);
+        renames.rekey_origin_set(&mut self.unreadable);
         self.checkouts_and_paths.rename_origins(renames);
         self.rename_own_loss_origins(renames);
         self.landing.rename_origins(renames);
@@ -1231,7 +1257,7 @@ impl ClientModel {
         &mut self,
         newly_created: bool,
     ) -> Vec<crate::announcements::Announcement> {
-        let held = self.interventions_are_held();
+        let held = self.interventions_are_out_of_reach();
         self.announcements.observe(
             self.open.reference(),
             self.open.snapshot(),

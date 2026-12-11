@@ -14,6 +14,7 @@ use shaman_client_model::{
     listing::SessionListRequest,
     metrics::MetricsReadRefusal,
     model_picker::ModelListRequest,
+    remote_access::RemoteAccess,
     session::AttachFailure,
     submission::{CreationAttempt, PreparationAttempt, PreparationFailure},
     workspaces::{WorkspaceListRequest, WorkspaceResolutionSurface},
@@ -311,7 +312,7 @@ pub(crate) fn spawn_workspace_resolution(
     arrivals: UnboundedSender<Arrival>,
 ) -> JoinHandle<()> {
     tokio::spawn(async move {
-        let result = resolution.await.map_err(|error| error.to_string());
+        let result = resolution.await.map_err(|error| said(&outlook, &error));
         let _ = arrivals.send(Arrival::Workspace(WorkspaceResolutionResult {
             outlook,
             surface,
@@ -586,17 +587,20 @@ pub(crate) fn spawn_checkout_preparation(
                 result: Box::new(result),
             },
             Err(error) => SubmissionResult::CheckoutPreparationFailed {
-                outlook,
-                attempt,
-                prompt_id,
                 failure: PreparationFailure {
                     // No Server was reached to answer it: this machine's
                     // own, which every request goes through, was not there.
                     server_not_reached: error
                         .chain()
                         .any(|cause| cause.downcast_ref::<NotReached>().is_some()),
-                    error: error.to_string(),
+                    forbidden: error
+                        .downcast_ref::<SessionError>()
+                        .is_some_and(|refusal| refusal.code.is_peer_refusal()),
+                    error: said(&outlook, &error),
                 },
+                outlook,
+                attempt,
+                prompt_id,
             },
         };
         let _ = arrivals.send(Arrival::Submission(result));
@@ -665,12 +669,12 @@ fn spawn_prompt_delivery(
         let result = deliver.await.unwrap_or_else(|error| {
             let code = error.downcast_ref::<SessionError>().map(|error| error.code);
             SubmissionResult::PromptDeliveryFailed {
+                error: said(&outlook, &error),
                 outlook,
                 session,
                 creation_attempt,
                 prompt_id,
                 code,
-                error: error.to_string(),
             }
         });
         let _ = arrivals.send(Arrival::Submission(result));
@@ -696,9 +700,9 @@ pub(crate) fn spawn_skill_catalog_operation(
                 catalog,
             },
             Err(error) => SkillCatalogResult::Failed {
+                error: said(&outlook, &error),
                 outlook,
                 request,
-                error: error.to_string(),
             },
         };
         let _ = arrivals.send(Arrival::Skills(result));
@@ -717,8 +721,8 @@ pub(crate) fn spawn_landing_agent_selection_confirmation(
                 SubmissionResult::LandingAgentSelectionConfirmed { outlook, selection }
             }
             Err(error) => SubmissionResult::LandingAgentSelectionConfirmationFailed {
+                error: said(&outlook, &error),
                 outlook,
-                error: error.to_string(),
             },
         };
         let _ = arrivals.send(Arrival::Submission(result));
@@ -743,9 +747,9 @@ pub(crate) fn spawn_agent_selection_update(
                 selection,
             },
             Err(error) => SubmissionResult::AgentSelectionUpdateFailed {
+                error: said(&session.origin, &error),
                 session,
                 operation_id,
-                error: error.to_string(),
             },
         };
         let _ = arrivals.send(Arrival::Submission(result));
@@ -888,6 +892,7 @@ pub(crate) fn spawn_session_attach(
             reference: reference.clone(),
             operation,
             failure: AttachFailure {
+                error: said(&reference.origin, &error),
                 // The Server says it holds no Session by this id.
                 session_not_found: error
                     .chain()
@@ -901,7 +906,6 @@ pub(crate) fn spawn_session_attach(
                         .chain()
                         .filter_map(|cause| cause.downcast_ref::<SessionStreamError>())
                         .any(SessionStreamError::is_recoverable),
-                error: error.to_string(),
             },
         });
         let _ = arrivals.send(Arrival::Picker(result));
@@ -966,9 +970,9 @@ impl SessionOperation {
             } => match commands.cancel_prompt(session_id, prompt_id).await {
                 Ok(_) => SubmissionResult::OperationSucceeded,
                 Err(error) => SubmissionResult::PromptCancelFailed {
+                    error: said(&session.origin, &error),
                     session,
                     prompt_id,
-                    error: error.to_string(),
                 },
             },
             Self::InterruptSession { session_id } => {
@@ -980,9 +984,10 @@ impl SessionOperation {
             } => match commands.compact_session(session_id, request).await {
                 Ok(()) => SubmissionResult::OperationSucceeded,
                 Err(error) => SubmissionResult::OperationFailed {
+                    error: not_allowed(&session.origin, &error)
+                        .unwrap_or_else(|| compaction_refusal(&error)),
                     session,
                     asked_from: None,
-                    error: compaction_refusal(&error),
                 },
             },
             // A refusal is said in the Server's own words.
@@ -995,8 +1000,8 @@ impl SessionOperation {
                     outcome: Box::new(outcome),
                 },
                 Err(error) => SubmissionResult::SessionMoveFailed {
+                    error: said(&session.origin, &error),
                     session,
-                    error: error.to_string(),
                 },
             },
             // Settled, the Client that asked it leaves the Session where its main view is on it, open or on its way;
@@ -1031,7 +1036,9 @@ impl SessionOperation {
                         })
                 });
                 let error = match outcome {
-                    Some(ApprovalOutcome::Decided) => delivery.err().map(|error| error.to_string()),
+                    Some(ApprovalOutcome::Decided) => {
+                        delivery.err().map(|error| said(&session.origin, &error))
+                    }
                     Some(ApprovalOutcome::DeliveryUncertain) => Some(
                         "Provider delivery is uncertain. This decision will not be resent.".into(),
                     ),
@@ -1045,7 +1052,7 @@ impl SessionOperation {
                         "Decision status is unconfirmed. Reconnect to check before retrying."
                             .into(),
                     ),
-                    _ => delivery.err().map(|error| error.to_string()),
+                    _ => delivery.err().map(|error| said(&session.origin, &error)),
                 };
                 SubmissionResult::ApprovalReconciled {
                     session,
@@ -1092,7 +1099,7 @@ impl SessionOperation {
                         "Submission status is unconfirmed. Reconnect to check before retrying."
                             .into(),
                     ),
-                    _ => delivery.err().map(|error| error.to_string()),
+                    _ => delivery.err().map(|error| said(&session.origin, &error)),
                 };
                 SubmissionResult::QuestionnaireReconciled {
                     session,
@@ -1103,6 +1110,27 @@ impl SessionOperation {
             }
         }
     }
+}
+
+/// What `origin` refused this side for what it may not do there, in the words
+/// every Client says it in, where `error` is such a refusal: what it names that
+/// this build does not know is said in its own (ADR-0078).
+fn not_allowed(origin: &Outlook, error: &anyhow::Error) -> Option<String> {
+    let refusal = error.chain().find_map(|cause| {
+        cause
+            .downcast_ref::<SessionError>()
+            .and_then(SessionError::peer_refusal)
+            .or_else(|| {
+                let failed = cause.downcast_ref::<SessionStreamError>()?;
+                failed.forbidden().cloned()
+            })
+    })?;
+    Some(RemoteAccess::new(origin.remote_name()?, None).refusal(&refusal, None))
+}
+
+/// Why `origin` did not do what was asked of it, as a reader is told.
+fn said(origin: &Outlook, error: &anyhow::Error) -> String {
+    not_allowed(origin, error).unwrap_or_else(|| error.to_string())
 }
 
 /// Why the server would not compact a Session, in the client's own words for
@@ -1157,10 +1185,10 @@ fn promotion_result(session: SessionReference, result: anyhow::Result<()>) -> Su
     operation_result(
         session,
         result.map_err(|error| match error.downcast_ref::<SessionError>() {
-            Some(refusal) => anyhow!(shaman_client_model::promotion::promotion_refusal_text(
-                refusal
-            )),
-            None => error,
+            Some(refusal) if !refusal.code.is_peer_refusal() => anyhow!(
+                shaman_client_model::promotion::promotion_refusal_text(refusal)
+            ),
+            _ => error,
         }),
     )
 }
@@ -1169,9 +1197,9 @@ fn operation_result(session: SessionReference, result: anyhow::Result<()>) -> Su
     match result {
         Ok(()) => SubmissionResult::OperationSucceeded,
         Err(error) => SubmissionResult::OperationFailed {
+            error: said(&session.origin, &error),
             session,
             asked_from: None,
-            error: error.to_string(),
         },
     }
 }
@@ -1204,6 +1232,8 @@ pub(crate) fn spawn_session_operation(
 /// cancel an attach that can still succeed.
 pub(crate) fn spawn_session_view(commands: SessionCommands, session: SessionReference) {
     tokio::spawn(async move {
+        // A Remote that lets this side only read keeps its own account of what
+        // was Viewed.
         if let Err(error) = commands
             .view_session(
                 session.session_id,
@@ -1212,6 +1242,7 @@ pub(crate) fn spawn_session_view(commands: SessionCommands, session: SessionRefe
                 },
             )
             .await
+            && not_allowed(&session.origin, &error).is_none()
         {
             tracing::warn!(
                 session_id = %session.session_id,
@@ -1322,9 +1353,9 @@ pub(crate) fn spawn_workspace_description_set(
                 workspace_id,
             }),
             Err(error) => Arrival::Submission(SubmissionResult::WorkspaceDescriptionSetFailed {
+                error: said(&origin, &error),
                 origin,
                 workspace_id,
-                error: error.to_string(),
             }),
         };
         let _ = arrivals.send(arrival);
@@ -1349,7 +1380,7 @@ pub(crate) fn spawn_preview_checkout_removal(
                     error: None,
                 })
             })
-            .map_err(|error| error.to_string());
+            .map_err(|error| said(&outlook, &error));
         let _ = arrivals.send(Arrival::Submission(SubmissionResult::CheckoutRemoval {
             outlook,
             request_id,
@@ -1370,7 +1401,7 @@ pub(crate) fn spawn_remove_checkout(
             .remove_checkout(request)
             .await
             .map(Box::new)
-            .map_err(|error| error.to_string());
+            .map_err(|error| said(&outlook, &error));
         let _ = arrivals.send(Arrival::Submission(SubmissionResult::CheckoutRemoval {
             outlook,
             request_id,
@@ -1430,8 +1461,8 @@ pub(crate) fn spawn_approval_posture_update(
         {
             Ok(_) => RuntimeEvent::ApprovalPostureUpdated { session },
             Err(error) => RuntimeEvent::ApprovalPostureUpdateFailed {
+                error: said(&session.origin, &error),
                 session,
-                error: error.to_string(),
             },
         };
         let _ = arrivals.send(Arrival::Answer(event));
@@ -1516,8 +1547,8 @@ pub(crate) fn spawn_session_title_set(
         let event = match commands.set_session_title(session.session_id, &title).await {
             Ok(_) => RuntimeEvent::SessionTitleSaved { session },
             Err(error) => RuntimeEvent::SessionTitleSetFailed {
+                error: said(&session.origin, &error),
                 session,
-                error: error.to_string(),
             },
         };
         let _ = arrivals.send(Arrival::Answer(event));
@@ -1537,9 +1568,9 @@ pub(crate) fn spawn_session_delete(
             Err(error) => {
                 let code = error.downcast_ref::<SessionError>().map(|e| e.code);
                 RuntimeEvent::SessionDeletionFailed {
+                    error: said(&session.origin, &error),
                     session,
                     code,
-                    error: error.to_string(),
                 }
             }
         };
@@ -1558,8 +1589,8 @@ pub(crate) fn spawn_session_icon_set(
         let event = match commands.set_session_icon(session.session_id, &icon).await {
             Ok(_) => RuntimeEvent::SessionIconSet { session },
             Err(error) => RuntimeEvent::SessionIconSetFailed {
+                error: said(&session.origin, &error),
                 session,
-                error: error.to_string(),
             },
         };
         let _ = arrivals.send(Arrival::Answer(event));
@@ -1581,9 +1612,9 @@ pub(crate) fn spawn_workspace_icon_set(
                 workspace_id,
             },
             Err(error) => RuntimeEvent::WorkspaceIconSetFailed {
+                error: said(&origin, &error),
                 origin,
                 workspace_id,
-                error: error.to_string(),
             },
         };
         let _ = arrivals.send(Arrival::Answer(event));

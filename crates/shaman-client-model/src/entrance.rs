@@ -967,7 +967,10 @@ impl ClientModel {
             } => {
                 self.take_checkouts_and_paths(&origin, &event);
                 self.take_workspace_news(&origin, &event);
-                let news = self.take_catalog_event(&origin, &event, moment);
+                let mut news = self.take_catalog_event(&origin, &event, moment);
+                if self.note_catalog_access(&origin, &event) {
+                    self.settle_access(moment, &mut news);
+                }
                 self.settle_composer_mode(moment);
                 self.reconcile_interventions();
                 news

@@ -17,8 +17,8 @@ use shaman_protocol::{
 
 use super::{
     Arrival, SubmissionResult, compaction_refusal, context_breakdown_refusal, interrupt_result,
-    remote_failure_from_session_error, session_listing_failure_reason, spawn_session_subscription,
-    thumbnail_answer, upload_failure_reason, usage_metrics_refusal,
+    remote_failure_from_session_error, said, session_listing_failure_reason,
+    spawn_session_subscription, thumbnail_answer, upload_failure_reason, usage_metrics_refusal,
     workspace_listing_failure_reason,
 };
 use crate::{Client, OwnRequestContext, tasks::SessionTasks};
@@ -69,6 +69,38 @@ async fn a_session_withheld_is_subscribed_to_once_it_is_allowed() {
     subscribing
         .await
         .expect("the task ends, its stream handed over");
+}
+
+/// What a Remote refuses for what this side may not do there is said as each
+/// Client says it before asking; naming what this build does not know, or no
+/// refusal at all, in the words it came with (ADR-0078).
+#[test]
+fn a_refusal_for_what_is_not_allowed_is_said_in_the_shared_words() {
+    let desk = Outlook::Remote("desk".to_owned());
+    let refused = |required: Option<PeerCapability>| {
+        anyhow::Error::new(SessionError {
+            required_capability: required,
+            ..SessionError::new(
+                SessionErrorCode::PeerCapabilityRequired,
+                "Opening terminals is not allowed on that server.",
+            )
+        })
+    };
+    assert_eq!(
+        said(&desk, &refused(Some(PeerCapability::SessionsOperate))),
+        "Read-only access on desk — ask its owner to allow operating sessions"
+    );
+    assert_eq!(
+        said(&desk, &refused(None)),
+        "Opening terminals is not allowed on that server."
+    );
+    assert_eq!(
+        said(
+            &desk,
+            &super::tests::refused(SessionErrorCode::SessionNotFound)
+        ),
+        "the server's own words"
+    );
 }
 
 /// An interrupt finding nothing left to stop raises no error, the work it

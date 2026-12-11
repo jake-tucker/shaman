@@ -13,6 +13,7 @@ use crate::{
     events::SubagentTreeEvent,
     model_picker::posture_plain_words,
     pairings::Named,
+    remote_access::{capped_posture_words, subagent_capped_tooltip},
     status::WorkStanding,
     subagent_picker::{
         AsideFocusState, SubagentBarReading, SubagentBarStanding, SubagentPicker,
@@ -249,7 +250,7 @@ impl ClientModel {
         } else {
             let own = Waiting::counted(
                 snapshot.pending_approvals.len(),
-                self.pending_questionnaire_count(),
+                crate::questionnaire::pending(snapshot).count(),
             );
             if own.is_empty() {
                 entry
@@ -290,9 +291,11 @@ impl ClientModel {
                 Some(snapshot),
                 self.stops_alone(),
             );
-        let can_stop = offers_stop && !unreachable;
-        let stop_disabled = offers_stop && unreachable;
+        let refused = self.acts_on_origin_are_refused(&open.origin);
+        let can_stop = offers_stop && !refused;
+        let stop_disabled = offers_stop && refused;
 
+        let posture = snapshot.session.approval_posture.as_ref();
         Some(SubagentBarReading {
             marker,
             name,
@@ -303,11 +306,27 @@ impl ClientModel {
             stop_disabled,
             parent,
             queued: snapshot.queued_delegations,
-            posture: snapshot
-                .session
-                .approval_posture
-                .as_ref()
-                .map(|posture| posture_plain_words(&posture.value)),
+            posture: posture.map(|posture| {
+                if posture.clamped {
+                    capped_posture_words(&posture.value)
+                } else {
+                    posture_plain_words(&posture.value)
+                }
+            }),
+            posture_capped_by: posture.filter(|posture| posture.clamped).map(|_| {
+                // On a Remote it is this side that is held to a limit, and on
+                // this machine the Peer the Subagent, or the one that spawned
+                // it here, works for.
+                let heading = || {
+                    let top = self.subagent_tree.tree_for(open)?.top_level();
+                    top.remote_parent.as_ref()
+                };
+                let owner = open.origin.remote_name().or_else(|| {
+                    let parent = snapshot.session.remote_parent.as_ref().or_else(heading);
+                    parent.map(|parent| parent.peer_name.as_str())
+                });
+                subagent_capped_tooltip(owner.unwrap_or("a peer"))
+            }),
         })
     }
 
@@ -334,8 +353,9 @@ impl ClientModel {
                                 snapshot,
                                 self.stops_alone(),
                             );
-                        let stoppable = offers_stop && !unreachable;
-                        let stop_disabled = offers_stop && unreachable;
+                        let refused = self.acts_on_origin_are_refused(&item.reference.origin);
+                        let stoppable = offers_stop && !refused;
+                        let stop_disabled = offers_stop && refused;
                         let entry = item.node;
                         // What the tree says waits, where it says the kind;
                         // else what the open Session knows of its Subagents'
@@ -414,8 +434,9 @@ impl ClientModel {
                             Some(snapshot),
                             self.stops_alone(),
                         ));
-                let stoppable = offers_stop && !unreachable;
-                let stop_disabled = offers_stop && unreachable;
+                let refused = self.acts_on_origin_are_refused(&reference.origin);
+                let stoppable = offers_stop && !refused;
+                let stop_disabled = offers_stop && refused;
                 SubagentPickerRow {
                     session: reference,
                     continues: Vec::new(),
@@ -493,7 +514,7 @@ impl ClientModel {
     /// Whether `target`, a working Subagent, can be stopped from the Aside or
     /// picker right now.
     pub fn can_stop_entry(&self, target: &SessionReference) -> bool {
-        if self.connection.is_unreachable(&target.origin) {
+        if self.acts_on_origin_are_refused(&target.origin) {
             return false;
         }
         self.entry_offers_stop(target)

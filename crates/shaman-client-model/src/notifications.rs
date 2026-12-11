@@ -265,6 +265,12 @@ pub struct Notifications {
     /// The Remotes that do not answer now: what their Subagents owe stands
     /// withdrawn until they do.
     unreachable: HashSet<Outlook>,
+    /// The Remotes that do not let this side answer their Sessions'
+    /// Interventions, which so call nobody here.
+    unanswerable: HashSet<Outlook>,
+    /// The Remotes that do not let this side read their Sessions, of which
+    /// nothing is held or asked.
+    unreadable: HashSet<Outlook>,
 }
 
 impl Notifications {
@@ -292,6 +298,8 @@ impl Notifications {
             incompatible_origins: HashSet::new(),
             pairings: Pairings::default(),
             unreachable: HashSet::new(),
+            unanswerable: HashSet::new(),
+            unreadable: HashSet::new(),
         }
     }
 
@@ -309,16 +317,28 @@ impl Notifications {
         if !self.unreachable.insert(origin.clone()) {
             return Vec::new();
         }
+        self.settle_standing_calls(|reference, target, by_subagent| {
+            by_subagent && reference.origin != *origin && target.origin == *origin
+        })
+    }
+
+    /// Hands each Notification standing for an Intervention that `moved` names,
+    /// given the Session it speaks for, the one it opens and whether a Subagent
+    /// owes it, to what else its tree still owes, or withdraws it where nothing
+    /// else is owed.
+    fn settle_standing_calls(
+        &mut self,
+        moved: impl Fn(&SessionReference, &SessionReference, bool) -> bool,
+    ) -> Vec<NotificationChange> {
         let mut affected: Vec<SessionReference> = self
             .standing
             .iter()
             .filter(|(reference, entry)| {
-                reference.origin != *origin
-                    && matches!(
-                        &entry.call.kind,
-                        NotificationKind::NeedsReader { target, by_subagent: true, .. }
-                            if target.origin == *origin
-                    )
+                matches!(
+                    &entry.call.kind,
+                    NotificationKind::NeedsReader { target, by_subagent, .. }
+                        if moved(reference, target, *by_subagent)
+                )
             })
             .map(|(reference, _)| reference.clone())
             .collect();
@@ -357,6 +377,17 @@ impl Notifications {
         if !self.unreachable.remove(origin) {
             return Vec::new();
         }
+        self.call_for_what_is_owed(open_route, setting, now)
+    }
+
+    /// Raises what any tracked Session owes the reader that it did not count
+    /// as owing.
+    fn call_for_what_is_owed(
+        &mut self,
+        open_route: Option<&SessionReference>,
+        setting: NotificationEvents,
+        now: Instant,
+    ) -> Vec<NotificationChange> {
         let mut tracked: Vec<SessionReference> = self.tracked.keys().cloned().collect();
         tracked.sort_by(cmp_session_ref);
         let mut out = Vec::new();
@@ -365,6 +396,45 @@ impl Notifications {
                 self.evaluate_live_summary(
                     &reference, &summary, false, open_route, setting, now, &mut out,
                 );
+            }
+        }
+        out
+    }
+
+    /// Takes that `unreadable` are the Remotes that do not let this side read
+    /// their Sessions, and `unanswerable` those that do not let it answer their
+    /// Interventions: what is owed there calls nobody here, all that is held of
+    /// one that cannot be read goes, and one that comes to allow either is
+    /// raised for and read again.
+    pub(crate) fn know_access(
+        &mut self,
+        unreadable: HashSet<Outlook>,
+        unanswerable: HashSet<Outlook>,
+        open_route: Option<&SessionReference>,
+        setting: NotificationEvents,
+        now: Instant,
+    ) -> Vec<NotificationChange> {
+        let answerable_again = self.unanswerable.difference(&unanswerable).next().is_some();
+        let mut out = Vec::new();
+        if self.unanswerable != unanswerable {
+            self.unanswerable = unanswerable.clone();
+            // Ahead of settling what stands, which counts anew what is owed.
+            if answerable_again {
+                out.extend(self.call_for_what_is_owed(open_route, setting, now));
+            }
+            out.extend(
+                self.settle_standing_calls(|_, target, _| unanswerable.contains(&target.origin)),
+            );
+        }
+        let before = std::mem::replace(&mut self.unreadable, unreadable.clone());
+        for origin in unreadable.difference(&before) {
+            out.extend(self.purge_origin(origin));
+        }
+        for origin in before.difference(&unreadable) {
+            if self.hold_paired_remote_catalogs {
+                self.origin_sync
+                    .insert(origin.clone(), OriginSync::AwaitingInitial);
+                self.queue_listing(origin.clone());
             }
         }
         out
@@ -400,6 +470,7 @@ impl Notifications {
             &summary.standing_inputs,
             &self.pairings,
             &self.unreachable,
+            &self.unanswerable,
         )
     }
 
@@ -897,7 +968,9 @@ impl Notifications {
                 }
                 RemoteStatus::Available | RemoteStatus::Unavailable => {
                     self.incompatible_origins.remove(&origin);
-                    if self.hold_paired_remote_catalogs && !self.origin_sync.contains_key(&origin) {
+                    if self.tracks_origin_for_listing(&origin)
+                        && !self.origin_sync.contains_key(&origin)
+                    {
                         self.origin_sync
                             .insert(origin.clone(), OriginSync::AwaitingInitial);
                         self.queue_listing(origin);
@@ -987,6 +1060,8 @@ impl Notifications {
         renames.rekey_origin_map(&mut self.origin_sync);
         renames.rekey_origin_set(&mut self.incompatible_origins);
         renames.rekey_origin_set(&mut self.unreachable);
+        renames.rekey_origin_set(&mut self.unanswerable);
+        renames.rekey_origin_set(&mut self.unreadable);
         renames.rekey_reference_map(&mut self.tracked);
         renames.rekey_reference_map(&mut self.held);
         renames.rekey_reference_map(&mut self.own_unfocused_views);
@@ -1025,7 +1100,8 @@ impl Notifications {
     }
 
     fn tracks_origin_for_listing(&self, origin: &Outlook) -> bool {
-        *origin == Outlook::Local || self.hold_paired_remote_catalogs
+        *origin == Outlook::Local
+            || (self.hold_paired_remote_catalogs && !self.unreadable.contains(origin))
     }
 
     fn queue_listing(&mut self, origin: Outlook) {
@@ -1430,7 +1506,8 @@ impl TrackedSession {
 /// it opens — a Subagent's own where `pairings` reach it, and otherwise the
 /// heading Session — and whether a Subagent owes it. What a Subagent on a
 /// Remote in `unreachable` owes counts for nothing while that Remote does
-/// not answer.
+/// not answer, nor anything on one in `unanswerable`, which does not let
+/// this side answer it.
 /// An Intervention a tree owes the reader, and the Session choosing its
 /// Notification opens.
 struct OwedIntervention {
@@ -1454,16 +1531,18 @@ fn first_owed_intervention(
     inputs: &SessionStandingInputs,
     pairings: &Pairings,
     unreachable: &HashSet<Outlook>,
+    unanswerable: &HashSet<Outlook>,
 ) -> Option<OwedIntervention> {
     let own = |intervention| OwedIntervention {
         intervention,
         target: heading.clone(),
         by_subagent: false,
     };
-    if !inputs.pending_approvals.is_empty() {
+    let answerable = !unanswerable.contains(&heading.origin);
+    if answerable && !inputs.pending_approvals.is_empty() {
         return Some(own(InterventionKind::Approval));
     }
-    if !inputs.pending_questionnaires.is_empty() {
+    if answerable && !inputs.pending_questionnaires.is_empty() {
         return Some(own(InterventionKind::Questionnaire));
     }
     for subagent in &inputs.subagent_interventions {
@@ -1476,11 +1555,14 @@ fn first_owed_intervention(
         };
         let target = match pairings.reach(Named::interventions(&heading.origin, subagent)) {
             Reach::Paired(lives_on) => {
-                if lives_on != heading.origin && unreachable.contains(&lives_on) {
+                if (lives_on != heading.origin && unreachable.contains(&lives_on))
+                    || unanswerable.contains(&lives_on)
+                {
                     continue;
                 }
                 SessionReference::new(lives_on, subagent.session_id)
             }
+            Reach::NotPaired { .. } if !answerable => continue,
             Reach::NotPaired { .. } => heading.clone(),
         };
         return Some(OwedIntervention {

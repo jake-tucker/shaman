@@ -310,7 +310,7 @@ pub struct SubagentBarReading {
     /// (working, stoppable, and reachable).
     pub can_stop: bool,
     /// Whether `"Stop"` stands disabled on the bar because the Subagent's
-    /// Remote is Unreachable.
+    /// Remote is Unreachable, or does not let this side stop it.
     pub stop_disabled: bool,
     /// The Session that spawned this Subagent, which `"Back"` and `Esc` return
     /// to; none for a peer-owned Subagent opened apart from its parent's
@@ -320,8 +320,12 @@ pub struct SubagentBarReading {
     /// end, said beside its standing while any do.
     pub queued: usize,
     /// The Approval Posture it inherited, in plain words, where it has one:
-    /// read, never chosen, since a Subagent's posture is its parent's.
+    /// read, never chosen, since a Subagent's posture is its parent's. One a
+    /// Posture Ceiling lowered says so after it.
     pub posture: Option<String>,
+    /// Whose Posture Ceiling lowered it, where one did: what explains the
+    /// `(capped)` after it.
+    pub posture_capped_by: Option<String>,
 }
 
 /// What a Subagent says of the Delegations waiting queued behind its work,

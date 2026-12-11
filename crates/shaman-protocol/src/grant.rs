@@ -386,16 +386,23 @@ pub struct PeerRefusal {
     pub posture_ceiling: Option<PostureCeiling>,
 }
 
+impl SessionErrorCode {
+    /// Whether a Server refuses a Peer under it for what the Peer may not do
+    /// there.
+    pub const fn is_peer_refusal(self) -> bool {
+        matches!(
+            self,
+            Self::PeerCapabilityRequired | Self::PeerPostureCeilingExceeded
+        )
+    }
+}
+
 impl SessionError {
     /// The refusal it is, where the Server refused this side for what it may
     /// not do there. The Pairing stands and the Server answers, so it is worth
     /// asking again once the Server allows it, and not before.
     pub fn peer_refusal(&self) -> Option<PeerRefusal> {
-        matches!(
-            self.code,
-            SessionErrorCode::PeerCapabilityRequired | SessionErrorCode::PeerPostureCeilingExceeded
-        )
-        .then(|| PeerRefusal {
+        self.code.is_peer_refusal().then(|| PeerRefusal {
             code: self.code,
             message: self.message.clone(),
             required: self.required_capability,

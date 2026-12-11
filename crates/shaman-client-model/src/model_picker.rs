@@ -22,6 +22,7 @@ use shaman_protocol::{
 use crate::{
     matching::fuzzy_matches,
     providers::{floor_capabilities, name_without_catalog},
+    remote_access::RemoteAccess,
     remotes::RemoteRenames,
     working::model_named,
 };
@@ -311,6 +312,9 @@ pub struct PostureChoiceRow {
     pub overridden: bool,
     /// True when the Provider's Setting gives this value (drawn with tick).
     pub from_setting: bool,
+    /// Why it may not be chosen there, where it may not: said beside the row,
+    /// which stands disabled.
+    pub why_not_allowed: Option<String>,
 }
 
 /// The last row of a posture section, which follows the Provider's Setting.
@@ -319,6 +323,9 @@ pub struct FollowSettingRow {
     pub label: String,
     pub setting_words: Option<String>,
     pub active: bool,
+    /// Why the Setting may not be followed there, where what it gives may not
+    /// be chosen either.
+    pub why_not_allowed: Option<String>,
 }
 
 /// One posture dimension (e.g. Claude's Permission mode, or Codex's Approval
@@ -354,6 +361,9 @@ pub struct OptionRowView {
     pub label: String,
     pub description: Option<String>,
     pub choices: Vec<OptionChoiceView>,
+    /// Why it may not be chosen there, where it may not: none of its choices
+    /// is then available.
+    pub why_not_allowed: Option<String>,
 }
 
 /// How pressing `"Use"` on the Landing changes that Outlook's one-Session
@@ -489,6 +499,8 @@ pub struct ModelPicker {
     /// for each Provider without carrying anything across on `"Use"`.
     staged_postures: HashMap<ProviderId, PendingPosture>,
     selection_presentations: Vec<SelectionPresentation>,
+    /// What each Remote lets this side do there.
+    access: HashMap<Outlook, RemoteAccess>,
 }
 
 impl ModelPicker {
@@ -579,6 +591,30 @@ impl ModelPicker {
         for presentation in &mut self.selection_presentations {
             renames.apply_origin(&mut presentation.outlook);
         }
+    }
+
+    /// Takes what each Remote lets this side do there, which holds what may be
+    /// chosen on it to the Posture Ceiling.
+    pub(crate) fn know_access(&mut self, access: HashMap<Outlook, RemoteAccess>) {
+        self.access = access;
+    }
+
+    /// Why `posture` may not be chosen on the Server the picker looks at.
+    fn why_posture_not_allowed(&self, posture: &ApprovalPosture) -> Option<String> {
+        self.access
+            .get(self.active_outlook())?
+            .why_posture_not_allowed(posture)
+    }
+
+    /// Why `option` may not be chosen on the Server the picker looks at: a
+    /// mode, whose every value may relax what a Provider asks for.
+    fn why_option_not_allowed(&self, option: &ModelOptionDescriptor) -> Option<String> {
+        if option.role != ModelOptionRole::Mode {
+            return None;
+        }
+        self.access
+            .get(self.active_outlook())?
+            .why_modes_not_allowed()
     }
 
     pub fn forget_origin(&mut self, outlook: &Outlook) {
@@ -975,7 +1011,7 @@ impl ModelPicker {
             .into_iter()
             .filter_map(|descriptor| {
                 let active = shown_option_value(staged, descriptor);
-                let choices = match &descriptor.kind {
+                let mut choices = match &descriptor.kind {
                     ModelOptionKind::Select { choices, .. } => {
                         let mut out: Vec<OptionChoiceView> = choices
                             .iter()
@@ -1028,11 +1064,16 @@ impl ModelPicker {
                     ],
                     ModelOptionKind::Unknown => return None,
                 };
+                let why_not_allowed = self.why_option_not_allowed(descriptor);
+                for choice in &mut choices {
+                    choice.available &= why_not_allowed.is_none();
+                }
                 Some(OptionRowView {
                     id: descriptor.id.clone(),
                     label: descriptor.label.clone(),
                     description: descriptor.description.clone(),
                     choices,
+                    why_not_allowed,
                 })
             })
             .collect()
@@ -1047,7 +1088,9 @@ impl ModelPicker {
         let Some(descriptor) = model.options.iter().find(|opt| &opt.id == option_id) else {
             return false;
         };
-        if !option_value_is_available(descriptor, &value) {
+        if !option_value_is_available(descriptor, &value)
+            || self.why_option_not_allowed(descriptor).is_some()
+        {
             return false;
         }
         let key = ModelKey::from_model(&model);
@@ -1135,10 +1178,11 @@ impl ModelPicker {
                 .map(posture_plain_words)
                 .or(setting_words_fallback),
         );
-        let groups = self
+        let mut groups = self
             .posture_shape(&provider)
             .map(|shape| posture_groups(&shape, setting_posture.as_ref(), follow, marks))
             .unwrap_or_default();
+        self.hold_to_ceiling(&mut groups, setting_posture.as_ref());
         if groups.is_empty() && !session_unknown {
             return None;
         }
@@ -1148,10 +1192,43 @@ impl ModelPicker {
         })
     }
 
+    /// Says on each row of `groups` why it may not be chosen, where it may not.
+    /// A row of one of Codex's two dimensions that the other alone keeps past
+    /// the Posture Ceiling brings that other down with it, so neither holds the
+    /// other there.
+    fn hold_to_ceiling(
+        &self,
+        groups: &mut [PostureDimensionGroup],
+        setting_posture: Option<&ApprovalPosture>,
+    ) {
+        for (dimension, group) in groups.iter_mut().enumerate() {
+            for row in &mut group.rows {
+                row.why_not_allowed = self.why_posture_not_allowed(&row.value);
+                if row.why_not_allowed.is_none() {
+                    continue;
+                }
+                let brought_down = codex_beside(&row.value, dimension)
+                    .into_iter()
+                    .find(|value| self.why_posture_not_allowed(value).is_none());
+                if let Some(value) = brought_down {
+                    row.value = value;
+                    row.why_not_allowed = None;
+                }
+            }
+            if let Some(follow) = &mut group.follow_setting {
+                follow.why_not_allowed =
+                    setting_posture.and_then(|posture| self.why_posture_not_allowed(posture));
+            }
+        }
+    }
+
     /// Stages an explicit posture override for `posture`'s Provider without
-    /// applying it yet.
+    /// applying it yet, where it may be chosen.
     pub fn choose_posture_override(&mut self, posture: ApprovalPosture) -> bool {
-        if self.purpose.hides_posture() || !posture.is_known() {
+        if self.purpose.hides_posture()
+            || !posture.is_known()
+            || self.why_posture_not_allowed(&posture).is_some()
+        {
             return false;
         }
         let provider = posture.provider();
@@ -1169,9 +1246,18 @@ impl ModelPicker {
         let Some(provider) = self.active_posture_provider() else {
             return false;
         };
+        if self.why_setting_not_allowed(&provider).is_some() {
+            return false;
+        }
         self.staged_postures
             .insert(provider, PendingPosture::FollowSetting);
         true
+    }
+
+    /// Why what `provider`'s Setting gives may not be followed on the Remote
+    /// the picker looks at.
+    fn why_setting_not_allowed(&self, provider: &ProviderId) -> Option<String> {
+        self.why_posture_not_allowed(&self.catalog_setting_posture(provider)?)
     }
 
     /// Steps posture dimension `group_index` by `delta` (`-1` or `+1`) using
@@ -1210,15 +1296,25 @@ impl ModelPicker {
                     .then(|| group.rows.iter().position(|row| row.from_setting))
                     .flatten()
             });
-        let next = match current {
-            Some(index) => (index as isize + delta).rem_euclid(total as isize) as usize,
-            None => {
-                if delta < 0 {
-                    total - 1
-                } else {
-                    0
-                }
-            }
+        let allowed = |index: usize| match group.rows.get(index) {
+            Some(row) => row.why_not_allowed.is_none(),
+            None => group
+                .follow_setting
+                .as_ref()
+                .is_some_and(|follow| follow.why_not_allowed.is_none()),
+        };
+        let step = |from: usize| (from as isize + delta).rem_euclid(total as isize) as usize;
+        let first = match current {
+            Some(index) => step(index),
+            None if delta < 0 => total - 1,
+            None => 0,
+        };
+        // Past the rows that may not be chosen, to the next that may.
+        let Some(next) = std::iter::successors(Some(first), |index| Some(step(*index)))
+            .take(total)
+            .find(|index| allowed(*index))
+        else {
+            return false;
         };
         if next < group.rows.len() {
             self.choose_posture_override(group.rows[next].value.clone())
@@ -1264,6 +1360,7 @@ impl ModelPicker {
         } else {
             None
         };
+        let selection = selection.map(|selection| self.without_refused_modes(selection));
         let posture = self.pending_posture_request();
         let landing_posture = self.pending_landing_posture();
         self.close();
@@ -1272,6 +1369,19 @@ impl ModelPicker {
             posture,
             landing_posture,
         })
+    }
+
+    /// `selection` naming no mode where none may be chosen: one its Server's
+    /// user chose would have the whole of it refused.
+    fn without_refused_modes(&self, mut selection: AgentSelection) -> AgentSelection {
+        if let Some(model) = self.focused_model() {
+            selection.options.retain(|chosen| {
+                !model.options.iter().any(|option| {
+                    option.id == chosen.id && self.why_option_not_allowed(option).is_some()
+                })
+            });
+        }
+        selection
     }
 
     fn can_apply_focused_model(&self) -> bool {
@@ -1303,8 +1413,10 @@ impl ModelPicker {
                     .opened_posture
                     .as_ref()
                     .is_some_and(|opened| opened.pinned && opened.value == *next);
-                (!unchanged).then(|| UpdateApprovalPostureRequest {
-                    posture: Some(next.clone()),
+                (!unchanged && self.why_posture_not_allowed(next).is_none()).then(|| {
+                    UpdateApprovalPostureRequest {
+                        posture: Some(next.clone()),
+                    }
                 })
             }
             Some(PendingPosture::FollowSetting) => {
@@ -1312,7 +1424,8 @@ impl ModelPicker {
                     .opened_posture
                     .as_ref()
                     .is_some_and(|opened| !opened.pinned);
-                (!unchanged).then_some(UpdateApprovalPostureRequest { posture: None })
+                (!unchanged && self.why_setting_not_allowed(&provider).is_none())
+                    .then_some(UpdateApprovalPostureRequest { posture: None })
             }
             Some(PendingPosture::KeepUnknown) | None => None,
         }
@@ -1343,7 +1456,8 @@ impl ModelPicker {
         match staged {
             PendingPosture::Override(next) => {
                 let unchanged = self.opened_landing_posture.as_ref() == Some(&next);
-                (!unchanged).then_some(LandingPostureChange::Override(next))
+                (!unchanged && self.why_posture_not_allowed(&next).is_none())
+                    .then_some(LandingPostureChange::Override(next))
             }
             PendingPosture::FollowSetting => {
                 let unchanged = self.opened_landing_posture.is_none();
@@ -2015,7 +2129,40 @@ impl PostureMarks<'_> {
             label,
             setting_words,
             active: self.following(),
+            why_not_allowed: None,
         }
+    }
+}
+
+/// What a row of `dimension` of Codex's posture may be with the other
+/// dimension lowered, the nearest first: its own value kept, and beside its
+/// approval policy a narrower sandbox, or beside its sandbox a policy that
+/// asks for more. Nothing for a posture of one dimension.
+fn codex_beside(posture: &ApprovalPosture, dimension: usize) -> Vec<ApprovalPosture> {
+    let ApprovalPosture::Codex {
+        approval_policy,
+        sandbox_mode,
+    } = *posture
+    else {
+        return Vec::new();
+    };
+    if dimension == 0 {
+        [CodexSandboxMode::WorkspaceWrite, CodexSandboxMode::ReadOnly]
+            .map(|sandbox_mode| ApprovalPosture::Codex {
+                approval_policy,
+                sandbox_mode,
+            })
+            .to_vec()
+    } else {
+        [
+            CodexApprovalPolicy::OnRequest,
+            CodexApprovalPolicy::Untrusted,
+        ]
+        .map(|approval_policy| ApprovalPosture::Codex {
+            approval_policy,
+            sandbox_mode,
+        })
+        .to_vec()
     }
 }
 
@@ -2152,6 +2299,7 @@ fn one_dimension_group<T: Copy + PartialEq>(
                 overridden: marks.overridden(&posture),
                 value: posture,
                 from_setting: marks.following() && setting == Some(value),
+                why_not_allowed: None,
             }
         })
         .collect();
@@ -2219,6 +2367,7 @@ fn codex_posture_groups(
                     }) if approval_policy == policy
                 ),
             from_setting: marks.following() && setting_policy == Some(policy),
+            why_not_allowed: None,
         }
     })
     .collect();
@@ -2245,6 +2394,7 @@ fn codex_posture_groups(
                         if sandbox_mode == sandbox
                 ),
             from_setting: marks.following() && setting_sandbox == Some(sandbox),
+            why_not_allowed: None,
         }
     })
     .collect();

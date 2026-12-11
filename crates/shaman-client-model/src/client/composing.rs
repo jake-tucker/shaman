@@ -84,7 +84,7 @@ impl ClientModel {
             Some(route) => &route.origin,
             None => &self.outlook,
         };
-        if self.connection.is_unreachable(target_origin) {
+        if self.acts_on_origin_are_refused(target_origin) {
             return ComposerButton {
                 act: ComposerAct::Send,
                 enabled: false,
@@ -130,6 +130,7 @@ impl ClientModel {
         let enabled = !self.open.is_loading()
             && !subagents
             && !waiting_for_remote
+            && self.open_above_ceiling().is_none()
             && self.submissions.pending_prompt_id().is_none();
         ComposerButton { act, enabled }
     }
@@ -274,7 +275,7 @@ impl ClientModel {
     /// exist. So is a Provisional Session, whose claim the reader may give up
     /// before the Server has answered at all.
     pub fn interrupt_target(&self) -> Option<InterruptTarget> {
-        if self.open_session_unreachable_remote().is_some() {
+        if self.open_session_unreachable_remote().is_some() || !self.access_in_view().operates() {
             return None;
         }
         if let Some(turn_id) = self.active_turn_id() {

@@ -349,6 +349,16 @@ impl OpenSession {
         Some(route.clone())
     }
 
+    /// Has the route whose attach failed on its way again, answering it to
+    /// attach; `None` where none failed.
+    pub(crate) fn retry_failed(&mut self, loading_from: Instant) -> Option<SessionReference> {
+        if self.hydrated.is_some() || self.opening_error.take().is_none() {
+            return None;
+        }
+        self.loading = OpeningLoading::QuietUntil(loading_from);
+        self.route.clone()
+    }
+
     /// Whether the route still on its way says so yet.
     pub fn loading(&self) -> OpeningLoading {
         self.loading

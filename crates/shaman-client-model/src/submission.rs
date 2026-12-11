@@ -129,6 +129,8 @@ pub struct ProvisionalSession {
     /// Whether the Client has already automatically retried this beginning once
     /// after its Remote stopped answering.
     auto_retried: bool,
+    /// Whether its Remote refused it for what this side may not do there.
+    forbidden: bool,
 }
 
 /// Where a Provisional Session's claim is, which is one reading rather than
@@ -224,16 +226,24 @@ impl ProvisionalSession {
 
     /// Whether this Provisional Session can be manually retried right now when
     /// its Origin is answering (`Refused`, or `WaitingForRemote` after the one
-    /// automatic retry has already been spent).
+    /// automatic retry has already been spent). One refused for what this side
+    /// may not do there is not worth asking for again as it was.
     pub fn can_manual_retry(&self) -> bool {
-        matches!(
-            self.state,
-            ClaimState::Refused { .. }
-                | ClaimState::WaitingForRemote {
-                    auto_retried: true,
-                    ..
-                }
-        )
+        !self.is_forbidden()
+            && matches!(
+                self.state,
+                ClaimState::Refused { .. }
+                    | ClaimState::WaitingForRemote {
+                        auto_retried: true,
+                        ..
+                    }
+            )
+    }
+
+    /// Whether the Remote refused it for what this side may not do there. Its
+    /// Prompt is the reader's again at once, to send where it is allowed.
+    pub fn is_forbidden(&self) -> bool {
+        self.forbidden && self.refused()
     }
 
     /// Whether the Client has already asked this Remote beginning again once
@@ -268,6 +278,8 @@ pub struct PreparationFailure {
     /// with this machine's own Server, which every request goes through,
     /// rather than refused.
     pub server_not_reached: bool,
+    /// Whether the Remote refused it for what this side may not do there.
+    pub forbidden: bool,
 }
 
 impl PreparationFailure {
@@ -277,6 +289,7 @@ impl PreparationFailure {
         Self {
             error: error.into(),
             server_not_reached: false,
+            forbidden: false,
         }
     }
 }
@@ -832,6 +845,7 @@ impl Submissions {
                 interrupt_intent: false,
             },
             auto_retried: false,
+            forbidden: false,
         });
     }
 
@@ -843,6 +857,7 @@ impl Submissions {
             .as_mut()
             .expect("a retry answers the claim that was refused");
         claim.prompt = prompt;
+        claim.forbidden = false;
         claim.state = ClaimState::Claimed {
             interrupt_intent: false,
         };
@@ -1052,6 +1067,13 @@ impl Submissions {
             .expect("the refused claim was just observed")
             .state = ClaimState::Refused { error };
         prompt
+    }
+
+    /// The claim just refused was refused for what this side may not do there.
+    pub(crate) fn forbid_claim(&mut self) {
+        if let Some(claim) = &mut self.provisional {
+            claim.forbidden = true;
+        }
     }
 
     pub(crate) fn release_claim(&mut self) -> Option<ProvisionalSession> {

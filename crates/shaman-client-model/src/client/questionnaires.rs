@@ -26,7 +26,7 @@ impl ClientModel {
     /// Every pending, answerable Questionnaire on an active Turn in the open
     /// Session, in Transcript order, or empty when held by an Unreachable Origin.
     pub fn pending_questionnaires(&self) -> Vec<&Activity> {
-        if self.interventions_are_held() {
+        if self.interventions_are_out_of_reach() {
             return Vec::new();
         }
         let Some(snapshot) = self.open.snapshot() else {
@@ -45,7 +45,7 @@ impl ClientModel {
     /// open Session, in Transcript order, or empty when held by an Unreachable
     /// Origin.
     pub fn pending_interventions(&self) -> Vec<InterventionId> {
-        if self.interventions_are_held() {
+        if self.interventions_are_out_of_reach() {
             return Vec::new();
         }
         let Some(snapshot) = self.open.snapshot() else {
@@ -64,7 +64,7 @@ impl ClientModel {
     /// the open Session, if any and still live (answerable on an active Turn or
     /// submitting).
     pub fn open_questionnaire(&self) -> Option<&Activity> {
-        if self.interventions_are_held() {
+        if self.interventions_are_out_of_reach() {
             return None;
         }
         if !self.questionnaires.is_open(self.open.reference()) {
@@ -136,7 +136,7 @@ impl ClientModel {
     /// staged drafts so the Questionnaire retakes the composer's place intact
     /// once the Remote answers again (spec E14).
     pub(crate) fn reconcile_questionnaires(&mut self, authoritative: bool) {
-        if self.interventions_are_held() {
+        if self.interventions_are_out_of_reach() {
             self.questionnaires.hide();
             self.intervention_armed_until = None;
             return;
@@ -173,7 +173,7 @@ impl ClientModel {
     ) -> Option<FileChangeDiffRequest> {
         self.reconcile_interventions();
         let owner = self.open.reference()?.clone();
-        if self.interventions_are_held() || blocked || self.has_open_intervention() {
+        if self.interventions_are_out_of_reach() || blocked || self.has_open_intervention() {
             return None;
         }
         let snapshot = self.open.snapshot()?;
@@ -201,7 +201,7 @@ impl ClientModel {
     /// Opens a specific pending Questionnaire (e.g. from clicking its
     /// Transcript row), recalling dismissed Interventions with no guard.
     pub(crate) fn open_specific_questionnaire(&mut self, id: QuestionnaireId) -> bool {
-        if self.interventions_are_held()
+        if self.interventions_are_out_of_reach()
             || self.approvals.awaits_confirmation()
             || self.questionnaires.awaits_confirmation()
         {

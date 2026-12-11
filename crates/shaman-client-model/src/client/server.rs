@@ -584,7 +584,9 @@ impl ClientModel {
             self.open.wait_for_remote();
             return Ending::default();
         }
-        self.fail_opening(&failure.error);
+        // One that may not be read is attached again once it may.
+        let withheld = self.access_in_view().why_unreadable();
+        self.fail_opening(withheld.as_ref().unwrap_or(&failure.error));
         Ending::default()
     }
 

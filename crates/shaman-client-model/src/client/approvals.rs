@@ -66,7 +66,7 @@ impl ClientModel {
     /// Every pending Approval in the open Session, in Transcript order, or
     /// empty when held by an Unreachable Origin.
     pub fn pending_approvals(&self) -> Vec<&Activity> {
-        if self.interventions_are_held() {
+        if self.interventions_are_out_of_reach() {
             return Vec::new();
         }
         let Some(snapshot) = self.open.snapshot() else {
@@ -84,7 +84,7 @@ impl ClientModel {
     /// The Approval Activity currently open in the Approval panel for the open
     /// Session, if any and still live (pending or submitting).
     pub fn open_approval(&self) -> Option<&Activity> {
-        if self.interventions_are_held() {
+        if self.interventions_are_out_of_reach() {
             return None;
         }
         if !self.approvals.is_open(self.open.reference()) {
@@ -156,7 +156,7 @@ impl ClientModel {
     /// open Session's current state.
     pub(crate) fn reconcile_approvals(&mut self) {
         self.prune_dismissed_interventions();
-        if self.interventions_are_held() {
+        if self.interventions_are_out_of_reach() {
             self.approvals.close();
             self.intervention_armed_until = None;
             return;
@@ -186,7 +186,7 @@ impl ClientModel {
     ) -> Option<FileChangeDiffRequest> {
         self.reconcile_interventions();
         let owner = self.open.reference()?.clone();
-        if self.interventions_are_held() || blocked || self.has_open_intervention() {
+        if self.interventions_are_out_of_reach() || blocked || self.has_open_intervention() {
             return None;
         }
         let snapshot = self.open.snapshot()?;
@@ -210,7 +210,7 @@ impl ClientModel {
     /// the next pending Intervention when one is already standing. Recalls any
     /// dismissed Interventions and clears the arming guard.
     pub(crate) fn open_or_cycle_intervention(&mut self) -> Option<FileChangeDiffRequest> {
-        if self.interventions_are_held()
+        if self.interventions_are_out_of_reach()
             || self.approvals.awaits_confirmation()
             || self.questionnaires.awaits_confirmation()
         {
@@ -258,7 +258,7 @@ impl ClientModel {
         &mut self,
         id: ApprovalId,
     ) -> Option<FileChangeDiffRequest> {
-        if self.interventions_are_held()
+        if self.interventions_are_out_of_reach()
             || self.approvals.awaits_confirmation()
             || self.questionnaires.awaits_confirmation()
         {
