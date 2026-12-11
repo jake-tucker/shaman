@@ -101,9 +101,7 @@ pub(crate) fn view(window: &Window, kit: &Kit, controls: Controls, layer: &mut V
         ));
     }
     // What the open Session links, and what its branch wants done: here whether the Aside shows or not.
-    if let Some(work) = crate::pr::band::cluster(window, fit, kit, layer) {
-        toolbar = toolbar.trailing(work);
-    }
+    toolbar = toolbar.trailing(crate::pr::band::cluster(window, fit, kit, layer));
     // The software update's quiet pill stands directly beside the Command Palette's button.
     if let Some(pill) = crate::update::band::pill(window, kit) {
         toolbar = toolbar.trailing(pill);

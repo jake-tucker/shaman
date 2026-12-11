@@ -562,53 +562,75 @@ fn the_git_button_says_what_the_branch_most_wants_and_gives_up_its_words_before_
     }
 }
 
-/// A window laid out for `platform` at every width from 700 to 1200, whose band says what it has room for: the Title is
-/// cut before the workspace goes, that before the git button's words, and all of them before the branch is cut past
+/// A window laid out for `platform` at each of `widths`, whose band says what it has room for: the Title is cut before the workspace goes, that before the git button's words, and all of them before the branch is cut past
 /// telling, whatever the window's own controls and the Sidebar leave.
-fn the_band_gives_way_in_order(platform: Platform) {
+fn the_band_gives_way_in_order(platform: Platform, widths: impl IntoIterator<Item = u16>) {
     let mut desk = Desk::open();
     desk.rt.update(move |window, _| window.platform = platform);
-    let branch = {
-        let kit = &crate::theme::tests::neutral_kit();
-        super::parts::least_branch("steady-menu (worktree)", kit.ty.small)
-    };
+    let kit = &crate::theme::tests::neutral_kit();
+    let branch = super::parts::least_branch("steady-menu (worktree)", kit.ty.small);
     let (mut said, mut words) = (false, false);
-    for width in (700..=1200).step_by(20) {
-        desk.resize(width as f32, 640.0);
+    for width in widths {
+        // Drawn, measured, and drawn by what was measured.
+        desk.rt.set_viewport((f32::from(width), 640.0), 2.0);
+        for _ in 0..3 {
+            desk.rt.frame(0.5);
+        }
         let at = format!("{platform:?} at {width}");
-        let (header, work) = (
-            rect(&desk.rt, "band-header"),
-            rect(&desk.rt, band::WORK_KEY),
+        // Read once: asking for each in turn reads the whole window again.
+        let drawn = desk
+            .rt
+            .elements()
+            .into_iter()
+            .filter(|element| !element.exiting)
+            .filter_map(|element| Some((element.key.clone()?, element)))
+            .filter(|(key, _)| key.starts_with("band-") || key == "aside-toggle")
+            .collect::<std::collections::HashMap<_, _>>();
+        // Where each begins and ends, from one side to the other.
+        let span = |key: &str| {
+            let [x, _, width, _] = drawn
+                .get(key)
+                .unwrap_or_else(|| panic!("{at}: no {key}"))
+                .rect;
+            (x, x + width)
+        };
+        let wide = |key: &str| span(key).1 - span(key).0;
+        let (header, work, state) = (
+            span("band-header"),
+            span(band::WORK_KEY),
+            span("band-checkout-state"),
         );
-        let state = rect(&desk.rt, "band-checkout-state");
-        assert!(state.w >= branch - 1.0, "{at}: {state:?} of {branch}");
         assert!(
-            state.right() <= header.right() + 1.0 && header.right() <= work.x,
+            state.1 - state.0 >= branch - 1.0,
+            "{at}: {state:?} of {branch}"
+        );
+        assert!(
+            state.1 <= header.1 + 1.0 && header.1 <= work.0,
             "{at}: {state:?} {header:?} {work:?}"
         );
         let controls = platform.controls_at_rest().trailing;
-        let end = rect(&desk.rt, "aside-toggle").right();
-        assert!(
-            work.right() <= end && end <= width as f32 - controls,
-            "{at}"
-        );
+        let end = span("aside-toggle").1;
+        assert!(work.1 <= end && end <= f32::from(width) - controls, "{at}");
         // What is reckoned of the work is what is drawn of it.
         let reckoned = {
             let window = &desk.rt.state;
-            let kit = &crate::theme::tests::neutral_kit();
             band::work_width(window, band::Fit::of(window, kit), kit)
         };
-        assert!((reckoned - work.w).abs() < 2.0, "{at}: {reckoned} {work:?}");
-        let (workspace, git) = (desk.shows("band-workspace"), desk.shows("band-git-words"));
+        assert!(
+            (reckoned - wide(band::WORK_KEY)).abs() < 2.0,
+            "{at}: {reckoned} {work:?}"
+        );
+        let workspace = drawn.contains_key("band-workspace");
+        let git = drawn.contains_key("band-git-words");
         assert!(git || !workspace, "{at}: the workspace goes first");
         if git {
-            let title = rect(&desk.rt, "band-title").w;
+            let title = wide("band-title");
             assert!(title >= band::TITLE_LEAST, "{at}: {title}");
         }
         said |= workspace;
         words |= git;
-        let button = element(&desk.rt, band::GIT_ACT_KEY);
-        assert_eq!(button.label.as_deref(), Some("Commit & push"), "{at}");
+        let button = drawn[band::GIT_ACT_KEY].label.as_deref();
+        assert_eq!(button, Some("Commit & push"), "{at}");
     }
     assert!(
         said && words,
@@ -616,19 +638,33 @@ fn the_band_gives_way_in_order(platform: Platform) {
     );
 }
 
+/// Widths from 700 to 1200: one in twenty-five, and every one about where the Sidebar has just room to open, which leaves the
+/// band the least.
+fn band_widths() -> impl Iterator<Item = u16> {
+    (700..=1200).step_by(25).chain(766..=770)
+}
+
 #[test]
 fn the_band_gives_way_in_order_beside_traffic_lights() {
-    the_band_gives_way_in_order(Platform::Mac);
+    the_band_gives_way_in_order(Platform::Mac, band_widths());
 }
 
 #[test]
 fn the_band_gives_way_in_order_beside_caption_buttons() {
-    the_band_gives_way_in_order(Platform::Windows);
+    the_band_gives_way_in_order(Platform::Windows, band_widths());
 }
 
 #[test]
 fn the_band_gives_way_in_order_beneath_the_systems_frame() {
-    the_band_gives_way_in_order(Platform::Linux);
+    the_band_gives_way_in_order(Platform::Linux, band_widths());
+}
+
+#[test]
+#[ignore = "lays a window out 1,503 times, for some minutes: run where how the band is laid out changes"]
+fn the_band_gives_way_in_order_at_every_width() {
+    for platform in Platform::ALL {
+        the_band_gives_way_in_order(platform, 700..=1200);
+    }
 }
 
 #[test]
@@ -652,6 +688,34 @@ fn a_narrow_band_cuts_the_title_and_lets_go_of_the_workspace_before_the_git_butt
     // Wide again, all of it is said again.
     desk.resize(1180.0, 800.0);
     assert!(desk.shows("band-workspace") && desk.shows("band-links-until"));
+}
+
+#[test]
+fn a_session_with_nothing_to_say_of_its_work_is_not_fitted_into_what_the_last_one_had() {
+    let mut desk = Desk::open();
+    desk.resize(520.0, 640.0);
+    assert!(!desk.shows("band-workspace"));
+    // Turned to one that links nothing and works in no Repository, and widened.
+    desk.rt.update(|window, _| {
+        let mut snapshot =
+            crate::fixtures::snapshot(&crate::fixtures::session(), "Tidy the downloads away");
+        snapshot.icon = Some(crate::scenes::ICON.to_owned());
+        crate::fixtures::open(window, snapshot);
+    });
+    desk.settle();
+    assert!(!desk.shows(band::LINKS_KEY) && !desk.shows(band::GIT_KEY));
+    desk.resize(1180.0, 800.0);
+    assert_eq!(desk.text("band-title"), "Tidy the downloads away");
+    assert!(desk.shows("band-workspace") && desk.shows("band-icon"));
+    // Nor does its place take any room of its own.
+    let (work, next) = (
+        rect(&desk.rt, band::WORK_KEY),
+        rect(&desk.rt, crate::palette::PALETTE_BUTTON_KEY),
+    );
+    assert!(
+        work.w == 0.0 && (next.x - work.right() - 4.0).abs() < 1.0,
+        "{work:?} {next:?}"
+    );
 }
 
 // ---- Links and watches ----
@@ -1128,15 +1192,24 @@ fn begins_only_uncovered(overlays: &[Over]) {
 
 #[test]
 fn a_plan_is_shown_to_nobody_off_the_screen_and_is_again_once_the_window_is_back() {
-    let mut desk = Desk::acting();
-    desk.rt.update(|window, _| {
-        assert!(window.git_actions_uncovered());
-        window.pr.occluded = true;
-        assert!(!window.git_actions_uncovered());
-    });
-    // Nothing is heard of its coming back: where it stands is read as the plan is noted.
-    desk.wait(CONFIRMS_AFTER_MS);
+    let mut desk = Desk::open();
+    desk.world.branch = None;
+    // Another window covers it as the dialog opens, and is there still as it is pressed.
+    desk.rt.set_live_visible(false);
+    desk.command(SemanticCommandId::GitCommitPushPullRequest);
+    for _ in 0..2 {
+        desk.wait(CONFIRMS_AFTER_MS);
+        assert!(!desk.rt.state.git_actions_uncovered());
+        desk.press(actions::SUBMIT_KEY);
+        assert_eq!(desk.begun().len(), 0, "nobody was shown it");
+    }
+    // It is read from when the window is back, whatever of it was drawn beneath the other.
+    desk.rt.set_live_visible(true);
+    desk.settle();
     assert!(desk.rt.state.git_actions_uncovered());
+    desk.press(actions::SUBMIT_KEY);
+    assert_eq!(desk.begun().len(), 0, "as it comes back");
+    desk.wait(CONFIRMS_AFTER_MS);
     desk.press(actions::SUBMIT_KEY);
     assert_eq!(desk.begun().len(), 1);
 }

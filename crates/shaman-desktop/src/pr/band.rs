@@ -30,7 +30,7 @@ pub(crate) const GIT_MENU_KEY: &str = "band-git-menu";
 
 /// What the band's header keeps of the Title while anything else can give way, and the least it ever does.
 pub(crate) const TITLE_LEAST: f32 = 88.0;
-const TITLE_FEWEST: f32 = 44.0;
+const TITLE_FEWEST: f32 = 36.0;
 
 /// How the pill and the button are laid out: what pads each, what parts what they hold, and each mark's size.
 const PAD: f32 = 8.0;
@@ -52,7 +52,7 @@ const CLEAR: f32 = 16.0;
 pub(crate) struct Span {
     /// Where the header begins.
     pub(crate) from: Option<f32>,
-    /// Where the work ends.
+    /// Where the work ends, or would were there any.
     pub(crate) to: Option<f32>,
     /// How wide what stands between the two is, the gap after it included.
     pub(crate) between: f32,
@@ -261,33 +261,30 @@ pub(crate) fn entry_key(id: SemanticCommandId) -> String {
     format!("band-git-{}", id.as_str())
 }
 
-/// What the band says of the open Session's work, in order, the menu open in `layer`: nothing where it says nothing.
-pub(crate) fn cluster(window: &Window, fit: Fit, kit: &Kit, layer: &mut Vec<El>) -> Option<El> {
-    if window.metrics.is_open() || window.issues_open() {
-        return None;
-    }
+/// What the band says of the open Session's work, in order, the menu open in `layer`. Where it says nothing its place
+/// is kept all the same, taking no room: what one Session leaves is measured for it, and never for the one before.
+pub(crate) fn cluster(window: &Window, fit: Fit, kit: &Kit, layer: &mut Vec<El>) -> El {
+    let elsewhere = window.metrics.is_open() || window.issues_open();
     let links = window
         .model
         .links_pill()
+        .filter(|_| !elsewhere)
         .map(|pill| links(window, &pill, fit, kit));
     let git = window
         .model
         .git_pill()
+        .filter(|_| !elsewhere)
         .map(|pill| git(window, &pill, fit.words, kit, layer));
+    let mut work = row().key(WORK_KEY).gap(APART).center_y();
     if links.is_none() && git.is_none() {
-        return None;
+        // The gap the toolbar parts it by is taken back.
+        work = work.w(0.0).ml(-APART);
     }
-    Some(
-        row()
-            .key(WORK_KEY)
-            .gap(APART)
-            .center_y()
-            .children(links)
-            .children(git)
-            .on_layout(|window: &mut Window, [x, _, width, _]| {
-                window.pr.span.to = Some(x + width);
-            }),
-    )
+    work.children(links)
+        .children(git)
+        .on_layout(|window: &mut Window, [x, _, width, _]| {
+            window.pr.span.to = Some(x + width);
+        })
 }
 
 fn links(window: &Window, pill: &LinksPill, fit: Fit, kit: &Kit) -> El {
