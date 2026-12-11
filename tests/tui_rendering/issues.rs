@@ -152,6 +152,7 @@ fn detail(summary: IssueSummary) -> IssueDetail {
             reactions: Vec::new(),
         }],
         comments_cursor: Some("older".to_owned()),
+        closed_at: None,
         timeline: vec![IssueEvent {
             kind: IssueEventKind::Labeled,
             actor: Some(user("ada")),

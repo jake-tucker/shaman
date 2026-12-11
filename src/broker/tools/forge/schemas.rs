@@ -83,6 +83,32 @@ fn target(profile: BrokerProfile) -> Properties {
     ])
 }
 
+/// What names a pull request among those a session `holds`, which alone it can
+/// let go of.
+fn held_target(holds: &str) -> Properties {
+    properties([
+        (
+            "url",
+            string("The pull request's page, such as https://github.com/owner/name/pull/12."),
+        ),
+        (
+            "number",
+            json!({
+                "type": "integer", "minimum": 1,
+                "description": format!(
+                    "Its number, where `url` is left out; left out too, the only one the session \
+                     {holds}."
+                ),
+            }),
+        ),
+        (
+            "repository",
+            string("Its repository as owner/name, where the session links several of that number."),
+        ),
+        ("host", string("The GitHub host that repository is on.")),
+    ])
+}
+
 /// What names an issue, as `profile`'s caller may name one.
 fn issue(profile: BrokerProfile) -> Properties {
     let scope = if profile.is_sidekick() {
@@ -411,9 +437,8 @@ pub(super) fn input_schema(tool: ForgeTool, profile: BrokerProfile) -> Value {
                 ),
             )]),
         ]),
-        ForgeTool::LinkPullRequest | ForgeTool::UnlinkPullRequest => {
-            joined([target(profile), session(profile)])
-        }
+        ForgeTool::LinkPullRequest => joined([target(profile), session(profile)]),
+        ForgeTool::UnlinkPullRequest => joined([held_target("links"), session(profile)]),
         ForgeTool::LinkPullRequests => joined([
             properties([(
                 "urls",
@@ -438,7 +463,7 @@ pub(super) fn input_schema(tool: ForgeTool, profile: BrokerProfile) -> Value {
                 ),
             )]),
         ]),
-        ForgeTool::UnwatchPullRequest => target(profile),
+        ForgeTool::UnwatchPullRequest => held_target("watches"),
         ForgeTool::ListIssues => joined([
             properties([
                 ("text", string("Words to find in them.")),

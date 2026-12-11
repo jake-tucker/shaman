@@ -74,6 +74,55 @@ fn pull_request_at(url: &str) -> Option<PullRequestRef> {
     .normalized()
 }
 
+/// Which pull request a call letting go of one means by `target`, of those
+/// `held`, which the session `holds`: no host is asked, since it can let go of
+/// nothing but what it has. One named by its page need not be among them.
+fn meant_of(
+    held: &[SessionPullRequestLink],
+    target: &PullRequestTarget,
+    holds: &str,
+) -> Result<PullRequestRef, ToolRefusal> {
+    if let Some(url) = &target.url {
+        return pull_request_at(url).ok_or_else(|| {
+            ToolRefusal::new(
+                "`url` must be a pull request's own page, such as \
+                 https://github.com/owner/name/pull/12.",
+            )
+        });
+    }
+    if target.workspace_id.is_some() {
+        return Err(ToolRefusal::new(
+            "Name the pull request by its `url`, or by its `number` and `repository`: a workspace \
+             says nothing of what a session links.",
+        ));
+    }
+    let same = |named: &Option<String>, is: &str| {
+        named
+            .as_deref()
+            .is_none_or(|named| named.trim().eq_ignore_ascii_case(is))
+    };
+    let meant = held
+        .iter()
+        .map(|link| &link.pull_request)
+        .filter(|held| {
+            target.number.is_none_or(|number| held.number == number)
+                && same(&target.repository, &held.repository)
+                && same(&target.host, &held.host)
+        })
+        .collect::<Vec<_>>();
+    match &meant[..] {
+        [one] => Ok((*one).clone()),
+        [] => Err(ToolRefusal::new(format!(
+            "The session {holds} no such pull request; list_session_pull_requests gives those it \
+             links."
+        ))),
+        _ => Err(ToolRefusal::new(format!(
+            "The session {holds} more than one such pull request, so name the one by its `url`, as \
+             list_session_pull_requests gives it."
+        ))),
+    }
+}
+
 impl BrokerTools {
     /// What the Session `linking` names links now: refused for one that may
     /// hold no links, wherever it lives.
@@ -120,7 +169,7 @@ impl BrokerTools {
         }
     }
 
-    /// The pull request a call naming one to link or unlink means.
+    /// The pull request a call naming one to link or watch means.
     async fn pull_request_meant(
         &self,
         services: &ForgeServices,
@@ -249,13 +298,12 @@ impl BrokerTools {
 
     pub(super) async fn unlink_pull_request(
         &self,
-        services: &ForgeServices,
         asked: &Asked<'_>,
     ) -> Result<Value, ToolRefusal> {
         let linking = asked.linking()?;
         let target = asked.given.target()?;
         let held = self.held(&linking).await?;
-        let pull_request = self.pull_request_meant(services, asked, &target).await?;
+        let pull_request = meant_of(&held.pull_requests, &target, "links")?;
         let mut told = telling::pull_request(&pull_request);
         if !holds(&held.pull_requests, &pull_request) {
             told["unlinked"] = json!(false);
@@ -359,12 +407,23 @@ impl BrokerTools {
 
     pub(super) async fn unwatch_pull_request(
         &self,
-        services: &ForgeServices,
         asked: &Asked<'_>,
     ) -> Result<Value, ToolRefusal> {
         let target = asked.given.target()?;
         let held = self.held(&asked.linking()?).await?;
-        let pull_request = self.pull_request_meant(services, asked, &target).await?;
+        let names_none = target.url.is_none() && target.number.is_none();
+        let meant = held
+            .pull_requests
+            .iter()
+            // One left unnamed is the one watched.
+            .filter(|link| !names_none || link.watch.is_some())
+            .cloned()
+            .collect::<Vec<_>>();
+        let pull_request = meant_of(
+            &meant,
+            &target,
+            if names_none { "watches" } else { "links" },
+        )?;
         let watched = held
             .pull_requests
             .iter()

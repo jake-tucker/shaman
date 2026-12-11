@@ -148,6 +148,7 @@ pub(crate) fn detail(summary: IssueSummary, body: &str) -> IssueDetail {
         comments: Vec::new(),
         comments_cursor: None,
         timeline: Vec::new(),
+        closed_at: None,
         summary,
     }
 }

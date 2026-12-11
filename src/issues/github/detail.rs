@@ -22,14 +22,16 @@ use crate::{
     },
 };
 
-/// What a detail is kept by: the credential it was read with, and the issue.
+/// What a detail is kept by: the credential it was read with, the issue, and
+/// whether its timeline was read too.
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub(super) struct DetailKey {
     fingerprint: String,
     issue: IssueRef,
+    timeline: bool,
 }
 
-/// An issue as read: its detail, timeline and all; its GraphQL node id,
+/// An issue as read: its detail, its timeline where that was asked for; its GraphQL node id,
 /// which a reaction names it by; and its planning status, where it has one.
 #[derive(Clone, Debug)]
 pub(super) struct ReadIssue {
@@ -65,9 +67,9 @@ const OTHER_EVENTS: [(&str, &str); 11] = [
 /// statuses.
 fn detail_query() -> String {
     format!(
-        "query IssueDetail($owner: String!, $name: String!, $number: Int!) {{ \
+        "query IssueDetail($owner: String!, $name: String!, $number: Int!, $timeline: Boolean!) {{ \
          repository(owner: $owner, name: $name) {{ viewerPermission \
-         issue(number: $number) {{ id number title body state stateReason url createdAt updatedAt \
+         issue(number: $number) {{ id number title body state stateReason url createdAt updatedAt closedAt \
          locked viewerCanUpdate viewerCanReact viewerDidAuthor \
          author {{ login avatarUrl ... on User {{ id name }} }} \
          repository {{ nameWithOwner }} \
@@ -79,7 +81,7 @@ fn detail_query() -> String {
          comments(last: 100) {{ totalCount pageInfo {{ hasPreviousPage startCursor }} nodes {{ {comment} }} }} \
          timelineItems(last: 100, itemTypes: [CLOSED_EVENT, REOPENED_EVENT, LABELED_EVENT, \
          UNLABELED_EVENT, ASSIGNED_EVENT, UNASSIGNED_EVENT, RENAMED_TITLE_EVENT, REFERENCED_EVENT, \
-         CROSS_REFERENCED_EVENT, {OTHER_EVENTS}]) {{ nodes {{ __typename \
+         CROSS_REFERENCED_EVENT, {OTHER_EVENTS}]) @include(if: $timeline) {{ nodes {{ __typename \
          ... on ClosedEvent {{ {ACTOR} createdAt stateReason }} \
          ... on ReopenedEvent {{ {ACTOR} createdAt }} \
          ... on LabeledEvent {{ {ACTOR} createdAt label {{ name }} }} \
@@ -189,13 +191,18 @@ fn pull_request(node: &Value, scope: &str, closes_issue: bool) -> Option<IssueLi
 impl GitHubIssues {
     /// `issue` as last read with the credential speaking for the user on
     /// its host, while fresh — a minute while open, ten once closed — or
-    /// read now, the last good answer standing in while it is read again.
+    /// read now, the last good answer standing in while it is read again. Its
+    /// timeline is asked for only where `timeline`.
     pub(super) async fn read_issue(
         &self,
         issue: &IssueRef,
+        timeline: bool,
         priority: Priority,
     ) -> Result<ReadIssue, IssueError> {
-        Ok(self.cached_issue(issue, priority).await?.into_value())
+        Ok(self
+            .cached_issue(issue, timeline, priority)
+            .await?
+            .into_value())
     }
 
     /// `issue` as GitHub stands by it since it was last written: never the
@@ -205,7 +212,7 @@ impl GitHubIssues {
         issue: &IssueRef,
         priority: Priority,
     ) -> Result<ReadIssue, IssueError> {
-        match self.cached_issue(issue, priority).await? {
+        match self.cached_issue(issue, true, priority).await? {
             Cached::Stale { because, .. } => Err(because.into()),
             read => Ok(read.into_value()),
         }
@@ -214,6 +221,7 @@ impl GitHubIssues {
     async fn cached_issue(
         &self,
         issue: &IssueRef,
+        timeline: bool,
         priority: Priority,
     ) -> Result<Cached<ReadIssue>, IssueError> {
         let coordinates = Coordinates::of(issue)?;
@@ -221,6 +229,7 @@ impl GitHubIssues {
         let key = DetailKey {
             fingerprint: asking.credential.fingerprint().to_owned(),
             issue: issue.normalized(),
+            timeline,
         };
         let this = self.clone();
         let read = self
@@ -236,7 +245,7 @@ impl GitHubIssues {
                     }
                 },
                 move || async move {
-                    this.load_issue(&asking, &coordinates)
+                    this.load_issue(&asking, &coordinates, timeline)
                         .await
                         .map_err(forge_error)
                 },
@@ -248,10 +257,13 @@ impl GitHubIssues {
     /// Forgets what was read of the issue at `coordinates` with `asking`'s
     /// credential, and every listing, after it was written.
     pub(super) fn forget_issue(&self, asking: &Asking, coordinates: &Coordinates) {
-        self.inner.details.invalidate(&DetailKey {
-            fingerprint: asking.credential.fingerprint().to_owned(),
-            issue: coordinates.issue(),
-        });
+        for timeline in [false, true] {
+            self.inner.details.invalidate(&DetailKey {
+                fingerprint: asking.credential.fingerprint().to_owned(),
+                issue: coordinates.issue(),
+                timeline,
+            });
+        }
         self.inner.pages.invalidate_all();
     }
 
@@ -260,11 +272,14 @@ impl GitHubIssues {
         &self,
         asking: &Asking,
         coordinates: &Coordinates,
+        timeline: bool,
     ) -> Result<ReadIssue, IssueError> {
         let variables = coordinates.variables();
         let query = detail_query();
+        let mut asked = variables.clone();
+        asked["timeline"] = json!(timeline);
         let (data, planning) = tokio::join!(
-            self.graphql(asking, &query, variables.clone()),
+            self.graphql(asking, &query, asked),
             self.planning(asking, coordinates),
         );
         let data = data?;
@@ -374,6 +389,8 @@ impl GitHubIssues {
                     .then(|| parse::optional_text(&comments["pageInfo"]["startCursor"]))
                     .flatten(),
                 timeline: timeline_nodes.iter().filter_map(event).collect(),
+                closed_at: parse::optional_text(&node["closedAt"])
+                    .map(|_| parse::timestamp(&node["closedAt"])),
             },
         })
     }

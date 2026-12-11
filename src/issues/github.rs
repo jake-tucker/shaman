@@ -421,11 +421,10 @@ impl IssueTrackerService for GitHubIssues {
         include_timeline: bool,
         priority: Priority,
     ) -> Result<IssueDetail, IssueError> {
-        let mut detail = self.read_issue(issue, priority).await?.detail;
-        if !include_timeline {
-            detail.timeline.clear();
-        }
-        Ok(detail)
+        Ok(self
+            .read_issue(issue, include_timeline, priority)
+            .await?
+            .detail)
     }
 
     async fn detail_to_change(

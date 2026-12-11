@@ -136,6 +136,7 @@ fn detail(summary: IssueSummary) -> IssueDetail {
         comments: Vec::new(),
         comments_cursor: None,
         timeline: Vec::new(),
+        closed_at: None,
         summary,
     }
 }
