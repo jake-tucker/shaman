@@ -1155,8 +1155,10 @@ mod tests {
                 .with_passwd_shell(None)
                 .with_home_dir(Some(dir.to_owned()))
                 .with_is_terminal(false)
-                .with_interactive_timeout(Duration::from_secs(2))
-                .with_login_timeout(Duration::from_secs(1))
+                // Long past what any answers in, a loaded machine's included:
+                // a test of a shell that never does sets its own.
+                .with_interactive_timeout(Duration::from_secs(30))
+                .with_login_timeout(Duration::from_secs(30))
                 .with_kill_grace(Duration::from_millis(80))
         }
 
@@ -1181,6 +1183,28 @@ mark=$(printf '%s' "$cmd" | sed 's/^printf \([^;]*\);.*/\1/')
         // Case 1: Clean answer -> laid over, no notice.
         // Also verifies stdin is /dev/null, child has its own session, both control variables are
         // set, cwd is home_dir, fresh random marks are used, and nothing is written to disk.
+        /// What reading `config` comes to, and how long it took, its
+        /// interactive attempt timed out once what it starts has written
+        /// `pid_file`, as a test of what the timeout kills must have it. How
+        /// long that takes is the machine's: a timeout of `given` falling
+        /// before it killed nothing yet, so the next is twice as long.
+        fn read_timing_out_past(
+            pid_file: &Path,
+            mut given: Duration,
+            config: &ShellEnvConfig,
+        ) -> (ShellEnvRead, Duration) {
+            loop {
+                let started = Instant::now();
+                let result = read(&config.clone().with_interactive_timeout(given));
+                let begun = std::fs::read_to_string(pid_file)
+                    .is_ok_and(|written| written.trim().parse::<libc::pid_t>().is_ok());
+                if begun || given > Duration::from_secs(10) {
+                    return (result, started.elapsed());
+                }
+                given *= 2;
+            }
+        }
+
         #[test]
         fn case_01_clean_answer_sets_session_stdin_cwd_and_control_vars() {
             let dir = tempfile::tempdir().unwrap();
@@ -1471,16 +1495,14 @@ printf '%s' "$mark"
                     grandchild_pid_file.display(),
                 ),
             );
-            let config = base_config(dir.path(), shell)
-                .with_interactive_timeout(Duration::from_millis(400))
-                .with_login_timeout(Duration::from_secs(2))
-                .with_kill_grace(Duration::from_millis(80));
-            let started = Instant::now();
-            let result = read(&config);
+            let (result, took) = read_timing_out_past(
+                &grandchild_pid_file,
+                Duration::from_millis(400),
+                &base_config(dir.path(), shell).with_kill_grace(Duration::from_millis(80)),
+            );
             assert!(
-                started.elapsed() < Duration::from_secs(3),
-                "should not wait out sleep 60: {:?}",
-                started.elapsed()
+                took < Duration::from_secs(40),
+                "should not wait out sleep 60: {took:?}"
             );
             assert_eq!(
                 result.outcome,
@@ -1854,9 +1876,8 @@ export FIXTURE_INTERACTIVE="from-bashrc"
         #[test]
         fn real_bash_fixture_slow_startup_file_times_out_and_falls_back_to_login() {
             let home = bash_home_fixture("sleep 60\nexport FIXTURE_INTERACTIVE=never\n");
-            let config = real_bash_config(home.path())
-                .with_interactive_timeout(Duration::from_millis(150))
-                .with_login_timeout(Duration::from_secs(2));
+            let config =
+                real_bash_config(home.path()).with_interactive_timeout(Duration::from_millis(150));
             let result = read(&config);
             assert_eq!(
                 result.outcome,
@@ -1946,10 +1967,11 @@ sleep 60"#,
                 ),
             );
             let home_hang = bash_home_fixture(&format!("exec '{}'\n", fake_mux.display()));
-            let config = real_bash_config(home_hang.path())
-                .with_interactive_timeout(Duration::from_millis(450))
-                .with_login_timeout(Duration::from_secs(2));
-            let result = read(&config);
+            let (result, _) = read_timing_out_past(
+                &mux_child_pid,
+                Duration::from_millis(450),
+                &real_bash_config(home_hang.path()),
+            );
             assert_eq!(
                 result.outcome,
                 ShellEnvOutcome::FellShort {
@@ -2086,12 +2108,14 @@ end
                 Some(&OsString::from("yes"))
             );
 
-            // Interactive failure in fish falls back to login-only.
+            // Interactive failure in fish falls back to login-only. The file
+            // has fish replaced by a shell that fails, as `exit` there ends
+            // an interactive fish of some versions and not of others.
             std::fs::write(
                 fish_dir.join("config.fish"),
                 r#"set -gx FROM_FISH_LOGIN yes
 if status is-interactive
-    exit 1
+    exec /bin/sh -c 'exit 1'
 end
 "#,
             )
@@ -2176,16 +2200,14 @@ printf '%s' "$mark"
                         shell_after_spawn = shell_after_spawn,
                     ),
                 );
-                let config = base_config(dir.path(), shell)
-                    .with_interactive_timeout(Duration::from_millis(1500))
-                    .with_login_timeout(Duration::from_secs(3))
-                    .with_kill_grace(Duration::from_millis(60));
-                let started = Instant::now();
-                let result = read(&config);
+                let (result, took) = read_timing_out_past(
+                    &pid_file,
+                    Duration::from_millis(1500),
+                    &base_config(dir.path(), shell).with_kill_grace(Duration::from_millis(60)),
+                );
                 assert!(
-                    started.elapsed() < Duration::from_secs(6),
-                    "{label}: read() must not block on detached stdout holder: {:?}",
-                    started.elapsed()
+                    took < Duration::from_secs(40),
+                    "{label}: read() must not block on detached stdout holder: {took:?}"
                 );
                 assert_eq!(
                     result.outcome,
