@@ -33,8 +33,8 @@
 use std::{collections::BTreeSet, sync::Arc};
 
 use shaman_protocol::{
-    GitActionPhase, GitStackedAction, PushTarget, SessionTimestamp, StackedGitActionRequest,
-    WorkingTreeStatus,
+    EXPECTED_FILES_BYTES, GitActionPhase, GitStackedAction, PushTarget, SessionTimestamp,
+    StackedGitActionRequest, WorkingTreeStatus,
 };
 
 use super::{super::ChangedFile, *};
@@ -126,7 +126,8 @@ impl ActionPlan {
     }
 
     /// What its Server is asked for, the files it commits named where not
-    /// everything changed is.
+    /// everything changed is, and otherwise said to have been shown, as many of
+    /// them as there is room for, so that none is left out of it unsaid.
     pub(in super::super) fn request(&self) -> StackedGitActionRequest {
         let mut request = self.request.clone();
         request.file_paths = self.only.as_ref().map(|only| {
@@ -137,6 +138,15 @@ impl ActionPlan {
                 .map(|file| file.path.clone())
                 .collect()
         });
+        if request.action.commits() && request.file_paths.is_none() {
+            let mut room = EXPECTED_FILES_BYTES;
+            let shown = self.stands.files.iter().map_while(|file| {
+                // Its quotes and the comma after it beside it.
+                room = room.checked_sub(file.path.len() + 3)?;
+                Some(file.path.clone())
+            });
+            request.expected_files = Some(shown.collect());
+        }
         request
     }
 

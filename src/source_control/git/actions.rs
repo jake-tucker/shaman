@@ -5,6 +5,7 @@
 use super::{
     guarded::OnlyTo,
     hooked::{Stopped, Watched},
+    index,
     programs::{settings_environment, trusting},
     pull_requests::{BASE_BRANCH, default_branch, no_option, short_name},
     *,
@@ -14,7 +15,7 @@ use crate::source_control::{
     MadeCommit, MadePush, PullRequestTemplate, PushRoute, RemoteBranch, StagedCommit, naming,
     without_credentials,
 };
-use std::ffi::OsStr;
+use std::{collections::HashSet, ffi::OsStr};
 
 /// What Git is run with where the words it prints are read for what they
 /// mean, its hooks' own text still read as UTF-8: macOS has no `C.UTF-8` to
@@ -81,6 +82,25 @@ fn stopped(watched: &Watched, doing: &str) -> Option<GitActionError> {
         ));
     }
     Some(refused(kind, why))
+}
+
+/// What is said where a commit would hold less than whoever asked for it was
+/// shown: `files`, which changed, are not in it.
+fn would_leave_out(files: &[String]) -> String {
+    const NAMED: usize = 5;
+    let mut named = files
+        .iter()
+        .take(NAMED)
+        .map(String::as_str)
+        .collect::<Vec<_>>()
+        .join(", ");
+    if files.len() > NAMED {
+        named.push_str(&format!(" and {} more", files.len() - NAMED));
+    }
+    format!(
+        "Git would leave {named} out of the commit, though changed and shown to be in it, so \
+         nothing is committed; look over what is there now, then ask again"
+    )
 }
 
 /// `names`, each ended by a NUL, as Git reads a list of paths.
@@ -192,8 +212,9 @@ impl GitSourceControl {
         Ok((!unmerged.bytes.is_empty(), concluding))
     }
 
-    /// A copy of the Repository's index in `directory`, with the stat
-    /// information it has, so that staging there reads no file it need not.
+    /// A copy of the Repository's index in `directory`, dated as it is (see
+    /// [`index`]), so that staging there reads no file it need not, and every
+    /// one it must.
     pub(super) async fn copied_index(
         &self,
         root: &Path,
@@ -206,11 +227,12 @@ impl GitSourceControl {
                 &["rev-parse", "--path-format=absolute", "--git-path", "index"],
             )
             .await?;
-        if let Some(own) = own
-            && let Err(error) = tokio::fs::copy(&own, &index).await
-            && error.kind() != std::io::ErrorKind::NotFound
-        {
-            return Err(format!("the index could not be read: {error}"));
+        if let Some(own) = own {
+            let copy = index.clone();
+            tokio::task::spawn_blocking(move || index::copy(Path::new(&own), &copy))
+                .await
+                .map_err(|error| error.to_string())?
+                .map_err(|error| format!("the index could not be read: {error}"))?;
         }
         Ok(index)
     }
@@ -228,8 +250,9 @@ impl GitSourceControl {
         } else {
             &["read-tree", "--empty"]
         };
+        let read = [&index::WHOLE, read].concat();
         let environment = [("GIT_INDEX_FILE", index.as_os_str())];
-        self.captured(root, read, None, &environment, LISTING_BYTES)
+        self.captured(root, &read, None, &environment, LISTING_BYTES)
             .await
             .map(drop)
     }
@@ -247,7 +270,13 @@ impl GitSourceControl {
         ];
         let Some(paths) = paths else {
             return self
-                .captured(root, &["add", "--all"], None, &environment, LISTING_BYTES)
+                .captured(
+                    root,
+                    &[&index::WHOLE[..], &["add", "--all"]].concat(),
+                    None,
+                    &environment,
+                    LISTING_BYTES,
+                )
                 .await
                 .map(drop)
                 .map_err(failed);
@@ -260,11 +289,15 @@ impl GitSourceControl {
             ));
         }
         let args = [
-            "add",
-            "--all",
-            "--pathspec-from-file=-",
-            "--pathspec-file-nul",
-        ];
+            &index::WHOLE[..],
+            &[
+                "add",
+                "--all",
+                "--pathspec-from-file=-",
+                "--pathspec-file-nul",
+            ],
+        ]
+        .concat();
         let list = path_list(paths.iter().map(String::as_bytes));
         self.captured(root, &args, Some(&list), &environment, LISTING_BYTES)
             .await
@@ -275,6 +308,75 @@ impl GitSourceControl {
                     format!("the files named could not be staged: {why}"),
                 )
             })
+    }
+
+    /// Which of `shown`, the files whoever asked was told are committed, are
+    /// not among `files`, what is staged, though they changed. One that is as
+    /// it was committed by now — put back since, or never but touched — is
+    /// rightly left out. Each is read whole to tell, by an index that says
+    /// nothing of when any was last read.
+    async fn left_out(
+        &self,
+        root: &Path,
+        files: &[Vec<u8>],
+        shown: &[String],
+        born: bool,
+    ) -> Result<Vec<String>, String> {
+        let staged = files.iter().map(Vec::as_slice).collect::<HashSet<_>>();
+        let missing = shown
+            .iter()
+            .map(|file| file.strip_prefix("./").unwrap_or(file))
+            // One no text can name is not known by what it was shown as.
+            .filter(|file| !file.contains(char::REPLACEMENT_CHARACTER) && !file.contains('\0'))
+            .filter(|file| !staged.contains(file.as_bytes()))
+            .collect::<std::collections::BTreeSet<_>>();
+        if missing.is_empty() {
+            return Ok(Vec::new());
+        }
+        let at = root.to_owned();
+        let missing = missing.into_iter().map(str::to_owned).collect::<Vec<_>>();
+        // What stands at a path named may be a directory, whose files are told
+        // of each by its own.
+        let missing = tokio::task::spawn_blocking(move || {
+            missing
+                .into_iter()
+                .filter(|file| {
+                    !std::fs::symlink_metadata(at.join(file)).is_ok_and(|there| there.is_dir())
+                })
+                .collect::<Vec<_>>()
+        })
+        .await
+        .map_err(|error| error.to_string())?;
+        if missing.is_empty() {
+            return Ok(Vec::new());
+        }
+        let directory = tempfile::Builder::new()
+            .prefix("shaman-index-")
+            .tempdir()
+            .map_err(|error| error.to_string())?;
+        let index = directory.path().join("index");
+        self.empty_index(root, &index, born).await?;
+        let environment = [("GIT_INDEX_FILE", index.as_os_str())];
+        let args = [
+            &index::WHOLE[..],
+            &[
+                "update-index",
+                "--add",
+                "--remove",
+                "--replace",
+                "-z",
+                "--stdin",
+            ],
+        ]
+        .concat();
+        let list = path_list(missing.iter().map(String::as_bytes));
+        self.captured(root, &args, Some(&list), &environment, LISTING_BYTES)
+            .await?;
+        let (changed, _) = self.staged_files(root, &environment, born).await?;
+        Ok(changed
+            .iter()
+            .map(|file| String::from_utf8_lossy(file).into_owned())
+            .collect())
     }
 
     /// Runs the commit itself, and judges what came of it. Where `HEAD` stands
@@ -458,12 +560,18 @@ impl GitSourceControl {
     }
 
     /// The tree a commit of what `index` stages would have.
-    async fn tree_of(&self, root: &Path, index: &Path) -> Option<String> {
-        let environment = [("GIT_INDEX_FILE", index.as_os_str())];
-        self.captured(root, &["write-tree"], None, &environment, 128)
-            .await
-            .ok()
-            .map(|tree| String::from_utf8_lossy(&tree.bytes).trim().to_owned())
+    async fn tree_of(&self, root: &Path, staged: &Path) -> Option<String> {
+        let environment = [("GIT_INDEX_FILE", staged.as_os_str())];
+        self.captured(
+            root,
+            &[&index::WHOLE[..], &["write-tree"]].concat(),
+            None,
+            &environment,
+            128,
+        )
+        .await
+        .ok()
+        .map(|tree| String::from_utf8_lossy(&tree.bytes).trim().to_owned())
     }
 
     /// Adds to `changed` every file that differs from the commit `from`, or
@@ -822,6 +930,7 @@ impl BranchActions for GitSourceControl {
         root: &Path,
         standing: &ActionStanding,
         paths: Option<&[String]>,
+        shown: &[String],
     ) -> Result<StagedCommit, GitActionError> {
         let (branch, head) = (standing.branch.as_deref(), standing.head.as_deref());
         self.still_on(root, branch, head).await?;
@@ -852,6 +961,16 @@ impl BranchActions for GitSourceControl {
             .map_err(failed)?;
         let (staged_before, all_before) =
             self.staged_files(root, &[], born).await.map_err(failed)?;
+        // Whatever keeps Git from seeing a change, nobody is to find out from
+        // the commit that what they were shown is not in it.
+        if all_listed {
+            let left_out = trusting(self.left_out(root, &files, shown, born))
+                .await
+                .map_err(failed)?;
+            if !left_out.is_empty() {
+                return Err(failed(would_leave_out(&left_out)));
+            }
+        }
         // A merge that changes nothing is concluded all the same.
         if files.is_empty() && all_listed && !standing.concluding {
             return Err(refused(
@@ -1267,9 +1386,76 @@ mod tests {
                 .map(|file| (*file).to_owned())
                 .collect::<Vec<_>>();
             self.git
-                .stage_for_commit(&self.main, &standing, Some(&files))
+                .stage_for_commit(&self.main, &standing, Some(&files), &files)
                 .await
                 .unwrap()
+        }
+
+        /// Stages everything changed, or `files` alone, whoever asked having
+        /// been shown `shown`.
+        async fn stage_shown(
+            &self,
+            files: Option<&[&str]>,
+            shown: &[&str],
+        ) -> Result<StagedCommit, GitActionError> {
+            let owned = |files: &[&str]| files.iter().map(|file| (*file).to_owned()).collect();
+            let files: Option<Vec<String>> = files.map(owned);
+            let shown: Vec<String> = owned(shown);
+            let standing = self.git.action_standing(&self.main).await.unwrap();
+            self.git
+                .stage_for_commit(&self.main, &standing, files.as_deref(), &shown)
+                .await
+        }
+
+        /// What `revision` holds: every file, with what is in it.
+        async fn tree(&self, revision: &str) -> Vec<(String, String)> {
+            let args = ["ls-tree", "-r", "--name-only", revision];
+            let names = self.git.text(&self.main, &args).await.unwrap().unwrap();
+            let mut tree = Vec::new();
+            for name in names.lines() {
+                let blob = format!("{revision}:{name}");
+                let args = ["cat-file", "blob", &blob];
+                let held = self.git.text(&self.main, &args).await.unwrap().unwrap();
+                tree.push((name.to_owned(), held));
+            }
+            tree
+        }
+
+        /// Has Git tell a file changed by when it changed and its size alone,
+        /// which every system lets a test set.
+        async fn tells_by_time(&self) {
+            for (key, value) in [("core.trustctime", "false"), ("core.checkStat", "minimal")] {
+                let args = ["config", "--local", key, value];
+                self.git.mutate(&self.main, &args).await.unwrap();
+            }
+        }
+
+        fn date(&self, file: &str) {
+            let second = std::time::SystemTime::UNIX_EPOCH + Duration::from_secs(1_600_000_000);
+            std::fs::File::options()
+                .write(true)
+                .open(self.main.join(file))
+                .unwrap()
+                .set_modified(second)
+                .unwrap();
+        }
+
+        /// Writes each of `files`, each as long as what it is written over,
+        /// within the one second it was last recorded in and the index was
+        /// written in: nothing but the index's own date gives it away.
+        async fn write_unnoticed(&self, files: &[(&str, &str)]) {
+            for (file, _) in files {
+                self.date(file);
+            }
+            let refresh = ["update-index", "-q", "--refresh"];
+            let _ = self.git.mutate(&self.main, &refresh).await;
+            for (file, text) in files {
+                let before = std::fs::metadata(self.main.join(file)).unwrap().len();
+                assert_eq!(before, text.len() as u64, "{file} is as long as before");
+                self.write(file, text);
+                self.date(file);
+            }
+            self.date(".git/index");
         }
 
         /// Commits `staged` as Git does once it was last looked at where the
@@ -1285,6 +1471,149 @@ mod tests {
             self.git
                 .commit_as_it_stands(&self.main, staged, "ours", &watch)
                 .await
+        }
+    }
+
+    fn held(files: &[(&str, &str)]) -> Vec<(String, String)> {
+        files
+            .iter()
+            .map(|(name, text)| ((*name).to_owned(), text.trim_end().to_owned()))
+            .collect()
+    }
+
+    /// A file written over within the second its index was, to the same size,
+    /// is committed as any other is: named or not, on its own, or as a merge is
+    /// concluded; however the index is kept.
+    #[tokio::test]
+    async fn a_change_only_the_indexs_own_date_gives_away_is_committed() {
+        let written = [("a.txt", "A\n"), ("both.txt", "BOTH\n")];
+        for split in [false, true] {
+            for (named, merging) in [(true, false), (false, false), (false, true)] {
+                let case = format!("named {named}, merging {merging}, split {split}");
+                let repository = Repository::new().await;
+                repository.tells_by_time().await;
+                let git = async |args: &[&str]| {
+                    repository.git.mutate(&repository.main, args).await.unwrap();
+                };
+                if split {
+                    git(&["config", "--local", "core.splitIndex", "true"]).await;
+                    git(&["update-index", "--split-index"]).await;
+                }
+                let mut expected = held(&written);
+                if merging {
+                    git(&["switch", "--quiet", "-c", "other"]).await;
+                    repository.write("other.txt", "other\n");
+                    repository.commit_all("other").await;
+                    git(&["switch", "--quiet", "main"]).await;
+                    git(&["merge", "--quiet", "--no-commit", "--no-ff", "other"]).await;
+                    expected.push(("other.txt".to_owned(), "other".to_owned()));
+                }
+                repository.write_unnoticed(&written).await;
+                let shared = || {
+                    let files = std::fs::read_dir(repository.main.join(".git")).unwrap();
+                    files
+                        .filter(|file| {
+                            let name = file.as_ref().unwrap().file_name();
+                            name.to_string_lossy().starts_with("sharedindex.")
+                        })
+                        .count()
+                };
+                let before = shared();
+
+                // Shown nothing, so that what is staged is all Git's doing.
+                let files = ["a.txt", "both.txt"];
+                let staged = repository
+                    .stage_shown(named.then_some(&files[..]), &[])
+                    .await
+                    .unwrap();
+                assert_eq!(shared(), before, "nothing is written beside it, {case}");
+                let made = repository.commit(&staged).await.unwrap();
+
+                assert_eq!(repository.tree(&made.sha).await, expected, "{case}");
+            }
+        }
+    }
+
+    /// What is written of a change, and what a plan says is to be committed,
+    /// miss none of it either.
+    #[tokio::test]
+    async fn a_change_only_the_indexs_own_date_gives_away_is_read_and_listed() {
+        for named in [None, Some(vec!["a.txt".to_owned(), "both.txt".to_owned()])] {
+            let repository = Repository::new().await;
+            repository.tells_by_time().await;
+            repository
+                .write_unnoticed(&[("a.txt", "A\n"), ("both.txt", "BOTH\n")])
+                .await;
+            let (git, main) = (&repository.git, &repository.main);
+            let listed = git.local_status(main).await.unwrap();
+            let names = |files: &[WorkingTreeFile]| {
+                files
+                    .iter()
+                    .map(|file| file.path.clone())
+                    .collect::<Vec<_>>()
+            };
+            assert_eq!(names(&listed.unstaged), ["a.txt", "both.txt"]);
+            let budget = ChangeBudget {
+                summary: 10_000,
+                patch: 10_000,
+                log: 10_000,
+            };
+            let read = git
+                .changes_to_commit(main, named.as_deref(), budget)
+                .await
+                .unwrap();
+            assert_eq!(names(&read.files), ["a.txt", "both.txt"]);
+            assert!(
+                read.patch.contains("+A\n") && read.patch.contains("+BOTH\n"),
+                "{}",
+                read.patch
+            );
+        }
+    }
+
+    /// Whatever it is that keeps Git from seeing a change — here, having been
+    /// told not to look — a commit holds no less than was shown to be in it.
+    #[tokio::test]
+    async fn a_commit_that_would_leave_out_what_was_shown_to_be_in_it_is_not_made() {
+        for named in [false, true] {
+            let repository = Repository::new().await;
+            let blind = ["update-index", "--assume-unchanged", "both.txt"];
+            repository
+                .git
+                .mutate(&repository.main, &blind)
+                .await
+                .unwrap();
+            repository.write("a.txt", "ours\n");
+            repository.write("both.txt", "ours, and changed\n");
+            let files = ["a.txt", "both.txt"];
+            let files = named.then_some(&files[..]);
+            let shown = ["a.txt", "./both.txt"];
+
+            let refused = repository.stage_shown(files, &shown).await.unwrap_err();
+            assert_eq!(refused.kind, GitActionErrorKind::GitFailed);
+            assert!(
+                refused.message.contains("leave both.txt out")
+                    && !refused.message.contains("a.txt"),
+                "{}",
+                refused.message
+            );
+            // Nor where it would hold nothing at all.
+            repository.write("a.txt", "a\n");
+            let refused = repository.stage_shown(files, &shown).await.unwrap_err();
+            assert_eq!(refused.kind, GitActionErrorKind::GitFailed);
+
+            // One put back since, or gone, or no file, has every reason to be
+            // left out.
+            repository.write("a.txt", "ours\n");
+            repository.write("both.txt", "both\n");
+            let shown = ["a.txt", "both.txt", "never.txt", ".git", "\u{fffd}.txt"];
+            let staged = repository.stage_shown(files, &shown).await.unwrap();
+            assert_eq!(staged.files, Some(vec![b"a.txt".to_vec()]));
+            let made = repository.commit(&staged).await.unwrap();
+            assert_eq!(
+                repository.tree(&made.sha).await,
+                held(&[("a.txt", "ours"), ("both.txt", "both")])
+            );
         }
     }
 
@@ -1369,6 +1698,15 @@ mod tests {
                 repository.write("a.txt", "ours\n");
                 repository.write("both.txt", "ours\n");
                 let staged = repository.stage(&["a.txt", "both.txt"]).await;
+                assert_eq!(
+                    staged.files,
+                    Some(vec![b"a.txt".to_vec(), b"both.txt".to_vec()])
+                );
+                let tree = staged.tree.clone().unwrap();
+                assert_eq!(
+                    repository.tree(&tree).await,
+                    held(&[("a.txt", "ours"), ("both.txt", "ours")])
+                );
                 repository.write("a.txt", "a\n");
                 repository.write("both.txt", "both\n");
                 for (file, text) in theirs {
@@ -1388,6 +1726,11 @@ mod tests {
                     "{case}"
                 );
                 assert_eq!(repository.head().await, moved, "{case}");
+                let mut holds =
+                    std::collections::BTreeMap::from([("a.txt", "a\n"), ("both.txt", "both\n")]);
+                holds.extend(theirs.iter().copied());
+                let holds = holds.into_iter().collect::<Vec<_>>();
+                assert_eq!(repository.tree("HEAD").await, held(&holds), "{case}");
             }
         }
     }
@@ -1456,7 +1799,13 @@ mod tests {
                     .commit_of(&repository.main, "HEAD~1")
                     .await
                     .unwrap();
-                assert_eq!(before, Some(made.sha), "{case}");
+                assert_eq!(before.as_ref(), Some(&made.sha), "{case}");
+                let mut holds = held(&[("a.txt", "ours"), ("both.txt", "ours")]);
+                if rewritten {
+                    holds[0].1 = "ours\ntidy".to_owned();
+                    holds.push(("made.txt".to_owned(), "made".to_owned()));
+                }
+                assert_eq!(repository.tree(&made.sha).await, holds, "{case}");
             }
         }
     }

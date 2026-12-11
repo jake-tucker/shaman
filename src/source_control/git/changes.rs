@@ -4,6 +4,7 @@
 //! read up to a bound, and Git stopped there, however much there is.
 use super::{
     actions::{LISTING_BYTES, failed, names_of, path_list, refused},
+    index,
     pull_requests::change_of,
     *,
 };
@@ -430,13 +431,13 @@ impl GitSourceControl {
             .text(root, &args)
             .await?
             .ok_or("Git did not say where it keeps its objects")?;
-        let index = self.copied_index(root, directory.path()).await?;
+        let copied = self.copied_index(root, directory.path()).await?;
         if paths.is_some() {
-            self.empty_index(root, &index, born).await?;
+            self.empty_index(root, &copied, born).await?;
         }
         let mut apart = ReadApart {
             _directory: directory,
-            index,
+            index: copied,
             objects,
             alternates: one_of_a_list(&own),
             unread: Vec::new(),
@@ -463,13 +464,17 @@ impl GitSourceControl {
             .map_err(|error| error.to_string())?;
         apart.unread = unread;
         let args = [
-            "update-index",
-            "--add",
-            "--remove",
-            "--replace",
-            "-z",
-            "--stdin",
-        ];
+            &index::WHOLE[..],
+            &[
+                "update-index",
+                "--add",
+                "--remove",
+                "--replace",
+                "-z",
+                "--stdin",
+            ],
+        ]
+        .concat();
         let list = path_list(read.iter().map(Vec::as_slice));
         self.captured(
             root,

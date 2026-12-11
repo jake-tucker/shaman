@@ -118,17 +118,21 @@ impl UserClone {
         said
     }
 
-    pub fn try_git(&self, directory: &Path, args: &[&str]) -> (bool, String) {
-        let output = Command::new("git")
+    fn command(&self, directory: &Path, args: &[&str]) -> Command {
+        let mut command = Command::new("git");
+        command
             .arg("-C")
             .arg(directory)
             .args(["-c", "core.hooksPath=/shaman-no-hooks"])
             .args(args)
             .env("GIT_CONFIG_GLOBAL", &self.config)
             .env("GIT_CONFIG_NOSYSTEM", "1")
-            .env("GIT_TERMINAL_PROMPT", "0")
-            .output()
-            .unwrap();
+            .env("GIT_TERMINAL_PROMPT", "0");
+        command
+    }
+
+    pub fn try_git(&self, directory: &Path, args: &[&str]) -> (bool, String) {
+        let output = self.command(directory, args).output().unwrap();
         let said = if output.status.success() {
             output.stdout
         } else {
@@ -201,21 +205,84 @@ impl UserClone {
     }
 
     pub fn status(&self) -> String {
-        self.git(
+        let status = ["status", "--porcelain", "--untracked-files=all"];
+        let said = self.git(&self.main, &status);
+        // Told again by an index dated before every file, which has Git read
+        // each: a change it was misled about is one a test is to hear of.
+        let apart = tempfile::tempdir().unwrap();
+        let index = apart.path().join("index");
+        let own = self.git(
             &self.main,
-            &["status", "--porcelain", "--untracked-files=all"],
-        )
+            &["rev-parse", "--path-format=absolute", "--git-path", "index"],
+        );
+        if std::fs::copy(own, &index).is_ok() {
+            std::fs::File::options()
+                .write(true)
+                .open(&index)
+                .unwrap()
+                .set_modified(std::time::UNIX_EPOCH + Duration::from_secs(1))
+                .unwrap();
+            let read = self.by_index(&index, &status);
+            assert_eq!(said, read, "Git takes no change for none");
+        }
+        said
     }
 
-    /// The files the last commit changed.
+    fn by_index(&self, index: &Path, args: &[&str]) -> String {
+        let mut command = self.command(&self.main, args);
+        let output = command.env("GIT_INDEX_FILE", index).output().unwrap();
+        assert!(output.status.success(), "{output:?}");
+        String::from_utf8(output.stdout)
+            .unwrap()
+            .trim_end()
+            .to_owned()
+    }
+
+    /// Every file the last commit holds, with what is in it.
+    pub fn tree(&self) -> std::collections::BTreeMap<String, String> {
+        self.git(&self.main, &["ls-tree", "-r", "-z", "--name-only", "HEAD"])
+            .split_terminator('\0')
+            .map(|file| {
+                let held = self.git(&self.main, &["show", &format!("HEAD:{file}")]);
+                (file.to_owned(), held)
+            })
+            .collect()
+    }
+
+    /// The files the last commit changed, each held to be there as it stands
+    /// in the Worktree.
     pub fn committed(&self) -> Vec<String> {
+        let tree = self.tree();
         self.git(
             &self.main,
-            &["show", "--format=", "--name-only", "--no-renames", "HEAD"],
+            &[
+                "show",
+                "--format=",
+                "-z",
+                "--name-only",
+                "--no-renames",
+                "HEAD",
+            ],
         )
-        .lines()
-        .map(str::to_owned)
+        .split_terminator('\0')
+        .map(|file| {
+            let stands = std::fs::read_to_string(self.main.join(file)).ok();
+            assert_eq!(
+                tree.get(file).map(String::as_str),
+                stands.as_deref().map(str::trim_end),
+                "{file} is committed as it stands"
+            );
+            file.to_owned()
+        })
         .collect()
+    }
+
+    /// `files`, as [`Self::tree`] says a commit holds them.
+    pub fn holding(files: &[(&str, &str)]) -> std::collections::BTreeMap<String, String> {
+        files
+            .iter()
+            .map(|(file, held)| ((*file).to_owned(), (*held).to_owned()))
+            .collect()
     }
 
     /// Where `branch` stands in `origin`, if it is there.

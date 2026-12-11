@@ -1260,6 +1260,7 @@ impl PullRequestWork {
             // Said of what it is confirmed at: see `ActionPlan::of`.
             expected_branch: None,
             expected_head: None,
+            expected_files: None,
         })
     }
 }

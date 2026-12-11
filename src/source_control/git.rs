@@ -17,6 +17,7 @@ mod cloning;
 mod executable;
 mod guarded;
 mod hooked;
+mod index;
 mod leads;
 mod named;
 mod on_disk;

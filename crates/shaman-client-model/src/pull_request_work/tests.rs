@@ -1350,10 +1350,48 @@ fn what_is_sent_is_what_is_set_out() {
             // Its Server is to refuse it of any other.
             expected_branch: Some("steady-menu".to_owned()),
             expected_head: Some("a".repeat(40)),
+            // Those it names are what was shown.
+            expected_files: None,
         }
     );
     work.begin_action();
     assert!(work.take_asks().is_empty(), "one runs there already");
+}
+
+/// Committing everything, it says what its reader was shown of that, as much
+/// as a request has room for, so that its Server leaves none of it out unsaid.
+#[test]
+fn a_commit_of_everything_says_which_files_were_shown_as_many_as_there_is_room_for() {
+    let begun = |files: &[&str]| {
+        let (mut work, place) = open(Some(GitStackedAction::Commit), &["menu.rs"]);
+        work.take_asks();
+        work.read_tree(&place.at, place.root.clone());
+        let ask = asked(&mut work, is_tree);
+        answer(
+            &mut work,
+            &ask,
+            WorkResponse::WorkingTree(Box::new(tree(files))),
+        );
+        look(&mut work);
+        work.begin_action();
+        let begun = begun_with(&asked(&mut work, is_begin)).clone();
+        assert_eq!(begun.file_paths, None);
+        begun.expected_files.expect("it says what was shown")
+    };
+    assert_eq!(begun(&["bar.rs", "menu.rs"]), ["bar.rs", "menu.rs"]);
+
+    let many = (0..2_000)
+        .map(|at| format!("src/generated/{at:04}.rs"))
+        .collect::<Vec<_>>();
+    let many = many.iter().map(String::as_str).collect::<Vec<_>>();
+    let said = begun(&many);
+    // As the request spells them: in quotes, with a comma between.
+    let bytes = said.iter().map(|file| file.len() + 3).sum::<usize>();
+    assert!(
+        bytes <= shaman_protocol::EXPECTED_FILES_BYTES && bytes > 15_000,
+        "{bytes}"
+    );
+    assert_eq!(said, many[..said.len()]);
 }
 
 #[test]
