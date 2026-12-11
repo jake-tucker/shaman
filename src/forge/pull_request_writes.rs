@@ -18,6 +18,8 @@ use super::{
 };
 use crate::protocol::{ForgeErrorKind, ForgeKind, PullRequestRef, PullRequestState};
 
+/// How many hundreds of a repository's branch protection rules are read.
+const MOST_RULE_PAGES: usize = 5;
 /// The most of a host's own words a refusal repeats.
 const SAID_CHARS: usize = 500;
 
@@ -329,7 +331,9 @@ impl Forge {
 
     /// What guards `branch` of `repository` on `host` against being pushed to
     /// directly. One the host does not have yet is guarded where a rule says
-    /// who may make or move it.
+    /// who may make or move it, a ruleset's or a branch protection rule's
+    /// pattern; the latter is shown to some credentials alone, and one that
+    /// may not see any is taken to have met none.
     pub(crate) async fn branch_guard(
         &self,
         host: &ForgeHost,
@@ -374,24 +378,94 @@ impl Forge {
         let guarded = match get(format!("/repos/{holder}/branches/{spelled}")).await? {
             // Anything but a plain no is a yes.
             Some(found) => found["protected"] != Value::Bool(false),
-            None => get(format!("/repos/{holder}/rules/branches/{spelled}"))
-                .await?
-                .as_ref()
-                .and_then(Value::as_array)
-                .into_iter()
-                .flatten()
-                .any(|rule| {
-                    matches!(
-                        rule["type"].as_str(),
-                        Some("creation" | "update" | "pull_request")
-                    )
-                }),
+            None => {
+                let ruled = get(format!("/repos/{holder}/rules/branches/{spelled}"))
+                    .await?
+                    .as_ref()
+                    .and_then(Value::as_array)
+                    .into_iter()
+                    .flatten()
+                    .any(|rule| {
+                        matches!(
+                            rule["type"].as_str(),
+                            Some("creation" | "update" | "pull_request")
+                        )
+                    });
+                ruled
+                    || self
+                        .is_under_a_protected_pattern(host, holder, branch, priority)
+                        .await?
+            }
         };
         Ok(if guarded {
             BranchGuard::Protected
         } else {
             BranchGuard::None
         })
+    }
+
+    /// Whether a branch protection rule of `repository` is for branches of
+    /// `branch`'s name, so that it is protected the moment it is there.
+    async fn is_under_a_protected_pattern(
+        &self,
+        host: &ForgeHost,
+        repository: &str,
+        branch: &str,
+        priority: Priority,
+    ) -> Result<bool, ForgeError> {
+        let (owner, name) = super::pull_requests::owner_and_name(repository)?;
+        let mut after = String::new();
+        for _ in 0..MOST_RULE_PAGES {
+            let asked = if after.is_empty() {
+                "repository(owner: $owner, name: $name) { branchProtectionRules(first: 100) \
+                 { nodes { pattern } pageInfo { hasNextPage endCursor } } }"
+            } else {
+                "repository(owner: $owner, name: $name) { branchProtectionRules(first: 100, \
+                 after: $after) { nodes { pattern } pageInfo { hasNextPage endCursor } } }"
+            };
+            let mut node = BatchNode::new(asked)
+                .variable("owner", "String!", owner)
+                .variable("name", "String!", name);
+            if !after.is_empty() {
+                node = node.variable("after", "String!", after.as_str());
+            }
+            let read = match self
+                .batched(host, priority, BatchPolicy::SUMMARY, node, None)
+                .await
+            {
+                Ok(read) => read,
+                Err(error)
+                    if matches!(
+                        error.kind,
+                        ForgeErrorKind::Forbidden
+                            | ForgeErrorKind::NotFound
+                            | ForgeErrorKind::UnsupportedHostFeature
+                    ) =>
+                {
+                    return Ok(false);
+                }
+                Err(error) => return Err(error),
+            };
+            let rules = &read["branchProtectionRules"];
+            let matched = rules["nodes"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .filter_map(|rule| rule["pattern"].as_str())
+                .any(|pattern| super::branch_pattern::is_for(pattern, branch));
+            if matched {
+                return Ok(true);
+            }
+            let page = &rules["pageInfo"];
+            match page["endCursor"].as_str() {
+                Some(cursor) if page["hasNextPage"] == Value::Bool(true) => {
+                    cursor.clone_into(&mut after);
+                }
+                _ => return Ok(false),
+            }
+        }
+        // More than are read may well hold one for it.
+        Ok(true)
     }
 
     /// The name `repository` goes by now on `host`, which may have been given
