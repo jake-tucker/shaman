@@ -580,8 +580,8 @@ pub(crate) struct CallNames {
 }
 
 /// Why a call may be a native Subagent's as well as its parent's: nothing the
-/// harness said of it tells. It is answered with what a native Subagent may
-/// have, which is the least either may.
+/// harness said of it tells, or not in time. It is answered with what a native
+/// Subagent may have, which is the least either may.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(crate) struct Unplaced {
     harness: &'static Harness,
@@ -594,17 +594,22 @@ impl Unplaced {
     pub(crate) fn refusal(self, tool: &str) -> String {
         let name = self.harness.name;
         let (since, until) = if self.named {
-            (format!("{name} has yet to say whose it was"), String::new())
+            (
+                format!("{name} has yet to say whose it was"),
+                "Call it again".to_owned(),
+            )
         } else {
             (
                 format!("{name} did not say which of your tool calls it was"),
-                format!(", or have the user {}", self.harness.remedy),
+                format!(
+                    "Call it again once none of your own subagents is at work, or have the user {}",
+                    self.harness.remedy
+                ),
             )
         };
         format!(
-            "{tool} was not done: it is not for your own subagents, one of which is at work, and \
-             Shaman could not tell whether you or it made this call, since {since}. Call it again \
-             once none of your own subagents is at work{until}."
+            "{tool} was not done: it is not for your own subagents, and Shaman could not tell \
+             whether you or one of them made this call, since {since}. {until}."
         )
     }
 }
@@ -672,15 +677,20 @@ impl BrokerCaller {
     /// Who a call presenting this caller's token is made for, as the call
     /// `names` whoever made it and `calls` says whose tool use it is.
     ///
-    /// While no native Subagent is at work it can be nobody's but the Session's
-    /// own, and is at once. While one is, a call its Provider has yet to tell of
-    /// is waited on no longer than `within`, since word of it and the call come
-    /// by different ways; and one nothing tells whose it is, or that names no
-    /// tool use at all, is answered as a native Subagent's
+    /// One that names its tool use is the Session's own only once its Provider
+    /// has said so. Word of it and the call come by different ways, and so does
+    /// word that a native Subagent began: that none is known to be at work says
+    /// nothing of a call yet to be told of. Such a call is waited on no longer
+    /// than `within`, and then answered as a native Subagent's
     /// ([`BrokerCaller::unplaced`]). One said to be a native Subagent's is never
-    /// its parent's, known here or not, and a tool use whose call came before is
-    /// nobody's. An Agent a call names itself is read only where its Provider
-    /// undertook to say nothing, as Codex does.
+    /// its parent's, known here or not. A tool use whose call came before is the
+    /// Session's own again, as where its harness asks twice, only where it was
+    /// and no native Subagent is at work.
+    ///
+    /// Nothing is ever said of a call that names no tool use, so it is waited on
+    /// for nothing: it is the Session's own while no native Subagent is at work,
+    /// and answered as one's while one is. An Agent a call names itself is read
+    /// only where its Provider undertook to say nothing, as Codex does.
     pub(crate) async fn made_by(
         self,
         names: &CallNames,
@@ -708,15 +718,21 @@ impl BrokerCaller {
             };
         };
         let deadline = tokio::time::Instant::now() + within;
-        let known = match calls.take(id) {
-            Known::Untold | Known::Came if !has_one_at_work() => return self,
-            Known::Untold => calls.take_within(id, within).await,
-            known => known,
-        };
-        let agent = match known {
+        let agent = match calls.take_within(id, within).await {
             Known::MadeBy(CallMaker::Own) => return self,
+            Known::Came(CallMaker::Own) if !has_one_at_work() => return self,
             Known::MadeBy(CallMaker::Subagent(agent)) => agent,
-            Known::Came | Known::Untold => return self.unplaced_by(harness, true),
+            Known::Came(_) => return self.unplaced_by(harness, true),
+            Known::Untold => {
+                tracing::warn!(
+                    session_id = %self.session_id,
+                    tool_use = id,
+                    "{} did not say in time who made a Broker call, so it is answered as though a \
+                     native Subagent made it",
+                    harness.name
+                );
+                return self.unplaced_by(harness, true);
+            }
         };
         // Its Provider may have said so before its Session was begun.
         loop {

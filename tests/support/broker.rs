@@ -357,8 +357,6 @@ fn client_info() -> Value {
     json!({ "name": "shaman-broker-test", "version": "0" })
 }
 
-/// The JSON-RPC response `id` names, whether the endpoint answered with JSON
-/// or — as it may for a call that reports progress first — an event stream.
 /// What the Broker at `endpoint` lets the Agents of one Provider connection do,
 /// the Session's own having made the tool uses `own`-1 and on, and a native
 /// Subagent of it, at work, `native`-1 and on, three of each, as `key` names one
@@ -400,7 +398,6 @@ pub async fn tells_a_native_subagent_by_its_tool_use(
         );
     }
     assert_eq!(times_warned(&log), 0);
-    let began = std::time::Instant::now();
     for tool in ["list_session_pull_requests", "watch_pull_request"] {
         let refused = nobody.refusal(tool, json!({})).await;
         assert!(
@@ -431,35 +428,102 @@ pub async fn tells_a_native_subagent_by_its_tool_use(
         let providers = either.call_tool("list_providers", json!({})).await;
         assert_ne!(providers["isError"], true, "{providers}");
     }
-    assert!(
-        began.elapsed() < std::time::Duration::from_secs(2),
-        "one that names no tool use is waited on for nothing"
-    );
     assert_eq!(times_warned(&log), 1, "{}", log.so_far());
 }
 
+/// Checks that the Broker at `endpoint` takes a call of `tool`, which is not for
+/// a native Subagent, for whoever the Provider's stream says made it, whether
+/// the call or that word comes first. The tool uses are `own`-1 to 3 and
+/// `native`-1 to 3, as `key` names one in a call's metadata; `tell` lets the
+/// stream tell of them all, in that order, having told of nothing until then:
+/// not even that a native Subagent began.
+pub async fn takes_a_call_for_whoever_the_stream_says_whichever_comes_first(
+    endpoint: &str,
+    authorization: &str,
+    key: &str,
+    (own, native): (&str, &str),
+    tool: &str,
+    tell: impl FnOnce(),
+) {
+    let log = CapturedLog::begin();
+    let waits = |id: &str| {
+        log.so_far().lines().any(|line| {
+            line.contains("waits to be told whose it is") && line.contains(&format!("{id:?}"))
+        })
+    };
+    let own = |call: usize| format!("{own}-{call}");
+    let native = |call: usize| format!("{native}-{call}");
+    let answered = async |id: String| {
+        let mut client = McpClient::presenting(endpoint, Some(authorization.to_owned()))
+            .with_call_meta(json!({ key: id }));
+        client.initialize().await;
+        client.call_tool_raw(tool, json!({})).await
+    };
+    let taken_as_its_own = |answer: &Value| {
+        assert!(
+            answer["error"].is_null() && answer["result"]["isError"] != true,
+            "{answer}"
+        );
+    };
+    let taken_as_a_native_subagents = |answer: &Value| {
+        assert!(
+            answer["error"].to_string().contains("offers no Tool named"),
+            "{answer}"
+        );
+    };
+
+    // The stream's last word is of the last of these, so it has told of every
+    // other by when that is answered.
+    let (parents, subagents, ()) = tokio::join!(answered(own(3)), answered(native(3)), async {
+        tokio::time::timeout(super::PROGRESS_DEADLINE, async {
+            while !(waits(&own(3)) && waits(&native(3))) {
+                tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+            }
+        })
+        .await
+        .expect("each call waits on the stream");
+        tell();
+    });
+    taken_as_its_own(&parents);
+    taken_as_a_native_subagents(&subagents);
+
+    for call in [1, 2] {
+        taken_as_a_native_subagents(&answered(native(call)).await);
+        taken_as_its_own(&answered(own(call)).await);
+        assert!(!waits(&own(call)) && !waits(&native(call)));
+    }
+}
+
 /// What the Broker at `endpoint` lets a Session do whose Agent has no native
-/// Subagent at work: all that is its own, at once, though nothing says whose a
-/// call naming a tool use under `key`, or none, is.
-pub async fn takes_a_call_for_the_sessions_own_while_it_works_alone(
+/// Subagent at work. A call that names no tool use is its own. One naming a tool
+/// use under `key` that its Provider's stream never shows may still be that of a
+/// native Subagent nothing has told of yet, so it has only what one may.
+pub async fn takes_a_call_naming_nothing_for_the_sessions_own_while_it_works_alone(
     endpoint: &str,
     authorization: &str,
     key: &str,
 ) {
-    let began = std::time::Instant::now();
-    for meta in [json!({}), json!({ key: "never-told-of" })] {
-        let mut client = McpClient::presenting(endpoint, Some(authorization.to_owned()))
-            .with_call_meta(meta.clone());
+    let calling = async |meta: Value| {
+        let mut client =
+            McpClient::presenting(endpoint, Some(authorization.to_owned())).with_call_meta(meta);
         client.initialize().await;
-        let held = client
-            .call_tool("list_session_pull_requests", json!({}))
-            .await;
-        assert_ne!(held["isError"], true, "{meta}: {held}");
-    }
+        client
+    };
+    let held = calling(json!({}))
+        .await
+        .call_tool("list_session_pull_requests", json!({}))
+        .await;
+    assert_ne!(held["isError"], true, "{held}");
+    let mut untold = calling(json!({ key: "never-told-of" })).await;
+    let refused = untold
+        .refusal("list_session_pull_requests", json!({}))
+        .await;
     assert!(
-        began.elapsed() < std::time::Duration::from_secs(2),
-        "it is waited on for nothing"
+        refused.contains("could not tell whether you") && refused.contains("Call it again."),
+        "{refused}"
     );
+    let providers = untold.call_tool("list_providers", json!({})).await;
+    assert_ne!(providers["isError"], true, "{providers}");
 }
 
 /// How often it was logged that a harness named no tool use.
@@ -469,6 +533,8 @@ fn times_warned(log: &CapturedLog) -> usize {
         .count()
 }
 
+/// The JSON-RPC response `id` names, whether the endpoint answered with JSON
+/// or — as it may for a call that reports progress first — an event stream.
 async fn json_rpc_response(response: reqwest::Response, id: u64) -> Value {
     let is_stream = response
         .headers()

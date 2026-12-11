@@ -759,18 +759,9 @@ impl CopilotCorrelation {
     /// main agent, or the sub-agent the envelope names — or, of a CLI that names
     /// none there, the one the spawning tool call stands for.
     fn tell_broker_call(&self, event: &SessionEvent) {
-        let Some(calls) = &self.broker_calls else {
+        let Some((calls, call)) = self.broker_call_started(event) else {
             return;
         };
-        if event.parsed_type() != SessionEventType::ToolExecutionStart {
-            return;
-        }
-        let Some(started) = reported::<ToolExecutionStartData>(event) else {
-            return;
-        };
-        if !super::tools::is_broker_call(&started) {
-            return;
-        }
         let subagent = event.agent_id.clone().or_else(|| {
             let spawn = event.data["parentToolCallId"].as_str()?;
             Some(
@@ -781,11 +772,35 @@ impl CopilotCorrelation {
             )
         });
         calls.made(
-            &started.tool_call_id,
+            &call,
             subagent.map_or(CallMaker::Own, |subagent| {
                 CallMaker::Subagent(ProviderSubagentId::new(subagent))
             }),
         );
+    }
+
+    /// Says the Broker call `event` starts is the main agent's, where it starts
+    /// one and is. Said as the event comes rather than once it is projected,
+    /// which is at whatever pace the Session's events are read: the call itself
+    /// may already be waiting on that word.
+    fn tell_own_broker_call(&self, event: &SessionEvent) {
+        if event.agent_id.is_none()
+            && event.data["parentToolCallId"].is_null()
+            && let Some((calls, call)) = self.broker_call_started(event)
+        {
+            calls.made(&call, CallMaker::Own);
+        }
+    }
+
+    /// The Broker call `event` starts, where it starts one, and where who makes
+    /// it is said.
+    fn broker_call_started(&self, event: &SessionEvent) -> Option<(&BrokerCalls, String)> {
+        let calls = self.broker_calls.as_ref()?;
+        if event.parsed_type() != SessionEventType::ToolExecutionStart {
+            return None;
+        }
+        let started = reported::<ToolExecutionStartData>(event)?;
+        super::tools::is_broker_call(&started).then_some((calls, started.tool_call_id))
     }
 
     /// The projection for a Session working in `execution_directory`, costing its usage at
@@ -1506,11 +1521,14 @@ impl TimelineForwarding {
         log_context_contents(&event);
         // Ephemeral context reports use the same lossless drain as durable
         // events, and keep their originating Turn while waiting for projection.
-        let context = self
-            .correlation
-            .lock()
-            .expect("Copilot correlation lock is not poisoned")
-            .context_report(&event);
+        let context = {
+            let mut correlation = self
+                .correlation
+                .lock()
+                .expect("Copilot correlation lock is not poisoned");
+            correlation.tell_own_broker_call(&event);
+            correlation.context_report(&event)
+        };
         let event = match context {
             Some(context) => TimelineEvent::Context(context),
             None => TimelineEvent::Native(event),
@@ -5253,6 +5271,38 @@ mod tests {
             })
             .map(|attributed| (&attributed.attribution, &attributed.event))
             .collect()
+    }
+
+    /// What a Session does meanwhile holds up no call of its own agent's, while one of a
+    /// sub-agent's is told of only once its event is projected.
+    #[test]
+    fn the_main_agents_own_broker_calls_are_told_of_before_their_events_are_projected() {
+        let calls = BrokerCalls::default();
+        let (events, _unread) = mpsc::unbounded_channel();
+        let mut timeline = TimelineForwarding {
+            events,
+            drain: super::super::event_drain::CopilotEventDrain::new().checkpoint("session"),
+            correlation: Arc::new(StdMutex::new(
+                CopilotCorrelation::new().telling_broker_calls(Some(calls.clone())),
+            )),
+            session_idle_echoes: false,
+        };
+        let called = |id: &str, parent: Option<&str>| {
+            json!({
+                "toolCallId": id,
+                "toolName": "shaman-list_providers",
+                "mcpServerName": "shaman",
+                "arguments": {},
+                "parentToolCallId": parent,
+            })
+        };
+        let start = "tool.execution_start";
+        assert!(timeline.forward(event(start, called("own", None))));
+        assert!(timeline.forward(event(start, called("spawned", Some("t-spawn")))));
+        assert!(timeline.forward(agent_event("agent-1", start, called("native", None))));
+        assert_eq!(calls.made_by("own"), Some(CallMaker::Own));
+        assert_eq!(calls.made_by("spawned"), None);
+        assert_eq!(calls.made_by("native"), None);
     }
 
     #[test]

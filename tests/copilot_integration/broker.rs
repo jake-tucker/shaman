@@ -20,7 +20,8 @@ use crate::copilot_integration::{
     server_support::{
         PROGRESS_DEADLINE, begin_sidekick,
         broker::{
-            McpClient, takes_a_call_for_the_sessions_own_while_it_works_alone,
+            McpClient, takes_a_call_for_whoever_the_stream_says_whichever_comes_first,
+            takes_a_call_naming_nothing_for_the_sessions_own_while_it_works_alone,
             tells_a_native_subagent_by_its_tool_use, untimed_sidekick_report,
         },
     },
@@ -40,7 +41,7 @@ use shaman::{
     provider::{CopilotRuntime, SubagentReport, SubagentReportOutcome},
     server::{RunningServer, ServerConfig},
 };
-use tokio::time::timeout;
+use tokio::time::{Duration, timeout};
 
 /// One agent Message and the loop going idle.
 const ANSWERED: &str = r#"      event e1 assistant.message '{"messageId":"m1","content":"Done."}'
@@ -911,10 +912,11 @@ const CALLS_OF_TWO_AGENTS: &str = r#"      event e11 tool.execution_start '{"too
 #[tokio::test]
 async fn a_native_subagents_calls_are_told_from_its_parents_by_their_tool_call() {
     let copilot = conversation_fixture(CALLS_OF_TWO_AGENTS);
-    let mut live = LiveTurn::start(
+    let mut live = LiveTurn::start_placing_calls_within(
         CopilotRuntime::new(copilot.executable()),
         "copilot-broker-native",
         "Delegate the survey",
+        PROGRESS_DEADLINE,
     )
     .await;
     let params = copilot.wait_for_request("session.create").await["params"].clone();
@@ -945,20 +947,51 @@ async fn a_native_subagents_calls_are_told_from_its_parents_by_their_tool_call()
     live.shutdown().await;
 }
 
-/// With no native Subagent at work a call is the Session's own, whatever it
-/// names, as a CLI from before it named its tool call has it.
+/// Copilot may call the Broker before its events say even that a sub-agent
+/// began, so a call is whose they say, whenever they do.
 #[tokio::test]
-async fn a_call_no_one_is_named_for_is_the_agents_own_while_it_works_alone() {
-    let copilot = conversation_fixture("      :\n");
-    let live = LiveTurn::start(
+async fn a_call_is_taken_for_whoever_the_events_say_whichever_comes_first() {
+    let copilot = conversation_fixture(&format!(
+        "      wait_for \"$COPILOT_FIXTURE_RELEASE\"\n{CALLS_OF_TWO_AGENTS}"
+    ));
+    let live = LiveTurn::start_placing_calls_within(
         CopilotRuntime::new(copilot.executable()),
-        "copilot-broker-alone",
-        "Look at it yourself",
+        "copilot-broker-native-order",
+        "Delegate the survey",
+        PROGRESS_DEADLINE,
     )
     .await;
     let params = copilot.wait_for_request("session.create").await["params"].clone();
     let server = &params["mcp"]["servers"]["shaman"];
-    takes_a_call_for_the_sessions_own_while_it_works_alone(
+    takes_a_call_for_whoever_the_stream_says_whichever_comes_first(
+        server["url"].as_str().expect("the Broker's URL"),
+        server["headers"]["Authorization"]
+            .as_str()
+            .expect("a token"),
+        "com.github.copilot/toolCallId",
+        ("call-own", "call-native"),
+        "list_session_pull_requests",
+        || copilot.release(),
+    )
+    .await;
+    live.shutdown().await;
+}
+
+/// With no native Subagent at work a call that names no tool call is the
+/// Session's own, as every one of a CLI from before it named them is.
+#[tokio::test]
+async fn a_call_no_one_is_named_for_is_the_agents_own_while_it_works_alone() {
+    let copilot = conversation_fixture("      :\n");
+    let live = LiveTurn::start_placing_calls_within(
+        CopilotRuntime::new(copilot.executable()),
+        "copilot-broker-alone",
+        "Look at it yourself",
+        Duration::from_millis(20),
+    )
+    .await;
+    let params = copilot.wait_for_request("session.create").await["params"].clone();
+    let server = &params["mcp"]["servers"]["shaman"];
+    takes_a_call_naming_nothing_for_the_sessions_own_while_it_works_alone(
         server["url"].as_str().expect("the Broker's URL"),
         server["headers"]["Authorization"]
             .as_str()

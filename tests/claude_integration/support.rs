@@ -18,7 +18,7 @@ use shaman::{
     provider::ClaudeRuntime,
     server::{self, RunningServer, ServerConfig},
 };
-use tokio::time::timeout;
+use tokio::time::{Duration, timeout};
 
 use crate::claude_integration::{
     scripted_binary_support::{captured_requests, write_executable},
@@ -1009,7 +1009,20 @@ impl LiveTurn {
         name: &'static str,
         prompt: &str,
     ) -> Self {
-        Self::start_in(runtime, name, prompt, None, true).await
+        Self::start_in(runtime, name, prompt, None, true, Default::default()).await
+    }
+
+    /// As [`Self::start`], or [`Self::start_as_sidekick`] where `sidekick`, on a server whose
+    /// Broker waits `within` to be told whose a call is.
+    pub async fn start_placing_calls_within(
+        runtime: ClaudeRuntime,
+        name: &'static str,
+        prompt: &str,
+        sidekick: bool,
+        within: Duration,
+    ) -> Self {
+        let timings = server::ServerTimings::default().with_broker_call_placed_within(within);
+        Self::start_in(runtime, name, prompt, None, sidekick, timings).await
     }
 
     pub async fn start_configured(
@@ -1027,7 +1040,7 @@ impl LiveTurn {
         prompt: &str,
         document: Option<&str>,
     ) -> Self {
-        Self::start_in(runtime, name, prompt, document, false).await
+        Self::start_in(runtime, name, prompt, document, false, Default::default()).await
     }
 
     async fn start_in(
@@ -1036,6 +1049,7 @@ impl LiveTurn {
         prompt: &str,
         document: Option<&str>,
         sidekick: bool,
+        timings: server::ServerTimings,
     ) -> Self {
         let state_dir = tempfile::tempdir().expect("create isolated state directory");
         let workspace = tempfile::tempdir().expect("create valid Workspace");
@@ -1048,9 +1062,10 @@ impl LiveTurn {
         if let Some(directory) = &config_dir {
             config = config.with_config_dir(directory.path());
         }
-        let server = crate::support::enabled_server::spawn_with_provider(
+        let server = crate::support::enabled_server::spawn_with_provider_and_timings(
             config,
             std::sync::Arc::new(runtime),
+            timings,
         )
         .await
         .expect("spawn server");
