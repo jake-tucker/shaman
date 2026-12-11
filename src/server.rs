@@ -2716,7 +2716,7 @@ async fn started(
     );
     // The brokered Subagents this Server's Sessions spawned on Remotes are
     // driven from the start, as their Remotes are owed what they are.
-    let remote_subagent_writer = operations.drive_remote_subagents(provider_shutdown_rx.clone());
+    let driven_remote_subagents = operations.drive_remote_subagents(provider_shutdown_rx.clone());
     // A Broker Tool spawning a Subagent starts that Subagent's Provider actor
     // through the same orchestrator every other Session's runs on, one
     // reading a Subagent reads it from the same Session store, and a
@@ -3010,15 +3010,11 @@ async fn started(
             );
         }
         // A Subagent whose record is lost is one its Remote runs for nobody.
-        if tokio::time::timeout_at(overrun_ends, remote_subagent_writer.finish())
-            .await
-            .is_err()
-        {
-            tracing::warn!(
-                "what is held of the Subagents on Remotes was still being written when the \
-                 server's stop overran; one spawned just before may be lost track of"
-            );
-        }
+        // It has half of what is left of the overrun, as everything the
+        // Sessions hold is still to be flushed.
+        driven_remote_subagents
+            .finish(overrun_ends.saturating_duration_since(Instant::now()) / 2)
+            .await;
         let storage_shutdown_result =
             match tokio::time::timeout_at(overrun_ends, storage_writer.shutdown()).await {
                 Ok(flushed) => flushed.context("shut down storage writer"),

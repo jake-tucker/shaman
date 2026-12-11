@@ -135,7 +135,13 @@ impl RemoteSubagents {
     /// Tells the writer that what is held of `subagent` changed, to be
     /// recorded as `persist` says.
     fn write(&self, subagent: SessionId, persist: Persist) {
-        let _ = self.writes.send((subagent, persist));
+        if self.writes.send((subagent, persist)).is_err() {
+            tracing::warn!(
+                session_id = %subagent,
+                "what is held of a remote brokered subagent changed once this Server had written \
+                 what it holds of them, and is not recorded"
+            );
+        }
     }
 
     fn orphans(&self) -> std::sync::MutexGuard<'_, HashMap<SessionId, RemoteSubagentRow>> {
@@ -150,6 +156,15 @@ impl RemoteSubagents {
             .expect("followed remote subagents lock is not poisoned")
     }
 
+    /// Stops following every Subagent, answering once nobody follows any.
+    async fn stop_following_all(&self) {
+        let followers = std::mem::take(&mut *self.followers());
+        for follower in followers.values() {
+            follower.abort();
+        }
+        join_all(followers.into_values()).await;
+    }
+
     /// Stops following each of `subagents`.
     fn stop_following(&self, subagents: &[SessionId]) {
         let mut followers = self.followers();
@@ -161,19 +176,42 @@ impl RemoteSubagents {
     }
 }
 
-/// What records the brokered Subagents a Server drives on Remotes.
-#[must_use = "what it has yet to write is lost where it is not finished"]
-pub(crate) struct RemoteSubagentWriter {
+/// What drives the brokered Subagents of a Server on Remotes, and what records
+/// them.
+#[must_use = "what is yet to be written is lost where it is not finished"]
+pub(crate) struct DrivenRemoteSubagents {
+    /// Follows them, and has let go of every one it followed as it ends.
+    driving: JoinHandle<()>,
     finish: oneshot::Sender<()>,
     writing: JoinHandle<()>,
 }
 
-impl RemoteSubagentWriter {
-    /// Waits until everything told it is written.
-    pub(crate) async fn finish(self) {
+impl DrivenRemoteSubagents {
+    /// Waits, for no longer than `within`, until none is followed and then
+    /// until everything told of them is written, the Server having told what
+    /// drives them to stop. What drives them has half of that: however it goes
+    /// on, what was told is written.
+    pub(crate) async fn finish(self, within: Duration) {
+        let until = tokio::time::Instant::now() + within;
+        if tokio::time::timeout(within / 2, self.driving)
+            .await
+            .is_err()
+        {
+            tracing::warn!(
+                "the Subagents on Remotes were still followed as the server stopped; what is \
+                 heard of them from here is not recorded"
+            );
+        }
         let _ = self.finish.send(());
-        if let Err(error) = self.writing.await {
-            tracing::warn!("remote brokered subagents may be left unrecorded: {error}");
+        match tokio::time::timeout_at(until, self.writing).await {
+            Ok(Ok(())) => {}
+            Ok(Err(error)) => {
+                tracing::warn!("remote brokered subagents may be left unrecorded: {error}");
+            }
+            Err(_) => tracing::warn!(
+                "what is held of the Subagents on Remotes was still being written as the server \
+                 stopped; one spawned just before may be lost track of"
+            ),
         }
     }
 }
@@ -250,13 +288,13 @@ impl SessionOperations {
     /// `shutdown`: recording what is held of each, following each wanted
     /// followed, asking each Remote owed a deletion or a stop again each
     /// retry interval, and letting go of each whose Pairing ends. Each
-    /// follower stops as `shutdown` does. Answers with what records them,
-    /// which is to be finished once nothing more is told it, and before the
-    /// Server has stopped.
+    /// follower stops as `shutdown` does. Answers with what does so, which is
+    /// to be finished once nothing else tells of them, and before the Server
+    /// has stopped.
     pub(crate) fn drive_remote_subagents(
         &self,
         mut shutdown: watch::Receiver<bool>,
-    ) -> RemoteSubagentWriter {
+    ) -> DrivenRemoteSubagents {
         let (notices, mut wanted) = mpsc::unbounded_channel();
         self.sessions.announce_remote_follows_to(notices);
         let unwritten = self
@@ -267,12 +305,9 @@ impl SessionOperations {
             .take()
             .expect("a Server's remote Subagents are driven once");
         let (finish, finishing) = oneshot::channel();
-        let writer = RemoteSubagentWriter {
-            finish,
-            writing: tokio::spawn(self.clone().write_remote_subagents(unwritten, finishing)),
-        };
+        let writing = tokio::spawn(self.clone().write_remote_subagents(unwritten, finishing));
         let operations = self.clone();
-        tokio::spawn(async move {
+        let driving = tokio::spawn(async move {
             operations.take_up_recorded_remote_subagents().await;
             let mut pairings = operations.remotes.pairing_changes();
             let mut retry = tokio::time::interval(operations.remote_subagents.timings.retry);
@@ -293,15 +328,13 @@ impl SessionOperations {
                 }
             }
             operations.remote_subagents.stopping.send_replace(true);
-            let followed = operations
-                .remote_subagents
-                .followers()
-                .keys()
-                .copied()
-                .collect::<Vec<_>>();
-            operations.remote_subagents.stop_following(&followed);
+            operations.remote_subagents.stop_following_all().await;
         });
-        writer
+        DrivenRemoteSubagents {
+            driving,
+            finish,
+            writing,
+        }
     }
 
     /// Records each Subagent told changed as the store — or, for one owed a
@@ -1327,5 +1360,48 @@ mod tests {
             (recorded.contains(&first), recorded.contains(&second)),
             (true, true)
         );
+    }
+
+    /// What drives them is waited on before they are written for the last
+    /// time, so what it tells as it ends is recorded; but one that never ends
+    /// keeps nothing from being written, nor the stop past its share.
+    #[tokio::test(start_paused = true)]
+    async fn what_drives_them_is_waited_on_first_and_for_no_longer_than_its_share() {
+        let within = Duration::from_secs(4);
+        for (drives_for, waited) in [
+            (Duration::from_secs(1), Duration::from_secs(1)),
+            (Duration::from_secs(60), within / 2),
+        ] {
+            let (tell, mut told) = mpsc::unbounded_channel();
+            let (finish, finishing) = oneshot::channel();
+            let driven = DrivenRemoteSubagents {
+                driving: tokio::spawn(async move {
+                    tokio::time::sleep(drives_for).await;
+                    let _ = tell.send(());
+                }),
+                finish,
+                writing: tokio::spawn(async move {
+                    finishing.await.expect("it is asked to finish");
+                    let last = told.try_recv().is_ok();
+                    assert_eq!(last, drives_for < within / 2);
+                }),
+            };
+            let began = tokio::time::Instant::now();
+            let writing = driven.writing.abort_handle();
+            driven.finish(within).await;
+            assert_eq!(began.elapsed(), waited, "driving for {drives_for:?}");
+            assert!(writing.is_finished());
+        }
+
+        // Nor does one that is never done writing.
+        let (finish, _finishing) = oneshot::channel();
+        let stuck = DrivenRemoteSubagents {
+            driving: tokio::spawn(async {}),
+            finish,
+            writing: tokio::spawn(std::future::pending()),
+        };
+        let began = tokio::time::Instant::now();
+        stuck.finish(within).await;
+        assert_eq!(began.elapsed(), within);
     }
 }
