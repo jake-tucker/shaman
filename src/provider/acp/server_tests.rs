@@ -922,8 +922,10 @@ async fn a_pinned_errand_selection_runs_on_an_acp_provider_without_its_mode() {
     );
     let running = home.run().await;
 
+    // Named as the catalog has it, which once discovered refuses a Selection of
+    // `pro` that says nothing of its effort.
     let session = running
-        .begin(&home, selecting("pro", Vec::new()), None)
+        .begin(&home, selecting("pro", vec![("thinking", "high")]), None)
         .await;
     running
         .read_until(session, |snapshot| snapshot.title == "Pinned and plain")
