@@ -3,10 +3,17 @@
 //! deleted while the Remote does not answer, either Server restarting, a
 //! spawn whose answer is lost, and the Pairing ending.
 
-use shaman::protocol::SubagentTreeChange;
+use shaman::protocol::{
+    BrokeredSubagentEvent, SubagentTreeChange, SubagentTreeRevision, SubagentTreeUpdate,
+};
 
 use super::*;
 use crate::session_integration::subagent_tree::{changes_until, open_tree};
+
+/// What the delegating Agent is told a Subagent failed with whose Pairing
+/// ended, and one its Remote deleted while the Pairing stands.
+const PAIRING_ENDED: &str = "the pairing with the remote it worked on ended";
+const HELD_NO_LONGER: &str = "the remote it worked on no longer holds it";
 
 /// Reads `session_id` on `server` until it is gone.
 pub(super) async fn until_gone(server: &HostedServer, session_id: SessionId, what: &str) {
@@ -275,7 +282,7 @@ async fn a_remote_revoking_this_server_fails_its_working_subagent_tells_the_pare
     let report = the_subagent_report(&steered_reports(&mut delegating.caller_provider).await);
     assert!(report.contains("failed"), "{report}");
     assert!(
-        report.contains("no longer holds it") || report.contains("pairing"),
+        report.contains(PAIRING_ENDED) && !report.contains(HELD_NO_LONGER),
         "{report}"
     );
     let parent = read_until(
@@ -462,7 +469,10 @@ async fn removing_the_remote_fails_its_working_subagent_tells_the_parent_and_let
 
     let report = the_subagent_report(&steered_reports(&mut delegating.caller_provider).await);
     assert!(report.contains("failed"), "{report}");
-    assert!(report.contains("pairing"), "{report}");
+    assert!(
+        report.contains(PAIRING_ENDED) && !report.contains(HELD_NO_LONGER),
+        "{report}"
+    );
     let parent = read_until(
         &paired.peer,
         delegating.caller,
@@ -495,6 +505,47 @@ async fn removing_the_remote_fails_its_working_subagent_tells_the_parent_and_let
         .await;
     assert!(refused.contains(&session_id.to_string()), "{refused}");
     paired.shutdown().await;
+}
+
+/// A Subagent its Remote deletes while the Pairing stands is said to be held
+/// there no longer, and nothing of the Pairing, whether the deletion is told
+/// along the stream or, told while the Remote was not heard, in the snapshot
+/// the next one opens with.
+#[tokio::test]
+async fn a_remote_deleting_its_subagent_alone_is_said_to_hold_it_no_longer_however_it_is_heard() {
+    for unheard in [false, true] {
+        let mut paired = PairedServers::start("remote-delegation-deleted", timings()).await;
+        let mut delegating = delegating(&mut paired.peer).await;
+        let (session_id, _provider) = working_remote(&mut paired, &mut delegating).await;
+        until_followed(&paired).await;
+        if unheard {
+            paired.serving.route_mut().set_online(false).await;
+            until_dialled_unanswered(&mut paired).await;
+        }
+        paired
+            .serving
+            .server()
+            .session_event_sink()
+            .tell_owning_peer(
+                session_id,
+                BrokeredSubagentEvent::TreeChanged {
+                    update: SubagentTreeUpdate {
+                        revision: SubagentTreeRevision(u64::MAX),
+                        change: SubagentTreeChange::TreeDeleted,
+                    },
+                },
+            )
+            .expect("the Remote says it deleted it");
+        if unheard {
+            paired.serving.route_mut().set_online(true).await;
+        }
+        let report = the_subagent_report(&steered_reports(&mut delegating.caller_provider).await);
+        assert!(
+            report.contains(HELD_NO_LONGER) && !report.contains(PAIRING_ENDED),
+            "unheard: {unheard}: {report}"
+        );
+        paired.shutdown().await;
+    }
 }
 
 #[tokio::test]
