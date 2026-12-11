@@ -63,6 +63,9 @@ pub(crate) const NEW_WORKTREE_ON_SUBMIT: &str = "New worktree on submit";
 /// What a Landing with no working copy to begin in reads, after its Workspace.
 pub(crate) const CHOOSE_WORKING_COPY: &str = "Choose a working copy to start a session";
 
+/// What a Landing standing in no Workspace yet reads, on a Remote that does not say where it would.
+pub(crate) const CHOOSE_WORKSPACE: &str = "Choose a workspace to start a session";
+
 /// What an Execution Directory that cannot be worked in reads, after its Workspace.
 pub(crate) const UNAVAILABLE: &str = "unavailable";
 
@@ -352,17 +355,55 @@ impl Reading {
 
 /// The readings beneath the Landing's composer, as the model reads them: naming a chosen Workspace beside a Spinner
 /// while its Server resolves it, and the Spinner alone while its Server has yet to say where the window opens.
+///
+/// Where the Outlook's Remote does not let this side ask what stands at a directory, its Landing stands nowhere until a
+/// Workspace it lists is chosen, and says so.
 pub(crate) fn readings(window: &Window) -> Vec<Reading> {
+    if stands_nowhere(window)
+        && let Some(remote) = window.model.outlook().remote_name()
+    {
+        return vec![
+            Reading::of(LandingReading::Remote(remote), None),
+            Reading::new(
+                "reading-choose-workspace",
+                None,
+                CHOOSE_WORKSPACE,
+                Some(SemanticCommandId::WorkspaceList),
+            ),
+        ];
+    }
     let paths = window
         .model
         .checkouts_and_paths()
         .paths_for(window.model.outlook());
+    let browses = window
+        .model
+        .access_on(window.model.outlook())
+        .allows(shaman_protocol::PeerCapability::FilesystemRead);
     window
         .model
         .landing_readings(window.landing_wait())
         .into_iter()
         .map(|reading| Reading::of(reading, paths.as_ref()))
+        .map(|mut reading| {
+            // The subdirectory opens the Directory Browser, where that may be browsed.
+            if reading.press == Some(SemanticCommandId::WorkspaceBrowse) && !browses {
+                reading.press = None;
+            }
+            reading
+        })
         .collect()
+}
+
+/// Whether the Landing stands nowhere on the Outlook's Remote, which does not let this side ask what stands at a
+/// directory there, and no Workspace of its has been chosen yet.
+pub(crate) fn stands_nowhere(window: &Window) -> bool {
+    let outlook = window.model.outlook();
+    !window
+        .model
+        .access_on(outlook)
+        .allows(shaman_protocol::PeerCapability::FilesystemRead)
+        && !window.model.landing().remembers(outlook)
 }
 
 /// The Landing: the composer in the middle of the main view, the readings in one line beneath it.
@@ -383,7 +424,12 @@ pub(crate) fn view(window: &Window, kit: &Kit) -> El {
                 .min_w(0.0)
                 .gap(10.0)
                 .child(composer::composer(window, kit))
-                .child(readings_line(window, kit)),
+                // With no Session to begin, where one would begin says nothing.
+                .children(
+                    crate::restricted::withheld(window)
+                        .is_none()
+                        .then(|| readings_line(window, kit)),
+                ),
         )
 }
 
@@ -440,7 +486,10 @@ fn readings_line(window: &Window, kit: &Kit) -> El {
         if let Some(glyph) = reading.glyph {
             item = item.child(icons::glyph(glyph, 13.0, c.icon_muted).a11y_hidden());
         }
-        let color = if reading.key == "reading-choose-working-copy" {
+        let color = if matches!(
+            reading.key,
+            "reading-choose-working-copy" | "reading-choose-workspace"
+        ) {
             c.text_base
         } else {
             c.text_muted
@@ -487,7 +536,16 @@ pub(crate) fn provisional(window: &Window, claim: &ProvisionalSession, kit: &Kit
     // that the reader's interrupt is held, where it is.
     let interrupting = window.model.interrupt_requested_said();
     let tail = match claim.state() {
-        ClaimState::Refused { error } => refused(error, window.model.outlook_is_unreachable(), kit),
+        ClaimState::Refused { error } => {
+            let retry = (!claim.is_forbidden()).then(|| {
+                if window.model.outlook_is_unreachable() {
+                    Retry::Waiting
+                } else {
+                    Retry::Ready
+                }
+            });
+            refused(error, retry, kit)
+        }
         ClaimState::WaitingForRemote {
             remote,
             auto_retried,
@@ -542,8 +600,18 @@ pub(crate) fn provisional(window: &Window, claim: &ProvisionalSession, kit: &Kit
         .child(composer::view(window, kit))
 }
 
-/// The row a refused Provisional Session leaves where its Working Indicator was: why, how to retry, and "Try again".
-fn refused(error: &str, retry_disabled: bool, kit: &Kit) -> El {
+/// Whether the way to ask again for a refused Provisional Session can be pressed now.
+#[derive(Clone, Copy, Eq, PartialEq)]
+enum Retry {
+    Ready,
+    /// Its Remote does not answer.
+    Waiting,
+}
+
+/// The row a refused Provisional Session leaves where its Working Indicator was: why, and, where `retry` is offered,
+/// how to retry and "Try again". None is where its Remote does not let this side begin one: its Prompt is the draft's
+/// again, to send once it does.
+fn refused(error: &str, retry: Option<Retry>, kit: &Kit) -> El {
     row()
         .key("provisional-refused")
         .w_full()
@@ -566,25 +634,25 @@ fn refused(error: &str, retry_disabled: bool, kit: &Kit) -> El {
                         .wrap()
                         .min_w(0.0),
                 )
-                .child(
+                .children(retry.map(|_| {
                     text(RETRY_HINT)
                         .key("provisional-retry-hint")
                         .font(kit.ty.small)
                         .color(kit.c.text_muted)
                         .wrap()
-                        .min_w(0.0),
-                ),
+                        .min_w(0.0)
+                })),
         )
-        .child(
+        .children(retry.map(|retry| {
             Button::new(TRY_AGAIN)
                 .variant(ButtonVariant::Contrast)
-                .disabled(retry_disabled)
+                .disabled(retry == Retry::Waiting)
                 .on_press(Window::try_again)
                 .build(kit)
                 .key("provisional-retry")
                 // The composer stands beneath, and keeps the keys.
-                .preserve_focus_on_press(true),
-        )
+                .preserve_focus_on_press(true)
+        }))
 }
 
 /// The row a Provisional Session caught by an Unreachable Remote leaves where its Working Indicator was:
@@ -718,7 +786,7 @@ impl Window {
     }
 
     /// Stands the Landing in `resolved` and updates the Sidebar's current Workspace to match.
-    fn adopt_resolved_landing(&mut self, resolved: ResolvedWorkspace) {
+    pub(crate) fn adopt_resolved_landing(&mut self, resolved: ResolvedWorkspace) {
         self.model.adopt_landing(resolved);
         let workspace = self.model.landing().workspace().clone();
         self.model.sidebar_mut().adopt_workspace(workspace);
@@ -764,8 +832,8 @@ impl Window {
                     }
                 }
                 Err(error) => {
-                    if self.model.outlook_is_unreachable() {
-                        let outlook = self.model.outlook().clone();
+                    let outlook = self.model.outlook().clone();
+                    if !self.resolves_places_on(&outlook) {
                         self.resolution.defer_remote_outlook(outlook);
                     } else {
                         self.model.say(error);

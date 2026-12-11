@@ -1,6 +1,6 @@
 //! The menu a secondary press opens on a Session's row: Open, then Settle or Unsettle, Rename, Choose icon, and
 //! Delete. An unreadable row's menu offers Delete alone. All four mutating items (Settle, Rename, Choose icon, Delete)
-//! are disabled where they stand when the row's Remote is Unreachable (while Open stays enabled so the reader can open
+//! are disabled where they stand when the row's Remote lets this side only read, which Delete says, or is Unreachable (while Open stays enabled so the reader can open
 //! the waiting view), and Delete is dimmed with its reason on a Working Session (or Subagent). No entry opens a second
 //! window.
 //!
@@ -28,7 +28,10 @@ pub(super) fn rows(window: &Window, list: El, kit: &Kit, layer: &mut Vec<El>) ->
         // The menu dismissed, by Escape or a press outside it; the window's own close is nothing of this.
         .on_close_tx(|window: &mut Window, _| window.sidebar.menu = None);
     if let Some(menu) = menu {
-        let remote_unreachable = is_origin_unreachable(window, &menu.session.origin);
+        let origin = &menu.session.origin;
+        let remote_unreachable = is_origin_unreachable(window, origin);
+        let read_only = window.model.access_on(origin).why_not_operated();
+        let changes_nothing = remote_unreachable || read_only.is_some();
         let delete_refusal = window.model.delete_session_refusal(&menu.session);
         let delete_disabled = remote_unreachable || delete_refusal.is_some();
         let delete_session = menu.session.clone();
@@ -70,7 +73,7 @@ pub(super) fn rows(window: &Window, list: El, kit: &Kit, layer: &mut Vec<El>) ->
                         words::SETTLE
                     })
                     .key("row-menu-settle")
-                    .disabled(remote_unreachable)
+                    .disabled(changes_nothing)
                     .on_select(move |window: &mut Window| {
                         window.settle_session(settle.clone(), settled);
                     }),
@@ -78,7 +81,7 @@ pub(super) fn rows(window: &Window, list: El, kit: &Kit, layer: &mut Vec<El>) ->
                 .item(
                     MenuItem::new(words::RENAME)
                         .key("row-menu-rename")
-                        .disabled(remote_unreachable)
+                        .disabled(changes_nothing)
                         .on_select(move |window: &mut Window| {
                             window.sidebar.menu = None;
                             window.open_rename_dialog(rename.clone(), None);
@@ -87,7 +90,7 @@ pub(super) fn rows(window: &Window, list: El, kit: &Kit, layer: &mut Vec<El>) ->
                 .item(
                     MenuItem::new(words::CHOOSE_ICON)
                         .key("row-menu-icon")
-                        .disabled(remote_unreachable)
+                        .disabled(changes_nothing)
                         .on_select(move |window: &mut Window| {
                             window.sidebar.menu = None;
                             window.open_session_icon_picker(icon.clone());

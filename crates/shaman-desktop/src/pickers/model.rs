@@ -1093,7 +1093,11 @@ fn model_options_section(options: &[OptionRowView], editable: bool, kit: &Kit) -
                 ),
             )
             .child(track);
-        if let Some(description) = &option.description {
+        let described = option
+            .why_not_allowed
+            .as_ref()
+            .or(option.description.as_ref());
+        if let Some(description) = described {
             option_row = option_row.description(description.clone());
         }
         if editable {
@@ -1109,6 +1113,13 @@ fn model_options_section(options: &[OptionRowView], editable: bool, kit: &Kit) -
                 });
         }
         section = section.child(option_row);
+        if let Some(why) = &option.why_not_allowed {
+            section = section.child(row().w_full().pl(142.0).child(crate::restricted::note(
+                format!("model-picker-option-{index}-why"),
+                why.clone(),
+                kit,
+            )));
+        }
     }
 
     section
@@ -1207,11 +1218,12 @@ fn posture_group_view(
         );
     }
 
-    let tick_ink = if editable { c.icon_base } else { c.text_faint };
-
     for (row_index, choice) in group.rows.iter().enumerate() {
         let row_key = format!("model-picker-posture-row-{group_index}-{row_index}");
         let on = choice.overridden || choice.from_setting;
+        let why_not = choice.why_not_allowed.as_deref();
+        let editable = editable && why_not.is_none();
+        let tick_ink = if editable { c.icon_base } else { c.text_faint };
         let mark = row().w(16.0).justify_center().child(if on {
             icon(kit.glyph.check_small, 12.0)
                 .key(format!("{row_key}-tick"))
@@ -1223,7 +1235,7 @@ fn posture_group_view(
             .key(row_key.clone())
             .role("radio")
             .label(format!("{}, {}", choice.words, choice.native))
-            .description(choice.meaning)
+            .description(why_not.unwrap_or(choice.meaning).to_owned())
             .checked(on)
             .w_full()
             .h(28.0)
@@ -1245,7 +1257,7 @@ fn posture_group_view(
             )
             .child(
                 row().grow(1.0).min_w(0.0).child(
-                    text(choice.meaning)
+                    text(why_not.unwrap_or(choice.meaning).to_owned())
                         .key(format!("{row_key}-meaning"))
                         .font(kit.ty.small)
                         .color(if editable { c.text_muted } else { c.text_faint })
@@ -1282,6 +1294,9 @@ fn posture_group_view(
     }
 
     if let Some(follow) = &group.follow_setting {
+        let why_not = follow.why_not_allowed.as_deref();
+        let editable = editable && why_not.is_none();
+        let tick_ink = if editable { c.icon_base } else { c.text_faint };
         let mark = row().w(16.0).justify_center().child(if follow.active {
             icon(kit.glyph.check_small, 12.0)
                 .key("model-picker-posture-follow-tick")
@@ -1309,7 +1324,16 @@ fn posture_group_view(
                     .color(if editable { c.text_base } else { c.text_faint }),
             )
             .child(el().grow(1.0));
-        if let Some(words) = &follow.setting_words {
+        if let Some(why) = why_not {
+            follow_el = follow_el.description(why.to_owned()).child(
+                text(why.to_owned())
+                    .key("model-picker-posture-follow-why")
+                    .font(kit.ty.small)
+                    .color(c.text_faint)
+                    .truncate()
+                    .min_w(0.0),
+            );
+        } else if let Some(words) = &follow.setting_words {
             follow_el = follow_el.child(
                 text(words.clone())
                     .key("model-picker-posture-follow-words")
@@ -1650,7 +1674,7 @@ impl Window {
         self.reply(asks);
     }
 
-    fn send_posture_update(
+    pub(crate) fn send_posture_update(
         &mut self,
         session: shaman_protocol::SessionReference,
         request: UpdateApprovalPostureRequest,

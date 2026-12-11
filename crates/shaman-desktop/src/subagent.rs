@@ -176,7 +176,13 @@ pub(crate) fn bar_view(window: &Window, kit: &Kit) -> El {
                     .font(kit.ty.small)
                     .color(c.text_muted)
                     .truncate()
-                    .min_w(0.0),
+                    .min_w(0.0)
+                    // Beside a posture never cut, the Model gives way whole before the name gives any.
+                    .shrink_by(if bar.posture_capped_by.is_some() {
+                        1000.0
+                    } else {
+                        1.0
+                    }),
             );
     }
     info = info
@@ -206,14 +212,20 @@ pub(crate) fn bar_view(window: &Window, kit: &Kit) -> El {
                 12.0,
                 c.icon_faint,
             ))
-            .child(
-                text(posture.clone())
+            .child({
+                let said = text(posture.clone())
                     .key(SUBAGENT_BAR_POSTURE_KEY)
                     .font(kit.ty.small)
-                    .color(c.text_faint)
-                    .truncate()
-                    .min_w(0.0),
-            );
+                    .color(c.text_faint);
+                match &bar.posture_capped_by {
+                    // That it was capped is never cut: the Model gives way instead, and then the name.
+                    Some(capped_by) => said
+                        .nowrap()
+                        .label(format!("{posture}. {capped_by}"))
+                        .help(capped_by.clone()),
+                    None => said.truncate().min_w(0.0),
+                }
+            });
     }
 
     let mut actions = row().gap(6.0).center_y();
@@ -301,6 +313,16 @@ fn handle_bar_key(window: &mut Window, ev: &KeyEvent, tx: &mut Tx) -> bool {
     if list_step(window.platform, ev) == Some(ListStep::Next) {
         return window.open_subagent_picker();
     }
+    reading_key(window, ev, tx)
+}
+
+/// Key handler for whatever stands at a Session's foot with no draft in it: `PageUp`/`PageDown` and follow-latest
+/// scroll the Transcript.
+pub(crate) fn handle_reading_key(window: &mut Window, ev: &KeyEvent, tx: &mut Tx) -> bool {
+    !window.overlay_open() && reading_key(window, ev, tx)
+}
+
+fn reading_key(window: &mut Window, ev: &KeyEvent, tx: &mut Tx) -> bool {
     if bare(ev.mods) && matches!(ev.key, Key::PageUp | Key::PageDown) {
         let pages = if ev.key == Key::PageUp { -1 } else { 1 };
         if let Some(session) = window.model.open().reference() {

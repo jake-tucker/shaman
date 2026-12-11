@@ -160,6 +160,9 @@ fn header(window: &Window, kit: &Kit) -> El {
                 );
                 if window.model.unreachable_remote().is_some() {
                     line = line.child(unreachable_badge(kit));
+                } else {
+                    line =
+                        line.children(crate::restricted::tag(window, window.model.outlook(), kit));
                 }
                 line
             }
@@ -355,11 +358,12 @@ fn session(
         .then(|| window.model.open().reference().cloned())
         .flatten();
     let unreachable = window.model.unreachable_remote().is_some();
+    let changes = !unreachable && window.model.access_in_view().operates();
     if header.title_pending {
         line = line.child(initialising_title(kit));
     } else if !header.title.is_empty() {
         if let Some(icon) = header.icon {
-            if let Some(session_ref) = open_session.clone().filter(|_| !unreachable) {
+            if let Some(session_ref) = open_session.clone().filter(|_| changes) {
                 line = line.child(
                     kit.interactive(
                         row()
@@ -393,7 +397,7 @@ fn session(
                 );
             }
         }
-        if let Some(session_ref) = open_session.filter(|_| !unreachable) {
+        if let Some(session_ref) = open_session.filter(|_| changes) {
             let label = format!("Rename {}", header.title);
             line = line.child(
                 kit.interactive(
@@ -452,6 +456,12 @@ fn place(window: &Window, header: &SessionHeader<'_>, kit: &Kit) -> El {
             );
         if window.model.unreachable_remote().is_some() {
             place = place.child(unreachable_badge(kit));
+        } else {
+            place = place.children(crate::restricted::tag(
+                window,
+                window.model.open_origin(),
+                kit,
+            ));
         }
         place = place.child(
             text(REMOTE_SEPARATOR)

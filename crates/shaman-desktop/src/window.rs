@@ -123,6 +123,8 @@ pub(crate) struct Window {
     )>,
     /// What the window holds of its Sidebar beside what the model lists: its search, its shelf, its card and menu.
     pub(crate) sidebar: sessions::Sidebar,
+    /// Whether the keys were last put on the line standing in the composer's place, to come back to it.
+    pub(crate) keys_on_access_bar: bool,
     /// What the window holds of its pickers beside the shared model's state: their text editors and row menu.
     pub(crate) pickers: crate::pickers::Pickers,
     /// What the window holds of the Rename, Delete, and Icon Picker dialogs.
@@ -273,6 +275,7 @@ impl Window {
             questionnaire_input: TextEdit::default(),
             questionnaire_input_for: None,
             sidebar: sessions::Sidebar::default(),
+            keys_on_access_bar: false,
             pickers: crate::pickers::Pickers::default(),
             dialogs: crate::dialogs::SessionDialogs::default(),
             palette: crate::palette::PaletteViewState::default(),
@@ -520,7 +523,8 @@ fn poll(window: &mut Window, clock: f64, tx: &mut Tx) -> bool {
     let pictures = window.poll_pictures(clock, tx);
     let diffs = window.sync_diffs();
     let update = window.poll_update(clock, tx);
-    let focus = sync_focus(window, tx);
+    let mut focus = sync_focus(window, tx);
+    focus |= crate::restricted::poll(window, tx);
     window.speak_announcements(tx);
     crate::menu_bar::sync(window);
     whole

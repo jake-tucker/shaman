@@ -326,7 +326,7 @@ impl Window {
         session: SessionReference,
         written: Option<String>,
     ) {
-        if self.refuse_origin_if_unreachable(&session.origin) {
+        if self.refuse_act_on(&session.origin) {
             return;
         }
         let written = written.filter(|text| !one_line_title(text).is_empty());

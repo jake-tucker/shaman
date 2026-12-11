@@ -460,12 +460,14 @@ impl Window {
     }
 
     /// Whether the main view currently mounts a composer that can accept file
-    /// drops (every attached view except a Subagent's Session or a standing
-    /// Intervention covering the composer).
+    /// drops (every attached view except a Subagent's Session, a standing
+    /// Intervention covering the composer, or a Remote that takes nothing from
+    /// this side, whose line in the composer's place says why).
     pub(crate) fn composer_accepts_drops(&self) -> bool {
         !self.model.is_subagent_session()
             && !self.model.has_open_intervention()
             && self.model.subagent_bar().is_none()
+            && crate::restricted::withheld(self).is_none()
     }
 
     /// Whether the draft currently shown in the composer still has any

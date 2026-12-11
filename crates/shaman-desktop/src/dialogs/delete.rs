@@ -274,7 +274,7 @@ impl Window {
     /// Opens the Delete confirmation dialog for `session`, refusing without opening if `session` is Working, a
     /// Subagent, or on an Unreachable Remote.
     pub(crate) fn open_delete_dialog(&mut self, session: SessionReference) {
-        if self.refuse_origin_if_unreachable(&session.origin) {
+        if self.refuse_act_on(&session.origin) {
             return;
         }
         if let Some(reason) = self.model.delete_session_refusal(&session) {

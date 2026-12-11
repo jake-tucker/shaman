@@ -179,13 +179,20 @@ pub(crate) fn view_main(window: &Window, styles: &Styles) -> El {
         );
 
     let mut content = col().w_full().px(20.0).pt(16.0).pb(28.0).gap(16.0);
+    let not_allowed = window
+        .model
+        .access_on(outlook)
+        .why_not_allowed(shaman_protocol::PeerCapability::UsageRead);
 
     // Status notice strip (stale error on refresh, refreshing spinner, or All time untimed note).
-    if let Some(banner) = status_banner(window, kit) {
+    if not_allowed.is_none()
+        && let Some(banner) = status_banner(window, kit)
+    {
         content = content.child(banner);
     }
 
     let body = match state.lens {
+        _ if not_allowed.is_some() => not_allowed_card(&not_allowed.unwrap_or_default(), kit),
         MetricsLens::Spending => spending_lens(window, outlook, styles),
         MetricsLens::Cadence => cadence_lens(window, outlook, styles),
         MetricsLens::Reliability => reliability_lens(window, outlook, styles),
@@ -1236,6 +1243,14 @@ pub(crate) fn view_inspector(window: &Window, styles: &Styles) -> El {
     let outlook = window.model.outlook();
 
     let mut content = col().w_full().padding(14.0).pb(24.0).gap(16.0);
+    // The main pane says why there is nothing to inspect.
+    if !window
+        .model
+        .access_on(outlook)
+        .allows(shaman_protocol::PeerCapability::UsageRead)
+    {
+        return content.key("metrics-inspector");
+    }
 
     let usage_report = match state.usage_content(outlook) {
         UsageContent::Report { buckets, report } => Some((buckets, report)),
@@ -2000,6 +2015,32 @@ fn empty_card(message: &str, kit: &Kit) -> El {
                 .font(kit.ty.ui)
                 .color(c.text_muted)
                 .wrap(),
+        )
+}
+
+/// What stands in every lens's place where the Remote does not let this side read its metrics, kept figures among what
+/// it takes away.
+fn not_allowed_card(why: &str, kit: &Kit) -> El {
+    let c = &kit.c;
+    row()
+        .key("metrics-not-allowed")
+        .role("status")
+        .live_region(rune::LiveRegion::Polite)
+        .w_full()
+        .padding(20.0)
+        .gap(10.0)
+        .center_y()
+        .radius(kit.radius.lg)
+        .fill(c.layer_01)
+        .border(1.0, c.border_muted)
+        .child(rune::icon(kit.glyph.lock, 14.0).color(c.icon_muted))
+        .child(
+            text(why.to_owned())
+                .key("metrics-not-allowed-text")
+                .font(kit.ty.ui)
+                .color(c.text_muted)
+                .wrap()
+                .min_w(0.0),
         )
 }
 

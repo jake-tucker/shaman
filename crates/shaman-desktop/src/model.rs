@@ -50,8 +50,8 @@ use shaman_client_runtime::{
     Event, Reply, RuntimeEvent, RuntimeRequest, Wants, Whereabouts, owed, taking,
 };
 use shaman_protocol::{
-    Message, MessageRole, MessageStatus, Outlook, PromptDelivery, SessionChange, SessionReference,
-    Workspace,
+    Message, MessageRole, MessageStatus, Outlook, PeerCapability, PromptDelivery, SessionChange,
+    SessionReference, Workspace,
 };
 
 use crate::os::NotificationPress;
@@ -115,6 +115,8 @@ impl Window {
             subagent_tree: self.model.subagent_tree_request(),
             skills: self
                 .skill_catalog_request()
+                // No composer stands to complete them in.
+                .filter(|_| crate::restricted::withheld(self).is_none())
                 .filter(|request| !self.has_skill_catalog_for(request)),
             thumbnails: self.pictures.awaited_requests(),
             notification_hold: self.model.next_notification_deadline(),
@@ -678,8 +680,9 @@ impl Window {
         {
             self.skill_catalog.clear_origin(&origin);
             self.carry_on_pickers_after_recovery(&origin, &mut asks);
-            if self.resolution.take_deferred_remote_outlook(&origin)
-                && *self.model.outlook() == origin
+            if *self.model.outlook() == origin
+                && self.resolves_places_on(&origin)
+                && self.resolution.take_deferred_remote_outlook(&origin)
             {
                 asks.push(self.resolve_outlook_landing(origin));
             }
@@ -1027,6 +1030,7 @@ impl Window {
                 }
             }
         }
+        self.access_told(asks);
         let listed = self.model.remotes().listed().to_vec();
         let requests = self.model.sidebar_mut().take_remotes(&listed);
         let catalog_origins = self.catalog_origins();
@@ -1035,6 +1039,16 @@ impl Window {
                 catalog_origins,
                 requests,
             }));
+        }
+    }
+
+    /// Closes the pickers that choose what a Session on the Landing begins with, as its Server comes to let this side
+    /// begin none; the Workspace Picker still lists what may be read.
+    pub(crate) fn let_go_of_landing_pickers(&mut self) {
+        let setting = self.model.model_picker().purpose()
+            == shaman_client_model::model_picker::ModelPickerPurpose::Setting;
+        if (self.model.model_picker().is_open() && !setting) || self.model.worktree_picker().open {
+            self.close_pickers_and_focus_composer();
         }
     }
 
@@ -1232,22 +1246,25 @@ impl Window {
         }
         self.abandon_uploads_for_draft(&DraftKey::Landing);
         let turned = self.apply(ClientEvent::Reader(ReaderAct::TurnOutlook(outlook.clone())));
+        let directory = self
+            .model
+            .access_on(&outlook)
+            .allows(PeerCapability::FilesystemRead)
+            .then(|| PathBuf::from("."));
         self.finish_turning_outlook_surfaces(
             outlook.clone(),
-            (
-                Workspace::directory(PathBuf::from(".")),
-                Some(PathBuf::from(".")),
-            ),
+            // Its Server says where this is, or, not letting this side ask, nowhere.
+            (Workspace::directory(PathBuf::from(".")), directory),
             None,
             OutlookScopeUpdate::ResetToAllWorkspaces,
         );
         let mut asks = vec![owed::turning(self.catalog_origins())];
         asks.extend(owed::owed(turned));
         asks.extend(self.listing_asks());
-        if self.model.connection().is_unreachable(&outlook) {
-            self.resolution.defer_remote_outlook(outlook);
-        } else {
+        if self.resolves_places_on(&outlook) {
             asks.push(self.resolve_outlook_landing(outlook));
+        } else {
+            self.resolution.defer_remote_outlook(outlook);
         }
         if self.metrics.is_open() {
             asks.extend(self.ask_metrics_reads(true));

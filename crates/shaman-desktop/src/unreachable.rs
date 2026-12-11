@@ -302,6 +302,12 @@ impl Window {
         self.services.clipboard.copy(tx, relay_login_command(relay));
     }
 
+    /// Refuses an act on a Session or Workspace of `origin` when `origin` is an Unreachable Remote, or one that does not
+    /// let this side operate Sessions, saying why on the composer line.
+    pub(crate) fn refuse_act_on(&mut self, origin: &shaman_protocol::Outlook) -> bool {
+        self.refuse_origin_if_unreachable(origin) || self.model.refuse_act_on(origin)
+    }
+
     /// Refuses an act bound for `origin` when `origin` is an Unreachable Remote, ending any remaining 1-second grace
     /// and saying why on the composer line.
     pub(crate) fn refuse_origin_if_unreachable(

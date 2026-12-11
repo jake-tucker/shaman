@@ -20,6 +20,8 @@ use crate::start::{Cause, StartFailure};
 use crate::whole_window::{ServerStanding, StartFailed, Starting, WholeWindow};
 use crate::window::{Scene, Window};
 
+mod access;
+
 /// Every scene, by name. A platform's scene is named by the platform, and draws the window attached to its Server with
 /// a Session open, its header in the band. Each layout of the panes is a scene laid out for this build's platform;
 /// how the panes give way to a window short of room is the window's size's, not a scene's, and is pictured with
@@ -1491,6 +1493,54 @@ pub(crate) const SCENES: &[Scene] = &[
     // `serving.bindAddress` with a custom `from config` badge, and plain `TextList` (`serving.relays`).
     ("settings-orchestration", |w| {
         pose_settings_orchestration(w);
+    }),
+    // A Remote's Session that may only be read, an Approval waiting in it: the line in the composer's place, no panel.
+    ("access-read-only", |w| {
+        access::pose_read_only(w);
+    }),
+    ("access-read-only-landing", |w| {
+        access::pose_read_only_landing(w);
+    }),
+    // A Remote that paused this side: an open Transcript kept as last read, and one slim row for its Sessions.
+    ("access-paused", |w| {
+        access::pose_paused(w);
+    }),
+    ("access-paused-landing", |w| {
+        access::pose_paused_landing(w);
+    }),
+    // The Outlook selector saying what each Remote lets this side do.
+    ("access-outlook-menu", |w| {
+        access::pose_outlook_menu(w);
+    }),
+    // A Session past this side's limit: why nothing may be sent, and one press that brings it down.
+    ("access-above-ceiling", |w| {
+        access::pose_above_ceiling(w);
+    }),
+    // A Landing whose Provider's Setting the limit lowers: its posture reads "(capped)".
+    ("access-landing-capped", |w| {
+        access::pose_capped_landing(w);
+    }),
+    // The Model Picker's postures past the limit, then an ACP Provider's mode, disabled with why.
+    ("access-model-picker", |w| {
+        access::pose_capped_picker(w, false);
+    }),
+    ("access-model-picker-mode", |w| {
+        access::pose_capped_picker(w, true);
+    }),
+    // The Workspace Picker and the metrics view of a Remote that allows neither browsing nor usage.
+    ("access-no-browsing", |w| {
+        access::pose_no_browsing(w);
+    }),
+    ("access-no-metrics", |w| {
+        access::pose_no_metrics(w);
+    }),
+    // A remote Subagent whose posture was lowered to this side's limit: "(capped)" on its bar.
+    ("access-subagent-capped", |w| {
+        access::pose_capped_subagent(w);
+    }),
+    // A Session a Remote refused to begin for what this side may not do: no "Try again", the Prompt in the composer.
+    ("access-forbidden-beginning", |w| {
+        access::pose_forbidden_beginning(w);
     }),
     // The settings view on Experimental showing `compaction.scheduled.minimumPenalty` with its live `$X.YY` preview.
     ("settings-experimental", |w| {

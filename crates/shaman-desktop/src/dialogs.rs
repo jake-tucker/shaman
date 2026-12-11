@@ -94,6 +94,18 @@ impl SessionDialogs {
 
     /// Closes any open dialog targeting `origin` once that Remote is removed, revoked, or incompatible.
     pub(crate) fn cleanup_origin(&mut self, origin: &Outlook) -> Option<Ask> {
+        if self
+            .context
+            .session()
+            .is_some_and(|session| &session.origin == origin)
+        {
+            self.context.close();
+        }
+        self.let_go_of_changes_on(origin)
+    }
+
+    /// Closes any open dialog that would change a Session or Workspace of `origin`, which no longer lets this side.
+    pub(crate) fn let_go_of_changes_on(&mut self, origin: &Outlook) -> Option<Ask> {
         let mut ask = None;
         if self
             .rename
@@ -120,13 +132,6 @@ impl SessionDialogs {
             self.icon.close();
             self.icon_search = TextEdit::new("");
             self.icon_return_to_workspace_picker = false;
-        }
-        if self
-            .context
-            .session()
-            .is_some_and(|session| &session.origin == origin)
-        {
-            self.context.close();
         }
         ask
     }

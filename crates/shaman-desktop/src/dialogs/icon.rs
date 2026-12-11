@@ -368,7 +368,7 @@ impl Window {
     /// Opens the Icon Picker for `session` (from its Sidebar row menu or a press on the band's Icon).
     /// Always available because the desktop app always draws Icons.
     pub(crate) fn open_session_icon_picker(&mut self, session: SessionReference) {
-        if self.refuse_origin_if_unreachable(&session.origin) {
+        if self.refuse_act_on(&session.origin) {
             return;
         }
         self.prepare_for_session_dialog();
@@ -385,7 +385,7 @@ impl Window {
         origin: Outlook,
         workspace_id: WorkspaceId,
     ) {
-        if self.refuse_origin_if_unreachable(&origin) {
+        if self.refuse_act_on(&origin) {
             return;
         }
         let from_workspace_picker = self.model.workspace_picker().is_open();

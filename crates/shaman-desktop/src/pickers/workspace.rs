@@ -13,7 +13,7 @@ use shaman_client_model::workspace_picker::{
 };
 use shaman_client_model::workspaces::WorkspaceResolutionSurface;
 use shaman_client_runtime::RuntimeRequest;
-use shaman_protocol::MAX_WORKSPACE_DESCRIPTION_CHARS;
+use shaman_protocol::{MAX_WORKSPACE_DESCRIPTION_CHARS, PeerCapability};
 
 use super::{
     DIALOG_MAX_HEIGHT, DIALOG_WIDTH, DialogFrame, WorkspaceRowMenu, badge, bare, chord, dialog,
@@ -41,6 +41,8 @@ pub(super) fn view(window: &Window, kit: &Kit, layer: &mut Vec<El>) {
     let picker = window.model.workspace_picker();
     let outlook = window.model.outlook().remote_name();
     let unreachable = window.model.outlook_is_unreachable();
+    let access = window.model.access_on(window.model.outlook());
+    let no_browsing = access.why_not_allowed(PeerCapability::FilesystemRead);
     let banner = crate::unreachable::dialog_banner(window, "workspace-picker", kit);
     if let Some(editor) = picker.description_editor() {
         let saving = editor.saving;
@@ -275,11 +277,13 @@ pub(super) fn view(window: &Window, kit: &Kit, layer: &mut Vec<El>) {
             let selected = item.selected;
             match item.kind {
                 WorkspacePickerRowKind::Browse => {
+                    let disabled = unreachable || no_browsing.is_some();
                     let mut browse_row = row()
                         .key("workspace-picker-browse")
                         .role("option")
                         .label(BROWSE)
-                        .disabled(unreachable)
+                        .description(no_browsing.clone().unwrap_or_default())
+                        .disabled(disabled)
                         .w_full()
                         .px(12.0)
                         .py(8.0)
@@ -291,15 +295,14 @@ pub(super) fn view(window: &Window, kit: &Kit, layer: &mut Vec<El>) {
                         .child(
                             text(BROWSE)
                                 .font(kit.ty.ui_medium)
-                                .color(if unreachable {
-                                    c.text_muted
-                                } else {
-                                    c.text_base
-                                })
+                                .color(if disabled { c.text_muted } else { c.text_base })
                                 .truncate()
                                 .min_w(0.0),
-                        );
-                    if !unreachable {
+                        )
+                        .children(no_browsing.clone().map(|why| {
+                            crate::restricted::note("workspace-picker-browse-why", why, kit)
+                        }));
+                    if !disabled {
                         browse_row = browse_row
                             .hover_fill(c.hover)
                             .cursor(Cursor::Pointer)
@@ -513,7 +516,7 @@ fn row_menu(window: &Window, list: El, kit: &Kit, layer: &mut Vec<El>) -> El {
         let icon_workspace_id = menu.workspace_id.clone();
         let describe_workspace_id = menu.workspace_id.clone();
         let origin = window.model.outlook().clone();
-        let unreachable = window.model.outlook_is_unreachable();
+        let unreachable = window.model.acts_on_origin_are_refused(&origin);
         built = built
             .item(
                 MenuItem::new(CHOOSE_ICON)
@@ -587,7 +590,10 @@ fn picker_key(window: &mut Window, ev: &KeyEvent, _tx: &mut Tx) -> bool {
         return true;
     }
     if chord(window, ev, "mod+o") {
-        if !window.refuse_dialog_act_if_unreachable() {
+        let access = window.model.access_on(window.model.outlook());
+        if let Some(why) = access.why_not_allowed(PeerCapability::FilesystemRead) {
+            window.model.workspace_picker_mut().refuse(why);
+        } else if !window.refuse_dialog_act_if_unreachable() {
             let purpose = window
                 .model
                 .workspace_picker()
@@ -669,7 +675,16 @@ impl Window {
         let Some(choice) = self.model.workspace_picker_mut().offer_selected() else {
             return;
         };
+        let no_browsing = self
+            .model
+            .access_on(self.model.outlook())
+            .why_not_allowed(PeerCapability::FilesystemRead);
         match choice {
+            WorkspacePickerChoice::Browse if no_browsing.is_some() => {
+                self.model
+                    .workspace_picker_mut()
+                    .refuse(no_browsing.unwrap_or_default());
+            }
             WorkspacePickerChoice::Browse => {
                 self.open_directory_browser(DirectoryBrowserProvenance::FromWorkspacePicker(
                     purpose,
@@ -682,6 +697,11 @@ impl Window {
                         .landing()
                         .workspace_request(self.model.outlook(), &workspace);
                     self.land_in_chosen_workspace(workspace, request);
+                }
+                DestinationPurpose::Move { .. } if no_browsing.is_some() => {
+                    self.model
+                        .workspace_picker_mut()
+                        .refuse(no_browsing.unwrap_or_default());
                 }
                 DestinationPurpose::Move { session } => {
                     let request = self
@@ -700,6 +720,11 @@ impl Window {
     /// Opens the Description editor for the focused Workspace in the Workspace Picker.
     pub(crate) fn open_workspace_description_editor(&mut self) {
         if self.refuse_dialog_act_if_unreachable() {
+            return;
+        }
+        let access = self.model.access_on(self.model.outlook());
+        if let Some(why) = access.why_not_operated() {
+            self.model.workspace_picker_mut().refuse(why);
             return;
         }
         self.pickers.workspace_menu = None;

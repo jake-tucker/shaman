@@ -105,7 +105,11 @@ pub(crate) fn queued_prompts(window: &Window, kit: &Kit) -> Option<El> {
         .on_focus_within_change(handle_focus_change)
         .on_key(handle_key);
 
-    let unreachable = window.model.open_session_is_unreachable();
+    let refused = window
+        .model
+        .acts_on_origin_are_refused(window.model.open_origin());
+    // A Prompt joining the work at hand would join it past this side's limit.
+    let above_ceiling = window.model.open_above_ceiling().is_some();
     for prompt in queued {
         let id = prompt.id;
         let is_selected = selected == Some(id);
@@ -158,7 +162,7 @@ pub(crate) fn queued_prompts(window: &Window, kit: &Kit) -> Option<El> {
                 let steer = Button::new(STEER_NOW)
                     .variant(ButtonVariant::Outline)
                     .control_size(ControlSize::Small)
-                    .disabled(unreachable)
+                    .disabled(refused || above_ceiling)
                     .label_with(button_label_with_key(STEER_NOW, enter_hint))
                     .on_press(move |window: &mut Window| window.promote_queued_prompt(id))
                     .build(kit)
@@ -171,7 +175,7 @@ pub(crate) fn queued_prompts(window: &Window, kit: &Kit) -> Option<El> {
             let edit = Button::new(EDIT)
                 .variant(ButtonVariant::Outline)
                 .control_size(ControlSize::Small)
-                .disabled(unreachable)
+                .disabled(refused)
                 .label_with(button_label_with_key(EDIT, edit_hint))
                 .on_press(move |window: &mut Window| window.edit_queued_prompt(id))
                 .build(kit)
@@ -182,7 +186,7 @@ pub(crate) fn queued_prompts(window: &Window, kit: &Kit) -> Option<El> {
             let cancel = IconButton::new(kit.glyph.close)
                 .variant(IconButtonVariant::Ghost)
                 .control_size(ControlSize::Small)
-                .disabled(unreachable)
+                .disabled(refused)
                 .label(CANCEL)
                 .on_press(move |window: &mut Window| window.cancel_queued_prompt(id))
                 .build(kit)

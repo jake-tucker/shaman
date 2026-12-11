@@ -138,6 +138,11 @@ pub(crate) fn unreachable_key(remote: &str) -> String {
     format!("unreachable-{remote}")
 }
 
+/// The key of the slim row standing in place of the Sessions the Remote `remote` withholds.
+pub(crate) fn withheld_key(remote: &str) -> String {
+    format!("withheld-{remote}")
+}
+
 /// The key of the "Try again" control on the `[unreachable]` row for the Remote `remote`.
 pub(crate) fn unreachable_retry_key(remote: &str) -> String {
     format!("unreachable-{remote}-retry")
@@ -197,12 +202,27 @@ pub(crate) enum Entry<'a> {
     /// A slim `[unreachable]` row at the foot of the active list for a Remote that stopped answering, offering
     /// "Try again".
     Unreachable(Outlook),
+    /// A slim row in place of the Sessions of a Remote that does not let this side read them, offering nothing: only its
+    /// owner can.
+    Withheld(Outlook),
     /// The rule closing the active rows and opening the settled shelf, which stands only where something is settled.
     Divider,
     /// A Session set aside, drawn slim.
     Settled(&'a ListedSession),
     /// The affordance closing a settled shelf with more under it, and how many rows it brings up.
     ShowMore(usize),
+}
+
+/// The one slim row that stands for `origin` at the foot of the active list, where it does not answer or does not let
+/// its Sessions be read.
+fn standing_for<'a>(window: &Window, origin: &Outlook) -> Option<Entry<'a>> {
+    if is_origin_unreachable(window, origin) {
+        Some(Entry::Unreachable(origin.clone()))
+    } else if window.model.sidebar().is_withheld(origin) {
+        Some(Entry::Withheld(origin.clone()))
+    } else {
+        None
+    }
 }
 
 /// The Sidebar's body as the window stands: the active rows, any Unreachable Remote's slim row at the foot of the
@@ -228,15 +248,10 @@ pub(crate) fn body(window: &Window, settlement: Settlement) -> Vec<Entry<'_>> {
     // per Unreachable Remote it ranges over, and a narrower scope has the Outlook's own.
     if *listed.scope() == SidebarListingScope::Everywhere {
         for origin in listed.everywhere_origins() {
-            if is_origin_unreachable(window, origin) {
-                body.push(Entry::Unreachable(origin.clone()));
-            }
+            body.extend(standing_for(window, origin));
         }
     } else {
-        let outlook = listed.listing().outlook();
-        if is_origin_unreachable(window, outlook) {
-            body.push(Entry::Unreachable(outlook.clone()));
-        }
+        body.extend(standing_for(window, listed.listing().outlook()));
     }
     if settled.is_empty() {
         return body;
@@ -270,6 +285,7 @@ pub(crate) fn view(window: &Window, kit: &Kit, layer: &mut Vec<El>) -> El {
             .is_some_and(|standing| words::standing_presentation(standing).counts.is_some()),
         Entry::Active(_)
         | Entry::Unreachable(_)
+        | Entry::Withheld(_)
         | Entry::Divider
         | Entry::Settled(_)
         | Entry::ShowMore(_) => false,
@@ -317,6 +333,7 @@ pub(crate) fn view(window: &Window, kit: &Kit, layer: &mut Vec<El>) -> El {
         list = list.child(match entry {
             Entry::Active(row) => rows::active(&drawing, row, kit),
             Entry::Unreachable(outlook) => rows::unreachable(window, outlook, kit),
+            Entry::Withheld(outlook) => rows::withheld(window, outlook, kit),
             Entry::Divider => rows::divider(kit),
             Entry::Settled(row) => rows::settled(&drawing, row, kit),
             Entry::ShowMore(count) => rows::show_more(*count, kit),

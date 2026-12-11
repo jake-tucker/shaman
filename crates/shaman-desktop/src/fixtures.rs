@@ -733,6 +733,19 @@ pub(crate) fn remote(
     }
 }
 
+/// The Remote `name`, answering, which grants this side `grant`.
+pub(crate) fn granting(name: &str, grant: shaman_protocol::PeerGrant) -> shaman_protocol::Remote {
+    shaman_protocol::Remote {
+        capabilities: Some(grant.capabilities().to_vec()),
+        posture_ceiling: Some(grant.posture_ceiling()),
+        ..remote(
+            name,
+            &format!("{name}-fp"),
+            shaman_protocol::RemoteStatus::Available,
+        )
+    }
+}
+
 /// Feeds `remotes` as the Server's pushed list of paired Remotes (`ManagedEvent::Remotes`).
 pub(crate) fn remotes(window: &mut Window, remotes: Vec<shaman_protocol::Remote>) {
     let _ = window.model.apply(ClientEvent::Lifecycle {

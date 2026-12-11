@@ -148,6 +148,7 @@ pub(crate) fn session_foot(window: &Window, styles: &Styles) -> El {
             stack = stack.child(unreachable);
         }
         stack = stack
+            .children(crate::restricted::stale_line(window, kit))
             .child(line(window, kit))
             .child(crate::subagent::bar_view(window, kit));
     } else {
@@ -173,7 +174,20 @@ pub(crate) fn bound_pill(kit: &Kit) -> PillStyle {
 /// The composer as it stands wherever it stands, at a Session's foot or on the Landing, as wide as it is given: the
 /// composer line, then the box holding the field and, under it at its right, the button. It is one element under one
 /// key wherever it stands, its field's own model holding the keys as it moves.
+///
+/// Where its Server lets nothing be sent there, a line saying why stands in its place ([`crate::restricted`]), and over
+/// a composer whose Session runs past this side's limit stands what brings it down.
 pub(crate) fn composer(window: &Window, kit: &Kit) -> El {
+    if let Some(bar) = crate::restricted::bar(window, kit) {
+        return col()
+            .key("composer-foot")
+            .w_full()
+            .min_w(0.0)
+            .gap(6.0)
+            .children(crate::unreachable::composer_banner(window, kit))
+            .child(line(window, kit))
+            .child(bar);
+    }
     let completion_open = window.composer_completion.is_visible();
     let draft_key = window.model.draft_in_view();
     let issue_pills: HashSet<String> = window
@@ -337,7 +351,10 @@ pub(crate) fn composer(window: &Window, kit: &Kit) -> El {
     if let Some(unreachable) = crate::unreachable::composer_banner(window, kit) {
         foot_col = foot_col.child(unreachable);
     }
-    foot_col.child(line(window, kit)).child(box_with_completion)
+    foot_col
+        .children(crate::restricted::above_ceiling(window, kit))
+        .child(line(window, kit))
+        .child(box_with_completion)
 }
 
 /// The composer line, which says a refusal, a dismissed Intervention's way back, and what else the model has to say
@@ -362,7 +379,9 @@ fn line(window: &Window, kit: &Kit) -> El {
                 .model
                 .composer_notice()
                 .map(std::borrow::Cow::into_owned)
-        });
+        })
+        // Said already by the line in the composer's place.
+        .filter(|said| crate::restricted::withheld(window).as_ref() != Some(said));
     if let Some(said) = said {
         region = region.child(
             text(said)

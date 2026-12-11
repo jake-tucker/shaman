@@ -110,6 +110,7 @@ pub(super) fn view(window: &Window, kit: &Kit, layer: &mut Vec<El>) -> El {
     let mut new = IconButton::new(&rune_kit::glyphs::PLUS)
         .variant(IconButtonVariant::GhostMuted)
         .label(NEW_SESSION)
+        .disabled(!window.model.access_on(window.model.outlook()).operates())
         .on_press(|window: &mut Window, tx: &mut Tx| {
             window.new_session();
             window.focus_main_foot(tx);
@@ -117,7 +118,13 @@ pub(super) fn view(window: &Window, kit: &Kit, layer: &mut Vec<El>) -> El {
         .build(kit)
         .key("new-session")
         .preserve_focus_on_press(true);
-    if let Some(chord) = command_label(window.platform, SemanticCommandId::SessionNew) {
+    let not_allowed = window
+        .model
+        .access_on(window.model.outlook())
+        .why_not_operated();
+    if let Some(why) = not_allowed {
+        new = new.help(why);
+    } else if let Some(chord) = command_label(window.platform, SemanticCommandId::SessionNew) {
         new = new
             .help(tooltip_with_chord(NEW_SESSION, &chord))
             .shortcut_hint(chord);
@@ -278,6 +285,7 @@ fn selector(window: &Window, kit: &Kit, layer: &mut Vec<El>) -> El {
     {
         let origin = Outlook::Remote(remote.name.clone());
         let unreachable = remote_unreachable_in_menu(window, remote);
+        let looks_into = origin.clone();
         let icon_color = if unreachable {
             c.icon_faint
         } else {
@@ -292,10 +300,19 @@ fn selector(window: &Window, kit: &Kit, layer: &mut Vec<El>) -> El {
             ))
             .checked(*outlook == origin)
             .on_select(move |window: &mut Window| window.turn_outlook(origin.clone()));
+        // What it lets this side do stands beneath its name whether it answers or not; one too old to say says nothing.
+        let summary = window.model.access_on(&looks_into).summary();
+        if let Some(summary) = &summary {
+            item = item.description(summary.clone());
+        }
         if unreachable {
-            item = item
-                .badge(UNREACHABLE_BADGE)
-                .a11y_label(format!("{}, {UNREACHABLE_BADGE}", remote.name));
+            item = item.badge(UNREACHABLE_BADGE);
+        }
+        if unreachable || summary.is_some() {
+            let spoken = std::iter::once(remote.name.clone())
+                .chain(unreachable.then(|| UNREACHABLE_BADGE.to_owned()))
+                .chain(summary);
+            item = item.a11y_label(spoken.collect::<Vec<_>>().join(", "));
         }
         menu = menu.item(item);
     }

@@ -62,6 +62,7 @@ mod reconnect;
 #[cfg(test)]
 mod remote_subagents_tests;
 mod restart;
+mod restricted;
 #[doc(hidden)]
 pub mod run;
 #[cfg(any(debug_assertions, test))]

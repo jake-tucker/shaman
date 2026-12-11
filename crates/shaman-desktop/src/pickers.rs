@@ -25,8 +25,9 @@ use shaman_client_model::workspaces::WorkspaceResolutionSurface;
 use shaman_client_model::worktree_picker::{WorktreeChoice, WorktreeRemovalAsk};
 use shaman_client_runtime::{RuntimeRequest, owed};
 use shaman_protocol::{
-    ExecutionDirectory, ExecutionDirectoryStatus, MoveDestination, Outlook, PrepareCheckoutRequest,
-    ResolveWorkspaceRequest, ResolvedWorkspace, SessionReference, Workspace, WorkspaceId,
+    ExecutionDirectory, ExecutionDirectoryStatus, MoveDestination, Outlook, PeerCapability,
+    PrepareCheckoutRequest, RepositoryLocation, ResolveWorkspaceRequest, ResolvedWorkspace,
+    SessionReference, Workspace, WorkspaceId,
 };
 
 use crate::chords::{ListStep, bare_chord, format_chord, tooltip_with_chord};
@@ -500,8 +501,11 @@ impl Window {
     pub(crate) fn open_directory_browser(&mut self, provenance: DirectoryBrowserProvenance) {
         let for_onboarding = provenance == DirectoryBrowserProvenance::FromOnboarding;
         let for_list_editor = provenance == DirectoryBrowserProvenance::FromListEditor;
-        if !for_onboarding && !for_list_editor && self.refuse_if_unreachable() {
-            return;
+        if !for_onboarding && !for_list_editor {
+            let outlook = self.model.outlook().clone();
+            if self.refuse_if_unreachable() || self.refuse_browsing_if_not_allowed(&outlook) {
+                return;
+            }
         }
         self.leave_aside();
         self.sidebar.search.focused = false;
@@ -664,6 +668,18 @@ impl Window {
     ) {
         self.close_pickers_and_focus_composer();
         let mut asks = self.leave_for_landing();
+        let outlook = self.model.outlook().clone();
+        if !self
+            .model
+            .access_on(&outlook)
+            .allows(PeerCapability::FilesystemRead)
+        {
+            // Its Server is not to be asked what stands there: the Workspace is stood in as it lists it.
+            self.reply(asks);
+            self.adopt_listed_workspace(workspace);
+            self.show_draft();
+            return;
+        }
         let request_id = self.resolution.begin_workspace_choice(workspace);
         asks.push(Ask::Runtime(RuntimeRequest::ResolveWorkspace {
             outlook: self.model.outlook().clone(),
@@ -674,6 +690,27 @@ impl Window {
         self.reply(asks);
         self.show_draft();
         self.composer.focused = true;
+    }
+
+    /// Stands the Landing in `workspace` as its Server lists it, in the directory last worked in there or else the
+    /// Workspace's own, where that Server does not let this side ask what stands at either.
+    fn adopt_listed_workspace(&mut self, workspace: Workspace) {
+        let remembered = self
+            .model
+            .landing()
+            .remembered(self.model.outlook(), &workspace.id)
+            .and_then(|remembered| remembered.directory.clone());
+        let bare = workspace.repository.as_ref().is_some_and(|repository| {
+            matches!(repository.location, RepositoryLocation::Bare { .. })
+        });
+        let directory = remembered.or_else(|| (!bare).then(|| workspace.path.clone()));
+        self.adopt_resolved_landing(ResolvedWorkspace {
+            execution_status: ExecutionDirectoryStatus::Available,
+            execution_directory: directory.map(|path| ExecutionDirectory { path }),
+            checkout: None,
+            checkouts: Vec::new(),
+            workspace,
+        });
     }
 
     /// Lands in a directory chosen in the Directory Browser.

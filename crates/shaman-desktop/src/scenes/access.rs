@@ -1,0 +1,262 @@
+//! The scenes of what a Remote that does not let this side do everything leaves of the window.
+
+use shaman_client_model::entrance::ClientEvent;
+use shaman_protocol::{
+    ApprovalPosture, ApprovalPostureApplication, ApprovalSubject, ClaudePermissionMode, Outlook,
+    PeerCapability, PeerGrant, PeerGrantPreset, PostureCeiling, SessionApprovalPosture,
+    SessionErrorCode, SessionSnapshot,
+};
+
+use super::{TITLES, attached, pose_workspace_picker};
+use crate::fixtures;
+use crate::platform::Platform;
+use crate::window::Window;
+
+/// The Remote every scene below is turned toward or lists.
+fn studio() -> Outlook {
+    Outlook::Remote("studio".to_owned())
+}
+
+/// Attached, paired with "studio", which grants this side `grant`, and turned toward it.
+fn toward_studio(window: &mut Window, grant: PeerGrant) {
+    attached(window, Platform::current());
+    fixtures::remotes(window, vec![fixtures::granting("studio", grant)]);
+    fixtures::turned(window, studio());
+}
+
+fn operating_to(ceiling: PostureCeiling) -> PeerGrant {
+    PeerGrant::new(
+        PeerGrantPreset::Operate.capabilities().iter().copied(),
+        ceiling,
+    )
+}
+
+fn claude(permission_mode: ClaudePermissionMode) -> ApprovalPosture {
+    ApprovalPosture::Claude { permission_mode }
+}
+
+fn under(posture: ApprovalPosture) -> Option<SessionApprovalPosture> {
+    Some(SessionApprovalPosture {
+        value: posture,
+        pinned: true,
+        application: ApprovalPostureApplication::Applied,
+        clamped: false,
+    })
+}
+
+/// Turned toward "studio", which grants `grant`, its one Session open as `edit` leaves it, with a draft in the composer.
+pub(super) fn open_on_studio(
+    window: &mut Window,
+    grant: PeerGrant,
+    edit: impl FnOnce(&mut SessionSnapshot),
+) {
+    toward_studio(window, PeerGrantPreset::Full.grant());
+    let catalog = fixtures::sample_model_catalog();
+    let selection = catalog.providers[0].models[0].default_agent_selection();
+    window
+        .model
+        .model_picker_mut()
+        .adopt_catalog(studio(), catalog);
+    let session = fixtures::session();
+    let mut snapshot = fixtures::snapshot(&session, TITLES[0]);
+    snapshot.session.agent_selection = Some(selection);
+    fixtures::settled_conversation(&mut snapshot, 1);
+    edit(&mut snapshot);
+    let now = window.sidebar.clock.now();
+    let mut listed = fixtures::listed_at(&session, TITLES[0], now);
+    fixtures::summary_of(&mut listed)
+        .standing_inputs
+        .pending_approvals = snapshot.pending_approvals.to_vec();
+    fixtures::listing(window, vec![listed]);
+    fixtures::open(window, snapshot);
+    window.composer.text = "Then run it on the build box".to_owned();
+    window.composed();
+    fixtures::remotes(window, vec![fixtures::granting("studio", grant)]);
+}
+
+/// A Session that may only be read, waiting on an Approval: the line in the composer's place, the Approval a row among
+/// others, and "read-only" after the Remote's name.
+pub(super) fn pose_read_only(window: &mut Window) {
+    open_on_studio(window, PeerGrantPreset::Observe.grant(), |snapshot| {
+        let (working, _) = fixtures::still_working(snapshot);
+        fixtures::pending_approval(
+            snapshot,
+            working,
+            ApprovalSubject::Command {
+                command: "cargo nextest run".to_owned(),
+                cwd: Some(fixtures::workspace()),
+                actions: Vec::new(),
+            },
+            None,
+            None,
+        );
+    });
+}
+
+/// The Landing of a Remote whose Sessions may only be read.
+pub(super) fn pose_read_only_landing(window: &mut Window) {
+    toward_studio(window, PeerGrantPreset::Observe.grant());
+    let session = fixtures::session();
+    let now = window.sidebar.clock.now();
+    fixtures::listing(window, vec![fixtures::listed_at(&session, TITLES[1], now)]);
+}
+
+/// A Remote that paused this side while one of its Sessions was open: the Transcript as it was last read, and one
+/// slim row for its Sessions among this machine's under Everywhere.
+pub(super) fn pose_paused(window: &mut Window) {
+    attached(window, Platform::current());
+    let (here, there) = (fixtures::session(), fixtures::session());
+    let now = window.sidebar.clock.now();
+    let remotes = |grant| {
+        vec![
+            fixtures::granting("studio", grant),
+            fixtures::granting(
+                "desk",
+                PeerGrant::new([PeerCapability::UsageRead], PostureCeiling::Ask),
+            ),
+        ]
+    };
+    fixtures::everywhere_listing(
+        window,
+        remotes(PeerGrantPreset::Full.grant()),
+        vec![
+            (
+                Outlook::Local,
+                vec![fixtures::listed_at(&here, TITLES[1], now)],
+            ),
+            (studio(), vec![fixtures::listed_at(&there, TITLES[0], now)]),
+        ],
+    );
+    fixtures::turned(window, studio());
+    let mut snapshot = fixtures::snapshot(&there, TITLES[0]);
+    fixtures::settled_conversation(&mut snapshot, 2);
+    fixtures::open(window, snapshot);
+    fixtures::remotes(window, remotes(PeerGrant::new([], PostureCeiling::Routine)));
+}
+
+/// The Landing of a Remote that paused this side.
+pub(super) fn pose_paused_landing(window: &mut Window) {
+    toward_studio(window, PeerGrant::new([], PostureCeiling::Routine));
+}
+
+/// The Sidebar's selector open, each Remote saying what it lets this side do but for one too old to.
+pub(super) fn pose_outlook_menu(window: &mut Window) {
+    toward_studio(window, PeerGrantPreset::Operate.grant());
+    fixtures::remotes(
+        window,
+        vec![
+            fixtures::granting("studio", PeerGrantPreset::Operate.grant()),
+            fixtures::granting("desk", PeerGrantPreset::Full.grant()),
+            fixtures::granting("build-box", PeerGrant::new([], PostureCeiling::Ask)),
+            fixtures::remote("attic", "a1", shaman_protocol::RemoteStatus::Available),
+        ],
+    );
+    window.sidebar.choosing_scope = true;
+}
+
+/// A Session running past this side's limit: the banner over a composer that keeps its draft and sends nothing.
+pub(super) fn pose_above_ceiling(window: &mut Window) {
+    open_on_studio(window, operating_to(PostureCeiling::Routine), |snapshot| {
+        snapshot.session.approval_posture = under(claude(ClaudePermissionMode::BypassPermissions));
+    });
+}
+
+/// The Landing of a Remote whose Setting gives more than its limit leaves this side, so that it reads "(capped)".
+pub(super) fn pose_capped_landing(window: &mut Window) {
+    toward_studio(window, operating_to(PostureCeiling::Ask));
+    let mut catalog = fixtures::sample_model_catalog();
+    catalog.providers[0].approval_posture = Some(claude(ClaudePermissionMode::AcceptEdits));
+    let selection = catalog.providers[0].models[0].default_agent_selection();
+    window
+        .model
+        .model_picker_mut()
+        .adopt_catalog(studio(), catalog);
+    let _ = window.model.apply(ClientEvent::Reader(
+        shaman_client_model::entrance::ReaderAct::ChooseAgentSelection(selection),
+    ));
+    fixtures::landing_in_repository(window);
+}
+
+/// The Model Picker over a Session above this side's limit: the postures past it, and the Setting, disabled with why,
+/// and, where `with_mode`, an ACP Provider's mode too.
+pub(super) fn pose_capped_picker(window: &mut Window, with_mode: bool) {
+    open_on_studio(window, operating_to(PostureCeiling::Routine), |snapshot| {
+        snapshot.session.approval_posture = under(claude(ClaudePermissionMode::BypassPermissions));
+    });
+    let mut catalog = fixtures::sample_model_catalog();
+    catalog.providers[0].approval_posture = Some(claude(ClaudePermissionMode::BypassPermissions));
+    if with_mode {
+        let model = &mut catalog.providers[0].models[0];
+        let mut mode = model.options[0].clone();
+        mode.id = shaman_protocol::ModelOptionId::new("mode");
+        mode.label = "Mode".to_owned();
+        mode.description = None;
+        mode.role = shaman_protocol::ModelOptionRole::Mode;
+        model.options.push(mode);
+    }
+    window
+        .model
+        .model_picker_mut()
+        .adopt_catalog(studio(), catalog);
+    window.open_model_picker();
+}
+
+/// The Workspace Picker of a Remote whose directories may not be browsed.
+pub(super) fn pose_no_browsing(window: &mut Window) {
+    toward_studio(
+        window,
+        PeerGrant::new(
+            [
+                PeerCapability::SessionsRead,
+                PeerCapability::SessionsOperate,
+            ],
+            PostureCeiling::Unrestricted,
+        ),
+    );
+    pose_workspace_picker(window);
+}
+
+/// The metrics view over a Remote that does not let this side read its usage.
+pub(super) fn pose_no_metrics(window: &mut Window) {
+    toward_studio(window, PeerGrantPreset::Observe.grant());
+    window.open_metrics();
+}
+
+/// A remote Subagent whose Approval Posture its Server lowered to this side's limit.
+pub(super) fn pose_capped_subagent(window: &mut Window) {
+    super::pose_remote_tree(window, super::RemoteTreePose::RemoteOpen);
+    let Some(mut snapshot) = window.model.open().snapshot().cloned() else {
+        return;
+    };
+    snapshot.revision.0 += 1;
+    snapshot.session.approval_posture =
+        under(claude(ClaudePermissionMode::AcceptEdits)).map(|posture| SessionApprovalPosture {
+            clamped: true,
+            ..posture
+        });
+    let _ = window.model.apply(ClientEvent::Session {
+        event: shaman_client_model::events::SessionEvent::snapshot(snapshot),
+        moment: std::time::Instant::now(),
+    });
+}
+
+/// A Session its Remote refused to begin for what this side may not do there: why, no way to ask again, and the Prompt
+/// back in the composer.
+pub(super) fn pose_forbidden_beginning(window: &mut Window) {
+    toward_studio(window, operating_to(PostureCeiling::Routine));
+    fixtures::landing_in_repository(window);
+    fixtures::first_prompt(window, TITLES[0]);
+    let Some(prompt_id) = window.model.provisional().map(|claim| claim.prompt().id) else {
+        return;
+    };
+    let Some(attempt) = window.model.current_creation_attempt() else {
+        return;
+    };
+    let _ = window.apply(ClientEvent::SessionCreationFailed {
+        attempt,
+        prompt_id,
+        code: Some(SessionErrorCode::PeerPostureCeilingExceeded),
+        error: "That approval posture is past what this server allows you.".to_owned(),
+    });
+    window.show_draft();
+}

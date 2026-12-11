@@ -22,6 +22,7 @@ use shaman_client_model::checkouts_and_paths::{
 use shaman_client_model::header::INITIALISING_TITLE;
 use shaman_client_model::keys::KeySurface;
 use shaman_client_model::listing::ListedSession;
+use shaman_client_model::remote_access::Barred;
 use shaman_client_model::sidebar::SidebarListingScope;
 use shaman_client_model::sidebar::shelves::{Settlement, ended_at};
 use shaman_client_model::sidebar::words::{
@@ -35,7 +36,7 @@ use shaman_protocol::{
 use super::{
     Entry, is_origin_unreachable, key_of, place, remote_icon, row_key, title,
     unreachable_copy_login_key, unreachable_key, unreachable_login_needed_key,
-    unreachable_reason_key, unreachable_retry_key,
+    unreachable_reason_key, unreachable_retry_key, withheld_key,
 };
 use crate::icons;
 use crate::theme;
@@ -113,6 +114,8 @@ struct Said {
     icon: Option<char>,
     unreadable: bool,
     unreachable: bool,
+    /// Whether its Remote lets this side change nothing of it.
+    read_only: bool,
     open: bool,
     keyboard_highlighted: bool,
     place: String,
@@ -173,6 +176,11 @@ impl Said {
             icon: session.icon().and_then(shaman_icons::glyph),
             unreadable: summary.is_none(),
             unreachable: is_origin_unreachable(drawing.window, &session.reference().origin),
+            read_only: !drawing
+                .window
+                .model
+                .access_on(&session.reference().origin)
+                .operates(),
             open: drawing
                 .highlighted
                 .as_ref()
@@ -201,7 +209,7 @@ impl Said {
 
     /// Whether this row should swap its right slot into a Settle or Unsettle button right now.
     fn shows_hover_settlement(&self) -> bool {
-        if !self.hovered || self.unreadable || self.unreachable {
+        if !self.hovered || self.unreadable || self.unreachable || self.read_only {
             return false;
         }
         if self.settled {
@@ -791,6 +799,49 @@ pub(super) fn unreachable(window: &Window, outlook: &Outlook, kit: &Kit) -> El {
         });
     }
     row_interactive
+}
+
+/// The slim subdued row that stands in place of the Sessions of a Remote that does not let this side read them: its
+/// name and which way they are kept, `[access paused]` or `[sessions not allowed]`, and nothing to press, since only its
+/// owner can allow them again. Resting on it says so.
+pub(super) fn withheld(window: &Window, outlook: &Outlook, kit: &Kit) -> El {
+    let remote = outlook.remote_name().unwrap_or_default();
+    let access = window.model.access_on(outlook);
+    let marker = access.barred().map(Barred::marker).unwrap_or_default();
+    let key = withheld_key(remote);
+    let why = access.why_unreadable().unwrap_or_default();
+    row()
+        .w_full()
+        .h(SLIM)
+        .pl(13.0)
+        .pr(8.0)
+        .gap(6.0)
+        .center_y()
+        .role("listitem")
+        .label(format!("{remote} {marker}"))
+        .description(why.clone())
+        .help(why)
+        .child(icons::glyph(
+            remote_icon(window, remote),
+            13.0,
+            kit.c.icon_faint,
+        ))
+        .child(
+            row().shrink().min_w(0.0).child(
+                text(remote.to_owned())
+                    .key(format!("{key}-name"))
+                    .font(kit.ty.ui)
+                    .color(kit.c.text_muted)
+                    .truncate(),
+            ),
+        )
+        .child(
+            text(marker)
+                .key(format!("{key}-marker"))
+                .font(kit.ty.small)
+                .color(kit.c.text_faint),
+        )
+        .key(key)
 }
 
 /// `built` made a row: keyed by its Session, filled where its Session is open, dimmed where it cannot be read or its

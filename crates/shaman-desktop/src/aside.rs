@@ -995,7 +995,7 @@ fn subagent_row(
         .filter(|_| !subagent.unanswered && window.model.is_origin_reachable(&reference.origin));
     let can_open = reachable && !subagent.unanswered;
     let offers_stop = working && reachable && window.model.entry_offers_stop(reference);
-    let stop_disabled = window.model.connection().is_unreachable(&reference.origin);
+    let stop_disabled = !window.model.can_stop_entry(reference);
 
     let title_str = if subagent.unanswered && subagent.title.trim().is_empty() {
         NOT_ANSWERING.to_owned()

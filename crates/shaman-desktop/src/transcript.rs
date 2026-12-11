@@ -1661,12 +1661,15 @@ fn activity_row(
     let opening = Opening::of(activity, step);
     let open = opening != Opening::Shut;
     let activity_id = activity.id();
+    // One that may not be answered from here is read like any other row.
+    let answerable = !model.interventions_are_read_only();
     let pending_approval_id = match activity {
         Activity::Approval { approval, .. }
-            if model
-                .open()
-                .snapshot()
-                .is_some_and(|s| s.pending_approvals.contains(&approval.id)) =>
+            if answerable
+                && model
+                    .open()
+                    .snapshot()
+                    .is_some_and(|s| s.pending_approvals.contains(&approval.id)) =>
         {
             Some(approval.id)
         }
@@ -1674,9 +1677,10 @@ fn activity_row(
     };
     let pending_questionnaire_id = match activity {
         Activity::Questionnaire { questionnaire, .. }
-            if model.open().snapshot().is_some_and(|s| {
-                shaman_client_model::questionnaire::is_answerable_in(s, questionnaire.id)
-            }) =>
+            if answerable
+                && model.open().snapshot().is_some_and(|s| {
+                    shaman_client_model::questionnaire::is_answerable_in(s, questionnaire.id)
+                }) =>
         {
             Some(questionnaire.id)
         }

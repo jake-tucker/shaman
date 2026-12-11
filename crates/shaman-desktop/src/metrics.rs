@@ -343,6 +343,12 @@ impl MetricsView {
         TimeZone::system()
     }
 
+    /// Whether nothing of `outlook`'s usage is held, refused or on its way.
+    pub(crate) fn holds_nothing_of(&self, outlook: &Outlook) -> bool {
+        !self.is_reading_usage(outlook)
+            && matches!(self.usage_content(outlook), UsageContent::Reading)
+    }
+
     /// Current Usage report standing for `outlook`.
     pub(crate) fn usage_content(&self, outlook: &Outlook) -> UsageContent<'_> {
         if let Some((origin, buckets, report)) = &self.shown_usage
@@ -652,6 +658,11 @@ impl MetricsView {
 /// Sidebar footer icon button opening or closing the Metrics view.
 pub(crate) fn sidebar_button(window: &Window, kit: &Kit) -> El {
     let active = window.metrics.is_open();
+    let not_allowed = window
+        .model
+        .access_on(window.model.outlook())
+        .why_not_allowed(shaman_protocol::PeerCapability::UsageRead)
+        .filter(|_| !active);
     IconButton::new(&METRICS_ICON)
         .variant(if active {
             IconButtonVariant::Ghost
@@ -660,6 +671,7 @@ pub(crate) fn sidebar_button(window: &Window, kit: &Kit) -> El {
         })
         .control_size(ControlSize::Small)
         .label("Show metrics")
+        .disabled(not_allowed.is_some())
         .on_press(|w: &mut Window, tx: &mut Tx| {
             if w.metrics.is_open() {
                 w.close_metrics(tx);
@@ -669,11 +681,14 @@ pub(crate) fn sidebar_button(window: &Window, kit: &Kit) -> El {
         })
         .build(kit)
         .key(METRICS_BUTTON_KEY)
-        .help(if active {
-            "Close metrics"
-        } else {
-            "Show usage metrics"
-        })
+        .help(not_allowed.unwrap_or_else(|| {
+            if active {
+                "Close metrics"
+            } else {
+                "Show usage metrics"
+            }
+            .to_owned()
+        }))
         .preserve_focus_on_press(true)
 }
 
@@ -966,6 +981,9 @@ impl Window {
 
     pub(crate) fn ask_metrics_reads(&mut self, force_insights: bool) -> Vec<Ask> {
         let origin = self.model.outlook().clone();
+        if !self.may_read_metrics() {
+            return Vec::new();
+        }
         let now = self.session_clock.now();
         let zone = self.metrics.time_zone();
         let mut asks = Vec::new();
@@ -981,7 +999,17 @@ impl Window {
         asks
     }
 
+    /// Whether the Outlook's Server lets this side read its metrics.
+    fn may_read_metrics(&self) -> bool {
+        self.model
+            .access_on(self.model.outlook())
+            .allows(shaman_protocol::PeerCapability::UsageRead)
+    }
+
     fn ask_usage_only(&mut self) -> Vec<Ask> {
+        if !self.may_read_metrics() {
+            return Vec::new();
+        }
         let origin = self.model.outlook().clone();
         let now = self.session_clock.now();
         let zone = self.metrics.time_zone();
@@ -992,6 +1020,9 @@ impl Window {
     }
 
     fn ask_insights_only(&mut self, force: bool) -> Vec<Ask> {
+        if !self.may_read_metrics() {
+            return Vec::new();
+        }
         let origin = self.model.outlook().clone();
         let now = self.session_clock.now();
         let zone = self.metrics.time_zone();
