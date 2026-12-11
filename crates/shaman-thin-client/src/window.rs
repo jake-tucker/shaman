@@ -348,10 +348,10 @@ impl ThinClientWindow {
     pub fn open_session(&self, session: String) -> Arc<OpenSession> {
         let inner = &self.device.inner;
         if let Some(opening) = inner.listing.opening(&session) {
-            let (remote, workspace) = inner
+            let (remote, workspace, unkept) = inner
                 .remotes
                 .turn_toward(&self.window.outlook, &opening.listed);
-            self.keep_turn(remote, workspace);
+            self.keep_turn(remote, workspace, unkept);
         }
         session::open(
             self.device.runtime().handle(),
@@ -458,14 +458,15 @@ impl ThinClientWindow {
     /// latest turn.
     async fn turn(&self, turn: crate::listing::Turn) -> Result<(), ActError> {
         let inner = self.device.inner.clone();
-        let standing = inner
-            .remotes
-            .turn(&self.window.outlook, &turn.remote, turn.workspace);
+        let (standing, unkept) =
+            inner
+                .remotes
+                .turn(&self.window.outlook, &turn.remote, turn.workspace);
         let remote = turn.remote;
         self.device
             .run(async move {
                 inner
-                    .change_record_shown(move |record| record.turn(&remote, standing))
+                    .keep_turn(unkept, move |record| record.turn(&remote, standing))
                     .await
             })
             .await?
@@ -473,11 +474,16 @@ impl ThinClientWindow {
 
     /// Keeps this window's turn toward the Remote `remote`, standing in
     /// `workspace`, as the phone's latest, in the background.
-    fn keep_turn(&self, remote: String, workspace: Option<crate::device::RememberedWorkspace>) {
+    fn keep_turn(
+        &self,
+        remote: String,
+        workspace: Option<crate::device::RememberedWorkspace>,
+        unkept: crate::remotes::Unkept,
+    ) {
         let inner = self.device.inner.clone();
         self.device.runtime().spawn(async move {
             let turned = inner
-                .change_record_shown(move |record| record.turn(&remote, workspace))
+                .keep_turn(unkept, move |record| record.turn(&remote, workspace))
                 .await;
             if let Err(error) = turned {
                 tracing::warn!("the Outlook was turned and not kept: {error}");

@@ -14,7 +14,7 @@ use std::{
     collections::{BTreeMap, HashMap},
     sync::{
         Arc, Mutex, Weak,
-        atomic::{AtomicU64, Ordering},
+        atomic::{AtomicU64, AtomicUsize, Ordering},
     },
 };
 
@@ -184,7 +184,27 @@ impl Turned {
 pub(crate) struct WindowOutlook {
     /// Where this window has been turned, begun as the phone was.
     turned: Mutex<Turned>,
+    /// How many of its turns the phone has yet to keep; see [`Unkept`].
+    unkept: AtomicUsize,
     shown: watch::Sender<Outlook>,
+}
+
+/// A window's turn the phone has yet to keep. While one stands, whatever else
+/// shows the windows again leaves this one showing where it stood, so that
+/// what shows is there the next run; let go of as the turn is kept.
+pub(crate) struct Unkept(Arc<WindowOutlook>);
+
+impl Unkept {
+    fn of(window: &Arc<WindowOutlook>) -> Self {
+        window.unkept.fetch_add(1, Ordering::SeqCst);
+        Self(window.clone())
+    }
+}
+
+impl Drop for Unkept {
+    fn drop(&mut self) {
+        self.0.unkept.fetch_sub(1, Ordering::SeqCst);
+    }
 }
 
 impl WindowOutlook {
@@ -309,6 +329,7 @@ impl Remotes {
         let phone = self.lock_turned();
         let window = Arc::new(WindowOutlook {
             turned: Mutex::new(phone.clone()),
+            unkept: AtomicUsize::new(0),
             shown: watch::Sender::new(Outlook::Nowhere),
         });
         Self::show_window(&self.held(), &phone, &window);
@@ -425,17 +446,18 @@ impl Remotes {
     /// Workspace `workspace` where one is given, which this window remembers
     /// for it; given none, the one it remembers stays. Answers the Workspace
     /// it now stands in there, which the phone is to keep as its latest
-    /// turn: the turn is shown as that is kept, as every window is shown
-    /// again then, so what shows is kept.
+    /// turn, and what says it has yet to: the turn is shown once that is let
+    /// go of, as it is kept, so what shows is kept.
     pub fn turn(
         &self,
-        window: &WindowOutlook,
+        window: &Arc<WindowOutlook>,
         remote: &str,
         workspace: Option<RememberedWorkspace>,
-    ) -> Option<RememberedWorkspace> {
+    ) -> (Option<RememberedWorkspace>, Unkept) {
         let mut own = window.lock();
+        let unkept = Unkept::of(window);
         own.turn(remote, workspace);
-        own.workspaces.get(remote).cloned()
+        (own.workspaces.get(remote).cloned(), unkept)
     }
 
     /// What the scene keeps of where `window`'s Outlook stands now, the
@@ -488,13 +510,13 @@ impl Remotes {
 
     /// Turns `window`'s Outlook toward the Remote of the Session `listed`
     /// speaks of. Its Workspace becomes the one remembered for that Remote,
-    /// or, only where none is, the Session's own. Answers the Remote and the
-    /// Workspace it now stands in there.
+    /// or, only where none is, the Session's own. Answers the Remote and what
+    /// [`Self::turn`] does.
     pub fn turn_toward(
         &self,
-        window: &WindowOutlook,
+        window: &Arc<WindowOutlook>,
         listed: &crate::listing::Listed,
-    ) -> (String, Option<RememberedWorkspace>) {
+    ) -> (String, Option<RememberedWorkspace>, Unkept) {
         let remembered = window.lock().workspaces.contains_key(&listed.remote);
         let workspace = listed
             .workspace
@@ -504,8 +526,8 @@ impl Remotes {
                 path: path.clone(),
                 name: name.clone(),
             });
-        let standing = self.turn(window, &listed.remote, workspace);
-        (listed.remote.clone(), standing)
+        let (standing, unkept) = self.turn(window, &listed.remote, workspace);
+        (listed.remote.clone(), standing, unkept)
     }
 
     /// Remembers whatever each window remembered of the Remote `from` of
@@ -544,7 +566,9 @@ impl Remotes {
     /// Shows `window`'s Outlook as the Remotes `held` and the phone's order
     /// `phone` stand. A window that stands at no Remote of its own turns
     /// comes to stand at one as a new window would, and stands there from
-    /// then on, whatever another window turns toward after.
+    /// then on, whatever another window turns toward after. One turned where
+    /// the phone has yet to keep goes on showing where it stood, unless that
+    /// Remote is no longer held.
     fn show_window(held: &[StoredRemote], phone: &Turned, window: &WindowOutlook) {
         let standing = {
             let mut own = window.lock();
@@ -562,6 +586,13 @@ impl Remotes {
         };
         let outlook = Self::outlook_of(standing);
         window.shown.send_if_modified(|shown| {
+            let stands = matches!(
+                shown,
+                Outlook::Remote { name, .. } if held.iter().any(|stored| stored.remote.name == *name)
+            );
+            if stands && window.unkept.load(Ordering::SeqCst) > 0 {
+                return false;
+            }
             let changed = *shown != outlook;
             *shown = outlook;
             changed

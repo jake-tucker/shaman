@@ -1114,7 +1114,7 @@ impl Inner {
         &self,
         change: impl FnOnce(&mut DeviceRecord) + Send + 'static,
     ) -> Result<(), ActError> {
-        self.changing_record(change, false).await
+        self.changing_record(change, false, None).await
     }
 
     /// Changes the thin Client's own file by `change`, telling "This device"
@@ -1126,13 +1126,24 @@ impl Inner {
         &self,
         change: impl FnOnce(&mut DeviceRecord) + Send + 'static,
     ) -> Result<(), ActError> {
-        self.changing_record(change, true).await
+        self.changing_record(change, true, None).await
+    }
+
+    /// [`Self::change_record_shown`] for a window's turn the phone has yet to
+    /// keep, as `unkept` says, which is shown as `change` is kept.
+    async fn keep_turn(
+        &self,
+        unkept: remotes::Unkept,
+        change: impl FnOnce(&mut DeviceRecord) + Send + 'static,
+    ) -> Result<(), ActError> {
+        self.changing_record(change, true, Some(unkept)).await
     }
 
     async fn changing_record(
         &self,
         change: impl FnOnce(&mut DeviceRecord) + Send + 'static,
         shown_unkept: bool,
+        turn: Option<remotes::Unkept>,
     ) -> Result<(), ActError> {
         let mut held = self.record.lock().await;
         let mut changed = held.clone();
@@ -1143,6 +1154,7 @@ impl Inner {
             .await
             .map_err(|error| ActError::failed(anyhow::Error::from(error)))
             .and_then(|kept| kept.map_err(ActError::failed));
+        drop(turn);
         if kept.is_ok() || shown_unkept {
             self.device
                 .send_replace(ThisDevice::of(&changed, self.redeemer.protocol()));
@@ -1928,6 +1940,93 @@ mod tests {
                 .draft(landing())
                 .text,
             "Tidy the build"
+        );
+    }
+
+    /// Has the core hold a Remote reached by no way under each of `names`.
+    fn hold(core: &ThinClient, names: &[&str]) {
+        let held = names
+            .iter()
+            .map(|name| shaman_pairing::StoredRemote {
+                remote: shaman_protocol::Remote {
+                    name: (*name).to_owned(),
+                    fingerprint: format!("{name}-key"),
+                    ways: Vec::new(),
+                    status: shaman_protocol::RemoteStatus::Available,
+                    icon: None,
+                },
+                public_key: name.as_bytes().to_vec(),
+                answered: Vec::new(),
+                generation: 1,
+                offer: None,
+                uncommitted: false,
+            })
+            .collect::<Vec<_>>();
+        let kept = core.inner.redeemer.change_remotes(|remotes| {
+            *remotes = held;
+            Ok(())
+        });
+        assert!(kept.is_ok(), "hold the Remotes");
+        core.inner.remotes.refresh();
+    }
+
+    #[test]
+    fn a_turn_shows_only_once_it_is_kept_whatever_else_shows_the_windows_again() {
+        let directory = tempfile::tempdir().unwrap();
+        let key = TestKey::new();
+        let core = opened(directory.path(), &key);
+        hold(&core, &["desk", "lab"]);
+        let at = |remote: &str| Outlook::Remote {
+            name: remote.to_owned(),
+            begins_in: BeginsIn::remote(remote, None),
+        };
+        let window = core.inner.remotes.window();
+        let mut shown = window.outlook();
+        assert_eq!(*shown.borrow_and_update(), at("desk"));
+
+        // The turn is held as it is about to be kept.
+        let keeping = act(core.inner.record.lock());
+        let (_, unkept) = core.inner.remotes.turn(&window, "lab", None);
+        let inner = core.inner.clone();
+        let kept = core.runtime().spawn(async move {
+            inner
+                .keep_turn(unkept, |record| record.turn("lab", None))
+                .await
+        });
+        // A Remote's ways have just been asked, say.
+        core.inner.remotes.refresh();
+        assert_eq!(*shown.borrow(), at("desk"), "ended now, it would be lost");
+        assert_eq!(
+            core.inner.remotes.standing(&window).map(|(name, _)| name),
+            Some("lab".to_owned()),
+            "though a Session begun now begins where it was turned"
+        );
+
+        drop(keeping);
+        act(shown.wait_for(|shown| *shown == at("lab"))).expect("shown as it is kept");
+        // Ended as soon as it shows.
+        assert_eq!(
+            core.inner.records.read().unwrap().turned,
+            ["lab"],
+            "what shows is kept"
+        );
+        act(kept).unwrap().expect("kept");
+    }
+
+    #[test]
+    fn a_turn_yet_to_be_kept_leaves_a_window_showing_no_remote_that_is_gone() {
+        let directory = tempfile::tempdir().unwrap();
+        let core = opened(directory.path(), &TestKey::new());
+        hold(&core, &["desk", "lab"]);
+        let window = core.inner.remotes.window();
+        let (_, _unkept) = core.inner.remotes.turn(&window, "lab", None);
+        hold(&core, &["lab"]);
+        assert_eq!(
+            *window.outlook().borrow(),
+            Outlook::Remote {
+                name: "lab".to_owned(),
+                begins_in: BeginsIn::remote("lab", None),
+            }
         );
     }
 
