@@ -16,12 +16,12 @@ use super::{
     GitSourceControl,
     actions::{Pushed, failed, refused},
     cloning,
-    programs::settings_environment,
+    programs::{no_directory, settings_environment},
     pull_requests::no_option,
 };
 use crate::{
     protocol::{GitActionError, GitActionErrorKind},
-    source_control::{HookWatch, MadePush, PushRoute},
+    source_control::{HookWatch, MadePush, PushRoute, RemoteBranch},
 };
 
 /// The transports such a push may use: what reaches another machine, and
@@ -67,46 +67,30 @@ impl GitSourceControl {
         apart: &Path,
         watch: &HookWatch<'_>,
     ) -> Result<MadePush, GitActionError> {
-        let scheme = url.split_once("://").map(|(scheme, _)| scheme);
-        let reached = self.guarded_transports.split(':').any(|transport| {
-            scheme.map_or_else(
-                // `user@host:path` is ssh's, and a bare path this machine's.
-                || match url.split_once(':') {
-                    Some((host, _)) if host.contains('@') => transport == "ssh",
-                    _ => transport == "file",
-                },
-                |scheme| scheme.eq_ignore_ascii_case(transport),
-            )
-        });
-        if !reached {
+        if !self.reaches(url) {
             return Err(unreachable(url));
         }
         let sha = self.commit_to_push(root, branch).await?;
-        let place = std::fs::create_dir_all(apart)
-            .and_then(|()| tempfile::Builder::new().prefix("push-").tempdir_in(apart))
-            .map_err(|error| failed(format!("the push could not be set up: {error}")))?;
+        let place = somewhere(apart)?;
         let repository = self.borrowing(root, place.path()).await.map_err(failed)?;
         let only = OnlyTo::new(url);
         let mut settings = only.settings;
-        // Whoever's Git this is may have hooks of their own for every
-        // Repository; what they would refuse was asked of them already.
-        settings.push((
-            "core.hooksPath".to_owned(),
-            place.path().join("none").to_string_lossy().into_owned(),
-        ));
         settings.push(("push.recurseSubmodules".to_owned(), "no".to_owned()));
-        // Whoever's Git this is says how it signs in, and this Repository's
-        // own configuration says nothing.
-        let ssh = self.unasking_ssh(&repository).await;
-        let mut environment = cloning::unasking_environment(ssh.as_deref())
-            .into_iter()
-            .map(|(name, value)| (name.to_owned(), value.to_owned()))
-            .collect::<Vec<_>>();
-        environment.push((
-            "GIT_ALLOW_PROTOCOL".to_owned(),
-            self.guarded_transports.clone(),
-        ));
-        environment.extend(settings_environment(&settings));
+        let partial = self.is_partial(root).await.map_err(failed)?;
+        if partial {
+            // What a partial clone left out may have to be looked at to push
+            // what it has. It is asked for where the branch is pushed to: any
+            // other place would be the Repository's to name, and would be asked
+            // as the user.
+            for (setting, value) in [
+                ("url", only.name.as_str()),
+                ("promisor", "true"),
+                ("partialCloneFilter", "blob:none"),
+            ] {
+                settings.push((format!("remote.promised.{setting}"), value.to_owned()));
+            }
+        }
+        let environment = self.apart_environment(&repository, settings).await;
         let environment = environment
             .iter()
             .map(|(name, value)| (name.as_str(), OsStr::new(value)))
@@ -125,11 +109,139 @@ impl GitSourceControl {
                 route,
                 watch,
             )
-            .await?;
+            .await;
+        let made = match made {
+            Ok(made) => made,
+            // A remote says no more of a pack that never came than that it did
+            // not unpack.
+            Err(error)
+                if error.kind == GitActionErrorKind::GitFailed
+                    || (partial && error.message.contains("unpack")) =>
+            {
+                return Err(self.unmade(root, partial, error).await);
+            }
+            Err(error) => return Err(error),
+        };
         if let Err(why) = self.track(root, branch, route, &made.sha).await {
             tracing::info!("a pushed branch was not set to track where it went: {why}");
         }
         Ok(made)
+    }
+
+    /// Whether the Repository at `url` has the branch `branch`, asked from one
+    /// made in `apart` with nothing in it; nothing where it did not answer, or
+    /// is nowhere a guarded push reaches.
+    pub(super) async fn branch_at(
+        &self,
+        url: &str,
+        branch: &str,
+        apart: &Path,
+    ) -> Result<Option<RemoteBranch>, GitActionError> {
+        if !self.reaches(url) {
+            return Ok(None);
+        }
+        let place = somewhere(apart)?;
+        let repository = self.bare(place.path(), "sha1").await.map_err(failed)?;
+        let only = OnlyTo::new(url);
+        let environment = self.apart_environment(&repository, only.settings).await;
+        Ok(self
+            .asked_for_branch(&repository, &only.name, branch, &environment)
+            .await)
+    }
+
+    /// Whether `url` is reached by a transport such a push may use.
+    fn reaches(&self, url: &str) -> bool {
+        let scheme = url.split_once("://").map(|(scheme, _)| scheme);
+        self.guarded_transports.split(':').any(|transport| {
+            scheme.map_or_else(
+                // `user@host:path` is ssh's, and a bare path this machine's.
+                || match url.split_once(':') {
+                    Some((host, _)) if host.contains('@') => transport == "ssh",
+                    _ => transport == "file",
+                },
+                |scheme| scheme.eq_ignore_ascii_case(transport),
+            )
+        })
+    }
+
+    /// What Git is run with in `repository`, one made apart, under `settings`.
+    async fn apart_environment(
+        &self,
+        repository: &Path,
+        mut settings: Vec<(String, String)>,
+    ) -> Vec<(String, String)> {
+        // Whoever's Git this is may have hooks of their own for every
+        // Repository; what they would refuse was asked of them already.
+        settings.push(("core.hooksPath".to_owned(), no_directory()));
+        // Whoever's Git this is says how it signs in, and this Repository's
+        // own configuration says nothing.
+        let ssh = self.unasking_ssh(repository).await;
+        let mut environment = cloning::unasking_environment(ssh.as_deref())
+            .into_iter()
+            .map(|(name, value)| (name.to_owned(), value.to_owned()))
+            .collect::<Vec<_>>();
+        environment.push((
+            "GIT_ALLOW_PROTOCOL".to_owned(),
+            self.guarded_transports.clone(),
+        ));
+        environment.extend(settings_environment(&settings));
+        environment
+    }
+
+    /// Whether the Repository at `root` left objects out of what it fetched.
+    async fn is_partial(&self, root: &Path) -> Result<bool, String> {
+        let partial = r"^(extensions\.partialclone|remote\..*\.(promisor|partialclonefilter))$";
+        let output = self
+            .command(root, &["config", "--get-regexp", partial])
+            .await?;
+        Ok(output.status.success())
+    }
+
+    /// `error`, which a guarded push of the Repository at `root` ended in, with
+    /// what may have brought it about and whoever asked cannot tell.
+    async fn unmade(&self, root: &Path, partial: bool, error: GitActionError) -> GitActionError {
+        let left_out = self.of_remotes_left_out(root).await;
+        let mut why = Vec::new();
+        if !left_out.is_empty() {
+            why.push(format!(
+                "the repository's own {} is not used for you",
+                left_out.join(", ")
+            ));
+        }
+        if partial {
+            why.push("it is a partial clone, and some of what it left out was needed".to_owned());
+        }
+        if why.is_empty() {
+            return error;
+        }
+        failed(format!(
+            "the push was not made, perhaps since {}: push the branch yourself, with git push, \
+             and call this again. Git said: {}",
+            why.join(", or since "),
+            error.message
+        ))
+    }
+
+    /// A bare Repository of `format` in `place`, with nothing in it and no
+    /// configuration but Git's own.
+    async fn bare(&self, place: &Path, format: &str) -> Result<std::path::PathBuf, String> {
+        let made = self
+            .command(
+                place,
+                &[
+                    "init",
+                    "--quiet",
+                    "--bare",
+                    "--template=",
+                    &format!("--object-format={format}"),
+                    "apart.git",
+                ],
+            )
+            .await?;
+        if !made.status.success() {
+            return Err(String::from_utf8_lossy(&made.stderr).trim().to_owned());
+        }
+        Ok(place.join("apart.git"))
     }
 
     /// A Repository in `place` with no refs, no hooks and no configuration but
@@ -159,23 +271,7 @@ impl GitSourceControl {
         if objects.contains(['\n', '\r', '"']) || objects.starts_with('#') {
             return Err("the repository's path cannot be borrowed from".to_owned());
         }
-        let made = self
-            .command(
-                place,
-                &[
-                    "init",
-                    "--quiet",
-                    "--bare",
-                    "--template=",
-                    &format!("--object-format={format}"),
-                    "push.git",
-                ],
-            )
-            .await?;
-        if !made.status.success() {
-            return Err(String::from_utf8_lossy(&made.stderr).trim().to_owned());
-        }
-        let repository = place.join("push.git");
+        let repository = self.bare(place, &format).await?;
         let information = repository.join("objects").join("info");
         std::fs::create_dir_all(&information)
             .and_then(|()| std::fs::write(information.join("alternates"), format!("{objects}\n")))
@@ -236,6 +332,17 @@ impl GitSourceControl {
         }
         Ok(())
     }
+}
+
+/// A directory of its own in `apart`, gone once let go.
+fn somewhere(apart: &Path) -> Result<tempfile::TempDir, GitActionError> {
+    std::fs::create_dir_all(apart)
+        .and_then(|()| tempfile::Builder::new().prefix("push-").tempdir_in(apart))
+        .map_err(|error| {
+            failed(format!(
+                "somewhere to run Git apart could not be made: {error}"
+            ))
+        })
 }
 
 /// The commits the file `shallow` says a Repository's history ends at; none

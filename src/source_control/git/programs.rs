@@ -15,9 +15,10 @@
 //! here what to add to it. The programs a command may run by a name Git gives
 //! them are turned off outright. Those a Repository names itself — a filter, a
 //! credential helper — are found by reading its configuration right before the
-//! command and answered by a setting that stands over it. Reading costs a file
-//! or two where the configuration names none, as nearly every one does, and
-//! another Git where it does. Between that reading and the command's own lies
+//! command — that of any other Worktree it enters, too — and answered by a
+//! setting that stands over it. Reading costs a file or two where the
+//! configuration names none, as nearly every one does, or the same as it did
+//! when last read, and another Git where it does not. Between that reading and the command's own lies
 //! a moment in which the configuration may be changed, which an Agent writing
 //! it over and over would sometimes hit; what must hold against that too, a
 //! push, is made from a Repository of its own instead ([`super::guarded`]).
@@ -58,7 +59,7 @@ pub(in crate::source_control) async fn trusting<T>(work: impl Future<Output = T>
 }
 
 /// Whether this is run within [`trusting`].
-fn is_trusting() -> bool {
+pub(super) fn is_trusting() -> bool {
     TRUSTING.try_with(|trusting| *trusting).unwrap_or_default()
 }
 
@@ -82,10 +83,10 @@ const WORKTREE_EVENTS: [&str; 3] = [
     "post-index-change",
 ];
 
-/// Part of every name in a configuration of a setting that names a program, or
-/// of another file that may: where a Repository's holds none of them it names
-/// none. A name is written out whole wherever it is used, in any case.
-const NAMES_OF_PROGRAMS: [&str; 11] = [
+/// Part of every name in a configuration of a setting that names a program or a
+/// go-between, or of another file that may: where a Repository's holds none of
+/// them it names none. A name is written out whole wherever it is used, in any case.
+const NAMES_OF_PROGRAMS: [&str; 12] = [
     "[include",
     "[filter",
     "[credential",
@@ -95,15 +96,35 @@ const NAMES_OF_PROGRAMS: [&str; 11] = [
     "sshcommand",
     "askpass",
     "alternaterefs",
-    "gitproxy",
     "uploadpack",
+    // Nor is what signs a user in to be handed to whoever a Repository names.
+    "[http",
+    "proxy",
 ];
 
 /// The settings that name those programs, or say how to run them.
-const PROGRAMS: &str = r"^(filter\..*\.(clean|smudge|process|required)|credential\..*helper|credential\.helper|core\.(sshcommand|alternaterefscommand|gitproxy)|remote\..*\.uploadpack|ssh\.variant|gpg\..*program|gpg\.program|gpg\.ssh\.defaultkeycommand|hook\..*\.(event|command)|lfs\..*)$";
+const PROGRAMS: &str = r"^(filter\..*\.(clean|smudge|process|required)|credential\..*helper|credential\.helper|core\.(sshcommand|alternaterefscommand|gitproxy)|http\..*|remote\..*\.(uploadpack|proxy|proxyauthmethod)|ssh\.variant|gpg\..*program|gpg\.program|gpg\.ssh\.defaultkeycommand|hook\..*\.(event|command)|lfs\..*)$";
 
 /// The most of a configuration file read for whether it names any.
 const CONFIGURATION_BYTES: u64 = 1024 * 1024;
+
+/// The most of one, and of how many directories, kept to know again; and how
+/// long what it was read beside, the user's own configuration, is taken to say
+/// what it did.
+const KEPT_BYTES: usize = 64 * 1024;
+const KEPT_DIRECTORIES: usize = 64;
+const KEPT_FOR: std::time::Duration = std::time::Duration::from_secs(30);
+
+/// What a setting of `http` may say and hand no one anything: how it is
+/// reached, and not through whom, as whom, or how surely.
+const HARMLESS_OF_HTTP: [&str; 6] = [
+    "postbuffer",
+    "lowspeedlimit",
+    "lowspeedtime",
+    "maxrequests",
+    "minsessions",
+    "version",
+];
 
 /// A setting as Git reads it.
 #[derive(Clone, Debug)]
@@ -115,13 +136,45 @@ struct Setting {
 }
 
 /// The settings of one Repository that name programs.
+#[derive(Clone, Default)]
 struct Programs(Vec<Setting>);
+
+/// What was read of the Repository a directory is in, for as long as its
+/// configuration holds the very same.
+pub(super) struct Kept {
+    files: Files,
+    programs: Programs,
+    at: std::time::Instant,
+}
+
+/// Configuration files, each with everything it holds.
+type Files = Vec<(PathBuf, String)>;
+
+/// What the configuration of the Repository a directory is in was found to
+/// hold.
+enum Written {
+    /// No name of a program.
+    Nothing,
+    /// Some, and these are all its files: they include no other.
+    All(Files),
+    /// More than was read.
+    Unsure,
+}
 
 /// Why the settings of a Repository were not read.
 enum Unread {
     Unrun(Unrun),
     /// Git would not, as it says.
     Refused(String),
+}
+
+impl From<Unread> for Unrun {
+    fn from(unread: Unread) -> Self {
+        match unread {
+            Unread::Unrun(unrun) => unrun,
+            Unread::Refused(why) => Self::Refused(why),
+        }
+    }
 }
 
 impl From<Unread> for String {
@@ -188,15 +241,64 @@ impl Programs {
             .filter(move |setting| keys.contains(&setting.key))
     }
 
-    /// Whether the filter `name` is Git LFS's, whoever defines it, and the
-    /// Repository has Git LFS run programs of its own.
-    fn is_lfs_run_amiss(&self, name: &str) -> bool {
-        let runs_its_own = self.own().any(|setting| {
+    /// The Repository's own settings that put somebody between Git and whoever
+    /// it reaches over HTTP, or let one stand there unseen.
+    fn go_betweens(&self) -> impl Iterator<Item = &Setting> {
+        self.own().filter(|setting| {
             let key = setting.key.as_str();
-            key.starts_with("lfs.extension.")
-                || key.starts_with("lfs.customtransfer.")
-                || key.ends_with(".standalonetransferagent")
-        });
+            let last = key.rsplit('.').next().unwrap_or_default();
+            (key.starts_with("http.") && !HARMLESS_OF_HTTP.contains(&last))
+                || (key.starts_with("remote.") && last.starts_with("proxy"))
+        })
+    }
+
+    /// The Repository's own settings that say how its remotes are reached, as
+    /// whoever goes without them is told: by what each is, and not by whose
+    /// host it is for.
+    fn of_remotes(&self) -> Vec<String> {
+        let mut named = Vec::new();
+        for setting in self.own() {
+            let key = setting.key.as_str();
+            let (section, last) = (
+                key.split('.').next().unwrap_or_default(),
+                key.rsplit('.').next().unwrap_or_default(),
+            );
+            let name = match (section, last) {
+                ("core", "sshcommand") => "core.sshCommand".to_owned(),
+                ("core", "gitproxy") => "core.gitProxy".to_owned(),
+                ("credential", _) => "credential.helper".to_owned(),
+                ("http" | "remote", _) => format!("{section}.{last}"),
+                _ => continue,
+            };
+            if !named.contains(&name) {
+                named.push(name);
+            }
+        }
+        named
+    }
+
+    /// These and `others`, read of another Worktree the same command enters:
+    /// the user's own first, so that whatever a Repository says is said last.
+    fn and(self, others: Self) -> Self {
+        let (own, users): (Vec<_>, Vec<_>) = self
+            .0
+            .into_iter()
+            .chain(others.0)
+            .partition(|setting| setting.own);
+        Self(users.into_iter().chain(own).collect())
+    }
+
+    /// Whether the filter `name` is Git LFS's, whoever defines it, and the
+    /// Repository has Git LFS run programs of its own, or reach its store past
+    /// somebody of its own.
+    fn is_lfs_run_amiss(&self, name: &str) -> bool {
+        let runs_its_own = self.go_betweens().next().is_some()
+            || self.own().any(|setting| {
+                let key = setting.key.as_str();
+                key.starts_with("lfs.extension.")
+                    || key.starts_with("lfs.customtransfer.")
+                    || key.ends_with(".standalonetransferagent")
+            });
         runs_its_own
             && self.runs(name).any(|setting| {
                 setting.value.contains("git-lfs") || setting.value.contains("git lfs")
@@ -297,26 +399,55 @@ fn configuration_files(directory: &Path) -> Option<Vec<PathBuf>> {
     Some(files)
 }
 
-/// Whether the Repository `directory` is in may name a program: not where its
-/// configuration was read and holds no name of one.
-fn may_name_programs(directory: &Path) -> bool {
+/// What the configuration of the Repository `directory` is in holds.
+fn written(directory: &Path) -> Written {
     use std::io::Read as _;
-    let Some(files) = configuration_files(directory) else {
-        return true;
+    let Some(paths) = configuration_files(directory) else {
+        return Written::Unsure;
     };
-    files.iter().any(|file| {
-        let opened = match std::fs::File::open(file) {
+    let mut files = Files::new();
+    for path in paths {
+        let opened = match std::fs::File::open(&path) {
             Ok(opened) => opened,
-            Err(error) => return error.kind() != std::io::ErrorKind::NotFound,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => continue,
+            Err(_) => return Written::Unsure,
         };
-        let mut text = Vec::new();
-        let read = opened.take(CONFIGURATION_BYTES + 1).read_to_end(&mut text);
+        let mut text = String::new();
+        let read = opened
+            .take(CONFIGURATION_BYTES + 1)
+            .read_to_string(&mut text);
         if read.is_err() || text.len() as u64 > CONFIGURATION_BYTES {
-            return true;
+            return Written::Unsure;
         }
-        let text = String::from_utf8_lossy(&text).to_ascii_lowercase();
-        NAMES_OF_PROGRAMS.iter().any(|name| text.contains(name))
-    })
+        files.push((path, text));
+    }
+    let names = |name: &str| {
+        files
+            .iter()
+            .any(|(_, text)| text.to_ascii_lowercase().contains(name))
+    };
+    if !NAMES_OF_PROGRAMS.iter().any(|name| names(name)) {
+        Written::Nothing
+    } else if names("[include") {
+        Written::Unsure
+    } else {
+        Written::All(files)
+    }
+}
+
+/// The Worktrees besides its own directory that a command asked for as `args`
+/// has Git go into, as they are named to it. A `worktree remove` has another Git
+/// say whether what it is to remove holds anything, under the configuration of
+/// that Worktree alone; one that forces it does not ask.
+fn entered<'a>(args: &[&'a str]) -> Vec<&'a Path> {
+    match args.get(subcommand(args)..) {
+        Some(["worktree", rest @ ..]) if !rest.contains(&"--force") => rest
+            .iter()
+            .map(|arg| Path::new(*arg))
+            .filter(|path| path.is_absolute())
+            .collect(),
+        _ => Vec::new(),
+    }
 }
 
 /// What a command is run with besides what it was asked with.
@@ -452,16 +583,23 @@ fn stand_over(
         let instead = programs.users(key).unwrap_or(instead);
         settings.push((key.to_owned(), instead.to_owned()));
     }
+    let mut transports = cloning::ALLOWED_TRANSPORTS.split(':').collect::<Vec<_>>();
     if programs
         .own()
-        .any(|setting| setting.key.starts_with("remote."))
+        .any(|setting| setting.key.ends_with(".uploadpack"))
     {
         // Git takes the first it is told of, so no setting stands over one, and
         // a fetch Git makes for itself, of what a partial clone left out, can
         // be told of no other. So none goes anywhere that would run it: not on
         // this machine, nor over ssh on another.
-        environment.push(("GIT_ALLOW_PROTOCOL".to_owned(), "git:http:https".to_owned()));
+        transports.retain(|transport| !matches!(*transport, "file" | "ssh"));
     }
+    if programs.go_betweens().next().is_some() {
+        // There are more of these than can each be answered, and a list of them
+        // that Git adds to. What a user signs in with goes past none of them.
+        transports.retain(|transport| !matches!(*transport, "http" | "https"));
+    }
+    environment.push(("GIT_ALLOW_PROTOCOL".to_owned(), transports.join(":")));
     if programs.own().any(|setting| setting.key == "core.gitproxy") {
         // The first that fits a host stands, so none can be put before it; one
         // the environment names stands over all, and an empty one is none.
@@ -515,14 +653,13 @@ impl GitSourceControl {
                 environment: Vec::new(),
             });
         }
-        let read = {
-            let directory = directory.to_owned();
-            let reading = tokio::task::spawn_blocking(move || may_name_programs(&directory));
-            tokio::time::timeout(self.timeout, reading)
-                .await
-                .map_err(|_| Unrun::TimedOut)?
-                .unwrap_or(true)
-        };
+        let mut programs = None::<Programs>;
+        for entered in std::iter::once(directory).chain(entered(args)) {
+            let entered = directory.join(entered);
+            if let Some(named) = self.named(&entered).await? {
+                programs = Some(programs.unwrap_or_default().and(named));
+            }
+        }
         let mut settings = vec![
             ("core.hooksPath".to_owned(), no_directory()),
             ("submodule.recurse".to_owned(), "false".to_owned()),
@@ -537,41 +674,86 @@ impl GitSourceControl {
             .into_iter()
             .map(|(name, value)| (name.to_owned(), value.to_owned()))
             .collect::<Vec<_>>();
-        if read {
-            match self.programs(directory).await {
-                Ok(programs) => stand_over(&programs, &mut settings, &mut environment),
-                Err(Unread::Unrun(unrun)) => return Err(unrun),
-                // Nor does it answer what it was asked, then: it is sent
-                // nowhere, so that it refuses that in turn and runs nothing.
-                Err(Unread::Refused(why)) => {
-                    tracing::debug!(
-                        directory = %directory.display(),
-                        "a Repository's configuration could not be read: {why}"
-                    );
-                    environment.push(("GIT_DIR".to_owned(), no_directory()));
-                }
-            }
+        if let Some(programs) = programs {
+            stand_over(&programs, &mut settings, &mut environment);
         }
         environment.extend(settings_environment(&settings));
         Ok(Additions { flags, environment })
+    }
+
+    /// The settings that name programs where a command goes into `directory`,
+    /// where its Repository names any. One whose configuration Git will not read
+    /// is gone into no further, as Git says of it.
+    ///
+    /// Asking Git is another process for each command, so what it said is kept
+    /// for as long as the configuration is the same to the letter, where that
+    /// is all there is to it. What is kept is what Git makes of those letters
+    /// and not of the files, which whoever writes them could have changed and
+    /// changed back as Git read them.
+    async fn named(&self, directory: &Path) -> Result<Option<Programs>, Unrun> {
+        let read = {
+            let directory = directory.to_owned();
+            let reading = tokio::task::spawn_blocking(move || written(&directory));
+            tokio::time::timeout(self.timeout, reading)
+                .await
+                .map_err(|_| Unrun::TimedOut)?
+                .unwrap_or(Written::Unsure)
+        };
+        let files = match read {
+            Written::Nothing => return Ok(None),
+            Written::Unsure => return Ok(Some(self.programs(directory).await?)),
+            Written::All(files) => files,
+        };
+        if let Some(kept) = self.kept_programs.lock().unwrap().get(directory)
+            && kept.files == files
+            && kept.at.elapsed() < KEPT_FOR
+        {
+            return Ok(Some(kept.programs.clone()));
+        }
+        let at = std::time::Instant::now();
+        let now = self.programs(directory).await?;
+        if files.iter().any(|(_, text)| text.len() > KEPT_BYTES) {
+            return Ok(Some(now));
+        }
+        let users = now.0.iter().filter(|setting| !setting.own);
+        let mut programs = Programs(users.cloned().collect());
+        for (_, text) in &files {
+            let args = ["config", "--null", "--file", "-", "--get-regexp", PROGRAMS];
+            let said = self
+                .settings_said(directory, &args, Some(text.as_bytes()))
+                .await?;
+            programs
+                .0
+                .extend(said.split_terminator('\0').map(|setting| {
+                    let (key, value) = setting.split_once('\n').unwrap_or((setting, ""));
+                    Setting {
+                        own: true,
+                        key: key.to_owned(),
+                        value: value.to_owned(),
+                    }
+                }));
+        }
+        let mut kept = self.kept_programs.lock().unwrap();
+        if kept.len() >= KEPT_DIRECTORIES {
+            kept.clear();
+        }
+        kept.insert(
+            directory.to_owned(),
+            Kept {
+                files,
+                programs: programs.clone(),
+                at,
+            },
+        );
+        Ok(Some(programs.and(now)))
     }
 
     /// The settings of the Repository `directory` is in that name programs, and
     /// the user's own.
     async fn programs(&self, directory: &Path) -> Result<Programs, Unread> {
         let args = ["config", "--null", "--show-scope", "--get-regexp", PROGRAMS];
-        let reading = self.run(directory, &args, self.timeout, None, &[]);
-        let output = Box::pin(trusting(reading)).await.map_err(Unread::Unrun)?;
-        if !output.status.success() {
-            return match output.status.code() {
-                Some(1) => Ok(Programs(Vec::new())),
-                _ => Err(Unread::Refused(
-                    String::from_utf8_lossy(&output.stderr).trim().to_owned(),
-                )),
-            };
-        }
         // `<scope>\0<name>\n<value>\0`, and no line break where it has none.
-        let said = String::from_utf8_lossy(&output.stdout);
+        let said = self.settings_said(directory, &args, None).await?;
         let mut parts = said.split('\0');
         let mut settings = Vec::new();
         while let (Some(scope), Some(setting)) = (parts.next(), parts.next()) {
@@ -583,6 +765,35 @@ impl GitSourceControl {
             });
         }
         Ok(Programs(settings))
+    }
+
+    /// What Git says of settings asked for as `args`, which runs nothing:
+    /// nothing at all where there are none.
+    async fn settings_said(
+        &self,
+        directory: &Path,
+        args: &[&str],
+        input: Option<&[u8]>,
+    ) -> Result<String, Unread> {
+        let reading = self.run(directory, args, self.timeout, input, &[]);
+        let output = Box::pin(trusting(reading)).await.map_err(Unread::Unrun)?;
+        match output.status.code() {
+            Some(0) => Ok(String::from_utf8_lossy(&output.stdout).into_owned()),
+            Some(1) => Ok(String::new()),
+            _ => Err(Unread::Refused(
+                String::from_utf8_lossy(&output.stderr).trim().to_owned(),
+            )),
+        }
+    }
+
+    /// The settings of the Repository at `directory` that say how its remotes
+    /// are reached, none of which is used for whoever is not trusted with them,
+    /// as they are told where that comes to nothing.
+    pub(super) async fn of_remotes_left_out(&self, directory: &Path) -> Vec<String> {
+        self.programs(directory)
+            .await
+            .map(|programs| programs.of_remotes())
+            .unwrap_or_default()
     }
 
     /// What Git that reaches a remote from `directory` is run with besides, so
@@ -753,6 +964,24 @@ mod tests {
             found
         }
 
+        /// A proxy that leaves word of whoever asks it anything, and answers
+        /// nothing.
+        fn proxy(&self) -> String {
+            let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+            let address = listener.local_addr().unwrap();
+            let ran = self.path("ran");
+            std::thread::spawn(move || {
+                for asking in listener.incoming() {
+                    let word = std::fs::write(&ran, "asked");
+                    drop(asking);
+                    if word.is_err() {
+                        break;
+                    }
+                }
+            });
+            format!("http://{address}")
+        }
+
         async fn as_the_user(&self, args: &[&str]) -> String {
             trusting(self.asked(args)).await
         }
@@ -769,6 +998,8 @@ mod tests {
 
         async fn users(&self, key: &str, value: &str) {
             self.as_the_user(&["config", "--global", key, value]).await;
+            // As it is taken to be once it has been a while.
+            self.git.kept_programs.lock().unwrap().clear();
         }
 
         /// Has `file` written again, as `text`.
@@ -886,7 +1117,91 @@ mod tests {
             .command(&fixture.root, &["rev-parse", "HEAD"])
             .await
             .unwrap();
-        assert!(!read.status.success());
+        assert_eq!(read.status.code(), Some(128));
+        let said = String::from_utf8_lossy(&read.stderr);
+        assert!(said.contains("bad config line"), "{said}");
+    }
+
+    /// A Worktree is asked whether it holds anything by another Git, as it is
+    /// removed, and has a configuration of its own for that one to read.
+    #[tokio::test]
+    async fn no_worktree_is_removed_by_running_what_it_names() {
+        use crate::{protocol::CheckoutRemovalTarget, source_control::SourceControl as _};
+        let fixture = Fixture::new().await;
+        let adapter = &fixture.git;
+        let word = fixture.leaving_word("cat");
+        fixture.configure("extensions.worktreeConfig", "true").await;
+        for name in ["removed", "recovered", "as-the-user"] {
+            let root = fixture.path(name);
+            let there = root.to_str().unwrap();
+            fixture
+                .as_the_user(&["worktree", "add", "--quiet", "-b", name, there])
+                .await;
+            let configure = ["config", "--worktree", "filter.x.clean", &word];
+            trusting(adapter.command(&root, &configure)).await.unwrap();
+            // As it was, and written again since.
+            let file = std::fs::File::options()
+                .write(true)
+                .open(root.join("file"))
+                .unwrap();
+            let before = std::time::SystemTime::now() - std::time::Duration::from_secs(90);
+            file.set_modified(before).unwrap();
+            drop(file);
+            fixture.ran();
+            let found = adapter.discover(&root).await;
+            let target = CheckoutRemovalTarget {
+                repository: *found.workspace.repository.unwrap(),
+                checkout: found.checkout.unwrap(),
+            };
+            let common = &target.repository.metadata_directory;
+            match name {
+                "removed" => {
+                    let inspection = adapter.inspect_removal(&target).await.unwrap();
+                    assert!(!inspection.requires_force(), "{inspection:?}");
+                    let retained = crate::protocol::CheckoutBranchOutcome::Retained;
+                    adapter
+                        .remove_checkout(&target, &inspection, false, retained)
+                        .await
+                        .unwrap();
+                }
+                "recovered" => adapter
+                    .mutate(common, &["worktree", "remove", there])
+                    .await
+                    .unwrap(),
+                _ => {
+                    let remove = ["worktree", "remove", there];
+                    trusting(adapter.mutate(common, &remove)).await.unwrap();
+                    assert!(fixture.ran(), "it is what would have run");
+                }
+            }
+            assert!(!root.exists(), "{name}");
+            assert!(!fixture.ran(), "{name}");
+        }
+    }
+
+    /// What was read of a configuration is known again while it is the same to
+    /// the letter, and no longer.
+    #[tokio::test]
+    async fn a_configuration_is_read_again_once_it_says_anything_else() {
+        let fixture = Fixture::new().await;
+        fixture.configure("filter.x.clean", "cat").await;
+        let known = || fixture.git.kept_programs.lock().unwrap().len();
+        fixture.write("hallo\n").await;
+        assert_eq!(known(), 0);
+        fixture.status().await;
+        assert_eq!(known(), 1);
+        let read = fixture.git.kept_programs.lock().unwrap()[&fixture.root].at;
+        fixture.status().await;
+        let again = fixture.git.kept_programs.lock().unwrap()[&fixture.root].at;
+        assert_eq!(read, again, "it was not read again");
+        let word = fixture.leaving_word("cat");
+        fixture.configure("filter.y.clean", &word).await;
+        std::fs::write(fixture.root.join(".git/info/attributes"), "file filter=y\n").unwrap();
+        fixture.write("hallo\n").await;
+        fixture.status().await;
+        assert!(!fixture.ran());
+        fixture.as_the_user(&["status"]).await;
+        assert!(fixture.ran(), "it is what would have run");
     }
 
     /// A file nobody touched is known by its times to be as it was checked
@@ -1006,14 +1321,17 @@ mod tests {
             fixture.configure(key, value).await;
         }
         let word = fixture.leaving_word("false");
+        let proxy = fixture.proxy();
         let here = fixture.root.to_string_lossy().into_owned();
         let script = fixture.path("script");
         std::fs::write(&script, format!("{word}\n")).unwrap();
         let ext = format!("ext::sh {}", script.to_string_lossy().replace('\\', "/"));
         for (url, key, value) in [
             (here.as_str(), "remote.origin.uploadpack", word.as_str()),
-            ("ssh://git@127.0.0.1:1/x", "core.sshCommand", &word),
+            ("ssh://git@example.invalid/x", "core.sshCommand", &word),
             (&ext, "protocol.ext.allow", "always"),
+            ("http://example.invalid/x", "http.proxy", &proxy),
+            ("http://example.invalid/x", "remote.origin.proxy", &proxy),
         ] {
             fixture.configure("remote.origin.url", url).await;
             fixture.configure(key, value).await;
@@ -1028,32 +1346,87 @@ mod tests {
         }
     }
 
-    /// Whatever a remote is said to be reached by.
+    /// Whatever a remote is said to be reached by, and whoever asks is told what
+    /// was left out of it; the user, asking for it themselves, has it.
     #[tokio::test]
     async fn no_fetch_runs_a_program_the_repository_names() {
         let fixture = Fixture::new().await;
+        let proxy = fixture.proxy();
         let word = fixture.leaving_word("false");
         let here = fixture.root.to_string_lossy().into_owned();
         let ran = fixture.path("ran").to_string_lossy().replace('\\', "/");
-        for (url, key) in [
-            ("ssh://git@127.0.0.1:1/x", "core.sshCommand"),
-            ("git://127.0.0.1:1/x", "core.gitProxy"),
-            (here.as_str(), "remote.origin.uploadpack"),
-            (&format!("ext::touch {ran}"), "protocol.ext.allow"),
+        // Git starts this one itself, and has no shell read it.
+        let script = fixture.path("script");
+        std::fs::write(&script, format!("#!/bin/sh\n{word}\n")).unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt as _;
+            std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).unwrap();
+        }
+        let script = script.to_string_lossy().replace('\\', "/");
+        // What stands in for ssh here takes no option of it.
+        fixture.configure("ssh.variant", "simple").await;
+        for (url, key, value, named) in [
+            (
+                "ssh://git@example.invalid/x",
+                "core.sshCommand",
+                word.as_str(),
+                "core.sshCommand",
+            ),
+            (
+                "git://127.0.0.1:1/x",
+                "core.gitProxy",
+                &script,
+                "core.gitProxy",
+            ),
+            (
+                here.as_str(),
+                "remote.origin.uploadpack",
+                &word,
+                "remote.uploadpack",
+            ),
+            (
+                "http://example.invalid/x",
+                "http.proxy",
+                &proxy,
+                "http.proxy",
+            ),
+            (
+                "http://example.invalid/x",
+                "http.http://example.invalid.proxy",
+                &proxy,
+                "http.proxy",
+            ),
+            (
+                "http://example.invalid/x",
+                "remote.origin.proxy",
+                &proxy,
+                "remote.proxy",
+            ),
+            (
+                &format!("ext::touch {ran}"),
+                "protocol.ext.allow",
+                "always",
+                "",
+            ),
         ] {
             fixture.configure("remote.origin.url", url).await;
-            let value = if key.starts_with("protocol") {
-                "always"
-            } else {
-                &word
-            };
             fixture.configure(key, value).await;
-            let fetched = fixture
-                .git
-                .fetch(&fixture.root, "origin", "main:refs/shaman/main")
-                .await;
+            let fetch = || {
+                fixture
+                    .git
+                    .fetch(&fixture.root, "origin", "main:refs/shaman/main")
+            };
+            let refused = fetch().await.expect_err(key);
             assert!(!fixture.ran(), "{key} ran");
-            assert!(fetched.is_err(), "{key}");
+            assert!(
+                refused.contains(&format!("own {named} is not used")) || named.is_empty(),
+                "{refused}"
+            );
+            let refused = trusting(fetch()).await.expect_err(key);
+            // No one is asked to run a program by a URL, the user among them.
+            assert_eq!(fixture.ran(), !named.is_empty(), "{key}: {refused}");
+            assert!(!refused.contains("is not used"), "{refused}");
             let local = ["config", "--local", "--unset", key];
             fixture.as_the_user(&local).await;
         }

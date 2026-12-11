@@ -500,6 +500,69 @@ impl Widget {
         widget
     }
 
+    /// The same, cloned with no more of its files than it needs, which puts one
+    /// back as it was at a commit it holds and never saw; `main` has moved on
+    /// since.
+    pub(super) fn partial() -> Self {
+        let widget = Self::new();
+        widget.git(&widget.main, &["switch", "--quiet", "main"]);
+        for text in ["first", "second"] {
+            std::fs::write(widget.main.join("often.txt"), text).unwrap();
+            widget.git(&widget.main, &["add", "."]);
+            widget.git(&widget.main, &["commit", "--quiet", "-m", text]);
+        }
+        widget.git(&widget.main, &["push", "--quiet"]);
+        for allowed in ["allowFilter", "allowAnySHA1InWant"] {
+            let key = format!("uploadpack.{allowed}");
+            widget.git(&widget.origin, &["config", &key, "true"]);
+        }
+        let partial = widget.main.with_file_name("partial");
+        let origin = format!(
+            "file:///{}",
+            spelled(&widget.origin).trim_start_matches('/')
+        );
+        widget.git(
+            widget.origin.parent().unwrap(),
+            &[
+                "clone",
+                "--quiet",
+                "--filter=blob:none",
+                &origin,
+                &spelled(&partial),
+            ],
+        );
+        widget.commit("after.txt");
+        widget.git(&widget.main, &["push", "--quiet"]);
+        let widget = Self {
+            main: partial,
+            ..widget
+        };
+        let url = "https://github.com/acme/widget.git";
+        widget.git(&widget.main, &["remote", "set-url", "origin", url]);
+        widget.git(&widget.main, &["switch", "--quiet", "-c", "fix"]);
+        let first = widget.git(&widget.main, &["rev-parse", "HEAD~1:often.txt"]);
+        let put_back = format!("100644,{first},often.txt");
+        widget.git(&widget.main, &["update-index", "--cacheinfo", &put_back]);
+        // As a merge made elsewhere has it: `commit` would look at what it
+        // commits, and fetch it.
+        let tree = widget.git(&widget.main, &["write-tree", "--missing-ok"]);
+        let commit = ["commit-tree", "-p", "HEAD", "-m", "put back", &tree];
+        let commit = widget.git(&widget.main, &commit);
+        widget.git(&widget.main, &["update-ref", "refs/heads/fix", &commit]);
+        widget
+    }
+
+    /// Has GitHub's repository answer no fetch of one object alone, as a partial
+    /// clone makes of what it left out.
+    pub(super) fn refuses_what_was_left_out(&self) {
+        for allowed in ["allowFilter", "allowAnySHA1InWant"] {
+            let key = format!("uploadpack.{allowed}");
+            self.git(&self.origin, &["config", &key, "false"]);
+        }
+        // The protocol that asks leave for neither takes either.
+        self.configure("protocol.version", "0");
+    }
+
     /// Has GitHub's repository hold `branch`, where `main` stands.
     pub(super) fn holds(&self, branch: &str) {
         let reference = format!("refs/heads/{branch}");
@@ -1570,6 +1633,8 @@ async fn a_pull_request_given_up_on_mid_hook_is_neither_pushed_nor_opened() {
         hooks.steps("pre-push", &["exit 1"]);
         loop {
             let refused = agent.refused("create_pull_request", asked.clone()).await;
+            // However the sentence it begins is written.
+            let refused = refused.to_lowercase();
             if !refused.contains("another git action is running") {
                 return refused;
             }

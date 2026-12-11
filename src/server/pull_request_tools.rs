@@ -753,6 +753,26 @@ impl PullRequests {
         ))
     }
 
+    /// The URL the remote `name` of the Repository at `root`, the one a pull
+    /// request is opened in, is asked at for the Agent `stand` is of; or why it
+    /// is not, leading somewhere its Session was not pinned to.
+    pub(super) async fn agent_asks_at(
+        &self,
+        stand: &ForgeStand,
+        root: &Path,
+        name: &str,
+    ) -> Result<String, String> {
+        self.agent_opens_in(stand, root).await?;
+        self.remotes_now(root, &[name])
+            .await?
+            .pop()
+            .filter(|(_, now)| is_held(&stand.pinned, now))
+            .and_then(|(leads, _)| leads.fetches.into_iter().next())
+            .ok_or_else(|| {
+                format!("where {name:?} leads was changed meanwhile, so it was not asked")
+            })
+    }
+
     /// Why no Agent may push to the branch `route` leads to, nor open a pull
     /// request of it: it is its repository's default branch, or one its host
     /// says is protected, so what is pushed there has landed. What cannot be

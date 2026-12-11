@@ -546,12 +546,17 @@ impl GitActions {
         if asked.action.creates_pull_request()
             && let Some(base) = &base
         {
-            let trusted = match &asked.agent {
-                None => true,
-                Some(agent) => (agent.may_still)().await.is_ok_and(|now| now.unrestricted),
+            let stand = match &asked.agent {
+                None => None,
+                Some(agent) => Some(
+                    (agent.may_still)()
+                        .await
+                        .map_err(|why| refused(GitActionErrorKind::InvalidRequest, why))?,
+                ),
             };
-            let refusing = self.refuse_no_base(&place, &standing, base);
-            SourceControlService::trusting(trusted, refusing).await?;
+            let held = stand.as_ref().filter(|stand| !stand.unrestricted);
+            let refusing = self.refuse_no_base(&place, &standing, base, held);
+            SourceControlService::trusting(held.is_none(), refusing).await?;
         }
 
         let (canceller, cancellation) = Canceller::new();
@@ -618,12 +623,15 @@ impl GitActions {
 
     /// Refuses a pull request into a branch `base` that the repository it is
     /// opened in does not have, before anything is committed or pushed for it.
-    /// The default branch is there as surely as the repository is.
+    /// The default branch is there as surely as the repository is. For an Agent
+    /// `held` to what its Session was pinned to, and not trusted with what its
+    /// Repository says of reaching its remotes, it is asked apart from that.
     async fn refuse_no_base(
         &self,
         place: &Place,
         standing: &ActionStanding,
         base: &str,
+        held: Option<&ForgeStand>,
     ) -> Result<(), GitActionError> {
         if standing.default_branch.as_deref() == Some(base) {
             return Ok(());
@@ -633,13 +641,41 @@ impl GitActions {
         let Some((remote, repository)) = self.parts.pull_requests.base_remote(root).await else {
             return Ok(());
         };
-        let why = match self.git()?.remote_branch(root, &remote, base).await? {
+        let git = self.git()?;
+        let asked = match held {
+            None => git.remote_branch(root, &remote, base).await?,
+            Some(stand) => {
+                let url = self
+                    .parts
+                    .pull_requests
+                    .agent_asks_at(stand, root, &remote)
+                    .await
+                    .map_err(|why| refused(GitActionErrorKind::InvalidRequest, why))?;
+                git.remote_branch_guarded(root, &remote, base, &url, &self.parts.apart)
+                    .await?
+            }
+        };
+        let why = match asked {
             RemoteBranch::There => return Ok(()),
             RemoteBranch::Missing => format!("{repository} has no branch {base}"),
-            RemoteBranch::Unheard => format!(
-                "{remote} could not be asked whether {repository} has a branch {base}, and none \
-                 is known here"
-            ),
+            RemoteBranch::Unheard => {
+                let left_out = match held {
+                    None => Vec::new(),
+                    Some(_) => git.settings_left_out(root).await,
+                };
+                let without = if left_out.is_empty() {
+                    String::new()
+                } else {
+                    format!(
+                        " (the repository's own {} is not used for you)",
+                        left_out.join(", ")
+                    )
+                };
+                format!(
+                    "{remote} could not be asked whether {repository} has a branch {base}\
+                     {without}, and none is known here"
+                )
+            }
         };
         Err(refused(
             GitActionErrorKind::InvalidRequest,

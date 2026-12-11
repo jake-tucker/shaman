@@ -126,6 +126,21 @@ pub trait BranchActions: Send + Sync {
         remote: &str,
         branch: &str,
     ) -> Result<RemoteBranch, GitActionError>;
+    /// [`Self::remote_branch`], asked at `url` from a Repository of its own made
+    /// in `apart` as [`Self::push_guarded`] is, for somebody whose Repository
+    /// may say nothing of how its remotes are reached.
+    async fn remote_branch_guarded(
+        &self,
+        root: &Path,
+        remote: &str,
+        branch: &str,
+        url: &str,
+        apart: &Path,
+    ) -> Result<RemoteBranch, GitActionError>;
+    /// The settings of the Repository at `root` itself that say how its remotes
+    /// are reached, which nobody held to [`Self::remote_branch_guarded`] and
+    /// [`Self::push_guarded`] has used for them.
+    async fn settings_left_out(&self, root: &Path) -> Vec<String>;
     /// The subjects of the last `most` commits, newest first.
     async fn recent_subjects(&self, root: &Path, most: usize) -> Result<Vec<String>, String>;
     /// The Repository's pull request template, as the branch `base` has it,
