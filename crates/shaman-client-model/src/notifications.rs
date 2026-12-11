@@ -234,7 +234,10 @@ impl HeldOutcomeKind {
 struct HeldOutcome {
     kind: HeldOutcomeKind,
     settled_at: SessionTimestamp,
-    due_at: Instant,
+    /// When it is to be raised, or `None` while it waits to hear whether the
+    /// Session is still Working: its hold has elapsed, and neither the Session
+    /// going idle nor a listing has said yet.
+    due_at: Option<Instant>,
     /// Highest `viewed_at` already known or absorbed as our own unfocused
     /// view echo; only a `viewed_at` strictly above this (and `>= settled_at`)
     /// counts as another Client Viewing the Session.
@@ -451,9 +454,9 @@ impl Notifications {
     }
 
     /// Earliest deadline at which a held outcome Notification is due to fire,
-    /// or `None` when no outcome is held.
+    /// or `None` when no outcome is held for a moment that will come.
     pub fn next_deadline(&self) -> Option<Instant> {
-        self.held.values().map(|held| held.due_at).min()
+        self.held.values().filter_map(|held| held.due_at).min()
     }
 
     /// Hands over every pending `ListSessions` ask queued for the model's
@@ -785,8 +788,10 @@ impl Notifications {
         let mut due: Vec<(Instant, SessionReference)> = self
             .held
             .iter()
-            .filter(|(_, held)| held.due_at <= now)
-            .map(|(reference, held)| (held.due_at, reference.clone()))
+            .filter_map(|(reference, held)| {
+                let due_at = held.due_at.filter(|due_at| *due_at <= now)?;
+                Some((due_at, reference.clone()))
+            })
             .collect();
         due.sort_by(|(left_due, left_ref), (right_due, right_ref)| {
             left_due
@@ -809,7 +814,7 @@ impl Notifications {
             if self.has_attention && open_route == Some(&reference) {
                 continue;
             }
-            if held.kind == HeldOutcomeKind::Finished && (tracked.working || tracked.monitoring) {
+            if held.kind == HeldOutcomeKind::Finished && tracked.monitoring {
                 continue;
             }
             if tracked.latest_turn.and_then(|turn| turn.settled_at) != Some(held.settled_at) {
@@ -818,6 +823,21 @@ impl Notifications {
             if tracked.viewed_at.is_some_and(|viewed| {
                 viewed >= held.settled_at && Some(viewed) > held.viewed_baseline
             }) {
+                continue;
+            }
+            // A Turn settling and its Session going idle are heard apart, so
+            // a Session still Working here has either a Subagent at work or
+            // the second yet to be heard. It waits for what tells them apart:
+            // a listing, which holds both as of one moment, or the Session
+            // going idle.
+            if held.kind == HeldOutcomeKind::Finished && tracked.working {
+                self.held.insert(
+                    reference,
+                    HeldOutcome {
+                        due_at: None,
+                        ..held
+                    },
+                );
                 continue;
             }
             let call = NotificationCall {
@@ -1320,6 +1340,14 @@ impl Notifications {
                 self.held.remove(reference);
             }
         }
+        //    One whose hold elapsed before the Session was heard to go idle
+        //    is held afresh from now, since Monitoring is heard after that.
+        if !working
+            && let Some(held) = self.held.get_mut(reference)
+            && held.due_at.is_none()
+        {
+            held.due_at = Some(now + self.outcome_hold_delay);
+        }
 
         // 3. Evaluate `NeedsReader` transitions (called immediately).
         if !prev_owed && let Some(owed) = intervention {
@@ -1390,7 +1418,7 @@ impl Notifications {
                         HeldOutcome {
                             kind,
                             settled_at,
-                            due_at: now + self.outcome_hold_delay,
+                            due_at: Some(now + self.outcome_hold_delay),
                             viewed_baseline: viewed_at,
                         },
                     );
