@@ -41,6 +41,11 @@ use crate::{
 #[cfg(test)]
 mod tests;
 
+/// What the Landing says where it stands nowhere on a Remote that does not let
+/// this side ask what stands at a directory there
+/// ([`ClientModel::landing_stands_nowhere`]).
+pub const CHOOSE_WORKSPACE: &str = "Choose a workspace to start a session";
+
 /// An Execution Directory remembered for a Workspace, with whether it could
 /// be worked in as its Server last said.
 #[derive(Clone, Debug)]

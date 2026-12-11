@@ -13722,6 +13722,11 @@ impl Application {
         self.state.model.open().reference().cloned()
     }
 
+    /// The Approval Posture the open Session was last seen under.
+    pub(super) fn held_posture(&self) -> Option<crate::protocol::ApprovalPosture> {
+        self.state.model.held_posture().cloned()
+    }
+
     /// The Session the main view is on, open or on its way.
     pub(super) fn session_route(&self) -> Option<SessionReference> {
         self.state.model.open().route().cloned()

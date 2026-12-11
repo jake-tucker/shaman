@@ -73,6 +73,7 @@ impl DrivenClient {
         let whereabouts = Whereabouts {
             outlook: model.outlook().clone(),
             session: None,
+            held_posture: None,
         };
         let timings = RuntimeTimings {
             reconnect_grace: Duration::from_millis(10),
@@ -91,6 +92,7 @@ impl DrivenClient {
         Whereabouts {
             outlook: self.model.outlook().clone(),
             session: self.model.open().reference().cloned(),
+            held_posture: self.model.held_posture().cloned(),
         }
     }
 

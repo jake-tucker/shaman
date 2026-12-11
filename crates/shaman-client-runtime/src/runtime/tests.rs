@@ -98,6 +98,7 @@ async fn an_answer_for_a_session_left_is_dropped() {
     let mut runtime = whereabouts_as(Whereabouts {
         outlook: Outlook::Local,
         session: Some(open.clone()),
+        held_posture: None,
     });
 
     assert!(handed(&mut runtime, selection_updated(&left)).is_none());
@@ -115,6 +116,7 @@ async fn an_answer_from_a_server_turned_away_from_is_dropped() {
     let mut runtime = whereabouts_as(Whereabouts {
         outlook: studio(),
         session: None,
+        held_posture: None,
     });
 
     assert!(handed(&mut runtime, preparation_failed(Outlook::Local)).is_none());
@@ -145,6 +147,7 @@ async fn an_attach_is_settled_by_its_own_reply_and_by_no_act() {
     let open = Whereabouts {
         outlook: Outlook::Local,
         session: Some(session),
+        held_posture: None,
     };
 
     let _ = runtime.carry_out(Reply::asking(open.clone(), []));
@@ -285,6 +288,7 @@ async fn a_refused_attach_is_judged_again_as_it_goes_out_again() {
     let open = Whereabouts {
         outlook: Outlook::Local,
         session: Some(session.clone()),
+        held_posture: None,
     };
 
     // The reader asks something while the attach's answer is on its way.
@@ -335,6 +339,7 @@ async fn a_session_stream_hitting_remote_removed_ends_cleanly_without_failing_th
         Whereabouts {
             outlook: studio.clone(),
             session: Some(session.clone()),
+            held_posture: None,
         },
         RuntimeTimings::default(),
     );
@@ -378,6 +383,7 @@ async fn revoked_or_incompatible_session_stream_ends_subscription_and_hands_out_
         Whereabouts {
             outlook: studio.clone(),
             session: Some(session),
+            held_posture: None,
         },
         RuntimeTimings::default(),
     );

@@ -1,11 +1,12 @@
 use shaman_protocol::{
-    Activity, ActivityId, AgentSelection, Approval, ApprovalId, ApprovalOutcome, ApprovalPosture,
-    ApprovalPostureApplication, ApprovalSubject, ClaudePermissionMode, CodexApprovalPolicy,
-    CodexSandboxMode, ModelId, NotificationEvents, Outlook, PathStyle, PeerCapability, PeerGrant,
-    PeerGrantPreset, PeerRefusal, PostureCeiling, PromptDelivery, ProviderId, Remote,
-    SessionApprovalPosture, SessionCatalogRevision, SessionCatalogSnapshot, SessionErrorCode,
-    SessionId, SessionListItem, SessionReference, SessionSnapshot, SessionStandingInputs,
-    SessionSummary, SessionTimestamp, TurnStatus, WorkspacePaths,
+    AcpPermissions, Activity, ActivityId, AgentSelection, Approval, ApprovalId, ApprovalOutcome,
+    ApprovalPosture, ApprovalPostureApplication, ApprovalSubject, ClaudePermissionMode,
+    CodexApprovalPolicy, CodexSandboxMode, CopilotPermissions, ModelId, NotificationEvents,
+    Outlook, PathStyle, PeerCapability, PeerGrant, PeerGrantPreset, PeerRefusal, PostureCeiling,
+    PromptDelivery, ProviderId, Remote, SessionApprovalPosture, SessionCatalogRevision,
+    SessionCatalogSnapshot, SessionErrorCode, SessionId, SessionListItem, SessionReference,
+    SessionSnapshot, SessionStandingInputs, SessionSummary, SessionTimestamp, TurnStatus,
+    Workspace, WorkspacePaths,
 };
 
 use crate::{
@@ -289,6 +290,55 @@ fn cycling_the_posture_stays_within_the_ceiling() {
     );
 }
 
+/// A posture a newer Remote holds and this build does not know is one no cycle leads back to.
+#[test]
+fn a_posture_this_build_does_not_know_is_cycled_from_for_every_provider() {
+    let unknown = [
+        codex(
+            CodexApprovalPolicy::Unknown,
+            CodexSandboxMode::DangerFullAccess,
+        ),
+        codex(CodexApprovalPolicy::Unknown, CodexSandboxMode::ReadOnly),
+        codex(CodexApprovalPolicy::Never, CodexSandboxMode::Unknown),
+        claude(ClaudePermissionMode::Unknown),
+        ApprovalPosture::Copilot {
+            permissions: CopilotPermissions::Unknown,
+        },
+        ApprovalPosture::Acp {
+            provider_id: ProviderId::new("gemini"),
+            permissions: AcpPermissions::Unknown,
+        },
+        ApprovalPosture::Unknown,
+    ];
+    for posture in unknown {
+        for ceiling in PostureCeiling::ALL
+            .into_iter()
+            .chain([PostureCeiling::Unknown])
+        {
+            let model = open_there(&under(posture.clone()), operating_to(ceiling));
+            match model.plan_approval_posture_cycle() {
+                PostureCycle::Session { request, .. } => {
+                    let next = request.posture.expect("a posture");
+                    assert!(ceiling.allows(&next), "{next:?} under {ceiling:?}");
+                }
+                PostureCycle::Unavailable(why) => assert!(!why.is_empty()),
+                PostureCycle::Landing(_) => panic!("a session is open"),
+            }
+        }
+    }
+    let capped = open_there(
+        &under(codex(
+            CodexApprovalPolicy::Unknown,
+            CodexSandboxMode::DangerFullAccess,
+        )),
+        operating_to(PostureCeiling::Contained),
+    );
+    assert_eq!(
+        capped.plan_approval_posture_cycle(),
+        PostureCycle::Unavailable("Capped at contained by studio".to_owned())
+    );
+}
+
 #[test]
 fn the_landing_says_the_posture_the_ceiling_leaves() {
     let mut model = toward_studio(operating_to(PostureCeiling::Ask));
@@ -428,7 +478,7 @@ fn rows_of_a_remote_that_is_paused_go_and_come_back_once_it_allows_them() {
     assert_eq!(model.sidebar().sessions_in_view().len(), 1);
 
     grants(&mut model, PeerGrant::new([], PostureCeiling::Routine));
-    assert!(model.sidebar().is_withheld(&studio()));
+    assert!(!model.access_on(&studio()).reads());
     assert!(model.sidebar().sessions_in_view().is_empty());
     assert_eq!(model.sidebar().empty_reading(false), None);
     model.sidebar_mut().ask_for_sessions();
@@ -484,12 +534,12 @@ fn a_catalog_refused_withholds_its_sessions_until_it_is_read_again() {
         model.access_in_view().tag().as_deref(),
         Some("sessions not allowed")
     );
-    assert!(model.sidebar().is_withheld(&studio()));
+    assert!(!model.access_on(&studio()).reads());
     assert!(!model.connection().is_unreachable(&studio()));
 
     catalog(&mut model, &studio(), read_whole(&[]));
     assert_eq!(model.access_in_view().tag(), None);
-    assert!(!model.sidebar().is_withheld(&studio()));
+    assert!(model.access_on(&studio()).reads());
 }
 
 #[test]
@@ -502,13 +552,13 @@ fn a_grant_that_comes_to_allow_reading_ends_what_was_refused_before_it() {
     );
     grants(&mut model, PeerGrantPreset::Operate.grant());
     assert!(
-        model.sidebar().is_withheld(&studio()),
+        !model.access_on(&studio()).reads(),
         "a listing saying nothing new does not lift it"
     );
     grants(&mut model, PeerGrant::new([], PostureCeiling::Routine));
     assert_eq!(model.access_in_view().tag().as_deref(), Some("paused"));
     grants(&mut model, PeerGrantPreset::Operate.grant());
-    assert!(!model.sidebar().is_withheld(&studio()));
+    assert!(model.access_on(&studio()).reads());
 }
 
 #[test]
@@ -655,7 +705,7 @@ fn this_machines_own_sessions_are_limited_by_nothing() {
 /// What changes a Session from its row, or from a Subagent's, is refused before it is asked, as it is from the
 /// composer.
 #[test]
-fn a_session_that_may_only_be_read_is_neither_settled_stopped_nor_deleted() {
+fn a_session_that_may_only_be_read_is_neither_settled_stopped_moved_nor_deleted() {
     let mut model = toward_studio(PeerGrantPreset::Observe.grant());
     let there = SessionReference::new(studio(), SessionId::new());
     let here = SessionReference::new(Outlook::Local, SessionId::new());
@@ -665,11 +715,18 @@ fn a_session_that_may_only_be_read_is_neither_settled_stopped_nor_deleted() {
             settled: true,
         },
         ReaderAct::StopSubagent(there.clone()),
+        ReaderAct::MoveTo {
+            session: there.clone(),
+            destination: shaman_protocol::MoveDestination::Directory {
+                path: "there".into(),
+            },
+        },
     ] {
         let applied = act(&mut model, refused);
         assert!(matches!(applied.transition, ClientTransition::Continue));
         assert_eq!(model.composer_line(), Some(READ_ONLY));
     }
+    assert!(!model.is_moving(&there));
     assert_eq!(
         model.delete_session_refusal(&there).as_deref(),
         Some(READ_ONLY)
@@ -686,4 +743,61 @@ fn a_session_that_may_only_be_read_is_neither_settled_stopped_nor_deleted() {
         applied.transition,
         ClientTransition::SettleSession { .. }
     ));
+}
+
+/// The one settled map goes by a Remote's new name everywhere at once, its words with it, and nothing is asked again.
+#[test]
+fn what_a_remote_allows_goes_with_it_as_it_is_renamed() {
+    let mut model = toward_studio(PeerGrant::new([], PostureCeiling::Ask));
+    model.sidebar_mut().adopt_outlook(studio(), true);
+    let _ = answer_sidebar(&mut model, &[]);
+    let renamed = Remote {
+        name: "atelier".to_owned(),
+        ..granting(PeerGrant::new([], PostureCeiling::Ask))
+    };
+    own_lifecycle(&mut model, ManagedEvent::Remotes(vec![renamed]));
+    let atelier = Outlook::Remote("atelier".to_owned());
+    assert_eq!(model.outlook(), &atelier);
+    assert_eq!(
+        model.access_in_view().why_unreadable().as_deref(),
+        Some("Access to atelier is paused. Its owner can resume it there.")
+    );
+    assert!(model.access_on(&studio()).reads(), "nothing goes by it now");
+    model.sidebar_mut().ask_for_sessions();
+    assert!(model.sidebar_mut().take_listing_requests().is_empty());
+}
+
+#[test]
+fn a_landing_where_directories_may_not_be_browsed_says_to_choose_a_workspace() {
+    let mut model = toward_studio(PeerGrant::new(
+        [
+            PeerCapability::SessionsRead,
+            PeerCapability::SessionsOperate,
+        ],
+        PostureCeiling::Unrestricted,
+    ));
+    assert!(model.landing_stands_nowhere());
+    assert!(model.why_browsing_not_allowed(&studio()).is_some());
+    write(&mut model, "Begin there");
+    act(
+        &mut model,
+        ReaderAct::Submit {
+            delivery: PromptDelivery::Steer,
+            landing: crate::submission::LandingPlace {
+                execution_directory: None,
+                ..landing()
+            },
+        },
+    );
+    assert_eq!(
+        model.composer_line(),
+        Some(crate::landing::CHOOSE_WORKSPACE)
+    );
+
+    let workspace = Workspace::directory(std::path::PathBuf::from("work"));
+    let place = model.workspace_as_listed(workspace.clone());
+    assert_eq!(
+        place.execution_directory.map(|directory| directory.path),
+        Some(workspace.path)
+    );
 }

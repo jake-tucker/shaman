@@ -15,6 +15,7 @@ use crate::{
     draft::{DraftKey, ReturnedTo},
     entrance::{Applied, ClientTransition, SubmissionOutcome},
     events::SessionEvent,
+    landing::CHOOSE_WORKSPACE,
     session::SessionEventTaken,
     submission::{
         ClaimState, CreationAttempt, CreationTaken, LandingPlace, PreparationAttempt,
@@ -203,7 +204,7 @@ impl ClientModel {
             && landing.new_worktree.is_none()
             && landing.execution_directory.is_none()
         {
-            self.say("Choose a working copy before starting a session");
+            self.say_where_to_begin();
             return nothing;
         }
         if !matches!(key, DraftKey::Session(_))
@@ -352,6 +353,16 @@ impl ClientModel {
         )
     }
 
+    /// Says what is to be chosen before a Session can begin, the Landing having
+    /// no directory for it to work in.
+    fn say_where_to_begin(&mut self) {
+        self.say(if self.landing_stands_nowhere() {
+            CHOOSE_WORKSPACE
+        } else {
+            "Choose a working copy before starting a session"
+        });
+    }
+
     /// Asks for the Session this Prompt is written for: the Worktree already
     /// prepared for it, a new one where that intent stands, or the Execution
     /// Directory the reader is working in.
@@ -406,7 +417,7 @@ impl ClientModel {
             };
         }
         let Some(path) = landing.execution_directory.clone() else {
-            self.say("Choose a working copy before starting a session");
+            self.say_where_to_begin();
             return ClientTransition::Continue;
         };
         let (attempt, request) = self.ask_creation(CreateSessionRequest {

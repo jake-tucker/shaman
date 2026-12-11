@@ -17,10 +17,10 @@ use shaman_client_model::{
     worktree_picker::CheckoutRemovalId,
 };
 use shaman_protocol::{
-    ActivityId, AttachmentId, CheckoutRemovalTarget, InsightsQuery, ListDirectoryRequest, Outlook,
-    RecentWorkspaceRequest, RemoveCheckoutRequest, ResolveWorkspaceRequest, SessionReference,
-    SettingMutation, SkillCatalogRequest, UpdateApprovalPostureRequest, UsageMetricsQuery,
-    WorkspaceId,
+    ActivityId, ApprovalPosture, AttachmentId, CheckoutRemovalTarget, InsightsQuery,
+    ListDirectoryRequest, Outlook, RecentWorkspaceRequest, RemoveCheckoutRequest,
+    ResolveWorkspaceRequest, SessionReference, SettingMutation, SkillCatalogRequest,
+    UpdateApprovalPostureRequest, UsageMetricsQuery, WorkspaceId,
 };
 
 use crate::Client;
@@ -217,6 +217,10 @@ pub struct Whereabouts {
     pub outlook: Outlook,
     /// The Session the main view has open, if any.
     pub session: Option<SessionReference>,
+    /// The Approval Posture that Session was last seen under
+    /// (`ClientModel::held_posture`): a Remote refusing work on it for this
+    /// side's Posture Ceiling is said by it.
+    pub held_posture: Option<ApprovalPosture>,
 }
 
 /// One thing a Client asks the runtime to carry out.

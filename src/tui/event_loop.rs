@@ -1861,6 +1861,7 @@ fn whereabouts_of(application: &Application) -> Whereabouts {
     Whereabouts {
         outlook: application.outlook().clone(),
         session: application.session_reference(),
+        held_posture: application.held_posture(),
     }
 }
 

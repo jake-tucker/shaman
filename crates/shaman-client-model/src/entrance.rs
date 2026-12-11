@@ -1313,7 +1313,13 @@ impl ClientModel {
             ReaderAct::MoveTo {
                 session,
                 destination,
-            } => Applied::asking(self.move_session(session, destination)),
+            } => {
+                if self.refuse_act_on(&session.origin) {
+                    Applied::default()
+                } else {
+                    Applied::asking(self.move_session(session, destination))
+                }
+            }
             ReaderAct::Settle { session, settled } => {
                 if self.refuse_act_on(&session.origin) {
                     Applied::default()

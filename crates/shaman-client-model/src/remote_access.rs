@@ -15,12 +15,17 @@
 //! [`PeerGrant`](shaman_protocol::PeerGrant) itself, which answers alike and
 //! names no Remote.
 
+use std::{
+    collections::{HashMap, HashSet},
+    sync::{Arc, LazyLock},
+};
+
 use shaman_protocol::{
-    ApprovalPosture, PeerCapability, PeerGrant, PeerRefusal, PostureCeiling, Remote,
+    ApprovalPosture, Outlook, PeerCapability, PeerGrant, PeerRefusal, PostureCeiling, Remote,
     SessionErrorCode,
 };
 
-use crate::model_picker::posture_plain_words;
+use crate::{model_picker::posture_plain_words, remotes::RemoteRenames};
 
 #[cfg(test)]
 mod tests;
@@ -35,6 +40,29 @@ const THE_SERVER: &str = "the server";
 pub struct RemoteAccess {
     named: String,
     grant: Option<PeerGrant>,
+}
+
+/// What limits nothing: this side's own Server, and a Remote nothing is known
+/// of.
+static UNLIMITED: LazyLock<RemoteAccess> = LazyLock::new(|| RemoteAccess::unnamed(None));
+
+/// What every paired Remote lets this side do there, settled once and handed
+/// to each part that keeps to it: a copy is the same one, not another.
+#[derive(Clone, Debug, Default)]
+pub struct KnownAccess(Arc<HashMap<Outlook, RemoteAccess>>);
+
+/// What moved between one [`KnownAccess`] and the next, for the parts that
+/// hold something of a Remote only while it allows it.
+#[derive(Clone, Debug, Default, Eq, PartialEq)]
+pub(crate) struct AccessMoved {
+    /// The Remotes whose Sessions may be read no longer.
+    pub unreadable: Vec<Outlook>,
+    /// The Remotes whose Sessions may be read again.
+    pub readable: Vec<Outlook>,
+    /// Whether the Sessions of some Remote may be worked with again.
+    pub operable: bool,
+    /// Whether those of some Remote may be worked with no longer.
+    pub inoperable: bool,
 }
 
 /// Why a Remote lets this side read none of its Sessions, though it answers.
@@ -75,6 +103,72 @@ pub struct LandingPosture {
     /// What the Landing's footer says: "Accept edits", and "Accept edits
     /// (capped)" where it was lowered.
     pub words: String,
+}
+
+impl KnownAccess {
+    /// What each of `remotes` allows, as their listing says.
+    pub fn of(remotes: &[Remote]) -> Self {
+        Self::refusing(remotes, &HashSet::new())
+    }
+
+    /// What each of `remotes` allows, those in `refused` having refused their
+    /// Sessions to be read whatever their listing says.
+    pub(crate) fn refusing(remotes: &[Remote], refused: &HashSet<Outlook>) -> Self {
+        let settled = remotes.iter().map(|remote| {
+            let origin = Outlook::Remote(remote.name.clone());
+            let access = RemoteAccess::of(remote);
+            let access = if refused.contains(&origin) {
+                access.without_reading()
+            } else {
+                access
+            };
+            (origin, access)
+        });
+        Self(Arc::new(settled.collect()))
+    }
+
+    /// What `origin` lets this side do there.
+    pub fn on(&self, origin: &Outlook) -> &RemoteAccess {
+        self.0.get(origin).unwrap_or_else(|| &UNLIMITED)
+    }
+
+    /// What `origin` lets this side do there, for saying what it refused: a
+    /// Remote nothing is known of is still called by its name.
+    pub fn naming(&self, origin: &Outlook) -> RemoteAccess {
+        self.0
+            .get(origin)
+            .cloned()
+            .unwrap_or_else(|| RemoteAccess::new(origin.remote_name().unwrap_or(THE_SERVER), None))
+    }
+
+    /// The same under the names `renames` gives, each in front of a Remote
+    /// removed whose name it takes.
+    pub(crate) fn renamed(&self, renames: &RemoteRenames) -> Self {
+        let mut known = HashMap::clone(&self.0);
+        known.retain(|origin, _| renames.renamed_origin(origin).is_none());
+        known.extend(self.0.iter().filter_map(|(origin, access)| {
+            let origin = renames.renamed_origin(origin)?;
+            let named = origin.remote_name()?.to_owned();
+            Some((origin, RemoteAccess::new(named, access.grant.clone())))
+        }));
+        Self(Arc::new(known))
+    }
+
+    /// What moved since `before`, of the Remotes still listed.
+    pub(crate) fn moved_since(&self, before: &Self) -> AccessMoved {
+        let mut moved = AccessMoved::default();
+        for (origin, now) in self.0.iter() {
+            let was = before.on(origin);
+            match (was.reads(), now.reads()) {
+                (true, false) => moved.unreadable.push(origin.clone()),
+                (false, true) => moved.readable.push(origin.clone()),
+                _ => {}
+            }
+            moved.operable |= now.operates() && !was.operates();
+            moved.inoperable |= was.operates() && !now.operates();
+        }
+        moved
+    }
 }
 
 impl Barred {
@@ -161,6 +255,21 @@ impl RemoteAccess {
     /// What `remote` lets this side do there, called by its name.
     pub fn of(remote: &Remote) -> Self {
         Self::new(remote.name.clone(), remote.grant())
+    }
+
+    /// The same, but that its Sessions may not be read.
+    fn without_reading(self) -> Self {
+        let held = self
+            .grant
+            .unwrap_or_else(|| PeerGrant::new(PeerCapability::ALL, PostureCeiling::Unrestricted));
+        let grant = PeerGrant::new(
+            held.capabilities()
+                .iter()
+                .copied()
+                .filter(|capability| *capability != PeerCapability::SessionsRead),
+            held.posture_ceiling(),
+        );
+        Self::new(self.named, Some(grant))
     }
 
     /// Whether the Remote, as it last said, allows what takes `capability`.

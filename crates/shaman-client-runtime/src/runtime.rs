@@ -9,6 +9,7 @@ use anyhow::{Result, anyhow};
 use shaman_client_model::{
     entrance::ClientTransition,
     events::SessionEvent,
+    remote_access::KnownAccess,
     remotes::{KnownRemotes, RemoteRenames},
 };
 use shaman_managed_client::{
@@ -25,7 +26,7 @@ use crate::{
     Ticket, Wants, Whereabouts,
     attach::AttachOperationId,
     spawn::{
-        Arrival, ListingOrAttach, SessionOperation, SkillCatalogResult, SubmissionResult,
+        Arrival, Arrivals, ListingOrAttach, SessionOperation, SkillCatalogResult, SubmissionResult,
         ThumbnailArrival, remote_failure_from_session_error, spawn_agent_selection_update,
         spawn_attachment_check, spawn_attachment_upload, spawn_checkout_preparation,
         spawn_context_breakdown_read, spawn_directory_listing, spawn_file_change_diffs_read,
@@ -101,7 +102,7 @@ pub struct Runtime<C: Client> {
     timings: RuntimeTimings,
     whereabouts: Whereabouts,
     tasks: SessionTasks,
-    arrivals: UnboundedSender<Arrival>,
+    arrivals: Arrivals,
     arrived: UnboundedReceiver<Arrival>,
     thumbnails: UnboundedSender<ThumbnailArrival<C>>,
     thumbnailed: UnboundedReceiver<ThumbnailArrival<C>>,
@@ -250,7 +251,7 @@ impl<C: Client> Runtime<C> {
             timings,
             whereabouts,
             tasks: SessionTasks::default(),
-            arrivals,
+            arrivals: Arrivals::new(arrivals),
             arrived,
             thumbnails,
             thumbnailed,
@@ -386,6 +387,7 @@ impl<C: Client> Runtime<C> {
             self.carried = self.carried.wrapping_add(1);
         }
         self.replied = true;
+        self.arrivals.know_whereabouts(&reply.whereabouts);
         self.whereabouts = reply.whereabouts;
         if let Some(answered) = reply.answers {
             match self
@@ -724,6 +726,7 @@ impl<C: Client> Runtime<C> {
         }
         if let ManagedEvent::Remotes(remotes) = &event {
             let changed = self.known_remotes.hear(remotes.clone());
+            self.arrivals.know_access(KnownAccess::of(remotes));
             for name in &changed.removed {
                 let removed = Outlook::Remote(name.clone());
                 self.grace.retain(|(outlook, _)| *outlook != removed);

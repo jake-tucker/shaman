@@ -21,15 +21,16 @@ use shaman_protocol::{
     Outlook, RecentWorkspaceRequest, ResolveWorkspaceRequest, ResolvedWorkspace, SessionReference,
     SkillCatalogRequest,
 };
-use tokio::{sync::mpsc::UnboundedSender, task::JoinHandle};
+use tokio::task::JoinHandle;
 
 use crate::{
     attach::{AttachOperationId, AttachOutcome, SessionAttach},
     spawn::{
-        Arrival, SkillCatalogOperation, finish_listing, replace_listing, spawn_model_listing,
-        spawn_origin_catalog_forwarder, spawn_origin_catalog_retry_forwarder, spawn_session_attach,
-        spawn_session_listing, spawn_session_listing_after, spawn_session_subscription,
-        spawn_skill_catalog_operation, spawn_workspace_listing, spawn_workspace_resolution,
+        Arrival, Arrivals, SkillCatalogOperation, finish_listing, replace_listing,
+        spawn_model_listing, spawn_origin_catalog_forwarder, spawn_origin_catalog_retry_forwarder,
+        spawn_session_attach, spawn_session_listing, spawn_session_listing_after,
+        spawn_session_subscription, spawn_skill_catalog_operation, spawn_workspace_listing,
+        spawn_workspace_resolution,
     },
 };
 
@@ -164,7 +165,7 @@ impl SessionTasks {
         &mut self,
         client: &ManagedClient,
         wanted: Option<SessionReference>,
-        arrivals: &UnboundedSender<Arrival>,
+        arrivals: &Arrivals,
     ) {
         if self.subagent_tree.as_ref().map(|(through, _)| through) == wanted.as_ref() {
             return;
@@ -225,7 +226,7 @@ impl SessionTasks {
         &mut self,
         client: &ManagedClient,
         wanted: HashSet<Outlook>,
-        arrivals: &UnboundedSender<Arrival>,
+        arrivals: &Arrivals,
     ) {
         self.catalog_origins.retain(|outlook, (_, task)| {
             let keep = wanted.contains(outlook) && !task.is_finished();
@@ -275,7 +276,7 @@ impl SessionTasks {
         client: &ManagedClient,
         commands: SessionCommands,
         request: SessionListRequest,
-        arrivals: &UnboundedSender<Arrival>,
+        arrivals: &Arrivals,
     ) {
         let outlook = request.outlook().clone();
         if let Some((_, task)) = self.catalog_origins.remove(&outlook) {
@@ -314,7 +315,7 @@ impl SessionTasks {
         surface: WorkspaceResolutionSurface,
         request_id: u64,
         request: ResolveWorkspaceRequest,
-        arrivals: &UnboundedSender<Arrival>,
+        arrivals: &Arrivals,
     ) {
         if !matches!(
             surface,
@@ -344,7 +345,7 @@ impl SessionTasks {
         commands: Administration,
         request_id: u64,
         request: RecentWorkspaceRequest,
-        arrivals: &UnboundedSender<Arrival>,
+        arrivals: &Arrivals,
     ) {
         self.schedule_workspace_resolution(
             Outlook::Local,
@@ -362,7 +363,7 @@ impl SessionTasks {
         commands: SessionCommands,
         outlook: Outlook,
         request_id: u64,
-        arrivals: &UnboundedSender<Arrival>,
+        arrivals: &Arrivals,
     ) {
         self.cancel_workspace_resolution(WorkspaceResolutionSurface::Outlook);
         self.schedule_workspace_resolution(
@@ -383,7 +384,7 @@ impl SessionTasks {
         surface: WorkspaceResolutionSurface,
         request_id: u64,
         resolution: impl Future<Output = Result<ResolvedWorkspace>> + Send + 'static,
-        arrivals: &UnboundedSender<Arrival>,
+        arrivals: &Arrivals,
     ) {
         let task =
             spawn_workspace_resolution(outlook, surface, request_id, resolution, arrivals.clone());
@@ -450,7 +451,7 @@ impl SessionTasks {
         &mut self,
         commands: SessionCommands,
         reference: SessionReference,
-        arrivals: &UnboundedSender<Arrival>,
+        arrivals: &Arrivals,
     ) {
         self.abort_subscribing();
         self.spawn_subscribe(commands, reference, arrivals);
@@ -462,7 +463,7 @@ impl SessionTasks {
         &mut self,
         commands: SessionCommands,
         reference: SessionReference,
-        arrivals: &UnboundedSender<Arrival>,
+        arrivals: &Arrivals,
     ) {
         if self.subscribing.is_none() {
             self.spawn_subscribe(commands, reference, arrivals);
@@ -473,7 +474,7 @@ impl SessionTasks {
         &mut self,
         commands: SessionCommands,
         reference: SessionReference,
-        arrivals: &UnboundedSender<Arrival>,
+        arrivals: &Arrivals,
     ) {
         self.subscribing = Some((
             reference.clone(),
@@ -500,7 +501,7 @@ impl SessionTasks {
         &mut self,
         commands: SessionCommands,
         reference: SessionReference,
-        arrivals: &UnboundedSender<Arrival>,
+        arrivals: &Arrivals,
     ) {
         let arrivals = arrivals.clone();
         self.session_attach.begin(reference, |target, operation| {
@@ -550,7 +551,7 @@ impl SessionTasks {
         &mut self,
         commands: SessionCommands,
         request: WorkspaceListRequest,
-        arrivals: &UnboundedSender<Arrival>,
+        arrivals: &Arrivals,
     ) {
         let arrivals = arrivals.clone();
         replace_listing(&mut self.listing_workspaces, request, |request| {
@@ -566,7 +567,7 @@ impl SessionTasks {
         &mut self,
         commands: SessionCommands,
         request: ModelListRequest,
-        arrivals: &UnboundedSender<Arrival>,
+        arrivals: &Arrivals,
     ) {
         let arrivals = arrivals.clone();
         replace_listing(&mut self.listing_models, request, |request| {
@@ -578,7 +579,7 @@ impl SessionTasks {
         &mut self,
         commands: SessionCommands,
         request: SessionListRequest,
-        arrivals: &UnboundedSender<Arrival>,
+        arrivals: &Arrivals,
     ) {
         let arrivals = arrivals.clone();
         let key = (request.surface(), request.outlook().clone());
@@ -594,7 +595,7 @@ impl SessionTasks {
         commands: SessionCommands,
         outlook: Outlook,
         request: SkillCatalogRequest,
-        arrivals: &UnboundedSender<Arrival>,
+        arrivals: &Arrivals,
     ) {
         let qualified_request = (outlook, request);
         if self
@@ -625,7 +626,7 @@ impl SessionTasks {
         commands: SessionCommands,
         outlook: Outlook,
         request: SkillCatalogRequest,
-        arrivals: &UnboundedSender<Arrival>,
+        arrivals: &Arrivals,
     ) {
         let arrivals = arrivals.clone();
         replace_listing(
@@ -842,6 +843,7 @@ mod tests {
         let request = sidebar.retry_origin(ubuntu.clone());
         let commands = client.session_commands_for(ubuntu);
         let (arrivals_tx, mut arrivals_rx) = mpsc::unbounded_channel();
+        let arrivals_tx = Arrivals::new(arrivals_tx);
 
         let mut tasks = SessionTasks::default();
         tasks.retry_catalog_origin(&client, commands, request, &arrivals_tx);

@@ -7,11 +7,12 @@
 //! machine's Server's listing of its Remotes, and a Remote may refuse its
 //! catalog before that listing says why.
 
-use std::{collections::HashSet, time::Instant};
+use std::time::Instant;
 
 use shaman_protocol::{
-    Outlook, PeerCapability, PeerGrant, PostureCeiling, Remote, SessionReference,
-    UpdateApprovalPostureRequest,
+    ApprovalPosture, ExecutionDirectory, ExecutionDirectoryStatus, Outlook, PeerCapability, Remote,
+    RepositoryLocation, ResolvedWorkspace, SessionReference, UpdateApprovalPostureRequest,
+    Workspace,
 };
 
 use super::ClientModel;
@@ -19,7 +20,7 @@ use crate::{
     commands::SemanticCommandId,
     entrance::Applied,
     events::ManagedEvent,
-    remote_access::{AboveCeiling, LandingPosture, RemoteAccess},
+    remote_access::{AboveCeiling, KnownAccess, LandingPosture, RemoteAccess},
 };
 
 #[cfg(test)]
@@ -28,33 +29,75 @@ mod tests;
 impl ClientModel {
     /// What `origin` lets this side do there. This machine's own Server, and
     /// a Remote that says nothing of it, limit nothing.
-    pub fn access_on(&self, origin: &Outlook) -> RemoteAccess {
-        let Some(remote) = origin
-            .remote_name()
-            .and_then(|name| self.remotes.named(name))
-        else {
-            return RemoteAccess::unnamed(None);
-        };
-        let grant = if self.refusing_reads.contains(origin) {
-            let held = remote.grant().unwrap_or_else(|| {
-                PeerGrant::new(PeerCapability::ALL, PostureCeiling::Unrestricted)
-            });
-            Some(PeerGrant::new(
-                held.capabilities()
-                    .iter()
-                    .copied()
-                    .filter(|capability| *capability != PeerCapability::SessionsRead),
-                held.posture_ceiling(),
-            ))
-        } else {
-            remote.grant()
-        };
-        RemoteAccess::new(remote.name.clone(), grant)
+    pub fn access_on(&self, origin: &Outlook) -> &RemoteAccess {
+        self.access.on(origin)
+    }
+
+    /// Why the directories of `origin`'s machine may not be browsed, nor
+    /// asked after, where they may not.
+    pub fn why_browsing_not_allowed(&self, origin: &Outlook) -> Option<String> {
+        self.access_on(origin)
+            .why_not_allowed(PeerCapability::FilesystemRead)
+    }
+
+    /// Why `origin`'s usage metrics may not be read, where they may not.
+    pub fn why_metrics_not_allowed(&self, origin: &Outlook) -> Option<String> {
+        self.access_on(origin)
+            .why_not_allowed(PeerCapability::UsageRead)
+    }
+
+    /// Why no composer stands in view, where none may: the open Transcript is
+    /// kept up to date no more, or its Server's Sessions may not be worked
+    /// with. It stands in the composer's place, the draft waiting beneath.
+    pub fn why_no_composer(&self) -> Option<String> {
+        self.transcript_is_stale()
+            .or_else(|| self.access_in_view().why_not_operated())
+    }
+
+    /// Whether the Landing stands nowhere yet: the Outlook's Remote does not
+    /// let this side ask what stands at a directory there, and no Workspace it
+    /// lists has been chosen. [`CHOOSE_WORKSPACE`] is what it says then.
+    ///
+    /// [`CHOOSE_WORKSPACE`]: crate::landing::CHOOSE_WORKSPACE
+    pub fn landing_stands_nowhere(&self) -> bool {
+        self.why_browsing_not_allowed(&self.outlook).is_some()
+            && !self.landing.remembers(&self.outlook)
+    }
+
+    /// Where the Landing stands in `workspace` as the Outlook's Server lists
+    /// it, where that does not let this side ask what stands there: the
+    /// directory last worked in there, or else the Workspace's own.
+    pub fn workspace_as_listed(&self, workspace: Workspace) -> ResolvedWorkspace {
+        let remembered = self
+            .landing
+            .remembered(&self.outlook, &workspace.id)
+            .and_then(|remembered| remembered.directory.clone());
+        let bare = workspace.repository.as_ref().is_some_and(|repository| {
+            matches!(repository.location, RepositoryLocation::Bare { .. })
+        });
+        let directory = remembered.or_else(|| (!bare).then(|| workspace.path.clone()));
+        ResolvedWorkspace {
+            execution_status: ExecutionDirectoryStatus::Available,
+            execution_directory: directory.map(|path| ExecutionDirectory { path }),
+            checkout: None,
+            checkouts: Vec::new(),
+            workspace,
+        }
+    }
+
+    /// The Approval Posture the open Session was last seen under, where that
+    /// is its own to change: what a refusal of work on it is judged by.
+    pub fn held_posture(&self) -> Option<&ApprovalPosture> {
+        let session = &self.open.snapshot()?.session;
+        if session.is_subagent() {
+            return None;
+        }
+        Some(&session.approval_posture.as_ref()?.value)
     }
 
     /// What the Server the main view is on lets this side do: the open
     /// Session's, or the Outlook's where none is open.
-    pub fn access_in_view(&self) -> RemoteAccess {
+    pub fn access_in_view(&self) -> &RemoteAccess {
         self.access_on(self.open_origin())
     }
 
@@ -103,12 +146,11 @@ impl ClientModel {
     /// What keeps this side from sending to the open Session, where it runs
     /// above this side's Posture Ceiling, and what brings it down.
     pub fn open_above_ceiling(&self) -> Option<AboveCeiling> {
-        let session = &self.open.snapshot()?.session;
         let access = self.access_in_view();
-        if session.is_subagent() || !access.operates() {
+        if !access.operates() {
             return None;
         }
-        access.above_ceiling(&session.approval_posture.as_ref()?.value)
+        access.above_ceiling(self.held_posture()?)
     }
 
     /// What to ask to bring the open Session down to this side's Posture
@@ -161,8 +203,8 @@ impl ClientModel {
     /// does, and reading them whole ends that.
     pub(crate) fn note_catalog_access(&mut self, origin: &Outlook, event: &ManagedEvent) -> bool {
         match event {
-            ManagedEvent::RemoteForbidden(_) => self.refusing_reads.insert(origin.clone()),
-            ManagedEvent::SessionCatalogReconciled(_) => self.refusing_reads.remove(origin),
+            ManagedEvent::RemoteForbidden(_) => self.refused_catalogs.insert(origin.clone()),
+            ManagedEvent::SessionCatalogReconciled(_) => self.refused_catalogs.remove(origin),
             _ => false,
         }
     }
@@ -172,7 +214,7 @@ impl ClientModel {
     /// Sessions be read, refuses them no longer, whatever it last answered.
     pub(crate) fn hear_grants(&mut self, before: &[Remote]) {
         let remotes = &self.remotes;
-        self.refusing_reads.retain(|origin| {
+        self.refused_catalogs.retain(|origin| {
             let Some(now) = origin.remote_name().and_then(|name| remotes.named(name)) else {
                 return false;
             };
@@ -184,60 +226,54 @@ impl ClientModel {
         });
     }
 
-    /// Takes that what some Remote allows may have moved: hands it to what
-    /// keeps to it, lets go of what may be read no longer, and asks again for
-    /// what may be read again.
-    pub(crate) fn settle_access(&mut self, now: Instant, applied: &mut Applied) {
-        let remotes = self
-            .remotes
-            .listed()
-            .iter()
-            .map(|remote| Outlook::Remote(remote.name.clone()))
-            .map(|origin| {
-                let access = self.access_on(&origin);
-                (origin, access)
-            })
-            .collect::<Vec<_>>();
-        let those = |refused: fn(&RemoteAccess) -> bool| {
-            remotes
-                .iter()
-                .filter(|(_, access)| refused(access))
-                .map(|(origin, _)| origin.clone())
-                .collect::<HashSet<_>>()
-        };
-        let unreadable = those(|access| !access.reads());
-        let unanswerable = those(|access| !access.operates());
+    /// Hands what each Remote allows to the parts that keep to it.
+    pub(crate) fn share_access(&mut self) {
+        self.sidebar.know_access(self.access.clone());
+        self.notifications.know_access(self.access.clone());
+        self.model_picker.know_access(self.access.clone());
+    }
 
-        for (origin, access) in &remotes {
-            if let Some(chosen) = self.landing.approval_posture(origin)
-                && access.why_posture_not_allowed(&chosen).is_some()
+    /// Takes that what some Remote allows may have moved: settles it, lets go
+    /// of what may be read no longer, and asks again for what may be read
+    /// again.
+    pub(crate) fn settle_access(&mut self, now: Instant, applied: &mut Applied) {
+        let settled = KnownAccess::refusing(self.remotes.listed(), &self.refused_catalogs);
+        let moved = settled.moved_since(&self.access);
+        self.access = settled;
+        self.share_access();
+
+        for remote in self.remotes.listed() {
+            let origin = Outlook::Remote(remote.name.clone());
+            if let Some(chosen) = self.landing.approval_posture(&origin)
+                && self
+                    .access
+                    .on(&origin)
+                    .why_posture_not_allowed(&chosen)
+                    .is_some()
             {
-                self.landing.clear_approval_posture(origin);
+                self.landing.clear_approval_posture(&origin);
             }
         }
-        self.model_picker.know_access(remotes.into_iter().collect());
-        self.sidebar.withhold(&unreadable);
+        self.sidebar.access_moved(&moved);
         let open = self.open.route().cloned();
         let setting = self.settings.notifications.events;
-        applied.notifications.extend(self.notifications.know_access(
-            unreadable.clone(),
-            unanswerable,
-            open.as_ref(),
-            setting,
-            now,
-        ));
-        if let Some(open) = open.filter(|open| !unreadable.contains(&open.origin))
-            && self.unreadable.contains(&open.origin)
+        applied
+            .notifications
+            .extend(
+                self.notifications
+                    .access_moved(&moved, open.as_ref(), setting, now),
+            );
+        if open.is_some_and(|open| moved.readable.contains(&open.origin))
             && let Some(route) = self.open.retry_failed(now + self.opening_loading_delay)
         {
             applied.reattach = Some(route);
         }
-        self.unreadable = unreadable;
     }
 }
 
 /// What acting on `id` takes of the Server its work travels to, beyond
-/// reading its Sessions.
+/// reading its Sessions. Every command is named, so that a new one says what
+/// it takes.
 const fn needed_by(id: SemanticCommandId) -> Option<PeerCapability> {
     use SemanticCommandId as Id;
     match id {
@@ -272,7 +308,320 @@ const fn needed_by(id: SemanticCommandId) -> Option<PeerCapability> {
         | Id::ApprovalDeclineAndInterrupt
         | Id::QuestionnaireOpen
         | Id::QuestionnaireSubmit
-        | Id::QuestionnaireDecline => Some(PeerCapability::SessionsOperate),
-        _ => None,
+        | Id::QuestionnaireDecline
+        | Id::WorktreeRemove
+        | Id::WorktreeForceRemove
+        | Id::WorkspaceIconChoose
+        | Id::WorkspaceDescriptionEdit
+        | Id::WorkspaceDescriptionSave => Some(PeerCapability::SessionsOperate),
+        // What reads, moves about or is this machine's own. A picker choosing
+        // for a Session or a Workspace is let go of, and not refused here, as
+        // its Remote stops allowing the change.
+        Id::ApprovalHide
+        | Id::ApprovalChoicePrevious
+        | Id::ApprovalChoiceNext
+        | Id::ApprovalPosturePrevious
+        | Id::ApprovalPostureNext
+        | Id::ApprovalPostureClose
+        | Id::QuestionnaireScrollUp
+        | Id::QuestionnaireScrollDown
+        | Id::QuestionnaireRequestPrevious
+        | Id::QuestionnaireRequestNext
+        | Id::QuestionnaireBack
+        | Id::QuestionnaireNext
+        | Id::QuestionnaireOmit
+        | Id::QuestionnaireHide
+        | Id::QuestionnaireChoicePrevious
+        | Id::QuestionnaireChoiceNext
+        | Id::QuestionnaireSelect
+        | Id::QuestionnaireReview
+        | Id::ApplicationExit
+        | Id::CommandPaletteOpen
+        | Id::ServerRestart
+        | Id::ComposerPlaceCursor
+        | Id::ComposerFocus
+        | Id::ComposerClipboardPaste
+        | Id::ComposerPasteExpand
+        | Id::ComposerMenuPrevious
+        | Id::ComposerMenuNext
+        | Id::ComposerMenuSelect
+        | Id::ComposerMenuClose
+        | Id::PointerDrag
+        | Id::HyperlinkOpen
+        | Id::AttachmentOpen
+        | Id::TextSelectionCopy
+        | Id::TextSelectionClear
+        | Id::TextSelectionWord
+        | Id::TextSelectionLine
+        | Id::ThemeList
+        | Id::ModelOptionsPrevious
+        | Id::ModelOptionsNext
+        | Id::ModelOptionsSelect
+        | Id::ModelOptionsCancel
+        | Id::SessionList
+        | Id::SidekickOpen
+        | Id::SessionContext
+        | Id::ContextScrollUp
+        | Id::ContextScrollDown
+        | Id::ContextPageUp
+        | Id::ContextPageDown
+        | Id::ContextClose
+        | Id::MetricsClose
+        | Id::MetricsRangeNext
+        | Id::MetricsRangePrevious
+        | Id::MetricsMeasureNext
+        | Id::MetricsBreakdownNext
+        | Id::MetricsModelViewToggle
+        | Id::MetricsBucketPrevious
+        | Id::MetricsBucketNext
+        | Id::MetricsBucketFirst
+        | Id::MetricsBucketLast
+        | Id::MetricsBucketClear
+        | Id::MetricsFocusPrevious
+        | Id::MetricsFocusNext
+        | Id::MetricsFocusClear
+        | Id::MetricsTabNext
+        | Id::MetricsTabPrevious
+        | Id::MetricsPanelFocusNext
+        | Id::MetricsPanelFocusPrevious
+        | Id::MetricsPanelFocusClear
+        | Id::MetricsPanelItemClear
+        | Id::MetricsPanelItemPrevious
+        | Id::MetricsPanelItemNext
+        | Id::MetricsPanelItemUp
+        | Id::MetricsPanelItemDown
+        | Id::MetricsToolsSortToggle
+        | Id::MetricsInsightsPageUp
+        | Id::MetricsInsightsPageDown
+        | Id::MetricsInsightsScrollUp
+        | Id::MetricsInsightsScrollDown
+        | Id::RemoteIconChoose
+        | Id::RenameInsert
+        | Id::RenameDeleteBackward
+        | Id::RenameClear
+        | Id::RenameCancel
+        | Id::IconPickerLeft
+        | Id::IconPickerRight
+        | Id::IconPickerUp
+        | Id::IconPickerDown
+        | Id::IconPickerChoose
+        | Id::IconPickerClose
+        | Id::IconPickerSearchInsert
+        | Id::IconPickerSearchDelete
+        | Id::WorkspaceDescriptionInsert
+        | Id::WorkspaceDescriptionDeleteBackward
+        | Id::WorkspaceDescriptionClear
+        | Id::WorkspaceDescriptionCancel
+        | Id::WorkspacePickerMenuPrevious
+        | Id::WorkspacePickerMenuNext
+        | Id::WorkspacePickerMenuSelect
+        | Id::WorkspacePickerMenuClose
+        | Id::ConnectOpen
+        | Id::PairOpen
+        | Id::ConnectConfirm
+        | Id::ConnectFocusNext
+        | Id::ConnectPrevious
+        | Id::ConnectNext
+        | Id::OutlookSelect
+        | Id::ConnectMoveAddressUp
+        | Id::ConnectMoveAddressDown
+        | Id::ConnectPairAnother
+        | Id::ConnectLookAgain
+        | Id::ConnectRemoveRemote
+        | Id::ConnectPairBackAct
+        | Id::ConnectPairBackAddRelay
+        | Id::ConnectAcceptOffer
+        | Id::ConnectDeclineOffer
+        | Id::ConnectWithdrawOffer
+        | Id::ConnectScrollUp
+        | Id::ConnectScrollDown
+        | Id::ConnectPageUp
+        | Id::ConnectPageDown
+        | Id::ConnectClose
+        | Id::ServeOpen
+        | Id::ServePrevious
+        | Id::ServeNext
+        | Id::ServeToggleAddress
+        | Id::ServeConfirm
+        | Id::ServeCopyInvite
+        | Id::ServeCopyShortCode
+        | Id::ServeNewShortCode
+        | Id::ServeRemovePeer
+        | Id::ServeShowQrCode
+        | Id::ServeHideQrCode
+        | Id::ServeRelayLogin
+        | Id::ServeRelayServeThrough
+        | Id::ServeRelayAdd
+        | Id::ServeMoveToHardware
+        | Id::ServeDismissIdentityNotice
+        | Id::ServeClose
+        | Id::IdentityModalSwitch
+        | Id::IdentityModalChoose
+        | Id::IdentityModalCancel
+        | Id::RelayOpen
+        | Id::RelayPrevious
+        | Id::RelayNext
+        | Id::RelayAdd
+        | Id::RelayAddressInsert
+        | Id::RelayAddressDeleteBackward
+        | Id::RelayLogin
+        | Id::RelayCopyAddress
+        | Id::RelayCopyCode
+        | Id::RelayRemove
+        | Id::RelayServeThroughToggle
+        | Id::RelayClose
+        | Id::OnboardingOpen
+        | Id::OnboardingProvidersPrevious
+        | Id::OnboardingProvidersNext
+        | Id::OnboardingProvidersToggle
+        | Id::OnboardingProvidersRecheck
+        | Id::OnboardingIconsPrevious
+        | Id::OnboardingIconsNext
+        | Id::OnboardingNext
+        | Id::OnboardingBack
+        | Id::OnboardingLeave
+        | Id::OnboardingDerivationPrevious
+        | Id::OnboardingDerivationNext
+        | Id::OnboardingDerivationPageUp
+        | Id::OnboardingDerivationPageDown
+        | Id::OnboardingRootsPrevious
+        | Id::OnboardingRootsNext
+        | Id::OnboardingRootsInsert
+        | Id::OnboardingRootsDeleteBackward
+        | Id::OnboardingRootsRemove
+        | Id::OnboardingRootsBrowse
+        | Id::SidebarToggle
+        | Id::SidebarWiden
+        | Id::SidebarNarrow
+        | Id::SidebarWidthReset
+        | Id::SidebarPrevious
+        | Id::SidebarNext
+        | Id::SidebarAttach
+        | Id::SidebarLeave
+        | Id::SidebarFocus
+        | Id::SidebarScopeChoose
+        | Id::SidebarMenuPrevious
+        | Id::SidebarMenuNext
+        | Id::SidebarMenuSelect
+        | Id::SidebarMenuClose
+        | Id::AsideToggle
+        | Id::AsideWiden
+        | Id::AsideNarrow
+        | Id::AsideWidthReset
+        | Id::AsideLeave
+        | Id::AsidePrevious
+        | Id::AsideNext
+        | Id::AsideOpen
+        | Id::RemoteRetry
+        | Id::SettingsOpen
+        | Id::UpdateOpen
+        | Id::WslOpen
+        | Id::UpdateCheck
+        | Id::UpdateClose
+        | Id::UpdateActionPrevious
+        | Id::UpdateActionNext
+        | Id::UpdateActionRun
+        | Id::UpdateNotesPageUp
+        | Id::UpdateNotesPageDown
+        | Id::UpdateSnooze
+        | Id::UpdateStage
+        | Id::UpdateApplyConfirm
+        | Id::UpdateApply
+        | Id::UpdateApplyCancel
+        | Id::UpdateCopyCommand
+        | Id::UpdateCopyReleaseUrl
+        | Id::SettingsPrevious
+        | Id::SettingsNext
+        | Id::SettingsTabPrevious
+        | Id::SettingsTabNext
+        | Id::SettingsRowOpen
+        | Id::SettingsProviderLeave
+        | Id::SettingsProviderToggle
+        | Id::SettingsProvidersRecheck
+        | Id::SettingsProvidersCheckUpdates
+        | Id::SettingsProviderUpdate
+        | Id::SettingsProviderUpdateCancel
+        | Id::SettingsValueCycle
+        | Id::SettingsValuePrevious
+        | Id::SettingsValueNext
+        | Id::SettingsReset
+        | Id::SettingsRowDetailsToggle
+        | Id::SettingsRowKeyCopy
+        | Id::SettingsClose
+        | Id::SettingsNumericDeleteBackward
+        | Id::SettingsNumericApply
+        | Id::SettingsNumericCancel
+        | Id::SettingsListPrevious
+        | Id::SettingsListNext
+        | Id::SettingsListInsert
+        | Id::SettingsListDeleteBackward
+        | Id::SettingsListRemove
+        | Id::SettingsListBrowse
+        | Id::SettingsListSave
+        | Id::SettingsListCancel
+        | Id::SettingsProvidersBrowseRegistry
+        | Id::SettingsProvidersAddManual
+        | Id::RegistryBrowserPrevious
+        | Id::RegistryBrowserNext
+        | Id::RegistryBrowserSearchInsert
+        | Id::RegistryBrowserSearchDeleteBackward
+        | Id::RegistryBrowserChannelCycle
+        | Id::RegistryBrowserRefresh
+        | Id::RegistryBrowserInstall
+        | Id::RegistryBrowserClose
+        | Id::RegistryBrowserInstallCancel
+        | Id::RegistryBrowserChannelChoose
+        | Id::ManualFormPrevious
+        | Id::ManualFormNext
+        | Id::ManualFormInsert
+        | Id::ManualFormDeleteBackward
+        | Id::ManualFormRemoveRow
+        | Id::ManualFormRevealToggle
+        | Id::ManualFormEnter
+        | Id::ManualFormSave
+        | Id::ManualFormCancel
+        | Id::OnboardingProvidersBrowseRegistry
+        | Id::SubagentBrowse
+        | Id::SubagentOpen
+        | Id::SubagentLeave
+        | Id::TranscriptFoldsToggle
+        | Id::TranscriptGroupsToggle
+        | Id::TranscriptTurnToggle
+        | Id::TranscriptTurnsToggle
+        | Id::TranscriptFocus
+        | Id::WorkspaceList
+        | Id::DirectoryBrowserPrevious
+        | Id::DirectoryBrowserNext
+        | Id::DirectoryBrowserRowToggle
+        | Id::DirectoryBrowserRowEnter
+        | Id::DirectoryBrowserRowParent
+        | Id::DirectoryBrowserPathInsert
+        | Id::DirectoryBrowserPathDeleteBackward
+        | Id::DirectoryBrowserPathComplete
+        | Id::DirectoryBrowserChoose
+        | Id::DirectoryBrowserClose
+        | Id::DirectoryBrowserHiddenToggle
+        | Id::WorktreePrevious
+        | Id::WorktreeNext
+        | Id::WorktreeSelect
+        | Id::WorktreeClose
+        | Id::PointerClick { .. }
+        | Id::MetricsRangeSelect(_)
+        | Id::MetricsMeasureSelect(_)
+        | Id::MetricsBreakdownSelect(_)
+        | Id::MetricsModelViewSelect(_)
+        | Id::MetricsBucketSelect { .. }
+        | Id::MetricsSeriesToggle { .. }
+        | Id::MetricsSeriesSolo { .. }
+        | Id::MetricsSessionOpen { .. }
+        | Id::MetricsTabSelect(_)
+        | Id::MetricsPanelFocus(_)
+        | Id::MetricsPanelItemSelect { .. }
+        | Id::MetricsPanelItemOpen { .. }
+        | Id::MetricsPanelScrollUp { .. }
+        | Id::MetricsPanelScrollDown { .. }
+        | Id::SidebarWidthSet { .. }
+        | Id::AsideWidthSet { .. }
+        | Id::SettingsNumericInsert(_) => None,
     }
 }

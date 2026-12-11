@@ -323,9 +323,9 @@ pub struct SubagentBarReading {
     /// read, never chosen, since a Subagent's posture is its parent's. One a
     /// Posture Ceiling lowered says so after it.
     pub posture: Option<String>,
-    /// Whose Posture Ceiling lowered it, where one did: what explains the
-    /// `(capped)` after it.
-    pub posture_capped_by: Option<String>,
+    /// Why it was lowered, where a Posture Ceiling did, naming whose: what
+    /// explains the `(capped)` after it.
+    pub why_posture_capped: Option<String>,
 }
 
 /// What a Subagent says of the Delegations waiting queued behind its work,

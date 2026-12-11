@@ -5,23 +5,31 @@ use shaman_client_model::{
     attachments::{ClipboardRead, ThumbnailRequest},
     context::ContextBreakdownRefusal,
     metrics::MetricsReadRefusal,
+    remote_access::KnownAccess,
+    submission::PreparationAttempt,
 };
 use shaman_managed_client::{
     ManagedClient, SessionCommandTimings, SessionCommands, SessionStreamError,
 };
 use shaman_protocol::{
-    AttachmentId, CompactSessionRequest, InsightsQuery, Outlook, PeerCapability, RemoteStatus,
-    SESSION_SNAPSHOT_EVENT, SessionError, SessionErrorCode, SessionId, SessionReference,
-    SessionTimestamp, UsageMetricsInterval,
+    ApprovalPosture, AttachmentId, ClaudePermissionMode, CompactSessionRequest, ExecutionDirectory,
+    InsightsQuery, Outlook, PeerCapability, PeerGrant, PostureCeiling, PrepareCheckoutRequest,
+    ProviderId, RemoteStatus, SESSION_SNAPSHOT_EVENT, SessionError, SessionErrorCode, SessionId,
+    SessionReference, SessionTimestamp, UsageMetricsInterval,
 };
 
 use super::{
-    Arrival, SubmissionResult, compaction_refusal, context_breakdown_refusal, interrupt_result,
-    remote_failure_from_session_error, said, session_listing_failure_reason,
-    spawn_session_subscription, thumbnail_answer, upload_failure_reason, usage_metrics_refusal,
+    Arrival, Arrivals, SubmissionResult, compaction_refusal, context_breakdown_refusal,
+    interrupt_result, peer_refusal, remote_failure_from_session_error,
+    session_listing_failure_reason, spawn_checkout_preparation, spawn_session_subscription,
+    thumbnail_answer, upload_failure_reason, usage_metrics_refusal,
     workspace_listing_failure_reason,
 };
-use crate::{Client, OwnRequestContext, tasks::SessionTasks};
+use crate::{Client, OwnRequestContext, Whereabouts, tasks::SessionTasks};
+
+fn arrivals() -> Arrivals {
+    Arrivals::new(tokio::sync::mpsc::unbounded_channel().0)
+}
 
 fn refused(code: SessionErrorCode) -> anyhow::Error {
     anyhow::Error::new(SessionError::new(code, "the server's own words"))
@@ -55,7 +63,8 @@ async fn a_session_withheld_is_subscribed_to_once_it_is_allowed() {
     );
     let (arrivals, mut arrived) = tokio::sync::mpsc::unbounded_channel();
     let reference = SessionReference::new(Outlook::Remote("desk".to_owned()), session_id);
-    let subscribing = spawn_session_subscription(commands, reference.clone(), arrivals);
+    let subscribing =
+        spawn_session_subscription(commands, reference.clone(), Arrivals::new(arrivals));
 
     tokio::time::sleep(std::time::Duration::from_secs(86_400)).await;
     assert_eq!(transport.asked(), 1, "nothing more is asked in a day");
@@ -86,21 +95,134 @@ fn a_refusal_for_what_is_not_allowed_is_said_in_the_shared_words() {
             )
         })
     };
+    let operating = refused(Some(PeerCapability::SessionsOperate));
+    let arrivals = arrivals();
     assert_eq!(
-        said(&desk, &refused(Some(PeerCapability::SessionsOperate))),
+        arrivals.said(&desk, &operating),
         "Read-only access on desk — ask its owner to allow operating sessions"
     );
     assert_eq!(
-        said(&desk, &refused(None)),
+        arrivals.said(&desk, &refused(None)),
         "Opening terminals is not allowed on that server."
     );
     assert_eq!(
-        said(
+        arrivals.said(
             &desk,
             &super::tests::refused(SessionErrorCode::SessionNotFound)
         ),
         "the server's own words"
     );
+
+    // Paused as it was being asked, it says so.
+    arrivals.know_access(granting(PeerGrant::new([], PostureCeiling::Routine)));
+    assert_eq!(
+        arrivals.said(&desk, &operating),
+        "Access to desk is paused. Its owner can resume it there."
+    );
+}
+
+/// What each Remote allows where "desk" grants `grant`.
+fn granting(grant: PeerGrant) -> KnownAccess {
+    KnownAccess::of(&[shaman_protocol::Remote {
+        capabilities: Some(grant.capabilities().to_vec()),
+        posture_ceiling: Some(grant.posture_ceiling()),
+        name: "desk".to_owned(),
+        fingerprint: "desk-fp".to_owned(),
+        ways: Vec::new(),
+        status: RemoteStatus::Available,
+        icon: None,
+    }])
+}
+
+/// A refusal for the Posture Ceiling is said as the Session's being above it
+/// only of work on the Session held to be: one refused for work still under way
+/// from before it was lowered, for a posture chosen, or of another Session is
+/// said in the Server's own words, which alone tell which.
+#[test]
+fn a_refusal_for_the_posture_ceiling_is_said_by_the_posture_the_session_holds() {
+    let desk = Outlook::Remote("desk".to_owned());
+    let session = SessionReference::new(desk.clone(), SessionId::new());
+    let other = SessionReference::new(desk.clone(), SessionId::new());
+    let refused = anyhow::Error::new(SessionError::posture_ceiling_exceeded(
+        PostureCeiling::Routine,
+        "the server's own words",
+    ))
+    .context("Prompt admission");
+    let claude = |permission_mode| ApprovalPosture::Claude { permission_mode };
+    let arrivals = arrivals();
+    let open_under = |posture| {
+        arrivals.know_whereabouts(&Whereabouts {
+            outlook: desk.clone(),
+            session: Some(session.clone()),
+            held_posture: Some(posture),
+        });
+    };
+
+    open_under(claude(ClaudePermissionMode::BypassPermissions));
+    assert_eq!(
+        arrivals.said_of(&session, &refused),
+        "This session's approval posture (Allow everything) exceeds your routine limit on desk. \
+         Lower it to send prompts."
+    );
+    assert_eq!(arrivals.said_of(&other, &refused), "the server's own words");
+    assert_eq!(arrivals.said(&desk, &refused), "the server's own words");
+    open_under(claude(ClaudePermissionMode::AcceptEdits));
+    assert_eq!(
+        arrivals.said_of(&session, &refused),
+        "the server's own words"
+    );
+}
+
+/// However a refusal is wrapped, what says it and what offers no "Try again"
+/// read it alike.
+#[tokio::test]
+async fn a_preparation_refused_for_what_is_not_allowed_is_forbidden_and_says_so() {
+    let commands = SessionCommands::new(
+        shaman_client::testing::Answering::new(|_| async {
+            Ok(refusal(
+                http::StatusCode::FORBIDDEN,
+                &SessionError::capability_required(PeerCapability::SessionsOperate),
+            ))
+        }),
+        SessionCommandTimings {
+            initial_recovery_backoff: std::time::Duration::from_millis(1),
+            max_recovery_backoff: std::time::Duration::from_millis(1),
+            attachment_fetch_timeout: std::time::Duration::from_secs(5),
+        },
+    );
+    let (sender, mut arrived) = tokio::sync::mpsc::unbounded_channel();
+    spawn_checkout_preparation(
+        commands,
+        Outlook::Remote("desk".to_owned()),
+        PreparationAttempt::from_count(1),
+        shaman_protocol::PromptId::new(),
+        PrepareCheckoutRequest {
+            intended_session: None,
+            id: Default::default(),
+            source: ExecutionDirectory {
+                path: "work".into(),
+            },
+            prompt: Default::default(),
+            provider: ProviderId::new("claude"),
+        },
+        Arrivals::new(sender),
+    );
+    let Some(Arrival::Submission(SubmissionResult::CheckoutPreparationFailed { failure, .. })) =
+        arrived.recv().await
+    else {
+        panic!("a refused preparation is a failure");
+    };
+    assert!(failure.forbidden);
+    assert_eq!(
+        failure.error,
+        "Read-only access on desk — ask its owner to allow operating sessions"
+    );
+    let wrapped = anyhow::Error::new(SessionError::capability_required(
+        PeerCapability::SessionsOperate,
+    ))
+    .context("once")
+    .context("and again");
+    assert!(peer_refusal(&wrapped).is_some());
 }
 
 /// An interrupt finding nothing left to stop raises no error, the work it
@@ -112,13 +234,18 @@ fn an_interrupt_finding_nothing_left_to_stop_is_no_failure() {
 
     assert!(matches!(
         interrupt_result(
+            &arrivals(),
             session.clone(),
             Err(refused(SessionErrorCode::NothingToInterrupt))
         ),
         SubmissionResult::OperationSucceeded
     ));
     assert!(matches!(
-        interrupt_result(session, Err(refused(SessionErrorCode::SessionNotFound))),
+        interrupt_result(
+            &arrivals(),
+            session,
+            Err(refused(SessionErrorCode::SessionNotFound))
+        ),
         SubmissionResult::OperationFailed { .. }
     ));
 }
@@ -439,7 +566,11 @@ async fn a_refused_promotion_says_why() {
             session_id,
             prompt_id: shaman_protocol::PromptId::new(),
         }
-        .run(commands, SessionReference::new(Outlook::Local, session_id))
+        .run(
+            commands,
+            SessionReference::new(Outlook::Local, session_id),
+            &arrivals(),
+        )
         .await;
         match promoted {
             SubmissionResult::OperationFailed { error, .. } => error,

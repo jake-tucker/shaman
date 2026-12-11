@@ -40,6 +40,7 @@ use crate::{
         ListedSession, SessionListRequest, SessionListScope, SessionListSurface, SessionListing,
     },
     pairings::{Named, Pairings, Reach},
+    remote_access::{AccessMoved, KnownAccess},
     remotes::RemoteRenames,
 };
 
@@ -265,12 +266,10 @@ pub struct Notifications {
     /// The Remotes that do not answer now: what their Subagents owe stands
     /// withdrawn until they do.
     unreachable: HashSet<Outlook>,
-    /// The Remotes that do not let this side answer their Sessions'
-    /// Interventions, which so call nobody here.
-    unanswerable: HashSet<Outlook>,
-    /// The Remotes that do not let this side read their Sessions, of which
-    /// nothing is held or asked.
-    unreadable: HashSet<Outlook>,
+    /// What each Remote allows: of one that does not let this side read its
+    /// Sessions nothing is held or asked, and the Interventions of one that
+    /// does not let it answer them call nobody here.
+    access: KnownAccess,
 }
 
 impl Notifications {
@@ -298,8 +297,7 @@ impl Notifications {
             incompatible_origins: HashSet::new(),
             pairings: Pairings::default(),
             unreachable: HashSet::new(),
-            unanswerable: HashSet::new(),
-            unreadable: HashSet::new(),
+            access: KnownAccess::default(),
         }
     }
 
@@ -401,36 +399,37 @@ impl Notifications {
         out
     }
 
-    /// Takes that `unreadable` are the Remotes that do not let this side read
-    /// their Sessions, and `unanswerable` those that do not let it answer their
-    /// Interventions: what is owed there calls nobody here, all that is held of
-    /// one that cannot be read goes, and one that comes to allow either is
-    /// raised for and read again.
-    pub(crate) fn know_access(
+    /// Takes what each Remote lets this side do there.
+    pub(crate) fn know_access(&mut self, access: KnownAccess) {
+        self.access = access;
+    }
+
+    /// Takes what moved of it: what is owed on a Remote that does not let this
+    /// side answer it calls nobody here, all that is held of one that may be
+    /// read no longer goes, and one that comes to allow either is raised for
+    /// and read again.
+    pub(crate) fn access_moved(
         &mut self,
-        unreadable: HashSet<Outlook>,
-        unanswerable: HashSet<Outlook>,
+        moved: &AccessMoved,
         open_route: Option<&SessionReference>,
         setting: NotificationEvents,
         now: Instant,
     ) -> Vec<NotificationChange> {
-        let answerable_again = self.unanswerable.difference(&unanswerable).next().is_some();
         let mut out = Vec::new();
-        if self.unanswerable != unanswerable {
-            self.unanswerable = unanswerable.clone();
-            // Ahead of settling what stands, which counts anew what is owed.
-            if answerable_again {
-                out.extend(self.call_for_what_is_owed(open_route, setting, now));
-            }
+        // Ahead of settling what stands, which counts anew what is owed.
+        if moved.operable {
+            out.extend(self.call_for_what_is_owed(open_route, setting, now));
+        }
+        if moved.operable || moved.inoperable {
+            let access = self.access.clone();
             out.extend(
-                self.settle_standing_calls(|_, target, _| unanswerable.contains(&target.origin)),
+                self.settle_standing_calls(|_, target, _| !access.on(&target.origin).operates()),
             );
         }
-        let before = std::mem::replace(&mut self.unreadable, unreadable.clone());
-        for origin in unreadable.difference(&before) {
+        for origin in &moved.unreadable {
             out.extend(self.purge_origin(origin));
         }
-        for origin in before.difference(&unreadable) {
+        for origin in &moved.readable {
             if self.hold_paired_remote_catalogs {
                 self.origin_sync
                     .insert(origin.clone(), OriginSync::AwaitingInitial);
@@ -470,7 +469,7 @@ impl Notifications {
             &summary.standing_inputs,
             &self.pairings,
             &self.unreachable,
-            &self.unanswerable,
+            &self.access,
         )
     }
 
@@ -1060,8 +1059,6 @@ impl Notifications {
         renames.rekey_origin_map(&mut self.origin_sync);
         renames.rekey_origin_set(&mut self.incompatible_origins);
         renames.rekey_origin_set(&mut self.unreachable);
-        renames.rekey_origin_set(&mut self.unanswerable);
-        renames.rekey_origin_set(&mut self.unreadable);
         renames.rekey_reference_map(&mut self.tracked);
         renames.rekey_reference_map(&mut self.held);
         renames.rekey_reference_map(&mut self.own_unfocused_views);
@@ -1101,7 +1098,7 @@ impl Notifications {
 
     fn tracks_origin_for_listing(&self, origin: &Outlook) -> bool {
         *origin == Outlook::Local
-            || (self.hold_paired_remote_catalogs && !self.unreadable.contains(origin))
+            || (self.hold_paired_remote_catalogs && self.access.on(origin).reads())
     }
 
     fn queue_listing(&mut self, origin: Outlook) {
@@ -1501,13 +1498,6 @@ impl TrackedSession {
     }
 }
 
-/// The first Intervention the tree headed by `heading` owes the reader, as
-/// `inputs` say: its own, then each Subagent's. Answers the Session choosing
-/// it opens — a Subagent's own where `pairings` reach it, and otherwise the
-/// heading Session — and whether a Subagent owes it. What a Subagent on a
-/// Remote in `unreachable` owes counts for nothing while that Remote does
-/// not answer, nor anything on one in `unanswerable`, which does not let
-/// this side answer it.
 /// An Intervention a tree owes the reader, and the Session choosing its
 /// Notification opens.
 struct OwedIntervention {
@@ -1526,19 +1516,26 @@ impl OwedIntervention {
     }
 }
 
+/// The first Intervention the tree headed by `heading` owes the reader, as
+/// `inputs` say: its own, then each Subagent's. Answers the Session choosing
+/// it opens — a Subagent's own where `pairings` reach it, and otherwise the
+/// heading Session — and whether a Subagent owes it. What a Subagent on a
+/// Remote in `unreachable` owes counts for nothing while that Remote does
+/// not answer, nor anything on one that, as `access` says, does not let this
+/// side answer it.
 fn first_owed_intervention(
     heading: &SessionReference,
     inputs: &SessionStandingInputs,
     pairings: &Pairings,
     unreachable: &HashSet<Outlook>,
-    unanswerable: &HashSet<Outlook>,
+    access: &KnownAccess,
 ) -> Option<OwedIntervention> {
     let own = |intervention| OwedIntervention {
         intervention,
         target: heading.clone(),
         by_subagent: false,
     };
-    let answerable = !unanswerable.contains(&heading.origin);
+    let answerable = access.on(&heading.origin).operates();
     if answerable && !inputs.pending_approvals.is_empty() {
         return Some(own(InterventionKind::Approval));
     }
@@ -1556,7 +1553,7 @@ fn first_owed_intervention(
         let target = match pairings.reach(Named::interventions(&heading.origin, subagent)) {
             Reach::Paired(lives_on) => {
                 if (lives_on != heading.origin && unreachable.contains(&lives_on))
-                    || unanswerable.contains(&lives_on)
+                    || !access.on(&lives_on).operates()
                 {
                     continue;
                 }

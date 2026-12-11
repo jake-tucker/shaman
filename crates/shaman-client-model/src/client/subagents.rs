@@ -313,7 +313,7 @@ impl ClientModel {
                     posture_plain_words(&posture.value)
                 }
             }),
-            posture_capped_by: posture.filter(|posture| posture.clamped).map(|_| {
+            why_posture_capped: posture.filter(|posture| posture.clamped).map(|_| {
                 // On a Remote it is this side that is held to a limit, and on
                 // this machine the Peer the Subagent, or the one that spawned
                 // it here, works for.
@@ -1232,7 +1232,7 @@ mod tests {
             open_attached(model, SessionReference::new(origin, r), snapshot.clone());
             let bar = model.subagent_bar().expect("a Subagent's bar stands");
             assert_eq!(bar.posture.as_deref(), Some("Accept edits (capped)"));
-            assert_eq!(bar.posture_capped_by.as_deref(), Some(capped_by));
+            assert_eq!(bar.why_posture_capped.as_deref(), Some(capped_by));
         }
     }
 

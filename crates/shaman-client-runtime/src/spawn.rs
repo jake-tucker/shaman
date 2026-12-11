@@ -1,7 +1,11 @@
 //! The work the runtime spawns to carry out what a Client asks, and the
 //! answers each comes back with.
 
-use std::{future::Future, path::PathBuf};
+use std::{
+    future::Future,
+    path::PathBuf,
+    sync::{Arc, Mutex, MutexGuard},
+};
 
 use anyhow::{Result, anyhow};
 use shaman_client_model::{
@@ -14,7 +18,7 @@ use shaman_client_model::{
     listing::SessionListRequest,
     metrics::MetricsReadRefusal,
     model_picker::ModelListRequest,
-    remote_access::RemoteAccess,
+    remote_access::KnownAccess,
     session::AttachFailure,
     submission::{CreationAttempt, PreparationAttempt, PreparationFailure},
     workspaces::{WorkspaceListRequest, WorkspaceResolutionSurface},
@@ -26,18 +30,19 @@ use shaman_managed_client::{
 };
 use shaman_protocol::{
     Activity, ActivityId, AdmitPromptRequest, AgentSelection, AgentSelectionOperationId,
-    ApprovalId, ApprovalOutcome, AttachmentId, CheckoutRemovalTarget, CompactSessionRequest,
-    CreateSessionRequest, Decision, InsightsQuery, ListDirectoryRequest, ManualCompactionRefusal,
-    ModelCatalog, MoveOutcome, MoveSessionRequest, Outlook, PrepareCheckoutResult, PromptId,
-    QuestionnaireId, QuestionnaireOutcome, QuestionnaireSubmission, RemoveCheckoutRequest,
-    RemoveCheckoutResult, ResolvedWorkspace, SessionError, SessionErrorCode, SessionId,
-    SessionListItem, SessionReference, SessionSnapshot, SettingMutation, SkillCatalog,
-    SkillCatalogRequest, UpdateAgentSelectionRequest, UpdateApprovalPostureRequest,
-    UsageMetricsQuery, ViewSessionOperationId, ViewSessionRequest, WorkspaceId, WorkspaceListing,
+    ApprovalId, ApprovalOutcome, ApprovalPosture, AttachmentId, CheckoutRemovalTarget,
+    CompactSessionRequest, CreateSessionRequest, Decision, InsightsQuery, ListDirectoryRequest,
+    ManualCompactionRefusal, ModelCatalog, MoveOutcome, MoveSessionRequest, Outlook, PeerRefusal,
+    PrepareCheckoutResult, PromptId, QuestionnaireId, QuestionnaireOutcome,
+    QuestionnaireSubmission, RemoveCheckoutRequest, RemoveCheckoutResult, ResolvedWorkspace,
+    SessionError, SessionErrorCode, SessionId, SessionListItem, SessionReference, SessionSnapshot,
+    SettingMutation, SkillCatalog, SkillCatalogRequest, UpdateAgentSelectionRequest,
+    UpdateApprovalPostureRequest, UsageMetricsQuery, ViewSessionOperationId, ViewSessionRequest,
+    WorkspaceId, WorkspaceListing,
 };
 use tokio::{sync::mpsc::UnboundedSender, task::JoinHandle};
 
-use crate::{Client, RuntimeEvent, attach::AttachOperationId};
+use crate::{Client, RuntimeEvent, Whereabouts, attach::AttachOperationId};
 
 /// What spawned work answers the runtime with, before the runtime hands
 /// anything out.
@@ -66,6 +71,95 @@ pub(crate) enum Arrival {
     },
     /// An answer handed out as it came.
     Answer(RuntimeEvent),
+}
+
+/// Where spawned work answers the runtime, and how it says what a Remote
+/// refused: in the words every Client says it in, by what is known as the
+/// refusal comes.
+#[derive(Clone)]
+pub(crate) struct Arrivals {
+    sender: UnboundedSender<Arrival>,
+    standing: Arc<Mutex<Standing>>,
+}
+
+/// What a refusal is judged by.
+#[derive(Default)]
+struct Standing {
+    /// What each Remote lets this side do there, as last listed.
+    access: KnownAccess,
+    /// The Session open, and the Approval Posture it was last seen under.
+    held: Option<(SessionReference, ApprovalPosture)>,
+}
+
+impl Arrivals {
+    pub(crate) fn new(sender: UnboundedSender<Arrival>) -> Self {
+        Self {
+            sender,
+            standing: Arc::default(),
+        }
+    }
+
+    /// Sends `arrival`, refused only once the run has ended.
+    pub(crate) fn send(&self, arrival: Arrival) -> Result<(), ()> {
+        self.sender.send(arrival).map_err(drop)
+    }
+
+    fn is_closed(&self) -> bool {
+        self.sender.is_closed()
+    }
+
+    fn standing(&self) -> MutexGuard<'_, Standing> {
+        self.standing
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+
+    /// Takes what each Remote lets this side do there.
+    pub(crate) fn know_access(&self, access: KnownAccess) {
+        self.standing().access = access;
+    }
+
+    /// Takes where the Client is, its open Session's posture with it.
+    pub(crate) fn know_whereabouts(&self, whereabouts: &Whereabouts) {
+        self.standing().held = whereabouts
+            .session
+            .clone()
+            .zip(whereabouts.held_posture.clone());
+    }
+
+    /// What `origin` refused this side for what it may not do there, where
+    /// `error` is such a refusal: what it names that this build does not know
+    /// is said in its own words (ADR-0078). `worked_on` is the Session whose
+    /// work was asked for, where any was: a refusal for its Posture Ceiling is
+    /// said by the posture that Session holds.
+    fn not_allowed(
+        &self,
+        origin: &Outlook,
+        worked_on: Option<&SessionReference>,
+        error: &anyhow::Error,
+    ) -> Option<String> {
+        let refusal = peer_refusal(error)?;
+        origin.remote_name()?;
+        let standing = self.standing();
+        let held = standing
+            .held
+            .as_ref()
+            .filter(|(session, _)| Some(session) == worked_on)
+            .map(|(_, posture)| posture);
+        Some(standing.access.naming(origin).refusal(&refusal, held))
+    }
+
+    /// Why `origin` did not do what was asked of it, as a reader is told.
+    fn said(&self, origin: &Outlook, error: &anyhow::Error) -> String {
+        self.not_allowed(origin, None, error)
+            .unwrap_or_else(|| error.to_string())
+    }
+
+    /// Why `session`'s Server did not do the work asked of `session`.
+    fn said_of(&self, session: &SessionReference, error: &anyhow::Error) -> String {
+        self.not_allowed(&session.origin, Some(session), error)
+            .unwrap_or_else(|| error.to_string())
+    }
 }
 
 /// What a thumbnail fetch came to, the Client's drawable made.
@@ -250,7 +344,7 @@ pub(crate) fn spawn_origin_catalog_forwarder(
     mut subscription: SessionCatalogSubscription,
     origin: Outlook,
     id: u64,
-    arrivals: UnboundedSender<Arrival>,
+    arrivals: Arrivals,
 ) -> JoinHandle<()> {
     tokio::spawn(async move {
         while let Some(event) = subscription.next().await {
@@ -280,7 +374,7 @@ pub(crate) fn spawn_origin_catalog_retry_forwarder(
     origin: Outlook,
     id: u64,
     wake_done: tokio::sync::oneshot::Sender<()>,
-    arrivals: UnboundedSender<Arrival>,
+    arrivals: Arrivals,
 ) -> JoinHandle<()> {
     tokio::spawn(async move {
         if let Outlook::Remote(ref name) = origin {
@@ -309,10 +403,12 @@ pub(crate) fn spawn_workspace_resolution(
     surface: WorkspaceResolutionSurface,
     request_id: u64,
     resolution: impl Future<Output = Result<ResolvedWorkspace>> + Send + 'static,
-    arrivals: UnboundedSender<Arrival>,
+    arrivals: Arrivals,
 ) -> JoinHandle<()> {
     tokio::spawn(async move {
-        let result = resolution.await.map_err(|error| said(&outlook, &error));
+        let result = resolution
+            .await
+            .map_err(|error| arrivals.said(&outlook, &error));
         let _ = arrivals.send(Arrival::Workspace(WorkspaceResolutionResult {
             outlook,
             surface,
@@ -328,7 +424,7 @@ pub(crate) fn spawn_attachment_upload(
     commands: SessionCommands,
     paste: PasteId,
     png: Vec<u8>,
-    arrivals: UnboundedSender<Arrival>,
+    arrivals: Arrivals,
 ) {
     tokio::spawn(async move {
         let answer = match commands.upload_attachment(png).await {
@@ -404,7 +500,7 @@ pub(crate) fn spawn_attachment_check(
     commands: SessionCommands,
     check: AttachmentCheckId,
     attachments: Vec<AttachmentId>,
-    arrivals: UnboundedSender<Arrival>,
+    arrivals: Arrivals,
 ) {
     tokio::spawn(async move {
         let result = missing_attachments(&commands, attachments)
@@ -421,7 +517,7 @@ pub(crate) fn spawn_context_breakdown_read(
     commands: SessionCommands,
     session_id: SessionId,
     request_id: uuid::Uuid,
-    arrivals: UnboundedSender<Arrival>,
+    arrivals: Arrivals,
 ) {
     tokio::spawn(async move {
         let result = commands
@@ -444,7 +540,7 @@ pub(crate) fn spawn_file_change_diffs_read(
     session: SessionReference,
     activity_id: ActivityId,
     revision: u32,
-    arrivals: UnboundedSender<Arrival>,
+    arrivals: Arrivals,
 ) {
     tokio::spawn(async move {
         let result = commands
@@ -485,7 +581,7 @@ pub(crate) fn spawn_usage_metrics_read(
     commands: SessionCommands,
     query: UsageMetricsQuery,
     request_id: uuid::Uuid,
-    arrivals: UnboundedSender<Arrival>,
+    arrivals: Arrivals,
 ) {
     tokio::spawn(async move {
         let result = commands
@@ -506,7 +602,7 @@ pub(crate) fn spawn_insights_read(
     commands: SessionCommands,
     query: InsightsQuery,
     request_id: uuid::Uuid,
-    arrivals: UnboundedSender<Arrival>,
+    arrivals: Arrivals,
 ) {
     tokio::spawn(async move {
         let result = commands
@@ -576,7 +672,7 @@ pub(crate) fn spawn_checkout_preparation(
     attempt: PreparationAttempt,
     prompt_id: PromptId,
     request: shaman_protocol::PrepareCheckoutRequest,
-    arrivals: UnboundedSender<Arrival>,
+    arrivals: Arrivals,
 ) {
     tokio::spawn(async move {
         let result = match commands.prepare_checkout(request).await {
@@ -593,10 +689,8 @@ pub(crate) fn spawn_checkout_preparation(
                     server_not_reached: error
                         .chain()
                         .any(|cause| cause.downcast_ref::<NotReached>().is_some()),
-                    forbidden: error
-                        .downcast_ref::<SessionError>()
-                        .is_some_and(|refusal| refusal.code.is_peer_refusal()),
-                    error: said(&outlook, &error),
+                    forbidden: peer_refusal(&error).is_some(),
+                    error: arrivals.said(&outlook, &error),
                 },
                 outlook,
                 attempt,
@@ -612,7 +706,7 @@ pub(crate) fn spawn_session_creation(
     outlook: Outlook,
     attempt: CreationAttempt,
     request: CreateSessionRequest,
-    arrivals: UnboundedSender<Arrival>,
+    arrivals: Arrivals,
 ) -> JoinHandle<()> {
     let prompt_id = request.prompt.id;
     spawn_prompt_delivery(
@@ -635,7 +729,7 @@ pub(crate) fn spawn_prompt_admission(
     commands: SessionCommands,
     session: SessionReference,
     request: AdmitPromptRequest,
-    arrivals: UnboundedSender<Arrival>,
+    arrivals: Arrivals,
 ) {
     let prompt_id = request.prompt.id;
     let outlook = session.origin.clone();
@@ -662,14 +756,17 @@ fn spawn_prompt_delivery(
     session: Option<SessionReference>,
     creation_attempt: Option<CreationAttempt>,
     prompt_id: PromptId,
-    arrivals: UnboundedSender<Arrival>,
+    arrivals: Arrivals,
     deliver: impl Future<Output = Result<SubmissionResult>> + Send + 'static,
 ) -> JoinHandle<()> {
     tokio::spawn(async move {
         let result = deliver.await.unwrap_or_else(|error| {
             let code = error.downcast_ref::<SessionError>().map(|error| error.code);
             SubmissionResult::PromptDeliveryFailed {
-                error: said(&outlook, &error),
+                error: match &session {
+                    Some(session) => arrivals.said_of(session, &error),
+                    None => arrivals.said(&outlook, &error),
+                },
                 outlook,
                 session,
                 creation_attempt,
@@ -685,7 +782,7 @@ pub(crate) fn spawn_skill_catalog_operation(
     commands: SessionCommands,
     outlook: Outlook,
     request: SkillCatalogRequest,
-    arrivals: UnboundedSender<Arrival>,
+    arrivals: Arrivals,
     operation: SkillCatalogOperation,
 ) -> JoinHandle<()> {
     tokio::spawn(async move {
@@ -700,7 +797,7 @@ pub(crate) fn spawn_skill_catalog_operation(
                 catalog,
             },
             Err(error) => SkillCatalogResult::Failed {
-                error: said(&outlook, &error),
+                error: arrivals.said(&outlook, &error),
                 outlook,
                 request,
             },
@@ -713,7 +810,7 @@ pub(crate) fn spawn_landing_agent_selection_confirmation(
     commands: SessionCommands,
     outlook: Outlook,
     selection: AgentSelection,
-    arrivals: UnboundedSender<Arrival>,
+    arrivals: Arrivals,
 ) {
     tokio::spawn(async move {
         let result = match commands.confirm_landing_agent_selection(selection).await {
@@ -721,7 +818,7 @@ pub(crate) fn spawn_landing_agent_selection_confirmation(
                 SubmissionResult::LandingAgentSelectionConfirmed { outlook, selection }
             }
             Err(error) => SubmissionResult::LandingAgentSelectionConfirmationFailed {
-                error: said(&outlook, &error),
+                error: arrivals.said(&outlook, &error),
                 outlook,
             },
         };
@@ -733,7 +830,7 @@ pub(crate) fn spawn_agent_selection_update(
     commands: SessionCommands,
     session: SessionReference,
     request: UpdateAgentSelectionRequest,
-    arrivals: UnboundedSender<Arrival>,
+    arrivals: Arrivals,
 ) {
     tokio::spawn(async move {
         let operation_id = request.operation_id;
@@ -747,7 +844,7 @@ pub(crate) fn spawn_agent_selection_update(
                 selection,
             },
             Err(error) => SubmissionResult::AgentSelectionUpdateFailed {
-                error: said(&session.origin, &error),
+                error: arrivals.said(&session.origin, &error),
                 session,
                 operation_id,
             },
@@ -809,7 +906,7 @@ pub(crate) fn workspace_listing_failure_reason(error: &anyhow::Error) -> String 
 pub(crate) fn spawn_session_listing(
     commands: SessionCommands,
     request: SessionListRequest,
-    arrivals: UnboundedSender<Arrival>,
+    arrivals: Arrivals,
 ) -> JoinHandle<()> {
     spawn_session_listing_after(commands, request, None, arrivals)
 }
@@ -821,7 +918,7 @@ pub(crate) fn spawn_session_listing_after(
     commands: SessionCommands,
     request: SessionListRequest,
     after: Option<tokio::sync::oneshot::Receiver<()>>,
-    arrivals: UnboundedSender<Arrival>,
+    arrivals: Arrivals,
 ) -> JoinHandle<()> {
     tokio::spawn(async move {
         if let Some(after) = after {
@@ -846,7 +943,7 @@ pub(crate) fn spawn_session_listing_after(
 pub(crate) fn spawn_workspace_listing(
     commands: SessionCommands,
     request: WorkspaceListRequest,
-    arrivals: UnboundedSender<Arrival>,
+    arrivals: Arrivals,
 ) -> JoinHandle<()> {
     tokio::spawn(async move {
         let result = match commands.list_workspaces().await {
@@ -867,7 +964,7 @@ pub(crate) fn spawn_session_attach(
     commands: SessionCommands,
     reference: SessionReference,
     operation: AttachOperationId,
-    arrivals: UnboundedSender<Arrival>,
+    arrivals: Arrivals,
 ) -> JoinHandle<()> {
     tokio::spawn(async move {
         let session_id = reference.session_id;
@@ -892,7 +989,7 @@ pub(crate) fn spawn_session_attach(
             reference: reference.clone(),
             operation,
             failure: AttachFailure {
-                error: said(&reference.origin, &error),
+                error: arrivals.said(&reference.origin, &error),
                 // The Server says it holds no Session by this id.
                 session_not_found: error
                     .chain()
@@ -952,12 +1049,18 @@ pub(crate) enum SessionOperation {
 }
 
 impl SessionOperation {
-    async fn run(self, commands: SessionCommands, session: SessionReference) -> SubmissionResult {
+    async fn run(
+        self,
+        commands: SessionCommands,
+        session: SessionReference,
+        arrivals: &Arrivals,
+    ) -> SubmissionResult {
         match self {
             Self::PromotePrompt {
                 session_id,
                 prompt_id,
             } => promotion_result(
+                arrivals,
                 session,
                 commands
                     .promote_prompt(session_id, prompt_id)
@@ -970,21 +1073,24 @@ impl SessionOperation {
             } => match commands.cancel_prompt(session_id, prompt_id).await {
                 Ok(_) => SubmissionResult::OperationSucceeded,
                 Err(error) => SubmissionResult::PromptCancelFailed {
-                    error: said(&session.origin, &error),
+                    error: arrivals.said_of(&session, &error),
                     session,
                     prompt_id,
                 },
             },
-            Self::InterruptSession { session_id } => {
-                interrupt_result(session, commands.interrupt_session(session_id).await)
-            }
+            Self::InterruptSession { session_id } => interrupt_result(
+                arrivals,
+                session,
+                commands.interrupt_session(session_id).await,
+            ),
             Self::CompactSession {
                 session_id,
                 request,
             } => match commands.compact_session(session_id, request).await {
                 Ok(()) => SubmissionResult::OperationSucceeded,
                 Err(error) => SubmissionResult::OperationFailed {
-                    error: not_allowed(&session.origin, &error)
+                    error: arrivals
+                        .not_allowed(&session.origin, Some(&session), &error)
                         .unwrap_or_else(|| compaction_refusal(&error)),
                     session,
                     asked_from: None,
@@ -1000,7 +1106,7 @@ impl SessionOperation {
                     outcome: Box::new(outcome),
                 },
                 Err(error) => SubmissionResult::SessionMoveFailed {
-                    error: said(&session.origin, &error),
+                    error: arrivals.said_of(&session, &error),
                     session,
                 },
             },
@@ -1011,7 +1117,7 @@ impl SessionOperation {
                 settled,
             } => match commands.settle_session(session_id, settled).await {
                 Ok(_) if settled => SubmissionResult::SessionSettled(session),
-                result => operation_result(session, result.map(|_| ())),
+                result => operation_result(arrivals, session, result.map(|_| ())),
             },
             Self::SubmitDecision {
                 session_id,
@@ -1036,9 +1142,9 @@ impl SessionOperation {
                         })
                 });
                 let error = match outcome {
-                    Some(ApprovalOutcome::Decided) => {
-                        delivery.err().map(|error| said(&session.origin, &error))
-                    }
+                    Some(ApprovalOutcome::Decided) => delivery
+                        .err()
+                        .map(|error| arrivals.said_of(&session, &error)),
                     Some(ApprovalOutcome::DeliveryUncertain) => Some(
                         "Provider delivery is uncertain. This decision will not be resent.".into(),
                     ),
@@ -1052,7 +1158,9 @@ impl SessionOperation {
                         "Decision status is unconfirmed. Reconnect to check before retrying."
                             .into(),
                     ),
-                    _ => delivery.err().map(|error| said(&session.origin, &error)),
+                    _ => delivery
+                        .err()
+                        .map(|error| arrivals.said_of(&session, &error)),
                 };
                 SubmissionResult::ApprovalReconciled {
                     session,
@@ -1099,7 +1207,9 @@ impl SessionOperation {
                         "Submission status is unconfirmed. Reconnect to check before retrying."
                             .into(),
                     ),
-                    _ => delivery.err().map(|error| said(&session.origin, &error)),
+                    _ => delivery
+                        .err()
+                        .map(|error| arrivals.said_of(&session, &error)),
                 };
                 SubmissionResult::QuestionnaireReconciled {
                     session,
@@ -1112,11 +1222,10 @@ impl SessionOperation {
     }
 }
 
-/// What `origin` refused this side for what it may not do there, in the words
-/// every Client says it in, where `error` is such a refusal: what it names that
-/// this build does not know is said in its own (ADR-0078).
-fn not_allowed(origin: &Outlook, error: &anyhow::Error) -> Option<String> {
-    let refusal = error.chain().find_map(|cause| {
+/// What a Remote refused this side for what it may not do there, where `error`
+/// is such a refusal, however it is wrapped.
+fn peer_refusal(error: &anyhow::Error) -> Option<PeerRefusal> {
+    error.chain().find_map(|cause| {
         cause
             .downcast_ref::<SessionError>()
             .and_then(SessionError::peer_refusal)
@@ -1124,13 +1233,7 @@ fn not_allowed(origin: &Outlook, error: &anyhow::Error) -> Option<String> {
                 let failed = cause.downcast_ref::<SessionStreamError>()?;
                 failed.forbidden().cloned()
             })
-    })?;
-    Some(RemoteAccess::new(origin.remote_name()?, None).refusal(&refusal, None))
-}
-
-/// Why `origin` did not do what was asked of it, as a reader is told.
-fn said(origin: &Outlook, error: &anyhow::Error) -> String {
-    not_allowed(origin, error).unwrap_or_else(|| error.to_string())
+    })
 }
 
 /// Why the server would not compact a Session, in the client's own words for
@@ -1164,6 +1267,7 @@ pub(crate) fn compaction_refusal(error: &anyhow::Error) -> String {
 /// work having ended on its own, or the Move it would have let go having applied
 /// meanwhile, between the reader asking and the Server hearing.
 pub(crate) fn interrupt_result(
+    arrivals: &Arrivals,
     session: SessionReference,
     result: anyhow::Result<()>,
 ) -> SubmissionResult {
@@ -1175,17 +1279,22 @@ pub(crate) fn interrupt_result(
     if nothing_left {
         return SubmissionResult::OperationSucceeded;
     }
-    operation_result(session, result)
+    operation_result(arrivals, session, result)
 }
 
 /// What a promotion to steer came to: a refusal leaves the Prompt queued, and
 /// the composer line says why in the words `shaman_client_model::promotion`
 /// gives it.
-fn promotion_result(session: SessionReference, result: anyhow::Result<()>) -> SubmissionResult {
+fn promotion_result(
+    arrivals: &Arrivals,
+    session: SessionReference,
+    result: anyhow::Result<()>,
+) -> SubmissionResult {
     operation_result(
+        arrivals,
         session,
         result.map_err(|error| match error.downcast_ref::<SessionError>() {
-            Some(refusal) if !refusal.code.is_peer_refusal() => anyhow!(
+            Some(refusal) if peer_refusal(&error).is_none() => anyhow!(
                 shaman_client_model::promotion::promotion_refusal_text(refusal)
             ),
             _ => error,
@@ -1193,11 +1302,15 @@ fn promotion_result(session: SessionReference, result: anyhow::Result<()>) -> Su
     )
 }
 
-fn operation_result(session: SessionReference, result: anyhow::Result<()>) -> SubmissionResult {
+fn operation_result(
+    arrivals: &Arrivals,
+    session: SessionReference,
+    result: anyhow::Result<()>,
+) -> SubmissionResult {
     match result {
         Ok(()) => SubmissionResult::OperationSucceeded,
         Err(error) => SubmissionResult::OperationFailed {
-            error: said(&session.origin, &error),
+            error: arrivals.said_of(&session, &error),
             session,
             asked_from: None,
         },
@@ -1209,10 +1322,10 @@ pub(crate) fn spawn_session_operation(
     session: SessionReference,
     asked_from: Option<SessionReference>,
     operation: SessionOperation,
-    arrivals: UnboundedSender<Arrival>,
+    arrivals: Arrivals,
 ) {
     tokio::spawn(async move {
-        let result = match operation.run(commands, session).await {
+        let result = match operation.run(commands, session, &arrivals).await {
             SubmissionResult::OperationFailed { session, error, .. } => {
                 SubmissionResult::OperationFailed {
                     session,
@@ -1242,7 +1355,7 @@ pub(crate) fn spawn_session_view(commands: SessionCommands, session: SessionRefe
                 },
             )
             .await
-            && not_allowed(&session.origin, &error).is_none()
+            && peer_refusal(&error).is_none()
         {
             tracing::warn!(
                 session_id = %session.session_id,
@@ -1256,7 +1369,7 @@ pub(crate) fn spawn_session_view(commands: SessionCommands, session: SessionRefe
 pub(crate) fn spawn_session_subscription(
     commands: SessionCommands,
     reference: SessionReference,
-    arrivals: UnboundedSender<Arrival>,
+    arrivals: Arrivals,
 ) -> JoinHandle<()> {
     tokio::spawn(async move {
         let session_id = reference.session_id;
@@ -1302,7 +1415,7 @@ pub(crate) fn spawn_directory_listing(
     commands: SessionCommands,
     listing_id: DirectoryListingId,
     request: ListDirectoryRequest,
-    arrivals: UnboundedSender<Arrival>,
+    arrivals: Arrivals,
 ) {
     tokio::spawn(async move {
         let result = commands
@@ -1341,7 +1454,7 @@ pub(crate) fn spawn_workspace_description_set(
     workspace_id: WorkspaceId,
     path: PathBuf,
     description: String,
-    arrivals: UnboundedSender<Arrival>,
+    arrivals: Arrivals,
 ) {
     tokio::spawn(async move {
         let arrival = match commands
@@ -1353,7 +1466,7 @@ pub(crate) fn spawn_workspace_description_set(
                 workspace_id,
             }),
             Err(error) => Arrival::Submission(SubmissionResult::WorkspaceDescriptionSetFailed {
-                error: said(&origin, &error),
+                error: arrivals.said(&origin, &error),
                 origin,
                 workspace_id,
             }),
@@ -1367,7 +1480,7 @@ pub(crate) fn spawn_preview_checkout_removal(
     outlook: Outlook,
     request_id: CheckoutRemovalId,
     target: CheckoutRemovalTarget,
-    arrivals: UnboundedSender<Arrival>,
+    arrivals: Arrivals,
 ) {
     tokio::spawn(async move {
         let result = commands
@@ -1380,7 +1493,7 @@ pub(crate) fn spawn_preview_checkout_removal(
                     error: None,
                 })
             })
-            .map_err(|error| said(&outlook, &error));
+            .map_err(|error| arrivals.said(&outlook, &error));
         let _ = arrivals.send(Arrival::Submission(SubmissionResult::CheckoutRemoval {
             outlook,
             request_id,
@@ -1394,14 +1507,14 @@ pub(crate) fn spawn_remove_checkout(
     outlook: Outlook,
     request_id: CheckoutRemovalId,
     request: RemoveCheckoutRequest,
-    arrivals: UnboundedSender<Arrival>,
+    arrivals: Arrivals,
 ) {
     tokio::spawn(async move {
         let result = commands
             .remove_checkout(request)
             .await
             .map(Box::new)
-            .map_err(|error| said(&outlook, &error));
+            .map_err(|error| arrivals.said(&outlook, &error));
         let _ = arrivals.send(Arrival::Submission(SubmissionResult::CheckoutRemoval {
             outlook,
             request_id,
@@ -1415,7 +1528,7 @@ pub(crate) fn spawn_remove_checkout(
 pub(crate) fn spawn_model_listing(
     commands: SessionCommands,
     request: ModelListRequest,
-    arrivals: UnboundedSender<Arrival>,
+    arrivals: Arrivals,
 ) -> JoinHandle<()> {
     tokio::spawn(async move {
         let listing_error = match commands.list_models().await {
@@ -1452,7 +1565,7 @@ pub(crate) fn spawn_approval_posture_update(
     commands: SessionCommands,
     session: SessionReference,
     request: UpdateApprovalPostureRequest,
-    arrivals: UnboundedSender<Arrival>,
+    arrivals: Arrivals,
 ) {
     tokio::spawn(async move {
         let event = match commands
@@ -1461,7 +1574,7 @@ pub(crate) fn spawn_approval_posture_update(
         {
             Ok(_) => RuntimeEvent::ApprovalPostureUpdated { session },
             Err(error) => RuntimeEvent::ApprovalPostureUpdateFailed {
-                error: said(&session.origin, &error),
+                error: arrivals.said(&session.origin, &error),
                 session,
             },
         };
@@ -1476,7 +1589,7 @@ pub(crate) fn spawn_setting_mutation(
     commands: Administration,
     request_id: u64,
     mutation: SettingMutation,
-    arrivals: UnboundedSender<Arrival>,
+    arrivals: Arrivals,
 ) {
     tokio::spawn(async move {
         let event = match commands.mutate_setting(mutation).await {
@@ -1499,7 +1612,7 @@ pub(crate) fn spawn_title_proposal_offer(
     commands: SessionCommands,
     session_id: SessionId,
     opening_id: u64,
-    arrivals: UnboundedSender<Arrival>,
+    arrivals: Arrivals,
 ) {
     tokio::spawn(async move {
         let offered = commands
@@ -1519,7 +1632,7 @@ pub(crate) fn spawn_title_proposal(
     commands: SessionCommands,
     session_id: SessionId,
     request_id: u64,
-    arrivals: UnboundedSender<Arrival>,
+    arrivals: Arrivals,
 ) -> JoinHandle<()> {
     tokio::spawn(async move {
         let result = commands
@@ -1541,13 +1654,13 @@ pub(crate) fn spawn_session_title_set(
     commands: SessionCommands,
     session: SessionReference,
     title: String,
-    arrivals: UnboundedSender<Arrival>,
+    arrivals: Arrivals,
 ) {
     tokio::spawn(async move {
         let event = match commands.set_session_title(session.session_id, &title).await {
             Ok(_) => RuntimeEvent::SessionTitleSaved { session },
             Err(error) => RuntimeEvent::SessionTitleSetFailed {
-                error: said(&session.origin, &error),
+                error: arrivals.said(&session.origin, &error),
                 session,
             },
         };
@@ -1560,7 +1673,7 @@ pub(crate) fn spawn_session_title_set(
 pub(crate) fn spawn_session_delete(
     commands: SessionCommands,
     session: SessionReference,
-    arrivals: UnboundedSender<Arrival>,
+    arrivals: Arrivals,
 ) {
     tokio::spawn(async move {
         let event = match commands.delete_session(session.session_id).await {
@@ -1568,7 +1681,7 @@ pub(crate) fn spawn_session_delete(
             Err(error) => {
                 let code = error.downcast_ref::<SessionError>().map(|e| e.code);
                 RuntimeEvent::SessionDeletionFailed {
-                    error: said(&session.origin, &error),
+                    error: arrivals.said(&session.origin, &error),
                     session,
                     code,
                 }
@@ -1583,13 +1696,13 @@ pub(crate) fn spawn_session_icon_set(
     commands: SessionCommands,
     session: SessionReference,
     icon: String,
-    arrivals: UnboundedSender<Arrival>,
+    arrivals: Arrivals,
 ) {
     tokio::spawn(async move {
         let event = match commands.set_session_icon(session.session_id, &icon).await {
             Ok(_) => RuntimeEvent::SessionIconSet { session },
             Err(error) => RuntimeEvent::SessionIconSetFailed {
-                error: said(&session.origin, &error),
+                error: arrivals.said(&session.origin, &error),
                 session,
             },
         };
@@ -1603,7 +1716,7 @@ pub(crate) fn spawn_workspace_icon_set(
     origin: Outlook,
     workspace_id: WorkspaceId,
     icon: String,
-    arrivals: UnboundedSender<Arrival>,
+    arrivals: Arrivals,
 ) {
     tokio::spawn(async move {
         let event = match commands.set_workspace_icon(&workspace_id, &icon).await {
@@ -1612,7 +1725,7 @@ pub(crate) fn spawn_workspace_icon_set(
                 workspace_id,
             },
             Err(error) => RuntimeEvent::WorkspaceIconSetFailed {
-                error: said(&origin, &error),
+                error: arrivals.said(&origin, &error),
                 origin,
                 workspace_id,
             },
@@ -1649,7 +1762,7 @@ pub(crate) fn spawn_update_ask(
     claimant: uuid::Uuid,
     apply_spawn: crate::runtime::ApplySpawn,
     updates: Option<crate::runtime::UpdateFiles>,
-    arrivals: UnboundedSender<Arrival>,
+    arrivals: Arrivals,
 ) {
     use shaman_client_model::update::{UpdateAnswer, UpdateAsk, working_titles};
     tokio::spawn(async move {
@@ -1731,7 +1844,7 @@ pub(crate) fn spawn_update_ask(
 pub(crate) fn spawn_wsl_ask(
     commands: Administration,
     ask: shaman_client_model::wsl::WslAsk,
-    arrivals: UnboundedSender<Arrival>,
+    arrivals: Arrivals,
 ) {
     use shaman_client_model::wsl::{WslAnswer, WslAsk};
     tokio::spawn(async move {

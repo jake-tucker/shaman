@@ -37,7 +37,7 @@ use crate::{
     notifications::{NotificationChange, Notifications},
     palette::CommandPalette,
     questionnaire::QuestionnairePanel,
-    remote_access::RemoteAccess,
+    remote_access::{KnownAccess, RemoteAccess},
     remotes::{
         KnownRemotes, OutlookLeftRemote, OutlookRemoved, OutlookRenamed, RemoteLeftReason,
         RemoteRenames, removed_from_this_machine,
@@ -162,9 +162,9 @@ pub struct ClientModel {
     remotes: KnownRemotes,
     /// The Remotes that refused their Session catalog for what this side may
     /// not do there, until it is read again or they are said to allow it.
-    refusing_reads: HashSet<Outlook>,
-    /// The Remotes whose Sessions this side may not read, as was last settled.
-    unreadable: HashSet<Outlook>,
+    refused_catalogs: HashSet<Outlook>,
+    /// What each Remote lets this side do there, as was last settled.
+    access: KnownAccess,
     /// The Peers the Client's own Server last said it has enrolled.
     peers: Vec<shaman_protocol::Peer>,
     /// How long a Session on its way open says nothing before it says it is
@@ -312,8 +312,8 @@ impl ClientModel {
             checkouts_and_paths: CheckoutsAndPaths::default(),
             own_loss: None,
             remotes: KnownRemotes::default(),
-            refusing_reads: HashSet::new(),
-            unreadable: HashSet::new(),
+            refused_catalogs: HashSet::new(),
+            access: KnownAccess::default(),
             peers: Vec::new(),
             opening_loading_delay: OPENING_LOADING_DELAY,
             file_diffs: FileDiffStore::default(),
@@ -529,7 +529,7 @@ impl ClientModel {
                     "This session's provider does not report an approval posture".to_owned(),
                 );
             };
-            let next = match self.next_posture(&posture.value, &self.access_on(&session.origin)) {
+            let next = match self.next_posture(&posture.value, self.access_on(&session.origin)) {
                 Ok(next) => next,
                 Err(why) => return PostureCycle::Unavailable(why),
             };
@@ -560,7 +560,7 @@ impl ClientModel {
                 "This provider does not report an approval posture".to_owned(),
             );
         };
-        match self.next_posture(&current, &self.access_on(&self.outlook)) {
+        match self.next_posture(&current, self.access_on(&self.outlook)) {
             Ok(next) => PostureCycle::Landing(next),
             Err(why) => PostureCycle::Unavailable(why),
         }
@@ -575,16 +575,22 @@ impl ClientModel {
     ) -> Result<ApprovalPosture, String> {
         let mut next = current.cycle_primary();
         let mut refused = None;
+        // The cycle leads back to `current`, or, from one this build does not
+        // know, into postures that never do.
+        let mut passed = vec![current.clone()];
         loop {
             if next == ApprovalPosture::Unknown || !next.is_known() {
                 return Err(UNKNOWN_POSTURE_UPDATE_NOTICE.to_owned());
             }
+            if passed.contains(&next) {
+                break;
+            }
             match access.why_posture_not_allowed(&next) {
-                _ if next == *current => break,
                 None => return Ok(next),
                 Some(why) => refused = Some(why),
             }
-            next = next.cycle_primary();
+            let after = next.cycle_primary();
+            passed.push(std::mem::replace(&mut next, after));
         }
         // Nothing but a limit leaves a posture no other to move to.
         refused.map_or(Ok(next), Err)
@@ -1224,8 +1230,9 @@ impl ClientModel {
         self.selections.rename_origins(renames);
         self.moves.rename_origins(renames);
         renames.rekey_origin_set(&mut self.remotes_followed);
-        renames.rekey_origin_set(&mut self.refusing_reads);
-        renames.rekey_origin_set(&mut self.unreadable);
+        renames.rekey_origin_set(&mut self.refused_catalogs);
+        self.access = self.access.renamed(renames);
+        self.share_access();
         self.checkouts_and_paths.rename_origins(renames);
         self.rename_own_loss_origins(renames);
         self.landing.rename_origins(renames);

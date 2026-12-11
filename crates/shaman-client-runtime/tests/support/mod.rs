@@ -472,6 +472,7 @@ impl Held {
         Whereabouts {
             outlook: self.model.outlook().clone(),
             session: self.model.open().reference().cloned(),
+            held_posture: self.model.held_posture().cloned(),
         }
     }
 

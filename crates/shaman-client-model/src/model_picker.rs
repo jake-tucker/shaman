@@ -22,7 +22,7 @@ use shaman_protocol::{
 use crate::{
     matching::fuzzy_matches,
     providers::{floor_capabilities, name_without_catalog},
-    remote_access::RemoteAccess,
+    remote_access::KnownAccess,
     remotes::RemoteRenames,
     working::model_named,
 };
@@ -500,7 +500,7 @@ pub struct ModelPicker {
     staged_postures: HashMap<ProviderId, PendingPosture>,
     selection_presentations: Vec<SelectionPresentation>,
     /// What each Remote lets this side do there.
-    access: HashMap<Outlook, RemoteAccess>,
+    access: KnownAccess,
 }
 
 impl ModelPicker {
@@ -595,14 +595,14 @@ impl ModelPicker {
 
     /// Takes what each Remote lets this side do there, which holds what may be
     /// chosen on it to the Posture Ceiling.
-    pub(crate) fn know_access(&mut self, access: HashMap<Outlook, RemoteAccess>) {
+    pub(crate) fn know_access(&mut self, access: KnownAccess) {
         self.access = access;
     }
 
     /// Why `posture` may not be chosen on the Server the picker looks at.
     fn why_posture_not_allowed(&self, posture: &ApprovalPosture) -> Option<String> {
         self.access
-            .get(self.active_outlook())?
+            .on(self.active_outlook())
             .why_posture_not_allowed(posture)
     }
 
@@ -613,7 +613,7 @@ impl ModelPicker {
             return None;
         }
         self.access
-            .get(self.active_outlook())?
+            .on(self.active_outlook())
             .why_modes_not_allowed()
     }
 

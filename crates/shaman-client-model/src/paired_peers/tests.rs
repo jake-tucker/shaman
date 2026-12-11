@@ -3,7 +3,7 @@ use shaman_protocol::{
     StatedGrant, UpdatePeerRequest,
 };
 
-use super::{GrantChoice, GrantDraft, PeerEdit, PeerReading, RemovalWords};
+use super::{GrantChoice, GrantDraft, PeerEdit, PeerEditAnswered, PeerReading, RemovalWords};
 
 const MINUTE: u64 = 60_000;
 const HOUR: u64 = 60 * MINUTE;
@@ -111,7 +111,7 @@ fn what_is_toggled_is_asked_for_alone_and_toggled_back_is_not() {
     let mut draft = GrantDraft::new(PeerGrantPreset::Operate.grant());
     draft.toggle(PeerCapability::AgentsRemote);
     draft.toggle(PeerCapability::UsageRead);
-    draft.reach(PostureCeiling::Contained);
+    draft.set_posture_ceiling(PostureCeiling::Contained);
     assert_eq!(draft.choice(), None);
     assert_eq!(draft.grant().summary(), "Custom · contained");
     assert_eq!(
@@ -125,7 +125,7 @@ fn what_is_toggled_is_asked_for_alone_and_toggled_back_is_not() {
 
     draft.toggle(PeerCapability::AgentsRemote);
     draft.toggle(PeerCapability::UsageRead);
-    draft.reach(PostureCeiling::Routine);
+    draft.set_posture_ceiling(PostureCeiling::Routine);
     assert_eq!(draft.request(), None);
 }
 
@@ -215,24 +215,30 @@ fn an_edit_is_over_once_its_peer_is_gone() {
 fn an_edit_is_saved_once_and_stands_as_it_was_where_it_is_refused() {
     let peer = operating();
     let mut edit = editing(&peer);
-    assert_eq!(edit.save(), None, "nothing changed");
+    assert_eq!(edit.save(1), None, "nothing changed");
     assert!(!edit.is_saving());
 
     edit.draft_mut()
         .unwrap()
         .choose(GrantChoice::Preset(PeerGrantPreset::Full));
-    assert!(edit.save().is_some());
+    assert!(edit.save(1).is_some());
     assert!(edit.is_saving());
-    assert_eq!(edit.save(), None, "it is being saved");
+    assert_eq!(edit.save(2), None, "it is being saved");
     assert!(edit.draft_mut().is_none(), "and takes no change meanwhile");
 
-    edit.refused("The peers could not be stored");
+    let refused = || Err("The peers could not be stored".to_owned());
+    assert_eq!(edit.answered(2, refused()), PeerEditAnswered::NotAwaited);
+    assert!(edit.is_saving());
+    assert_eq!(edit.refusal(), None);
+    assert_eq!(edit.answered(1, refused()), PeerEditAnswered::Refused);
     assert!(!edit.is_saving());
     assert_eq!(edit.refusal(), Some("The peers could not be stored"));
     assert_eq!(edit.draft().grant(), PeerGrantPreset::Full.grant());
 
-    assert!(edit.save().is_some());
+    assert!(edit.save(3).is_some());
     assert_eq!(edit.refusal(), None);
+    assert_eq!(edit.answered(1, Ok(())), PeerEditAnswered::NotAwaited);
+    assert_eq!(edit.answered(3, Ok(())), PeerEditAnswered::Saved);
 }
 
 #[test]
@@ -251,14 +257,14 @@ fn saving_warns_of_what_its_agents_lose_here() {
 
     let mut draft = full();
     draft.toggle(PeerCapability::AgentsRemote);
-    draft.reach(PostureCeiling::Ask);
+    draft.set_posture_ceiling(PostureCeiling::Ask);
     assert_eq!(
         draft.warning(),
         Some("Saving stops whatever its agents have running here.")
     );
 
     let mut draft = full();
-    draft.reach(PostureCeiling::Contained);
+    draft.set_posture_ceiling(PostureCeiling::Contained);
     assert_eq!(
         draft.warning(),
         Some(
@@ -272,11 +278,11 @@ fn saving_warns_of_what_its_agents_lose_here() {
     assert_eq!(draft.warning(), None);
 
     let mut draft = GrantDraft::new(PeerGrantPreset::Operate.grant());
-    draft.reach(PostureCeiling::Ask);
+    draft.set_posture_ceiling(PostureCeiling::Ask);
     assert_eq!(draft.warning(), None, "it had no agents here to hold");
 
     let mut draft = GrantDraft::new(PeerGrant::new(PeerCapability::ALL, PostureCeiling::Ask));
-    draft.reach(PostureCeiling::Unrestricted);
+    draft.set_posture_ceiling(PostureCeiling::Unrestricted);
     assert_eq!(draft.warning(), None, "raising it stops nothing");
 }
 

@@ -71,6 +71,19 @@ pub struct ChoiceWords {
     pub about: &'static str,
 }
 
+/// What an editor of a Grant calls choosing the whole of it.
+pub const PRESET: &str = "Preset";
+
+/// What an editor of a Grant heads the Capabilities it allows with.
+pub const ALLOWED: &str = "Allowed";
+
+/// What an editor of a Grant calls how far a Peer's work runs on its own.
+pub const POSTURE_LIMIT: &str = "Posture limit";
+
+/// What choosing no [`GrantChoice`] means, the Capabilities being the reader's
+/// own.
+pub const CUSTOM_GRANT_ABOUT: &str = "Custom: what is ticked below, and nothing else";
+
 /// What allowing `capability` is called.
 pub const fn capability_words(capability: PeerCapability) -> ChoiceWords {
     let (label, about) = match capability {
@@ -232,7 +245,7 @@ impl GrantDraft {
     }
 
     /// Lets its work run on its own up to `ceiling`.
-    pub fn reach(&mut self, ceiling: PostureCeiling) {
+    pub fn set_posture_ceiling(&mut self, ceiling: PostureCeiling) {
         self.posture_ceiling = (ceiling != self.held.posture_ceiling()).then_some(ceiling);
     }
 
@@ -273,13 +286,25 @@ impl GrantDraft {
     }
 }
 
+/// What the answer to a request makes of an edit.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum PeerEditAnswered {
+    /// It is saved, and the edit over.
+    Saved,
+    /// It stands as it was, [`PeerEdit::refusal`] saying why.
+    Refused,
+    /// The request was not the one that saves this edit.
+    NotAwaited,
+}
+
 /// The Grant of one enrolled Peer being edited, from its editor opening until
 /// it is saved or let go of.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct PeerEdit {
     peer_id: String,
     draft: GrantDraft,
-    saving: bool,
+    /// The request that saves it, while it is awaited.
+    saving: Option<u64>,
     refusal: Option<String>,
 }
 
@@ -290,7 +315,7 @@ impl PeerEdit {
         Some(Self {
             peer_id: peer.id.clone(),
             draft: GrantDraft::new(peer.grant.grant()?),
-            saving: false,
+            saving: None,
             refusal: None,
         })
     }
@@ -305,11 +330,11 @@ impl PeerEdit {
 
     /// The draft, to change; none while it is being saved.
     pub fn draft_mut(&mut self) -> Option<&mut GrantDraft> {
-        (!self.saving).then_some(&mut self.draft)
+        self.saving.is_none().then_some(&mut self.draft)
     }
 
     pub const fn is_saving(&self) -> bool {
-        self.saving
+        self.saving.is_some()
     }
 
     /// Why it was not saved, where it was refused as it last was asked for.
@@ -330,24 +355,35 @@ impl PeerEdit {
         true
     }
 
-    /// What to ask the Server for, of the Peer [`Self::peer_id`], to save it:
-    /// it is being saved from then on, until it is dropped, the Server having
-    /// done so, or [`Self::refused`]. None where it is already, or where
-    /// nothing is changed.
-    pub fn save(&mut self) -> Option<UpdatePeerRequest> {
-        if self.saving {
+    /// What to ask the Server for, of the Peer [`Self::peer_id`], to save it,
+    /// as the Client's own request `request_id`: it is being saved from then
+    /// on, until that is [`Self::answered`]. None where it is already, or
+    /// where nothing is changed.
+    pub fn save(&mut self, request_id: u64) -> Option<UpdatePeerRequest> {
+        if self.saving.is_some() {
             return None;
         }
         let request = self.draft.request()?;
-        self.saving = true;
+        self.saving = Some(request_id);
         self.refusal = None;
         Some(request)
     }
 
-    /// Takes that it could not be saved, `why` saying so: it stands as it was.
-    pub fn refused(&mut self, why: impl Into<String>) {
-        self.saving = false;
-        self.refusal = Some(why.into());
+    /// Takes what the request `request_id` came to, its refusal as the Server
+    /// said it, and answers what that makes of the edit.
+    #[must_use]
+    pub fn answered(&mut self, request_id: u64, result: Result<(), String>) -> PeerEditAnswered {
+        if self.saving != Some(request_id) {
+            return PeerEditAnswered::NotAwaited;
+        }
+        self.saving = None;
+        match result {
+            Ok(()) => PeerEditAnswered::Saved,
+            Err(why) => {
+                self.refusal = Some(why);
+                PeerEditAnswered::Refused
+            }
+        }
     }
 }
 

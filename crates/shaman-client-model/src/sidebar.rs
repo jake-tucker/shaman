@@ -19,6 +19,7 @@ use crate::{
         EverywhereListRequest, ListedSession, ListingChange, SessionListRequest, SessionListScope,
         SessionListSurface, SessionListing, everywhere_origins, rooted_at,
     },
+    remote_access::{AccessMoved, KnownAccess},
 };
 
 pub mod shelves;
@@ -117,9 +118,9 @@ pub struct SidebarListing {
     /// said before until a fresh listing or catalog replaces them: one that
     /// answers again is asked afresh.
     unrefreshed_origins: HashSet<Outlook>,
-    /// Remotes that do not let this side read their Sessions: none of their
-    /// rows are held and nothing is asked of them, until they do.
-    withheld_origins: HashSet<Outlook>,
+    /// What each Remote allows: no rows are held of one that does not let this
+    /// side read its Sessions, and nothing is asked of it, until it does.
+    access: KnownAccess,
     /// Whether the listing in flight is one the reader asked for by opening
     /// the Sidebar, rather than one it asked for on its own to catch up with a
     /// catalog another client moved. Their own ask is them looking again, so
@@ -167,7 +168,7 @@ impl SidebarListing {
             everywhere_origins: Vec::new(),
             recovering_origins: HashSet::new(),
             unrefreshed_origins: HashSet::new(),
-            withheld_origins: HashSet::new(),
+            access: KnownAccess::default(),
             asked_afresh: false,
             awaiting_dispatch: Vec::new(),
             everywhere_remote_sequence: 0,
@@ -293,7 +294,7 @@ impl SidebarListing {
         } else {
             outlook == *self.listing.outlook()
         };
-        if self.withheld_origins.contains(&outlook) {
+        if !self.access.on(&outlook).reads() {
             return;
         }
         if !participates || (!shown && self.scope != SidebarListingScope::Everywhere) {
@@ -340,41 +341,39 @@ impl SidebarListing {
     /// caller that can dispatch them does so and no later caller repeats them.
     pub fn take_listing_requests(&mut self) -> Vec<SessionListRequest> {
         let awaiting = std::mem::take(&mut self.awaiting_dispatch);
-        self.allowed(awaiting)
+        self.let_go_of_unreadable(awaiting)
     }
 
-    /// Takes that `withheld` are the Remotes that do not let this side read
-    /// their Sessions: the rows of each go, and one that comes to let them be
-    /// read again is listed afresh.
-    pub(crate) fn withhold(&mut self, withheld: &HashSet<Outlook>) {
-        for origin in withheld {
-            if !self.withheld_origins.contains(origin) {
-                self.end_origin_recovery(origin);
-                self.listing.remove_origin_catalog(origin);
-            }
-        }
-        let before = std::mem::replace(&mut self.withheld_origins, withheld.clone());
-        for origin in before {
-            self.catch_up_origin(origin, true);
-        }
+    /// Takes what each Remote lets this side do there.
+    pub(crate) fn know_access(&mut self, access: KnownAccess) {
+        self.access = access;
     }
 
-    /// Whether `origin` does not let this side read its Sessions, so that one
-    /// row stands where theirs would.
-    pub fn is_withheld(&self, origin: &Outlook) -> bool {
-        self.withheld_origins.contains(origin)
+    /// Takes what moved of it: the rows of each Remote that may be read no
+    /// longer go, and one that may be read again is listed afresh.
+    pub(crate) fn access_moved(&mut self, moved: &AccessMoved) {
+        for origin in &moved.unreadable {
+            self.end_origin_recovery(origin);
+            self.listing.remove_origin_catalog(origin);
+        }
+        for origin in &moved.readable {
+            self.catch_up_origin(origin.clone(), true);
+        }
     }
 
     /// Those of `requests` made of an Origin that lets its Sessions be read,
     /// what the rest would have awaited let go of.
-    fn allowed(&mut self, requests: Vec<SessionListRequest>) -> Vec<SessionListRequest> {
-        let (withheld, allowed) = requests
+    fn let_go_of_unreadable(
+        &mut self,
+        requests: Vec<SessionListRequest>,
+    ) -> Vec<SessionListRequest> {
+        let (readable, unreadable) = requests
             .into_iter()
-            .partition::<Vec<_>, _>(|request| self.is_withheld(request.outlook()));
-        for request in withheld {
+            .partition::<Vec<_>, _>(|request| self.access.on(request.outlook()).reads());
+        for request in unreadable {
             self.listing.remove_origin_catalog(request.outlook());
         }
-        allowed
+        readable
     }
 
     /// The paired-Remote listing Everywhere waits on, handed over exactly
@@ -416,7 +415,7 @@ impl SidebarListing {
             .retain(|outlook| origins.contains(outlook));
         self.everywhere_origins = origins;
         let requests = self.listing.refresh_origins(&self.everywhere_origins);
-        Some(self.allowed(requests))
+        Some(self.let_go_of_unreadable(requests))
     }
 
     /// Takes the Client's own Server's listing of its Remotes, pushed as one
@@ -442,7 +441,7 @@ impl SidebarListing {
                 .retain(|outlook| origins.contains(outlook));
             self.everywhere_origins = origins;
             let requests = self.listing.refresh_origins(&self.everywhere_origins);
-            return self.allowed(requests);
+            return self.let_go_of_unreadable(requests);
         }
         let gained: Vec<Outlook> = remotes
             .iter()
@@ -458,7 +457,7 @@ impl SidebarListing {
             .collect();
         self.everywhere_origins.extend(gained.iter().cloned());
         let requests = self.listing.refresh_origins(&gained);
-        self.allowed(requests)
+        self.let_go_of_unreadable(requests)
     }
 
     /// Re-keys renamed Remotes in one atomic pass across the listing,
@@ -474,7 +473,6 @@ impl SidebarListing {
         }
         renames.rekey_origin_set(&mut self.recovering_origins);
         renames.rekey_origin_set(&mut self.unrefreshed_origins);
-        renames.rekey_origin_set(&mut self.withheld_origins);
         self.awaiting_dispatch
             .retain(|request| renames.renamed_origin(request.outlook()).is_none());
     }
@@ -532,7 +530,6 @@ impl SidebarListing {
     /// Ends one Remote's participation and removes every cached row it owned.
     pub fn end_origin(&mut self, outlook: &Outlook) {
         self.everywhere_origins.retain(|origin| origin != outlook);
-        self.withheld_origins.remove(outlook);
         self.recovering_origins.remove(outlook);
         self.unrefreshed_origins.remove(outlook);
         self.listing.remove_origin_catalog(outlook);
@@ -583,7 +580,7 @@ impl SidebarListing {
         request: &SessionListRequest,
         sessions: Vec<SessionListItem>,
     ) -> Option<ListingLanded> {
-        if self.is_withheld(request.outlook()) {
+        if !self.access.on(request.outlook()).reads() {
             return None;
         }
         let awaited = self.listing.awaits(request);
@@ -607,7 +604,7 @@ impl SidebarListing {
 
     /// Takes the server's refusal to list.
     pub fn fail_listing(&mut self, request: &SessionListRequest, error: String) {
-        if self.is_withheld(request.outlook()) {
+        if !self.access.on(request.outlook()).reads() {
             return;
         }
         self.listing.fail(request, error);
@@ -648,7 +645,8 @@ impl SidebarListing {
             return None;
         }
         // Its one row says why it has none.
-        if self.scope != SidebarListingScope::Everywhere && self.is_withheld(self.listing.outlook())
+        if self.scope != SidebarListingScope::Everywhere
+            && !self.access.on(self.listing.outlook()).reads()
         {
             return None;
         }
