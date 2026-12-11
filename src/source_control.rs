@@ -383,8 +383,7 @@ pub trait SourceControl: Send + Sync {
     ) -> Result<Option<crate::protocol::SessionTimestamp>, String> {
         Ok(None)
     }
-    /// A Turn begins in `checkout`, which awaits no Session any longer. Asked
-    /// under the Repository's mutation guard.
+    /// A Turn has begun in `checkout`, which awaits no Session any longer.
     async fn session_arrived(
         &self,
         _repository: &Repository,
@@ -1012,16 +1011,6 @@ impl SourceControlService {
             &session.workspace.id,
             &checkout.id,
         )?;
-        // Every Turn comes through here, however its Session came to the
-        // Worktree. One left marked is only kept the longer once they go.
-        if checkout.kind == CheckoutKind::Linked
-            && let Err(error) = self.adapter.session_arrived(repository, checkout).await
-        {
-            tracing::warn!(
-                checkout = %checkout.root.display(),
-                "the worktree is still marked as awaiting a session: {error}"
-            );
-        }
         let reading = CheckoutSummary {
             revision: association.recovery_revision.clone(),
             association,
@@ -1033,6 +1022,29 @@ impl SourceControlService {
             incarnation,
             recreated: recovered.recreated,
         })
+    }
+    /// A Turn of `session` has reached its Provider, so the Worktree it works in
+    /// has the Session it may have awaited. Until then that Session may yet be
+    /// refused, and gone with all that names the Worktree: a Worktree left
+    /// marked is only kept the longer, and one unmarked too soon is Reclaimed
+    /// from under whoever asks again.
+    pub(crate) async fn turn_began(&self, session: &crate::protocol::Session) {
+        let Some(checkout) = session
+            .checkout
+            .as_ref()
+            .filter(|checkout| checkout.kind == crate::protocol::CheckoutKind::Linked)
+        else {
+            return;
+        };
+        let Some(repository) = &session.workspace.repository else {
+            return;
+        };
+        if let Err(error) = self.adapter.session_arrived(repository, checkout).await {
+            tracing::warn!(
+                checkout = %checkout.root.display(),
+                "the worktree is still marked as awaiting a session: {error}"
+            );
+        }
     }
     pub(crate) async fn checkpoint(
         &self,

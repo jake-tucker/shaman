@@ -1108,14 +1108,34 @@ impl SourceControl for GitSourceControl {
         let Some(metadata) = self.recovery_registration(repository, checkout)? else {
             return Ok(None);
         };
-        match std::fs::read_to_string(metadata.join(AWAITING_SESSION_MARKER)) {
-            // Whatever is no time says nothing of how long it is to be kept.
-            Ok(since) => Ok(since.trim().parse().ok().map(SessionTimestamp)),
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(None),
-            Err(error) => Err(format!(
-                "Cannot read whether the Worktree awaits a Session: {error}"
-            )),
+        let mark = metadata.join(AWAITING_SESSION_MARKER);
+        let unreadable = |error: std::io::Error| {
+            format!("Cannot read whether the Worktree awaits a Session: {error}")
+        };
+        let since = match std::fs::read(&mark) {
+            Ok(since) => since,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+            Err(error) => return Err(unreadable(error)),
+        };
+        let since = std::str::from_utf8(&since)
+            .ok()
+            .and_then(|since| since.trim().parse().ok())
+            .filter(|since| *since <= SessionTimestamp::now().0);
+        if let Some(since) = since {
+            return Ok(Some(SessionTimestamp(since)));
         }
+        // It was marked all the same, as it was last written: what it says,
+        // which is no time or one yet to come, must not have it kept for good,
+        // nor taken from under whoever it awaits.
+        let written = std::fs::metadata(&mark)
+            .and_then(|mark| mark.modified())
+            .map_err(unreadable)?;
+        let written = written
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap_or_default();
+        Ok(Some(SessionTimestamp(
+            u64::try_from(written.as_millis()).unwrap_or_default(),
+        )))
     }
 
     async fn session_arrived(
@@ -1710,7 +1730,7 @@ fn mark_managed(metadata: &Path) -> Result<(), String> {
 
 /// The file beside [`MANAGED_MARKER`] saying since when, in milliseconds of the
 /// Unix epoch, its Worktree has stood checked out for a Session yet to begin
-/// there. The first Turn there takes it away.
+/// there. The first Turn its Agent takes up there takes it away.
 const AWAITING_SESSION_MARKER: &str = "shaman-awaiting-session";
 
 /// Marks the Worktree registered at `metadata` as awaiting a Session from now,
@@ -1719,9 +1739,10 @@ fn mark_awaiting_session(metadata: &Path) -> Result<(), String> {
     if !metadata.join(MANAGED_MARKER).is_file() {
         return Ok(());
     }
-    std::fs::write(
-        metadata.join(AWAITING_SESSION_MARKER),
-        SessionTimestamp::now().0.to_string(),
+    // Whole or not at all, whatever ends this process meanwhile.
+    crate::runtime::replace_private_file(
+        &metadata.join(AWAITING_SESSION_MARKER),
+        SessionTimestamp::now().0.to_string().as_bytes(),
     )
     .map_err(|e| format!("Cannot mark the Worktree as awaiting a Session: {e}"))
 }

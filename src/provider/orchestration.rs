@@ -4519,6 +4519,7 @@ async fn run_provider_session(
                 let _ = updates.apply(|| sessions.reports_delivered(session_id, turn_id, &reports));
             }
             active = Some(ActiveProviderTurn::new(turn_id));
+            source_control.turn_began(&snapshot.session).await;
             carried_steers_owed = carried_steers_bound;
             subagents.continuation_answered();
             // A Prompt that won the race to a Watch's wake begins the Turn
