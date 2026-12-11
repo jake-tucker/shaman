@@ -283,6 +283,17 @@ pub(crate) fn role(kit: &Kit, role: StatusRole) -> Color {
     role_tone(kit, role).icon
 }
 
+/// [`role`]'s colour for a mark only a few points across, which stands on its own: thin strokes are drawn fainter than
+/// their ink, so it contrasts as text does with every fill one may stand on.
+pub(crate) fn mark(kit: &Kit, status: StatusRole) -> Color {
+    let fills = badge_fills(kit);
+    away_until(kit, role(kit, status), |ink| {
+        fills
+            .into_iter()
+            .all(|fill| contrast(ink, fill) >= ANSI_CONTRAST)
+    })
+}
+
 /// The colour a tracker gives a label, six hex digits, where `hex` is one: a dot's alone, beside the label's name in the
 /// kit's own ink, since whoever named it may have chosen any.
 pub(crate) fn label_dot(hex: &str) -> Option<Color> {
@@ -696,6 +707,27 @@ pub(crate) mod tests {
                 inks.look(PullRequestLook::Merged),
                 inks.look(PullRequestLook::Open)
             );
+        }
+    }
+
+    /// What a test's window is drawn with.
+    pub(crate) fn neutral_kit() -> Kit {
+        styles(Theme::NEUTRAL, Form::Light).kit.clone()
+    }
+
+    #[test]
+    fn a_small_mark_is_seen_on_every_fill_it_may_stand_on() {
+        for form in [Form::Light, Form::Dark] {
+            let kit = styles(Theme::NEUTRAL, form).kit;
+            for status in [StatusRole::Warning, StatusRole::Success, StatusRole::Error] {
+                for fill in badge_fills(&kit) {
+                    let contrast = contrast(mark(&kit, status), fill);
+                    assert!(
+                        contrast >= WCAG_AA_TEXT,
+                        "{status:?} in {form:?}: {contrast}"
+                    );
+                }
+            }
         }
     }
 
