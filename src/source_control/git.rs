@@ -536,7 +536,9 @@ impl GitSourceControl {
         use std::io::Write;
         let stdin = if let Some(input) = input {
             use std::io::{Seek, SeekFrom};
-            let unwritten = |error: std::io::Error| Unrun::Failed(error.to_string());
+            let unwritten = |error: std::io::Error| {
+                Unrun::Failed(format!("what Git is told could not be written: {error}"))
+            };
             let mut file = tempfile::tempfile().map_err(unwritten)?;
             file.write_all(input).map_err(unwritten)?;
             file.seek(SeekFrom::Start(0)).map_err(unwritten)?;
