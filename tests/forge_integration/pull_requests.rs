@@ -349,6 +349,33 @@ impl Served {
         repositories: &Repositories,
         clock: ServerClock,
     ) -> (Self, ControlledProvider) {
+        Self::timed(access, repositories, clock, |timings| timings).await
+    }
+
+    /// One sweeping for Worktrees to Reclaim all the while, a day of whose
+    /// threshold lasts `day`.
+    async fn sweeping(
+        fake: &FakeGithub,
+        repositories: &Repositories,
+        day: Duration,
+    ) -> (Self, ControlledProvider) {
+        let access = access_to(fake, &[("GH_TOKEN", "ghp_pullrequests0123456789")]);
+        let clock = ServerClock::default();
+        Self::timed(access, repositories, clock, |timings| {
+            timings
+                .with_worktree_reclaim_startup_delay(Duration::from_millis(10))
+                .with_worktree_reclaim_interval(Duration::from_millis(10))
+                .with_worktree_reclaim_day(day)
+        })
+        .await
+    }
+
+    async fn timed(
+        access: ForgeAccess,
+        repositories: &Repositories,
+        clock: ServerClock,
+        timed: impl FnOnce(ServerTimings) -> ServerTimings,
+    ) -> (Self, ControlledProvider) {
         let state = tempfile::tempdir().unwrap();
         let config_root = tempfile::tempdir().unwrap();
         let config = ServerConfig::new(state.path(), "pull-requests".to_owned())
@@ -362,6 +389,7 @@ impl Served {
             ..ServerTimings::default()
         }
         .with_forge(access);
+        let timings = timed(timings);
         let (runtime, provider) = ControlledProvider::new();
         let source_control =
             Arc::new(GitSourceControl::default().with_configuration_file(&repositories.config));
@@ -664,6 +692,112 @@ async fn many_pull_requests_statuses_are_read_in_one_batch() {
     assert!(statuses.statuses[0].snapshot.is_some());
     assert!(statuses.statuses[2].snapshot.is_none());
     assert!(statuses.statuses[2].problem.is_some());
+    served.server.shutdown().await.unwrap();
+}
+
+/// Waits until nothing stands at `path` any longer.
+async fn gone(path: &Path) {
+    timeout(PROGRESS_DEADLINE, async {
+        while path.exists() {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    })
+    .await
+    .unwrap_or_else(|_| panic!("{} is Reclaimed", path.display()));
+}
+
+/// Waits until a sweep begun after this was asked has been over every Worktree
+/// of `repositories`' clone. Each of two Worktrees nothing names is Reclaimed
+/// in turn: the sweep that finds the second listed them after the one that took
+/// the first was done.
+async fn swept(repositories: &Repositories) {
+    for name in ["first", "second"] {
+        let unwanted = repositories.main.join(".worktrees").join(name);
+        repositories.git(
+            &repositories.main,
+            &[
+                "worktree",
+                "add",
+                "--quiet",
+                "-b",
+                name,
+                &spelled(&unwanted),
+                "main",
+            ],
+        );
+        crate::support::mark_managed(&unwanted);
+        gone(&unwanted).await;
+    }
+}
+
+#[tokio::test]
+async fn a_worktree_checked_out_for_a_pull_request_is_kept_for_the_session_to_begin_there() {
+    let fake = FakeGithub::start(Flavor::DotCom).await;
+    let repositories = Repositories::new();
+    let head = repositories.head.clone();
+    fake.on_graphql_field(
+        "repository",
+        move |_, _| json!({"pullRequest": pull_request("acme/widget", 7, "OPEN", &head, "acme")}),
+    );
+    let a_day = Duration::from_secs(24 * 60 * 60);
+    let (served, mut provider) = Served::sweeping(&fake, &repositories, a_day).await;
+    let checkout: PullRequestCheckout = served
+        .answer(
+            "/v1/git/checkout-pr",
+            json!({"directory": repositories.main, "reference": "acme/widget#7", "mode": "worktree"}),
+        )
+        .await;
+    let root = checkout.execution_directory.path;
+
+    // Its Session's Prompt is still being written as the sweeps go by.
+    swept(&repositories).await;
+    assert!(root.join("fix.txt").exists(), "it is there to begin in");
+    let snapshot: SessionSnapshot = served
+        .answer(
+            "/v1/sessions",
+            serde_json::to_value(beginning(&root, &checkout.suggested_prompt)).unwrap(),
+        )
+        .await;
+    let (session, turn) = at_work(&mut provider).await;
+    turn.succeed();
+    session.emit(shaman::provider::ProviderEvent::TurnCompleted);
+
+    // The Session has come and gone: nothing is kept for it any longer.
+    let path = format!("/v1/sessions/{}", snapshot.session.id);
+    timeout(PROGRESS_DEADLINE, async {
+        while !served
+            .ask(Method::DELETE, &path, json!({}))
+            .await
+            .status()
+            .is_success()
+        {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    })
+    .await
+    .expect("it is deleted once its Turn has settled");
+    gone(&root).await;
+    served.server.shutdown().await.unwrap();
+}
+
+#[tokio::test]
+async fn a_worktree_checked_out_for_a_session_that_never_begins_is_reclaimed_past_the_threshold() {
+    let fake = FakeGithub::start(Flavor::DotCom).await;
+    let repositories = Repositories::new();
+    let head = repositories.head.clone();
+    fake.on_graphql_field(
+        "repository",
+        move |_, _| json!({"pullRequest": pull_request("acme/widget", 7, "OPEN", &head, "acme")}),
+    );
+    let (served, _provider) =
+        Served::sweeping(&fake, &repositories, Duration::from_millis(1)).await;
+    let checkout: PullRequestCheckout = served
+        .answer(
+            "/v1/git/checkout-pr",
+            json!({"directory": repositories.main, "reference": "acme/widget#7", "mode": "worktree"}),
+        )
+        .await;
+    gone(&checkout.execution_directory.path).await;
     served.server.shutdown().await.unwrap();
 }
 

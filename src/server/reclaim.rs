@@ -315,7 +315,7 @@ impl Reclaimer {
             } else {
                 continue;
             };
-            self.reclaim(repository, checkout, rule).await;
+            self.reclaim(repository, checkout, rule, days).await;
         }
         if population == ReclaimPopulation::Orphans {
             return;
@@ -336,6 +336,7 @@ impl Reclaimer {
         repository: &Repository,
         checkout: CheckoutAssociation,
         rule: ReclaimRule,
+        days: u64,
     ) {
         let target = CheckoutRemovalTarget {
             repository: repository.clone(),
@@ -360,6 +361,22 @@ impl Reclaimer {
             self.threshold(rule.days()),
         ) {
             return;
+        }
+        // Whatever rule found it, one checked out for a Session yet to begin
+        // there is that Session's until the threshold passes. It is judged
+        // under the guard a checkout holds, so one made or turned to since
+        // this pass listed the Worktree counts.
+        match self
+            .source_control
+            .awaiting_session(repository, &checkout)
+            .await
+        {
+            Ok(Some(since)) if !past(since, self.threshold(days)) => return,
+            Ok(_) => {}
+            Err(error) => {
+                self.failed(&checkout, rule, &error);
+                return;
+            }
         }
         let mut preparations = match self.preparations.for_destination(&checkout.root) {
             Ok(preparations) => preparations,
@@ -816,7 +833,12 @@ impl ReclaimRule {
 /// Whether the preparation was persisted more than `threshold` milliseconds
 /// ago.
 fn old(preparation: &crate::protocol::PreparedCheckout, threshold: u64) -> bool {
-    preparation.persisted_at.0
+    past(preparation.persisted_at, threshold)
+}
+
+/// Whether `since` is more than `threshold` milliseconds ago.
+fn past(since: crate::protocol::SessionTimestamp, threshold: u64) -> bool {
+    since.0
         < crate::protocol::SessionTimestamp::now()
             .0
             .saturating_sub(threshold)

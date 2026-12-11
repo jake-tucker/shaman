@@ -909,6 +909,12 @@ impl GitSourceControl {
                     .await?
             }
         };
+        // Nothing names a Managed Worktree checked out for a Session that has
+        // yet to begin there, and so Reclaim would take it from under whoever
+        // is still writing that Session's Prompt.
+        if !working_in(&root) {
+            self.await_session_in(&root).await.map_err(failed)?;
+        }
         let after = self
             .configure_branch(directory, plan, &target, before, is_on_pr_head, made)
             .await
@@ -1200,18 +1206,25 @@ impl GitSourceControl {
         )
         .await
         .map_err(|why| failed(format!("Git could not add the worktree: {why}")))?;
-        // Asked of Git, since a Worktree may name its registration relative
-        // to itself (`worktree.useRelativePaths`).
-        let registration = self
-            .text(
-                &destination,
-                &["rev-parse", "--path-format=absolute", "--git-dir"],
-            )
-            .await
-            .map_err(failed)?
-            .ok_or_else(|| failed("the new worktree names no registration".to_owned()))?;
-        mark_managed(Path::new(&registration)).map_err(failed)?;
+        let registration = self.registration_of(&destination).await.map_err(failed)?;
+        mark_managed(&registration).map_err(failed)?;
         Ok((canonical_checkout_path(&destination), on_head, false))
+    }
+
+    /// Has the Worktree at `root` await the Session to begin there, where it is
+    /// a Managed one.
+    async fn await_session_in(&self, root: &Path) -> Result<(), String> {
+        mark_awaiting_session(&self.registration_of(root).await?)
+    }
+
+    /// The registration of the Worktree at `root`. Asked of Git, since a
+    /// Worktree may name its own relative to itself
+    /// (`worktree.useRelativePaths`).
+    async fn registration_of(&self, root: &Path) -> Result<PathBuf, String> {
+        self.text(root, &["rev-parse", "--path-format=absolute", "--git-dir"])
+            .await?
+            .map(PathBuf::from)
+            .ok_or_else(|| "the worktree names no registration".to_owned())
     }
 
     /// Records on the target's branch the pull request it is for, its base,

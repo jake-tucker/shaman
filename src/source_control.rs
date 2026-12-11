@@ -372,6 +372,26 @@ pub trait SourceControl: Send + Sync {
     ) -> bool {
         false
     }
+    /// When `checkout`, made or turned to for a Session yet to begin there,
+    /// was last checked out so, where no Turn has run there since: Reclaim
+    /// leaves it to that Session until the threshold has passed. An error is a
+    /// checkout that could not be asked, which says neither.
+    async fn awaiting_session(
+        &self,
+        _repository: &Repository,
+        _checkout: &crate::protocol::CheckoutAssociation,
+    ) -> Result<Option<crate::protocol::SessionTimestamp>, String> {
+        Ok(None)
+    }
+    /// A Turn begins in `checkout`, which awaits no Session any longer. Asked
+    /// under the Repository's mutation guard.
+    async fn session_arrived(
+        &self,
+        _repository: &Repository,
+        _checkout: &crate::protocol::CheckoutAssociation,
+    ) -> Result<(), String> {
+        Ok(())
+    }
     async fn discover(&self, directory: &Path) -> ResolvedWorkspace;
     /// Whether this system Clones a Repository URL into a new directory, as
     /// [`SourceControl::clone_repository`] does. Every system says, as every
@@ -579,7 +599,9 @@ pub trait SourceControl: Send + Sync {
     /// Worktree with tracked changes, or one `working_in` says a Session
     /// works in; a Managed Worktree's reuses the linked Worktree that has the
     /// branch already, moving it to the head only where nothing would be lost
-    /// and no Session works there. One that fails leaves nothing it made.
+    /// and no Session works there. One that fails leaves nothing it made. A
+    /// Managed Worktree checked out so awaits the Session to begin there; see
+    /// [`Self::awaiting_session`].
     async fn checkout_pull_request(
         &self,
         _repository: &Repository,
@@ -990,6 +1012,16 @@ impl SourceControlService {
             &session.workspace.id,
             &checkout.id,
         )?;
+        // Every Turn comes through here, however its Session came to the
+        // Worktree. One left marked is only kept the longer once they go.
+        if checkout.kind == CheckoutKind::Linked
+            && let Err(error) = self.adapter.session_arrived(repository, checkout).await
+        {
+            tracing::warn!(
+                checkout = %checkout.root.display(),
+                "the worktree is still marked as awaiting a session: {error}"
+            );
+        }
         let reading = CheckoutSummary {
             revision: association.recovery_revision.clone(),
             association,
@@ -1258,6 +1290,13 @@ impl SourceControlService {
         checkout: &crate::protocol::CheckoutAssociation,
     ) -> bool {
         self.adapter.made_checkout(repository, checkout).await
+    }
+    pub(crate) async fn awaiting_session(
+        &self,
+        repository: &Repository,
+        checkout: &crate::protocol::CheckoutAssociation,
+    ) -> Result<Option<crate::protocol::SessionTimestamp>, String> {
+        self.adapter.awaiting_session(repository, checkout).await
     }
     pub(crate) fn workspaces(&self) -> Vec<Workspace> {
         self.repositories
